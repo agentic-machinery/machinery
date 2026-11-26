@@ -22,11 +22,11 @@ _ASSIGNMENT_PREFIX = re.compile(
     rf"(?<!\w)(?P<key_quote>['\"]?)(?P<key>{_KEY_NAME})(?P=key_quote)\s*(?P<separator>[:=])\s*",
     re.IGNORECASE,
 )
-_QUOTED_VALUES = {
-    '"': re.compile(r'"(?:\\[\s\S]|[^"\\])*"'),
-    "'": re.compile(r"'(?:''|[^'])*'"),
-}
-_SINGLE_QUOTED_EQUALS_VALUE = re.compile(r"'(?:\\[\s\S]|''|[^'\\])*'")
+_QUOTED_DELIMITERS = frozenset(("'", '"'))
+# Match quoted values with single-character scans rather than quantified
+# alternation regexes, avoiding polynomial backtracking on escaped quotes.
+_DOUBLE_QUOTE_ESCAPE = re.compile(r'["\\]')
+_SINGLE_QUOTE_ESCAPE = re.compile(r"['\\]")
 _LINE_END = re.compile(r"[\r\n]")
 _PORT_DIGITS = re.compile(r"[0-9]+")
 
@@ -302,6 +302,51 @@ def _redact_jwts(text: str) -> str:
     return "".join(parts)
 
 
+def _quoted_value_end(text: str, start: int, quote: str, *, allow_backslash: bool) -> int | None:
+    """Return the exclusive end offset of a quoted assignment value, or ``None``.
+
+    Matches the exact grammar of the prior quoted-value regexes in one forward
+    pass: double quotes escape any following character with ``\\``, single
+    quotes escape with ``''`` (and ``\\`` when ``allow_backslash`` is True).
+    If an unterminated single-quoted value previously consumed ``''``, greedy
+    backtracking closes on the first quote of the rightmost ``''``.
+    """
+    pos = start + 1
+    limit = len(text)
+    if quote == '"':
+        while hit := _DOUBLE_QUOTE_ESCAPE.search(text, pos):
+            if text[hit.start()] == '"':
+                return hit.end()
+            pos = hit.end() + 1
+            if pos > limit:
+                return None
+        return None
+
+    fallback_end: int | None = None
+    if allow_backslash:
+        while hit := _SINGLE_QUOTE_ESCAPE.search(text, pos):
+            index = hit.start()
+            if text[index] == "\\":
+                pos = index + 2
+                if pos > limit:
+                    return fallback_end
+                continue
+            if text.startswith("''", index):
+                fallback_end = index + 1
+                pos = index + 2
+                continue
+            return index + 1
+        return fallback_end
+
+    while (index := text.find("'", pos)) >= 0:
+        if text.startswith("''", index):
+            fallback_end = index + 1
+            pos = index + 2
+            continue
+        return index + 1
+    return fallback_end
+
+
 def _redact_assignments(text: str) -> str:
     parts = []
     cursor = 0
@@ -326,14 +371,13 @@ def _redact_assignments(text: str) -> str:
         start = match.end()
         if start == len(text):
             continue
-        quote = text[start] if text[start] in _QUOTED_VALUES else ""
+        quote = text[start] if text[start] in _QUOTED_DELIMITERS else ""
         if quote:
-            pattern = _QUOTED_VALUES[quote]
-            if quote == "'" and match.group("separator") == "=":
-                pattern = _SINGLE_QUOTED_EQUALS_VALUE
-            value = pattern.match(text, start)
-            end = value.end() if value else len(text)
-            closing = quote if value else ""
+            value_end = _quoted_value_end(
+                text, start, quote, allow_backslash=(quote == '"' or match.group("separator") == "=")
+            )
+            end = value_end if value_end is not None else len(text)
+            closing = quote if value_end is not None else ""
         else:
             newline = _LINE_END.search(text, start)
             end = newline.start() if newline else len(text)

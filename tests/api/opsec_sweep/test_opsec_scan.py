@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from lu_machinery.api.opsec_scan import scan_response, scan_text
@@ -322,3 +324,26 @@ def test_path_detection_respects_parsed_parts(text: str, token: str | None) -> N
 def test_hash_route_exemption_does_not_hide_filesystem_paths(text: str) -> None:
     findings = scan_text(text, operation="GET /api/opsec", field_path="body.value")
     assert [finding.kind for finding in findings] == ["filesystem-root"], text
+
+
+@pytest.mark.parametrize(
+    ("prefix", "unit", "suffix"),
+    [
+        pytest.param("https://", "!", "?", id="authority-bang"),
+        pytest.param("./home", ".", "/", id="relative-name-dot"),
+        pytest.param("", "!", "", id="scheme-bang"),
+        pytest.param("A", "A", "", id="scheme-alpha"),
+        pytest.param("", "-", "", id="user-at-host-hyphen"),
+        pytest.param("", ".", "", id="ip-candidate-dot"),
+        pytest.param("A", "A-", "", id="host-port-alpha-hyphen"),
+        pytest.param("0", "0", "", id="transcript-filename-zero"),
+    ],
+)
+def test_scan_text_superlinear_redaction_scan_stays_bounded(prefix: str, unit: str, suffix: str) -> None:
+    """Defect class: superlinear redaction scan (CodeQL #59-#65 on 1 MiB adversarial inputs)."""
+    target = 1024 * 1024
+    text = prefix + unit * ((target - len(prefix) - len(suffix)) // len(unit)) + suffix
+    started = time.perf_counter()
+    scan_text(text)
+    elapsed = time.perf_counter() - started
+    assert elapsed < 5.0, (prefix, unit, elapsed)

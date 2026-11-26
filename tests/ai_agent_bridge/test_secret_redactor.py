@@ -295,6 +295,22 @@ def _redaction_seconds(text):
     return time.perf_counter() - started
 
 
+@pytest.mark.parametrize(
+    ("prefix", "unit", "suffix"),
+    [
+        pytest.param("SECRET='", r"\'", "", id="single-quoted-equals-backslash-quote"),
+        pytest.param('SECRET="', r'\"', "", id="double-quoted-equals-backslash-quote"),
+        pytest.param("SECRET:'", "''", "x", id="single-quoted-colon-doubled-quote"),
+    ],
+)
+def test_redact_text_quoted_assignment_superlinear_redaction_scan_bounded(prefix, unit, suffix):
+    """Defect class: superlinear redaction scan (CodeQL #66 and quoted-value siblings)."""
+    target = 1024 * 1024
+    text = prefix + unit * ((target - len(prefix) - len(suffix)) // len(unit)) + suffix
+    elapsed = _redaction_seconds(text)
+    assert elapsed < 5.0, (prefix, unit, elapsed)
+
+
 def test_redact_text_handles_quoted_and_spaced_assignments():
     text = "\n".join(
         [

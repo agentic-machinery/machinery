@@ -59,11 +59,12 @@ _ISO_DURATION_RE = re.compile(
     re.IGNORECASE,
 )
 
-# This is only a candidate tokenizer.  Whether a candidate is an address is
-# decided by ipaddress.ip_address below; the regex must not become a second,
-# subtly different IP parser.  Bracketed addresses keep an optional port as a
-# single candidate.  Unbracketed IPv4:port is handled by the same parser.
-_IP_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9])(?:\[[0-9A-Fa-f:.%]+\](?::[0-9]{1,5})?|[0-9A-Fa-f:.]+)(?![A-Za-z0-9])")
+# Candidate IP tokenization anchors on ".", ":" and "[" (no quantifiers) in
+# _iter_ip_candidates below; ipaddress.ip_address remains the sole IP parser.
+_IP_SEP_RE = re.compile(r"[.:\[]")
+_NON_IP_CHAR_RE = re.compile(r"[^0-9A-Fa-f:.]")
+_NON_BRACKET_IP_CHAR_RE = re.compile(r"[^0-9A-Fa-f:.%]")
+_IP_CHARS = "0123456789ABCDEFabcdef:."
 # A path finding ends where its whitespace-, quote- or angle-bracket-delimited
 # run ends, less trailing prose punctuation and backticks.  Text cannot tell a
 # "," ";" "&" or ")" inside a path component from a separator, so the span
@@ -80,16 +81,16 @@ _JOINED_PATH_SEPARATOR = r"[!,;()](?=(?:\.|%2[eE]){0,2}(?:/|%2[fF])|(?i:file):)"
 _PART_END_RE = re.compile(rf"{_VALUE_SEPARATOR}|{_JOINED_PATH_SEPARATOR}|(?<![A-Za-z0-9])(?=(?i:file):)")
 _AUTHORITY_END_RE = re.compile(rf"[/`]|{_VALUE_SEPARATOR}|{_JOINED_PATH_SEPARATOR}")
 _FILE_AUTHORITY_END_RE = re.compile(r"[/#?`]|[,;](?=(?i:file):)")
-_SCHEME_RE = re.compile(r"[.!+\[:]*(?P<name>[A-Za-z][A-Za-z0-9+.-]*):")
-_AUTHORITY_RE = re.compile(
-    r"(?:[A-Za-z0-9._~!$%&'()*+,;=:-]*@)?"
-    r"(?:\[(?P<literal>[^\[\]]+)\]|[A-Za-z0-9._~!$%&'()*+,;=-]+)"
-    r"(?::[0-9]*)?"
-)
-_IPVFUTURE_RE = re.compile(
-    r"v[0-9A-Fa-f]+\.[A-Za-z0-9._~!$&'()*+,;=:-]+", re.IGNORECASE
-)
-_URI_PATH_RE = re.compile(r"[A-Za-z0-9._~!$%&'()*+,;=:@/-]*")
+# Single-character complement scans (no quantifiers) avoid polynomial regex
+# backtracking in scheme, authority, URI-path, and relative-name checks.
+_NON_SCHEME_PREFIX_RE = re.compile(r"[^.!+\[:]")
+_NON_SCHEME_CHAR_RE = re.compile(r"[^A-Za-z0-9+.-]")
+_NON_USERINFO_RE = re.compile(r"[^A-Za-z0-9._~!$%&'()*+,;=:-]")
+_NON_REG_NAME_RE = re.compile(r"[^A-Za-z0-9._~!$%&'()*+,;=-]")
+_NON_ASCII_DIGIT_RE = re.compile(r"[^0-9]")
+_NON_HEX_DIGIT_RE = re.compile(r"[^0-9A-Fa-f]")
+_NON_IPVFUTURE_TAIL_RE = re.compile(r"[^A-Za-z0-9._~!$&'()*+,;=:-]")
+_NON_URI_PATH_RE = re.compile(r"[^A-Za-z0-9._~!$%&'()*+,;=:@/-]")
 _BAD_ESCAPE_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 _API_SEGMENT_RE = re.compile(r"/api(?=[/?#]|$)", re.IGNORECASE)
 _DOT_SEGMENT_RE = re.compile(r"(?<![.\w~%+@$-])\.{1,2}(?=/)")
@@ -97,27 +98,22 @@ _ROOT_PREFIX_RE = re.compile(
     "|".join(re.escape(root) for root in BOUNDED_FILESYSTEM_ROOTS)
 )
 _BARE_NAME_RE = re.compile(r"[A-Za-z0-9_-]")
-_RELATIVE_NAME_RE = re.compile(r"[\w~%+@$-]|\.+[\w~%+@$-]")
+_NON_DOT_RE = re.compile(r"[^.]")
+_RELATIVE_NAME_CHAR_RE = re.compile(r"[\w~%+@$-]")
 
-_USER_AT_HOST_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])"
-    r"(?P<token>[A-Za-z0-9_.-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?)"
-    r"(?![A-Za-z0-9_.-])"
-)
+_ASCII_ALNUM = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+_USER_HOST_CHARS = _ASCII_ALNUM + "_.-"
+_USER_HOST_CHAR_SET = frozenset(_USER_HOST_CHARS)
+_HOST_CHARS = _ASCII_ALNUM + ".-"
+_NON_HOST_CHAR_RE = re.compile(r"[^A-Za-z0-9.-]")
 _SSH_ALIAS_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_.@-])ssh[ \t]+"
     r"(?P<alias>[A-Za-z0-9][A-Za-z0-9._-]*)(?![A-Za-z0-9_.:@-])"
 )
-_HOST_PORT_RE = re.compile(
-    r"(?<![A-Za-z0-9_.@-])"
-    r"(?P<host>[A-Za-z](?:[A-Za-z0-9.-]*[A-Za-z0-9])?):(?P<port>[0-9]{1,5})"
-    r"(?![0-9A-Za-z_.%])"
-)
-_TRANSCRIPT_FILENAME_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_.-])"
-    r"(?P<filename>[A-Za-z0-9][A-Za-z0-9_.-]*\.jsonl(?:\.gz)?)"
-    r"(?![A-Za-z0-9_.-])"
-)
+_HOST_PORT_LEFT_BOUNDARY = frozenset(_ASCII_ALNUM + "_.@-")
+_HOST_PORT_RIGHT_BOUNDARY = frozenset(_ASCII_ALNUM + "_.%")
+_JSONL_SUFFIX_RE = re.compile(r"\.jsonl", re.IGNORECASE)
+_NON_FILENAME_CHAR_RE = re.compile(r"[^A-Za-z0-9_.-]")
 
 _SAFE_FIELD_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _SSH_PROSE_WORDS = frozenset(
@@ -403,19 +399,87 @@ def _trim_end(text: str, start: int, end: int) -> int:
     return end
 
 
+def _is_ascii_alnum(ch: str) -> bool:
+    return ("0" <= ch <= "9") or ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+
+
+def _is_ascii_alpha(ch: str) -> bool:
+    return ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+
+
+def _is_ipvfuture(literal: str) -> bool:
+    if len(literal) < 4 or literal[0] not in ("v", "V"):
+        return False
+    dot = literal.find(".")
+    return (
+        dot > 1
+        and dot + 1 < len(literal)
+        and _NON_HEX_DIGIT_RE.search(literal, 1, dot) is None
+        and _NON_IPVFUTURE_TAIL_RE.search(literal, dot + 1) is None
+    )
+
+
 def _valid_authority(text: str, start: int, end: int) -> bool:
     """Accept only RFC 3986 authority syntax before treating a URI as remote."""
-    match = _AUTHORITY_RE.fullmatch(text, start, end)
-    if match is None or _BAD_ESCAPE_RE.search(text, start, end):
+    if start >= end or _BAD_ESCAPE_RE.search(text, start, end) is not None:
         return False
-    literal = match.group("literal")
-    if literal is None or _IPVFUTURE_RE.fullmatch(literal):
+    host_start = start
+    if text[start] != "[":
+        at = text.find("@", start, end)
+        if at >= 0:
+            if _NON_USERINFO_RE.search(text, start, at) is not None:
+                return False
+            host_start = at + 1
+    if host_start >= end:
+        return False
+    if text[host_start] == "[":
+        close = text.find("]", host_start + 1, end)
+        if close <= host_start + 1 or text.find("[", host_start + 1, close) >= 0:
+            return False
+        if close + 1 < end and (
+            text[close + 1] != ":" or _NON_ASCII_DIGIT_RE.search(text, close + 2, end) is not None
+        ):
+            return False
+        literal = text[host_start + 1 : close]
+        if _is_ipvfuture(literal):
+            return True
+        try:
+            ipaddress.IPv6Address(literal)
+        except ValueError:
+            return False
         return True
-    try:
-        ipaddress.IPv6Address(literal)
-    except ValueError:
-        return False
-    return True
+    colon = text.find(":", host_start, end)
+    if colon >= 0:
+        if _NON_ASCII_DIGIT_RE.search(text, colon + 1, end) is not None:
+            return False
+        host_end = colon
+    else:
+        host_end = end
+    return host_start < host_end and _NON_REG_NAME_RE.search(text, host_start, host_end) is None
+
+
+def _continues_relative_name(text: str, start: int, end: int) -> bool:
+    """Return True iff ``text[start:end]`` starts with optional dots then a name char."""
+    non_dot = _NON_DOT_RE.search(text, start, end)
+    return non_dot is not None and _RELATIVE_NAME_CHAR_RE.match(text, non_dot.start(), end) is not None
+
+
+def _match_scheme(text: str, start: int, end: int) -> tuple[int, int] | None:
+    """Match an optional scheme prefix plus ``<scheme>:`` at ``start``.
+
+    Returns ``(name_start, scheme_end)`` where ``text[name_start : scheme_end - 1]``
+    is the scheme name and ``text[scheme_end - 1] == ':'``, or ``None``.
+    """
+    first = _NON_SCHEME_PREFIX_RE.search(text, start, end)
+    if first is None:
+        return None
+    name_start = first.start()
+    if not _is_ascii_alpha(text[name_start]):
+        return None
+    tail = _NON_SCHEME_CHAR_RE.search(text, name_start + 1, end)
+    if tail is None or text[tail.start()] != ":":
+        return None
+    return name_start, tail.start() + 1
 
 
 def _markup_parts(text: str, start: int, end: int) -> Iterable[tuple[int, int]]:
@@ -462,7 +526,7 @@ def _path_root(
         after_dot = dot is not None and position >= dot.end()
         if route and not after_dot:
             continue
-        if (dot_relative or after_dot or check_segments) and not _RELATIVE_NAME_RE.match(
+        if (dot_relative or after_dot or check_segments) and not _continues_relative_name(
             text, root.end(), end
         ):
             return position
@@ -500,9 +564,9 @@ def _path_root_in_part(
     """
     api_reference = _API_SEGMENT_RE.match(text, start, end) is not None
     while start < end:
-        scheme = _SCHEME_RE.match(text, start, end)
-        path_start = scheme.end() if scheme is not None else start
-        file_uri = scheme is not None and scheme.group("name").lower() == "file"
+        scheme = _match_scheme(text, start, end)
+        path_start = scheme[1] if scheme is not None else start
+        file_uri = scheme is not None and text[scheme[0] : scheme[1] - 1].lower() == "file"
         remote = False
         nested_file = None
         has_authority = scheme is not None and text.startswith("//", path_start, end)
@@ -531,7 +595,7 @@ def _path_root_in_part(
         )
         remote = (
             remote
-            and _URI_PATH_RE.fullmatch(text, path_start, part_end) is not None
+            and _NON_URI_PATH_RE.search(text, path_start, part_end) is None
             and _BAD_ESCAPE_RE.search(text, path_start, part_end) is None
         )
         absolute_value = value_context is not None and text.startswith("/", path_start, part_end)
@@ -579,14 +643,14 @@ def _path_root_in_part(
                 if decoded_root is not None and (
                     root is None or decoded_root < len(unquote(text[path_start:root]))
                 ):
-                    return scheme.start("name") if file_uri and scheme is not None else path_start
+                    return scheme[0] if file_uri and scheme is not None else path_start
         if root is not None:
             if (
                 file_uri
                 and scheme is not None
                 and text.count("/", path_start, root) == root - path_start
             ):
-                return scheme.start("name")
+                return scheme[0]
             return root
         if nested_file is not None:
             start = nested_file
@@ -614,14 +678,139 @@ def _filesystem_candidates(text: str) -> Iterable[_Candidate]:
                 break
 
 
-def _is_css_numeric_property(text: str, match: re.Match[str]) -> bool:
+def _is_css_numeric_property(text: str, host: str, start: int) -> bool:
     """Avoid treating CSS declarations as hostname/port values."""
-    if match.group("host").lower() not in _CSS_NUMERIC_PROPERTIES:
+    if host.lower() not in _CSS_NUMERIC_PROPERTIES:
         return False
-    prefix = text[max(0, match.start() - 256) : match.start()]
+    prefix = text[max(0, start - 256) : start]
     if prefix.rfind("{") > prefix.rfind("}"):
         return True
     return re.search(r"\bstyle\s*=", prefix, re.IGNORECASE) is not None
+
+
+def _iter_user_at_hosts(text: str) -> Iterable[tuple[int, int, int]]:
+    """Yield ``(start, end, host_end)`` for every ``user@host[:port]`` token in O(n)."""
+    n = len(text)
+    pos = 0
+    floor = 0
+    while (at := text.find("@", pos)) >= 0:
+        host_start = at + 1
+        if host_start >= n or not _is_ascii_alnum(text[host_start]):
+            floor = pos = host_start
+            continue
+        host_stop = _NON_HOST_CHAR_RE.search(text, host_start)
+        host_end = host_stop.start() if host_stop else n
+        if (
+            not _is_ascii_alnum(text[host_end - 1])
+            or (host_end < n and text[host_end] == "_")
+        ):
+            floor = pos = host_start
+            continue
+        left_start = floor + len(text[floor:at].rstrip(_USER_HOST_CHARS))
+        if left_start >= at or (left_start > 0 and text[left_start - 1] in _USER_HOST_CHAR_SET):
+            floor = pos = host_start
+            continue
+        match_end = host_end
+        if host_end < n and text[host_end] == ":":
+            port_end = host_end + 1
+            limit = min(n, port_end + 6)
+            while port_end < limit and "0" <= text[port_end] <= "9":
+                port_end += 1
+            port_len = port_end - (host_end + 1)
+            if 1 <= port_len <= 5 and (port_end == n or text[port_end] not in _USER_HOST_CHAR_SET):
+                match_end = port_end
+        yield left_start, match_end, host_end
+        floor = pos = match_end
+
+
+def _iter_ip_candidates(text: str) -> Iterable[tuple[int, int]]:
+    """Yield ``(start, end)`` for every IP candidate containing ``.``, ``:``, or ``[...]`` in O(n)."""
+    n = len(text)
+    pos = 0
+    while hit := _IP_SEP_RE.search(text, pos):
+        sep = hit.start()
+        if text[sep] == "[":
+            if sep == 0 or not _is_ascii_alnum(text[sep - 1]):
+                end_inner = _NON_BRACKET_IP_CHAR_RE.search(text, sep + 1)
+                close = end_inner.start() if end_inner else n
+                if close > sep + 1 and close < n and text[close] == "]":
+                    match_end = close + 1
+                    if match_end < n and text[match_end] == ":":
+                        port_end = match_end + 1
+                        limit = min(n, port_end + 6)
+                        while port_end < limit and "0" <= text[port_end] <= "9":
+                            port_end += 1
+                        port_len = port_end - (match_end + 1)
+                        if 1 <= port_len <= 5 and (port_end == n or not _is_ascii_alnum(text[port_end])):
+                            match_end = port_end
+                    if match_end == n or not _is_ascii_alnum(text[match_end]):
+                        yield sep, match_end
+                        pos = match_end
+                        continue
+            pos = sep + 1
+            continue
+
+        run_start = pos + len(text[pos:sep].rstrip(_IP_CHARS))
+        if run_start > 0 and _is_ascii_alnum(text[run_start - 1]):
+            pos = sep + 1
+            continue
+        end_hit = _NON_IP_CHAR_RE.search(text, sep + 1)
+        run_end = end_hit.start() if end_hit else n
+        match_end = run_end
+        if match_end < n and _is_ascii_alnum(text[match_end]):
+            while match_end > run_start and _is_ascii_alnum(text[match_end]):
+                match_end -= 1
+        if match_end > sep:
+            yield run_start, match_end
+            pos = match_end
+        else:
+            pos = run_end
+
+
+def _iter_host_ports(text: str) -> Iterable[tuple[int, int, int]]:
+    """Yield ``(start, end, colon)`` for every ``host:port`` token in O(n)."""
+    n = len(text)
+    pos = 0
+    floor = 0
+    while (colon := text.find(":", pos)) >= 0:
+        port_end = colon + 1
+        limit = min(n, port_end + 6)
+        while port_end < limit and "0" <= text[port_end] <= "9":
+            port_end += 1
+        port_len = port_end - (colon + 1)
+        if port_len == 0 or port_len > 5 or (port_end < n and text[port_end] in _HOST_PORT_RIGHT_BOUNDARY):
+            floor = pos = colon + 1
+            continue
+        left = floor + len(text[floor:colon].rstrip(_HOST_CHARS))
+        if (
+            left >= colon
+            or not _is_ascii_alpha(text[left])
+            or not _is_ascii_alnum(text[colon - 1])
+            or (left > 0 and text[left - 1] in _HOST_PORT_LEFT_BOUNDARY)
+        ):
+            floor = pos = colon + 1
+            continue
+        yield left, port_end, colon
+        floor = pos = port_end
+
+
+def _iter_transcript_filenames(text: str) -> Iterable[tuple[int, int]]:
+    """Yield ``(start, end)`` for every ``*.jsonl[.gz]`` filename token in O(n)."""
+    n = len(text)
+    pos = 0
+    while hit := _JSONL_SUFFIX_RE.search(text, pos):
+        tail = _NON_FILENAME_CHAR_RE.search(text, hit.end())
+        run_end = tail.start() if tail else n
+        suffix_len = 0
+        if run_end >= 9 and text[run_end - 9 : run_end].lower() == ".jsonl.gz":
+            suffix_len = 9
+        elif run_end >= 6 and text[run_end - 6 : run_end].lower() == ".jsonl":
+            suffix_len = 6
+        if suffix_len:
+            run_start = pos + len(text[pos : hit.start()].rstrip(_USER_HOST_CHARS))
+            if run_end - run_start > suffix_len and _is_ascii_alnum(text[run_start]):
+                yield run_start, run_end
+        pos = run_end
 
 
 def _select_candidates(candidates: Iterable[_Candidate]) -> list[_Candidate]:
@@ -684,35 +873,38 @@ def scan_text(
 
     candidates.extend(_filesystem_candidates(text))
 
-    for match in _USER_AT_HOST_RE.finditer(text):
-        host = match.group("token").rsplit("@", 1)[-1].split(":", 1)[0]
-        if not host.isdigit() and not protected.overlaps(match.start(), match.end()):
-            candidates.append(_Candidate(match.start(), match.end(), "user-at-host", match.group(0), 75))
+    for start, end, host_end in _iter_user_at_hosts(text):
+        token = text[start:end]
+        host = text[text.find("@", start, host_end) + 1 : host_end]
+        if not host.isdigit() and not protected.overlaps(start, end):
+            candidates.append(_Candidate(start, end, "user-at-host", token, 75))
 
-    for match in _IP_CANDIDATE_RE.finditer(text):
-        raw = match.group(0)
+    for start, end in _iter_ip_candidates(text):
+        raw = text[start:end]
         candidate = raw if raw.startswith("[") else raw.rstrip(".")
-        if not candidate or protected.overlaps(match.start(), match.start() + len(candidate)):
+        if not candidate or protected.overlaps(start, start + len(candidate)):
             continue
         version = _ip_version(candidate)
         if version is not None:
             candidates.append(
                 _Candidate(
-                    match.start(),
-                    match.start() + len(candidate),
+                    start,
+                    start + len(candidate),
                     f"ipv{version}",
                     candidate,
                     70,
                 )
             )
 
-    for match in _HOST_PORT_RE.finditer(text):
+    for start, end, colon in _iter_host_ports(text):
+        host = text[start:colon]
+        port = text[colon + 1 : end]
         if (
-            not _is_css_numeric_property(text, match)
-            and 0 < int(match.group("port")) <= 65535
-            and not protected.overlaps(match.start(), match.end())
+            not _is_css_numeric_property(text, host, start)
+            and 0 < int(port) <= 65535
+            and not protected.overlaps(start, end)
         ):
-            candidates.append(_Candidate(match.start(), match.end(), "host-port", match.group(0), 60))
+            candidates.append(_Candidate(start, end, "host-port", text[start:end], 60))
 
     for match in _SSH_ALIAS_RE.finditer(text):
         alias = match.group("alias").rstrip(".")
@@ -721,9 +913,9 @@ def scan_text(
         if alias.lower() not in _SSH_PROSE_WORDS and not protected.overlaps(start, end):
             candidates.append(_Candidate(start, end, "ssh-alias", alias, 50))
 
-    for match in _TRANSCRIPT_FILENAME_RE.finditer(text):
-        if not protected.overlaps(match.start(), match.end()):
-            candidates.append(_Candidate(match.start(), match.end(), "transcript-filename", match.group(0), 40))
+    for start, end in _iter_transcript_filenames(text):
+        if not protected.overlaps(start, end):
+            candidates.append(_Candidate(start, end, "transcript-filename", text[start:end], 40))
 
     # A planted canary is reported in addition to what it overlaps; it never
     # hides a real finding (the canary marks a sweep fixture, not a leak class).
