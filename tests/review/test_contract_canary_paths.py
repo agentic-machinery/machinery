@@ -304,6 +304,27 @@ def fake_setup(argv, cwd) -> None:
         assert not (cwd / "source").exists()
 
 
+def test_runner_forwards_scoped_monitor_url_to_route_admission(runner_roots, monkeypatch, capsys):
+    """Defect class: contract canary drops the scoped Monitor URL before route admission."""
+    key = "DELEGATE_MONITOR_API"
+    url = "http://127.0.0.1:18765"
+    for value in (url, None):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+        assert canary.main(["run", "--head", "a" * 40, "--dry-run"]) == 0
+        commands = [
+            shlex.split(line.partition(" -I -B -c ")[0])
+            for line in capsys.readouterr().out.splitlines()
+            if line.startswith("systemd-run ")
+        ]
+        assert len(commands) == 4
+        for argv in commands:
+            forwarded = [arg for arg in argv if arg.startswith(f"--setenv={key}=")]
+            assert forwarded == ([f"--setenv={key}={url}"] if value else [])
+
+
 def test_runner_dry_run_never_mounts_dispatches_or_writes(runner_roots, monkeypatch, capsys):
     """Defect class: scoring candidate routes with an installed gate that rejects new models."""
     import sys

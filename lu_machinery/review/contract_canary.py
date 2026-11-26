@@ -405,7 +405,7 @@ def _run_steps(
     commands = []
     # Passing named context explicitly is necessary: the user manager does not inherit this shell's env.
     context = ("PATH", "LU_PRODUCT_ROOT", "LU_TASKS_DIR", SELECTOR_ENV,
-               "FLEET_COMMS_ROOT", "LU_GITHUB_CACHE_DIR", *MACHINERY_ENV_VARS)
+               "FLEET_COMMS_ROOT", "LU_GITHUB_CACHE_DIR", "DELEGATE_MONITOR_API", *MACHINERY_ENV_VARS)
     unset_context = [key for key in context if not env.get(key)]
     for route in routes:
         model, *account = _RUN_MODELS[route]
