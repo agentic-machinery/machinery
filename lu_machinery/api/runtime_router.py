@@ -2635,19 +2635,8 @@ async def runtime_routing(ctx: MonitorContext = Depends(get_ctx)) -> JSONRespons
 
 @router.get("/transport-health")
 async def runtime_transport_health():
-    """Return the cached Codex fresh-process probe; never launch a model.
-
-    No ``MonitorContext`` root applies here: the receipt path and the
-    product's Codex config are resolved through ``codex_transport_health``'s
-    own resolvers at call time (the config through ``product_root``,
-    C-4746; never re-exported as a local ``Path`` global), and the response
-    is fully sanitized status fields with no filesystem paths.
-    """
-    return await asyncio.to_thread(
-        lambda: codex_transport_health.current_transport_health(
-            config_path=codex_transport_health.default_config_path(),
-        ),
-    )
+    """Return sanitized status from the deployed Codex config and cached probe."""
+    return await asyncio.to_thread(codex_transport_health.current_transport_health)
 
 
 # ---------------------------------------------------------------------

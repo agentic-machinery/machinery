@@ -2073,6 +2073,29 @@ def test_transport_health_is_unknown_without_probe_receipt(tmp_path, monkeypatch
     assert data["failure_class"] == "no_probe_receipt"
 
 
+def test_transport_health_on_detached_host(tmp_path, monkeypatch):
+    """The API route must work without a product checkout on the detached host."""
+    monkeypatch.delenv("LU_PRODUCT_ROOT", raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr(runtime_router.codex_transport_health, "state_root", lambda: tmp_path)
+
+    response = client.get("/api/runtime/transport-health")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "unknown"
+    assert response.json()["failure_class"] == "config_not_configured"
+
+    (tmp_path / "config.toml").write_text(
+        '[features.multi_agent_v2]\ntool_namespace = "agents"\n',
+        encoding="utf-8",
+    )
+    response = client.get("/api/runtime/transport-health")
+
+    assert response.status_code == 200
+    assert response.json()["tool_namespace"] == "agents"
+    assert response.json()["failure_class"] == "no_probe_receipt"
+
+
 def test_recent_accounting_projections_preserve_legacy_aggregates(tmp_path, monkeypatch):
     usage_dir = tmp_path / "api_usage"
     ctx = _ctx_with_batch_state_dir(usage_dir.parent)

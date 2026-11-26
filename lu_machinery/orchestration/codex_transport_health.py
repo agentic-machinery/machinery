@@ -31,7 +31,7 @@ from lu_machinery.agent_runtime.errors import (
 )
 from lu_machinery.agent_runtime.result import Result
 from lu_machinery.common import json_depth
-from lu_machinery.common.repo_root import MachineryConfigError, product_root, state_root
+from lu_machinery.common.repo_root import MachineryConfigError, state_root
 
 SCHEMA_VERSION = "codex-transport-health.v2"
 HEALTHY = "healthy"
@@ -39,14 +39,13 @@ DEGRADED = "degraded"
 UNKNOWN = "unknown"
 RESERVED_SCHEMA_FAILURE = "reserved_collaboration_schema"
 EXPECTED_TOOL_NAMESPACE = "agents"
+CONFIG_NOT_CONFIGURED = "config_not_configured"
+INVALID_TOOL_NAMESPACE = "invalid_tool_namespace"
 DEFAULT_TTL_SECONDS = 900
 DEFAULT_TIMEOUT_SECONDS = 120
 DEFAULT_MODEL = "gpt-6.2-sol"
 # The cheapest effort models.gpt-6.2-sol.efforts offers; the launcher refuses low for Sol 6.2.
 DEFAULT_EFFORT = "medium"
-
-# The product's Codex config, relative to the product checkout (C-4746).
-DEFAULT_CONFIG_REL = "agents_extensions/codex/config.toml"
 
 NativeInvoker = Callable[..., Result]
 
@@ -79,26 +78,29 @@ def _parse_datetime(value: object) -> datetime | None:
 
 
 def default_config_path() -> Path:
-    """The product's Codex config in the product checkout ``product_root`` selects; raise if none."""
-    return product_root() / DEFAULT_CONFIG_REL
+    """Locate the deployed Codex config using the native CLI's home selection."""
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
 
 
-def configured_tool_namespace(config_path: Path | None = None) -> str | None:
-    """Return the configured V2 tool namespace without exposing other config."""
+def _tool_namespace_config(config_path: Path | None) -> tuple[str | None, str | None]:
+    """Return the configured namespace and a typed failure if it cannot be used."""
     if config_path is None:
         config_path = default_config_path()
     try:
         config = tomllib.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
-        return None
+    except FileNotFoundError:
+        return None, CONFIG_NOT_CONFIGURED
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None, INVALID_TOOL_NAMESPACE
     features = config.get("features")
     if not isinstance(features, dict):
-        return None
+        return None, INVALID_TOOL_NAMESPACE
     multi_agent_v2 = features.get("multi_agent_v2")
     if not isinstance(multi_agent_v2, dict):
-        return None
-    namespace = multi_agent_v2.get("tool_namespace")
-    return str(namespace) if namespace else None
+        return None, INVALID_TOOL_NAMESPACE
+    value = multi_agent_v2.get("tool_namespace")
+    namespace = str(value) if value else None
+    return namespace, None if namespace == EXPECTED_TOOL_NAMESPACE else INVALID_TOOL_NAMESPACE
 
 
 def _sanitized_namespace(namespace: str | None) -> str | None:
@@ -149,14 +151,15 @@ def current_transport_health(
 ) -> dict[str, Any]:
     """Return a sanitized read-only health snapshot; never launch a model."""
     checked_now = now or _utc_now()
-    namespace = configured_tool_namespace(config_path)
-    receipt = load_receipt(receipt_path)
+    namespace, config_failure = _tool_namespace_config(config_path)
+    config_status = DEGRADED if config_failure == INVALID_TOOL_NAMESPACE else UNKNOWN
+    receipt = None if config_failure == CONFIG_NOT_CONFIGURED else load_receipt(receipt_path)
     if receipt is None:
         return {
             "schema_version": SCHEMA_VERSION,
-            "status": DEGRADED if namespace != EXPECTED_TOOL_NAMESPACE else UNKNOWN,
+            "status": config_status,
             "fresh": False,
-            "failure_class": ("invalid_tool_namespace" if namespace != EXPECTED_TOOL_NAMESPACE else "no_probe_receipt"),
+            "failure_class": config_failure or "no_probe_receipt",
             "tool_namespace": _sanitized_namespace(namespace),
             "namespace_valid": namespace == EXPECTED_TOOL_NAMESPACE,
             "checked_at": None,
@@ -173,8 +176,8 @@ def current_transport_health(
         status = UNKNOWN
     if not fresh:
         status = UNKNOWN
-    if namespace != EXPECTED_TOOL_NAMESPACE:
-        status = DEGRADED
+    if config_failure:
+        status = config_status
 
     age_seconds = None
     if checked_at is not None:
@@ -184,13 +187,7 @@ def current_transport_health(
         "schema_version": SCHEMA_VERSION,
         "status": status,
         "fresh": fresh,
-        "failure_class": (
-            "invalid_tool_namespace"
-            if namespace != EXPECTED_TOOL_NAMESPACE
-            else receipt.get("failure_class")
-            if fresh
-            else "stale_probe_receipt"
-        ),
+        "failure_class": config_failure or (receipt.get("failure_class") if fresh else "stale_probe_receipt"),
         "tool_namespace": _sanitized_namespace(namespace),
         "namespace_valid": namespace == EXPECTED_TOOL_NAMESPACE,
         "checked_at": receipt.get("checked_at"),
@@ -264,19 +261,20 @@ def probe_codex_transport(
         if cached["fresh"] and cached.get("model") == model and cached.get("effort") == effort:
             return cached
 
-    namespace = configured_tool_namespace(config_path)
+    _, config_failure = _tool_namespace_config(config_path)
     task_id = f"codex-transport-probe-{uuid.uuid4().hex[:12]}"
-    if namespace != EXPECTED_TOOL_NAMESPACE:
-        receipt = _receipt(
-            status=DEGRADED,
-            checked_at=checked_now,
-            ttl_seconds=ttl_seconds,
-            model=model,
-            effort=effort,
-            task_id=task_id,
-            failure_class="invalid_tool_namespace",
-        )
-        _write_receipt(receipt, receipt_path)
+    if config_failure:
+        if config_failure != CONFIG_NOT_CONFIGURED:
+            receipt = _receipt(
+                status=DEGRADED,
+                checked_at=checked_now,
+                ttl_seconds=ttl_seconds,
+                model=model,
+                effort=effort,
+                task_id=task_id,
+                failure_class=config_failure,
+            )
+            _write_receipt(receipt, receipt_path)
         return current_transport_health(
             receipt_path=receipt_path,
             config_path=config_path,
@@ -376,12 +374,12 @@ def _parser() -> argparse.ArgumentParser:
 
     status = subparsers.add_parser("status", help="Read the cached probe receipt")
     status.add_argument("--receipt", type=Path, default=None)
-    status.add_argument("--config", type=Path, default=None, help="default: the product's Codex config")
+    status.add_argument("--config", type=Path, default=None, help="default: the deployed Codex config")
     status.add_argument("--json", action="store_true")
 
     probe = subparsers.add_parser("probe", help="Run or reuse a fresh-process probe")
     probe.add_argument("--receipt", type=Path, default=None)
-    probe.add_argument("--config", type=Path, default=None, help="default: the product's Codex config")
+    probe.add_argument("--config", type=Path, default=None, help="default: the deployed Codex config")
     probe.add_argument("--ttl-seconds", type=int, default=DEFAULT_TTL_SECONDS)
     probe.add_argument("--timeout-seconds", type=int, default=DEFAULT_TIMEOUT_SECONDS)
     probe.add_argument("--model", default=DEFAULT_MODEL)
