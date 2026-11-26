@@ -15,6 +15,7 @@ import importlib.resources as resources  # nosemgrep: python.lang.compatibility.
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -27,6 +28,7 @@ from typing import Any
 
 import yaml
 
+from lu_machinery.agent_runtime.agy_hook_config import native_hook_command
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import state_root
 from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
@@ -36,6 +38,8 @@ DESCRIPTOR = "agents_extensions/deployment.v1.json"
 STATE = ".deploy-state/agent-deploy.v1.json"
 STAGING = ".deploy-state/agent-deploy.tmp"
 WORKSPACE_RUNTIME = ".claude/epics-epic"
+WORKSPACE_CLAUDE_DEFAULTS = "cto-workspace-settings.json"
+WORKSPACE_CLAUDE_TARGET = "workspace_claude"
 POLICY_DIR_MODE = 0o555
 TARGETS = {"claude": ".claude", "codex": ".codex", "agy": ".agent", "cursor": ".cursor"}
 # Output roots of retired targets. A descriptor can no longer enable them, but
@@ -70,10 +74,11 @@ SHARED_DISCOVERY = frozenset({"codex", "agy", "cursor"})
 
 # Workspace .claude/settings.json policy allowlists (FU-WS-SETTINGS-GUARD).
 # A non-Git CTO workspace runs with session-writable files (safe_open requires geteuid),
-# so workspace settings admit only the release's required hooks, benign runtime keys, and
+# so workspace-provided settings admit only the release's required hooks, benign runtime keys, and
 # numeric/boolean Claude runtime env knobs — never command-executing helpers (apiKeyHelper,
 # statusLine, awsAuthRefresh, awsCredentialExport, otelHeadersHelper, fileSuggestion),
 # permission/MCP overrides, extra hooks, or guard/route/interpreter env overrides.
+# The deployed status line, deny rules and driver hooks come from the release.
 WORKSPACE_CLAUDE_SETTINGS_KEYS = frozenset({
     "hooks",
     "env",
@@ -649,7 +654,25 @@ def _validate_workspace_claude_settings(settings: dict[str, Any], requirements: 
                     raise Invalid("unapproved workspace hook command: " + event)
 
 
-def build(tree: Tree, inputs: Tree | CommitInputs | None = None, *, workspace: bool = False) -> Plan:
+def _workspace_claude_hooks(hooks: dict[str, Any]) -> dict[str, Any]:
+    """Append release-owned driver hooks after the workspace inputs have been validated."""
+    driver_context = native_hook_command("claude-hook")
+    additions = (
+        ("SessionStart", driver_context, 10),
+        ("UserPromptSubmit", driver_context, 10),
+        ("Stop", native_hook_command("claude-stop-hook"), 10),
+        ("StopFailure", 'echo "STOP FAILURE: API error occurred. Check rate limits or auth." >&2', 5),
+    )
+    result = hooks.copy()
+    for event, command, timeout in additions:
+        result[event] = [
+            *hooks.get(event, []),
+            {"hooks": [{"type": "command", "command": command, "timeout": timeout}]},
+        ]
+    return result
+
+
+def build(tree: Tree, inputs: Tree | CommitInputs | None = None, *, workspace: str | None = None) -> Plan:
     """The plan for ``tree``, composed from ``inputs`` (the descriptor and product sources); default: ``tree``."""
     inputs = tree if inputs is None else inputs
     entry = inputs.read(DESCRIPTOR)
@@ -684,6 +707,10 @@ def build(tree: Tree, inputs: Tree | CommitInputs | None = None, *, workspace: b
         }:
             raise Invalid("workspace cannot preserve provider discovery path: " + path)
     shared, inventory, release = release_inputs()
+    if workspace is None:
+        shared = {path: out for path, out in shared.items()
+                  if WORKSPACE_CLAUDE_TARGET not in inventory["files"][path]["targets"]}
+
     def replaces(provider: str, path: str) -> bool:
         return any(path == p or path.startswith(p + "/") for p in inventory["provider_replacements"].get(provider, []))
     skill_names: set[str] = set()
@@ -746,6 +773,8 @@ def build(tree: Tree, inputs: Tree | CommitInputs | None = None, *, workspace: b
                 if any(logical_path == prefix.rstrip("/") or logical_path.startswith(prefix)
                        for prefix in WORKSPACE_FORBIDDEN_SOURCE_PREFIXES):
                     raise Invalid("workspace source cannot supply a hook, plugin or workflow: " + full_source)
+                if logical_path == "statusline" or logical_path.startswith("statusline/"):
+                    raise Invalid("workspace source cannot supply release status line files: " + full_source)
                 if PurePosixPath(path).name.casefold() in WORKSPACE_FORBIDDEN_SOURCE_NAMES:
                     raise Invalid("workspace source cannot supply control file: " + full_source)
                 if logical_path.endswith(".md") and logical_path.startswith(WORKSPACE_FRONTMATTER_PREFIXES):
@@ -775,7 +804,10 @@ def build(tree: Tree, inputs: Tree | CommitInputs | None = None, *, workspace: b
                                               for prefix in replacements):
                 continue
             if out.owner == "fleet":
-                destinations = inventory["files"][path]["targets"].get(provider, [])
+                targets = inventory["files"][path]["targets"]
+                destinations = targets.get(provider, [])
+                if workspace and provider == "claude":
+                    destinations = [*destinations, *targets.get(WORKSPACE_CLAUDE_TARGET, [])]
             elif provider == "claude" and path in inventory["claude_autoload_excludes"]:
                 destinations = []
             elif provider == "codex" and path.startswith("skills/"):
@@ -808,6 +840,21 @@ def build(tree: Tree, inputs: Tree | CommitInputs | None = None, *, workspace: b
                     if not isinstance(settings, dict):
                         raise Invalid("expected a settings object")
                     _validate_workspace_claude_settings(settings, requirements)
+                    defaults = decode(shared[WORKSPACE_CLAUDE_DEFAULTS].blob)
+                    status_line = defaults["statusLine"]
+                    script = relative(status_line["command"])
+                    executable = outputs.get(script)
+                    if executable is None or executable.owner != "fleet" or not executable.mode & 0o111:
+                        raise Invalid("workspace status line must name a packaged executable")
+                    combined = {
+                        **defaults,
+                        **settings,
+                        "hooks": _workspace_claude_hooks(settings["hooks"]),
+                        "env": defaults["env"] | settings.get("env", {}),
+                        "statusLine": {**status_line, "command": shlex.quote(f"{workspace}/{script}")},
+                    }
+                    outputs[config] = Output(encoded(combined), output.mode, "fleet",
+                                             "generated:workspace-claude-settings")
             except Invalid as exc:
                 raise Invalid(f"{config}: {exc}") from exc
             for requirement in requirements:
@@ -1059,7 +1106,7 @@ def report_check(plan: Plan, print_manifest: bool) -> int:
 def deploy(tree: Tree, *, check: bool, print_manifest: bool = False, inputs_commit: str | None = None,
            workspace: str | None = None) -> int:
     plan = build(tree, CommitInputs(tree, inputs_commit) if inputs_commit is not None else None,
-                 workspace=workspace is not None)
+                 workspace=workspace)
     if workspace is not None:
         return deploy_workspace(tree, plan, workspace, check=check, print_manifest=print_manifest)
     old = old_state(tree)

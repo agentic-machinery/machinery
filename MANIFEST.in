@@ -14,6 +14,7 @@ exclude lu_machinery/lint/test_waits_baseline.json
 include agents_extensions/shared/contracts/rollover-registry.md
 include agents_extensions/shared/contracts/task-identity.md
 include agents_extensions/shared/contracts/task-lifecycle-closeout.md
+include agents_extensions/shared/cto-workspace-settings.json
 include agents_extensions/shared/hooks/audit-primary-checkout-dirt.py
 include agents_extensions/shared/hooks/auto-audit.sh
 include agents_extensions/shared/hooks/auto-deploy-agent-extensions.sh
@@ -115,6 +116,7 @@ include agents_extensions/shared/skills/thread-rollover/references/prepare.md
 include agents_extensions/shared/skills/thread-rollover/references/resume.md
 include agents_extensions/shared/skills/verify-ukrainian/SKILL.md
 include agents_extensions/shared/skills/verify/SKILL.md
+include agents_extensions/shared/statusline/statusline.sh
 global-exclude *.py[cod]
 
 include package.json

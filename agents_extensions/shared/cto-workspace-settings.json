@@ -1,0 +1,53 @@
+{
+  "model": "claude-sonnet-5-5",
+  "advisorModel": "claude-opus-5-5",
+  "effortLevel": "high",
+  "language": "auto",
+  "plansDirectory": "docs/plans",
+  "respectGitignore": true,
+  "env": {
+    "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING": "1",
+    "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS": "32000",
+    "PYTHONDONTWRITEBYTECODE": "1"
+  },
+  "statusLine": {
+    "type": "command",
+    "command": ".claude/statusline/statusline.sh"
+  },
+  "permissions": {
+    "deny": [
+      "Bash(git fetch *--upload-pack*)",
+      "Bash(git fetch *--upload-pack)",
+      "Bash(git fetch *--upl*)",
+      "Bash(git push *:main)",
+      "Bash(git push *:main *)",
+      "Bash(git push *:refs/heads/main)",
+      "Bash(git push *:refs/heads/main *)",
+      "Bash(git push *:gh-pages)",
+      "Bash(git push *:gh-pages *)",
+      "Bash(git push *:refs/heads/gh-pages)",
+      "Bash(git push *:refs/heads/gh-pages *)",
+      "Bash(git push *:production)",
+      "Bash(git push *:production *)",
+      "Bash(git push *:refs/heads/production)",
+      "Bash(git push *:refs/heads/production *)",
+      "Bash(git push *--force*)",
+      "Bash(git push *-f)",
+      "Bash(git push *-f *)",
+      "Bash(git push *+*)",
+      "Bash(git push origin --delete main)",
+      "Bash(git push *main*)",
+      "Bash(git push *gh-pages*)",
+      "Bash(git push *production*)",
+      "Bash(git switch -f*)",
+      "Bash(git switch --force*)",
+      "Bash(git switch --discard-changes*)",
+      "Bash(git switch * -f*)",
+      "Bash(git switch * --force*)",
+      "Bash(git switch * --discard-changes*)",
+      "Bash(sudo systemctl link *)",
+      "Bash(sudo systemctl * link*)",
+      "Bash(gh pr merge *--admin*)"
+    ]
+  }
+}

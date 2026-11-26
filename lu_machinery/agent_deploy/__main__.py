@@ -33,7 +33,8 @@ setting is omitted, must place the digest record outside the workspace.
 Workspace launch requires a clean --check. After initial setup or a trusted source or release upgrade,
 run workspace apply explicitly. Restore modified files to their verified bytes and modes and remove
 unexpected discovery entries before retrying. Apply recreates missing outputs and locks policy files
-and directories. Workspace mode refuses local Claude settings, workspace hooks, plugins, workflows,
+and directories. The release supplies the Claude session defaults, deny rules and status line.
+Workspace mode refuses local Claude settings, workspace hooks, plugins, workflows,
 MCP configuration, and inline hooks or MCP servers in agent frontmatter.
 Exit codes: 0 verified/applied; 1 drift or application failure; 2 invalid/unsafe input.
 Recovery after an interrupted fresh apply followed by source edits:

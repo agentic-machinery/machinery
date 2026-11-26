@@ -69,6 +69,13 @@
         ]
       }
     },
+    "cto-workspace-settings.json": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "workspace_claude": []
+      }
+    },
     "hooks/audit-primary-checkout-dirt.py": {
       "mode": 493,
       "owner": "fleet",
@@ -1721,6 +1728,15 @@
         ],
         "cursor": [
           ".cursor/skills/verify/SKILL.md"
+        ]
+      }
+    },
+    "statusline/statusline.sh": {
+      "mode": 493,
+      "owner": "fleet",
+      "targets": {
+        "workspace_claude": [
+          ".claude/statusline/statusline.sh"
         ]
       }
     }

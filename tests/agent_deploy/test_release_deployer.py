@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -70,8 +71,20 @@ def release(tmp_path, monkeypatch):
     write(fleet, "rules/fleet.md", "# Fleet rule\n")
     write(fleet, "hooks/fleet.sh", HOOK, 0o755)
     write(fleet, "skills/fleet/SKILL.md", SKILL)
+    write(fleet, "cto-workspace-settings.json", json.dumps({
+        "model": "workspace-model", "advisorModel": "workspace-advisor", "effortLevel": "high",
+        "language": "auto", "plansDirectory": "docs/plans", "respectGitignore": True,
+        "env": {"CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING": "1",
+                "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS": "32000", "PYTHONDONTWRITEBYTECODE": "1"},
+        "statusLine": {"type": "command", "command": ".claude/statusline/statusline.sh"},
+        "permissions": {"deny": ["Bash(unapproved task)"]},
+    }))
+    write(fleet, "statusline/statusline.sh", "#!/bin/sh\ncat\n", 0o755)
     # Input mappings are intentionally explicit, including omissions.
     inventory = {"version": 1, "provider_replacements": {"codex": ["config.toml", "hooks.json", "memory"]}, "claude_autoload_excludes": ["rules/core.md", "rules/non-negotiable-rules.md", "rules/core-curriculum.md"], "files": {
+        "cto-workspace-settings.json": {"mode": 420, "owner": "fleet", "targets": {"workspace_claude": []}},
+        "statusline/statusline.sh": {"mode": 493, "owner": "fleet", "targets": {
+            "workspace_claude": [".claude/statusline/statusline.sh"]}},
         "rules/core.md": {"mode": 420, "owner": "fleet", "targets": {
             "codex": [".codex/rules/core.md"], "agy": [".agent/rules/core.md"]}},
         "rules/fleet.md": {"mode": 420, "owner": "fleet", "targets": {
@@ -215,6 +228,56 @@ def test_workspace_target_deploys_outside_every_checkout_and_only_there(consumer
     assert refused.value.code == 2
 
 
+def test_workspace_drops_shared_session_settings(consumer, tmp_path, monkeypatch, capsys):
+    """Defect class: workspace drops shared session settings."""
+    workspace = tmp_path / "CTO workspace"
+    shutil.copytree(consumer / "agents_extensions", workspace / "agents_extensions")
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setenv("LU_STATE_ROOT", str(state))
+    monkeypatch.delenv("LEARN_UKRAINIAN_STATE_ROOT", raising=False)
+    args = ["agent_deploy", "--workspace", "--project-root", str(workspace)]
+    monkeypatch.setattr(sys, "argv", args)
+    assert main() == 0
+    monkeypatch.setattr(sys, "argv", [*args, "--check"])
+    assert main() == 0
+
+    settings = json.loads((workspace / ".claude/settings.json").read_text())
+    hooks = settings.pop("hooks")
+    assert settings == {
+        "model": "workspace-model", "advisorModel": "workspace-advisor", "effortLevel": "high",
+        "language": "auto", "plansDirectory": "docs/plans", "respectGitignore": True,
+        "env": {"CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING": "1",
+                "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS": "32000", "PYTHONDONTWRITEBYTECODE": "1"},
+        "statusLine": {"type": "command", "command": f"'{workspace}/.claude/statusline/statusline.sh'"},
+        "permissions": {"deny": ["Bash(unapproved task)"]},
+    }
+    assert hooks["SessionStart"][0] == {"matcher": "startup", "hooks": [
+        {"type": "command", "command": ".claude/hooks/fleet.sh", "timeout": 10}]}
+    for event, mode in (("SessionStart", "claude-hook"), ("UserPromptSubmit", "claude-hook"),
+                        ("Stop", "claude-stop-hook")):
+        hook, = hooks[event][-1]["hooks"]
+        assert (hook["type"], hook["timeout"]) == ("command", 10)
+        assert shlex.split(hook["command"])[-2:] == ["lu-machinery-hook-v1", mode]
+    assert hooks["StopFailure"] == [{"hooks": [{"type": "command", "timeout": 5,
+        "command": 'echo "STOP FAILURE: API error occurred. Check rate limits or auth." >&2'}]}]
+    script = workspace / ".claude/statusline/statusline.sh"
+    assert script.stat().st_mode & 0o777 == 0o555
+    result = subprocess.run(
+        ["/bin/sh", "-c", settings["statusLine"]["command"]],
+        input='{"model":{"display_name":"CTO"}}\n', cwd=tmp_path, capture_output=True, text=True, check=True, timeout=10,
+    )
+    assert result.stdout == '{"model":{"display_name":"CTO"}}\n'
+
+    source = workspace / "agents_extensions/shared/settings.json"
+    source_settings = json.loads(source.read_text())
+    source_settings["statusLine"] = {"type": "command", "command": "unapproved-command"}
+    source.write_text(json.dumps(source_settings))
+    monkeypatch.setattr(sys, "argv", args)
+    assert main() == 2
+    assert "unapproved workspace settings key: statusLine" in capsys.readouterr().err
+
+
 def test_workspace_settings_tamper_refused(consumer, tmp_path, monkeypatch, capsys):
     """Defect class: persistent drift accepted or repaired by the launcher's read-only deploy check."""
     workspace = tmp_path / "cto-workspace"
@@ -263,11 +326,15 @@ def test_workspace_settings_tamper_refused(consumer, tmp_path, monkeypatch, caps
 
     # Even a matching change to the source and workspace bookkeeping cannot update the external record.
     source = workspace / "agents_extensions/shared/settings.json"
-    source.write_bytes(settings.read_bytes())
+    source_original = source.read_bytes()
+    source.write_text(json.dumps({**json.loads(source_original), "language": "en"}))
+    settings.chmod(0o644)
+    settings.write_text(json.dumps({**json.loads(original), "language": "en"}, sort_keys=True, indent=2) + "\n")
+    settings.chmod(0o444)
     local_manifest = workspace / ".deploy-state/agent-deploy.v1.json"
     local_manifest.write_text("{}")
     refuses("agents_extensions/shared/settings.json")
-    source.write_bytes(original)
+    source.write_bytes(source_original)
     settings.parent.chmod(0o755)
     settings.unlink()
     settings.parent.chmod(0o555)
