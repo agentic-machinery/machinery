@@ -1517,6 +1517,17 @@ def test_bash_unresolved_shell_var_blocked_with_distinct_reason(repo: Path):
     assert "unresolved_shell_variable" in result.stderr
 
 
+def test_guard_denial_names_unresolved_variable_not_protected_checkout(repo: Path):
+    result = _bash(
+        repo, 'echo x > "$DETACHED_STATE/task.log"',
+        env={"DETACHED_STATE": str(repo.parent), "LU_PRODUCT_ROOT": str(repo)},
+    )
+    assert result.returncode == 2
+    assert "cannot resolve the write target" in result.stderr
+    assert "[unresolved_shell_variable]" in result.stderr
+    assert "inside a protected primary checkout" not in result.stderr
+
+
 def test_bash_redirect_to_gitignored_claude_archive_is_allowed(repo: Path):
     epic = repo / ".claude" / "atlas-epic"
     epic.mkdir(parents=True, exist_ok=True)
