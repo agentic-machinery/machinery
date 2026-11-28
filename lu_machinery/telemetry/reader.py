@@ -41,9 +41,10 @@ def _decode(line: bytes, limits: emit.EventLogLimits) -> dict[str, Any] | None:
     try:
         event = json_depth.loads(line.decode("ascii"), max_depth=_EVENT_MAX_DEPTH,
                                  object_pairs_hook=emit.unique_members)
-    except (UnicodeDecodeError, ValueError, RecursionError):
+        valid = emit.validate_event(event) is None
+    except (UnicodeDecodeError, ValueError, RecursionError, OverflowError):  # 1e400-sized ints overflow float checks
         return None
-    return event if emit.validate_event(event) is None else None
+    return event if valid else None
 
 
 def _scope_lines(path: Path, limits: emit.EventLogLimits) -> Iterator[bytes]:

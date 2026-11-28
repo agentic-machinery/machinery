@@ -302,8 +302,8 @@ def _query_slot() -> Iterator[bool]:
 
 def _answer(request: Request, ctx: MonitorContext, run: Any) -> JSONResponse:
     """Run one query; its arguments are validated before the log is read or a slot is taken."""
+    read = telemetry_query.open_read(ctx.roots.batch_state_dir, _caller(request), gate=_query_slot)
     try:
-        read = telemetry_query.open_read(ctx.roots.batch_state_dir, _caller(request), gate=_query_slot)
         body = run(read)
     except telemetry_query.NotFound:
         return JSONResponse(status_code=404, content={"detail": "not_found"}, headers=_NO_STORE)
@@ -315,6 +315,8 @@ def _answer(request: Request, ctx: MonitorContext, run: Any) -> JSONResponse:
                             headers={**_NO_STORE, "Retry-After": "1"})
     except telemetry_query.Unavailable:
         return JSONResponse(status_code=503, content={"detail": "telemetry_unavailable"}, headers=_NO_STORE)
+    finally:
+        read.close()  # the slot is held through the whole query, released only once it has answered
     return JSONResponse(content=body, headers=_NO_STORE)
 
 

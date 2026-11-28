@@ -67,7 +67,7 @@ How to read the answers:
 
 Exit codes of the CLI: 0 answered, 2 malformed arguments, 3 not found, 4 telemetry unreadable (for example a
 symlinked scope directory; the route answers `503 telemetry_unavailable`). Arguments are checked before the log is
-read, so a malformed request is always 422 / exit 2. The routes run at most two log scans at once; another request
+read, so a malformed request is always 422 / exit 2; `since` with `hours`, or `task_id` with a window, is refused. The routes run at most two log scans at once; another request
 gets `503 telemetry_busy` with `Retry-After: 1`.
 
 ## Bounds
