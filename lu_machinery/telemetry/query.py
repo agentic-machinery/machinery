@@ -109,7 +109,7 @@ class _Read:
                 raise Unavailable(f"telemetry scope {scope} is unreadable") from exc
             self.counters[scope] = reader.scope_counters(batch_state, scope)
         self.events = _dedupe(self.events)
-        self.events.sort(key=lambda event: event["ts"])
+        self.events.sort(key=lambda event: _parse_ts(event["ts"]))
 
     def envelope(self, query: str, result: dict[str, Any], *, window: tuple[datetime, datetime] | None = None,
                  considered: int | None = None) -> dict[str, Any]:
@@ -157,7 +157,7 @@ def _key(event: Mapping[str, Any]) -> tuple[Any, ...]:
 def _dedupe(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     """The last event per identity wins (the store and the CI joins re-emit on every update)."""
     latest: dict[tuple[Any, ...], dict[str, Any]] = {}
-    for event in sorted(events, key=lambda item: item["ts"]):
+    for event in sorted(events, key=lambda item: _parse_ts(item["ts"])):
         latest[_key(event)] = event
     return list(latest.values())
 
@@ -234,7 +234,7 @@ def _window(since: str | None, hours: int | None, settings: QuerySettings) -> tu
         start = start.astimezone(UTC)
     else:
         span = settings.default_window_hours if hours is None else hours
-        if not 1 <= span <= settings.max_window_hours:
+        if type(span) is not int or not 1 <= span <= settings.max_window_hours:
             raise QueryError(f"hours must be 1..{settings.max_window_hours}")
         start = until - timedelta(hours=span)
     if not until - timedelta(hours=settings.max_window_hours) <= start <= until:
