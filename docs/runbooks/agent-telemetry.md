@@ -42,7 +42,9 @@ How to read the answers:
   lists stages without exact evidence. A stage's earlier outcomes stay in `timeline`; a later outcome of the same
   stage supersedes them (a failed attempt followed by a `done` retry reads `run: ok`). CI counts as `ok` or `failed`
   only with an exact attempt binding; `tested_sha` differs from `pr_head_sha` because a pull-request run tests
-  GitHub's merge commit. A refused
+  GitHub's merge commit. Events join a task by its own task id, the PR heads it owned or reviewed, or one of its
+  own `(trace_id, span_id)` spans; a bare trace id never joins, because sibling tasks of one traced driver turn
+  share it. A refused
   dispatch whose worktree never existed settles under a new refusal id; query that id.
 - **triggers**: per reviewed head, `observed_trigger` (an exactly bound CI attempt, or a merge group blaming this
   PR, failed), `exact_pass`, or `missing_coverage` (no exact CI evidence at that head: missing, ambiguous, stale or
@@ -50,7 +52,8 @@ How to read the answers:
 - **tests**: `failing_tests` holds `file::[Class::]test_name` ids with `[...]` parameters stripped, from the
   attempt's own JUnit (default: the newest recorded attempt). `evidence` is `exact_attempt_junit`,
   `missing_junit` (the run id is then in `queue_missing_junit_run_ids`: no JUnit is not zero failures) or
-  `unbound_attempt`. JUnit is read from `<batch_state>/telemetry/junit/<repo>/<run_id>/<run_attempt>/*.xml`; no
+  `unbound_attempt`. A failing id that is not a repository-relative `file.py::name` (an absolute or `..` path, a
+  malformed name) is never served and is counted in `unrecognized_failing_ids`. JUnit is read from `<batch_state>/telemetry/junit/<repo>/<run_id>/<run_attempt>/*.xml`; no
   producer stages it yet, so until one exists every failing run reports `missing_junit`.
 - **deploy-check**: the route reads the live `service_code.commit_sha` itself (the CLI takes `--live-revision`
   from `GET /api/health` or `lu_build_info{revision}` on `/metrics`). The baseline is the equal-length window just
@@ -63,7 +66,9 @@ How to read the answers:
   `state` is `unknown`.
 
 Exit codes of the CLI: 0 answered, 2 malformed arguments, 3 not found, 4 telemetry unreadable (for example a
-symlinked scope directory; the route answers `503 telemetry_unavailable`).
+symlinked scope directory; the route answers `503 telemetry_unavailable`). Arguments are checked before the log is
+read, so a malformed request is always 422 / exit 2. The routes run at most two log scans at once; another request
+gets `503 telemetry_busy` with `Retry-After: 1`.
 
 ## Bounds
 

@@ -13,7 +13,8 @@ import sqlite3
 import threading
 import time
 from collections import defaultdict
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -255,8 +256,8 @@ def read_tool_timings(
 # exactly like an unknown one (404 ``not_found``), so a public answer never depends on private data.
 
 _NO_STORE = {"Cache-Control": "no-store"}
-# Each query reads the retained log once (at most both 64 MiB scopes); a full slot answers 503 at once instead of
-# queueing more scans behind it.
+# Each query reads the retained log once (at most both 64 MiB scopes); with every slot taken a query answers 503 at
+# once instead of queueing more scans behind it.
 QUERY_CONCURRENCY = 2
 _query_slots = threading.BoundedSemaphore(QUERY_CONCURRENCY)
 _REVISION_TTL_S = 60.0
@@ -288,22 +289,32 @@ def live_revision(ctx: MonitorContext) -> str | None:
     return _revision_cache[key][1]
 
 
-def _answer(request: Request, ctx: MonitorContext, run: Any) -> JSONResponse:
-    if not _query_slots.acquire(blocking=False):
-        return JSONResponse(status_code=503, content={"detail": "telemetry_busy"},
-                            headers={**_NO_STORE, "Retry-After": "1"})
+@contextmanager
+def _query_slot() -> Iterator[bool]:
+    """One of the scan slots, or False at once when all are taken (no queueing behind running scans)."""
+    admitted = _query_slots.acquire(blocking=False)
     try:
-        read = telemetry_query.open_read(ctx.roots.batch_state_dir, _caller(request))
+        yield admitted
+    finally:
+        if admitted:
+            _query_slots.release()
+
+
+def _answer(request: Request, ctx: MonitorContext, run: Any) -> JSONResponse:
+    """Run one query; its arguments are validated before the log is read or a slot is taken."""
+    try:
+        read = telemetry_query.open_read(ctx.roots.batch_state_dir, _caller(request), gate=_query_slot)
         body = run(read)
     except telemetry_query.NotFound:
         return JSONResponse(status_code=404, content={"detail": "not_found"}, headers=_NO_STORE)
     except telemetry_query.QueryError as exc:
         return JSONResponse(status_code=422, content={"detail": "invalid_query", "reason": str(exc)},
                             headers=_NO_STORE)
+    except telemetry_query.Busy:
+        return JSONResponse(status_code=503, content={"detail": "telemetry_busy"},
+                            headers={**_NO_STORE, "Retry-After": "1"})
     except telemetry_query.Unavailable:
         return JSONResponse(status_code=503, content={"detail": "telemetry_unavailable"}, headers=_NO_STORE)
-    finally:
-        _query_slots.release()
     return JSONResponse(content=body, headers=_NO_STORE)
 
 
@@ -340,9 +351,8 @@ def telemetry_v1_tests(request: Request, repo: str = Query(...), run_id: int = Q
 def telemetry_v1_deploy_check(request: Request, deployed_at: str = Query(...), expected_sha: str | None = Query(None),
                               ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """The live service revision and the failure rate after a deploy against the equal-length baseline before it."""
-    revision = live_revision(ctx)
     return _answer(request, ctx, lambda read: telemetry_query.deploy_check(
-        read, deployed_at=deployed_at, live_revision=revision, expected_sha=expected_sha))
+        read, deployed_at=deployed_at, live_revision=lambda: live_revision(ctx), expected_sha=expected_sha))
 
 
 @router.get("/v1/capacity")

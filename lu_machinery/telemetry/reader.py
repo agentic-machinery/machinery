@@ -341,10 +341,9 @@ def public_snapshot(batch_state: Path, *, limits: emit.EventLogLimits | None = N
 def scope_counters(batch_state: Path, scope: str) -> dict[str, Any] | None:
     """One scope's drop and emit-error counters; None when they are unreadable or damaged (unknown, never 0)."""
     try:
-        scope_dir = emit.checked_scope_dir(Path(batch_state), scope)
+        return _public_counters(emit.checked_scope_dir(Path(batch_state), scope))
     except OSError:
         return None
-    return _public_counters(scope_dir)
 
 
 def _public_counters(scope_dir: Path) -> dict[str, Any] | None:

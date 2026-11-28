@@ -25,7 +25,8 @@ import re
 import stat
 import sys
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -75,10 +76,17 @@ class Unavailable(RuntimeError):
     """A scope the caller may read cannot be read safely (for example a symlinked telemetry directory)."""
 
 
+class Busy(Unavailable):
+    """The caller's gate refused another concurrent log scan."""
+
+
 _FAILED_CI = frozenset({"failure", "timed_out", "startup_failure", "cancelled", "action_required", "stale"})
 _PIPELINE = ("admission", "run", "review", "ci", "merge_group")
 _REPO_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
-_PARAMS = re.compile(r"\[[^\]]*\]\Z")
+# A served test id: a repository-relative ``*.py`` path of plain segments, then ``::``-separated identifiers.
+_TEST_FILE = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.py")
+_TEST_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_MAX_TEST_ID = 300
 
 
 def _now() -> datetime:
@@ -93,27 +101,60 @@ def _parse_ts(value: str) -> datetime:
     return datetime.fromisoformat(value).astimezone(UTC)
 
 
+def _event_time(event: Mapping[str, Any]) -> datetime:
+    """Events order by their parsed UTC time, never by the string."""
+    return _parse_ts(event["ts"])
+
+
+Gate = Callable[[], AbstractContextManager[bool]]
+
+
+@contextmanager
+def _always() -> Iterator[bool]:
+    yield True
+
+
 class _Read:
-    """The validated events one caller may see, read once per query, with provenance and denominators."""
+    """The validated events one caller may see, with provenance and denominators.
+
+    Nothing is read until a query first needs the events, so every query validates its own arguments before any
+    file is touched. ``gate`` bounds concurrent loads: it yields False when no slot is free (``Busy``).
+    """
 
     def __init__(self, batch_state: Path, caller: Caller, *, repos: Mapping[str, Any] | None,
-                 limits: emit.EventLogLimits | None, today: datetime | None) -> None:
+                 limits: emit.EventLogLimits | None, today: datetime | None, gate: Gate = _always) -> None:
         self.caller = caller
-        self.events: list[dict[str, Any]] = []
+        self._source = (batch_state, repos, limits, today, gate)
+        self._events: list[dict[str, Any]] | None = None
         self.counters: dict[str, Any] = {}
-        for scope in caller.scopes:
-            try:
-                self.events.extend(reader.events(batch_state, scope, limits=limits, today=today, repos=repos,
-                                                 trusted=caller is TRUSTED_CALLER))
-            except OSError as exc:
-                raise Unavailable(f"telemetry scope {scope} is unreadable") from exc
-            self.counters[scope] = reader.scope_counters(batch_state, scope)
-        self.events = _dedupe(self.events)
-        self.events.sort(key=lambda event: _parse_ts(event["ts"]))
+
+    @property
+    def events(self) -> list[dict[str, Any]]:
+        if self._events is None:
+            self._events = self._load()
+        return self._events
+
+    def _load(self) -> list[dict[str, Any]]:
+        batch_state, repos, limits, today, gate = self._source
+        found: list[dict[str, Any]] = []
+        with gate() as admitted:
+            if not admitted:
+                raise Busy("another telemetry scan is running")
+            for scope in self.caller.scopes:
+                try:
+                    found.extend(reader.events(batch_state, scope, limits=limits, today=today, repos=repos,
+                                               trusted=self.caller is TRUSTED_CALLER))
+                except OSError as exc:
+                    raise Unavailable(f"telemetry scope {scope} is unreadable") from exc
+                self.counters[scope] = reader.scope_counters(batch_state, scope)
+        events = _dedupe(found)
+        events.sort(key=_event_time)
+        return events
 
     def envelope(self, query: str, result: dict[str, Any], *, window: tuple[datetime, datetime] | None = None,
                  considered: int | None = None) -> dict[str, Any]:
-        last = self.events[-1]["ts"] if self.events else None
+        events = self.events
+        last = events[-1]["ts"] if events else None
         dropped: dict[str, Any] = {}
         complete = True
         for scope, counters in self.counters.items():
@@ -132,7 +173,7 @@ class _Read:
             "generated_at": _iso(_now()),
             "window": None if window is None else {"since": _iso(window[0]), "until": _iso(window[1])},
             "freshness": {"events_last_ts": last},
-            "denominators": {"events_read": len(self.events), "events_considered": considered,
+            "denominators": {"events_read": len(events), "events_considered": considered,
                              "log_loss": dropped, "log_complete": complete},
             "provenance": {"source": [f"{emit.EVENT_SCHEMA_V2}:{scope}" for scope in self.caller.scopes]},
             "result": result,
@@ -157,7 +198,7 @@ def _key(event: Mapping[str, Any]) -> tuple[Any, ...]:
 def _dedupe(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     """The last event per identity wins (the store and the CI joins re-emit on every update)."""
     latest: dict[tuple[Any, ...], dict[str, Any]] = {}
-    for event in sorted(events, key=lambda item: _parse_ts(item["ts"])):
+    for event in sorted(events, key=_event_time):
         latest[_key(event)] = event
     return list(latest.values())
 
@@ -222,16 +263,27 @@ def _task_id(value: object) -> str:
     return value
 
 
+def _caller_time(value: object, name: str) -> datetime:
+    """A caller-supplied ISO 8601 time with an offset, in UTC; anything else (including an out-of-range value whose
+    conversion overflows) is a QueryError."""
+    if not isinstance(value, str):
+        raise QueryError(f"{name} is not an ISO 8601 time")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise QueryError(f"{name} is not an ISO 8601 time") from exc
+    if parsed.utcoffset() is None:
+        raise QueryError(f"{name} needs a UTC offset")
+    try:
+        return parsed.astimezone(UTC)
+    except OverflowError as exc:
+        raise QueryError(f"{name} is out of range") from exc
+
+
 def _window(since: str | None, hours: int | None, settings: QuerySettings) -> tuple[datetime, datetime]:
     until = _now()
     if since is not None:
-        try:
-            start = datetime.fromisoformat(since)
-        except ValueError as exc:
-            raise QueryError("since is not an ISO 8601 time") from exc
-        if start.utcoffset() is None:
-            raise QueryError("since needs a UTC offset")
-        start = start.astimezone(UTC)
+        start = _caller_time(since, "since")
     else:
         span = settings.default_window_hours if hours is None else hours
         if type(span) is not int or not 1 <= span <= settings.max_window_hours:
@@ -245,16 +297,18 @@ def _window(since: str | None, hours: int | None, settings: QuerySettings) -> tu
 def trace(read: _Read, task_id: str, *, settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     """One task's timeline: its settlements, review rounds and the CI and merge-group runs of its heads.
 
-    Joins are exact: a review round by its task, or (trusted scope) by its parent task, or by the task's trace id;
-    CI by ``(repo, pr, pr_head_sha)`` of a head the task owned or reviewed, or by trace and span links; a merge
-    group by a receipt entry naming such a head, or by its span links.
+    Joins are exact: a review round by its task, (trusted scope) its parent task, the head it reviewed, or a parent
+    span that is one of the task's own ``(trace_id, span_id)`` spans; CI by ``(repo, pr, pr_head_sha)`` of a head the
+    task owned or reviewed, or by one of its spans; a merge group by a receipt entry naming such a head, or by a span
+    link to one of its spans. A bare trace id never joins: sibling tasks of one traced driver turn share it.
     """
     task_id = _task_id(task_id)
     own = [event for event in read.events if event.get("task_id") == task_id
            or event.get("parent_task_id") == task_id]
     if not own:
         raise NotFound(task_id)
-    traces = {event["trace_id"] for event in own if event.get("trace_id")}
+    spans = {(event["trace_id"], event["span_id"]) for event in own if event["event_type"] == emit.SETTLEMENT_EVENT
+             and event["task_id"] == task_id and event.get("trace_id") and event.get("span_id")}
     heads = {(event.get("repo"), event["pr"], event[field]) for event in own
              for field in ("pinned_head", "reviewed_sha") if event.get("pr") and event.get(field)}
     own_ids = {id(event) for event in own}
@@ -262,14 +316,14 @@ def trace(read: _Read, task_id: str, *, settings: QuerySettings = DEFAULT_SETTIN
     def linked(event: Mapping[str, Any]) -> bool:
         if id(event) in own_ids:
             return True
-        if event.get("trace_id") in traces and event["event_type"] != emit.SETTLEMENT_EVENT:
-            return True
-        if any(link.get("trace_id") in traces for link in event.get("span_links") or ()):
+        if any((link.get("trace_id"), link.get("span_id")) in spans for link in event.get("span_links") or ()):
             return True
         if event["event_type"] == emit.REVIEW_EVENT:
-            return (event["repo"], event["pr"], event["reviewed_sha"]) in heads
+            return ((event.get("trace_id"), event.get("parent_span_id")) in spans
+                    or (event["repo"], event["pr"], event["reviewed_sha"]) in heads)
         if event["event_type"] == emit.CI_EVENT:
-            return (event["repo"], event["pr"], event["pr_head_sha"]) in heads
+            return ((event.get("trace_id"), event.get("span_id")) in spans
+                    or (event["repo"], event["pr"], event["pr_head_sha"]) in heads)
         if event["event_type"] == emit.MERGE_GROUP_EVENT:
             return any((event["repo"], item["pr"], item["head_sha"]) in heads for item in event.get("receipts") or ())
         return False
@@ -356,29 +410,38 @@ def triggers(read: _Read, repo: str, pr: int, *, settings: QuerySettings = DEFAU
     return read.envelope("triggers", result, considered=len(mine) + len(groups))
 
 
-def _test_id(node_id: str) -> str:
-    """``file::[Class::]test_name`` with any ``[...]`` parameter suffix stripped."""
-    return _PARAMS.sub("", node_id)
+def _test_id(node_id: str) -> str | None:
+    """``file::[Class::]test_name`` with everything from the first ``[`` dropped (parameter values may hold brackets
+    and ``::``, as in ``[::1]``), or None when the rest is not a bounded repository-relative test id."""
+    path, *names = node_id.split("[", 1)[0].split("::")
+    if not _TEST_FILE.fullmatch(path) or not all(_TEST_NAME.fullmatch(name) for name in names):  # no "/", "..", "["
+        return None
+    served = "::".join((path, *names))
+    return served if len(served) <= _MAX_TEST_ID else None
 
 
 def _junit_files(root: Path, parts: Sequence[str], settings: QuerySettings) -> list[Path] | None:
     """Regular ``*.xml`` files directly in ``root/<parts>`` or None when it is absent. Every level is checked
     top down with ``lstat``: a symlinked or non-directory level is never followed (Unavailable)."""
     directory = root
-    for part in ("", *parts):
-        directory = directory / part if part else directory
-        try:
-            info = directory.lstat()
-        except FileNotFoundError:
-            return None
-        if not stat.S_ISDIR(info.st_mode):
-            raise Unavailable("a JUnit evidence level is not a plain directory")
-    files = []
-    for entry in sorted(os.scandir(directory), key=lambda item: item.name):
-        if entry.name.endswith(".xml") and entry.is_file(follow_symlinks=False):
-            if entry.stat(follow_symlinks=False).st_size > settings.junit_max_file_bytes:
-                raise Unavailable("a JUnit file exceeds its size bound")
-            files.append(Path(entry.path))
+    try:
+        for part in ("", *parts):
+            directory = directory / part if part else directory
+            try:
+                info = directory.lstat()
+            except FileNotFoundError:
+                return None
+            if not stat.S_ISDIR(info.st_mode):
+                raise Unavailable("a JUnit evidence level is not a plain directory")
+        files = []
+        with os.scandir(directory) as entries:
+            for entry in sorted(entries, key=lambda item: item.name):
+                if entry.name.endswith(".xml") and entry.is_file(follow_symlinks=False):
+                    if entry.stat(follow_symlinks=False).st_size > settings.junit_max_file_bytes:
+                        raise Unavailable("a JUnit file exceeds its size bound")
+                    files.append(Path(entry.path))
+    except OSError as exc:
+        raise Unavailable("the attempt's JUnit evidence is unreadable") from exc
     if len(files) > settings.junit_max_files:
         raise Unavailable("too many JUnit files for one attempt")
     return files or None
@@ -411,9 +474,12 @@ def tests(read: _Read, repo: str, run_id: int, *, run_attempt: int | None = None
     selected = [event for event in runs if event.get("run_attempt") == chosen]
     if not selected:
         raise NotFound(f"{repo}:{run_id}")
-    exact = any(event.get("ci_binding") == "exact" for event in selected)
+    exact_events = [event for event in selected if event.get("ci_binding") == "exact"]
+    exact = bool(exact_events)
+    shown = exact_events[-1] if exact_events else selected[-1]  # the attempt's own exact record, else the newest
     files = _junit_files(junit, (repo, str(run_id), str(chosen)), settings) if exact else None
     failing: list[str] = []
+    unservable = 0
     counts: Counter[str] = Counter()
     if files is not None:
         try:
@@ -423,14 +489,19 @@ def tests(read: _Read, repo: str, run_id: int, *, run_attempt: int | None = None
         for item in results:
             counts[item.outcome] += 1
             if item.outcome in {"failed", "error"}:
-                failing.append(_test_id(item.node_id))
+                served = _test_id(item.node_id)
+                if served is None:
+                    unservable += 1  # never served, always counted
+                else:
+                    failing.append(served)
     evidence = "exact_attempt_junit" if files is not None else ("missing_junit" if exact else "unbound_attempt")
     result = {
         "repo": repo, "run_id": run_id, "run_attempt": chosen, "recorded_attempts": attempts,
         "evidence": evidence,
-        "conclusion": selected[-1].get("conclusion"), "ci_binding": selected[-1].get("ci_binding"),
-        "failed_jobs": selected[-1].get("failed_jobs"),
+        "conclusion": shown.get("conclusion"), "ci_binding": shown.get("ci_binding"),
+        "failed_jobs": shown.get("failed_jobs"),
         "failing_tests": sorted(set(failing))[: settings.max_items],
+        "unrecognized_failing_ids": None if files is None else unservable,
         "test_counts": None if files is None else {name: counts.get(name, 0)
                                                    for name in ("passed", "failed", "error", "skipped")},
         "queue_missing_junit_run_ids": [run_id] if evidence == "missing_junit" else [],
@@ -445,24 +516,19 @@ def _rate(events: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "failure_rate": round(failed / len(judged), 4) if judged else None}
 
 
-def deploy_check(read: _Read, *, deployed_at: str, live_revision: str | None, expected_sha: str | None = None,
-                 settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
+def deploy_check(read: _Read, *, deployed_at: str, live_revision: str | None | Callable[[], str | None],
+                 expected_sha: str | None = None, settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     """Whether the live service runs the expected commit, and whether failures rose after the deploy.
 
     The baseline is the window of equal length just before ``deployed_at``, over the same scopes and the same
     events (settlements and exactly bound CI and merge-group attempts). ``regression`` needs at least
     ``deploy_min_samples`` judged events in each window and a higher failure rate after; fewer is
     ``insufficient_data``. An unknown live revision makes the verdict ``unknown``: the change cannot be pinned.
+    ``live_revision`` may be a callable, resolved only after the arguments are valid.
     """
     if expected_sha is not None and not emit._SHA.match(expected_sha):
         raise QueryError("expected_sha is malformed")
-    try:
-        start = datetime.fromisoformat(deployed_at)
-    except (TypeError, ValueError) as exc:
-        raise QueryError("deployed_at is not an ISO 8601 time") from exc
-    if start.utcoffset() is None:
-        raise QueryError("deployed_at needs a UTC offset")
-    start = start.astimezone(UTC)
+    start = _caller_time(deployed_at, "deployed_at")
     until = _now()
     if not until - timedelta(hours=settings.max_window_hours // 2) <= start <= until:
         raise QueryError(f"deployed_at must be within the last {settings.max_window_hours // 2} hours")
@@ -474,7 +540,8 @@ def deploy_check(read: _Read, *, deployed_at: str, live_revision: str | None, ex
     before = [event for event in read.in_window(baseline_window)
               if event["event_type"] in service and _parse_ts(event["ts"]) < start]
     after_rate, base_rate = _rate(after), _rate(before)
-    revision = live_revision if isinstance(live_revision, str) and emit._SHA.match(live_revision) else None
+    live = live_revision() if callable(live_revision) else live_revision
+    revision = live if isinstance(live, str) and emit._SHA.match(live) else None
     if revision is None:
         verdict = "unknown"
     elif min(after_rate["judged"], base_rate["judged"]) < settings.deploy_min_samples:
@@ -541,11 +608,12 @@ def capacity(read: _Read, *, task_id: str | None = None, since: str | None = Non
 
 
 def open_read(batch_state: Path, caller: Caller, *, repos: Mapping[str, Any] | None = None,
-              limits: emit.EventLogLimits | None = None, today: datetime | None = None) -> _Read:
-    """Read the caller's scopes once. ``caller`` comes from trusted code, never from the request."""
+              limits: emit.EventLogLimits | None = None, today: datetime | None = None,
+              gate: Gate = _always) -> _Read:
+    """The caller's scopes, read once on first use. ``caller`` comes from trusted code, never from the request."""
     if caller is not PUBLIC_CALLER and caller is not TRUSTED_CALLER:
         raise QueryError("unknown caller scope")
-    return _Read(Path(batch_state), caller, repos=repos, limits=limits, today=today)
+    return _Read(Path(batch_state), caller, repos=repos, limits=limits, today=today, gate=gate)
 
 
 # --- CLI -----------------------------------------------------------------------------------------------------------

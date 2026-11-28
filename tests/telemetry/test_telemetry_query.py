@@ -7,6 +7,7 @@ private data, and any identifier it may not see answers exactly like an unknown 
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -145,8 +146,8 @@ def test_symlinked_scope_is_unavailable_not_empty(batch_state: Path, tmp_path: P
     private.rename(moved)
     private.symlink_to(moved, target_is_directory=True)
     with pytest.raises(query.Unavailable):
-        query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS)
-    query.open_read(batch_state, query.PUBLIC_CALLER, repos=REPOS)  # the public scope stays readable
+        query.errors(query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS), hours=24)
+    query.errors(query.open_read(batch_state, query.PUBLIC_CALLER, repos=REPOS), hours=24)  # public stays readable
 
 
 def test_malformed_arguments_refuse_before_any_lookup(batch_state: Path) -> None:
@@ -168,3 +169,129 @@ def test_cli_exit_codes_and_public_default(batch_state: Path, capsys: pytest.Cap
                        "heldout-capacity-1"]) == 0
     assert json.loads(capsys.readouterr().out)["result"]["latest"] == "constraint_recorded"
     assert query.main(["--batch-state", str(batch_state), "trace", "../etc"]) == 2
+
+
+def _junit(batch_state: Path, run_id: int, attempt: int, cases: str) -> None:
+    directory = query.junit_root(batch_state) / "priv" / str(run_id) / str(attempt)
+    directory.mkdir(parents=True)
+    (directory / "shard.xml").write_text(f'<testsuites><testsuite name="pytest">{cases}</testsuite></testsuites>',
+                                         encoding="utf-8")
+
+
+def test_bracketed_parameters_and_unsafe_paths_are_never_served(batch_state: Path) -> None:
+    """Defect class: a parameter holding ']' survives stripping, or a non-repository path is served as a test id."""
+    at = NOW - timedelta(minutes=5)
+    fixtures._ci(batch_state, at, repo="priv", pr=110, head=fixtures.SHA["group"], run_id=9100)
+    _junit(batch_state, 9100, 1, (
+        '<testcase classname="tests.test_a" name="test_model[claude-opus-5-5[1m]]" file="tests/test_a.py">'
+        '<failure message="m"/></testcase>'
+        '<testcase classname="tests.test_a" name="test_net[[::1]:443]" file="tests/test_a.py"><failure/></testcase>'
+        '<testcase classname="tests.test_a" name="test_env[{&quot;env&quot;: [&quot;X&quot;]}]" file="tests/test_a.py">'
+        '<failure/></testcase>'
+        '<testcase classname="home.op.tests.test_b" name="test_b" file="/home/op/tests/test_b.py"><failure/></testcase>'
+        '<testcase classname="tests.test_c" name="test_c" file="tests/../../test_c.py"><failure/></testcase>'))
+    read = query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS)
+    document = query.tests(read, "priv", 9100, junit=query.junit_root(batch_state))
+    result = document["result"]
+    assert result["failing_tests"] == ["tests/test_a.py::test_env", "tests/test_a.py::test_model",
+                                       "tests/test_a.py::test_net"]
+    assert result["unrecognized_failing_ids"] == 2
+    served = json.dumps(document)
+    assert "[" not in "".join(result["failing_tests"]) and "/home/op" not in served and ".." not in served
+
+
+def test_sibling_tasks_of_one_driver_trace_never_join(batch_state: Path) -> None:
+    """Defect class: a bare shared trace id pulls a sibling task's review and CI into another task's timeline."""
+    driver = emit_mod.mint_trace()
+    at = NOW - timedelta(minutes=20)
+    for index, (pr, verdict, conclusion) in enumerate(((120, "APPROVED", "success"),
+                                                       (121, "CHANGES_REQUESTED", "failure"))):
+        span = {"trace_id": driver["trace_id"], "span_id": f"{index + 1:016x}", "parent_span_id": driver["span_id"]}
+        head = f"{index + 7:x}" * 40
+        worker = {"task_id": f"worker-{index}", "run_nonce": "w", "status": "done", "repo": "priv", "pr": pr,
+                  "pinned_head": "0" * 39 + "1" if index else "0" * 39 + "2", **span}
+        _append = fixtures._append
+        _append(batch_state, emit_mod.settlement_event(worker, now=at, repos=REPOS), at)
+        review = {"task_id": f"review-{index}", "run_nonce": "r", "repo": "priv",
+                  "trace_id": driver["trace_id"], "span_id": f"{index + 9:016x}", "parent_span_id": span["span_id"]}
+        _append(batch_state, emit_mod.review_round_event(review, pr=pr, reviewed_sha=head, review_round=1,
+                                                         verdict=verdict, now=at, repos=REPOS), at)
+        owner = {"pr": pr, "head_sha": head, "repo": "priv", **span}
+        fixtures._ci(batch_state, at, repo="priv", pr=pr, head=head, run_id=9200 + index, conclusion=conclusion,
+                     owners=(owner,))
+    read = query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS)
+    green = query.trace(read, "worker-0")["result"]
+    assert green["stages"] == {"run": "ok", "review": "ok", "ci": "ok"} and green["failed_stage"] is None
+    assert {entry.get("pr") for entry in green["timeline"]} == {120}
+    assert query.trace(read, "worker-1")["result"]["failed_stage"] == "review"
+
+
+def test_tests_reports_the_exact_attempt_record_after_a_later_push(batch_state: Path) -> None:
+    """Defect class: a later stale_head record of the same run masks the attempt's exact conclusion."""
+    at = NOW - timedelta(minutes=10)
+    fixtures._ci(batch_state, at, repo="priv", pr=130, head=fixtures.SHA["group"], run_id=9300)
+    stale = emit_mod.ci_result_event(repo="priv", visibility="private", pr=130, pr_head_sha="e" * 40,
+                                     runs=[fixtures._run(9300, 1, fixtures.SHA["group"], "failure")[0]],
+                                     tested_sha=None, jobs=None, jobs_attempt=None, owners=[], now=at + timedelta(
+                                         minutes=1), repos=REPOS)
+    fixtures._append(batch_state, stale, at + timedelta(minutes=1))
+    result = query.tests(query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS), "priv", 9300,
+                         junit=query.junit_root(batch_state))["result"]
+    assert (result["evidence"], result["ci_binding"], result["conclusion"], result["failed_jobs"]) == (
+        "missing_junit", "exact", "failure", 1)
+
+
+@pytest.mark.parametrize("value", ["0001-01-01T00:00:00+23:59", "9999-12-31T23:59:59-23:59", "", "2026-11-28"])
+def test_out_of_range_or_naive_times_are_invalid_queries(batch_state: Path, value: str) -> None:
+    """Defect class: a caller-supplied time overflows or slips through as a 500 instead of an invalid query."""
+    read = _public(batch_state)
+    for call in (lambda: query.errors(read, since=value), lambda: query.capacity(read, since=value),
+                 lambda: query.deploy_check(read, deployed_at=value, live_revision=None)):
+        with pytest.raises(query.QueryError):
+            call()
+
+
+def test_malformed_arguments_never_read_the_log_or_take_a_slot(batch_state: Path) -> None:
+    """Defect class: a malformed request scans the log or holds a scan slot before it is refused."""
+    entered: list[bool] = []
+
+    @contextmanager
+    def gate():
+        entered.append(True)
+        yield True
+
+    read = query.open_read(batch_state, query.PUBLIC_CALLER, repos=REPOS, gate=gate)
+    for call in (lambda: query.trace(read, "../x"), lambda: query.triggers(read, "a/b", 1),
+                 lambda: query.tests(read, "pub", 0, junit=query.junit_root(batch_state)),
+                 lambda: query.errors(read, hours=10_000), lambda: query.capacity(read, since="yesterday"),
+                 lambda: query.deploy_check(read, deployed_at="yesterday", live_revision=None)):
+        with pytest.raises(query.QueryError):
+            call()
+    assert entered == []
+    public = emit_mod.events_root(batch_state) / "public"
+    public.rename(public.with_name("moved"))
+    public.symlink_to(public.with_name("moved"), target_is_directory=True)
+    assert query.main(["--batch-state", str(batch_state), "trace", "../etc"]) == 2  # invalid, not unavailable
+
+
+def test_busy_gate_answers_busy(batch_state: Path) -> None:
+    """Defect class: a scan beyond the concurrency bound queues or runs instead of refusing at once."""
+
+    @contextmanager
+    def full():
+        yield False
+
+    with pytest.raises(query.Busy):
+        query.errors(query.open_read(batch_state, query.PUBLIC_CALLER, repos=REPOS, gate=full), hours=1)
+
+
+def test_unreadable_junit_directory_is_unavailable(batch_state: Path) -> None:
+    """Defect class: an unreadable JUnit directory escapes as an unhandled error (a 500 or a path traceback)."""
+    directory = query.junit_root(batch_state) / "priv" / "9001" / "2"
+    directory.chmod(0)
+    try:
+        with pytest.raises(query.Unavailable):
+            query.tests(query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS), "priv", 9001,
+                        junit=query.junit_root(batch_state))
+    finally:
+        directory.chmod(0o700)
