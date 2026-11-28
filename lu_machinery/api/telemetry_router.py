@@ -10,6 +10,7 @@ C-4687).
 from __future__ import annotations
 
 import sqlite3
+import threading
 import time
 from collections import defaultdict
 from contextlib import closing
@@ -254,6 +255,10 @@ def read_tool_timings(
 # exactly like an unknown one (404 ``not_found``), so a public answer never depends on private data.
 
 _NO_STORE = {"Cache-Control": "no-store"}
+# Each query reads the retained log once (at most both 64 MiB scopes); a full slot answers 503 at once instead of
+# queueing more scans behind it.
+QUERY_CONCURRENCY = 2
+_query_slots = threading.BoundedSemaphore(QUERY_CONCURRENCY)
 _REVISION_TTL_S = 60.0
 _revision_cache: dict[str, tuple[float, str | None]] = {}
 
@@ -284,6 +289,9 @@ def live_revision(ctx: MonitorContext) -> str | None:
 
 
 def _answer(request: Request, ctx: MonitorContext, run: Any) -> JSONResponse:
+    if not _query_slots.acquire(blocking=False):
+        return JSONResponse(status_code=503, content={"detail": "telemetry_busy"},
+                            headers={**_NO_STORE, "Retry-After": "1"})
     try:
         read = telemetry_query.open_read(ctx.roots.batch_state_dir, _caller(request))
         body = run(read)
@@ -294,6 +302,8 @@ def _answer(request: Request, ctx: MonitorContext, run: Any) -> JSONResponse:
                             headers=_NO_STORE)
     except telemetry_query.Unavailable:
         return JSONResponse(status_code=503, content={"detail": "telemetry_unavailable"}, headers=_NO_STORE)
+    finally:
+        _query_slots.release()
     return JSONResponse(content=body, headers=_NO_STORE)
 
 

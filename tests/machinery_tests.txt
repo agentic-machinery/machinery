@@ -292,6 +292,7 @@ tests/api/test_runtime_source_provenance.py
 tests/api/test_session_router_path_safety.py
 tests/api/test_session_streams_api.py
 tests/api/test_state_roots.py
+tests/api/test_telemetry_query_api.py
 tests/api/test_test_slots_route.py
 tests/api/test_transcript_tokens_usage.py
 tests/api/test_usage_probe_extras.py
@@ -592,6 +593,8 @@ tests/storage_callers/test_writer_lock.py
 tests/telemetry/test_cost_report.py
 tests/telemetry/test_telemetry_emit.py
 tests/telemetry/test_telemetry_events_v2.py
+tests/telemetry/test_telemetry_query.py
+tests/telemetry/test_telemetry_query_heldout.py
 tests/telemetry/test_telemetry_reader.py
 tests/telemetry/test_trace_identity.py
 tests/test_fleet_repos.py
