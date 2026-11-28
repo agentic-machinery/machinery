@@ -26,7 +26,7 @@ from lu_machinery.common.task_store_paths import read_cached_task_record
 from lu_machinery.dispatcher.host_admission import TURN_LEASE_KEY
 from lu_machinery.dispatcher.ownership import effective_scope
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection
-from lu_machinery.orchestration.fleet_repos import parse_ascii_positive_int
+from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos, parse_ascii_positive_int
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME as TASK_ARCHIVE_DIR_NAME
 from lu_machinery.orchestration.task_record_store import iter_task_records
 from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
@@ -644,6 +644,27 @@ def _sort_public_task_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [_public_task_metadata(row) for row in rows]
 
 
+def _registered_repo_name(claimed: Any) -> str | None:
+    """Resolve an authoritative repository claim or local_name to a registered fleet local_name, else None.
+
+    Only repositories declared in the fleet registry are exposed; unregistered or absent claims stay None
+    so raw private repository slugs never leave the task store.
+    """
+    if not isinstance(claimed, str) or not claimed or not claimed.isascii():
+        return None
+    try:
+        catalog = load_fleet_repos()
+    except FleetRepoError:
+        return None
+    needle = claimed.casefold()
+    for repo in catalog.values():
+        if repo.local_name.isascii() and repo.local_name.casefold() == needle:
+            return repo.local_name
+        if any(slug.isascii() and slug.casefold() == needle for slug in repo.slugs):
+            return repo.local_name
+    return None
+
+
 def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
     """Read hot records without waiting for the history scan or writing its cache."""
     tasks_dir = _tasks_dir(ctx)
@@ -692,8 +713,12 @@ def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
         except (ValueError, TypeError) as exc:  # a damaged or uninterpretable record: it may be a live worker
             listing_failures.append(exc)
             continue
-        rows.append(_task_summary_row(summary, status, alive, file_stat.st_mtime))
         claimed = (_authoritative_task_repository(task) if task else None) or ""
+        row = _task_summary_row(summary, status, alive, file_stat.st_mtime)
+        repo_name = _registered_repo_name(claimed)
+        if repo_name is not None:
+            row["repo"] = repo_name
+        rows.append(row)
         live_by_repository[claimed] = live_by_repository.get(claimed, 0) + 1
         if task is None or task.get("mode") != "read-only":
             paths = []
@@ -1109,6 +1134,7 @@ def _panel_task(raw: object) -> dict[str, Any]:
         "research_role": panel_values.choice(row.get("research_role"), {
             "implementer", "reviewer", "quality", "researcher", "orchestrator", "author", "driver", "recon",
         }),
+        "repo": _registered_repo_name(row.get("repo")),
         "reason_code": "task_failed" if row.get("error") else None,
     })
     pr = row.get("delivery_pr")

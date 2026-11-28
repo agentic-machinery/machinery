@@ -2205,8 +2205,8 @@ def test_home_usage_fresh_reading_shows_left_pace_and_reset(monkeypatch):
     assert 'arbitrary-cache-label' not in rendered
     assert all(model in rendered for model in ('gemini-4-neon', 'subq-savant-1.4'))
     row = _home_row(rendered, 'Codex a')
-    assert '70%' in row and '20 pp deficit' in row
-    assert 'runs out 2030-01-02 00:00Z (in 12h 0m)' in row
+    assert '70%' in row and 'deficit' not in row.lower()
+    assert 'class="warn">runs out 2030-01-02 00:00Z (in 12h 0m)' in row
     assert '<strong>in 1d 12h</strong>' in row and '2030-01-03 00:00Z' in row
     assert 'fresh, 30s old' in row
 

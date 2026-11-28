@@ -14,7 +14,7 @@
     <div class="title">
       <h1>Machinery</h1>
       <span class="muted" id="machinery-version" data-version="__MACHINERY_VERSION__" data-repository="__MACHINERY_REPOSITORY__"></span>
-      <p class="purpose">What needs attention now: firing alerts, subscription capacity, every project under machinery control, and merge queue status.</p>
+      <p class="purpose">What needs attention now: firing alerts, unspent subscription headroom, agents working now, projects, and merge queue status.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -36,10 +36,15 @@
     <p id="alerts-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="alerts-content">Loading…</div>
   </section>
-  <section id="capacity">
+  <section class="wide stacked" id="capacity">
     <h2>Capacity summary <span class="age" id="usage-age">Loading…</span> <a class="more" href="/subscriptions">Full subscriptions →</a></h2>
     <p id="usage-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="usage-content">Loading…</div>
+  </section>
+  <section class="wide stacked" id="working">
+    <h2>Working now <span class="age" id="working-age">Loading…</span> <a class="more" href="/fleet">Full fleet →</a></h2>
+    <p id="working-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="working-content">Loading…</div>
   </section>
   <section class="wide stacked" id="projects">
     <h2>Projects <span class="age" id="projects-age">Loading…</span> <a class="more" href="/pull-requests">All pull requests →</a></h2>
@@ -56,8 +61,9 @@
 <script>
 "use strict";
 const {
-  escapeHtml, toDate, utc, ageSpan, table, td, text, unknown, chip,
-  readingState, windowLeft, paceCell, readingCell, signInCell,
+  HEADROOM_MATERIAL_PCT, HEADROOM_URGENT_DAYS,
+  escapeHtml, toDate, utc, span, ageSpan, table, td, text, unknown, chip,
+  readingState, windowLeft, resetsInSeconds, headroomCell, taskAccountPool, readingCell, signInCell,
   liveAccounts, summarizeSubscriptions, subscriptionChips,
   ciLabel, reviewLabel, prLink, repoCoverageIncomplete, repoOpenCount, prChips, prSnapshotState, createPanelRunner,
 } = Machinery;
@@ -117,57 +123,71 @@ function renderAlerts(alerts) {
   return problemBlock + infoBlock + beat;
 }
 
-function signInNeedsAttention(account, logins) {
-  if (!logins || logins.state === "pending") return false;
-  const row = (Array.isArray(logins.accounts) ? logins.accounts : []).find(item => item.account === account);
-  if (!row) return false;
-  if (row.logged_in !== true) return true;
-  const expires = toDate(row.expires_at);
-  return Boolean(expires && (expires.getTime() - Date.now()) / 86400000 < 7);
+function resetSummaryCell(weekly, now = Date.now()) {
+  if (!weekly || weekly.status !== "ok") return text("unknown", "muted");
+  const seconds = resetsInSeconds(weekly, now);
+  if (weekly.reset_passed === true || (seconds !== null && seconds <= 0)) return text("passed", "warn");
+  if (seconds === null) return text("not reported", "muted");
+  return text(`in ${span(seconds)}`, "num");
 }
 
-function renderCapacitySummary(subs, logins) {
-  const summary = summarizeSubscriptions(subs, logins);
-  const staleAfter = subs.stale_after_s;
+function renderCapacitySummary(subs, logins, now = Date.now()) {
+  const summary = summarizeSubscriptions(subs, logins, now);
+  const staleAfter = subs?.stale_after_s;
   const accounts = liveAccounts(subs);
   const stats = [
-    `<span><b>${summary.total}</b> active accounts</span>`,
-    `<span class="${summary.runsOut ? "bad" : "ok"}"><b>${summary.runsOut}</b> run out before reset</span>`,
-    summary.deficitCount ? `<span class="warn"><b>${summary.deficitCount}</b> in deficit</span>` : "",
+    `<span><b>${summary.total}</b> active pools</span>`,
+    summary.redCount ? `<span class="bad"><b>${summary.redCount}</b> unspent headroom (≤ ${HEADROOM_URGENT_DAYS}d)</span>` : "",
+    summary.amberCount ? `<span class="warn"><b>${summary.amberCount}</b> unspent headroom (&gt; ${HEADROOM_URGENT_DAYS}d)</span>` : "",
+    summary.greenCount ? `<span class="ok"><b>${summary.greenCount}</b> on pace to spend</span>` : "",
+    summary.runsOut ? `<span class="warn"><b>${summary.runsOut}</b> run out before reset</span>` : "",
     summary.unknownCount ? `<span class="warn"><b>${summary.unknownCount}</b> unknown / stale</span>` : "",
     summary.signedOut ? `<span class="bad"><b>${summary.signedOut}</b> signed out</span>` : "",
   ].filter(Boolean);
-  const attentionRows = [];
-  for (const row of accounts) {
-    const state = readingState(row.reading?.status, row.reading?.age_s, staleAfter);
-    const fresh = state === "fresh";
+  const poolRows = accounts.map(row => {
+    const fresh = readingState(row.reading?.status, row.reading?.age_s, staleAfter) === "fresh";
     const usage = fresh ? row : {};
-    const pace = usage.pace;
-    const paceRisk = !fresh || !pace || pace.status !== "ok" || pace.lasts_to_reset !== true || pace.state === "deficit";
-    if (!paceRisk && !signInNeedsAttention(row.account, logins)) continue;
-    attentionRows.push([
+    return [
       text(row.account),
+      headroomCell(row, staleAfter, now),
       windowLeft(usage.weekly || {}),
-      paceCell(pace),
+      resetSummaryCell(usage.weekly || {}, now),
       signInCell(row.account, logins),
       readingCell(row.reading, staleAfter),
-    ]);
-  }
-  const notes = [];
+    ];
+  });
+  const notes = [
+    `Unspent headroom threshold: ≥ ${HEADROOM_MATERIAL_PCT}% projected left at reset `
+      + `(red ≤ ${HEADROOM_URGENT_DAYS} days to reset, amber > ${HEADROOM_URGENT_DAYS} days; `
+      + "on pace to spend is green; runs out before reset is amber warning only).",
+  ];
   if (logins === null || logins === undefined) notes.push("Sign-in state unknown: the sign-in reader did not answer.");
   else if (logins.state === "pending") notes.push("Sign-in state is refreshing…");
-  const allClear = summary.total > 0 && attentionRows.length === 0
-    && summary.unknownCount === 0 && summary.runsOut === 0
-    && summary.deficitCount === 0 && summary.signedOut === 0;
-  const body = attentionRows.length
-    ? table(["Account", "Weekly left", "Pace", "Sign-in", "Reading"], attentionRows)
-    : allClear
-      ? `<p class="ok">All ${summary.total} active subscriptions are on pace with fresh readings.</p>`
-      : summary.total
-        ? '<p class="warn">Subscription attention status is incomplete; open Full subscriptions for details.</p>'
-        : '<p class="muted">No active subscriptions reported.</p>';
+  const body = poolRows.length
+    ? table(["Pool", "Headroom", "Weekly left", "Resets", "Sign-in", "Reading"], poolRows, true)
+    : '<p class="muted">No active subscriptions reported.</p>';
   return `<div class="summary-stats">${stats.join("")}</div>`
     + body + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("");
+}
+
+function renderWorkingNow(active) {
+  if (!active || !Array.isArray(active.tasks)) return unknown("active tasks unavailable");
+  const tasks = active.tasks;
+  if (!tasks.length) return '<p class="muted">No agents working right now.</p>';
+  const rows = tasks.map(task => {
+    const hasAge = typeof task.age_s === "number" && Number.isFinite(task.age_s);
+    const ageVal = hasAge ? span(task.age_s) : ageSpan(task.started_at);
+    const ageCls = hasAge ? (task.age_s > 3 * 3600 ? "num bad" : task.age_s > 2 * 3600 ? "num warn" : "num") : "num";
+    return [
+      text(task.agent || "unknown"),
+      text(task.observed_model || task.model || null),
+      text(taskAccountPool(task)),
+      text(task.repo || null),
+      text(ageVal, ageCls),
+      text(task.task_id || null),
+    ];
+  });
+  return table(["Agent", "Model", "Account / pool", "Repo", "Age", "Task ID"], rows, true);
 }
 
 function renderQueueSummary(prs, prState = null) {
@@ -333,6 +353,10 @@ function renderChips(latest) {
     out.push(chip("#alerts", firing, "alerts firing", critical ? "bad" : firing ? "warn" : ""));
   } else if (latest.alerts) out.push(chip("#alerts", "?", "alerts unknown", "bad"));
   out.push(...subscriptionChips(latest.usage, latest.logins, "/subscriptions"));
+  if (latest.working && Array.isArray(latest.working.tasks)) {
+    const count = latest.working.tasks.length;
+    out.push(chip("#working", count, count === 1 ? "agent working" : "agents working"));
+  }
   out.push(...prChips(latest.prs, "/pull-requests", latest.prsStatus));
   return out.join("");
 }
@@ -344,10 +368,16 @@ const PANELS = [
     label: "Capacity summary",
     urls: ["/api/runtime/subscriptions", "/api/runtime/logins"],
     sourceLabels: ["Usage", "Sign-in"],
-    render: renderCapacitySummary,
+    render: (subs, logins) => renderCapacitySummary(subs, logins),
     onData: (data, latest) => { latest.logins = data[1]; },
     onError: latest => { latest.logins = null; },
     retry: (subs, logins) => !logins || logins.state === "pending",
+  },
+  {
+    id: "working",
+    label: "Working now",
+    urls: ["/api/delegate/active"],
+    render: renderWorkingNow,
   },
   {
     id: "prs",

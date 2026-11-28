@@ -181,14 +181,14 @@ assert.match(render(row.reading), /70%/);
 assert.match(render(row.reading), /17× reset/);
 const chips = reading => renderChips({usage: {stale_after_s: 900,
   providers: [{accounts: [{...row, reading}]}]}});
-assert.match(chips(row.reading), /<b>0<\/b> accounts run out before reset/);
+assert.match(chips(row.reading), /<b>1<\/b> pool unspent headroom/);
 for (const reading of [{...row.reading, age_s: 1800}, {...row.reading, status: 'stale'},
     {...row.reading, status: 'unknown'}, {...row.reading, age_s: null}]) {
   const html = render(reading);
   assert.equal(/17× reset/.test(html), false);
-  assert.doesNotMatch(html, /70%|61%|84%|91 units|37\.2|2099-01-02|18 pp|lasts to reset/);
+  assert.doesNotMatch(html, /70%|61%|84%|91 units|37\.2|2099-01-02|18 pp|lasts to reset|unspent headroom/);
   assert.match(html, /plan · renewal unknown/);
-  assert.match(chips(reading), /<b>0<\/b> accounts run out before reset, 1 unknown/);
+  assert.match(chips(reading), /<b>0<\/b> pools unspent headroom \(1 unknown\)/);
   assert.doesNotMatch(chips(reading), /chip bad/);
 }
 const noReader = renderUsage({stale_after_s: 900, providers: [{provider: 'agy', label: 'AGY', accounts: [row]}], sources: {}},
@@ -380,10 +380,10 @@ def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
         assert 'class="skip" href="#main"' in page, name
         assert '<main id="main" tabindex="-1">' in page, name
         assert 'aria-label="Sites"' in page, name
-    assert (dashboards / "index.html").read_text().count('aria-live="polite"') == 4
+    assert (dashboards / "index.html").read_text().count('aria-live="polite"') == 5
     subs_page = (dashboards / "subscriptions.html").read_text()
     assert subs_page.count('aria-live="polite"') == 1
-    assert "Which subscription is near its limit, when it resets, and whether anything is signed out." in subs_page
+    assert "Which subscription has unspent headroom before reset, when it resets, and whether anything is signed out." in subs_page
     assert (dashboards / "fleet.html").read_text().count('aria-live="polite"') == 5
     assert (dashboards / "pull-requests.html").read_text().count('aria-live="polite"') == 1
     assert (dashboards / "milestones.html").read_text().count('aria-live="polite"') == 1
@@ -471,7 +471,7 @@ globalThis.fetch = async (url) => {
   assert.match(status.textContent, /^Updated \d{2}:\d{2}:\d{2} UTC \u00b7 every 30 s$/);
   assert.equal(document.getElementById('refresh-retry').hidden, true);
   assert.doesNotMatch(status.textContent, /Couldn't refresh/);
-  for (const id of ['workers', 'recent', 'prs']) {
+  for (const id of ['working', 'workers', 'recent', 'prs']) {
     const html = document.getElementById(id + '-content').innerHTML;
     assert.match(html, /isn't available in this view/);
     assert.doesNotMatch(html, /Retry|couldn't load|class="error"/);
@@ -487,31 +487,143 @@ globalThis.fetch = async (url) => {
 
 
 def test_at_risk_chip_counts_fresh_run_outs_and_names_unknowns():
-    """Defect class: one account with no reading replaces the run-out count with a question mark."""
+    """Defect class: one account with no reading replaces counts with ?, or runs-out-before-reset shows red."""
     overview_script = _page_script("index.html", until="\nconst PANELS = [")
     _node(
         _DOM
         + _machinery_js_prelude()
         + overview_script
         + r"""
-const fresh = {reading: {status: 'fresh', age_s: 30, read_at: '2026-11-13T00:00:00Z'},
-  pace: {status: 'ok', lasts_to_reset: false}};
+const runsOut = {reading: {status: 'fresh', age_s: 30, read_at: '2026-11-13T00:00:00Z'},
+  weekly: {status: 'ok', used_pct: 80, left_pct: 20, resets_in_s: 2 * 86400},
+  pace: {status: 'ok', expected_used_pct: 70, lasts_to_reset: false}};
+const redHeadroom = {reading: {status: 'fresh', age_s: 30, read_at: '2026-11-13T00:00:00Z'},
+  weekly: {status: 'ok', used_pct: 50, left_pct: 50, resets_in_s: 2 * 86400},
+  pace: {status: 'ok', expected_used_pct: 70, lasts_to_reset: true}};
 const unread = {reading: {status: 'unknown', age_s: null, reason_code: 'provider_error'}, pace: {status: 'unknown'}};
-const safe = {reading: {status: 'fresh', age_s: 30, read_at: '2026-11-13T00:00:00Z'},
-  pace: {status: 'ok', lasts_to_reset: true}};
+const onPace = {reading: {status: 'fresh', age_s: 30, read_at: '2026-11-13T00:00:00Z'},
+  weekly: {status: 'ok', used_pct: 66, left_pct: 34, resets_in_s: 2 * 86400},
+  pace: {status: 'ok', expected_used_pct: 70, lasts_to_reset: true}};
 const chipOf = (...accounts) => renderChips({usage: {stale_after_s: 900, providers: [{accounts}]}});
-const mixed = chipOf(fresh, fresh, unread);
-assert.match(mixed, /<b>2<\/b> accounts run out before reset, 1 unknown/);
-assert.match(mixed, /class="chip bad"/);
+const mixed = chipOf(runsOut, runsOut, unread);
+assert.match(mixed, /<b>0<\/b> pools unspent headroom \(1 unknown\)/);
+assert.match(mixed, /<b>2<\/b> accounts run out before reset/);
+assert.match(mixed, /class="chip warn"/);
+assert.doesNotMatch(mixed, /class="chip bad"/);
 assert.doesNotMatch(mixed, /\?/);
-assert.match(chipOf(fresh), /<b>1<\/b> account runs out before reset/);
-const none = chipOf(safe, unread);
-assert.match(none, /<b>0<\/b> accounts run out before reset, 1 unknown/);
+const urgent = chipOf(redHeadroom, runsOut);
+assert.match(urgent, /class="chip bad"[^>]*><b>1<\/b> pool unspent headroom \(≤ 3d to reset\)/);
+assert.match(urgent, /class="chip warn"[^>]*><b>1<\/b> account runs out before reset/);
+const none = chipOf(onPace, unread);
+assert.match(none, /<b>0<\/b> pools unspent headroom \(1 unknown\)/);
 assert.match(none, /class="chip warn"/);
 assert.doesNotMatch(none, /chip bad/);
-const clear = chipOf(safe);
-assert.match(clear, /<b>0<\/b> accounts run out before reset</);
+const clear = chipOf(onPace);
+assert.match(clear, /<b>0<\/b> pools unspent headroom</);
 assert.doesNotMatch(clear, /unknown|chip bad|chip warn/);
+"""
+    )
+
+
+def test_overview_headroom_colours_and_working_now_panel():
+    """Defect class: overview miscolours unspent headroom (RED/AMBER/GREEN/unknown), paints runs-out-early as red,
+    leaks 'deficit' wording, drops live/empty working-now tasks, or embeds localhost:PORT literals."""
+    dashboards = machinery_path("api/dashboards")
+    for filename in ("index.html", "subscriptions.html", "machinery.js", "machinery.css"):
+        body = (dashboards / filename).read_text(encoding="utf-8")
+        assert re.search(r"localhost:\d+", body) is None, filename
+        assert re.search(r"127\.0\.0\.1:\d+", body) is None, filename
+        assert "deficit" not in body.lower(), filename
+
+    overview_script = _page_script("index.html", until="\nconst PANELS = [")
+    _node(
+        _DOM
+        + _machinery_js_prelude()
+        + overview_script
+        + r"""
+const now = Date.parse('2030-01-10T00:00:00Z');
+const fresh = {status: 'fresh', age_s: 30, read_at: '2030-01-09T23:59:30Z'};
+const stale = {status: 'stale', age_s: 1200, read_at: '2030-01-09T23:40:00Z'};
+const subs = {
+  stale_after_s: 900,
+  providers: [{
+    provider: 'test',
+    accounts: [
+      // RED: projected leftover = round(100 - 45*100/50) = 10% (>= 10%) and resets in exactly 3 days (<= 3d)
+      {account: 'Pool Red', reading: fresh,
+        weekly: {status: 'ok', used_pct: 45, left_pct: 55, resets_in_s: 3 * 86400},
+        pace: {status: 'ok', expected_used_pct: 50, lasts_to_reset: true}},
+      // AMBER: projected leftover = 10% (>= 10%) and resets in 3d + 1s (> 3d)
+      {account: 'Pool Amber', reading: fresh,
+        weekly: {status: 'ok', used_pct: 45, left_pct: 55, resets_in_s: 3 * 86400 + 1},
+        pace: {status: 'ok', expected_used_pct: 50, lasts_to_reset: true}},
+      // GREEN: projected leftover = round(100 - 45.5*100/50) = 9% (< 10%) and lasts to reset
+      {account: 'Pool Green', reading: fresh,
+        weekly: {status: 'ok', used_pct: 45.5, left_pct: 54.5, resets_in_s: 1 * 86400},
+        pace: {status: 'ok', expected_used_pct: 50, lasts_to_reset: true}},
+      // RUNS OUT: lasts_to_reset=false -> AMBER text only (no red, no headroom pill)
+      {account: 'Pool RunsOut', reading: fresh,
+        weekly: {status: 'ok', used_pct: 83, left_pct: 17, resets_in_s: 1 * 86400},
+        pace: {status: 'ok', expected_used_pct: 70, lasts_to_reset: false, runs_out_at: '2030-01-10T12:00:00Z'}},
+      // UNKNOWN (stale): never green
+      {account: 'Pool Stale', reading: stale,
+        weekly: {status: 'ok', used_pct: 49, left_pct: 51, resets_in_s: 2 * 86400},
+        pace: {status: 'ok', expected_used_pct: 50, lasts_to_reset: true}},
+      // UNKNOWN (missing reading / too early in window): never green
+      {account: 'Pool Missing', reading: {status: 'unknown', age_s: null, reason_code: 'no_reading'},
+        weekly: {status: 'unknown'}, pace: {status: 'unknown'}},
+      // UNKNOWN (passed reset): never green
+      {account: 'Pool Passed', reading: fresh,
+        weekly: {status: 'ok', used_pct: 49, left_pct: 51, resets_in_s: -60, reset_passed: true},
+        pace: {status: 'ok', expected_used_pct: 50, lasts_to_reset: true}},
+    ],
+  }],
+};
+const logins = {state: 'ok', accounts: []};
+const capHtml = renderCapacitySummary(subs, logins, now);
+assert.equal(/deficit/i.test(capHtml), false, 'overview must not use deficit wording');
+assert.match(capHtml, /≥ 10% projected left at reset/);
+assert.match(capHtml, /1<\/b> unspent headroom \(≤ 3d\)/);
+assert.match(capHtml, /1<\/b> unspent headroom \(&gt; 3d\)/);
+assert.match(capHtml, /1<\/b> on pace to spend/);
+assert.match(capHtml, /<span class="warn"><b>1<\/b> run out before reset<\/span>/);
+assert.match(capHtml, /3<\/b> unknown \/ stale/);
+
+const rowFor = name => {
+  const m = capHtml.match(new RegExp(`<tr><td>${name}</td>(.*?)</tr>`));
+  assert.ok(m, `missing row for ${name}`);
+  return m[1];
+};
+assert.match(rowFor('Pool Red'), /class="bad"><span class="headroom-pill">RED<\/span>10% unspent headroom/);
+assert.match(rowFor('Pool Amber'), /class="warn"><span class="headroom-pill">AMBER<\/span>10% unspent headroom/);
+assert.match(rowFor('Pool Green'), /class="ok"><span class="headroom-pill">GREEN<\/span>on pace to spend/);
+const runsOutRow = rowFor('Pool RunsOut');
+assert.match(runsOutRow, /class="warn">runs out 2030-01-10 12:00Z/);
+assert.doesNotMatch(runsOutRow, /class="bad"|headroom-pill|deficit/i);
+for (const name of ['Pool Stale', 'Pool Missing', 'Pool Passed']) {
+  const unknownRow = rowFor(name);
+  const headroomTd = unknownRow.match(/<td[^>]*data-label="Headroom"[^>]*>.*?<\/td>/);
+  assert.ok(headroomTd, `missing headroom cell for ${name}`);
+  assert.match(headroomTd[0], /class="muted">unknown<\/td>/);
+  assert.doesNotMatch(headroomTd[0], /class="ok"|GREEN/);
+}
+
+// Working now: empty, unavailable, and populated states
+assert.match(renderWorkingNow({total: 0, tasks: []}), /No agents working right now\./);
+assert.match(renderWorkingNow(null), /Unknown: active tasks unavailable\./);
+const workingHtml = renderWorkingNow({
+  total: 3,
+  tasks: [
+    {task_id: 'cto-c3e4-overview-neon', agent: 'agy', model: 'gemini-4-neon', repo: 'machinery', age_s: 125},
+    {task_id: 'cto-c3e4-aud3944-sol', agent: 'codex', observed_model: 'gpt-6.2-sol', codex_account: 'b-sub', repo: 'learn-ukrainian', age_s: 3700},
+    {task_id: 'rev-123-r1', agent: 'claude', model: 'claude-opus-5-5', claude_account: 'a', repo: null, age_s: 60},
+  ],
+});
+assert.match(workingHtml, /<td>agy<\/td>.*gemini-4-neon.*AGY Gemini.*machinery.*2m.*cto-c3e4-overview-neon/);
+assert.match(workingHtml, /<td>codex<\/td>.*gpt-6\.2-sol.*Codex b.*learn-ukrainian.*1h 1m.*cto-c3e4-aud3944-sol/);
+assert.match(workingHtml, /<td>claude<\/td>.*claude-opus-5-5.*Claude a.*—.*1m.*rev-123-r1/);
+assert.match(renderChips({working: {total: 1, tasks: [{task_id: 't1'}]}}), /<b>1<\/b> agent working/);
+assert.match(renderChips({working: {total: 0, tasks: []}}), /<b>0<\/b> agents working/);
 """
     )
 

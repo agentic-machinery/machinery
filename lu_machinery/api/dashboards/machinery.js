@@ -7,6 +7,11 @@
   const RETRY_LIMIT = 10;
   const THEME_KEY = "machinery-theme";
   const THEMES = ["auto", "light", "dark"];
+  const HEADROOM_MATERIAL_PCT = 10;
+  const HEADROOM_URGENT_DAYS = 3;
+  const HEADROOM_URGENT_S = HEADROOM_URGENT_DAYS * 86400;
+  const CLAUDE_ACCOUNTS = {a: "Claude a", b: "Claude b"};
+  const CODEX_ACCOUNTS = {sub: "Codex a", "b-sub": "Codex b", api: "Codex API", "b-api": "Codex b API"};
 
   // The page navigation is rendered by the server from the page contracts (main.py), so it is
   // in the HTML before this script runs.
@@ -176,8 +181,7 @@
 
   function bar(left) {
     if (!validPct(left)) return "";
-    const color = left < 15 ? "var(--bad)" : left < 35 ? "var(--warn)" : "var(--ok)";
-    return `<span class="bar"><span style="width:${left}%;background:${color}"></span></span>`;
+    return `<span class="bar"><span style="width:${left}%;background:var(--link)"></span></span>`;
   }
 
   // A cell carries its column name, so a stacked (card) layout can show it beside the value.
@@ -232,17 +236,116 @@
     return td(`${bar(window.left_pct)}${escapeHtml(pct(window.left_pct))}`, "num");
   }
 
-  function paceCell(pace) {
+  function projectedLeftoverPct(weekly, pace) {
+    if (validPct(pace?.leftover_pct)) return Math.round(pace.leftover_pct);
+    if (validPct(weekly?.leftover_pct)) return Math.round(weekly.leftover_pct);
+    const used = validPct(weekly?.used_pct) ? weekly.used_pct
+      : validPct(weekly?.left_pct) ? 100 - weekly.left_pct : null;
+    if (used === null) return null;
+    let expected = typeof pace?.expected_used_pct === "number" && Number.isFinite(pace.expected_used_pct)
+      && pace.expected_used_pct > 0 && pace.expected_used_pct <= 100 ? pace.expected_used_pct : null;
+    if (expected === null && typeof pace?.headroom_pct === "number" && Number.isFinite(pace.headroom_pct)) {
+      const inferred = used + pace.headroom_pct;
+      if (inferred > 0 && inferred <= 100) expected = inferred;
+    }
+    if (expected === null || expected <= 0) return null;
+    return Math.min(100, Math.max(0, Math.round(100 - (used * 100) / expected)));
+  }
+
+  function resetsInSeconds(weekly, now = Date.now()) {
+    if (!weekly || weekly.status !== "ok") return null;
+    if (weekly.reset_passed === true) return 0;
+    if (typeof weekly.resets_in_s === "number" && Number.isFinite(weekly.resets_in_s)) return weekly.resets_in_s;
+    const moment = toDate(weekly.resets_at);
+    if (!moment || moment.getTime() <= 0) return null;
+    return (moment.getTime() - now) / 1000;
+  }
+
+  function classifyHeadroom(weekly, pace, now = Date.now()) {
+    if (!weekly || weekly.status !== "ok") {
+      return {status: "unknown", cls: "muted", leftoverPct: null, resetsInS: null, reason: "no_weekly"};
+    }
+    const resetsInS = resetsInSeconds(weekly, now);
+    if (weekly.reset_passed === true || (resetsInS !== null && resetsInS <= 0)) {
+      return {status: "unknown", cls: "muted", leftoverPct: null, resetsInS, reason: "reset_passed"};
+    }
+    if (!pace || pace.status !== "ok" || typeof pace.lasts_to_reset !== "boolean") {
+      return {status: "unknown", cls: "muted", leftoverPct: null, resetsInS, reason: "no_pace"};
+    }
+    if (pace.lasts_to_reset === false) {
+      return {status: "runs_out", cls: "warn", leftoverPct: 0, resetsInS, reason: "runs_out_before_reset"};
+    }
+    const leftoverPct = projectedLeftoverPct(weekly, pace);
+    if (leftoverPct === null) {
+      return {status: "unknown", cls: "muted", leftoverPct: null, resetsInS, reason: "leftover_unknown"};
+    }
+    if (leftoverPct >= HEADROOM_MATERIAL_PCT) {
+      if (resetsInS === null) {
+        return {status: "unknown", cls: "muted", leftoverPct, resetsInS: null, reason: "reset_unknown"};
+      }
+      if (resetsInS <= HEADROOM_URGENT_S) {
+        return {status: "red", cls: "bad", leftoverPct, resetsInS, reason: "unspent_urgent"};
+      }
+      return {status: "amber", cls: "warn", leftoverPct, resetsInS, reason: "unspent_headroom"};
+    }
+    return {status: "green", cls: "ok", leftoverPct, resetsInS, reason: "on_pace"};
+  }
+
+  function poolHeadroomStatus(row, staleAfter, now = Date.now()) {
+    const readState = readingState(row?.reading?.status, row?.reading?.age_s, staleAfter);
+    if (readState !== "fresh") {
+      return {status: "unknown", cls: "muted", leftoverPct: null, resetsInS: null, reason: readState};
+    }
+    return classifyHeadroom(row?.weekly, row?.pace, now);
+  }
+
+  function formatHeadroomCell(info, pace, now = Date.now()) {
+    if (!info || info.status === "unknown") return text("unknown", "muted");
+    if (info.status === "runs_out") {
+      const runsOut = toDate(pace?.runs_out_at);
+      const label = !runsOut ? "runs out before reset"
+        : runsOut.getTime() <= now ? `ran out ${utc(pace.runs_out_at)} (${relative(pace.runs_out_at)})`
+        : `runs out ${utc(pace.runs_out_at)} (${relative(pace.runs_out_at)})`;
+      return text(label, "warn");
+    }
+    if (info.status === "red") {
+      return td(`<span class="headroom-pill">RED</span>${escapeHtml(`${info.leftoverPct}% unspent headroom · resets in ${span(info.resetsInS)}`)}`, "bad");
+    }
+    if (info.status === "amber") {
+      return td(`<span class="headroom-pill">AMBER</span>${escapeHtml(`${info.leftoverPct}% unspent headroom · resets in ${span(info.resetsInS)}`)}`, "warn");
+    }
+    return td(`<span class="headroom-pill">GREEN</span>${escapeHtml(`on pace to spend (${info.leftoverPct}% unspent headroom)`)}`, "ok");
+  }
+
+  function paceCell(pace, weekly = null, now = Date.now()) {
     if (!pace || pace.status !== "ok") return text("unknown", "muted");
-    const head = pace.state === "on_pace" ? "on pace"
-      : pace.state === "reserve" ? `${pp(pace.headroom_pct)} headroom` : `${pp(pace.headroom_pct)} deficit`;
-    const tail = pace.lasts_to_reset === true ? "lasts to reset"
-      : pace.lasts_to_reset === false ? (!toDate(pace.runs_out_at) ? "runs out before reset"
-        : toDate(pace.runs_out_at).getTime() <= Date.now() ? `ran out ${utc(pace.runs_out_at)} (${relative(pace.runs_out_at)})`
-        : `runs out ${utc(pace.runs_out_at)} (${relative(pace.runs_out_at)})`)
-      : "last-to-reset unknown";
-    // The routing status reads the same verdict: running out before the reset is bad at any headroom.
-    return text(`${head} · ${tail}`, pace.lasts_to_reset === false ? "bad" : pace.state === "deficit" ? "warn" : "ok");
+    if (!weekly && pace.lasts_to_reset === false) {
+      return formatHeadroomCell({status: "runs_out", cls: "warn", leftoverPct: 0, resetsInS: null}, pace, now);
+    }
+    return formatHeadroomCell(classifyHeadroom(weekly, pace, now), pace, now);
+  }
+
+  function headroomCell(row, staleAfter, now = Date.now()) {
+    return formatHeadroomCell(poolHeadroomStatus(row, staleAfter, now), row?.pace, now);
+  }
+
+  function taskAccountPool(task) {
+    if (!task || typeof task !== "object") return null;
+    if (task.claude_account) {
+      return Object.hasOwn(CLAUDE_ACCOUNTS, task.claude_account) ? CLAUDE_ACCOUNTS[task.claude_account] : "Claude, other account";
+    }
+    if (task.codex_account) {
+      return Object.hasOwn(CODEX_ACCOUNTS, task.codex_account) ? CODEX_ACCOUNTS[task.codex_account] : "Codex, other account";
+    }
+    if (task.agent === "agy") {
+      const model = String(task.observed_model || task.model || "").toLowerCase();
+      if (model.startsWith("gemini")) return "AGY Gemini";
+      if (model.startsWith("claude") || model.startsWith("gpt")) return "AGY Claude/GPT";
+      return "AGY";
+    }
+    if (task.agent === "cursor") return "Grok+Cursor";
+    if (task.agent === "opencode") return "OpenCode";
+    return null;
   }
 
   function readingCell(reading, staleAfter) {
@@ -272,29 +375,39 @@
       .flatMap(provider => Array.isArray(provider.accounts) ? provider.accounts : []).filter(row => !row.plan?.ended);
   }
 
-  function summarizeSubscriptions(subs, logins) {
+  function summarizeSubscriptions(subs, logins, now = Date.now()) {
     const accounts = liveAccounts(subs);
-    let runsOut = 0, unknownCount = 0, deficitCount = 0, healthyCount = 0;
+    let redCount = 0, amberCount = 0, greenCount = 0, runsOut = 0, unknownCount = 0;
     const staleAfter = subs?.stale_after_s;
     for (const row of accounts) {
-      const state = readingState(row.reading?.status, row.reading?.age_s, staleAfter);
-      const pace = row.pace;
-      const answered = state === "fresh" && pace && pace.status === "ok" && typeof pace.lasts_to_reset === "boolean";
-      if (!answered) { unknownCount += 1; continue; }
-      if (pace.lasts_to_reset === false) runsOut += 1;
-      else if (pace.state === "deficit") deficitCount += 1;
-      else healthyCount += 1;
+      const headroom = poolHeadroomStatus(row, staleAfter, now);
+      if (headroom.status === "red") redCount += 1;
+      else if (headroom.status === "amber") amberCount += 1;
+      else if (headroom.status === "green") greenCount += 1;
+      else if (headroom.status === "runs_out") runsOut += 1;
+      else unknownCount += 1;
     }
     const signedOut = (Array.isArray(logins?.accounts) ? logins.accounts : []).filter(row => row.logged_in === false).length;
-    return {total: accounts.length, runsOut, unknownCount, deficitCount, healthyCount, signedOut};
+    return {total: accounts.length, redCount, amberCount, greenCount, runsOut, unknownCount, signedOut};
   }
 
-  function subscriptionChips(subs, logins, href = "/subscriptions") {
+  function subscriptionChips(subs, logins, href = "/subscriptions", now = Date.now()) {
     if (!subs) return [];
-    const {runsOut, unknownCount, signedOut} = summarizeSubscriptions(subs, logins);
-    const noun = runsOut === 1 ? "account runs out before reset" : "accounts run out before reset";
-    const out = [chip(href, runsOut, noun + (unknownCount ? `, ${unknownCount} unknown` : ""),
-      runsOut ? "bad" : unknownCount ? "warn" : "")];
+    const {redCount, amberCount, runsOut, unknownCount, signedOut} = summarizeSubscriptions(subs, logins, now);
+    const out = [];
+    const unspent = redCount + amberCount;
+    const noun = unspent === 1 ? "pool unspent headroom" : "pools unspent headroom";
+    const extras = [];
+    if (redCount && amberCount) extras.push(`${redCount} ≤ ${HEADROOM_URGENT_DAYS}d`);
+    else if (redCount) extras.push(`≤ ${HEADROOM_URGENT_DAYS}d to reset`);
+    if (unknownCount) extras.push(`${unknownCount} unknown`);
+    const suffix = extras.length ? ` (${extras.join(", ")})` : "";
+    const cls = redCount ? "bad" : (amberCount || unknownCount) ? "warn" : "";
+    out.push(chip(href, unspent, noun + suffix, cls));
+    if (runsOut) {
+      const roNoun = runsOut === 1 ? "account runs out before reset" : "accounts run out before reset";
+      out.push(chip(href, runsOut, roNoun, "warn"));
+    }
     if (signedOut) out.push(chip(href, signedOut, "signed out", "bad"));
     return out;
   }
@@ -700,6 +813,9 @@
     REFRESH_MS,
     OPTIONAL_WAIT_MS,
     RETRY_LIMIT,
+    HEADROOM_MATERIAL_PCT,
+    HEADROOM_URGENT_DAYS,
+    HEADROOM_URGENT_S,
     FRESHNESS_LABELS,
     DEFAULT_OPTIONAL,
     escapeHtml,
@@ -728,7 +844,13 @@
     freshnessCell,
     pp,
     windowLeft,
+    projectedLeftoverPct,
+    resetsInSeconds,
+    classifyHeadroom,
+    poolHeadroomStatus,
     paceCell,
+    headroomCell,
+    taskAccountPool,
     readingCell,
     signInCell,
     liveAccounts,
