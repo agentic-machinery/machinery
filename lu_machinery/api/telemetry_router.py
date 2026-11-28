@@ -27,7 +27,7 @@ from lu_machinery.telemetry import query as telemetry_query
 
 from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .project_state_router import BodyTooLargeError, read_json_body_bounded
-from .repository_authority import RepositoryAuthorityError, _release_identity
+from .repository_authority import _release_identity
 from .runtime_router import local_body_read_access_refusal, local_body_read_refusal_response
 
 router = APIRouter(prefix="/api/telemetry", tags=["telemetry"])
@@ -282,7 +282,7 @@ def live_revision(ctx: MonitorContext) -> str | None:
         return cached[1]
     try:
         sha = _release_identity(root.resolve(strict=True)).get("commit_sha")
-    except (OSError, RepositoryAuthorityError):
+    except (OSError, RuntimeError):  # RepositoryAuthorityError, and a 3.12 symlink loop, are RuntimeErrors
         sha = None
     _revision_cache[key] = (now, sha if isinstance(sha, str) else None)
     return _revision_cache[key][1]
