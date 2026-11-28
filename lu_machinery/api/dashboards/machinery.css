@@ -274,6 +274,19 @@ summary { cursor: pointer; }
 .bar > span { display: block; height: 100%; border-radius: 4px; }
 a { color: var(--link); }
 
+.headroom-pill {
+  display: inline-block;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  padding: 0 6px;
+  margin-right: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  line-height: 1.45;
+  vertical-align: baseline;
+}
+
 table.subs { border-collapse: separate; border-spacing: 0; }
 table.subs td { min-width: 4.5em; }
 table.subs th[colspan] { padding-top: 8px; color: var(--fg); }

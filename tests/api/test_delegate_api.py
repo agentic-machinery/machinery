@@ -1167,3 +1167,57 @@ def test_repository_authority_and_issues_router_refuse_non_ascii():
         repository_authority._repository_slug("https://github.com/learn-u\u212arainian/machinery.git")
     assert issues_router._SUPERSEDED_RE.findall("superseded by #42 superseded by #\u0664\u0662 superseded by #4\u0662") == ["42"]
     assert issues_router._MERGED_IN_RE.findall("merged in PR #42 merged in PR #\u0664\u0662 merged in PR #4\u0662") == ["42"]
+
+
+def test_delegate_active_projects_registered_repo_name_only(tmp_path, monkeypatch):
+    """Defect class: /api/delegate/active drops registered repo names or leaks unregistered private repo strings."""
+    tasks_dir = tmp_path / "tasks"
+    _pin_tasks_dir(monkeypatch, tasks_dir)
+    now = datetime.now(UTC)
+    _write_task(
+        tasks_dir / "pub-machinery.json",
+        _task_payload("pub-machinery", status="running", pid=301, started_at=_iso(now),
+                      repository="agentic-machinery/machinery"),
+    )
+    _write_task(
+        tasks_dir / "alt-machinery.json",
+        _task_payload("alt-machinery", status="running", pid=302, started_at=_iso(now - timedelta(seconds=1)),
+                      repository="learn-ukrainian/machinery"),
+    )
+    _write_task(
+        tasks_dir / "reg-infra.json",
+        _task_payload("reg-infra", status="running", pid=303, started_at=_iso(now - timedelta(seconds=2)),
+                      repository="agentic-machinery/machinery-infra"),
+    )
+    _write_task(
+        tasks_dir / "unreg-private.json",
+        _task_payload("unreg-private", status="running", pid=304, started_at=_iso(now - timedelta(seconds=3)),
+                      repository="secret-org/secret-private-infra"),
+    )
+    _write_task(
+        tasks_dir / "no-repo.json",
+        _task_payload("no-repo", status="running", pid=305, started_at=_iso(now - timedelta(seconds=4))),
+    )
+    monkeypatch.setattr(delegate_router.os, "kill", lambda pid, sig: None)
+
+    active_resp = _active_get()
+    assert active_resp.status_code == 200
+    body = active_resp.json()
+    by_id = {row["task_id"]: row["repo"] for row in body["tasks"]}
+    assert by_id == {
+        "pub-machinery": "machinery",
+        "alt-machinery": "machinery",
+        "reg-infra": "machinery-infra",
+        "unreg-private": None,
+        "no-repo": None,
+    }
+    blob = json.dumps(body)
+    assert "secret-org" not in blob
+    assert "secret-private-infra" not in blob
+    assert "repository" not in blob
+    assert "repository_id" not in blob
+
+    # Legacy list_delegate_tasks keeps its summary shape without repo attribution.
+    legacy = delegate_router.list_delegate_tasks(status="running", limit=50)
+    _assert_legacy_summary_shape(legacy["tasks"])
+    assert all("repo" not in row for row in legacy["tasks"])

@@ -381,6 +381,7 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
             "/api/ops/v1/alerts",
             "/api/runtime/subscriptions",
             "/api/runtime/logins",
+            "/api/delegate/active",
             "/api/git/pull-requests",
         },
         "subscriptions.html": {
@@ -463,7 +464,9 @@ const signedIn = {state: 'ok', accounts: [{account: 'Claude a', logged_in: true}
 const capUnknown = overview.renderCapacitySummary(unknownForecastSubs, signedIn);
 assert.match(capUnknown, /Claude a/);
 assert.match(capUnknown, /1<\/b> unknown \/ stale/);
-assert.doesNotMatch(capUnknown, /All 1 active subscriptions are on pace/);
+assert.match(capUnknown, /<td[^>]*data-label="Headroom"[^>]*class="muted"[^>]*>unknown<\/td>/);
+assert.doesNotMatch(capUnknown, /GREEN<\/span>/);
+assert.doesNotMatch(capUnknown, /<\/b> on pace to spend/);
 
 const knownForecastSubs = {
   ...unknownForecastSubs,
@@ -471,12 +474,14 @@ const knownForecastSubs = {
     provider: 'claude',
     accounts: [{
       ...unknownForecastSubs.providers[0].accounts[0],
-      pace: {status: 'ok', state: 'on_pace', lasts_to_reset: true},
+      weekly: {status: 'ok', used_pct: 64, left_pct: 36, resets_at: '2030-01-05T00:00:00Z', resets_in_s: 2 * 86400},
+      pace: {status: 'ok', state: 'on_pace', expected_used_pct: 66, lasts_to_reset: true},
     }],
   }],
 };
 const capHealthy = overview.renderCapacitySummary(knownForecastSubs, signedIn);
-assert.match(capHealthy, /All 1 active subscriptions are on pace with fresh readings\./);
+assert.match(capHealthy, /1<\/b> on pace to spend/);
+assert.match(capHealthy, /GREEN<\/span>on pace to spend/);
 
 const unreadableRepoPrs = {
   status: 'ok',
@@ -828,7 +833,8 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PRs observed Â
     raceLatest.prsStatus = initState.status;
     const initHtml = new Function('Machinery', extractScript('index.html', '\nrunner.start();') + '\nreturn renderQueueSummary;')(M)(boundaryReading.data, initState.status);
     assert.match(initHtml, /No PRs currently in the merge queue/);
-    overviewClock.PANELS[2].onTick(racePrsPanel, raceLatest, () => {}, Date.now());
+    const overviewPrsPanel = overviewClock.PANELS.find(p => p.id === 'prs');
+    overviewPrsPanel.onTick(racePrsPanel, raceLatest, () => {}, Date.now());
     assert.equal(raceLatest.prsStatus, 'expired');
     assert.match(document.getElementById('prs-content').innerHTML, /PR snapshot is expired \(cached\)/);
     Date.now = origNowFn;
@@ -837,8 +843,8 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PRs observed Â
     customAgeS = 30; customOffsetS = 0; queuedInResponse = false; customPartial = false;
     await overviewClock.runner.refreshAll();
     assert.match(document.getElementById('prs-content').innerHTML, /No PRs currently in the merge queue/);
-    overviewClock.PANELS[2].onTick(
-      overviewClock.PANELS[2],
+    overviewPrsPanel.onTick(
+      overviewPrsPanel,
       overviewClock.runner.latest,
       () => {
         const status = overviewClock.runner.latest.prsStatus;
