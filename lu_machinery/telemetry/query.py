@@ -566,6 +566,7 @@ def _parser() -> argparse.ArgumentParser:
             "  .venv/bin/python -m lu_machinery.telemetry.query deploy-check --deployed-at 2026-11-28T20:00:00+00:00 "
             "--live-revision <40-hex sha>\n"
             "  .venv/bin/python -m lu_machinery.telemetry.query capacity --task-id cto-1234-fix-opus\n"
+            "Global options (--scope, --batch-state, --junit-root) go before the subcommand.\n"
             "Scope: 'public' (default) reads only confirmed-public events; 'all' also reads the private scope and "
             "is for callers that already hold read access to the state root. Never paste private results into a "
             "public repository.\n"

@@ -24,6 +24,7 @@ stderr, paths or parameterized test ids. Never paste a `--scope all` answer into
 ## Recipes
 
 Run the CLI from a machinery checkout with the project interpreter; `--batch-state <dir>` reads another store.
+The global options (`--scope`, `--batch-state`, `--junit-root`) go before the subcommand.
 
 | Question | CLI | Monitor route |
 | --- | --- | --- |
@@ -38,7 +39,10 @@ How to read the answers:
 
 - **trace**: `stages` holds the latest outcome per stage (`admission`, `run`, `review`, `ci`, `merge_group`);
   `failed_stage` is the earliest stage whose latest outcome is `failed` (fix that one first); `unknown_stages`
-  lists stages without exact evidence. CI counts as `ok` or `failed` only with an exact attempt binding. A refused
+  lists stages without exact evidence. A stage's earlier outcomes stay in `timeline`; a later outcome of the same
+  stage supersedes them (a failed attempt followed by a `done` retry reads `run: ok`). CI counts as `ok` or `failed`
+  only with an exact attempt binding; `tested_sha` differs from `pr_head_sha` because a pull-request run tests
+  GitHub's merge commit. A refused
   dispatch whose worktree never existed settles under a new refusal id; query that id.
 - **triggers**: per reviewed head, `observed_trigger` (an exactly bound CI attempt, or a merge group blaming this
   PR, failed), `exact_pass`, or `missing_coverage` (no exact CI evidence at that head: missing, ambiguous, stale or
