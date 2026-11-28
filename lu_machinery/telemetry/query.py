@@ -26,7 +26,7 @@ import stat
 import sys
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -118,7 +118,8 @@ class _Read:
     """The validated events one caller may see, with provenance and denominators.
 
     Nothing is read until a query first needs the events, so every query validates its own arguments before any
-    file is touched. ``gate`` bounds concurrent loads: it yields False when no slot is free (``Busy``).
+    file is touched. ``gate`` bounds concurrent queries: it yields False when no slot is free (``Busy``); a slot it
+    grants stays held until :meth:`close`, through the query's processing and any JUnit parsing.
     """
 
     def __init__(self, batch_state: Path, caller: Caller, *, repos: Mapping[str, Any] | None,
@@ -126,7 +127,12 @@ class _Read:
         self.caller = caller
         self._source = (batch_state, repos, limits, today, gate)
         self._events: list[dict[str, Any]] | None = None
+        self._held = ExitStack()  # the gate's slot, held from the first load until close()
         self.counters: dict[str, Any] = {}
+
+    def close(self) -> None:
+        """Release the gate's slot (if a load took one). The caller closes once the query has answered."""
+        self._held.close()
 
     @property
     def events(self) -> list[dict[str, Any]]:
@@ -137,16 +143,15 @@ class _Read:
     def _load(self) -> list[dict[str, Any]]:
         batch_state, repos, limits, today, gate = self._source
         found: list[dict[str, Any]] = []
-        with gate() as admitted:
-            if not admitted:
-                raise Busy("another telemetry scan is running")
-            for scope in self.caller.scopes:
-                try:
-                    found.extend(reader.events(batch_state, scope, limits=limits, today=today, repos=repos,
-                                               trusted=self.caller is TRUSTED_CALLER))
-                except OSError as exc:
-                    raise Unavailable(f"telemetry scope {scope} is unreadable") from exc
-                self.counters[scope] = reader.scope_counters(batch_state, scope)
+        if not self._held.enter_context(gate()):
+            raise Busy("another telemetry scan is running")
+        for scope in self.caller.scopes:
+            try:
+                found.extend(reader.events(batch_state, scope, limits=limits, today=today, repos=repos,
+                                           trusted=self.caller is TRUSTED_CALLER))
+            except OSError as exc:
+                raise Unavailable(f"telemetry scope {scope} is unreadable") from exc
+            self.counters[scope] = reader.scope_counters(batch_state, scope)
         events = _dedupe(found)
         events.sort(key=_event_time)
         return events
@@ -196,10 +201,16 @@ def _key(event: Mapping[str, Any]) -> tuple[Any, ...]:
 
 
 def _dedupe(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The last event per identity wins (the store and the CI joins re-emit on every update)."""
+    """The last event per identity wins (the store and the CI joins re-emit on every update), except that a CI or
+    merge-group refresh without an exact binding never replaces an exact record of the same attempt."""
     latest: dict[tuple[Any, ...], dict[str, Any]] = {}
     for event in sorted(events, key=_event_time):
-        latest[_key(event)] = event
+        key = _key(event)
+        kept = latest.get(key)
+        if (kept is not None and event["event_type"] in {emit.CI_EVENT, emit.MERGE_GROUP_EVENT}
+                and kept.get("ci_binding") == "exact" and event.get("ci_binding") != "exact"):
+            continue
+        latest[key] = event
     return list(latest.values())
 
 
@@ -281,6 +292,8 @@ def _caller_time(value: object, name: str) -> datetime:
 
 
 def _window(since: str | None, hours: int | None, settings: QuerySettings) -> tuple[datetime, datetime]:
+    if since is not None and hours is not None:
+        raise QueryError("give since or hours, not both")
     until = _now()
     if since is not None:
         start = _caller_time(since, "since")
@@ -484,7 +497,8 @@ def tests(read: _Read, repo: str, run_id: int, *, run_attempt: int | None = None
     if files is not None:
         try:
             results = parse_junit(files)
-        except (ValueError, OSError, SyntaxError) as exc:  # ElementTree.ParseError is a SyntaxError
+        # ParseError is a SyntaxError; an XML declaration naming an unknown encoding raises LookupError.
+        except (ValueError, OSError, SyntaxError, LookupError) as exc:
             raise Unavailable("the attempt's JUnit evidence is unreadable") from exc
         for item in results:
             counts[item.outcome] += 1
@@ -582,6 +596,8 @@ def capacity(read: _Read, *, task_id: str | None = None, since: str | None = Non
     """Admission outcomes: a recorded constraint (typed ``never_started_reason``), ``admitted``, or ``unknown``
     (the reason was present but unreadable). With no settlement in the window the counts are null, never 0."""
     if task_id is not None:
+        if since is not None or hours is not None:
+            raise QueryError("give task_id or a window (since or hours), not both")
         task_id = _task_id(task_id)
         mine = [event for event in read.events
                 if event["event_type"] == emit.SETTLEMENT_EVENT and event["task_id"] == task_id]
@@ -682,6 +698,13 @@ def _default_batch_state() -> Path:
 def run(args: argparse.Namespace) -> dict[str, Any]:
     batch_state = args.batch_state or _default_batch_state()
     read = open_read(batch_state, TRUSTED_CALLER if args.scope == "all" else PUBLIC_CALLER)
+    try:
+        return _run(read, args, batch_state)
+    finally:
+        read.close()
+
+
+def _run(read: _Read, args: argparse.Namespace, batch_state: Path) -> dict[str, Any]:
     if args.query == "trace":
         return trace(read, args.task_id)
     if args.query == "errors":

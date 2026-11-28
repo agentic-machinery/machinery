@@ -295,3 +295,82 @@ def test_unreadable_junit_directory_is_unavailable(batch_state: Path) -> None:
                         junit=query.junit_root(batch_state))
     finally:
         directory.chmod(0o700)
+
+
+def test_an_unbound_refresh_never_replaces_exact_attempt_evidence(batch_state: Path) -> None:
+    """Defect class: a later same-key refresh without bound jobs (PR poll or merge-group lookup failure) erases the
+    exact conclusion of that attempt."""
+    at = NOW - timedelta(minutes=8)
+    head = fixtures.SHA["group"]
+    fixtures._ci(batch_state, at, repo="priv", pr=140, head=head, run_id=9400)
+    run = fixtures._run(9400, 1, head, "failure")[0]
+    unbound = emit_mod.ci_result_event(repo="priv", visibility="private", pr=140, pr_head_sha=head, runs=[run],
+                                       tested_sha=None, jobs=None, jobs_attempt=None, owners=[],
+                                       now=at + timedelta(minutes=1), repos=REPOS)
+    assert unbound["ci_binding"] == "ambiguous"
+    fixtures._append(batch_state, unbound, at + timedelta(minutes=1))
+    group_run, group_jobs = fixtures._run(9500, 1, "f" * 40, "failure")
+    for offset, jobs in ((2, group_jobs), (3, None)):  # the second lookup of the attempt's jobs failed
+        when = at + timedelta(minutes=offset)
+        fixtures._append(batch_state, emit_mod.merge_group_event(
+            repo="priv", visibility="private", run=group_run, jobs=jobs, jobs_attempt=1 if jobs else None,
+            receipt=None, now=when, repos=REPOS), when)
+    read = query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS)
+    for run_id in (9400, 9500):
+        result = query.tests(read, "priv", run_id, junit=query.junit_root(batch_state))["result"]
+        assert (result["ci_binding"], result["conclusion"], result["evidence"]) == ("exact", "failure",
+                                                                                    "missing_junit")
+
+
+@pytest.mark.parametrize("argv", [
+    ["errors", "--since", NOW.isoformat(), "--hours", "10000"],
+    ["capacity", "--since", NOW.isoformat(), "--hours", "10000"],
+    ["capacity", "--task-id", "heldout-capacity-1", "--hours", "10000"],
+    ["capacity", "--task-id", "heldout-capacity-1", "--since", "yesterday"],
+])
+def test_mixed_or_unused_selectors_are_invalid(batch_state: Path, argv: list[str]) -> None:
+    """Defect class: a supplied selector is ignored instead of refused (an out-of-range value slips through)."""
+    assert query.main(["--batch-state", str(batch_state), "--scope", "all", *argv]) == 2
+
+
+def test_junit_with_an_unknown_encoding_is_unavailable(batch_state: Path) -> None:
+    """Defect class: a staged JUnit declaring an unknown encoding escapes as an unhandled LookupError."""
+    fixtures._ci(batch_state, NOW - timedelta(minutes=3), repo="priv", pr=150, head=fixtures.SHA["group"], run_id=9600)
+    directory = query.junit_root(batch_state) / "priv" / "9600" / "1"
+    directory.mkdir(parents=True)
+    (directory / "shard.xml").write_bytes(b'<?xml version="1.0" encoding="no-such-codec"?><testsuites/>')
+    with pytest.raises(query.Unavailable):
+        query.tests(query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS), "priv", 9600,
+                    junit=query.junit_root(batch_state))
+
+
+def test_extreme_integer_in_a_line_is_skipped_not_raised(batch_state: Path) -> None:
+    """Defect class: one planted line with a huge integer overflows validation and breaks every public query."""
+    line = json.dumps({**emit_mod.settlement_event({"task_id": "huge", "run_nonce": "n", "status": "done",
+                                                    "repo": "pub"}, now=NOW, repos=REPOS)})
+    line = line.replace('"duration_s": null', '"duration_s": 1' + "0" * 400)
+    segment = emit_mod.events_root(batch_state) / "public" / f"{NOW:%Y-%m-%d}.jsonl"
+    with segment.open("a", encoding="ascii") as stream:
+        stream.write(line + "\n")
+    with pytest.raises(query.NotFound):
+        query.trace(_public(batch_state), "huge")
+    assert query.errors(_public(batch_state), hours=24)["denominators"]["events_read"] > 0
+
+
+def test_the_gate_slot_is_held_until_the_query_is_closed(batch_state: Path) -> None:
+    """Defect class: the concurrency slot is released before the query's processing and JUnit parsing finish."""
+    held: list[str] = []
+
+    @contextmanager
+    def gate():
+        held.append("enter")
+        try:
+            yield True
+        finally:
+            held.append("exit")
+
+    read = query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS, gate=gate)
+    query.tests(read, "priv", 9001, junit=query.junit_root(batch_state))
+    assert held == ["enter"]  # still held after the answer was built: the caller decides when it is done
+    read.close()
+    assert held == ["enter", "exit"]

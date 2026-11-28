@@ -130,3 +130,22 @@ def test_build_info_series_names_the_live_revision_or_is_absent(tmp_path: Path, 
     assert ("lu_build_info", (("revision", fixtures.LIVE_REVISION),)) in names
     monkeypatch.setattr("lu_machinery.api.main.telemetry_live_revision", lambda _ctx: None)
     assert all(family.name != "lu_build_info" for family in collector.collect())
+
+
+def test_full_slots_answer_busy_and_malformed_requests_take_none(app: FastAPI) -> None:
+    """Defect class: scans beyond the bound queue up, a malformed request needs a slot, or a slot leaks."""
+    taken = [telemetry_router._query_slots.acquire(blocking=False) for _ in range(telemetry_router.QUERY_CONCURRENCY)]
+    assert all(taken)
+    try:
+        with _client(app) as client:
+            busy = client.get("/api/telemetry/v1/errors?hours=1")
+            malformed = client.get("/api/telemetry/v1/errors?hours=1&since=2026-11-28T00:00:00%2B00:00")
+    finally:
+        for _ in taken:
+            telemetry_router._query_slots.release()
+    assert busy.status_code == 503 and busy.json() == {"detail": "telemetry_busy"}
+    assert busy.headers["retry-after"] == "1"
+    assert malformed.status_code == 422
+    with _client(app) as client:
+        for _ in range(telemetry_router.QUERY_CONCURRENCY + 1):  # every slot came back
+            assert client.get("/api/telemetry/v1/errors?hours=1").status_code == 200
