@@ -247,11 +247,16 @@ def _landed_sizes(checkout: Path, prs: list[_MergedPR], env: Mapping[str, str]) 
 
 def scan_landing(primary_root: Path, since: datetime, *,
                  delivery_numbers: Mapping[tuple[str, str], str] | None = None,
-                 reviewed_prs: set[tuple[str, str]] | None = None) -> Landing:
-    """Read local origin/main once per repository. Measure only the landed PRs with published reviews."""
+                 reviewed_prs: set[tuple[str, str]] | None = None, public_only: bool = False) -> Landing:
+    """Read local origin/main once per repository. Measure only the landed PRs with published reviews.
+
+    ``public_only`` reads public repositories only, so no private repository's trailers, merges or readability
+    reach the public-scope snapshot.
+    """
     landing = Landing()
     try:
-        repos = list(load_fleet_repos().values())
+        repos = [repo for repo in load_fleet_repos().values()
+                 if not public_only or repo.authorized_visibility == "public"]
     except FleetRepoError:
         landing.repositories["registry_unavailable"] += 1
         return landing
@@ -2037,7 +2042,7 @@ def collect(batch_state_dir: Path, primary_root: Path, now: datetime | None = No
     The catalogs are read afresh for each collection: no reading of an earlier one, failed or valid, is reused.
     ``public_only`` keeps only confirmed-public rows (written with ``visibility`` "public" and still public under
     ``telemetry.emit.record_visibility``; a row written before that field existed is left out) and merges of public
-    repositories: the scope the shared, unauthenticated ``/metrics`` may show.
+    repositories (only public checkouts are scanned): the scope the shared, unauthenticated ``/metrics`` may show.
     """
     refresh_readings()
     for reading in (_catalog_models, _known_models, _model_runtime_levels):
@@ -2066,7 +2071,7 @@ def collect(batch_state_dir: Path, primary_root: Path, now: datetime | None = No
                             for row in rows if row.role == "write" and (delivery := row.raw.get("landing"))}
         first_start = min((row.started for row in rows if row.started is not None), default=first)
         landing = scan_landing(primary_root, min(first, first_start) - _REWORK_WINDOW, delivery_numbers=delivery_numbers,
-                               reviewed_prs={pr["key"] for pr in all_record_prs})
+                               reviewed_prs={pr["key"] for pr in all_record_prs}, public_only=public_only)
         for row in rows:
             row.trailer = row.task_id in landing.task_ids
     for pr in all_record_prs:
