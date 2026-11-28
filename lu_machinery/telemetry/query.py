@@ -1,0 +1,649 @@
+"""Caller-scoped telemetry queries over the ``telemetry-event.v2`` log (TRACETEL-1128 plan Slice 4).
+
+One reader for the Monitor routes under ``/api/telemetry/v1`` and for the agent CLI
+(``.venv/bin/python -m lu_machinery.telemetry.query``). Six queries answer the workflow questions of the plan of
+record: ``trace`` (one task's timeline from dispatch through review, CI and the merge group, with the failed stage),
+``errors`` (failures in a window), ``triggers`` (per reviewed head: an observed CI trigger, a clean exact run, or
+missing coverage), ``tests`` (the exact failing tests of one CI attempt), ``deploy-check`` (the live service
+revision and a regression check against a comparable baseline) and ``capacity`` (recorded admission constraints
+versus unknown).
+
+Caller scope is decided by the caller of this module, never by a request parameter: :data:`PUBLIC_CALLER` reads
+only ``events/public/`` (re-classified against the fleet registry, so private, unclassified and legacy v1 records
+never contribute) and :data:`TRUSTED_CALLER` also reads ``events/private/``. A lookup that matches nothing the
+caller may see raises :class:`NotFound` whether the identifier is unknown or private, so a public answer never
+depends on private data. Results carry typed codes and bounded fields only: no error text, stderr, paths or
+parameterized test ids. ``None`` in a result means unknown, never zero.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import stat
+import sys
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from lu_machinery.telemetry import emit, reader
+
+QUERY_SCHEMA = "telemetry-query.v1"
+
+
+@dataclass(frozen=True)
+class Caller:
+    """Which scopes a caller may read. Built only by trusted code (the route's transport check, or the CLI)."""
+
+    name: str
+    scopes: tuple[str, ...]
+
+
+PUBLIC_CALLER = Caller("public", (emit.PUBLIC,))
+TRUSTED_CALLER = Caller("trusted", emit.SCOPES)
+
+
+@dataclass(frozen=True)
+class QuerySettings:
+    """Bounds of one query. Production uses the defaults; tests and operators pass their own."""
+
+    default_window_hours: int = 24
+    max_window_hours: int = 14 * 24
+    max_items: int = 200  # timeline entries, failures and per-head rows returned
+    deploy_min_samples: int = 5  # settlements each window needs before a regression verdict
+    junit_max_files: int = 64
+    junit_max_file_bytes: int = 8 * 1024 * 1024
+
+
+DEFAULT_SETTINGS = QuerySettings()
+
+
+class NotFound(LookupError):
+    """Nothing the caller may see matches: an unknown, private or unclassified identifier look the same."""
+
+
+class QueryError(ValueError):
+    """The query's own arguments are malformed (independent of any stored data)."""
+
+
+class Unavailable(RuntimeError):
+    """A scope the caller may read cannot be read safely (for example a symlinked telemetry directory)."""
+
+
+_FAILED_CI = frozenset({"failure", "timed_out", "startup_failure", "cancelled", "action_required", "stale"})
+_PIPELINE = ("admission", "run", "review", "ci", "merge_group")
+_REPO_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_PARAMS = re.compile(r"\[[^\]]*\]\Z")
+
+
+def _now() -> datetime:
+    return emit._utcnow()
+
+
+def _iso(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat(timespec="seconds")
+
+
+def _parse_ts(value: str) -> datetime:
+    return datetime.fromisoformat(value).astimezone(UTC)
+
+
+class _Read:
+    """The validated events one caller may see, read once per query, with provenance and denominators."""
+
+    def __init__(self, batch_state: Path, caller: Caller, *, repos: Mapping[str, Any] | None,
+                 limits: emit.EventLogLimits | None, today: datetime | None) -> None:
+        self.caller = caller
+        self.events: list[dict[str, Any]] = []
+        self.counters: dict[str, Any] = {}
+        for scope in caller.scopes:
+            try:
+                self.events.extend(reader.events(batch_state, scope, limits=limits, today=today, repos=repos,
+                                                 trusted=caller is TRUSTED_CALLER))
+            except OSError as exc:
+                raise Unavailable(f"telemetry scope {scope} is unreadable") from exc
+            self.counters[scope] = reader.scope_counters(batch_state, scope)
+        self.events = _dedupe(self.events)
+        self.events.sort(key=lambda event: event["ts"])
+
+    def envelope(self, query: str, result: dict[str, Any], *, window: tuple[datetime, datetime] | None = None,
+                 considered: int | None = None) -> dict[str, Any]:
+        last = self.events[-1]["ts"] if self.events else None
+        dropped: dict[str, Any] = {}
+        complete = True
+        for scope, counters in self.counters.items():
+            if counters is None:
+                dropped[scope] = None
+                complete = False
+            else:
+                lost = {reason: count for reason, count in counters["dropped"].items() if count}
+                dropped[scope] = {"dropped": lost, "emit_errors": counters["emit_errors"]}
+                complete = complete and not lost and not counters["emit_errors"]
+        return {
+            "schema": QUERY_SCHEMA,
+            "query": query,
+            "caller_scope": self.caller.name,
+            "scopes": list(self.caller.scopes),
+            "generated_at": _iso(_now()),
+            "window": None if window is None else {"since": _iso(window[0]), "until": _iso(window[1])},
+            "freshness": {"events_last_ts": last},
+            "denominators": {"events_read": len(self.events), "events_considered": considered,
+                             "log_loss": dropped, "log_complete": complete},
+            "provenance": {"source": [f"{emit.EVENT_SCHEMA_V2}:{scope}" for scope in self.caller.scopes]},
+            "result": result,
+        }
+
+    def in_window(self, window: tuple[datetime, datetime]) -> list[dict[str, Any]]:
+        since, until = window
+        return [event for event in self.events if since <= _parse_ts(event["ts"]) <= until]
+
+
+def _key(event: Mapping[str, Any]) -> tuple[Any, ...]:
+    kind = event["event_type"]
+    if kind == emit.SETTLEMENT_EVENT:
+        return (kind, event["task_id"], event["run_nonce"])
+    if kind == emit.REVIEW_EVENT:
+        return (kind, event["task_id"], event["run_nonce"], event["reviewed_sha"], event["review_round"])
+    if kind == emit.CI_EVENT:
+        return (kind, event["repo"], event["pr"], event["pr_head_sha"], event.get("run_id"), event.get("run_attempt"))
+    return (kind, event["repo"], event.get("tested_sha"), event.get("run_id"), event.get("run_attempt"))
+
+
+def _dedupe(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The last event per identity wins (the store and the CI joins re-emit on every update)."""
+    latest: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for event in sorted(events, key=lambda item: item["ts"]):
+        latest[_key(event)] = event
+    return list(latest.values())
+
+
+def _stage(event: Mapping[str, Any]) -> str:
+    kind = event["event_type"]
+    if kind == emit.SETTLEMENT_EVENT:
+        return "admission" if event.get("never_started_reason") or _reason_unknown(event) else "run"
+    return {emit.REVIEW_EVENT: "review", emit.CI_EVENT: "ci", emit.MERGE_GROUP_EVENT: "merge_group"}[kind]
+
+
+def _reason_unknown(event: Mapping[str, Any]) -> bool:
+    return "never_started_reason" in (event.get("invalid_fields") or ())
+
+
+def _outcome(event: Mapping[str, Any]) -> str:
+    """``ok``, ``failed``, ``pending`` or ``unknown`` for one event; CI needs an exact binding to be ok or failed."""
+    kind = event["event_type"]
+    if kind == emit.SETTLEMENT_EVENT:
+        return "ok" if event["status"] == "done" else "failed"
+    if kind == emit.REVIEW_EVENT:
+        return "ok" if event["verdict"] == "APPROVED" else "failed"
+    conclusion = event.get("conclusion")
+    if conclusion == "pending":
+        return "pending"
+    if conclusion == "cancelled":
+        return "failed"
+    if event.get("ci_binding") != "exact":
+        return "unknown"
+    if conclusion == "success":
+        return "ok"
+    return "failed" if conclusion in _FAILED_CI else "unknown"
+
+
+_ENTRY_FIELDS = ("status", "never_started_reason", "agent", "model", "repo", "pr", "pinned_head", "reviewed_sha",
+                 "review_round", "verdict", "pr_head_sha", "tested_sha", "run_id", "run_attempt", "ci_binding",
+                 "conclusion", "failed_jobs", "attribution", "blamed_pr", "receipt_state", "trace_id", "span_id")
+
+
+def _entry(event: Mapping[str, Any]) -> dict[str, Any]:
+    entry = {"ts": event["ts"], "stage": _stage(event), "event_type": event["event_type"],
+             "outcome": _outcome(event), "visibility": event["visibility"]}
+    if "task_id" in event:
+        entry["task_id"] = event["task_id"]
+        entry["run_nonce"] = event["run_nonce"]
+    entry.update({name: event[name] for name in _ENTRY_FIELDS if event.get(name) is not None})
+    return entry
+
+
+def _stage_summary(entries: Sequence[Mapping[str, Any]]) -> tuple[dict[str, str], str | None, list[str]]:
+    latest: dict[str, str] = {}
+    for entry in entries:  # oldest first: the last outcome of a stage stands
+        latest[entry["stage"]] = entry["outcome"]
+    failed = next((stage for stage in _PIPELINE if latest.get(stage) == "failed"), None)
+    unknown = [stage for stage in _PIPELINE if latest.get(stage) == "unknown"]
+    return {stage: latest[stage] for stage in _PIPELINE if stage in latest}, failed, unknown
+
+
+def _task_id(value: object) -> str:
+    if not isinstance(value, str) or not emit._TASK_ID.match(value):
+        raise QueryError("task_id is malformed")
+    return value
+
+
+def _window(since: str | None, hours: int | None, settings: QuerySettings) -> tuple[datetime, datetime]:
+    until = _now()
+    if since is not None:
+        try:
+            start = datetime.fromisoformat(since)
+        except ValueError as exc:
+            raise QueryError("since is not an ISO 8601 time") from exc
+        if start.utcoffset() is None:
+            raise QueryError("since needs a UTC offset")
+        start = start.astimezone(UTC)
+    else:
+        span = settings.default_window_hours if hours is None else hours
+        if not 1 <= span <= settings.max_window_hours:
+            raise QueryError(f"hours must be 1..{settings.max_window_hours}")
+        start = until - timedelta(hours=span)
+    if not until - timedelta(hours=settings.max_window_hours) <= start <= until:
+        raise QueryError(f"since must be within the last {settings.max_window_hours} hours")
+    return start, until
+
+
+def trace(read: _Read, task_id: str, *, settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
+    """One task's timeline: its settlements, review rounds and the CI and merge-group runs of its heads.
+
+    Joins are exact: a review round by its task, or (trusted scope) by its parent task, or by the task's trace id;
+    CI by ``(repo, pr, pr_head_sha)`` of a head the task owned or reviewed, or by trace and span links; a merge
+    group by a receipt entry naming such a head, or by its span links.
+    """
+    task_id = _task_id(task_id)
+    own = [event for event in read.events if event.get("task_id") == task_id
+           or event.get("parent_task_id") == task_id]
+    if not own:
+        raise NotFound(task_id)
+    traces = {event["trace_id"] for event in own if event.get("trace_id")}
+    heads = {(event.get("repo"), event["pr"], event[field]) for event in own
+             for field in ("pinned_head", "reviewed_sha") if event.get("pr") and event.get(field)}
+    own_ids = {id(event) for event in own}
+
+    def linked(event: Mapping[str, Any]) -> bool:
+        if id(event) in own_ids:
+            return True
+        if event.get("trace_id") in traces and event["event_type"] != emit.SETTLEMENT_EVENT:
+            return True
+        if any(link.get("trace_id") in traces for link in event.get("span_links") or ()):
+            return True
+        if event["event_type"] == emit.REVIEW_EVENT:
+            return (event["repo"], event["pr"], event["reviewed_sha"]) in heads
+        if event["event_type"] == emit.CI_EVENT:
+            return (event["repo"], event["pr"], event["pr_head_sha"]) in heads
+        if event["event_type"] == emit.MERGE_GROUP_EVENT:
+            return any((event["repo"], item["pr"], item["head_sha"]) in heads for item in event.get("receipts") or ())
+        return False
+
+    entries = [_entry(event) for event in read.events if linked(event)]
+    stages, failed, unknown = _stage_summary(entries)
+    result = {"task_id": task_id, "stages": stages, "failed_stage": failed, "unknown_stages": unknown,
+              "timeline": entries[-settings.max_items:], "timeline_truncated": len(entries) > settings.max_items}
+    return read.envelope("trace", result, considered=len(entries))
+
+
+def errors(read: _Read, *, since: str | None = None, hours: int | None = None,
+           settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
+    """Failures in a window by stage and typed code; newest failures first. Counts cover only readable scopes."""
+    window = _window(since, hours, settings)
+    events = read.in_window(window)
+    entries = [_entry(event) for event in events]
+    failures = [entry for entry in entries if entry["outcome"] == "failed"]
+    by_stage = Counter(entry["stage"] for entry in failures)
+    codes: Counter[str] = Counter()
+    for entry in failures:
+        code = entry.get("never_started_reason") or ("reason_unknown" if entry["stage"] == "admission" else None) \
+            or entry.get("status") or entry.get("verdict") or entry.get("conclusion") or "failed"
+        codes[f"{entry['stage']}:{code}"] += 1
+    unknown = Counter(entry["stage"] for entry in entries if entry["outcome"] == "unknown")
+    result = {"failures_by_stage": dict(sorted(by_stage.items())), "failures_by_code": dict(sorted(codes.items())),
+              "unknown_by_stage": dict(sorted(unknown.items())), "failures": failures[::-1][:settings.max_items]}
+    return read.envelope("errors", result, window=window, considered=len(entries))
+
+
+def _repo(value: object) -> str:
+    if not isinstance(value, str) or not _REPO_KEY.match(value):
+        raise QueryError("repo is malformed")
+    return value
+
+
+def _pr(value: object) -> int:
+    if type(value) is not int or not 1 <= value < 2**31:
+        raise QueryError("pr is malformed")
+    return value
+
+
+def triggers(read: _Read, repo: str, pr: int, *, settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
+    """Per reviewed head of one PR: did an exact CI attempt observe a failure (``observed_trigger``), pass
+    (``exact_pass``), or is there no exact evidence (``missing_coverage``)? Missing coverage is never a pass."""
+    repo, pr = _repo(repo), _pr(pr)
+    mine = [event for event in read.events if event.get("repo") == repo and event.get("pr") == pr]
+    groups = [event for event in read.events if event["event_type"] == emit.MERGE_GROUP_EVENT
+              and event["repo"] == repo and any(item["pr"] == pr for item in event.get("receipts") or ())]
+    if not mine and not groups:
+        raise NotFound(f"{repo}#{pr}")
+    rounds = [event for event in mine if event["event_type"] == emit.REVIEW_EVENT]
+    heads = list(dict.fromkeys([event["reviewed_sha"] for event in rounds]
+                               + [event["pr_head_sha"] for event in mine if event["event_type"] == emit.CI_EVENT]))
+    rows = []
+    for head in heads:
+        runs = [event for event in mine if event["event_type"] == emit.CI_EVENT and event["pr_head_sha"] == head]
+        runs += [event for event in groups if {"pr": pr, "head_sha": head} in (event.get("receipts") or ())]
+        exact = [event for event in runs if event.get("ci_binding") == "exact"]
+        failed = [event for event in exact if _outcome(event) == "failed"
+                  and (event["event_type"] == emit.CI_EVENT or event.get("blamed_pr") == pr)]
+        if failed:
+            state = "observed_trigger"
+        elif any(_outcome(event) == "ok" for event in exact):
+            state = "exact_pass"
+        else:
+            state = "missing_coverage"
+        bindings = Counter(event.get("ci_binding") for event in runs)
+        rows.append({
+            "head_sha": head,
+            "evidence": state,
+            "review_rounds": [{"review_round": event["review_round"], "verdict": event["verdict"]}
+                              for event in rounds if event["reviewed_sha"] == head],
+            "ci_runs": len(runs),
+            "ci_bindings": dict(sorted((str(key), count) for key, count in bindings.items())),
+            "triggering_runs": [{"run_id": event.get("run_id"), "run_attempt": event.get("run_attempt"),
+                                 "event_type": event["event_type"], "conclusion": event.get("conclusion")}
+                                for event in failed],
+            "candidate_only_failures": sum(1 for event in groups if event in runs
+                                           and event.get("attribution") == "candidate_only"
+                                           and _outcome(event) == "failed"),
+        })
+    result = {"repo": repo, "pr": pr, "heads": rows[: settings.max_items]}
+    return read.envelope("triggers", result, considered=len(mine) + len(groups))
+
+
+def _test_id(node_id: str) -> str:
+    """``file::[Class::]test_name`` with any ``[...]`` parameter suffix stripped."""
+    return _PARAMS.sub("", node_id)
+
+
+def _junit_files(root: Path, parts: Sequence[str], settings: QuerySettings) -> list[Path] | None:
+    """Regular ``*.xml`` files directly in ``root/<parts>`` or None when it is absent. Every level is checked
+    top down with ``lstat``: a symlinked or non-directory level is never followed (Unavailable)."""
+    directory = root
+    for part in ("", *parts):
+        directory = directory / part if part else directory
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISDIR(info.st_mode):
+            raise Unavailable("a JUnit evidence level is not a plain directory")
+    files = []
+    for entry in sorted(os.scandir(directory), key=lambda item: item.name):
+        if entry.name.endswith(".xml") and entry.is_file(follow_symlinks=False):
+            if entry.stat(follow_symlinks=False).st_size > settings.junit_max_file_bytes:
+                raise Unavailable("a JUnit file exceeds its size bound")
+            files.append(Path(entry.path))
+    if len(files) > settings.junit_max_files:
+        raise Unavailable("too many JUnit files for one attempt")
+    return files or None
+
+
+def junit_root(batch_state: Path) -> Path:
+    """Where attempt JUnit evidence is staged: ``<batch_state>/telemetry/junit/<repo>/<run_id>/<run_attempt>/``."""
+    return Path(batch_state) / "telemetry" / "junit"
+
+
+def tests(read: _Read, repo: str, run_id: int, *, run_attempt: int | None = None, junit: Path,
+          settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
+    """The exact failing tests of one CI run attempt the caller may see, from that attempt's own JUnit.
+
+    The run must be a visible ``ci.result`` or ``merge_group.result`` event; the attempt defaults to the newest
+    recorded one. Evidence counts only for an exact binding; an attempt without staged JUnit is listed in
+    ``queue_missing_junit_run_ids`` instead of reading as zero failures.
+    """
+    from lu_machinery.ci.junit_results import parse_junit  # lazy-ok: XML parsing only for this query
+
+    repo = _repo(repo)
+    if type(run_id) is not int or not 1 <= run_id < 2**63:
+        raise QueryError("run_id is malformed")
+    if run_attempt is not None and (type(run_attempt) is not int or not 1 <= run_attempt <= emit.MAX_RUN_ATTEMPT):
+        raise QueryError("run_attempt is malformed")
+    runs = [event for event in read.events if event["event_type"] in {emit.CI_EVENT, emit.MERGE_GROUP_EVENT}
+            and event["repo"] == repo and event.get("run_id") == run_id]
+    attempts = sorted({event["run_attempt"] for event in runs if event.get("run_attempt")})
+    chosen = run_attempt if run_attempt is not None else (attempts[-1] if attempts else None)
+    selected = [event for event in runs if event.get("run_attempt") == chosen]
+    if not selected:
+        raise NotFound(f"{repo}:{run_id}")
+    exact = any(event.get("ci_binding") == "exact" for event in selected)
+    files = _junit_files(junit, (repo, str(run_id), str(chosen)), settings) if exact else None
+    failing: list[str] = []
+    counts: Counter[str] = Counter()
+    if files is not None:
+        try:
+            results = parse_junit(files)
+        except (ValueError, OSError, SyntaxError) as exc:  # ElementTree.ParseError is a SyntaxError
+            raise Unavailable("the attempt's JUnit evidence is unreadable") from exc
+        for item in results:
+            counts[item.outcome] += 1
+            if item.outcome in {"failed", "error"}:
+                failing.append(_test_id(item.node_id))
+    evidence = "exact_attempt_junit" if files is not None else ("missing_junit" if exact else "unbound_attempt")
+    result = {
+        "repo": repo, "run_id": run_id, "run_attempt": chosen, "recorded_attempts": attempts,
+        "evidence": evidence,
+        "conclusion": selected[-1].get("conclusion"), "ci_binding": selected[-1].get("ci_binding"),
+        "failed_jobs": selected[-1].get("failed_jobs"),
+        "failing_tests": sorted(set(failing))[: settings.max_items],
+        "test_counts": None if files is None else {name: counts.get(name, 0)
+                                                   for name in ("passed", "failed", "error", "skipped")},
+        "queue_missing_junit_run_ids": [run_id] if evidence == "missing_junit" else [],
+    }
+    return read.envelope("tests", result, considered=len(selected))
+
+
+def _rate(events: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    judged = [event for event in events if _outcome(event) in {"ok", "failed"}]
+    failed = sum(1 for event in judged if _outcome(event) == "failed")
+    return {"judged": len(judged), "failed": failed,
+            "failure_rate": round(failed / len(judged), 4) if judged else None}
+
+
+def deploy_check(read: _Read, *, deployed_at: str, live_revision: str | None, expected_sha: str | None = None,
+                 settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
+    """Whether the live service runs the expected commit, and whether failures rose after the deploy.
+
+    The baseline is the window of equal length just before ``deployed_at``, over the same scopes and the same
+    events (settlements and exactly bound CI and merge-group attempts). ``regression`` needs at least
+    ``deploy_min_samples`` judged events in each window and a higher failure rate after; fewer is
+    ``insufficient_data``. An unknown live revision makes the verdict ``unknown``: the change cannot be pinned.
+    """
+    if expected_sha is not None and not emit._SHA.match(expected_sha):
+        raise QueryError("expected_sha is malformed")
+    try:
+        start = datetime.fromisoformat(deployed_at)
+    except (TypeError, ValueError) as exc:
+        raise QueryError("deployed_at is not an ISO 8601 time") from exc
+    if start.utcoffset() is None:
+        raise QueryError("deployed_at needs a UTC offset")
+    start = start.astimezone(UTC)
+    until = _now()
+    if not until - timedelta(hours=settings.max_window_hours // 2) <= start <= until:
+        raise QueryError(f"deployed_at must be within the last {settings.max_window_hours // 2} hours")
+    after_window = (start, until)
+    baseline_window = (start - (until - start), start)
+    service = {emit.SETTLEMENT_EVENT, emit.CI_EVENT, emit.MERGE_GROUP_EVENT}  # review verdicts are not health
+    after = [event for event in read.in_window(after_window)
+             if event["event_type"] in service and _parse_ts(event["ts"]) > start]
+    before = [event for event in read.in_window(baseline_window)
+              if event["event_type"] in service and _parse_ts(event["ts"]) < start]
+    after_rate, base_rate = _rate(after), _rate(before)
+    revision = live_revision if isinstance(live_revision, str) and emit._SHA.match(live_revision) else None
+    if revision is None:
+        verdict = "unknown"
+    elif min(after_rate["judged"], base_rate["judged"]) < settings.deploy_min_samples:
+        verdict = "insufficient_data"
+    elif after_rate["failure_rate"] > base_rate["failure_rate"]:
+        verdict = "regression"
+    else:
+        verdict = "no_regression"
+    result = {
+        "live_revision": revision,
+        "live_revision_state": "known" if revision else "unknown",
+        "expected_sha": expected_sha,
+        "live_matches_expected": None if revision is None or expected_sha is None else revision == expected_sha,
+        "deployed_at": _iso(start),
+        "after": {**after_rate, "since": _iso(start), "until": _iso(until)},
+        "baseline": {**base_rate, "since": _iso(baseline_window[0]), "until": _iso(start),
+                     "comparable": "same scopes, same event types, equal window length"},
+        "min_samples": settings.deploy_min_samples,
+        "verdict": verdict,
+        "new_failure_codes": sorted({f"{_stage(event)}:{event.get('status') or event.get('conclusion')}"
+                                     for event in after if _outcome(event) == "failed"}
+                                    - {f"{_stage(event)}:{event.get('status') or event.get('conclusion')}"
+                                       for event in before if _outcome(event) == "failed"}),
+    }
+    return read.envelope("deploy-check", result, window=(baseline_window[0], until), considered=len(after) + len(before))
+
+
+def _admission(event: Mapping[str, Any]) -> str:
+    if event.get("never_started_reason"):
+        return "constraint_recorded"
+    if _reason_unknown(event):
+        return "unknown"
+    return "admitted"
+
+
+def capacity(read: _Read, *, task_id: str | None = None, since: str | None = None, hours: int | None = None,
+             settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
+    """Admission outcomes: a recorded constraint (typed ``never_started_reason``), ``admitted``, or ``unknown``
+    (the reason was present but unreadable). With no settlement in the window the counts are null, never 0."""
+    if task_id is not None:
+        task_id = _task_id(task_id)
+        mine = [event for event in read.events
+                if event["event_type"] == emit.SETTLEMENT_EVENT and event["task_id"] == task_id]
+        if not mine:
+            raise NotFound(task_id)
+        attempts = [{"run_nonce": event["run_nonce"], "ts": event["ts"], "status": event["status"],
+                     "admission": _admission(event), "constraint": event.get("never_started_reason")}
+                    for event in mine]
+        return read.envelope("capacity", {"task_id": task_id, "attempts": attempts[-settings.max_items:],
+                                          "latest": attempts[-1]["admission"]}, considered=len(mine))
+    window = _window(since, hours, settings)
+    settled = [event for event in read.in_window(window) if event["event_type"] == emit.SETTLEMENT_EVENT]
+    states = Counter(_admission(event) for event in settled)
+    constraints = Counter(str(event["never_started_reason"]) for event in settled if event.get("never_started_reason"))
+    result: dict[str, Any] = {
+        "settlements": len(settled) if settled else None,
+        "constraint_recorded": states["constraint_recorded"] if settled else None,
+        "admitted": states["admitted"] if settled else None,
+        "unknown": states["unknown"] if settled else None,
+        "constraints": dict(sorted(constraints.items())) if settled else None,
+        "state": "observed" if settled else "unknown",
+    }
+    return read.envelope("capacity", result, window=window, considered=len(settled))
+
+
+def open_read(batch_state: Path, caller: Caller, *, repos: Mapping[str, Any] | None = None,
+              limits: emit.EventLogLimits | None = None, today: datetime | None = None) -> _Read:
+    """Read the caller's scopes once. ``caller`` comes from trusted code, never from the request."""
+    if caller is not PUBLIC_CALLER and caller is not TRUSTED_CALLER:
+        raise QueryError("unknown caller scope")
+    return _Read(Path(batch_state), caller, repos=repos, limits=limits, today=today)
+
+
+# --- CLI -----------------------------------------------------------------------------------------------------------
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=".venv/bin/python -m lu_machinery.telemetry.query",
+        description="Query the local telemetry-event.v2 log: trace, errors, review triggers, failing tests, "
+                    "deploy regressions and admission constraints. Prints one JSON document.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  .venv/bin/python -m lu_machinery.telemetry.query trace cto-1234-fix-opus\n"
+            "  .venv/bin/python -m lu_machinery.telemetry.query --scope all errors --hours 6\n"
+            "  .venv/bin/python -m lu_machinery.telemetry.query triggers --repo machinery --pr 1650\n"
+            "  .venv/bin/python -m lu_machinery.telemetry.query --scope all tests --repo machinery --run-id 123\n"
+            "  .venv/bin/python -m lu_machinery.telemetry.query deploy-check --deployed-at 2026-11-28T20:00:00+00:00 "
+            "--live-revision <40-hex sha>\n"
+            "  .venv/bin/python -m lu_machinery.telemetry.query capacity --task-id cto-1234-fix-opus\n"
+            "Scope: 'public' (default) reads only confirmed-public events; 'all' also reads the private scope and "
+            "is for callers that already hold read access to the state root. Never paste private results into a "
+            "public repository.\n"
+            "Exit codes: 0 answered; 3 not found (unknown or not visible in this scope); 2 malformed arguments; "
+            "4 telemetry unreadable.\n"
+            "Related: docs/runbooks/agent-telemetry.md; Monitor GET /api/telemetry/v1/*."
+        ),
+    )
+    parser.add_argument("--scope", choices=("public", "all"), default="public",
+                        help="Scopes to read (default public); 'all' needs read access to the state root")
+    parser.add_argument("--batch-state", type=Path, default=None,
+                        help="Batch state directory (default: the configured task store's parent)")
+    parser.add_argument("--junit-root", type=Path, default=None,
+                        help="Staged attempt JUnit root (default <batch-state>/telemetry/junit)")
+    sub = parser.add_subparsers(dest="query", required=True)
+    one = sub.add_parser("trace", help="one task's timeline and failed stage")
+    one.add_argument("task_id")
+    err = sub.add_parser("errors", help="failures in a window by stage and code")
+    err.add_argument("--hours", type=int, default=None, help="window length in hours (default 24)")
+    err.add_argument("--since", default=None, help="window start, ISO 8601 with offset")
+    trig = sub.add_parser("triggers", help="per reviewed head: observed trigger, exact pass or missing coverage")
+    trig.add_argument("--repo", required=True, help="fleet repository key, e.g. machinery")
+    trig.add_argument("--pr", type=int, required=True)
+    tst = sub.add_parser("tests", help="exact failing tests of one CI run attempt")
+    tst.add_argument("--repo", required=True)
+    tst.add_argument("--run-id", type=int, required=True)
+    tst.add_argument("--run-attempt", type=int, default=None, help="default: newest recorded attempt")
+    dep = sub.add_parser("deploy-check", help="live revision and failure rate against the pre-deploy baseline")
+    dep.add_argument("--deployed-at", required=True, help="deploy time, ISO 8601 with offset")
+    dep.add_argument("--live-revision", default=None, help="live service_code.commit_sha (GET /api/health)")
+    dep.add_argument("--expected-sha", default=None, help="commit the deploy should be running")
+    cap = sub.add_parser("capacity", help="recorded admission constraints versus unknown")
+    cap.add_argument("--task-id", default=None)
+    cap.add_argument("--hours", type=int, default=None)
+    cap.add_argument("--since", default=None)
+    return parser
+
+
+def _default_batch_state() -> Path:
+    from lu_machinery.common.task_store_paths import tasks_dir  # lazy-ok: only the CLI resolves the store
+
+    return tasks_dir().parent
+
+
+def run(args: argparse.Namespace) -> dict[str, Any]:
+    batch_state = args.batch_state or _default_batch_state()
+    read = open_read(batch_state, TRUSTED_CALLER if args.scope == "all" else PUBLIC_CALLER)
+    if args.query == "trace":
+        return trace(read, args.task_id)
+    if args.query == "errors":
+        return errors(read, since=args.since, hours=args.hours)
+    if args.query == "triggers":
+        return triggers(read, args.repo, args.pr)
+    if args.query == "tests":
+        return tests(read, args.repo, args.run_id, run_attempt=args.run_attempt,
+                     junit=args.junit_root or junit_root(batch_state))
+    if args.query == "deploy-check":
+        return deploy_check(read, deployed_at=args.deployed_at, live_revision=args.live_revision,
+                            expected_sha=args.expected_sha)
+    return capacity(read, task_id=args.task_id, since=args.since, hours=args.hours)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        document = run(args)
+    except NotFound:
+        print(json.dumps({"detail": "not_found"}))
+        return 3
+    except QueryError as exc:
+        print(json.dumps({"detail": "invalid_query", "reason": str(exc)}))
+        return 2
+    except Unavailable as exc:
+        print(json.dumps({"detail": "telemetry_unavailable", "reason": str(exc)}))
+        return 4
+    print(json.dumps(document, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
