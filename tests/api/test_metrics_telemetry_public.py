@@ -7,6 +7,8 @@ and without one private settlement, also near the shared free-space reserve with
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -22,6 +24,7 @@ from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.product_contribution import ProductContribution
 from lu_machinery.dispatcher import store
 from lu_machinery.dispatcher.types import StartRefusal
+from lu_machinery.orchestration import fleet_repos
 from lu_machinery.orchestration.fleet_repos import FleetRepo
 from lu_machinery.telemetry import emit as emit_mod
 from lu_machinery.telemetry import reader
@@ -185,3 +188,48 @@ def test_legacy_and_unclassified_records_never_reach_unauthenticated_scrape(
     assert "lu_model_stats_week_tasks{" not in body
     assert "/private/checkout" not in body
     assert "lu_telemetry_public_footprint_bytes" in body
+
+
+def _checkout_with_main(path: Path, message: str) -> None:
+    """A checkout whose local ``origin/main`` holds one commit with ``message``, committed at ``NOW``."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    env.update(GIT_COMMITTER_DATE=NOW.isoformat(), GIT_AUTHOR_DATE=NOW.isoformat(), GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL=os.devnull)
+    path.mkdir(parents=True)
+    for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q",
+                                  "--allow-empty", "-m", message], ["update-ref", "refs/remotes/origin/main", "HEAD"]):
+        subprocess.run(["git", "-C", str(path), *args], check=True, env=env, capture_output=True)
+
+
+def test_private_repository_landing_leaves_unauthenticated_scrape_identical(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a private repository's local history (a trailer naming a public task, its merges or its
+    readability) moves a model-stat series on the shared scrape through the landing scan."""
+
+    def snapshot_scanned(ctx, *, public_only: bool = False):
+        # The real landing scan of the registered checkouts, not an injected Landing.
+        return model_stats_router.collect(ctx.roots.batch_state_dir, ctx.roots.live_repo_root,
+                                          now=NOW + timedelta(hours=1), public_only=public_only), 1.0
+
+    monkeypatch.setattr(model_stats_router, "cached_snapshot", snapshot_scanned)
+    for module in (model_stats_router, fleet_repos):  # the scan's registry and its checkout resolver's
+        monkeypatch.setattr(module, "load_fleet_repos", lambda: REPOS)
+    bodies, full = {}, {}
+    for case in ("without_private", "with_private"):
+        root = tmp_path / case / "state"
+        batch_state = _bind_store(monkeypatch, root)
+        monkeypatch.setattr(emit_mod, "disk_space", lambda _p: emit_mod.DiskSpace(available=1 << 40, total=1 << 41))
+        _settle("pub")
+        task_id = json.loads((batch_state / "model-stats" / "rows.jsonl").read_text())["task_id"]
+        repos_root = tmp_path / case / "repos"
+        _checkout_with_main(repos_root / "pub", "Public change")
+        if case == "with_private":  # the public task's id on the private repository's main
+            _checkout_with_main(repos_root / "priv", f"Private change (#7)\n\nX-Agent: claude/{task_id}")
+        monkeypatch.setenv("LU_REPOS_ROOT", str(repos_root))
+        bodies[case] = _scrape(root, monkeypatch)
+        full[case] = model_stats_router.collect(batch_state, root, now=NOW + timedelta(hours=1))["metrics"]
+
+    # The fixture is sensitive: the all-repository scan does count the private landing.
+    assert full["without_private"] != full["with_private"]
+    assert any(line.startswith("lu_model_stats_landed{") for line in _settlement_series(bodies["with_private"]))
+    assert bodies["without_private"] == bodies["with_private"]
