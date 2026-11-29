@@ -1,0 +1,91 @@
+# Agent telemetry queries
+
+Agents and the owner ask the `telemetry-event.v2` log (TRACETEL-1128) six questions through one reader,
+`lu_machinery/telemetry/query.py`. The Monitor serves it under `GET /api/telemetry/v1/*`; the CLI reads the
+same local files. Every answer is one JSON document (`telemetry-query.v1`) with `caller_scope`, the `scopes` read,
+`freshness.events_last_ts`, `denominators` (events read and considered, per-scope drop and emit-error counters in
+`log_loss`, `log_complete`) and `provenance`. A `null` value means unknown, never zero.
+
+## Who sees what
+
+| Caller | Reads | How it is decided |
+| --- | --- | --- |
+| Trusted local caller | `events/public/` and `events/private/` | The request passes the shared local body-read guard: bound loopback listener, direct loopback peer, exact `Host`, no `Forwarded` or `X-Forwarded-*` header, same-origin browser headers. |
+| Everyone else | `events/public/` only, re-classified against the fleet registry | Default. |
+| CLI `--scope public` (default) | `events/public/` only | |
+| CLI `--scope all` | both scopes | For a caller that already holds read access to the state root. |
+
+No header, parameter or bearer a caller writes widens its scope. A public caller asking for a private, unclassified
+or unknown task, run or PR gets the same `404 {"detail":"not_found"}` (CLI exit 3), and public aggregates are
+computed from public events only, so a private settlement changes no public answer. Legacy v1 lines
+(`events/YYYY-MM-DD.jsonl`) are never read. Answers carry typed codes and bounded fields only: no error text,
+stderr, paths or parameterized test ids. Never paste a `--scope all` answer into a public repository, issue or PR.
+
+## Recipes
+
+Run the CLI from a machinery checkout with the project interpreter; `--batch-state <dir>` reads another store.
+The global options (`--scope`, `--batch-state`, `--junit-root`) go before the subcommand.
+
+| Question | CLI | Monitor route |
+| --- | --- | --- |
+| Which stage of my task failed? | `.venv/bin/python -m lu_machinery.telemetry.query trace <task-id>` | `/api/telemetry/v1/trace/<task-id>` |
+| What failed recently? | `... query errors --hours 6` (or `--since <ISO time>`) | `/api/telemetry/v1/errors?hours=6` |
+| Did CI observe the reviewer's trigger, or is the path uncovered? | `... query triggers --repo <fleet key> --pr <N>` | `/api/telemetry/v1/triggers?repo=<key>&pr=<N>` |
+| Which exact test failed in this CI attempt? | `... query --scope all tests --repo <key> --run-id <id> [--run-attempt <n>]` | `/api/telemetry/v1/tests?repo=<key>&run_id=<id>` |
+| Did the deploy regress? | `... query deploy-check --deployed-at <ISO time> --live-revision <sha> [--expected-sha <sha>]` | `/api/telemetry/v1/deploy-check?deployed_at=<ISO time>` |
+| Was my dispatch refused for capacity? | `... query capacity --task-id <id>` or `--hours 24` | `/api/telemetry/v1/capacity?task_id=<id>` |
+
+How to read the answers:
+
+- **trace**: `stages` holds the latest outcome per stage (`admission`, `run`, `review`, `ci`, `merge_group`);
+  `failed_stage` is the earliest stage whose latest outcome is `failed` (fix that one first); `unknown_stages`
+  lists stages without exact evidence. A stage's earlier outcomes stay in `timeline`; a later outcome of the same
+  stage supersedes them (a failed attempt followed by a `done` retry reads `run: ok`). CI counts as `ok` or `failed`
+  only with an exact attempt binding; `tested_sha` differs from `pr_head_sha` because a pull-request run tests
+  GitHub's merge commit. Events join a task by its own task id, the PR heads it owned or reviewed, or one of its
+  own `(trace_id, span_id)` spans; a bare trace id never joins, because sibling tasks of one traced driver turn
+  share it. A refused
+  dispatch whose worktree never existed settles under a new refusal id; query that id.
+- **triggers**: per reviewed head, `observed_trigger` (an exactly bound CI attempt, or a merge group blaming this
+  PR, failed), `exact_pass`, or `missing_coverage` (no exact CI evidence at that head: missing, ambiguous, stale or
+  pending). Missing coverage is never a pass. `candidate_only_failures` counts merge-group failures that named no PR.
+  `ci.result` events come from the merge-queue keeper (`lu_machinery/orchestration/merge_queue_keeper.py`, both
+  `--report` and `--apply`): one per completed CI Gate run attempt of an open PR head, written only for the PR the
+  Actions run's own `pull_requests[]` names (a run naming several PRs is `ambiguous`, never `exact`). It joins the
+  task its head commit's `X-Agent` trailer names only when that task record itself names this PR and head;
+  otherwise ownership is `unknown`. A repository with no keeper running for it has no `ci.result`: `triggers`
+  answers `not_found` for a PR with no events at all, and `missing_coverage` for a head known from a review round.
+  Results a keeper wrote before it stopped stay readable for the retained window.
+- **tests**: `failing_tests` holds `file::[Class::]test_name` ids with `[...]` parameters stripped, from the
+  attempt's own JUnit (default: the newest recorded attempt). `evidence` is `exact_attempt_junit`,
+  `missing_junit` (the run id is then in `queue_missing_junit_run_ids`: no JUnit is not zero failures) or
+  `unbound_attempt`. A failing id that is not a repository-relative `file.py::name` (an absolute or `..` path, a
+  malformed name) is never served and is counted in `unrecognized_failing_ids`. JUnit is read from `<batch_state>/telemetry/junit/<repo>/<run_id>/<run_attempt>/*.xml`; no
+  producer stages it yet, so until one exists every failing run reports `missing_junit`.
+- **deploy-check**: the route reads the live `service_code.commit_sha` itself (the CLI takes `--live-revision`
+  from `GET /api/health` or `lu_build_info{revision}` on `/metrics`). The baseline is the equal-length window just
+  before `deployed_at`, over the same scopes and event types (settlements and CI and merge-group attempts; review
+  verdicts are not service health). `verdict` is `regression` (higher failure rate after, with at least
+  `min_samples` judged events in each window), `no_regression`, `insufficient_data`, or `unknown` when the live
+  revision is unknown.
+- **capacity**: `constraint_recorded` (a typed `never_started_reason` such as `admission_capacity`), `admitted`,
+  or `unknown` (the reason was present but unreadable). With no settlement in the window the counts are `null` and
+  `state` is `unknown`.
+
+Exit codes of the CLI: 0 answered, 2 malformed arguments, 3 not found, 4 telemetry unreadable (for example a
+symlinked scope directory; the route answers `503 telemetry_unavailable`). Arguments are checked before the log is
+read, so a malformed request is always 422 / exit 2; `since` with `hours`, or `task_id` with a window, is refused. The routes run at most two log scans at once; another request
+gets `503 telemetry_busy` with `Retry-After: 1`.
+
+## Bounds
+
+Reads go through `telemetry/reader.py`: retained window only (14 days, 64 MiB per scope, 4 KiB per record), no
+symlink followed. Window queries accept 1 to 336 hours; `deploy-check` accepts a deploy time within the last 168
+hours. Lists stop at 200 entries (`timeline_truncated` says when). Defaults live in `QuerySettings`.
+
+## Shared scrape
+
+`/metrics` stays public-scope only: `lu_telemetry_public_*` and `lu_build_info{revision}` (the serving commit,
+cached for a minute; absent when unknown). Private numbers are never exported there.
+
+Related: [model-stats](model-stats.md), [ci-gate](ci-gate.md), [flake-quarantine](flake-quarantine.md).

@@ -1,6 +1,7 @@
 """FastAPI router for local telemetry persistence.
 
-This router owns per-tool timing telemetry from local hooks. Module-build token telemetry
+This router owns per-tool timing telemetry from local hooks and the caller-scoped ``/api/telemetry/v1`` queries of
+the ``telemetry-event.v2`` log (``lu_machinery.telemetry.query``). Module-build token telemetry
 (``/api/telemetry/module-builds*``) is a product route in
 ``scripts.project_api.module_builds`` under the same prefix (Monitor split,
 C-4687).
@@ -9,8 +10,11 @@ C-4687).
 from __future__ import annotations
 
 import sqlite3
+import threading
+import time
 from collections import defaultdict
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,10 +24,12 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection
+from lu_machinery.telemetry import query as telemetry_query
 
 from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .project_state_router import BodyTooLargeError, read_json_body_bounded
-from .runtime_router import local_body_read_refusal_response
+from .repository_authority import _release_identity
+from .runtime_router import local_body_read_access_refusal, local_body_read_refusal_response
 
 router = APIRouter(prefix="/api/telemetry", tags=["telemetry"])
 _WINDOWS = {
@@ -239,3 +245,121 @@ def read_tool_timings(
     return sorted(results, key=lambda item: (-item["count"], item["tool_name"]))
 
 
+
+
+# --- /api/telemetry/v1: caller-scoped telemetry queries (TRACETEL-1128 plan Slice 4) ----------------------------------
+#
+# Caller scope comes from the connection, never from a header or parameter the caller writes: a request that passes
+# the shared local body-read guard (bound loopback listener, direct loopback peer, exact Host, no Forwarded or
+# X-Forwarded-* header, same-origin browser headers) is the trusted local caller and also reads the private scope;
+# every other request is public and reads confirmed-public events only. Any identifier the caller may not see answers
+# exactly like an unknown one (404 ``not_found``), so a public answer never depends on private data.
+
+_NO_STORE = {"Cache-Control": "no-store"}
+# Each query reads the retained log once (at most both 64 MiB scopes); with every slot taken a query answers 503 at
+# once instead of queueing more scans behind it.
+QUERY_CONCURRENCY = 2
+_query_slots = threading.BoundedSemaphore(QUERY_CONCURRENCY)
+_REVISION_TTL_S = 60.0
+_revision_cache: dict[str, tuple[float, str | None]] = {}
+
+
+def _caller(request: Request) -> telemetry_query.Caller:
+    if local_body_read_access_refusal(request) is None:
+        return telemetry_query.TRUSTED_CALLER
+    return telemetry_query.PUBLIC_CALLER
+
+
+def live_revision(ctx: MonitorContext) -> str | None:
+    """The serving code's ``service_code.commit_sha`` (release manifest or checkout HEAD); None when unknown.
+
+    Cached for a minute per project root: a deploy replaces the release directory and restarts the service.
+    """
+    root = ctx.roots.project_root
+    key = str(root)
+    now = time.monotonic()
+    cached = _revision_cache.get(key)
+    if cached is not None and now - cached[0] < _REVISION_TTL_S:
+        return cached[1]
+    try:
+        sha = _release_identity(root.resolve(strict=True)).get("commit_sha")
+    except (OSError, RuntimeError):  # RepositoryAuthorityError, and a 3.12 symlink loop, are RuntimeErrors
+        sha = None
+    _revision_cache[key] = (now, sha if isinstance(sha, str) else None)
+    return _revision_cache[key][1]
+
+
+@contextmanager
+def _query_slot() -> Iterator[bool]:
+    """One of the scan slots, or False at once when all are taken (no queueing behind running scans)."""
+    admitted = _query_slots.acquire(blocking=False)
+    try:
+        yield admitted
+    finally:
+        if admitted:
+            _query_slots.release()
+
+
+def _answer(request: Request, ctx: MonitorContext, run: Any) -> JSONResponse:
+    """Run one query; its arguments are validated before the log is read or a slot is taken."""
+    read = telemetry_query.open_read(ctx.roots.batch_state_dir, _caller(request), gate=_query_slot)
+    try:
+        body = run(read)
+    except telemetry_query.NotFound:
+        return JSONResponse(status_code=404, content={"detail": "not_found"}, headers=_NO_STORE)
+    except telemetry_query.QueryError as exc:
+        return JSONResponse(status_code=422, content={"detail": "invalid_query", "reason": str(exc)},
+                            headers=_NO_STORE)
+    except telemetry_query.Busy:
+        return JSONResponse(status_code=503, content={"detail": "telemetry_busy"},
+                            headers={**_NO_STORE, "Retry-After": "1"})
+    except telemetry_query.Unavailable:
+        return JSONResponse(status_code=503, content={"detail": "telemetry_unavailable"}, headers=_NO_STORE)
+    finally:
+        read.close()  # the slot is held through the whole query, released only once it has answered
+    return JSONResponse(content=body, headers=_NO_STORE)
+
+
+@router.get("/v1/trace/{task_id}")
+def telemetry_v1_trace(task_id: str, request: Request, ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """One task's timeline from dispatch through review, CI and the merge group, with its failed stage."""
+    return _answer(request, ctx, lambda read: telemetry_query.trace(read, task_id))
+
+
+@router.get("/v1/errors")
+def telemetry_v1_errors(request: Request, hours: int | None = Query(None), since: str | None = Query(None),
+                        ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """Failures in a window by stage and typed code."""
+    return _answer(request, ctx, lambda read: telemetry_query.errors(read, since=since, hours=hours))
+
+
+@router.get("/v1/triggers")
+def telemetry_v1_triggers(request: Request, repo: str = Query(...), pr: int = Query(...),
+                          ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """Per reviewed head of one PR: observed CI trigger, exact pass, or missing coverage."""
+    return _answer(request, ctx, lambda read: telemetry_query.triggers(read, repo, pr))
+
+
+@router.get("/v1/tests")
+def telemetry_v1_tests(request: Request, repo: str = Query(...), run_id: int = Query(...),
+                       run_attempt: int | None = Query(None), ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """The exact failing tests of one CI run attempt, from that attempt's staged JUnit."""
+    junit = telemetry_query.junit_root(ctx.roots.batch_state_dir)
+    return _answer(request, ctx, lambda read: telemetry_query.tests(read, repo, run_id, run_attempt=run_attempt,
+                                                                    junit=junit))
+
+
+@router.get("/v1/deploy-check")
+def telemetry_v1_deploy_check(request: Request, deployed_at: str = Query(...), expected_sha: str | None = Query(None),
+                              ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """The live service revision and the failure rate after a deploy against the equal-length baseline before it."""
+    return _answer(request, ctx, lambda read: telemetry_query.deploy_check(
+        read, deployed_at=deployed_at, live_revision=lambda: live_revision(ctx), expected_sha=expected_sha))
+
+
+@router.get("/v1/capacity")
+def telemetry_v1_capacity(request: Request, task_id: str | None = Query(None), hours: int | None = Query(None),
+                          since: str | None = Query(None), ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """Recorded admission constraints versus unknown, for one task or a window."""
+    return _answer(request, ctx, lambda read: telemetry_query.capacity(read, task_id=task_id, since=since,
+                                                                       hours=hours))

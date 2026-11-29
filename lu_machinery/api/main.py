@@ -115,6 +115,7 @@ from .state_helpers import Demand, PeriodicSnapshot, cache_get, cache_invalidate
 from .state_router import router as state_router
 from .state_router import schedule_state_scan_warmup
 from .telemetry.response import add_json_telemetry, session_id_from_request
+from .telemetry_router import live_revision as telemetry_live_revision
 from .telemetry_router import router as telemetry_router
 from .work_router import drain_context_background_work, refresh_projection_cache_periodically, warm_projection_cache
 from .work_router import router as work_router
@@ -1970,14 +1971,20 @@ class PublicTelemetryCollector:
 
     Reads only ``events/public/`` and confirmed-public model-stats rows (``telemetry.reader.public_snapshot``),
     so no private, unclassified or legacy record moves a series. An unknown value is an absent series, never 0;
-    an unreadable log yields no series at all. Private numbers stay off this scrape until plan Slice 4's caller
-    authorization exists.
+    an unreadable log yields no series at all. Private numbers never reach this scrape: trusted local callers read
+    them through ``/api/telemetry/v1`` (plan Slice 4). ``lu_build_info{revision}`` names the serving commit.
     """
 
     def __init__(self, context: MonitorContext) -> None:
         self.context = context
 
     def collect(self) -> Iterator[Metric]:
+        revision = telemetry_live_revision(self.context)
+        if revision is not None:  # unknown is an absent series, never a placeholder label
+            build = GaugeMetricFamily("lu_build_info", "The serving code's commit (service_code.commit_sha).",
+                                      labels=["revision"])
+            build.add_metric([revision], 1)
+            yield build
         try:
             snapshot = telemetry_reader.public_snapshot(self.context.roots.batch_state_dir)
         except Exception as exc:  # an unreadable log never breaks the scrape

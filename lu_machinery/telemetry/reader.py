@@ -5,8 +5,8 @@ Two surfaces with different trust:
 * :func:`public_snapshot` reads only ``events/public/`` and confirmed-public model-stats rows; it feeds the
   shared, unauthenticated ``/metrics`` scrape. It re-validates every line and re-classifies every record, so a
   private, unclassified, malformed or legacy v1 record never contributes.
-* :func:`settlements` and :func:`trace` read either scope. They are internal-only: no route serves them until
-  the caller-authorization boundary of plan Slice 4 exists.
+* :func:`events`, :func:`settlements` and :func:`trace` read either scope. No route serves them directly: the
+  caller-scoped ``telemetry.query`` (plan Slice 4) reads the private scope only for a trusted caller.
 
 Every read is bounded: only date-named regular segment files of the retained window, at most the scope cap in
 bytes, and at most ``record_bytes`` per line. Settlement events are keyed by ``(task_id, run_nonce)`` and
@@ -41,9 +41,10 @@ def _decode(line: bytes, limits: emit.EventLogLimits) -> dict[str, Any] | None:
     try:
         event = json_depth.loads(line.decode("ascii"), max_depth=_EVENT_MAX_DEPTH,
                                  object_pairs_hook=emit.unique_members)
-    except (UnicodeDecodeError, ValueError, RecursionError):
+        valid = emit.validate_event(event) is None
+    except (UnicodeDecodeError, ValueError, RecursionError, OverflowError):  # 1e400-sized ints overflow float checks
         return None
-    return event if emit.validate_event(event) is None else None
+    return event if valid else None
 
 
 def _scope_lines(path: Path, limits: emit.EventLogLimits) -> Iterator[bytes]:
@@ -84,16 +85,32 @@ def _window(scope_dir: Path, limits: emit.EventLogLimits, today: datetime | None
 
 
 def _events(batch_state: Path, scope: str, limits: emit.EventLogLimits, today: datetime | None,
-            repos: Mapping[str, Any] | None) -> Iterator[dict[str, Any]]:
+            repos: Mapping[str, Any] | None, *, reclassify: bool = True) -> Iterator[dict[str, Any]]:
     scope_dir = emit.checked_scope_dir(batch_state, scope)
     for _day, path, _size in _window(scope_dir, limits, today):
         for line in _scope_lines(path, limits):
             event = _decode(line, limits)
             if event is None or event["visibility"] != scope:
                 continue
-            if scope == emit.PUBLIC and emit.record_visibility(event, repos) != emit.PUBLIC:
+            if reclassify and scope == emit.PUBLIC and emit.record_visibility(event, repos) != emit.PUBLIC:
                 continue  # classified public when written, not now: fail closed
             yield event
+
+
+def events(batch_state: Path, scope: str, *, limits: emit.EventLogLimits | None = None,
+           today: datetime | None = None, repos: Mapping[str, Any] | None = None,
+           trusted: bool = False) -> Iterator[dict[str, Any]]:
+    """Every valid v2 event of one scope's retained window, oldest segment first, undeduplicated.
+
+    For an untrusted reader public-scope events are re-classified against ``repos`` (the fleet registry by default;
+    an unreadable one classifies nothing public), so a record that is no longer confirmed public never comes back.
+    A trusted reader (``trusted=True``, which may read every scope anyway) keeps them all. Callers outside this
+    package reach the private scope only through ``telemetry.query`` with trusted caller authorization.
+    """
+    limits = limits or emit.DEFAULT_LIMITS
+    if repos is None and scope == emit.PUBLIC and not trusted:
+        repos = _repos_or_empty()
+    yield from _events(Path(batch_state), scope, limits, today, repos, reclassify=not trusted)
 
 
 def settlements(batch_state: Path, scope: str, *, limits: emit.EventLogLimits | None = None,
@@ -320,6 +337,14 @@ def public_snapshot(batch_state: Path, *, limits: emit.EventLogLimits | None = N
         emit_errors_total=None if counters is None else counters["emit_errors"],
         dropped_events_total=None if counters is None else dict(counters["dropped"]),
     )
+
+
+def scope_counters(batch_state: Path, scope: str) -> dict[str, Any] | None:
+    """One scope's drop and emit-error counters; None when they are unreadable or damaged (unknown, never 0)."""
+    try:
+        return _public_counters(emit.checked_scope_dir(Path(batch_state), scope))
+    except OSError:
+        return None
 
 
 def _public_counters(scope_dir: Path) -> dict[str, Any] | None:
