@@ -40,6 +40,7 @@ from .delegate_router import _authoritative_task_repository, active_snapshot
 from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .opsec_sanitize import sanitize_text
 from .state_helpers import (
+    cache_get,
     cache_get_or_compute_async,
     cache_get_stored,
     ctx_scoped_ttl_key,
@@ -610,6 +611,9 @@ def compute_git_cleanup(project_root: Path | None = None, *, tasks_dir: Path | N
 # aliases. The display name is the registry's local_name.
 _REPOSITORY_SLUG = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}", re.ASCII)
 PULL_REQUESTS_TTL_S = 120.0
+# The periodic refresher keeps the cache at most ~120 s old; two 30 s page cycles
+# plus collection/HTTP margin fit within this display bound.
+PULL_REQUESTS_FRESHNESS_BOUND_S = PULL_REQUESTS_TTL_S + 90.0
 PULL_REQUESTS_TIMEOUT_S = 20.0
 PULL_REQUESTS_PER_REPOSITORY = 50
 # GitHub's own title limit: a longer value is not a GitHub PR title and is withheld.
@@ -1069,10 +1073,35 @@ def _pull_requests_cache_key(ctx: MonitorContext) -> str:
 
 
 def warm_pull_requests(ctx: MonitorContext) -> None:
-    """Warm the existing request-owned single flight once on startup."""
-    schedule_cache_refresh(_pull_requests_cache_key(ctx), PULL_REQUESTS_TTL_S,
-                           lambda: compute_pull_requests(ctx.roots.project_root,
-                                                         tasks_dir=ctx.roots.batch_state_dir / "tasks"))
+    """Warm the existing request-owned single flight off-loop if the cache is cold or expired."""
+    key = _pull_requests_cache_key(ctx)
+    schedule_cache_refresh(
+        key,
+        PULL_REQUESTS_TTL_S,
+        lambda: compute_pull_requests(ctx.roots.project_root, tasks_dir=ctx.roots.batch_state_dir / "tasks"),
+        should_refresh=lambda: cache_get(key, PULL_REQUESTS_TTL_S) is None,
+    )
+
+
+async def refresh_pull_requests_periodically(ctx: MonitorContext) -> None:
+    """Keep the PR snapshot warm so a visit does not start on an expired cache.
+
+    Sleeps until the stored snapshot reaches ``PULL_REQUESTS_TTL_S`` before
+    scheduling the next background refresh, so the real cache refresh cadence
+    matches ``PULL_REQUESTS_FRESHNESS_BOUND_S`` without redundant GitHub reads.
+    """
+    key = await asyncio.to_thread(_pull_requests_cache_key, ctx)
+    while True:
+        stored = cache_get_stored(key)
+        if stored is not None and stored[1] < PULL_REQUESTS_TTL_S:
+            await asyncio.sleep(max(1.0, PULL_REQUESTS_TTL_S - stored[1]))
+            continue
+        if stored is None:
+            await asyncio.sleep(PULL_REQUESTS_TTL_S)
+            warm_pull_requests(ctx)
+            continue
+        warm_pull_requests(ctx)
+        await asyncio.sleep(PULL_REQUESTS_TTL_S)
 
 
 @router.get("/pull-requests")
@@ -1112,11 +1141,10 @@ async def pull_requests(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     rows = raw_repositories if isinstance(raw_repositories, list) else []
     usable = [repo for repo in rows if isinstance(repo, dict) and repo.get("status") == "ok"]
     return JSONResponse(content=payload, headers=panel_values.snapshot_headers(
-        # A visit can first find expiry one page cycle late, then display that
-        # snapshot for one more cycle while the collector runs. Keep the 120 s
-        # GitHub cadence; allow two 30 s cycles and collection/HTTP margin.
+        # Periodic 120 s background refresh keeps stored age within the TTL;
+        # allow two 30 s page cycles and collection/HTTP margin in the bound.
         panel_values.observation_age_s(payload.get("observed_at")) if usable else None,
-        PULL_REQUESTS_TTL_S + 90.0,
+        PULL_REQUESTS_FRESHNESS_BOUND_S,
         unavailable=not usable,
         stale=bool(usable) and len(usable) != len(rows),
     ))

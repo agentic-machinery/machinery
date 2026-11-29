@@ -32,27 +32,27 @@
 </header>
 <main id="main" tabindex="-1">
   <section class="wide stacked" id="alerts">
-    <h2>Alerts firing <span class="age" id="alerts-age">Loading…</span></h2>
+    <h2>Alerts firing <span class="age" id="alerts-age"></span></h2>
     <p id="alerts-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="alerts-content">Loading…</div>
   </section>
   <section class="wide stacked" id="capacity">
-    <h2>Capacity summary <span class="age" id="usage-age">Loading…</span> <a class="more" href="/subscriptions">Full subscriptions →</a></h2>
+    <h2>Capacity summary <span class="age" id="usage-age"></span> <a class="more" href="/subscriptions">Full subscriptions →</a></h2>
     <p id="usage-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="usage-content">Loading…</div>
   </section>
   <section class="wide stacked" id="working">
-    <h2>Working now <span class="age" id="working-age">Loading…</span> <a class="more" href="/fleet">Full fleet →</a></h2>
+    <h2>Working now <span class="age" id="working-age"></span> <a class="more" href="/fleet">Full fleet →</a></h2>
     <p id="working-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="working-content">Loading…</div>
   </section>
   <section class="wide stacked" id="projects">
-    <h2>Projects <span class="age" id="projects-age">Loading…</span> <a class="more" href="/pull-requests">All pull requests →</a></h2>
+    <h2>Projects <span class="age" id="projects-age"></span> <a class="more" href="/pull-requests">All pull requests →</a></h2>
     <p id="projects-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="projects-content">Loading…</div>
   </section>
   <section id="queue">
-    <h2>Merge queue status <span class="age" id="prs-age">Loading…</span> <a class="more" href="/pull-requests">All pull requests →</a></h2>
+    <h2>Merge queue status <span class="age" id="prs-age"></span> <a class="more" href="/pull-requests">All pull requests →</a></h2>
     <p id="prs-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="prs-content">Loading…</div>
   </section>
@@ -62,10 +62,10 @@
 "use strict";
 const {
   HEADROOM_MATERIAL_PCT, HEADROOM_URGENT_DAYS,
-  escapeHtml, toDate, utc, span, ageSpan, table, td, text, unknown, chip,
+  escapeHtml, toDate, utc, span, plainAge, ageSpan, table, td, text, unknown, chip,
   readingState, windowLeft, resetsInSeconds, headroomCell, taskAccountPool, readingCell, signInCell,
   liveAccounts, summarizeSubscriptions, subscriptionChips,
-  ciLabel, reviewLabel, prLink, repoCoverageIncomplete, repoOpenCount, prChips, prSnapshotState, createPanelRunner,
+  ciLabel, reviewLabel, prLink, repoCoverageIncomplete, repoOpenCount, prChips, panelAgeSeconds, prSnapshotState, createPanelRunner,
 } = Machinery;
 
 // What the API sends for one alert: a plain-English title, what it means, what happens next, and
@@ -190,7 +190,7 @@ function renderWorkingNow(active) {
   return table(["Agent", "Model", "Account / pool", "Repo", "Age", "Task ID"], rows, true);
 }
 
-function renderQueueSummary(prs, prState = null) {
+function renderQueueSummary(prs, prState = null, ageS = null) {
   const repos = Array.isArray(prs.repositories) ? prs.repositories : [];
   // A whole failed read still lists every project with since when it is unknown; show those rows.
   if (prs.status !== "ok" && !repos.length) return unknown(prs.reason);
@@ -199,6 +199,7 @@ function renderQueueSummary(prs, prState = null) {
   const ageUnknown = !unavailable && prState === "unknown";
   const unbounded = !unavailable && prState === "unbounded";
   const expired = !unavailable && !ageUnknown && !unbounded && (prState === "expired" || prState === true);
+  const ageText = unavailable || ageUnknown ? null : plainAge(ageS);
   let totalOpen = 0, totalRed = 0, unknownRepos = 0, truncatedRepos = 0;
   const queuedRows = [];
   const repoRows = [];
@@ -207,7 +208,7 @@ function renderQueueSummary(prs, prState = null) {
       if (repo.status !== "ok") unknownRepos += 1;
       const reason = repo.status !== "ok"
         ? (repo.reason ? String(repo.reason).replaceAll("_", " ") : "unknown")
-        : "snapshot unavailable";
+        : "data unavailable";
       const since = repo.status !== "ok" && toDate(repo.unknown_since) ? ` since ${utc(repo.unknown_since)}` : "";
       repoRows.push([text(repo.name), text("?"), text("?"), text("?"), text(reason + since, "warn")]);
       continue;
@@ -223,8 +224,8 @@ function renderQueueSummary(prs, prState = null) {
     repoRows.push([
       text(repo.name),
       text(open ?? "?", open === null ? "num warn" : "num"),
-      text(truncated ? `${queued.length} observed` : queued.length, truncated ? "num warn" : queued.length ? "num ok" : "num"),
-      text(truncated ? `${red} observed` : red, red ? "num bad" : truncated ? "num warn" : "num"),
+      text(truncated ? `${queued.length} shown` : queued.length, truncated ? "num warn" : queued.length ? "num ok" : "num"),
+      text(truncated ? `${red} shown` : red, red ? "num bad" : truncated ? "num warn" : "num"),
       truncated
         ? text(open !== null ? `showing ${list.length} of ${open}` : "open total unknown", "warn")
         : text("ok", "ok"),
@@ -236,39 +237,46 @@ function renderQueueSummary(prs, prState = null) {
         td(pr.number === null ? escapeHtml(`${repo.name} (private)`) : prLink(repo.name, pr)),
         text(ci, ciClass),
         text(review, reviewClass),
-        text(`position ${pr.queue.position ?? "?"}${pr.queue.state ? ` · ${pr.queue.state.replaceAll("_", " ")}` : ""}${expired ? " (cached)" : ""}`, expired ? "warn" : "ok"),
+        text(`position ${pr.queue.position ?? "?"}${pr.queue.state ? ` · ${pr.queue.state.replaceAll("_", " ")}` : ""}${expired ? " (stale)" : ""}`, expired ? "warn" : "ok"),
         text(ageSpan(pr.created_at), "num"),
       ]);
     }
   }
   const incomplete = repos.length === 0 || unknownRepos > 0 || truncatedRepos > 0;
   const expiredNote = expired
-    ? '<p class="warn">PR snapshot is expired; counts and queue positions below are cached observations.</p>'
+    ? `<p class="warn">Pull request data is stale${ageText ? ` (${escapeHtml(ageText)})` : ""}; counts and queue positions below may be out of date.</p>`
     : ageUnknown
-      ? '<p class="warn">Snapshot age unknown. Counts and queue positions below are not confirmed as current.</p>'
+      ? '<p class="warn">Pull request age is unknown; counts and queue positions below are not confirmed as current.</p>'
       : unbounded
-        ? '<p class="warn">Freshness unknown. The snapshot age is known, and the freshness bound is not, so counts and queue positions are not confirmed as current.</p>'
+        ? '<p class="warn">Pull request freshness is unknown; counts and queue positions below are not confirmed as current.</p>'
         : "";
+  const summaryNotes = [];
+  if (ageText) summaryNotes.push(ageText);
+  if (expired) summaryNotes.push("stale");
+  if (ageUnknown) summaryNotes.push("age unknown");
+  if (unbounded) summaryNotes.push("freshness unknown");
+  if (incomplete) summaryNotes.push("incomplete");
+  const summarySuffix = summaryNotes.length ? ` (${escapeHtml(summaryNotes.join(", "))})` : "";
+  const openWord = totalOpen === 1 ? "open PR" : "open PRs";
+  const summaryCls = expired || ageUnknown || unbounded || incomplete ? "warn" : queuedRows.length ? "ok" : "";
   const stats = unavailable
     ? [
-        "<span><b>?</b> open PRs</span>",
-        '<span class="warn"><b>?</b> queued</span>',
+        "<span><b>?</b> open PRs, <b>?</b> queued</span>",
         unknownRepos ? `<span class="warn"><b>${unknownRepos}</b> repo unknown</span>` : "",
       ].filter(Boolean)
     : [
-        `<span><b>${totalOpen}</b> ${expired ? "open PRs (cached)" : unknownRepos || truncatedRepos ? "open PRs observed" : "open PRs"}</span>`,
-        `<span class="${expired ? "warn" : queuedRows.length ? "ok" : incomplete ? "warn" : "muted"}"><b>${queuedRows.length}</b> ${expired ? "queued (cached)" : incomplete ? "queued observed" : "queued"}</span>`,
-        totalRed ? `<span class="bad"><b>${totalRed}</b> ${expired ? "CI red (cached)" : incomplete ? "CI red observed" : "CI red"}</span>` : "",
+        `<span${summaryCls ? ` class="${summaryCls}"` : ""}><b>${totalOpen}</b> ${openWord}, <b>${queuedRows.length}</b> queued${summarySuffix}</span>`,
+        totalRed ? `<span class="bad"><b>${totalRed}</b> CI red</span>` : "",
         unknownRepos ? `<span class="warn"><b>${unknownRepos}</b> repo unknown</span>` : "",
         truncatedRepos ? `<span class="warn"><b>${truncatedRepos}</b> repo truncated</span>` : "",
       ].filter(Boolean);
   const queueQualifier = expired
-    ? (incomplete ? " (cached — snapshot expired, coverage incomplete)" : " (cached — snapshot expired)")
+    ? (incomplete ? " (stale, incomplete)" : " (stale)")
     : ageUnknown
       ? " (age unknown)"
       : unbounded
         ? " (freshness unknown)"
-        : (incomplete ? " (observed — coverage incomplete)" : "");
+        : (incomplete ? " (incomplete)" : "");
   const queueBlock = queuedRows.length
     ? `<h3>In merge queue${queueQualifier}</h3>` + table(["PR", "CI", "Review", "Queue", "Age"], queuedRows)
     : !repos.length
@@ -276,14 +284,14 @@ function renderQueueSummary(prs, prState = null) {
       : unavailable
         ? '<p class="warn">All repositories are unavailable; merge queue status is unknown.</p>'
         : expired
-          ? '<p class="warn">PR snapshot is expired (cached); current merge queue status is unknown.</p>'
+          ? `<p class="warn">Pull request data is stale${ageText ? ` (${escapeHtml(ageText)})` : ""}; current merge queue status is not confirmed.</p>`
           : ageUnknown
-            ? '<p class="warn">Snapshot age unknown; current merge queue status is not confirmed.</p>'
+            ? '<p class="warn">Pull request age is unknown; current merge queue status is not confirmed.</p>'
             : unbounded
-              ? '<p class="warn">Freshness unknown; current merge queue status is not confirmed.</p>'
+              ? '<p class="warn">Pull request freshness is unknown; current merge queue status is not confirmed.</p>'
               : incomplete
-              ? '<p class="warn">Merge queue coverage is incomplete: no queued PRs in the returned rows, but missing or truncated repository lists may hide queued PRs.</p>'
-              : '<p class="muted">No PRs currently in the merge queue.</p>';
+                ? '<p class="warn">Merge queue coverage is incomplete: no queued PRs in the rows shown, but unreadable or truncated repositories may hide queued PRs.</p>'
+                : '<p class="muted">No PRs currently in the merge queue.</p>';
   return expiredNote
     + `<div class="summary-stats">${stats.join("")}</div>`
     + queueBlock
@@ -294,20 +302,14 @@ function renderQueueSummary(prs, prState = null) {
 // One line per project the registry lists. GitHub data that could not be read is never a zero:
 // the line says since when it has been unknown. Worker counts come from the local task store, so
 // they stay known when GitHub is not.
-// The pin is the lu-machinery version in the project's uv.lock; anything else it cannot name is "?".
-const PIN_STATES = {self: "self", withheld: "private"};
-
-function pinCell(pin) {
-  if (pin && pin.state === "pinned" && pin.version) return text(`v${pin.version}`);
-  const label = pin && PIN_STATES[pin.state];
-  return text(label || "?", label ? "muted" : "warn");
+function projectFreshness(prState, ageText) {
+  if (prState === "expired" || prState === true) return ageText ? `stale (${ageText})` : "stale";
+  if (prState === "unknown") return "age unknown";
+  if (prState === "unbounded") return "freshness unknown";
+  return null;
 }
 
-// The status column also carries the snapshot's freshness: a GitHub value past its bound is a cached
-// observation, and one that is unavailable or has no measured age is not confirmed as current.
-const PROJECT_FRESHNESS = {expired: "cached (expired)", unknown: "age unknown", unbounded: "freshness unknown"};
-
-function projectRow(repo, prState) {
+function projectRow(repo, prState, ageText) {
   const unavailable = prState === "unavailable";
   const readable = repo.status === "ok" && !unavailable;
   const open = readable && typeof repo.open_total === "number" && Number.isFinite(repo.open_total) && repo.open_total >= 0 ? repo.open_total : null;
@@ -316,21 +318,21 @@ function projectRow(repo, prState) {
   const [ci, ciClass] = ciLabel(ciState);
   const workers = typeof repo.live_workers === "number" && Number.isFinite(repo.live_workers) && repo.live_workers >= 0 ? repo.live_workers : null;
   const since = toDate(repo.unknown_since) ? `unknown since ${utc(repo.unknown_since)}` : "unknown";
-  const caveat = PROJECT_FRESHNESS[prState];
+  const caveat = projectFreshness(prState, ageText);
   return [
     text(repo.name),
     text(open ?? "?", open === null ? "num warn" : "num"),
-    readable ? pinCell(repo.pin) : text("?", "warn"),
     branch ? text(ciState ? ci.replace(/^CI /, "") : "none reported", ciClass) : text("?", "warn"),
     text(workers ?? "?", workers === null ? "num warn" : workers ? "num ok" : "num"),
     readable ? (caveat ? text(caveat, "warn") : text("ok", "ok"))
-      : text(toDate(repo.unknown_since) ? since : unavailable ? "snapshot unavailable" : "unknown", "warn"),
+      : text(toDate(repo.unknown_since) ? since : unavailable ? "data unavailable" : "unknown", "warn"),
   ];
 }
 
-function renderProjects(prs, prState = null) {
+function renderProjects(prs, prState = null, ageS = null) {
   const repos = Array.isArray(prs.repositories) ? prs.repositories.filter(repo => repo && typeof repo === "object") : [];
   if (!repos.length) return unknown(prs.reason);
+  const ageText = prState === "unavailable" || prState === "unknown" ? null : plainAge(ageS);
   const notes = [];
   if (repos.some(repo => repo.status !== "ok")) {
     notes.push("Unknown since: the first failed reading of that project; it starts again when the Monitor restarts.");
@@ -339,7 +341,7 @@ function renderProjects(prs, prState = null) {
   if (typeof unattributed === "number" && unattributed > 0) {
     notes.push(`${unattributed} live worker${unattributed === 1 ? "" : "s"} not counted above: no repository, or one outside the registry.`);
   }
-  return table(["Project", "Open PRs", "lu-machinery pin", "Default-branch CI", "Live workers", "Status"], repos.map(repo => projectRow(repo, prState)), true)
+  return table(["Project", "Open PRs", "Default-branch CI", "Live workers", "Status"], repos.map(repo => projectRow(repo, prState, ageText)), true)
     + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("");
 }
 
@@ -357,7 +359,7 @@ function renderChips(latest) {
     const count = latest.working.tasks.length;
     out.push(chip("#working", count, count === 1 ? "agent working" : "agents working"));
   }
-  out.push(...prChips(latest.prs, "/pull-requests", latest.prsStatus));
+  out.push(...prChips(latest.prs, "/pull-requests", latest.prsStatus, latest.prsAge));
   return out.join("");
 }
 
@@ -384,17 +386,26 @@ const PANELS = [
     label: "Merge queue",
     urls: ["/api/git/pull-requests"],
     withReadings: true,
-    render: (prs, readings, now) => renderQueueSummary(prs, prSnapshotState(readings?.[0], now).status),
-    onData: (_data, latest, readings, now) => { latest.prsStatus = prSnapshotState(readings?.[0], now).status; },
-    onError: latest => { latest.prsStatus = null; },
+    render: (prs, readings, now) => renderQueueSummary(prs, prSnapshotState(readings?.[0], now).status, panelAgeSeconds(readings?.[0], now)),
+    onData: (_data, latest, readings, now) => {
+      const reading = readings?.[0];
+      latest.prsStatus = prSnapshotState(reading, now).status;
+      latest.prsAge = panelAgeSeconds(reading, now);
+      latest.prsAgeLabel = plainAge(latest.prsAge);
+    },
+    onError: latest => { latest.prsStatus = null; latest.prsAge = null; latest.prsAgeLabel = null; },
     onTick: (panel, latest, updateChips, now) => {
       if (!panel.ok) return;
       const reading = panel.readings?.[0];
       const next = prSnapshotState(reading, now);
-      if (next.status === latest.prsStatus) return;
+      const nextAge = panelAgeSeconds(reading, now);
+      const nextAgeLabel = plainAge(nextAge);
+      if (next.status === latest.prsStatus && nextAgeLabel === latest.prsAgeLabel) return;
       latest.prsStatus = next.status;
+      latest.prsAge = nextAge;
+      latest.prsAgeLabel = nextAgeLabel;
       const box = document.getElementById("prs-content");
-      if (box && reading && reading.data) box.innerHTML = renderQueueSummary(reading.data, next.status);
+      if (box && reading && reading.data) box.innerHTML = renderQueueSummary(reading.data, next.status, nextAge);
       updateChips();
     },
   },
@@ -403,23 +414,30 @@ const PANELS = [
     label: "Projects",
     urls: ["/api/git/pull-requests"],
     withReadings: true,
-    render: (prs, readings, now) => renderProjects(prs, prSnapshotState(readings?.[0], now).status),
-    onData: (_data, latest, readings, now) => { latest.projectsStatus = prSnapshotState(readings?.[0], now).status; },
-    onError: latest => { latest.projectsStatus = null; },
-    // The reading can cross its bound between polls: draw it again as cached when it does.
+    render: (prs, readings, now) => renderProjects(prs, prSnapshotState(readings?.[0], now).status, panelAgeSeconds(readings?.[0], now)),
+    onData: (_data, latest, readings, now) => {
+      const reading = readings?.[0];
+      latest.projectsStatus = prSnapshotState(reading, now).status;
+      latest.projectsAgeLabel = plainAge(panelAgeSeconds(reading, now));
+    },
+    onError: latest => { latest.projectsStatus = null; latest.projectsAgeLabel = null; },
+    // The reading can cross its bound between polls: draw it again as stale when it does.
     onTick: (panel, latest, _updateChips, now) => {
       if (!panel.ok) return;
       const reading = panel.readings?.[0];
       const next = prSnapshotState(reading, now);
-      if (next.status === latest.projectsStatus) return;
+      const nextAge = panelAgeSeconds(reading, now);
+      const nextAgeLabel = plainAge(nextAge);
+      if (next.status === latest.projectsStatus && (next.status !== "expired" || nextAgeLabel === latest.projectsAgeLabel)) return;
       latest.projectsStatus = next.status;
+      latest.projectsAgeLabel = nextAgeLabel;
       const box = document.getElementById("projects-content");
-      if (box && reading && reading.data) box.innerHTML = renderProjects(reading.data, next.status);
+      if (box && reading && reading.data) box.innerHTML = renderProjects(reading.data, next.status, nextAge);
     },
   },
 ];
 
-const runner = createPanelRunner({panels: PANELS, renderChips});
+const runner = createPanelRunner({panels: PANELS, renderChips, singleAsOf: true});
 runner.start();
 </script>
 </body>

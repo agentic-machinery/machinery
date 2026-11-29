@@ -159,6 +159,18 @@
     return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m` : `${s}s`;
   }
 
+  function plainAge(seconds) {
+    if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return null;
+    const s = Math.floor(seconds);
+    if (s < 60) return "< 1 min old";
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m} min old`;
+    const h = Math.floor(m / 60), remM = m % 60;
+    if (h < 24) return remM ? `${h} hr ${remM} min old` : `${h} hr old`;
+    const d = Math.floor(h / 24), remH = h % 24;
+    return remH ? `${d} d ${remH} hr old` : `${d} d old`;
+  }
+
   function relative(value) {
     const moment = toDate(value);
     if (!moment) return "";
@@ -461,7 +473,7 @@
     return Boolean(repos && repos.length > 0 && !repos.some(repo => repo && repo.status === "ok"));
   }
 
-  function prChips(prs, href = "/pull-requests", prState = null) {
+  function prChips(prs, href = "/pull-requests", prState = null, ageS = null) {
     if (!prs) return [];
     const repos = Array.isArray(prs.repositories) ? prs.repositories : [];
     const unavailable = prState === "unavailable" || prSnapshotUnavailable(prs, prState);
@@ -473,16 +485,17 @@
     const queued = repos.reduce((sum, repo) => sum + (repo.status === "ok" ? (repo.pull_requests || []).filter(pr => pr.queue).length : 0), 0);
     const partial = repos.some(repo => repo.status !== "ok");
     const truncated = repos.some(repo => repo.status === "ok" && repoCoverageIncomplete(repo));
-    const notes = [];
-    if (expired) notes.push("cached");
-    if (ageUnknown) notes.push("age unknown");
-    if (unbounded) notes.push("freshness unknown");
-    if (partial) notes.push("a repository is unknown");
-    if (truncated) notes.push("coverage truncated");
-    const openText = notes.length ? "open PRs observed" : "open PRs";
-    const queuedText = notes.length ? `${queued} queued observed` : `${queued} queued`;
-    const suffix = notes.length ? ` (${notes.join(", ")})` : "";
-    return [chip(href, open, `${openText} · ${queuedText}${suffix}`, notes.length ? "warn" : "")];
+    const ageText = ageUnknown ? null : plainAge(ageS);
+    const caveats = [];
+    if (expired) caveats.push("stale");
+    if (ageUnknown) caveats.push("age unknown");
+    if (unbounded) caveats.push("freshness unknown");
+    if (partial) caveats.push("a repository is unknown");
+    if (truncated) caveats.push("not all PRs listed");
+    const parens = ageText ? [ageText, ...caveats] : caveats;
+    const openWord = open === 1 ? "open PR" : "open PRs";
+    const suffix = parens.length ? ` (${parens.join(", ")})` : "";
+    return [chip(href, open, `${openWord}, ${queued} queued${suffix}`, caveats.length ? "warn" : "")];
   }
 
   // ---- Panel age: one helper for every page ----
@@ -611,6 +624,94 @@
     return {text: `${fetched} · ${labels.join("; ")}`, bad, caution};
   }
 
+  function plainHeadingAge(readings, badOnFailure, sourceLabels = DEFAULT_SOURCE_LABELS, now = Date.now()) {
+    const sources = Array.isArray(readings) ? readings : [];
+    if (!sources.length) return {text: "Unavailable", bad: Boolean(badOnFailure), caution: false};
+    let bad = false, caution = false;
+    const notes = [];
+    sources.forEach((reading, index) => {
+      const fresh = panelFreshness(reading, now);
+      if (fresh.state === "fresh") return;
+      bad ||= fresh.state === "stale" || fresh.state === "unavailable";
+      caution ||= fresh.state === "unknown";
+      const prefix = sources.length > 1 ? `${(sourceLabels && sourceLabels[index]) || "Source"}: ` : "";
+      const ageText = plainAge(fresh.age);
+      if (fresh.state === "stale") {
+        notes.push(`${prefix}stale${ageText ? ` (${ageText})` : ""}`);
+      } else if (fresh.state === "unavailable") {
+        notes.push(`${prefix}unavailable`);
+      } else {
+        notes.push(`${prefix}${fresh.age === null ? "age unknown" : `freshness unknown (${ageText})`}`);
+      }
+    });
+    if (!notes.length) return {text: "", bad: false, caution: false};
+    const textValue = notes.join("; ");
+    return {text: textValue.charAt(0).toUpperCase() + textValue.slice(1), bad, caution};
+  }
+
+  function readingObservedAtMs(reading, age, now) {
+    if (age === null || typeof now !== "number" || !Number.isFinite(now)) return null;
+    const headerAge = parseSnapshotSeconds(headerRaw(reading, "ageHeader", "age"));
+    const ms = headerAge !== null && reading && typeof reading.receivedAt === "number" && Number.isFinite(reading.receivedAt)
+      ? reading.receivedAt - headerAge * 1000
+      : now - age * 1000;
+    return Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? ms : null;
+  }
+
+  function pageAsOf(panels, now = Date.now()) {
+    const list = Array.isArray(panels) ? panels : [];
+    const realFailure = list.some(panel => panel.ok === false && panel.refusal !== true);
+    const loaded = list.filter(panel => panel.ok === true);
+    const clock = typeof now === "number" && Number.isFinite(now) && Math.abs(now) <= 8.64e15 ? clockUtc(now) : "time unknown";
+    if (realFailure) {
+      return {text: `Couldn't refresh, last attempt ${clock}`, retry: true, cls: "bad"};
+    }
+    if (!loaded.length) {
+      const anyRefused = list.some(panel => panel.ok === false && panel.refusal === true);
+      return anyRefused
+        ? {text: `Nothing is available in this view, ${clock}`, retry: false, cls: "muted"}
+        : {text: "Loading…", retry: false, cls: "muted"};
+    }
+    let oldestAge = null;
+    let oldestObservedMs = null;
+    let anyStale = false;
+    let anyUnavailable = false;
+    let anyAgeUnknown = false;
+    let anyFreshnessUnknown = false;
+    for (const panel of loaded) {
+      const readings = Array.isArray(panel.readings) ? panel.readings : [];
+      if (!readings.length) {
+        anyAgeUnknown = true;
+        continue;
+      }
+      for (const reading of readings) {
+        const fresh = panelFreshness(reading, now);
+        if (fresh.state === "stale") anyStale = true;
+        else if (fresh.state === "unavailable") anyUnavailable = true;
+        else if (fresh.state === "unknown") {
+          if (fresh.age === null) anyAgeUnknown = true;
+          else anyFreshnessUnknown = true;
+        }
+        if (fresh.age !== null && (oldestAge === null || fresh.age > oldestAge)) {
+          oldestAge = fresh.age;
+          oldestObservedMs = readingObservedAtMs(reading, fresh.age, now);
+        }
+      }
+    }
+    if (oldestAge === null || oldestObservedMs === null) {
+      return {text: "As of unknown", retry: false, cls: anyUnavailable ? "bad" : "warn"};
+    }
+    const ageText = plainAge(oldestAge);
+    const notes = ageText ? [ageText] : [];
+    if (anyUnavailable) notes.push("some sources unavailable");
+    else if (anyStale) notes.push("some data stale");
+    else if (anyAgeUnknown) notes.push("some ages unknown");
+    else if (anyFreshnessUnknown) notes.push("freshness unknown");
+    const detail = notes.length ? ` (${notes.join(", ")})` : "";
+    const cls = (anyStale || anyUnavailable) ? "bad" : (anyAgeUnknown || anyFreshnessUnknown) ? "warn" : "muted";
+    return {text: `As of ${clockUtc(oldestObservedMs)}${detail}`, retry: false, cls};
+  }
+
   // ---- Panel error handling, announcements & runner ----
 
   function isRefusal(error) {
@@ -689,14 +790,49 @@
     const renderChips = typeof options?.renderChips === "function" ? options.renderChips : null;
     const onAfterLoad = typeof options?.onAfterLoad === "function" ? options.onAfterLoad : null;
     const fetchImpl = typeof options?.fetchJson === "function" ? options.fetchJson : fetchJson;
+    const singleAsOf = Boolean(options?.singleAsOf);
     const latest = {};
     const inFlight = new Set();
 
-    function readSource(url, index) {
-      if (index === 0 || !optionalUrls.has(url)) return fetchImpl(url);
+    function panelAgeLine(readings, badOnFailure, attemptedAt, sourceLabels, now = Date.now()) {
+      return singleAsOf
+        ? plainHeadingAge(readings, badOnFailure, sourceLabels, now)
+        : headingAge(readings, badOnFailure, attemptedAt, sourceLabels, now);
+    }
+
+    function paintPanelAge(panel, now = Date.now()) {
+      const age = document.getElementById(`${panel.id}-age`);
+      if (!age) return;
+      const line = panelAgeLine(panel.readings, panel.ok === false && !panel.refusal, panel.attemptedAt, panel.sourceLabels, now);
+      age.textContent = line.text;
+      age.className = line.bad ? "age bad" : line.caution ? "age warn" : "age";
+    }
+
+    function showRefreshStatus(now = Date.now()) {
+      if (!singleAsOf) {
+        showRefresh(panels);
+        return;
+      }
+      const status = document.getElementById("last-refresh");
+      const retry = document.getElementById("refresh-retry");
+      if (!status) return;
+      const info = pageAsOf(panels, now);
+      status.textContent = info.text;
+      status.className = info.cls;
+      if (retry) retry.hidden = !info.retry;
+    }
+
+    function fetchShared(url, batch) {
+      if (!batch) return fetchImpl(url);
+      if (!batch.has(url)) batch.set(url, fetchImpl(url));
+      return batch.get(url).then(reading => (reading && typeof reading === "object" ? {...reading} : reading));
+    }
+
+    function readSource(url, index, batch = null) {
+      if (index === 0 || !optionalUrls.has(url)) return fetchShared(url, batch);
       const missing = {data: null, age: null, snapshot: false, url};
       return Promise.race([
-        fetchImpl(url).catch(() => missing),
+        fetchShared(url, batch).catch(() => missing),
         new Promise(resolve => setTimeout(() => resolve(missing), OPTIONAL_WAIT_MS)),
       ]);
     }
@@ -707,16 +843,16 @@
       if (box) box.innerHTML = renderChips(latest);
     }
 
-    async function loadPanel(panel) {
+    async function loadPanelWithBatch(panel, batch = null) {
       if (inFlight.has(panel.id)) return;
       inFlight.add(panel.id);
       panel.attemptedAt = Date.now();
       const content = document.getElementById(`${panel.id}-content`);
       const age = document.getElementById(`${panel.id}-age`);
-      if (age && !age.textContent) age.textContent = "Loading…";
+      if (age && !age.textContent && !singleAsOf) age.textContent = "Loading…";
       if (panel.state !== "ready") announce(panel, "loading");
       try {
-        const readings = await Promise.all(panel.urls.map(readSource));
+        const readings = await Promise.all(panel.urls.map((url, index) => readSource(url, index, batch)));
         const data = readings.map(reading => reading.data);
         panel.readings = readings;
         const renderNow = Date.now();
@@ -725,7 +861,7 @@
         latest[panel.id] = data[0];
         if (typeof panel.onData === "function") panel.onData(data, latest, readings, renderNow);
         if (onAfterLoad) onAfterLoad(panel, data, latest);
-        const ageLine = headingAge(readings, false, panel.attemptedAt, panel.sourceLabels, renderNow);
+        const ageLine = panelAgeLine(readings, false, panel.attemptedAt, panel.sourceLabels, renderNow);
         if (age) {
           age.textContent = ageLine.text;
           age.className = ageLine.bad ? "age bad" : ageLine.caution ? "age warn" : "age";
@@ -742,7 +878,7 @@
       } catch (error) {
         const refused = isRefusal(error);
         if (content) content.innerHTML = refused ? panelUnavailable() : panelError(panel, error);
-        const ageLine = headingAge(null, !refused, panel.attemptedAt, panel.sourceLabels);
+        const ageLine = panelAgeLine(null, !refused, panel.attemptedAt, panel.sourceLabels);
         panel.readings = null;
         if (age) {
           age.textContent = ageLine.text;
@@ -758,19 +894,24 @@
       }
     }
 
+    function loadPanel(panel) {
+      return loadPanelWithBatch(panel, null);
+    }
+
     async function retryPanel(id) {
       const panel = panels.find(item => item.id === id);
       if (!panel) return;
       await loadPanel(panel);
       updateChips();
-      showRefresh(panels);
+      showRefreshStatus();
     }
 
     async function refreshAll() {
       loadVersion();
-      await Promise.all(panels.map(loadPanel));
+      const batch = new Map();
+      await Promise.all(panels.map(panel => loadPanelWithBatch(panel, batch)));
       updateChips();
-      showRefresh(panels);
+      showRefreshStatus();
     }
 
     function bindEvents() {
@@ -799,9 +940,10 @@
       setInterval(() => {
         const now = Date.now();
         panels.filter(panel => panel.ok !== undefined).forEach(panel => {
-          updatePanelAge(panel, now);
+          paintPanelAge(panel, now);
           if (typeof panel.onTick === "function") panel.onTick(panel, latest, updateChips, now);
         });
+        if (singleAsOf) showRefreshStatus(now);
       }, 1000);
     }
 
@@ -828,6 +970,7 @@
     toDate,
     utc,
     span,
+    plainAge,
     relative,
     ageSpan,
     validPct,
@@ -869,6 +1012,8 @@
     prSnapshotFresh,
     prSnapshotExpired,
     headingAge,
+    plainHeadingAge,
+    pageAsOf,
     isRefusal,
     failureSentence,
     panelError,
