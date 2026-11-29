@@ -18,8 +18,10 @@ makes it to the process args.
 
 from __future__ import annotations
 
-import asyncio
+import os
+import selectors
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,7 @@ from fastapi import APIRouter, Depends
 from lu_machinery.common.git_context import sanitized_git_env
 
 from .monitor_context import MonitorContext, get_ctx, resolve_context
+from .state_helpers import cache_get_or_compute_async, ctx_scoped_ttl_key
 
 router = APIRouter(tags=["worktrees"])
 
@@ -39,6 +42,8 @@ router = APIRouter(tags=["worktrees"])
 _GIT_TIMEOUT_S = 2.0
 # Worktrees whose git status runs at the same time.
 _STATUS_WORKERS = 4
+_WORKTREES_TTL_S = 30.0
+_GIT_OUTPUT_LIMIT = 1024 * 1024
 
 
 def _worktree_git_env() -> dict[str, str]:
@@ -46,30 +51,44 @@ def _worktree_git_env() -> dict[str, str]:
     return sanitized_git_env()
 
 
-def _run(cmd: list[str], cwd: Path, timeout_s: float = _GIT_TIMEOUT_S) -> tuple[int, str, str]:
-    """Subprocess helper that never raises. Mirrors the pattern used
-    in ``site_router._run`` — see that file for the rationale.
-
-    ``AssertionError`` is included so an isolated OPSEC fixture's
-    process-wide ``subprocess.run`` deny degrades to the documented
-    error-string envelope without a router-local ``_run`` monkeypatch
-    seam (#7269 step 12d).
-    """
+def _run(args: list[str], cwd: Path, timeout_s: float = _GIT_TIMEOUT_S) -> tuple[int, str]:
+    """Run a read-only Git probe with a bounded deadline and stdout."""
+    deadline = time.monotonic() + timeout_s
     try:
-        proc = subprocess.run(
-            cmd,
+        # Callers supply fixed, read-only Git arguments. The checkout only selects cwd.
+        with subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            ["git", "--no-optional-locks", *args],
             cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             env=_worktree_git_env(),
-        )
-        return proc.returncode, proc.stdout, proc.stderr
-    except subprocess.TimeoutExpired as exc:
-        return 124, "", f"TimeoutExpired after {exc.timeout}s"
-    except (FileNotFoundError, PermissionError, OSError, AssertionError) as exc:
-        return 127, "", f"{type(exc).__name__}: {exc}"
+        ) as proc:
+            assert proc.stdout is not None
+            output = bytearray()
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(proc.stdout, selectors.EVENT_READ)
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not selector.select(remaining):
+                            return 124, ""
+                        chunk = os.read(proc.stdout.fileno(), _GIT_OUTPUT_LIMIT + 1 - len(output))
+                        if not chunk:
+                            break
+                        output.extend(chunk)
+                        if len(output) > _GIT_OUTPUT_LIMIT:
+                            return 125, ""
+                code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+                return code, output.decode("utf-8", errors="replace")
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+    except subprocess.TimeoutExpired:
+        return 124, ""
+    except (OSError, AssertionError):
+        # Isolated OPSEC fixtures may deny subprocess creation outright.
+        return 127, ""
 
 
 def parse_worktree_list(porcelain: str) -> list[dict[str, Any]]:
@@ -124,9 +143,9 @@ def _wt_status(path: Path) -> dict[str, Any]:
     if not path.is_dir():
         return {"error": "worktree path missing on disk"}
 
-    code, stdout, stderr = _run(["git", "--no-optional-locks", "status", "--porcelain=v1"], cwd=path)
+    code, stdout = _run(["status", "--porcelain=v1"], cwd=path)
     if code != 0:
-        out["status_error"] = stderr.strip()
+        out["status_error"] = "git status failed"
     else:
         out["dirty"] = bool(stdout.strip())
         # Compact change-type summary without dumping the whole file list.
@@ -136,8 +155,8 @@ def _wt_status(path: Path) -> dict[str, Any]:
                 types.add(line[:2].strip())
         out["change_types"] = sorted(types)
 
-    code, stdout, stderr = _run(
-        ["git", "--no-optional-locks", "log", "-1", "--format=%h %cI %s"],
+    code, stdout = _run(
+        ["log", "-1", "--format=%h %cI %s"],
         cwd=path,
     )
     if code == 0 and stdout.strip():
@@ -147,8 +166,8 @@ def _wt_status(path: Path) -> dict[str, Any]:
             "committed_at": parts[1] if len(parts) > 1 else None,
             "subject": parts[2] if len(parts) > 2 else "",
         }
-    elif stderr:
-        out["log_error"] = stderr.strip()
+    elif code != 0:
+        out["log_error"] = "git log failed"
 
     return out
 
@@ -186,21 +205,21 @@ async def list_worktrees(ctx: MonitorContext = Depends(get_ctx)):
     live_repo_root = resolved.roots.live_repo_root
 
     def _compute() -> dict:
-        code, stdout, stderr = _run(
-            ["git", "--no-optional-locks", "worktree", "list", "--porcelain"],
+        code, stdout = _run(
+            ["worktree", "list", "--porcelain"],
             cwd=live_repo_root,
         )
         if code != 0:
             return {
                 "count": 0,
                 "worktrees": [],
-                "error": stderr.strip() or "git worktree list failed",
+                "error": "git worktree list failed",
             }
 
         parsed = parse_worktree_list(stdout)
         try:
             project_root_str = str(live_repo_root.resolve())
-        except OSError:
+        except (OSError, RuntimeError):
             # Permission or symlink-loop edge case on the primary
             # worktree. Fall back to the non-resolved path so the
             # whole response doesn't die for one bad mount.
@@ -219,9 +238,9 @@ async def list_worktrees(ctx: MonitorContext = Depends(get_ctx)):
             # single entry used to bubble out as a 500.
             try:
                 resolved = wt_path.resolve().as_posix()
-            except OSError as exc:
+            except (OSError, RuntimeError):
                 record["is_primary"] = False
-                record["resolve_error"] = f"{type(exc).__name__}: {exc}"
+                record["resolve_error"] = "worktree path could not be resolved"
                 enriched.append(record)
                 continue
             record["is_primary"] = (resolved == project_root_str)
@@ -237,4 +256,5 @@ async def list_worktrees(ctx: MonitorContext = Depends(get_ctx)):
 
         return {"count": len(enriched), "worktrees": enriched}
 
-    return await asyncio.to_thread(_compute)
+    key = ctx_scoped_ttl_key(resolved, "worktrees", live_repo_root)
+    return await cache_get_or_compute_async(key, _WORKTREES_TTL_S, _compute)

@@ -392,3 +392,27 @@ def test_never_fetched_checkout_serves_unknown_upstream_age(monkeypatch: pytest.
     host = response.json()["hosts"]["host-worker"]
     assert host["primary"]["origin_main_age_s"] is None
     assert "stale_upstream" in host["attention"]
+
+
+def test_future_collected_at_cannot_be_admitted():
+    from lu_machinery.api.project_state_store import CollectedAtError, parse_collected_at
+
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    assert parse_collected_at("2026-01-01T00:00:00Z", now=now) == now
+    with pytest.raises(CollectedAtError, match="in the future"):
+        parse_collected_at("2026-01-01T00:00:01Z", now=now)
+
+
+def test_failed_git_status_cannot_publish_clean_primary(tmp_path, monkeypatch):
+    from lu_machinery.api import project_state_collect
+
+    def git(_root, command, *_args):
+        if command == "status":
+            return None
+        if command == "rev-list":
+            return "0 0"
+        return "a" * 40
+
+    monkeypatch.setattr(project_state_collect, "_git", git)
+    monkeypatch.setattr(project_state_collect, "origin_main_age_s", lambda _: None)
+    assert project_state_collect.collect_primary_state(tmp_path) is None

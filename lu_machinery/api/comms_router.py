@@ -17,11 +17,12 @@ POST /acknowledge/{id} and POST /channels/{name}/post.
 """
 
 import asyncio
-import json
 import logging
 import os
 import sqlite3
+import stat
 import time
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -79,27 +80,33 @@ def message_plane_status(ctx: MonitorContext = Depends(get_ctx)):
 # ==================== LIVE ACTIVITY ====================
 
 
-def _scan_live_activity(ctx: MonitorContext, minutes: int = 15) -> list[dict]:
+_LIVE_ACTIVITY_TTL_S = 30.0
+_LIVE_ACTIVITY_MAX_MINUTES = 120
+_LIVE_STATE_MAX_BYTES = 1024 * 1024
+
+
+def _directory_entries(path: Path, *, root: bool = False) -> Iterator[Path]:
+    try:
+        yield from path.iterdir()
+    except FileNotFoundError:
+        return
+    except OSError:
+        if root:
+            raise
+
+
+def _scan_live_activity(ctx: MonitorContext, minutes: int) -> list[dict]:
     """Scan legacy and v6 state files for live module-level activity."""
     now = time.time()
     cutoff = now - (minutes * 60)
-    activities = []
+    activities: list[dict] = []
     curriculum_root = ctx.roots.curriculum_root
 
     # 1. Scan all orchestration state files modified recently
-    if not curriculum_root.is_dir():
-        return activities
-
-    for track_dir in curriculum_root.iterdir():
-        if not track_dir.is_dir():
-            continue
+    for track_dir in _directory_entries(curriculum_root, root=True):
         orch_dir = track_dir / "orchestration"
-        if not orch_dir.exists():
-            continue
         track = track_dir.name
-        for module_dir in orch_dir.iterdir():
-            if not module_dir.is_dir():
-                continue
+        for module_dir in _directory_entries(orch_dir):
             state_files = [
                 module_dir / "state.json",
                 module_dir / "state-v3.json",
@@ -107,10 +114,12 @@ def _scan_live_activity(ctx: MonitorContext, minutes: int = 15) -> list[dict]:
             recent_state_file = None
             recent_mtime = 0.0
             for state_file in state_files:
-                if not state_file.exists():
+                try:
+                    file_stat = state_file.stat()
+                except OSError:
                     continue
-                mtime = state_file.stat().st_mtime
-                if mtime < cutoff or mtime <= recent_mtime:
+                mtime = file_stat.st_mtime
+                if not stat.S_ISREG(file_stat.st_mode) or mtime < cutoff or mtime <= recent_mtime:
                     continue
                 recent_state_file = state_file
                 recent_mtime = mtime
@@ -118,19 +127,30 @@ def _scan_live_activity(ctx: MonitorContext, minutes: int = 15) -> list[dict]:
                 continue
 
             try:
-                state = json_depth.loads(recent_state_file.read_text(), max_depth=512)
-            except (json.JSONDecodeError, OSError):
+                with recent_state_file.open("rb") as handle:
+                    raw = handle.read(_LIVE_STATE_MAX_BYTES + 1)
+                if len(raw) > _LIVE_STATE_MAX_BYTES:
+                    continue
+                state = json_depth.loads(raw, max_depth=512)
+            except (ValueError, RecursionError, OSError):
+                continue
+            if not isinstance(state, dict):
                 continue
 
             slug = state.get("slug", module_dir.name)
             phases = state.get("phases", {})
 
+            if not isinstance(phases, dict):
+                continue
+
             # Find the latest phase
             latest_phase = None
             latest_ts = ""
             for phase_key, phase_data in phases.items():
+                if not isinstance(phase_data, dict):
+                    continue
                 ts = phase_data.get("ts", "")
-                if ts > latest_ts:
+                if isinstance(ts, str) and ts > latest_ts:
                     latest_ts = ts
                     latest_phase = phase_key
 
@@ -143,9 +163,13 @@ def _scan_live_activity(ctx: MonitorContext, minutes: int = 15) -> list[dict]:
             # Check if there are recently modified files in the module dir
             # (indicates active work beyond just the state file)
             recent_files = []
-            for f in module_dir.iterdir():
-                if f.is_file() and f.stat().st_mtime > cutoff:
-                    recent_files.append(f.name)
+            for f in _directory_entries(module_dir):
+                try:
+                    file_stat = f.stat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(file_stat.st_mode) and file_stat.st_mtime > cutoff:
+                    recent_files.append((f.name, int(now - file_stat.st_mtime)))
 
             activities.append(
                 {
@@ -170,22 +194,21 @@ def _scan_recent_completions(ctx: MonitorContext, minutes: int = 60) -> list[dic
     """Scan research files created recently for a completion feed."""
     now = time.time()
     cutoff = now - (minutes * 60)
-    completions = []
+    completions: list[dict] = []
     curriculum_root = ctx.roots.curriculum_root
 
-    if not curriculum_root.is_dir():
-        return completions
-
-    for track_dir in curriculum_root.iterdir():
-        if not track_dir.is_dir():
-            continue
+    for track_dir in _directory_entries(curriculum_root, root=True):
         research_dir = track_dir / "research"
-        if not research_dir.exists():
-            continue
         track = track_dir.name
-        for rf in research_dir.glob("*-research.md"):
-            mtime = rf.stat().st_mtime
-            if mtime < cutoff:
+        for rf in _directory_entries(research_dir):
+            if not rf.name.endswith("-research.md"):
+                continue
+            try:
+                file_stat = rf.stat()
+            except OSError:
+                continue
+            mtime = file_stat.st_mtime
+            if not stat.S_ISREG(file_stat.st_mode) or mtime < cutoff:
                 continue
             completions.append(
                 {
@@ -193,7 +216,7 @@ def _scan_recent_completions(ctx: MonitorContext, minutes: int = 60) -> list[dic
                     "slug": rf.stem.replace("-research", ""),
                     "type": "research",
                     "seconds_ago": int(now - mtime),
-                    "size_kb": round(rf.stat().st_size / 1024, 1),
+                    "size_kb": round(file_stat.st_size / 1024, 1),
                     "timestamp": datetime.fromtimestamp(mtime, tz=UTC).isoformat(),
                 }
             )
@@ -204,21 +227,42 @@ def _scan_recent_completions(ctx: MonitorContext, minutes: int = 60) -> list[dic
 
 @router.get("/live-activity")
 async def live_activity(
-    minutes: int = Query(15, ge=1, le=120),
+    minutes: int = Query(15, ge=1, le=_LIVE_ACTIVITY_MAX_MINUTES),
     limit: int = Query(30, ge=1, le=500, description="Echoed as dispatch_limit; the broker dispatch feed is removed"),
     ctx: MonitorContext = Depends(get_ctx),
 ):
     """Module-level live feed: in-progress modules, recent completions, recent dispatches."""
-    acts, completions = await asyncio.gather(
-        asyncio.to_thread(_scan_live_activity, ctx, minutes),
-        asyncio.to_thread(_scan_recent_completions, ctx, 60),
-    )
+    def collect() -> tuple[datetime, list[dict], list[dict]]:
+        observed_at = datetime.now(UTC)
+        return observed_at, _scan_live_activity(ctx, _LIVE_ACTIVITY_MAX_MINUTES), _scan_recent_completions(ctx)
+
+    key = ctx_scoped_ttl_key(ctx, "comms-live-activity", ctx.roots.curriculum_root)
+    try:
+        observed_at, acts, completions = await cache_get_or_compute_async(key, _LIVE_ACTIVITY_TTL_S, collect)
+    except OSError:
+        return JSONResponse({"detail": "live activity could not be read"}, status_code=503)
+
+    age = max(0, int((datetime.now(UTC) - observed_at).total_seconds()))
+    window = minutes * 60
+    in_progress = [
+        {
+            **activity,
+            "seconds_ago": activity["seconds_ago"] + age,
+            "recent_files": [name for name, seconds in activity["recent_files"] if seconds + age < window],
+        }
+        for activity in acts
+        if activity["seconds_ago"] + age <= window
+    ]
 
     # The broker dispatch feed is removed with the legacy store (#515); its keys stay empty.
     return {
-        "generated_at": datetime.now(UTC).isoformat(),
-        "in_progress": acts,
-        "recent_completions": completions[:30],
+        "generated_at": observed_at.isoformat(),
+        "in_progress": in_progress,
+        "recent_completions": [
+            {**completion, "seconds_ago": completion["seconds_ago"] + age}
+            for completion in completions[:30]
+            if completion["seconds_ago"] + age <= 3600
+        ],
         "recent_dispatches": [],
         "dispatch_limit": limit,
         "dispatch_next_cursor": None,

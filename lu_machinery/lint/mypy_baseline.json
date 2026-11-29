@@ -869,28 +869,8 @@
     },
     {
       "path": "lu_machinery/api/comms_router.py",
-      "code": "arg-type",
-      "message": "Argument \"key\" to \"sort\" of \"list\" has incompatible type \"Callable[[dict[str, object]], object]\"; expected \"Callable[[dict[str, object]], SupportsDunderGT[Any] | SupportsDunderLT[Any]]\""
-    },
-    {
-      "path": "lu_machinery/api/comms_router.py",
       "code": "no-any-return",
       "message": "Returning Any from function declared to return \"dict[Any, Any]\""
-    },
-    {
-      "path": "lu_machinery/api/comms_router.py",
-      "code": "return-value",
-      "message": "Incompatible return value type (got \"object\", expected \"SupportsDunderGT[Any] | SupportsDunderLT[Any]\")"
-    },
-    {
-      "path": "lu_machinery/api/comms_router.py",
-      "code": "var-annotated",
-      "message": "Need type annotation for \"activities\" (hint: \"activities: list[<type>] = ...\")"
-    },
-    {
-      "path": "lu_machinery/api/comms_router.py",
-      "code": "var-annotated",
-      "message": "Need type annotation for \"completions\" (hint: \"completions: list[<type>] = ...\")"
     },
     {
       "path": "lu_machinery/api/delegate_router.py",

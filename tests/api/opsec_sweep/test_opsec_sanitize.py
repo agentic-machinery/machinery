@@ -187,3 +187,46 @@ def test_memo_preserves_equal_distinct_unchanged_values():
     assert first == second and first is not second
     payload = {"list": [first, second], "tuple": (first, second)}
     assert sanitize_document(payload) is payload
+
+
+def test_middleware_bounds_streams_and_redacts_non_json(monkeypatch, tmp_path):
+    from starlette.responses import FileResponse, PlainTextResponse, StreamingResponse
+
+    from lu_machinery.api import opsec_sanitize
+
+    monkeypatch.setattr(opsec_sanitize, "MAX_SANITIZED_RESPONSE_BYTES", 128, raising=False)
+    app = FastAPI()
+    app.middleware("http")(opsec_path_sanitizer_middleware)
+
+    @app.get("/api/text")
+    def text():
+        return PlainTextResponse(PLANTED_PATH)
+
+    @app.get("/api/oversize")
+    def oversize():
+        return StreamingResponse(iter([b'["', b'x' * 128, b'"]']), media_type="application/json")
+
+    asset = tmp_path / "asset.json"
+    asset.write_text(json.dumps({"source": PLANTED_PATH}), encoding="utf-8")
+    partial_asset = tmp_path / "partial.json"
+    partial_asset.write_text(f'{{"source":"{PLANTED_PATH}', encoding="utf-8")
+
+    @app.get("/files/asset.json")
+    def download():
+        return FileResponse(asset)
+
+    @app.get("/files/partial.json")
+    def download_partial():
+        return FileResponse(partial_asset)
+
+    client = TestClient(app)
+    assert client.get("/api/oversize").status_code == 502
+    assert client.get("/api/text").text == REDACTED_ABSOLUTE_PATH
+    for range_value in ("bytes=2-6", "bytes=10-30", "bytes=0-3,8-30"):
+        ranged = client.get("/files/asset.json", headers={"Range": range_value})
+        assert ranged.status_code == 200
+        assert "content-range" not in ranged.headers
+        assert ranged.json() == {"source": REDACTED_ABSOLUTE_PATH}
+    artifact = client.get("/files/partial.json")
+    assert artifact.status_code == 200
+    assert artifact.text == f'{{"source":"{REDACTED_ABSOLUTE_PATH}'
