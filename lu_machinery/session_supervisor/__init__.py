@@ -261,8 +261,10 @@ def _reject_json_constant(name: str) -> Any:
 
 def _read_claude_config(path: Path) -> tuple[dict[str, Any], os.stat_result]:
     """Read ``path`` without following a symlink. Refusals name the file, never its content."""
+    # O_NONBLOCK keeps a FIFO from blocking the open; the file type is checked on the open
+    # descriptor before any read, so a directory, FIFO or device is refused, never read.
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:
         raise ClaudeTrustRefusedError(
             "config-missing", f"{path} does not exist; start Claude Code once with this config directory and log in"
@@ -270,16 +272,22 @@ def _read_claude_config(path: Path) -> tuple[dict[str, Any], os.stat_result]:
     except OSError as exc:
         reason = "config-not-regular" if os.path.islink(path) else "config-unreadable"
         raise ClaudeTrustRefusedError(reason, f"cannot open {path}: {os.strerror(exc.errno or 0)}") from None
-    with os.fdopen(fd, "rb") as handle:
-        try:
-            status = os.fstat(handle.fileno())
-            if not stat.S_ISREG(status.st_mode):
-                raise ClaudeTrustRefusedError("config-not-regular", f"{path} is not a regular file")
-            data = handle.read(_CLAUDE_CONFIG_MAX_BYTES + 1)
-        except OSError as exc:
-            raise ClaudeTrustRefusedError(
-                "config-unreadable", f"cannot read {path}: {os.strerror(exc.errno or 0)}"
-            ) from None
+    try:
+        status = os.fstat(fd)
+        if not stat.S_ISREG(status.st_mode):
+            raise ClaudeTrustRefusedError("config-not-regular", f"{path} is not a regular file")
+        chunks: list[bytes] = []
+        size = 0
+        while size <= _CLAUDE_CONFIG_MAX_BYTES and (chunk := os.read(fd, _CLAUDE_CONFIG_MAX_BYTES + 1 - size)):
+            chunks.append(chunk)
+            size += len(chunk)
+        data = b"".join(chunks)
+    except OSError as exc:
+        raise ClaudeTrustRefusedError(
+            "config-unreadable", f"cannot read {path}: {os.strerror(exc.errno or 0)}"
+        ) from None
+    finally:
+        os.close(fd)
     if len(data) > _CLAUDE_CONFIG_MAX_BYTES:
         raise ClaudeTrustRefusedError("config-too-large", f"{path} exceeds {_CLAUDE_CONFIG_MAX_BYTES} bytes")
     try:
