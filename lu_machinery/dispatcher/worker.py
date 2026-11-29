@@ -290,7 +290,9 @@ def _observe(record: dict) -> dict:
     ):
         current = store.read(record["task_id"], record["run_nonce"])
         if current["status"] not in store.ACTIVE:
-            _release_parent_stream_if_settled(current)
+            # read() is typed dict | None. The index above is the existing unreadable-record path.
+            if current is not None:
+                _release_parent_stream_if_settled(current)
             return current
         record.update(status="crashed", finished_at=store.now(), error="supervisor exited without a result")
         _discard_read_only_scratch(record)  # a killed supervisor never reached its own cleanup
