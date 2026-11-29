@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import errno
 import fcntl
 import hmac
@@ -68,6 +69,7 @@ import os
 import re
 import runpy
 import secrets
+import signal
 import stat
 import subprocess
 import sys
@@ -88,6 +90,7 @@ DEFAULT_SCRATCH_ROOT = Path("/var/tmp/lu")
 DEFAULT_HOST_CONTEXT_PATH = Path("/etc/machinery/host.v1.json")
 _BWRAP_SEARCH_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
 _NAMESPACE_PROBE_TIMEOUT_S = 15.0
+_PR_SET_PDEATHSIG = 1
 _HIDE_PROBE = (
     "import os, sys\n"
     "try:\n"
@@ -1546,6 +1549,7 @@ def _namespace_prefix(binding_path: Path, *, pool_mounts: tuple[str, ...] = ()) 
     bwrap = _find_bwrap()
     prefix = [
         str(bwrap),
+        "--die-with-parent",
         "--dev-bind",
         "/",
         "/",
@@ -1578,6 +1582,36 @@ def _namespace_prefix(binding_path: Path, *, pool_mounts: tuple[str, ...] = ()) 
     return prefix
 
 
+def _arm_die_with_parent(parent_pid: int) -> None:
+    """Arm ``PR_SET_PDEATHSIG(SIGKILL)`` against ``parent_pid`` after entering the namespace.
+
+    An enforcing AppArmor ``bwrap`` profile can stack a child profile across ``bwrap``'s ``execve``,
+    which clears the kernel's ``PR_SET_PDEATHSIG`` set by ``bwrap --die-with-parent``. Re-arming it
+    here keeps ``PR_SET_PDEATHSIG`` intact across the subsequent ``os.execvpe`` into the test
+    command (which remains in the stacked profile), and checking ``os.getppid()`` closes the race
+    when the ``bwrap`` runner already died before ``prctl`` ran.
+    """
+    if parent_pid <= 0:
+        raise SlotError("invalid_configuration", "namespace parent pid must be a positive integer")
+    if sys.platform != "linux":
+        raise SlotError("namespace_unavailable", "parent-death signal is only supported on Linux")
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        prctl = libc.prctl
+        prctl.argtypes = [ctypes.c_int, *([ctypes.c_ulong] * 4)]
+        prctl.restype = ctypes.c_int
+        rc = prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+    except (AttributeError, OSError) as error:
+        raise SlotError(
+            "namespace_unavailable",
+            f"cannot arm parent-death signal ({type(error).__name__})",
+        ) from None
+    if rc != 0:
+        raise SlotError("namespace_unavailable", "cannot arm parent-death signal")
+    if os.getppid() != parent_pid:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+
 def _self_entry() -> list[str]:
     isolated = ["-I"] if sys.flags.isolated else []
     if __spec__ is not None and __spec__.name:
@@ -1585,8 +1619,10 @@ def _self_entry() -> list[str]:
     return [sys.executable, *isolated, os.fspath(__file__)]
 
 
-def _rerun_argv(arguments: argparse.Namespace, command: list[str]) -> list[str]:
+def _rerun_argv(arguments: argparse.Namespace, command: list[str], *, parent_pid: int | None = None) -> list[str]:
     rerun = [*_self_entry(), "run"]
+    if parent_pid is not None:
+        rerun.extend(["--die-with-parent-pid", str(parent_pid)])
     if arguments.slots is not None:
         rerun.extend(["--slots", str(arguments.slots)])
     rerun.extend(["--", *command])
@@ -1643,9 +1679,14 @@ def _enter_isolated_namespace(
     ``test_slots`` invocations in one user namespace while binding the host-verified pool at the default path.
     """
     binding_path = DEFAULT_HOST_CONTEXT_PATH
+    parent_pid = os.getpid()
     if not is_enabled:
         prefix = _namespace_prefix(binding_path)
-        return _exec([*prefix, "--", *command], env, on_error="namespace_unavailable")
+        return _exec(
+            [*prefix, "--", *_rerun_argv(arguments, command, parent_pid=parent_pid)],
+            env,
+            on_error="namespace_unavailable",
+        )
     pool_size(env)
     wait_timeout(env)
     found = _live_holder(env)
@@ -1672,7 +1713,11 @@ def _enter_isolated_namespace(
             pool_mounts = ("--bind", os.path.realpath(pool), str(target))
             child_env.pop(DIR_ENV, None)
     prefix = _namespace_prefix(binding_path, pool_mounts=pool_mounts)
-    return _exec([*prefix, "--", *_rerun_argv(arguments, command)], child_env, on_error="namespace_unavailable")
+    return _exec(
+        [*prefix, "--", *_rerun_argv(arguments, command, parent_pid=parent_pid)],
+        child_env,
+        on_error="namespace_unavailable",
+    )
 
 
 def _run(arguments: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
@@ -1682,6 +1727,8 @@ def _run(arguments: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     env = dict(os.environ)
     auto_cap = auto_worker_cap(env)
     try:
+        if arguments.die_with_parent_pid is not None:
+            _arm_die_with_parent(arguments.die_with_parent_pid)
         is_enabled = enabled(env)
         if _host_binding_present():
             return _enter_isolated_namespace(arguments, command, env, is_enabled=is_enabled)
@@ -1760,6 +1807,12 @@ def main(argv: list[str] | None = None) -> int:
         metavar="N",
         help="slots to request; default: the command's -n/--numprocesses value, the pool size for -n auto "
         "(or a lower PYTEST_XDIST_AUTO_NUM_WORKERS already set), otherwise 1 (capped at the pool size)",
+    )
+    run.add_argument(
+        "--die-with-parent-pid",
+        type=int,
+        default=None,
+        help=argparse.SUPPRESS,
     )
     run.add_argument("command", nargs=argparse.REMAINDER, help="the command to run, after --")
     view = commands.add_parser("status", help="read-only view of holders, the queue and wait times")
