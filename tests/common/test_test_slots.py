@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
@@ -715,3 +716,238 @@ def test_disabled_pool_runs_the_command_unchanged(pool: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {"argv": ["-n", "8"], "holder": None, "auto": None}
     assert not pool.exists()
+
+
+# ---- host-binding namespace isolation (#1642) ----------------------------------------------------------------
+
+
+def test_namespace_setup_hides_host_binding_from_test_children(
+    tmp_path: Path, pool: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: test children reading the live host binding.
+
+    Verifies that the runner's bwrap prefix mounts an empty read-only tmpfs over the host binding
+    directory so both the test process and its child subprocesses see no binding, and that ``_run``
+    routes governed, disabled and review-hold runs through that namespace.
+    """
+    assert str(test_slots.DEFAULT_HOST_CONTEXT_PATH) == "/etc/machinery/host.v1.json"
+    binding_dir = tmp_path / "etc-machinery"
+    binding_dir.mkdir(mode=0o755)
+    binding_path = binding_dir / "host.v1.json"
+    binding_path.write_text('{"schema": "machinery.host.v1"}\n', encoding="utf-8")
+
+    assert test_slots._host_binding_present(binding_path) is True
+    assert test_slots._host_binding_present(tmp_path / "absent" / "host.v1.json") is False
+    # Inside an existing user-namespace sandbox, a /dev/null bind mask is already hidden; on the host or for a
+    # regular file it stays treated as present (F1).
+    with monkeypatch.context() as patched:
+        patched.setattr(test_slots, "user_namespaced", lambda: True)
+        assert test_slots._host_binding_present(binding_path) is True
+        assert test_slots._host_binding_present(Path("/dev/null")) is False
+    with monkeypatch.context() as patched:
+        patched.setattr(test_slots, "user_namespaced", lambda: False)
+        assert test_slots._host_binding_present(Path("/dev/null")) is True
+
+    # Build and exercise a real bwrap namespace against the synthetic binding directory.
+    try:
+        prefix = test_slots._namespace_prefix(binding_path)
+    except test_slots.SlotError as error:
+        if error.reason == "namespace_unavailable":
+            pytest.skip(f"unprivileged bwrap namespace unavailable here: {error.detail}")
+        raise
+    assert "--tmpfs" in prefix and "--remount-ro" in prefix and str(binding_dir) in prefix
+
+    # Verify a real user-namespaced sandbox with --disable-userns and a /dev/null mask (as write_boundary mounts)
+    # skips nested bwrap instead of failing with namespace_unavailable.
+    masked_probe = subprocess.run(
+        [
+            prefix[0],
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--unshare-user",
+            "--disable-userns",
+            "--ro-bind",
+            "/dev/null",
+            str(binding_path),
+            "--",
+            sys.executable,
+            "-c",
+            "from pathlib import Path; import sys; from lu_machinery.common import test_slots; "
+            "print(test_slots._host_binding_present(Path(sys.argv[1])))",
+            str(binding_path),
+        ],
+        cwd=REPO_ROOT,
+        env=_child_env(),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert masked_probe.returncode == 0, masked_probe.stderr
+    assert masked_probe.stdout.strip() == "False"
+
+    child_probe = textwrap.dedent(
+        """\
+        import errno, json, os, subprocess, sys
+        from pathlib import Path
+
+        binding = Path(sys.argv[1])
+        ro_errno = None
+        try:
+            (binding.parent / "probe").write_text("x", encoding="utf-8")
+        except OSError as exc:
+            ro_errno = exc.errno
+        grandchild = subprocess.run(
+            [sys.executable, "-c", "import os, sys; print(os.path.lexists(sys.argv[1]))", str(binding)],
+            capture_output=True, text=True, check=True, timeout=30,
+        )
+        print(json.dumps({
+            "exists": os.path.lexists(binding),
+            "entries": os.listdir(binding.parent),
+            "ro_errno": ro_errno,
+            "grandchild_exists": grandchild.stdout.strip(),
+        }))
+        """
+    )
+    probe_result = subprocess.run(
+        [*prefix, "--", sys.executable, "-c", child_probe, str(binding_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert probe_result.returncode == 0, probe_result.stderr
+    seen = json.loads(probe_result.stdout)
+    assert seen["exists"] is False
+    assert seen["entries"] == []
+    assert seen["ro_errno"] in {errno.EROFS, errno.EACCES, errno.EPERM}
+    assert seen["grandchild_exists"] == "False"
+
+    # Verify _run constructs the namespace re-exec for governed, review-hold and disabled modes.
+    default_scratch = tmp_path / "default-scratch"
+    captured: list[tuple[list[str], dict[str, str], str | None]] = []
+
+    def fake_exec(cmd: list[str], env: dict[str, str], *, on_error: str | None = None) -> int:
+        captured.append((cmd, env, on_error))
+        return 0
+
+    with monkeypatch.context() as patched:
+        patched.setattr(test_slots, "DEFAULT_HOST_CONTEXT_PATH", binding_path)
+        patched.setattr(test_slots, "DEFAULT_SCRATCH_ROOT", default_scratch)
+        patched.setattr(test_slots, "_exec", fake_exec)
+        assert test_slots.main(["run", "--slots", "1", "--", sys.executable, "-c", "pass"]) == 0
+        cmd, child_env, on_error = captured.pop()
+        assert on_error == "namespace_unavailable"
+        assert "--tmpfs" in cmd and "--remount-ro" in cmd and "--bind" in cmd
+        assert str(test_slots._default_pool()) in cmd
+        assert test_slots.DIR_ENV not in child_env
+        assert cmd[-6:] == ["--slots", "1", "--", sys.executable, "-c", "pass"]
+
+        # Disabled pool still hides the host binding without creating the pool directory.
+        untouched = tmp_path / "untouched-pool"
+        patched.setenv(test_slots.DIR_ENV, str(untouched))
+        patched.setenv(test_slots.ENABLE_ENV, "off")
+        assert test_slots.main(["run", "--", sys.executable, "-c", "pass"]) == 0
+        cmd, _disabled_env, on_error = captured.pop()
+        assert on_error == "namespace_unavailable"
+        assert "--tmpfs" in cmd and "--bind" not in cmd
+        assert not untouched.exists()
+
+    # On a bound host, verify the live runner hides the real default host binding end to end.
+    if test_slots.DEFAULT_HOST_CONTEXT_PATH.exists():
+        live = _launch(
+            "run",
+            "--slots",
+            "1",
+            "--",
+            sys.executable,
+            "-c",
+            "import os, sys; print(os.path.lexists(sys.argv[1]))",
+            str(test_slots.DEFAULT_HOST_CONTEXT_PATH),
+        )
+        assert live.returncode == 0, live.stderr
+        assert live.stdout.strip() == "False"
+
+
+@pytest.mark.parametrize(
+    "failure_mode",
+    [
+        "missing_bwrap",
+        "bwrap_fails",
+        "bwrap_does_not_hide",
+        "symlink_binding_dir",
+        "disabled_still_refuses",
+        "non_review_outer_hold",
+    ],
+)
+def test_namespace_refuses_fail_closed_when_host_binding_cannot_be_hidden(
+    tmp_path: Path, pool: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], failure_mode: str
+) -> None:
+    """Defect class: test children reading the live host binding.
+
+    When the default host binding is present and the mount namespace cannot be created or verified,
+    ``test_slots run`` must refuse with exit 75, typed ``namespace_unavailable`` JSON, no leaked paths,
+    and must never execute the target command (even with ``LU_TEST_SLOTS=off`` or an outer non-review hold).
+    """
+    real_dir = tmp_path / "real-etc-machinery"
+    real_dir.mkdir(mode=0o755)
+    if failure_mode == "symlink_binding_dir":
+        binding_dir = tmp_path / "link-etc-machinery"
+        binding_dir.symlink_to(real_dir, target_is_directory=True)
+        (real_dir / "host.v1.json").write_text("{}\n", encoding="utf-8")
+    else:
+        binding_dir = real_dir
+        (binding_dir / "host.v1.json").write_text("{}\n", encoding="utf-8")
+    binding_path = binding_dir / "host.v1.json"
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir(mode=0o700)
+    if failure_mode == "bwrap_fails":
+        bwrap = fake_bin / "bwrap"
+        bwrap.write_text("#!/bin/sh\necho 'bwrap: denied' >&2\nexit 1\n", encoding="utf-8")
+        bwrap.chmod(0o700)
+    elif failure_mode == "bwrap_does_not_hide":
+        # Runs the command after '--' without creating a mount namespace: probe must detect the leak.
+        bwrap = fake_bin / "bwrap"
+        bwrap.write_text(
+            "#!/bin/sh\n"
+            "while [ \"$#\" -gt 0 ]; do\n"
+            "  if [ \"$1\" = '--' ]; then shift; exec \"$@\"; fi\n"
+            "  shift\n"
+            "done\n"
+            "exit 2\n",
+            encoding="utf-8",
+        )
+        bwrap.chmod(0o700)
+
+    monkeypatch.setattr(test_slots, "DEFAULT_HOST_CONTEXT_PATH", binding_path)
+    monkeypatch.setattr(test_slots, "DEFAULT_SCRATCH_ROOT", tmp_path / "default-scratch")
+    if failure_mode != "non_review_outer_hold":
+        monkeypatch.setattr(test_slots, "_BWRAP_SEARCH_DIRS", (str(fake_bin),))
+    if failure_mode == "disabled_still_refuses":
+        monkeypatch.setenv(test_slots.ENABLE_ENV, "off")
+
+    ran = tmp_path / "command-ran"
+    outer_hold = test_slots.acquire(1, kind="pytest") if failure_mode == "non_review_outer_hold" else None
+    try:
+        if outer_hold is not None:
+            monkeypatch.setenv(test_slots.HOLDER_ENV, outer_hold.marker())
+        code = test_slots.main(
+            ["run", "--", sys.executable, "-c", f"from pathlib import Path; Path({str(ran)!r}).write_text('ran')"]
+        )
+    finally:
+        if outer_hold is not None:
+            outer_hold.release()
+    captured = capsys.readouterr()
+
+    assert code == test_slots.EXIT_REFUSED == 75
+    assert not ran.exists()
+    assert "test_slots_namespace_unavailable" in captured.err
+    assert str(tmp_path) not in captured.err
+    verdict = json.loads(next(line for line in captured.err.splitlines() if line.startswith('{"test_slots"')))
+    assert verdict == {"test_slots": {"outcome": "refused", "reason": "namespace_unavailable"}}

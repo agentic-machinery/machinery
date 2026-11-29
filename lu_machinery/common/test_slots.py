@@ -69,6 +69,7 @@ import re
 import runpy
 import secrets
 import stat
+import subprocess
 import sys
 import time
 import uuid
@@ -83,6 +84,18 @@ _json_loads = runpy.run_path(str(Path(__file__).with_name("json_depth.py")))["lo
 # The fleet scratch-root convention of scripts/common/scratch.py, minus its per-process temp fallback.
 SCRATCH_ROOT_ENV = "LU_SCRATCH_ROOT"
 DEFAULT_SCRATCH_ROOT = Path("/var/tmp/lu")
+# Matches lu_machinery.host_context.DEFAULT_PATH without importing project packages.
+DEFAULT_HOST_CONTEXT_PATH = Path("/etc/machinery/host.v1.json")
+_BWRAP_SEARCH_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
+_NAMESPACE_PROBE_TIMEOUT_S = 15.0
+_HIDE_PROBE = (
+    "import os, sys\n"
+    "try:\n"
+    "    os.lstat(sys.argv[1])\n"
+    "except FileNotFoundError:\n"
+    "    raise SystemExit(0)\n"
+    "raise SystemExit(1)\n"
+)
 
 ENABLE_ENV = "LU_TEST_SLOTS"
 COUNT_ENV = "LU_TEST_SLOTS_COUNT"
@@ -121,8 +134,9 @@ _AUTO_VALUES = frozenset({"auto", "logical"})
 class SlotError(Exception):
     """A typed refusal. ``reason`` is ``invalid_configuration``, ``pool_unavailable``, ``wait_timeout``,
     ``pool_override_refused`` (a sandboxed run chose the pool), ``session_unverified`` (a review turn's
-    session value that does not prove this run descends from the run holding the turn) or ``hold_ended`` (an
-    xdist worker whose run's live hold ended before the worker could join it).
+    session value that does not prove this run descends from the run holding the turn), ``hold_ended`` (an
+    xdist worker whose run's live hold ended before the worker could join it) or ``namespace_unavailable``
+    (the host binding directory is present and cannot be hidden in a mount namespace).
 
     ``detail`` never names a path, so it is safe in API responses and public logs.
     """
@@ -1444,12 +1458,14 @@ def limit_processes(command: list[str], count: int, auto_cap: int | None = None)
     return limited
 
 
-def _exec(command: list[str], env: dict[str, str]) -> int:
+def _exec(command: list[str], env: dict[str, str], *, on_error: str | None = None) -> int:
     sys.stdout.flush()
     sys.stderr.flush()
     try:
         os.execvpe(command[0], command, env)
     except OSError as error:
+        if on_error is not None:
+            return _refuse(SlotError(on_error, f"cannot execute the isolated runner ({type(error).__name__})"))
         print(f"TEST SLOTS: cannot run {command[0]}: {error.strerror}", file=sys.stderr)
         return 127
     return 0  # pragma: no cover - execvpe does not return
@@ -1461,6 +1477,204 @@ def _refuse(error: SlotError) -> int:
     return EXIT_REFUSED
 
 
+def _is_dev_null(info: os.stat_result) -> bool:
+    if not stat.S_ISCHR(info.st_mode):
+        return False
+    try:
+        null = os.stat("/dev/null")
+    except OSError:
+        return False
+    return stat.S_ISCHR(null.st_mode) and info.st_rdev == null.st_rdev
+
+
+def _host_binding_present(path: Path | None = None) -> bool:
+    """Whether the default host binding exists (or cannot be confirmed absent) in this mount namespace.
+
+    Inside an existing user-namespace sandbox (such as ``write_boundary``), a ``/dev/null`` bind mask on
+    the binding path already prevents reading the host binding, so no nested namespace is needed.
+    """
+    target = DEFAULT_HOST_CONTEXT_PATH if path is None else path
+    try:
+        info = os.lstat(target)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return not (user_namespaced() and _is_dev_null(info))
+
+
+def _binding_mount_dir(path: Path) -> Path:
+    binding_dir = path.parent
+    try:
+        info = os.lstat(binding_dir)
+    except OSError as error:
+        raise SlotError(
+            "namespace_unavailable",
+            f"the host binding directory cannot be inspected ({type(error).__name__})",
+        ) from None
+    if not stat.S_ISDIR(info.st_mode):
+        raise SlotError("namespace_unavailable", "the host binding directory is not a real directory")
+    return binding_dir
+
+
+def _find_bwrap() -> Path:
+    for directory in _BWRAP_SEARCH_DIRS:
+        candidate = Path(directory) / "bwrap"
+        try:
+            linfo = candidate.lstat()
+            if linfo.st_uid not in (0, os.geteuid()):
+                continue
+            info = candidate.stat()
+        except OSError:
+            continue
+        if (
+            stat.S_ISREG(info.st_mode)
+            and os.access(candidate, os.X_OK)
+            and info.st_uid in (0, os.geteuid())
+            and not (info.st_mode & 0o022)
+        ):
+            return candidate
+    raise SlotError(
+        "namespace_unavailable",
+        "bubblewrap (bwrap) is required to hide the host binding from test children",
+    )
+
+
+def _namespace_prefix(binding_path: Path, *, pool_mounts: tuple[str, ...] = ()) -> list[str]:
+    """Build and verify a ``bwrap`` prefix that hides ``binding_path.parent`` as an empty read-only tmpfs."""
+    binding_dir = _binding_mount_dir(binding_path)
+    bwrap = _find_bwrap()
+    prefix = [
+        str(bwrap),
+        "--dev-bind",
+        "/",
+        "/",
+        "--tmpfs",
+        str(binding_dir),
+        "--remount-ro",
+        str(binding_dir),
+        *pool_mounts,
+    ]
+    try:
+        probe = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            [*prefix, "--", sys.executable, "-I", "-c", _HIDE_PROBE, str(binding_path)],
+            cwd="/",
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=_NAMESPACE_PROBE_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise SlotError(
+            "namespace_unavailable",
+            f"cannot create a mount namespace to hide the host binding ({type(error).__name__})",
+        ) from None
+    if probe.returncode != 0:
+        raise SlotError(
+            "namespace_unavailable",
+            "cannot create a mount namespace that hides the host binding",
+        )
+    return prefix
+
+
+def _self_entry() -> list[str]:
+    isolated = ["-I"] if sys.flags.isolated else []
+    if __spec__ is not None and __spec__.name:
+        return [sys.executable, *isolated, "-m", __spec__.name]
+    return [sys.executable, *isolated, os.fspath(__file__)]
+
+
+def _rerun_argv(arguments: argparse.Namespace, command: list[str]) -> list[str]:
+    rerun = [*_self_entry(), "run"]
+    if arguments.slots is not None:
+        rerun.extend(["--slots", str(arguments.slots)])
+    rerun.extend(["--", *command])
+    return rerun
+
+
+def _ensure_default_pool_mountpoint() -> Path:
+    target = _default_pool()
+    try:
+        existing = _verified_directory(target, create=False)
+        if existing is None:
+            existing = _verified_directory(target, create=True)
+        assert existing is not None
+        info = os.lstat(existing)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise SlotError("pool_unavailable", "the default pool mount point is not private to this user")
+    except OSError as error:
+        raise SlotError(
+            "pool_unavailable",
+            f"the default pool mount point cannot be prepared ({type(error).__name__})",
+        ) from None
+    return target
+
+
+def _apply_thread_caps(env: dict[str, str]) -> dict[str, str]:
+    if __package__:
+        from .test_thread_caps import apply
+    else:
+        _root = str(Path(__file__).resolve().parents[2])
+        if _root not in sys.path:
+            sys.path.insert(0, _root)
+        from lu_machinery.common.test_thread_caps import apply
+    return apply(env)
+
+
+def _exec_held(command: list[str], env: dict[str, str], hold: Hold, auto_cap: int | None) -> int:
+    env.update(hold.environment())
+    env = _apply_thread_caps(env)
+    env[XDIST_AUTO_ENV] = str(hold.count if auto_cap is None else min(hold.count, auto_cap))
+    hold.inheritable()
+    return _exec(limit_processes(command, hold.count, auto_cap), env)
+
+
+def _enter_isolated_namespace(
+    arguments: argparse.Namespace,
+    command: list[str],
+    env: dict[str, str],
+    *,
+    is_enabled: bool,
+) -> int:
+    """Re-enter ``test_slots run`` (or run the command directly when slots are off) with the host binding hidden.
+
+    Entering the mount namespace before slot acquisition keeps the runner, pytest, xdist workers and nested
+    ``test_slots`` invocations in one user namespace while binding the host-verified pool at the default path.
+    """
+    binding_path = DEFAULT_HOST_CONTEXT_PATH
+    if not is_enabled:
+        prefix = _namespace_prefix(binding_path)
+        return _exec([*prefix, "--", *command], env, on_error="namespace_unavailable")
+    pool_size(env)
+    wait_timeout(env)
+    found = _live_holder(env)
+    if found is not None and found.kind != "review":
+        raise SlotError(
+            "namespace_unavailable",
+            "cannot hide the host binding inside a non-review slot hold from the outer namespace; "
+            "start the outer run through test_slots run so it enters the namespace before acquiring slots",
+        )
+    child_env = dict(env)
+    pool_mounts: tuple[str, ...] = ()
+    if found is not None:
+        pool = found.record.parent.parent
+        if not user_namespaced():
+            target = _ensure_default_pool_mountpoint()
+            pool_mounts = ("--ro-bind", os.path.realpath(pool), str(target))
+            child_env.pop(DIR_ENV, None)
+            child_env.pop(SCRATCH_ROOT_ENV, None)
+            child_env[HOLDER_ENV] = f"{found.count}:{found.nonce}:{target / 'holders' / found.record.name}"
+    else:
+        pool = _open_pool(env)
+        if not user_namespaced():
+            target = _default_pool() if pool == _default_pool() else _ensure_default_pool_mountpoint()
+            pool_mounts = ("--bind", os.path.realpath(pool), str(target))
+            child_env.pop(DIR_ENV, None)
+    prefix = _namespace_prefix(binding_path, pool_mounts=pool_mounts)
+    return _exec([*prefix, "--", *_rerun_argv(arguments, command)], child_env, on_error="namespace_unavailable")
+
+
 def _run(arguments: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     command = arguments.command[1:] if arguments.command[:1] == ["--"] else list(arguments.command)
     if not command:
@@ -1468,7 +1682,10 @@ def _run(arguments: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     env = dict(os.environ)
     auto_cap = auto_worker_cap(env)
     try:
-        if not enabled(env):
+        is_enabled = enabled(env)
+        if _host_binding_present():
+            return _enter_isolated_namespace(arguments, command, env, is_enabled=is_enabled)
+        if not is_enabled:
             return _exec(command, env)
         size = pool_size(env)
         hold = join_inherited(env)
@@ -1477,19 +1694,7 @@ def _run(arguments: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             hold = acquire(requested, kind="launcher", environ=env)
     except SlotError as error:
         return _refuse(error)
-    env.update(hold.environment())
-    if __package__:
-        from .test_thread_caps import apply
-    else:
-        _root = str(Path(__file__).resolve().parents[2])
-        if _root not in sys.path:
-            sys.path.insert(0, _root)
-        from lu_machinery.common.test_thread_caps import apply
-
-    env = apply(env)
-    env[XDIST_AUTO_ENV] = str(hold.count if auto_cap is None else min(hold.count, auto_cap))
-    hold.inheritable()
-    return _exec(limit_processes(command, hold.count, auto_cap), env)
+    return _exec_held(command, env, hold, auto_cap)
 
 
 def _print_status(report: dict[str, object]) -> int:
@@ -1537,7 +1742,7 @@ def main(argv: list[str] | None = None) -> int:
             "LU_TEST_THREAD_CAP (off preserves native thread settings; otherwise applies native thread caps).\n\n"
             "Outputs: lock and ticket files in the private pool directory; progress lines on stderr while waiting.\n"
             "Exit codes: run: the command's own exit code; 75 refused (wait timeout, unusable pool, invalid\n"
-            "configuration) and the command did not run; 127 command not found. status: 0, or 1 when the pool\n"
+            "configuration, unavailable namespace) and the command did not run; 127 command not found. status: 0, or 1 when the pool\n"
             "cannot be read.\n"
             "Related: docs/runbooks/test-slots.md; GET /api/ops/v1/test-slots; issue #10662."
         ),
