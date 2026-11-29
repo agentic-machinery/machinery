@@ -40,6 +40,9 @@ tests/test_agent_runtime.py
 tests/test_agent_runtime_log_redaction_adapters.py
 tests/test_delegate_ownership_repository.py
 tests/test_driver_state_stop_hook.py
+tests/test_driver_tracker.py
+tests/test_driver_tracker_connect.py
+tests/test_driver_tracker_journal.py
 tests/test_installed_shell_product_roots.py
 tests/repo_contracts/test_catalog_retirement_11327.py
 tests/repo_contracts/test_deploy_codex_home.py
@@ -791,6 +794,7 @@ tests/fixtures/agy/verify_words_transcript.jsonl
 tests/fixtures/ci_timings/sample_ci_runs.json
 tests/fixtures/claude_default_account_plan.json
 tests/fixtures/claude_login/credentials-with-plan.template.json
+tests/fixtures/driver_tracker/schema.sql
 tests/fixtures/claude_login/credentials-without-plan.template.json
 tests/fixtures/gh_merge_queue_status/merged.json
 tests/fixtures/gh_merge_queue_status/not_queued_clean.json

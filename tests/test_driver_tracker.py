@@ -1,0 +1,237 @@
+"""Public CLI behavior against synthetic tables and task records."""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import uuid4
+
+import psycopg
+import pytest
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
+
+from lu_machinery.control_plane import driver_tracker as tracker
+
+_SCHEMA = Path(__file__).parent / "fixtures" / "driver_tracker" / "schema.sql"
+
+
+@pytest.fixture
+def tracker_db(monkeypatch, tmp_path):
+    base_dsn = os.environ.get("LEARN_UKRAINIAN_CP_PG_DSN")
+    if not base_dsn:
+        pytest.skip("LEARN_UKRAINIAN_CP_PG_DSN unset/empty")
+    suffix = uuid4().hex
+    database_name = f"tracker_test_{suffix}"
+    database = sql.Identifier(database_name)
+    role_name = f"tracker_role_{suffix}"
+    role = sql.Identifier(role_name)
+    dsn = make_conninfo(base_dsn, dbname=database_name)
+    with psycopg.connect(base_dsn, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE ROLE {}").format(role))
+        try:
+            admin.execute(sql.SQL("CREATE DATABASE {}").format(database))
+            try:
+                with psycopg.connect(dsn) as setup:
+                    setup.execute(_SCHEMA.read_text(encoding="utf-8"))
+                    setup.execute(sql.SQL("GRANT USAGE ON SCHEMA driver_state TO {}").format(role))
+                    setup.execute(
+                        sql.SQL("GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA driver_state TO {}").format(role)
+                    )
+                    setup.execute(sql.SQL("GRANT USAGE ON ALL SEQUENCES IN SCHEMA driver_state TO {}").format(role))
+                monkeypatch.setenv("LU_DRIVER_STATE_DSN", make_conninfo(dsn, options=f"-c role={role_name}"))
+                monkeypatch.setenv("LU_INBOX_WORKER", "fixture-seat")
+                monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+                yield
+            finally:
+                admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(database))
+        finally:
+            admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(role))
+
+
+@pytest.mark.postgres
+def test_cli_filters_and_retains_history(tracker_db, capsys):
+    """Catch duplicate links, lost note/evidence rows and dropped status filters."""
+
+    def run(*args):
+        assert tracker.main(list(args)) == 0
+        output = capsys.readouterr()
+        assert not output.err
+        return output.out
+
+    assert (
+        run(
+            "add",
+            "--lane",
+            "sample",
+            "--kind",
+            "commitment",
+            "--owner",
+            "fixture-seat",
+            "--statement",
+            "Record the result",
+            "--done-when",
+            "Evidence exists",
+            "--alias",
+            "example-item",
+        )
+        == "C-0001\n"
+    )
+    run("link", "example-item", "task", "sample-task")
+    run("link", "example-item", "task", "sample-task")
+    run("note", "example-item", "Progress recorded")
+    run("evidence", "example-item", "--claim", "Passed", "--command", "example", "--excerpt", "ok")
+    run("status", "example-item", "done", "--reason", "Evidence recorded")
+    assert json.loads(run("list", "--lane", "sample", "--json")) == []
+    selected = json.loads(run("list", "--lane", "sample", "--status", "done", "--json"))
+    assert [row["id"] for row in selected] == ["C-0001"]
+    item = json.loads(run("show", "example-item"))
+    assert [link["ref"] for link in item["link"]] == ["sample-task"]
+    assert [entry["claim"] for entry in item["evidence"]] == ["Passed"]
+    assert [event["what"] for event in item["event"]] == ["link", "note", "evidence"]
+    assert json.loads(run("check", "--lane", "sample", "--json")) == []
+    assert "Generated from Postgres" in run("render", "--lane", "sample")
+
+
+def test_check_flags_cover_grace_and_terminal_states():
+    """Catch flags incorrectly suppressed for stale or overdue active items."""
+    now = datetime(2026, 10, 21, tzinfo=UTC)
+    row = {
+        "status": "open",
+        "kind": "commitment",
+        "created_utc": now - timedelta(hours=13),
+        "target_utc": now - timedelta(hours=1),
+    }
+    assert tracker.flags_for(row, set(), None, 0, now) == ["UNOWNED", "STALE", "OVERDUE"]
+    assert tracker.flags_for({**row, "status": "done"}, set(), None, 0, now) == ["DONE_WITHOUT_EVIDENCE"]
+    assert tracker.flags_for({**row, "status": "done"}, set(), None, 1, now) == []
+    assert tracker.flags_for({**row, "status": "dropped"}, set(), None, 0, now) == []
+    assert tracker.flags_for(row, {"task"}, now, 0, now) == ["OVERDUE"]
+    assert tracker.flags_for({**row, "created_utc": now, "target_utc": None}, set(), None, 0, now) == []
+
+
+def test_public_help_and_explicit_tasks_dir(monkeypatch, tmp_path, capsys):
+    """Catch a private default for task files or a leaked importer command."""
+    monkeypatch.delenv("LU_TASKS_DIR", raising=False)
+    assert tracker.main(["check"]) == 2
+    assert "DRIVER_STATE_TASKS_DIR_UNSET" in capsys.readouterr().err
+    for verb in ("add", "link", "evidence", "status", "note", "list", "show", "check", "render"):
+        with pytest.raises(SystemExit) as exited:
+            tracker.main([verb, "--help"])
+        assert exited.value.code == 0
+        output = capsys.readouterr().out
+        assert "lu_machinery.control_plane.driver_tracker" in output
+        assert all(label in output for label in ("Example:", "Outputs:", "Exit codes:"))
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "env"))
+    assert tracker.parser().parse_args(["check"]).tasks_dir == tmp_path / "env"
+    assert tracker.parser().parse_args(["check", "--tasks-dir", str(tmp_path)]).tasks_dir == tmp_path
+    for verb in ("import-sqlite", "import-yaml"):
+        with pytest.raises(SystemExit) as exited:
+            tracker.main([verb])
+        assert exited.value.code == 2
+
+
+def test_timestamp_rejects_ambiguous_dates_and_missing_timezone():
+    """Catch guessing an instant from an incomplete date."""
+    assert tracker.timestamp("2026-10-21T22:00Z").tzinfo == UTC
+    for value in ("2026-10-21", "2026-10-21T22:3xZ", "every reset"):
+        with pytest.raises(ValueError):
+            tracker.timestamp(value)
+
+
+def test_render_unicode_cannot_exceed_pin_byte_budget():
+    row = {
+        "id": "C-0001",
+        "alias": None,
+        "status": "open",
+        "owner": "driver",
+        "target_utc": None,
+        "statement": "x",
+        "done_when": "proof",
+        "kind": "goal",
+    }
+    assert "## goal" in tracker.render([row], "sample", all_items=True)
+    result = tracker.render([{**row, "statement": "ї" * 3000}] * 100, "sample", all_items=True)
+    assert len(result.encode()) <= 40_000
+    assert "Omitted items by kind: goal=" in result
+
+
+def test_continuity_items_hidden_by_render_truncation():
+    """A backlog larger than the startup byte budget must still render."""
+    order = (
+        "handoff_note",
+        "inflight",
+        "blocker",
+        "goal",
+        "next_action",
+        "operator_order",
+        "standing_order",
+        "decision",
+        "commitment",
+    )
+    rows = []
+    for kind in order:
+        count = {"handoff_note": 2, "operator_order": 900}.get(kind, 80)
+        if kind in order[1:4]:
+            count = 12
+        for n in range(count):
+            rows.append(
+                {
+                    "id": f"C-{len(rows) + 1:04d}",
+                    "alias": f"{kind}-{n}",
+                    "status": "open",
+                    "owner": "driver",
+                    "target_utc": None,
+                    "statement": f"{kind}-{n} " + "ї" * 1500,
+                    "done_when": f"proof-{kind}-{n}",
+                    "kind": kind,
+                    "created_utc": datetime(2026, 10, 24, tzinfo=UTC) + timedelta(seconds=n),
+                }
+            )
+
+    startup = tracker.render(list(reversed(rows)), "sample")
+    assert len((startup + "\n").encode()) <= tracker.RENDER_LIMIT
+    assert rows[1]["statement"] in startup and "proof-handoff_note-1" in startup
+    assert rows[0]["statement"] not in startup
+    startup_order = sorted(
+        (r for r in rows if r["kind"] in {"inflight", "operator_order", "standing_order"} or r is rows[0]),
+        key=lambda row: (row["created_utc"], row["id"]),
+        reverse=True,
+    )
+    entries = [line.split()[1] for line in startup.splitlines() if line.startswith("- C-")]
+    assert entries == [rows[1]["id"], *(r["id"] for r in startup_order[: len(entries) - 1])]
+    omitted = len(startup_order) - len(entries) + 1
+    assert omitted > 0
+    assert startup.splitlines()[-1] == f"{omitted} more open items omitted; use render --all"
+
+    result = tracker.render(list(reversed(rows)), "sample", all_items=True)
+    shown = {line.split()[1] for line in result.splitlines() if line.startswith("- C-")}
+    assert len(result.encode()) <= 40_000
+    assert "proof-handoff_note-1" in result
+    assert "proof-handoff_note-0" not in result
+    assert ("- C-0001 handoff_note-0 [open] owner=driver: " + ("handoff_note-0 " + "ї" * 1500)[:200] + "\n") in result
+    assert all(row["id"] in shown for row in rows if row["kind"] in order[:4])
+    headings = [line.removeprefix("## ") for line in result.splitlines() if line.startswith("## ")]
+    assert headings == [kind for kind in order if any(r["id"] in shown for r in rows if r["kind"] == kind)]
+    for kind in headings:
+        expected = [row["id"] for row in reversed(rows) if row["kind"] == kind and row["id"] in shown]
+        section = result.split(f"## {kind}\n", 1)[1].split("\n## ", 1)[0]
+        actual = [line.split()[1] for line in section.splitlines() if line.startswith("- C-")]
+        assert actual == expected
+    counts = {kind: sum(row["id"] not in shown for row in rows if row["kind"] == kind) for kind in order}
+    assert any(counts.values())
+    expected_counts = ", ".join(f"{kind}={count}" for kind, count in counts.items() if count)
+    assert f"Omitted items by kind: {expected_counts}." in result
+    assert "lu-driver-state list --lane sample --json" in result
+    assert "lu-driver-state show <ID>" in result
+
+
+def test_actor_defaults_use_worker_then_explicit_environment_and_cli_override(monkeypatch):
+    monkeypatch.setenv("LU_DRIVER_STATE_ACTOR", "configured-driver")
+    monkeypatch.delenv("LU_INBOX_WORKER", raising=False)
+    assert tracker.parser().parse_args(["list"]).actor == "configured-driver"
+    monkeypatch.setenv("LU_INBOX_WORKER", "assigned-worker")
+    assert tracker.parser().parse_args(["list"]).actor == "assigned-worker"
+    assert tracker.parser().parse_args(["list", "--actor", "chosen-driver"]).actor == "chosen-driver"
