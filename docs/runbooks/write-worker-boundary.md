@@ -2,8 +2,9 @@
 
 A dispatched `workspace-write` worker runs like the CTO seat (operator order NO-WORKER-SANDBOX-1115):
 as the dispatching user, in its own dispatch worktree, with its provider's normal login, normal
-network and its normal `git` and `gh`. It fetches, reads GitHub, pushes, opens and enqueues its PR and
-runs `merge_closeout` with the usual commands. What still holds it: the dispatch worktree and the
+network and its normal `git` and `gh`. It fetches, reads GitHub, pushes, opens and lands its PR
+(confirming `MERGED` and leaving its worktree clean; the supervisor removes the worktree and runs
+`merge_closeout` at settlement per `full-send` step 10). What still holds it: the dispatch worktree and the
 owned-path check, the Git hooks and the pre-push secret scan, `X-Agent` trailers, independent review
 and the merge queue. The shell-command write guard stays as an accident tripwire
 (decision GUARD-TRIPWIRE-1113).

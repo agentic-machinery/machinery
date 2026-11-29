@@ -122,16 +122,18 @@ dispatch. After one denial, retry once in a literal form before you stop; a seco
    commit and a note on its issue. One evidenced rerun for an infrastructure failure (no test
    node failed), never more.
 7. **Check the gate on the live head** ([delivery](references/delivery.md#the-gate)). First
-   read the base branch's landing kind from `data.repository.pullRequest.isMergeQueueEnabled`
-   (`$BASE` is the PR's `baseRefName`):
+   read the base branch's landing kind (`data.repository.pullRequest.isMergeQueueEnabled`),
+   queue membership (`isInMergeQueue` and `mergeQueueEntry`), and `headRefOid` from one
+   `read queue-status` call (`$BASE` is the PR's `baseRefName`):
 
    ```bash
    gh pr view "$PR" --json state,isDraft,headRefOid,baseRefName,mergeable,mergeStateStatus,autoMergeRequest
    "$PY" -m lu_machinery.publish read queue-status --repo "$REPO" --number "$PR" --branch "$BASE"
    ```
 
-   `true` means a merge queue and `false` none; keep it as `$QUEUE` for step 8. Any other
-   reading (a failed read, a missing or non-boolean field) means stop; never guess. `headRefOid`
+   `true` for `isMergeQueueEnabled` means a merge queue and `false` none; keep it as `$QUEUE`
+   for step 8. Any other reading (a failed read, a missing or non-boolean field) means stop;
+   never guess. `headRefOid`
    must equal the head of the recorded APPROVE and of green PR CI, which is the same in both
    kinds: no blocking check on that head pending, red or cancelled, the `CI Gate` among them
    where the repository runs one. `pr-merge`'s merge guard refuses otherwise before it enqueues
@@ -144,11 +146,13 @@ dispatch. After one denial, retry once in a literal form before you stop; a seco
 8. **Drain the inbox, then land** at the approved head, once step 7 holds for the kind you read.
 
    - Merge queue: the merge-queue keeper may already have queued the PR, so check
-     `"$PY" -m lu_machinery.gh_merge_queue_status "$PR" --repo "$REPO" --branch "$BASE" --json`
-     first. `pr-merge` enqueues, and landing also needs a green merge-group CI Gate on the real
-     candidate. Queued is not merged. A PR the CTO labelled `merge-priority` after its
-     exact-head approval enqueues at the front of the queue on its own (`workflow.md` § Merge
-     policy, priority line); never apply that label yourself.
+     `data.repository.pullRequest.isInMergeQueue` (and `mergeQueueEntry`) from step 7's
+     `read queue-status` output first (re-run
+     `"$PY" -m lu_machinery.publish read queue-status --repo "$REPO" --number "$PR" --branch "$BASE"`
+     if the reading may be stale). `pr-merge` enqueues, and landing also needs a green
+     merge-group CI Gate on the real candidate. Queued is not merged. A PR the CTO labelled
+     `merge-priority` after its exact-head approval enqueues at the front of the queue on its
+     own (`workflow.md` § Merge policy, priority line); never apply that label yourself.
    - No merge queue: `pr-merge` squash-merges the PR directly, pinned to the approved head.
      Step 7 is the whole landing gate; no merge-group run exists to wait for, so its absence is
      no reason to stop.
@@ -167,13 +171,16 @@ dispatch. After one denial, retry once in a literal form before you stop; a seco
    waiting in the queue is the only step left and the integration owner has accepted queue
    custody, `pr_ownership queue-exit` may release you. Then report `QUEUED_UNDER_CUSTODY`, and
    the custodian does steps 9 to 11 ([pr-watch](references/pr-watch.md#queue-custody)).
-10. **Close out.** A dispatched worker that confirms `MERGED` reports the verified merge
-    SHA, checks that `git status --porcelain` is empty, and ends its run. The supervisor
-    removes the worktree at settlement and runs `merge_closeout`. The driver reads the
-    terminal result from `dispatch wait <task-id> --run-nonce <nonce>` and requires the expected
-    `delivery_merge_sha`, `worktree_disposition: removed`, and a
-    residue-free `closeout` receipt with `returncode: 0`. If the result lists multiple
-    `closeouts`, check them all. That receipt completes cleanup.
+10. **Close out.** A dispatched worker that confirms `MERGED` checks that
+    `git status --porcelain` is empty, reports the verified merge SHA, and ends its run.
+    Do not run `merge_closeout` from a dispatched worker: its own dispatch worktree stays
+    registered until exit, so `merge_closeout` fails closed (`worktree still registered`),
+    and the supervisor removes the worktree and runs `merge_closeout` at settlement. That
+    settlement `closeout` receipt is the closeout proof. The driver reads the terminal result
+    from `dispatch wait <task-id> --run-nonce <nonce>` and requires the expected
+    `delivery_merge_sha`, `worktree_disposition: removed`, and a residue-free `closeout`
+    receipt with `returncode: 0`. If the result lists multiple `closeouts`, check them all.
+    That receipt completes cleanup.
 
     For a missing receipt, read `closeout_missing_reason`, `worktree_disposition_reason`
     or `merged_delivery_lookup`. For a failed receipt, read its `reason`, `stdout`
@@ -181,13 +188,12 @@ dispatch. After one denial, retry once in a literal form before you stop; a seco
     retained or errored worktrees through `workflow.md` § Post-merge cleanup, after
     confirming publication and process exit. Never force removal.
 
-    Use the manual recipe if no dispatcher will settle the merged PR. This includes a PR
-    that merges after its delivering task settled, as can happen after a queue custody
-    handoff, a full-stop handoff, or a timeout without a successor settling the merge.
-    If a delivering task was involved, confirm it settled before the merge and has no
-    closeout receipt for it.
-    Wait for all worker and reviewer processes on the PR's worktrees to exit, then run from
-    outside those worktrees:
+    **Manual driver/custodian closeout** — only when no dispatcher will settle the merged PR
+    (for example a PR that merges after its delivering task settled, after a queue custody
+    handoff, a full-stop handoff, or a timeout without a successor settling the merge). If a
+    delivering task was involved, confirm it settled before the merge and has no closeout
+    receipt for it. Wait for all worker and reviewer processes on the PR's worktrees to exit,
+    then run from outside those worktrees:
 
     ```bash
     "$PY" -m lu_machinery.orchestration.merge_closeout "$PR" --repo <owner/name> --repo-root <checkout> --apply
@@ -329,8 +335,10 @@ head and completed work so a successor can resume.
 
 Lead with the outcome. Then: PR, merge SHA, the proof (commands and run ids), review rounds
 used of the budget with reviewer model, family and harness, the decisions you made, follow-ups
-with owners, how each linked issue was disposed of, the closeout receipt, and the residual
-owner or "none".
+with owners, how each linked issue was disposed of, the closeout proof (for a dispatched worker:
+empty `git status --porcelain` and verified merge SHA, with supervisor settlement recording the
+`closeout` receipt; for a driver or custodian: the `closeout` receipt), and the residual owner
+or "none".
 
 Learned from tstack's `full-send`, `babysit-pr` and `file-pr` skills (MIT, Theo Browne); the
 text is our own.

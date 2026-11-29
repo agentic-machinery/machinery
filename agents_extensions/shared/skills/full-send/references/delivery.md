@@ -157,7 +157,9 @@ merge-group CI is not yet proven at that point.
 
 ## Terminal states
 
-- `full-send`: `MERGED` with a clean closeout receipt, `BLOCKED <reason>`, or
+- `full-send`: `MERGED` with a clean closeout receipt (supervisor settlement `closeout` receipt
+  for a dispatched worker; manual `merge_closeout` receipt when no dispatcher settles the merge),
+  `BLOCKED <reason>`, or
   `QUEUED_UNDER_CUSTODY` after `pr_ownership queue-exit` released the owner. In that case the
   custodian owns `MERGED` and the closeout.
 - `full-stop`: exactly one of `READY_TO_MERGE`, `WAITING_ON <named approval>`,
