@@ -375,12 +375,13 @@ globalThis.fetch = async (url) => {
 def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
     """Defect class: a panel status change is silent, or the skip link, sites label, or purpose line is missing."""
     dashboards = machinery_path("api/dashboards")
-    for name in ("index.html", "subscriptions.html", "fleet.html", "comms.html", "pull-requests.html", "milestones.html", "model-stats.html", "journal.html", "telemetry.html"):
+    for name in ("index.html", "projects.html", "subscriptions.html", "fleet.html", "comms.html", "pull-requests.html", "milestones.html", "model-stats.html", "journal.html", "telemetry.html"):
         page = (dashboards / name).read_text()
         assert 'class="skip" href="#main"' in page, name
         assert '<main id="main" tabindex="-1">' in page, name
         assert 'aria-label="Sites"' in page, name
     assert (dashboards / "index.html").read_text().count('aria-live="polite"') == 5
+    assert (dashboards / "projects.html").read_text().count('aria-live="polite"') == 1
     subs_page = (dashboards / "subscriptions.html").read_text()
     assert subs_page.count('aria-live="polite"') == 1
     assert "Which subscription has unspent headroom before reset, when it resets, and whether anything is signed out." in subs_page
@@ -539,7 +540,7 @@ def test_overview_headroom_colours_and_working_now_panel():
     """Defect class: overview miscolours unspent headroom (RED/AMBER/GREEN/unknown), paints runs-out-early as red,
     leaks 'deficit' wording, drops live/empty working-now tasks, or embeds localhost:PORT literals."""
     dashboards = machinery_path("api/dashboards")
-    for filename in ("index.html", "subscriptions.html", "telemetry.html", "machinery.js", "machinery.css"):
+    for filename in ("index.html", "projects.html", "subscriptions.html", "telemetry.html", "machinery.js", "machinery.css"):
         body = (dashboards / filename).read_text(encoding="utf-8")
         assert re.search(r"localhost:\d+", body) is None, filename
         assert re.search(r"127\.0\.0\.1:\d+", body) is None, filename
@@ -910,6 +911,8 @@ Date.now = () => fixedNow;
 const fetches = [];
 let prAge = '125';
 let prState = 'fresh';
+let msAge = '125';
+let msState = 'fresh';
 globalThis.fetch = async (url) => {
   fetches.push(String(url));
   const map = {
@@ -917,6 +920,8 @@ globalThis.fetch = async (url) => {
     '/api/runtime/subscriptions': {age: '600', bound: '900', state: 'fresh', body: {stale_after_s: 900, providers: []}},
     '/api/runtime/logins': {age: '200', bound: '900', state: 'fresh', body: {state: 'ok', accounts: []}},
     '/api/delegate/active': {age: '5', bound: '60', state: 'fresh', body: {tasks: []}},
+    '/api/milestones': {age: msAge, bound: '420', state: msState, body: {status: 'ok', age_seconds: Number(msAge), stale: msState === 'stale', repositories: [{key: 'machinery', name: 'machinery', repository: 'agentic-machinery/machinery', private: false, status: 'ok', stale: msState === 'stale', age_seconds: Number(msAge), milestones: []}]}},
+    '/api/fleet/model-stats/planning': {age: null, bound: null, state: null, body: {issues: {status: 'ok', age_s: 30, workers: 'ok', coverage: {dependency_unknown: 0}, blocked: [], ready: []}}},
     '/api/git/pull-requests': {age: prAge, bound: '210', state: prState, body: {status: 'ok', repositories: [{name: 'machinery', status: 'ok', open_total: 16, pull_requests: [], default_branch: {ci: 'success'}, live_workers: 1}]}},
   };
   const entry = map[String(url)];
@@ -939,12 +944,14 @@ globalThis.fetch = async (url) => {
     for (const id of ['alerts-age', 'usage-age', 'working-age', 'projects-age', 'prs-age']) {
       assert.equal(document.getElementById(id).textContent, '', `${id} must stay quiet when fresh`);
     }
-    // Projects and Merge queue share one /api/git/pull-requests request per refresh cycle.
     assert.equal(fetches.filter(url => url === '/api/git/pull-requests').length, 1);
+    assert.equal(fetches.filter(url => url === '/api/milestones').length, 1);
 
-    // When PRs exceed their freshness bound, both header and affected panel headings flag staleness plainly.
+    // When PRs and milestones exceed their freshness bounds, both header and affected panel headings flag staleness plainly.
     prAge = '441';
     prState = 'stale';
+    msAge = '441';
+    msState = 'stale';
     await runner.refreshAll();
     assert.equal(document.getElementById('last-refresh').textContent, 'As of 12:10:00 UTC (10 min old, some data stale)');
     assert.equal(document.getElementById('projects-age').textContent, 'Stale (7 min old)');
@@ -998,29 +1005,90 @@ globalThis.fetch = async (url) => {
 
 
 def test_overview_projects_table_drops_unactionable_pin_column():
-    """Defect class: Overview Projects table renders the unactionable lu-machinery pin column (?, private, self) or 'cached (expired)' status jargon."""
+    """Defect class: Overview Projects card renders unactionable pin columns, leaks private titles, or uses 'cached (expired)' jargon."""
     overview_script = _page_script("index.html", until="\nconst PANELS = [")
     _node(
         _DOM
         + _machinery_js_prelude()
         + overview_script
         + r"""
-const prs = {
+const now = Date.parse('2030-01-10T00:00:00Z');
+const ms = {
   status: 'ok',
+  age_seconds: 120,
+  stale: false,
   repositories: [
-    {name: 'machinery', status: 'ok', open_total: 3, pin: {state: 'self', version: null}, default_branch: {ci: 'success'}, live_workers: 2},
-    {name: 'machinery-infra', status: 'ok', open_total: 8, pin: {state: 'withheld', version: null}, default_branch: {ci: 'success'}, live_workers: 1},
-    {name: 'learn-ukrainian', status: 'ok', open_total: 1, pin: {state: 'unknown', version: null}, default_branch: {ci: 'failure'}, live_workers: 0},
+    {
+      key: 'public', name: 'learn-ukrainian', repository: 'learn-ukrainian/learn-ukrainian.github.io',
+      private: false, status: 'ok', stale: false, age_seconds: 120,
+      milestones: [{
+        number: 1, title: 'Course build', due_on: '2030-01-20T00:00:00Z',
+        open_issues: 4, closed_issues: 8, issues_status: 'ok',
+        issues: [{number: 123, title: 'Blocker item', url: 'https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/123', labels: []}],
+      }],
+    },
+    {
+      key: 'infra-private', name: null, repository: null,
+      private: true, status: 'ok', stale: false, age_seconds: 120,
+      milestones: [{number: null, title: null, due_on: null, open_issues: 2, closed_issues: 6, issues_status: 'withheld', issues: []}],
+    },
+    {
+      key: 'machinery', name: 'machinery', repository: 'agentic-machinery/machinery',
+      private: false, status: 'ok', stale: false, age_seconds: 120, milestones: [],
+    },
   ],
 };
-const freshHtml = renderProjects(prs, 'fresh', 120);
-assert.doesNotMatch(freshHtml, /lu-machinery pin/);
-assert.doesNotMatch(freshHtml, />self<|>private<|>\?</);
-assert.match(freshHtml, /<th>Project<\/th><th>Open PRs<\/th><th>Default-branch CI<\/th><th>Live workers<\/th><th>Status<\/th>/);
-assert.match(freshHtml, /<td>machinery<\/td><td[^>]*>3<\/td><td[^>]*>green<\/td><td[^>]*>2<\/td><td[^>]*>ok<\/td>/);
+const planning = {
+  issues: {
+    status: 'ok', age_s: 30, workers: 'ok',
+    coverage: {dependency_unknown: 0},
+    blocked: [{ref: 'learn-ukrainian/learn-ukrainian.github.io#123', blocked_by: [], private_blockers: 0}],
+    ready: [],
+  },
+};
+const freshHtml = renderProjects(ms, {stale: false, ageS: 120, elapsedS: 0}, planning, null, now);
+assert.doesNotMatch(freshHtml, /lu-machinery pin|cached \(expired\)|>self</);
+assert.match(freshHtml, /href="\/projects#project-public"[^>]*>Learn Ukrainian<\/a>/);
+assert.match(freshHtml, /Course build/);
+assert.match(freshHtml, /8 of 12 closed/);
+assert.match(freshHtml, /1 blocked/);
+assert.match(freshHtml, /href="\/projects#project-infra-private"[^>]*>Private infrastructure<\/a>/);
+assert.match(freshHtml, /Private goal/);
+assert.match(freshHtml, /6 of 8 closed/);
+assert.match(freshHtml, /private · counts only/);
+assert.match(freshHtml, /href="\/projects#project-machinery"[^>]*>Machinery<\/a>/);
+assert.match(freshHtml, /No open goals/);
 
-const staleHtml = renderProjects(prs, 'expired', 441);
+const staleHtml = renderProjects({...ms, stale: true, age_seconds: 441}, {stale: true, ageS: 441, elapsedS: 0}, planning, null, now);
 assert.doesNotMatch(staleHtml, /cached \(expired\)|cached/);
+assert.match(staleHtml, /Last known: 8 of 12 closed/);
 assert.match(staleHtml, /stale \(7 min old\)/);
+
+// Overview merge-queue By repository table retains default-branch Main CI and per-project Live workers (F1).
+const queueFixture = {
+  status: 'ok',
+  live_workers_unattributed: 1,
+  repositories: [
+    {name: 'machinery', status: 'ok', open_total: 1, pull_requests: [{number: 1, ci: 'success', review: 'success', queue: null}], default_branch: {ci: 'failure'}, live_workers: 3},
+    {name: 'learn-ukrainian', status: 'ok', open_total: 0, pull_requests: [], default_branch: {ci: 'success'}, live_workers: 1},
+  ],
+};
+const queueHtml = renderQueueSummary(queueFixture, 'fresh', 60);
+assert.match(queueHtml, /<th>Main CI<\/th><th>Live workers<\/th><th>Status<\/th>/);
+assert.match(queueHtml, /<td>machinery<\/td><td[^>]*>1<\/td><td[^>]*>0<\/td><td[^>]*>0<\/td><td class="bad">red<\/td><td class="num ok">3<\/td><td class="ok">ok<\/td>/);
+assert.match(queueHtml, /1 live worker not counted above/);
+
+// F4: expired, age-unknown, and unbounded PR snapshots qualify Main CI and Status as warn without hiding local Live workers.
+const expiredQueueHtml = renderQueueSummary(queueFixture, 'expired', 240);
+assert.match(expiredQueueHtml, /default-branch CI below may be out of date/);
+assert.match(expiredQueueHtml, /<td class="warn">red \(stale\)<\/td><td class="num ok">3<\/td><td class="warn">stale \(4 min old\)<\/td>/);
+assert.match(expiredQueueHtml, /<td class="warn">green \(stale\)<\/td><td class="num ok">1<\/td><td class="warn">stale \(4 min old\)<\/td>/);
+assert.doesNotMatch(expiredQueueHtml, /class="ok">green<|class="ok">ok</);
+
+for (const [state, label] of [['unknown', 'age unknown'], ['unbounded', 'freshness unknown']]) {
+  const unqualified = renderQueueSummary(queueFixture, state, state === 'unknown' ? null : 60);
+  assert.match(unqualified, new RegExp(`<td class="warn">green \\(${label}\\)<\\/td><td class="num ok">1<\\/td><td class="warn">${label}<\\/td>`));
+  assert.doesNotMatch(unqualified, /class="ok">green<|class="ok">ok</);
+}
 """
     )

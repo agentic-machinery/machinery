@@ -68,6 +68,8 @@ def test_milestone_percent_and_private_counts_only(tmp_path, monkeypatch, public
             if "fixture/private/" in path:
                 row.update(title="private-title", description="private-description", html_url="private-link")
             body = [row]
+        elif "state=closed" in path:
+            body = []
         else:
             assert "fixture/private" not in path
             body = [
@@ -91,7 +93,16 @@ def test_milestone_percent_and_private_counts_only(tmp_path, monkeypatch, public
     monkeypatch.setattr(milestones, "schedule_cache_refresh",
                         lambda key, ttl, compute: state_helpers.cache_set(key, compute()))
     app = FastAPI()
-    app.state.ctx = fixture_context(tmp_path)
+    ctx = fixture_context(tmp_path)
+    app.state.ctx = ctx
+    pr_key = state_helpers.ctx_scoped_ttl_key(ctx, "git", "pull-requests", (ctx.roots.batch_state_dir / "tasks").resolve())
+    state_helpers.cache_set(pr_key, {
+        "status": "ok",
+        "repositories": [
+            {"key": "public", "status": "ok", "private": False},
+            {"key": "private", "status": "ok", "private": True},
+        ],
+    })
     app.include_router(milestones.router, prefix="/api/milestones")
     with TestClient(app) as client:
         assert client.get("/api/milestones").json()["status"] == "pending"
@@ -114,24 +125,32 @@ def test_milestone_percent_and_private_counts_only(tmp_path, monkeypatch, public
             "number": None, "title": None, "description_first_line": None, "due_on": None,
             "open_issues": 2, "closed_issues": 6, "percent_complete": 75.0, "issues_status": "withheld", "issues": [],
         }]
+        assert private["repository"] is None
+        assert private["name"] is None
         assert "private-title" not in response.text
         assert "private-description" not in response.text
         assert "private-link" not in response.text
-        assert len(calls) == 3  # One milestones list each; only the public repo needs issue details.
+        # Two milestone lists + one public open-issues list + two closed-issues history lists (one per repo).
+        assert len(calls) == 5
         assert {path.split("?", 1)[0] for path, _ in calls} == {
-            f"repos/{public_slug}/milestones", f"repos/{public_slug}/issues", "repos/fixture/private/milestones",
+            f"repos/{public_slug}/milestones",
+            f"repos/{public_slug}/issues",
+            "repos/fixture/private/milestones",
+            "repos/fixture/private/issues",
         }
+        assert data["history"]["status"] == "ok"
+        assert data["history"]["refresh_seconds"] == 3600
         warm = client.get("/api/milestones").json()["repositories"]
         for original, refreshed in zip(data["repositories"], warm, strict=True):
             assert original["age_seconds"] >= 0
             assert refreshed.pop("age_seconds") >= 0
             assert refreshed == {key: value for key, value in original.items() if key != "age_seconds"}
-        assert len(calls) == 3  # Warm page polls never reach GitHub.
+        assert len(calls) == 5  # Warm page polls never reach GitHub.
 
     # The same representative artifact proves validators are reused on the next collection.
-    assert milestones.collect_milestones()["status"] == "ok"
-    assert len(calls) == 6
-    assert all(etag == '"fixture"' for _, etag in calls[3:])
+    assert milestones.collect_milestones(pr_privacy=({"public": False, "private": True}, False))["status"] == "ok"
+    assert len(calls) == 8
+    assert all(etag == '"fixture"' for _, etag in calls[5:])
 
     dashboards = Path(milestones.__file__).with_name("dashboards")
     page = dashboards.joinpath("milestones.html").read_text()
@@ -1053,3 +1072,316 @@ try {{
 """
     )
     subprocess.run(["node", "-e", runner_probe], capture_output=True, text=True, check=True, timeout=10)
+
+
+def test_private_repository_titles_or_numbers_do_not_leak_into_history_key(tmp_path, monkeypatch):
+    """Defect class (control case for new history key): a private repository's titles, numbers, URLs, or timestamps
+    leak into the /api/milestones history key under either privacy test (registry role or PR-snapshot isPrivate/error).
+
+    Also checks Proposal C invariants: one bounded closed-issues read per repository, closed-unmerged PR exclusion,
+    hourly / UTC-day-rollover refresh isolation from the 300s milestone cadence, and earned day coverage on truncation.
+    """
+    from datetime import UTC, datetime
+
+    now_box = [datetime(2030, 1, 15, 10, 0, 0, tzinfo=UTC)]
+    ttl_clock = [1000.0]
+    monkeypatch.setattr(milestones, "_utc_now", lambda: now_box[0])
+    monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: ttl_clock[0])
+
+    repos = {
+        "public": FleetRepo("public", "fixture/public", "learn-ukrainian", "public-monorepo", True),
+        "infra-private": FleetRepo("infra-private", "fixture/secret-infra", "secret-infra", "private-infra"),
+        "flipped": FleetRepo("flipped", "fixture/flipped-private", "flipped-private", "public-content"),
+        "errored-privacy": FleetRepo("errored-privacy", "fixture/err-privacy", "err-privacy", "public-content"),
+    }
+    calls: list[str] = []
+    truncate_public = [False]
+
+    def transport(method, path, headers, body, timeout):
+        assert method == "GET"
+        calls.append(path)
+        if "/milestones?" in path:
+            return github_client.Response(200, {}, json.dumps([]).encode())
+        if "state=closed" not in path:
+            return github_client.Response(200, {}, json.dumps([]).encode())
+        if "fixture/public/" in path:
+            if truncate_public[0]:
+                # Simulate hitting HISTORY_MAX_PAGES with a remaining rel="next" link.
+                return github_client.Response(
+                    200,
+                    {"link": f'<https://api.github.com/{path}&page=2>; rel="next"'},
+                    json.dumps([
+                        {"number": 500, "state": "closed", "title": "Truncated issue", "closed_at": "2030-01-14T12:00:00Z"},
+                    ]).encode(),
+                )
+            rows = [
+                # Closed issue on 2030-01-14 (within last 14 completed UTC days: 2030-01-01..2030-01-14).
+                {"number": 101, "state": "closed", "title": "Fix bug", "closed_at": "2030-01-14T08:00:00Z"},
+                # Closed issue on 2030-01-15 (current incomplete UTC day: excluded from 14 completed days).
+                {"number": 102, "state": "closed", "title": "Today issue", "closed_at": "2030-01-15T01:00:00Z"},
+                # Closed-unmerged PR: must be excluded from both daily series and landed_recently.
+                {"number": 201, "state": "closed", "title": "Unmerged draft", "closed_at": "2030-01-14T09:00:00Z",
+                 "pull_request": {"merged_at": None}},
+                # Four merged PRs: top 3 by merged_at desc should appear in landed_recently.
+                {"number": 202, "state": "closed", "title": "Oldest merge", "closed_at": "2030-01-02T10:00:00Z",
+                 "pull_request": {"merged_at": "2030-01-02T10:00:00Z"}},
+                {"number": 203, "state": "closed", "title": "Merge two", "closed_at": "2030-01-13T11:00:00Z",
+                 "pull_request": {"merged_at": "2030-01-13T11:00:00Z"}},
+                {"number": 204, "state": "closed", "title": "Merge three", "closed_at": "2030-01-14T15:30:00Z",
+                 "pull_request": {"merged_at": "2030-01-14T15:30:00Z"}},
+                {"number": 205, "state": "closed", "title": "Latest today merge", "closed_at": "2030-01-15T09:15:00Z",
+                 "pull_request": {"merged_at": "2030-01-15T09:15:00Z"}},
+            ]
+            return github_client.Response(200, {}, json.dumps(rows).encode())
+        if "fixture/secret-infra/" in path:
+            rows = [
+                {"number": 98765, "state": "closed", "title": "SECRET_INFRA_ISSUE_TITLE",
+                 "closed_at": "2030-01-14T14:22:33Z"},
+                {"number": 98766, "state": "closed", "title": "SECRET_INFRA_PR_TITLE",
+                 "closed_at": "2030-01-14T16:44:55Z",
+                 "pull_request": {"merged_at": "2030-01-14T16:44:55Z"}},
+            ]
+            return github_client.Response(200, {}, json.dumps(rows).encode())
+        if "fixture/flipped-private/" in path:
+            rows = [
+                {"number": 87654, "state": "closed", "title": "SECRET_FLIPPED_PR_TITLE",
+                 "closed_at": "2030-01-14T17:11:22Z",
+                 "pull_request": {"merged_at": "2030-01-14T17:11:22Z"}},
+            ]
+            return github_client.Response(200, {}, json.dumps(rows).encode())
+        if "fixture/err-privacy/" in path:
+            rows = [
+                {"number": 76543, "state": "closed", "title": "SECRET_ERRORED_PRIVACY_TITLE",
+                 "closed_at": "2030-01-14T18:33:44Z",
+                 "pull_request": {"merged_at": "2030-01-14T18:33:44Z"}},
+            ]
+            return github_client.Response(200, {}, json.dumps(rows).encode())
+        raise AssertionError(f"unexpected path: {path}")
+
+    cache = GitHubRestCache(
+        github_client.GitHubClient(
+            cache_dir=tmp_path / "github",
+            env={"GH_CONFIG_DIR": str(tmp_path)},
+            transport=transport,
+        )
+    )
+    monkeypatch.setattr(milestones, "shared_cache", lambda: cache)
+    monkeypatch.setattr(milestones, "load_fleet_repos", lambda: repos)
+    monkeypatch.setattr(milestones, "HISTORY_MAX_PAGES", 2)
+    monkeypatch.setattr(
+        milestones,
+        "schedule_cache_refresh",
+        lambda key, ttl, compute: state_helpers.cache_set(key, compute()),
+    )
+
+    ctx = fixture_context(tmp_path)
+    # Seed the cached PR snapshot with GraphQL privacy findings:
+    # - public: confirmed public (status=ok, private=False)
+    # - infra-private: private by both role and isPrivate
+    # - flipped: role starts with public-, but GitHub isPrivate=True -> must be private!
+    # - errored-privacy: role starts with public-, but PR snapshot errored (status=unknown, private=None) -> must fail closed as private!
+    pr_key = state_helpers.ctx_scoped_ttl_key(ctx, "git", "pull-requests", (ctx.roots.batch_state_dir / "tasks").resolve())
+    state_helpers.cache_set(pr_key, {
+        "status": "ok",
+        "repositories": [
+            {"key": "public", "status": "ok", "private": False},
+            {"key": "infra-private", "status": "ok", "private": True},
+            {"key": "flipped", "status": "ok", "private": True},
+            {"key": "errored-privacy", "status": "unknown", "private": None},
+        ],
+    })
+
+    app = FastAPI()
+    app.state.ctx = ctx
+    app.include_router(milestones.router, prefix="/api/milestones")
+    with TestClient(app) as client:
+        assert client.get("/api/milestones").json()["status"] == "pending"
+        resp = client.get("/api/milestones")
+        assert resp.status_code == 200
+        payload = resp.json()
+        raw_text = resp.text
+
+        # Zero private titles, PR/issue numbers, slugs, URLs, or fine-grained timestamps may appear anywhere.
+        for forbidden in (
+            "SECRET_INFRA_ISSUE_TITLE",
+            "SECRET_INFRA_PR_TITLE",
+            "SECRET_FLIPPED_PR_TITLE",
+            "SECRET_ERRORED_PRIVACY_TITLE",
+            "98765", "98766", "87654", "76543",
+            "fixture/secret-infra", "fixture/flipped-private", "fixture/err-privacy",
+            "14:22:33", "16:44:55", "17:11:22", "18:33:44",
+        ):
+            assert forbidden not in raw_text, f"private detail leaked: {forbidden}"
+
+        hist = payload["history"]
+        assert hist["status"] == "ok"
+        assert hist["utc_day"] == "2030-01-15"
+        assert hist["window_days"] == 14
+        assert (hist["window_start"], hist["window_end"]) == ("2030-01-01", "2030-01-14")
+        by_key = {row["key"]: row for row in hist["repositories"]}
+
+        # Public repo: 14 completed days, covered zeros, unmerged PR excluded, top 3 merges newest-first.
+        pub = by_key["public"]
+        assert pub["private"] is False
+        assert pub["covered"] is True
+        assert len(pub["days"]) == 14
+        day14 = next(d for d in pub["days"] if d["date"] == "2030-01-14")
+        day13 = next(d for d in pub["days"] if d["date"] == "2030-01-13")
+        day01 = next(d for d in pub["days"] if d["date"] == "2030-01-01")
+        assert day14 == {"date": "2030-01-14", "covered": True, "issues_closed": 1, "prs_merged": 1}
+        assert day13 == {"date": "2030-01-13", "covered": True, "issues_closed": 0, "prs_merged": 1}
+        assert day01 == {"date": "2030-01-01", "covered": True, "issues_closed": 0, "prs_merged": 0}
+        assert pub["landed_status"] == "ok"
+        assert [item["number"] for item in pub["landed_recently"]] == [205, 204, 203]
+        assert pub["landed_recently"][0]["url"] == "https://github.com/fixture/public/pull/205"
+
+        # All three private repos keep aggregate daily integer counts only, with landed_recently withheld.
+        for priv_key, expected_issues, expected_prs in (
+            ("infra-private", 1, 1),
+            ("flipped", 0, 1),
+            ("errored-privacy", 0, 1),
+        ):
+            prow = by_key[priv_key]
+            assert prow["private"] is True
+            assert prow["repository"] is None
+            assert prow["name"] is None
+            assert prow["landed_status"] == "withheld"
+            assert prow["landed_recently"] == []
+            pday14 = next(d for d in prow["days"] if d["date"] == "2030-01-14")
+            assert pday14 == {
+                "date": "2030-01-14",
+                "covered": True,
+                "issues_closed": expected_issues,
+                "prs_merged": expected_prs,
+            }
+
+        # Refresh isolation: 300s refreshes milestones only, NEVER history.
+        history_calls_before = sum(1 for p in calls if "state=closed" in p)
+        assert history_calls_before == 4
+        ttl_clock[0] += 301.0
+        client.get("/api/milestones")
+        assert sum(1 for p in calls if "state=closed" in p) == 4
+
+        # Serve-time privacy redaction: if public flips to private in PR snapshot while history is cached,
+        # public's landed_recently is redacted immediately without waiting for the hourly refresh.
+        state_helpers.cache_set(pr_key, {
+            "status": "ok",
+            "repositories": [
+                {"key": "public", "status": "ok", "private": True},
+                {"key": "infra-private", "status": "ok", "private": True},
+                {"key": "flipped", "status": "ok", "private": True},
+                {"key": "errored-privacy", "status": "unknown", "private": None},
+            ],
+        })
+        flipped_resp = client.get("/api/milestones")
+        assert "Latest today merge" not in flipped_resp.text
+        flipped_pub = next(r for r in flipped_resp.json()["history"]["repositories"] if r["key"] == "public")
+        assert flipped_pub["private"] is True
+        assert flipped_pub["landed_status"] == "withheld"
+        assert flipped_pub["landed_recently"] == []
+
+        # F3: an expired PR snapshot (> 210s freshness bound) fails closed immediately at serve time
+        # even when cached milestone/history payloads are still within their own TTLs.
+        ttl_clock[0] += 211.0
+        expired_pr_resp = client.get("/api/milestones")
+        assert "Latest today merge" not in expired_pr_resp.text
+        assert "Milestone 1" not in expired_pr_resp.text
+        expired_pub_ms = next(r for r in expired_pr_resp.json()["repositories"] if r["key"] == "public")
+        expired_pub_hist = next(r for r in expired_pr_resp.json()["history"]["repositories"] if r["key"] == "public")
+        assert expired_pub_ms["private"] is True
+        assert expired_pub_ms["repository"] is None
+        assert expired_pub_hist["private"] is True
+        assert expired_pub_hist["landed_status"] == "withheld"
+        assert expired_pub_hist["landed_recently"] == []
+
+        # Restore public visibility and verify UTC day rollover triggers history refresh + page-cap truncation marks days unknown.
+        state_helpers.cache_set(pr_key, {
+            "status": "ok",
+            "repositories": [
+                {"key": "public", "status": "ok", "private": False},
+                {"key": "infra-private", "status": "ok", "private": True},
+                {"key": "flipped", "status": "ok", "private": True},
+                {"key": "errored-privacy", "status": "unknown", "private": None},
+            ],
+        })
+        truncate_public[0] = True
+        now_box[0] = datetime(2030, 1, 16, 0, 5, 0, tzinfo=UTC)
+        client.get("/api/milestones")  # schedules refresh on UTC day change
+        assert sum(1 for p in calls if "state=closed" in p) > 4
+        after_rollover = client.get("/api/milestones").json()["history"]
+        assert after_rollover["utc_day"] == "2030-01-16"
+        trunc_pub = next(r for r in after_rollover["repositories"] if r["key"] == "public")
+        assert trunc_pub["status"] == "partial"
+        assert trunc_pub["reason"] == "history_page_limit"
+        assert trunc_pub["covered"] is False
+        assert trunc_pub["landed_recently"] == []
+        assert all(
+            d["covered"] is False and d["issues_closed"] is None and d["prs_merged"] is None
+            for d in trunc_pub["days"]
+        )
+
+    # F3 cold cache + symlink-loop safety: when no PR privacy snapshot is cached yet (or tasks_dir.resolve()
+    # raises RuntimeError/OSError), milestones and history fail closed to counts-only, and auto-refresh once
+    # a fresh PR snapshot arrives.
+    cold_ctx = fixture_context(tmp_path / "cold")
+    cold_app = FastAPI()
+    cold_app.state.ctx = cold_ctx
+    cold_app.include_router(milestones.router, prefix="/api/milestones")
+    truncate_public[0] = False
+    now_box[0] = datetime(2030, 1, 15, 12, 0, 0, tzinfo=UTC)
+    with TestClient(cold_app) as cold_client:
+        assert cold_client.get("/api/milestones").json()["status"] == "pending"
+        cold_resp = cold_client.get("/api/milestones")
+        assert "Milestone 1" not in cold_resp.text
+        assert "Latest today merge" not in cold_resp.text
+        cold_pub = next(r for r in cold_resp.json()["history"]["repositories"] if r["key"] == "public")
+        assert cold_pub["private"] is True
+        assert cold_pub["landed_status"] == "withheld"
+        assert cold_pub["landed_recently"] == []
+
+        cold_pr_key = state_helpers.ctx_scoped_ttl_key(
+            cold_ctx, "git", "pull-requests", (cold_ctx.roots.batch_state_dir / "tasks").resolve()
+        )
+        state_helpers.cache_set(cold_pr_key, {
+            "status": "ok",
+            "repositories": [{"key": "public", "status": "ok", "private": False}],
+        })
+        cold_client.get("/api/milestones")  # triggers one-shot refresh for newly confirmed public repo
+        warmed_pub = next(r for r in cold_client.get("/api/milestones").json()["history"]["repositories"] if r["key"] == "public")
+        assert warmed_pub["private"] is False
+        assert warmed_pub["landed_status"] == "ok"
+        assert [item["number"] for item in warmed_pub["landed_recently"]] == [205, 204, 203]
+
+    loop_dir = tmp_path / "loop_ctx"
+    loop_ctx = fixture_context(loop_dir)
+    loop_tasks = loop_ctx.roots.batch_state_dir / "tasks"
+    loop_tasks.parent.mkdir(parents=True, exist_ok=True)
+    loop_tasks.symlink_to(loop_tasks)
+    assert milestones._pr_snapshot_privacy(loop_ctx) == ({}, True)
+
+    # F2: PR rows whose pull_request omits merged_at OR has pull_request: null must fail closed (never covered zeros).
+    for malformed_row in (
+        {"number": 301, "state": "closed", "title": "No merged_at key",
+         "closed_at": "2030-01-14T01:00:00Z", "pull_request": {"url": "u"}},
+        {"number": 302, "state": "closed", "title": "Null pull_request value",
+         "closed_at": "2030-01-14T01:00:00Z", "pull_request": None},
+    ):
+        malformed_cache = GitHubRestCache(
+            github_client.GitHubClient(
+                cache_dir=tmp_path / f"github-malformed-{malformed_row['number']}",
+                env={"GH_CONFIG_DIR": str(tmp_path)},
+                transport=lambda method, path, headers, body, timeout, row=malformed_row: github_client.Response(
+                    200, {}, json.dumps([row]).encode(),
+                ),
+            )
+        )
+        monkeypatch.setattr(milestones, "shared_cache", lambda c=malformed_cache: c)
+        monkeypatch.setattr(milestones, "load_fleet_repos", lambda: {"public": repos["public"]})
+        malformed_hist = milestones.collect_history(pr_privacy=({"public": False}, False))["repositories"][0]
+        assert malformed_hist["status"] == "unknown"
+        assert malformed_hist["reason"] == "invalid_history_source"
+        assert malformed_hist["covered"] is False
+        assert all(
+            d["covered"] is False and d["issues_closed"] is None and d["prs_merged"] is None
+            for d in malformed_hist["days"]
+        )

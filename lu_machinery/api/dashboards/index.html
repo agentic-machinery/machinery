@@ -47,7 +47,7 @@
     <div id="working-content">Loading…</div>
   </section>
   <section class="wide stacked" id="projects">
-    <h2>Projects <span class="age" id="projects-age"></span> <a class="more" href="/pull-requests">All pull requests →</a></h2>
+    <h2>Projects <span class="age" id="projects-age"></span> <a class="more" href="/projects">View all projects →</a></h2>
     <p id="projects-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="projects-content">Loading…</div>
   </section>
@@ -65,7 +65,9 @@ const {
   escapeHtml, toDate, utc, span, plainAge, ageSpan, table, td, text, unknown, chip,
   readingState, windowLeft, resetsInSeconds, headroomCell, taskAccountPool, readingCell, signInCell,
   liveAccounts, summarizeSubscriptions, subscriptionChips,
-  ciLabel, reviewLabel, prLink, repoCoverageIncomplete, repoOpenCount, prChips, panelAgeSeconds, prSnapshotState, createPanelRunner,
+  ciLabel, reviewLabel, prLink, projectDisplayName, projectAnchorId,
+  repoCoverageIncomplete, repoOpenCount, prChips, panelAgeSeconds, panelBoundSeconds,
+  prSnapshotState, fetchJson, snapshotClockStamp, createPanelRunner,
 } = Machinery;
 
 // What the API sends for one alert: a plain-English title, what it means, what happens next, and
@@ -200,17 +202,28 @@ function renderQueueSummary(prs, prState = null, ageS = null) {
   const unbounded = !unavailable && prState === "unbounded";
   const expired = !unavailable && !ageUnknown && !unbounded && (prState === "expired" || prState === true);
   const ageText = unavailable || ageUnknown ? null : plainAge(ageS);
+  const freshnessLabel = expired
+    ? (ageText ? `stale (${ageText})` : "stale")
+    : ageUnknown
+      ? "age unknown"
+      : unbounded
+        ? "freshness unknown"
+        : null;
+  const freshnessQualifier = expired ? "stale" : freshnessLabel;
   let totalOpen = 0, totalRed = 0, unknownRepos = 0, truncatedRepos = 0;
   const queuedRows = [];
   const repoRows = [];
   for (const repo of repos) {
+    const workers = typeof repo.live_workers === "number" && Number.isFinite(repo.live_workers) && repo.live_workers >= 0
+      ? repo.live_workers : null;
+    const workersCell = text(workers ?? "?", workers === null ? "num warn" : workers ? "num ok" : "num");
     if (unavailable || repo.status !== "ok") {
       if (repo.status !== "ok") unknownRepos += 1;
       const reason = repo.status !== "ok"
         ? (repo.reason ? String(repo.reason).replaceAll("_", " ") : "unknown")
         : "data unavailable";
       const since = repo.status !== "ok" && toDate(repo.unknown_since) ? ` since ${utc(repo.unknown_since)}` : "";
-      repoRows.push([text(repo.name), text("?"), text("?"), text("?"), text(reason + since, "warn")]);
+      repoRows.push([text(repo.name), text("?"), text("?"), text("?"), text("?", "warn"), workersCell, text(reason + since, "warn")]);
       continue;
     }
     const list = Array.isArray(repo.pull_requests) ? repo.pull_requests : [];
@@ -219,16 +232,29 @@ function renderQueueSummary(prs, prState = null, ageS = null) {
     const open = typeof repo.open_total === "number" && Number.isFinite(repo.open_total) && repo.open_total >= 0 ? repo.open_total : null;
     const queued = list.filter(pr => pr.queue);
     const red = list.filter(pr => pr.ci === "failure" || pr.ci === "error").length;
+    const branch = repo.default_branch && typeof repo.default_branch === "object" ? repo.default_branch : null;
+    const ciState = branch ? branch.ci : null;
+    const [mainCi, mainCiClass] = ciLabel(ciState);
+    const mainCiBase = ciState ? mainCi.replace(/^CI /, "") : "none reported";
+    const mainCiCell = branch
+      ? (freshnessQualifier ? text(`${mainCiBase} (${freshnessQualifier})`, "warn") : text(mainCiBase, mainCiClass))
+      : text("?", "warn");
+    const truncText = open !== null ? `showing ${list.length} of ${open}` : "open total unknown";
+    const statusCell = truncated
+      ? text(freshnessLabel ? `${truncText} · ${freshnessLabel}` : truncText, "warn")
+      : freshnessLabel
+        ? text(freshnessLabel, "warn")
+        : text("ok", "ok");
     totalOpen += repoOpenCount(repo);
     totalRed += red;
     repoRows.push([
       text(repo.name),
       text(open ?? "?", open === null ? "num warn" : "num"),
-      text(truncated ? `${queued.length} shown` : queued.length, truncated ? "num warn" : queued.length ? "num ok" : "num"),
-      text(truncated ? `${red} shown` : red, red ? "num bad" : truncated ? "num warn" : "num"),
-      truncated
-        ? text(open !== null ? `showing ${list.length} of ${open}` : "open total unknown", "warn")
-        : text("ok", "ok"),
+      text(truncated ? `${queued.length} shown` : queued.length, truncated || freshnessLabel ? "num warn" : queued.length ? "num ok" : "num"),
+      text(truncated ? `${red} shown` : red, red ? "num bad" : truncated || freshnessLabel ? "num warn" : "num"),
+      mainCiCell,
+      workersCell,
+      statusCell,
     ]);
     for (const pr of queued) {
       const [ci, ciClass] = ciLabel(pr.ci);
@@ -237,18 +263,18 @@ function renderQueueSummary(prs, prState = null, ageS = null) {
         td(pr.number === null ? escapeHtml(`${repo.name} (private)`) : prLink(repo.name, pr)),
         text(ci, ciClass),
         text(review, reviewClass),
-        text(`position ${pr.queue.position ?? "?"}${pr.queue.state ? ` · ${pr.queue.state.replaceAll("_", " ")}` : ""}${expired ? " (stale)" : ""}`, expired ? "warn" : "ok"),
+        text(`position ${pr.queue.position ?? "?"}${pr.queue.state ? ` · ${pr.queue.state.replaceAll("_", " ")}` : ""}${freshnessQualifier ? ` (${freshnessQualifier})` : ""}`, freshnessQualifier ? "warn" : "ok"),
         text(ageSpan(pr.created_at), "num"),
       ]);
     }
   }
   const incomplete = repos.length === 0 || unknownRepos > 0 || truncatedRepos > 0;
   const expiredNote = expired
-    ? `<p class="warn">Pull request data is stale${ageText ? ` (${escapeHtml(ageText)})` : ""}; counts and queue positions below may be out of date.</p>`
+    ? `<p class="warn">Pull request data is stale${ageText ? ` (${escapeHtml(ageText)})` : ""}; counts, queue positions, and default-branch CI below may be out of date.</p>`
     : ageUnknown
-      ? '<p class="warn">Pull request age is unknown; counts and queue positions below are not confirmed as current.</p>'
+      ? '<p class="warn">Pull request age is unknown; counts, queue positions, and default-branch CI below are not confirmed as current.</p>'
       : unbounded
-        ? '<p class="warn">Pull request freshness is unknown; counts and queue positions below are not confirmed as current.</p>'
+        ? '<p class="warn">Pull request freshness is unknown; counts, queue positions, and default-branch CI below are not confirmed as current.</p>'
         : "";
   const summaryNotes = [];
   if (ageText) summaryNotes.push(ageText);
@@ -292,57 +318,244 @@ function renderQueueSummary(prs, prState = null, ageS = null) {
               : incomplete
                 ? '<p class="warn">Merge queue coverage is incomplete: no queued PRs in the rows shown, but unreadable or truncated repositories may hide queued PRs.</p>'
                 : '<p class="muted">No PRs currently in the merge queue.</p>';
+  const unattributed = prs.live_workers_unattributed;
+  const workerNote = typeof unattributed === "number" && unattributed > 0
+    ? `<p class="muted">${escapeHtml(`${unattributed} live worker${unattributed === 1 ? "" : "s"} not counted above: no repository, or one outside the registry.`)}</p>`
+    : "";
   return expiredNote
     + `<div class="summary-stats">${stats.join("")}</div>`
     + queueBlock
     + "<h3>By repository</h3>"
-    + table(["Repository", "Open", "Queued", "CI red", "Status"], repoRows);
+    + table(["Repository", "Open", "Queued", "CI red", "Main CI", "Live workers", "Status"], repoRows)
+    + workerNote;
 }
 
-// One line per project the registry lists. GitHub data that could not be read is never a zero:
-// the line says since when it has been unknown. Worker counts come from the local task store, so
-// they stay known when GitHub is not.
-function projectFreshness(prState, ageText) {
-  if (prState === "expired" || prState === true) return ageText ? `stale (${ageText})` : "stale";
-  if (prState === "unknown") return "age unknown";
-  if (prState === "unbounded") return "freshness unknown";
-  return null;
+// Compact Projects progress card: one line per visible project with a project link, its first
+// attention-worthy goal, its done/total text, and a short blocker or stale label.
+const PROJECTS_STALE_AFTER_S = 420;
+const OVERVIEW_PLANNING_URL = "/api/fleet/model-stats/planning";
+const OVERVIEW_DAY_MS = 86400000;
+
+function overviewIsNonNegInt(value) {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
 }
 
-function projectRow(repo, prState, ageText) {
-  const unavailable = prState === "unavailable";
-  const readable = repo.status === "ok" && !unavailable;
-  const open = readable && typeof repo.open_total === "number" && Number.isFinite(repo.open_total) && repo.open_total >= 0 ? repo.open_total : null;
-  const branch = readable ? repo.default_branch : null;
-  const ciState = branch ? branch.ci : null;
-  const [ci, ciClass] = ciLabel(ciState);
-  const workers = typeof repo.live_workers === "number" && Number.isFinite(repo.live_workers) && repo.live_workers >= 0 ? repo.live_workers : null;
-  const since = toDate(repo.unknown_since) ? `unknown since ${utc(repo.unknown_since)}` : "unknown";
-  const caveat = projectFreshness(prState, ageText);
-  return [
-    text(repo.name),
-    text(open ?? "?", open === null ? "num warn" : "num"),
-    branch ? text(ciState ? ci.replace(/^CI /, "") : "none reported", ciClass) : text("?", "warn"),
-    text(workers ?? "?", workers === null ? "num warn" : workers ? "num ok" : "num"),
-    readable ? (caveat ? text(caveat, "warn") : text("ok", "ok"))
-      : text(toDate(repo.unknown_since) ? since : unavailable ? "data unavailable" : "unknown", "warn"),
-  ];
+function overviewIsFiniteNonNeg(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
-function renderProjects(prs, prState = null, ageS = null) {
-  const repos = Array.isArray(prs.repositories) ? prs.repositories.filter(repo => repo && typeof repo === "object") : [];
-  if (!repos.length) return unknown(prs.reason);
-  const ageText = prState === "unavailable" || prState === "unknown" ? null : plainAge(ageS);
-  const notes = [];
-  if (repos.some(repo => repo.status !== "ok")) {
-    notes.push("Unknown since: the first failed reading of that project; it starts again when the Monitor restarts.");
+function overviewMilestoneState(data, reading = null, now = Date.now()) {
+  const baseAge = overviewIsFiniteNonNeg(data?.age_seconds) ? data.age_seconds : null;
+  const snapState = reading && typeof reading.state === "string" ? reading.state.trim().toLowerCase() : "";
+  if (!reading) {
+    const stale = Boolean(data?.stale) || (baseAge !== null && baseAge > PROJECTS_STALE_AFTER_S);
+    return {stale, ageS: baseAge, elapsedS: 0};
   }
-  const unattributed = prs.live_workers_unattributed;
-  if (typeof unattributed === "number" && unattributed > 0) {
-    notes.push(`${unattributed} live worker${unattributed === 1 ? "" : "s"} not counted above: no repository, or one outside the registry.`);
+  const ageS = panelAgeSeconds(reading, now);
+  const boundS = panelBoundSeconds(reading) ?? PROJECTS_STALE_AFTER_S;
+  const stale = Boolean(data?.stale) || snapState === "stale" || ageS === null || ageS > boundS;
+  const elapsedS = ageS !== null && baseAge !== null ? Math.max(0, ageS - baseAge) : 0;
+  return {stale, ageS: ageS !== null ? ageS : baseAge, elapsedS};
+}
+
+function overviewPlanningSummary(planning, reading = null, now = Date.now()) {
+  const issues = planning && typeof planning === "object" ? planning.issues : null;
+  if (!issues || typeof issues !== "object") return {usable: false, complete: false, blockedByRef: new Map(), readySet: new Set()};
+  const rawStatus = typeof issues.status === "string" ? issues.status : "unknown";
+  const baseAge = overviewIsFiniteNonNeg(issues.age_s) ? issues.age_s : null;
+  let ageS = baseAge;
+  if (baseAge !== null && reading) {
+    let elapsed = null;
+    if (typeof reading.receivedMono === "number") {
+      if (Number.isFinite(reading.receivedMono)) {
+        const monoNow = snapshotClockStamp();
+        if (typeof monoNow === "number" && Number.isFinite(monoNow)) {
+          elapsed = Math.max(0, (monoNow - reading.receivedMono) / 1000);
+        }
+      }
+    } else if (typeof reading.receivedAt === "number" && Number.isFinite(reading.receivedAt) && Number.isFinite(now)) {
+      elapsed = Math.max(0, (now - reading.receivedAt) / 1000);
+    }
+    if (elapsed === null) {
+      ageS = null;
+    } else {
+      const held = typeof reading._heldElapsedS === "number" && Number.isFinite(reading._heldElapsedS)
+        ? Math.max(reading._heldElapsedS, elapsed) : elapsed;
+      reading._heldElapsedS = held;
+      ageS = baseAge + held;
+    }
   }
-  return table(["Project", "Open PRs", "Default-branch CI", "Live workers", "Status"], repos.map(repo => projectRow(repo, prState, ageText)), true)
-    + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("");
+  const usable = (rawStatus === "ok" || rawStatus === "partial") && ageS !== null && ageS <= PROJECTS_STALE_AFTER_S;
+  const coverage = issues.coverage && typeof issues.coverage === "object" ? issues.coverage : {};
+  const complete = rawStatus === "ok" && usable && overviewIsNonNegInt(coverage.dependency_unknown) && coverage.dependency_unknown === 0;
+  const blockedByRef = new Map();
+  const readySet = new Set();
+  if (usable) {
+    for (const row of Array.isArray(issues.blocked) ? issues.blocked : []) {
+      if (row && typeof row.ref === "string") blockedByRef.set(row.ref.toLowerCase(), row);
+    }
+    for (const row of Array.isArray(issues.ready) ? issues.ready : []) {
+      if (row && typeof row.ref === "string") readySet.add(row.ref.toLowerCase());
+    }
+  }
+  return {usable, complete, blockedByRef, readySet};
+}
+
+function pickAttentionGoal(repo, expired, plan, now) {
+  const milestones = Array.isArray(repo.milestones) ? repo.milestones.filter(item => item && typeof item === "object") : [];
+  if (!milestones.length) return null;
+  const isPrivate = Boolean(repo.private);
+  const scored = milestones.map(item => {
+    const rawIssues = !isPrivate && Array.isArray(item.issues) ? item.issues : [];
+    const listedOpen = rawIssues.filter(issue => issue && typeof issue === "object").length;
+    const rawOpen = overviewIsNonNegInt(item.open_issues) && item.open_issues >= listedOpen ? item.open_issues : null;
+    const rawClosed = overviewIsNonNegInt(item.closed_issues) ? item.closed_issues : null;
+    let blockedCount = 0;
+    let unaccounted = 0;
+    if (!isPrivate && !expired && plan.usable && typeof repo.repository === "string" && repo.repository) {
+      for (const issue of rawIssues) {
+        if (!issue || !Number.isInteger(issue.number) || issue.number <= 0) continue;
+        const key = `${repo.repository.toLowerCase()}#${issue.number}`;
+        if (plan.blockedByRef.has(key)) blockedCount += 1;
+        else if (!plan.readySet.has(key)) unaccounted += 1;
+      }
+    }
+    const dueDate = !isPrivate && !expired && item.due_on ? toDate(item.due_on) : null;
+    const dueMs = dueDate ? dueDate.getTime() : null;
+    const overdue = dueMs !== null && Number.isFinite(now) && dueMs < now;
+    const overdueDays = overdue ? Math.floor(Math.abs(dueMs - now) / OVERVIEW_DAY_MS) : 0;
+    const listComplete = !isPrivate && !expired && item.issues_status === "ok";
+    const blockedKnown = listComplete && plan.complete && unaccounted === 0;
+    const bucket = overdue ? 0 : blockedCount > 0 ? 1 : dueMs !== null ? 2 : 3;
+    return {
+      title: isPrivate ? "Private goal" : String(item.title || "(untitled goal)"),
+      rawOpen, rawClosed, blockedCount, blockedKnown, overdue, overdueDays, dueMs, bucket,
+    };
+  });
+  scored.sort((a, b) => {
+    if (a.bucket !== b.bucket) return a.bucket - b.bucket;
+    if (a.overdue && b.overdue && a.dueMs !== b.dueMs) return a.dueMs - b.dueMs;
+    if (a.blockedCount !== b.blockedCount) return b.blockedCount - a.blockedCount;
+    if (a.dueMs !== null && b.dueMs !== null && a.dueMs !== b.dueMs) return a.dueMs - b.dueMs;
+    const aOpen = a.rawOpen === null ? -1 : a.rawOpen;
+    const bOpen = b.rawOpen === null ? -1 : b.rawOpen;
+    if (aOpen !== bOpen) return bOpen - aOpen;
+    return a.title.localeCompare(b.title);
+  });
+  return scored[0];
+}
+
+function renderProjects(data, msFresh = null, planning = null, planningReading = null, now = Date.now()) {
+  if (!data || typeof data !== "object") return unknown("project milestones unavailable");
+  if (data.status === "pending") return '<p class="muted">Loading projects…</p>';
+  const repos = Array.isArray(data.repositories) ? data.repositories.filter(repo => repo && typeof repo === "object") : [];
+  if (!repos.length) return unknown(data.reason || "no projects reported");
+  const fresh = msFresh ?? overviewMilestoneState(data, null, now);
+  const plan = overviewPlanningSummary(planning, planningReading, now);
+  const nonInfraPrivateCount = repos.filter(r => r.private && r.key !== "infra-private").length;
+  let otherPrivateSeen = 0;
+
+  const rows = repos.map((repo, index) => {
+    const isPrivate = Boolean(repo.private);
+    const privateIdx = isPrivate && repo.key !== "infra-private"
+      ? (otherPrivateSeen += 1, nonInfraPrivateCount > 1 ? otherPrivateSeen : null)
+      : null;
+    const name = projectDisplayName(repo, privateIdx);
+    const href = `/projects#${projectAnchorId(repo, index)}`;
+    const readable = repo.status === "ok" || repo.status === "partial";
+    const expired = fresh.stale || Boolean(repo.stale)
+      || (overviewIsFiniteNonNeg(repo.age_seconds) && (repo.age_seconds + fresh.elapsedS) > PROJECTS_STALE_AFTER_S);
+    const rowAge = overviewIsFiniteNonNeg(repo.age_seconds) ? repo.age_seconds + fresh.elapsedS : null;
+    const ageS = rowAge !== null && fresh.ageS !== null ? Math.max(rowAge, fresh.ageS) : (rowAge ?? fresh.ageS);
+    const ageText = plainAge(ageS);
+
+    if (!readable) {
+      const reason = repo.reason ? String(repo.reason).replaceAll("_", " ") : "unavailable";
+      return `<li class="overview-project-row">`
+        + `<div class="overview-project-main"><a class="overview-project-link" href="${escapeHtml(href)}">${escapeHtml(name)}</a></div>`
+        + `<div class="overview-project-right"><span class="warn">${escapeHtml(reason)}</span></div>`
+        + `</li>`;
+    }
+
+    const goal = pickAttentionGoal(repo, expired, plan, now);
+    if (!goal) {
+      const statusHtml = expired
+        ? `<span class="warn">stale${ageText ? ` (${escapeHtml(ageText)})` : ""}</span>`
+        : repo.status === "partial"
+          ? '<span class="warn">partial</span>'
+          : '<span class="muted">No open goals</span>';
+      return `<li class="overview-project-row">`
+        + `<div class="overview-project-main"><a class="overview-project-link" href="${escapeHtml(href)}">${escapeHtml(name)}</a></div>`
+        + `<div class="overview-project-right">${statusHtml}</div>`
+        + `</li>`;
+    }
+
+    let countHtml;
+    if (goal.rawOpen !== null && goal.rawClosed !== null) {
+      const total = goal.rawOpen + goal.rawClosed;
+      if (total === 0) {
+        countHtml = expired
+          ? `<span class="warn">Last known: No issues yet</span>`
+          : '<span class="muted">No issues yet</span>';
+      } else {
+        const textVal = `${goal.rawClosed} of ${total} closed`;
+        countHtml = expired
+          ? `<span class="warn">Last known: ${escapeHtml(textVal)}</span>`
+          : `<span>${escapeHtml(textVal)}</span>`;
+      }
+    } else {
+      countHtml = '<span class="warn">Progress unavailable</span>';
+    }
+
+    let labelHtml;
+    if (expired) {
+      labelHtml = `<span class="warn">stale${ageText ? ` (${escapeHtml(ageText)})` : ""}</span>`;
+    } else if (isPrivate) {
+      labelHtml = '<span class="muted">private · counts only</span>';
+    } else if (goal.overdue) {
+      const spanText = goal.overdueDays >= 1 ? `${goal.overdueDays}d` : "<1d";
+      const extra = goal.blockedCount > 0 ? ` · ${goal.blockedCount} blocked` : "";
+      labelHtml = `<span class="bad">overdue ${escapeHtml(spanText + extra)}</span>`;
+    } else if (goal.blockedKnown) {
+      labelHtml = goal.blockedCount > 0
+        ? `<span class="bad">${goal.blockedCount} blocked</span>`
+        : '<span class="ok">no blockers</span>';
+    } else if (goal.blockedCount > 0) {
+      labelHtml = `<span class="warn">${goal.blockedCount} known ${goal.blockedCount === 1 ? "blocker" : "blockers"}</span>`;
+    } else {
+      labelHtml = '<span class="warn">blockers unknown</span>';
+    }
+
+    return `<li class="overview-project-row">`
+      + `<div class="overview-project-main">`
+      + `<a class="overview-project-link" href="${escapeHtml(href)}">${escapeHtml(name)}</a>`
+      + `<span class="overview-project-goal">${escapeHtml(goal.title)}</span>`
+      + `</div>`
+      + `<div class="overview-project-right">${countHtml}${labelHtml}</div>`
+      + `</li>`;
+  });
+
+  return `<ul class="overview-projects-list">${rows.join("")}</ul>`;
+}
+
+let overviewPlanning = null;
+let overviewPlanningReading = null;
+
+function loadOverviewPlanning() {
+  fetchJson(OVERVIEW_PLANNING_URL).then(reading => {
+    overviewPlanning = reading.data;
+    overviewPlanningReading = reading;
+    const panel = PANELS.find(p => p.id === "projects");
+    if (panel && panel.ok && runner.latest.projects) {
+      const box = document.getElementById("projects-content");
+      const now = Date.now();
+      const fresh = overviewMilestoneState(runner.latest.projects, panel.readings?.[0], now);
+      if (box) box.innerHTML = renderProjects(runner.latest.projects, fresh, overviewPlanning, overviewPlanningReading, now);
+    }
+  }).catch(() => {
+    overviewPlanning = null;
+    overviewPlanningReading = null;
+  });
 }
 
 function renderChips(latest) {
@@ -412,33 +625,40 @@ const PANELS = [
   {
     id: "projects",
     label: "Projects",
-    urls: ["/api/git/pull-requests"],
+    urls: ["/api/milestones"],
     withReadings: true,
-    render: (prs, readings, now) => renderProjects(prs, prSnapshotState(readings?.[0], now).status, panelAgeSeconds(readings?.[0], now)),
-    onData: (_data, latest, readings, now) => {
-      const reading = readings?.[0];
-      latest.projectsStatus = prSnapshotState(reading, now).status;
-      latest.projectsAgeLabel = plainAge(panelAgeSeconds(reading, now));
+    render: (ms, readings, now) => renderProjects(ms, overviewMilestoneState(ms, readings?.[0], now), overviewPlanning, overviewPlanningReading, now),
+    onData: (data, latest, readings, now) => {
+      const fresh = overviewMilestoneState(data?.[0], readings?.[0], now);
+      latest.projectsStale = fresh.stale;
+      latest.projectsAgeLabel = plainAge(fresh.ageS);
+      latest.projectsPlanUsable = overviewPlanningSummary(overviewPlanning, overviewPlanningReading, now).usable;
     },
-    onError: latest => { latest.projectsStatus = null; latest.projectsAgeLabel = null; },
-    // The reading can cross its bound between polls: draw it again as stale when it does.
+    onError: latest => { latest.projectsStale = null; latest.projectsAgeLabel = null; latest.projectsPlanUsable = null; },
     onTick: (panel, latest, _updateChips, now) => {
       if (!panel.ok) return;
       const reading = panel.readings?.[0];
-      const next = prSnapshotState(reading, now);
-      const nextAge = panelAgeSeconds(reading, now);
-      const nextAgeLabel = plainAge(nextAge);
-      if (next.status === latest.projectsStatus && (next.status !== "expired" || nextAgeLabel === latest.projectsAgeLabel)) return;
-      latest.projectsStatus = next.status;
+      if (!reading || !reading.data) return;
+      const fresh = overviewMilestoneState(reading.data, reading, now);
+      const nextAgeLabel = plainAge(fresh.ageS);
+      const nextPlanUsable = overviewPlanningSummary(overviewPlanning, overviewPlanningReading, now).usable;
+      if (fresh.stale === latest.projectsStale
+        && nextPlanUsable === latest.projectsPlanUsable
+        && (!fresh.stale || nextAgeLabel === latest.projectsAgeLabel)) return;
+      latest.projectsStale = fresh.stale;
       latest.projectsAgeLabel = nextAgeLabel;
+      latest.projectsPlanUsable = nextPlanUsable;
       const box = document.getElementById("projects-content");
-      if (box && reading && reading.data) box.innerHTML = renderProjects(reading.data, next.status, nextAge);
+      if (box) box.innerHTML = renderProjects(reading.data, fresh, overviewPlanning, overviewPlanningReading, now);
     },
+    retry: data => data?.status === "pending",
   },
 ];
 
 const runner = createPanelRunner({panels: PANELS, renderChips, singleAsOf: true});
 runner.start();
+loadOverviewPlanning();
+setInterval(loadOverviewPlanning, Machinery.REFRESH_MS);
 </script>
 </body>
 </html>
