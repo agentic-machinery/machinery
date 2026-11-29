@@ -29,7 +29,7 @@ def test_admission_does_not_call_a_ukrainian_path_collector():
 
     (target,) = resolve_and_admit(
         ("claude",),
-        model="claude-sonnet-5-5",
+        model="claude-opus-5-5",
         mode="read-only",
         review_dispatch=True,
         review_profile="ukrainian",
@@ -37,4 +37,4 @@ def test_admission_does_not_call_a_ukrainian_path_collector():
         review_changed_paths=unexpected_paths,
         claude_account=HOST_ACCOUNT,
     )
-    assert (target.recipient, target.model) == ("claude", "claude-sonnet-5-5")
+    assert (target.recipient, target.model) == ("claude", "claude-opus-5-5")

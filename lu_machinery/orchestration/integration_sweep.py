@@ -64,9 +64,9 @@ from lu_machinery.publish.github import CF_VERDICT_MARKER_PREFIX, Request, reque
 from lu_machinery.review.language_lane import is_ukrainian_review
 from lu_machinery.review.mixed_review_sets import MIXED_REVIEW_SETS
 from lu_machinery.review.ukrainian_seats import (
-    UKRAINIAN_SEAT_FAMILIES,
     UKRAINIAN_SEAT_ROUTES,
     attested_author_families,
+    eligible_ukrainian_marker,
     ukrainian_quorum,
 )
 
@@ -606,9 +606,7 @@ def ukrainian_seat_families(markers: Iterable[Mapping[str, Any]]) -> set[str]:
     return {
         marker["family"]
         for marker in markers
-        if is_ukrainian_review(marker)
-        and marker["family"] in UKRAINIAN_SEAT_FAMILIES
-        and marker.get("review_mode", "cross_family") == "cross_family"
+        if eligible_ukrainian_marker(marker)
     }
 
 
@@ -640,16 +638,12 @@ def _coverage_decision(
     by_family: dict[str, set[str]] = {}
     for _, _, marker in approvals:
         # A code-profile chunk of the same family must not finish a Ukrainian seat (#12257).
-        if (
-            not marker.get("denominator")
-            or marker.get("review_mode", "cross_family") != "cross_family"
-            or not is_ukrainian_review(marker)
-        ):
+        if not marker.get("denominator") or not eligible_ukrainian_marker(marker):
             continue
         by_family.setdefault(marker["family"], set()).update(marker.get("coverage") or ())
     union: set[str] = set().union(*by_family.values()) if by_family else set()
     seats = tuple(
-        sorted(family for family, ids in by_family.items() if ids == denominator and family in UKRAINIAN_SEAT_FAMILIES)
+        sorted(family for family, ids in by_family.items() if ids == denominator)
     )
     profiled = [marker for _, _, marker in approvals if is_ukrainian_review(marker)]
     pool = approvals or active or candidates
@@ -832,8 +826,11 @@ def lookup_verdict(
     # Second reviews and ineligible reviewer markers may still carry a rejection.
     candidates = [
         item for item in candidates
-        if item[2]["verdict"] in REJECTED
-        or (not is_second_review(item[2]) and reviews_of_record(item[2]["model"], recorded=True))
+        if item[2]["verdict"] in REJECTED or (
+            not is_second_review(item[2])
+            and reviews_of_record(item[2]["model"], recorded=True)
+            and (not is_ukrainian_review(item[2]) or eligible_ukrainian_marker(item[2]))
+        )
     ]
     if not candidates:
         state = "CF-unrecorded" if legacy else "CF-stale" if other_head else "needs-CF"
@@ -946,9 +943,7 @@ def contributing_ukrainian_chunks(
         association = _field(comment, "author_association", "authorAssociation")
         if login != authenticated_login or association not in TRUSTED_ASSOCIATIONS or _edited(comment):
             continue
-        # The keeper counts only cross-family chunks. A red-team marker of the
-        # same family must not appear as a contributing chunk.
-        if marker.get("review_mode", "cross_family") != "cross_family":
+        if not eligible_ukrainian_marker(marker):
             continue
         if marker.get("family") not in set(verdict.ukrainian_seats):
             continue

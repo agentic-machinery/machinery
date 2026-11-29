@@ -70,6 +70,7 @@ from lu_machinery.review.reviewer_scheduler import (
 )
 from lu_machinery.review.security_paths import effective_review_risk, is_security_sensitive_change
 from lu_machinery.review.subject_seat import prepare_subject_exclusion, subject_exclusion_reason
+from lu_machinery.review.ukrainian_seats import UKRAINIAN_SEAT_FAMILIES
 
 CandidateStatus = Literal["eligible", "selected", "advisory_only", "excluded"]
 _SEALED_REVIEW_EXECUTABLE = "agent_runtime.runner:invoke_inter_agent"
@@ -1736,7 +1737,13 @@ def resolve_reviewer(
     risk = (inputs.risk or "").strip().lower()
     review_profile = (inputs.review_profile or "").strip().casefold()
     ukrainian_red_team = review_profile == "ukrainian" and review_mode == "red_team"
-    if review_profile not in REVIEW_SELECTION_PROFILES or ukrainian_red_team:
+    first_family = inputs.first_reviewer_family
+    invalid_first_family = first_family is not None and (
+        review_profile != "ukrainian"
+        or not isinstance(first_family, str)
+        or first_family not in UKRAINIAN_SEAT_FAMILIES
+    )
+    if review_profile not in REVIEW_SELECTION_PROFILES or ukrainian_red_team or invalid_first_family:
         return resolution_type(
             selected=None,
             advisory=(),
@@ -1746,6 +1753,8 @@ def resolve_reviewer(
             catalog_reviewed_on=_MODEL_CATALOG["reviewed_on"],
             resolved_risk=risk,
             fail_closed_reason=(
+                "A first reviewer family requires the Ukrainian profile and an eligible family"
+                if invalid_first_family else
                 "Ukrainian review requires cross-family review mode"
                 if ukrainian_red_team else
                 f"unsupported local-code-review profile {inputs.review_profile!r}; "
@@ -1834,7 +1843,16 @@ def resolve_reviewer(
         )
 
     author_family = resolve_author_family(inputs.author_model, inputs.author_family)
-    if inputs.author_families and complete_author_families(inputs, author_family) is None:
+    complete_authors = complete_author_families(inputs, author_family)
+    if first_family is not None and (complete_authors is None or first_family in complete_authors):
+        return resolution_type(
+            selected=None, advisory=(), trace=(), substitution_note=None,
+            policy_version=_SCHEDULER_POLICY_VERSION,
+            catalog_reviewed_on=_MODEL_CATALOG["reviewed_on"],
+            resolved_risk=risk,
+            fail_closed_reason="The first Ukrainian reviewer must be outside the author families",
+        )
+    if inputs.author_families and complete_authors is None:
         return resolution_type(
             selected=None,
             advisory=(),

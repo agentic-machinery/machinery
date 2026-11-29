@@ -500,6 +500,19 @@ def _validate_activity_role_holders(catalog: dict[str, Any]) -> None:
                 raise ModelCatalogError(f"{label}: model holds no review role")
         elif refusal := activity_role_refusal(model_id, REVIEW_ACTIVITY, catalog):
             raise ModelCatalogError(f"{label}: {refusal}")
+    from lu_machinery.review.ukrainian_seats import eligible_ukrainian_seat
+
+    for name, candidate in catalog["review_candidates"].items():
+        if "ukrainian" not in candidate["review_profiles"]:
+            continue
+        model_id = candidate["model_id"]
+        model = catalog["models"][model_id]
+        if (
+            not eligible_ukrainian_seat(candidate["route"], model["family"], model_id)
+            or "ukrainian_review" not in model["roles"]
+        ):
+            raise ModelCatalogError(f"review_candidates.{name} is not an eligible Ukrainian review route")
+
 
 
 def invocation_model(invocation: str) -> str | None:
@@ -940,14 +953,6 @@ def validate_catalog(data: Any) -> dict[str, Any]:
                 f"review_candidates.{name}.review_profiles contains unsupported review "
                 f"profiles {unsupported_profiles}; expected only {sorted(REVIEW_SELECTION_PROFILES)}"
             )
-        if "ukrainian" in profiles:
-            from lu_machinery.review.ukrainian_seats import eligible_ukrainian_seat
-
-            if (
-                not eligible_ukrainian_seat(candidate["route"], models[model_id]["family"], model_id)
-                or "ukrainian_review" not in models[model_id]["roles"]
-            ):
-                raise ModelCatalogError(f"review_candidates.{name} is not an eligible Ukrainian review route")
         if not isinstance(candidate.get("last_resort", False), bool):
             raise ModelCatalogError(f"review_candidates.{name}.last_resort must be a boolean")
         health_keys = candidate.get("health_keys", [])

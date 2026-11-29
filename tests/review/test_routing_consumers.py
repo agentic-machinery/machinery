@@ -61,9 +61,13 @@ def test_one_holder_edit_moves_all_consumer_references(seat, new_id):
     if seat == "anthropic_authority":
         with pytest.raises(ModelCatalogError, match="not an eligible Ukrainian review route|only Anthropic Ukrainian reviewer"):
             validate_catalog(raw)
-        return
+        replacement["roles"].remove("ukrainian_review")
+        raw["seats"][seat]["routes"]["native"]["review_profiles"].remove("ukrainian")
     result = validate_catalog(raw)
     baseline = validate_catalog(raw_catalog())
+    if seat == "anthropic_authority":
+        baseline["review_candidates"]["claude-opus-5-5"]["review_profiles"].remove("ukrainian")
+        assert not {old_id, new_id} & set(result["budget_substitution_models"].get("cursor", {}))
 
     # No migration caller rebinds a role, ladder, endpoint or default.
     def changed_ids(before, after):

@@ -40,14 +40,24 @@ from lu_machinery.fleet import claude_account_lane, credit_lane
 from lu_machinery.identity import UNKNOWN_AUTHOR_FAMILY, resolve_author_family
 from lu_machinery.review.evidence import compute_target_input_fingerprint
 from lu_machinery.review.findings import FindingEvent, FindingsLedger, FindingsLedgerError
-from lu_machinery.review.model_catalog import VALID_REVIEW_PROFILES, VALID_RISKS
+from lu_machinery.review.model_catalog import (
+    REVIEW_SELECTION_PROFILES,
+    VALID_REVIEW_PROFILES,
+    VALID_RISKS,
+    invocation_model,
+)
 from lu_machinery.review.record_cf_verdict import (
     BranchFactsError,
     authorship_exclude_sha,
     collect_branch_review_facts,
     refuse_excluded_only_range,
 )
-from lu_machinery.review.reviewer_resolver import RedTeamResolution, ResolverInputs, resolve_reviewer
+from lu_machinery.review.reviewer_resolver import (
+    REVIEW_CANDIDATES,
+    RedTeamResolution,
+    ResolverInputs,
+    resolve_reviewer,
+)
 from lu_machinery.review.scope_baseline import (
     ScopeBaseline,
     check_cycle_convergence_breaker,
@@ -497,7 +507,9 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
         raise CloseoutStateError("--author-family automation cannot be combined with --author-model")
     if not automation and args.author_model is None:
         raise CloseoutStateError("pass --author-model or --author-family automation")
-    if args.domain.strip().casefold() not in VALID_REVIEW_PROFILES:
+    profile = args.review_profile.strip().casefold()
+    domains = REVIEW_SELECTION_PROFILES if profile == "ukrainian" else VALID_REVIEW_PROFILES
+    if args.domain.strip().casefold() not in domains:
         print(
             json.dumps(
                 {
@@ -627,12 +639,16 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
     if isinstance(routing_snapshot, dict):
         routing_snapshot, evidence = claude_account_lane.select_account(routing_snapshot, account=account)
     first_reviewer_family = None
-    if args.first_seat_model:
-        from lu_machinery.review.ukrainian_seats import UKRAINIAN_SEAT_FAMILIES
-
-        first_reviewer_family = resolve_author_family(args.first_seat_model)
-        if args.review_profile.strip().casefold() != "ukrainian" or first_reviewer_family not in UKRAINIAN_SEAT_FAMILIES:
-            raise CloseoutStateError("--first-seat-model requires the Ukrainian profile and an eligible first-seat family")
+    if args.first_seat_model is not None:
+        first_reviewer = next(
+            (candidate for candidate in REVIEW_CANDIDATES.values()
+             if "ukrainian" in candidate.review_profiles
+             and invocation_model(candidate.invocation) == args.first_seat_model),
+            None,
+        )
+        if profile != "ukrainian" or first_reviewer is None:
+            raise CloseoutStateError("--first-seat-model requires the Ukrainian profile and an eligible reviewer model")
+        first_reviewer_family = first_reviewer.family
 
     common: dict[str, Any] = {
         "first_reviewer_family": first_reviewer_family,

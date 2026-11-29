@@ -15,7 +15,8 @@ cards, dataset rows). What blocks, reporting by class and evidence stay in
 | OpenAI alone | One from Gemini or native Opus 5.5 |
 | Google alone | One from Sol or native Opus 5.5 |
 | Anthropic alone | Gemini and Sol |
-| Other or unattested | Two independent eligible reviewer families |
+| Other attested author families | Two independent eligible reviewer families |
+| Unattested authorship | Gemini and Sol, with any attested author family excluded |
 
 - Every seat uses the Sources MCP and `verify-ukrainian`. Call `verify_words`,
   `query_cefr_level` and `check_russian_shadow`, plus the facet tools as applicable.

@@ -2560,6 +2560,9 @@ def test_sol_authored_opus_approval_passes_and_gemini_author_needs_an_independen
     record_seat(tasks, sol_root, "review-opus", agent="claude", model="claude-opus-5-5")
     assert statuses[-1]["state"] == "success"
     assert sweep.lookup_verdict(comments, SHA, "fleet").state == "APPROVED"
+    [opus_comment] = comments
+    ineligible = {**opus_comment, "body": opus_comment["body"].replace("claude-opus-5-5", "claude-sonnet-5-5")}
+    assert sweep.lookup_verdict([ineligible], SHA, "fleet", learner_content=True).state != "APPROVED"
     assert len(merge(monkeypatch, comments)) == 1
 
     gemini_root = tmp_path / "gemini"
@@ -2598,7 +2601,7 @@ def test_a_blank_author_beside_an_attested_marker_still_needs_both_seats():
         {"author_models": False},
     )
     for blank in blanks:
-        assert ukrainian_quorum(attested_author_families([blank, known]), {"anthropic"}) == (("anthropic",), 1)
+        assert ukrainian_quorum(attested_author_families([blank, known]), {"openai", "google", "anthropic"}) == (("google",), 1)
 
     def comment(body, number):
         stamp = "2026-09-23T13:00:00Z"
@@ -2609,19 +2612,19 @@ def test_a_blank_author_beside_an_attested_marker_still_needs_both_seats():
 
     bare = recorder.build_comment(
         sha=SHA, task_id="review-bare", started="2026-09-23T12:00:00.000001+00:00",
-        verdict="APPROVED", model="gemini-4-neon-high", family="google", reply="VERDICT: APPROVE",
+        verdict="APPROVED", model="claude-opus-5-5", family="anthropic", reply="VERDICT: APPROVE",
         review_profile="ukrainian", sources_mcp_call_count=3,
     )
     named = recorder.build_comment(
         sha=SHA, task_id="review-named", started="2026-09-23T12:00:01.000001+00:00",
         verdict="APPROVED", model="gemini-4-neon-high", family="google", reply="VERDICT: APPROVE",
-        review_profile="ukrainian", sources_mcp_call_count=3, author_models=(CURRENT_SOL,),
+        review_profile="ukrainian", sources_mcp_call_count=3, author_models=("claude-opus-5-5",),
     )
     alone = sweep.lookup_verdict([comment(bare, 1)], SHA, "fleet")
     assert alone.state == sweep.NEEDS_SEAT
     combined = sweep.lookup_verdict([comment(bare, 1), comment(named, 2)], SHA, "fleet")
     assert combined.state == sweep.NEEDS_SEAT
-    assert combined.ukrainian_seats == ("google",)
+    assert "google" in combined.ukrainian_seats
 
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
