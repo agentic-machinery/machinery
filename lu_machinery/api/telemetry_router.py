@@ -660,6 +660,7 @@ def _tasks_summary(
     reviews_by_head: dict[tuple[str | None, int, str], _BucketSummary] = {}
     ci_by_head: dict[tuple[str | None, int, str], _BucketSummary] = {}
     mg_by_head: dict[tuple[str | None, int, str], _BucketSummary] = {}
+    multi_head_groups: dict[tuple[str | None, int, str], list[int]] = defaultdict(list)
     reviews_by_parent_span: dict[tuple[str, str], list[int]] = defaultdict(list)
     ci_by_span: dict[tuple[str, str], list[int]] = defaultdict(list)
     by_span_link: dict[tuple[str, str], list[int]] = defaultdict(list)
@@ -714,10 +715,15 @@ def _tasks_summary(
                 is_review=False,
             )
         elif kind == telemetry_emit.MERGE_GROUP_EVENT:
-            for item in event.get("receipts") or ():
+            receipts: list[dict[str, Any]] = event.get("receipts") or []
+            for item in receipts:
+                head = (event.get("repo"), item["pr"], item["head_sha"])
+                if len(receipts) > 1:
+                    multi_head_groups[head].append(idx)
+                    continue
                 _add_to_bucket(
                     mg_by_head,
-                    (event.get("repo"), item["pr"], item["head_sha"]),
+                    head,
                     idx,
                     stage=stage,
                     in_window=in_win,
@@ -769,6 +775,8 @@ def _tasks_summary(
             ):
                 own_reviews_in_heads += 1
 
+        # Multi-head merge groups can also match a span. Count their union by event index.
+        extra_indices: set[int] = set()
         for head in heads:
             rb = reviews_by_head.get(head)
             if rb is not None:
@@ -783,18 +791,15 @@ def _tasks_summary(
             if mb is not None:
                 acc.merge(mb)
                 event_count += mb.count
+            extra_indices.update(multi_head_groups.get(head, ()))
         event_count -= own_reviews_in_heads
 
         # Spans belong to one task only, so inspecting span lists stays O(N) globally.
-        extra_span_indices: set[int] = set()
         for span in spans:
-            for idx in by_span_link.get(span, ()):
-                extra_span_indices.add(idx)
-            for idx in reviews_by_parent_span.get(span, ()):
-                extra_span_indices.add(idx)
-            for idx in ci_by_span.get(span, ()):
-                extra_span_indices.add(idx)
-        for idx in extra_span_indices:
+            extra_indices.update(by_span_link.get(span, ()))
+            extra_indices.update(reviews_by_parent_span.get(span, ()))
+            extra_indices.update(ci_by_span.get(span, ()))
+        for idx in extra_indices:
             if idx in own_set:
                 continue
             ev = all_events[idx]
@@ -803,10 +808,10 @@ def _tasks_summary(
                 continue
             if kind == telemetry_emit.CI_EVENT and (ev.get("repo"), ev["pr"], ev["pr_head_sha"]) in heads:
                 continue
-            if kind == telemetry_emit.MERGE_GROUP_EVENT and any(
-                (ev.get("repo"), item["pr"], item["head_sha"]) in heads for item in ev.get("receipts") or ()
-            ):
-                continue
+            if kind == telemetry_emit.MERGE_GROUP_EVENT:
+                receipts = ev.get("receipts") or []
+                if len(receipts) == 1 and (ev.get("repo"), receipts[0]["pr"], receipts[0]["head_sha"]) in heads:
+                    continue
             acc.add(
                 idx,
                 stage=stages_arr[idx],

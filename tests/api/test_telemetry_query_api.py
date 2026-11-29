@@ -275,6 +275,35 @@ def test_telemetry_tasks_endpoint_caller_scoping_and_private_isolation(
     assert burst_rows["author-no-trace"]["trace_id"] is None
 
 
+def test_merge_group_result_is_not_double_counted_across_task_heads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: fixtures.REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    context = fixture_context(tmp_path)
+    batch_state = context.roots.batch_state_dir
+    batch_state.mkdir(parents=True, exist_ok=True)
+    at = NOW - timedelta(minutes=10)
+    heads = [{"pr": 201, "head_sha": "a" * 40}, {"pr": 202, "head_sha": "b" * 40}]
+    for head in heads:
+        fixtures._settle(
+            batch_state, at, task_id="multi-pr", run_nonce=str(head["pr"]), status="done",
+            repo="pub", pr=head["pr"], pinned_head=head["head_sha"],
+        )
+    run, jobs = fixtures._run(9500, 1, "c" * 40, "success")
+    fixtures._append(batch_state, emit_mod.merge_group_event(
+        repo="pub", visibility="public", run=run, jobs=jobs, jobs_attempt=1,
+        receipt={"tested_sha": run["head_sha"], "entries": heads}, now=at, repos=fixtures.REPOS,
+    ), at)
+
+    app = create_app(context, lifespan=_no_lifespan, product=ProductContribution())
+    with _client(app) as client:
+        response = client.get("/api/telemetry/v1/tasks?hours=24")
+    assert response.status_code == 200
+    counts = {row["task_id"]: row["event_count"] for row in response.json()["result"]["tasks"]}
+    assert counts == {"multi-pr": 3}
+
+
 def test_telemetry_grafana_url_settings_validation_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: missing or malformed LU_GRAFANA_URL / dashboard UID / Loki datasource settings fall back to
     localhost:PORT literals or accept unsafe URL schemes/userinfo/control characters."""
