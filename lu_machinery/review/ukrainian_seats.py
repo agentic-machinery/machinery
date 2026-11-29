@@ -1,15 +1,7 @@
 """The Ukrainian review seats. Every gate reads this module and no other copy.
 
-Operator order of 2026-10-30, recorded in
-``agents_extensions/shared/skills/review-loop/references/ukrainian.md`` § Seats:
-
-| Author families | Review of record |
-| --- | --- |
-| exactly ``openai`` | Gemini (``google``) |
-| exactly ``google`` | Sol (``openai``) |
-| any other set | Gemini and Sol |
-
-No author gets a Claude seat. An unattested author is "any other".
+CLAUDE-UK-REVIEW-1129 adds native Opus to the independent Sources-backed seats.
+A single OpenAI or Google author needs one approval. Other heads need two.
 """
 
 from __future__ import annotations
@@ -19,20 +11,27 @@ from typing import Any
 
 GEMINI = "google"
 SOL = "openai"
-# Families that can fill a Ukrainian seat. Anthropic is never one of them.
-UKRAINIAN_SEAT_FAMILIES = frozenset({GEMINI, SOL})
-# Harness and family of each seat. A Claude route is not a seat.
-UKRAINIAN_SEAT_ROUTES = frozenset({("agy", GEMINI), ("codex", SOL)})
+ANTHROPIC = "anthropic"
+OPUS = "claude-opus-5-5"
+UKRAINIAN_SEAT_FAMILIES = frozenset({GEMINI, SOL, ANTHROPIC})
+UKRAINIAN_SEAT_ROUTES = frozenset({("agy", GEMINI), ("codex", SOL), ("claude", ANTHROPIC)})
 
 
-def required_ukrainian_seats(author_families: Iterable[str]) -> frozenset[str]:
-    """The reviewer families that must approve a Ukrainian head for these authors."""
+def eligible_ukrainian_seat(route: str, family: str, model: str) -> bool:
+    """Check the dispatch route and canonical model for a Ukrainian seat."""
+    return (route, family) in UKRAINIAN_SEAT_ROUTES and (family != ANTHROPIC or model == OPUS)
+
+
+def ukrainian_quorum(
+    author_families: Iterable[str], approving_families: Iterable[str]
+) -> tuple[tuple[str, ...], int]:
+    """Return the contributing families and remaining approvals needed for this head."""
     authors = frozenset(author_families)
-    if authors == frozenset({SOL}):
-        return frozenset({GEMINI})
-    if authors == frozenset({GEMINI}):
-        return frozenset({SOL})
-    return UKRAINIAN_SEAT_FAMILIES
+    required = 1 if authors in (frozenset({SOL}), frozenset({GEMINI})) else 2
+    available = frozenset(approving_families) - authors
+    # Prefer the previously required seats when more families approved than needed.
+    contributing = tuple(family for family in (GEMINI, SOL, ANTHROPIC) if family in available)[:required]
+    return contributing, required - len(contributing)
 
 
 def attested_author_families(markers: Iterable[Mapping[str, Any]]) -> frozenset[str]:

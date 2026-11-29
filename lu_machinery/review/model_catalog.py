@@ -36,6 +36,7 @@ SUPPORTED_SCHEMA_VERSIONS = frozenset(CATALOG_SCHEMA_VERSIONS.values())
 VALID_LIFECYCLES = frozenset({"active", "fallback", "hold", "retired"})
 VALID_RISKS = frozenset({"low", "medium", "high", "critical"})
 VALID_REVIEW_PROFILES = frozenset({"code", "infra"})
+REVIEW_SELECTION_PROFILES = VALID_REVIEW_PROFILES | {"ukrainian"}
 MECHANICAL_FAMILIES = frozenset({"routine_mechanical", "mechanical_classification", "readonly_recon"})
 MECHANICAL_ROLES = MECHANICAL_FAMILIES | {"mechanical_only", "bounded_implementation"}
 # ``review_scheduler.activity_roles`` keys (#9583): ``review`` admits a review,
@@ -690,11 +691,8 @@ def _validate_budget_substitution_models(raw: Any, catalog: dict[str, Any]) -> N
 
 
 def _validate_ukrainian_seat_catalog(models: Mapping[str, Any]) -> None:
-    """The catalog may not grant a Claude model a Ukrainian seat.
-
-    Eligible families come from ``ukrainian_seats``.
-    """
-    from lu_machinery.review.ukrainian_seats import UKRAINIAN_SEAT_FAMILIES
+    """Validate the families and the single approved Anthropic model."""
+    from lu_machinery.review.ukrainian_seats import ANTHROPIC, OPUS, UKRAINIAN_SEAT_FAMILIES
 
     held: set[str] = set()
     for model_id, model in models.items():
@@ -702,9 +700,9 @@ def _validate_ukrainian_seat_catalog(models: Mapping[str, Any]) -> None:
         if "ukrainian_review" not in roles:
             continue
         family = model.get("family")
-        if family == "anthropic":
+        if family == ANTHROPIC and model_id != OPUS:
             raise ModelCatalogError(
-                f"models.{model_id} holds ukrainian_review, but Ukrainian seats are {sorted(UKRAINIAN_SEAT_FAMILIES)}"
+                f"models.{model_id} holds ukrainian_review, but {OPUS} is the only Anthropic Ukrainian reviewer"
             )
         if family in UKRAINIAN_SEAT_FAMILIES and model.get("lifecycle") in {"active", "fallback"}:
             held.add(family)
@@ -936,12 +934,20 @@ def validate_catalog(data: Any) -> dict[str, Any]:
         profiles = _require_string_list(candidate.get("review_profiles"), f"review_candidates.{name}.review_profiles")
         if any(profile != profile.casefold() for profile in profiles):
             raise ModelCatalogError(f"review_candidates.{name}.review_profiles must use lowercase profile names")
-        unsupported_profiles = sorted(set(profiles) - VALID_REVIEW_PROFILES)
+        unsupported_profiles = sorted(set(profiles) - REVIEW_SELECTION_PROFILES)
         if unsupported_profiles:
             raise ModelCatalogError(
-                f"review_candidates.{name}.review_profiles contains unsupported code-closeout "
-                f"profiles {unsupported_profiles}; expected only {sorted(VALID_REVIEW_PROFILES)}"
+                f"review_candidates.{name}.review_profiles contains unsupported review "
+                f"profiles {unsupported_profiles}; expected only {sorted(REVIEW_SELECTION_PROFILES)}"
             )
+        if "ukrainian" in profiles:
+            from lu_machinery.review.ukrainian_seats import eligible_ukrainian_seat
+
+            if (
+                not eligible_ukrainian_seat(candidate["route"], models[model_id]["family"], model_id)
+                or "ukrainian_review" not in models[model_id]["roles"]
+            ):
+                raise ModelCatalogError(f"review_candidates.{name} is not an eligible Ukrainian review route")
         if not isinstance(candidate.get("last_resort", False), bool):
             raise ModelCatalogError(f"review_candidates.{name}.last_resort must be a boolean")
         health_keys = candidate.get("health_keys", [])

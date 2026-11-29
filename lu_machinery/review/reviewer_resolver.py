@@ -54,6 +54,7 @@ from lu_machinery.review.app_bot_authorship import VERIFIED_APP_BOT
 from lu_machinery.review.capacity import ReviewCapacity, review_capacity, review_capacity_action
 from lu_machinery.review.mixed_review_sets import MIXED_REVIEW_SETS
 from lu_machinery.review.model_catalog import (
+    REVIEW_SELECTION_PROFILES,
     VALID_REVIEW_PROFILES,
     VALID_RISKS,
     invocation_model,
@@ -745,6 +746,7 @@ class ResolverInputs:
     owned_paths: tuple[str, ...] = ()
     # Normalized paths that inferred a subject seat. Trace text only.
     subject_evidence: tuple[str, ...] = ()
+    first_reviewer_family: str | None = None
     # Complete branch authorship (#9739): every committed author family plus an
     # incoming writer's (``record_cf_verdict.collect_branch_review_facts``).
     # Selection checks the whole set and partitions the approved mixed-family pair.
@@ -1126,6 +1128,14 @@ def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs)
         ):
             return "formal-review capacity configuration is invalid"
     review_profile = inputs.review_profile.strip().casefold()
+    if inputs.first_reviewer_family == candidate.family:
+        return "sampled second review requires a family outside the first reviewer's family"
+    if review_profile == "ukrainian" and (
+        inputs.subject_seats
+        or inputs.subject_families
+        or is_security_sensitive_change(inputs.changed_paths, inputs.owned_paths)
+    ):
+        return "protected scope needs a code-profile review"
     if review_profile not in candidate.review_profiles:
         return (
             f"review profile exclusion: {candidate.name} supports "
@@ -1725,7 +1735,8 @@ def resolve_reviewer(
     )
     risk = (inputs.risk or "").strip().lower()
     review_profile = (inputs.review_profile or "").strip().casefold()
-    if review_profile not in VALID_REVIEW_PROFILES:
+    ukrainian_red_team = review_profile == "ukrainian" and review_mode == "red_team"
+    if review_profile not in REVIEW_SELECTION_PROFILES or ukrainian_red_team:
         return resolution_type(
             selected=None,
             advisory=(),
@@ -1735,8 +1746,10 @@ def resolve_reviewer(
             catalog_reviewed_on=_MODEL_CATALOG["reviewed_on"],
             resolved_risk=risk,
             fail_closed_reason=(
+                "Ukrainian review requires cross-family review mode"
+                if ukrainian_red_team else
                 f"unsupported local-code-review profile {inputs.review_profile!r}; "
-                f"expected one of {sorted(VALID_REVIEW_PROFILES)}. Learner-content semantic "
+                f"expected one of {sorted(REVIEW_SELECTION_PROFILES)}. Learner-content semantic "
                 "review belongs to track-completion via post-build-review; seats come from "
                 "agents_extensions/shared/skills/review-loop/references/ukrainian.md, § Seats."
             ),

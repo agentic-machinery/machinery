@@ -67,7 +67,7 @@ from lu_machinery.review.ukrainian_seats import (
     UKRAINIAN_SEAT_FAMILIES,
     UKRAINIAN_SEAT_ROUTES,
     attested_author_families,
-    required_ukrainian_seats,
+    ukrainian_quorum,
 )
 
 # This package's import name, from the unresolved file location: never from __package__, which a
@@ -657,9 +657,7 @@ def _coverage_decision(
     winner = next(item for item in pool if item[0] == latest)
     if union != denominator:
         state = NEEDS_COVERAGE
-    elif (bool(profiled) or learner_content) and not required_ukrainian_seats(
-        attested_author_families(profiled)
-    ) <= set(seats):
+    elif (bool(profiled) or learner_content) and ukrainian_quorum(attested_author_families(profiled), seats)[1]:
         state = NEEDS_SEAT
     else:
         state = "APPROVED"
@@ -873,7 +871,7 @@ def lookup_verdict(
     profiled = [item[2] for item in approvals if is_ukrainian_review(item[2])]
     seats = () if standing else tuple(sorted(ukrainian_seat_families(profiled)))
     needs_seats = bool(profiled) or learner_content
-    if not standing and needs_seats and not required_ukrainian_seats(attested_author_families(profiled)) <= set(seats):
+    if not standing and needs_seats and ukrainian_quorum(attested_author_families(profiled), seats)[1]:
         # A Ukrainian head is approved only once every required seat has approved it. With no
         # Ukrainian verdict the authors are unattested, so both seats are required (#12181).
         state = NEEDS_SEAT
@@ -919,8 +917,7 @@ def contributing_ukrainian_chunks(
 
     ``lookup_verdict`` stays the keeper's one-winner result. This reader admits
     candidates with that same function, then keeps each contributing comment.
-    A partial chunk does not complete a seat. One seat is enough only when
-    ``required_ukrainian_seats`` names that family alone.
+    A partial chunk does not complete a seat. One seat is enough only for an attested single OpenAI or Google author.
     """
     verdict = lookup_verdict(
         comments,
@@ -977,12 +974,12 @@ def contributing_ukrainian_chunks(
 
     if not families or not families.isdisjoint(UNRESOLVED_AUTHOR_FAMILIES | {UNKNOWN_AUTHOR_FAMILY}):
         return {"refused": "author-models-unresolved", "author_models": (), "author_families": (), "seats": ()}
-    required = required_ukrainian_seats(families)
-    if not required <= set(verdict.ukrainian_seats):
+    contributing, remaining = ukrainian_quorum(families, verdict.ukrainian_seats)
+    if remaining:
         return {"refused": "seat-quorum", "author_models": (), "author_families": (), "seats": ()}
 
     seats: list[dict[str, Any]] = []
-    for family in sorted(required):
+    for family in sorted(contributing):
         family_chunks = [marker for marker in admitted if marker.get("family") == family]
         if not family_chunks:
             return {"refused": "seat-quorum", "author_models": (), "author_families": (), "seats": ()}

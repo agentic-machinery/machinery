@@ -164,11 +164,11 @@ Authoritative CF quality ladder remains in `model-assignment.md`; this doctrine 
 
 ## 7. Language + evidence
 
-- **LANGUAGE-LANES** for Ukrainian authoring: `agy` / `codex` / `claude`. Review and judging seats are `agy` or `codex`, with no Claude seat (see model-assignment).
+- **LANGUAGE-LANES** for Ukrainian authoring: `agy` / `codex` / `claude`. Review and judging use AGY Neon High, Codex Sol or native Claude Opus 5.5 with Sources MCP and `verify-ukrainian` (see model-assignment).
 - **Gemini 4 Neon High (`gemini-4-neon-high`) via AGY** is the designated UA review specialist (Pro is retired, not subscribed); outputs remain **hypotheses until VESUM/`sources`-backed**.
 - Code review and CF seat eligibility follow `model-assignment.md` Code review row.
 - VESUM validates **morphology/attestation** — not arbitrary cultural or historical claims.
-- FOLK: the review-loop ukrainian seats, with no Claude seat; **no DeepSeek** for folk culture.
+- FOLK: the review-loop Ukrainian seats; **no DeepSeek** for folk culture.
 
 ---
 

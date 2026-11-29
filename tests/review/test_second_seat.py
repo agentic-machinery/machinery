@@ -193,16 +193,16 @@ def test_eligibility_needs_the_sample_a_first_review_on_the_manifest_and_a_third
         manifest_sha256="ab" * 32,
         first_attempt=None,
         writer="openai",
-        second_family="google",
+        second_family=ss.concrete_family("claude-opus-5-5", what="second reviewer"),
     )
     with pytest.raises(ss.SecondSeatError, match="no first-seat review"):
         ss.check_eligible(conn, params=all_lessons, **kwargs)
-    store(conn, attempt("first", "A1", "anthropic"), [])
+    store(conn, attempt("first", "A1", "google"), [])
     assert ss.check_eligible(conn, params=all_lessons, **kwargs)["attempt_id"] == "A1"
     with pytest.raises(ss.SecondSeatError, match="third family"):
         ss.check_eligible(conn, params=all_lessons, **{**kwargs, "second_family": "openai"})
     with pytest.raises(ss.SecondSeatError, match="third family"):
-        ss.check_eligible(conn, params=all_lessons, **{**kwargs, "second_family": "anthropic"})
+        ss.check_eligible(conn, params=all_lessons, **{**kwargs, "second_family": "google"})
     with pytest.raises(ss.SecondSeatError, match="no first-seat review"):  # the first review is of another manifest
         ss.check_eligible(conn, params=all_lessons, **{**kwargs, "manifest_sha256": "cd" * 32})
     never = {"second_seat_divisor": 10**12}

@@ -626,7 +626,16 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
     evidence: dict[str, Any] = {"label": account.label, "meter": None}
     if isinstance(routing_snapshot, dict):
         routing_snapshot, evidence = claude_account_lane.select_account(routing_snapshot, account=account)
+    first_reviewer_family = None
+    if args.first_seat_model:
+        from lu_machinery.review.ukrainian_seats import UKRAINIAN_SEAT_FAMILIES
+
+        first_reviewer_family = resolve_author_family(args.first_seat_model)
+        if args.review_profile.strip().casefold() != "ukrainian" or first_reviewer_family not in UKRAINIAN_SEAT_FAMILIES:
+            raise CloseoutStateError("--first-seat-model requires the Ukrainian profile and an eligible first-seat family")
+
     common: dict[str, Any] = {
+        "first_reviewer_family": first_reviewer_family,
         "author_model": args.author_model or "",
         "domain": args.domain,
         "language_lane": args.language_lane,
@@ -1876,8 +1885,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "Both must approve the same exact head. Single-family routing is unchanged. "
             "Pass --subject-seat, "
             "--subject-family, or --owned-path when the change governs a seat's "
-            "adapter or reviewer hooks. Do not use it to hand-pick a lane, and do "
-            "not use it for learner-content semantic review."
+            "adapter or reviewer hooks. For a sampled Ukrainian second review, pass --first-seat-model."
         ),
         epilog=(
             "Examples:\n"
@@ -1931,9 +1939,13 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_reviewer.add_argument(
+        "--first-seat-model",
+        help="Concrete first reviewer model for a sampled Ukrainian second seat. Excludes its family.",
+    )
+    p_reviewer.add_argument(
         "--review-profile",
         default="code",
-        help="Review profile. Default: code. Example: code or infra. Content profiles fail closed.",
+        help="Review profile. Default: code. Supported: code, infra, ukrainian.",
     )
     p_reviewer.add_argument(
         "--risk",

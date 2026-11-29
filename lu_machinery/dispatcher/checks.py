@@ -180,6 +180,8 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
     starts; the verdict recorder's later refusal would only discard a run that already happened.
     """
     from lu_machinery.agent_runtime.model_pause import dispatch_roles
+    from lu_machinery.review.language_lane import is_ukrainian_review
+    from lu_machinery.review.ukrainian_seats import ANTHROPIC, eligible_ukrainian_seat
 
     catalog = load_model_catalog()
     # C-5307 restores an explicit review pin, not Cursor Auto or other catalog ids.
@@ -229,6 +231,15 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
         role_model = model if agent == "agy" else identity
         if reviewed and (refusal := activity_role_refusal(role_model, REVIEW_ACTIVITY, catalog)):
             raise ValueError(refusal)
+        family = catalog["models"][identity]["family"] if identity else None
+        if (
+            reviewed
+            and identity is not None
+            and family == ANTHROPIC
+            and is_ukrainian_review(typed)
+            and not eligible_ukrainian_seat(agent, family, identity)
+        ):
+            raise ValueError("UKRAINIAN_REVIEW_SEAT_REFUSED: Claude Ukrainian review requires native claude-opus-5-5")
         if identity == SAVANT_MODEL or options.get("provider") == SAVANT_PROVIDER:
             _check_savant_route(agent, model, identity, mode, options)
         elif any(options.get(field) is not None for field in ("data_class", "max_tokens")):

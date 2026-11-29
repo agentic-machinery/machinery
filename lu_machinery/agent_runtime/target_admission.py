@@ -798,7 +798,10 @@ def _resolve_review_target(
         return dispatch_model == (requested_model if candidate.transport == "cursor" else concrete)
 
     if profile == "ukrainian":
-        eligible = seat in {"claude", "codex", "agy"} and family in {"anthropic", "openai", "google"}
+        eligible = any(
+            "ukrainian" in candidate.review_profiles and matches_requested_selector(candidate)
+            for candidate in REVIEW_CANDIDATES.values()
+        )
         exclusion = subject_exclusion_reason(
             SimpleNamespace(name=seat, route=seat, family=family, concrete_model=concrete, transport=seat),
             seats=subject.seats,

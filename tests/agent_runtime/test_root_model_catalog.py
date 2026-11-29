@@ -1285,6 +1285,18 @@ def test_unpinned_agy_review_runs_the_formal_review_default_not_the_work_model(m
     checks.check_model_admission("agy", formal, "read-only", review, b"review the change")
     with pytest.raises(ValueError, match="holds no review"):
         checks.check_model_admission("agy", work, "read-only", review, b"review the change")
+    checks.check_model_admission("claude", "claude-opus-5-5", "read-only", review, b"review the change")
+    with pytest.raises(ValueError, match="UKRAINIAN_REVIEW_SEAT_REFUSED"):
+        checks.check_model_admission("claude", "claude-sonnet-5-5", "read-only", review, b"review the change")
+    attempt = {
+        "mode": "read-only", "review_dispatch": True, "review_attempt": True,
+        "review_profile": "ukrainian", "claude_account": HOST_ACCOUNT,
+    }
+    (opus,) = target_admission.resolve_and_admit(("claude",), model="claude-opus-5-5", **attempt)
+    assert opus.recipient == "claude"
+    with pytest.raises(target_admission.ReviewAdmissionRefused, match="REVIEW_ATTEMPT_IDENTITY_REFUSED"):
+        target_admission.resolve_and_admit(("claude",), model="claude-sonnet-5-5", **attempt)
+
 
 
 @pytest.mark.parametrize(

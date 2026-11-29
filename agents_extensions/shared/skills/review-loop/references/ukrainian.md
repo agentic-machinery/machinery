@@ -10,14 +10,17 @@ cards, dataset rows). What blocks, reporting by class and evidence stay in
 - **Reviewers are independent and outside the author's family.**
   Each named seat reviews the same exact head from the same frozen brief without another seat's findings.
 
-| Author | Seats |
+| Author families | Required approvals |
 | --- | --- |
-| Anthropic, or any author outside OpenAI and Google | Gemini (AGY) + Sol |
-| OpenAI | Gemini (AGY) |
-| Google | Sol |
+| OpenAI alone | One from Gemini or native Opus 5.5 |
+| Google alone | One from Sol or native Opus 5.5 |
+| Anthropic alone | Gemini and Sol |
+| Other or unattested | Two independent eligible reviewer families |
 
-- No Claude seat for any author.
-- Every seat keeps the Sources tools and the exact-head recording rule.
+- Every seat uses the Sources MCP and `verify-ukrainian`. Call `verify_words`,
+  `query_cefr_level` and `check_russian_shadow`, plus the facet tools as applicable.
+- A sampled second seat excludes both the writer's and first reviewer's families.
+  Resolve it with `--review-profile ukrainian --first-seat-model <model>`.
 - A reply too long for one answer is split into chunks of at most 250 answer rows, never splitting an activity. The seat's verdict is the union of its chunks. Further chunks of a head that was already dispatched open no new budget round.
 - When the brief declares an item denominator, build each chunk with `split_item_chunks` and `build_item_packet` (`lu_machinery.review.review_contract`) and put the output of `render_item_packet` in the brief. The packet supplies the frozen item text, character offsets, pointers, state counts and coverage set. The recorder stores coverage and the denominator with each verdict. Only a Ukrainian-profile chunk adds coverage toward a seat. The gate approves the head only when every required seat's recorded APPROVE coverage equals the denominator and no non-void rejection is recorded at that head.
 - Grok is not a language seat. Native Grok dispatch is retired. Cursor `grok-4.7-high`
@@ -26,11 +29,11 @@ cards, dataset rows). What blocks, reporting by class and evidence stay in
   separate catalog change backed by the measurement below (Grok 25/27, Sources tools
   reachable).
   Muse is advisory only, never a seat, until it can call the Sources tools.
-- `closeout_cli resolve-reviewer` refuses content profiles, so this table is the seat source.
+- Use `closeout_cli resolve-reviewer --review-profile ukrainian` to select an eligible seat. The table sets the approval count.
   Dispatch each seat with `--review-profile ukrainian` and record each verdict.
   `freeze --review-profile ukrainian` only stores a behavior-proof carrier.
   `closeout_cli behavior-proof receipt` then writes the receipt from the live
-  pull-request comments. The receipt copies this table's recorded cross-family
+  pull-request comments. The receipt copies the contributing recorded cross-family
   chunks; it does not select a reviewer and it is not the review of record. A
   seat is complete only when its chunk union equals the denominator. The
   receipt target SHA is the PR head. Learner-page execution on a local merge of

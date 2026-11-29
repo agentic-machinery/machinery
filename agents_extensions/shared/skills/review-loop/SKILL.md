@@ -82,10 +82,10 @@ interpreter does not provide these modules.
    frozen brief: `infra` when the change touches the build pipeline, gates, CI, deploy, the
    agent runtime and harness, dispatch, review or routing tooling, or the rules and config that
    govern them; `code` for any other code change. A change that spans both is `infra`.
-   A change to learner-facing Ukrainian is `ukrainian`: seat it from
-   [ukrainian](references/ukrainian.md), not the resolver.
+   A change to learner-facing Ukrainian uses `--review-profile ukrainian`.
+   Select seats with the resolver and apply the [Ukrainian quorum and Sources rules](references/ukrainian.md).
    `infra` walks its own profile suitability order in `lu_machinery/config/model_catalog.yaml`
-   (including native AGY Gemini 4 Neon High, which holds `review_profiles: [code, infra]`), so the same value goes to
+   (including native AGY Gemini 4 Neon High), so the same value goes to
    the resolver (`--review-profile` and `--domain`) and to the dispatch below.
 
    ```bash
@@ -238,8 +238,7 @@ and are listed in the review-of-record brief as author context only.
 ## Review profiles
 
 - `code` and `infra`: this skill as written.
-- `ukrainian`: the independent cross-family seats named in
-  [ukrainian](references/ukrainian.md), with tool-verified findings, seated from that page instead of the resolver; the rest of this skill applies.
+- `ukrainian`: the resolver selects eligible independent seats. Apply the [Ukrainian quorum and Sources rules](references/ukrainian.md).
 
 ## Stop and report
 
