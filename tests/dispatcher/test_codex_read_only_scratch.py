@@ -820,4 +820,309 @@ def test_agy_schema_rejection_is_typed_before_model_init(phase):
         assert parsed.error is None and json.loads(parsed.text) == payload
 
 
+def _installed_review_schema_fixture(tmp_path: Path):
+    """Build an isolated venv with an installed ``lu_machinery`` and disposable Git checkouts.
+
+    The installed schema has a distinct payload (and uv-style hard link) from the machinery
+    worktree's copy, so any dispatch that reads a worktree copy produces a different SHA-256.
+    """
+    import hashlib
+    import sysconfig
+    import venv
+
+    from lu_machinery import host_context
+
+    repo_root = Path(__file__).resolve().parents[2]
+    venv_dir = tmp_path / "venv"
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(venv_dir)
+    python = venv_dir / "bin" / "python"
+    purelib = Path(
+        subprocess.run(
+            [str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+    )
+    shutil.copytree(
+        repo_root / "lu_machinery",
+        purelib / "lu_machinery",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    shutil.copytree(
+        repo_root / "agents_extensions",
+        purelib / "agents_extensions",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    version_tag = "99.1.0"
+    dist_info = purelib / f"lu_machinery-{version_tag}.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text(f"Name: lu-machinery\nVersion: {version_tag}\n", encoding="utf-8")
+    links = venv_dir / "test-dependencies"
+    links.mkdir()
+    for host_site in dict.fromkeys(Path(sysconfig.get_path(key)) for key in ("purelib", "platlib")):
+        for entry in sorted(host_site.iterdir()):
+            name = entry.name
+            if (
+                name in {"lu_machinery", "agents_extensions"}
+                or name.startswith(("lu_machinery", "__editable__"))
+                or name.endswith(".pth")
+                or name == "__pycache__"
+                or (links / name).exists()
+            ):
+                continue
+            (links / name).symlink_to(entry)
+    (purelib / "test-dependencies.pth").write_text(f"{links}\n", encoding="utf-8")
+
+    installed_schema = (
+        purelib / "lu_machinery" / "schemas" / "code-review-findings.v1.schema.json"
+    ).resolve(strict=True)
+    # Hard-link the installed schema to mirror a uv wheel install (st_nlink >= 2).
+    os.link(installed_schema, tmp_path / "uv-cache-hardlink.json")
+    installed_bytes = installed_schema.read_bytes()
+    installed_sha = store.digest(installed_bytes)
+
+    def _git(cwd: Path, *args: str) -> str:
+        return subprocess.run(
+            ["/usr/bin/git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *args],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        ).stdout.strip()
+
+    checkouts = tmp_path / "checkouts"
+    primary = checkouts / "learn-ukrainian"
+    shutil.copytree(repo_root / "tests" / "fixtures" / "product_tree", primary)
+    _git(primary, "init", "-q", "-b", "main")
+    _git(primary, "remote", "add", "origin", "https://github.com/learn-ukrainian/learn-ukrainian.github.io.git")
+    _git(primary, "config", "extensions.worktreeConfig", "true")
+    _git(primary, "add", "-A")
+    _git(primary, "commit", "-q", "-m", "product")
+    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    product_worktree = tmp_path / "product-linked"
+    _git(primary, "worktree", "add", "-q", "-b", "feature", str(product_worktree))
+
+    machinery_primary = checkouts / "machinery"
+    shutil.copytree(
+        repo_root / "lu_machinery",
+        machinery_primary / "lu_machinery",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    shutil.copytree(
+        repo_root / "agents_extensions",
+        machinery_primary / "agents_extensions",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    _git(machinery_primary, "init", "-q", "-b", "main")
+    _git(machinery_primary, "remote", "add", "origin", "https://github.com/agentic-machinery/machinery.git")
+    _git(machinery_primary, "config", "extensions.worktreeConfig", "true")
+    _git(machinery_primary, "add", "-A")
+    _git(machinery_primary, "commit", "-q", "-m", "machinery")
+    _git(machinery_primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    machinery_worktree = tmp_path / "machinery-worktree"
+    _git(machinery_primary, "worktree", "add", "-q", "-b", "schema-bump", str(machinery_worktree))
+    worktree_schema = (
+        machinery_worktree / "lu_machinery" / "schemas" / "code-review-findings.v1.schema.json"
+    )
+    modified = json.loads(installed_bytes.decode("utf-8"))
+    modified["$defs"]["overall"]["properties"]["worktree_only_probe"] = {"type": "boolean"}
+    worktree_bytes = (json.dumps(modified, indent=2) + "\n").encode("utf-8")
+    worktree_schema.write_bytes(worktree_bytes)
+    assert store.digest(worktree_bytes) != installed_sha
+
+    home = tmp_path / "home"
+    home.mkdir()
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    tool = tmp_path / "tool.py"
+    tool.write_bytes(b"raise RuntimeError('unused')\n")
+    cto_dir = tmp_path / "cto"
+    cto_dir.mkdir()
+    starter = cto_dir / "start"
+    starter.touch(mode=0o700)
+    selector = tmp_path / "selector.yaml"
+    selector.write_text("version: 1\nactive_slugs: {}\n", encoding="utf-8")
+    host_file = tmp_path / "host.v1.json"
+    host_file.write_text(
+        json.dumps({
+            "schema": host_context.SCHEMA,
+            "state_root": str(state),
+            "runtime": {"python": str(python), "lu_machinery": version_tag, "wheel_sha256": "a" * 64},
+            "repos": {"public": str(primary), "machinery": str(machinery_primary)},
+            "products": {"public": {"repo": "public", "python": str(python)}},
+            "default_product": "public",
+            "private_tools": {"example": {"path": str(tool), "sha256": hashlib.sha256(tool.read_bytes()).hexdigest()}},
+            "cto": {"workspace": str(cto_dir), "starter": str(starter), "config_dir": str(cto_dir)},
+            "selector_file": str(selector),
+            "monitor_url": "http://127.0.0.1:8765",
+        }),
+        encoding="utf-8",
+    )
+
+    def run_dry(cwd: Path, *extra_args: str, repo_key: str = "public", expected: int = 0) -> subprocess.CompletedProcess[str]:
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(home),
+            "TMPDIR": str(scratch),
+            "LANG": "C.UTF-8",
+            host_context.CONTEXT_ENV: str(host_file),
+            "LEARN_UKRAINIAN_PYTHON": str(python),
+            "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT": str(machinery_primary),
+            "LU_STATE_ROOT": str(state),
+            "LU_PRODUCT_ROOT": str(primary),
+            "LU_DISPATCH_ISOLATION": "fallback",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        proc = subprocess.run(
+            [
+                str(python),
+                "-m",
+                "lu_machinery.dispatch",
+                "dispatch",
+                "--agent",
+                "sol",
+                "--model",
+                CURRENT_SOL,
+                "--effort",
+                "high",
+                "--mode",
+                "read-only",
+                "--repo",
+                repo_key,
+                "--worktree",
+                "--review-profile",
+                "code",
+                "--require-review-verdict",
+                "--prompt",
+                "Review the change.",
+                "--dry-run",
+                *extra_args,
+            ],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert proc.returncode == expected, (proc.stdout, proc.stderr)
+        return proc
+
+    return SimpleNamespace(
+        python=python,
+        primary=primary,
+        product_worktree=product_worktree,
+        machinery_worktree=machinery_worktree,
+        installed_schema=installed_schema,
+        installed_sha=installed_sha,
+        worktree_schema=worktree_schema,
+        worktree_bytes=worktree_bytes,
+        run_dry=run_dry,
+    )
+
+
+def test_review_schema_binds_installed_release_from_primary_checkout(tmp_path):
+    """Denominator case 1 (#1648): primary checkout binds installed review schema and refuses differing --output-schema.
+
+    Defect class: a review output schema bound from a worktree or checkout copy whose bytes differ
+    from the installed release.
+    """
+    fx = _installed_review_schema_fixture(tmp_path)
+    plan = json.loads(fx.run_dry(fx.primary).stdout)
+    assert plan["output_schema_path"] == str(fx.installed_schema)
+    assert plan["output_schema_sha256"] == fx.installed_sha
+
+    checkout_copy = fx.primary / "lu_machinery" / "schemas" / "code-review-findings.v1.schema.json"
+    checkout_copy.parent.mkdir(parents=True)
+    checkout_copy.write_bytes(fx.worktree_bytes)
+    refused = fx.run_dry(
+        fx.primary,
+        "--output-schema",
+        "lu_machinery/schemas/code-review-findings.v1.schema.json",
+        expected=2,
+    )
+    assert "review_output_schema_mismatch" in refused.stderr
+
+
+def test_review_schema_binds_installed_release_from_product_worktree(tmp_path):
+    """Denominator case 2 (#1648): product worktree binds installed review schema and refuses differing --output-schema.
+
+    Defect class: a review output schema bound from a worktree whose bytes differ from the installed release.
+    """
+    fx = _installed_review_schema_fixture(tmp_path)
+    plan = json.loads(fx.run_dry(fx.product_worktree).stdout)
+    assert plan["output_schema_path"] == str(fx.installed_schema)
+    assert plan["output_schema_sha256"] == fx.installed_sha
+
+    refused = fx.run_dry(
+        fx.product_worktree,
+        "--output-schema",
+        str(fx.worktree_schema),
+        expected=2,
+    )
+    assert "review_output_schema_mismatch" in refused.stderr
+
+
+def test_review_schema_binds_installed_release_from_machinery_worktree_with_differing_schema(tmp_path):
+    """Denominator case 3 (#1648): machinery worktree (even without -P) binds installed schema, never worktree copy.
+
+    Defect class: a review output schema bound from a worktree whose bytes differ from the installed release.
+    """
+    from lu_machinery.dispatcher import output_schema
+
+    fx = _installed_review_schema_fixture(tmp_path)
+    # Without -P, sys.path[0] shadows lu_machinery with the machinery worktree copy.
+    plan = json.loads(fx.run_dry(fx.machinery_worktree).stdout)
+    assert plan["output_schema_path"] == str(fx.installed_schema)
+    assert plan["output_schema_sha256"] == fx.installed_sha
+    assert plan["output_schema_path"] != str(fx.worktree_schema)
+
+    # Explicit worktree schema path (absolute via CLI, relative via bind_review_schema) is refused with a typed reason.
+    refused_abs = fx.run_dry(
+        fx.machinery_worktree,
+        "--output-schema",
+        str(fx.worktree_schema),
+        expected=2,
+    )
+    assert "review_output_schema_mismatch" in refused_abs.stderr
+    # A hard link of the installed schema at another path is also refused.
+    refused_link = fx.run_dry(
+        fx.machinery_worktree,
+        "--output-schema",
+        str(tmp_path / "uv-cache-hardlink.json"),
+        expected=2,
+    )
+    assert "review_output_schema_mismatch" in refused_link.stderr
+    # Passing the exact installed packaged schema path succeeds and binds its digest.
+    explicit_ok = json.loads(
+        fx.run_dry(
+            fx.machinery_worktree,
+            "--output-schema",
+            str(fx.installed_schema),
+        ).stdout
+    )
+    assert explicit_ok["output_schema_path"] == str(fx.installed_schema)
+    assert explicit_ok["output_schema_sha256"] == fx.installed_sha
+    with pytest.raises(ValueError, match="review_output_schema_mismatch"):
+        output_schema.bind_review_schema("lu_machinery/schemas/code-review-findings.v1.schema.json", fx.machinery_worktree)
+
+    # Load-time guard (used by the isolated supervisor) also refuses a worktree schema bound on a review-verdict task.
+    with pytest.raises(ValueError, match="review_output_schema_mismatch"):
+        output_schema.load({
+            "require_review_verdict": "True",
+            "review_profile": "code",
+            "output_schema_path": str(fx.worktree_schema),
+            "output_schema_sha256": store.digest(fx.worktree_bytes),
+            "review_write_root": str(fx.worktree_schema.parent),
+        })
+
+
 pytestmark = [pytest.mark.usefixtures('configured_roots')]
