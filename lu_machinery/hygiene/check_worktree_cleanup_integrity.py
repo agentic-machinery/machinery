@@ -55,9 +55,9 @@ _check_primary_integrity = _load_sibling(
     "check_primary_integrity.py",
 )
 _append_event = _check_primary_integrity._append_event
-_resolve_main_root = _check_primary_integrity._resolve_main_root
 _running_dispatches = _check_primary_integrity._running_dispatches
 
+from lu_machinery import state_paths
 from lu_machinery.common.repo_root import state_root
 from lu_machinery.common.safe_unit_install import (
     InstallError,
@@ -189,7 +189,6 @@ def check_worktree_cleanup_integrity(
     if not host_platform.startswith("darwin"):
         return True, "worktree-cleanup integrity skipped (not macOS)"
 
-    main_root = _resolve_main_root(Path(repo))
     home_root = (home or Path.home()).expanduser()
     destination = plist_path(home_root)
     try:
@@ -244,7 +243,7 @@ def check_worktree_cleanup_integrity(
             f"worktree-cleanup integrity ok (last receipt {last_observed.isoformat().replace('+00:00', 'Z')})"
         )
 
-    sdir = state_dir or (main_root / "data" / "telemetry" / "worktree-cleanup-integrity")
+    sdir = state_dir or state_paths.batch_state_path("telemetry", "worktree-cleanup-integrity")
     evidence: dict[str, Any] = {
         "last_exit": last_exit,
         "needs_lwcr_update": snapshot["needs_lwcr_update"],
@@ -303,7 +302,7 @@ def main(argv: list[str] | None = None) -> int:
         "--state-dir",
         type=Path,
         default=None,
-        help="watchdog state/log dir (default: <repo>/data/telemetry/worktree-cleanup-integrity)",
+        help="watchdog state/log dir (default: <state root>/batch_state/telemetry/worktree-cleanup-integrity)",
     )
     args = parser.parse_args(argv)
 

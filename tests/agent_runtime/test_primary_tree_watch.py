@@ -26,6 +26,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from lu_machinery import state_paths
 from lu_machinery.agent_runtime import primary_tree_watch as ptw
 from lu_machinery.agent_runtime import runner as runner_mod
 from lu_machinery.agent_runtime.primary_tree_watch import PrimaryTreeWatch
@@ -35,6 +36,9 @@ from lu_machinery.agent_runtime.runner import (
     _execute_invocation_plan,
     _raise_for_kill_reason,
 )
+from lu_machinery.hygiene.check_node_modules_integrity import check_node_modules_integrity
+from lu_machinery.hygiene.check_primary_integrity import check_primary_integrity
+from lu_machinery.hygiene.check_venv_integrity import check_venv_integrity
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
@@ -107,10 +111,38 @@ def _start(repo, **overrides) -> PrimaryTreeWatch | None:
 
 
 def _events(repo) -> list[dict]:
-    path = repo.main / "data" / "telemetry" / "primary-integrity" / "events.jsonl"
+    path = state_paths.batch_state_path("telemetry", "primary-integrity") / "events.jsonl"
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def test_integrity_telemetry_written_into_primary_checkout(repo, tmp_path, monkeypatch):
+    """Defect class: integrity telemetry written into the primary checkout (#1691).
+
+    Every default writer of the integrity telemetry directories must resolve
+    them under the configured state root; the watched primary stays untouched.
+    """
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setenv("LU_STATE_ROOT", str(state))
+    no_tasks = tmp_path / "no-tasks"
+
+    watch = _start(repo)
+    (repo.main / "tracked.txt").write_text("ESCAPED\n")
+    assert watch.maybe_check(force=True) == ["tracked.txt"]
+    check_primary_integrity(repo.main, tasks_dir=no_tasks)
+    check_venv_integrity(repo.main, tasks_dir=no_tasks, python_exe=tmp_path / "missing-python")
+    check_node_modules_integrity(repo.main, tasks_dir=no_tasks)
+
+    assert not (repo.main / "data").exists()
+    telemetry = state / "batch_state" / "telemetry"
+    assert sorted(path.name for path in telemetry.iterdir()) == [
+        "node-modules-integrity",
+        "primary-integrity",
+        "venv-integrity",
+    ]
+    assert [event["event"] for event in _events(repo)] == [ptw.EVENT_NAME]
 
 
 # ---------------------------------------------------------------------------

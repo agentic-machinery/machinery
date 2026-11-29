@@ -56,6 +56,7 @@ except ModuleNotFoundError:  # direct file-path invocation
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from lu_machinery.common.repo_root import product_root
     from lu_machinery.common.safe_unit_install import InstallError, install_unit, open_state_log
+from lu_machinery import state_paths
 from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
 
@@ -263,9 +264,9 @@ def _running_dispatches(tasks_dir: Path | None) -> list[dict[str, Any]]:
     return [dict(fields) for fields in candidates if _pid_alive(int(fields["pid"]))]
 
 
-def _state_dir(main_root: Path, state_dir: Path | None) -> Path:
-    # data/telemetry/ is gitignored local runtime state (never committed).
-    return state_dir or (main_root / "data" / "telemetry" / "primary-integrity")
+def _state_dir(state_dir: Path | None) -> Path:
+    # Under the configured state root, never inside the watched checkout (#1691).
+    return state_dir or state_paths.batch_state_path("telemetry", "primary-integrity")
 
 
 def _load_state(state_dir: Path) -> dict[str, Any]:
@@ -329,7 +330,7 @@ def check_primary_integrity(
     watchdog's own state/log unless the full repair gate passes.
     """
     main_root = _resolve_main_root(Path(repo))
-    sdir = _state_dir(main_root, state_dir)
+    sdir = _state_dir(state_dir)
     state = _load_state(sdir)
 
     head = _head_state(main_root)
@@ -509,7 +510,7 @@ def main(argv: list[str] | None = None) -> int:
         "--state-dir",
         type=Path,
         default=None,
-        help="watchdog state/log dir (default: <main_root>/data/telemetry/primary-integrity)",
+        help="watchdog state/log dir (default: <state root>/batch_state/telemetry/primary-integrity)",
     )
     args = parser.parse_args(argv)
     repo = args.repo if args.repo is not None else product_root()

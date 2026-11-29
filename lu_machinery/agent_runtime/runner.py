@@ -2567,7 +2567,7 @@ def _raise_for_kill_reason(
             stderr_excerpt=(
                 "primary_tree_write: child wrote tracked primary-checkout "
                 f"files during dispatch ({', '.join(execution.escaped_primary_paths)}); "
-                "see data/telemetry/primary-integrity/events.jsonl (#6818)"
+                "see <state root>/batch_state/telemetry/primary-integrity/events.jsonl (#6818)"
             )[:500],
             tokens=None,
             substitution=record_substitution,

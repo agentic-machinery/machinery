@@ -68,6 +68,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from lu_machinery import state_paths
 from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
 
 # File-path and isolated callers use this release's helper, never an installed copy.
@@ -264,7 +265,7 @@ def check_venv_integrity(
     main_root = _resolve_main_root(Path(repo))
     venv_dir = main_root / ".venv"
     exe = python_exe or (venv_dir / "bin" / "python")
-    sdir = state_dir or (main_root / "data" / "telemetry" / "venv-integrity")
+    sdir = state_dir or state_paths.batch_state_path("telemetry", "venv-integrity")
 
     missing, probe_error = check_sentinel_imports(exe)
     broken_scripts = find_broken_console_scripts(venv_dir)
@@ -327,7 +328,7 @@ def main(argv: list[str] | None = None) -> int:
         "--state-dir",
         type=Path,
         default=None,
-        help="watchdog state/log dir (default: <main_root>/data/telemetry/venv-integrity)",
+        help="watchdog state/log dir (default: <state root>/batch_state/telemetry/venv-integrity)",
     )
     args = parser.parse_args(argv)
     repo = args.repo if args.repo is not None else product_root()

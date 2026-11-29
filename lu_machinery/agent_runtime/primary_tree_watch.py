@@ -23,7 +23,8 @@ attribution, not prevention**:
   dispatch child is running, is recorded.
 - RECORD: append a ``primary_tree_write_during_dispatch`` event to the same
   attribution JSONL the primary-integrity watchdog uses
-  (``<primary>/data/telemetry/primary-integrity/events.jsonl``) with the
+  (``<state root>/batch_state/telemetry/primary-integrity/events.jsonl``,
+  never inside the watched checkout, #1691) with the
   agent, task id, and offending paths — enough to attribute the writer even
   when the dirty state later self-corrects.
 - ENFORCE (operator-gated, default OFF): ``LU_PRIMARY_TREE_WATCH_ENFORCE=1``
@@ -53,7 +54,9 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
+from lu_machinery import state_paths
 from lu_machinery.common.git_context import sanitized_git_env
+from lu_machinery.common.repo_root import MachineryConfigError
 
 _logger = logging.getLogger(__name__)
 
@@ -151,9 +154,10 @@ class PrimaryTreeWatch:
         self.worktree = worktree
         self.interval_s = interval_s
         self.event_sink = event_sink
-        # Same location the primary-integrity watchdog records to, so one
-        # events.jsonl carries the full escape-class forensic trail.
-        self.state_dir = state_dir or (main_root / "data" / "telemetry" / "primary-integrity")
+        # None means the primary-integrity watchdog's location under the state
+        # root, resolved when recording so a missing state binding never
+        # disables detection or enforcement.
+        self.state_dir = state_dir
         self._reported: set[str] = set()
         self._next_check = time.monotonic() + interval_s
         self._probe_failures = 0
@@ -288,19 +292,21 @@ class PrimaryTreeWatch:
         }
         _logger.error(
             "PRIMARY-TREE WRITE DURING DISPATCH: agent=%s task=%s wrote tracked "
-            "primary path(s) %s while its worktree is %s — recorded to %s (#6818)",
+            "primary path(s) %s while its worktree is %s — recording to the primary-integrity events log (#6818)",
             self.agent_name,
             self.task_id,
             ", ".join(new_paths),
             self.worktree,
-            self.state_dir / "events.jsonl",
         )
         payload = {"ts": datetime.now(UTC).isoformat(), "event": EVENT_NAME, **fields}
         try:
-            self.state_dir.mkdir(parents=True, exist_ok=True)
-            with open(self.state_dir / "events.jsonl", "a", encoding="utf-8") as fh:
+            # Same location the primary-integrity watchdog records to, so one
+            # events.jsonl carries the full escape-class forensic trail.
+            state_dir = self.state_dir or state_paths.batch_state_path("telemetry", "primary-integrity")
+            state_dir.mkdir(parents=True, exist_ok=True)
+            with open(state_dir / "events.jsonl", "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
-        except OSError as exc:
+        except (OSError, MachineryConfigError) as exc:
             _logger.warning(
                 "primary-tree watch: failed to append event (%s: %s)",
                 type(exc).__name__,
