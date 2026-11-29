@@ -2539,13 +2539,15 @@ def _tested_commit(gh: Any, run: Mapping[str, Any], jobs: object) -> str | None:
     return tested
 
 
-def _head_owners(gh: Any, number: int, head: str, repo_key: str) -> list[dict[str, Any]]:
+def _head_owners(gh: Any, head: str, repo_key: str) -> list[dict[str, Any]]:
     """The task records that own ``head``: the tasks its commit's ``X-Agent`` trailers name, in this repository.
 
-    The trailer is the repository's commit attribution rule, so it binds a task to this exact head; the PR is the
-    one whose head it is. A head with no trailer (a GitHub update-branch merge, say) has no owner, never a guessed
-    one. A record that cannot be read now raises (nothing is written; the next pass retries), and a damaged one
-    makes the whole answer empty (ownership unknown), never a smaller owner set.
+    The trailer only locates a candidate: the PR author writes the commit message, so a trailer can name any task.
+    Each record is returned unchanged, and ``emit.ci_result_event`` counts it only when its own ``pr`` and
+    ``head_sha`` are this PR and head; the observed PR and head are never written into it. A head with no trailer
+    (a GitHub update-branch merge, say) has no owner, never a guessed one. A record that cannot be read now raises
+    (nothing is written; the next pass retries), and a damaged one makes the whole answer empty (ownership
+    unknown), never a smaller owner set.
     """
     from lu_machinery.dispatcher import store  # lazy-ok: only the CI telemetry join reads the task store
 
@@ -2566,38 +2568,83 @@ def _head_owners(gh: Any, number: int, head: str, repo_key: str) -> list[dict[st
                 raise
             return []
         if isinstance(record, dict) and record.get("task_id") == task_id and record.get("repo") == repo_key:
-            owners.append({**record, "pr": number, "head_sha": head})
+            owners.append(record)
     return owners
+
+
+def _run_names_pr(run: Mapping[str, Any], number: int) -> bool | None:
+    """Whether the Actions run's own ``pull_requests[]`` names PR ``number``: True when it names only this PR,
+    False when it names no such PR (another PR's run on the same head), None when it cannot tell (the list is
+    missing or malformed, or it names this PR together with others, as for two PRs from one branch)."""
+    rows = run.get("pull_requests")
+    if not isinstance(rows, list):
+        return None
+    numbers = {row.get("number") if isinstance(row, Mapping) else None for row in rows}
+    if any(type(value) is not int for value in numbers):
+        return None
+    if number not in numbers:
+        return False
+    return True if numbers == {number} else None
 
 
 def _emit_ci_result(gh: Any, number: int, head: str, check_rows: Sequence[Mapping[str, Any]],
                     seen: dict[str, set[Any]] | None = None) -> str:
-    """Write the one ``ci.result`` telemetry event of this PR head's completed CI Gate attempt (TRACETEL Slice 3b).
+    """Write one ``ci.result`` telemetry event per completed CI Gate run attempt of this PR head (TRACETEL Slice 3b).
 
-    It emits only once every CI Gate check run on ``head`` and its Actions run have completed, at most once per
-    ``(repository, PR, head, run, attempt)`` (``emit.CI_RESULT_KEY``, checked in the event log before any further
-    read). The attempt's own jobs, its tested commit (``_tested_commit``) and the head's owners
-    (``_head_owners``) feed ``emit.ci_result_event``, which decides the binding. Never raises: a failure is one
-    typed log line and changes nothing the keeper decides. ``seen`` caches the log's keys for one keeper pass;
-    the write itself re-checks under the log's lock.
+    The check runs are read by commit, so a head shared by several PRs shows every PR's runs. Each Actions run is
+    therefore its own event, and only for the PR its own ``pull_requests[]`` names (``_run_names_pr``): a run
+    naming no such PR is skipped, never credited here, and one that cannot tell is written ``ambiguous``, never
+    ``exact``. A CI Gate check that is no Actions run is one run-less ``ambiguous`` event. A run emits only once
+    its CI Gate checks and the run itself have completed, at most once per ``(repository, PR, head, run,
+    attempt)`` (``emit.CI_RESULT_KEY``, checked in the event log before any further read). Never raises: each
+    run's failure is one typed log line and changes nothing the keeper decides. ``seen`` caches the log's keys
+    for one keeper pass; the write itself re-checks under the log's lock. Returns each run's result, in run order.
     """
+    try:
+        gates = [row for row in check_rows
+                 if isinstance(row, Mapping) and row.get("name") == CI_GATE and row.get("head_sha") == head]
+        if not gates:
+            return "pending"
+        slug = _canonical_slug(gh.repository)  # owner/name for every spelling the keeper accepts
+        by_run: dict[int | None, list[Mapping[str, Any]]] = {}
+        for row in gates:
+            by_run.setdefault(actions_run_id(dict(row), slug), []).append(row)
+    except Exception as exc:  # telemetry never changes what the keeper decides
+        by_run, slug = {}, ""
+        results = [f"error: {type(exc).__name__}"]
+    else:
+        results = [_emit_run_ci_result(gh, number, head, slug, run_id, rows, seen)
+                   for run_id, rows in sorted(by_run.items(), key=lambda item: (item[0] is None, item[0] or 0))]
+    for result in results:
+        if result not in {"written", "duplicate", "skipped"}:
+            _logger.warning("telemetry ci.result for PR %s not written: %s", number, result)
+    return "; ".join(results)
+
+
+def _emit_run_ci_result(gh: Any, number: int, head: str, slug: str, run_id: int | None,
+                        gates: Sequence[Mapping[str, Any]], seen: dict[str, set[Any]] | None) -> str:
+    """The ``ci.result`` write of one CI Gate run of ``head`` for PR ``number`` (see ``_emit_ci_result``)."""
     try:
         from lu_machinery.telemetry import emit, reader  # lazy-ok: telemetry stays off the keeper's import path
 
-        gates = [row for row in check_rows
-                 if isinstance(row, Mapping) and row.get("name") == CI_GATE and row.get("head_sha") == head]
-        if not gates or any(row.get("status") != "completed" for row in gates):
+        if any(row.get("status") != "completed" for row in gates):
             return "pending"
-        slug = _canonical_slug(gh.repository)  # owner/name for every spelling the keeper accepts
         key, visibility = emit.fleet_repo_of(slug)
         if key is None:
             return "unregistered"
-        run_ids = {actions_run_id(dict(row), slug) for row in gates}
-        runs: list[Mapping[str, Any]] = [gh.run(run_id) for run_id in sorted(i for i in run_ids if i is not None)]
-        runs += [{}] if None in run_ids else []  # a CI Gate check that is no Actions run: ambiguous
-        run = runs[0] if len(runs) == 1 and isinstance(runs[0], Mapping) else None
-        if run is not None and run.get("status") != "completed":
-            return "pending"  # a rerun is under way: its attempt is not an outcome yet
+        run: Mapping[str, Any] | None = None
+        names: bool | None = None
+        if run_id is not None:
+            read = gh.run(run_id)
+            if not isinstance(read, Mapping):
+                raise KeeperError("Actions run unreadable")
+            run = read
+            if run.get("status") != "completed":
+                return "pending"  # a rerun is under way: its attempt is not an outcome yet
+            names = _run_names_pr(run, number)
+            if names is False:
+                return "skipped"  # another PR's run on this head
+        runs: list[Mapping[str, Any]] = [run if run is not None else {}]  # no Actions run: ambiguous
         # The builder alone decides the identity: the same call without the attempt's evidence names the same key.
         probe = emit.event_key(emit.ci_result_event(repo=key, visibility=visibility, pr=number, pr_head_sha=head,
                                                     runs=runs, tested_sha=None, jobs=None, jobs_attempt=None,
@@ -2609,24 +2656,24 @@ def _emit_ci_result(gh: Any, number: int, head: str, check_rows: Sequence[Mappin
         if probe in cache[visibility]:
             return "duplicate"
         # Every read below that fails raises: a written event is final, so a transient failure writes nothing and
-        # the next pass observes the attempt again.
+        # the next pass observes the attempt again. A run not provably this PR's reads no attempt evidence, so the
+        # builder can only write it ambiguous.
         jobs: object = None
+        tested = None
         attempt = run.get("run_attempt") if run is not None else None
-        if run is not None and type(run.get("id")) is int and type(attempt) is int and attempt > 0:
+        if run is not None and names and type(run.get("id")) is int and type(attempt) is int and attempt > 0:
             jobs = gh.attempt_jobs(run["id"], attempt)
-        tested = _tested_commit(gh, run, jobs) if run is not None else None
+            tested = _tested_commit(gh, run, jobs)
         event = emit.ci_result_event(repo=key, visibility=visibility, pr=number, pr_head_sha=head,
                                      runs=runs, tested_sha=tested, jobs=jobs,
                                      jobs_attempt=attempt if jobs is not None else None,
-                                     owners=_head_owners(gh, number, head, key))
+                                     owners=_head_owners(gh, head, key))
         result = emit.emit_v2(event, batch_state, unique_key=emit.CI_RESULT_KEY)
         if result in {"written", "duplicate"}:
             cache[visibility].add(probe)
     except Exception as exc:  # telemetry never changes what the keeper decides
         result = f"error: {type(exc).__name__}"
-    if result not in {"written", "duplicate"}:
-        _logger.warning("telemetry ci.result for PR %s not written: %s", number, result)
-    return result
+    return str(result)
 
 
 def _repeated_failures(failures: Any) -> dict[tuple[str, str], tuple[list[int], list[str]]]:

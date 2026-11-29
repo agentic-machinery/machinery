@@ -359,7 +359,7 @@ class _PrCiGitHub:
     repository = "example-org/pub"
 
     def __init__(self) -> None:
-        self.runs = {9001: _run()}
+        self.runs = {9001: _run(pull_requests=[{"number": 7}])}  # the PR the run itself names
         self.gate_id = 2  # each attempt's CI Gate job is a check run of its own
         self.gate_status = "completed"
         self.reads: list[str] = []
@@ -387,7 +387,8 @@ class _PrCiGitHub:
 def test_pr_ci_gate_attempt_emits_exactly_one_ci_result(batch_state: Path) -> None:
     """Defect class: a PR head's CI Gate outcome is missing from telemetry, or one observed attempt is written
     more than once (every keeper pass re-observes it)."""
-    store._write(store.record_path("owner-task"), {"task_id": "owner-task", "repo": "pub", **TRACE}, exclusive=True)
+    store._write(store.record_path("owner-task"), {"task_id": "owner-task", "repo": "pub", **TRACE, "pr": 7,
+                                                   "head_sha": HEAD}, exclusive=True)
     gh = _PrCiGitHub()
 
     assert merge_queue_keeper._emit_ci_result(gh, 7, HEAD, [_gate(status="in_progress")]) == "pending"
@@ -409,7 +410,8 @@ def test_pr_ci_gate_attempt_emits_exactly_one_ci_result(batch_state: Path) -> No
 
     # A rerun is its own observed attempt. The check-run list may still show attempt 1's gate while the run and
     # its jobs already show attempt 2: the attempt's own jobs decide, never that earlier list.
-    gh.runs[9001], gh.gate_id, gh.gate_status = _run(run_attempt=2, conclusion="failure"), 3, "in_progress"
+    rerun_run = _run(run_attempt=2, conclusion="failure", pull_requests=[{"number": 7}])
+    gh.runs[9001], gh.gate_id, gh.gate_status = rerun_run, 3, "in_progress"
     assert merge_queue_keeper._emit_ci_result(gh, 7, HEAD, [_gate(check_id=2)], seen) == "error: KeeperError"
     gh.gate_status = "completed"  # the next pass, once the attempt's gate job has completed
     assert merge_queue_keeper._emit_ci_result(gh, 7, HEAD, [_gate(check_id=2)], seen) == "written"
@@ -419,5 +421,7 @@ def test_pr_ci_gate_attempt_emits_exactly_one_ci_result(batch_state: Path) -> No
         2, "exact", "failure", MERGE)
 
     gh.repository = "github.com/example-org/pub"  # every repository spelling the keeper accepts is registered
-    assert merge_queue_keeper._emit_ci_result(gh, 8, HEAD, [_gate(check_id=3)], seen) == "written"
-    assert [(item["pr"], item["run_attempt"]) for item in _events(batch_state)] == [(7, 1), (7, 2), (8, 2)]
+    assert merge_queue_keeper._emit_ci_result(gh, 7, HEAD, [_gate(check_id=3)]) == "duplicate"
+    # PR 8 shares the head, so its check list shows PR 7's run: never credited to PR 8.
+    assert merge_queue_keeper._emit_ci_result(gh, 8, HEAD, [_gate(check_id=3)], seen) == "skipped"
+    assert [(item["pr"], item["run_attempt"]) for item in _events(batch_state)] == [(7, 1), (7, 2)]

@@ -374,3 +374,27 @@ def test_the_gate_slot_is_held_until_the_query_is_closed(batch_state: Path) -> N
     assert held == ["enter"]  # still held after the answer was built: the caller decides when it is done
     read.close()
     assert held == ["enter", "exit"]
+
+
+def test_unbound_cancellation_not_counted_failed(batch_state: Path) -> None:
+    """Defect class: an unbound cancellation counted as failed. A run cancelled before its tested-commit notice
+    (``ci_binding`` ambiguous) made ``trace`` report a failed CI stage and ``errors`` list it as a failure."""
+    at = NOW - timedelta(minutes=5)
+    head, span = "9" * 40, {"trace_id": "1" * 32, "span_id": "2" * 16}
+    worker = {"task_id": "worker-cancel", "run_nonce": "w", "status": "done", "repo": "priv", "pr": 150,
+              "pinned_head": head, **span}
+    fixtures._append(batch_state, emit_mod.settlement_event(worker, now=at, repos=REPOS), at)
+    run = fixtures._run(9600, 1, head, "cancelled")[0]
+    cancelled = emit_mod.ci_result_event(repo="priv", visibility="private", pr=150, pr_head_sha=head, runs=[run],
+                                         tested_sha=None, jobs=None, jobs_attempt=None,
+                                         owners=[{"pr": 150, "head_sha": head, "repo": "priv", **span}],
+                                         now=at, repos=REPOS)
+    assert (cancelled["ci_binding"], cancelled["conclusion"]) == ("ambiguous", "cancelled")
+    fixtures._append(batch_state, cancelled, at)
+    read = query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS)
+    result = query.trace(read, "worker-cancel")["result"]
+    assert (result["stages"]["ci"], result["failed_stage"]) == ("unknown", None)
+    assert [entry.get("conclusion") for entry in result["timeline"] if entry.get("run_id") == 9600] == ["cancelled"]
+    errors = query.errors(query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS), hours=1)["result"]
+    assert [entry for entry in errors["failures"] if entry.get("run_id") == 9600] == []
+    assert "ci:cancelled" not in errors["failures_by_code"]

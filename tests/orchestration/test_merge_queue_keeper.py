@@ -2259,7 +2259,8 @@ def test_ci_result_telemetry_failure_never_changes_the_keeper_pass(
         def run(self, run_id: int) -> dict[str, Any]:
             if failure == "github-read":
                 raise keeper.KeeperError("run read failed")
-            return {"id": run_id, "run_attempt": 1, "head_sha": HEAD_A, "status": "completed", "conclusion": "success"}
+            return {"id": run_id, "run_attempt": 1, "head_sha": HEAD_A, "status": "completed", "conclusion": "success",
+                    "pull_requests": [{"number": 42}]}
 
         def attempt_jobs(self, run_id: int, attempt: int) -> list[dict[str, Any]]:
             return [{"id": 2, "name": "CI Gate", "status": "completed", "run_id": run_id, "head_sha": HEAD_A,
@@ -2289,3 +2290,103 @@ def test_ci_result_telemetry_failure_never_changes_the_keeper_pass(
     monkeypatch.setattr(keeper, "_emit_ci_result", lambda *_args, **_kwargs: "off")
     assert failing == keeper_pass("baseline")  # same lines, failure flag and GitHub mutations as with no telemetry
     assert ("enqueue", (42, HEAD_A)) in failing[2]
+
+
+_CI_HEAD, _CI_MERGE = "e" * 40, "f" * 40
+_CI_TRACE = {"trace_id": "4bf92f3577b34da6a3ce929d0e0e4736", "span_id": "00f067aa0ba902b7"}
+
+
+class _CiGitHub:
+    """The keeper's reads of one shared head's CI: each Actions run, its attempt's jobs, notice and head commit."""
+
+    repository = "example-org/priv"
+
+    def __init__(self, prs_by_run: dict[int, list[int]]) -> None:
+        self.runs = {run_id: {"id": run_id, "run_attempt": 1, "head_sha": _CI_HEAD, "status": "completed",
+                              "conclusion": "success", "pull_requests": [{"number": pr} for pr in prs]}
+                     for run_id, prs in prs_by_run.items()}
+
+    def run(self, run_id: int) -> dict[str, Any]:
+        return self.runs[run_id]
+
+    def attempt_jobs(self, run_id: int, attempt: int) -> list[dict[str, Any]]:
+        return [{"id": run_id, "name": "CI Gate", "status": "completed", "run_id": run_id, "run_attempt": attempt,
+                 "head_sha": _CI_HEAD, "conclusion": "success"}]
+
+    def check_annotations(self, check_run_id: int) -> list[dict[str, Any]]:
+        note = {"kind": "ci-tested-commit", "head_sha": _CI_HEAD, "tested_sha": _CI_MERGE, "run_id": check_run_id,
+                "run_attempt": self.runs[check_run_id]["run_attempt"]}
+        return [{"path": ".github", "line": 1, "level": "notice", "message": json.dumps(note)}]
+
+    def head_commit_message(self, sha: str) -> str:
+        return "feat: a change\n\nX-Agent: claude/owner-task\n"
+
+
+def _ci_gate(run_id: int) -> dict[str, Any]:
+    return {"id": run_id, "name": "CI Gate", "head_sha": _CI_HEAD, "status": "completed", "conclusion": "success",
+            "app": {"id": 15368, "slug": "github-actions"},
+            "details_url": f"https://github.com/example-org/priv/actions/runs/{run_id}/job/{run_id}"}
+
+
+@pytest.fixture
+def ci_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+    from lu_machinery.telemetry import emit
+
+    state = tmp_path / "state"
+    tasks = state / "batch_state" / "tasks"
+    tasks.mkdir(parents=True)
+    monkeypatch.setenv("LU_STATE_ROOT", str(state))
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    repos = {"priv": FleetRepo(key="priv", github="example-org/priv", local_name="priv", role="private-labs")}
+    monkeypatch.setattr(emit, "load_fleet_repos", lambda: repos)
+    monkeypatch.setattr(emit, "default_batch_state", lambda: tasks.parent)
+    monkeypatch.setattr(emit, "disk_space", lambda _p: emit.DiskSpace(available=50 * 2**30, total=100 * 2**30))
+    return tasks.parent
+
+
+def _ci_events(batch_state: Path) -> list[dict[str, Any]]:
+    from lu_machinery.telemetry import emit
+
+    return [json.loads(line) for path in sorted((emit.events_root(batch_state) / "private").glob("*.jsonl"))
+            for line in path.read_text().splitlines()]
+
+
+def test_ci_result_skips_gate_run_not_naming_this_pr(ci_state: Path) -> None:
+    """Defect class: CI result misattributed to another PR on the same head. Check runs are read by commit, so a
+    head two PRs share shows both PRs' runs; a run is credited only to the PR its own pull_requests[] names, a run
+    naming several PRs is never exact, and each run keeps its own event and id."""
+    gh = _CiGitHub({9001: [7], 9002: [8], 9003: [7, 8]})
+    gates = [_ci_gate(9001), _ci_gate(9002), _ci_gate(9003)]
+
+    assert keeper._emit_ci_result(gh, 8, _CI_HEAD, [_ci_gate(9001)]) == "skipped"
+    assert _ci_events(ci_state) == []
+    assert keeper._emit_ci_result(gh, 8, _CI_HEAD, gates) == "skipped; written; written"
+    assert keeper._emit_ci_result(gh, 7, _CI_HEAD, gates) == "written; skipped; written"
+    events = {(event["pr"], event["run_id"]): (event["ci_binding"], event["conclusion"])
+              for event in _ci_events(ci_state)}
+    assert events == {(8, 9002): ("exact", "success"), (8, 9003): ("ambiguous", "unknown"),
+                      (7, 9001): ("exact", "success"), (7, 9003): ("ambiguous", "unknown")}
+
+
+def test_head_owner_keeps_record_pr_and_head(ci_state: Path) -> None:
+    """Defect class: a trailer-named task gets another PR's CI span. The PR author writes the X-Agent trailer, so it
+    only locates a candidate record: the record's own pr and head_sha decide, never the observed PR and head."""
+    from lu_machinery.dispatcher import store
+
+    record = {"task_id": "owner-task", "repo": "priv", **_CI_TRACE, "pr": 5, "head_sha": "9" * 40}
+    store._write(store.record_path("owner-task"), record, exclusive=True)
+    gh = _CiGitHub({9001: [7]})
+
+    assert keeper._emit_ci_result(gh, 7, _CI_HEAD, [_ci_gate(9001)]) == "written"
+    (event,) = _ci_events(ci_state)
+    assert (event["ci_binding"], event["ownership"], event.get("span_id")) == ("exact", "unknown", None)
+    assert [(owner["task_id"], owner["pr"], owner["head_sha"]) for owner in keeper._head_owners(
+        gh, _CI_HEAD, "priv")] == [("owner-task", 5, "9" * 40)]
+
+    store._write(store.record_path("owner-task"), {**record, "pr": 7, "head_sha": _CI_HEAD}, exclusive=False)
+    gh.runs[9001]["run_attempt"] = 2
+    assert keeper._emit_ci_result(gh, 7, _CI_HEAD, [_ci_gate(9001)]) == "written"
+    owned = _ci_events(ci_state)[-1]
+    assert (owned["ownership"], owned["trace_id"], owned["span_id"]) == ("single", _CI_TRACE["trace_id"],
+                                                                         _CI_TRACE["span_id"])

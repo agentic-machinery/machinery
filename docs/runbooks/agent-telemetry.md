@@ -50,8 +50,10 @@ How to read the answers:
   PR, failed), `exact_pass`, or `missing_coverage` (no exact CI evidence at that head: missing, ambiguous, stale or
   pending). Missing coverage is never a pass. `candidate_only_failures` counts merge-group failures that named no PR.
   `ci.result` events come from the merge-queue keeper (`lu_machinery/orchestration/merge_queue_keeper.py`, both
-  `--report` and `--apply`): one per completed CI Gate attempt of an open PR head, bound to the task its head
-  commit's `X-Agent` trailer names. A repository with no keeper running for it has no `ci.result`: `triggers`
+  `--report` and `--apply`): one per completed CI Gate run attempt of an open PR head, written only for the PR the
+  Actions run's own `pull_requests[]` names (a run naming several PRs is `ambiguous`, never `exact`). It joins the
+  task its head commit's `X-Agent` trailer names only when that task record itself names this PR and head;
+  otherwise ownership is `unknown`. A repository with no keeper running for it has no `ci.result`: `triggers`
   answers `not_found` for a PR with no events at all, and `missing_coverage` for a head known from a review round.
   Results a keeper wrote before it stopped stay readable for the retained window.
 - **tests**: `failing_tests` holds `file::[Class::]test_name` ids with `[...]` parameters stripped, from the
