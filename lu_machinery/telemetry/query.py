@@ -235,10 +235,8 @@ def _outcome(event: Mapping[str, Any]) -> str:
     conclusion = event.get("conclusion")
     if conclusion == "pending":
         return "pending"
-    if conclusion == "cancelled":
-        return "failed"
     if event.get("ci_binding") != "exact":
-        return "unknown"
+        return "unknown"  # an unbound cancellation stays visible in the timeline but is never a failure
     if conclusion == "success":
         return "ok"
     return "failed" if conclusion in _FAILED_CI else "unknown"
