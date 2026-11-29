@@ -394,11 +394,14 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
             "/api/comms/v1/metrics",
             "/api/git/pull-requests",
             "/api/fleet/seats",
-            "/api/fleet/deliveries",
-            "/api/fleet/messages",
             "/api/fleet/model-stats",
             "/api/fleet/acp/conversations",
             "/api/runtime/acp/conversations",
+        },
+        "comms.html": {
+            "/api/fleet/seats",
+            "/api/fleet/deliveries",
+            "/api/fleet/messages",
         },
         "pull-requests.html": {"/api/git/pull-requests"},
         "milestones.html": {"/api/milestones", "/api/fleet/model-stats/planning"},
@@ -654,7 +657,7 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
   assert.doesNotMatch(afterFailure, /queued 1/);
   assert.match(afterFailure, /#42/);
 
-  // Defect classes: request on page load or poll, stale selection, and body content interpreted as HTML.
+  // Defect classes: request on page load or poll, stale selection, and body content interpreted as HTML (comms.html).
   {
     const listeners = new Map();
     const pending = new Map();
@@ -662,17 +665,22 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
     const timers = [];
     const firstId = 'message_00000000000000000000000000000001';
     const secondId = 'message_00000000000000000000000000000002';
-    document.createElement = tag => ({
-      tag, children: [], dataset: {}, style: {}, textContent: '',
+    const makeFakeEl = tag => ({
+      tag, children: [], dataset: {}, style: {}, textContent: '', attributes: {},
       set innerHTML(_) { assert.fail('Message reader inserted HTML'); },
-      appendChild(child) { this.children.push(child); },
+      appendChild(child) { this.children.push(child); return child; },
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      removeAttribute(k) { delete this.attributes[k]; },
       addEventListener(type, listener) { this[type] = listener; },
     });
+    document.createElement = makeFakeEl;
     for (const id of ['message-body', 'message-thread']) {
       document.getElementById(id).replaceChildren = function (...nodes) { this.children = nodes; };
     }
+    document.getElementById('comms-workspace').classList = {toggle() {}};
     document.getElementById('message-reader').focus = () => {};
     document.addEventListener = (type, handler) => listeners.set(type, [...(listeners.get(type) || []), handler]);
+    const commsBody = extractScript('comms.html', '\nrunner.start();');
     const fetchPanel = globalThis.fetch;
     globalThis.fetch = (url, options) => {
       requests.push(url);
@@ -683,8 +691,8 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
     const originalInterval = globalThis.setInterval;
     globalThis.setInterval = callback => timers.push(callback);
     try {
-      document._fleetFiltersBound = false;
-      new Function('Machinery', fleetBody + '\nrunner.start();')(M);
+      document._commsBound = false;
+      new Function('Machinery', commsBody + '\nrunner.start();')(M);
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(pending.size, 0);
       assert.ok(requests.some(url => url.startsWith('/api/fleet/deliveries')));
@@ -694,9 +702,9 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
         target: {closest: selector => selector === 'button[data-open-message]' ? {dataset: {openMessage: id}} : null},
       }));
       const bodyUrl = id => `/api/fleet/messages/${id}/body`;
-      const threadUrl = id => `/api/fleet/messages/${id}/thread?offset=0`;
+      const threadUrl = id => `/api/fleet/messages/${id}/thread?limit=25&offset=0`;
       const resolve = (url, payload) => {
-        pending.get(url)({ok: true, json: async () => payload});
+        pending.get(url)({ok: true, status: 200, text: async () => JSON.stringify(payload)});
         pending.delete(url);
       };
       select(firstId);
@@ -704,32 +712,34 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
       assert.deepEqual([...pending.keys()], [
         bodyUrl(firstId), threadUrl(firstId), bodyUrl(secondId), threadUrl(secondId),
       ]);
-      assert.equal(document.getElementById('message-reader').hidden, false);
+      assert.equal(document.getElementById('message-thread-section').hidden, false);
       const literalBody = '<img src=x onerror="window.executed=true">';
       resolve(bodyUrl(secondId), {state: 'ok', message_id: secondId, body: literalBody});
       resolve(threadUrl(secondId), {
+        state: 'ok',
         messages: [{message_id: firstId, kind: 'message', created_at: '2026-11-26T11:00:01Z'}],
-        limit: 50,
-        next_offset: 50,
+        limit: 25,
+        offset: 0,
+        next_offset: 25,
       });
       await new Promise(resolve => setImmediate(resolve));
       resolve(bodyUrl(firstId), {state: 'ok', message_id: firstId, body: 'late body'});
-      resolve(threadUrl(firstId), {messages: [], limit: 50, next_offset: null});
+      resolve(threadUrl(firstId), {state: 'ok', messages: [], limit: 25, offset: 0, next_offset: null});
       await new Promise(resolve => setImmediate(resolve));
       const bodyNode = document.getElementById('message-body').children[1];
       assert.equal(bodyNode.tag, 'pre');
       assert.equal(bodyNode.textContent, literalBody);
-      assert.equal(document.getElementById('messages-status').textContent, 'Message loaded.');
+      assert.equal(document.getElementById('reader-status').textContent, 'Message loaded.');
       await timers[0]();
       assert.equal(pending.size, 0, 'A poll while the reader is open requests zero bodies and threads');
-      const [members, next] = document.getElementById('message-thread').children;
+      const [members, pager] = document.getElementById('message-thread').children;
       members.children[0].children[0].click();
       assert.deepEqual([...pending.keys()], [bodyUrl(firstId)], 'A thread member loads only its own body');
-      next.click();
-      const nextPage = `/api/fleet/messages/${secondId}/thread?offset=50`;
+      pager.children[0].click();
+      const nextPage = `/api/fleet/messages/${secondId}/thread?limit=25&offset=25`;
       assert.deepEqual([...pending.keys()], [bodyUrl(firstId), nextPage]);
       resolve(bodyUrl(firstId), {state: 'ok', message_id: firstId, body: 'first body'});
-      resolve(nextPage, {messages: [], limit: 50, next_offset: null});
+      resolve(nextPage, {state: 'ok', messages: [], limit: 25, offset: 25, next_offset: null});
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(document.getElementById('message-body').children[1].textContent, 'first body');
     } finally {
