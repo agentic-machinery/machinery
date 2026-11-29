@@ -1,4 +1,4 @@
-"""Short-transaction Postgres driver tracker."""
+"""Short-transaction Postgres driver tracker for Python 3.14 and newer."""
 
 from __future__ import annotations
 
@@ -11,16 +11,18 @@ import re
 import shlex
 import sys
 from datetime import UTC, datetime
-from importlib.resources import files
+from importlib.resources import files  # nosemgrep: python.lang.compatibility.python37-compatibility-importlib2
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
-import psycopg
 import yaml
-from psycopg.conninfo import conninfo_to_dict
-from psycopg.rows import DictRow, dict_row
-from psycopg.types.json import Jsonb
+
+from lu_machinery.common import json_depth
+
+if TYPE_CHECKING:
+    import psycopg
+    from psycopg.rows import DictRow
 
 KINDS = (
     "operator_order",
@@ -134,6 +136,10 @@ def connect() -> psycopg.Connection[DictRow]:
     dsn = os.environ.get("LU_DRIVER_STATE_DSN")
     if not dsn or not dsn.strip():
         raise ValueError("DRIVER_STATE_DSN_UNSET: set LU_DRIVER_STATE_DSN")
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict
+    from psycopg.rows import dict_row
+
     try:
         options = cast(str, conninfo_to_dict(dsn).get("options", ""))
         # Match PostgreSQL's pg_split_opts, not shell quote/comment semantics.
@@ -268,7 +274,7 @@ def settle_inflight(conn: psycopg.Connection[DictRow], lane: str | None, tasks_d
             task_id = ref["ref"]
             try:
                 validate_task_id(task_id)
-                record = json.loads((tasks_dir / f"{task_id}.json").read_text())
+                record = json_depth.loads((tasks_dir / f"{task_id}.json").read_text(encoding="utf-8"), max_depth=512)
             except OSError, ValueError, RecursionError:
                 break
             if (
@@ -664,6 +670,9 @@ def validate_journal(args: argparse.Namespace) -> None:
 
 
 def add_journal(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> int:
+    import psycopg
+    from psycopg.types.json import Jsonb
+
     # In READ COMMITTED, the lookup after a conflict sees the winning insert.
     conn.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
     try:
@@ -705,8 +714,10 @@ def add_journal(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> 
 
 
 def list_journal(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> dict:
+    from psycopg import IsolationLevel
+
     # Counts and page rows must describe the same snapshot, including empty pages.
-    conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+    conn.isolation_level = IsolationLevel.REPEATABLE_READ
     conn.read_only = True
     conditions = []
     params = []
@@ -891,8 +902,7 @@ def execute(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> tupl
         if verb == "render":
             return render(items, args.lane, all_items=full_view), 0
         return items if args.json else "\n".join(
-            f"{text(i['id'])} {text(i['alias'])} {text(i['lane'])} {i['kind']} {i['status']} "
-            f"{text(i['owner'])} | {text(i['statement'])}"
+            f"{text(i['id'])} {text(i['alias'])} {text(i['lane'])} {i['kind']} {i['status']} {text(i['owner'])} | {text(i['statement'])}"
             for i in items
         ), 0
     if verb == "check":
@@ -932,6 +942,13 @@ def execute(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> tupl
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    try:
+        import psycopg
+    except ModuleNotFoundError as exc:
+        if exc.name != "psycopg":
+            raise
+        print("driver-state: DRIVER_STATE_POSTGRES_EXTRA_REQUIRED: install lu-machinery[postgres]", file=sys.stderr)
+        return 2
     try:
         if args.verb == "journal":
             validate_journal(args)

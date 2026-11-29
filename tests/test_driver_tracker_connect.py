@@ -3,6 +3,7 @@
 import traceback
 from urllib.parse import quote
 
+import psycopg
 import pytest
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
@@ -24,7 +25,7 @@ def recorded_connect(monkeypatch):
         calls.append((dsn, kwargs))
         return connection
 
-    monkeypatch.setattr(ds.psycopg, "connect", record)
+    monkeypatch.setattr(psycopg, "connect", record)
     return calls, connection
 
 
