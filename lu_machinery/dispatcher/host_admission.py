@@ -748,8 +748,10 @@ def _held_turn_lease_note(stream: str, *, lease_digest: str | None = None, task_
 def _release_cleared_predecessor(stream: str, detail: str) -> bool:
     """Release the settled turn that holds ``stream`` when a fresh proof says nothing of it still blocks.
 
-    Matches only the lease digest in this conflict's detail, then runs the turn's own release proof.
-    A running turn, a child that still blocks, or any unreadable state stays held. One attempt. Never raises.
+    Matches only the lease digest in this conflict's detail, then runs the turn's own release proof
+    when that turn's settlement recorded a children_unsettled hold. A running turn, a child that
+    still blocks, lost evidence, a stranded supervisor, or any unreadable state stays held. One attempt.
+    Never raises.
     """
     match = _LEASE_DIGEST_RE.search(detail)
     if match is None:
@@ -764,6 +766,8 @@ def _release_cleared_predecessor(stream: str, detail: str) -> bool:
                 matched = candidate
                 break
         if not isinstance(matched, dict) or matched.get("status") in store.ACTIVE:
+            return False
+        if not worker._children_hold_may_rerelease(matched):
             return False
         return worker._release_stream(matched, evidence_lost=False) is True
     except Exception:

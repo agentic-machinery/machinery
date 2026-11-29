@@ -1051,12 +1051,14 @@ def test_settled_turn_releases_stream_claim_when_its_last_blocking_child_is_term
     parent.update(status="no_deliverable", launch_mode="scope", launch_unit="lu-worker-turn-parent",
                   provider_pgid=None, finished_at=store.now(),
                   error="orchestrator_orphaned_children: child state blocks completion (live=child-live)",
-                  no_deliverable_reason="orchestrator_orphaned_children: child state blocks completion (live=child-live)")
+                  no_deliverable_reason="orchestrator_orphaned_children: child state blocks completion (live=child-live)",
+                  orphaned_child_tasks=["child-live"])
     store.replace(parent)
     worker._release_stream(parent, evidence_lost=False)
     held = store.read("turn-parent")
     assert held["turn_lease_disposition"] == "held"
     assert held["turn_lease_disposition_reason"] == "children_unsettled: live=child-live"
+    assert held["orphaned_child_tasks"] == ["child-live"]
     assert monitor.client.stream(STREAM)["lease"]["state"] == "active"
     with pytest.raises(host_admission.Refused, match="orchestrator_stream_leased"):
         _reserve("turn-while-live")
@@ -1068,9 +1070,10 @@ def test_settled_turn_releases_stream_claim_when_its_last_blocking_child_is_term
         _reserve("turn-while-sibling")
     assert monitor.client.stream(STREAM)["lease"]["state"] == "active"
 
-    # The incident state: every blocking child is already terminal, and nobody re-ran the release.
-    # The next turn's admission releases the exact claim and starts.
+    # The incident state: every blocking child is already terminal, and the settlement snapshot
+    # still names the child that was live. The next turn's admission releases the exact claim.
     child("child-still", "done")
+    assert store.read("turn-parent")["orphaned_child_tasks"] == ["child-live"]
     successor = _reserve("turn-next", launch={"started": False})
     assert successor["task_id"] == "turn-next"
     assert store.read("turn-parent")["turn_lease_disposition"] == "released"
@@ -1088,7 +1091,8 @@ def test_settled_turn_releases_stream_claim_when_its_last_blocking_child_is_term
     later_rec.update(status="no_deliverable", launch_mode="scope", launch_unit="lu-worker-turn-later",
                      provider_pgid=None, finished_at=store.now(),
                      error="orchestrator_orphaned_children: child state blocks completion (live=child-later)",
-                     no_deliverable_reason="orchestrator_orphaned_children: child state blocks completion (live=child-later)")
+                     no_deliverable_reason="orchestrator_orphaned_children: child state blocks completion (live=child-later)",
+                     orphaned_child_tasks=["child-later"])
     store.replace(later_rec)
     worker._release_stream(later_rec, evidence_lost=False)
     assert monitor.client.stream(STREAM)["lease"]["state"] == "active"
@@ -1102,6 +1106,36 @@ def test_settled_turn_releases_stream_claim_when_its_last_blocking_child_is_term
     assert store.read("turn-later")["turn_lease_disposition"] == "released"
     assert store.read("turn-later")["turn_lease_disposition_reason"] == "settled"
     assert _reserve("turn-after", launch={"started": False})["task_id"] == "turn-after"
+    # The pre-launch aborts stay active records. The live-turn cap is 2, so they have to finish
+    # before another turn can be reserved.
+    for aborted_id in ("turn-next", "turn-after"):
+        aborted = store.read(aborted_id)
+        if aborted.get("status") in store.ACTIVE:
+            aborted.update(status="cancelled", finished_at=store.now())
+            store.replace(aborted)
+
+    # A settled turn that never recorded a children_unsettled hold keeps its claim. Lost evidence
+    # and a supervisor that died before release leave no such reason.
+    kept = _reserve("turn-kept", launch={"started": True})
+    kept_nonce = kept["run_nonce"]
+    _write(dict(schema_version=2, task_id="child-kept", agent="claude", mode="workspace-write", status="done",
+                run_nonce=uuid.uuid4().hex, parent_task_id="turn-kept", parent_run_nonce=kept_nonce,
+                parent_stream=STREAM, pid=_DEAD_PID, process_start="boot:1", launch_mode="scope",
+                launch_unit="lu-worker-child-kept", worktree_disposition="removed"))
+    kept_rec = store.read("turn-kept")
+    kept_rec.update(status="no_deliverable", launch_mode="scope", launch_unit="lu-worker-turn-kept",
+                    provider_pgid=None, finished_at=store.now(), orphaned_child_tasks=["child-kept"])
+    store.replace(kept_rec)
+    worker._release_parent_stream_if_settled(store.read("child-kept"))
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "active"
+    with pytest.raises(host_admission.Refused, match="orchestrator_stream_leased"):
+        _reserve("turn-after-kept")
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "active"
+    # A settlement snapshot is not current state. A fresh empty scan clears it; a malformed snapshot does not.
+    clear_scan = {"live": [], "unknown": [], "unreadable": []}
+    assert worker._turn_lease_child_block_reason({"orphaned_child_tasks": ["child-gone"]}, clear_scan) is None
+    assert worker._turn_lease_child_block_reason(
+        {"orphaned_child_tasks": "not-a-list"}, clear_scan) == "children_unsettled: malformed_child_state"
 
 
 # --- the turn's bounds --------------------------------------------------------------------------------------------

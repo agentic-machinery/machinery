@@ -1066,7 +1066,12 @@ def _turn_lease_child_block_reason(published: dict, scan: dict | None = None) ->
             names = list(raw)
         else:
             return [], True
-        return sorted(set(names + extra)), False
+        # Stored names are the settlement snapshot. A later proof uses the fresh scan only;
+        # a child that is terminal now must not keep blocking because it was live then.
+        # A malformed snapshot still refuses, with or without a scan.
+        if scan is not None:
+            return sorted(set(extra)), False
+        return sorted(set(names)), False
 
     live, bad_live = _collect("orphaned_child_tasks", scan["live"] if scan else [])
     unknown, bad_unknown = _collect("unknown_child_tasks", scan["unknown"] if scan else [])
@@ -1148,9 +1153,8 @@ def _release_stream(record: dict, *, evidence_lost: bool) -> bool:
                         else f"task_services_present: {', '.join(services)}")
         elif (alive := _provider_alive(published)) is not False:
             withheld = "provider_processes_alive" if alive is True else "provider_liveness_unknown"
-        elif (child_reason := _turn_lease_child_block_reason(published)) is not None:
-            withheld = child_reason
         else:
+            # Always the fresh scan. The stored child lists are not current state.
             child_scan = _scan_turn_children(published)
             withheld = _turn_lease_child_block_reason(published, child_scan)
     except Exception as exc:  # any unreadable state is not proof, and never ends this settlement
@@ -1176,12 +1180,29 @@ def _release_stream(record: dict, *, evidence_lost: bool) -> bool:
     return True
 
 
+def _children_hold_may_rerelease(record: dict) -> bool:
+    """True only when this turn's own settlement withheld the claim because children were unsettled.
+
+    That settlement already passed the evidence-lost gate and the rest of the proof, and it recorded
+    the reason. A missing disposition (lost evidence, or a supervisor that died before release) and
+    any other hold reason stay with their existing paths. Never raises.
+    """
+    try:
+        if record.get("turn_lease_disposition") != "held":
+            return False
+        reason = record.get("turn_lease_disposition_reason")
+        return isinstance(reason, str) and reason.startswith("children_unsettled:")
+    except Exception:
+        return False
+
+
 def _release_parent_stream_if_settled(child: dict) -> None:
     """Release a settled parent turn's stream claim once this child is terminal and nothing else blocks.
 
     The parent's own settlement keeps the claim while any child is live, unknown or unreadable
-    (PR #1310) and does not run again. Fail closed: a running parent, a sibling that still blocks,
-    a missing lease, or any unreadable state leaves the claim held. Never raises.
+    (PR #1310) and does not run again. Only a recorded ``children_unsettled`` hold is re-proved.
+    Fail closed: a running parent, a sibling that still blocks, a missing lease, lost evidence,
+    or any unreadable state leaves the claim held. Never raises.
     """
     try:
         if not isinstance(child, dict) or not _finished(child):
@@ -1203,6 +1224,8 @@ def _release_parent_stream_if_settled(child: dict) -> None:
         if not isinstance(parent.get(host_admission.TURN_LEASE_KEY), dict):
             return
         if parent.get("turn_lease_disposition") == "released":
+            return
+        if not _children_hold_may_rerelease(parent):
             return
         _release_stream(parent, evidence_lost=False)
     except Exception as exc:  # a parent release never fails the child's own settlement
