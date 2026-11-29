@@ -1,0 +1,1309 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Comms — Machinery</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/machinery.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to main content</a>
+<header>
+  <div class="header-top">
+    <div class="title">
+      <h1>Comms</h1>
+      <p class="purpose">Filtered Fleet Comms deliveries, dead letters, and on-demand message and thread reading.</p>
+    </div>
+    <div class="header-utils">
+      <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
+      <button type="button" class="theme-toggle" id="theme-toggle">Theme: Auto</button>
+      <div class="refresh">
+        <span class="muted" id="last-refresh">Loading…</span>
+        <button type="button" class="retry" id="refresh-retry" hidden aria-label="Retry refresh">Retry</button>
+      </div>
+    </div>
+  </div>
+  <div class="header-nav">
+    <nav class="pages" id="machinery-nav" aria-label="Pages">__MACHINERY_NAV__</nav>
+    <div class="chips" id="chips"></div>
+  </div>
+</header>
+<main id="main" tabindex="-1">
+  <div class="comms-workspace" id="comms-workspace">
+    <section class="comms-list-pane" id="deliveries" aria-labelledby="deliveries-heading">
+      <h2 id="deliveries-heading" tabindex="-1">Deliveries <span class="age" id="deliveries-age">Loading…</span></h2>
+      <div class="comms-attention">
+        <a id="dead-letter-shortcut" class="comms-attention-link" href="/comms?state=dead_lettered">Delivery needs attention · Dead-lettered</a>
+      </div>
+      <form id="delivery-filters" class="filters comms-filters" method="get" action="/comms">
+        <label>To agent
+          <select id="filter-seat" name="seat" autocomplete="off">
+            <option value="">All agents</option>
+          </select>
+        </label>
+        <label>Delivery state
+          <select id="filter-state" name="state" autocomplete="off">
+            <option value="">Any state</option>
+            <option value="queued">Queued</option>
+            <option value="running">In progress</option>
+            <option value="acknowledged">Delivered · acknowledged</option>
+            <option value="dead_lettered">Dead-lettered</option>
+            <option value="failed">Failed</option>
+            <option value="expired">Expired</option>
+          </select>
+        </label>
+        <label>When
+          <select id="filter-since" name="since" autocomplete="off">
+            <option value="24h">Last 24 hours</option>
+            <option value="7d" selected>Last 7 days</option>
+            <option value="all">All time</option>
+          </select>
+        </label>
+        <button type="button" class="retry comms-action-btn" data-clear-filters>Clear filters</button>
+      </form>
+      <p id="deliveries-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+      <div id="deliveries-content">Loading…</div>
+    </section>
+    <section class="comms-reader-pane" id="message-reader" aria-label="Message reader" tabindex="-1">
+      <button type="button" class="comms-back" id="reader-back" aria-label="Back to messages">← Back to messages</button>
+      <p class="muted" id="reader-redaction-notice">Loopback-only message reader. Redaction is best-effort for secrets and paths only (hostnames and IP addresses are not redacted).</p>
+      <p id="reader-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+      <div id="message-body"><p class="muted">Choose a message</p></div>
+      <div id="message-thread-section" hidden>
+        <h3>In this thread</h3>
+        <div id="message-thread"></div>
+      </div>
+    </section>
+  </div>
+</main>
+<script src="/machinery.js"></script>
+<script>
+"use strict";
+const {escapeHtml, fetchJson, toDate, span, chip, createPanelRunner} = Machinery;
+
+const SEATS_URL = "/api/fleet/seats";
+const DELIVERIES_URL = "/api/fleet/deliveries";
+const MESSAGE_URL = "/api/fleet/messages";
+const DEFAULT_LIMIT = 25;
+const BODY_COLLAPSE_CHARS = 1200;
+const BODY_COLLAPSE_LINES = 16;
+
+const KIND_LABELS = {
+  message: "Message",
+  request: "Request",
+  system: "System message",
+  "supervisory-request": "Request needs attention",
+  "delivery-error": "Delivery alert",
+  discussion: "Discussion",
+  "discussion-root": "Discussion started",
+  "discussion-result": "Discussion result",
+  ownership_requeue: "Returned to queue",
+  other: "Other message",
+};
+
+const STATE_LABELS = {
+  queued: "Queued",
+  running: "In progress",
+  acknowledged: "Delivered · acknowledged",
+  dead_lettered: "Dead-lettered",
+  failed: "Failed",
+  expired: "Expired",
+  other: "Unknown delivery state",
+};
+
+const STATE_TONES = {
+  queued: "warn",
+  running: "info",
+  acknowledged: "ok",
+  dead_lettered: "bad",
+  failed: "bad",
+  expired: "warn",
+  other: "muted",
+};
+
+const AVAILABILITY_REASONS = {
+  db_unavailable: "Message store is unavailable.",
+  db_missing: "Message store does not exist on this host.",
+  plane_root_unavailable: "Fleet Comms store root is unavailable.",
+  authority_unsupported_component: "Message store backend is not supported by this reader.",
+  roster_unavailable: "Agent roster is unavailable.",
+};
+
+const FILTER_DETAIL_REASONS = {
+  unknown_seat: "Unknown agent filter.",
+  unknown_state: "Unknown delivery state filter.",
+  unknown_since: "Unknown time range filter.",
+};
+
+const LANDMARK_HASHES = new Set(["", "main", "deliveries", "message-reader", "messages"]);
+
+function kindLabel(kind) {
+  return typeof kind === "string" && Object.hasOwn(KIND_LABELS, kind) ? KIND_LABELS[kind] : KIND_LABELS.other;
+}
+
+function stateLabel(state) {
+  return typeof state === "string" && Object.hasOwn(STATE_LABELS, state) ? STATE_LABELS[state] : STATE_LABELS.other;
+}
+
+function stateTone(state) {
+  return typeof state === "string" && Object.hasOwn(STATE_TONES, state) ? STATE_TONES[state] : STATE_TONES.other;
+}
+
+function formatUtc(value) {
+  const moment = toDate(value);
+  return moment ? moment.toISOString().slice(0, 16).replace("T", " ") + " UTC" : "Unknown time";
+}
+
+function pageQuery() {
+  try {
+    const search = typeof location === "object" && location && typeof location.search === "string" ? location.search : "";
+    return new URLSearchParams(search);
+  } catch {
+    return new URLSearchParams();
+  }
+}
+
+function currentPath() {
+  return typeof location === "object" && location && typeof location.pathname === "string" && location.pathname
+    ? location.pathname : "/comms";
+}
+
+function deliveryQuery(page = pageQuery()) {
+  const query = new URLSearchParams();
+  for (const key of ["seat", "state", "since", "offset"]) {
+    const value = page.get(key);
+    if (value) query.set(key, value);
+  }
+  const rawLimit = page.get("limit");
+  const parsedLimit = rawLimit && /^\d+$/.test(rawLimit) ? Number(rawLimit) : null;
+  const limit = parsedLimit && parsedLimit >= 1 && parsedLimit <= 100 ? parsedLimit : DEFAULT_LIMIT;
+  query.set("limit", String(limit));
+  return query;
+}
+
+function deliveryUrl(page = pageQuery()) {
+  return `${DELIVERIES_URL}?${deliveryQuery(page).toString()}`;
+}
+
+function expectedFilters(page = pageQuery()) {
+  const seat = page.get("seat") || null;
+  const state = page.get("state") || null;
+  const since = page.get("since") || (state === "queued" ? "all" : "7d");
+  return {seat, state, since};
+}
+
+function payloadMatchesCurrentQuery(payload, fetchedUrl) {
+  if (typeof fetchedUrl === "string" && fetchedUrl !== deliveryUrl()) return false;
+  const filters = payload && payload.filters;
+  if (!filters || typeof filters !== "object") return true;
+  const expected = expectedFilters();
+  const seat = typeof filters.seat === "string" && filters.seat ? filters.seat : null;
+  const state = typeof filters.state === "string" && filters.state ? filters.state : null;
+  const since = typeof filters.since === "string" && filters.since ? filters.since : null;
+  return seat === expected.seat && state === expected.state && (since === null || since === expected.since);
+}
+
+function rawFragment() {
+  if (typeof location !== "object" || !location || typeof location.hash !== "string") return "";
+  return location.hash.startsWith("#") ? location.hash.slice(1) : location.hash;
+}
+
+function readFragmentMessageId() {
+  const raw = rawFragment();
+  if (!raw || LANDMARK_HASHES.has(raw)) return null;
+  try {
+    const decoded = decodeURIComponent(raw);
+    return decoded && !LANDMARK_HASHES.has(decoded) ? decoded : null;
+  } catch {
+    return raw;
+  }
+}
+
+function rosterReady(payload) {
+  return Boolean(payload)
+    && payload.driver_roster === "available"
+    && payload.external_roster === "available"
+    && Array.isArray(payload.seats);
+}
+
+function asText(value) {
+  if (value === null || value === undefined) return null;
+  return typeof value === "string" ? value : undefined;
+}
+
+function asNumber(value) {
+  if (value === null || value === undefined) return null;
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function domEl(tag, className = "", textValue = null) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (textValue !== null && textValue !== undefined) node.textContent = String(textValue);
+  return node;
+}
+
+function setNodeChildren(container, nodes) {
+  if (!container) return;
+  if (typeof container.replaceChildren === "function") {
+    container.replaceChildren(...nodes);
+    return;
+  }
+  while (container.firstChild) container.removeChild(container.firstChild);
+  for (const node of nodes) container.appendChild(node);
+}
+
+function announceRegion(id, sentence) {
+  const region = typeof document === "object" && document && typeof document.getElementById === "function"
+    ? document.getElementById(id) : null;
+  if (region) region.textContent = sentence;
+}
+
+const failedNotice = new Set();
+
+function rememberStatus(panelId, sentence) {
+  if (typeof queueMicrotask !== "function") {
+    announceRegion(`${panelId}-status`, sentence);
+    return;
+  }
+  queueMicrotask(() => {
+    announceRegion(`${panelId}-status`, sentence);
+  });
+}
+
+function unavailableDeliveries(reasonText, {showClear = false} = {}) {
+  failedNotice.add("deliveries");
+  rememberStatus("deliveries", reasonText);
+  const clearBtn = showClear
+    ? ' <button type="button" class="retry comms-action-btn" data-clear-filters>Clear filters</button>' : "";
+  return `<p class="error">${escapeHtml(reasonText)}</p>`
+    + `<p><button type="button" class="retry comms-action-btn" data-retry-panel="deliveries" aria-label="Retry deliveries">Retry deliveries</button>${clearBtn}</p>`;
+}
+
+function recoverNotice(panelId, label) {
+  if (!failedNotice.delete(panelId)) return;
+  rememberStatus(panelId, `${label} loaded.`);
+}
+
+function selectable(id) {
+  const select = typeof document === "object" && document && document.getElementById ? document.getElementById(id) : null;
+  return select && typeof select.add === "function" ? select : null;
+}
+
+let applyingFilters = false;
+let lastKnownSeats = null;
+let loadedDeliveries = [];
+let deliveryByKey = new Map();
+let activeDeliveriesUrl = null;
+let activeDeliveriesController = null;
+let deliveriesReloadPending = false;
+let deliveriesReloadScheduled = false;
+let lastLoadedSearch = typeof location === "object" && location && typeof location.search === "string" ? location.search : "";
+
+function setChoice(id, value) {
+  const select = selectable(id);
+  if (!select) return;
+  const next = typeof value === "string" ? value : "";
+  if (next && ![...select.options].some(option => option.value === next)) {
+    const option = document.createElement("option");
+    option.value = next;
+    option.textContent = next;
+    select.append(option);
+  }
+  applyingFilters = true;
+  try { select.value = next; }
+  finally { applyingFilters = false; }
+}
+
+function fillSeatOptions(payload = lastKnownSeats) {
+  if (payload) lastKnownSeats = payload;
+  const select = selectable("filter-seat");
+  if (!select) return;
+  const current = pageQuery().get("seat") || "";
+  const ids = [];
+  if (rosterReady(payload)) {
+    for (const row of payload.seats) {
+      if (row && typeof row.seat === "string" && row.seat && !ids.includes(row.seat)) ids.push(row.seat);
+    }
+  }
+  if (current && !ids.includes(current)) ids.push(current);
+  select.replaceChildren();
+  const all = document.createElement("option");
+  all.value = "";
+  all.textContent = "All agents";
+  select.append(all);
+  for (const id of ids) {
+    const option = document.createElement("option");
+    option.value = id;
+    option.textContent = id;
+    select.append(option);
+  }
+  applyingFilters = true;
+  try { select.value = current; }
+  finally { applyingFilters = false; }
+}
+
+function syncDeadLetterShortcut(activeState) {
+  const link = typeof document === "object" && document && document.getElementById
+    ? document.getElementById("dead-letter-shortcut") : null;
+  if (!link || typeof link.setAttribute !== "function") return;
+  if (activeState === "dead_lettered") link.setAttribute("aria-current", "true");
+  else if (typeof link.removeAttribute === "function") link.removeAttribute("aria-current");
+}
+
+function syncFilterFormFromUrl() {
+  const params = pageQuery();
+  const state = params.get("state") || "";
+  const since = params.get("since") || (state === "queued" ? "all" : "7d");
+  fillSeatOptions();
+  setChoice("filter-state", state);
+  setChoice("filter-since", since);
+  setChoice("filter-seat", params.get("seat") || "");
+  syncDeadLetterShortcut(state);
+}
+
+function syncAppliedFilters(payload) {
+  const filters = payload && payload.filters;
+  if (!filters || typeof filters !== "object") return;
+  const state = typeof filters.state === "string" ? filters.state : "";
+  const since = typeof filters.since === "string" && filters.since ? filters.since : (state === "queued" ? "all" : "7d");
+  setChoice("filter-state", state);
+  setChoice("filter-since", since);
+  setChoice("filter-seat", typeof filters.seat === "string" ? filters.seat : "");
+  syncDeadLetterShortcut(state);
+}
+
+function pageHref(offset) {
+  const params = new URLSearchParams();
+  const page = pageQuery();
+  for (const key of ["seat", "state", "since", "limit"]) {
+    const value = page.get(key);
+    if (value) params.set(key, value);
+  }
+  if (offset > 0) params.set("offset", String(offset));
+  const queryText = params.toString();
+  return queryText ? `${currentPath()}?${queryText}` : currentPath();
+}
+
+function hasActiveFilters() {
+  const page = pageQuery();
+  return Boolean(page.get("seat") || page.get("state") || page.get("since") || page.get("offset"));
+}
+
+function renderDeliveryDetails(row) {
+  const entries = [];
+  entries.push(["Message ID", row.message_id || "Unavailable"]);
+  entries.push(["Attempts", row.attempt_count === null ? "—" : String(row.attempt_count)]);
+  entries.push(["Completed", row.completed_at ? formatUtc(row.completed_at) : "—"]);
+  const waitedText = row.waited_s === null ? "—" : row.waited_s < 0 ? "?" : span(row.waited_s);
+  entries.push(["Waited", waitedText]);
+  const pairs = entries.map(([label, val]) => `<dt>${escapeHtml(label)}</dt><dd>${escapeHtml(val)}</dd>`).join("");
+  return `<details class="comms-row-details"><summary>Delivery details</summary><dl class="comms-detail-grid">${pairs}</dl></details>`;
+}
+
+let selectedMessageId = null;
+let selectedDeliveryKey = null;
+let selectedDelivery = null;
+let selectedThreadEntry = null;
+let activeThreadAnchorId = null;
+let activeThreadOffset = 0;
+let activeThreadRows = [];
+let messageBodyRequest = 0;
+let messageThreadRequest = 0;
+let activeBodyController = null;
+let activeThreadController = null;
+let returnListState = {scrollY: 0, deliveryKey: null, messageId: null};
+
+function updateSelectedRowHighlight() {
+  if (typeof document !== "object" || !document || typeof document.querySelectorAll !== "function") return;
+  const items = document.querySelectorAll(".comms-delivery-item");
+  for (const item of items) {
+    const key = item.dataset ? item.dataset.deliveryKey : null;
+    const isMatch = Boolean(selectedDeliveryKey && key === selectedDeliveryKey);
+    if (item.classList && typeof item.classList.toggle === "function") item.classList.toggle("is-selected", isMatch);
+    const btn = typeof item.querySelector === "function" ? item.querySelector("button[data-open-message]") : null;
+    if (btn && typeof btn.setAttribute === "function") {
+      if (isMatch) btn.setAttribute("aria-current", "true");
+      else if (typeof btn.removeAttribute === "function") btn.removeAttribute("aria-current");
+    }
+  }
+}
+
+function renderDeliveries(payload, readings = null) {
+  const fetchedUrl = Array.isArray(readings) && readings[0] && typeof readings[0].url === "string" ? readings[0].url : null;
+  if ((payload && payload._superseded) || !payloadMatchesCurrentQuery(payload, fetchedUrl)) {
+    deliveriesReloadPending = true;
+    return '<p class="muted">Loading deliveries…</p>';
+  }
+  syncAppliedFilters(payload);
+  loadedDeliveries = [];
+  deliveryByKey = new Map();
+
+  if (!payload || typeof payload !== "object") {
+    return unavailableDeliveries("Deliveries unavailable.");
+  }
+  if (typeof payload.availability === "string" && payload.availability !== "available") {
+    const reason = Object.hasOwn(AVAILABILITY_REASONS, payload.availability)
+      ? AVAILABILITY_REASONS[payload.availability]
+      : `Deliveries unavailable (${payload.availability.replaceAll("_", " ")}).`;
+    return unavailableDeliveries(reason);
+  }
+  if (payload.driver_roster !== "available" || payload.external_roster !== "available") {
+    return unavailableDeliveries("Agent roster is unavailable.");
+  }
+  if (payload.availability !== "available") {
+    return unavailableDeliveries("Deliveries unavailable.");
+  }
+  const rows = payload.deliveries;
+  if (!Array.isArray(rows) || typeof payload.total !== "number" || !Number.isInteger(payload.total) || payload.total < 0) {
+    return unavailableDeliveries("Deliveries response could not be read.");
+  }
+  if (payload.total === 0) {
+    if (rows.length !== 0) return unavailableDeliveries("Deliveries response could not be read.");
+    recoverNotice("deliveries", "Deliveries");
+    const clearBtn = hasActiveFilters()
+      ? ' <button type="button" class="retry comms-action-btn" data-clear-filters>Clear filters</button>' : "";
+    return `<p class="muted">No deliveries in this time range.</p>${clearBtn ? `<p>${clearBtn}</p>` : ""}`;
+  }
+
+  const parsed = [];
+  const keyCounts = new Map();
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
+      return unavailableDeliveries("Deliveries response could not be read.");
+    }
+    const sender = asText(row.sender);
+    const recipient = asText(row.recipient);
+    const kind = asText(row.kind);
+    const state = asText(row.state);
+    const attemptCount = asNumber(row.attempt_count);
+    const waitedS = asNumber(row.waited_s);
+    const createdAt = asText(row.created_at);
+    const completedAt = asText(row.completed_at);
+    let messageId = null;
+    if (row.message_id !== null && row.message_id !== undefined) {
+      if (typeof row.message_id !== "string") return unavailableDeliveries("Deliveries response could not be read.");
+      messageId = row.message_id.trim() || null;
+    }
+    if (typeof sender !== "string" || typeof recipient !== "string" || typeof kind !== "string" || typeof state !== "string"
+      || [attemptCount, waitedS, createdAt, completedAt].includes(undefined)) {
+      return unavailableDeliveries("Deliveries response could not be read.");
+    }
+    const baseKey = `${messageId || "none"}|${recipient}|${createdAt || ""}`;
+    const occ = keyCounts.get(baseKey) || 0;
+    keyCounts.set(baseKey, occ + 1);
+    const key = `${baseKey}|${occ}`;
+    const item = {
+      key,
+      message_id: messageId,
+      sender,
+      recipient,
+      kind,
+      state,
+      attempt_count: attemptCount,
+      created_at: createdAt,
+      completed_at: completedAt,
+      waited_s: waitedS,
+    };
+    parsed.push(item);
+    deliveryByKey.set(key, item);
+  }
+  loadedDeliveries = parsed;
+
+  const offset = Number.isInteger(payload.offset) && payload.offset >= 0 ? payload.offset : 0;
+  const limit = Number.isInteger(payload.limit) && payload.limit > 0 ? payload.limit : DEFAULT_LIMIT;
+  const end = offset + parsed.length;
+  const prevHref = offset > 0 ? pageHref(Math.max(0, offset - limit)) : "";
+  const nextHref = Number.isInteger(payload.next_offset) && payload.next_offset > offset ? pageHref(payload.next_offset) : "";
+
+  const pagerItems = [
+    parsed.length && end <= payload.total ? `<span>${offset + 1}–${end} of ${payload.total}</span>` : "",
+    prevHref ? `<a class="comms-pager-link" data-page-link href="${escapeHtml(prevHref)}">Previous</a>` : "",
+    nextHref ? `<a class="comms-pager-link" data-page-link href="${escapeHtml(nextHref)}">Next</a>` : "",
+  ].filter(Boolean);
+  const pager = pagerItems.length ? `<nav class="pager" aria-label="Deliveries pages">${pagerItems.join(" ")}</nav>` : "";
+
+  recoverNotice("deliveries", "Deliveries");
+  if (!parsed.length) return `<p class="muted">No deliveries on this page.</p>${pager}`;
+
+  const itemsHtml = parsed.map(row => {
+    const isSelected = Boolean(selectedDeliveryKey && row.key === selectedDeliveryKey);
+    const kLabel = kindLabel(row.kind);
+    const sLabel = stateLabel(row.state);
+    const sTone = stateTone(row.state);
+    const whenUtc = formatUtc(row.created_at);
+    const headerHtml = `<span class="comms-row-top">`
+      + `<span class="comms-row-kind">${escapeHtml(kLabel)}</span>`
+      + `<span class="journal-tag ${escapeHtml(sTone)}">${escapeHtml(sLabel)}</span>`
+      + `</span>`
+      + `<span class="comms-row-route">${escapeHtml(row.sender)} → ${escapeHtml(row.recipient)}</span>`
+      + `<span class="comms-row-sub">`
+      + `<time datetime="${escapeHtml(row.created_at || "")}">${escapeHtml(whenUtc)}</time>`
+      + `<span class="comms-row-id">${escapeHtml(row.message_id || "Message ID unavailable")}</span>`
+      + `</span>`;
+    const mainEl = row.message_id
+      ? `<button type="button" class="comms-row-btn" aria-controls="message-reader"${isSelected ? ' aria-current="true"' : ""} data-open-message="${escapeHtml(row.message_id)}" data-delivery-key="${escapeHtml(row.key)}">${headerHtml}</button>`
+      : `<div class="comms-row-static">${headerHtml}</div>`;
+    return `<li class="comms-delivery-item${isSelected ? " is-selected" : ""}" data-delivery-key="${escapeHtml(row.key)}">${mainEl}${renderDeliveryDetails(row)}</li>`;
+  }).join("");
+
+  return `<ul class="comms-delivery-list">${itemsHtml}</ul>${pager}`;
+}
+
+function renderDeliveriesError(error) {
+  if ((error && error.superseded) || (error && typeof error.url === "string" && error.url !== deliveryUrl())) {
+    deliveriesReloadPending = true;
+    return '<p class="muted">Loading deliveries…</p>';
+  }
+  const status = error && typeof error.status === "number" ? error.status : null;
+  const detail = error && typeof error.detail === "string" ? error.detail : null;
+  if (status === 422 && detail && Object.hasOwn(FILTER_DETAIL_REASONS, detail)) {
+    return unavailableDeliveries(`Invalid filter: ${FILTER_DETAIL_REASONS[detail]}`, {showClear: true});
+  }
+  if (status === 422) {
+    return unavailableDeliveries("Invalid delivery filter.", {showClear: true});
+  }
+  if (status !== null && status >= 500) {
+    return unavailableDeliveries(`Deliveries unavailable (HTTP ${status}).`);
+  }
+  const msg = String(error && error.message ? error.message : error || "");
+  if (/abort|timeout|timed out/i.test(msg)) {
+    return unavailableDeliveries("Deliveries timed out before answering.");
+  }
+  if (/JSON/i.test(msg)) {
+    return unavailableDeliveries("Deliveries returned unreadable data.");
+  }
+  return unavailableDeliveries("Deliveries could not load.");
+}
+
+async function commsFetchJson(url) {
+  if (!url.startsWith(DELIVERIES_URL)) return fetchJson(url);
+  activeDeliveriesUrl = url;
+  if (url === deliveryUrl()) deliveriesReloadPending = false;
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  activeDeliveriesController = controller;
+  let timedOut = false;
+  const timer = controller ? setTimeout(() => { timedOut = true; controller.abort(); }, Machinery.API_TIMEOUT_MS) : null;
+  try {
+    const opts = {headers: {Accept: "application/json"}};
+    if (controller) opts.signal = controller.signal;
+    const response = await fetch(url, opts);
+    if (url !== deliveryUrl()) {
+      return {data: {_superseded: true}, ageHeader: null, boundHeader: null, state: null, snapshot: false, receivedAt: Date.now(), url};
+    }
+    if (!response.ok) {
+      let detail = null;
+      try {
+        const parsed = JSON.parse(await response.text());
+        if (parsed && typeof parsed === "object" && typeof parsed.detail === "string") detail = parsed.detail;
+      } catch {
+        detail = null;
+      }
+      if (url !== deliveryUrl()) {
+        return {data: {_superseded: true}, ageHeader: null, boundHeader: null, state: null, snapshot: false, receivedAt: Date.now(), url};
+      }
+      const err = new Error(`${url}: HTTP ${response.status}`);
+      err.status = response.status;
+      err.detail = detail;
+      err.url = url;
+      throw err;
+    }
+    const receivedAt = Date.now();
+    const receivedMono = Machinery.snapshotClockStamp();
+    let data;
+    try { data = JSON.parse(await response.text()); } catch { throw new Error(`${url}: Invalid JSON`); }
+    if (url !== deliveryUrl()) {
+      return {data: {_superseded: true}, ageHeader: null, boundHeader: null, state: null, snapshot: false, receivedAt: Date.now(), url};
+    }
+    if (data === null || typeof data !== "object" || Array.isArray(data)) throw new Error(`${url}: Invalid JSON shape`);
+    const headers = response.headers && typeof response.headers.get === "function" ? response.headers : null;
+    const state = headers ? headers.get("X-Snapshot-State") : null;
+    return {
+      data,
+      ageHeader: headers ? headers.get("X-Snapshot-Age-S") : null,
+      boundHeader: headers ? headers.get("X-Snapshot-Stale-After-S") : null,
+      state,
+      snapshot: true,
+      receivedAt,
+      ...(receivedMono === null ? {} : {receivedMono}),
+      url,
+    };
+  } catch (error) {
+    if (!timedOut && error && error.name === "AbortError" && ((controller && controller._commsSuperseded) || url !== deliveryUrl())) {
+      return {data: {_superseded: true}, ageHeader: null, boundHeader: null, state: null, snapshot: false, receivedAt: Date.now(), url};
+    }
+    if (error && typeof error === "object" && !error.url) error.url = url;
+    throw error;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (activeDeliveriesController === controller) activeDeliveriesController = null;
+  }
+}
+
+function renderChips(latest) {
+  const out = [];
+  const data = latest.deliveries;
+  if (data && data.availability === "available" && typeof data.total === "number" && Number.isInteger(data.total)) {
+    const state = data.filters && typeof data.filters.state === "string" && data.filters.state ? stateLabel(data.filters.state).toLowerCase() : "matching";
+    out.push(chip("#deliveries", data.total, `${state} deliveries`));
+  }
+  return out.join("");
+}
+
+// ---- Message body and thread reader (DOM textContent only, never innerHTML) ----
+
+function classifyReaderError(status, payload) {
+  if (status === 403) return {text: "Message access restricted", retryable: false};
+  if (status === 400 && payload?.state === "invalid_message_id") return {text: "Invalid message link", retryable: false};
+  if (status === 400) return {text: "Invalid message link", retryable: false};
+  if (status === 404 || payload?.state === "not_found") return {text: "Message unavailable", retryable: false};
+  if (status === 410 || payload?.state === "expired") return {text: "Message expired", retryable: false};
+  if (status === 413 || payload?.state === "oversized") return {text: "Message too large to display", retryable: false};
+  if (status === 422 && payload?.state === "withheld") return {text: "Message withheld", retryable: false};
+  if (status === 422 && payload?.state === "missing_or_corrupt") return {text: "Message missing or damaged", retryable: false};
+  if (status === 503 || payload?.state === "backend_unavailable") {
+    if (payload?.reason === "concurrency_limit_exceeded") return {text: "Reader busy", retryable: true};
+    return {text: "Reader offline", retryable: true};
+  }
+  return {text: "Reader offline", retryable: true};
+}
+
+function resolveAttribution(messageId, exactDelivery) {
+  if (exactDelivery && exactDelivery.message_id === messageId
+    && typeof exactDelivery.sender === "string" && typeof exactDelivery.recipient === "string") {
+    return {
+      status: "exact",
+      text: `${exactDelivery.sender} → ${exactDelivery.recipient}`,
+      delivery: exactDelivery,
+    };
+  }
+  const matches = loadedDeliveries.filter(item => item.message_id === messageId);
+  if (matches.length === 1) {
+    return {
+      status: "exact",
+      text: `${matches[0].sender} → ${matches[0].recipient}`,
+      delivery: matches[0],
+    };
+  }
+  if (matches.length > 1) {
+    return {
+      status: "ambiguous",
+      text: "Attribution ambiguous (multiple deliveries for this message)",
+      delivery: null,
+    };
+  }
+  return {
+    status: "missing",
+    text: "Attribution unavailable (not in current delivery list)",
+    delivery: null,
+  };
+}
+
+function collapseBodyText(body) {
+  const lines = body.split(/\r\n|\r|\n/);
+  const codePoints = Array.from(body);
+  const exceedsLines = lines.length > BODY_COLLAPSE_LINES;
+  const exceedsChars = codePoints.length > BODY_COLLAPSE_CHARS;
+  if (!exceedsLines && !exceedsChars) {
+    return {collapsed: false, preview: body};
+  }
+  let preview = exceedsLines ? lines.slice(0, BODY_COLLAPSE_LINES).join("\n") : body;
+  const previewPoints = Array.from(preview);
+  if (previewPoints.length > BODY_COLLAPSE_CHARS) {
+    preview = previewPoints.slice(0, BODY_COLLAPSE_CHARS).join("");
+  }
+  return {collapsed: true, preview};
+}
+
+function buildReaderHeader(messageId, exactDelivery, threadRow) {
+  const attribution = resolveAttribution(messageId, exactDelivery);
+  const metaDelivery = attribution.delivery;
+  const head = domEl("div", "comms-reader-head");
+
+  const kindValue = metaDelivery?.kind ?? threadRow?.kind ?? null;
+  const title = domEl("h2", "comms-reader-title", kindValue ? kindLabel(kindValue) : "Message");
+  head.appendChild(title);
+
+  const routeClass = attribution.status === "exact" ? "comms-reader-meta" : "comms-reader-meta warn";
+  head.appendChild(domEl("p", routeClass, attribution.text));
+
+  const subMeta = domEl("div", "comms-reader-meta");
+  const createdValue = metaDelivery?.created_at ?? threadRow?.created_at ?? null;
+  if (createdValue) {
+    const timeEl = domEl("time", "", formatUtc(createdValue));
+    timeEl.setAttribute("datetime", createdValue);
+    subMeta.appendChild(timeEl);
+  } else {
+    subMeta.appendChild(domEl("span", "muted", "Unknown time"));
+  }
+  if (metaDelivery && metaDelivery.state) {
+    subMeta.appendChild(domEl("span", `journal-tag ${stateTone(metaDelivery.state)}`, stateLabel(metaDelivery.state)));
+  }
+  head.appendChild(subMeta);
+
+  const details = domEl("details", "comms-row-details");
+  details.appendChild(domEl("summary", "", "Message details"));
+  const dl = domEl("dl", "comms-detail-grid");
+  const addPair = (label, value) => {
+    dl.appendChild(domEl("dt", "", label));
+    dl.appendChild(domEl("dd", "", value));
+  };
+  addPair("Message ID", messageId);
+  if (metaDelivery) {
+    addPair("Attempts", metaDelivery.attempt_count === null ? "—" : String(metaDelivery.attempt_count));
+    addPair("Completed", metaDelivery.completed_at ? formatUtc(metaDelivery.completed_at) : "—");
+    addPair("Waited", metaDelivery.waited_s === null ? "—" : metaDelivery.waited_s < 0 ? "?" : span(metaDelivery.waited_s));
+  }
+  details.appendChild(dl);
+  head.appendChild(details);
+  return head;
+}
+
+function buildErrorBlock(errorText, retryLabel, onRetry) {
+  const box = domEl("div", "comms-error-box");
+  box.appendChild(domEl("p", "error", errorText));
+  if (retryLabel && typeof onRetry === "function") {
+    const btn = domEl("button", "retry comms-action-btn", retryLabel);
+    btn.type = "button";
+    btn.addEventListener("click", onRetry);
+    box.appendChild(btn);
+  }
+  return box;
+}
+
+function setWorkspaceSelected(selected) {
+  const workspace = typeof document === "object" && document && document.getElementById
+    ? document.getElementById("comms-workspace") : null;
+  if (workspace && workspace.classList && typeof workspace.classList.toggle === "function") {
+    workspace.classList.toggle("has-selection", Boolean(selected));
+  }
+  const threadSection = typeof document === "object" && document && document.getElementById
+    ? document.getElementById("message-thread-section") : null;
+  if (threadSection) threadSection.hidden = !selected;
+}
+
+function clearSelection({restoreFocus = false, updateUrl = false} = {}) {
+  selectedMessageId = null;
+  selectedDeliveryKey = null;
+  selectedDelivery = null;
+  selectedThreadEntry = null;
+  activeThreadAnchorId = null;
+  activeThreadOffset = 0;
+  activeThreadRows = [];
+  messageBodyRequest += 1;
+  messageThreadRequest += 1;
+  if (activeBodyController && typeof activeBodyController.abort === "function") activeBodyController.abort();
+  if (activeThreadController && typeof activeThreadController.abort === "function") activeThreadController.abort();
+  activeBodyController = null;
+  activeThreadController = null;
+
+  setWorkspaceSelected(false);
+  updateSelectedRowHighlight();
+
+  const bodyBox = typeof document === "object" && document && document.getElementById
+    ? document.getElementById("message-body") : null;
+  if (bodyBox) setNodeChildren(bodyBox, [domEl("p", "muted", "Choose a message")]);
+  const threadBox = typeof document === "object" && document && document.getElementById
+    ? document.getElementById("message-thread") : null;
+  if (threadBox) setNodeChildren(threadBox, []);
+
+  if (updateUrl && typeof history === "object" && history && typeof history.pushState === "function"
+    && typeof location === "object" && location && location.hash) {
+    history.pushState({commsList: true}, "", `${currentPath()}${location.search || ""}`);
+  }
+
+  if (restoreFocus) {
+    if (typeof window === "object" && window && typeof window.scrollTo === "function") {
+      window.scrollTo(0, returnListState.scrollY || 0);
+    }
+    let target = null;
+    if (typeof document === "object" && document && typeof document.querySelector === "function") {
+      if (returnListState.deliveryKey) {
+        const buttons = document.querySelectorAll("button[data-delivery-key]");
+        for (const btn of buttons) {
+          if (btn.dataset && btn.dataset.deliveryKey === returnListState.deliveryKey) {
+            target = btn;
+            break;
+          }
+        }
+      }
+      if (!target && returnListState.messageId) {
+        const buttons = document.querySelectorAll("button[data-open-message]");
+        for (const btn of buttons) {
+          if (btn.dataset && btn.dataset.openMessage === returnListState.messageId) {
+            target = btn;
+            break;
+          }
+        }
+      }
+    }
+    if (!target && typeof document === "object" && document && typeof document.getElementById === "function") {
+      target = document.getElementById("deliveries-heading");
+    }
+    if (target && typeof target.focus === "function") {
+      try { target.focus({preventScroll: true}); } catch { target.focus(); }
+    }
+  }
+}
+
+async function loadMessageBody(id, {exactDelivery = selectedDelivery, threadRow = selectedThreadEntry} = {}) {
+  const seq = ++messageBodyRequest;
+  if (activeBodyController && typeof activeBodyController.abort === "function") {
+    activeBodyController.abort();
+  }
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  activeBodyController = controller;
+
+  const box = document.getElementById("message-body");
+  const headerNode = buildReaderHeader(id, exactDelivery, threadRow);
+  setNodeChildren(box, [headerNode, domEl("p", "muted", "Loading message…")]);
+  announceRegion("reader-status", "Loading message…");
+
+  let contentNode;
+  let statusText = "Reader offline";
+  try {
+    const options = {cache: "no-store", headers: {Accept: "application/json"}};
+    if (controller) options.signal = controller.signal;
+    const response = await fetch(`${MESSAGE_URL}/${encodeURIComponent(id)}/body`, options);
+    if (seq !== messageBodyRequest || id !== selectedMessageId) return;
+    let payload = null;
+    try {
+      payload = typeof response.text === "function" ? JSON.parse(await response.text()) : await response.json();
+    } catch {
+      payload = null;
+    }
+    if (seq !== messageBodyRequest || id !== selectedMessageId) return;
+
+    if (response.ok && payload && payload.state === "ok" && payload.message_id === id && typeof payload.body === "string") {
+      if (payload.body === "") {
+        contentNode = domEl("p", "muted", "Empty message");
+        statusText = "Empty message";
+      } else {
+        const {collapsed, preview} = collapseBodyText(payload.body);
+        const pre = domEl("pre", "comms-body-text", collapsed ? preview : payload.body);
+        if (!collapsed) {
+          contentNode = pre;
+        } else {
+          const wrap = domEl("div", "comms-body-wrap");
+          wrap.appendChild(pre);
+          const toggle = domEl("button", "retry comms-action-btn", "Show full message");
+          toggle.type = "button";
+          toggle.setAttribute("aria-expanded", "false");
+          let expanded = false;
+          const fullBody = payload.body;
+          toggle.addEventListener("click", () => {
+            expanded = !expanded;
+            pre.textContent = expanded ? fullBody : preview;
+            toggle.textContent = expanded ? "Show less" : "Show full message";
+            toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+          });
+          wrap.appendChild(toggle);
+          contentNode = wrap;
+        }
+        statusText = "Message loaded.";
+      }
+    } else if (response.ok) {
+      statusText = "Message missing or damaged";
+      contentNode = buildErrorBlock(statusText, null, null);
+    } else {
+      const mapped = classifyReaderError(response.status, payload);
+      statusText = mapped.text;
+      contentNode = buildErrorBlock(
+        mapped.text,
+        mapped.retryable ? "Retry" : null,
+        mapped.retryable ? () => loadMessageBody(id, {exactDelivery, threadRow}) : null,
+      );
+    }
+  } catch (error) {
+    if (error && error.name === "AbortError") return;
+    if (seq !== messageBodyRequest || id !== selectedMessageId) return;
+    statusText = "Reader offline";
+    contentNode = buildErrorBlock(statusText, "Retry", () => loadMessageBody(id, {exactDelivery, threadRow}));
+  } finally {
+    if (activeBodyController === controller) activeBodyController = null;
+  }
+
+  if (seq !== messageBodyRequest || id !== selectedMessageId) return;
+  setNodeChildren(box, [buildReaderHeader(id, exactDelivery, threadRow), contentNode]);
+  announceRegion("reader-status", statusText);
+}
+
+function updateThreadHighlight() {
+  const threadBox = typeof document === "object" && document && document.getElementById
+    ? document.getElementById("message-thread") : null;
+  if (!threadBox || typeof threadBox.querySelectorAll !== "function") return;
+  const buttons = threadBox.querySelectorAll("button[data-thread-message]");
+  for (const btn of buttons) {
+    const isCurrent = Boolean(selectedMessageId && btn.dataset && btn.dataset.threadMessage === selectedMessageId);
+    if (isCurrent) btn.setAttribute("aria-current", "true");
+    else if (typeof btn.removeAttribute === "function") btn.removeAttribute("aria-current");
+  }
+}
+
+function openThreadMember(row) {
+  if (!row || typeof row.message_id !== "string" || !row.message_id) return;
+  selectedMessageId = row.message_id;
+  selectedDeliveryKey = null;
+  selectedDelivery = null;
+  selectedThreadEntry = row;
+  updateSelectedRowHighlight();
+  updateThreadHighlight();
+  if (typeof history === "object" && history && typeof history.pushState === "function"
+    && typeof location === "object" && location) {
+    const nextHash = `#${encodeURIComponent(row.message_id)}`;
+    if (location.hash !== nextHash) {
+      history.pushState({commsMessageId: row.message_id}, "", `${currentPath()}${location.search || ""}${nextHash}`);
+    }
+  }
+  loadMessageBody(row.message_id, {exactDelivery: null, threadRow: row});
+}
+
+async function loadMessageThread(anchorId, offset = 0) {
+  activeThreadAnchorId = anchorId;
+  activeThreadOffset = offset;
+  const seq = ++messageThreadRequest;
+  if (activeThreadController && typeof activeThreadController.abort === "function") {
+    activeThreadController.abort();
+  }
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  activeThreadController = controller;
+
+  const box = document.getElementById("message-thread");
+  setNodeChildren(box, [domEl("p", "muted", "Loading thread…")]);
+
+  const retryThread = () => loadMessageThread(anchorId, offset);
+
+  try {
+    const options = {cache: "no-store", headers: {Accept: "application/json"}};
+    if (controller) options.signal = controller.signal;
+    const response = await fetch(
+      `${MESSAGE_URL}/${encodeURIComponent(anchorId)}/thread?limit=${DEFAULT_LIMIT}&offset=${offset}`,
+      options,
+    );
+    if (seq !== messageThreadRequest || !selectedMessageId || anchorId !== activeThreadAnchorId) return;
+    let payload = null;
+    try {
+      payload = typeof response.text === "function" ? JSON.parse(await response.text()) : await response.json();
+    } catch {
+      payload = null;
+    }
+    if (seq !== messageThreadRequest || !selectedMessageId || anchorId !== activeThreadAnchorId) return;
+
+    if (!response.ok) {
+      const mapped = classifyReaderError(response.status, payload);
+      setNodeChildren(box, [buildErrorBlock(mapped.text, response.status === 403 ? null : "Retry thread", retryThread)]);
+      return;
+    }
+    if (!payload || payload.state !== "ok" || !Array.isArray(payload.messages)) {
+      setNodeChildren(box, [buildErrorBlock("Reader offline", "Retry thread", retryThread)]);
+      return;
+    }
+
+    activeThreadRows = payload.messages;
+    if (!payload.messages.length) {
+      const emptyNodes = [domEl("p", "muted", "No thread entries on this page.")];
+      if (offset > 0 && Number.isSafeInteger(payload.limit) && payload.limit > 0) {
+        const prevBtn = domEl("button", "retry comms-action-btn", "Previous");
+        prevBtn.type = "button";
+        prevBtn.addEventListener("click", () => loadMessageThread(anchorId, Math.max(0, offset - payload.limit)));
+        emptyNodes.push(prevBtn);
+      }
+      setNodeChildren(box, emptyNodes);
+      return;
+    }
+
+    const list = domEl("ul", "comms-thread-list");
+    for (const row of payload.messages) {
+      if (!row || typeof row !== "object" || typeof row.message_id !== "string" || !row.message_id) continue;
+      const item = domEl("li");
+      const btn = domEl("button", "comms-thread-btn");
+      btn.type = "button";
+      btn.dataset.threadMessage = row.message_id;
+      if (row.message_id === selectedMessageId) btn.setAttribute("aria-current", "true");
+      btn.appendChild(domEl("span", "comms-thread-time", formatUtc(row.created_at)));
+      btn.appendChild(domEl("span", "", kindLabel(row.kind)));
+      btn.appendChild(domEl("span", "comms-row-id muted", row.message_id));
+      btn.addEventListener("click", () => openThreadMember(row));
+      item.appendChild(btn);
+      list.appendChild(item);
+    }
+
+    const nodes = [list];
+    const pager = domEl("div", "pager");
+    const pageLimit = Number.isSafeInteger(payload.limit) && payload.limit > 0 ? payload.limit : DEFAULT_LIMIT;
+    if (offset > 0) {
+      const prevBtn = domEl("button", "retry comms-action-btn", "Previous");
+      prevBtn.type = "button";
+      prevBtn.addEventListener("click", () => loadMessageThread(anchorId, Math.max(0, offset - pageLimit)));
+      pager.appendChild(prevBtn);
+    }
+    if (Number.isSafeInteger(payload.next_offset) && payload.next_offset > offset) {
+      const nextBtn = domEl("button", "retry comms-action-btn", "Next");
+      nextBtn.type = "button";
+      nextBtn.addEventListener("click", () => loadMessageThread(anchorId, payload.next_offset));
+      pager.appendChild(nextBtn);
+    }
+    if (pager.children.length > 0) nodes.push(pager);
+    setNodeChildren(box, nodes);
+  } catch (error) {
+    if (error && error.name === "AbortError") return;
+    if (seq !== messageThreadRequest || !selectedMessageId) return;
+    setNodeChildren(box, [buildErrorBlock("Reader offline", "Retry thread", retryThread)]);
+  } finally {
+    if (activeThreadController === controller) activeThreadController = null;
+  }
+}
+
+function selectMessage(id, {deliveryKey = null, pushHistory = true, focusReader = true} = {}) {
+  if (typeof id !== "string" || !id) return;
+  const listVisible = !selectedMessageId
+    || (typeof window === "object" && window && typeof window.innerWidth === "number" && window.innerWidth >= 900);
+  if (listVisible || deliveryKey) {
+    returnListState = {
+      scrollY: listVisible && typeof window === "object" && window && typeof window.scrollY === "number"
+        ? window.scrollY : returnListState.scrollY,
+      deliveryKey: deliveryKey || returnListState.deliveryKey,
+      messageId: id,
+    };
+  }
+  const exactDelivery = deliveryKey && deliveryByKey.has(deliveryKey) ? deliveryByKey.get(deliveryKey) : null;
+  selectedMessageId = id;
+  selectedDeliveryKey = deliveryKey;
+  selectedDelivery = exactDelivery;
+  selectedThreadEntry = null;
+  setWorkspaceSelected(true);
+  updateSelectedRowHighlight();
+
+  if (pushHistory && typeof history === "object" && history && typeof history.pushState === "function"
+    && typeof location === "object" && location) {
+    const nextHash = `#${encodeURIComponent(id)}`;
+    if (location.hash !== nextHash) {
+      history.pushState({commsMessageId: id, commsDeliveryKey: deliveryKey}, "", `${currentPath()}${location.search || ""}${nextHash}`);
+    }
+  }
+
+  loadMessageBody(id, {exactDelivery, threadRow: null});
+  loadMessageThread(id, 0);
+
+  if (typeof window === "object" && window && typeof window.innerWidth === "number" && window.innerWidth < 900
+    && typeof window.scrollTo === "function") {
+    window.scrollTo(0, 0);
+  }
+  if (focusReader && typeof document === "object" && document && typeof document.getElementById === "function") {
+    const reader = document.getElementById("message-reader");
+    if (reader && typeof reader.focus === "function") {
+      try { reader.focus({preventScroll: true}); } catch { reader.focus(); }
+    }
+  }
+}
+
+// ---- Panels & navigation ----
+
+function flushPendingDeliveriesReload() {
+  deliveriesReloadScheduled = false;
+  const desired = deliveryUrl();
+  if (!deliveriesReloadPending && activeDeliveriesUrl === desired) return;
+  deliveriesReloadPending = false;
+  DELIVERIES_PANEL.urls = [desired];
+  runner.retryPanel("deliveries");
+}
+
+function schedulePendingDeliveriesReload() {
+  const desired = deliveryUrl();
+  if (!deliveriesReloadPending && activeDeliveriesUrl === desired) return;
+  if (deliveriesReloadScheduled) return;
+  deliveriesReloadScheduled = true;
+  Promise.resolve().then(flushPendingDeliveriesReload);
+}
+
+function requestDeliveriesReload() {
+  const desired = deliveryUrl();
+  DELIVERIES_PANEL.urls = [desired];
+  if (activeDeliveriesController && activeDeliveriesUrl === desired) {
+    return;
+  }
+  deliveriesReloadPending = true;
+  if (activeDeliveriesController && typeof activeDeliveriesController.abort === "function") {
+    activeDeliveriesController._commsSuperseded = true;
+    activeDeliveriesController.abort();
+  }
+  runner.retryPanel("deliveries");
+}
+
+const DELIVERIES_PANEL = {
+  id: "deliveries",
+  label: "Deliveries",
+  urls: [deliveryUrl()],
+  withReadings: true,
+  render: renderDeliveries,
+  renderError: renderDeliveriesError,
+  onData: ([payload]) => {
+    schedulePendingDeliveriesReload();
+    if (payload && payload._superseded) return;
+    if (selectedMessageId && !selectedDelivery) {
+      const box = document.getElementById("message-body");
+      if (box && box.firstChild && box.firstChild.className === "comms-reader-head") {
+        const updatedHead = buildReaderHeader(selectedMessageId, selectedDelivery, selectedThreadEntry);
+        if (typeof box.replaceChild === "function") box.replaceChild(updatedHead, box.firstChild);
+      }
+    }
+  },
+  onError: () => schedulePendingDeliveriesReload(),
+};
+
+const PANELS = [
+  DELIVERIES_PANEL,
+  {id: "seats", label: "Seats", urls: [SEATS_URL], render: () => "", onData: ([payload]) => fillSeatOptions(payload)},
+];
+
+const runner = createPanelRunner({panels: PANELS, renderChips, fetchJson: commsFetchJson});
+
+function navigateFilters(searchText, {clearSelected = false} = {}) {
+  const normalized = searchText ? (searchText.startsWith("?") ? searchText : `?${searchText}`) : "";
+  const hash = clearSelected ? "" : (typeof location === "object" && location && typeof location.hash === "string" ? location.hash : "");
+  const nextUrl = `${currentPath()}${normalized}${hash}`;
+  if (typeof history === "object" && history && typeof history.pushState === "function") {
+    history.pushState({commsFilters: normalized}, "", nextUrl);
+  } else if (typeof location === "object" && location && typeof location.assign === "function") {
+    location.assign(nextUrl);
+    return;
+  }
+  lastLoadedSearch = normalized;
+  if (clearSelected && selectedMessageId) clearSelection({restoreFocus: false, updateUrl: false});
+  syncFilterFormFromUrl();
+  requestDeliveriesReload();
+}
+
+function buildFilterSearch(changedField = null) {
+  const form = document.getElementById("delivery-filters");
+  const params = new URLSearchParams();
+  const prevPage = pageQuery();
+  if (!form || typeof FormData !== "function") return params;
+  const data = new FormData(form);
+  const seat = String(data.get("seat") || "");
+  const state = String(data.get("state") || "");
+  const since = String(data.get("since") || "");
+  if (seat) params.set("seat", seat);
+  if (state) params.set("state", state);
+  const hadExplicitSince = prevPage.has("since");
+  if (changedField === "since") {
+    if (since) params.set("since", since);
+  } else if (changedField === "state") {
+    if (hadExplicitSince && since) params.set("since", since);
+  } else if (hadExplicitSince && since) {
+    params.set("since", since);
+  } else if (since && since !== (state === "queued" ? "all" : "7d")) {
+    params.set("since", since);
+  }
+  const limit = prevPage.get("limit");
+  if (limit) params.set("limit", limit);
+  return params;
+}
+
+function syncFromLocationChange() {
+  const currentSearch = typeof location === "object" && location && typeof location.search === "string" ? location.search : "";
+  if (currentSearch !== lastLoadedSearch) {
+    lastLoadedSearch = currentSearch;
+    syncFilterFormFromUrl();
+    requestDeliveriesReload();
+  }
+  const rawHash = rawFragment();
+  if (!rawHash) {
+    if (selectedMessageId) clearSelection({restoreFocus: true, updateUrl: false});
+    return;
+  }
+  const fragId = readFragmentMessageId();
+  if (fragId && fragId !== selectedMessageId) {
+    selectMessage(fragId, {deliveryKey: null, pushHistory: false, focusReader: false});
+  }
+}
+
+function bindComms() {
+  if (typeof document !== "object" || !document || typeof document.addEventListener !== "function") return;
+  if (document._commsBound) return;
+  document._commsBound = true;
+
+  syncFilterFormFromUrl();
+
+  document.addEventListener("click", event => {
+    const target = event.target;
+    if (typeof target?.closest !== "function") return;
+
+    const backBtn = target.closest("#reader-back");
+    if (backBtn) {
+      event.preventDefault();
+      clearSelection({restoreFocus: true, updateUrl: true});
+      return;
+    }
+
+    const msgBtn = target.closest("button[data-open-message]");
+    if (msgBtn?.dataset?.openMessage) {
+      selectMessage(msgBtn.dataset.openMessage, {
+        deliveryKey: msgBtn.dataset.deliveryKey || null,
+        pushHistory: true,
+        focusReader: true,
+      });
+      return;
+    }
+
+    if (target.closest("[data-clear-filters]")) {
+      event.preventDefault();
+      navigateFilters("", {clearSelected: false});
+      return;
+    }
+
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+
+    const shortcut = target.closest("#dead-letter-shortcut");
+    if (shortcut) {
+      event.preventDefault();
+      navigateFilters("?state=dead_lettered", {clearSelected: false});
+      return;
+    }
+
+    const pageLink = target.closest("a[data-page-link]");
+    if (pageLink && typeof pageLink.getAttribute === "function") {
+      const href = pageLink.getAttribute("href") || "";
+      const qIndex = href.indexOf("?");
+      event.preventDefault();
+      navigateFilters(qIndex >= 0 ? href.slice(qIndex) : "", {clearSelected: false});
+      if (typeof window === "object" && window && typeof window.scrollTo === "function") window.scrollTo(0, 0);
+    }
+  });
+
+  const form = document.getElementById("delivery-filters");
+  if (form && form.dataset && typeof form.addEventListener === "function" && !form.dataset.bound) {
+    form.dataset.bound = "1";
+    const apply = (changedField = null) => {
+      if (applyingFilters) return;
+      const queryText = buildFilterSearch(changedField).toString();
+      navigateFilters(queryText ? `?${queryText}` : "", {clearSelected: false});
+    };
+    form.addEventListener("change", event => {
+      const name = event?.target?.name || null;
+      apply(name);
+    });
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      apply(null);
+    });
+  }
+
+  if (typeof window === "object" && window && typeof window.addEventListener === "function") {
+    window.addEventListener("popstate", syncFromLocationChange);
+    window.addEventListener("hashchange", syncFromLocationChange);
+  }
+
+  const initialFragment = readFragmentMessageId();
+  if (initialFragment) {
+    selectMessage(initialFragment, {deliveryKey: null, pushHistory: false, focusReader: false});
+  }
+}
+
+bindComms();
+runner.start();
+</script>
+</body>
+</html>

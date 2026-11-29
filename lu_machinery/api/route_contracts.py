@@ -258,7 +258,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Configured Fleet Comms seats with queued delivery counts and last activity.",
         "Driver and external recipient registries, SQLite Fleet Comms deliveries, and live session-stream leases.",
         "Per-request read-only snapshot. Snapshot headers report unavailable sources.",
-        ("operators", "agents"),
+        ("fleet.html", "comms.html", "operators", "agents"),
         "Seat ids also filter the Fleet delivery projection.",
         "medium if unavailable sources are mistaken for no queued mail or no live lease",
         "keep as the read-only seat projection",
@@ -272,7 +272,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Paged Fleet Comms delivery records for exact roster seats.",
         "SQLite authority deliveries joined to allowlisted sender and kind labels.",
         "Per-request read-only snapshot. Limit and offset page one consistent SQLite read.",
-        ("operators", "agents"),
+        ("comms.html", "operators", "agents"),
         "The queued filter shares its recipient set with the seat backlog count.",
         "high if message content or labels outside the approved vocabulary escape the projection",
         "keep as the body-free delivery projection",
@@ -286,7 +286,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Read one visible Fleet message body. Returns typed expired, oversized, withheld, corrupt and unavailable states.",
         "Canonical Fleet Comms SQLite authority, configured delivery roster and the message's verified CAS body reference.",
         "Loopback-only, on demand, read-only and no-store. Bounds raw bytes, serialized response, SQLite work and concurrency.",
-        ("fleet.html", "operators"),
+        ("comms.html", "operators"),
         "Uses the same local access guard and secrets-and-paths redaction as the ACP transcript route.",
         "high if body content crosses the operator boundary",
         "keep as the on-demand Fleet message reader",
@@ -299,7 +299,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Page the visible metadata in the selected message's thread, channel and conversation.",
         "Canonical Fleet Comms SQLite authority and configured delivery roster.",
         "Loopback-only, on demand, read-only and no-store. An offset page contains no bodies.",
-        ("fleet.html", "operators"),
+        ("comms.html", "operators"),
         "The message body route uses the same visibility rule. This route supplies IDs for further selection.",
         "high if unrelated or hidden message records appear in a thread",
         "keep as the metadata-only Fleet thread reader",
@@ -877,21 +877,39 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "fleet.html",
         "/fleet",
         "Fleet: live agent workers with optional open-PR status, recently finished dispatches and unfinished-record "
-        "attention list, Fleet Comms store/queue/failure metrics, seats and deliveries, a seven-day token summary, "
-        "and on-demand loopback-only readers for Fleet messages and ACP discussions with best-effort "
-        "secrets-and-paths redaction.",
+        "attention list, seats (with queued counts linking to /comms), Fleet Comms store/queue/failure metrics, "
+        "a seven-day token summary, legacy delivery-filter forwarding to /comms, and an on-demand loopback-only "
+        "reader for ACP discussions with best-effort secrets-and-paths redaction.",
         "GET /api/delegate/active, /api/delegate/recent, /api/comms/v1/metrics, /api/fleet/seats, "
-        "/api/fleet/deliveries, /api/fleet/model-stats?window=7d&view=tokens, optional /api/git/pull-requests, "
-        "and on-demand /api/fleet/messages/{message_id}/body, /api/fleet/messages/{message_id}/thread, "
-        "/api/fleet/acp/conversations and /api/runtime/acp/conversations/{conversation_id}/transcript.",
-        "HTTP reads every 30 seconds for live panels. Load and polling make zero body or transcript requests. "
-        "Selecting a message opens its body and paged thread metadata. Opening Discussions loads the ACP list, "
-        "and selecting a conversation opens its transcript. Bodies and transcripts use no-store and textContent rendering.",
+        "/api/fleet/model-stats?window=7d&view=tokens, optional /api/git/pull-requests, "
+        "and on-demand /api/fleet/acp/conversations and /api/runtime/acp/conversations/{conversation_id}/transcript.",
+        "HTTP reads every 30 seconds for live panels. Load and polling make zero transcript requests. "
+        "Opening Discussions loads the ACP list, and selecting a conversation opens its transcript using no-store "
+        "and textContent rendering.",
         ("humans", "operators"),
-        "Combines live agent dispatch activity, Fleet Comms metrics, and on-demand ACP transcript reading on one area page.",
+        "Combines live agent dispatch activity, seats, Fleet Comms metrics, seven-day tokens, and on-demand ACP "
+        "transcript reading; delivery browsing and message reading live on /comms.",
         "medium if a stale reading is read as current; transcript redaction covers secrets and filesystem paths only",
         "keep",
-        label="Fleet & comms",
+        label="Fleet",
+    ),
+    PageContract(
+        "comms.html",
+        "/comms",
+        "Comms: filtered Fleet Comms delivery list beside an on-demand loopback-only message body and paged thread "
+        "reader with best-effort secrets-and-paths redaction, dead-letter shortcut, and responsive phone list/reader "
+        "navigation.",
+        "GET /api/fleet/seats, /api/fleet/deliveries, and on-demand /api/fleet/messages/{message_id}/body and "
+        "/api/fleet/messages/{message_id}/thread.",
+        "HTTP reads every 30 seconds for the seat roster and filtered delivery list. Load and polling make zero "
+        "body or thread requests. Selecting a message loads its body and paged thread metadata on demand using "
+        "no-store and textContent rendering.",
+        ("humans", "operators"),
+        "Dedicated delivery list and message reader split out of Fleet; Fleet keeps live workers, seats, "
+        "delivery-system metrics, seven-day tokens, and ACP discussions.",
+        "medium if a stale delivery list is read as live; body redaction covers secrets and filesystem paths only",
+        "keep",
+        label="Comms",
     ),
     PageContract(
         "pull-requests.html",
