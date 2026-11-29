@@ -948,6 +948,45 @@ globalThis.fetch = async (url) => {
     assert.equal(document.getElementById('projects-age').textContent, 'Stale (7 min old)');
     assert.equal(document.getElementById('prs-age').textContent, 'Stale (7 min old)');
     assert.doesNotMatch(document.getElementById('prs-age').textContent, /Fetched at|source age|bound/);
+
+    // Failure (503) and all-refused (403) attempt timestamps stay pinned to attemptedAt across 1-second ticks.
+    document.getElementById('theme-toggle').dataset = {};
+    const savedSetInterval = globalThis.setInterval;
+    const intervals = [];
+    globalThis.setInterval = (fn, ms) => { intervals.push({fn, ms}); return intervals.length; };
+    try {
+      let nowTick = Date.parse('2026-11-29T12:00:00Z');
+      Date.now = () => nowTick;
+      const failPanel = [{id: 'alerts', label: 'Alerts', urls: ['/api/ops/v1/alerts'], render: () => 'ok'}];
+      const failRunner = Machinery.createPanelRunner({
+        panels: failPanel,
+        singleAsOf: true,
+        fetchJson: async () => { throw new Error('/api/ops/v1/alerts: HTTP 503'); },
+      });
+      failRunner.start();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(document.getElementById('last-refresh').textContent, "Couldn't refresh, last attempt 12:00:00 UTC");
+      nowTick += 5000;
+      intervals.find(entry => entry.ms === 1000).fn();
+      assert.equal(document.getElementById('last-refresh').textContent, "Couldn't refresh, last attempt 12:00:00 UTC");
+
+      intervals.length = 0;
+      nowTick = Date.parse('2026-11-29T12:05:00Z');
+      const refusedPanel = [{id: 'alerts', label: 'Alerts', urls: ['/api/ops/v1/alerts'], render: () => 'ok'}];
+      const refusedRunner = Machinery.createPanelRunner({
+        panels: refusedPanel,
+        singleAsOf: true,
+        fetchJson: async () => { throw new Error('/api/ops/v1/alerts: HTTP 403'); },
+      });
+      refusedRunner.start();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(document.getElementById('last-refresh').textContent, 'Nothing is available in this view, 12:05:00 UTC');
+      nowTick += 5000;
+      intervals.find(entry => entry.ms === 1000).fn();
+      assert.equal(document.getElementById('last-refresh').textContent, 'Nothing is available in this view, 12:05:00 UTC');
+    } finally {
+      globalThis.setInterval = savedSetInterval;
+    }
   } finally {
     Date.now = realDateNow;
   }

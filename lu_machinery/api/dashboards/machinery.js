@@ -658,19 +658,35 @@
     return Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? ms : null;
   }
 
+  function newestAttemptMs(panels) {
+    let latest = null;
+    for (const panel of panels) {
+      const value = panel && panel.attemptedAt;
+      if (typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 8.64e15) {
+        if (latest === null || value > latest) latest = value;
+      }
+    }
+    return latest;
+  }
+
   function pageAsOf(panels, now = Date.now()) {
     const list = Array.isArray(panels) ? panels : [];
-    const realFailure = list.some(panel => panel.ok === false && panel.refusal !== true);
+    const failed = list.filter(panel => panel.ok === false && panel.refusal !== true);
     const loaded = list.filter(panel => panel.ok === true);
-    const clock = typeof now === "number" && Number.isFinite(now) && Math.abs(now) <= 8.64e15 ? clockUtc(now) : "time unknown";
-    if (realFailure) {
+    const fallbackMs = typeof now === "number" && Number.isFinite(now) && Math.abs(now) <= 8.64e15 ? now : null;
+    if (failed.length) {
+      const attemptMs = newestAttemptMs(failed) ?? fallbackMs;
+      const clock = attemptMs !== null ? clockUtc(attemptMs) : "time unknown";
       return {text: `Couldn't refresh, last attempt ${clock}`, retry: true, cls: "bad"};
     }
     if (!loaded.length) {
-      const anyRefused = list.some(panel => panel.ok === false && panel.refusal === true);
-      return anyRefused
-        ? {text: `Nothing is available in this view, ${clock}`, retry: false, cls: "muted"}
-        : {text: "Loading…", retry: false, cls: "muted"};
+      const refused = list.filter(panel => panel.ok === false && panel.refusal === true);
+      if (refused.length) {
+        const attemptMs = newestAttemptMs(refused) ?? fallbackMs;
+        const clock = attemptMs !== null ? clockUtc(attemptMs) : "time unknown";
+        return {text: `Nothing is available in this view, ${clock}`, retry: false, cls: "muted"};
+      }
+      return {text: "Loading…", retry: false, cls: "muted"};
     }
     let oldestAge = null;
     let oldestObservedMs = null;
