@@ -75,8 +75,8 @@ class TestStaticServing:
         assert asset.text == script
         assert asset.headers["content-type"].split(";")[0] in {"application/javascript", "text/javascript"}
 
-    def test_machinery_pages_refuse_framing_and_type_sniffing(self, tmp_path):
-        """Defect class: a Monitor response (page, asset, 404 page, stored artifact) can be framed or type-sniffed."""
+    def test_machinery_pages_refuse_framing_and_type_sniffing(self, tmp_path, monkeypatch):
+        """Defect class: a Monitor response (page, asset, 404 page, stored artifact, unhandled 500) can be framed or type-sniffed."""
         dashboards = tmp_path / "dashboards"
         dashboards.mkdir()
         (dashboards / "index.html").write_text("<main>Monitor</main>", encoding="utf-8")
@@ -99,6 +99,21 @@ class TestStaticServing:
         assert responses["/machinery"].headers["content-security-policy"] == "frame-ancestors 'none'"
         # A route's own policy is kept, with the framing refusal added.
         assert responses["/artifacts/reports/note.md"].headers["content-security-policy"] == "sandbox; frame-ancestors 'none'"
+
+        # Starlette answers an unhandled exception outside every app middleware.
+        import lu_machinery.api.main as api_main
+
+        def broken(*_args, **_kwargs):
+            raise RuntimeError("probe failed")
+
+        monkeypatch.setattr(api_main, "_health_instance_identity", broken)
+        failed = TestClient(create_app(fixture_context(tmp_path), product=EMPTY), raise_server_exceptions=False).get(
+            "/api/health"
+        )
+        assert failed.status_code == 500
+        assert failed.headers["x-frame-options"] == "DENY"
+        assert failed.headers["x-content-type-options"] == "nosniff"
+        assert failed.headers["content-security-policy"] == "frame-ancestors 'none'"
 
     def test_static_path_traversal_is_rejected(self, tmp_path, monkeypatch):
 

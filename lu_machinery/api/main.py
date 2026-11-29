@@ -324,11 +324,23 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
     )
 
 
+# No Monitor response is meant to be framed or type-sniffed. A script-src policy
+# is not set: every dashboard page carries one inline script, which would need a nonce.
+_DEFAULT_RESPONSE_HEADERS = ((b"x-content-type-options", b"nosniff"), (b"x-frame-options", b"DENY"))
+_FRAME_ANCESTORS = b"frame-ancestors 'none'"
+
+
 async def global_exception_handler(request: Request, exc: Exception):
-    """Consistent JSON error format for unhandled exceptions."""
+    """Consistent JSON error format for unhandled exceptions.
+
+    Starlette sends this response from its outermost error layer, outside
+    ``MonitorResponseHeadersMiddleware``, so it carries the same defaults itself.
+    """
     error_id = uuid.uuid4().hex
     logger.error("Unhandled Monitor API exception [%s]", error_id, exc_info=exc)
     del request
+    headers = {name.decode(): value.decode() for name, value in _DEFAULT_RESPONSE_HEADERS}
+    headers["content-security-policy"] = _FRAME_ANCESTORS.decode()
     return JSONResponse(
         status_code=500,
         content={
@@ -336,6 +348,7 @@ async def global_exception_handler(request: Request, exc: Exception):
             "error_id": error_id,
             "detail": "internal server error",
         },
+        headers=headers,
     )
 
 
@@ -2213,12 +2226,6 @@ class MonitorRequestBodyLimitMiddleware:
             return message
 
         await self.app(scope, bounded_receive, send)
-
-
-# No Monitor response is meant to be framed or type-sniffed. A script-src policy
-# is not set: every dashboard page carries one inline script, which would need a nonce.
-_DEFAULT_RESPONSE_HEADERS = ((b"x-content-type-options", b"nosniff"), (b"x-frame-options", b"DENY"))
-_FRAME_ANCESTORS = b"frame-ancestors 'none'"
 
 
 class MonitorResponseHeadersMiddleware:
