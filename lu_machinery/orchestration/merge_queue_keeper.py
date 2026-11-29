@@ -2478,7 +2478,7 @@ def _emit_merge_group_result(gh: Any, run: Mapping[str, Any]) -> str:
     try:
         from lu_machinery.telemetry import emit
 
-        key, visibility = emit.fleet_repo_of(gh.repository)
+        key, visibility = emit.fleet_repo_of(_canonical_slug(gh.repository))  # any accepted spelling
         jobs: object = None
         attempt = run.get("run_attempt")
         if type(run.get("id")) is int and type(attempt) is int and attempt > 0:
@@ -2498,23 +2498,28 @@ TESTED_COMMIT_KIND = "ci-tested-commit"
 _TESTED_COMMIT_KEYS = frozenset({"kind", "head_sha", "tested_sha", "run_id", "run_attempt"})
 
 
-def _tested_commit(gh: Any, gates: Sequence[Mapping[str, Any]], run: Mapping[str, Any], jobs: object) -> str | None:
+def _tested_commit(gh: Any, run: Mapping[str, Any], jobs: object) -> str | None:
     """The commit this run attempt checked out, from its own CI Gate job's ``ci-tested-commit`` notice, or None.
 
     A pull-request run tests GitHub's merge commit, which no run, suite or check field names; the CI Gate job of
-    each attempt records it (``.github/workflows/ci-gate.yml``). The notice counts only on the CI Gate check run
-    that is one of this attempt's own jobs, only once, and only when it names this run, attempt and PR head.
+    each attempt records it (``.github/workflows/ci-gate.yml``). The CI Gate job comes from this attempt's own job
+    list, never from the check-run list read earlier: those endpoints can disagree while a rerun completes. That
+    job missing or still running is such a disagreement and raises (nothing is written; the next pass retries).
+    The notice counts only once, and only when it names this run, attempt and PR head.
     """
     from lu_machinery.telemetry import emit  # lazy-ok: telemetry stays off the keeper's import path
 
     if not isinstance(jobs, list):
         return None
-    job_ids = {job.get("id") for job in jobs if isinstance(job, Mapping) and type(job.get("id")) is int}
-    own = [row for row in gates if type(row.get("id")) is int and row["id"] in job_ids]
-    if len(own) != 1:
-        return None
+    gates = [job for job in jobs if isinstance(job, Mapping) and job.get("name") == CI_GATE]
+    if not gates:
+        raise KeeperError("the attempt's job list has no CI Gate job yet")
+    if len(gates) != 1 or type(gates[0].get("id")) is not int:
+        return None  # several or unidentifiable gate jobs: no one notice is this attempt's
+    if gates[0].get("status") != "completed":
+        raise KeeperError("the attempt's CI Gate job has not completed yet")
     notes = []
-    for note in gh.check_annotations(own[0]["id"]):
+    for note in gh.check_annotations(gates[0]["id"]):  # an Actions job id is its check-run id
         message = note.get("message") if isinstance(note, Mapping) else None
         if not (isinstance(message, str) and TESTED_COMMIT_KIND in message):
             continue
@@ -2583,10 +2588,10 @@ def _emit_ci_result(gh: Any, number: int, head: str, check_rows: Sequence[Mappin
                  if isinstance(row, Mapping) and row.get("name") == CI_GATE and row.get("head_sha") == head]
         if not gates or any(row.get("status") != "completed" for row in gates):
             return "pending"
-        key, visibility = emit.fleet_repo_of(gh.repository)
+        slug = _canonical_slug(gh.repository)  # owner/name for every spelling the keeper accepts
+        key, visibility = emit.fleet_repo_of(slug)
         if key is None:
             return "unregistered"
-        slug = gh.repository.removeprefix("github.com/")
         run_ids = {actions_run_id(dict(row), slug) for row in gates}
         runs: list[Mapping[str, Any]] = [gh.run(run_id) for run_id in sorted(i for i in run_ids if i is not None)]
         runs += [{}] if None in run_ids else []  # a CI Gate check that is no Actions run: ambiguous
@@ -2609,7 +2614,7 @@ def _emit_ci_result(gh: Any, number: int, head: str, check_rows: Sequence[Mappin
         attempt = run.get("run_attempt") if run is not None else None
         if run is not None and type(run.get("id")) is int and type(attempt) is int and attempt > 0:
             jobs = gh.attempt_jobs(run["id"], attempt)
-        tested = _tested_commit(gh, gates, run, jobs) if run is not None else None
+        tested = _tested_commit(gh, run, jobs) if run is not None else None
         event = emit.ci_result_event(repo=key, visibility=visibility, pr=number, pr_head_sha=head,
                                      runs=runs, tested_sha=tested, jobs=jobs,
                                      jobs_attempt=attempt if jobs is not None else None,

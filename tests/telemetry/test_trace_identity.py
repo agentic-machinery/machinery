@@ -361,6 +361,7 @@ class _PrCiGitHub:
     def __init__(self) -> None:
         self.runs = {9001: _run()}
         self.gate_id = 2  # each attempt's CI Gate job is a check run of its own
+        self.gate_status = "completed"
         self.reads: list[str] = []
 
     def run(self, run_id: int) -> dict:
@@ -368,7 +369,8 @@ class _PrCiGitHub:
 
     def attempt_jobs(self, run_id: int, attempt: int) -> list[dict]:
         self.reads.append("jobs")
-        return [_jobs(run_id, attempt=attempt)[0], {**_jobs(run_id, attempt=attempt)[1], "id": self.gate_id}]
+        gate = {**_jobs(run_id, attempt=attempt)[1], "id": self.gate_id, "name": "CI Gate", "status": self.gate_status}
+        return [_jobs(run_id, attempt=attempt)[0], gate]
 
     def check_annotations(self, check_run_id: int) -> list[dict]:
         self.reads.append("notice")
@@ -405,8 +407,17 @@ def test_pr_ci_gate_attempt_emits_exactly_one_ci_result(batch_state: Path) -> No
     # Two writers that both missed the cache still write one line: the log re-checks under its lock.
     assert emit.emit_v2(event, batch_state, unique_key=emit.CI_RESULT_KEY) == "duplicate"
 
-    gh.runs[9001], gh.gate_id = _run(run_attempt=2, conclusion="failure"), 3  # a rerun: its own observed attempt
-    assert merge_queue_keeper._emit_ci_result(gh, 7, HEAD, [_gate(check_id=3)], seen) == "written"
+    # A rerun is its own observed attempt. The check-run list may still show attempt 1's gate while the run and
+    # its jobs already show attempt 2: the attempt's own jobs decide, never that earlier list.
+    gh.runs[9001], gh.gate_id, gh.gate_status = _run(run_attempt=2, conclusion="failure"), 3, "in_progress"
+    assert merge_queue_keeper._emit_ci_result(gh, 7, HEAD, [_gate(check_id=2)], seen) == "error: KeeperError"
+    gh.gate_status = "completed"  # the next pass, once the attempt's gate job has completed
+    assert merge_queue_keeper._emit_ci_result(gh, 7, HEAD, [_gate(check_id=2)], seen) == "written"
     assert merge_queue_keeper._emit_ci_result(gh, 7, HEAD, [_gate(check_id=3)], seen) == "duplicate"
-    assert [(item["run_attempt"], item["conclusion"]) for item in _events(batch_state)] == [(1, "success"),
-                                                                                         (2, "failure")]
+    rerun = _events(batch_state)[-1]
+    assert (rerun["run_attempt"], rerun["ci_binding"], rerun["conclusion"], rerun["tested_sha"]) == (
+        2, "exact", "failure", MERGE)
+
+    gh.repository = "github.com/example-org/pub"  # every repository spelling the keeper accepts is registered
+    assert merge_queue_keeper._emit_ci_result(gh, 8, HEAD, [_gate(check_id=3)], seen) == "written"
+    assert [(item["pr"], item["run_attempt"]) for item in _events(batch_state)] == [(7, 1), (7, 2), (8, 2)]

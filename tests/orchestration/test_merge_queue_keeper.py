@@ -2262,7 +2262,8 @@ def test_ci_result_telemetry_failure_never_changes_the_keeper_pass(
             return {"id": run_id, "run_attempt": 1, "head_sha": HEAD_A, "status": "completed", "conclusion": "success"}
 
         def attempt_jobs(self, run_id: int, attempt: int) -> list[dict[str, Any]]:
-            return [{"id": 2, "run_id": run_id, "head_sha": HEAD_A, "conclusion": "success"}]
+            return [{"id": 2, "name": "CI Gate", "status": "completed", "run_id": run_id, "head_sha": HEAD_A,
+                     "conclusion": "success"}]
 
         def check_annotations(self, check_run_id: int) -> list[dict[str, Any]]:
             return []
