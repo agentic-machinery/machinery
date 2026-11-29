@@ -965,7 +965,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "telemetry.html",
         "/telemetry",
-        "Telemetry: caller-scoped task picker and per-task trace timeline from dispatch through model runs, review rounds, CI and merge-group/deploy checks, window errors and admission refusals, and links to host-configured Grafana dashboards and Loki queries.",
+        "Telemetry: caller-scoped task picker and per-task Slice 4 trace timeline (admission, run settlement with agent/model, review rounds, CI and merge-group attempts), window errors and admission refusals, window deploy regression checks, and links to host-configured Grafana dashboards and Loki queries.",
         "GET /api/telemetry/v1/tasks, /api/telemetry/v1/trace/{task_id}, /api/telemetry/v1/errors, /api/telemetry/v1/triggers, /api/telemetry/v1/tests, /api/telemetry/v1/deploy-check, and /api/telemetry/v1/capacity.",
         "Live serialized HTTP reads on load, task pick, window change, and on-demand test/deploy inspection (Cache-Control: no-store); shows latest event timestamp, log-completeness warnings, and uniform not_found for private or unknown tasks.",
         ("humans", "operators"),

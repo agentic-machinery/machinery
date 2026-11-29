@@ -150,7 +150,7 @@
   <div class="header-top">
     <div class="title">
       <h1>Telemetry</h1>
-      <p class="purpose">Per-task trace timeline from dispatch through model runs, review rounds, CI and deploy, errors and admission refusals, with links to Grafana and Loki.</p>
+      <p class="purpose">Per-task Slice 4 trace timeline (admission, run settlement with agent/model, review rounds, CI and merge-group attempts), window errors and refusals, deploy regression checks, and Grafana/Loki links.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -227,16 +227,15 @@
         <button type="button" class="retry" data-deploy-preset="2">2h ago</button>
         <button type="button" class="retry" data-deploy-preset="6">6h ago</button>
         <button type="button" class="retry" data-deploy-preset="24">24h ago</button>
-        <button type="button" class="retry" id="deploy-use-task" hidden>Selected task time</button>
       </div>
     </form>
-    <div id="deploy-content"><p class="muted">Enter a deploy timestamp (or pick a preset) to compare post-deploy failures against the equal-length pre-deploy baseline.</p></div>
+    <div id="deploy-content"><p class="muted">Window-wide check (not task-bound): enter a deploy timestamp or pick a preset to compare post-deploy failures against the equal-length pre-deploy baseline.</p></div>
   </section>
 </main>
 <script src="/machinery.js"></script>
 <script>
 "use strict";
-const {escapeHtml, toDate, utc, relative, table, td, text, chip, clockUtc, initChrome} = Machinery;
+const {API_TIMEOUT_MS, escapeHtml, toDate, utc, relative, table, td, text, chip, clockUtc, initChrome} = Machinery;
 
 const API_TASKS = "/api/telemetry/v1/tasks";
 const API_TRACE = "/api/telemetry/v1/trace";
@@ -298,23 +297,40 @@ function escapeLogqlString(value) {
   return String(value ?? "").replaceAll("\\", "\\\\").replaceAll('"', '\\"');
 }
 
+function validPositiveInt(value) {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value >= 1;
+  return typeof value === "string" && /^[1-9]\d*$/.test(value);
+}
+
+function validGrafanaPath(path, requireNonEmpty) {
+  if (path === "") return requireNonEmpty ? null : "";
+  if (!path.startsWith("/") || path.includes("//") || path.includes("%")) return null;
+  const trimmed = path.replace(/\/+$/, "");
+  if (!trimmed) return requireNonEmpty ? null : "";
+  const segments = trimmed.slice(1).split("/");
+  if (segments.some(seg => seg === "." || seg === ".." || !/^[A-Za-z0-9._~-]{1,128}$/.test(seg))) return null;
+  return trimmed;
+}
+
 function safeGrafanaBase(value) {
-  if (typeof value !== "string" || !value) return null;
-  if (/[\x00-\x1f\x7f\s\\]/.test(value)) return null;
+  if (typeof value !== "string" || !value || value.length > 512) return null;
+  if (/[\x00-\x1f\x7f\s\\?#%]/.test(value)) return null;
   if (value.startsWith("/")) {
-    if (value.startsWith("//") || value.includes("?") || value.includes("#")) return null;
-    const parts = value.split("/");
-    if (parts.some(seg => seg === "." || seg === "..")) return null;
-    const trimmed = value.replace(/\/+$/, "");
-    return trimmed || null;
+    return validGrafanaPath(value, true);
   }
   if (!/^https?:\/\//i.test(value)) return null;
+  const schemeEnd = value.indexOf("://");
+  const pathStart = value.indexOf("/", schemeEnd + 3);
+  const rawPath = pathStart === -1 ? "" : value.slice(pathStart);
+  if (validGrafanaPath(rawPath, false) === null) return null;
   try {
     const parsed = new URL(value);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
     if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
     if (!parsed.hostname) return null;
-    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+    const cleanPath = validGrafanaPath(parsed.pathname, false);
+    if (cleanPath === null) return null;
+    return `${parsed.origin}${cleanPath}`;
   } catch {
     return null;
   }
@@ -325,9 +341,10 @@ function safeGrafanaUid(value) {
 }
 
 function buildLogqlQuery(selector, needle) {
-  const baseSelector = typeof selector === "string" && selector.startsWith("{") && selector.endsWith("}")
-    ? selector : DEFAULT_LOKI_SELECTOR;
-  return `${baseSelector} |= "${escapeLogqlString(needle)}"`;
+  if (typeof selector !== "string" || !selector.startsWith("{") || !selector.endsWith("}")) {
+    return null;
+  }
+  return `${selector} |= "${escapeLogqlString(needle)}"`;
 }
 
 function buildLokiExploreUrl(baseUrl, datasourceUid, expr, fromMs, toMs) {
@@ -382,7 +399,12 @@ function buildGrafanaLinks(observability, context = {}) {
   const obs = observability && typeof observability === "object" ? observability : null;
   const grafanaState = obs?.grafana_state || "not_configured";
   const baseUrl = grafanaState === "configured" ? safeGrafanaBase(obs?.grafana_url) : null;
-  const selector = obs?.loki?.selector || DEFAULT_LOKI_SELECTOR;
+  const rawSelector = obs?.loki?.selector;
+  const selectorInvalid = Boolean(obs && obs.loki && rawSelector === null);
+  const selector = typeof rawSelector === "string" && rawSelector.startsWith("{") && rawSelector.endsWith("}")
+    ? rawSelector
+    : (obs && obs.loki && "selector" in obs.loki ? null : DEFAULT_LOKI_SELECTOR);
+  const lokiDatasourceInvalid = Boolean(baseUrl && obs?.loki && obs.loki.datasource_uid === null);
   const fromMs = Number.isFinite(context.fromMs) ? Math.round(context.fromMs) : Date.now() - 3600 * 1000;
   const toMs = Number.isFinite(context.toMs) ? Math.round(context.toMs) : Date.now();
   const taskId = typeof context.taskId === "string" && context.taskId ? context.taskId : null;
@@ -390,11 +412,15 @@ function buildGrafanaLinks(observability, context = {}) {
   const repo = typeof context.repo === "string" && context.repo ? context.repo : null;
 
   const queries = [];
-  if (taskId) {
-    queries.push({label: "Loki task query", expr: buildLogqlQuery(selector, taskId)});
-  }
-  if (traceId) {
-    queries.push({label: "Loki trace_id query", expr: buildLogqlQuery(selector, traceId)});
+  if (selector) {
+    if (taskId) {
+      const expr = buildLogqlQuery(selector, taskId);
+      if (expr) queries.push({label: "Loki task query", expr});
+    }
+    if (traceId) {
+      const expr = buildLogqlQuery(selector, traceId);
+      if (expr) queries.push({label: "Loki trace_id query", expr});
+    }
   }
 
   const links = [];
@@ -414,26 +440,31 @@ function buildGrafanaLinks(observability, context = {}) {
       if (exploreUrl) links.push({label: `Open ${item.label} in Grafana Explore`, href: exploreUrl});
     }
   }
-  return {grafanaState, baseUrl, fromMs, toMs, links, queries};
+  return {grafanaState, baseUrl, fromMs, toMs, links, queries, selectorInvalid, lokiDatasourceInvalid};
 }
 
 function renderObservabilityBox(observability, context = {}) {
   const obs = observability && typeof observability === "object" ? observability : null;
   const built = buildGrafanaLinks(obs, context);
   const rangeNote = `${utc(built.fromMs)} → ${utc(built.toMs)}`;
-  let statusNote = "";
+  const notes = [];
   if (!obs) {
-    statusNote = context.tasksError
+    notes.push(context.tasksError
       ? '<p class="warn">Observability link configuration unavailable while recent tasks could not be loaded.</p>'
-      : '<p class="muted">Loading Grafana &amp; Loki configuration…</p>';
+      : '<p class="muted">Loading Grafana &amp; Loki configuration…</p>');
   } else if (!built.baseUrl) {
     if (built.grafanaState === "trusted_caller_required") {
-      statusNote = '<p class="muted">Grafana dashboard and Loki Explore links are shown only for trusted local callers.</p>';
-    } else if (built.grafanaState === "invalid_config") {
-      statusNote = '<p class="warn">Grafana URL configuration (<code>LU_GRAFANA_URL</code>) is invalid; external links are disabled.</p>';
+      notes.push('<p class="muted">Grafana dashboard and Loki Explore links are shown only for trusted local callers.</p>');
+    } else if (built.grafanaState === "invalid_config" || built.grafanaState === "configured") {
+      notes.push('<p class="warn">Grafana URL configuration (<code>LU_GRAFANA_URL</code>) is invalid; external links are disabled.</p>');
     } else {
-      statusNote = '<p class="muted">Grafana URL is not configured (set <code>LU_GRAFANA_URL</code> in host settings to enable direct dashboard and Loki Explore links).</p>';
+      notes.push('<p class="muted">Grafana URL is not configured (set <code>LU_GRAFANA_URL</code> in host settings to enable direct dashboard and Loki Explore links).</p>');
     }
+  }
+  if (built.selectorInvalid) {
+    notes.push('<p class="warn">Loki stream selector (<code>LU_GRAFANA_LOKI_SELECTOR</code>) is invalid; Loki queries and Explore links are disabled.</p>');
+  } else if (built.lokiDatasourceInvalid) {
+    notes.push('<p class="warn">Loki datasource UID (<code>LU_GRAFANA_LOKI_DATASOURCE</code>) is invalid; Loki Explore links are disabled.</p>');
   }
   const linksHtml = built.links.length
     ? `<div class="links-row">${built.links.map(
@@ -445,7 +476,7 @@ function renderObservabilityBox(observability, context = {}) {
       item => `<div class="query-item"><span class="muted">${escapeHtml(item.label)}:</span> <code>${escapeHtml(item.expr)}</code></div>`,
     ).join("")}</div>`
     : "";
-  return `<div class="links-box"><h3>Grafana &amp; Loki <span class="muted">(${escapeHtml(rangeNote)})</span></h3>${linksHtml}${statusNote}${queriesHtml}</div>`;
+  return `<div class="links-box"><h3>Grafana &amp; Loki <span class="muted">(${escapeHtml(rangeNote)})</span></h3>${linksHtml}${notes.join("")}${queriesHtml}</div>`;
 }
 
 function outcomeBadge(outcome) {
@@ -505,11 +536,12 @@ function renderEntryDetails(entry) {
     parts.push(`task=${entry.task_id}`);
   }
   const summary = parts.length ? escapeHtml(parts.join(" · ")) : '<span class="muted">—</span>';
-  const canInspectTests = (entry.event_type === "ci.result" || entry.event_type === "merge_group.result")
-    && entry.repo && entry.run_id !== undefined && entry.run_id !== null;
-  if (!canInspectTests) return summary;
-  const attemptAttr = entry.run_attempt ? ` data-run-attempt="${escapeHtml(entry.run_attempt)}"` : "";
-  return `${summary} <button type="button" class="retry" data-inspect-tests data-repo="${escapeHtml(entry.repo)}" data-run-id="${escapeHtml(entry.run_id)}"${attemptAttr}>Inspect failing tests</button>`;
+  const isCiEvent = entry.event_type === "ci.result" || entry.event_type === "merge_group.result";
+  if (!isCiEvent || !entry.repo || entry.run_id === undefined || entry.run_id === null) return summary;
+  if (!validPositiveInt(entry.run_attempt)) {
+    return `${summary} <span class="badge warn">unbound (no attempt)</span>`;
+  }
+  return `${summary} <button type="button" class="retry" data-inspect-tests data-repo="${escapeHtml(entry.repo)}" data-run-id="${escapeHtml(entry.run_id)}" data-run-attempt="${escapeHtml(entry.run_attempt)}">Inspect failing tests</button>`;
 }
 
 function renderTestsResult(doc, err, target) {
@@ -571,10 +603,12 @@ function renderTriggersSubpanel(doc, err, repo, pr) {
     const bindings = Object.entries(head.ci_bindings || {}).map(([k, v]) => `${k}=${v}`).join(", ") || "—";
     const triggers = Array.isArray(head.triggering_runs) && head.triggering_runs.length
       ? head.triggering_runs.map(tr => {
-        const label = `${tr.event_type} #${tr.run_id ?? "?"}${tr.run_attempt ? `.${tr.run_attempt}` : ""} (${tr.conclusion || "?"})`;
+        const label = `${tr.event_type} #${tr.run_id ?? "?"}${validPositiveInt(tr.run_attempt) ? `.${tr.run_attempt}` : ""} (${tr.conclusion || "?"})`;
         if (!tr.run_id) return escapeHtml(label);
-        const att = tr.run_attempt ? ` data-run-attempt="${escapeHtml(tr.run_attempt)}"` : "";
-        return `${escapeHtml(label)} <button type="button" class="retry" data-inspect-tests data-repo="${escapeHtml(repo)}" data-run-id="${escapeHtml(tr.run_id)}"${att}>Tests</button>`;
+        if (!validPositiveInt(tr.run_attempt)) {
+          return `${escapeHtml(label)} <span class="badge warn">unbound (no attempt)</span>`;
+        }
+        return `${escapeHtml(label)} <button type="button" class="retry" data-inspect-tests data-repo="${escapeHtml(repo)}" data-run-id="${escapeHtml(tr.run_id)}" data-run-attempt="${escapeHtml(tr.run_attempt)}">Tests</button>`;
       }).join("<br>")
       : '<span class="muted">—</span>';
     return [
@@ -651,7 +685,13 @@ function renderTrace(traceDoc, traceError, options = {}) {
   const prEntry = [...timeline].reverse().find(item => item.repo && item.pr !== undefined && item.pr !== null) || null;
   const firstRepo = prEntry?.repo || [...timeline].reverse().find(item => item.repo)?.repo || null;
   const firstPr = prEntry?.pr ?? null;
-  const traceId = [...timeline].reverse().find(item => item.trace_id)?.trace_id || null;
+  // Bind traceId strictly to events owned by the selected task (never a joined reviewer/CI trace).
+  const ownSettlementTrace = [...timeline].reverse().find(
+    item => item.task_id === r.task_id && item.event_type === "task.settled" && item.trace_id,
+  )?.trace_id || null;
+  const traceId = ownSettlementTrace || [...timeline].reverse().find(
+    item => item.task_id === r.task_id && item.trace_id,
+  )?.trace_id || null;
 
   const summaryBadge = r.failed_stage
     ? `<span class="badge bad">Failed stage: ${escapeHtml(STAGE_LABELS[r.failed_stage] || r.failed_stage)}</span>`
@@ -702,6 +742,7 @@ function renderTrace(traceDoc, traceError, options = {}) {
     tasksError: options.tasksError ?? state.tasksError,
   });
   const timelineHtml = `<h3>Timeline (${timeline.length} event${timeline.length === 1 ? "" : "s"})</h3>`
+    + '<p class="muted">Slice 4 <code>telemetry-event.v2</code> records task settlements (admission/refusal + agent/model), review rounds, and CI/merge-group attempts.</p>'
     + table(["Time (UTC)", "Stage", "Event", "Outcome", "Details", "Trace / Span"], rows, true);
 
   return meta
@@ -784,6 +825,18 @@ function renderKvCard(title, obj, emptyText = "None observed.") {
   ).join("")}</ul></div>`;
 }
 
+function totalFailureCount(errRes) {
+  if (!errRes || typeof errRes !== "object") return null;
+  if (errRes.failures_by_stage && typeof errRes.failures_by_stage === "object") {
+    let total = 0;
+    for (const value of Object.values(errRes.failures_by_stage)) {
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) total += value;
+    }
+    return total;
+  }
+  return Array.isArray(errRes.failures) ? errRes.failures.length : null;
+}
+
 function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError) {
   if (errorsError) {
     return `<div class="callout bad">${escapeHtml(describeApiError(errorsError, "Errors"))}</div>`;
@@ -820,6 +873,13 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError) {
     + `</div>`;
 
   const failures = Array.isArray(errRes.failures) ? errRes.failures : [];
+  const totalFailures = totalFailureCount(errRes) ?? failures.length;
+  const truncatedNote = totalFailures > failures.length
+    ? `<div class="callout warn">Showing newest ${escapeHtml(failures.length)} of ${escapeHtml(totalFailures)} failures in this window; older failures are omitted.</div>`
+    : "";
+  const heading = totalFailures > failures.length
+    ? `Recent failures (showing newest ${failures.length} of ${totalFailures})`
+    : `Recent failures (${totalFailures})`;
   const rows = failures.map(item => {
     const taskCell = item.task_id
       ? td(`<button type="button" class="link-btn mono" data-select-task="${escapeHtml(item.task_id)}">${escapeHtml(item.task_id)}</button>`)
@@ -834,7 +894,8 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError) {
   });
   return renderLogCompletenessNote(errorsDoc)
     + cards
-    + `<h3>Recent failures (${failures.length})</h3>`
+    + `<h3>${escapeHtml(heading)}</h3>`
+    + truncatedNote
     + table(["Time (UTC)", "Stage", "Event", "Task", "Details"], rows, true);
 }
 
@@ -843,7 +904,7 @@ function renderDeployCheck(doc, err) {
     return `<div class="callout bad">${escapeHtml(describeApiError(err, "Deploy check"))}</div>`;
   }
   if (!doc || !doc.result) {
-    return '<p class="muted">Enter a deploy timestamp (or pick a preset) to compare post-deploy failures against the equal-length pre-deploy baseline.</p>';
+    return '<p class="muted">Window-wide check (not task-bound): enter a deploy timestamp or pick a preset to compare post-deploy failures against the equal-length pre-deploy baseline.</p>';
   }
   const r = doc.result;
   const verdictTone = r.verdict === "no_regression" ? "ok" : r.verdict === "regression" ? "bad" : "warn";
@@ -884,9 +945,9 @@ function renderChips() {
   if (typeof totalTasks === "number") {
     chips.push(chip("#tasks", totalTasks, `task${totalTasks === 1 ? "" : "s"}`));
   }
-  const failures = state.errorsDoc?.result?.failures;
-  if (Array.isArray(failures)) {
-    chips.push(chip("#errors", failures.length, `failure${failures.length === 1 ? "" : "s"}`, failures.length ? "bad" : ""));
+  const totalFailures = totalFailureCount(state.errorsDoc?.result);
+  if (typeof totalFailures === "number") {
+    chips.push(chip("#errors", totalFailures, `failure${totalFailures === 1 ? "" : "s"}`, totalFailures ? "bad" : ""));
   }
   const capRes = state.capacityDoc?.result;
   if (capRes) {
@@ -935,13 +996,46 @@ function delayAbortable(ms, signal) {
   });
 }
 
-function fetchTelemetry(url, signal) {
+function abortError() {
+  return Object.assign(new Error("aborted"), {name: "AbortError"});
+}
+
+function fetchTelemetry(url, signal, timeoutMs = API_TIMEOUT_MS) {
   return enqueueTelemetry(async () => {
     for (let attempt = 0; attempt <= BUSY_RETRY_LIMIT; attempt += 1) {
-      if (signal?.aborted) throw Object.assign(new Error("aborted"), {name: "AbortError"});
-      const response = await fetch(url, {signal, cache: "no-store", headers: {Accept: "application/json"}});
+      if (signal?.aborted) throw abortError();
+      const attemptController = new AbortController();
+      let timedOut = false;
+      const onParentAbort = () => attemptController.abort();
+      if (signal) signal.addEventListener("abort", onParentAbort, {once: true});
+      const timer = setTimeout(() => {
+        timedOut = true;
+        attemptController.abort();
+      }, timeoutMs);
+      let response;
+      let rawText;
+      try {
+        response = await fetch(url, {
+          signal: attemptController.signal,
+          cache: "no-store",
+          headers: {Accept: "application/json"},
+        });
+        rawText = await response.text();
+      } catch (err) {
+        if (signal?.aborted) throw abortError();
+        if (timedOut) {
+          throw Object.assign(new Error("Request timed out"), {status: 0, detail: "timeout"});
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", onParentAbort);
+      }
+      if (signal?.aborted) throw abortError();
       let body = null;
-      try { body = await response.json(); } catch { body = null; }
+      if (rawText) {
+        try { body = JSON.parse(rawText); } catch { body = null; }
+      }
       if (response.ok) {
         if (!body || typeof body !== "object" || Array.isArray(body)) {
           throw Object.assign(new Error("Invalid JSON payload"), {status: response.status});
@@ -989,12 +1083,6 @@ function paintAll() {
   const deployEl = document.getElementById("deploy-content");
   if (deployEl) deployEl.innerHTML = renderDeployCheck(state.deployDoc, state.deployError);
 
-  const useTaskBtn = document.getElementById("deploy-use-task");
-  if (useTaskBtn) {
-    const timeline = state.traceDoc?.result?.timeline;
-    useTaskBtn.hidden = !(Array.isArray(timeline) && timeline.length > 0);
-  }
-
   const chipsEl = document.getElementById("chips");
   if (chipsEl) chipsEl.innerHTML = renderChips();
 
@@ -1021,9 +1109,10 @@ async function loadWindow() {
 
   try {
     state.tasksDoc = await fetchTelemetry(`${API_TASKS}?hours=${hours}`, signal);
+    if (signal.aborted) return;
     state.tasksError = null;
   } catch (err) {
-    if (err?.name === "AbortError") return;
+    if (err?.name === "AbortError" || signal.aborted) return;
     state.tasksDoc = null;
     state.tasksError = err;
   }
@@ -1032,17 +1121,19 @@ async function loadWindow() {
 
   try {
     state.errorsDoc = await fetchTelemetry(`${API_ERRORS}?hours=${hours}`, signal);
+    if (signal.aborted) return;
     state.errorsError = null;
   } catch (err) {
-    if (err?.name === "AbortError") return;
+    if (err?.name === "AbortError" || signal.aborted) return;
     state.errorsDoc = null;
     state.errorsError = err;
   }
   try {
     state.capacityDoc = await fetchTelemetry(`${API_CAPACITY}?hours=${hours}`, signal);
+    if (signal.aborted) return;
     state.capacityError = null;
   } catch (err) {
-    if (err?.name === "AbortError") return;
+    if (err?.name === "AbortError" || signal.aborted) return;
     state.capacityDoc = null;
     state.capacityError = err;
   }
@@ -1073,9 +1164,10 @@ async function loadSelectedTask(taskId) {
 
   try {
     state.traceDoc = await fetchTelemetry(`${API_TRACE}/${encodeURIComponent(taskId)}`, signal);
+    if (signal.aborted) return;
     state.traceError = null;
   } catch (err) {
-    if (err?.name === "AbortError") return;
+    if (err?.name === "AbortError" || signal.aborted) return;
     state.traceDoc = null;
     state.traceError = err;
     state.lastRefreshAt = Date.now();
@@ -1090,9 +1182,10 @@ async function loadSelectedTask(taskId) {
   const lastRepoEntry = [...timeline].reverse().find(item => item.repo && item.pr !== undefined && item.pr !== null);
   try {
     state.taskCapacityDoc = await fetchTelemetry(`${API_CAPACITY}?task_id=${encodeURIComponent(taskId)}`, signal);
+    if (signal.aborted) return;
     state.taskCapacityError = null;
   } catch (err) {
-    if (err?.name === "AbortError") return;
+    if (err?.name === "AbortError" || signal.aborted) return;
     state.taskCapacityDoc = null;
     state.taskCapacityError = err;
   }
@@ -1100,9 +1193,10 @@ async function loadSelectedTask(taskId) {
     try {
       const qs = new URLSearchParams({repo: lastRepoEntry.repo, pr: String(lastRepoEntry.pr)}).toString();
       state.triggersDoc = await fetchTelemetry(`${API_TRIGGERS}?${qs}`, signal);
+      if (signal.aborted) return;
       state.triggersError = null;
     } catch (err) {
-      if (err?.name === "AbortError") return;
+      if (err?.name === "AbortError" || signal.aborted) return;
       state.triggersDoc = null;
       state.triggersError = err;
     }
@@ -1113,20 +1207,21 @@ async function loadSelectedTask(taskId) {
 }
 
 async function inspectTests(repo, runId, runAttempt) {
+  if (!validPositiveInt(runAttempt)) return;
   if (testsController) testsController.abort();
   testsController = new AbortController();
   const {signal} = testsController;
-  state.testsTarget = {repo, runId, runAttempt: runAttempt || null};
+  state.testsTarget = {repo, runId, runAttempt: String(runAttempt)};
   state.testsDoc = null;
   state.testsError = null;
   paintAll();
-  const params = new URLSearchParams({repo, run_id: String(runId)});
-  if (runAttempt) params.set("run_attempt", String(runAttempt));
+  const params = new URLSearchParams({repo, run_id: String(runId), run_attempt: String(runAttempt)});
   try {
     state.testsDoc = await fetchTelemetry(`${API_TESTS}?${params.toString()}`, signal);
+    if (signal.aborted) return;
     state.testsError = null;
   } catch (err) {
-    if (err?.name === "AbortError") return;
+    if (err?.name === "AbortError" || signal.aborted) return;
     state.testsDoc = null;
     state.testsError = err;
   }
@@ -1143,10 +1238,11 @@ async function runDeployCheck(deployedAt, expectedSha) {
   if (expectedSha) params.set("expected_sha", expectedSha);
   try {
     state.deployDoc = await fetchTelemetry(`${API_DEPLOY_CHECK}?${params.toString()}`, signal);
+    if (signal.aborted) return;
     state.deployError = null;
     if (ageEl) ageEl.textContent = `Checked ${clockUtc()}`;
   } catch (err) {
-    if (err?.name === "AbortError") return;
+    if (err?.name === "AbortError" || signal.aborted) return;
     state.deployDoc = null;
     state.deployError = err;
     if (ageEl) ageEl.textContent = "Check failed";
@@ -1182,6 +1278,7 @@ function navigateTo(hours, taskId) {
   const windowChanged = hours !== state.hours;
   const taskChanged = taskId !== state.taskId;
   state.hours = hours;
+  state.taskId = taskId;
   syncFormInputs();
   if (windowChanged) loadWindow();
   if (taskChanged) loadSelectedTask(taskId);
@@ -1255,22 +1352,6 @@ function bindTelemetryPage() {
       const at = String(document.getElementById("deploy-at-input")?.value || "").trim();
       const sha = String(document.getElementById("deploy-sha-input")?.value || "").trim();
       if (at) runDeployCheck(at, sha || null);
-    });
-  }
-
-  const useTaskBtn = document.getElementById("deploy-use-task");
-  if (useTaskBtn && !useTaskBtn.dataset.bound) {
-    useTaskBtn.dataset.bound = "1";
-    useTaskBtn.addEventListener("click", () => {
-      const timeline = state.traceDoc?.result?.timeline;
-      if (!Array.isArray(timeline) || !timeline.length) return;
-      const last = timeline[timeline.length - 1];
-      const input = document.getElementById("deploy-at-input");
-      if (input && last?.ts) {
-        input.value = last.ts;
-        const sha = String(document.getElementById("deploy-sha-input")?.value || "").trim();
-        runDeployCheck(last.ts, sha || null);
-      }
     });
   }
 
