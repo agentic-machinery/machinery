@@ -1081,8 +1081,9 @@ def test_cto_workspace_launch_supervisor_and_driver_state_from_a_non_git_directo
     assert "PINNED DRIVER STATE" in json.loads(ran.stdout)["hookSpecificOutput"]["additionalContext"]
 
 
-def test_cto_launch_refuses_drift(tmp_path: Path) -> None:
-    """The installed-layout CLI must reach Claude on a clean explicit deploy and refuse persistent drift."""
+def _installed_cto_launch(tmp_path: Path):
+    """An installed-layout package CTO wrapper, a fake Claude, a Claude account directory and an
+    undeployed CTO workspace whose deployment source requires the released Claude hooks."""
     workspace, state, primary = _workspace_roots(tmp_path)
     installed = tmp_path / "installed"
     copy_launcher_sources(installed)
@@ -1091,9 +1092,12 @@ def test_cto_launch_refuses_drift(tmp_path: Path) -> None:
     fake_claude = tmp_path / "scope-bin/claude"
     fake_claude.write_text("#!/bin/sh\nprintf 'CLAUDE_STARTED\\n'\n")
     fake_claude.chmod(0o755)
+    account = tmp_path / "account"
+    account.mkdir(mode=0o700)
     env = launcher_environment(scope, tmp_path=tmp_path, LC_WORKSPACE_ROOT=str(workspace),
                                LU_PRIMARY_REPO_ROOT=str(primary), LU_STATE_ROOT=str(state),
-                               LC_DRIVER_LEASE_ENABLED="0", LU_CLAUDE_CAP_OVERRIDE="1")
+                               LC_DRIVER_LEASE_ENABLED="0", LU_CLAUDE_CAP_OVERRIDE="1",
+                               CLAUDE_CONFIG_DIR=str(account))
     layout = _workspace_binding(tmp_path, state, primary, env)
     inventory = json.loads(machinery_path("agent_deploy/release.v1.json").read_text())
     hooks: dict = {}
@@ -1111,11 +1115,23 @@ def test_cto_launch_refuses_drift(tmp_path: Path) -> None:
         return subprocess.run([str(wrapper), "kick", *args], cwd=workspace, env=env,
                               capture_output=True, text=True, check=False, timeout=60)
 
+    def deploy() -> None:
+        subprocess.run([str(layout.python), "-I", "-m", "lu_machinery.agent_deploy", "--workspace",
+                        "--project-root", str(workspace)], cwd=workspace, env=env, check=True,
+                       capture_output=True, timeout=60)
+
+    return launch, deploy, workspace, account
+
+
+def test_cto_launch_refuses_drift(tmp_path: Path) -> None:
+    """The installed-layout CLI must reach Claude on a clean explicit deploy and refuse persistent drift."""
+    launch, deploy, workspace, account = _installed_cto_launch(tmp_path)
+    (account / ".claude.json").write_text(json.dumps(
+        {"hasCompletedOnboarding": True, "projects": {str(workspace): {"hasTrustDialogAccepted": True}}}))
     result = launch()
     assert result.returncode == 1 and "missing workspace digest record" in result.stderr, result.stderr
     assert not (workspace / ".claude").exists()
-    subprocess.run([str(layout.python), "-I", "-m", "lu_machinery.agent_deploy", "--workspace",
-                    "--project-root", str(workspace)], cwd=workspace, env=env, check=True, capture_output=True, timeout=60)
+    deploy()
     result = launch()
     assert result.returncode == 0, result.stdout + result.stderr
     assert "CLAUDE_STARTED" in result.stdout
@@ -1130,6 +1146,54 @@ def test_cto_launch_refuses_drift(tmp_path: Path) -> None:
     assert result.returncode == 1 and "output drift: .claude/settings.json" in result.stderr, result.stderr
     assert "CLAUDE_STARTED" not in result.stdout
     assert deployed.stat().st_mode & 0o777 == 0o644
+
+
+def test_cto_launch_never_starts_claude_into_its_folder_trust_prompt(tmp_path: Path) -> None:
+    """Defect class: a seat start that blocks on an interactive prompt. Claude Code asks whether
+    to trust a folder its config directory has no projects[<folder>].hasTrustDialogAccepted for,
+    and an unattended CTO start never answers. The launcher starts Claude only once the workspace
+    is trusted in the selected config: it keeps an existing record, writes the record the dialog
+    would (every other field kept, never printed), or refuses with a typed reason first."""
+    launch, deploy, workspace, account = _installed_cto_launch(tmp_path)
+    deploy()
+    config = account / ".claude.json"
+    other = {"hasCompletedOnboarding": True, "oauthAccount": {"emailAddress": "synthetic@example.invalid"},
+             "projects": {"/elsewhere": {"allowedTools": ["Read"], "hasTrustDialogAccepted": False}}}
+    config.write_text(json.dumps(other))
+    config.chmod(0o640)
+
+    # Untrusted: the start records the trust Claude Code's dialog would, then starts Claude.
+    result = launch()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "claude workspace trust: pre-trusted" in result.stdout and "CLAUDE_STARTED" in result.stdout
+    written = json.loads(config.read_text())
+    assert written["projects"].pop(str(workspace)) == {
+        "allowedTools": [], "mcpContextUris": [], "mcpServers": {}, "enabledMcpjsonServers": [],
+        "disabledMcpjsonServers": [], "hasTrustDialogAccepted": True,
+        "hasClaudeMdExternalIncludesApproved": False, "hasClaudeMdExternalIncludesWarningShown": False,
+    }
+    assert written == other and config.stat().st_mode & 0o777 == 0o640
+    assert sorted(path.name for path in account.iterdir()) == [".claude.json"]
+    assert "synthetic@example.invalid" not in result.stdout + result.stderr
+
+    # Trusted: the record is kept as it is and Claude starts.
+    before = config.stat()
+    result = launch()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "claude workspace trust: trusted" in result.stdout and "CLAUDE_STARTED" in result.stdout
+    assert (config.stat().st_ino, config.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+    # Untrusted in a config directory it cannot write: refused with a typed reason, Claude never starts.
+    config.write_text(json.dumps(other))
+    account.chmod(0o500)
+    try:
+        result = launch()
+    finally:
+        account.chmod(0o700)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "CLAUDE_TRUST_REFUSED [config-unwritable]" in result.stderr
+    assert "CLAUDE_STARTED" not in result.stdout
+    assert json.loads(config.read_text()) == other
 
 
 def test_cto_successor_signature_binds_the_launch_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
