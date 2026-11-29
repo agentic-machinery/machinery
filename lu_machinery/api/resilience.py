@@ -9,6 +9,7 @@ import os
 import sqlite3
 import time
 from collections import deque
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
@@ -186,8 +187,47 @@ def _sanitize_caller(filename: str, lineno: int) -> str:
     return f"{relative.as_posix()}:{lineno}"
 
 
+def _route_label(path: object) -> str | None:
+    """A route template safe to use as one label, or none."""
+    if not isinstance(path, str) or not path.startswith("/"):
+        return None
+    if '"' in path or "\n" in path or "\r" in path:
+        return None
+    return path
+
+
+def route_template(scope: Mapping[str, Any]) -> str:
+    """Return the matched route template, never the request path or query.
+
+    ``scope["route"]`` is the route as declared on its own router. For an
+    included router that path is only the suffix, so ``/api/delegate/tasks/{task_id}``
+    and ``/api/coordination/tasks/{task_id}`` would share ``/tasks/{task_id}``.
+    FastAPI stores this match's prefixed template on
+    ``scope["fastapi"]["effective_route_context"]``. That object is the match,
+    not the first mount of the route: ``/artifacts`` and ``/files`` include the
+    same router. The request path is never used: a path parameter would carry a
+    caller's identifiers. A match with no usable template is ``unmatched``.
+    """
+    fastapi_scope = scope.get("fastapi")
+    if isinstance(fastapi_scope, dict):
+        effective = fastapi_scope.get("effective_route_context")
+        labeled = _route_label(getattr(effective, "path", None))
+        if labeled is not None:
+            return labeled
+    labeled = _route_label(getattr(scope.get("route"), "path", None))
+    if labeled is not None:
+        return labeled
+    return "unmatched"
+
+
+# Liveness must answer while the API is saturated, so it never takes a slot.
+_LIMITER_EXEMPT_PATHS = frozenset({"/api/health"})
+
+
 async def resilience_middleware(request: Request, call_next):
     """Bound request concurrency and convert wedged handlers into 504s."""
+    if request.method == "GET" and request.url.path in _LIMITER_EXEMPT_PATHS:
+        return await call_next(request)
     limit = max_concurrency()
     if not _limiter.try_acquire(limit):
         return JSONResponse(
@@ -208,7 +248,7 @@ async def resilience_middleware(request: Request, call_next):
         if not deadline.expired():
             raise  # the handler's own TimeoutError (socket.timeout too) is a 500, not a 504
         elapsed_ms = (time.perf_counter() - start) * 1000
-        _record_timeout(str(request.url.path), request.method, elapsed_ms)
+        _record_timeout(route_template(request.scope), request.method, elapsed_ms)
         return JSONResponse(
             status_code=504,
             content={
@@ -223,7 +263,7 @@ async def resilience_middleware(request: Request, call_next):
     response.headers["X-Request-Duration-Ms"] = f"{elapsed_ms:.2f}"
     if elapsed_ms >= slow_request_ms():
         _record_slow_request(
-            str(request.url.path),
+            route_template(request.scope),
             request.method,
             response.status_code,
             elapsed_ms,

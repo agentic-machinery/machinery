@@ -620,7 +620,7 @@ def heal_primary_bare_if_needed(main_root: Path) -> dict:
     }
 
 
-def primary_checkout_dirty_status(start: Path | str | None = None) -> dict:
+def primary_checkout_dirty_status(start: Path | str | None = None, *, heal: bool = True) -> dict:
     """Return dirty-state detail for the protected primary checkout.
 
     The check intentionally uses git status plumbing from the primary checkout
@@ -631,11 +631,13 @@ def primary_checkout_dirty_status(start: Path | str | None = None) -> dict:
 
     **Layout A (Fable):** primary is a normal non-bare worktree (human +
     services home). If bare drift is detected, heal-then-proceed — never treat
-    bare as intentionally clean (#5578 inverted).
+    bare as intentionally clean (#5578 inverted). A read-only caller passes
+    ``heal=False``: the status read then writes no Git configuration, and on a
+    bare-drifted primary it raises (``git status`` needs a work tree) instead.
     """
     main_root = resolve_main_root(start)
     branch = current_branch(main_root)
-    heal = heal_primary_bare_if_needed(main_root)
+    heal_result = heal_primary_bare_if_needed(main_root) if heal else {"healed": False}
 
     head_proc = _run_git(main_root, "rev-parse", "HEAD")
     head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else None
@@ -663,8 +665,8 @@ def primary_checkout_dirty_status(start: Path | str | None = None) -> dict:
         "entries": entries,
         "checked_command": " ".join(command),
         "bare_primary": False,
-        "bare_healed": bool(heal.get("healed")),
-        "bare_heal_message": heal.get("message"),
+        "bare_healed": bool(heal_result.get("healed")),
+        "bare_heal_message": heal_result.get("message"),
     }
 
 

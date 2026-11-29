@@ -15,8 +15,15 @@ from fastapi.testclient import TestClient
 import lu_machinery.api.main as api_main
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.product_contribution import OrientSection, ProductContribution
+from lu_machinery.api.repository_authority import RepositoryAuthorityError
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.guardrails import worktree_containment
+
+
+def _local_client(app) -> TestClient:
+    """A client the shared local guard accepts, which ``?fresh=true`` requires: loopback peer and Host."""
+    return TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+
 
 
 def _product(collector, *, ttl=0.0):
@@ -36,7 +43,7 @@ def test_fixture_app_orient_git_is_not_production(tmp_path: Path) -> None:
     """A create_app() instance must report ITS root's git state (here: a
     non-repo tmp dir → error/degraded), never the production checkout's."""
     app = api_main.create_app(fixture_context(tmp_path))
-    data = TestClient(app).get("/api/orient?sections=git&fresh=true").json()
+    data = _local_client(app).get("/api/orient?sections=git&fresh=true").json()
     git = data.get("git") or {}
     production_head = None
     try:
@@ -65,7 +72,7 @@ def test_fresh_orient_timeout_reports_unknown_delegate(monkeypatch, tmp_path):
 
     monkeypatch.setattr(api_main, "_collect_delegate_orient_data", collect)
     ctx = fixture_context(tmp_path)
-    client = TestClient(api_main.create_app(ctx, product=ProductContribution()))
+    client = _local_client(api_main.create_app(ctx, product=ProductContribution()))
     try:
         response = client.get("/api/orient?sections=delegate&fresh=true")
         assert response.status_code == 200
@@ -97,9 +104,9 @@ def test_orient_collectors_outliving_a_request_cannot_take_another_contexts_slot
 
     monkeypatch.setattr(api_main, "_collect_delegate_orient_data", collect_delegate)
     monkeypatch.setattr(api_main, "_collect_rollovers_orient_data", collect_rollovers)
-    first = TestClient(api_main.create_app(ctx, product=ProductContribution()))
+    first = _local_client(api_main.create_app(ctx, product=ProductContribution()))
     second_ctx = ctx.with_roots(batch_state_dir=tmp_path / "other-batch-state")
-    second = TestClient(api_main.create_app(second_ctx, product=ProductContribution()))
+    second = _local_client(api_main.create_app(second_ctx, product=ProductContribution()))
     try:
         saturated = first.get("/api/orient?sections=delegate,rollovers&fresh=true").json()
         assert delegate_entered.wait(5)
@@ -114,7 +121,7 @@ def test_orient_collectors_outliving_a_request_cannot_take_another_contexts_slot
 
         release.set()
         api_main.reset_detached_orient_state_for_tests(ctx)
-        first = TestClient(api_main.create_app(ctx, product=ProductContribution()))
+        first = _local_client(api_main.create_app(ctx, product=ProductContribution()))
         recovered = first.get("/api/orient?sections=delegate,rollovers&fresh=true").json()
         assert recovered["delegate"] is None
         assert recovered["meta"]["delegate"]["error"] == "delegate scan failed"
@@ -158,7 +165,7 @@ def test_blocked_async_product_refresh_returns_without_waiting_and_is_single_fli
         assert await asyncio.to_thread(release.wait, 5)
         return {"summary": {"total": 123}}
 
-    client = TestClient(api_main.create_app(ctx, product=_product(collect)))
+    client = _local_client(api_main.create_app(ctx, product=_product(collect)))
     try:
         cold = client.get("/api/orient?sections=pipeline").json()
         assert entered.wait(5)
@@ -190,8 +197,8 @@ def test_product_zero_ttl_refreshes_without_a_second_cache_and_isolates_roots(tm
         return {"summary": {"root": root, "revision": mine}}
 
     first, second = fixture_context(tmp_path / "first"), fixture_context(tmp_path / "second")
-    a = TestClient(api_main.create_app(first, product=_product(collect)))
-    b = TestClient(api_main.create_app(second, product=_product(collect)))
+    a = _local_client(api_main.create_app(first, product=_product(collect)))
+    b = _local_client(api_main.create_app(second, product=_product(collect)))
     try:
         cold = a.get("/api/orient?sections=pipeline").json()
         assert cold["pipeline"]["summary"] == {"root": "first", "revision": 1}
@@ -238,7 +245,7 @@ def test_expired_product_snapshot_is_stale_during_refresh_however_old(monkeypatc
             assert await asyncio.to_thread(release.wait, 5)
         return {"summary": {"revision": revision[0]}}
 
-    client = TestClient(api_main.create_app(ctx, product=_product(collect, ttl=10.0)))
+    client = _local_client(api_main.create_app(ctx, product=_product(collect, ttl=10.0)))
     try:
         original = client.get("/api/orient?sections=pipeline").json()
         assert original["pipeline"]["summary"] == {"revision": 1}
@@ -299,7 +306,7 @@ def test_sparse_reader_gets_an_inline_section_at_once_and_fresh_still_collects_i
     monkeypatch.setattr(api_main, "_collect_session_hints_orient_data", collect)
     ctx = fixture_context(tmp_path)
     refresh_threads = api_main._orient_state(ctx).refresh_threads
-    client = TestClient(api_main.create_app(ctx))
+    client = _local_client(api_main.create_app(ctx))
     try:
         first = client.get("/api/orient?sections=session_hints").json()
         assert first["session_hints"] == {"revision": 1}
@@ -361,7 +368,7 @@ def test_a_refresh_that_finishes_after_a_newer_fresh_read_never_replaces_its_val
         return {"summary": {"revision": mine}}
 
     ctx = fixture_context(tmp_path)
-    client = TestClient(api_main.create_app(ctx, product=_product(collect, ttl=10.0)))
+    client = _local_client(api_main.create_app(ctx, product=_product(collect, ttl=10.0)))
     refresh_threads = api_main._orient_state(ctx).refresh_threads
     try:
         assert client.get("/api/orient?sections=pipeline").json()["pipeline"]["summary"] == {"revision": 1}
@@ -439,7 +446,7 @@ def test_orient_lifespan_warms_shared_sections_and_cancels_timer(monkeypatch, tm
         monkeypatch.setattr(api_main, name, Mock())
     monkeypatch.setattr(api_main.isa, "schedule_refresh", Mock())
     try:
-        with TestClient(api_main.create_app(ctx, product=product)) as client:
+        with _local_client(api_main.create_app(ctx, product=product)) as client:
             assert entered.wait(5)
             assert seen == [ctx]
             data = client.get("/api/orient?sections=pipeline").json()
@@ -470,7 +477,7 @@ def test_orient_warmer_skips_sections_without_recent_reads(monkeypatch, tmp_path
 
     monkeypatch.setattr(api_main, "_collect_orient_sections", collect)
     monkeypatch.setattr(api_main, "ORIENT_REFRESH_INTERVAL_S", 0.01)
-    client = TestClient(api_main.create_app(ctx, product=product))
+    client = _local_client(api_main.create_app(ctx, product=product))
 
     async def until(predicate):
         deadline = asyncio.get_running_loop().time() + 5.0
@@ -533,36 +540,115 @@ def _git_checkout(tmp_path: Path, layout: str) -> tuple[Path, Path]:
 
 
 @pytest.mark.parametrize("layout", ["work_tree", "bare_primary", "linked_worktree"])
-def test_orient_git_reads_authority_after_the_status_read_heals(monkeypatch, tmp_path, layout):
-    """Defect class: the authority read runs before or beside the status read's heal of a bare-drifted primary.
+def test_orient_git_read_never_writes_git_configuration(monkeypatch, tmp_path, layout):
+    """Defect class: a read of orientation heals a bare-drifted primary, writing Git configuration.
 
-    The heal writes Git configuration (``core.bare`` and, for linked worktrees,
-    ``extensions.worktreeConfig``); an authority read that overtakes it scans a
-    checkout the same request then changes, or fails on a bare one.
+    The heal belongs to the explicit repair tools; the orient read asks the status
+    read not to heal, keeps the status read ahead of the authority read, and leaves
+    every configuration value as it found it. A bare primary then fails the
+    authority read instead of being changed under the request.
     """
     primary, live = _git_checkout(tmp_path, layout)
+    config_before = _git(primary, "config", "--local", "--list")
     events: list[str] = []
     real_status = worktree_containment.primary_checkout_dirty_status
     real_authority = api_main.build_repository_authority
 
-    def status(root):
-        events.append("status-start")
-        try:
-            return real_status(root)
-        finally:
-            events.append("status-end")
+    def status(root, **kwargs):
+        events.append(f"status heal={kwargs.get('heal')}")
+        return real_status(root, **kwargs)
 
     def authority(**kwargs):
-        events.append("authority-start")
+        events.append("authority")
         return real_authority(**kwargs)
 
     monkeypatch.setattr(worktree_containment, "primary_checkout_dirty_status", status)
     monkeypatch.setattr(api_main, "build_repository_authority", authority)
 
-    data = api_main._collect_git_orient_data(fixture_context(live))
+    if layout == "bare_primary":
+        with pytest.raises(RepositoryAuthorityError):
+            api_main._collect_git_orient_data(fixture_context(live))
+    else:
+        data = api_main._collect_git_orient_data(fixture_context(live))
+        assert data["branch"] == ("linked" if layout == "linked_worktree" else "main")
+        assert data["authority"]["repository"] == "example/checkout"
+        assert data["authority"]["primary_checkout"]["dirty_count"] == 0
+        # A bare-drifted primary cannot be read without a heal, so its state is unknown, never clean.
+        expected_dirty = None if layout == "linked_worktree" else False
+        assert data["primary_checkout_dirty"] is expected_dirty
+        assert data["primary_checkout"]["dirty_count"] == (None if expected_dirty is None else 0)
 
-    assert events == ["status-start", "status-end", "authority-start"]
-    assert _git(primary, "config", "--get", "core.bare") == "false"
-    assert data["branch"] == ("linked" if layout == "linked_worktree" else "main")
-    assert data["authority"]["repository"] == "example/checkout"
-    assert data["authority"]["primary_checkout"]["dirty_count"] == 0
+    assert events == ["status heal=False", "authority"]
+    assert _git(primary, "config", "--local", "--list") == config_before
+
+
+def test_monitor_reads_report_unknown_on_probe_error_and_never_repair(monkeypatch, tmp_path):
+    """Defect class: a Monitor read turns a failed probe into healthy, repairs or creates state, or lets any caller force work.
+
+    Every health canary that cannot run reports ``None`` (unknown); the core.bare
+    canary only checks and never asks for a fix; the epics health read does not
+    create its store; and each ``?fresh=true`` read refuses a non-local caller
+    before it starts any collection.
+    """
+    from lu_machinery.hygiene import (
+        check_core_bare,
+        check_node_modules_integrity,
+        check_primary_integrity,
+        check_self_symlinks,
+        check_tmp_usability,
+        check_venv_integrity,
+        check_worktree_cleanup_integrity,
+    )
+    from lu_machinery.orchestration import issue_stream_audit
+
+    fixes: list[bool] = []
+
+    def core_bare(_repo, *, fix):
+        fixes.append(fix)
+        raise OSError("probe failed")
+
+    def broken(*_args, **_kwargs):
+        raise OSError("probe failed")
+
+    monkeypatch.setattr(check_core_bare, "check_core_bare", core_bare)
+    for module, name in (
+        (check_self_symlinks, "check_self_symlinks"),
+        (check_primary_integrity, "check_primary_integrity"),
+        (check_node_modules_integrity, "check_node_modules_integrity"),
+        (check_venv_integrity, "check_venv_integrity"),
+        (check_worktree_cleanup_integrity, "check_worktree_cleanup_integrity"),
+        (check_tmp_usability, "probe_tmp_usability"),
+    ):
+        monkeypatch.setattr(module, name, broken)
+    monkeypatch.setattr(api_main, "_integrity_verdicts", {})
+    monkeypatch.setattr(api_main, "_port_open", lambda *_args: False)
+    ctx = fixture_context(tmp_path)
+
+    health = api_main._collect_health_orient_data(ctx)
+
+    unknown = (
+        "git_core_bare_ok", "node_modules_symlinks_ok", "primary_integrity_ok", "node_modules_integrity_ok",
+        "venv_integrity_ok", "worktree_cleanup_integrity_ok", "tmp_usability_ok",
+    )
+    assert {key: health[key] for key in unknown} == dict.fromkeys(unknown)
+    assert fixes == [False]
+
+    scheduled: list[bool] = []
+    monkeypatch.setattr(issue_stream_audit, "schedule_refresh", lambda *, force: scheduled.append(force) or {})
+    store_path = ctx.roots.session_streams_db_path
+    assert not store_path.exists()
+    remote = TestClient(api_main.create_app(ctx, product=ProductContribution()))
+
+    assert remote.get("/api/epics/v1/health").status_code == 503
+    assert not store_path.exists()
+    for url in (
+        "/api/orient?sections=git&fresh=true",
+        "/api/epics/graph/v1?fresh=true",
+        "/api/issues/streams?fresh=true",
+        "/api/work/v1/projection?fresh=true&stream=infra-harness",
+        "/api/occupancy?fresh=true",
+    ):
+        response = remote.get(url)
+        assert response.status_code == 403, url
+        assert response.json()["detail"] == "Forbidden", url
+    assert scheduled == []

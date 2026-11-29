@@ -98,3 +98,36 @@ def test_route_label_is_full_template(tmp_path: Path, monkeypatch: pytest.Monkey
     # No matched template: one fixed label, not the request path.
     assert _route_template({"type": "http", "method": "GET", "path": "/" + _LEAK}) == "unmatched"
     assert _route_template({"type": "http", "method": "GET", "path": "/metrics"}) == "/metrics"
+
+
+def test_health_answers_under_saturation_and_slow_events_name_route_templates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: /api/health shares the request slots, and slow-request events publish callers' raw paths.
+
+    The events are served on ``/api/health``; a path parameter there carries a
+    caller's identifier, so only the matched template may be recorded.
+    """
+    from lu_machinery.api import resilience
+
+    monkeypatch.setenv("API_SLOW_REQUEST_MS", "0")
+    resilience.reset_resilience_stats_for_tests()
+    app = create_app(fixture_context(tmp_path), lifespan=_no_lifespan, product=ProductContribution())
+    client = TestClient(app)
+    try:
+        for path, _template in _REQUESTS[:2]:
+            client.get(path)
+        recorded = [event["path"] for event in resilience.get_resilience_snapshot()["recent_slow_requests"]]
+        assert recorded == [template for _path, template in _REQUESTS[:2]]
+
+        monkeypatch.setenv("API_MAX_CONCURRENCY", "1")
+        assert resilience._limiter.try_acquire(1)
+        try:
+            assert client.get("/api/delegate/tasks/" + _LEAK).status_code == 503
+            health = client.get("/api/health")
+        finally:
+            resilience._limiter.release()
+        assert health.status_code == 200
+        assert _LEAK not in health.text
+    finally:
+        resilience.reset_resilience_stats_for_tests()

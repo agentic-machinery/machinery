@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 from lu_machinery.api.monitor_context import MonitorContext, get_ctx, resolve_context
 from lu_machinery.api.observer_presence import _direct_loopback_peer
 from lu_machinery.api.occupancy_sanitize import opaque_host_id, safe_field
+from lu_machinery.api.runtime_router import local_body_read_refusal_response
 from lu_machinery.api.state_helpers import cache_get_or_compute_async, cache_retain, ctx_scoped_ttl_key
 from lu_machinery.orchestration import issue_stream_audit as audit
 from lu_machinery.session_streams.inventory import resolve_streams_yaml, streams_yaml_sha256
@@ -558,12 +559,9 @@ def _claim_values(body: dict[str, Any]) -> tuple[str, str, str, LeaseHolder, int
 @router.get("/v1/health")
 def remote_health(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     try:
-        store = _store(ctx)
-        # A first health probe is allowed to initialize the API-host schema;
-        # subsequent reads verify the committed migration receipt.
-        connection = store.database.connect()
-        connection.close()
-        audit = store.audit()
+        # Read-only: the startup seed initializes the schema, and a health read
+        # never creates or migrates the store.
+        audit = _store(ctx).audit()
     except Exception:
         return _server_error()
     return JSONResponse(
@@ -706,10 +704,17 @@ def _graph_audit_inputs(*, fresh: bool) -> tuple[dict[str, Any] | None, dict[str
 
 @router.get("/graph/v1")
 async def remote_epics_graph(
+    request: Request,
     fresh: bool = Query(False, description="Schedule a refresh instead of only serving the cache."),
     ctx: MonitorContext = Depends(get_ctx),
 ) -> JSONResponse:
-    """Epics & Areas Relationship Map backing endpoint (#7295, M5 of #7177)."""
+    """Epics & Areas Relationship Map backing endpoint (#7295, M5 of #7177).
+
+    ``?fresh=true`` starts the network audit, so only a caller the shared local
+    guard accepts may ask for it; any other caller gets that guard's 403.
+    """
+    if fresh and (refusal := local_body_read_refusal_response(request)) is not None:
+        return refusal
 
     def _load() -> dict[str, Any]:
         store = _store(ctx)

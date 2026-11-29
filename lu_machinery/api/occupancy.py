@@ -23,7 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from lu_machinery.api import config
@@ -46,6 +46,7 @@ from lu_machinery.api.project_state_store import (
     any_lane_under_weekly_pace,
     get_freshest_lane_usage,
 )
+from lu_machinery.api.runtime_router import local_body_read_refusal_response
 
 router = APIRouter(tags=["occupancy"])
 
@@ -882,9 +883,14 @@ async def _occupancy_payload_async(
 
 @router.get("")
 async def occupancy(
+    request: Request,
     host_id: str | None = Query(default=None),
     fresh: bool = False,
     ctx: MonitorContext = Depends(get_ctx),
 ) -> JSONResponse:
+    # ``fresh`` reruns the host-load probe, so only a caller the shared local
+    # guard accepts may ask for it; any other caller gets that guard's 403.
+    if fresh and (refusal := local_body_read_refusal_response(request)) is not None:
+        return refusal
     payload = await _occupancy_payload_async(host_id=host_id, fresh=fresh, ctx=ctx)
     return JSONResponse(content=payload, headers={"Cache-Control": "no-store"})

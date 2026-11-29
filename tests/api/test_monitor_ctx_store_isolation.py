@@ -114,6 +114,9 @@ def test_epics_stub_runs_create_app_opsec_sanitizer(tmp_path: Path, monkeypatch)
         return payload
 
     monkeypatch.setattr(store, "audit", _leaky_audit)
+    # The startup seed creates the store; this client runs no lifespan, and the
+    # health read never creates it.
+    store.database.connect().close()
     body = TestClient(app, base_url="http://127.0.0.1").get("/api/epics/v1/health").json()
     encoded = json.dumps(body)
     assert PLANTED_PATH not in encoded

@@ -42,6 +42,9 @@ MAX_TELEMETRY_TOKENS = 10_000_000
 KIND_OBSERVER = "observer"
 MAC_OPERATOR_HOST_ID = "mac-operator"
 NOTEBOOK_SESSION_AGENTS = frozenset({"claude", "codex", "cursor"})
+# Live rows are one per (host, agent, instance); the fleet runs a few dozen.
+# A write that would add a row past this bound is refused, never evicting a live one.
+MAX_PRESENCE_ROWS = 512
 
 _STORE_LOCK = threading.Lock()
 _STORE: dict[tuple[str, str, str], ObserverPresence] = {}
@@ -110,6 +113,10 @@ class PresenceRequest(BaseModel):
 
 class PresenceRequestForbidden(ValueError):
     """Loopback or field validation failed after pydantic parsing."""
+
+
+class PresenceStoreFullError(RuntimeError):
+    """The store already holds ``MAX_PRESENCE_ROWS`` live rows and this write would add another."""
 
 
 def reset_observer_presence(store: PresenceStore | None = None) -> None:
@@ -211,6 +218,10 @@ def upsert_presence(
     key = (host_id, agent, instance_id or "default")
     target = _resolve_store(store)
     with _STORE_LOCK:
+        for stale in [k for k, existing in target.items() if existing.expires_at_mono <= stamp]:
+            del target[stale]
+        if key not in target and len(target) >= MAX_PRESENCE_ROWS:
+            raise PresenceStoreFullError("presence store full")
         target[key] = row
     return row
 
@@ -310,4 +321,6 @@ async def post_presence(
         row = upsert_presence(body, store=store)
     except PresenceRequestForbidden:
         return JSONResponse(status_code=400, content={"detail": "invalid observer presence"}, headers=no_store)
+    except PresenceStoreFullError:
+        return JSONResponse(status_code=503, content={"detail": "presence store full"}, headers=no_store)
     return JSONResponse(content=_row_payload(row), headers=no_store)

@@ -192,3 +192,45 @@ def test_idle_observer_occupancy_reports_idle_burn() -> None:
     assert "summary" not in host["occupants"][0]
     assert "pid" not in occupancy.text
     assert "reserved_ram_mb" not in occupancy.text
+
+
+def test_oversized_body_refused_before_parse_and_presence_rows_bounded(monkeypatch) -> None:
+    """Defect class: a body-bearing route parses a body of any size, and presence writes grow the store without bound.
+
+    The body bound is the app's shared one, so a declared and a streamed (chunked)
+    oversized body both stop before the route runs; the presence store then
+    refuses a row past its cap while expired rows are dropped on write.
+    """
+    from lu_machinery.api import observer_presence
+
+    reached: list[str] = []
+    monkeypatch.setattr(observer_presence, "upsert_presence", lambda *_a, **_k: reached.append("route"))
+    oversized = json.dumps({**_HEARTBEAT, "summary": "x" * (300 * 1024)}).encode()  # past the 256 KiB bound
+
+    declared = loop_client.post("/api/observer/presence", content=oversized, headers={"Content-Type": "application/json"})
+    streamed = loop_client.post(
+        "/api/observer/presence",
+        content=iter([oversized[:4096], oversized[4096:]]),
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert (declared.status_code, streamed.status_code) == (413, 413)
+    assert declared.json()["detail"] == streamed.json()["detail"] == "request body too large"
+    assert reached == []
+    monkeypatch.undo()
+
+    monkeypatch.setattr(observer_presence, "MAX_PRESENCE_ROWS", 2)
+    store: dict = {}
+
+    def write(instance: str, at: float) -> None:
+        payload = PresenceRequest(agent="codex", status="working", instance_id=instance)
+        observer_presence.upsert_presence(payload, now_mono=at, store=store)
+
+    write("first", 0.0)
+    write("second", 0.0)
+    write("second", 1.0)  # an existing row still refreshes at the cap
+    with pytest.raises(observer_presence.PresenceStoreFullError):
+        write("third", 1.0)
+    assert len(store) == 2
+    write("third", PRESENCE_TTL_SECONDS + 0.5)  # "first" has expired; "second" is still live
+    assert sorted(key[2] for key in store) == ["second", "third"]

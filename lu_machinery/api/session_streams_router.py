@@ -84,7 +84,8 @@ def _store_health(ctx: MonitorContext) -> dict[str, Any]:
         ]
         return {"reachable": True, "schema_versions": versions}
     except Exception:
-        return {"reachable": False, "schema_versions": []}
+        # The probe failed, so reachability is unknown, not disproven.
+        return {"reachable": None, "schema_versions": []}
     finally:
         if connection is not None:
             connection.close()
@@ -94,10 +95,12 @@ def _store_health(ctx: MonitorContext) -> dict[str, Any]:
 def session_streams_health(ctx: MonitorContext = Depends(get_ctx)) -> dict[str, Any]:
     """Liveness for the session-streams monitor surface (no cutover)."""
     root = ctx.roots.live_repo_root
+    store = _store_health(ctx)
     return {
-        "ok": True,
+        # A store probe that failed leaves health unknown rather than healthy.
+        "ok": None if store["reachable"] is None else True,
         "repo": build_repository_identity(root),
-        "store": _store_health(ctx),
+        "store": store,
         "cutover": "operator-gated",
     }
 

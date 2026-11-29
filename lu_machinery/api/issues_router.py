@@ -27,13 +27,14 @@ import re
 import subprocess
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.orchestration import issue_stream_audit as audit
 from lu_machinery.orchestration.fleet_repos import parse_ascii_positive_int
 
 from .monitor_context import MonitorContext, get_ctx, resolve_context
+from .runtime_router import local_body_read_refusal_response
 from .state_helpers import swr_route
 
 # One ``gh issue list`` call per refresh; a read never waits on GitHub after the first.
@@ -219,6 +220,7 @@ def issues_map(
 
 @router.get("/streams")
 async def issues_streams(
+    request: Request,
     fresh: bool = Query(False, description="Schedule a refresh instead of only serving the cache."),
 ):
     """Issue-stream hygiene report (#4708) — orphans, multi-homed, pending links.
@@ -227,8 +229,12 @@ async def issues_streams(
     ``scripts/orchestration/issue_stream_audit.py``. ``?fresh=true`` is an
     idempotent scheduling hint: the request returns immediately while one
     detached, single-flight worker performs the network audit. Registry:
-    ``scripts/config/issue_streams.yaml``.
+    ``scripts/config/issue_streams.yaml``. Because it starts that audit, only a
+    caller the shared local guard accepts may ask for it; any other caller gets
+    that guard's 403.
     """
+    if fresh and (refusal := local_body_read_refusal_response(request)) is not None:
+        return refusal
 
     def _load() -> dict[str, Any]:
         try:

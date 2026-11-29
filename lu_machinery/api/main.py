@@ -104,7 +104,7 @@ from .product_contribution import (
 )
 from .project_state_router import router as project_state_router
 from .repository_authority import build_repository_authority, cwd_role
-from .resilience import get_resilience_snapshot, resilience_middleware
+from .resilience import get_resilience_snapshot, resilience_middleware, route_template
 from .rollover_router import collect_rollover_orient_data
 from .route_contracts import PAGE_CONTRACTS, PageContract
 from .rules_router import router as rules_router
@@ -127,6 +127,22 @@ from .worktrees_router import router as worktrees_router
 os.environ.setdefault("GIT_OPTIONAL_LOCKS", "0")
 
 core_router = APIRouter()
+
+
+def _initialize_epics_store(store: Any) -> None:
+    """Create or migrate the epics store once at startup; its health read never does.
+
+    The manifest seed can return before it touches the store (a missing or
+    invalid registry), so the schema is opened here first. A store that cannot be
+    opened is logged and left to the health route, which then answers 503,
+    instead of stopping every other Monitor route.
+    """
+    if store is None:
+        return
+    try:
+        store.database.connect().close()
+    except Exception:
+        logger.exception("epics store could not be initialized at startup")
 
 
 @asynccontextmanager
@@ -155,6 +171,7 @@ async def _lifespan(_app: FastAPI):
         install_signal_logging()
         warm_panel_metrics(ctx)
         warm_pull_requests(ctx)
+        _initialize_epics_store(ctx.stores.epics_store)
         seed_manifest_inventory(
             ctx.roots.project_root,
             store=ctx.stores.epics_store,
@@ -307,11 +324,23 @@ async def request_validation_exception_handler(request: Request, exc: RequestVal
     )
 
 
+# No Monitor response is meant to be framed or type-sniffed. A script-src policy
+# is not set: every dashboard page carries one inline script, which would need a nonce.
+_DEFAULT_RESPONSE_HEADERS = ((b"x-content-type-options", b"nosniff"), (b"x-frame-options", b"DENY"))
+_FRAME_ANCESTORS = b"frame-ancestors 'none'"
+
+
 async def global_exception_handler(request: Request, exc: Exception):
-    """Consistent JSON error format for unhandled exceptions."""
+    """Consistent JSON error format for unhandled exceptions.
+
+    Starlette sends this response from its outermost error layer, outside
+    ``MonitorResponseHeadersMiddleware``, so it carries the same defaults itself.
+    """
     error_id = uuid.uuid4().hex
     logger.error("Unhandled Monitor API exception [%s]", error_id, exc_info=exc)
     del request
+    headers = {name.decode(): value.decode() for name, value in _DEFAULT_RESPONSE_HEADERS}
+    headers["content-security-policy"] = _FRAME_ANCESTORS.decode()
     return JSONResponse(
         status_code=500,
         content={
@@ -319,6 +348,7 @@ async def global_exception_handler(request: Request, exc: Exception):
             "error_id": error_id,
             "detail": "internal server error",
         },
+        headers=headers,
     )
 
 
@@ -551,12 +581,14 @@ def _collect_git_orient_data(ctx: MonitorContext | None = None) -> dict:
             ahead_value = int(ahead_proc.stdout.strip() or "0")
         except ValueError:
             ahead_value = 0
-    # The two slow reads stay serial, status first. The status read heals a
-    # bare-drifted primary (a Git configuration write, which can also switch on
-    # a linked worktree's own config), and the authority read must see the
-    # checkout as that heal leaves it.
+    # The two slow reads stay serial, status first. The status read never heals
+    # a bare-drifted primary: a read of orientation must not write Git
+    # configuration, so a bare primary reports its dirty state as unknown and
+    # the health section's core.bare canary reports the drift.
     try:
-        primary_status = worktree_containment.primary_checkout_dirty_status(resolved_ctx.roots.live_repo_root)
+        primary_status = worktree_containment.primary_checkout_dirty_status(
+            resolved_ctx.roots.live_repo_root, heal=False
+        )
     except Exception:
         branch = branch_proc.stdout.strip()
         primary_status = {
@@ -564,8 +596,9 @@ def _collect_git_orient_data(ctx: MonitorContext | None = None) -> dict:
             "head_sha": (full_head_proc.stdout.strip() if full_head_proc.returncode == 0 else None),
             "branch": branch,
             "protected_branch": branch in worktree_containment.PROTECTED_BRANCHES,
-            "dirty": False,
-            "dirty_count": 0,
+            # Unknown, not clean: the status read failed, so nothing is proven.
+            "dirty": None,
+            "dirty_count": None,
         }
 
     branch = branch_proc.stdout.strip()
@@ -583,7 +616,7 @@ def _collect_git_orient_data(ctx: MonitorContext | None = None) -> dict:
             "role": primary_status.get("role", "primary"),
             "head_sha": primary_status.get("head_sha")
             or (full_head_proc.stdout.strip() if full_head_proc.returncode == 0 else None),
-            "dirty_count": int(primary_status.get("dirty_count", 0)),
+            "dirty_count": dirty_count if isinstance(dirty_count := primary_status.get("dirty_count"), int) else None,
         },
         "cwd_role": cwd_role(Path(resolved_ctx.roots.live_repo_root)),
         "authority": authority,
@@ -685,10 +718,12 @@ def _idle_pr_has_review_gate(pr: dict[str, Any]) -> bool:
         if not isinstance(body, str) or not _CROSS_FAMILY_REVIEW_RE.search(body):
             continue
         head_match = _REVIEW_HEAD_RE.search(body)
+        # A verdict counts only for the head it names: a comment without a head,
+        # or a PR without a known head, cannot clear the gate.
         if (
-            head_match is not None
-            and isinstance(head_sha, str)
-            and head_match.group(1).casefold() != head_sha.casefold()
+            head_match is None
+            or not isinstance(head_sha, str)
+            or head_match.group(1).casefold() != head_sha.casefold()
         ):
             continue
         if _REVIEW_BLOCK_RE.search(body):
@@ -1115,29 +1150,32 @@ def _port_open(host: str, port: int, timeout_s: float) -> bool:
         return False
 
 
-def _core_bare_canary(ctx: MonitorContext | None = None) -> bool:
+def _core_bare_canary(ctx: MonitorContext | None = None) -> bool | None:
     """Detection canary for issue #2842: ``core.bare`` must stay false.
 
     ``core.bare`` lives in the SHARED ``.git/config``; if any subprocess flips it
     to ``true`` it silently breaks ``git`` work-tree ops for the main checkout AND
-    every linked worktree at once. Reading/writing git config does not need a work
-    tree, so this check still functions while the footgun is active — which is when
-    it's needed. On drift it auto-resets to false and logs an alert. Never raises:
-    the canary must not break health collection.
+    every linked worktree at once. Reading git config does not need a work tree,
+    so this check still functions while the footgun is active — which is when
+    it's needed. On drift it reports ``False`` and logs an alert; it never writes
+    the configuration, because a read of Monitor health must not change the host
+    (repair is the explicit ``check_core_bare --fix`` action). Returns ``None``
+    (unknown) when the check cannot run. Never raises: the canary must not break
+    health collection.
     """
     resolved_ctx = resolve_context(ctx)
     from lu_machinery.hygiene.check_core_bare import check_core_bare  # noqa: PLC0415 — script-path fallback
     try:
-        ok, message = check_core_bare(resolved_ctx.roots.project_root, fix=True)
+        ok, message = check_core_bare(resolved_ctx.roots.project_root, fix=False)
     except Exception:
         logger.exception("core.bare canary (#2842) failed to run")
-        return True  # fail-open: don't raise a false alarm on canary error
-    if "reset" in message or not ok:
+        return None  # unknown: a canary that cannot run proves nothing either way
+    if not ok:
         logger.warning("core.bare canary (#2842): %s", message)
     return ok
 
 
-def _self_symlink_canary(ctx: MonitorContext | None = None) -> bool:
+def _self_symlink_canary(ctx: MonitorContext | None = None) -> bool | None:
     """Detection canary for the node_modules ELOOP footgun.
 
     A self-referential ``node_modules`` symlink (``X -> X``) is an infinite
@@ -1157,13 +1195,13 @@ def _self_symlink_canary(ctx: MonitorContext | None = None) -> bool:
         ok, message = check_self_symlinks(resolved_ctx.roots.project_root, fix=False)
     except Exception:
         logger.exception("node_modules ELOOP canary failed to run")
-        return True  # fail-open: don't raise a false alarm on canary error
+        return None  # unknown: a canary that cannot run proves nothing either way
     if not ok:
         logger.warning("node_modules ELOOP canary: %s", message)
     return ok
 
 
-def _primary_integrity_canary(ctx: MonitorContext | None = None) -> bool:
+def _primary_integrity_canary(ctx: MonitorContext | None = None) -> bool | None:
     """Read-only checkout diagnostic for primary-checkout drift.
 
     #5803 follow-up: a worker detached the primary checkout (`checkout: moving
@@ -1185,13 +1223,13 @@ def _primary_integrity_canary(ctx: MonitorContext | None = None) -> bool:
         )
     except Exception:
         logger.exception("primary-integrity canary failed to run")
-        return True  # fail-open: don't raise a false alarm on canary error
+        return None  # unknown: a canary that cannot run proves nothing either way
     if not ok:
         logger.warning("primary-integrity canary: %s", message)
     return ok
 
 
-def _node_modules_integrity_canary(ctx: MonitorContext | None = None) -> bool:
+def _node_modules_integrity_canary(ctx: MonitorContext | None = None) -> bool | None:
     """Read-only diagnostic for symlink corruption of the primary's node_modules.
 
     #6818 follow-up: sharing the primary's `node_modules`/`site/node_modules`
@@ -1211,13 +1249,13 @@ def _node_modules_integrity_canary(ctx: MonitorContext | None = None) -> bool:
         )
     except Exception:
         logger.exception("node_modules-integrity canary failed to run")
-        return True  # fail-open: don't raise a false alarm on canary error
+        return None  # unknown: a canary that cannot run proves nothing either way
     if not ok:
         logger.warning("node_modules-integrity canary: %s", message)
     return ok
 
 
-def _venv_integrity_canary(ctx: MonitorContext | None = None) -> bool:
+def _venv_integrity_canary(ctx: MonitorContext | None = None) -> bool | None:
     """Read-only diagnostic for an empty/broken primary venv.
 
     #6830 follow-up: a mid-session venv rebuild left `.venv` with no
@@ -1238,13 +1276,13 @@ def _venv_integrity_canary(ctx: MonitorContext | None = None) -> bool:
         )
     except Exception:
         logger.exception("venv-integrity canary failed to run")
-        return True  # fail-open: don't raise a false alarm on canary error
+        return None  # unknown: a canary that cannot run proves nothing either way
     if not ok:
         logger.warning("venv-integrity canary: %s", message)
     return ok
 
 
-def _worktree_cleanup_integrity_canary(ctx: MonitorContext | None = None) -> bool:
+def _worktree_cleanup_integrity_canary(ctx: MonitorContext | None = None) -> bool | None:
     """Read-only diagnostic for a dark/red worktree-cleanup LaunchAgent.
 
     #6937 follow-up: launchd stopped starting the job after a venv rewrite
@@ -1264,7 +1302,7 @@ def _worktree_cleanup_integrity_canary(ctx: MonitorContext | None = None) -> boo
         )
     except Exception:
         logger.exception("worktree-cleanup-integrity canary failed to run")
-        return True  # fail-open: don't raise a false alarm on canary error
+        return None  # unknown: a canary that cannot run proves nothing either way
     if not ok:
         logger.warning("worktree-cleanup-integrity canary: %s", message)
     return ok
@@ -1283,8 +1321,8 @@ def _tmp_usability_canary() -> dict:
         return probe_tmp_usability()
     except Exception:
         logger.exception("tmp-usability canary (#7164) failed to run")
-        # fail-open: don't raise a false alarm on canary error
-        return {"ok": True, "writable": True, "error": None, "probe_error": True}
+        # Unknown, not healthy: a probe that cannot run proves nothing either way.
+        return {"ok": None, "writable": None, "error": None, "probe_error": True}
 
 
 def _backup_last_run_health(batch_state_dir: Path, *, now: datetime | None = None) -> dict[str, Any]:
@@ -1325,14 +1363,16 @@ INTEGRITY_CANARY_TTL_S = 300.0
 _integrity_verdicts: dict[str, tuple[bool, float]] = {}
 
 
-def _integrity_verdict(name: str, canary: Callable[..., bool], ctx: MonitorContext) -> bool:
+def _integrity_verdict(name: str, canary: Callable[..., bool | None], ctx: MonitorContext) -> bool | None:
+    """Reuse a young verdict; an unknown one (``None``) is not stored, so the next refresh retries."""
     key = f"{name}{_ctx_cache_scope(ctx)}"
     cached = _integrity_verdicts.get(key)
     now = _orient_clock()
     if cached is not None and now - cached[1] < INTEGRITY_CANARY_TTL_S:
         return cached[0]
     ok = canary(ctx=ctx)
-    _integrity_verdicts[key] = (ok, now)
+    if ok is not None:
+        _integrity_verdicts[key] = (ok, now)
     return ok
 
 
@@ -1364,7 +1404,7 @@ def _collect_health_orient_data(
         "node_modules_integrity_ok": node_modules_integrity_ok,
         "venv_integrity_ok": venv_integrity_ok,
         "worktree_cleanup_integrity_ok": worktree_cleanup_integrity_ok,
-        "tmp_usability_ok": bool(tmp_usability.get("ok")),
+        "tmp_usability_ok": tmp_ok if isinstance(tmp_ok := tmp_usability.get("ok"), bool) else None,
         "tmp_usability": tmp_usability,
         "backup_last_run": _backup_last_run_health(resolved_ctx.roots.batch_state_dir),
     }
@@ -1694,6 +1734,10 @@ async def orient(
             each other's pointers.
     """
     if fresh:
+        # A fresh read reruns every collector (Git, GitHub, the product's), so
+        # only a caller the shared local guard accepts may ask for it.
+        if (refusal := runtime_api.local_body_read_refusal_response(request)) is not None:
+            return refusal
         cache_invalidate("orient_")
 
     layout = _orient_layout(request.app.state.product)
@@ -1928,40 +1972,16 @@ def serve_static(path: str, request: Request, ctx: MonitorContext = Depends(get_
 _HTTP_METHODS = frozenset({"DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"})
 
 
-def _route_label(path: object) -> str | None:
-    """A route template safe to use as one Prometheus label, or none."""
-    if not isinstance(path, str) or not path.startswith("/"):
-        return None
-    if '"' in path or "\n" in path or "\r" in path:
-        return None
-    return path
-
-
 def _route_template(scope: Scope) -> str:
-    """Return the matched route template, never the request path or query.
+    """Return the matched route template (``resilience.route_template``), with ``/metrics`` for its own path.
 
-    ``scope["route"]`` is the route as declared on its own router. For an
-    included router that path is only the suffix, so ``/api/delegate/tasks/{task_id}``
-    and ``/api/coordination/tasks/{task_id}`` would share ``/tasks/{task_id}``.
-    FastAPI stores this match's prefixed template on
-    ``scope["fastapi"]["effective_route_context"]``. That object is the match,
-    not the first mount of the route: ``/artifacts`` and ``/files`` include the
-    same router. The request path is never a label; a path parameter would
-    make the series unbounded. A match with no usable template is ``unmatched``.
+    The metrics endpoint answers outside the routers, so it has no match of its
+    own; every other request is labelled by the shared matcher.
     """
     metrics_path = PrometheusMetricsMiddleware.METRICS_PATH
     if scope.get("method") == "GET" and scope.get("path") == metrics_path:
         return metrics_path
-    fastapi_scope = scope.get("fastapi")
-    if isinstance(fastapi_scope, dict):
-        effective = fastapi_scope.get("effective_route_context")
-        labeled = _route_label(getattr(effective, "path", None))
-        if labeled is not None:
-            return labeled
-    labeled = _route_label(getattr(scope.get("route"), "path", None))
-    if labeled is not None:
-        return labeled
-    return "unmatched"
+    return route_template(scope)
 
 
 def _status_class(status_code: int) -> str:
@@ -2149,6 +2169,101 @@ class MonitorBrowserRequestMiddleware:
         await self.app(scope, receive, send)
 
 
+# The largest body any Monitor route accepts is the project-state report, which
+# has the same limit; every other body-bearing route takes a few KiB at most.
+MAX_REQUEST_BODY_BYTES = 256 * 1024
+_BODY_TOO_LARGE_DETAIL = "request body too large"
+
+
+def _declared_body_length(scope: Scope) -> int | None:
+    """The largest decimal ``Content-Length`` the request declares, or ``None``."""
+    declared: int | None = None
+    for name, value in scope.get("headers") or ():
+        if name.lower() != b"content-length":
+            continue
+        text = value.decode("latin-1").strip()
+        if text.isascii() and text.isdecimal():
+            declared = max(declared or 0, int(text))
+    return declared
+
+
+class MonitorRequestBodyLimitMiddleware:
+    """Refuse a request body over ``MAX_REQUEST_BODY_BYTES`` before any route parses it.
+
+    A declared ``Content-Length`` over the limit is answered with 413 before the
+    app runs, so no route sees the request. A body without a usable length (or
+    one that runs past it) is counted as it streams, and the read that crosses
+    the limit raises a 413 ``HTTPException`` instead of handing the bytes on.
+    """
+
+    def __init__(self, app: ASGIApp, max_body_bytes: int = MAX_REQUEST_BODY_BYTES) -> None:
+        self.app = app
+        self.max_body_bytes = max_body_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        limit = self.max_body_bytes
+        declared = _declared_body_length(scope)
+        if declared is not None and declared > limit:
+            refusal = _error_envelope(
+                "http_error", _BODY_TOO_LARGE_DETAIL, status_code=413, headers={"Cache-Control": "no-store"}
+            )
+            await refusal(scope, receive, send)
+            return
+        received = 0
+
+        async def bounded_receive() -> Message:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    raise HTTPException(
+                        status_code=413, detail=_BODY_TOO_LARGE_DETAIL, headers={"Cache-Control": "no-store"}
+                    )
+            return message
+
+        await self.app(scope, bounded_receive, send)
+
+
+class MonitorResponseHeadersMiddleware:
+    """Refuse framing and type sniffing on every Monitor response, keeping any value a route set.
+
+    A header the route already sent is left as it is; a route's own
+    ``Content-Security-Policy`` (the artifacts sandbox) gets ``frame-ancestors``
+    appended when it has none.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers") or ())
+                present = {name.lower() for name, _value in headers}
+                headers.extend(item for item in _DEFAULT_RESPONSE_HEADERS if item[0] not in present)
+                if b"content-security-policy" in present:
+                    headers = [
+                        (name, value + b"; " + _FRAME_ANCESTORS)
+                        if name.lower() == b"content-security-policy" and b"frame-ancestors" not in value.lower()
+                        else (name, value)
+                        for name, value in headers
+                    ]
+                else:
+                    headers.append((b"content-security-policy", _FRAME_ANCESTORS))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
 def create_app(
     context: MonitorContext,
     *,
@@ -2191,10 +2306,16 @@ def create_app(
     factory_app.state.product = product
     factory_app.state.metrics_snapshot = metrics.snapshot
     install_providers(product)
+    # Added first, so it runs innermost: every route, product routes included,
+    # reads its body through this bound, and its 413s still pass the metrics.
+    factory_app.add_middleware(MonitorRequestBodyLimitMiddleware)
     factory_app.add_middleware(MonitorBrowserRequestMiddleware)
     factory_app.middleware("http")(resilience_middleware)
     factory_app.middleware("http")(opsec_path_sanitizer_middleware)
     factory_app.add_middleware(metrics.wrap)
+    # Outermost, so refusals from the inner layers (body bound, browser guard,
+    # saturation) carry the headers too.
+    factory_app.add_middleware(MonitorResponseHeadersMiddleware)
     factory_app.add_exception_handler(StarletteHTTPException, http_exception_handler)
     factory_app.add_exception_handler(RequestValidationError, request_validation_exception_handler)
     factory_app.add_exception_handler(Exception, global_exception_handler)

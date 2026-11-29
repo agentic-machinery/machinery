@@ -81,6 +81,8 @@ def epics_monitor_stub(store: SessionStreamStore) -> Iterator[str]:
     import uvicorn
 
     app = epics_app_for_store(store, store.database.path.parent)
+    # The production lifespan creates the store at startup; this server runs none.
+    store.database.connect().close()
 
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
