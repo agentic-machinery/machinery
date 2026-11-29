@@ -164,7 +164,7 @@ def new_record(
     spec, repository: dict, branch: str, sha: str, metadata: dict, *,
     binding: ReviewAttempt | None = None, admission_hold: dict | None = None,
 ) -> dict:
-    record = dict(pid=None, process_start=None, finished_at=None, duration_s=None, returncode=None)
+    record: dict[str, Any] = dict(pid=None, process_start=None, finished_at=None, duration_s=None, returncode=None)
     record.update(result_sha256=None, usage=None, head_sha=None, remote_head_sha=None, commits_ahead=None)
     record.update(worktree_dirty_on_exit=None, error=None, never_started_reason=None)
     record["owned_paths"] = list(metadata.get("owned_path") or [])
@@ -226,7 +226,15 @@ def new_record(
         for name in ("run_nonce", "started_at", "admission", "admission_hold"):
             if name in admission_hold:
                 record[name] = admission_hold[name]
+        record["admitted_at"] = hold_admitted_at(admission_hold)
     return record
+
+
+def hold_admitted_at(hold: dict) -> str | None:
+    """When the hold's slot was admitted (its owner's ``admitted_at``): the end of the task's admission wait."""
+    owner = hold.get("admission_hold")
+    value = owner.get("admitted_at") if isinstance(owner, dict) else None
+    return value if isinstance(value, str) else None
 
 
 def capture_task_start_remote_refs(record: dict) -> None:
@@ -501,7 +509,7 @@ def record_admission_refusal(
     """
     when = now()
     refusal_id = uuid.uuid4().hex
-    record = {name: metadata.get(name) for name in (
+    record: dict[str, Any] = {name: metadata.get(name) for name in (
         "model", "effort", "mode", "repo", "pr", "pinned_head", "research_task_family", "data_class",
     )}
     record.update(
@@ -527,6 +535,7 @@ def record_admission_refusal(
                     and current.get("status") == "spawning" and "prompt_file" not in current):
                 return  # A caller cannot settle another run or a hold already handed to a supervisor.
             record["started_at"] = hold["started_at"]
+            record["admitted_at"] = hold_admitted_at(hold)  # admitted, then refused during setup
             elapsed = datetime.fromisoformat(when) - datetime.fromisoformat(hold["started_at"])
             record["duration_s"] = max(0, elapsed.total_seconds())
             if _worktree_may_exist(current.get("worktree_path")):

@@ -1138,6 +1138,32 @@ def test_dispatch_records_the_run_it_was_dispatched_from_never_itself(sandbox, i
     assert sandbox.settle(task).get("parent_task_id") == parent
 
 
+@pytest.mark.parametrize("field", ["requested_at", "admitted_at", "running_at", "provider_exited_at"])
+def test_settled_run_carries_each_stage_time_in_order(sandbox, field):
+    """Defect class: a stage time is missing or wrong, so a trace cannot name the slow stage of a run.
+
+    Each stage time is a UTC instant no earlier than the one before it and no later than the one after it (the
+    dispatch request first, settlement last), and the run's settlement event carries the record's own value.
+    """
+    from datetime import UTC, datetime
+
+    from lu_machinery.telemetry import emit
+
+    task = sandbox.dispatch("echo")
+    record = sandbox.settle(task)
+    assert record["status"] == "done"
+    order = list(emit.STAGE_TIMES)
+    index = order.index(field)
+    times = {name: datetime.fromisoformat(record[name]) for name in order[max(0, index - 1):index + 2]}
+    assert times[field].utcoffset() == UTC.utcoffset(None)
+    assert sorted(times.values()) == list(times.values()), times
+    events = [json.loads(line) for segment in emit.events_root(sandbox.tasks.parent).rglob("*.jsonl")
+              for line in segment.read_text().splitlines()]
+    settlements = [e for e in events if e["event_type"] == emit.SETTLEMENT_EVENT and e["task_id"] == task[0]]
+    assert settlements  # every terminal write re-emits the event; each carries the record's value
+    assert {e[field] for e in settlements} == {record[field]}
+
+
 def test_run_worker_initial_response_timeout_still_reaps_silent_startup(sandbox):
     """Ported from tests/test_delegate.py with the same test name.
 

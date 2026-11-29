@@ -3229,56 +3229,6 @@
     },
     {
       "path": "lu_machinery/dispatcher/store.py",
-      "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"Any | str\", target has type \"None\")"
-    },
-    {
-      "path": "lu_machinery/dispatcher/store.py",
-      "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"Any | str\", target has type \"None\")"
-    },
-    {
-      "path": "lu_machinery/dispatcher/store.py",
-      "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"None | str\", target has type \"None\")"
-    },
-    {
-      "path": "lu_machinery/dispatcher/store.py",
-      "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"list[Any]\", target has type \"None\")"
-    },
-    {
-      "path": "lu_machinery/dispatcher/store.py",
-      "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"str\", target has type \"None\")"
-    },
-    {
-      "path": "lu_machinery/dispatcher/store.py",
-      "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"str\", target has type \"None\")"
-    },
-    {
-      "path": "lu_machinery/dispatcher/store.py",
-      "code": "call-overload",
-      "message": "No overload variant of \"update\" of \"MutableMapping\" matches argument types \"ReviewAttempt\", \"Any | str\""
-    },
-    {
-      "path": "lu_machinery/dispatcher/store.py",
-      "code": "call-overload",
-      "message": "No overload variant of \"update\" of \"MutableMapping\" matches argument types \"int\", \"str\", \"str\", \"str\""
-    },
-    {
-      "path": "lu_machinery/dispatcher/store.py",
-      "code": "call-overload",
-      "message": "No overload variant of \"update\" of \"MutableMapping\" matches argument types \"str\", \"str\""
-    },
-    {
-      "path": "lu_machinery/dispatcher/store.py",
-      "code": "call-overload",
-      "message": "No overload variant of \"update\" of \"MutableMapping\" matches argument types \"str\", \"str\", \"Any\""
-    },
-    {
-      "path": "lu_machinery/dispatcher/store.py",
       "code": "union-attr",
       "message": "Item \"None\" of \"None | dict[Any, Any]\" has no attribute \"get\""
     },

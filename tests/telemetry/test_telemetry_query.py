@@ -226,6 +226,35 @@ def test_sibling_tasks_of_one_driver_trace_never_join(batch_state: Path) -> None
     assert query.trace(read, "worker-1")["result"]["failed_stage"] == "review"
 
 
+def test_trace_names_each_run_stage_duration_and_the_slowest_stage(batch_state: Path) -> None:
+    """Defect class: a stage time is missing or wrong in the trace, so the slow stage of a run cannot be identified.
+
+    A run with every stage time gets each stage's seconds and its slowest stage; an older run without them gets
+    nulls and no slowest stage (unknown, never zero); a stage time that is not a UTC instant is refused as invalid.
+    """
+    at = NOW - timedelta(minutes=5)
+    start = NOW - timedelta(minutes=30)
+    offsets = {"requested_at": 0, "admitted_at": 4, "running_at": 10, "provider_exited_at": 610, "finished_at": 622}
+    times = {name: (start + timedelta(seconds=value)).isoformat() for name, value in offsets.items()}
+    fixtures._settle(batch_state, at, task_id="staged", run_nonce="s", status="done", repo="pub", **times)
+    fixtures._settle(batch_state, at, task_id="unstaged", run_nonce="u", status="done", repo="pub")
+    local = {**times, "running_at": "2026-11-28T11:40:10"}
+    fixtures._settle(batch_state, at, task_id="naive", run_nonce="n", status="done", repo="pub", **local)
+    read = _public(batch_state)
+
+    (staged,) = query.trace(read, "staged")["result"]["timeline"]
+    assert staged["run_stages_s"] == {"admission": 4.0, "setup": 6.0, "execution": 600.0, "closeout": 12.0}
+    assert staged["slowest_run_stage"] == "execution"
+    assert {name: staged[name] for name in emit_mod.STAGE_TIMES} == times
+    (unstaged,) = query.trace(read, "unstaged")["result"]["timeline"]
+    assert unstaged["run_stages_s"] == dict.fromkeys(query.RUN_STAGES)
+    assert unstaged["slowest_run_stage"] is None
+    (naive,) = query.trace(read, "naive")["result"]["timeline"]
+    assert "running_at" not in naive
+    assert naive["run_stages_s"] == {"admission": 4.0, "setup": None, "execution": None, "closeout": 12.0}
+    assert naive["slowest_run_stage"] is None
+
+
 def test_tests_reports_the_exact_attempt_record_after_a_later_push(batch_state: Path) -> None:
     """Defect class: a later stale_head record of the same run masks the attempt's exact conclusion."""
     at = NOW - timedelta(minutes=10)

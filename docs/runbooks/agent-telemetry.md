@@ -46,6 +46,13 @@ How to read the answers:
   own `(trace_id, span_id)` spans; a bare trace id never joins, because sibling tasks of one traced driver turn
   share it. A refused
   dispatch whose worktree never existed settles under a new refusal id; query that id.
+  Each settlement entry also says which part of the run was slow. The task record and its settlement event carry
+  five UTC stage times: `requested_at` (the dispatch began), `admitted_at` (its slot was admitted), `running_at`
+  (its provider first started), `provider_exited_at` (its last provider launch ended) and `finished_at` (it
+  settled). `run_stages_s` gives the seconds between consecutive times: `admission`, `setup`, `execution` and
+  `closeout`. `slowest_run_stage` names the longest of the four, and only when all four are known. A stage with
+  either end missing (a record from before these times existed, a run refused before it started, a supervisor that
+  died) or ending before it starts (a clock step) is `null`: unknown, never zero.
 - **triggers**: per reviewed head, `observed_trigger` (an exactly bound CI attempt, or a merge group blaming this
   PR, failed), `exact_pass`, or `missing_coverage` (no exact CI evidence at that head: missing, ambiguous, stale or
   pending). Missing coverage is never a pass. `candidate_only_failures` counts merge-group failures that named no PR.
