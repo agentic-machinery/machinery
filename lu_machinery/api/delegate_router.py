@@ -194,7 +194,7 @@ def _read_result_file(result_file: str, ctx: MonitorContext | None = None) -> st
     try:
         with open(fullpath, encoding="utf-8") as handle:
             return handle.read(RESULT_BYTES_LIMIT + 1)
-    except OSError:
+    except (OSError, UnicodeError):
         return None
 
 
@@ -1010,10 +1010,11 @@ def get_delegate_task_detail(
                     _tasks_root(ctx), TASK_ARCHIVE_DIR_NAME, os.path.basename(str(result_file))
                 )
                 result_text = _read_result_file(archived_result, ctx)
-            if result_text is not None and len(result_text.encode("utf-8")) > RESULT_BYTES_LIMIT:
-                while len(result_text.encode("utf-8")) > RESULT_BYTES_LIMIT:
-                    result_text = result_text[:-1]
-                truncated = True
+            if result_text is not None:
+                encoded = result_text.encode("utf-8")
+                truncated = len(encoded) > RESULT_BYTES_LIMIT
+                if truncated:
+                    result_text = encoded[:RESULT_BYTES_LIMIT].decode("utf-8", errors="ignore")
 
     return task, {
         "task": _public_task_metadata({**task, **recorded_model_accounting_fields(task), **_task_observations(task)}),

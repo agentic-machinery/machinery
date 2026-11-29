@@ -107,19 +107,16 @@ def collect_primary_state(repo_root: Path) -> dict[str, Any] | None:
     if not head or not origin_main or not _FULL_SHA_RE.fullmatch(head) or not _FULL_SHA_RE.fullmatch(origin_main):
         return None
     counts = _git(repo_root, "rev-list", "--left-right", "--count", "origin/main...HEAD")
-    ahead, behind = 0, 0
-    if counts:
-        parts = counts.split()
-        if len(parts) == 2:
-            try:
-                behind = int(parts[0])
-                ahead = int(parts[1])
-            except ValueError:
-                ahead, behind = 0, 0
+    if counts is None:
+        return None
+    try:
+        behind, ahead = map(int, counts.split())
+    except ValueError:
+        return None
     status = _git(repo_root, "status", "--porcelain")
-    dirty_count = 0
-    if status is not None:
-        dirty_count = sum(1 for line in status.splitlines() if line.strip())
+    if status is None:
+        return None
+    dirty_count = sum(1 for line in status.splitlines() if line.strip())
     age = origin_main_age_s(repo_root)
     return {
         "head_sha": head,

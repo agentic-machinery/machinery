@@ -16,7 +16,6 @@ STALE_UPSTREAM_THRESHOLD_S = 3600
 PROJECT_STATE_SCHEMA = "monitor-project-state.v1"
 PROJECT_STATE_SCHEMA_V2 = "monitor-project-state.v2"
 _COLLECTED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
-_FUTURE_SKEW_SECONDS = 60
 
 _STORE_LOCK = threading.Lock()
 _STORE: dict[str, StoredReport] = {}
@@ -148,7 +147,7 @@ def parse_collected_at(
         raise CollectedAtError("invalid collected_at") from exc
     parsed = parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
     clock = now or datetime.now(UTC)
-    if parsed > clock + timedelta(seconds=_FUTURE_SKEW_SECONDS):
+    if parsed > clock:
         raise CollectedAtError("collected_at in the future")
     if parsed < clock - timedelta(seconds=ttl_seconds):
         raise CollectedAtError("collected_at older than ttl")

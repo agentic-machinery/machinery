@@ -80,3 +80,53 @@ def test_project_state_collect_git_leaves_index_untouched(stale_index_repo: Path
     before = _index_fingerprint(stale_index_repo)
     assert project_state_collect._git(stale_index_repo, "status", "--porcelain") == ""
     assert _index_fingerprint(stale_index_repo) == before
+
+
+def test_live_probe_fanout_is_cached_and_file_removal_is_tolerated(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from lu_machinery.api import comms_router, worktrees_router
+    from lu_machinery.api.monitor_context import fixture_context
+
+    git = tmp_path / "git"
+    git.write_text(
+        '#!/bin/sh\n'
+        'echo "$2" >> calls\n'
+        'if [ "$2" = worktree ]; then printf "worktree %s\\n\\n" "$PWD"; exit 0; fi\n'
+        'echo "private git diagnostic" >&2\n'
+        'exit 1\n',
+        encoding="utf-8",
+    )
+    git.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+    app = FastAPI()
+    app.include_router(worktrees_router.router, prefix="/worktrees")
+    app.include_router(comms_router.router, prefix="/comms")
+    app.state.ctx = fixture_context(tmp_path)
+    research = app.state.ctx.roots.curriculum_root / "track" / "research"
+    research.mkdir(parents=True)
+    (research / "gone-research.md").touch()
+    original_stat = Path.stat
+    failed_stats = []
+
+    def stat(path, *args, **kwargs):
+        if path == research / "gone-research.md":
+            failed_stats.append(path.name)
+            raise FileNotFoundError(path)
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+
+    client = TestClient(app)
+    first = client.get("/worktrees")
+    assert first.json() == client.get("/worktrees").json()
+    assert (tmp_path / "calls").read_text(encoding="utf-8").splitlines() == ["worktree", "status", "log"]
+    assert "private git diagnostic" not in first.text
+    assert first.json()["worktrees"][0]["status_error"] == "git status failed"
+    for minutes in (1, 120):
+        response = client.get("/comms/live-activity", params={"minutes": minutes})
+        assert response.status_code == 200
+        assert response.json()["recent_completions"] == []
+    assert failed_stats == ["gone-research.md"]

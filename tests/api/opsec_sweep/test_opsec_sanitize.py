@@ -187,3 +187,25 @@ def test_memo_preserves_equal_distinct_unchanged_values():
     assert first == second and first is not second
     payload = {"list": [first, second], "tuple": (first, second)}
     assert sanitize_document(payload) is payload
+
+
+def test_middleware_bounds_streams_and_redacts_non_json(monkeypatch):
+    from starlette.responses import PlainTextResponse, StreamingResponse
+
+    from lu_machinery.api import opsec_sanitize
+
+    monkeypatch.setattr(opsec_sanitize, "MAX_SANITIZED_RESPONSE_BYTES", 128, raising=False)
+    app = FastAPI()
+    app.middleware("http")(opsec_path_sanitizer_middleware)
+
+    @app.get("/api/text")
+    def text():
+        return PlainTextResponse(PLANTED_PATH)
+
+    @app.get("/api/oversize")
+    def oversize():
+        return StreamingResponse(iter([b'["', b'x' * 128, b'"]']), media_type="application/json")
+
+    client = TestClient(app)
+    assert client.get("/api/oversize").status_code == 502
+    assert client.get("/api/text").text == REDACTED_ABSOLUTE_PATH
