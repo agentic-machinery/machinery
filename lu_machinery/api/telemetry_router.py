@@ -10,6 +10,7 @@ C-4687).
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
 import re
 import sqlite3
@@ -38,6 +39,7 @@ from .repository_authority import _release_identity
 from .runtime_router import local_body_read_access_refusal, local_body_read_refusal_response
 
 router = APIRouter(prefix="/api/telemetry", tags=["telemetry"])
+logger = logging.getLogger(__name__)
 _WINDOWS = {
     "5m": timedelta(minutes=5),
     "15m": timedelta(minutes=15),
@@ -314,8 +316,12 @@ def _answer(request: Request, ctx: MonitorContext, run: Any) -> JSONResponse:
     except telemetry_query.NotFound:
         return JSONResponse(status_code=404, content={"detail": "not_found"}, headers=_NO_STORE)
     except telemetry_query.QueryError as exc:
-        return JSONResponse(status_code=422, content={"detail": "invalid_query", "reason": str(exc)},
-                            headers=_NO_STORE)
+        logger.warning("telemetry query rejected: %s", str(exc).replace("\r", " ").replace("\n", " "))
+        return JSONResponse(
+            status_code=422,
+            content={"detail": "invalid_query", "message": "Invalid telemetry query parameters"},
+            headers=_NO_STORE,
+        )
     except telemetry_query.Busy:
         return JSONResponse(status_code=503, content={"detail": "telemetry_busy"},
                             headers={**_NO_STORE, "Retry-After": "1"})
