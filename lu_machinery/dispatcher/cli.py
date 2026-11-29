@@ -141,7 +141,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("data-class", None, "Savant input class: public-code, public-docs, private-code, or private-docs (required)"),
         ("max-tokens", None, "Savant generation cap including reasoning (default: 64000)"),
         ("output-schema", None, "Codex, AGY, or Claude JSON object schema: repo-relative or absolute readable file "
-         "(default: the review findings schema for a code or infra --require-review-verdict on those agents, otherwise none)"),
+         "(default: the installed packaged review findings schema for a code or infra --require-review-verdict on those agents, otherwise none)"),
         ("research-role", None, "Research role metadata (default: none)"),
         ("research-task-family", None, "Research task family metadata (default: none)"),
         ("research-track", None, "Research track metadata (default: none)"),
@@ -802,17 +802,20 @@ def _dispatch(args) -> int:
         options["read_paths"] = json.dumps(read_paths, separators=(",", ":"))
     if bound_inputs:
         options["inputs"] = json.dumps(bound_inputs, separators=(",", ":"), sort_keys=True)
-    output_schema = args.output_schema
-    if agent in {"codex", "agy", "claude"} and args.require_review_verdict and output_schema is None:
+    review_findings_schema = False
+    if agent in {"codex", "agy", "claude"} and args.require_review_verdict:
         from lu_machinery.review.review_contract import schema_path
 
-        selected = schema_path(profile=args.review_profile, task=vars(args))
-        if selected is not None:
-            output_schema = str(selected)
-    if output_schema is not None:
+        review_findings_schema = schema_path(profile=args.review_profile, task=vars(args)) is not None
+    if review_findings_schema:
+        from lu_machinery.dispatcher.output_schema import bind_review_schema
+
+        options.update(bind_review_schema(args.output_schema, repo))
+    elif args.output_schema is not None:
         from lu_machinery.dispatcher.output_schema import bind
 
-        options.update(bind(output_schema, repo))
+        options.update(bind(args.output_schema, repo))
+    if options.get("output_schema_path") is not None:
         if agent == "agy":
             from lu_machinery.dispatcher.providers.agy import schema_argument
 
@@ -924,6 +927,11 @@ def _dispatch(args) -> int:
         # The real run re-checks child_env after worktree creation in worker.py.
         invocation = runtime_context.build(spec, child_env(spec))
         plan = dict(worktree=str(worktree), start_sha=sha, argv=invocation.argv, record_path=str(path), **gate_fields)
+        if spec.options.get("output_schema_path") is not None:
+            plan.update(
+                output_schema_path=spec.options["output_schema_path"],
+                output_schema_sha256=spec.options["output_schema_sha256"],
+            )
         if spec.provider == SAVANT_PROVIDER:
             plan.update(provider=spec.provider, model=spec.model, effort=spec.effort, data_class=args.data_class,
                         max_tokens=args.max_tokens)
