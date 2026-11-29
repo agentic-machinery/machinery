@@ -1670,6 +1670,22 @@ def task_commit_range(repo_root: Path, head_sha: str, base_sha: str | None = Non
     return f"{main_base}..{head_sha}"
 
 
+def _primary_checkout(root: Path) -> Path:
+    """Return the non-bare checkout whose common Git directory owns ``root``.
+
+    The state root may be a separate plain directory, so it never stands in for
+    the checkout. A root outside Git, or a common directory that is not a
+    checkout's ``.git`` (bare or separate-git-dir), fails closed.
+    """
+    try:
+        common = Path(_run_git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]))
+    except (LifecycleError, OSError) as exc:
+        raise LifecycleError(f"primary checkout unknown for {root}: {exc}") from exc
+    if common.name != ".git" or not common.is_dir():
+        raise LifecycleError(f"primary checkout unknown for {root}: common Git directory {common} is not a checkout's .git")
+    return common.parent.resolve()
+
+
 def observe_local_git(
     repo_root: Path,
     *,
@@ -1684,7 +1700,7 @@ def observe_local_git(
     the earlier observation receipt; post-merge collection focuses on cleanup.
     """
     root = repo_root.resolve()
-    primary = canonical_state_root(root)
+    primary = _primary_checkout(root)
     primary_clean = not bool(_run_git(primary, ["status", "--short"]))
     worktree_rows = _run_git(primary, ["worktree", "list", "--porcelain"]).splitlines()
     worktree_records: list[dict[str, str]] = []

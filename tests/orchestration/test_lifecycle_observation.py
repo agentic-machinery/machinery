@@ -107,6 +107,42 @@ def test_closeout_records_local_and_keeps_the_worktree(observation_case, monkeyp
     assert len(result.errors) == 1 and "merge_closeout does not remove worktrees" in result.errors[0]
 
 
+@pytest.mark.parametrize("layout", ["separate_state_root", "state_root_is_checkout"])
+def test_local_git_probes_owning_checkout_not_state_root(tmp_path, monkeypatch, layout):
+    """Defect class: the state root stood in for the Git checkout (#1692).
+
+    A separate plain state root made every closeout probe fail with "not a git
+    repository". The probe must use the checkout that owns ``repo_root``, still
+    prove it clean and the task worktree and branch gone, and refuse with a typed
+    reason when no checkout owns the root.
+    """
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    repo = init_repo(tmp_path)
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setenv("LU_STATE_ROOT", str(state if layout == "separate_state_root" else repo))
+    worktree = add_worktree(repo, "codex/42-closeout")
+
+    for root in (repo, worktree):
+        local = tl.observe_local_git(root, head_sha=None, branch="codex/42-closeout", worktree=str(worktree))
+        assert local["primary_checkout"] == str(repo.resolve())
+        assert local["primary_clean"] is True
+        assert local["worktree_present"] and local["dispatch_worktree_used"] and local["local_branch_present"]
+        assert lo._local_paths(local)["worktree"] == ".worktrees/dispatch/codex-42-closeout"
+    (repo / "README.md").write_text("dirty\n", encoding="utf-8")
+    assert tl.observe_local_git(worktree, head_sha=None, branch=None, worktree=None)["primary_clean"] is False
+    git(repo, "checkout", "--", "README.md")
+    git(repo, "worktree", "remove", str(worktree))
+    git(repo, "branch", "-D", "codex/42-closeout")
+    gone = tl.observe_local_git(repo, head_sha=None, branch="codex/42-closeout", worktree=str(worktree))
+    assert gone["primary_clean"] is True
+    assert not gone["worktree_present"] and not gone["local_branch_present"]
+
+    for unknown in (state, tmp_path / "origin.git"):
+        with pytest.raises(tl.LifecycleError, match="primary checkout unknown"):
+            tl.observe_local_git(unknown, head_sha=None, branch=None, worktree=None)
+
+
 def test_recovery_appends_and_is_idempotent(observation_case):
     from lu_machinery.orchestration import lifecycle_observation as lo
 

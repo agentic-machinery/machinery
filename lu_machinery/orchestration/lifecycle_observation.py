@@ -76,8 +76,9 @@ def _source(path: Path, root: Path) -> tuple[dict[str, Any], dict[str, str]]:
         raise ObservationRefusal("RECOVERY_INPUT_UNAVAILABLE") from exc
 
 
-def _local_paths(repo_root: Path, local: Mapping[str, Any]) -> dict[str, Any]:
-    primary = tl.canonical_state_root(repo_root)
+def _local_paths(local: Mapping[str, Any]) -> dict[str, Any]:
+    # Worktrees live under the Git checkout, which need not be the state root.
+    primary = Path(local["primary_checkout"])
     result = dict(local)
     result["primary_checkout"] = "."
     if result.get("worktree"):
@@ -177,7 +178,7 @@ def before_reap(
                 # Capture facts only. Readiness still requires authored commits,
                 # and the caller still owns every removal safety gate.
             now = datetime.now(UTC).isoformat()
-            receipt, _ = _append(path, ledger, _local_paths(repo_root, local), now)
+            receipt, _ = _append(path, ledger, _local_paths(local), now)
             receipts.append({"status": "recorded", "receipt_id": receipt["id"]})
     return receipts
 
@@ -227,8 +228,14 @@ def _child_association(
     }
 
 
-def _recovered_local(repo_root: Path, ledger: Mapping[str, Any], recovery: Mapping[str, Any]) -> dict[str, Any]:
-    """Re-read every input and reconstruct facts; stored booleans are not proof."""
+def _recovered_local(
+    repo_root: Path, ledger: Mapping[str, Any], recovery: Mapping[str, Any], *, git_root: Path,
+) -> dict[str, Any]:
+    """Re-read every input and reconstruct facts; stored booleans are not proof.
+
+    Evidence locators resolve under ``repo_root`` (the state root); Git facts
+    come from ``git_root``, the caller's checkout, which may be another directory.
+    """
     inputs = recovery["inputs"]
     if set(inputs) not in ({"manifest", "task", "push"}, {"manifest", "task", "push", "closeout"}):
         raise ObservationRefusal("RECOVERY_INPUTS_MISSING")
@@ -304,17 +311,17 @@ def _recovered_local(repo_root: Path, ledger: Mapping[str, Any], recovery: Mappi
     ):
         raise ObservationRefusal("RECOVERY_COMMITS_MISSING")
     try:
-        tl._run_git(repo_root, ["merge-base", "--is-ancestor", base, "origin/main"])
-        tl._run_git(repo_root, ["merge-base", "--is-ancestor", base, head])
-        tl._run_git(repo_root, ["merge-base", "--is-ancestor", head, pr_head])
+        tl._run_git(git_root, ["merge-base", "--is-ancestor", base, "origin/main"])
+        tl._run_git(git_root, ["merge-base", "--is-ancestor", base, head])
+        tl._run_git(git_root, ["merge-base", "--is-ancestor", head, pr_head])
         if "closeout" in values:
-            tl._run_git(repo_root, ["merge-base", "--is-ancestor", recovery["merged_pr"]["merge_sha"], "origin/main"])
-        local = tl.observe_local_git(repo_root, head_sha=head, branch=branch, worktree=None, base_sha=base)
+            tl._run_git(git_root, ["merge-base", "--is-ancestor", recovery["merged_pr"]["merge_sha"], "origin/main"])
+        local = tl.observe_local_git(git_root, head_sha=head, branch=branch, worktree=None, base_sha=base)
     except tl.LifecycleError as exc:
         raise ObservationRefusal("RECOVERY_COMMIT_ANCESTRY_MISMATCH") from exc
     if not local["commits"]:
         raise ObservationRefusal("RECOVERY_COMMITS_MISSING")
-    local = _local_paths(repo_root, local)
+    local = _local_paths(local)
     # The hashed source still binds the original host path. Persist only its
     # dispatch suffix so moving the evidence tree does not invalidate the proof.
     relative_worktree = ".worktrees/dispatch/" + worktree.split("/.worktrees/dispatch/", 1)[1]
@@ -561,9 +568,10 @@ def recovery_refusal(
     """Return a typed refusal for changed inputs, facts or merged-head ancestry."""
     try:
         recovery = local["recovered_from_preserved"]
-        primary = tl.canonical_state_root(_REPOSITORY_ROOT.get() or Path.cwd())
+        git_root = _REPOSITORY_ROOT.get() or Path.cwd()
+        primary = tl.canonical_state_root(git_root)
         repo_root = _resolve_locator(primary, recovery["repo_root"])
-        rebuilt = _recovered_local(repo_root, ledger, recovery)
+        rebuilt = _recovered_local(repo_root, ledger, recovery, git_root=git_root)
         for key in (
             "commits",
             "changed_paths",
@@ -584,7 +592,7 @@ def recovery_refusal(
             if association is not None and head_sha != association["child_pr"]["head_sha"]:
                 raise ObservationRefusal("RECOVERY_CHILD_PR_MISMATCH")
             try:
-                tl._run_git(repo_root, ["merge-base", "--is-ancestor", rebuilt["commits"][0]["sha"], head_sha])
+                tl._run_git(git_root, ["merge-base", "--is-ancestor", rebuilt["commits"][0]["sha"], head_sha])
             except tl.LifecycleError as exc:
                 raise ObservationRefusal("RECOVERY_PR_HEAD_ANCESTRY_MISMATCH") from exc
     except ObservationRefusal as exc:
@@ -608,6 +616,7 @@ def recover(
 ) -> tuple[dict[str, Any], bool]:
     """Append one recovery receipt, returning the verified existing receipt on retry."""
     with repository_context(repo_root), tl.lifecycle_lock(state_file):
+        git_root = repo_root
         repo_root = tl.canonical_state_root(repo_root)
         ledger = tl.load_lifecycle(state_file)
         if closeout_file is not None:
@@ -687,7 +696,7 @@ def recover(
         try:
             if child_pr is not None:
                 recovery["association"] = _child_association(task, ledger, child_pr)
-            local = _recovered_local(repo_root, ledger, recovery)
+            local = _recovered_local(repo_root, ledger, recovery, git_root=git_root)
         except ObservationRefusal:
             raise
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
