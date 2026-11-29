@@ -376,14 +376,23 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
         assert not any("product" in attrs for _, attrs, _ in links)
 
     # Every page loads the shared stylesheet, script, landmarks, and only its own API endpoints.
+    milestones_contract = route_contracts.contract_for_route("/api/milestones")
+    assert milestones_contract is not None
+    assert "projects.html" in milestones_contract.consumers
+    assert "history" in milestones_contract.purpose
+    assert any(page.file == "projects.html" and page.url == "/projects" for page in route_contracts.PAGE_CONTRACTS)
+
     expected_apis = {
         "index.html": {
             "/api/ops/v1/alerts",
             "/api/runtime/subscriptions",
             "/api/runtime/logins",
             "/api/delegate/active",
+            "/api/milestones",
+            "/api/fleet/model-stats/planning",
             "/api/git/pull-requests",
         },
+        "projects.html": {"/api/milestones", "/api/fleet/model-stats/planning"},
         "subscriptions.html": {
             "/api/state/routing-budget",
             "/api/runtime/logins",

@@ -1,0 +1,1375 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Projects — Machinery</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/machinery.css">
+<style>
+  main, main [id] { scroll-margin-top: var(--sticky-offset, 96px); }
+  header.unstuck { position: static; }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to main content</a>
+<header>
+  <div class="header-top">
+    <div class="title">
+      <h1>Projects</h1>
+      <p class="purpose">Open goals with progress bars, blockers, overdue work, stale-data warnings, and 14-day UTC activity.</p>
+    </div>
+    <div class="header-utils">
+      <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
+      <button type="button" class="theme-toggle" id="theme-toggle">Theme: Auto</button>
+      <div class="refresh">
+        <span class="muted" id="last-refresh">Loading…</span>
+        <button type="button" class="retry" id="refresh-retry" hidden aria-label="Retry refresh">Retry</button>
+      </div>
+    </div>
+  </div>
+  <div class="header-nav">
+    <nav class="pages" id="machinery-nav" aria-label="Pages">__MACHINERY_NAV__</nav>
+    <div class="chips" id="chips"></div>
+  </div>
+</header>
+<main id="main" tabindex="-1">
+  <section class="wide stacked" id="projects">
+    <h2>Project goals and activity <span class="age" id="projects-age"></span> <a class="more" href="/milestones">Milestones table →</a></h2>
+    <p id="projects-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="projects-content">Loading…</div>
+  </section>
+  <section class="wide stacked" id="planning-sections">
+    <div id="planning-top-blockers"><h2>Top blockers</h2><p class="muted">Loading…</p></div>
+    <div id="planning-ready-now"><h2>Ready now</h2><p class="muted">Loading…</p></div>
+    <details id="other-blocked" hidden>
+      <summary id="other-blocked-summary">Blocked issues outside open milestones</summary>
+      <div id="other-blocked-body"></div>
+    </details>
+    <details id="unknown-milestone-blocked" hidden>
+      <summary id="unknown-milestone-blocked-summary">Blocked issues (milestone membership unknown)</summary>
+      <div id="unknown-milestone-blocked-body"></div>
+    </details>
+  </section>
+</main>
+<script src="/machinery.js"></script>
+<script>
+"use strict";
+const {
+  escapeHtml, safeHttpUrl, toDate, span, plainAge, labelled, td, chip,
+  fetchJson, snapshotClockStamp, panelAgeSeconds, panelBoundSeconds, createPanelRunner,
+  projectDisplayName, projectAnchorId,
+} = Machinery;
+
+const PLANNING_URL = "/api/fleet/model-stats/planning";
+const MILESTONES_STALE_AFTER_S = 420;
+const PLANNING_STALE_AFTER_S = 420;
+const HISTORY_STALE_AFTER_S = 5400;
+const DAY_MS = 86400000;
+const STICKY_HEADER_MAX_VIEWPORT_SHARE = 0.5;
+const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+const ISSUE_REF_RE = /^([A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*)#([1-9][0-9]*)$/;
+const UTC_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isNonNegInt(value) {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isFiniteNonNeg(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function renderTable(headers, rows, numericCols = [], caption = null) {
+  const numSet = new Set(numericCols);
+  const head = headers
+    .map((h, i) => `<th scope="col"${numSet.has(i) ? ' class="num"' : ""}>${escapeHtml(h)}</th>`)
+    .join("");
+  const body = rows.map(cells => `<tr>${labelled(cells, headers)}</tr>`).join("");
+  const cap = caption ? `<caption class="warn">${escapeHtml(caption)}</caption>` : "";
+  return `<table>${cap}<thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+}
+
+function milestoneClosedUrl(slug, number) {
+  if (typeof slug !== "string" || !SLUG_RE.test(slug)) return null;
+  if (!Number.isInteger(number) || number <= 0) return null;
+  return safeHttpUrl(`https://github.com/${slug}/milestone/${number}?closed=1`);
+}
+
+function issueRefLink(ref, currentRepoSlug = null) {
+  if (ref === null || ref === undefined) return "Private issue";
+  const raw = String(ref);
+  const match = ISSUE_REF_RE.exec(raw);
+  if (!match) return escapeHtml(raw);
+  const [, slug, num] = match;
+  const display = currentRepoSlug && slug.toLowerCase() === currentRepoSlug.toLowerCase()
+    ? `#${num}` : raw;
+  const url = safeHttpUrl(`https://github.com/${slug}/issues/${num}`);
+  return url ? `<a href="${escapeHtml(url)}">${escapeHtml(display)}</a>` : escapeHtml(display);
+}
+
+function issueRefRepo(ref) {
+  if (typeof ref !== "string") return null;
+  const match = ISSUE_REF_RE.exec(ref);
+  return match ? match[1].toLowerCase() : null;
+}
+
+function issueJoinKey(repoSlug, number) {
+  if (typeof repoSlug !== "string" || !repoSlug || !Number.isInteger(number) || number <= 0) return null;
+  return `${repoSlug.toLowerCase()}#${number}`;
+}
+
+function anchorSlug(label) {
+  const cleaned = String(label || "repo").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+  return cleaned || "repo";
+}
+
+function shortRepoMap(repos) {
+  const counts = new Map();
+  for (const repo of repos) {
+    if (!repo || repo.private || typeof repo.repository !== "string" || !repo.repository) continue;
+    const short = repo.repository.includes("/") ? repo.repository.split("/").pop() : repo.repository;
+    counts.set(short.toLowerCase(), (counts.get(short.toLowerCase()) || 0) + 1);
+  }
+  return slug => {
+    if (typeof slug !== "string" || !slug) return "(unknown repo)";
+    const short = slug.includes("/") ? slug.split("/").pop() : slug;
+    return (counts.get(short.toLowerCase()) || 0) > 1 ? slug : short;
+  };
+}
+
+function milestoneFreshness(data, milestoneReading = null, now = Date.now()) {
+  const baseAge = isFiniteNonNeg(data?.age_seconds) ? data.age_seconds : null;
+  const snapState = milestoneReading && typeof milestoneReading.state === "string"
+    ? milestoneReading.state.trim().toLowerCase() : "";
+  const partial = data?.status !== "ok" || snapState === "unavailable";
+  if (!milestoneReading) {
+    const stale = Boolean(data?.stale) || (baseAge !== null && baseAge > MILESTONES_STALE_AFTER_S);
+    return {stale, partial, ageS: baseAge, elapsedS: 0};
+  }
+  const ageS = panelAgeSeconds(milestoneReading, now);
+  const boundS = panelBoundSeconds(milestoneReading) ?? MILESTONES_STALE_AFTER_S;
+  const stale = Boolean(data?.stale)
+    || snapState === "stale"
+    || ageS === null
+    || ageS > boundS;
+  const elapsedS = ageS !== null && baseAge !== null ? Math.max(0, ageS - baseAge) : 0;
+  return {stale, partial, ageS: ageS !== null ? ageS : baseAge, elapsedS};
+}
+
+function historyFreshness(history, milestoneFresh, now = Date.now()) {
+  if (!history || typeof history !== "object") {
+    return {status: "unavailable", stale: false, ageS: null};
+  }
+  const rawStatus = typeof history.status === "string" ? history.status : "unknown";
+  if (rawStatus === "pending") return {status: "pending", stale: false, ageS: null};
+  const baseAge = isFiniteNonNeg(history.age_seconds) ? history.age_seconds : null;
+  const elapsed = milestoneFresh && isFiniteNonNeg(milestoneFresh.elapsedS) ? milestoneFresh.elapsedS : 0;
+  const ageS = baseAge !== null ? baseAge + elapsed : null;
+  const boundS = isFiniteNonNeg(history.stale_after_seconds) && history.stale_after_seconds > 0
+    ? history.stale_after_seconds : HISTORY_STALE_AFTER_S;
+  const todayUtc = Number.isFinite(now) ? new Date(now).toISOString().slice(0, 10) : null;
+  const dayRolled = Boolean(todayUtc && typeof history.utc_day === "string" && history.utc_day !== todayUtc);
+  const stale = Boolean(history.stale) || dayRolled || (ageS !== null && ageS > boundS);
+  return {status: rawStatus, stale, ageS};
+}
+
+function planningAgeSeconds(planning, reading = null, now = Date.now()) {
+  const issues = planning && typeof planning === "object" ? planning.issues : null;
+  const baseAge = issues && isFiniteNonNeg(issues.age_s) ? issues.age_s : null;
+  if (baseAge === null) return null;
+  if (!reading) return baseAge;
+  if (typeof reading.receivedMono === "number") {
+    if (!Number.isFinite(reading.receivedMono)) return null;
+    const monoNow = snapshotClockStamp();
+    if (typeof monoNow !== "number" || !Number.isFinite(monoNow)) return null;
+    const elapsed = Math.max(0, (monoNow - reading.receivedMono) / 1000);
+    const held = typeof reading._heldElapsedS === "number" && Number.isFinite(reading._heldElapsedS)
+      ? Math.max(reading._heldElapsedS, elapsed) : elapsed;
+    reading._heldElapsedS = held;
+    return baseAge + held;
+  }
+  if (typeof reading.receivedAt === "number") {
+    if (!Number.isFinite(reading.receivedAt) || typeof now !== "number" || !Number.isFinite(now)) return null;
+    const elapsed = Math.max(0, (now - reading.receivedAt) / 1000);
+    const held = typeof reading._heldElapsedS === "number" && Number.isFinite(reading._heldElapsedS)
+      ? Math.max(reading._heldElapsedS, elapsed) : elapsed;
+    reading._heldElapsedS = held;
+    return baseAge + held;
+  }
+  return baseAge;
+}
+
+function analyzePlanning(planning, reading = null, now = Date.now()) {
+  if (!planning || typeof planning !== "object" || !planning.issues || typeof planning.issues !== "object") {
+    return {
+      usable: false, complete: false, status: "unknown", ageS: null, workers: "unknown", coverage: {},
+      blockedByRef: new Map(), readyByRef: new Map(), readyNowSet: new Set(),
+      blockers: [], readyNow: [], blockedList: [], partialNote: null,
+    };
+  }
+  const issues = planning.issues;
+  const rawStatus = typeof issues.status === "string" ? issues.status : "unknown";
+  const ageS = planningAgeSeconds(planning, reading, now);
+  const expired = ageS !== null && ageS > PLANNING_STALE_AFTER_S;
+  const status = rawStatus === "pending" ? "pending"
+    : (rawStatus === "stale" || expired) ? "stale"
+    : ((rawStatus === "ok" || rawStatus === "partial") && ageS !== null) ? rawStatus
+    : "unknown";
+  const usable = status === "ok" || status === "partial";
+  const coverage = issues.coverage && typeof issues.coverage === "object" ? issues.coverage : {};
+  const workers = usable && typeof issues.workers === "string" ? issues.workers : "unknown";
+  const blockedByRef = new Map();
+  const readyByRef = new Map();
+  const readyNowSet = new Set();
+  const blockedList = usable && Array.isArray(issues.blocked) ? issues.blocked : [];
+  const readyNow = usable && workers !== "unknown" && Array.isArray(issues.ready_now) ? issues.ready_now : [];
+  if (usable) {
+    for (const row of blockedList) {
+      if (!row || typeof row.ref !== "string") continue;
+      blockedByRef.set(row.ref.toLowerCase(), {
+        ref: row.ref,
+        blocked_by: Array.isArray(row.blocked_by) ? row.blocked_by : [],
+        private_blockers: isNonNegInt(row.private_blockers) ? row.private_blockers : null,
+      });
+    }
+    for (const row of Array.isArray(issues.ready) ? issues.ready : []) {
+      if (!row || typeof row.ref !== "string") continue;
+      readyByRef.set(row.ref.toLowerCase(), typeof row.path_status === "string" ? row.path_status : "ready");
+    }
+    for (const row of readyNow) {
+      if (!row || typeof row.ref !== "string") continue;
+      readyNowSet.add(row.ref.toLowerCase());
+    }
+  }
+  let partialNote = null;
+  if (status === "partial") {
+    const read = coverage.repositories_read;
+    const total = coverage.repositories_total;
+    partialNote = isNonNegInt(read) && isNonNegInt(total)
+      ? `partial: ${read} of ${total} repos`
+      : "partial";
+  }
+  const complete = status === "ok" && isNonNegInt(coverage.dependency_unknown) && coverage.dependency_unknown === 0;
+  return {
+    usable, complete, status, ageS, workers, coverage,
+    blockedByRef, readyByRef, readyNowSet,
+    blockers: usable && Array.isArray(issues.blockers) ? issues.blockers : [],
+    readyNow, blockedList, partialNote,
+  };
+}
+
+function dueDisplay(dueOn, now, isPrivate = false, expired = false) {
+  if (isPrivate) {
+    return {bucket: 2, dueMs: null, overdue: false, unknown: false, label: "withheld", tone: "muted", detail: "due date withheld"};
+  }
+  const unknown = {bucket: 2, dueMs: null, overdue: false, unknown: true, label: "due date unknown", tone: "warn", detail: "due date unknown"};
+  if (expired) return unknown;
+  if (dueOn === null || dueOn === undefined) {
+    return {bucket: 2, dueMs: null, overdue: false, unknown: false, label: "no due date", tone: "muted", detail: "no due date"};
+  }
+  const dueDate = toDate(dueOn);
+  if (!dueDate || typeof now !== "number" || !Number.isFinite(now)) return unknown;
+  const dueMs = dueDate.getTime();
+  const iso = dueDate.toISOString().slice(0, 10);
+  const diffMs = dueMs - now;
+  if (diffMs < 0) {
+    const days = Math.floor(Math.abs(diffMs) / DAY_MS);
+    const spanText = days >= 1 ? `${days} d` : "<1 d";
+    return {
+      bucket: 0, dueMs, overdue: true, unknown: false,
+      label: `Overdue ${spanText}`, tone: "bad",
+      detail: `Overdue ${spanText} (due ${iso} UTC)`,
+    };
+  }
+  const days = Math.ceil(diffMs / DAY_MS);
+  const suffix = days === 0 ? "today" : `${days} d`;
+  return {
+    bucket: 1, dueMs, overdue: false, unknown: false,
+    label: `due ${iso} UTC (${suffix})`, tone: days <= 7 ? "warn" : "",
+    detail: `due ${iso} UTC (${suffix})`,
+  };
+}
+
+function isIssueReadyNow(enriched, plan) {
+  if (!plan.usable || plan.workers === "unknown") return false;
+  return enriched.readyStatus === "ready_now" || (Boolean(enriched.key) && plan.readyNowSet.has(enriched.key));
+}
+
+function privateBlockersText(count, plan) {
+  if (!isNonNegInt(count)) return "private blockers unknown";
+  if (!plan.complete) return count > 0 ? "+private (count unknown)" : "other blockers unknown";
+  return count > 0 ? `+${count} private` : null;
+}
+
+function repoExpired(repo, fresh) {
+  if (fresh.stale || repo.stale) return true;
+  return isFiniteNonNeg(repo.age_seconds) && (repo.age_seconds + fresh.elapsedS) > MILESTONES_STALE_AFTER_S;
+}
+
+function repoAgeSeconds(repo, fresh) {
+  const rowAge = isFiniteNonNeg(repo?.age_seconds) ? repo.age_seconds + (fresh?.elapsedS || 0) : null;
+  const snapAge = fresh && isFiniteNonNeg(fresh.ageS) ? fresh.ageS : null;
+  if (rowAge !== null && snapAge !== null) return Math.max(rowAge, snapAge);
+  return rowAge ?? snapAge;
+}
+
+const EXPIRED_JOIN_PLAN = Object.freeze({...analyzePlanning(null), status: "milestones-stale"});
+
+function projectsTimeKey(data, fresh, now) {
+  if (!data || typeof data !== "object" || data.status === "pending") return "";
+  const repos = Array.isArray(data.repositories) ? data.repositories : [];
+  const histFresh = historyFreshness(data.history, fresh, now);
+  return JSON.stringify([fresh.stale, histFresh.stale, repos.map(repo => {
+    if (!repo || typeof repo !== "object") return null;
+    const expired = repoExpired(repo, fresh);
+    const items = Array.isArray(repo.milestones) ? repo.milestones : [];
+    return [expired, items.map(item => (item && typeof item === "object"
+      ? dueDisplay(item.due_on, now, Boolean(repo.private), expired).label : null))];
+  })]);
+}
+
+function completeMilestoneRepos(data, milestoneReading = null, now = Date.now(), captured = null) {
+  const complete = new Set();
+  if (!data || typeof data !== "object" || data.status === "pending") return complete;
+  const fresh = captured ?? milestoneFreshness(data, milestoneReading, now);
+  if (fresh.stale) return complete;
+  const repos = Array.isArray(data.repositories) ? data.repositories : [];
+  for (const repo of repos) {
+    if (!repo || typeof repo !== "object" || repo.private) continue;
+    if (typeof repo.repository !== "string" || !repo.repository) continue;
+    if (repo.status !== "ok" || repoExpired(repo, fresh)) continue;
+    const milestones = Array.isArray(repo.milestones) ? repo.milestones : null;
+    if (!milestones) continue;
+    const allIssuesComplete = milestones.every(item => item && typeof item === "object" && item.issues_status === "ok");
+    if (allIssuesComplete) complete.add(repo.repository.toLowerCase());
+  }
+  return complete;
+}
+
+function findHistoryForRepo(history, repo, repoIndex) {
+  if (!history || typeof history !== "object" || !Array.isArray(history.repositories)) return null;
+  if (typeof repo.key === "string" && repo.key) {
+    const byKey = history.repositories.find(item => item && item.key === repo.key);
+    if (byKey) return byKey;
+  }
+  if (!repo.private && typeof repo.repository === "string" && repo.repository) {
+    const slug = repo.repository.toLowerCase();
+    const bySlug = history.repositories.find(item => item && !item.private && typeof item.repository === "string"
+      && item.repository.toLowerCase() === slug);
+    if (bySlug) return bySlug;
+  }
+  const atIndex = history.repositories[repoIndex];
+  if (atIndex && typeof atIndex === "object" && Boolean(atIndex.private) === Boolean(repo.private)) {
+    return atIndex;
+  }
+  return null;
+}
+
+function collectProjects(data, globalPlan, now, milestoneReading = null, captured = null) {
+  const repos = Array.isArray(data?.repositories) ? data.repositories : [];
+  const fresh = captured ?? milestoneFreshness(data, milestoneReading, now);
+  const histFresh = historyFreshness(data?.history, fresh, now);
+  const labelRepo = shortRepoMap(repos);
+  const usedAnchors = new Set();
+  const projects = [];
+  const allEntries = [];
+  const repoProblems = [];
+
+  const nonInfraPrivateCount = repos.filter(r => r && r.private && r.key !== "infra-private").length;
+  let otherPrivateSeen = 0;
+
+  for (const [repoIndex, repo] of repos.entries()) {
+    if (!repo || typeof repo !== "object") continue;
+    const isPrivate = Boolean(repo.private);
+    const privateIdx = isPrivate && repo.key !== "infra-private"
+      ? (otherPrivateSeen += 1, nonInfraPrivateCount > 1 ? otherPrivateSeen : null)
+      : null;
+    const displayName = projectDisplayName(repo, privateIdx);
+    const repoLabel = isPrivate ? "(private)" : labelRepo(repo.repository);
+    const anchorId = projectAnchorId(repo, repoIndex);
+    const expired = repoExpired(repo, fresh);
+    const ageS = repoAgeSeconds(repo, fresh);
+    const plan = expired ? EXPIRED_JOIN_PLAN : globalPlan;
+    const readable = repo.status === "ok" || repo.status === "partial";
+    if (repo.status !== "ok" || expired) {
+      repoProblems.push({
+        repoLabel: displayName,
+        status: repo.status || "unknown",
+        reason: repo.status !== "ok" ? (repo.reason || "milestone data unknown") : "milestone snapshot is stale",
+        stale: expired,
+      });
+    }
+
+    const goals = [];
+    const milestones = Array.isArray(repo.milestones) ? repo.milestones : [];
+    for (const [index, item] of milestones.entries()) {
+      if (!item || typeof item !== "object") continue;
+      const titlePlain = isPrivate ? "Private goal" : String(item.title || "(untitled goal)");
+      const due = dueDisplay(item.due_on, now, isPrivate, expired);
+      const number = !isPrivate && Number.isInteger(item.number) && item.number > 0 ? item.number : null;
+      let goalAnchor = null;
+      if (!isPrivate) {
+        const base = `ms-${anchorSlug(repoLabel)}-${number ?? index}`;
+        let candidate = base;
+        let suffix = 2;
+        while (usedAnchors.has(candidate)) candidate = `${base}-${suffix++}`;
+        usedAnchors.add(candidate);
+        goalAnchor = candidate;
+      }
+      const rawIssues = !isPrivate && Array.isArray(item.issues) ? item.issues : [];
+      const issuesStatus = isPrivate ? "withheld" : String(item.issues_status || "unknown");
+      const listedOpen = rawIssues.filter(issue => issue && typeof issue === "object").length;
+      const rawOpen = isNonNegInt(item.open_issues) && item.open_issues >= listedOpen ? item.open_issues : null;
+      const rawClosed = isNonNegInt(item.closed_issues) ? item.closed_issues : null;
+      const openCount = !expired ? rawOpen : null;
+      const closedCount = !expired ? rawClosed : null;
+
+      const blockedIssues = [];
+      const unblockedIssues = [];
+      let unaccountedCount = 0;
+      for (const issue of rawIssues) {
+        if (!issue || typeof issue !== "object") continue;
+        const key = issueJoinKey(repo.repository, issue.number);
+        const blockerInfo = plan.usable && key ? plan.blockedByRef.get(key) : null;
+        const readyStatus = plan.usable && key ? plan.readyByRef.get(key) : null;
+        const enriched = {issue, key, blockerInfo, readyStatus};
+        if (blockerInfo) blockedIssues.push(enriched);
+        else {
+          unblockedIssues.push(enriched);
+          if (plan.usable && !readyStatus) unaccountedCount += 1;
+        }
+      }
+
+      const listComplete = !isPrivate && !expired && issuesStatus === "ok";
+      const verdictsComplete = plan.complete && unaccountedCount === 0;
+      const blockedKnown = listComplete && verdictsComplete;
+      const counts = {
+        blocked: blockedKnown,
+        readyNow: blockedKnown && plan.workers === "ok",
+        open: listComplete && (!plan.usable || verdictsComplete),
+        split: listComplete && (!plan.usable || (verdictsComplete && plan.workers === "ok")),
+      };
+
+      const goal = {
+        isPrivate,
+        repoSlug: isPrivate ? null : (typeof repo.repository === "string" ? repo.repository : null),
+        repoLabel,
+        number,
+        anchorId: goalAnchor,
+        titlePlain,
+        description: isPrivate ? "" : String(item.description_first_line || ""),
+        due,
+        rawOpen,
+        rawClosed,
+        openCount,
+        closedCount,
+        issuesStatus,
+        blockedIssues,
+        unblockedIssues,
+        unaccountedCount,
+        listComplete,
+        counts,
+        blockedKnown,
+        hasConfirmedBlockers: !isPrivate && plan.usable && blockedIssues.length > 0,
+        membershipExpired: expired,
+        ageS,
+        plan,
+      };
+      goals.push(goal);
+      allEntries.push(goal);
+    }
+
+    // Order goals inside each project card: overdue first, then confirmed blockers, then due soonest, then open count.
+    goals.sort((a, b) => {
+      const aAttention = a.due.overdue ? 0 : a.hasConfirmedBlockers ? 1 : a.due.bucket === 1 ? 2 : 3;
+      const bAttention = b.due.overdue ? 0 : b.hasConfirmedBlockers ? 1 : b.due.bucket === 1 ? 2 : 3;
+      if (aAttention !== bAttention) return aAttention - bAttention;
+      if (a.due.overdue && b.due.overdue && a.due.dueMs !== b.due.dueMs) return a.due.dueMs - b.due.dueMs;
+      if (a.blockedIssues.length !== b.blockedIssues.length) return b.blockedIssues.length - a.blockedIssues.length;
+      if (a.due.bucket === 1 && b.due.bucket === 1 && a.due.dueMs !== b.due.dueMs) return a.due.dueMs - b.due.dueMs;
+      const aOpen = a.rawOpen === null ? -1 : a.rawOpen;
+      const bOpen = b.rawOpen === null ? -1 : b.rawOpen;
+      if (aOpen !== bOpen) return bOpen - aOpen;
+      return a.titlePlain.localeCompare(b.titlePlain) || (a.number ?? 0) - (b.number ?? 0);
+    });
+
+    projects.push({
+      repo,
+      isPrivate,
+      displayName,
+      anchorId,
+      readable,
+      status: repo.status || "unknown",
+      reason: repo.reason || null,
+      expired,
+      ageS,
+      goals,
+      historyRow: findHistoryForRepo(data?.history, repo, repoIndex),
+    });
+  }
+
+  return {projects, entries: allEntries, repoProblems, repos, fresh, histFresh};
+}
+
+function readyStatusBadge(enriched, plan) {
+  if (!plan.usable) return '<span class="warn">unknown</span>';
+  if (isIssueReadyNow(enriched, plan)) return '<span class="ms-badge ok">Ready now</span>';
+  const readyStatus = enriched.readyStatus;
+  if (readyStatus === "ready_now" && plan.workers === "unknown") {
+    return '<span class="ms-badge warn">Ready · worker paths unknown</span>';
+  }
+  if (readyStatus === "path_conflicts") return '<span class="ms-badge warn">Path conflict</span>';
+  if (readyStatus === "scope_unknown") return '<span class="ms-badge muted">Scope unknown</span>';
+  if (readyStatus === "worker_scope_unknown") return '<span class="ms-badge warn">Ready · worker paths unknown</span>';
+  if (readyStatus) return '<span class="ms-badge ok">Ready</span>';
+  return plan.status === "partial"
+    ? '<span class="ms-badge muted">Status unknown (partial)</span>'
+    : '<span class="ms-badge muted">Deps unknown</span>';
+}
+
+function renderIssueLabels(labels) {
+  const list = Array.isArray(labels) ? labels.filter(label => typeof label === "string" && label) : [];
+  if (!list.length) return '<span class="muted">—</span>';
+  return list.map(label => `<span class="ms-badge muted">${escapeHtml(label)}</span>`).join(" ");
+}
+
+function renderIssueTitleLink(issue) {
+  const safe = safeHttpUrl(issue.url);
+  const label = `#${issue.number ?? "?"} ${issue.title || ""}`;
+  return safe ? `<a href="${escapeHtml(safe)}">${escapeHtml(label)}</a>` : escapeHtml(label);
+}
+
+function renderIssueStatusTable(items, plan) {
+  const rows = items.map(enriched => [
+    td(renderIssueTitleLink(enriched.issue)),
+    td(readyStatusBadge(enriched, plan)),
+    td(renderIssueLabels(enriched.issue.labels)),
+  ]);
+  return renderTable(["Issue", "Status", "Labels"], rows);
+}
+
+function renderGoalProgress(goal) {
+  if (!goal.membershipExpired && goal.openCount !== null && goal.closedCount !== null) {
+    const total = goal.openCount + goal.closedCount;
+    if (total === 0) {
+      return '<div class="goal-progress-row"><span class="goal-count-text muted">No issues yet.</span></div>';
+    }
+    const barCls = goal.due.overdue ? "goal-progress is-overdue" : "goal-progress";
+    const summary = `${goal.closedCount} of ${total} issues closed.`;
+    return `<div class="goal-progress-row">`
+      + `<progress class="${barCls}" value="${goal.closedCount}" max="${total}" aria-label="${escapeHtml(`${goal.titlePlain}: ${summary}`)}"></progress>`
+      + `<span class="goal-count-text">${escapeHtml(summary)}</span>`
+      + `</div>`;
+  }
+  if (goal.membershipExpired && goal.rawOpen !== null && goal.rawClosed !== null) {
+    const total = goal.rawOpen + goal.rawClosed;
+    const ageLabel = plainAge(goal.ageS);
+    const prefix = ageLabel ? `Last known (${ageLabel})` : "Last known (stale)";
+    if (total === 0) {
+      return `<div class="goal-progress-row"><span class="goal-count-text warn">${escapeHtml(`${prefix}: No issues yet.`)}</span></div>`;
+    }
+    const summary = `${prefix}: ${goal.rawClosed} of ${total} issues closed.`;
+    return `<div class="goal-progress-row">`
+      + `<progress class="goal-progress is-stale" value="${goal.rawClosed}" max="${total}" aria-label="${escapeHtml(`${goal.titlePlain}: ${summary}`)}"></progress>`
+      + `<span class="goal-count-text warn">${escapeHtml(summary)}</span>`
+      + `</div>`;
+  }
+  return '<div class="goal-progress-row"><span class="goal-count-text warn">Progress unavailable.</span></div>';
+}
+
+function renderGoalBlockerSummary(goal) {
+  if (goal.isPrivate) {
+    return '<span class="muted">Blockers and due dates withheld (private).</span>';
+  }
+  const plan = goal.plan;
+  if (goal.blockedKnown) {
+    if (goal.blockedIssues.length === 0) return '<span class="ok">No blockers</span>';
+    const n = goal.blockedIssues.length;
+    return `<span class="bad">${n} blocked</span>`;
+  }
+  if (plan.usable && goal.blockedIssues.length > 0) {
+    const n = goal.blockedIssues.length;
+    return `<span class="warn">${n} known ${n === 1 ? "blocker" : "blockers"}</span>`;
+  }
+  return '<span class="warn">Blocker count unknown</span>';
+}
+
+function renderGoalItem(goal) {
+  const idAttr = goal.anchorId ? ` id="${escapeHtml(goal.anchorId)}"` : "";
+  const dueHtml = goal.isPrivate
+    ? ""
+    : `<span${goal.due.tone ? ` class="${goal.due.tone}"` : ""}>${escapeHtml(goal.due.detail)}</span>`;
+  const parts = [
+    `<div class="goal-item"${idAttr}>`,
+    `<div class="goal-head"><p class="goal-title">${escapeHtml(goal.titlePlain)}</p>${dueHtml}</div>`,
+    renderGoalProgress(goal),
+    `<div class="goal-meta">${renderGoalBlockerSummary(goal)}</div>`,
+  ];
+
+  if (!goal.isPrivate && goal.plan.usable && goal.blockedIssues.length) {
+    const items = goal.blockedIssues.slice(0, 3).map(({issue, blockerInfo}) => {
+      const depLinks = blockerInfo.blocked_by.map(ref => issueRefLink(ref, goal.repoSlug));
+      const privateText = privateBlockersText(blockerInfo.private_blockers, goal.plan);
+      if (privateText) depLinks.push(escapeHtml(privateText));
+      const by = depLinks.length ? ` by ${depLinks.join(", ")}` : "";
+      return `<li>Open blocker ${renderIssueTitleLink(issue)}${by}</li>`;
+    });
+    if (goal.blockedIssues.length > 3) {
+      items.push(`<li class="muted">+${goal.blockedIssues.length - 3} more blocked (open details below)</li>`);
+    }
+    parts.push(`<ul class="goal-blockers-inline">${items.join("")}</ul>`);
+  }
+
+  if (!goal.isPrivate) {
+    const plan = goal.plan;
+    const totalListed = goal.blockedIssues.length + goal.unblockedIssues.length;
+    const countLabel = goal.counts.open ? `${totalListed}` : "count unknown";
+    const detailParts = [];
+    if (goal.description) detailParts.push(`<p class="muted">${escapeHtml(goal.description)}</p>`);
+    if (goal.issuesStatus !== "ok") {
+      detailParts.push('<p class="warn">Open issue list is incomplete or unavailable.</p>');
+    }
+    if (!plan.usable) {
+      const why = plan.status === "milestones-stale" ? "milestone snapshot is stale; issues below are last known"
+        : plan.status === "stale" ? "planning snapshot is stale"
+        : plan.status === "pending" ? "planning data is still loading"
+        : "planning data is unavailable";
+      detailParts.push(`<p class="warn">Blocker and ready-now status unknown (${escapeHtml(why)}).</p>`);
+    } else if (goal.unaccountedCount > 0) {
+      detailParts.push(goal.listComplete
+        ? `<p class="warn">${goal.unaccountedCount} open ${goal.unaccountedCount === 1 ? "issue has" : "issues have"} no planning verdict; blocker count is incomplete.</p>`
+        : '<p class="warn">Some listed open issues have no planning verdict; blocker count is incomplete.</p>');
+    }
+
+    if (plan.usable && goal.blockedIssues.length) {
+      const rows = goal.blockedIssues.map(({issue, blockerInfo}) => {
+        const depLinks = blockerInfo.blocked_by.map(ref => issueRefLink(ref, goal.repoSlug));
+        const privateText = privateBlockersText(blockerInfo.private_blockers, plan);
+        if (privateText) depLinks.push(escapeHtml(privateText));
+        const depHtml = depLinks.length
+          ? `<span class="bad">Blocked</span> by ${depLinks.join(", ")}`
+          : '<span class="bad">Blocked</span>';
+        return [td(renderIssueTitleLink(issue)), td(depHtml), td(renderIssueLabels(issue.labels))];
+      });
+      detailParts.push(`<h4>Blocked (${goal.counts.blocked ? goal.blockedIssues.length : "count unknown"})</h4>`);
+      detailParts.push(renderTable(["Issue", "Blocked by", "Labels"], rows));
+    }
+
+    if (goal.unblockedIssues.length) {
+      if (goal.due.overdue) {
+        const readyFirst = [
+          ...goal.unblockedIssues.filter(item => isIssueReadyNow(item, plan)),
+          ...goal.unblockedIssues.filter(item => !isIssueReadyNow(item, plan)),
+        ];
+        detailParts.push(`<h4>Overdue (${goal.counts.open ? readyFirst.length : "count unknown"})</h4>`);
+        detailParts.push(renderIssueStatusTable(readyFirst, plan));
+      } else {
+        const readyNowIssues = goal.unblockedIssues.filter(item => isIssueReadyNow(item, plan));
+        const otherOpenIssues = goal.unblockedIssues.filter(item => !isIssueReadyNow(item, plan));
+        if (readyNowIssues.length) {
+          detailParts.push(`<h4>Ready now (${goal.counts.readyNow ? readyNowIssues.length : "count unknown"})</h4>`);
+          detailParts.push(renderIssueStatusTable(readyNowIssues, plan));
+        }
+        if (otherOpenIssues.length) {
+          const name = !plan.usable ? "Open issues"
+            : (goal.blockedIssues.length || readyNowIssues.length) ? "Other open" : "Open";
+          detailParts.push(`<h4>${escapeHtml(name)} (${goal.counts.split ? otherOpenIssues.length : "count unknown"})</h4>`);
+          detailParts.push(renderIssueStatusTable(otherOpenIssues, plan));
+        }
+      }
+    } else if (goal.membershipExpired) {
+      detailParts.push('<p class="warn">Open issues unknown: the milestone snapshot is stale.</p>');
+    } else if (goal.issuesStatus === "ok" && !goal.blockedIssues.length) {
+      detailParts.push('<p class="muted">No open issues.</p>');
+    }
+
+    const closedUrl = milestoneClosedUrl(goal.repoSlug, goal.number);
+    if (closedUrl) {
+      detailParts.push(`<p><a class="ms-closed-link" href="${escapeHtml(closedUrl)}">Closed issues on GitHub</a></p>`);
+    }
+    parts.push(`<details class="goal-details"><summary>Open issues (${escapeHtml(countLabel)})</summary>${detailParts.join("")}</details>`);
+  }
+
+  parts.push("</div>");
+  return parts.join("");
+}
+
+function renderActivityRow(label, days, field, stale, isPrs) {
+  const values = days.map(day => {
+    const ok = !stale && Boolean(day?.covered) && isNonNegInt(day?.[field]);
+    return {
+      date: typeof day?.date === "string" && UTC_DAY_RE.test(day.date) ? day.date : "unknown",
+      ok,
+      value: ok ? day[field] : null,
+    };
+  });
+  const known = values.filter(item => item.ok).map(item => item.value);
+  const maxVal = known.length ? Math.max(...known, 1) : 1;
+  const allCovered = values.length === 14 && values.every(item => item.ok);
+  const totalText = allCovered ? String(known.reduce((sum, n) => sum + n, 0)) : "?";
+  const slots = values.map(item => {
+    if (!item.ok) {
+      const tip = `${item.date} UTC: unknown`;
+      return `<span class="activity-slot" title="${escapeHtml(tip)}"><span class="activity-bar is-unknown" aria-hidden="true"></span></span>`;
+    }
+    const tip = `${item.date} UTC: ${item.value} ${label.toLowerCase()}`;
+    if (item.value === 0) {
+      return `<span class="activity-slot" title="${escapeHtml(tip)}"><span class="activity-bar is-zero" aria-hidden="true"></span></span>`;
+    }
+    const pct = Math.max(18, Math.round((item.value / maxVal) * 100));
+    const cls = isPrs ? "activity-bar is-prs" : "activity-bar";
+    return `<span class="activity-slot" title="${escapeHtml(tip)}"><span class="${cls}" style="height:${pct}%" aria-hidden="true"></span></span>`;
+  }).join("");
+  return `<div class="activity-row">`
+    + `<span class="activity-label">${escapeHtml(label)}</span>`
+    + `<div class="activity-bars" role="img" aria-label="${escapeHtml(`${label} over last 14 completed UTC days: ${allCovered ? totalText + " total" : "incomplete coverage"}`)}">${slots}</div>`
+    + `<span class="activity-total${allCovered ? "" : " warn"}">${escapeHtml(totalText)}</span>`
+    + `</div>`;
+}
+
+function renderProjectActivity(project, history, histFresh) {
+  const out = ['<div class="activity-section"><h4>Last 14 days (completed UTC days)</h4>'];
+  if (!history || typeof history !== "object" || histFresh.status === "unavailable") {
+    out.push('<p class="warn">Daily activity unavailable.</p></div>');
+    return out.join("");
+  }
+  if (histFresh.status === "pending") {
+    out.push('<p class="muted">Daily activity unavailable (loading…).</p></div>');
+    return out.join("");
+  }
+  const row = project.historyRow;
+  const days = row && Array.isArray(row.days) ? row.days : [];
+  if (!row || days.length !== 14) {
+    const why = row?.reason ? ` (${String(row.reason).replaceAll("_", " ")})` : "";
+    out.push(`<p class="warn">Daily activity unavailable${escapeHtml(why)}.</p></div>`);
+    return out.join("");
+  }
+  const rowStale = histFresh.stale || Boolean(row.stale);
+  const coveredAll = !rowStale && Boolean(row.covered) && days.every(day => Boolean(day?.covered)
+    && isNonNegInt(day?.issues_closed) && isNonNegInt(day?.prs_merged));
+
+  if (rowStale) {
+    const ageLabel = plainAge(histFresh.ageS);
+    out.push(`<p class="warn">Activity snapshot is stale${ageLabel ? ` (${escapeHtml(ageLabel)})` : ""}; uncovered or expired days are marked unknown.</p>`);
+  } else if (!coveredAll) {
+    const why = row.reason ? String(row.reason).replaceAll("_", " ") : "incomplete coverage";
+    out.push(`<p class="warn">Daily activity unavailable (${escapeHtml(why)}); uncovered days are marked unknown.</p>`);
+  }
+
+  out.push(renderActivityRow("Issues closed", days, "issues_closed", rowStale, false));
+  out.push(renderActivityRow("PRs merged", days, "prs_merged", rowStale, true));
+
+  if (coveredAll) {
+    const totalIssues = days.reduce((sum, day) => sum + day.issues_closed, 0);
+    const totalPrs = days.reduce((sum, day) => sum + day.prs_merged, 0);
+    const first = days[0].date;
+    const last = days[days.length - 1].date;
+    out.push(`<p class="muted">${totalIssues} issues closed, ${totalPrs} PRs merged (${escapeHtml(first)} to ${escapeHtml(last)} UTC). Reopened issues are not tracked.</p>`);
+  }
+
+  const tableRows = days.map(day => {
+    const dateLabel = typeof day?.date === "string" && UTC_DAY_RE.test(day.date) ? `${day.date} UTC` : "unknown";
+    const ok = !rowStale && Boolean(day?.covered) && isNonNegInt(day?.issues_closed) && isNonNegInt(day?.prs_merged);
+    return [
+      td(escapeHtml(dateLabel)),
+      td(ok ? String(day.issues_closed) : "unknown", ok ? "num" : "num warn"),
+      td(ok ? String(day.prs_merged) : "unknown", ok ? "num" : "num warn"),
+      td(ok ? "covered" : rowStale ? "stale" : "unknown", ok ? "ok" : "warn"),
+    ];
+  });
+  out.push(
+    `<details class="activity-details"><summary>All activity (daily counts)</summary>`
+    + renderTable(["UTC day", "Issues closed", "PRs merged", "Coverage"], tableRows, [1, 2])
+    + `</details>`
+  );
+  out.push("</div>");
+  return out.join("");
+}
+
+function renderProjectLanded(project, history, histFresh) {
+  const out = ['<div class="landed-section"><h4>Landed recently</h4>'];
+  if (project.isPrivate) {
+    out.push('<p class="muted">Recent merges withheld (private repository — counts only above).</p></div>');
+    return out.join("");
+  }
+  if (!history || typeof history !== "object" || histFresh.status === "unavailable") {
+    out.push('<p class="warn">Recent merges unavailable.</p></div>');
+    return out.join("");
+  }
+  if (histFresh.status === "pending") {
+    out.push('<p class="muted">Recent merges unavailable (loading…).</p></div>');
+    return out.join("");
+  }
+  const row = project.historyRow;
+  const rowStale = histFresh.stale || Boolean(row?.stale);
+  if (!row || rowStale || row.landed_status !== "ok") {
+    const why = rowStale ? "stale"
+      : row?.reason ? String(row.reason).replaceAll("_", " ")
+      : row?.landed_status === "withheld" ? "withheld" : "unavailable";
+    out.push(`<p class="warn">Recent merges unavailable (${escapeHtml(why)}).</p></div>`);
+    return out.join("");
+  }
+  const merges = Array.isArray(row.landed_recently) ? row.landed_recently : [];
+  if (!merges.length) {
+    out.push('<p class="muted">No merged PRs in the last 14 days.</p></div>');
+    return out.join("");
+  }
+  const items = merges.slice(0, 3).map(pr => {
+    const num = Number.isInteger(pr?.number) && pr.number > 0 ? `#${pr.number}` : "PR";
+    const title = typeof pr?.title === "string" && pr.title ? pr.title : "(untitled PR)";
+    const safe = safeHttpUrl(pr?.url);
+    const link = safe ? `<a href="${escapeHtml(safe)}">PR ${escapeHtml(num)}</a>` : `<strong>PR ${escapeHtml(num)}</strong>`;
+    const mergedDate = toDate(pr?.merged_at);
+    const stamp = mergedDate ? `${mergedDate.toISOString().slice(0, 10)} UTC` : "date unknown";
+    return `<li>${link} ${escapeHtml(title)} <span class="muted">· ${escapeHtml(stamp)}</span></li>`;
+  });
+  out.push(`<ul class="landed-list">${items.join("")}</ul></div>`);
+  return out.join("");
+}
+
+function renderProjectCard(project, history, histFresh) {
+  const badges = [];
+  if (project.isPrivate) badges.push('<span class="ms-badge muted">Private · counts only</span>');
+  if (project.expired) {
+    const ageLabel = plainAge(project.ageS);
+    badges.push(`<span class="ms-badge warn">Stale${ageLabel ? ` · ${escapeHtml(ageLabel)}` : ""}</span>`);
+  }
+  if (!project.readable) {
+    badges.push('<span class="ms-badge warn">Unavailable</span>');
+  } else if (project.status === "partial") {
+    badges.push('<span class="ms-badge warn">Partial</span>');
+  }
+
+  const cardCls = project.expired ? "project-card is-stale" : "project-card";
+  const parts = [
+    `<article class="${cardCls}" id="${escapeHtml(project.anchorId)}">`,
+    `<div class="project-card-head"><h3>${escapeHtml(project.displayName)}</h3><div>${badges.join(" ")}</div></div>`,
+  ];
+
+  if (!project.readable) {
+    const reason = project.reason ? String(project.reason).replaceAll("_", " ") : "source unavailable";
+    parts.push(`<p class="warn">Milestone data unavailable (${escapeHtml(reason)}).</p>`);
+  } else if (!project.goals.length) {
+    if (project.expired) {
+      parts.push('<p class="warn">Open goals unknown: the milestone snapshot is stale.</p>');
+    } else if (project.status === "partial") {
+      const reason = project.reason ? String(project.reason).replaceAll("_", " ") : "incomplete";
+      parts.push(`<p class="warn">Open goals incomplete (${escapeHtml(reason)}).</p>`);
+    } else {
+      parts.push('<p class="muted">No open goals.</p>');
+    }
+  } else {
+    parts.push(`<div class="project-goal-list">${project.goals.map(renderGoalItem).join("")}</div>`);
+  }
+
+  parts.push(renderProjectActivity(project, history, histFresh));
+  parts.push(renderProjectLanded(project, history, histFresh));
+  parts.push("</article>");
+  return parts.join("");
+}
+
+function renderFreshnessBanner(data, plan, fresh, histFresh) {
+  const notes = [];
+  if (fresh.stale) {
+    const ageLabel = plainAge(fresh.ageS);
+    notes.push(`Milestone data is stale${ageLabel ? ` (${ageLabel})` : ""}; counts shown as last known.`);
+  } else if (fresh.partial) {
+    notes.push("Some repositories could not be read completely; available projects are shown below.");
+  }
+  if (plan.status === "stale") {
+    notes.push(`Planning data is stale${plan.ageS !== null ? ` (${plainAge(plan.ageS)})` : ""}; blocker counts are unknown.`);
+  } else if (plan.status === "unknown") {
+    notes.push("Planning data is unavailable; blocker counts are unknown.");
+  } else if (plan.status === "partial" && plan.partialNote) {
+    notes.push(`Planning coverage is ${plan.partialNote}.`);
+  }
+  if (histFresh.stale) {
+    const hAge = plainAge(histFresh.ageS);
+    notes.push(`14-day history is stale${hAge ? ` (${hAge})` : ""}; uncovered days are marked unknown.`);
+  }
+  if (!notes.length) {
+    return '<p class="muted">All times in UTC. Private repositories show aggregate counts only.</p>';
+  }
+  return `<p class="warn">${escapeHtml(notes.join(" "))}</p>`;
+}
+
+function renderTopBlockers(plan) {
+  const out = ['<h2 id="top-blockers">Top blockers</h2>'];
+  if (!plan.usable) {
+    const reason = plan.status === "pending" ? "Planning data is loading."
+      : plan.status === "stale" ? "Planning data is stale; blocker rankings are unknown."
+      : "Planning data is unavailable; blocker rankings are unknown.";
+    out.push(`<p class="warn">${escapeHtml(reason)}</p>`);
+    return out.join("");
+  }
+  if (plan.partialNote) out.push(`<p class="warn">Planning coverage is ${escapeHtml(plan.partialNote)}.</p>`);
+  const complete = plan.complete;
+  if (!plan.blockers.length) {
+    out.push(complete
+      ? '<p class="muted">No ranked blockers in the current snapshot.</p>'
+      : '<p class="warn">No ranked blockers in the repositories read; the rest are unknown.</p>');
+    return out.join("");
+  }
+  const rows = plan.blockers.map(row => {
+    const total = complete && isNonNegInt(row.total) ? row.total : "unknown";
+    const direct = complete && isNonNegInt(row.direct) ? row.direct : "unknown";
+    return [td(issueRefLink(row.ref)), td(`unblocks ${escapeHtml(total)} (direct ${escapeHtml(direct)})`, "num")];
+  });
+  out.push(renderTable(["Issue", "Impact"], rows, [1]));
+  return out.join("");
+}
+
+function renderReadyNow(plan) {
+  const out = ['<h2 id="ready-now">Ready now</h2>'];
+  if (!plan.usable) {
+    const reason = plan.status === "pending" ? "Planning data is loading."
+      : plan.status === "stale" ? "Planning data is stale; ready-now issues are unknown."
+      : "Planning data is unavailable; ready-now issues are unknown.";
+    out.push(`<p class="warn">${escapeHtml(reason)}</p>`);
+    return out.join("");
+  }
+  if (plan.workers === "unknown") {
+    out.push('<p class="warn">Worker paths are unavailable; ready-now results are withheld.</p>');
+    return out.join("");
+  }
+  const complete = plan.complete && plan.workers === "ok";
+  const cardNote = (count, many, some) => complete ? `${count} ${many}` : some;
+  const notes = [];
+  if (plan.partialNote) notes.push(`Planning coverage is ${plan.partialNote}.`);
+  if (plan.workers === "partial") notes.push("Some worker paths are unknown; affected ready-now results are withheld.");
+  if (isNonNegInt(plan.coverage.path_conflicts) && plan.coverage.path_conflicts > 0) {
+    notes.push(cardNote(plan.coverage.path_conflicts, "ready cards overlap a live worker.",
+      "Some ready cards overlap a live worker."));
+  }
+  if (isNonNegInt(plan.coverage.scope_unknown) && plan.coverage.scope_unknown > 0) {
+    notes.push(cardNote(plan.coverage.scope_unknown, "ready cards have no comparable scope paths.",
+      "Some ready cards have no comparable scope paths."));
+  }
+  if (notes.length) out.push(`<p class="warn">${escapeHtml(notes.join(" "))}</p>`);
+  if (!plan.readyNow.length) {
+    out.push(complete
+      ? '<p class="muted">No public issues with closed dependencies and clear paths in the current snapshot.</p>'
+      : '<p class="warn">No ready-now issues in the results read; the rest are unknown.</p>');
+    return out.join("");
+  }
+  const rows = plan.readyNow.map(row => [td(issueRefLink(row.ref))]);
+  out.push(renderTable(["Issue"], rows));
+  return out.join("");
+}
+
+function classifyUnmatchedBlocked(plan, shownRefs, completeRepos) {
+  if (!plan.usable) return {outside: [], unknownMembership: []};
+  const outside = [];
+  const unknownMembership = [];
+  for (const row of plan.blockedList) {
+    if (!row || typeof row.ref !== "string") continue;
+    if (shownRefs.has(row.ref.toLowerCase())) continue;
+    const repo = issueRefRepo(row.ref);
+    if (repo && completeRepos.has(repo)) outside.push(row);
+    else unknownMembership.push(row);
+  }
+  return {outside, unknownMembership};
+}
+
+function renderBlockedRefTable(list, plan) {
+  const rows = list.map(row => {
+    const deps = (Array.isArray(row.blocked_by) ? row.blocked_by : []).map(ref => issueRefLink(ref));
+    const privateText = privateBlockersText(row.private_blockers, plan);
+    if (privateText) deps.push(escapeHtml(privateText));
+    return [td(issueRefLink(row.ref)), td(deps.join(", ") || "—")];
+  });
+  return renderTable(["Issue", "Open dependencies"], rows);
+}
+
+function otherBlockedSummaries(plan, outside, unknownMembership) {
+  const count = (list, known) => (known ? String(list.length) : "count unknown");
+  return {
+    outside: `Blocked issues outside open milestones (${count(outside, plan.complete && !unknownMembership.length)})`,
+    unknownMembership: `Blocked issues (milestone membership unknown: ${count(unknownMembership, plan.complete)})`,
+  };
+}
+
+function renderProjectsOverview(data, plan, now, milestoneReading = null, capturedFresh = null) {
+  if (!data || typeof data !== "object") {
+    return {
+      html: '<p class="warn">Project milestone data is unavailable.</p>',
+      shownRefs: new Set(),
+      completeRepos: new Set(),
+      timeKey: "",
+    };
+  }
+  if (data.status === "pending") {
+    return {
+      html: '<p class="muted">Loading projects from GitHub…</p>',
+      shownRefs: new Set(),
+      completeRepos: new Set(),
+      timeKey: "",
+    };
+  }
+  const fresh = capturedFresh ?? milestoneFreshness(data, milestoneReading, now);
+  const {projects, entries, repos, histFresh} = collectProjects(data, plan, now, milestoneReading, fresh);
+  const out = [renderFreshnessBanner(data, plan, fresh, histFresh)];
+
+  if (!repos.length) {
+    const why = data.reason ? ` (${String(data.reason).replaceAll("_", " ")})` : "";
+    out.push(`<p class="warn">Project milestone data is unavailable${escapeHtml(why)}.</p>`);
+  } else {
+    out.push(`<div class="project-cards">${projects.map(p => renderProjectCard(p, data.history, histFresh)).join("")}</div>`);
+  }
+
+  const shownRefs = new Set();
+  for (const entry of entries) {
+    for (const row of entry.blockedIssues) {
+      if (row.key) shownRefs.add(row.key);
+    }
+  }
+  return {
+    html: out.join(""),
+    shownRefs,
+    completeRepos: completeMilestoneRepos(data, milestoneReading, now, fresh),
+    timeKey: projectsTimeKey(data, fresh, now),
+  };
+}
+
+function renderProjectsPage(data, planning = null, now = Date.now(), planningReading = null, milestoneReading = null) {
+  const plan = analyzePlanning(planning, planningReading, now);
+  const fresh = data && typeof data === "object" && data.status !== "pending"
+    ? milestoneFreshness(data, milestoneReading, now) : null;
+  const {html, shownRefs, completeRepos} = renderProjectsOverview(data, plan, now, milestoneReading, fresh);
+  const {outside, unknownMembership} = classifyUnmatchedBlocked(plan, shownRefs, completeRepos);
+  const summaries = otherBlockedSummaries(plan, outside, unknownMembership);
+  const extras = [];
+  if (outside.length) {
+    extras.push(`<details id="other-blocked"><summary>${escapeHtml(summaries.outside)}</summary>${renderBlockedRefTable(outside, plan)}</details>`);
+  }
+  if (unknownMembership.length) {
+    extras.push(
+      `<details id="unknown-milestone-blocked"><summary>${escapeHtml(summaries.unknownMembership)}</summary>`
+      + '<p class="warn">Milestone coverage for these repositories is incomplete, stale, or unavailable.</p>'
+      + renderBlockedRefTable(unknownMembership, plan) + "</details>"
+    );
+  }
+  return html + renderTopBlockers(plan) + renderReadyNow(plan) + extras.join("");
+}
+
+function countChip(href, count, label, gap, positiveTone, scope = null) {
+  const qualifiers = [scope, gap].filter(Boolean);
+  const labelText = qualifiers.length ? `${label} (${qualifiers.join(", ")})` : label;
+  if (gap || !isNonNegInt(count)) return chip(href, "unknown", labelText, "warn");
+  return chip(href, count, labelText, count > 0 ? positiveTone : "");
+}
+
+function renderProjectChips(latest, now = Date.now(), planningReading = null, milestoneReading = null, captured = null) {
+  const data = latest?.projects;
+  const plan = captured?.plan ?? analyzePlanning(latest?.planning, planningReading, now);
+  const hasData = Boolean(data && typeof data === "object" && data.status !== "pending");
+  const fresh = hasData ? (captured?.fresh ?? milestoneFreshness(data, milestoneReading, now)) : null;
+  const collected = hasData ? collectProjects(data, plan, now, milestoneReading, fresh) : null;
+  const complete = collected ? completeMilestoneRepos(data, milestoneReading, now, fresh) : null;
+  const milestoneGap = !collected || !collected.repos.length
+    || collected.repos.some(repo => repo && !repo.private
+      && (typeof repo.repository !== "string" || !complete.has(repo.repository.toLowerCase())))
+    || collected.entries.some(entry => !entry.isPrivate && entry.unaccountedCount > 0);
+  const planGap = plan.status === "partial" ? "partial" : (milestoneGap || !plan.complete) ? "incomplete" : null;
+  const planScope = isNonNegInt(plan.coverage.private_open_issues) && plan.coverage.private_open_issues === 0
+    ? null : "public";
+  const out = [];
+
+  if (!plan.usable) {
+    out.push(chip("#top-blockers", "unknown", "blocked", "warn"));
+  } else {
+    out.push(countChip("#top-blockers", plan.blockedList.length, "blocked", planGap, "bad", planScope));
+  }
+
+  if (collected) {
+    const {entries, repoProblems, repos} = collected;
+    const allReposFailed = !repos.length || repos.every(repo => !repo || (repo.status !== "ok" && repo.status !== "partial"));
+    if (allReposFailed) {
+      out.push(chip("#projects", "unknown", "open goals", "warn"));
+    } else {
+      const repoGap = repoProblems.some(problem => problem.stale) ? "stale"
+        : repoProblems.length > 0 ? "partial" : null;
+      const allPrivate = entries.length > 0 && entries.every(entry => entry.isPrivate);
+      if (allPrivate) {
+        out.push(chip("#projects", "withheld", "overdue", ""));
+      } else if (collected.fresh.stale) {
+        out.push(chip("#projects", "unknown", "overdue (stale)", "warn"));
+      } else {
+        const overdue = entries.filter(entry => entry.due.overdue).length;
+        const dueGap = repoGap || (entries.some(entry => !entry.isPrivate && entry.due.unknown) ? "incomplete" : null);
+        const dueScope = entries.some(entry => entry.isPrivate) ? "public" : null;
+        out.push(countChip("#projects", overdue, "overdue", dueGap, "bad", dueScope));
+      }
+      if (collected.fresh.stale) {
+        out.push(chip("#projects", "unknown", "open goals (stale)", "warn"));
+      } else {
+        out.push(countChip("#projects", entries.length, "open goals", repoGap, ""));
+      }
+    }
+  }
+  return out.join("");
+}
+
+let planningGeneration = 0;
+let planningRetries = 0;
+let latestPlanningReading = null;
+let latestMilestoneReading = null;
+let latestShownRefs = new Set();
+let latestCompleteRepos = new Set();
+let latestTimeKey = "";
+let latestPaint = null;
+let initialProjectsSettled = false;
+let initialPlanningSettled = false;
+let fragmentLocked = false;
+let fragmentRafId = null;
+
+function currentHashId() {
+  if (typeof window !== "object" || !window || !window.location || !window.location.hash) return "";
+  const raw = window.location.hash.slice(1);
+  if (!raw) return "";
+  try { return decodeURIComponent(raw); } catch { return raw; }
+}
+
+function alignFragmentNow() {
+  if (fragmentLocked) return false;
+  if (typeof document !== "object" || !document || typeof document.getElementById !== "function") return false;
+  const id = currentHashId();
+  if (!id) { fragmentLocked = true; return false; }
+  const target = document.getElementById(id);
+  if (!target || target.hidden) return false;
+  updateStickyOffset();
+  if (typeof target.scrollIntoView === "function") target.scrollIntoView({block: "start"});
+  return true;
+}
+
+function scheduleFragmentAlignment() {
+  if (fragmentLocked || !currentHashId()) return;
+  alignFragmentNow();
+  const finish = () => {
+    fragmentRafId = null;
+    if (fragmentLocked) return;
+    const aligned = alignFragmentNow();
+    if (aligned && initialProjectsSettled && initialPlanningSettled) fragmentLocked = true;
+  };
+  if (typeof requestAnimationFrame === "function") {
+    if (fragmentRafId !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(fragmentRafId);
+    fragmentRafId = requestAnimationFrame(finish);
+  } else {
+    finish();
+  }
+}
+
+function syncDisclosure(id, summaryText, bodyHtml, visible) {
+  if (typeof document !== "object" || !document || typeof document.getElementById !== "function") return;
+  const details = document.getElementById(id);
+  const summary = document.getElementById(`${id}-summary`);
+  const body = document.getElementById(`${id}-body`);
+  if (!details || !summary || !body) return;
+  details.hidden = !visible;
+  if (!visible) {
+    if (body.innerHTML !== "") body.innerHTML = "";
+    return;
+  }
+  if (summary.textContent !== summaryText) summary.textContent = summaryText;
+  if (body.innerHTML !== bodyHtml) body.innerHTML = bodyHtml;
+}
+
+function capturePaint(projectsData, planningData, now = Date.now(), captured = null) {
+  const plan = captured?.plan ?? analyzePlanning(planningData ?? null, latestPlanningReading, now);
+  const hasData = Boolean(projectsData && typeof projectsData === "object" && projectsData.status !== "pending");
+  const fresh = hasData ? (captured?.fresh ?? milestoneFreshness(projectsData, latestMilestoneReading, now)) : null;
+  if (latestPlanningReading && (plan.ageS === null || plan.status === "stale")) {
+    latestPlanningReading._expiredPainted = true;
+  }
+  return {now, projects: projectsData ?? null, planning: planningData ?? null, plan, fresh};
+}
+
+function updatePlanningDom(now = Date.now(), captured = null) {
+  if (typeof document !== "object" || !document || typeof document.getElementById !== "function") return;
+  const paint = captured ?? capturePaint(runner.latest.projects, runner.latest.planning, now);
+  latestPaint = paint;
+  const plan = paint.plan;
+  const topEl = document.getElementById("planning-top-blockers");
+  if (topEl) {
+    const html = renderTopBlockers(plan);
+    if (topEl.innerHTML !== html) topEl.innerHTML = html;
+  }
+  const readyEl = document.getElementById("planning-ready-now");
+  if (readyEl) {
+    const html = renderReadyNow(plan);
+    if (readyEl.innerHTML !== html) readyEl.innerHTML = html;
+  }
+  const {outside, unknownMembership} = classifyUnmatchedBlocked(plan, latestShownRefs, latestCompleteRepos);
+  const summaries = otherBlockedSummaries(plan, outside, unknownMembership);
+  syncDisclosure("other-blocked", summaries.outside, outside.length ? renderBlockedRefTable(outside, plan) : "", outside.length > 0);
+  syncDisclosure(
+    "unknown-milestone-blocked",
+    summaries.unknownMembership,
+    unknownMembership.length
+      ? '<p class="warn">Milestone coverage for these repositories is incomplete, stale, or unavailable.</p>'
+        + renderBlockedRefTable(unknownMembership, plan)
+      : "",
+    unknownMembership.length > 0,
+  );
+  const box = document.getElementById("chips");
+  if (box) {
+    const chipHtml = renderProjectChips(runner.latest, paint.now, latestPlanningReading, latestMilestoneReading, paint);
+    if (box.innerHTML !== chipHtml) box.innerHTML = chipHtml;
+  }
+  scheduleFragmentAlignment();
+}
+
+function repaintProjects(now = Date.now(), captured = null) {
+  const paint = capturePaint(runner.latest.projects, runner.latest.planning, now, captured);
+  latestPaint = paint;
+  if (runner.latest.projects) {
+    const {html, shownRefs, completeRepos, timeKey} = renderProjectsOverview(
+      runner.latest.projects, paint.plan, paint.now, latestMilestoneReading, paint.fresh,
+    );
+    latestShownRefs = shownRefs;
+    latestCompleteRepos = completeRepos;
+    latestTimeKey = timeKey;
+    const content = document.getElementById("projects-content");
+    if (content && content.innerHTML !== html) content.innerHTML = html;
+  } else {
+    latestShownRefs = new Set();
+    latestCompleteRepos = new Set();
+    latestTimeKey = "";
+  }
+  updatePlanningDom(paint.now, paint);
+}
+
+function loadPlanning(isRetry = false) {
+  if (!isRetry) planningRetries = 0;
+  const gen = ++planningGeneration;
+  fetchJson(PLANNING_URL).then(reading => {
+    if (gen !== planningGeneration) return;
+    latestPlanningReading = reading;
+    runner.latest.planning = reading.data;
+    const pending = reading.data?.issues?.status === "pending";
+    if (!pending) initialPlanningSettled = true;
+    repaintProjects(Date.now());
+    if (pending && planningRetries < Machinery.RETRY_LIMIT) {
+      planningRetries += 1;
+      setTimeout(() => { if (gen === planningGeneration) loadPlanning(true); }, 3000);
+    } else {
+      if (pending) initialPlanningSettled = true;
+      planningRetries = 0;
+    }
+  }).catch(() => {
+    if (gen !== planningGeneration) return;
+    latestPlanningReading = null;
+    runner.latest.planning = null;
+    initialPlanningSettled = true;
+    repaintProjects();
+  });
+}
+
+function expireSnapshotsIfStale(_panel, latest, _updateChips, now = Date.now()) {
+  let shouldRepaint = false;
+  let plan = null;
+  if (runner.latest.planning && latestPlanningReading) {
+    plan = analyzePlanning(runner.latest.planning, latestPlanningReading, now);
+    if ((plan.ageS === null || plan.status === "stale") && !latestPlanningReading._expiredPainted) {
+      latestPlanningReading._expiredPainted = true;
+      shouldRepaint = true;
+    }
+  }
+  const data = latest?.projects;
+  let fresh = null;
+  if (data && typeof data === "object" && data.status !== "pending") {
+    fresh = milestoneFreshness(data, latestMilestoneReading, now);
+    if (projectsTimeKey(data, fresh, now) !== latestTimeKey) shouldRepaint = true;
+  }
+  if (shouldRepaint) repaintProjects(now, {plan, fresh});
+}
+
+function updateStickyOffset() {
+  if (typeof document !== "object" || !document || typeof getComputedStyle !== "function") return;
+  const header = document.querySelector("header");
+  if (!header || typeof header.getBoundingClientRect !== "function") return;
+  const viewportH = typeof window === "object" && window && Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
+  header.classList?.toggle("unstuck",
+    viewportH > 0 && header.getBoundingClientRect().height > viewportH * STICKY_HEADER_MAX_VIEWPORT_SHARE);
+  const sticky = getComputedStyle(header).position === "sticky";
+  const offset = sticky ? Math.ceil(header.getBoundingClientRect().height) + 12 : 12;
+  document.documentElement?.style?.setProperty("--sticky-offset", `${offset}px`);
+}
+
+const PANELS = [{
+  id: "projects",
+  label: "Projects",
+  urls: ["/api/milestones"],
+  withReadings: true,
+  render: (data, readings, renderNow) => {
+    latestMilestoneReading = (Array.isArray(readings) && readings[0]) || null;
+    const paint = capturePaint(data, runner.latest.planning, renderNow);
+    latestPaint = paint;
+    const {html, shownRefs, completeRepos, timeKey} = renderProjectsOverview(
+      data, paint.plan, paint.now, latestMilestoneReading, paint.fresh,
+    );
+    latestShownRefs = shownRefs;
+    latestCompleteRepos = completeRepos;
+    latestTimeKey = timeKey;
+    return html;
+  },
+  onData: (data, _latest, readings, renderNow) => {
+    latestMilestoneReading = (Array.isArray(readings) && readings[0]) || null;
+    if (data?.[0]?.status !== "pending") initialProjectsSettled = true;
+    const paint = latestPaint && latestPaint.projects === (data?.[0] ?? null) ? latestPaint : null;
+    updatePlanningDom(renderNow, paint);
+  },
+  onTick: expireSnapshotsIfStale,
+  onError: () => {
+    latestMilestoneReading = null;
+    latestShownRefs = new Set();
+    latestCompleteRepos = new Set();
+    latestTimeKey = "";
+    initialProjectsSettled = true;
+    const now = Date.now();
+    const paint = capturePaint(null, runner.latest.planning, now);
+    latestPaint = paint;
+    updatePlanningDom(now, paint);
+  },
+  retry: data => data?.status === "pending" || data?.history?.status === "pending",
+}];
+
+const runner = createPanelRunner({
+  panels: PANELS,
+  singleAsOf: true,
+  renderChips: latest => {
+    const paint = latestPaint
+      && latestPaint.projects === (latest?.projects ?? null)
+      && latestPaint.planning === (latest?.planning ?? null)
+      ? latestPaint : null;
+    return renderProjectChips(
+      latest, paint ? paint.now : Date.now(), latestPlanningReading, latestMilestoneReading, paint,
+    );
+  },
+});
+updateStickyOffset();
+if (typeof ResizeObserver === "function" && typeof document === "object" && document) {
+  const header = document.querySelector("header");
+  if (header) new ResizeObserver(updateStickyOffset).observe(header);
+}
+if (typeof window === "object" && window && typeof window.addEventListener === "function") {
+  window.addEventListener("resize", updateStickyOffset);
+  const lockFragment = () => { fragmentLocked = true; };
+  window.addEventListener("wheel", lockFragment, {passive: true});
+  window.addEventListener("touchstart", lockFragment, {passive: true});
+  window.addEventListener("keydown", event => {
+    if (["ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End", " "].includes(event.key)) {
+      fragmentLocked = true;
+    }
+  });
+  window.addEventListener("hashchange", () => {
+    fragmentLocked = false;
+    scheduleFragmentAlignment();
+  });
+}
+runner.start();
+loadPlanning(false);
+setInterval(() => loadPlanning(false), Machinery.REFRESH_MS);
+</script>
+</body>
+</html>

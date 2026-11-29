@@ -12,6 +12,18 @@
   const HEADROOM_URGENT_S = HEADROOM_URGENT_DAYS * 86400;
   const CLAUDE_ACCOUNTS = {a: "Claude a", b: "Claude b"};
   const CODEX_ACCOUNTS = {sub: "Codex a", "b-sub": "Codex b", api: "Codex API", "b-api": "Codex b API"};
+  const PROJECT_DISPLAY_NAMES = Object.freeze({
+    public: "Learn Ukrainian",
+    "kube-dojo": "KubeDojo",
+    machinery: "Machinery",
+  });
+  const PROJECT_LOCAL_DISPLAY_NAMES = Object.freeze({
+    "learn-ukrainian": "Learn Ukrainian",
+    "learn-ukrainian.github.io": "Learn Ukrainian",
+    "kube-dojo": "KubeDojo",
+    "kube-dojo.github.io": "KubeDojo",
+    machinery: "Machinery",
+  });
 
   // The page navigation is rendered by the server from the page contracts (main.py), so it is
   // in the HTML before this script runs.
@@ -442,6 +454,45 @@
     const label = `${repo}#${pr.number}`;
     const safe = safeHttpUrl(pr.url);
     return safe ? `<a href="${escapeHtml(safe)}">${escapeHtml(label)}</a>` : escapeHtml(label);
+  }
+
+  function projectDisplayName(repo, privateIndex = null) {
+    if (!repo || typeof repo !== "object") return "Unknown project";
+    if (repo.private) {
+      if (repo.key === "infra-private") return "Private infrastructure";
+      return typeof privateIndex === "number" && privateIndex > 0
+        ? `Private project ${privateIndex}`
+        : "Private project";
+    }
+    if (typeof repo.key === "string" && Object.hasOwn(PROJECT_DISPLAY_NAMES, repo.key)) {
+      return PROJECT_DISPLAY_NAMES[repo.key];
+    }
+    if (typeof repo.name === "string" && repo.name.trim()) {
+      const cleaned = repo.name.trim();
+      const lowered = cleaned.toLowerCase();
+      return Object.hasOwn(PROJECT_LOCAL_DISPLAY_NAMES, lowered) ? PROJECT_LOCAL_DISPLAY_NAMES[lowered] : cleaned;
+    }
+    if (typeof repo.repository === "string" && repo.repository.trim()) {
+      const short = repo.repository.includes("/") ? repo.repository.split("/").pop() : repo.repository;
+      const lowered = short.toLowerCase();
+      return Object.hasOwn(PROJECT_LOCAL_DISPLAY_NAMES, lowered) ? PROJECT_LOCAL_DISPLAY_NAMES[lowered] : short;
+    }
+    return typeof repo.key === "string" && repo.key.trim() ? repo.key.trim() : "Unknown project";
+  }
+
+  function projectAnchorId(repo, index = 0) {
+    const fallback = `repo-${index + 1}`;
+    if (!repo || typeof repo !== "object") return `project-${fallback}`;
+    if (repo.private) {
+      if (repo.key === "infra-private") return "project-infra-private";
+      return `project-private-${index + 1}`;
+    }
+    const raw = (typeof repo.key === "string" && repo.key.trim())
+      || (typeof repo.name === "string" && repo.name.trim())
+      || (typeof repo.repository === "string" && repo.repository.trim() ? repo.repository.split("/").pop() : "")
+      || fallback;
+    const cleaned = String(raw).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+    return `project-${cleaned || fallback}`;
   }
 
   function repoCoverageIncomplete(repo) {
@@ -1018,6 +1069,8 @@
     ciLabel,
     reviewLabel,
     prLink,
+    projectDisplayName,
+    projectAnchorId,
     repoCoverageIncomplete,
     repoOpenCount,
     prChips,

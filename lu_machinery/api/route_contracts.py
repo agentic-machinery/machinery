@@ -587,14 +587,21 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/milestones",
         "exact",
         "http",
-        "Open milestone summaries and issue progress for every registered fleet repository.",
-        "Fleet repository registry and conditional GitHub REST collection reads through the shared cache.",
-        "Single-flight refresh every 300s while requested; healthy page data at most 420s old. "
-        "True age includes collection time. Expired data is marked stale; failures are unknown.",
-        ("milestones.html", "operators"),
-        "Private repository milestones return counts and percent only, without text, dates or links.",
-        "medium if a stale or partial collection is mistaken for complete live progress",
-        "keep as the milestones page's progress reading",
+        "Open milestone summaries, open issue progress, and a bounded 14-day UTC history key (per-repository daily "
+        "issues closed and PRs merged counts plus up to three recent public merges) for every registered fleet repository.",
+        "Fleet repository registry, conditional GitHub REST collection reads through the shared cache (open milestones, "
+        "open milestone issues, and one bounded closed-issues read per repository for history), and the cached PR "
+        "snapshot's privacy flag.",
+        "Milestone snapshot refreshes single-flight every 300s while requested (healthy at most 420s old; true age "
+        "includes collection time; expired data is marked stale). The history key uses its own cache entry refreshed at "
+        "most hourly (3600s) or on UTC day rollover (stale after 5400s or across a UTC day change); day counts are "
+        "covered only when paging finishes inside the page cap and deadline, closed-unmerged PRs are excluded, and "
+        "reopened issues are a documented limitation.",
+        ("projects.html", "milestones.html", "index.html", "operators"),
+        "Private repositories (by registry role/visibility or PR snapshot isPrivate/error) return aggregate counts only "
+        "for milestones and history: titles, descriptions, dates, issue details, URLs, and recent merges are withheld.",
+        "medium if a stale, partial, or uncovered collection is mistaken for complete live progress",
+        "keep as the projects and milestones progress and history reading",
         response_schema_version="milestones.v1",
     ),
     RouteContract(
@@ -660,7 +667,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Issue snapshots refresh on demand every 300 seconds and are stale after 420 seconds. "
         "The live-worker snapshot must be at most 10 seconds old to show ready-now entries. "
         "Meter reads refresh every 30 seconds. Unmeasured forecasts are unknown.",
-        ("milestones.html", "model-stats.html", "operators"),
+        ("projects.html", "milestones.html", "index.html", "model-stats.html", "operators"),
         "Private issue identities, issue text and worker paths stay internal. Private blockers have anonymous ranks. "
         "Ready-now requires an explicit path list in the card's scope. Files may use an extension and directories "
         "may use a trailing slash. The ./ prefix explicitly marks a repository-relative path.",
@@ -852,14 +859,31 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "index.html",
         "/machinery",
-        "Machinery overview: firing alerts and Alertmanager heartbeat, unspent subscription headroom per pool, live working agents, a Projects line per registry project (open PRs, default-branch CI, live workers), and merge queue status across fleet repositories.",
-        "GET /api/ops/v1/alerts, /api/runtime/subscriptions, /api/runtime/logins, /api/delegate/active and /api/git/pull-requests.",
+        "Machinery overview: firing alerts and Alertmanager heartbeat, unspent subscription headroom per pool, live working agents, a compact Projects progress card per registry project (first attention-worthy goal, done/total counts, blocker or stale status, and link to /projects), and merge queue status across fleet repositories.",
+        "GET /api/ops/v1/alerts, /api/runtime/subscriptions, /api/runtime/logins, /api/delegate/active, /api/milestones, /api/fleet/model-stats/planning, and /api/git/pull-requests.",
         "HTTP reads every 30 seconds; the header shows one honest 'as of' observation time derived from server snapshot ages, and a local one-second clock advances ages and marks any stale or unavailable panel in plain English. No model calls or agent polling.",
         ("humans", "operators"),
         "The machinery overview; area pages carry the full per-area tables and product pages belong to the product.",
         "medium if a stale reading is read as current",
         "keep as the machinery overview home",
         label="Overview",
+    ),
+    PageContract(
+        "projects.html",
+        "/projects",
+        "Projects: one card per visible fleet project with open goals, native done/total progress bars, overdue and "
+        "blocked work first, stale-data warnings, a 14-day completed UTC activity strip (issues closed and PRs merged "
+        "in CSS bars with accessible daily counts), up to three recent public merges, and planning details below; "
+        "private repositories show counts only.",
+        "GET /api/milestones (including its hourly history key) and GET /api/fleet/model-stats/planning.",
+        "HTTP reads every 30 seconds against the 300-second shared GitHub milestones cache (420-second display bound), "
+        "its hourly / UTC-day-rollover history cache (5400-second bound), and the 300-second planning issue snapshot "
+        "(420-second bound); stale, partial, or uncovered readings are marked explicitly and never shown as zero.",
+        ("humans", "operators"),
+        "Primary mobile-friendly Projects page; /milestones stays available as a working entry point with preserved deep links.",
+        "medium if a stale, partial, or uncovered reading is mistaken for current progress or complete activity",
+        "keep as the primary projects and goal progress page",
+        label="Projects",
     ),
     PageContract(
         "subscriptions.html",
