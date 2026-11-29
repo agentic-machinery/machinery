@@ -207,7 +207,7 @@ def test_middleware_bounds_streams_and_redacts_non_json(monkeypatch, tmp_path):
         return StreamingResponse(iter([b'["', b'x' * 128, b'"]']), media_type="application/json")
 
     asset = tmp_path / "asset.json"
-    asset.write_text('{"ready":true}', encoding="utf-8")
+    asset.write_text(json.dumps({"source": PLANTED_PATH}), encoding="utf-8")
     partial_asset = tmp_path / "partial.json"
     partial_asset.write_text(f'{{"source":"{PLANTED_PATH}', encoding="utf-8")
 
@@ -222,9 +222,11 @@ def test_middleware_bounds_streams_and_redacts_non_json(monkeypatch, tmp_path):
     client = TestClient(app)
     assert client.get("/api/oversize").status_code == 502
     assert client.get("/api/text").text == REDACTED_ABSOLUTE_PATH
-    ranged = client.get("/files/asset.json", headers={"Range": "bytes=2-6"})
-    assert ranged.status_code == 206
-    assert ranged.content == b'ready'
+    for range_value in ("bytes=2-6", "bytes=10-30", "bytes=0-3,8-30"):
+        ranged = client.get("/files/asset.json", headers={"Range": range_value})
+        assert ranged.status_code == 200
+        assert "content-range" not in ranged.headers
+        assert ranged.json() == {"source": REDACTED_ABSOLUTE_PATH}
     artifact = client.get("/files/partial.json")
     assert artifact.status_code == 200
     assert artifact.text == f'{{"source":"{REDACTED_ABSOLUTE_PATH}'

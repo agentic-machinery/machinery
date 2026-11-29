@@ -116,8 +116,8 @@ def _sanitize_body(raw: bytes, *, json_content: bool, file_bytes: bool) -> bytes
             sanitized = sanitize_document(payload)
             return raw if sanitized is payload else bytes(JSONResponse(sanitized).body)
 
-    # A file range can start inside a multibyte character. Keep those bytes so
-    # safe ranges preserve the original offsets.
+    # Malformed artifacts may contain non-UTF-8 bytes. Preserve them around
+    # any text that must be redacted.
     errors = "surrogateescape" if file_bytes else "strict"
     text = raw.decode("utf-8", errors=errors)
     safe_text = sanitize_text(text)
@@ -129,17 +129,24 @@ async def opsec_path_sanitizer_middleware(
     call_next: Callable[[Request], Awaitable[Response]],
 ) -> Response:
     """Bound and sanitize JSON and textual API responses before they are sent."""
+    api = request.url.path.startswith("/api/")
+    if not api and request.method == "GET":
+        # A slice can omit the part of a path that identifies it as sensitive.
+        # Serve whole files so the sanitizer can inspect the complete body.
+        request.scope["headers"] = [
+            (key, value) for key, value in request.scope["headers"] if key not in {b"range", b"if-range"}
+        ]
+
     response = await call_next(request)
     content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
     json_content = content_type == "application/json" or content_type.endswith("+json")
-    api = request.url.path.startswith("/api/")
     api_text = api and content_type.startswith("text/")
+    if content_type == "multipart/byteranges" or (response.status_code == 206 and (json_content or api_text)):
+        return JSONResponse({"detail": "unsupported representation for response sanitization"}, status_code=502)
     if not (json_content or api_text) or request.method == "HEAD" or response.status_code in (204, 304):
         return response
 
-    encoding = response.headers.get("content-encoding", "identity").lower()
-    partial = response.status_code == 206
-    if encoding != "identity" or (api and partial):
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
         return JSONResponse({"detail": "unsupported representation for response sanitization"}, status_code=502)
     raw = await _read_response_body(response)
     if raw is None:
@@ -148,13 +155,10 @@ async def opsec_path_sanitizer_middleware(
     if raw:
         try:
             body = await run_in_threadpool(
-                _sanitize_body, raw, json_content=json_content and not partial, file_bytes=not api
+                _sanitize_body, raw, json_content=json_content, file_bytes=not api
             )
         except (ValueError, RecursionError):
             return JSONResponse({"detail": "invalid response for sanitization"}, status_code=502)
-
-    if partial and body is not raw:
-        return JSONResponse({"detail": "response range requires sanitization"}, status_code=502)
 
     rebuilt = Response(body, status_code=response.status_code, background=response.background)
     if body is raw:
