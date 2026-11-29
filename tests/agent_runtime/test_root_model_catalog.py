@@ -1305,6 +1305,11 @@ def test_unpinned_agy_review_runs_the_formal_review_default_not_the_work_model(m
         "claude", "claude-sonnet-5-5", "read-only",
         {"review_profile": "code", "language_lane": "False"}, b"review the change",
     )
+    (ordinary_claude,) = target_admission.resolve_and_admit(
+        ("claude",), model="claude-sonnet-5-5",
+        **{**attempt, "review_profile": "code", "language_lane": "False"},
+    )
+    assert ordinary_claude.model == "claude-sonnet-5-5"
 
 
 

@@ -180,7 +180,7 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
     starts; the verdict recorder's later refusal would only discard a run that already happened.
     """
     from lu_machinery.agent_runtime.model_pause import dispatch_roles
-    from lu_machinery.review.language_lane import is_ukrainian_review
+    from lu_machinery.review.language_lane import is_ukrainian_review, language_lane_enabled
 
     catalog = load_model_catalog()
     # C-5307 restores an explicit review pin, not Cursor Auto or other catalog ids.
@@ -226,9 +226,7 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
         # given the literal value "[]" (--review-mode '[]') still types the run as a review.
         typed = {key: value for key, value in options.items()
                  if key not in _REPEATABLE_SELECTORS or value not in ([], "[]")}
-        for flag in ("language_lane", "review_language_lane"):
-            if isinstance(typed.get(flag), str) and typed[flag].strip().casefold() == "false":
-                typed[flag] = False
+        typed["language_lane"] = language_lane_enabled(typed.get("language_lane"))
         reviewed = identity is not None and "review" in dispatch_roles(typed)
         role_model = model if agent == "agy" else identity
         if reviewed and (refusal := activity_role_refusal(role_model, REVIEW_ACTIVITY, catalog)):
