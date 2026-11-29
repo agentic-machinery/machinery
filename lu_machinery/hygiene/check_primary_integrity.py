@@ -40,6 +40,7 @@ operator doctor action and is not called by those automatic paths.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -269,6 +270,14 @@ def _state_dir(state_dir: Path | None) -> Path:
     return state_dir or state_paths.batch_state_path("telemetry", "primary-integrity")
 
 
+def _checkout_state_dir(state_dir: Path, main_root: Path) -> Path:
+    # One drift baseline per primary checkout: several checkouts share one
+    # state root (and may share an explicit --state-dir), while events.jsonl
+    # stays one shared stream whose events name their main_root.
+    key = hashlib.sha256(os.fsencode(main_root)).hexdigest()[:16]
+    return state_dir / "checkouts" / key
+
+
 def _load_state(state_dir: Path) -> dict[str, Any]:
     path = state_dir / "state.json"
     if not path.exists():
@@ -331,7 +340,8 @@ def check_primary_integrity(
     """
     main_root = _resolve_main_root(Path(repo))
     sdir = _state_dir(state_dir)
-    state = _load_state(sdir)
+    checkout_sdir = _checkout_state_dir(sdir, main_root)
+    state = _load_state(checkout_sdir)
 
     head = _head_state(main_root)
     attached_to = head["attached_to"]
@@ -349,7 +359,7 @@ def check_primary_integrity(
             if state.get("drift") is not None:
                 state["drift"] = None
             state["healthy_main_sha"] = _branch_sha(main_root, branch)
-            _save_state(sdir, state)
+            _save_state(checkout_sdir, state)
             return True, f"primary on {branch} ({main_root})"
         # Wrong branch: not the detached-HEAD case this watchdog repairs.
         _append_event(
@@ -418,7 +428,7 @@ def check_primary_integrity(
             "head_sha": head_sha,
             "main_sha": main_sha,
         }
-        _save_state(sdir, state)
+        _save_state(checkout_sdir, state)
         return _alert("drift baseline recorded; awaiting a stable-main confirmation pass")
     if drift.get("main_sha") != main_sha:
         state["drift"] = {
@@ -426,7 +436,7 @@ def check_primary_integrity(
             "head_sha": head_sha,
             "main_sha": main_sha,
         }
-        _save_state(sdir, state)
+        _save_state(checkout_sdir, state)
         return _alert(
             f"main moved unexpectedly while detached "
             f"({str(drift.get('main_sha'))[:12]} → {main_sha[:12]})"
@@ -443,7 +453,7 @@ def check_primary_integrity(
         return _alert(f"repair attempted but failed safely: {detail}")
     state["drift"] = None
     state["healthy_main_sha"] = main_sha
-    _save_state(sdir, state)
+    _save_state(checkout_sdir, state)
     _append_event(sdir, "primary_drift_repaired", detail=detail, **evidence)
     return True, f"repaired: {detail}"
 
