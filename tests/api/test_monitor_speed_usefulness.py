@@ -375,7 +375,7 @@ globalThis.fetch = async (url) => {
 def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
     """Defect class: a panel status change is silent, or the skip link, sites label, or purpose line is missing."""
     dashboards = machinery_path("api/dashboards")
-    for name in ("index.html", "subscriptions.html", "fleet.html", "pull-requests.html", "milestones.html", "model-stats.html", "journal.html"):
+    for name in ("index.html", "subscriptions.html", "fleet.html", "pull-requests.html", "milestones.html", "model-stats.html", "journal.html", "telemetry.html"):
         page = (dashboards / name).read_text()
         assert 'class="skip" href="#main"' in page, name
         assert '<main id="main" tabindex="-1">' in page, name
@@ -388,6 +388,7 @@ def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
     assert (dashboards / "pull-requests.html").read_text().count('aria-live="polite"') == 1
     assert (dashboards / "milestones.html").read_text().count('aria-live="polite"') == 1
     assert (dashboards / "journal.html").read_text().count('aria-live="polite"') == 1
+    assert (dashboards / "telemetry.html").read_text().count('aria-live="polite"') == 1
 
     subs_script = _page_script("subscriptions.html")
     fleet_script = _page_script("fleet.html")
@@ -529,7 +530,7 @@ def test_overview_headroom_colours_and_working_now_panel():
     """Defect class: overview miscolours unspent headroom (RED/AMBER/GREEN/unknown), paints runs-out-early as red,
     leaks 'deficit' wording, drops live/empty working-now tasks, or embeds localhost:PORT literals."""
     dashboards = machinery_path("api/dashboards")
-    for filename in ("index.html", "subscriptions.html", "machinery.js", "machinery.css"):
+    for filename in ("index.html", "subscriptions.html", "telemetry.html", "machinery.js", "machinery.css"):
         body = (dashboards / filename).read_text(encoding="utf-8")
         assert re.search(r"localhost:\d+", body) is None, filename
         assert re.search(r"127\.0\.0\.1:\d+", body) is None, filename

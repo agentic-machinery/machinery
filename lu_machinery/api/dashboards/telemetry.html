@@ -1,0 +1,1414 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Telemetry — Machinery</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/machinery.css">
+<style>
+  .controls { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: end; margin: 6px 0 10px; }
+  .controls label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
+  .controls input[type="text"],
+  .controls input[type="search"],
+  .controls select {
+    font: inherit;
+    font-size: 13px;
+    color: var(--fg);
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 4px 8px;
+    min-width: 11rem;
+  }
+  .controls input[type="text"].task-input { min-width: 18rem; }
+  .controls input[type="text"].sha-input { min-width: 22rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  button.primary {
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    color: #fff;
+    background: var(--link);
+    border: 1px solid var(--link);
+    border-radius: 6px;
+    padding: 4px 12px;
+    cursor: pointer;
+  }
+  button.primary:hover { opacity: 0.92; }
+  button.link-btn {
+    font: inherit;
+    color: var(--link);
+    background: none;
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+    text-align: left;
+    text-decoration: underline;
+    overflow-wrap: anywhere;
+  }
+  button.link-btn:hover { opacity: 0.82; }
+  .pipeline {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 8px 20px;
+    margin: 10px 0 12px;
+  }
+  .pstage {
+    position: relative;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 7px 10px;
+    background: var(--bg);
+    min-width: 0;
+  }
+  .pstage + .pstage::before {
+    content: "→";
+    position: absolute;
+    left: -16px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--muted);
+    font-size: 15px;
+  }
+  .pstage.ok { border-color: var(--ok); }
+  .pstage.bad { border-color: var(--bad); }
+  .pstage.warn { border-color: var(--warn); }
+  .pstage.idle { border-style: dashed; background: transparent; }
+  .pstage .stage-name { font-size: 12px; color: var(--muted); }
+  .pstage .stage-state { font-size: 15px; font-weight: 600; margin-top: 2px; }
+  .badge {
+    display: inline-block;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 0 8px;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.5;
+    white-space: nowrap;
+  }
+  .badge.ok { border-color: var(--ok); color: var(--ok); }
+  .badge.bad { border-color: var(--bad); color: var(--bad); }
+  .badge.warn { border-color: var(--warn); color: var(--warn); }
+  .badge.info { border-color: var(--link); color: var(--link); background: var(--soft); }
+  .badge.muted { color: var(--muted); }
+  .meta-strip { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; margin: 4px 0 8px; font-size: 13px; }
+  .links-box {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 10px 12px;
+    background: var(--bg);
+    margin: 10px 0;
+  }
+  .links-box h3 { margin: 0 0 6px; }
+  .links-row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin: 6px 0; }
+  .links-row a { font-weight: 500; }
+  .query-list { display: grid; gap: 6px; margin: 6px 0 0; }
+  .query-item { font-size: 12px; }
+  .query-item code {
+    display: inline-block;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    overflow-wrap: anywhere;
+  }
+  .summary-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+    gap: 10px;
+    margin: 8px 0 12px;
+  }
+  .summary-card {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 8px 10px;
+    background: var(--bg);
+    min-width: 0;
+  }
+  .summary-card h3 { margin: 0 0 6px; }
+  .kv-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; font-size: 13px; }
+  .kv-list li { display: flex; justify-content: space-between; gap: 8px; }
+  .kv-list .val { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; overflow-wrap: anywhere; }
+  .subpanel { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+  .callout { border-left: 3px solid var(--line); padding: 4px 0 4px 10px; margin: 8px 0; font-size: 13px; }
+  .callout.warn { border-color: var(--warn); }
+  .callout.bad { border-color: var(--bad); }
+  .callout.ok { border-color: var(--ok); }
+  @media (max-width: 900px) {
+    .pipeline { grid-template-columns: 1fr; gap: 6px; }
+    .pstage + .pstage::before { content: "↓"; left: 50%; top: -14px; transform: translateX(-50%); font-size: 13px; }
+    .pstage + .pstage { margin-top: 8px; }
+  }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to main content</a>
+<header>
+  <div class="header-top">
+    <div class="title">
+      <h1>Telemetry</h1>
+      <p class="purpose">Per-task Slice 4 trace timeline (admission, run settlement with agent/model, review rounds, CI and merge-group attempts), window errors and refusals, deploy regression checks, and Grafana/Loki links.</p>
+    </div>
+    <div class="header-utils">
+      <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
+      <button type="button" class="theme-toggle" id="theme-toggle">Theme: Auto</button>
+      <div class="refresh">
+        <span class="muted" id="last-refresh">Loading…</span>
+        <button type="button" class="retry" id="refresh-retry" aria-label="Refresh telemetry">Refresh</button>
+      </div>
+    </div>
+  </div>
+  <div class="header-nav">
+    <nav class="pages" id="machinery-nav" aria-label="Pages">__MACHINERY_NAV__</nav>
+    <div class="chips" id="chips"></div>
+  </div>
+</header>
+<main id="main" tabindex="-1">
+  <section class="wide" id="picker">
+    <h2>Task trace &amp; window <span class="age" id="telemetry-age">Loading…</span></h2>
+    <p id="telemetry-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <form id="trace-form" class="controls" method="get" action="/telemetry">
+      <label>Window
+        <select id="window-hours" name="hours" autocomplete="off">
+          <option value="6">Last 6 h</option>
+          <option value="24" selected>Last 24 h</option>
+          <option value="168">Last 7 d</option>
+          <option value="336">Last 14 d</option>
+        </select>
+      </label>
+      <label>Task ID
+        <input id="task-id-input" class="task-input" type="text" name="task_id" autocomplete="off" placeholder="Pick below or enter a task id">
+      </label>
+      <div class="btn-row">
+        <button type="submit" class="primary">Inspect task</button>
+        <button type="button" class="retry" id="clear-task">Clear task</button>
+      </div>
+    </form>
+    <div id="trace-content">Select a task below or enter a task ID above to inspect its timeline.</div>
+  </section>
+
+  <section class="wide stacked" id="tasks">
+    <h2>Recent tasks <span class="age" id="tasks-age">Loading…</span></h2>
+    <div class="controls">
+      <label>Filter tasks
+        <input id="task-search" type="search" autocomplete="off" placeholder="Search task, repo, agent, model…">
+      </label>
+      <label>Show
+        <select id="task-filter" autocomplete="off">
+          <option value="all">All tasks</option>
+          <option value="failed">Failed stage</option>
+          <option value="refused">Admission refusals</option>
+          <option value="reviewed">Has review rounds</option>
+        </select>
+      </label>
+    </div>
+    <div id="tasks-content">Loading…</div>
+  </section>
+
+  <section class="wide stacked" id="errors">
+    <h2>Errors &amp; admission refusals <span class="age" id="errors-age">Loading…</span></h2>
+    <div id="errors-content">Loading…</div>
+  </section>
+
+  <section class="wide" id="deploy">
+    <h2>Deploy regression check <span class="age" id="deploy-age">On demand</span></h2>
+    <form id="deploy-form" class="controls" onsubmit="return false">
+      <label>Deployed at (UTC ISO 8601)
+        <input id="deploy-at-input" class="task-input" type="text" autocomplete="off" placeholder="YYYY-MM-DDTHH:MM:SS+00:00">
+      </label>
+      <label>Expected SHA (optional)
+        <input id="deploy-sha-input" class="sha-input" type="text" autocomplete="off" placeholder="40-hex commit sha">
+      </label>
+      <div class="btn-row">
+        <button type="submit" class="primary">Check deploy</button>
+        <button type="button" class="retry" data-deploy-preset="2">2h ago</button>
+        <button type="button" class="retry" data-deploy-preset="6">6h ago</button>
+        <button type="button" class="retry" data-deploy-preset="24">24h ago</button>
+      </div>
+    </form>
+    <div id="deploy-content"><p class="muted">Window-wide check (not task-bound): enter a deploy timestamp or pick a preset to compare post-deploy failures against the equal-length pre-deploy baseline.</p></div>
+  </section>
+</main>
+<script src="/machinery.js"></script>
+<script>
+"use strict";
+const {API_TIMEOUT_MS, escapeHtml, toDate, utc, relative, table, td, text, chip, clockUtc, initChrome} = Machinery;
+
+const API_TASKS = "/api/telemetry/v1/tasks";
+const API_TRACE = "/api/telemetry/v1/trace";
+const API_ERRORS = "/api/telemetry/v1/errors";
+const API_TRIGGERS = "/api/telemetry/v1/triggers";
+const API_TESTS = "/api/telemetry/v1/tests";
+const API_DEPLOY_CHECK = "/api/telemetry/v1/deploy-check";
+const API_CAPACITY = "/api/telemetry/v1/capacity";
+
+const VALID_HOURS = new Set([6, 24, 168, 336]);
+const DEFAULT_HOURS = 24;
+const PIPELINE_STAGES = [
+  {key: "admission", label: "Admission"},
+  {key: "run", label: "Run (Agent / Model)"},
+  {key: "review", label: "Review rounds"},
+  {key: "ci", label: "CI"},
+  {key: "merge_group", label: "Merge group"},
+];
+const STAGE_LABELS = Object.fromEntries(PIPELINE_STAGES.map(stage => [stage.key, stage.label]));
+const OUTCOME_TONE = {ok: "ok", failed: "bad", pending: "warn", unknown: "warn"};
+const BUSY_RETRY_LIMIT = 2;
+const TIME_PAD_MS = 5 * 60 * 1000;
+const DEFAULT_LOKI_SELECTOR = '{job=~".+"}';
+
+const state = {
+  hours: DEFAULT_HOURS,
+  taskId: "",
+  tasksDoc: null,
+  tasksError: null,
+  errorsDoc: null,
+  errorsError: null,
+  capacityDoc: null,
+  capacityError: null,
+  traceDoc: null,
+  traceError: null,
+  taskCapacityDoc: null,
+  taskCapacityError: null,
+  triggersDoc: null,
+  triggersError: null,
+  testsDoc: null,
+  testsError: null,
+  testsTarget: null,
+  deployDoc: null,
+  deployError: null,
+  lastRefreshAt: null,
+};
+
+function parseHours(raw) {
+  const num = Number(raw);
+  return Number.isInteger(num) && VALID_HOURS.has(num) ? num : DEFAULT_HOURS;
+}
+
+function shortSha(sha) {
+  if (typeof sha !== "string" || !sha) return "—";
+  return sha.length > 10 ? sha.slice(0, 10) : sha;
+}
+
+function escapeLogqlString(value) {
+  return String(value ?? "").replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+}
+
+function validPositiveInt(value) {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value >= 1;
+  return typeof value === "string" && /^[1-9]\d*$/.test(value);
+}
+
+function validGrafanaPath(path, requireNonEmpty) {
+  if (path === "") return requireNonEmpty ? null : "";
+  if (!path.startsWith("/") || path.includes("//") || path.includes("%")) return null;
+  const trimmed = path.replace(/\/+$/, "");
+  if (!trimmed) return requireNonEmpty ? null : "";
+  const segments = trimmed.slice(1).split("/");
+  if (segments.some(seg => seg === "." || seg === ".." || !/^[A-Za-z0-9._~-]{1,128}$/.test(seg))) return null;
+  return trimmed;
+}
+
+function safeGrafanaBase(value) {
+  if (typeof value !== "string" || !value || value.length > 512) return null;
+  if (/[\x00-\x1f\x7f\s\\?#%]/.test(value)) return null;
+  if (value.startsWith("/")) {
+    return validGrafanaPath(value, true);
+  }
+  if (!/^https?:\/\//i.test(value)) return null;
+  const schemeEnd = value.indexOf("://");
+  const pathStart = value.indexOf("/", schemeEnd + 3);
+  const rawPath = pathStart === -1 ? "" : value.slice(pathStart);
+  if (validGrafanaPath(rawPath, false) === null) return null;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+    if (!parsed.hostname) return null;
+    const cleanPath = validGrafanaPath(parsed.pathname, false);
+    if (cleanPath === null) return null;
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return null;
+  }
+}
+
+function safeGrafanaUid(value) {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(value) ? value : null;
+}
+
+function buildLogqlQuery(selector, needle) {
+  if (typeof selector !== "string" || !selector.startsWith("{") || !selector.endsWith("}")) {
+    return null;
+  }
+  return `${selector} |= "${escapeLogqlString(needle)}"`;
+}
+
+function buildLokiExploreUrl(baseUrl, datasourceUid, expr, fromMs, toMs) {
+  const base = safeGrafanaBase(baseUrl);
+  const uid = safeGrafanaUid(datasourceUid);
+  if (!base || !uid) return null;
+  const panes = {
+    a: {
+      datasource: uid,
+      queries: [{
+        refId: "A",
+        expr,
+        queryType: "range",
+        datasource: {type: "loki", uid},
+      }],
+      range: {from: String(fromMs), to: String(toMs)},
+    },
+  };
+  return `${base}/explore?schemaVersion=1&panes=${encodeURIComponent(JSON.stringify(panes))}&orgId=1`;
+}
+
+function buildGrafanaDashboardUrl(baseUrl, dashboardUid, fromMs, toMs, vars = {}) {
+  const base = safeGrafanaBase(baseUrl);
+  const uid = safeGrafanaUid(dashboardUid);
+  if (!base || !uid) return null;
+  const params = new URLSearchParams({from: String(fromMs), to: String(toMs)});
+  for (const [key, value] of Object.entries(vars)) {
+    if (value !== null && value !== undefined && value !== "") {
+      params.set(`var-${key}`, String(value));
+    }
+  }
+  return `${base}/d/${encodeURIComponent(uid)}?${params.toString()}`;
+}
+
+function timeRangeForTimeline(timeline, windowDoc, nowMs = Date.now()) {
+  const stamps = (Array.isArray(timeline) ? timeline : [])
+    .map(item => toDate(item?.ts))
+    .filter(Boolean)
+    .map(date => date.getTime());
+  if (stamps.length) {
+    const minTs = Math.min(...stamps);
+    const maxTs = Math.max(...stamps);
+    return {fromMs: minTs - TIME_PAD_MS, toMs: maxTs + TIME_PAD_MS};
+  }
+  const since = toDate(windowDoc?.since);
+  const until = toDate(windowDoc?.until);
+  if (since && until) return {fromMs: since.getTime(), toMs: until.getTime()};
+  return {fromMs: nowMs - state.hours * 3600 * 1000, toMs: nowMs};
+}
+
+function buildGrafanaLinks(observability, context = {}) {
+  const obs = observability && typeof observability === "object" ? observability : null;
+  const grafanaState = obs?.grafana_state || "not_configured";
+  const baseUrl = grafanaState === "configured" ? safeGrafanaBase(obs?.grafana_url) : null;
+  const rawSelector = obs?.loki?.selector;
+  const selectorInvalid = Boolean(obs && obs.loki && rawSelector === null);
+  const selector = typeof rawSelector === "string" && rawSelector.startsWith("{") && rawSelector.endsWith("}")
+    ? rawSelector
+    : (obs && obs.loki && "selector" in obs.loki ? null : DEFAULT_LOKI_SELECTOR);
+  const lokiDatasourceInvalid = Boolean(baseUrl && obs?.loki && obs.loki.datasource_uid === null);
+  const fromMs = Number.isFinite(context.fromMs) ? Math.round(context.fromMs) : Date.now() - 3600 * 1000;
+  const toMs = Number.isFinite(context.toMs) ? Math.round(context.toMs) : Date.now();
+  const taskId = typeof context.taskId === "string" && context.taskId ? context.taskId : null;
+  const traceId = typeof context.traceId === "string" && context.traceId ? context.traceId : null;
+  const repo = typeof context.repo === "string" && context.repo ? context.repo : null;
+
+  const queries = [];
+  if (selector) {
+    if (taskId) {
+      const expr = buildLogqlQuery(selector, taskId);
+      if (expr) queries.push({label: "Loki task query", expr});
+    }
+    if (traceId) {
+      const expr = buildLogqlQuery(selector, traceId);
+      if (expr) queries.push({label: "Loki trace_id query", expr});
+    }
+  }
+
+  const links = [];
+  if (baseUrl) {
+    const telUrl = buildGrafanaDashboardUrl(
+      baseUrl,
+      obs?.dashboards?.telemetry,
+      fromMs,
+      toMs,
+      {...(taskId ? {task_id: taskId} : {}), ...(repo ? {repo} : {})},
+    );
+    if (telUrl) links.push({label: "Grafana: Telemetry dashboard", href: telUrl});
+    const msUrl = buildGrafanaDashboardUrl(baseUrl, obs?.dashboards?.model_stats, fromMs, toMs);
+    if (msUrl) links.push({label: "Grafana: Model stats dashboard", href: msUrl});
+    for (const item of queries) {
+      const exploreUrl = buildLokiExploreUrl(baseUrl, obs?.loki?.datasource_uid, item.expr, fromMs, toMs);
+      if (exploreUrl) links.push({label: `Open ${item.label} in Grafana Explore`, href: exploreUrl});
+    }
+  }
+  return {grafanaState, baseUrl, fromMs, toMs, links, queries, selectorInvalid, lokiDatasourceInvalid};
+}
+
+function renderObservabilityBox(observability, context = {}) {
+  const obs = observability && typeof observability === "object" ? observability : null;
+  const built = buildGrafanaLinks(obs, context);
+  const rangeNote = `${utc(built.fromMs)} → ${utc(built.toMs)}`;
+  const notes = [];
+  if (!obs) {
+    notes.push(context.tasksError
+      ? '<p class="warn">Observability link configuration unavailable while recent tasks could not be loaded.</p>'
+      : '<p class="muted">Loading Grafana &amp; Loki configuration…</p>');
+  } else if (!built.baseUrl) {
+    if (built.grafanaState === "trusted_caller_required") {
+      notes.push('<p class="muted">Grafana dashboard and Loki Explore links are shown only for trusted local callers.</p>');
+    } else if (built.grafanaState === "invalid_config" || built.grafanaState === "configured") {
+      notes.push('<p class="warn">Grafana URL configuration (<code>LU_GRAFANA_URL</code>) is invalid; external links are disabled.</p>');
+    } else {
+      notes.push('<p class="muted">Grafana URL is not configured (set <code>LU_GRAFANA_URL</code> in host settings to enable direct dashboard and Loki Explore links).</p>');
+    }
+  }
+  if (built.selectorInvalid) {
+    notes.push('<p class="warn">Loki stream selector (<code>LU_GRAFANA_LOKI_SELECTOR</code>) is invalid; Loki queries and Explore links are disabled.</p>');
+  } else if (built.lokiDatasourceInvalid) {
+    notes.push('<p class="warn">Loki datasource UID (<code>LU_GRAFANA_LOKI_DATASOURCE</code>) is invalid; Loki Explore links are disabled.</p>');
+  }
+  const linksHtml = built.links.length
+    ? `<div class="links-row">${built.links.map(
+      link => `<a href="${escapeHtml(link.href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(link.label)} ↗</a>`,
+    ).join("")}</div>`
+    : "";
+  const queriesHtml = built.queries.length
+    ? `<div class="query-list">${built.queries.map(
+      item => `<div class="query-item"><span class="muted">${escapeHtml(item.label)}:</span> <code>${escapeHtml(item.expr)}</code></div>`,
+    ).join("")}</div>`
+    : "";
+  return `<div class="links-box"><h3>Grafana &amp; Loki <span class="muted">(${escapeHtml(rangeNote)})</span></h3>${linksHtml}${notes.join("")}${queriesHtml}</div>`;
+}
+
+function outcomeBadge(outcome) {
+  if (!outcome) return '<span class="badge muted">not observed</span>';
+  const tone = OUTCOME_TONE[outcome] || "muted";
+  return `<span class="badge ${tone}">${escapeHtml(outcome)}</span>`;
+}
+
+function renderLogCompletenessNote(doc) {
+  const denom = doc?.denominators;
+  if (!denom || denom.log_complete !== false) return "";
+  const parts = [];
+  for (const [scope, info] of Object.entries(denom.log_loss || {})) {
+    if (info === null) {
+      parts.push(`${scope}: counters unreadable`);
+      continue;
+    }
+    const dropped = Object.entries(info?.dropped || {}).map(([reason, count]) => `${reason}=${count}`).join(", ");
+    const errors = info?.emit_errors ? `emit_errors=${info.emit_errors}` : "";
+    const detail = [dropped, errors].filter(Boolean).join(", ");
+    if (detail) parts.push(`${scope}: ${detail}`);
+  }
+  const detailText = parts.length ? ` (${parts.join("; ")})` : "";
+  return `<div class="callout warn">Telemetry log is incomplete${escapeHtml(detailText)}; counts and timelines may miss dropped events.</div>`;
+}
+
+function renderEntryDetails(entry) {
+  const parts = [];
+  if (entry.status) parts.push(`status=${entry.status}`);
+  if (entry.never_started_reason) parts.push(`refusal=${entry.never_started_reason}`);
+  else if (entry.stage === "admission") parts.push("refusal=unknown (unreadable)");
+  if (entry.agent || entry.model) {
+    parts.push([entry.agent, entry.model].filter(Boolean).join(" / "));
+  }
+  if (entry.review_round !== undefined && entry.review_round !== null) {
+    parts.push(`round R${entry.review_round}`);
+  }
+  if (entry.verdict) parts.push(`verdict=${entry.verdict}`);
+  if (entry.conclusion) parts.push(`conclusion=${entry.conclusion}`);
+  if (entry.ci_binding) parts.push(`binding=${entry.ci_binding}`);
+  if (entry.failed_jobs !== undefined && entry.failed_jobs !== null) parts.push(`failed_jobs=${entry.failed_jobs}`);
+  if (entry.attribution) parts.push(`attribution=${entry.attribution}`);
+  if (entry.blamed_pr !== undefined && entry.blamed_pr !== null) parts.push(`blamed_pr=#${entry.blamed_pr}`);
+  if (entry.receipt_state) parts.push(`receipt=${entry.receipt_state}`);
+  if (entry.repo || entry.pr !== undefined && entry.pr !== null) {
+    parts.push(`${entry.repo || "?"}${entry.pr !== undefined && entry.pr !== null ? `#${entry.pr}` : ""}`);
+  }
+  if (entry.pinned_head) parts.push(`head=${shortSha(entry.pinned_head)}`);
+  if (entry.reviewed_sha) parts.push(`reviewed=${shortSha(entry.reviewed_sha)}`);
+  if (entry.pr_head_sha) parts.push(`pr_head=${shortSha(entry.pr_head_sha)}`);
+  if (entry.tested_sha) parts.push(`tested=${shortSha(entry.tested_sha)}`);
+  if (entry.run_id !== undefined && entry.run_id !== null) {
+    parts.push(`run=${entry.run_id}${entry.run_attempt ? `#${entry.run_attempt}` : ""}`);
+  }
+  if (entry.run_nonce) parts.push(`nonce=${entry.run_nonce}`);
+  if (entry.task_id && state.taskId && entry.task_id !== state.taskId) {
+    parts.push(`task=${entry.task_id}`);
+  }
+  const summary = parts.length ? escapeHtml(parts.join(" · ")) : '<span class="muted">—</span>';
+  const isCiEvent = entry.event_type === "ci.result" || entry.event_type === "merge_group.result";
+  if (!isCiEvent || !entry.repo || entry.run_id === undefined || entry.run_id === null) return summary;
+  if (!validPositiveInt(entry.run_attempt)) {
+    return `${summary} <span class="badge warn">unbound (no attempt)</span>`;
+  }
+  return `${summary} <button type="button" class="retry" data-inspect-tests data-repo="${escapeHtml(entry.repo)}" data-run-id="${escapeHtml(entry.run_id)}" data-run-attempt="${escapeHtml(entry.run_attempt)}">Inspect failing tests</button>`;
+}
+
+function renderTestsResult(doc, err, target) {
+  if (!target && !doc && !err) return "";
+  const title = target
+    ? `CI run tests: ${target.repo} run #${target.runId}${target.runAttempt ? ` attempt ${target.runAttempt}` : ""}`
+    : "CI run tests";
+  if (err) {
+    return `<div class="subpanel"><h3>${escapeHtml(title)}</h3><p class="bad">${escapeHtml(describeApiError(err, "CI test evidence"))}</p></div>`;
+  }
+  if (!doc || !doc.result) return "";
+  const r = doc.result;
+  const failing = Array.isArray(r.failing_tests) ? r.failing_tests : [];
+  const missing = Array.isArray(r.queue_missing_junit_run_ids) ? r.queue_missing_junit_run_ids : [];
+  let body = `<div class="meta-strip">`
+    + `<span class="badge ${r.evidence === "exact_attempt_junit" ? "ok" : "warn"}">${escapeHtml(r.evidence || "unknown")}</span>`
+    + `<span>Attempt: <b>${escapeHtml(r.run_attempt ?? "—")}</b> (recorded: ${escapeHtml((r.recorded_attempts || []).join(", ") || "—")})</span>`
+    + `<span>Conclusion: <b>${escapeHtml(r.conclusion ?? "unknown")}</b></span>`
+    + `<span>Binding: <b>${escapeHtml(r.ci_binding ?? "unknown")}</b></span>`
+    + `</div>`;
+  if (r.test_counts) {
+    const c = r.test_counts;
+    body += `<p class="muted">JUnit counts: passed ${escapeHtml(c.passed)}, failed ${escapeHtml(c.failed)}, error ${escapeHtml(c.error)}, skipped ${escapeHtml(c.skipped)}`
+      + (r.unrecognized_failing_ids ? ` · <span class="warn">${escapeHtml(r.unrecognized_failing_ids)} unrecognized failing id(s) withheld</span>` : "")
+      + `</p>`;
+  } else if (r.evidence === "missing_junit") {
+    body += `<div class="callout warn">No JUnit XML is staged for run ${escapeHtml(missing.join(", ") || r.run_id)}; missing JUnit is unknown, never zero failures.</div>`;
+  } else if (r.evidence === "unbound_attempt") {
+    body += '<div class="callout warn">This CI run attempt does not have an exact binding; failing tests cannot be attributed.</div>';
+  }
+  if (failing.length) {
+    body += table(["Failing test ID"], failing.map(id => [td(`<span class="mono">${escapeHtml(id)}</span>`)]));
+  } else if (r.evidence === "exact_attempt_junit") {
+    body += '<p class="ok">No failing test IDs recorded in this attempt\'s JUnit.</p>';
+  }
+  return `<div class="subpanel"><h3>${escapeHtml(title)}</h3>${body}</div>`;
+}
+
+function renderTriggersSubpanel(doc, err, repo, pr) {
+  if (!repo || pr === null || pr === undefined) return "";
+  const heading = `Review rounds & PR trigger coverage (${repo}#${pr})`;
+  if (err) {
+    const tone = err.status === 404 ? "muted" : "warn";
+    const msg = err.status === 404
+      ? "No PR trigger events recorded in the visible scopes for this PR."
+      : describeApiError(err, "PR triggers");
+    return `<div class="subpanel"><h3>${escapeHtml(heading)}</h3><p class="${tone}">${escapeHtml(msg)}</p></div>`;
+  }
+  if (!doc || !doc.result) return "";
+  const heads = Array.isArray(doc.result.heads) ? doc.result.heads : [];
+  if (!heads.length) {
+    return `<div class="subpanel"><h3>${escapeHtml(heading)}</h3><p class="muted">No reviewed heads recorded.</p></div>`;
+  }
+  const rows = heads.map(head => {
+    const rounds = Array.isArray(head.review_rounds) && head.review_rounds.length
+      ? head.review_rounds.map(rr => `R${rr.review_round}: ${rr.verdict}`).join(", ")
+      : "—";
+    const evTone = head.evidence === "exact_pass" ? "ok" : head.evidence === "observed_trigger" ? "bad" : "warn";
+    const bindings = Object.entries(head.ci_bindings || {}).map(([k, v]) => `${k}=${v}`).join(", ") || "—";
+    const triggers = Array.isArray(head.triggering_runs) && head.triggering_runs.length
+      ? head.triggering_runs.map(tr => {
+        const label = `${tr.event_type} #${tr.run_id ?? "?"}${validPositiveInt(tr.run_attempt) ? `.${tr.run_attempt}` : ""} (${tr.conclusion || "?"})`;
+        if (!tr.run_id) return escapeHtml(label);
+        if (!validPositiveInt(tr.run_attempt)) {
+          return `${escapeHtml(label)} <span class="badge warn">unbound (no attempt)</span>`;
+        }
+        return `${escapeHtml(label)} <button type="button" class="retry" data-inspect-tests data-repo="${escapeHtml(repo)}" data-run-id="${escapeHtml(tr.run_id)}" data-run-attempt="${escapeHtml(tr.run_attempt)}">Tests</button>`;
+      }).join("<br>")
+      : '<span class="muted">—</span>';
+    return [
+      td(`<span class="mono" title="${escapeHtml(head.head_sha)}">${escapeHtml(shortSha(head.head_sha))}</span>`),
+      text(rounds),
+      td(`<span class="badge ${evTone}">${escapeHtml(head.evidence)}</span>`),
+      text(`${head.ci_runs} (${bindings})`),
+      td(triggers),
+      text(head.candidate_only_failures ?? 0, "num"),
+    ];
+  });
+  return `<div class="subpanel"><h3>${escapeHtml(heading)}</h3>`
+    + table(["Reviewed head", "Review rounds", "CI evidence", "CI runs (bindings)", "Triggering runs", "Candidate-only failures"], rows, true)
+    + `</div>`;
+}
+
+function renderTaskCapacitySubpanel(doc, err) {
+  if (err) {
+    if (err.status === 404) return "";
+    return `<div class="subpanel"><h3>Admission &amp; refusals</h3><p class="warn">${escapeHtml(describeApiError(err, "Admission capacity"))}</p></div>`;
+  }
+  if (!doc || !doc.result || !Array.isArray(doc.result.attempts) || !doc.result.attempts.length) return "";
+  const rows = doc.result.attempts.map(att => {
+    const tone = att.admission === "admitted" ? "ok" : att.admission === "constraint_recorded" ? "bad" : "warn";
+    return [
+      text(utc(att.ts)),
+      td(`<span class="mono">${escapeHtml(att.run_nonce)}</span>`),
+      text(att.status),
+      td(`<span class="badge ${tone}">${escapeHtml(att.admission)}</span>`),
+      text(att.constraint || (att.admission === "unknown" ? "unknown (unreadable reason)" : null), att.constraint ? "bad" : "muted"),
+    ];
+  });
+  return `<div class="subpanel"><h3>Admission &amp; refusals <span class="muted">(latest: ${escapeHtml(doc.result.latest)})</span></h3>`
+    + table(["Time (UTC)", "Run nonce", "Settlement status", "Admission", "Constraint"], rows, true)
+    + `</div>`;
+}
+
+function describeApiError(err, subject) {
+  if (!err) return "";
+  if (err.status === 404) return `${subject} not found (or not visible in the current caller scope).`;
+  if (err.status === 422) return `Invalid query${err.reason ? `: ${err.reason}` : ""}.`;
+  if (err.status === 503 && err.detail === "telemetry_busy") return "Telemetry is busy with concurrent scans; retry shortly.";
+  if (err.status === 503 && err.detail === "telemetry_unavailable") return "Telemetry store is unavailable (unreadable scope or evidence directory).";
+  return `${subject} failed: ${err.message || "request error"}`;
+}
+
+function renderTrace(traceDoc, traceError, options = {}) {
+  const taskId = options.taskId ?? state.taskId;
+  const obs = options.observability ?? state.tasksDoc?.result?.observability ?? null;
+  const windowDoc = options.windowDoc ?? state.tasksDoc?.window ?? null;
+
+  if (!taskId) {
+    return '<p class="muted">Pick a task from <b>Recent tasks</b> or <b>Errors &amp; admission refusals</b>, or enter a task ID above to inspect its timeline.</p>'
+      + renderObservabilityBox(obs, {...timeRangeForTimeline([], windowDoc), tasksError: options.tasksError ?? state.tasksError});
+  }
+  if (traceError) {
+    const cls = traceError.status === 404 ? "warn" : "bad";
+    const msg = traceError.status === 404
+      ? `Task "${taskId}" not found (or not visible in the current caller scope).`
+      : describeApiError(traceError, `Task "${taskId}"`);
+    const retryBtn = traceError.status === 503
+      ? ' <button type="button" class="retry" data-retry-trace>Retry</button>'
+      : "";
+    return `<div class="callout ${cls}" data-trace-error="${escapeHtml(traceError.status || "error")}">${escapeHtml(msg)}${retryBtn}</div>`;
+  }
+  if (!traceDoc || !traceDoc.result) {
+    return '<p class="muted">Loading trace…</p>';
+  }
+  const r = traceDoc.result;
+  const timeline = Array.isArray(r.timeline) ? r.timeline : [];
+  const stages = r.stages && typeof r.stages === "object" ? r.stages : {};
+  const unknownStages = Array.isArray(r.unknown_stages) ? r.unknown_stages : [];
+  const isPrivate = timeline.some(item => item.visibility === "private");
+  const prEntry = [...timeline].reverse().find(item => item.repo && item.pr !== undefined && item.pr !== null) || null;
+  const firstRepo = prEntry?.repo || [...timeline].reverse().find(item => item.repo)?.repo || null;
+  const firstPr = prEntry?.pr ?? null;
+  // Bind traceId strictly to events owned by the selected task (never a joined reviewer/CI trace).
+  const ownSettlementTrace = [...timeline].reverse().find(
+    item => item.task_id === r.task_id && item.event_type === "task.settled" && item.trace_id,
+  )?.trace_id || null;
+  const traceId = ownSettlementTrace || [...timeline].reverse().find(
+    item => item.task_id === r.task_id && item.trace_id,
+  )?.trace_id || null;
+
+  const summaryBadge = r.failed_stage
+    ? `<span class="badge bad">Failed stage: ${escapeHtml(STAGE_LABELS[r.failed_stage] || r.failed_stage)}</span>`
+    : unknownStages.length
+      ? `<span class="badge warn">Unknown stages: ${escapeHtml(unknownStages.join(", "))}</span>`
+      : '<span class="badge ok">No failed stage observed</span>';
+
+  const meta = `<div class="meta-strip">`
+    + `<strong class="mono">${escapeHtml(r.task_id)}</strong>`
+    + `<span class="badge ${isPrivate ? "info" : "muted"}">${isPrivate ? "private" : "public"}</span>`
+    + `<span class="badge muted">caller: ${escapeHtml(traceDoc.caller_scope || "unknown")}</span>`
+    + summaryBadge
+    + (firstRepo ? `<span>Repo: <b>${escapeHtml(firstRepo)}${firstPr !== null ? `#${escapeHtml(firstPr)}` : ""}</b></span>` : "")
+    + (traceId ? `<span>Trace: <span class="mono">${escapeHtml(traceId)}</span></span>` : "")
+    + `</div>`;
+
+  const pipelineHtml = `<div class="pipeline" aria-label="Task pipeline stages">${PIPELINE_STAGES.map(stage => {
+    const outcome = stages[stage.key] || null;
+    const tone = outcome ? (OUTCOME_TONE[outcome] || "muted") : "idle";
+    return `<div class="pstage ${tone}"><div class="stage-name">${escapeHtml(stage.label)}</div><div class="stage-state ${tone === "idle" ? "muted" : tone}">${escapeHtml(outcome || "not observed")}</div></div>`;
+  }).join("")}</div>`;
+
+  const truncated = r.timeline_truncated
+    ? `<div class="callout warn">Timeline truncated to the newest ${escapeHtml(timeline.length)} entries.</div>`
+    : "";
+
+  const rows = timeline.map(entry => {
+    const tsText = `${utc(entry.ts)}${relative(entry.ts) ? ` (${relative(entry.ts)})` : ""}`;
+    const spanText = entry.trace_id
+      ? `${entry.trace_id.slice(0, 12)}…${entry.span_id ? ` / ${entry.span_id}` : ""}`
+      : "—";
+    return [
+      text(tsText),
+      text(STAGE_LABELS[entry.stage] || entry.stage),
+      td(`<span class="mono">${escapeHtml(entry.event_type)}</span>`),
+      td(outcomeBadge(entry.outcome)),
+      td(renderEntryDetails(entry)),
+      td(`<span class="mono" title="${escapeHtml([entry.trace_id, entry.span_id].filter(Boolean).join(" / "))}">${escapeHtml(spanText)}</span>`),
+    ];
+  });
+
+  const range = timeRangeForTimeline(timeline, windowDoc);
+  const obsHtml = renderObservabilityBox(obs, {
+    ...range,
+    taskId: r.task_id,
+    traceId,
+    repo: firstRepo,
+    tasksError: options.tasksError ?? state.tasksError,
+  });
+  const timelineHtml = `<h3>Timeline (${timeline.length} event${timeline.length === 1 ? "" : "s"})</h3>`
+    + '<p class="muted">Slice 4 <code>telemetry-event.v2</code> records task settlements (admission/refusal + agent/model), review rounds, and CI/merge-group attempts.</p>'
+    + table(["Time (UTC)", "Stage", "Event", "Outcome", "Details", "Trace / Span"], rows, true);
+
+  return meta
+    + renderLogCompletenessNote(traceDoc)
+    + truncated
+    + pipelineHtml
+    + obsHtml
+    + timelineHtml
+    + renderTestsResult(options.testsDoc ?? state.testsDoc, options.testsError ?? state.testsError, options.testsTarget ?? state.testsTarget)
+    + renderTriggersSubpanel(options.triggersDoc ?? state.triggersDoc, options.triggersError ?? state.triggersError, firstRepo, firstPr)
+    + renderTaskCapacitySubpanel(options.taskCapacityDoc ?? state.taskCapacityDoc, options.taskCapacityError ?? state.taskCapacityError);
+}
+
+function renderTasks(doc, err, filter = {}) {
+  if (err) return `<div class="callout bad">${escapeHtml(describeApiError(err, "Recent tasks"))}</div>`;
+  if (!doc || !doc.result) return '<p class="muted">Loading…</p>';
+  const allTasks = Array.isArray(doc.result.tasks) ? doc.result.tasks : [];
+  const search = String(filter.search || "").trim().toLowerCase();
+  const mode = String(filter.mode || "all");
+  const filtered = allTasks.filter(item => {
+    if (mode === "failed" && !item.failed_stage) return false;
+    if (mode === "refused" && !item.never_started_reason && item.stages?.admission !== "failed") return false;
+    if (mode === "reviewed" && !(item.review_rounds > 0)) return false;
+    if (search) {
+      const hay = [item.task_id, item.repo, item.agent, item.model, item.status, item.never_started_reason, item.failed_stage, item.pr != null ? `#${item.pr}` : ""]
+        .filter(Boolean).join(" ").toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+    return true;
+  });
+  const notes = [renderLogCompletenessNote(doc)];
+  if (doc.result.tasks_truncated) {
+    notes.push(`<div class="callout warn">Showing newest ${allTasks.length} of ${escapeHtml(doc.result.total_tasks)} tasks in this window.</div>`);
+  }
+  if (!allTasks.length) {
+    return notes.join("") + '<p class="muted">No telemetry tasks recorded in this window for the current caller scope.</p>';
+  }
+  if (!filtered.length) {
+    return notes.join("") + '<p class="muted">No tasks match the current filter.</p>';
+  }
+  const rows = filtered.map(item => {
+    const selected = item.task_id === state.taskId;
+    const stageBadges = PIPELINE_STAGES
+      .filter(s => item.stages && item.stages[s.key])
+      .map(s => {
+        const out = item.stages[s.key];
+        const tone = OUTCOME_TONE[out] || "muted";
+        return `<span class="badge ${tone}">${escapeHtml(s.key)}:${escapeHtml(out)}</span>`;
+      }).join(" ");
+    const statusText = item.never_started_reason
+      ? `refused: ${item.never_started_reason}`
+      : item.failed_stage
+        ? `failed: ${item.failed_stage}`
+        : item.status || "—";
+    const statusCls = item.never_started_reason || item.failed_stage ? "bad" : item.status === "done" ? "ok" : "muted";
+    return [
+      td(`<button type="button" class="link-btn mono" data-select-task="${escapeHtml(item.task_id)}"${selected ? ' aria-current="true"' : ""}>${escapeHtml(item.task_id)}</button>${selected ? ' <span class="badge info">selected</span>' : ""}`),
+      text(utc(item.last_ts)),
+      td(`<span class="badge ${item.visibility === "private" ? "info" : "muted"}">${escapeHtml(item.visibility)}</span>`),
+      text(item.repo ? `${item.repo}${item.pr != null ? `#${item.pr}` : ""}` : null),
+      text([item.agent, item.model].filter(Boolean).join(" / ") || null),
+      td(stageBadges || '<span class="muted">—</span>'),
+      text(item.review_rounds ?? 0, "num"),
+      text(statusText, statusCls),
+    ];
+  });
+  return notes.join("") + table(["Task", "Latest (UTC)", "Visibility", "Repo / PR", "Agent / Model", "Stages", "Reviews", "Status / Refusal"], rows, true);
+}
+
+function renderKvCard(title, obj, emptyText = "None observed.") {
+  if (obj === null || obj === undefined) {
+    return `<div class="summary-card"><h3>${escapeHtml(title)}</h3><p class="muted">Unknown.</p></div>`;
+  }
+  const entries = Object.entries(obj);
+  if (!entries.length) {
+    return `<div class="summary-card"><h3>${escapeHtml(title)}</h3><p class="muted">${escapeHtml(emptyText)}</p></div>`;
+  }
+  return `<div class="summary-card"><h3>${escapeHtml(title)}</h3><ul class="kv-list">${entries.map(
+    ([k, v]) => `<li><span>${escapeHtml(k)}</span><span class="val">${escapeHtml(v)}</span></li>`,
+  ).join("")}</ul></div>`;
+}
+
+function totalFailureCount(errRes) {
+  if (!errRes || typeof errRes !== "object") return null;
+  if (errRes.failures_by_stage && typeof errRes.failures_by_stage === "object") {
+    let total = 0;
+    for (const value of Object.values(errRes.failures_by_stage)) {
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) total += value;
+    }
+    return total;
+  }
+  return Array.isArray(errRes.failures) ? errRes.failures.length : null;
+}
+
+function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError) {
+  if (errorsError) {
+    return `<div class="callout bad">${escapeHtml(describeApiError(errorsError, "Errors"))}</div>`;
+  }
+  if (!errorsDoc || !errorsDoc.result) return '<p class="muted">Loading…</p>';
+  const errRes = errorsDoc.result;
+  const capRes = capacityDoc?.result || null;
+  let capCard;
+  if (capacityError) {
+    capCard = `<div class="summary-card"><h3>Admission &amp; constraints</h3><p class="warn">${escapeHtml(describeApiError(capacityError, "Capacity"))}</p></div>`;
+  } else if (!capRes || capRes.state === "unknown") {
+    capCard = '<div class="summary-card"><h3>Admission &amp; constraints</h3><p class="muted">Unknown (no settlements observed in this window).</p></div>';
+  } else {
+    const capItems = {
+      settlements: capRes.settlements,
+      admitted: capRes.admitted,
+      constraint_recorded: capRes.constraint_recorded,
+      unknown: capRes.unknown,
+    };
+    const constraintLines = Object.entries(capRes.constraints || {}).map(
+      ([k, v]) => `<li><span class="bad">${escapeHtml(k)}</span><span class="val bad">${escapeHtml(v)}</span></li>`,
+    ).join("");
+    capCard = `<div class="summary-card"><h3>Admission &amp; constraints</h3><ul class="kv-list">`
+      + Object.entries(capItems).map(([k, v]) => `<li><span>${escapeHtml(k)}</span><span class="val">${escapeHtml(v ?? "unknown")}</span></li>`).join("")
+      + constraintLines
+      + `</ul></div>`;
+  }
+
+  const cards = `<div class="summary-grid">`
+    + renderKvCard("Failures by stage", errRes.failures_by_stage, "No failures in window.")
+    + renderKvCard("Failures by code", errRes.failures_by_code, "No failure codes in window.")
+    + renderKvCard("Unknown outcomes by stage", errRes.unknown_by_stage, "No unknown outcomes.")
+    + capCard
+    + `</div>`;
+
+  const failures = Array.isArray(errRes.failures) ? errRes.failures : [];
+  const totalFailures = totalFailureCount(errRes) ?? failures.length;
+  const truncatedNote = totalFailures > failures.length
+    ? `<div class="callout warn">Showing newest ${escapeHtml(failures.length)} of ${escapeHtml(totalFailures)} failures in this window; older failures are omitted.</div>`
+    : "";
+  const heading = totalFailures > failures.length
+    ? `Recent failures (showing newest ${failures.length} of ${totalFailures})`
+    : `Recent failures (${totalFailures})`;
+  const rows = failures.map(item => {
+    const taskCell = item.task_id
+      ? td(`<button type="button" class="link-btn mono" data-select-task="${escapeHtml(item.task_id)}">${escapeHtml(item.task_id)}</button>`)
+      : text(null, "muted");
+    return [
+      text(utc(item.ts)),
+      text(STAGE_LABELS[item.stage] || item.stage),
+      td(`<span class="mono">${escapeHtml(item.event_type)}</span>`),
+      taskCell,
+      td(renderEntryDetails(item)),
+    ];
+  });
+  return renderLogCompletenessNote(errorsDoc)
+    + cards
+    + `<h3>${escapeHtml(heading)}</h3>`
+    + truncatedNote
+    + table(["Time (UTC)", "Stage", "Event", "Task", "Details"], rows, true);
+}
+
+function renderDeployCheck(doc, err) {
+  if (err) {
+    return `<div class="callout bad">${escapeHtml(describeApiError(err, "Deploy check"))}</div>`;
+  }
+  if (!doc || !doc.result) {
+    return '<p class="muted">Window-wide check (not task-bound): enter a deploy timestamp or pick a preset to compare post-deploy failures against the equal-length pre-deploy baseline.</p>';
+  }
+  const r = doc.result;
+  const verdictTone = r.verdict === "no_regression" ? "ok" : r.verdict === "regression" ? "bad" : "warn";
+  const fmtRate = block => {
+    if (!block || block.failure_rate === null || block.failure_rate === undefined) return "unknown";
+    return `${(block.failure_rate * 100).toFixed(1)}% (${block.failed}/${block.judged})`;
+  };
+  const expectedNote = r.expected_sha
+    ? ` · expected ${shortSha(r.expected_sha)} (${r.live_matches_expected === true ? "matches" : r.live_matches_expected === false ? "MISMATCH" : "unknown"})`
+    : "";
+  const newCodes = Array.isArray(r.new_failure_codes) && r.new_failure_codes.length
+    ? `<p class="warn">New failure codes after deploy: <span class="mono">${escapeHtml(r.new_failure_codes.join(", "))}</span></p>`
+    : '<p class="muted">No new failure codes observed after deploy.</p>';
+  return renderLogCompletenessNote(doc)
+    + `<div class="meta-strip">`
+    + `<span class="badge ${verdictTone}">Verdict: ${escapeHtml(r.verdict)}</span>`
+    + `<span>Live revision: <span class="mono">${escapeHtml(r.live_revision ? shortSha(r.live_revision) : "unknown")}</span> (${escapeHtml(r.live_revision_state)})${escapeHtml(expectedNote)}</span>`
+    + `<span>Min samples/window: <b>${escapeHtml(r.min_samples)}</b></span>`
+    + `</div>`
+    + table(
+      ["Window", "Range (UTC)", "Judged", "Failed", "Failure rate"],
+      [
+        [text("Baseline (before)"), text(`${utc(r.baseline?.since)} → ${utc(r.baseline?.until)}`), text(r.baseline?.judged, "num"), text(r.baseline?.failed, "num"), text(fmtRate(r.baseline), "num")],
+        [text("After deploy"), text(`${utc(r.after?.since)} → ${utc(r.after?.until)}`), text(r.after?.judged, "num"), text(r.after?.failed, "num"), text(fmtRate(r.after), "num")],
+      ],
+      true,
+    )
+    + newCodes;
+}
+
+function renderChips() {
+  const chips = [];
+  const scope = state.tasksDoc?.caller_scope || state.errorsDoc?.caller_scope || state.traceDoc?.caller_scope || null;
+  if (scope) {
+    chips.push(chip("#picker", scope, "scope", scope === "trusted" ? "info" : ""));
+  }
+  const totalTasks = state.tasksDoc?.result?.total_tasks;
+  if (typeof totalTasks === "number") {
+    chips.push(chip("#tasks", totalTasks, `task${totalTasks === 1 ? "" : "s"}`));
+  }
+  const totalFailures = totalFailureCount(state.errorsDoc?.result);
+  if (typeof totalFailures === "number") {
+    chips.push(chip("#errors", totalFailures, `failure${totalFailures === 1 ? "" : "s"}`, totalFailures ? "bad" : ""));
+  }
+  const capRes = state.capacityDoc?.result;
+  if (capRes) {
+    if (capRes.state === "unknown") {
+      chips.push(chip("#errors", "unknown", "constraints", "warn"));
+    } else if (typeof capRes.constraint_recorded === "number") {
+      chips.push(chip("#errors", capRes.constraint_recorded, "refusals", capRes.constraint_recorded ? "warn" : ""));
+    }
+  }
+  const incomplete = [state.tasksDoc, state.errorsDoc, state.traceDoc].some(d => d?.denominators?.log_complete === false);
+  if (incomplete) {
+    chips.push(chip("#errors", "!", "log incomplete", "warn"));
+  }
+  return chips.join("");
+}
+
+// ---- Serialized fetch queue (respects server QUERY_CONCURRENCY=2) ----
+
+let requestChain = Promise.resolve();
+let windowController = null;
+let traceController = null;
+let testsController = null;
+let deployController = null;
+
+function enqueueTelemetry(taskFn) {
+  const next = requestChain.then(taskFn, taskFn);
+  requestChain = next.catch(() => {});
+  return next;
+}
+
+function delayAbortable(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(Object.assign(new Error("aborted"), {name: "AbortError"}));
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(Object.assign(new Error("aborted"), {name: "AbortError"}));
+    };
+    if (signal) signal.addEventListener("abort", onAbort, {once: true});
+  });
+}
+
+function abortError() {
+  return Object.assign(new Error("aborted"), {name: "AbortError"});
+}
+
+function fetchTelemetry(url, signal, timeoutMs = API_TIMEOUT_MS) {
+  return enqueueTelemetry(async () => {
+    for (let attempt = 0; attempt <= BUSY_RETRY_LIMIT; attempt += 1) {
+      if (signal?.aborted) throw abortError();
+      const attemptController = new AbortController();
+      let timedOut = false;
+      const onParentAbort = () => attemptController.abort();
+      if (signal) signal.addEventListener("abort", onParentAbort, {once: true});
+      const timer = setTimeout(() => {
+        timedOut = true;
+        attemptController.abort();
+      }, timeoutMs);
+      let response;
+      let rawText;
+      try {
+        response = await fetch(url, {
+          signal: attemptController.signal,
+          cache: "no-store",
+          headers: {Accept: "application/json"},
+        });
+        rawText = await response.text();
+      } catch (err) {
+        if (signal?.aborted) throw abortError();
+        if (timedOut) {
+          throw Object.assign(new Error("Request timed out"), {status: 0, detail: "timeout"});
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", onParentAbort);
+      }
+      if (signal?.aborted) throw abortError();
+      let body = null;
+      if (rawText) {
+        try { body = JSON.parse(rawText); } catch { body = null; }
+      }
+      if (response.ok) {
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          throw Object.assign(new Error("Invalid JSON payload"), {status: response.status});
+        }
+        return body;
+      }
+      if (response.status === 503 && body?.detail === "telemetry_busy" && attempt < BUSY_RETRY_LIMIT) {
+        const retryAfter = Number(response.headers?.get?.("Retry-After") || "1");
+        const waitMs = Math.min(2000, Math.max(500, (Number.isFinite(retryAfter) ? retryAfter : 1) * 1000));
+        await delayAbortable(waitMs, signal);
+        continue;
+      }
+      throw Object.assign(new Error(body?.detail || `HTTP ${response.status}`), {
+        status: response.status,
+        detail: body?.detail || null,
+        reason: body?.reason || null,
+      });
+    }
+    throw Object.assign(new Error("telemetry_busy"), {status: 503, detail: "telemetry_busy"});
+  });
+}
+
+function setStatusText(message) {
+  const el = document.getElementById("telemetry-status");
+  if (el) el.textContent = message;
+}
+
+function paintAll() {
+  const traceEl = document.getElementById("trace-content");
+  if (traceEl) traceEl.innerHTML = renderTrace(state.traceDoc, state.traceError);
+
+  const tasksEl = document.getElementById("tasks-content");
+  const searchEl = document.getElementById("task-search");
+  const filterEl = document.getElementById("task-filter");
+  if (tasksEl) {
+    tasksEl.innerHTML = renderTasks(state.tasksDoc, state.tasksError, {
+      search: searchEl?.value || "",
+      mode: filterEl?.value || "all",
+    });
+  }
+
+  const errorsEl = document.getElementById("errors-content");
+  if (errorsEl) errorsEl.innerHTML = renderErrors(state.errorsDoc, state.errorsError, state.capacityDoc, state.capacityError);
+
+  const deployEl = document.getElementById("deploy-content");
+  if (deployEl) deployEl.innerHTML = renderDeployCheck(state.deployDoc, state.deployError);
+
+  const chipsEl = document.getElementById("chips");
+  if (chipsEl) chipsEl.innerHTML = renderChips();
+
+  const lastEventTs = state.traceDoc?.freshness?.events_last_ts
+    || state.tasksDoc?.freshness?.events_last_ts
+    || state.errorsDoc?.freshness?.events_last_ts;
+  const freshLabel = lastEventTs ? `Latest event ${utc(lastEventTs)}` : "No events in scope";
+  for (const id of ["telemetry-age", "tasks-age", "errors-age"]) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = freshLabel;
+  }
+  const refreshEl = document.getElementById("last-refresh");
+  if (refreshEl && state.lastRefreshAt) {
+    refreshEl.textContent = `Updated ${clockUtc(state.lastRefreshAt)}`;
+  }
+}
+
+async function loadWindow() {
+  if (windowController) windowController.abort();
+  windowController = new AbortController();
+  const {signal} = windowController;
+  const hours = state.hours;
+  setStatusText(`Loading telemetry for the last ${hours} hours.`);
+
+  try {
+    state.tasksDoc = await fetchTelemetry(`${API_TASKS}?hours=${hours}`, signal);
+    if (signal.aborted) return;
+    state.tasksError = null;
+  } catch (err) {
+    if (err?.name === "AbortError" || signal.aborted) return;
+    state.tasksDoc = null;
+    state.tasksError = err;
+  }
+  state.lastRefreshAt = Date.now();
+  paintAll();
+
+  try {
+    state.errorsDoc = await fetchTelemetry(`${API_ERRORS}?hours=${hours}`, signal);
+    if (signal.aborted) return;
+    state.errorsError = null;
+  } catch (err) {
+    if (err?.name === "AbortError" || signal.aborted) return;
+    state.errorsDoc = null;
+    state.errorsError = err;
+  }
+  try {
+    state.capacityDoc = await fetchTelemetry(`${API_CAPACITY}?hours=${hours}`, signal);
+    if (signal.aborted) return;
+    state.capacityError = null;
+  } catch (err) {
+    if (err?.name === "AbortError" || signal.aborted) return;
+    state.capacityDoc = null;
+    state.capacityError = err;
+  }
+  state.lastRefreshAt = Date.now();
+  paintAll();
+  setStatusText(`Telemetry loaded for the last ${hours} hours.`);
+}
+
+async function loadSelectedTask(taskId) {
+  if (traceController) traceController.abort();
+  if (testsController) testsController.abort();
+  state.taskId = taskId;
+  state.traceDoc = null;
+  state.traceError = null;
+  state.taskCapacityDoc = null;
+  state.taskCapacityError = null;
+  state.triggersDoc = null;
+  state.triggersError = null;
+  state.testsDoc = null;
+  state.testsError = null;
+  state.testsTarget = null;
+  paintAll();
+
+  if (!taskId) return;
+  traceController = new AbortController();
+  const {signal} = traceController;
+  setStatusText(`Loading trace for ${taskId}.`);
+
+  try {
+    state.traceDoc = await fetchTelemetry(`${API_TRACE}/${encodeURIComponent(taskId)}`, signal);
+    if (signal.aborted) return;
+    state.traceError = null;
+  } catch (err) {
+    if (err?.name === "AbortError" || signal.aborted) return;
+    state.traceDoc = null;
+    state.traceError = err;
+    state.lastRefreshAt = Date.now();
+    paintAll();
+    setStatusText(err.status === 404 ? `Task ${taskId} not found.` : `Failed to load task ${taskId}.`);
+    return;
+  }
+  state.lastRefreshAt = Date.now();
+  paintAll();
+
+  const timeline = Array.isArray(state.traceDoc?.result?.timeline) ? state.traceDoc.result.timeline : [];
+  const lastRepoEntry = [...timeline].reverse().find(item => item.repo && item.pr !== undefined && item.pr !== null);
+  try {
+    state.taskCapacityDoc = await fetchTelemetry(`${API_CAPACITY}?task_id=${encodeURIComponent(taskId)}`, signal);
+    if (signal.aborted) return;
+    state.taskCapacityError = null;
+  } catch (err) {
+    if (err?.name === "AbortError" || signal.aborted) return;
+    state.taskCapacityDoc = null;
+    state.taskCapacityError = err;
+  }
+  if (lastRepoEntry) {
+    try {
+      const qs = new URLSearchParams({repo: lastRepoEntry.repo, pr: String(lastRepoEntry.pr)}).toString();
+      state.triggersDoc = await fetchTelemetry(`${API_TRIGGERS}?${qs}`, signal);
+      if (signal.aborted) return;
+      state.triggersError = null;
+    } catch (err) {
+      if (err?.name === "AbortError" || signal.aborted) return;
+      state.triggersDoc = null;
+      state.triggersError = err;
+    }
+  }
+  state.lastRefreshAt = Date.now();
+  paintAll();
+  setStatusText(`Loaded trace for ${taskId}.`);
+}
+
+async function inspectTests(repo, runId, runAttempt) {
+  if (!validPositiveInt(runAttempt)) return;
+  if (testsController) testsController.abort();
+  testsController = new AbortController();
+  const {signal} = testsController;
+  state.testsTarget = {repo, runId, runAttempt: String(runAttempt)};
+  state.testsDoc = null;
+  state.testsError = null;
+  paintAll();
+  const params = new URLSearchParams({repo, run_id: String(runId), run_attempt: String(runAttempt)});
+  try {
+    state.testsDoc = await fetchTelemetry(`${API_TESTS}?${params.toString()}`, signal);
+    if (signal.aborted) return;
+    state.testsError = null;
+  } catch (err) {
+    if (err?.name === "AbortError" || signal.aborted) return;
+    state.testsDoc = null;
+    state.testsError = err;
+  }
+  paintAll();
+}
+
+async function runDeployCheck(deployedAt, expectedSha) {
+  if (deployController) deployController.abort();
+  deployController = new AbortController();
+  const {signal} = deployController;
+  const ageEl = document.getElementById("deploy-age");
+  if (ageEl) ageEl.textContent = "Checking…";
+  const params = new URLSearchParams({deployed_at: deployedAt});
+  if (expectedSha) params.set("expected_sha", expectedSha);
+  try {
+    state.deployDoc = await fetchTelemetry(`${API_DEPLOY_CHECK}?${params.toString()}`, signal);
+    if (signal.aborted) return;
+    state.deployError = null;
+    if (ageEl) ageEl.textContent = `Checked ${clockUtc()}`;
+  } catch (err) {
+    if (err?.name === "AbortError" || signal.aborted) return;
+    state.deployDoc = null;
+    state.deployError = err;
+    if (ageEl) ageEl.textContent = "Check failed";
+  }
+  paintAll();
+}
+
+function readUrlState() {
+  const params = new URLSearchParams(typeof location === "object" && location ? location.search : "");
+  return {
+    hours: parseHours(params.get("hours")),
+    taskId: (params.get("task_id") || "").trim(),
+  };
+}
+
+function syncFormInputs() {
+  const hoursEl = document.getElementById("window-hours");
+  if (hoursEl) hoursEl.value = String(state.hours);
+  const taskEl = document.getElementById("task-id-input");
+  if (taskEl) taskEl.value = state.taskId;
+}
+
+function navigateTo(hours, taskId) {
+  const params = new URLSearchParams();
+  if (hours !== DEFAULT_HOURS) params.set("hours", String(hours));
+  if (taskId) params.set("task_id", taskId);
+  const qs = params.toString();
+  const path = (typeof location === "object" && location && location.pathname) ? location.pathname : "/telemetry";
+  const target = qs ? `${path}?${qs}` : path;
+  if (typeof history === "object" && history && typeof history.pushState === "function") {
+    history.pushState(null, "", target);
+  }
+  const windowChanged = hours !== state.hours;
+  const taskChanged = taskId !== state.taskId;
+  state.hours = hours;
+  state.taskId = taskId;
+  syncFormInputs();
+  if (windowChanged) loadWindow();
+  if (taskChanged) loadSelectedTask(taskId);
+  else if (!windowChanged) loadSelectedTask(taskId);
+}
+
+function bindTelemetryPage() {
+  if (typeof document !== "object" || !document) return;
+  initChrome();
+
+  const initial = readUrlState();
+  state.hours = initial.hours;
+  state.taskId = initial.taskId;
+  syncFormInputs();
+
+  const form = document.getElementById("trace-form");
+  if (form && !form.dataset.bound) {
+    form.dataset.bound = "1";
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      const hours = parseHours(document.getElementById("window-hours")?.value);
+      const taskId = String(document.getElementById("task-id-input")?.value || "").trim();
+      navigateTo(hours, taskId);
+    });
+    const hoursEl = document.getElementById("window-hours");
+    if (hoursEl) {
+      hoursEl.addEventListener("change", () => {
+        const hours = parseHours(hoursEl.value);
+        const taskId = String(document.getElementById("task-id-input")?.value || "").trim();
+        navigateTo(hours, taskId);
+      });
+    }
+  }
+
+  const clearBtn = document.getElementById("clear-task");
+  if (clearBtn && !clearBtn.dataset.bound) {
+    clearBtn.dataset.bound = "1";
+    clearBtn.addEventListener("click", () => {
+      navigateTo(state.hours, "");
+    });
+  }
+
+  const refreshBtn = document.getElementById("refresh-retry");
+  if (refreshBtn && !refreshBtn.dataset.bound) {
+    refreshBtn.dataset.bound = "1";
+    refreshBtn.addEventListener("click", () => {
+      loadWindow();
+      if (state.taskId) loadSelectedTask(state.taskId);
+    });
+  }
+
+  const searchEl = document.getElementById("task-search");
+  const filterEl = document.getElementById("task-filter");
+  const repaintTasks = () => {
+    const tasksEl = document.getElementById("tasks-content");
+    if (tasksEl) {
+      tasksEl.innerHTML = renderTasks(state.tasksDoc, state.tasksError, {
+        search: searchEl?.value || "",
+        mode: filterEl?.value || "all",
+      });
+    }
+  };
+  if (searchEl) searchEl.addEventListener("input", repaintTasks);
+  if (filterEl) filterEl.addEventListener("change", repaintTasks);
+
+  const deployForm = document.getElementById("deploy-form");
+  if (deployForm && !deployForm.dataset.bound) {
+    deployForm.dataset.bound = "1";
+    deployForm.addEventListener("submit", event => {
+      event.preventDefault();
+      const at = String(document.getElementById("deploy-at-input")?.value || "").trim();
+      const sha = String(document.getElementById("deploy-sha-input")?.value || "").trim();
+      if (at) runDeployCheck(at, sha || null);
+    });
+  }
+
+  if (!document._telemetryDelegationBound) {
+    document._telemetryDelegationBound = true;
+    document.addEventListener("click", event => {
+      const target = event.target;
+      if (typeof target?.closest !== "function") return;
+      const taskBtn = target.closest("button[data-select-task]");
+      if (taskBtn) {
+        const picked = taskBtn.dataset.selectTask || "";
+        navigateTo(state.hours, picked);
+        document.getElementById("picker")?.scrollIntoView?.({behavior: "smooth", block: "start"});
+        return;
+      }
+      if (target.closest("button[data-retry-trace]")) {
+        if (state.taskId) loadSelectedTask(state.taskId);
+        return;
+      }
+      const testBtn = target.closest("button[data-inspect-tests]");
+      if (testBtn) {
+        inspectTests(testBtn.dataset.repo || "", testBtn.dataset.runId || "", testBtn.dataset.runAttempt || null);
+        return;
+      }
+      const presetBtn = target.closest("button[data-deploy-preset]");
+      if (presetBtn) {
+        const hrs = Number(presetBtn.dataset.deployPreset || "2");
+        if (Number.isFinite(hrs) && hrs > 0) {
+          const iso = new Date(Date.now() - hrs * 3600 * 1000).toISOString().replace(/\.\d{3}Z$/, "+00:00");
+          const input = document.getElementById("deploy-at-input");
+          if (input) input.value = iso;
+          const sha = String(document.getElementById("deploy-sha-input")?.value || "").trim();
+          runDeployCheck(iso, sha || null);
+        }
+      }
+    });
+  }
+
+  if (typeof window === "object" && window && typeof window.addEventListener === "function") {
+    window.addEventListener("popstate", () => {
+      const next = readUrlState();
+      const windowChanged = next.hours !== state.hours;
+      const taskChanged = next.taskId !== state.taskId;
+      state.hours = next.hours;
+      state.taskId = next.taskId;
+      syncFormInputs();
+      if (windowChanged) loadWindow();
+      if (taskChanged) loadSelectedTask(next.taskId);
+    });
+  }
+
+  loadWindow();
+  if (state.taskId) loadSelectedTask(state.taskId);
+  else paintAll();
+}
+
+bindTelemetryPage();
+</script>
+</body>
+</html>

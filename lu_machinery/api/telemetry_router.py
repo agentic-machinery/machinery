@@ -9,21 +9,27 @@ C-4687).
 
 from __future__ import annotations
 
+import ipaddress
+import os
+import re
 import sqlite3
 import threading
 import time
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection
+from lu_machinery.telemetry import emit as telemetry_emit
 from lu_machinery.telemetry import query as telemetry_query
 
 from .monitor_context import MonitorContext, get_ctx, resolve_context
@@ -363,3 +369,512 @@ def telemetry_v1_capacity(request: Request, task_id: str | None = Query(None), h
     """Recorded admission constraints versus unknown, for one task or a window."""
     return _answer(request, ctx, lambda read: telemetry_query.capacity(read, task_id=task_id, since=since,
                                                                        hours=hours))
+
+
+# --- /api/telemetry/v1/tasks & host-configured observability links (TEL-UI-1128) ------------------------------------
+
+GRAFANA_URL_ENV = "LU_GRAFANA_URL"
+GRAFANA_TELEMETRY_DASHBOARD_ENV = "LU_GRAFANA_TELEMETRY_DASHBOARD"
+GRAFANA_MODEL_STATS_DASHBOARD_ENV = "LU_GRAFANA_MODEL_STATS_DASHBOARD"
+GRAFANA_LOKI_DATASOURCE_ENV = "LU_GRAFANA_LOKI_DATASOURCE"
+GRAFANA_LOKI_SELECTOR_ENV = "LU_GRAFANA_LOKI_SELECTOR"
+
+DEFAULT_TELEMETRY_DASHBOARD = "lu-telemetry"
+DEFAULT_MODEL_STATS_DASHBOARD = "lu-model-stats"
+DEFAULT_LOKI_DATASOURCE = "loki"
+DEFAULT_LOKI_SELECTOR = '{job=~".+"}'
+
+_GRAFANA_UID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+_GRAFANA_PATH_SEG_RE = re.compile(r"[A-Za-z0-9._~-]{1,128}\Z")
+_DNS_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
+_LOKI_MATCHER_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63} *(?:=|!=|=~|!~) *"[^"\\\x00-\x1f\x7f]{1,64}"\Z')
+_PORT_TOKEN_RE = re.compile(r"[1-9][0-9]{0,4}\Z")
+
+
+def _has_unsafe_url_chars(value: str) -> bool:
+    return (
+        not value.isascii()
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in value)
+        or "\\" in value
+    )
+
+
+def _valid_grafana_path(path: str, *, require_nonempty: bool) -> str | None:
+    """Validate a Grafana base path with one rule for both relative and absolute URLs.
+
+    Rejects percent-encoding (preventing browser dot-segment or slash normalization),
+    empty ``//`` segments, dot segments, and non-unreserved path characters.
+    """
+    if path == "":
+        return None if require_nonempty else ""
+    if not path.startswith("/") or "//" in path:
+        return None
+    trimmed = path.rstrip("/")
+    if not trimmed:
+        return None if require_nonempty else ""
+    for seg in trimmed[1:].split("/"):
+        if seg in {".", ".."} or not _GRAFANA_PATH_SEG_RE.fullmatch(seg):
+            return None
+    return trimmed
+
+
+def _valid_grafana_authority(netloc: str) -> tuple[str, int | None] | None:
+    """Validate a Grafana ``host[:port]`` authority so Python and browser ``URL`` agree."""
+    if not netloc or "@" in netloc or netloc.endswith(":"):
+        return None
+    if netloc.startswith("["):
+        end = netloc.find("]")
+        if end < 2:
+            return None
+        raw_host = netloc[1:end]
+        rest = netloc[end + 1 :]
+        if "%" in raw_host:
+            return None
+        try:
+            addr6 = ipaddress.IPv6Address(raw_host)
+        except ValueError:
+            return None
+        if addr6.scope_id is not None:
+            return None
+        port: int | None = None
+        if rest:
+            if not rest.startswith(":"):
+                return None
+            port_token = rest[1:]
+            if not _PORT_TOKEN_RE.fullmatch(port_token):
+                return None
+            port = int(port_token)
+            if not 1 <= port <= 65535:
+                return None
+        return f"[{addr6.compressed}]", port
+
+    if "[" in netloc or "]" in netloc:
+        return None
+    port = None
+    if ":" in netloc:
+        raw_host, port_token = netloc.split(":", 1)
+        if ":" in port_token or not _PORT_TOKEN_RE.fullmatch(port_token):
+            return None
+        port = int(port_token)
+        if not 1 <= port <= 65535:
+            return None
+    else:
+        raw_host = netloc
+    if not raw_host or len(raw_host) > 253 or "%" in raw_host:
+        return None
+    try:
+        addr4 = ipaddress.IPv4Address(raw_host)
+    except ValueError:
+        if raw_host.isdigit():
+            return None
+        labels = raw_host.split(".")
+        if any(not _DNS_LABEL_RE.fullmatch(label) for label in labels):
+            return None
+        if len(labels) > 1 and labels[-1].isdigit():
+            return None
+        return raw_host.lower(), port
+    if raw_host != addr4.compressed:
+        return None
+    return addr4.compressed, port
+
+
+def _validate_grafana_url(raw: str | None) -> tuple[str, str | None]:
+    """Validate host-configured ``LU_GRAFANA_URL``; fail closed on missing or malformed values.
+
+    Accepts either a root-relative path prefix (for example ``/grafana``) or an ``http``/``https``
+    base URL with no userinfo, query or fragment delimiters (even empty), dot segments, percent-encoding,
+    or control characters. Never defaults to a hardcoded loopback port literal.
+    """
+    if raw is None or raw == "":
+        return "not_configured", None
+    if _has_unsafe_url_chars(raw) or len(raw) > 512 or "?" in raw or "#" in raw:
+        return "invalid_config", None
+    if raw.startswith("/"):
+        cleaned = _valid_grafana_path(raw, require_nonempty=True)
+        return ("configured", cleaned) if cleaned is not None else ("invalid_config", None)
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return "invalid_config", None
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return "invalid_config", None
+    authority = _valid_grafana_authority(parsed.netloc)
+    if authority is None:
+        return "invalid_config", None
+    path_part = _valid_grafana_path(parsed.path, require_nonempty=False)
+    if path_part is None:
+        return "invalid_config", None
+    host_part, port = authority
+    port_part = f":{port}" if port is not None else ""
+    return "configured", f"{scheme}://{host_part}{port_part}{path_part}"
+
+
+def _validate_grafana_uid(raw: str | None, default: str) -> str | None:
+    if raw is None or raw == "":
+        return default
+    return raw if _GRAFANA_UID_RE.fullmatch(raw) else None
+
+
+def _split_loki_matchers(inner: str) -> list[str] | None:
+    """Split comma-separated LogQL matchers in linear time without nested regex quantifiers."""
+    parts: list[str] = []
+    start = 0
+    in_quotes = False
+    for idx, ch in enumerate(inner):
+        if ch == '"':
+            in_quotes = not in_quotes
+        elif ch == "," and not in_quotes:
+            parts.append(inner[start:idx].strip())
+            start = idx + 1
+    if in_quotes:
+        return None
+    parts.append(inner[start:].strip())
+    return parts
+
+
+def _validate_loki_selector(raw: str | None) -> str | None:
+    if raw is None or raw == "":
+        return DEFAULT_LOKI_SELECTOR
+    if len(raw) > 128 or not (raw.startswith("{") and raw.endswith("}")):
+        return None
+    matchers = _split_loki_matchers(raw[1:-1])
+    if not matchers or any(not _LOKI_MATCHER_RE.fullmatch(matcher) for matcher in matchers):
+        return None
+    return raw
+
+
+@dataclass
+class _BucketSummary:
+    """O(1)-mergeable summary of a shared head or span event bucket (avoids per-task timeline expansion)."""
+
+    first_idx: int
+    last_idx: int
+    any_in_window: bool
+    any_private: bool
+    count: int = 0
+    review_count: int = 0
+    stage_last: dict[str, int] = field(default_factory=dict)
+
+    def add(self, idx: int, *, stage: str, in_window: bool, is_private: bool, is_review: bool) -> None:
+        if idx < self.first_idx:
+            self.first_idx = idx
+        if idx > self.last_idx:
+            self.last_idx = idx
+        if in_window:
+            self.any_in_window = True
+        if is_private:
+            self.any_private = True
+        self.count += 1
+        if is_review:
+            self.review_count += 1
+        prev = self.stage_last.get(stage)
+        if prev is None or idx > prev:
+            self.stage_last[stage] = idx
+
+
+    def merge(self, other: _BucketSummary) -> None:
+        if other.first_idx < self.first_idx:
+            self.first_idx = other.first_idx
+        if other.last_idx > self.last_idx:
+            self.last_idx = other.last_idx
+        if other.any_in_window:
+            self.any_in_window = True
+        if other.any_private:
+            self.any_private = True
+        for stg, sidx in other.stage_last.items():
+            prev = self.stage_last.get(stg)
+            if prev is None or sidx > prev:
+                self.stage_last[stg] = sidx
+
+
+def _add_to_bucket(
+    buckets: dict[Any, _BucketSummary],
+    key: Any,
+    idx: int,
+    *,
+    stage: str,
+    in_window: bool,
+    is_private: bool,
+    is_review: bool,
+) -> None:
+    bucket = buckets.get(key)
+    if bucket is None:
+        buckets[key] = _BucketSummary(
+            first_idx=idx,
+            last_idx=idx,
+            any_in_window=in_window,
+            any_private=is_private,
+            count=1,
+            review_count=1 if is_review else 0,
+            stage_last={stage: idx},
+        )
+    else:
+        bucket.add(idx, stage=stage, in_window=in_window, is_private=is_private, is_review=is_review)
+
+
+def observability_links_config(caller: telemetry_query.Caller) -> dict[str, Any]:
+    """Host-configured Grafana and Loki link settings, surfaced only to trusted local callers."""
+    if caller is not telemetry_query.TRUSTED_CALLER:
+        return {
+            "grafana_state": "trusted_caller_required",
+            "grafana_url": None,
+            "dashboards": {"telemetry": None, "model_stats": None},
+            "loki": {"datasource_uid": None, "selector": DEFAULT_LOKI_SELECTOR},
+        }
+    grafana_state, grafana_url = _validate_grafana_url(os.environ.get(GRAFANA_URL_ENV))
+    return {
+        "grafana_state": grafana_state,
+        "grafana_url": grafana_url,
+        "dashboards": {
+            "telemetry": _validate_grafana_uid(os.environ.get(GRAFANA_TELEMETRY_DASHBOARD_ENV), DEFAULT_TELEMETRY_DASHBOARD),
+            "model_stats": _validate_grafana_uid(os.environ.get(GRAFANA_MODEL_STATS_DASHBOARD_ENV), DEFAULT_MODEL_STATS_DASHBOARD),
+        },
+        "loki": {
+            "datasource_uid": _validate_grafana_uid(os.environ.get(GRAFANA_LOKI_DATASOURCE_ENV), DEFAULT_LOKI_DATASOURCE),
+            "selector": _validate_loki_selector(os.environ.get(GRAFANA_LOKI_SELECTOR_ENV)),
+        },
+    }
+
+
+def _tasks_summary(
+    read: telemetry_query._Read,
+    *,
+    since: str | None = None,
+    hours: int | None = None,
+    settings: telemetry_query.QuerySettings = telemetry_query.DEFAULT_SETTINGS,
+) -> dict[str, Any]:
+    """Caller-scoped list of tasks active in a window, using O(1)-mergeable bucket summaries matching ``trace``."""
+    window = telemetry_query._window(since, hours, settings)
+    all_events = read.events
+    since_dt, until_dt = window
+
+    # Precompute per-event scalars and O(1)-mergeable head/span buckets once (O(N), zero per-task _entry builds).
+    stages_arr: list[str] = []
+    outcomes_arr: list[str] = []
+    in_window_mask: list[bool] = []
+    private_mask: list[bool] = []
+    ts_floats: list[float] = []
+
+    own_indices: dict[str, list[int]] = defaultdict(list)
+    reviews_by_head: dict[tuple[str | None, int, str], _BucketSummary] = {}
+    ci_by_head: dict[tuple[str | None, int, str], _BucketSummary] = {}
+    mg_by_head: dict[tuple[str | None, int, str], _BucketSummary] = {}
+    reviews_by_parent_span: dict[tuple[str, str], list[int]] = defaultdict(list)
+    ci_by_span: dict[tuple[str, str], list[int]] = defaultdict(list)
+    by_span_link: dict[tuple[str, str], list[int]] = defaultdict(list)
+
+    for idx, event in enumerate(all_events):
+        ts = telemetry_query._parse_ts(event["ts"])
+        in_win = since_dt <= ts <= until_dt
+        is_priv = event["visibility"] == telemetry_emit.PRIVATE
+        stage = telemetry_query._stage(event)
+        outcome = telemetry_query._outcome(event)
+        stages_arr.append(stage)
+        outcomes_arr.append(outcome)
+        in_window_mask.append(in_win)
+        private_mask.append(is_priv)
+        ts_floats.append(ts.timestamp())
+
+        tid = event.get("task_id")
+        if isinstance(tid, str):
+            own_indices[tid].append(idx)
+        ptid = event.get("parent_task_id")
+        if isinstance(ptid, str) and ptid != tid:
+            own_indices[ptid].append(idx)
+        for link in event.get("span_links") or ():
+            ltid, lsid = link.get("trace_id"), link.get("span_id")
+            if isinstance(ltid, str) and isinstance(lsid, str):
+                by_span_link[(ltid, lsid)].append(idx)
+        kind = event["event_type"]
+        if kind == telemetry_emit.REVIEW_EVENT:
+            trace_id, parent_span = event.get("trace_id"), event.get("parent_span_id")
+            if isinstance(trace_id, str) and isinstance(parent_span, str):
+                reviews_by_parent_span[(trace_id, parent_span)].append(idx)
+            _add_to_bucket(
+                reviews_by_head,
+                (event.get("repo"), event["pr"], event["reviewed_sha"]),
+                idx,
+                stage=stage,
+                in_window=in_win,
+                is_private=is_priv,
+                is_review=True,
+            )
+        elif kind == telemetry_emit.CI_EVENT:
+            trace_id, span_id = event.get("trace_id"), event.get("span_id")
+            if isinstance(trace_id, str) and isinstance(span_id, str):
+                ci_by_span[(trace_id, span_id)].append(idx)
+            _add_to_bucket(
+                ci_by_head,
+                (event.get("repo"), event["pr"], event["pr_head_sha"]),
+                idx,
+                stage=stage,
+                in_window=in_win,
+                is_private=is_priv,
+                is_review=False,
+            )
+        elif kind == telemetry_emit.MERGE_GROUP_EVENT:
+            for item in event.get("receipts") or ():
+                _add_to_bucket(
+                    mg_by_head,
+                    (event.get("repo"), item["pr"], item["head_sha"]),
+                    idx,
+                    stage=stage,
+                    in_window=in_win,
+                    is_private=is_priv,
+                    is_review=False,
+                )
+
+    candidates: list[tuple[float, str, dict[str, Any]]] = []
+    for tid, own in own_indices.items():
+        spans: set[tuple[str, str]] = set()
+        heads: set[tuple[str | None, int, str]] = set()
+        acc = _BucketSummary(
+            first_idx=own[0],
+            last_idx=own[0],
+            any_in_window=False,
+            any_private=False,
+        )
+        own_set = set(own)
+        own_reviews_in_heads = 0
+
+        for idx in own:
+            event = all_events[idx]
+            acc.add(
+                idx,
+                stage=stages_arr[idx],
+                in_window=in_window_mask[idx],
+                is_private=private_mask[idx],
+                is_review=event["event_type"] == telemetry_emit.REVIEW_EVENT,
+            )
+            if (
+                event["event_type"] == telemetry_emit.SETTLEMENT_EVENT
+                and event.get("task_id") == tid
+                and isinstance(event.get("trace_id"), str)
+                and isinstance(event.get("span_id"), str)
+            ):
+                spans.add((event["trace_id"], event["span_id"]))
+            if event.get("pr"):
+                for field_name in ("pinned_head", "reviewed_sha"):
+                    if event.get(field_name):
+                        heads.add((event.get("repo"), event["pr"], event[field_name]))
+
+        review_rounds = 0
+        event_count = len(own)
+        for idx in own:
+            event = all_events[idx]
+            if (
+                event["event_type"] == telemetry_emit.REVIEW_EVENT
+                and (event.get("repo"), event["pr"], event["reviewed_sha"]) in heads
+            ):
+                own_reviews_in_heads += 1
+
+        for head in heads:
+            rb = reviews_by_head.get(head)
+            if rb is not None:
+                acc.merge(rb)
+                review_rounds += rb.review_count
+                event_count += rb.count
+            cb = ci_by_head.get(head)
+            if cb is not None:
+                acc.merge(cb)
+                event_count += cb.count
+            mb = mg_by_head.get(head)
+            if mb is not None:
+                acc.merge(mb)
+                event_count += mb.count
+        event_count -= own_reviews_in_heads
+
+        # Spans belong to one task only, so inspecting span lists stays O(N) globally.
+        extra_span_indices: set[int] = set()
+        for span in spans:
+            for idx in by_span_link.get(span, ()):
+                extra_span_indices.add(idx)
+            for idx in reviews_by_parent_span.get(span, ()):
+                extra_span_indices.add(idx)
+            for idx in ci_by_span.get(span, ()):
+                extra_span_indices.add(idx)
+        for idx in extra_span_indices:
+            if idx in own_set:
+                continue
+            ev = all_events[idx]
+            kind = ev["event_type"]
+            if kind == telemetry_emit.REVIEW_EVENT and (ev.get("repo"), ev["pr"], ev["reviewed_sha"]) in heads:
+                continue
+            if kind == telemetry_emit.CI_EVENT and (ev.get("repo"), ev["pr"], ev["pr_head_sha"]) in heads:
+                continue
+            if kind == telemetry_emit.MERGE_GROUP_EVENT and any(
+                (ev.get("repo"), item["pr"], item["head_sha"]) in heads for item in ev.get("receipts") or ()
+            ):
+                continue
+            acc.add(
+                idx,
+                stage=stages_arr[idx],
+                in_window=in_window_mask[idx],
+                is_private=private_mask[idx],
+                is_review=kind == telemetry_emit.REVIEW_EVENT,
+            )
+            event_count += 1
+            if kind == telemetry_emit.REVIEW_EVENT:
+                review_rounds += 1
+
+        if not acc.any_in_window:
+            continue
+
+        stages = {stg: outcomes_arr[acc.stage_last[stg]] for stg in telemetry_query._PIPELINE if stg in acc.stage_last}
+        failed = next((stg for stg in telemetry_query._PIPELINE if stages.get(stg) == "failed"), None)
+        unknown = [stg for stg in telemetry_query._PIPELINE if stages.get(stg) == "unknown"]
+
+        own_events = [all_events[idx] for idx in own]
+        own_settlements = [
+            ev for ev in own_events if ev["event_type"] == telemetry_emit.SETTLEMENT_EVENT and ev.get("task_id") == tid
+        ]
+        own_owned = [ev for ev in own_events if ev.get("task_id") == tid]
+        latest_settlement = own_settlements[-1] if own_settlements else None
+        repo = next((ev["repo"] for ev in reversed(own_events) if ev.get("repo")), None)
+        pr = next((ev["pr"] for ev in reversed(own_events) if ev.get("pr") is not None), None)
+        # Bind trace_id strictly to events owned by this task (never joined reviews/CI of another task).
+        trace_id = next(
+            (ev["trace_id"] for ev in reversed(own_settlements) if ev.get("trace_id")),
+            next((ev["trace_id"] for ev in reversed(own_owned) if ev.get("trace_id")), None),
+        )
+        candidates.append((
+            -ts_floats[acc.last_idx],
+            tid,
+            {
+                "task_id": tid,
+                "first_ts": all_events[acc.first_idx]["ts"],
+                "last_ts": all_events[acc.last_idx]["ts"],
+                "visibility": "private" if acc.any_private else "public",
+                "repo": repo,
+                "pr": pr,
+                "agent": latest_settlement.get("agent") if latest_settlement else None,
+                "model": latest_settlement.get("model") if latest_settlement else None,
+                "status": latest_settlement.get("status") if latest_settlement else None,
+                "never_started_reason": latest_settlement.get("never_started_reason") if latest_settlement else None,
+                "stages": stages,
+                "failed_stage": failed,
+                "unknown_stages": unknown,
+                "review_rounds": review_rounds,
+                "event_count": event_count,
+                "trace_id": trace_id,
+            },
+        ))
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    rows = [item[2] for item in candidates[: settings.max_items]]
+    result = {
+        "tasks": rows,
+        "total_tasks": len(candidates),
+        "tasks_truncated": len(candidates) > settings.max_items,
+        "observability": observability_links_config(read.caller),
+    }
+    considered = sum(1 for flag in in_window_mask if flag)
+    return read.envelope("tasks", result, window=window, considered=considered)
+
+
+@router.get("/v1/tasks")
+def telemetry_v1_tasks(request: Request, hours: int | None = Query(None), since: str | None = Query(None),
+                       ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """Caller-scoped tasks active in a window plus host-configured Grafana/Loki link settings."""
+    return _answer(request, ctx, lambda read: _tasks_summary(read, since=since, hours=hours))

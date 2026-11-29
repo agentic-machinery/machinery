@@ -405,6 +405,15 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
         "routing.html": {"/api/runtime/routing"},
         "model-stats.html": {"/api/fleet/model-stats", "/api/fleet/model-stats/planning", "/api/state/routing-budget"},
         "journal.html": {"/api/journal"},
+        "telemetry.html": {
+            "/api/telemetry/v1/tasks",
+            "/api/telemetry/v1/trace",
+            "/api/telemetry/v1/errors",
+            "/api/telemetry/v1/triggers",
+            "/api/telemetry/v1/tests",
+            "/api/telemetry/v1/deploy-check",
+            "/api/telemetry/v1/capacity",
+        },
     }
     assert set(expected_apis) == set(html_files)
     for filename, allowed in expected_apis.items():
