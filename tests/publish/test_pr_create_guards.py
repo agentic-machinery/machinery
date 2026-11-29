@@ -246,8 +246,8 @@ def test_pr_create_refuses_duplicate_pr_by_linked_issue_without_supersedes_and_r
     ]
     runner, sent = _make_runner(issues=issues, open_prs=open_prs, closed_prs=closed_prs)
 
-    # 1. Duplicate against open PR #10 (even older than 14 days) and recent closed-unmerged PR #11 both refuse and list the PR.
-    for body, expected_pr in (("Fixes #100\n", "#10"), ("Closes #101\n", "#11")):
+    # 1. Duplicate against open PR #10 (via closing or Refs keyword) and recent closed-unmerged PR #11 refuse and list the PR.
+    for body, expected_pr in (("Fixes #100\n", "#10"), ("Refs #100\n", "#10"), ("Closes #101\n", "#11")):
         sent.clear()
         with pytest.raises(gate.PublishBlocked, match=rf"PR_DUPLICATE_REFUSED.*{expected_pr}"):
             pub.publish(

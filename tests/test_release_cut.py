@@ -1541,6 +1541,10 @@ def test_release_prs_pass_configured_milestones_and_dry_run_reports_them(
     assert 13464 in publish_github._pr_supersedes_numbers(adopt_body, cut.product_repo)
     reason = publish_github._pr_replacement_reason(adopt_body)
     assert reason is not None and len(reason) >= 20
+    # An OPEN conflicting release PR must fail closed instead of auto-superseding.
+    cut.release_duplicate_conflicts = lambda _repo, title, _body: [(13465, "open", title, ["same title"])]
+    with pytest.raises(CutError, match=r"PR_DUPLICATE_REFUSED.*#13465"):
+        cut._with_release_supersedes(cut.product_repo, "chore(deps): adopt lu-machinery 0.1.22", "Body\n")
 
     # Dry-run milestone and tracking-issue verification reports resolved values and fails closed on invalid ones.
     def fake_resolve(repo: str, milestone: str, **_kwargs):

@@ -2273,9 +2273,10 @@ def _find_duplicate_pr_conflicts(
             "within the 14-day duplicate window; nothing was created."
         )
 
-    # Only closing links (Closes/Fixes/Resolves) claim exclusive issue ownership for duplicate detection;
-    # non-closing Refs links record shared tracking/epic context and must not block distinct PRs.
-    new_issues = {(repo_name.lower(), num) for repo_name, num, is_closing in _pr_issue_links(body, gh_repo) if is_closing}
+    # A candidate PR claims exclusive ownership of an issue when it uses a closing keyword
+    # (Closes/Fixes/Resolves); a new PR conflicts if it links that claimed issue via any keyword
+    # (closing or Refs), while shared Refs-to-Refs tracking/epic links never cross-block.
+    new_issues = {(repo_name.lower(), num) for repo_name, num, _ in _pr_issue_links(body, gh_repo)}
     norm_title = _normalize_pr_title(title)
     conflicts: list[tuple[int, str, str, list[str]]] = []
     for num in sorted(candidates):

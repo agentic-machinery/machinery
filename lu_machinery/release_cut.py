@@ -902,16 +902,23 @@ class Cut:
             raise CutError(str(exc)) from None
 
     def _with_release_supersedes(self, repo: str, title: str, body_text: str) -> str:
-        """Append Supersedes/Replacement reason when an earlier release PR conflicts on title or issue."""
+        """Append Supersedes/Replacement reason for closed-unmerged conflicts; refuse open conflicts."""
         conflicts = self.release_duplicate_conflicts(repo, title, body_text)
         if not conflicts:
             return body_text
+        open_conflicts = [num for num, state, _title, _reasons in conflicts if state == "open"]
+        if open_conflicts:
+            open_nums = ", ".join(f"#{num}" for num in open_conflicts)
+            raise CutError(
+                f"PR_DUPLICATE_REFUSED: open release PR(s) {open_nums} in {repo} already conflict with "
+                f"{title!r}; continue or close them before re-cutting."
+            )
         nums = ", ".join(f"#{num}" for num, _state, _title, _reasons in conflicts)
         return (
             body_text
             + f"\nSupersedes {nums}\n"
             + f"Replacement reason: Release cut for lu-machinery {self.version} "
-            + f"re-opened after earlier release PR ({nums}) was open or closed unmerged.\n"
+            + f"re-opened after earlier release PR ({nums}) was closed unmerged.\n"
         )
 
     def report_release_milestones(self, *, include_adopt: bool = True) -> None:
