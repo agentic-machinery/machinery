@@ -18,6 +18,8 @@ TIMEOUT_OPTIONS = (
 
 @pytest.fixture
 def recorded_connect(monkeypatch):
+    monkeypatch.delenv("PGOPTIONS", raising=False)
+    monkeypatch.delenv("PGSERVICE", raising=False)
     calls = []
     connection = object()
 
@@ -27,6 +29,27 @@ def recorded_connect(monkeypatch):
 
     monkeypatch.setattr(psycopg, "connect", record)
     return calls, connection
+
+
+def test_connect_refuses_shadowed_libpq_startup_options(monkeypatch, recorded_connect, capsys):
+    calls, connection = recorded_connect
+    for dsn, env in (
+        ("dbname=sentinel_db", {"PGOPTIONS": "-c role=sentinel_role"}),
+        ("dbname=sentinel_db", {"PGSERVICE": "sentinel_service"}),
+        ("postgresql:///sentinel_db?service=sentinel_service", {}),
+    ):
+        with monkeypatch.context() as inputs:
+            inputs.setenv("LU_DRIVER_STATE_DSN", dsn)
+            for key, value in env.items():
+                inputs.setenv(key, value)
+            assert ds.main(["list"]) == 2
+            assert "DRIVER_STATE_AMBIENT_OPTIONS_REFUSED" in capsys.readouterr().err
+            assert calls == []
+
+    monkeypatch.setenv("PGOPTIONS", "-c role=sentinel_role")
+    monkeypatch.setenv("LU_DRIVER_STATE_DSN", make_conninfo(service="sentinel_service", options=""))
+    assert ds.connect() is connection
+    assert calls[0][1]["options"] == TIMEOUT_OPTIONS
 
 
 @pytest.mark.parametrize("uri", [False, True], ids=["keyword", "uri"])

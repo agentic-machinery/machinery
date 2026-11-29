@@ -133,6 +133,20 @@ def test_public_help_and_explicit_tasks_dir(monkeypatch, tmp_path, capsys):
         assert exited.value.code == 2
 
 
+def test_empty_tasks_dir_cannot_select_current_directory(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(tracker, "connect", lambda: pytest.fail("empty task directory reached the database"))
+    monkeypatch.setenv("LU_TASKS_DIR", "")
+    assert tracker.main(["check"]) == 2
+    assert "DRIVER_STATE_TASKS_DIR_UNSET" in capsys.readouterr().err
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    with pytest.raises(SystemExit) as exited:
+        tracker.main(["check", "--tasks-dir", ""])
+    assert exited.value.code == 2
+    assert "DRIVER_STATE_TASKS_DIR_UNSET" in capsys.readouterr().err
+    assert tracker.parser().parse_args(["check", "--tasks-dir", "."]).tasks_dir == Path(".")
+
+
 def test_timestamp_rejects_ambiguous_dates_and_missing_timezone():
     """Catch guessing an instant from an incomplete date."""
     assert tracker.timestamp("2026-10-21T22:00Z").tzinfo == UTC

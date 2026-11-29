@@ -141,7 +141,8 @@ def connect() -> psycopg.Connection[DictRow]:
     from psycopg.rows import dict_row
 
     try:
-        options = cast(str, conninfo_to_dict(dsn).get("options", ""))
+        parameters = conninfo_to_dict(dsn)
+        options = cast(str, parameters.get("options", ""))
         # Match PostgreSQL's pg_split_opts, not shell quote/comment semantics.
         lexer = shlex.shlex(options, posix=True)
         lexer.whitespace = " \t\n\r\v\f"
@@ -162,6 +163,10 @@ def connect() -> psycopg.Connection[DictRow]:
     except psycopg.ProgrammingError, ValueError, StopIteration:
         # Both libpq and tokenization errors can include private input.
         raise ValueError("invalid driver-state connection options") from None
+    # Explicit options already override service and environment defaults in libpq.
+    service = parameters.get("service", os.environ.get("PGSERVICE"))
+    if "options" not in parameters and (service or os.environ.get("PGOPTIONS")):
+        raise ValueError("DRIVER_STATE_AMBIENT_OPTIONS_REFUSED: set options explicitly in LU_DRIVER_STATE_DSN")
     safety_options = (
         "-c statement_timeout=10000 -c lock_timeout=5000 "
         "-c transaction_timeout=10000 -c idle_in_transaction_session_timeout=10000 -c timezone=UTC"
@@ -752,6 +757,12 @@ def list_journal(conn: psycopg.Connection[DictRow], args: argparse.Namespace) ->
     return {"schema": "journal.v1", **counts, "entries": entries}
 
 
+def _tasks_dir(value: str) -> Path:
+    if not value:
+        raise argparse.ArgumentTypeError("DRIVER_STATE_TASKS_DIR_UNSET: pass a nonempty --tasks-dir")
+    return Path(value)
+
+
 def parser() -> argparse.ArgumentParser:
     examples = {
         "add": "add --lane infra --kind goal --owner infra --statement 'Track work' "
@@ -782,7 +793,8 @@ def parser() -> argparse.ArgumentParser:
             f"Example:\n  .venv/bin/python -m lu_machinery.control_plane.driver_tracker {example}\n\n"
             "Outputs: results on stdout, errors on stderr. Write verbs update driver_state in one transaction.\n"
             "Exit codes: 0 success; 2 invalid/refused/DB unavailable; 3 check flags present.\n"
-            "Related: set LU_DRIVER_STATE_DSN for the tracker database and LU_TASKS_DIR for check."
+            "Related: set LU_DRIVER_STATE_DSN for the tracker database and LU_TASKS_DIR for check.\n"
+            "With PGOPTIONS or a libpq service, set options explicitly in LU_DRIVER_STATE_DSN."
         )
 
     p = argparse.ArgumentParser(
@@ -855,7 +867,7 @@ def parser() -> argparse.ArgumentParser:
         if name == "check":
             sub.add_argument(
                 "--tasks-dir",
-                type=Path,
+                type=_tasks_dir,
                 default=os.environ.get("LU_TASKS_DIR") or None,
                 help="Task record directory; defaults to LU_TASKS_DIR",
             )
