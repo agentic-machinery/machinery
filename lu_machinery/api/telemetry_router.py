@@ -715,7 +715,7 @@ def _tasks_summary(
                 is_review=False,
             )
         elif kind == telemetry_emit.MERGE_GROUP_EVENT:
-            receipts = event.get("receipts") or ()
+            receipts: list[dict[str, Any]] = event.get("receipts") or []
             for item in receipts:
                 head = (event.get("repo"), item["pr"], item["head_sha"])
                 if len(receipts) > 1:
@@ -809,7 +809,7 @@ def _tasks_summary(
             if kind == telemetry_emit.CI_EVENT and (ev.get("repo"), ev["pr"], ev["pr_head_sha"]) in heads:
                 continue
             if kind == telemetry_emit.MERGE_GROUP_EVENT:
-                receipts = ev.get("receipts") or ()
+                receipts = ev.get("receipts") or []
                 if len(receipts) == 1 and (ev.get("repo"), receipts[0]["pr"], receipts[0]["head_sha"]) in heads:
                     continue
             acc.add(
