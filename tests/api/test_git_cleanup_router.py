@@ -976,3 +976,113 @@ def test_pull_requests_read_each_project_at_its_active_slug(monkeypatch, tmp_pat
     assert timed_out["reason"] == "github_timeout"
     assert [row["reason"] for row in timed_out["repositories"]] == [
         "github_timeout", "github_timeout", "repository_resolution_failed"]
+
+
+def test_pull_requests_periodic_refresher_renews_cache_before_freshness_bound(monkeypatch, tmp_path: Path) -> None:
+    """Defect class: /api/git/pull-requests relies on startup-only warmup so an idle cache exceeds its 210s freshness bound before the next visit."""
+    import asyncio
+
+    import pytest
+
+    from lu_machinery.api import main as api_main
+
+    state_helpers.cache_invalidate()
+    ctx = fixture_context(tmp_path)
+    key = git_hygiene_router._pull_requests_cache_key(ctx)
+    now = [1000.0]
+    monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: now[0])
+    # Simulate startup warmup stored at t=1002s (age 0 at t=1002s).
+    now[0] = 1002.0
+    state_helpers.cache_set(key, {"status": "ok", "repositories": []})
+
+    sleeps: list[float] = []
+    warmed: list[float] = []
+
+    class _StopLoop(BaseException):
+        pass
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+        if len(sleeps) >= 3:
+            raise _StopLoop
+
+    def fake_warm(_ctx) -> None:
+        warmed.append(now[0])
+        state_helpers.cache_set(key, {"status": "ok", "repositories": []})
+
+    real_sleep = asyncio.sleep
+    real_warm = git_hygiene_router.warm_pull_requests
+    monkeypatch.setattr(git_hygiene_router.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(git_hygiene_router, "warm_pull_requests", fake_warm)
+
+    # First check at t=1010s (stored age 8s < 120s): sleeps remaining 112s, then triggers refresh at age 120s.
+    now[0] = 1010.0
+    with pytest.raises(_StopLoop):
+        asyncio.run(git_hygiene_router.refresh_pull_requests_periodically(ctx))
+    monkeypatch.setattr(git_hygiene_router.asyncio, "sleep", real_sleep)
+
+    assert sleeps[0] == pytest.approx(git_hygiene_router.PULL_REQUESTS_TTL_S - 8.0)
+    assert sleeps[1] == pytest.approx(git_hygiene_router.PULL_REQUESTS_TTL_S)
+    assert len(warmed) >= 1
+    assert warmed[0] - 1002.0 == pytest.approx(git_hygiene_router.PULL_REQUESTS_TTL_S)
+    assert git_hygiene_router.PULL_REQUESTS_TTL_S < git_hygiene_router.PULL_REQUESTS_FRESHNESS_BOUND_S
+
+    # Verify warm_pull_requests skips redundant refresh while cache is fresh and runs when expired.
+    scheduled: list[bool] = []
+
+    def capture_schedule(_key, _ttl, _compute, *, should_refresh=None):
+        scheduled.append(True if should_refresh is None else bool(should_refresh()))
+
+    monkeypatch.setattr(git_hygiene_router, "schedule_cache_refresh", capture_schedule)
+    monkeypatch.setattr(git_hygiene_router, "warm_pull_requests", real_warm)
+    state_helpers.cache_set(key, {"status": "ok", "repositories": []})
+    git_hygiene_router.warm_pull_requests(ctx)
+    now[0] += git_hygiene_router.PULL_REQUESTS_TTL_S
+    git_hygiene_router.warm_pull_requests(ctx)
+    assert scheduled == [False, True]
+
+    # Verify Monitor lifespan starts and cancels the periodic PR refresher.
+    started = asyncio.Event()
+    cancelled = False
+
+    async def fake_periodic(_ctx) -> None:
+        nonlocal cancelled
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    async def _idle(*_args, **_kwargs) -> None:
+        return None
+
+    monkeypatch.setattr(api_main, "assert_component_supported", lambda *_a, **_k: None)
+    monkeypatch.setattr(api_main, "preload_all", lambda *_a, **_k: None)
+    monkeypatch.setattr(api_main, "install_signal_logging", lambda: None)
+    monkeypatch.setattr(api_main, "warm_panel_metrics", lambda _ctx: None)
+    monkeypatch.setattr(api_main, "warm_pull_requests", lambda _ctx: None)
+    monkeypatch.setattr(api_main, "seed_manifest_inventory", lambda *_a, **_k: None)
+    monkeypatch.setattr(api_main.isa, "schedule_refresh", lambda **_k: None)
+    monkeypatch.setattr(api_main, "warm_projection_cache", lambda **_k: None)
+    monkeypatch.setattr(api_main, "schedule_state_scan_warmup", lambda *_a, **_k: None)
+    monkeypatch.setattr(api_main, "refresh_projection_cache_periodically", _idle)
+    monkeypatch.setattr(api_main, "refresh_panel_metrics_periodically", _idle)
+    monkeypatch.setattr(api_main, "refresh_pull_requests_periodically", fake_periodic)
+    monkeypatch.setattr(api_main, "refresh_orient_periodically", _idle)
+    monkeypatch.setattr(api_main, "start_periodic_refresh", lambda: None)
+    monkeypatch.setattr(api_main, "stop_periodic_refresh", lambda: None)
+    monkeypatch.setattr(api_main, "drain_context_background_work", _idle)
+
+    async def exercise_lifespan() -> None:
+        app = FastAPI()
+        app.state.ctx = ctx
+        app.state.product = SimpleNamespace(preload=(), preload_optional=(), warmup=())
+        async with api_main._lifespan(app):
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+
+    asyncio.run(exercise_lifespan())
+    assert started.is_set()
+    assert cancelled is True
+    state_helpers.cache_invalidate()

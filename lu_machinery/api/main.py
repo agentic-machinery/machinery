@@ -76,8 +76,8 @@ from .epics_router import router as epics_router
 from .epics_router import seed_manifest_inventory
 from .fleet_router import router as fleet_router
 from .fleet_workers_router import router as fleet_workers_router
+from .git_hygiene_router import refresh_pull_requests_periodically, warm_pull_requests
 from .git_hygiene_router import router as git_hygiene_router
-from .git_hygiene_router import warm_pull_requests
 from .issues_router import router as issues_router
 from .journal_router import router as journal_router
 from .knowledge_router import router as knowledge_router
@@ -144,6 +144,7 @@ async def _lifespan(_app: FastAPI):
     product: ProductContribution = _app.state.product
     projection_refresh_task = None
     panel_refresh_task = None
+    pull_requests_refresh_task = None
     orient_refresh_task = None
     try:
         # Reuse assert_component_supported; do not add a second allow-list.
@@ -176,6 +177,9 @@ async def _lifespan(_app: FastAPI):
             refresh_projection_cache_periodically(ctx), name="work-projection-refresh"
         )
         panel_refresh_task = asyncio.create_task(refresh_panel_metrics_periodically(ctx), name="comms-metrics-refresh")
+        pull_requests_refresh_task = asyncio.create_task(
+            refresh_pull_requests_periodically(ctx), name="pull-requests-refresh"
+        )
         orient_refresh_task = asyncio.create_task(refresh_orient_periodically(ctx, product), name="orient-refresh")
         start_periodic_refresh()
         yield
@@ -184,6 +188,10 @@ async def _lifespan(_app: FastAPI):
             orient_refresh_task.cancel()
             with suppress(asyncio.CancelledError):
                 await orient_refresh_task
+        if pull_requests_refresh_task is not None:
+            pull_requests_refresh_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await pull_requests_refresh_task
         if panel_refresh_task is not None:
             panel_refresh_task.cancel()
             with suppress(asyncio.CancelledError):

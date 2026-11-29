@@ -343,7 +343,7 @@ let failSubscriptions = true;
 globalThis.fetch = async (url) => {
   const refused = failSubscriptions && String(url).includes('/api/runtime/subscriptions');
   if (String(url) === '/api/health') throw new Error('the header must not request /api/health');
-  const body = '{}';
+  const body = JSON.stringify({status: 'ok', alerts: [], heartbeat: true, providers: [], tasks: [], repositories: []});
   return {ok: !refused, status: refused ? 503 : 200, text: async () => body, headers: {get: name => ({'X-Snapshot-Age-S': '2', 'X-Snapshot-Stale-After-S': '60', 'X-Snapshot-State': 'fresh'}[name] ?? null)}};
 };
 """
@@ -358,12 +358,12 @@ globalThis.fetch = async (url) => {
   const retry = document.getElementById('refresh-retry');
   assert.match(status.textContent, /^Couldn't refresh, last attempt \d{2}:\d{2}:\d{2} UTC$/);
   assert.equal(retry.hidden, false);
-  assert.doesNotMatch(status.textContent, /Updated/);
+  assert.doesNotMatch(status.textContent, /As of|Updated/);
   assert.match(document.getElementById('usage-content').innerHTML, /couldn't load/i);
   assert.doesNotMatch(document.getElementById('alerts-content').innerHTML, /couldn't load/i);
   failSubscriptions = false;
   await runner.refreshAll();
-  assert.match(status.textContent, /^Updated \d{2}:\d{2}:\d{2} UTC \u00b7 every 30 s$/);
+  assert.match(status.textContent, /^As of \d{2}:\d{2}:\d{2} UTC \(< 1 min old\)$/);
   assert.equal(retry.hidden, true);
   assert.doesNotMatch(status.textContent, /Couldn't refresh/);
   assert.doesNotMatch(document.getElementById('usage-content').innerHTML, /couldn't load/i);
@@ -465,14 +465,22 @@ globalThis.fetch = async (url) => {
 (async () => {
   await overviewRunner.refreshAll();
   const status = document.getElementById('last-refresh');
-  assert.match(status.textContent, /^Updated \d{2}:\d{2}:\d{2} UTC \u00b7 every 30 s$/);
+  assert.match(status.textContent, /^As of \d{2}:\d{2}:\d{2} UTC \(< 1 min old\)$/);
   assert.equal(document.getElementById('refresh-retry').hidden, true);
   assert.doesNotMatch(status.textContent, /Couldn't refresh/);
   await fleetRunner.refreshAll();
   assert.match(status.textContent, /^Updated \d{2}:\d{2}:\d{2} UTC \u00b7 every 30 s$/);
   assert.equal(document.getElementById('refresh-retry').hidden, true);
   assert.doesNotMatch(status.textContent, /Couldn't refresh/);
-  for (const id of ['working', 'workers', 'recent', 'prs']) {
+  for (const id of ['working', 'prs']) {
+    const html = document.getElementById(id + '-content').innerHTML;
+    assert.match(html, /isn't available in this view/);
+    assert.doesNotMatch(html, /Retry|couldn't load|class="error"/);
+    const age = document.getElementById(id + '-age');
+    assert.equal(age.textContent, 'Unavailable');
+    assert.equal(age.className, 'age');
+  }
+  for (const id of ['workers', 'recent']) {
     const html = document.getElementById(id + '-content').innerHTML;
     assert.match(html, /isn't available in this view/);
     assert.doesNotMatch(html, /Retry|couldn't load|class="error"/);
@@ -481,7 +489,7 @@ globalThis.fetch = async (url) => {
     assert.equal(age.className, 'age');
   }
   assert.doesNotMatch(document.getElementById('alerts-content').innerHTML, /isn't available|couldn't load/);
-  assert.match(document.getElementById('alerts-age').textContent, /Fetched at \d{2}:\d{2}:\d{2} UTC \u00b7 fresh \u00b7 source age \d+s \u00b7 bound 60s/);
+  assert.equal(document.getElementById('alerts-age').textContent, '');
 })().catch(error => {console.error(error); process.exitCode = 1;});
 """
     )
@@ -886,3 +894,132 @@ def test_swr_route_cached_hit_ignores_saturated_default_executor(tmp_path):
             executor.shutdown(wait=True)
 
     asyncio.run(exercise())
+
+
+def test_overview_shows_one_honest_as_of_time_from_oldest_source_age():
+    """Defect class: Monitor Overview displays browser fetch time or six competing timestamps with implementation jargon instead of one honest 'as of' time."""
+    overview_script = _page_script("index.html")
+    _node(
+        _DOM
+        + r"""
+globalThis.document = document;
+const realDateNow = Date.now;
+const fixedNow = Date.parse('2026-11-29T12:20:00Z');
+Date.now = () => fixedNow;
+const fetches = [];
+let prAge = '125';
+let prState = 'fresh';
+globalThis.fetch = async (url) => {
+  fetches.push(String(url));
+  const map = {
+    '/api/ops/v1/alerts': {age: '0', bound: '60', state: 'fresh', body: {status: 'ok', heartbeat: true, alerts: []}},
+    '/api/runtime/subscriptions': {age: '600', bound: '900', state: 'fresh', body: {stale_after_s: 900, providers: []}},
+    '/api/runtime/logins': {age: '200', bound: '900', state: 'fresh', body: {state: 'ok', accounts: []}},
+    '/api/delegate/active': {age: '5', bound: '60', state: 'fresh', body: {tasks: []}},
+    '/api/git/pull-requests': {age: prAge, bound: '210', state: prState, body: {status: 'ok', repositories: [{name: 'machinery', status: 'ok', open_total: 16, pull_requests: [], default_branch: {ci: 'success'}, live_workers: 1}]}},
+  };
+  const entry = map[String(url)];
+  return {
+    ok: true,
+    status: 200,
+    headers: {get: name => ({'X-Snapshot-Age-S': entry.age, 'X-Snapshot-Stale-After-S': entry.bound, 'X-Snapshot-State': entry.state}[name] ?? null)},
+    text: async () => JSON.stringify(entry.body),
+  };
+};
+"""
+        + _machinery_js_prelude()
+        + overview_script
+        + r"""
+(async () => {
+  try {
+    await runner.refreshAll();
+    // Oldest source is 600s before 12:20:00 UTC -> 12:10:00 UTC (10 min old).
+    assert.equal(document.getElementById('last-refresh').textContent, 'As of 12:10:00 UTC (10 min old)');
+    for (const id of ['alerts-age', 'usage-age', 'working-age', 'projects-age', 'prs-age']) {
+      assert.equal(document.getElementById(id).textContent, '', `${id} must stay quiet when fresh`);
+    }
+    // Projects and Merge queue share one /api/git/pull-requests request per refresh cycle.
+    assert.equal(fetches.filter(url => url === '/api/git/pull-requests').length, 1);
+
+    // When PRs exceed their freshness bound, both header and affected panel headings flag staleness plainly.
+    prAge = '441';
+    prState = 'stale';
+    await runner.refreshAll();
+    assert.equal(document.getElementById('last-refresh').textContent, 'As of 12:10:00 UTC (10 min old, some data stale)');
+    assert.equal(document.getElementById('projects-age').textContent, 'Stale (7 min old)');
+    assert.equal(document.getElementById('prs-age').textContent, 'Stale (7 min old)');
+    assert.doesNotMatch(document.getElementById('prs-age').textContent, /Fetched at|source age|bound/);
+
+    // Failure (503) and all-refused (403) attempt timestamps stay pinned to attemptedAt across 1-second ticks.
+    document.getElementById('theme-toggle').dataset = {};
+    const savedSetInterval = globalThis.setInterval;
+    const intervals = [];
+    globalThis.setInterval = (fn, ms) => { intervals.push({fn, ms}); return intervals.length; };
+    try {
+      let nowTick = Date.parse('2026-11-29T12:00:00Z');
+      Date.now = () => nowTick;
+      const failPanel = [{id: 'alerts', label: 'Alerts', urls: ['/api/ops/v1/alerts'], render: () => 'ok'}];
+      const failRunner = Machinery.createPanelRunner({
+        panels: failPanel,
+        singleAsOf: true,
+        fetchJson: async () => { throw new Error('/api/ops/v1/alerts: HTTP 503'); },
+      });
+      failRunner.start();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(document.getElementById('last-refresh').textContent, "Couldn't refresh, last attempt 12:00:00 UTC");
+      nowTick += 5000;
+      intervals.find(entry => entry.ms === 1000).fn();
+      assert.equal(document.getElementById('last-refresh').textContent, "Couldn't refresh, last attempt 12:00:00 UTC");
+
+      intervals.length = 0;
+      nowTick = Date.parse('2026-11-29T12:05:00Z');
+      const refusedPanel = [{id: 'alerts', label: 'Alerts', urls: ['/api/ops/v1/alerts'], render: () => 'ok'}];
+      const refusedRunner = Machinery.createPanelRunner({
+        panels: refusedPanel,
+        singleAsOf: true,
+        fetchJson: async () => { throw new Error('/api/ops/v1/alerts: HTTP 403'); },
+      });
+      refusedRunner.start();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(document.getElementById('last-refresh').textContent, 'Nothing is available in this view, 12:05:00 UTC');
+      nowTick += 5000;
+      intervals.find(entry => entry.ms === 1000).fn();
+      assert.equal(document.getElementById('last-refresh').textContent, 'Nothing is available in this view, 12:05:00 UTC');
+    } finally {
+      globalThis.setInterval = savedSetInterval;
+    }
+  } finally {
+    Date.now = realDateNow;
+  }
+})().catch(error => {console.error(error); process.exitCode = 1;});
+"""
+    )
+
+
+def test_overview_projects_table_drops_unactionable_pin_column():
+    """Defect class: Overview Projects table renders the unactionable lu-machinery pin column (?, private, self) or 'cached (expired)' status jargon."""
+    overview_script = _page_script("index.html", until="\nconst PANELS = [")
+    _node(
+        _DOM
+        + _machinery_js_prelude()
+        + overview_script
+        + r"""
+const prs = {
+  status: 'ok',
+  repositories: [
+    {name: 'machinery', status: 'ok', open_total: 3, pin: {state: 'self', version: null}, default_branch: {ci: 'success'}, live_workers: 2},
+    {name: 'machinery-infra', status: 'ok', open_total: 8, pin: {state: 'withheld', version: null}, default_branch: {ci: 'success'}, live_workers: 1},
+    {name: 'learn-ukrainian', status: 'ok', open_total: 1, pin: {state: 'unknown', version: null}, default_branch: {ci: 'failure'}, live_workers: 0},
+  ],
+};
+const freshHtml = renderProjects(prs, 'fresh', 120);
+assert.doesNotMatch(freshHtml, /lu-machinery pin/);
+assert.doesNotMatch(freshHtml, />self<|>private<|>\?</);
+assert.match(freshHtml, /<th>Project<\/th><th>Open PRs<\/th><th>Default-branch CI<\/th><th>Live workers<\/th><th>Status<\/th>/);
+assert.match(freshHtml, /<td>machinery<\/td><td[^>]*>3<\/td><td[^>]*>green<\/td><td[^>]*>2<\/td><td[^>]*>ok<\/td>/);
+
+const staleHtml = renderProjects(prs, 'expired', 441);
+assert.doesNotMatch(staleHtml, /cached \(expired\)|cached/);
+assert.match(staleHtml, /stale \(7 min old\)/);
+"""
+    )
