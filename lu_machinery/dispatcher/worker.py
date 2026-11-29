@@ -274,6 +274,8 @@ def _observe(record: dict) -> dict:
                                returncode_reason="spawn_process_missing", error="spawn never produced a supervisor")
                 store.replace(current, path)
             record = current
+        if _finished(record):
+            _release_parent_stream_if_settled(record)
     if (record.get("schema_version") == 2 and record.get("status") in store.ACTIVE
             and record.get("pid") is None and record.get("admission_hold")):
         from lu_machinery.dispatcher.host_admission import heal_dead
@@ -288,6 +290,9 @@ def _observe(record: dict) -> dict:
     ):
         current = store.read(record["task_id"], record["run_nonce"])
         if current["status"] not in store.ACTIVE:
+            # read() is typed dict | None. The index above is the existing unreadable-record path.
+            if current is not None:
+                _release_parent_stream_if_settled(current)
             return current
         record.update(status="crashed", finished_at=store.now(), error="supervisor exited without a result")
         _discard_read_only_scratch(record)  # a killed supervisor never reached its own cleanup
@@ -296,6 +301,7 @@ def _observe(record: dict) -> dict:
         ).total_seconds()
         record.update(git.snapshot_delivery(_spec(record, {}), record))
         store.replace(record)
+        _release_parent_stream_if_settled(record)
     return record
 
 
@@ -508,6 +514,7 @@ def _launch_cleanup_text(exc: BaseException) -> str:
 def _record_failed_launch(path: Path, spec: TaskSpec, record: dict, exc: BaseException,
                           cleanup_error: BaseException | None = None) -> None:
     """Record the launch error. A cleanup failure is a separate field, never that error."""
+    settled = None
     with store.task_state_lock(path):
         current = store.read(spec.task_id, missing_ok=True)
         if (current is None or current.get("run_nonce") != record["run_nonce"]
@@ -533,6 +540,9 @@ def _record_failed_launch(path: Path, spec: TaskSpec, record: dict, exc: BaseExc
             fields["launch_cleanup_error"] = _launch_cleanup_text(cleanup_error)
         current.update(fields, finished_at=store.now(), returncode_reason=reason)
         store.replace(current, path)
+        settled = current
+    if settled is not None:
+        _release_parent_stream_if_settled(settled)
 
 
 def _guard_launch_cleanup(path: Path, spec: TaskSpec, record: dict, exc: BaseException) -> None:
@@ -1056,7 +1066,12 @@ def _turn_lease_child_block_reason(published: dict, scan: dict | None = None) ->
             names = list(raw)
         else:
             return [], True
-        return sorted(set(names + extra)), False
+        # Stored names are the settlement snapshot. A later proof uses the fresh scan only;
+        # a child that is terminal now must not keep blocking because it was live then.
+        # A malformed snapshot still refuses, with or without a scan.
+        if scan is not None:
+            return sorted(set(extra)), False
+        return sorted(set(names)), False
 
     live, bad_live = _collect("orphaned_child_tasks", scan["live"] if scan else [])
     unknown, bad_unknown = _collect("unknown_child_tasks", scan["unknown"] if scan else [])
@@ -1097,7 +1112,7 @@ def _record_turn_lease_disposition(record: dict, disposition: str, reason: str) 
         logging.getLogger(__name__).warning("turn lease disposition not recorded: %s", type(exc).__name__)
 
 
-def _release_stream(record: dict, *, evidence_lost: bool) -> None:
+def _release_stream(record: dict, *, evidence_lost: bool) -> bool:
     """Release a settled orchestrator turn's Monitor stream lease once nothing of its run can write (DRIVERS-1122).
 
     Only on proof: the published record is terminal and still this run's turn, its launch was a scope whose
@@ -1108,9 +1123,10 @@ def _release_stream(record: dict, *, evidence_lost: bool) -> None:
     granted it; a Monitor outage or a lost answer keeps it held until its exact holder or an operator releases
     it. Once the published record is verified as this run's terminal turn, ``turn_lease_disposition`` and
     ``turn_lease_disposition_reason`` record whether the claim was released or why it stayed held.
+    True when this call released the lease, or a concurrent release of the same lease already recorded that.
     """
     if evidence_lost:
-        return
+        return False
     from lu_machinery.dispatcher import host_admission
     from lu_machinery.orchestration import dispatch_isolation
     from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
@@ -1118,15 +1134,15 @@ def _release_stream(record: dict, *, evidence_lost: bool) -> None:
     try:
         published = store.read(record["task_id"], record["run_nonce"])
         if not isinstance(published, dict):
-            return
+            return False
         stream = orchestrator_stream(published)
         if (stream is None or stream != orchestrator_stream(record) or not _finished(published)
                 # The lease the dispatcher claimed and handed this supervisor, never one a rewritten record names.
                 or not host_admission.same_typed(published.get(host_admission.TURN_LEASE_KEY),
                                                  record.get(host_admission.TURN_LEASE_KEY))):
-            return
+            return False
     except Exception:  # unreadable or foreign record: never release and never write
-        return
+        return False
 
     withheld: str | None = None
     try:
@@ -1137,9 +1153,8 @@ def _release_stream(record: dict, *, evidence_lost: bool) -> None:
                         else f"task_services_present: {', '.join(services)}")
         elif (alive := _provider_alive(published)) is not False:
             withheld = "provider_processes_alive" if alive is True else "provider_liveness_unknown"
-        elif (child_reason := _turn_lease_child_block_reason(published)) is not None:
-            withheld = child_reason
         else:
+            # Always the fresh scan. The stored child lists are not current state.
             child_scan = _scan_turn_children(published)
             withheld = _turn_lease_child_block_reason(published, child_scan)
     except Exception as exc:  # any unreadable state is not proof, and never ends this settlement
@@ -1147,13 +1162,74 @@ def _release_stream(record: dict, *, evidence_lost: bool) -> None:
 
     if withheld is not None:
         _record_turn_lease_disposition(record, "held", withheld)
-        return
+        return False
     if reason := host_admission.release_turn(published.get(host_admission.TURN_LEASE_KEY), stream=stream,
                                              task_id=published["task_id"], run_nonce=published["run_nonce"]):
+        if reason.startswith("orchestrator_lease_release_fenced:"):
+            # A concurrent last-child release may already have freed this exact lease.
+            try:
+                current = store.read(published["task_id"], published["run_nonce"], missing_ok=True)
+            except Exception:
+                current = None
+            if isinstance(current, dict) and current.get("turn_lease_disposition") == "released":
+                return True
         _record_turn_lease_disposition(record, "held", reason)
         print(f"dispatcher: {stream} stays leased: {reason}", file=sys.stderr)
-        return
+        return False
     _record_turn_lease_disposition(record, "released", "settled")
+    return True
+
+
+def _children_hold_may_rerelease(record: dict) -> bool:
+    """True only when this turn's own settlement withheld the claim because children were unsettled.
+
+    That settlement already passed the evidence-lost gate and the rest of the proof, and it recorded
+    the reason. A missing disposition (lost evidence, or a supervisor that died before release) and
+    any other hold reason stay with their existing paths. Never raises.
+    """
+    try:
+        if record.get("turn_lease_disposition") != "held":
+            return False
+        reason = record.get("turn_lease_disposition_reason")
+        return isinstance(reason, str) and reason.startswith("children_unsettled:")
+    except Exception:
+        return False
+
+
+def _release_parent_stream_if_settled(child: dict) -> None:
+    """Release a settled parent turn's stream claim once this child is terminal and nothing else blocks.
+
+    The parent's own settlement keeps the claim while any child is live, unknown or unreadable
+    (PR #1310) and does not run again. Only a recorded ``children_unsettled`` hold is re-proved.
+    Fail closed: a running parent, a sibling that still blocks, a missing lease, lost evidence,
+    or any unreadable state leaves the claim held. Never raises.
+    """
+    try:
+        if not isinstance(child, dict) or not _finished(child):
+            return
+        parent_id = child.get("parent_task_id")
+        if not isinstance(parent_id, str) or not parent_id or parent_id == child.get("task_id"):
+            return
+        parent = store.read(parent_id, missing_ok=True)
+        if not isinstance(parent, dict) or not _finished(parent):
+            return
+        parent_nonce = child.get("parent_run_nonce")
+        if isinstance(parent_nonce, str) and parent_nonce and parent.get("run_nonce") != parent_nonce:
+            return
+        from lu_machinery.dispatcher import host_admission
+        from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
+
+        if orchestrator_stream(parent) is None:
+            return
+        if not isinstance(parent.get(host_admission.TURN_LEASE_KEY), dict):
+            return
+        if parent.get("turn_lease_disposition") == "released":
+            return
+        if not _children_hold_may_rerelease(parent):
+            return
+        _release_stream(parent, evidence_lost=False)
+    except Exception as exc:  # a parent release never fails the child's own settlement
+        logging.getLogger(__name__).warning("parent stream release skipped: %s", type(exc).__name__)
 
 
 def _enforce_delivery(record: dict) -> None:
@@ -2914,6 +2990,9 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 except store.TaskRecordError:
                     store.publish_failed_record(record, path)
                     record_lost = True
+            # A child of a settled turn re-runs that turn's release. The turn's own release stays last.
+            if "orchestrator" not in record:
+                _release_parent_stream_if_settled(record)
             if "orchestrator" in record:
                 # Last, outside the task-state lock (admission's lock order): nothing may follow the release.
                 _release_stream(record, evidence_lost=record_lost or record_damaged
