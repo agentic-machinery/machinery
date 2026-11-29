@@ -994,7 +994,7 @@ wheels = [
 
 [[package]]
 name = "lu-machinery"
-version = "0.1.87"
+version = "0.1.88"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },

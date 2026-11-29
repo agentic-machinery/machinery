@@ -9,6 +9,46 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.87"></a>
+## [0.1.87] - 2026-11-29
+
+### Added
+
+- Durable trace identity, review-round and attempt-exact CI joins (TRACETEL Slice 3) ([#1644](https://github.com/agentic-machinery/machinery/pull/1644))
+- Warn on unspent headroom and show working agents on overview ([#1647](https://github.com/agentic-machinery/machinery/pull/1647))
+- Emit one ci.result per observed PR CI Gate attempt (TRACETEL Slice 3b) ([#1649](https://github.com/agentic-machinery/machinery/pull/1649))
+- Caller-scoped telemetry query API and CLI (TRACETEL Slice 4, supersedes #1646) ([#1653](https://github.com/agentic-machinery/machinery/pull/1653))
+- Package the Postgres driver tracker ([#1656](https://github.com/agentic-machinery/machinery/pull/1656))
+- Add telemetry trace UI with Grafana and Loki links (TEL-UI-1128) ([#1658](https://github.com/agentic-machinery/machinery/pull/1658))
+- Stage times on task records and settlement events (TRACETEL) ([#1670](https://github.com/agentic-machinery/machinery/pull/1670))
+- Add Monitor Comms page and split deliveries from Fleet ([#1690](https://github.com/agentic-machinery/machinery/pull/1690))
+- Add Monitor Projects page with progress bars and 14-day history ([#1698](https://github.com/agentic-machinery/machinery/pull/1698))
+
+### Changed
+
+- Fix driver tracker input refusals ([#1669](https://github.com/agentic-machinery/machinery/pull/1669))
+- Require the authoritative check in a dispatch premise ([#1693](https://github.com/agentic-machinery/machinery/pull/1693))
+
+### Fixed
+
+- Scan only public checkouts for the /metrics model-stats snapshot ([#1645](https://github.com/agentic-machinery/machinery/pull/1645))
+- Bind installed review schema, never a worktree copy ([#1650](https://github.com/agentic-machinery/machinery/pull/1650))
+- Pre-trust the CTO workspace before Claude can stall at its trust prompt ([#1652](https://github.com/agentic-machinery/machinery/pull/1652))
+- Hide host binding directory from worker test children ([#1654](https://github.com/agentic-machinery/machinery/pull/1654))
+- Pass --die-with-parent and re-arm PDEATHSIG in namespace (#1655) ([#1664](https://github.com/agentic-machinery/machinery/pull/1664))
+- Complete secret redaction reprs, child env sanitize, and guard proofs (#1668) ([#1672](https://github.com/agentic-machinery/machinery/pull/1672))
+- Show one honest "as of" time and plain wording on Monitor Overview ([#1673](https://github.com/agentic-machinery/machinery/pull/1673))
+- Show Agent fleet first on the Monitor Fleet page ([#1682](https://github.com/agentic-machinery/machinery/pull/1682))
+- Count merge-group events once per telemetry task ([#1683](https://github.com/agentic-machinery/machinery/pull/1683))
+- Name the workspace check and explicit apply in workspace deploy hints (#1675) ([#1688](https://github.com/agentic-machinery/machinery/pull/1688))
+- Report the recorder security risk in the tier CLI ([#1687](https://github.com/agentic-machinery/machinery/pull/1687))
+- Release pre-spawn setup turn leases and record lease hold reasons ([#1689](https://github.com/agentic-machinery/machinery/pull/1689))
+- Bound request bodies, report unknown health, keep Monitor GETs read-only ([#1686](https://github.com/agentic-machinery/machinery/pull/1686))
+- Probe the owning Git checkout, not the state root (#1692) ([#1695](https://github.com/agentic-machinery/machinery/pull/1695))
+- Write integrity telemetry under the state root (#1691) ([#1694](https://github.com/agentic-machinery/machinery/pull/1694))
+- Release a settled turn's stream claim when its last child settles ([#1696](https://github.com/agentic-machinery/machinery/pull/1696))
+- Bound Monitor response and probe work ([#1697](https://github.com/agentic-machinery/machinery/pull/1697))
+
 <a id="v0.1.86"></a>
 ## [0.1.86] - 2026-11-28
 
@@ -1986,7 +2026,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.86...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.87...HEAD
+[0.1.87]: https://github.com/agentic-machinery/machinery/compare/v0.1.86...v0.1.87
 [0.1.86]: https://github.com/agentic-machinery/machinery/compare/v0.1.85...v0.1.86
 [0.1.85]: https://github.com/agentic-machinery/machinery/compare/v0.1.84...v0.1.85
 [0.1.84]: https://github.com/agentic-machinery/machinery/compare/v0.1.83...v0.1.84
