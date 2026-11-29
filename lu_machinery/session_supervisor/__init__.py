@@ -13,8 +13,11 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shlex
+import stat
 import sys
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -26,6 +29,7 @@ if __package__ in (None, ""):  # run as a file: put the repository root on sys.p
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     __package__ = "lu_machinery.session_supervisor"
 
+from lu_machinery.common import json_depth
 from lu_machinery.session_streams.db import SessionStreamDatabase, SessionStreamDatabaseError
 from lu_machinery.session_streams.handoff import diagnose_handoff, remote_lease_reason
 from lu_machinery.session_streams.hooks import clean_exit_hook, lease_from_environment
@@ -189,6 +193,221 @@ def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: lis
         return hashlib.sha256(source + b"\0" + json.dumps(expected).encode()).hexdigest()
     except (OSError, UnicodeError, ValueError, KeyError) as exc:
         raise SupervisorError("cto-wrapper-unsupported: predecessor retained") from exc
+
+
+# Claude Code's folder trust. An interactive start in an untrusted folder waits at the "do you
+# trust this folder?" prompt, which an unattended seat never answers. Claude Code 2.1.x keeps
+# the answer in its global config file as projects[<folder>].hasTrustDialogAccepted and tells
+# a headless caller to set exactly that; it saves the file under a proper-lockfile directory
+# lock "<file>.lock", re-reads it under that lock and replaces it through a temporary sibling.
+# The pre-trust writer takes the same lock and writes the entry Claude Code's own dialog would.
+_CLAUDE_PROJECT_DEFAULTS: dict[str, Any] = {
+    "allowedTools": [],
+    "mcpContextUris": [],
+    "mcpServers": {},
+    "enabledMcpjsonServers": [],
+    "disabledMcpjsonServers": [],
+    "hasTrustDialogAccepted": False,
+    "hasClaudeMdExternalIncludesApproved": False,
+    "hasClaudeMdExternalIncludesWarningShown": False,
+}
+_CLAUDE_CONFIG_MAX_BYTES = 64 * 1024 * 1024
+_CLAUDE_CONFIG_MAX_DEPTH = 512
+# Claude Code holds its config lock only for a read-modify-replace; proper-lockfile calls a lock
+# stale after 10 s, so a lock held longer belongs to no live save.
+_CLAUDE_LOCK_WAIT_SECONDS = 10.0
+_CLAUDE_LOCK_POLL_SECONDS = 0.1
+
+
+class ClaudeTrustRefusedError(SupervisorError):
+    """The workspace is not trusted and cannot be pre-trusted; ``reason`` is the typed cause."""
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(f"CLAUDE_TRUST_REFUSED [{reason}]: {detail}")
+        self.reason = reason
+
+
+def _claude_config_file(environ: Mapping[str, str]) -> Path:
+    """Return the global config file Claude Code reads under ``environ``, or refuse a selection
+    this writer does not model."""
+    for name, reason in (
+        ("CLAUDE_CODE_CUSTOM_OAUTH_URL", "unsupported-config-selection"),
+        ("CLAUDE_CODE_IGNORE_PERSISTED_TRUST", "persisted-trust-ignored"),
+    ):
+        if environ.get(name):
+            raise ClaudeTrustRefusedError(reason, f"{name} is set, so no saved trust record applies to this start")
+    config_dir = environ.get("CLAUDE_CONFIG_DIR", "")
+    if config_dir:
+        if not os.path.isabs(config_dir):
+            raise ClaudeTrustRefusedError("config-dir-invalid", "CLAUDE_CONFIG_DIR must be an absolute path")
+        config, legacy = Path(config_dir, ".claude.json"), Path(config_dir, ".config.json")
+    else:
+        home = environ.get("HOME", "")
+        if not os.path.isabs(home):
+            raise ClaudeTrustRefusedError("config-dir-invalid", "neither CLAUDE_CONFIG_DIR nor HOME is an absolute path")
+        config, legacy = Path(home, ".claude.json"), Path(home, ".claude", ".config.json")
+    # A legacy .config.json can take precedence over .claude.json; which one wins depends on
+    # Claude Code's version, so refuse rather than guess.
+    if os.path.lexists(legacy):
+        raise ClaudeTrustRefusedError(
+            "legacy-config-file", f"{legacy} exists; Claude Code may read it instead of {config.name}"
+        )
+    return config
+
+
+def _reject_json_constant(name: str) -> Any:
+    raise ValueError(f"non-JSON constant {name}")
+
+
+def _read_claude_config(path: Path) -> tuple[dict[str, Any], os.stat_result]:
+    """Read ``path`` without following a symlink. Refusals name the file, never its content."""
+    # O_NONBLOCK keeps a FIFO from blocking the open; the file type is checked on the open
+    # descriptor before any read, so a directory, FIFO or device is refused, never read.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        raise ClaudeTrustRefusedError(
+            "config-missing", f"{path} does not exist; start Claude Code once with this config directory and log in"
+        ) from None
+    except OSError as exc:
+        reason = "config-not-regular" if os.path.islink(path) else "config-unreadable"
+        raise ClaudeTrustRefusedError(reason, f"cannot open {path}: {os.strerror(exc.errno or 0)}") from None
+    try:
+        status = os.fstat(fd)
+        if not stat.S_ISREG(status.st_mode):
+            raise ClaudeTrustRefusedError("config-not-regular", f"{path} is not a regular file")
+        chunks: list[bytes] = []
+        size = 0
+        while size <= _CLAUDE_CONFIG_MAX_BYTES and (chunk := os.read(fd, _CLAUDE_CONFIG_MAX_BYTES + 1 - size)):
+            chunks.append(chunk)
+            size += len(chunk)
+        data = b"".join(chunks)
+    except OSError as exc:
+        raise ClaudeTrustRefusedError(
+            "config-unreadable", f"cannot read {path}: {os.strerror(exc.errno or 0)}"
+        ) from None
+    finally:
+        os.close(fd)
+    if len(data) > _CLAUDE_CONFIG_MAX_BYTES:
+        raise ClaudeTrustRefusedError("config-too-large", f"{path} exceeds {_CLAUDE_CONFIG_MAX_BYTES} bytes")
+    try:
+        config = json_depth.loads(data, max_depth=_CLAUDE_CONFIG_MAX_DEPTH, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
+        raise ClaudeTrustRefusedError("config-unparseable", f"{path} is not one JSON document") from None
+    projects = config.get("projects") if isinstance(config, dict) else None
+    if not isinstance(config, dict) or not isinstance(projects, (dict, type(None))):
+        raise ClaudeTrustRefusedError("config-unsupported-shape", f"{path} has no JSON object of projects")
+    return config, status
+
+
+def _project_entry(config: Mapping[str, Any], workspace: str, path: Path) -> dict[str, Any] | None:
+    entry = (config.get("projects") or {}).get(workspace)
+    if not isinstance(entry, (dict, type(None))):
+        raise ClaudeTrustRefusedError("config-unsupported-shape", f"{path} has a non-object project entry")
+    return entry
+
+
+def _is_trusted(config: Mapping[str, Any], workspace: str, path: Path) -> bool:
+    entry = _project_entry(config, workspace, path)
+    return entry is not None and entry.get("hasTrustDialogAccepted") is True
+
+
+def _replace_claude_config(path: Path, config: dict[str, Any], read: os.stat_result) -> bool:
+    """Replace ``path`` with ``config`` unless it changed since ``read``; keep its mode."""
+    # ASCII escapes keep every string JSON can carry, lone surrogates included, byte for byte
+    # as a JSON reader decodes them; serialize before any file exists.
+    data = json.dumps(config, indent=2).encode("ascii")
+    current = os.lstat(path)
+    if (current.st_ino, current.st_size, current.st_mtime_ns) != (read.st_ino, read.st_size, read.st_mtime_ns):
+        return False
+    temporary = path.with_name(f"{path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), stat.S_IMODE(read.st_mode))
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    return True
+
+
+def claude_workspace_trust(
+    workspace: str,
+    environ: Mapping[str, str],
+    *,
+    write: bool = True,
+    lock_wait: float = _CLAUDE_LOCK_WAIT_SECONDS,
+) -> str:
+    """Return ``trusted`` or ``pre-trusted`` (``would-pre-trust`` without ``write``) for
+    ``workspace`` in the Claude config ``environ`` selects, or raise ClaudeTrustRefusedError."""
+    if not os.path.isabs(workspace) or os.path.realpath(workspace) != workspace or not os.path.isdir(workspace):
+        raise ClaudeTrustRefusedError("workspace-invalid", "the workspace must be an existing physical directory")
+    path = _claude_config_file(environ)
+    config, _status = _read_claude_config(path)
+    # Without completed onboarding Claude Code opens its first-run screens before any folder
+    # trust; those wait for a person too.
+    if config.get("hasCompletedOnboarding") is not True:
+        raise ClaudeTrustRefusedError(
+            "onboarding-incomplete", f"{path} records no completed first run; start Claude Code once interactively"
+        )
+    if _is_trusted(config, workspace, path):
+        return "trusted"
+    if not write:
+        return "would-pre-trust"
+    lock = path.with_name(path.name + ".lock")
+    deadline = time.monotonic() + lock_wait
+    while True:
+        try:
+            os.mkdir(lock, 0o700)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise ClaudeTrustRefusedError(
+                    "config-lock-busy",
+                    f"{lock} stayed held for {lock_wait:g} s; retry, or remove it once no Claude Code process "
+                    f"uses {path.parent}",
+                ) from None
+            # A directory lock has no blocking acquire; the deadline above bounds this poll.
+            time.sleep(_CLAUDE_LOCK_POLL_SECONDS)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
+        except OSError as exc:
+            raise ClaudeTrustRefusedError(
+                "config-unwritable", f"cannot lock {path}: {os.strerror(exc.errno or 0)}"
+            ) from None
+    try:
+        for _attempt in range(3):
+            config, status = _read_claude_config(path)
+            if _is_trusted(config, workspace, path):
+                return "trusted"
+            # Claude Code's own dialog writes {...(existing entry or defaults), true}.
+            entry = _project_entry(config, workspace, path) or _CLAUDE_PROJECT_DEFAULTS
+            projects = {**(config.get("projects") or {}), workspace: {**entry, "hasTrustDialogAccepted": True}}
+            try:
+                if _replace_claude_config(path, {**config, "projects": projects}, status):
+                    break
+            except OSError as exc:
+                raise ClaudeTrustRefusedError(
+                    "config-unwritable", f"cannot replace {path}: {os.strerror(exc.errno or 0)}"
+                ) from None
+        else:
+            raise ClaudeTrustRefusedError("config-changing", f"{path} kept changing while the lock was held")
+    finally:
+        try:
+            os.rmdir(lock)
+        except OSError as exc:
+            print(f"claude-trust: could not remove {lock}: {os.strerror(exc.errno or 0)}", file=sys.stderr)
+    config, _status = _read_claude_config(path)
+    if not _is_trusted(config, workspace, path):
+        raise ClaudeTrustRefusedError("trust-not-persisted", f"{path} lost the trust entry after it was written")
+    return "pre-trusted"
 
 
 class LaunchRole(StrEnum):
@@ -676,6 +895,17 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     worker_env.add_argument("--all", action="store_true", help="Include all environment keys after redaction.")
+
+    trust = commands.add_parser(
+        "claude-trust",
+        help="Check or pre-trust a workspace in the selected Claude config; prints only the outcome.",
+        description=(
+            "Find WORKSPACE trusted in the Claude config that CLAUDE_CONFIG_DIR selects, or record the trust "
+            "Claude Code's folder-trust dialog would; refuse with a typed reason (exit 4) otherwise."
+        ),
+    )
+    trust.add_argument("--workspace", required=True, help="The workspace's physical path.")
+    trust.add_argument("--check", action="store_true", help="Read only: report would-pre-trust instead of writing.")
     return parser
 
 
@@ -702,6 +932,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "worker-env":
         include_all = args.all or os.environ.get("LEARN_UK_SECRETS_OK") == "1"
         print(json.dumps(worker_environment(os.environ, include_all=include_all), ensure_ascii=False, sort_keys=True))
+        return 0
+    if args.command == "claude-trust":
+        try:
+            outcome = claude_workspace_trust(args.workspace, os.environ, write=not args.check)
+        except ClaudeTrustRefusedError as exc:
+            print(f"session-supervisor: {exc}", file=sys.stderr)
+            return 4
+        print(f"claude workspace trust: {outcome}")
         return 0
 
     if args.local:

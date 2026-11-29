@@ -40,6 +40,23 @@ launcher_adapter_preflight() {
   LC_AUTH_SOURCE='claude-cli-oauth'
   launcher_require_binary claude 'Claude Code executable is unavailable.' 3 || exit $?
 }
+launcher_adapter_prelease() {
+  # The CTO workspace seat runs Claude interactively and unattended: an untrusted workspace
+  # would wait at Claude Code's folder-trust prompt. Before the lease, find the workspace
+  # trusted in the selected config directory, pre-trust it, or refuse with a typed reason.
+  [ -n "${LC_WORKSPACE_ROOT:-}" ] || return 0
+  local outcome trust=(project_python_run "$LU_PYTHON" -m "$LC_MACHINERY_PACKAGE.session_supervisor" claude-trust --workspace "$LC_ROOT")
+  if [ "$LC_DRY_RUN" = 1 ]; then
+    # Read only: a dry run reports what the start would do.
+    if outcome="$("${trust[@]}" --check)"; then
+      printf 'LAUNCHER_DRY_RUN=1: %s\n' "$outcome"
+    else
+      echo 'LAUNCHER_DRY_RUN=1: Claude workspace trust would refuse launch (exit 1)'
+    fi
+    return 0
+  fi
+  "${trust[@]}"
+}
 launcher_adapter_canary() {
   if [ "$LC_DRY_RUN" = 1 ]; then echo 'claude adapter: provider canary: not run'; fi
   return 0
