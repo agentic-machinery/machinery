@@ -39,12 +39,13 @@ On an existing PR, before the first edit:
 "$PY" -m lu_machinery.publish pr-edit --number "$PR" --add-labels hold
 "$PY" -m lu_machinery.publish pr-disarm --number "$PR"
 gh pr view "$PR" --json id,labels,autoMergeRequest
-"$PY" -m lu_machinery.gh_merge_queue_status "$PR" --repo "$REPO" --branch "$BASE" --json
-"$PY" -m lu_machinery.publish pr-dequeue --node-id "$PR_NODE_ID"   # only if queued
+"$PY" -m lu_machinery.publish read queue-status --repo "$REPO" --number "$PR" --branch "$BASE"
+"$PY" -m lu_machinery.publish pr-dequeue --node-id "$PR_NODE_ID"   # only if isInMergeQueue is true
 ```
 
 `pr-dequeue` takes the PR's node id (`id` above), not its number. Verify each result: the
-`hold` label is present, `autoMergeRequest` is null, and the PR is not queued. The merge-queue
+`hold` label is present, `autoMergeRequest` is null, and
+`data.repository.pullRequest.isInMergeQueue` is `false`. The merge-queue
 keeper skips a PR with a `hold` label or a `[hold]` title. Re-check before every push and at
 hand-off. If automatic landing cannot be prevented, stop with `BLOCKED` before doing any work.
 

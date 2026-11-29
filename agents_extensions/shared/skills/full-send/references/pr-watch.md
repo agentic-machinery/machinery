@@ -17,7 +17,7 @@ the accountable driver's cycle.
   ```bash
   gh pr view "$PR" --json state,isDraft,headRefOid,mergeable,mergeStateStatus,autoMergeRequest
   gh pr checks "$PR"
-  "$PY" -m lu_machinery.gh_merge_queue_status "$PR" --repo "$REPO" --branch "$BASE" --json
+  "$PY" -m lu_machinery.publish read queue-status --repo "$REPO" --number "$PR" --branch "$BASE"
   ```
 
 - A spent GitHub budget means wait for its reset, never fall back from GraphQL to REST to poll.
