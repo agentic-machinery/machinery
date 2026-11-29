@@ -738,6 +738,15 @@ def test_namespace_setup_hides_host_binding_from_test_children(
 
     assert test_slots._host_binding_present(binding_path) is True
     assert test_slots._host_binding_present(tmp_path / "absent" / "host.v1.json") is False
+    # Inside an existing user-namespace sandbox, a /dev/null bind mask is already hidden; on the host or for a
+    # regular file it stays treated as present (F1).
+    with monkeypatch.context() as patched:
+        patched.setattr(test_slots, "user_namespaced", lambda: True)
+        assert test_slots._host_binding_present(binding_path) is True
+        assert test_slots._host_binding_present(Path("/dev/null")) is False
+    with monkeypatch.context() as patched:
+        patched.setattr(test_slots, "user_namespaced", lambda: False)
+        assert test_slots._host_binding_present(Path("/dev/null")) is True
 
     # Build and exercise a real bwrap namespace against the synthetic binding directory.
     try:
@@ -747,6 +756,40 @@ def test_namespace_setup_hides_host_binding_from_test_children(
             pytest.skip(f"unprivileged bwrap namespace unavailable here: {error.detail}")
         raise
     assert "--tmpfs" in prefix and "--remount-ro" in prefix and str(binding_dir) in prefix
+
+    # Verify a real user-namespaced sandbox with --disable-userns and a /dev/null mask (as write_boundary mounts)
+    # skips nested bwrap instead of failing with namespace_unavailable.
+    masked_probe = subprocess.run(
+        [
+            prefix[0],
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--unshare-user",
+            "--disable-userns",
+            "--ro-bind",
+            "/dev/null",
+            str(binding_path),
+            "--",
+            sys.executable,
+            "-c",
+            "from pathlib import Path; import sys; from lu_machinery.common import test_slots; "
+            "print(test_slots._host_binding_present(Path(sys.argv[1])))",
+            str(binding_path),
+        ],
+        cwd=REPO_ROOT,
+        env=_child_env(),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert masked_probe.returncode == 0, masked_probe.stderr
+    assert masked_probe.stdout.strip() == "False"
 
     child_probe = textwrap.dedent(
         """\
@@ -810,7 +853,7 @@ def test_namespace_setup_hides_host_binding_from_test_children(
         patched.setenv(test_slots.DIR_ENV, str(untouched))
         patched.setenv(test_slots.ENABLE_ENV, "off")
         assert test_slots.main(["run", "--", sys.executable, "-c", "pass"]) == 0
-        cmd, _child_env, on_error = captured.pop()
+        cmd, _disabled_env, on_error = captured.pop()
         assert on_error == "namespace_unavailable"
         assert "--tmpfs" in cmd and "--bind" not in cmd
         assert not untouched.exists()
@@ -833,7 +876,14 @@ def test_namespace_setup_hides_host_binding_from_test_children(
 
 @pytest.mark.parametrize(
     "failure_mode",
-    ["missing_bwrap", "bwrap_fails", "bwrap_does_not_hide", "symlink_binding_dir", "disabled_still_refuses"],
+    [
+        "missing_bwrap",
+        "bwrap_fails",
+        "bwrap_does_not_hide",
+        "symlink_binding_dir",
+        "disabled_still_refuses",
+        "non_review_outer_hold",
+    ],
 )
 def test_namespace_refuses_fail_closed_when_host_binding_cannot_be_hidden(
     tmp_path: Path, pool: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], failure_mode: str
@@ -842,7 +892,7 @@ def test_namespace_refuses_fail_closed_when_host_binding_cannot_be_hidden(
 
     When the default host binding is present and the mount namespace cannot be created or verified,
     ``test_slots run`` must refuse with exit 75, typed ``namespace_unavailable`` JSON, no leaked paths,
-    and must never execute the target command (even with ``LU_TEST_SLOTS=off``).
+    and must never execute the target command (even with ``LU_TEST_SLOTS=off`` or an outer non-review hold).
     """
     real_dir = tmp_path / "real-etc-machinery"
     real_dir.mkdir(mode=0o755)
@@ -877,14 +927,22 @@ def test_namespace_refuses_fail_closed_when_host_binding_cannot_be_hidden(
 
     monkeypatch.setattr(test_slots, "DEFAULT_HOST_CONTEXT_PATH", binding_path)
     monkeypatch.setattr(test_slots, "DEFAULT_SCRATCH_ROOT", tmp_path / "default-scratch")
-    monkeypatch.setattr(test_slots, "_BWRAP_SEARCH_DIRS", (str(fake_bin),))
+    if failure_mode != "non_review_outer_hold":
+        monkeypatch.setattr(test_slots, "_BWRAP_SEARCH_DIRS", (str(fake_bin),))
     if failure_mode == "disabled_still_refuses":
         monkeypatch.setenv(test_slots.ENABLE_ENV, "off")
 
     ran = tmp_path / "command-ran"
-    code = test_slots.main(
-        ["run", "--", sys.executable, "-c", f"from pathlib import Path; Path({str(ran)!r}).write_text('ran')"]
-    )
+    outer_hold = test_slots.acquire(1, kind="pytest") if failure_mode == "non_review_outer_hold" else None
+    try:
+        if outer_hold is not None:
+            monkeypatch.setenv(test_slots.HOLDER_ENV, outer_hold.marker())
+        code = test_slots.main(
+            ["run", "--", sys.executable, "-c", f"from pathlib import Path; Path({str(ran)!r}).write_text('ran')"]
+        )
+    finally:
+        if outer_hold is not None:
+            outer_hold.release()
     captured = capsys.readouterr()
 
     assert code == test_slots.EXIT_REFUSED == 75

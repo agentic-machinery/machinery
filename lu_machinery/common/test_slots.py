@@ -1477,16 +1477,30 @@ def _refuse(error: SlotError) -> int:
     return EXIT_REFUSED
 
 
+def _is_dev_null(info: os.stat_result) -> bool:
+    if not stat.S_ISCHR(info.st_mode):
+        return False
+    try:
+        null = os.stat("/dev/null")
+    except OSError:
+        return False
+    return stat.S_ISCHR(null.st_mode) and info.st_rdev == null.st_rdev
+
+
 def _host_binding_present(path: Path | None = None) -> bool:
-    """Whether the default host binding exists (or cannot be confirmed absent) in this mount namespace."""
+    """Whether the default host binding exists (or cannot be confirmed absent) in this mount namespace.
+
+    Inside an existing user-namespace sandbox (such as ``write_boundary``), a ``/dev/null`` bind mask on
+    the binding path already prevents reading the host binding, so no nested namespace is needed.
+    """
     target = DEFAULT_HOST_CONTEXT_PATH if path is None else path
     try:
-        os.lstat(target)
+        info = os.lstat(target)
     except FileNotFoundError:
         return False
     except OSError:
         return True
-    return True
+    return not (user_namespaced() and _is_dev_null(info))
 
 
 def _binding_mount_dir(path: Path) -> Path:
@@ -1608,22 +1622,12 @@ def _apply_thread_caps(env: dict[str, str]) -> dict[str, str]:
     return apply(env)
 
 
-def _exec_held(
-    command: list[str],
-    env: dict[str, str],
-    hold: Hold,
-    auto_cap: int | None,
-    *,
-    prefix: list[str] | None = None,
-) -> int:
+def _exec_held(command: list[str], env: dict[str, str], hold: Hold, auto_cap: int | None) -> int:
     env.update(hold.environment())
     env = _apply_thread_caps(env)
     env[XDIST_AUTO_ENV] = str(hold.count if auto_cap is None else min(hold.count, auto_cap))
     hold.inheritable()
-    limited = limit_processes(command, hold.count, auto_cap)
-    if prefix:
-        return _exec([*prefix, "--", *limited], env, on_error="namespace_unavailable")
-    return _exec(limited, env)
+    return _exec(limit_processes(command, hold.count, auto_cap), env)
 
 
 def _enter_isolated_namespace(
@@ -1632,7 +1636,6 @@ def _enter_isolated_namespace(
     env: dict[str, str],
     *,
     is_enabled: bool,
-    auto_cap: int | None,
 ) -> int:
     """Re-enter ``test_slots run`` (or run the command directly when slots are off) with the host binding hidden.
 
@@ -1647,8 +1650,11 @@ def _enter_isolated_namespace(
     wait_timeout(env)
     found = _live_holder(env)
     if found is not None and found.kind != "review":
-        prefix = _namespace_prefix(binding_path)
-        return _exec_held(command, env, Hold.inherited(found.count), auto_cap, prefix=prefix)
+        raise SlotError(
+            "namespace_unavailable",
+            "cannot hide the host binding inside a non-review slot hold from the outer namespace; "
+            "start the outer run through test_slots run so it enters the namespace before acquiring slots",
+        )
     child_env = dict(env)
     pool_mounts: tuple[str, ...] = ()
     if found is not None:
@@ -1678,7 +1684,7 @@ def _run(arguments: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     try:
         is_enabled = enabled(env)
         if _host_binding_present():
-            return _enter_isolated_namespace(arguments, command, env, is_enabled=is_enabled, auto_cap=auto_cap)
+            return _enter_isolated_namespace(arguments, command, env, is_enabled=is_enabled)
         if not is_enabled:
             return _exec(command, env)
         size = pool_size(env)
