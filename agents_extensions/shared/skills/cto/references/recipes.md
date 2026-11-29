@@ -179,6 +179,8 @@ passes sets `--hard-timeout 14400`, because the dispatcher default is 7200 secon
 Use exact owned file paths; never claim a shared subtree for an optional edit.
 Before dispatch, check every owned path in the brief and the `--owned-path` flags with `git ls-files --error-unmatch <path>`, or mark it in the brief as a new file the worker creates.
 Before dispatching an open issue, run `git log "$BASE_SHA" --oneline --grep='#<N>'` on the SHA pinned above and read the issue's linked PRs; if fixes already landed, verify the acceptance criteria on main and close or narrow the issue instead of dispatching.
+A brief's MAIN-PROBE line (its evidence for a claimed defect) quotes the output of the authoritative check for that defect, run on current main or the live host, for example `agent_deploy --check` for config drift, the merged-PR search for a stale card, or the live endpoint for a runtime claim.
+A symptom message or an issue's line numbers alone are not evidence.
 Before briefing a fix for a refusal or a fail-closed check, confirm that the state after the fix is allowed by policy (attested model and variant, operator keep-list, honest provenance); a census or residual that names such a blocker stops the dispatch, and the item is recorded as blocked instead.
 Before choosing owned paths, `git grep` the changed modules' names in `tests/`, including the
 root `tests/*.py` files, and make every file that matches an owned path, so the worker can
