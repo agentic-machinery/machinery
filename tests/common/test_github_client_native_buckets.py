@@ -1204,7 +1204,22 @@ def test_pr_create_postcreate_failures_report_pr_number_and_url_in_typed_detail(
     # Malformed bracket URL from gh pr create on a confirmed PATCH must not raise in publish("pr-create").
     monkeypatch.setattr(gate, "check_texts", lambda *_a, **_kw: None)
 
+    def _pr_guard_read(cmd):
+        if cmd[:4] == ["gh", "api", "--method", "GET"]:
+            endpoint = cmd[4]
+            if "/compare/" in endpoint:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"files": [{"filename": "lu_machinery/example.py", "status": "modified"}]}), "")
+            if "/issues/42" in endpoint:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"number": 42, "state": "open", "milestone": None}), "")
+            if "/pulls?state=open" in endpoint:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps([[]]), "")
+            if "/pulls?state=closed" in endpoint:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps([]), "")
+        return None
+
     def publish_bracket_url_ok(cmd, **_kwargs):
+        if (guard := _pr_guard_read(cmd)) is not None:
+            return guard
         if cmd[:4] == ["gh", "api", "--method", "GET"] and "/milestones?" in cmd[4]:
             return subprocess.CompletedProcess(cmd, 0, json.dumps([[{"number": 13, "title": "v0.11.0", "state": "open"}]]), "")
         if cmd[:3] == ["gh", "pr", "create"]:
@@ -1214,7 +1229,7 @@ def test_pr_create_postcreate_failures_report_pr_number_and_url_in_typed_detail(
         raise AssertionError(f"unexpected argv: {cmd!r}")
 
     pub_ok = pub.publish(
-        "pr-create", repo="unit/public", title="feat: ok", body="Body", base="main", head="feat/ok",
+        "pr-create", repo="unit/public", title="feat: ok", body="Closes #42\n", base="main", head="feat/ok",
         milestone="v0.11.0", runner=publish_bracket_url_ok, cwd=tmp_path, capture_output=True, text=True,
     )
     assert pub_ok.returncode == 0
@@ -1234,6 +1249,8 @@ def test_pr_create_postcreate_failures_report_pr_number_and_url_in_typed_detail(
     monkeypatch.setattr(gate, "check_texts", lambda *_a, **_kw: None)
 
     def publish_patch_rl(cmd, **_kwargs):
+        if (guard := _pr_guard_read(cmd)) is not None:
+            return guard
         if cmd[:4] == ["gh", "api", "--method", "GET"] and "/milestones?" in cmd[4]:
             return subprocess.CompletedProcess(cmd, 0, json.dumps([[{"number": 13, "title": "v0.11.0", "state": "open"}]]), "")
         if cmd[:3] == ["gh", "pr", "create"]:
@@ -1244,7 +1261,7 @@ def test_pr_create_postcreate_failures_report_pr_number_and_url_in_typed_detail(
         raise AssertionError(f"unexpected argv: {cmd!r}")
 
     pub_res = pub.publish(
-        "pr-create", repo="unit/public", title="feat: rl", body="Body", base="main", head="feat/rl",
+        "pr-create", repo="unit/public", title="feat: rl", body="Closes #42\n", base="main", head="feat/rl",
         milestone="v0.11.0", runner=publish_patch_rl, cwd=tmp_path, capture_output=True, text=True,
     )
     assert pub_res.returncode == 75

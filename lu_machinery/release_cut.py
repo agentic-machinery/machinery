@@ -121,6 +121,9 @@ class ConsumerCheckError(CutError):
     """The candidate failed product validation, which is recorded on the adoption draft."""
 
 
+_RELEASE_ISSUE_RE = re.compile(r"(?:(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(?P<num>[1-9][0-9]*)", re.ASCII)
+
+
 def _validate_release_milestone(value: object, *, repo_label: str) -> str:
     """Validate one configured release milestone string, failing closed with a typed reason."""
     from lu_machinery.publish.github import valid_milestone_text
@@ -137,6 +140,24 @@ def configured_release_milestone(repo_config: Mapping[str, object], *, repo_labe
     if "release_milestone" not in repo_config:
         return None
     return _validate_release_milestone(repo_config["release_milestone"], repo_label=repo_label)
+
+
+def _validate_release_issue(value: object, *, repo_label: str) -> str:
+    """Validate one configured release tracking issue ('#N' or 'owner/repo#N'), failing closed."""
+    if not isinstance(value, str) or not value.isascii():
+        raise CutError(f"ISSUE_REFUSED: {repo_label} release_issue must be '#N' or 'owner/repo#N', got {value!r}")
+    match = _RELEASE_ISSUE_RE.fullmatch(value)
+    slug = match.group("slug") if match is not None else None
+    if match is None or (slug is not None and any(part in {"", ".", ".."} for part in slug.split("/"))):
+        raise CutError(f"ISSUE_REFUSED: {repo_label} release_issue must be '#N' or 'owner/repo#N', got {value!r}")
+    return value
+
+
+def configured_release_issue(repo_config: Mapping[str, object], *, repo_label: str) -> str | None:
+    """Read optional ``release_issue`` from one fleet_repos row; omit means None, invalid refuses."""
+    if "release_issue" not in repo_config:
+        return None
+    return _validate_release_issue(repo_config["release_issue"], repo_label=repo_label)
 
 
 class UvPreflightError(CutError):
@@ -679,6 +700,8 @@ class Cut:
     adopt_pr: int | None = None
     machinery_milestone: str | None = None
     product_milestone: str | None = None
+    machinery_release_issue: str | None = None
+    product_release_issue: str | None = None
     publisher_python: Path | None = None
     # The bound machinery runtime (``runtime.python``); ``None`` without a host binding.
     runtime_python: Path | None = None
@@ -851,8 +874,55 @@ class Cut:
         except PublishBlocked as exc:
             raise CutError(str(exc)) from None
 
+    def verify_release_issue(self, repo: str, issue_ref: str | None, *, label: str) -> tuple[str, int] | None:
+        """Verify one configured release tracking issue is open before publishing."""
+        if issue_ref is None:
+            return None
+        checked = _validate_release_issue(issue_ref, repo_label=f"{label} ({repo})")
+        from lu_machinery.common import github_client
+        from lu_machinery.opsec.prepublish import PublishBlocked
+        from lu_machinery.publish import github as publish_github
+
+        try:
+            return publish_github.verify_open_issue(repo, checked, cwd=self.primary, env=self.env())
+        except (PublishBlocked, github_client.GitHubRateLimited) as exc:
+            raise CutError(str(exc)) from None
+
+    def release_duplicate_conflicts(
+        self, repo: str, title: str, body: str,
+    ) -> list[tuple[int, str, str, list[str]]]:
+        """Return prior open or recent-unmerged-closed PRs conflicting with a release PR."""
+        from lu_machinery.common import github_client
+        from lu_machinery.opsec.prepublish import PublishBlocked
+        from lu_machinery.publish import github as publish_github
+
+        try:
+            return publish_github.pr_duplicate_conflicts(repo, title, body, cwd=self.primary, env=self.env())
+        except (PublishBlocked, github_client.GitHubRateLimited) as exc:
+            raise CutError(str(exc)) from None
+
+    def _with_release_supersedes(self, repo: str, title: str, body_text: str) -> str:
+        """Append Supersedes/Replacement reason for closed-unmerged conflicts; refuse open conflicts."""
+        conflicts = self.release_duplicate_conflicts(repo, title, body_text)
+        if not conflicts:
+            return body_text
+        open_conflicts = [num for num, state, _title, _reasons in conflicts if state == "open"]
+        if open_conflicts:
+            open_nums = ", ".join(f"#{num}" for num in open_conflicts)
+            raise CutError(
+                f"PR_DUPLICATE_REFUSED: open release PR(s) {open_nums} in {repo} already conflict with "
+                f"{title!r}; continue or close them before re-cutting."
+            )
+        nums = ", ".join(f"#{num}" for num, _state, _title, _reasons in conflicts)
+        return (
+            body_text
+            + f"\nSupersedes {nums}\n"
+            + f"Replacement reason: Release cut for lu-machinery {self.version} "
+            + f"re-opened after earlier release PR ({nums}) was closed unmerged.\n"
+        )
+
     def report_release_milestones(self, *, include_adopt: bool = True) -> None:
-        """Verify and print the release PR milestones configured for this cut."""
+        """Verify and print the release PR milestones and tracking issues configured for this cut."""
         self.step = "release milestones"
         adopt = (
             self.verify_milestone(self.product_repo, self.product_milestone, label="adopt")
@@ -867,6 +937,21 @@ class Cut:
         post_desc = f"{post[1]} (#{post[0]})" if post is not None else "none"
         parts.append(f"post-release ({self.machinery_repo})={post_desc}")
         self.say("release milestones: " + ", ".join(parts))
+
+        adopt_issue = (
+            self.verify_release_issue(self.product_repo, self.product_release_issue, label="adopt")
+            if include_adopt
+            else None
+        )
+        post_issue = self.verify_release_issue(self.machinery_repo, self.machinery_release_issue, label="post-release")
+        if adopt_issue is not None or post_issue is not None:
+            issue_parts: list[str] = []
+            if include_adopt:
+                adopt_issue_desc = f"{adopt_issue[0]}#{adopt_issue[1]}" if adopt_issue is not None else "none"
+                issue_parts.append(f"adopt ({self.product_repo})={adopt_issue_desc}")
+            post_issue_desc = f"{post_issue[0]}#{post_issue[1]}" if post_issue is not None else "none"
+            issue_parts.append(f"post-release ({self.machinery_repo})={post_issue_desc}")
+            self.say("release tracking issues: " + ", ".join(issue_parts))
 
     # Preflight and build
 
@@ -1203,15 +1288,23 @@ class Cut:
         pin_summary = "`pyproject.toml` points to the release wheel and `uv.lock` pins its verified SHA-256."
         if snapshot is not None:
             pin_summary += f" The release cut measured `{snapshot}` from the candidate wheel."
-        body.write_text(
+        title = f"chore(deps): adopt lu-machinery {self.version}"
+        issue_line = (
+            f"\nRefs {_validate_release_issue(self.product_release_issue, repo_label=self.product_repo)}\n"
+            if self.product_release_issue is not None
+            else ""
+        )
+        adopt_text = (
             f"Adopts [lu-machinery {self.version}](https://github.com/{self.machinery_repo}/releases/tag/"
             f"v{self.version}). {pin_summary}\n\n"
             "Opened as a draft by the release cut. It is marked ready when release acceptance passes; "
-            "it still needs a review of record and a green CI Gate.\n",
-            encoding="utf-8",
+            "it still needs a review of record and a green CI Gate.\n"
+            f"{issue_line}"
         )
+        adopt_text = self._with_release_supersedes(self.product_repo, title, adopt_text)
+        body.write_text(adopt_text, encoding="utf-8")
         argv = ["pr-create", "--repo", self.product_repo, "--title",
-                f"chore(deps): adopt lu-machinery {self.version}", "--body-file", str(body),
+                title, "--body-file", str(body),
                 "--base", "main", "--head", branch, "--draft"]
         if self.product_milestone is not None:
             argv.extend(["--milestone", _validate_release_milestone(self.product_milestone, repo_label=self.product_repo)])
@@ -1701,13 +1794,20 @@ class Cut:
         self.git(clone, *self.committer(), "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m",
                  f"{title}\n\nX-Agent: {self.x_agent}\n{_POST_RELEASE_VERIFIED}")
         body = self.work / "post-release-body.md"
-        body.write_text(
+        issue_line = (
+            f"\nRefs {_validate_release_issue(self.machinery_release_issue, repo_label=self.machinery_repo)}\n"
+            if self.machinery_release_issue is not None
+            else ""
+        )
+        post_text = (
             f"Records the {self.version} section of `CHANGELOG.md`, generated from the merged PR titles in "
             f"`v{self.baseline}..v{self.version}`, and updates the version files to {upcoming}, "
             "the version the next release cut tags.\n\n"
-            "Opened by the release cut (`docs/release.md`). It needs a review of record and a green CI Gate.\n",
-            encoding="utf-8",
+            "Opened by the release cut (`docs/release.md`). It needs a review of record and a green CI Gate.\n"
+            f"{issue_line}"
         )
+        post_text = self._with_release_supersedes(self.machinery_repo, title, post_text)
+        body.write_text(post_text, encoding="utf-8")
         argv = ["pr-create", "--repo", self.machinery_repo, "--title", title,
                 "--body-file", str(body.absolute()), "--base", "main", "--head", branch]
         if self.machinery_milestone is not None:
@@ -2065,6 +2165,8 @@ def _run(args: argparse.Namespace) -> int:
     try:
         machinery_milestone = configured_release_milestone(machinery, repo_label=f"machinery ({machinery_repo})")
         product_milestone = configured_release_milestone(product, repo_label=f"product ({product_repo})")
+        machinery_release_issue = configured_release_issue(machinery, repo_label=f"machinery ({machinery_repo})")
+        product_release_issue = configured_release_issue(product, repo_label=f"product ({product_repo})")
     except CutError as exc:
         print(f"release cut refused: {exc}", file=sys.stderr)
         return 1
@@ -2085,7 +2187,8 @@ def _run(args: argparse.Namespace) -> int:
               product_remote=product_override or f"https://github.com/{product_repo}.git",
               machinery_repo=machinery_repo, product_repo=product_repo, host_python=host_python,
               runtime_python=runtime_python, primary=primary_root(), alert=not args.no_alert, x_agent=args.x_agent,
-              machinery_milestone=machinery_milestone, product_milestone=product_milestone)
+              machinery_milestone=machinery_milestone, product_milestone=product_milestone,
+              machinery_release_issue=machinery_release_issue, product_release_issue=product_release_issue)
     name, email = (cut.git(machinery_checkout, "config", "--get", key, check=False) for key in ("user.name", "user.email"))
     if name and email:
         cut.git_identity = ("-c", f"user.name={name}", "-c", f"user.email={email}")

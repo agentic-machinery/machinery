@@ -460,6 +460,7 @@ def test_created_commit_message_declares_x_agent_and_x_verified(tmp_path, monkey
         return original_run(argv, **kwargs)
 
     cut.run = run
+    cut.release_duplicate_conflicts = lambda *_args: []
     cut.publisher = lambda *_args: "https://github.com/learn-ukrainian/machinery/pull/633\n"
     assert cut.post_release("### Changed\n\n- Note\n") == 633
     post = subprocess.run(
@@ -604,6 +605,7 @@ def test_adopt_pr_commits_candidate_snapshot(tmp_path, monkeypatch):
 
     cut.run = run_adoption
     cut._install_venv = install_candidate
+    cut.release_duplicate_conflicts = lambda *_args: []
     cut.publisher = lambda *args: "https://github.com/example/product/pull/701\n"
     cut.open_adopt_pr(product)
 
@@ -1064,6 +1066,7 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
     monkeypatch.setattr(Cut, "wheelhouse", wheelhouse)
     monkeypatch.setattr(Cut, "install", lambda *_: candidate)
     monkeypatch.setattr(Cut, "publish", publish)
+    monkeypatch.setattr(Cut, "release_duplicate_conflicts", lambda *_a, **_k: [])
     monkeypatch.setattr(Cut, "publisher", publisher_call)
     monkeypatch.setattr(Cut, "run", run)
     monkeypatch.setattr(Cut, "_consumer_interpreter", lambda _cut, python, _product: python)
@@ -1437,7 +1440,7 @@ def test_check_changelog_cli_refuses_occupied_unreleased_and_accepts_empty(tmp_p
 
 @pytest.mark.parametrize("bad", [None, "", "   ", 13, True, ["v1"], "line1\nline2", "bad\x00ms"])
 def test_release_milestone_setting_accepts_omitted_or_valid_and_refuses_invalid(bad):
-    """Defect class: invalid release_milestone config silently falls back to no milestone instead of failing closed."""
+    """Defect class: invalid release_milestone or release_issue config silently falls back instead of failing closed."""
     assert release_cut.configured_release_milestone({}, repo_label="machinery") is None
     assert (
         release_cut.configured_release_milestone(
@@ -1447,6 +1450,15 @@ def test_release_milestone_setting_accepts_omitted_or_valid_and_refuses_invalid(
     )
     with pytest.raises(CutError, match="MILESTONE_REFUSED"):
         release_cut.configured_release_milestone({"release_milestone": bad}, repo_label="machinery")
+    assert release_cut.configured_release_issue({}, repo_label="machinery") is None
+    assert (
+        release_cut.configured_release_issue(
+            {"release_issue": "agentic-machinery/machinery#1705"}, repo_label="machinery",
+        )
+        == "agentic-machinery/machinery#1705"
+    )
+    with pytest.raises(CutError, match="ISSUE_REFUSED"):
+        release_cut.configured_release_issue({"release_issue": bad}, repo_label="machinery")
 
 
 @pytest.mark.parametrize("machinery_repo", [REPO, "agentic-machinery/machinery"])
@@ -1490,6 +1502,8 @@ def test_release_prs_pass_configured_milestones_and_dry_run_reports_them(
         git_identity=("-c", "user.name=Release Cut", "-c", "user.email=release-cut@example.invalid"),
         machinery_milestone="v0.11.0 - CI and GitHub budget reliability",
         product_milestone="Machinery simplification (product side)",
+        machinery_release_issue="agentic-machinery/machinery#1705",
+        product_release_issue="agentic-machinery/machinery#1705",
     )
     original_run = cut.run
     cut.run = lambda argv, **kwargs: (
@@ -1503,6 +1517,9 @@ def test_release_prs_pass_configured_milestones_and_dry_run_reports_them(
         return f"https://github.com/{repo}/pull/701\n"
 
     cut.publisher = fake_publisher
+    cut.release_duplicate_conflicts = lambda repo, title, _body: (
+        [(13464, "closed", title, ["same title"])] if repo == cut.product_repo else []
+    )
 
     assert cut.post_release("### Changed\n\n- Note\n") == 701
     assert published_calls[-1][published_calls[-1].index("--repo") + 1] == machinery_repo
@@ -1511,24 +1528,41 @@ def test_release_prs_pass_configured_milestones_and_dry_run_reports_them(
     assert f"[0.1.22]: https://github.com/{machinery_repo}/compare/v0.1.21...v0.1.22\n" in changelog
     assert "--milestone" in published_calls[-1]
     assert published_calls[-1][published_calls[-1].index("--milestone") + 1] == "v0.11.0 - CI and GitHub budget reliability"
+    post_body = Path(published_calls[-1][published_calls[-1].index("--body-file") + 1]).read_text(encoding="utf-8")
+    assert "Refs agentic-machinery/machinery#1705" in post_body
+    assert "Supersedes" not in post_body
 
     _stub_adopt_input_refresh(cut, monkeypatch)
     cut.open_adopt_pr(product)
     assert "--milestone" in published_calls[-1]
     assert published_calls[-1][published_calls[-1].index("--milestone") + 1] == "Machinery simplification (product side)"
+    adopt_body = Path(published_calls[-1][published_calls[-1].index("--body-file") + 1]).read_text(encoding="utf-8")
+    assert "Refs agentic-machinery/machinery#1705" in adopt_body
+    assert 13464 in publish_github._pr_supersedes_numbers(adopt_body, cut.product_repo)
+    reason = publish_github._pr_replacement_reason(adopt_body)
+    assert reason is not None and len(reason) >= 20
+    # An OPEN conflicting release PR must fail closed instead of auto-superseding.
+    cut.release_duplicate_conflicts = lambda _repo, title, _body: [(13465, "open", title, ["same title"])]
+    with pytest.raises(CutError, match=r"PR_DUPLICATE_REFUSED.*#13465"):
+        cut._with_release_supersedes(cut.product_repo, "chore(deps): adopt lu-machinery 0.1.22", "Body\n")
 
-    # Dry-run milestone verification reports resolved milestone and fails closed on invalid milestone.
+    # Dry-run milestone and tracking-issue verification reports resolved values and fails closed on invalid ones.
     def fake_resolve(repo: str, milestone: str, **_kwargs):
         if milestone == "bad-milestone":
             raise PublishBlocked("MILESTONE_REFUSED: milestone 'bad-milestone' does not exist")
         return (13, milestone) if repo == machinery_repo else (9, milestone)
 
     monkeypatch.setattr(publish_github, "resolve_repo_milestone", fake_resolve)
+    monkeypatch.setattr(
+        publish_github, "verify_open_issue",
+        lambda _repo, _ref, **_kw: ("agentic-machinery/machinery", 1705),
+    )
     cut.product_milestone = None
     cut.report_release_milestones(include_adopt=True)
     out = capsys.readouterr().out
     assert "adopt (learn-ukrainian/learn-ukrainian.github.io)=none" in out
     assert f"post-release ({machinery_repo})=v0.11.0 - CI and GitHub budget reliability (#13)" in out
+    assert "release tracking issues:" in out and "agentic-machinery/machinery#1705" in out
 
     cut.machinery_milestone = "bad-milestone"
     with pytest.raises(CutError, match="MILESTONE_REFUSED"):
@@ -1783,6 +1817,7 @@ def test_publisher_uses_release_interpreter_not_stale_host_python(tmp_path, monk
         return original_run(argv, **kwargs)
 
     cut.run = run
+    cut.release_duplicate_conflicts = lambda *_args: []
 
     # 1. After install(), every publisher verb in cut runs accept/bin/python -I (never stale host_python).
     installed = cut.install(lock, "0.1.62")
