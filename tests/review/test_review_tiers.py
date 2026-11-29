@@ -6,14 +6,18 @@ publish/test_pr_merge_squash_scan.py. Machinery has no test suite yet.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from lu_machinery.common import git_credentials
 from lu_machinery.dispatcher.checks import check_model_admission
-from lu_machinery.orchestration.integration_sweep import reviews_of_record
+from lu_machinery.orchestration.integration_sweep import PR_FILES_LIMIT, GitHubAdapter, SweepError, reviews_of_record
 from lu_machinery.publish import github as publisher
 from lu_machinery.review import record_cf_verdict as recorder
-from lu_machinery.review.tiers import classify_pr_files
+from lu_machinery.review.reviewer_resolver import resolve_reviewer
+from lu_machinery.review.tiers import classify_pr_files, main
+from tests.claude_route_accounts import HOST_ACCOUNT
 from tests.helpers import current_sol, product_tree
 from tests.review.record_support import APPROVAL_REPLY
 
@@ -77,6 +81,59 @@ def test_mixed_pr_takes_highest_tier():
     assert classify_pr_files(files) == "ukrainian-content"
     files.append({"filename": ".github/workflows/ci.yml", "status": "modified"})
     assert classify_pr_files(files) == "high"
+
+
+def test_tier_cli_does_not_understate_recorder_security_risk(tmp_path, capsys, monkeypatch):
+    """The review recommendation and resolver agree with the recorder's critical floor."""
+    cases = (
+        ([
+            {"filename": f"lu_machinery/dispatcher/{name}.py", "status": "modified"}
+            for name in ("cli", "store", "worker")
+        ], "critical"),
+        ([{
+            "filename": "lu_machinery/common/moved.py", "status": "renamed",
+            "previous_filename": "lu_machinery/dispatcher/old.py",
+        }], "critical"),
+        ([{"filename": "lu_machinery/common/example.py", "status": "modified"}], "medium"),
+    )
+    rows_file = tmp_path / "pr-files.json"
+    for rows, expected in cases:
+        paths = tuple(path for row in rows for path in (row.get("previous_filename"), row["filename"]) if path)
+        facts = recorder.BranchReviewFacts(
+            repository="agentic-machinery/machinery", base_tip_sha="a" * 40, head_sha="b" * 40,
+            merge_base_sha="a" * 40, commits=(), existing_families=frozenset(), incoming_writer=None,
+            incoming_family=None, changed_paths=paths, owned_paths=(), subject_seats=frozenset(),
+            subject_families=frozenset(), subject_evidence=(),
+        )
+        resolution = resolve_reviewer(
+            facts.resolver_inputs(
+                risk="medium", author_model=CURRENT_SOL, claude_account=HOST_ACCOUNT, structural=True,
+            ),
+            recent_review_counts={},
+        )
+        rows_file.write_text(json.dumps(rows), encoding="utf-8")
+        assert main(["--rows-file", str(rows_file)]) == 0
+        assert json.loads(capsys.readouterr().out)["risk"] == resolution.resolved_risk == expected
+        assert recorder._critical_review({}, facts) is (expected == "critical")
+
+    def assert_unknown_scope_is_critical(args):
+        assert main(args) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert (payload["tier"], payload["risk"]) == ("high", "critical")
+
+    assert_unknown_scope_is_critical(["--rows-file", str(tmp_path / "missing.json")])
+    for incomplete in (
+        [{"filename": "ordinary.py", "status": "renamed"}],
+        [{"filename": "lu_machinery/dispatcher/cli.py", "status": "modified"}] * PR_FILES_LIMIT,
+    ):
+        rows_file.write_text(json.dumps(incomplete), encoding="utf-8")
+        assert_unknown_scope_is_critical(["--rows-file", str(rows_file)])
+
+    def unavailable(*_args):
+        raise SweepError("PR files unavailable")
+
+    monkeypatch.setattr(GitHubAdapter, "pr_file_rows", unavailable)
+    assert_unknown_scope_is_critical(["--pr", "1670", "--repository", "agentic-machinery/machinery"])
 
 
 # Binding second review (operator 2026-11-11; ordered list Muse, Carbon, Sol, Opus since 2026-11-12).
