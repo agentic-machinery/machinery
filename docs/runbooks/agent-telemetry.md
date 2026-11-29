@@ -28,6 +28,7 @@ The global options (`--scope`, `--batch-state`, `--junit-root`) go before the su
 
 | Question | CLI | Monitor route |
 | --- | --- | --- |
+| Which tasks were active recently? | *(Monitor UI picker)* | `/api/telemetry/v1/tasks?hours=24` |
 | Which stage of my task failed? | `.venv/bin/python -m lu_machinery.telemetry.query trace <task-id>` | `/api/telemetry/v1/trace/<task-id>` |
 | What failed recently? | `... query errors --hours 6` (or `--since <ISO time>`) | `/api/telemetry/v1/errors?hours=6` |
 | Did CI observe the reviewer's trigger, or is the path uncovered? | `... query triggers --repo <fleet key> --pr <N>` | `/api/telemetry/v1/triggers?repo=<key>&pr=<N>` |
@@ -82,6 +83,20 @@ gets `503 telemetry_busy` with `Retry-After: 1`.
 Reads go through `telemetry/reader.py`: retained window only (14 days, 64 MiB per scope, 4 KiB per record), no
 symlink followed. Window queries accept 1 to 336 hours; `deploy-check` accepts a deploy time within the last 168
 hours. Lists stop at 200 entries (`timeline_truncated` says when). Defaults live in `QuerySettings`.
+
+## Monitor UI (`/telemetry`)
+
+The Monitor page at `/telemetry` (`lu_machinery/api/dashboards/telemetry.html`) reads only `/api/telemetry/v1/*`:
+
+- Picks recent visible tasks from `GET /api/telemetry/v1/tasks?hours=<6|24|168|336>` or accepts any `task_id` via `?task_id=<id>`.
+- Renders the selected task's 5-stage pipeline (`admission`, `run`, `review`, `ci`, `merge_group`), chronological timeline, review rounds and PR trigger coverage (`/triggers`), admission refusal attempts (`/capacity`), on-demand CI failing test inspection (`/tests`), window errors (`/errors`), and on-demand deploy regression checks (`/deploy-check`).
+- Inherits the exact `/api/telemetry/v1` caller boundary: untrusted callers see confirmed-public tasks only, receive uniform `404 not_found` for private/unclassified/unknown task IDs, and never receive host Grafana URLs.
+- Rebuilds no charting library; links to Grafana dashboards and Loki Explore are enabled only for trusted local callers when configured through host environment settings (never hardcoded to `localhost:PORT`):
+  - `LU_GRAFANA_URL`: base `https://`/`http://` URL or root-relative prefix (e.g. `/grafana`); unset or invalid fails closed.
+  - `LU_GRAFANA_TELEMETRY_DASHBOARD`: Grafana dashboard UID (default `lu-telemetry`).
+  - `LU_GRAFANA_MODEL_STATS_DASHBOARD`: Grafana model-stats dashboard UID (default `lu-model-stats`).
+  - `LU_GRAFANA_LOKI_DATASOURCE`: Grafana Loki datasource UID (default `loki`).
+  - `LU_GRAFANA_LOKI_SELECTOR`: LogQL stream selector (default `{job=~".+"}`).
 
 ## Shared scrape
 

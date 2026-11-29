@@ -9,6 +9,8 @@ C-4687).
 
 from __future__ import annotations
 
+import os
+import re
 import sqlite3
 import threading
 import time
@@ -18,12 +20,14 @@ from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection
+from lu_machinery.telemetry import emit as telemetry_emit
 from lu_machinery.telemetry import query as telemetry_query
 
 from .monitor_context import MonitorContext, get_ctx, resolve_context
@@ -363,3 +367,246 @@ def telemetry_v1_capacity(request: Request, task_id: str | None = Query(None), h
     """Recorded admission constraints versus unknown, for one task or a window."""
     return _answer(request, ctx, lambda read: telemetry_query.capacity(read, task_id=task_id, since=since,
                                                                        hours=hours))
+
+
+# --- /api/telemetry/v1/tasks & host-configured observability links (TEL-UI-1128) ------------------------------------
+
+GRAFANA_URL_ENV = "LU_GRAFANA_URL"
+GRAFANA_TELEMETRY_DASHBOARD_ENV = "LU_GRAFANA_TELEMETRY_DASHBOARD"
+GRAFANA_MODEL_STATS_DASHBOARD_ENV = "LU_GRAFANA_MODEL_STATS_DASHBOARD"
+GRAFANA_LOKI_DATASOURCE_ENV = "LU_GRAFANA_LOKI_DATASOURCE"
+GRAFANA_LOKI_SELECTOR_ENV = "LU_GRAFANA_LOKI_SELECTOR"
+
+DEFAULT_TELEMETRY_DASHBOARD = "lu-telemetry"
+DEFAULT_MODEL_STATS_DASHBOARD = "lu-model-stats"
+DEFAULT_LOKI_DATASOURCE = "loki"
+DEFAULT_LOKI_SELECTOR = '{job=~".+"}'
+
+_GRAFANA_UID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+_LOKI_SELECTOR_RE = re.compile(
+    r'\{[A-Za-z_][A-Za-z0-9_]*\s*(?:=|!=|=~|!~)\s*"[^"\\\x00-\x1f\x7f]{1,64}"'
+    r'(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*\s*(?:=|!=|=~|!~)\s*"[^"\\\x00-\x1f\x7f]{1,64}")*\}\Z'
+)
+_PORT_TOKEN_RE = re.compile(r"[1-9][0-9]{0,4}\Z")
+
+
+def _has_unsafe_url_chars(value: str) -> bool:
+    return (
+        not value.isascii()
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in value)
+        or "\\" in value
+    )
+
+
+def _validate_grafana_url(raw: str | None) -> tuple[str, str | None]:
+    """Validate host-configured ``LU_GRAFANA_URL``; fail closed on missing or malformed values.
+
+    Accepts either a root-relative path prefix (for example ``/grafana``) or an ``http``/``https``
+    base URL with no userinfo, query, fragment, dot segments or control characters. Never defaults
+    to a hardcoded ``localhost:PORT`` literal.
+    """
+    if raw is None or raw == "":
+        return "not_configured", None
+    if _has_unsafe_url_chars(raw) or len(raw) > 512:
+        return "invalid_config", None
+    if raw.startswith("/"):
+        if raw.startswith("//") or "?" in raw or "#" in raw:
+            return "invalid_config", None
+        segments = raw.split("/")
+        if any(seg in {".", ".."} for seg in segments):
+            return "invalid_config", None
+        cleaned = raw.rstrip("/")
+        return ("configured", cleaned) if cleaned else ("invalid_config", None)
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return "invalid_config", None
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return "invalid_config", None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return "invalid_config", None
+    if parsed.query or parsed.fragment:
+        return "invalid_config", None
+    hostname = parsed.hostname
+    if not hostname or "%" in hostname or parsed.netloc.endswith(":"):
+        return "invalid_config", None
+    if parsed.path and any(seg in {".", ".."} for seg in parsed.path.split("/")):
+        return "invalid_config", None
+    try:
+        port = parsed.port
+    except ValueError:
+        return "invalid_config", None
+    if port is not None:
+        if not 1 <= port <= 65535:
+            return "invalid_config", None
+        port_token = parsed.netloc.rsplit(":", 1)[-1]
+        if not _PORT_TOKEN_RE.fullmatch(port_token):
+            return "invalid_config", None
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    port_part = f":{port}" if port is not None else ""
+    path_part = parsed.path.rstrip("/")
+    return "configured", f"{scheme}://{host_part}{port_part}{path_part}"
+
+
+def _validate_grafana_uid(raw: str | None, default: str) -> str | None:
+    if raw is None or raw == "":
+        return default
+    return raw if _GRAFANA_UID_RE.fullmatch(raw) else None
+
+
+def _validate_loki_selector(raw: str | None) -> str | None:
+    if raw is None or raw == "":
+        return DEFAULT_LOKI_SELECTOR
+    return raw if len(raw) <= 128 and _LOKI_SELECTOR_RE.fullmatch(raw) else None
+
+
+def observability_links_config(caller: telemetry_query.Caller) -> dict[str, Any]:
+    """Host-configured Grafana and Loki link settings, surfaced only to trusted local callers."""
+    if caller is not telemetry_query.TRUSTED_CALLER:
+        return {
+            "grafana_state": "trusted_caller_required",
+            "grafana_url": None,
+            "dashboards": {"telemetry": None, "model_stats": None},
+            "loki": {"datasource_uid": None, "selector": DEFAULT_LOKI_SELECTOR},
+        }
+    grafana_state, grafana_url = _validate_grafana_url(os.environ.get(GRAFANA_URL_ENV))
+    return {
+        "grafana_state": grafana_state,
+        "grafana_url": grafana_url,
+        "dashboards": {
+            "telemetry": _validate_grafana_uid(os.environ.get(GRAFANA_TELEMETRY_DASHBOARD_ENV), DEFAULT_TELEMETRY_DASHBOARD),
+            "model_stats": _validate_grafana_uid(os.environ.get(GRAFANA_MODEL_STATS_DASHBOARD_ENV), DEFAULT_MODEL_STATS_DASHBOARD),
+        },
+        "loki": {
+            "datasource_uid": _validate_grafana_uid(os.environ.get(GRAFANA_LOKI_DATASOURCE_ENV), DEFAULT_LOKI_DATASOURCE),
+            "selector": _validate_loki_selector(os.environ.get(GRAFANA_LOKI_SELECTOR_ENV)),
+        },
+    }
+
+
+def _tasks_summary(
+    read: telemetry_query._Read,
+    *,
+    since: str | None = None,
+    hours: int | None = None,
+    settings: telemetry_query.QuerySettings = telemetry_query.DEFAULT_SETTINGS,
+) -> dict[str, Any]:
+    """Caller-scoped list of tasks active in a window, joined with the same exact keys as ``trace``."""
+    window = telemetry_query._window(since, hours, settings)
+    all_events = read.events
+    since_dt, until_dt = window
+
+    # Index all retained caller-visible events once (O(N)) so every task's stage summary matches ``trace()``.
+    own_indices: dict[str, list[int]] = defaultdict(list)
+    reviews_by_parent_span: dict[tuple[str, str], list[int]] = defaultdict(list)
+    reviews_by_head: dict[tuple[str | None, int, str], list[int]] = defaultdict(list)
+    ci_by_span: dict[tuple[str, str], list[int]] = defaultdict(list)
+    ci_by_head: dict[tuple[str | None, int, str], list[int]] = defaultdict(list)
+    mg_by_head: dict[tuple[str | None, int, str], list[int]] = defaultdict(list)
+    by_span_link: dict[tuple[str, str], list[int]] = defaultdict(list)
+
+    in_window_mask: list[bool] = []
+    for idx, event in enumerate(all_events):
+        ts = telemetry_query._parse_ts(event["ts"])
+        in_window_mask.append(since_dt <= ts <= until_dt)
+        tid = event.get("task_id")
+        if isinstance(tid, str):
+            own_indices[tid].append(idx)
+        ptid = event.get("parent_task_id")
+        if isinstance(ptid, str) and ptid != tid:
+            own_indices[ptid].append(idx)
+        for link in event.get("span_links") or ():
+            ltid, lsid = link.get("trace_id"), link.get("span_id")
+            if isinstance(ltid, str) and isinstance(lsid, str):
+                by_span_link[(ltid, lsid)].append(idx)
+        kind = event["event_type"]
+        if kind == telemetry_emit.REVIEW_EVENT:
+            trace_id, parent_span = event.get("trace_id"), event.get("parent_span_id")
+            if isinstance(trace_id, str) and isinstance(parent_span, str):
+                reviews_by_parent_span[(trace_id, parent_span)].append(idx)
+            reviews_by_head[(event.get("repo"), event["pr"], event["reviewed_sha"])].append(idx)
+        elif kind == telemetry_emit.CI_EVENT:
+            trace_id, span_id = event.get("trace_id"), event.get("span_id")
+            if isinstance(trace_id, str) and isinstance(span_id, str):
+                ci_by_span[(trace_id, span_id)].append(idx)
+            ci_by_head[(event.get("repo"), event["pr"], event["pr_head_sha"])].append(idx)
+        elif kind == telemetry_emit.MERGE_GROUP_EVENT:
+            for item in event.get("receipts") or ():
+                mg_by_head[(event.get("repo"), item["pr"], item["head_sha"])].append(idx)
+
+    rows: list[dict[str, Any]] = []
+    for tid, own in own_indices.items():
+        spans: set[tuple[str, str]] = set()
+        heads: set[tuple[str | None, int, str]] = set()
+        for idx in own:
+            event = all_events[idx]
+            if (event["event_type"] == telemetry_emit.SETTLEMENT_EVENT
+                    and event.get("task_id") == tid
+                    and isinstance(event.get("trace_id"), str)
+                    and isinstance(event.get("span_id"), str)):
+                spans.add((event["trace_id"], event["span_id"]))
+            if event.get("pr"):
+                for field in ("pinned_head", "reviewed_sha"):
+                    if event.get(field):
+                        heads.add((event.get("repo"), event["pr"], event[field]))
+        linked: set[int] = set(own)
+        for span in spans:
+            linked.update(by_span_link.get(span, ()))
+            linked.update(reviews_by_parent_span.get(span, ()))
+            linked.update(ci_by_span.get(span, ()))
+        for head in heads:
+            linked.update(reviews_by_head.get(head, ()))
+            linked.update(ci_by_head.get(head, ()))
+            linked.update(mg_by_head.get(head, ()))
+        if not any(in_window_mask[idx] for idx in linked):
+            continue
+        ordered = [all_events[idx] for idx in sorted(linked)]
+        entries = [telemetry_query._entry(event) for event in ordered]
+        stages, failed, unknown = telemetry_query._stage_summary(entries)
+        own_settlements = [
+            event for event in ordered
+            if event["event_type"] == telemetry_emit.SETTLEMENT_EVENT and event.get("task_id") == tid
+        ]
+        latest_settlement = own_settlements[-1] if own_settlements else None
+        repo = next((event["repo"] for event in reversed(ordered) if event.get("repo")), None)
+        pr = next((event["pr"] for event in reversed(ordered) if event.get("pr") is not None), None)
+        trace_id = next(
+            (event["trace_id"] for event in reversed(own_settlements) if event.get("trace_id")),
+            next((event["trace_id"] for event in reversed(ordered) if event.get("trace_id")), None),
+        )
+        rows.append({
+            "task_id": tid,
+            "first_ts": ordered[0]["ts"],
+            "last_ts": ordered[-1]["ts"],
+            "visibility": "private" if any(event["visibility"] == telemetry_emit.PRIVATE for event in ordered) else "public",
+            "repo": repo,
+            "pr": pr,
+            "agent": latest_settlement.get("agent") if latest_settlement else None,
+            "model": latest_settlement.get("model") if latest_settlement else None,
+            "status": latest_settlement.get("status") if latest_settlement else None,
+            "never_started_reason": latest_settlement.get("never_started_reason") if latest_settlement else None,
+            "stages": stages,
+            "failed_stage": failed,
+            "unknown_stages": unknown,
+            "review_rounds": sum(1 for event in ordered if event["event_type"] == telemetry_emit.REVIEW_EVENT),
+            "event_count": len(ordered),
+            "trace_id": trace_id,
+        })
+
+    rows.sort(key=lambda item: (-telemetry_query._parse_ts(item["last_ts"]).timestamp(), item["task_id"]))
+    result = {
+        "tasks": rows[: settings.max_items],
+        "total_tasks": len(rows),
+        "tasks_truncated": len(rows) > settings.max_items,
+        "observability": observability_links_config(read.caller),
+    }
+    considered = sum(1 for flag in in_window_mask if flag)
+    return read.envelope("tasks", result, window=window, considered=considered)
+
+
+@router.get("/v1/tasks")
+def telemetry_v1_tasks(request: Request, hours: int | None = Query(None), since: str | None = Query(None),
+                       ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """Caller-scoped tasks active in a window plus host-configured Grafana/Loki link settings."""
+    return _answer(request, ctx, lambda read: _tasks_summary(read, since=since, hours=hours))
