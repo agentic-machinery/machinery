@@ -569,6 +569,7 @@ tests/packaging/test_issue_quality_report_timer_units.py
 tests/packaging/test_release_resources.py
 tests/packaging/test_systemd_templates.py
 tests/pre_commit/test_check_no_bare_python.py
+tests/pre_commit/test_product_entry.py
 tests/publish/test_pr_merge_squash_scan.py
 tests/research/test_research_quality.py
 tests/review/test_review_tiers.py
