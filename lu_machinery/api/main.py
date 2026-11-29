@@ -1182,6 +1182,7 @@ def _primary_integrity_canary(ctx: MonitorContext | None = None) -> bool:
             resolved_ctx.roots.project_root,
             fix=False,
             tasks_dir=resolved_ctx.roots.batch_state_dir / "tasks",
+            state_dir=resolved_ctx.roots.batch_state_dir / "telemetry" / "primary-integrity",
         )
     except Exception:
         logger.exception("primary-integrity canary failed to run")
@@ -1208,6 +1209,7 @@ def _node_modules_integrity_canary(ctx: MonitorContext | None = None) -> bool:
         ok, message = check_node_modules_integrity(
             resolved_ctx.roots.project_root,
             tasks_dir=resolved_ctx.roots.batch_state_dir / "tasks",
+            state_dir=resolved_ctx.roots.batch_state_dir / "telemetry" / "node-modules-integrity",
         )
     except Exception:
         logger.exception("node_modules-integrity canary failed to run")
@@ -1235,6 +1237,7 @@ def _venv_integrity_canary(ctx: MonitorContext | None = None) -> bool:
         ok, message = check_venv_integrity(
             resolved_ctx.roots.project_root,
             tasks_dir=resolved_ctx.roots.batch_state_dir / "tasks",
+            state_dir=resolved_ctx.roots.batch_state_dir / "telemetry" / "venv-integrity",
         )
     except Exception:
         logger.exception("venv-integrity canary failed to run")
@@ -1261,6 +1264,7 @@ def _worktree_cleanup_integrity_canary(ctx: MonitorContext | None = None) -> boo
         ok, message = check_worktree_cleanup_integrity(
             resolved_ctx.roots.project_root,
             tasks_dir=resolved_ctx.roots.batch_state_dir / "tasks",
+            state_dir=resolved_ctx.roots.batch_state_dir / "telemetry" / "worktree-cleanup-integrity",
         )
     except Exception:
         logger.exception("worktree-cleanup-integrity canary failed to run")
