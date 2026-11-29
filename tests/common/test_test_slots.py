@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
+import functools
 import json
 import os
 import signal
@@ -14,12 +16,13 @@ import textwrap
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from lu_machinery.common import test_slots
 from lu_machinery.common.repo_root import machinery_path
-from tests.common.wait_helpers import wait_for_line
+from tests.common.wait_helpers import wait_for_line, wait_until
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -755,7 +758,7 @@ def test_namespace_setup_hides_host_binding_from_test_children(
         if error.reason == "namespace_unavailable":
             pytest.skip(f"unprivileged bwrap namespace unavailable here: {error.detail}")
         raise
-    assert "--tmpfs" in prefix and "--remount-ro" in prefix and str(binding_dir) in prefix
+    assert "--die-with-parent" in prefix and "--tmpfs" in prefix and "--remount-ro" in prefix and str(binding_dir) in prefix
 
     # Verify a real user-namespaced sandbox with --disable-userns and a /dev/null mask (as write_boundary mounts)
     # skips nested bwrap instead of failing with namespace_unavailable.
@@ -843,6 +846,7 @@ def test_namespace_setup_hides_host_binding_from_test_children(
         assert test_slots.main(["run", "--slots", "1", "--", sys.executable, "-c", "pass"]) == 0
         cmd, child_env, on_error = captured.pop()
         assert on_error == "namespace_unavailable"
+        assert "--die-with-parent" in cmd and "--die-with-parent-pid" in cmd
         assert "--tmpfs" in cmd and "--remount-ro" in cmd and "--bind" in cmd
         assert str(test_slots._default_pool()) in cmd
         assert test_slots.DIR_ENV not in child_env
@@ -855,6 +859,7 @@ def test_namespace_setup_hides_host_binding_from_test_children(
         assert test_slots.main(["run", "--", sys.executable, "-c", "pass"]) == 0
         cmd, _disabled_env, on_error = captured.pop()
         assert on_error == "namespace_unavailable"
+        assert "--die-with-parent" in cmd and "--die-with-parent-pid" in cmd
         assert "--tmpfs" in cmd and "--bind" not in cmd
         assert not untouched.exists()
 
@@ -951,3 +956,123 @@ def test_namespace_refuses_fail_closed_when_host_binding_cannot_be_hidden(
     assert str(tmp_path) not in captured.err
     verdict = json.loads(next(line for line in captured.err.splitlines() if line.startswith('{"test_slots"')))
     assert verdict == {"test_slots": {"outcome": "refused", "reason": "namespace_unavailable"}}
+
+
+def test_killed_runner_does_not_orphan_namespaced_test_child(
+    tmp_path: Path, pool: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: a killed runner orphans its namespaced test child.
+
+    Verifies that ``_namespace_prefix`` passes ``--die-with-parent``, that ``_arm_die_with_parent``
+    fails closed on invalid parent PIDs or ``prctl`` failures, and that a single-PID ``SIGKILL``
+    of the runner terminates its namespaced test child and frees its slots in both enabled and
+    disabled pool modes.
+    """
+    with pytest.raises(test_slots.SlotError) as bad_pid:
+        test_slots._arm_die_with_parent(0)
+    assert bad_pid.value.reason == "invalid_configuration"
+
+    with monkeypatch.context() as patched:
+        patched.setattr(test_slots.ctypes, "CDLL", lambda *_args, **_kwargs: SimpleNamespace(prctl=lambda *_a: -1))
+        with pytest.raises(test_slots.SlotError) as prctl_failed:
+            test_slots._arm_die_with_parent(os.getppid())
+        assert prctl_failed.value.reason == "namespace_unavailable"
+
+    synthetic_dir = tmp_path / "etc-machinery"
+    synthetic_dir.mkdir(mode=0o755)
+    synthetic_binding = synthetic_dir / "host.v1.json"
+    synthetic_binding.write_text('{"schema": "machinery.host.v1"}\n', encoding="utf-8")
+    try:
+        prefix = test_slots._namespace_prefix(synthetic_binding)
+    except test_slots.SlotError as error:
+        if error.reason == "namespace_unavailable":
+            pytest.skip(f"unprivileged bwrap namespace unavailable here: {error.detail}")
+        raise
+    assert "--die-with-parent" in prefix
+
+    def _runner_exited(proc: subprocess.Popen[str]) -> bool:
+        return proc.poll() is not None
+
+    def _pid_gone(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    child_script = (
+        "import os, signal, sys; from pathlib import Path; "
+        "Path(sys.argv[1]).write_text(f'{os.getpid()}\\n', encoding='utf-8'); "
+        "signal.pause()"
+    )
+    use_live_binding = test_slots._host_binding_present()
+
+    for mode in ("on", "off"):
+        pid_file = tmp_path / f"child-{mode}.pid"
+        if use_live_binding:
+            argv = [
+                sys.executable,
+                "-m",
+                "lu_machinery.common.test_slots",
+                "run",
+                "--slots",
+                "1",
+                "--",
+                sys.executable,
+                "-c",
+                child_script,
+                str(pid_file),
+            ]
+        else:
+            bootstrap = (
+                "import sys; from pathlib import Path; from lu_machinery.common import test_slots; "
+                "test_slots.DEFAULT_HOST_CONTEXT_PATH = Path(sys.argv[1]); "
+                "raise SystemExit(test_slots.main(sys.argv[2:]))"
+            )
+            argv = [
+                sys.executable,
+                "-c",
+                bootstrap,
+                str(synthetic_binding),
+                "run",
+                "--slots",
+                "1",
+                "--",
+                sys.executable,
+                "-c",
+                child_script,
+                str(pid_file),
+            ]
+        runner = subprocess.Popen(
+            argv,
+            cwd=REPO_ROOT,
+            env=_child_env(**{test_slots.ENABLE_ENV: mode}),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        child_pid: int | None = None
+        try:
+            raw_pid = wait_for_line(pid_file, timeout=15.0, stop_if=functools.partial(_runner_exited, runner))
+            child_pid = int(raw_pid)
+            assert child_pid != runner.pid
+            if mode == "on":
+                assert test_slots.status()["slots_in_use"] == 1
+            os.kill(runner.pid, signal.SIGKILL)
+            runner.wait(timeout=10.0)
+            wait_until(
+                functools.partial(_pid_gone, child_pid),
+                timeout=5.0,
+                message=f"namespaced child ({mode}) exited after single-PID runner SIGKILL",
+            )
+            if mode == "on":
+                assert test_slots.status()["slots_in_use"] == 0
+        finally:
+            if child_pid is not None and not _pid_gone(child_pid):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(child_pid, signal.SIGKILL)
+            if runner.poll() is None:
+                runner.kill()
+                runner.wait(timeout=5.0)
+            if runner.stderr is not None:
+                runner.stderr.close()
