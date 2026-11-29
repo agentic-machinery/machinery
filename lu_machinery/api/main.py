@@ -129,6 +129,22 @@ os.environ.setdefault("GIT_OPTIONAL_LOCKS", "0")
 core_router = APIRouter()
 
 
+def _initialize_epics_store(store: Any) -> None:
+    """Create or migrate the epics store once at startup; its health read never does.
+
+    The manifest seed can return before it touches the store (a missing or
+    invalid registry), so the schema is opened here first. A store that cannot be
+    opened is logged and left to the health route, which then answers 503,
+    instead of stopping every other Monitor route.
+    """
+    if store is None:
+        return
+    try:
+        store.database.connect().close()
+    except Exception:
+        logger.exception("epics store could not be initialized at startup")
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     """Lifespan hook — wrap uvicorn signal handlers so we record WHO killed us.
@@ -155,6 +171,7 @@ async def _lifespan(_app: FastAPI):
         install_signal_logging()
         warm_panel_metrics(ctx)
         warm_pull_requests(ctx)
+        _initialize_epics_store(ctx.stores.epics_store)
         seed_manifest_inventory(
             ctx.roots.project_root,
             store=ctx.stores.epics_store,
@@ -1906,16 +1923,7 @@ def _machinery_page_response(page: Path, current_file: str) -> HTMLResponse:
         text = text.replace(_MACHINERY_REPOSITORY_PLACEHOLDER, html.escape(repository, quote=True))
     if _NAV_PLACEHOLDER in text:
         text = text.replace(_NAV_PLACEHOLDER, _machinery_nav_html(current_file))
-    return HTMLResponse(text, headers=_MACHINERY_PAGE_HEADERS)
-
-
-# The pages are never framed and their types are fixed. A script-src policy is
-# not set here: every page carries one inline script, which would need a nonce.
-_MACHINERY_PAGE_HEADERS = {
-    "Content-Security-Policy": "frame-ancestors 'none'",
-    "X-Frame-Options": "DENY",
-    "X-Content-Type-Options": "nosniff",
-}
+    return HTMLResponse(text)
 
 
 @core_router.get("/{path:path}")
@@ -2207,6 +2215,48 @@ class MonitorRequestBodyLimitMiddleware:
         await self.app(scope, bounded_receive, send)
 
 
+# No Monitor response is meant to be framed or type-sniffed. A script-src policy
+# is not set: every dashboard page carries one inline script, which would need a nonce.
+_DEFAULT_RESPONSE_HEADERS = ((b"x-content-type-options", b"nosniff"), (b"x-frame-options", b"DENY"))
+_FRAME_ANCESTORS = b"frame-ancestors 'none'"
+
+
+class MonitorResponseHeadersMiddleware:
+    """Refuse framing and type sniffing on every Monitor response, keeping any value a route set.
+
+    A header the route already sent is left as it is; a route's own
+    ``Content-Security-Policy`` (the artifacts sandbox) gets ``frame-ancestors``
+    appended when it has none.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers") or ())
+                present = {name.lower() for name, _value in headers}
+                headers.extend(item for item in _DEFAULT_RESPONSE_HEADERS if item[0] not in present)
+                if b"content-security-policy" in present:
+                    headers = [
+                        (name, value + b"; " + _FRAME_ANCESTORS)
+                        if name.lower() == b"content-security-policy" and b"frame-ancestors" not in value.lower()
+                        else (name, value)
+                        for name, value in headers
+                    ]
+                else:
+                    headers.append((b"content-security-policy", _FRAME_ANCESTORS))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
 def create_app(
     context: MonitorContext,
     *,
@@ -2256,6 +2306,9 @@ def create_app(
     factory_app.middleware("http")(resilience_middleware)
     factory_app.middleware("http")(opsec_path_sanitizer_middleware)
     factory_app.add_middleware(metrics.wrap)
+    # Outermost, so refusals from the inner layers (body bound, browser guard,
+    # saturation) carry the headers too.
+    factory_app.add_middleware(MonitorResponseHeadersMiddleware)
     factory_app.add_exception_handler(StarletteHTTPException, http_exception_handler)
     factory_app.add_exception_handler(RequestValidationError, request_validation_exception_handler)
     factory_app.add_exception_handler(Exception, global_exception_handler)

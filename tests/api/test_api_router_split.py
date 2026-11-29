@@ -49,7 +49,7 @@ class TestStaticServing:
                 assert response.status_code == 200, url
                 assert response.text == body, url
                 assert response.headers["content-type"].split(";")[0] == media_type, url
-                assert response.headers["content-security-policy"] == "sandbox", url
+                assert response.headers["content-security-policy"] == "sandbox; frame-ancestors 'none'", url
                 assert response.headers["x-content-type-options"] == "nosniff", url
 
     def test_monitor_dashboards_keep_scripts(self, tmp_path):
@@ -76,18 +76,29 @@ class TestStaticServing:
         assert asset.headers["content-type"].split(";")[0] in {"application/javascript", "text/javascript"}
 
     def test_machinery_pages_refuse_framing_and_type_sniffing(self, tmp_path):
-        """Defect class: a Monitor dashboard page can be framed by another site or type-sniffed."""
+        """Defect class: a Monitor response (page, asset, 404 page, stored artifact) can be framed or type-sniffed."""
         dashboards = tmp_path / "dashboards"
         dashboards.mkdir()
         (dashboards / "index.html").write_text("<main>Monitor</main>", encoding="utf-8")
+        (dashboards / "artifacts.html").write_text("<main>Artifacts</main>", encoding="utf-8")
+        (dashboards / "monitor.js").write_text("document.title = 'Monitor';", encoding="utf-8")
+        (tmp_path / "docs" / "reports").mkdir(parents=True)
+        (tmp_path / "docs" / "reports" / "note.md").write_text("# Note\n", encoding="utf-8")
         local = TestClient(create_app(fixture_context(tmp_path), product=EMPTY))
+        expected = {
+            "/machinery": 200, "/artifacts/": 200, "/monitor.js": 200, "/no-such-page": 404,
+            "/artifacts/reports/note.md": 200, "/api/health": 200,
+        }
 
-        response = local.get("/machinery")
+        responses = {url: local.get(url) for url in expected}
 
-        assert response.status_code == 200
-        assert response.headers["x-frame-options"] == "DENY"
-        assert response.headers["x-content-type-options"] == "nosniff"
-        assert response.headers["content-security-policy"] == "frame-ancestors 'none'"
+        assert {url: r.status_code for url, r in responses.items()} == expected
+        for url, response in responses.items():
+            assert response.headers["x-frame-options"] == "DENY", url
+            assert response.headers["x-content-type-options"] == "nosniff", url
+        assert responses["/machinery"].headers["content-security-policy"] == "frame-ancestors 'none'"
+        # A route's own policy is kept, with the framing refusal added.
+        assert responses["/artifacts/reports/note.md"].headers["content-security-policy"] == "sandbox; frame-ancestors 'none'"
 
     def test_static_path_traversal_is_rejected(self, tmp_path, monkeypatch):
 

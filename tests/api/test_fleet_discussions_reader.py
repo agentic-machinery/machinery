@@ -308,7 +308,7 @@ def test_served_artifact_or_file_page_cannot_read_transcript(tmp_path: Path, mon
         served = local.get(f"/{prefix}/reports/probe.html")
         assert served.status_code == 200, prefix
         csp = served.headers["content-security-policy"]
-        assert csp == "sandbox"
+        assert csp == "sandbox; frame-ancestors 'none'"
         assert "allow-same-origin" not in csp
         assert served.headers["x-content-type-options"] == "nosniff"
 
