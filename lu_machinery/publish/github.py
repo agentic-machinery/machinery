@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1531,7 +1532,31 @@ _CLOSING_ISSUE_RE = re.compile(
     r"(?:(?P<url>(?ai:https://github\.com)/(?P<url_repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?ai:issues)/(?P<url_num>[1-9][0-9]*))"
     r"|(?:(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#(?P<num>[1-9][0-9]*)))(?!\w)"
 )
+_ISSUE_LINK_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<kw>(?ai:close[sd]?|fix(?:e[sd])?|resolve[sd]?|ref(?:s|erences?)?))[ \t\r\n]*:?[ \t\r\n]+"
+    r"(?:(?P<url>(?ai:https://github\.com)/(?P<url_repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?ai:issues)/(?P<url_num>[1-9][0-9]*))"
+    r"|(?:(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#(?P<num>[1-9][0-9]*)))(?!\w)"
+)
+_SUPERSEDES_LINE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?ai:supersedes)[ \t]*:?[ \t]+"
+    r"(?P<refs>(?:(?:(?ai:https://github\.com)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?ai:pull)/[1-9][0-9]*)"
+    r"|(?:(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[1-9][0-9]*))"
+    r"(?:(?:[ \t]*,[ \t]*|[ \t]+(?ai:and)[ \t]+)"
+    r"(?:(?:(?ai:https://github\.com)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?ai:pull)/[1-9][0-9]*)"
+    r"|(?:(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[1-9][0-9]*)))*)(?!\w)"
+)
+_PR_REF_TOKEN_RE = re.compile(
+    r"(?:(?P<url>(?ai:https://github\.com)/(?P<url_repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?ai:pull)/(?P<url_num>[1-9][0-9]*))"
+    r"|(?:(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#(?P<num>[1-9][0-9]*)))"
+)
+_REPLACEMENT_REASON_RE = re.compile(
+    r"(?m)^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?(?ai:replacement[ \t]+reason)[ \t]*:(?:\*\*)?[ \t]*(?P<reason>[^\r\n]*)$"
+)
 _MAX_PR_CLOSING_ISSUES = 20
+_PR_COMPARE_FILES_LIMIT = 300
+_DUPLICATE_CLOSED_WINDOW_DAYS = 14
+_MIN_REPLACEMENT_REASON_CHARS = 20
+_MAX_CLOSED_PR_PAGES = 50
 
 
 valid_milestone_text = github_client.valid_milestone_text
@@ -1542,6 +1567,89 @@ def _strip_markdown_code(text: str) -> str:
     without_fences = _FENCED_CODE_RE.sub("", text)
     without_comments = _HTML_COMMENT_RE.sub("", without_fences)
     return _INLINE_CODE_RE.sub("", without_comments)
+
+
+def _visible_text(text: str) -> str:
+    """Strip Unicode control/format/surrogate characters and collapse whitespace."""
+    cleaned = "".join(ch for ch in text if unicodedata.category(ch) not in {"Cc", "Cf", "Cs"})
+    return " ".join(cleaned.split())
+
+
+def _normalize_pr_title(title: str) -> str:
+    """Case-insensitive, whitespace-collapsed title comparison key for duplicate detection."""
+    return _visible_text(title).casefold().rstrip(".:;!?")
+
+
+def _canonical_issue_repo(ref_repo: str | None, gh_repo: str) -> str | None:
+    """Resolve an issue reference repository to a canonical ``owner/name`` slug, or ``None`` if invalid."""
+    if ref_repo is None or same_repository(ref_repo, gh_repo):
+        return gh_repo
+    if not ref_repo.isascii() or any(part in {"", ".", ".."} for part in ref_repo.split("/")):
+        return None
+    slugs = _repository_slugs(ref_repo)
+    return slugs[0] if slugs else ref_repo
+
+
+def _pr_issue_links(body: str, gh_repo: str) -> list[tuple[str, int, bool]]:
+    """Canonical ``(repo, number, is_closing)`` issue links from *body* (excluding code and comments)."""
+    from lu_machinery.orchestration.fleet_repos import parse_ascii_positive_int
+
+    cleaned = _strip_markdown_code(body)
+    ordered: list[tuple[str, int]] = []
+    closing_by_key: dict[tuple[str, int], tuple[str, int, bool]] = {}
+    for match in _ISSUE_LINK_RE.finditer(cleaned):
+        kw = match.group("kw").lower()
+        is_closing = not kw.startswith("ref")
+        if match.group("url"):
+            raw_repo = match.group("url_repo")
+            number = parse_ascii_positive_int(match.group("url_num"))
+        else:
+            raw_repo = match.group("slug")
+            number = parse_ascii_positive_int(match.group("num"))
+        canonical = _canonical_issue_repo(raw_repo, gh_repo)
+        if canonical is None or number is None:
+            continue
+        key = (canonical.lower(), number)
+        if key not in closing_by_key:
+            ordered.append(key)
+            closing_by_key[key] = (canonical, number, is_closing)
+        elif is_closing and not closing_by_key[key][2]:
+            closing_by_key[key] = (closing_by_key[key][0], number, True)
+    return [closing_by_key[key] for key in ordered]
+
+
+def _pr_supersedes_numbers(body: str, gh_repo: str) -> set[int]:
+    """Same-repository PR numbers named by ``Supersedes #N`` in *body* (excluding code and comments)."""
+    from lu_machinery.orchestration.fleet_repos import parse_ascii_positive_int
+
+    cleaned = _strip_markdown_code(body)
+    found: set[int] = set()
+    for match in _SUPERSEDES_LINE_RE.finditer(cleaned):
+        for token in _PR_REF_TOKEN_RE.finditer(match.group("refs")):
+            if token.group("url"):
+                ref_repo = token.group("url_repo")
+                if not same_repository(ref_repo, gh_repo):
+                    continue
+                number = parse_ascii_positive_int(token.group("url_num"))
+            else:
+                ref_repo = token.group("slug")
+                if ref_repo is not None and not same_repository(ref_repo, gh_repo):
+                    continue
+                number = parse_ascii_positive_int(token.group("num"))
+            if number is not None:
+                found.add(number)
+    return found
+
+
+def _pr_replacement_reason(body: str) -> str | None:
+    """Longest normalized visible text from a ``Replacement reason: <text>`` line, or ``None``."""
+    cleaned = _strip_markdown_code(body)
+    best: str | None = None
+    for match in _REPLACEMENT_REASON_RE.finditer(cleaned):
+        normalized = _visible_text(match.group("reason"))
+        if best is None or len(normalized) > len(best):
+            best = normalized
+    return best
 
 
 def _pr_closing_issues(body: str, gh_repo: str) -> list[int]:
@@ -1698,8 +1806,562 @@ def is_not_found_result(result) -> bool:
     return False
 
 
+def _utc_now() -> datetime:
+    """Current UTC timestamp; isolated as a seam so tests never sleep or depend on wall-clock state."""
+    return datetime.now(UTC)
+
+
+def _validate_compare_ref(ref: object, label: str, *, action_tail: str) -> str:
+    """Validate a Git ref or ``owner:branch`` for ``repos/{repo}/compare/{base}...{head}``."""
+    if (
+        not isinstance(ref, str)
+        or not ref
+        or ".." in ref
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in ref)
+    ):
+        raise gate.PublishBlocked(
+            f"PR_TIER_UNVERIFIABLE: invalid {label} ref for review-tier comparison; {action_tail}."
+        )
+    return quote(ref, safe="")
+
+
+def _pr_create_tier(
+    read_runner, dest: str, gh_repo: str, base: str, head: str, cwd: Path, environment: dict[str, str],
+    *, injected: bool = False,
+) -> str:
+    """Classify the review tier of ``base...head`` via GitHub REST compare; fail closed on any error."""
+    from lu_machinery.review.tiers import classify_pr_files
+
+    encoded_base = _validate_compare_ref(base, "base", action_tail="nothing was created")
+    encoded_head = _validate_compare_ref(head, "head", action_tail="nothing was created")
+    endpoint = f"repos/{gh_repo}/compare/{encoded_base}...{encoded_head}?per_page=100"
+    try:
+        result = read_runner(
+            ["gh", "api", "--method", "GET", endpoint, *_hostname_flag(dest)],
+            cwd=cwd,
+            env=dict(environment),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except github_client.GitHubRateLimited:
+        raise
+    except Exception:
+        raise gate.PublishBlocked(
+            f"PR_TIER_UNVERIFIABLE: could not compare {base}...{head} in {gh_repo}; "
+            "push the head branch first; nothing was created."
+        ) from None
+    limited = github_client.refusal_of(result, injected=injected)
+    if limited is not None:
+        raise limited
+    if result.returncode:
+        raise gate.PublishBlocked(
+            f"PR_TIER_UNVERIFIABLE: could not compare {base}...{head} in {gh_repo}; "
+            "push the head branch first; nothing was created."
+        )
+    try:
+        document = json_depth.loads(result.stdout, max_depth=512)
+    except (ValueError, TypeError):
+        raise gate.PublishBlocked(
+            f"PR_TIER_UNVERIFIABLE: compare payload for {base}...{head} in {gh_repo} is malformed; nothing was created."
+        ) from None
+    files = document.get("files") if isinstance(document, dict) else None
+    if not isinstance(files, list):
+        raise gate.PublishBlocked(
+            f"PR_TIER_UNVERIFIABLE: compare payload for {base}...{head} in {gh_repo} has no file list; nothing was created."
+        )
+    if len(files) >= _PR_COMPARE_FILES_LIMIT:
+        # GitHub REST compare caps files at 300; unseen files cannot be proved Trivial.
+        return "high"
+    return classify_pr_files(files)
+
+
+def _pr_edit_tier(
+    read_runner, dest: str, gh_repo: str, number: int, cwd: Path, environment: dict[str, str],
+    *, injected: bool = False,
+) -> str:
+    """Classify the review tier of an existing PR from its paginated ``pr-files`` list; fail closed."""
+    from lu_machinery.review.tiers import classify_pr_files
+
+    try:
+        result = read(
+            "pr-files", repo=dest, number=number, runner=read_runner, cwd=cwd, env=environment,
+            capture_output=True, text=True, check=False, timeout=30, paginate=True, slurp=True,
+        )
+    except github_client.GitHubRateLimited:
+        raise
+    except Exception:
+        raise gate.PublishBlocked(
+            f"PR_TIER_UNVERIFIABLE: PR #{number} files in {gh_repo} are unreadable; nothing was updated."
+        ) from None
+    limited = github_client.refusal_of(result, injected=injected)
+    if limited is not None:
+        raise limited
+    if result.returncode:
+        raise gate.PublishBlocked(
+            f"PR_TIER_UNVERIFIABLE: PR #{number} files in {gh_repo} are unreadable; nothing was updated."
+        )
+    try:
+        pages = json_depth.loads(result.stdout, max_depth=512)
+    except (ValueError, TypeError):
+        raise gate.PublishBlocked(
+            f"PR_TIER_UNVERIFIABLE: PR #{number} files payload in {gh_repo} is malformed; nothing was updated."
+        ) from None
+    if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+        raise gate.PublishBlocked(
+            f"PR_TIER_UNVERIFIABLE: PR #{number} files payload in {gh_repo} is malformed; nothing was updated."
+        )
+    return classify_pr_files([item for page in pages for item in page])
+
+
+def _fetch_issue_document(
+    read_runner,
+    host: str,
+    ref_repo: str,
+    number: int,
+    cwd: Path,
+    environment: dict[str, str],
+    *,
+    injected: bool = False,
+    cache: dict[tuple[str, int], tuple[dict | None, str | None]] | None = None,
+    error_prefix: str = "PR_ISSUE_LINK_UNVERIFIABLE",
+    action_tail: str = "nothing was created",
+) -> tuple[dict | None, str | None]:
+    """Read one issue payload once and cache ``(document, status)`` across PR guard and milestone lookup."""
+    key = (ref_repo.lower(), number)
+    if cache is not None and key in cache:
+        return cache[key]
+    target_dest = f"{host}/{ref_repo}"
+    try:
+        result = read(
+            "issue", repo=target_dest, number=number, runner=read_runner, cwd=cwd, env=environment,
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+    except github_client.GitHubRateLimited:
+        raise
+    except Exception:
+        raise gate.PublishBlocked(
+            f"{error_prefix}: linked issue {ref_repo}#{number} is unreadable; {action_tail}."
+        ) from None
+    limited = github_client.refusal_of(result, injected=injected)
+    if limited is not None:
+        raise limited
+    if result.returncode:
+        if is_not_found_result(result):
+            entry: tuple[dict | None, str | None] = (None, "not_found")
+            if cache is not None:
+                cache[key] = entry
+            return entry
+        raise gate.PublishBlocked(
+            f"{error_prefix}: linked issue {ref_repo}#{number} is unreadable; {action_tail}."
+        )
+    try:
+        document = json_depth.loads(result.stdout, max_depth=512)
+    except (ValueError, TypeError):
+        raise gate.PublishBlocked(
+            f"{error_prefix}: linked issue {ref_repo}#{number} returned malformed JSON; {action_tail}."
+        ) from None
+    if not isinstance(document, dict) or type(document.get("number")) is not int or document["number"] != number:
+        raise gate.PublishBlocked(
+            f"{error_prefix}: linked issue {ref_repo}#{number} returned malformed metadata; {action_tail}."
+        )
+    entry = (document, None)
+    if cache is not None:
+        cache[key] = entry
+    return entry
+
+
+def verify_open_issue(
+    repo: str,
+    issue_ref: str,
+    *,
+    runner=None,
+    cwd=None,
+    env=None,
+) -> tuple[str, int]:
+    """Validate that *issue_ref* (``#N`` or ``owner/repo#N``) names an existing open issue."""
+    from lu_machinery.orchestration.fleet_repos import parse_ascii_positive_int
+
+    environment = _validated_environment(env)
+    work = Path(cwd or Path.cwd())
+    dest = repository(work, environment, repo)
+    if dest == "unknown":
+        raise gate.PublishBlocked("OPSEC: publisher repository unresolved; provide --repo.")
+    host, gh_repo = dest.split("/", 1)
+    match = re.fullmatch(r"(?:(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(?P<num>[1-9][0-9]*)", issue_ref.strip())
+    if match is None:
+        raise gate.PublishBlocked(
+            f"PR_ISSUE_LINK_REQUIRED: invalid issue reference {issue_ref!r}; use '#N' or 'owner/repo#N'."
+        )
+    canonical = _canonical_issue_repo(match.group("slug"), gh_repo)
+    number = parse_ascii_positive_int(match.group("num"))
+    if canonical is None or number is None:
+        raise gate.PublishBlocked(
+            f"PR_ISSUE_LINK_REQUIRED: invalid issue reference {issue_ref!r}; use '#N' or 'owner/repo#N'."
+        )
+    read_runner = merge_readiness_runner(runner)
+    query_repo = canonical
+    if not same_repository(canonical, gh_repo):
+        linked_fleet = _fleet_catalog_row(f"{host}/{canonical}", env=environment, bind_inactive=True)
+        if linked_fleet is not None:
+            query_repo = linked_fleet.active_github
+    document, status = _fetch_issue_document(
+        read_runner, host, query_repo, number, work, environment, injected=runner is not None,
+        action_tail="verify the tracking issue",
+    )
+    if status == "not_found" or document is None:
+        raise gate.PublishBlocked(
+            f"PR_ISSUE_LINK_REQUIRED: tracking issue {canonical}#{number} does not exist (HTTP 404)."
+        )
+    if "pull_request" in document:
+        raise gate.PublishBlocked(
+            f"PR_ISSUE_LINK_REQUIRED: {canonical}#{number} is a pull request, not an issue."
+        )
+    state = document.get("state")
+    if state != "open":
+        raise gate.PublishBlocked(
+            f"PR_ISSUE_LINK_REQUIRED: tracking issue {canonical}#{number} is {state!r}, not open."
+        )
+    return canonical, number
+
+
+def _require_pr_issue_link(
+    read_runner,
+    dest: str,
+    gh_repo: str,
+    body: str,
+    tier: str,
+    cwd: Path,
+    environment: dict[str, str],
+    *,
+    injected: bool = False,
+    issue_cache: dict[tuple[str, int], tuple[dict | None, str | None]] | None = None,
+    pr_number: int | None = None,
+    action_tail: str = "nothing was created",
+) -> None:
+    """Require a non-Trivial PR body to link an existing open issue (or one closed by this merged PR)."""
+    links = _pr_issue_links(body, gh_repo)
+    if not links:
+        raise gate.PublishBlocked(
+            f"PR_ISSUE_LINK_REQUIRED: review tier '{tier}' (non-Trivial) requires an open linked issue; "
+            f"add 'Closes #N', 'Fixes #N', or 'Refs #N' (or 'owner/repo#N') in the PR body; {action_tail}."
+        )
+    if len(links) > _MAX_PR_CLOSING_ISSUES:
+        raise gate.PublishBlocked(
+            f"PR_ISSUE_LINK_REQUIRED: PR body references more than {_MAX_PR_CLOSING_ISSUES} issues; "
+            f"link only the tracked issue(s) for this PR; {action_tail}."
+        )
+    host = dest.split("/", 1)[0]
+    target_in_fleet = _fleet_catalog_row(dest, env=environment, bind_inactive=True) is not None
+    pull_closed_issues: set[int] | None = None
+    problems: list[str] = []
+    for ref_repo, number, is_closing in links:
+        label = f"#{number}" if same_repository(ref_repo, gh_repo) else f"{ref_repo}#{number}"
+        query_repo = ref_repo
+        if not same_repository(ref_repo, gh_repo) and target_in_fleet:
+            linked_fleet = _fleet_catalog_row(f"{host}/{ref_repo}", env=environment, bind_inactive=True)
+            if linked_fleet is None:
+                problems.append(f"{label} is not in a registered fleet repository")
+                continue
+            query_repo = linked_fleet.active_github
+        document, status = _fetch_issue_document(
+            read_runner,
+            host,
+            query_repo,
+            number,
+            cwd,
+            environment,
+            injected=injected,
+            cache=issue_cache,
+            action_tail=action_tail,
+        )
+        if status == "not_found" or document is None:
+            problems.append(f"{label} does not exist (HTTP 404)")
+            continue
+        if "pull_request" in document:
+            problems.append(f"{label} is a pull request, not an issue")
+            continue
+        state = document.get("state")
+        if state not in {"open", "closed"}:
+            raise gate.PublishBlocked(
+                f"PR_ISSUE_LINK_UNVERIFIABLE: linked issue {label} has malformed state {state!r}; {action_tail}."
+            )
+        if state == "open":
+            return
+        # A closed issue satisfies the guard only on pr-edit of an already-merged PR that closed it.
+        if pr_number is not None and is_closing and same_repository(ref_repo, gh_repo):
+            if pull_closed_issues is None:
+                try:
+                    pull_res = read(
+                        "pull", repo=dest, number=pr_number, runner=read_runner, cwd=cwd, env=environment,
+                        capture_output=True, text=True, check=False, timeout=15,
+                    )
+                except github_client.GitHubRateLimited:
+                    raise
+                except Exception:
+                    raise gate.PublishBlocked(
+                        f"PR_ISSUE_LINK_UNVERIFIABLE: PR #{pr_number} metadata in {gh_repo} is unreadable; {action_tail}."
+                    ) from None
+                limited = github_client.refusal_of(pull_res, injected=injected)
+                if limited is not None:
+                    raise limited
+                if pull_res.returncode:
+                    raise gate.PublishBlocked(
+                        f"PR_ISSUE_LINK_UNVERIFIABLE: PR #{pr_number} metadata in {gh_repo} is unreadable; {action_tail}."
+                    )
+                try:
+                    pull_doc = json_depth.loads(pull_res.stdout, max_depth=512)
+                except (ValueError, TypeError):
+                    raise gate.PublishBlocked(
+                        f"PR_ISSUE_LINK_UNVERIFIABLE: PR #{pr_number} payload in {gh_repo} is malformed; {action_tail}."
+                    ) from None
+                if not isinstance(pull_doc, dict) or pull_doc.get("number") != pr_number:
+                    raise gate.PublishBlocked(
+                        f"PR_ISSUE_LINK_UNVERIFIABLE: PR #{pr_number} payload in {gh_repo} is malformed; {action_tail}."
+                    )
+                existing_body = pull_doc.get("body")
+                if pull_doc.get("merged_at") is not None and isinstance(existing_body, str):
+                    pull_closed_issues = set(_pr_closing_issues(existing_body, gh_repo))
+                else:
+                    pull_closed_issues = set()
+            if number in pull_closed_issues:
+                return
+        problems.append(f"{label} is closed")
+    raise gate.PublishBlocked(
+        f"PR_ISSUE_LINK_REQUIRED: review tier '{tier}' (non-Trivial) requires an open linked issue "
+        f"(checked: {'; '.join(problems)}); link an open issue with 'Closes #N', 'Fixes #N', or 'Refs #N'; "
+        f"{action_tail}."
+    )
+
+
+def _find_duplicate_pr_conflicts(
+    read_runner,
+    dest: str,
+    gh_repo: str,
+    title: str,
+    body: str,
+    cwd: Path,
+    environment: dict[str, str],
+    *,
+    injected: bool = False,
+) -> list[tuple[int, str, str, list[str]]]:
+    """Return conflicting open or recent-unmerged-closed PRs matching *body* issues or normalized *title*."""
+    cutoff = _utc_now() - timedelta(days=_DUPLICATE_CLOSED_WINDOW_DAYS)
+    candidates: dict[int, tuple[str, str, str]] = {}
+
+    def validate_row(row: object, *, require_closed_window: bool) -> tuple[int, str, str, str, bool] | None:
+        if not isinstance(row, dict):
+            raise ValueError("row is not an object")
+        number = row.get("number")
+        pr_title = row.get("title")
+        pr_body = row.get("body")
+        state = row.get("state")
+        if (
+            type(number) is not int
+            or number <= 0
+            or not isinstance(pr_title, str)
+            or (pr_body is not None and not isinstance(pr_body, str))
+            or state not in {"open", "closed"}
+        ):
+            raise ValueError("malformed PR row")
+        if require_closed_window:
+            updated_at = _parse_utc_timestamp(row.get("updated_at"))
+            if updated_at < cutoff:
+                return number, state, pr_title, pr_body or "", True
+        if state == "closed":
+            if row.get("merged_at") is not None:
+                _parse_utc_timestamp(row.get("merged_at"))
+                return None
+            closed_at = _parse_utc_timestamp(row.get("closed_at"))
+            if closed_at < cutoff:
+                return None
+        return number, state, pr_title, pr_body or "", False
+
+    # 1. All open pull requests (any age).
+    try:
+        open_res = read_runner(
+            [
+                "gh", "api", "--method", "GET", f"repos/{gh_repo}/pulls?state=open&per_page=100",
+                "--paginate", "--slurp", *_hostname_flag(dest),
+            ],
+            cwd=cwd,
+            env=dict(environment),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except github_client.GitHubRateLimited:
+        raise
+    except Exception:
+        raise gate.PublishBlocked(
+            f"PR_DUPLICATE_UNVERIFIABLE: open pull requests in {gh_repo} are unreadable; nothing was created."
+        ) from None
+    limited = github_client.refusal_of(open_res, injected=injected)
+    if limited is not None:
+        raise limited
+    if open_res.returncode:
+        raise gate.PublishBlocked(
+            f"PR_DUPLICATE_UNVERIFIABLE: open pull requests in {gh_repo} are unreadable; nothing was created."
+        )
+    try:
+        open_pages = json_depth.loads(open_res.stdout, max_depth=512)
+        if not isinstance(open_pages, list) or not all(isinstance(page, list) for page in open_pages):
+            raise ValueError("open PR pages malformed")
+        for page in open_pages:
+            for row in page:
+                parsed = validate_row(row, require_closed_window=False)
+                if parsed is not None:
+                    num, state, pr_title, pr_body, _ = parsed
+                    candidates[num] = (state, pr_title, pr_body)
+    except (ValueError, TypeError):
+        raise gate.PublishBlocked(
+            f"PR_DUPLICATE_UNVERIFIABLE: open pull requests payload in {gh_repo} is malformed; nothing was created."
+        ) from None
+
+    # 2. Closed unmerged pull requests in the last 14 days, walked newest-updated first and stopped at cutoff.
+    for page_num in range(1, _MAX_CLOSED_PR_PAGES + 1):
+        endpoint = f"repos/{gh_repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page_num}"
+        try:
+            closed_res = read_runner(
+                ["gh", "api", "--method", "GET", endpoint, *_hostname_flag(dest)],
+                cwd=cwd,
+                env=dict(environment),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+        except github_client.GitHubRateLimited:
+            raise
+        except Exception:
+            raise gate.PublishBlocked(
+                f"PR_DUPLICATE_UNVERIFIABLE: recent closed pull requests in {gh_repo} are unreadable; nothing was created."
+            ) from None
+        limited = github_client.refusal_of(closed_res, injected=injected)
+        if limited is not None:
+            raise limited
+        if closed_res.returncode:
+            raise gate.PublishBlocked(
+                f"PR_DUPLICATE_UNVERIFIABLE: recent closed pull requests in {gh_repo} are unreadable; nothing was created."
+            )
+        try:
+            page = json_depth.loads(closed_res.stdout, max_depth=512)
+            if not isinstance(page, list):
+                raise ValueError("closed PR page malformed")
+            reached_cutoff = False
+            for row in page:
+                parsed = validate_row(row, require_closed_window=True)
+                if parsed is None:
+                    continue
+                num, state, pr_title, pr_body, before_cutoff = parsed
+                if before_cutoff:
+                    reached_cutoff = True
+                    break
+                candidates.setdefault(num, (state, pr_title, pr_body))
+        except (ValueError, TypeError):
+            raise gate.PublishBlocked(
+                f"PR_DUPLICATE_UNVERIFIABLE: recent closed pull requests payload in {gh_repo} is malformed; "
+                "nothing was created."
+            ) from None
+        if reached_cutoff or len(page) < 100:
+            break
+    else:
+        raise gate.PublishBlocked(
+            f"PR_DUPLICATE_UNVERIFIABLE: closed pull requests in {gh_repo} exceeded {_MAX_CLOSED_PR_PAGES} pages "
+            "within the 14-day duplicate window; nothing was created."
+        )
+
+    new_issues = {(repo_name.lower(), num) for repo_name, num, _ in _pr_issue_links(body, gh_repo)}
+    norm_title = _normalize_pr_title(title)
+    conflicts: list[tuple[int, str, str, list[str]]] = []
+    for num in sorted(candidates):
+        state, pr_title, pr_body = candidates[num]
+        reasons: list[str] = []
+        if new_issues:
+            pr_issues = {(repo_name.lower(), issue_num) for repo_name, issue_num, _ in _pr_issue_links(pr_body, gh_repo)}
+            shared = sorted(new_issues & pr_issues)
+            if shared:
+                labels = [
+                    f"#{issue_num}" if same_repository(repo_name, gh_repo) else f"{repo_name}#{issue_num}"
+                    for repo_name, issue_num in shared
+                ]
+                reasons.append(f"same issue ({', '.join(labels)})")
+        if norm_title and _normalize_pr_title(pr_title) == norm_title:
+            reasons.append("same title")
+        if reasons:
+            conflicts.append((num, state, pr_title, reasons))
+    return conflicts
+
+
+def pr_duplicate_conflicts(
+    repo: str,
+    title: str,
+    body: str,
+    *,
+    runner=None,
+    cwd=None,
+    env=None,
+) -> list[tuple[int, str, str, list[str]]]:
+    """List open or recent-unmerged-closed PRs in *repo* that conflict with *title* or *body*."""
+    environment = _validated_environment(env)
+    work = Path(cwd or Path.cwd())
+    dest = repository(work, environment, repo)
+    if dest == "unknown":
+        raise gate.PublishBlocked("OPSEC: publisher repository unresolved; provide --repo.")
+    gh_repo = dest.split("/", 1)[1]
+    return _find_duplicate_pr_conflicts(
+        merge_readiness_runner(runner), dest, gh_repo, title, body, work, environment, injected=runner is not None,
+    )
+
+
+def _refuse_duplicate_pr(
+    read_runner,
+    dest: str,
+    gh_repo: str,
+    title: str,
+    body: str,
+    cwd: Path,
+    environment: dict[str, str],
+    *,
+    injected: bool = False,
+) -> None:
+    """Refuse duplicate PRs by linked issue or normalized title unless body cites Supersedes + Replacement reason."""
+    conflicts = _find_duplicate_pr_conflicts(
+        read_runner, dest, gh_repo, title, body, cwd, environment, injected=injected,
+    )
+    if not conflicts:
+        return
+    superseded = _pr_supersedes_numbers(body, gh_repo)
+    reason = _pr_replacement_reason(body)
+    conflict_numbers = {num for num, _state, _title, _reasons in conflicts}
+    missing_supersedes = sorted(conflict_numbers - superseded)
+    reason_ok = reason is not None and len(reason) >= _MIN_REPLACEMENT_REASON_CHARS
+    if not missing_supersedes and reason_ok:
+        return
+    rendered_conflicts = "; ".join(
+        f"#{num} ({'open' if state == 'open' else 'closed unmerged'}, {', '.join(reasons)}: {pr_title!r})"
+        for num, state, pr_title, reasons in conflicts
+    )
+    missing_parts: list[str] = []
+    if missing_supersedes:
+        missing_parts.append(
+            ", ".join(f"'Supersedes #{num}'" for num in missing_supersedes)
+        )
+    if not reason_ok:
+        missing_parts.append(
+            f"a line 'Replacement reason: <text>' (at least {_MIN_REPLACEMENT_REASON_CHARS} characters)"
+        )
+    raise gate.PublishBlocked(
+        f"PR_DUPLICATE_REFUSED: conflicting PR(s) already exist in {gh_repo}: {rendered_conflicts}. "
+        f"Continue the existing PR, or add {' and '.join(missing_parts)} in the PR body; nothing was created."
+    )
+
+
 def _resolve_linked_issue_milestone(
     read_runner, dest, gh_repo, body, cwd, environment, *, injected: bool = False,
+    issue_cache: dict[tuple[str, int], tuple[dict | None, str | None]] | None = None,
 ) -> tuple[int, str] | None:
     issue_numbers = _pr_closing_issues(body, gh_repo)
     if not issue_numbers:
@@ -1711,32 +2373,38 @@ def _resolve_linked_issue_milestone(
         )
     resolved: dict[int, str] = {}
     for number in issue_numbers:
-        try:
-            result = read(
-                "issue", repo=dest, number=number, runner=read_runner, cwd=cwd, env=environment,
-                capture_output=True, text=True, check=False, timeout=15,
-            )
-        except github_client.GitHubRateLimited:
-            raise
-        except Exception:
-            raise gate.PublishBlocked(
-                f"MILESTONE_REFUSED: linked issue #{number} in {gh_repo} is unreadable; nothing was created."
-            ) from None
-        limited = github_client.refusal_of(result, injected=injected)
-        if limited is not None:
-            raise limited
-        if result.returncode:
-            if is_not_found_result(result):
+        cached = issue_cache.get((gh_repo.lower(), number)) if issue_cache is not None else None
+        if cached is not None:
+            document, status = cached
+            if status == "not_found" or document is None:
                 continue
-            raise gate.PublishBlocked(
-                f"MILESTONE_REFUSED: linked issue #{number} in {gh_repo} is unreadable; nothing was created."
-            )
-        try:
-            document = json_depth.loads(result.stdout, max_depth=512)
-        except (ValueError, TypeError):
-            raise gate.PublishBlocked(
-                f"MILESTONE_REFUSED: linked issue #{number} in {gh_repo} returned malformed JSON; nothing was created."
-            ) from None
+        else:
+            try:
+                result = read(
+                    "issue", repo=dest, number=number, runner=read_runner, cwd=cwd, env=environment,
+                    capture_output=True, text=True, check=False, timeout=15,
+                )
+            except github_client.GitHubRateLimited:
+                raise
+            except Exception:
+                raise gate.PublishBlocked(
+                    f"MILESTONE_REFUSED: linked issue #{number} in {gh_repo} is unreadable; nothing was created."
+                ) from None
+            limited = github_client.refusal_of(result, injected=injected)
+            if limited is not None:
+                raise limited
+            if result.returncode:
+                if is_not_found_result(result):
+                    continue
+                raise gate.PublishBlocked(
+                    f"MILESTONE_REFUSED: linked issue #{number} in {gh_repo} is unreadable; nothing was created."
+                )
+            try:
+                document = json_depth.loads(result.stdout, max_depth=512)
+            except (ValueError, TypeError):
+                raise gate.PublishBlocked(
+                    f"MILESTONE_REFUSED: linked issue #{number} in {gh_repo} returned malformed JSON; nothing was created."
+                ) from None
         milestone = extract_issue_milestone(document, number=number, repo=gh_repo)
         if milestone is not None:
             resolved[milestone[0]] = milestone[1]
@@ -5127,6 +5795,20 @@ def publish(
             raise gate.PublishBlocked("OPSEC: checker unavailable; write refused.") from None
         pr_milestone = None
         if verb == "pr-create":
+            tier = _pr_create_tier(
+                readiness_runner, dest, gh_repo, fields["base"], fields["head"], cwd, environment,
+                injected=runner is not None,
+            )
+            issue_cache: dict[tuple[str, int], tuple[dict | None, str | None]] = {}
+            if tier != "trivial":
+                _require_pr_issue_link(
+                    readiness_runner, dest, gh_repo, fields["body"], tier, cwd, environment,
+                    injected=runner is not None, issue_cache=issue_cache, action_tail="nothing was created",
+                )
+            _refuse_duplicate_pr(
+                readiness_runner, dest, gh_repo, fields["title"], fields["body"], cwd, environment,
+                injected=runner is not None,
+            )
             if "milestone" in fields:
                 pr_milestone = _resolve_explicit_milestone(
                     readiness_runner, dest, gh_repo, fields["milestone"], cwd, environment,
@@ -5135,7 +5817,17 @@ def publish(
             elif "body" in fields:
                 pr_milestone = _resolve_linked_issue_milestone(
                     readiness_runner, dest, gh_repo, fields["body"], cwd, environment,
-                    injected=runner is not None,
+                    injected=runner is not None, issue_cache=issue_cache,
+                )
+        if verb == "pr-edit" and "body" in fields:
+            edit_tier = _pr_edit_tier(
+                readiness_runner, dest, gh_repo, fields["number"], cwd, environment,
+                injected=runner is not None,
+            )
+            if edit_tier != "trivial":
+                _require_pr_issue_link(
+                    readiness_runner, dest, gh_repo, fields["body"], edit_tier, cwd, environment,
+                    injected=runner is not None, pr_number=fields["number"], action_tail="nothing was updated",
                 )
         if verb == "code-scanning-dismiss":
             return _publish_code_scanning_dismiss(

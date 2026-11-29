@@ -3045,6 +3045,18 @@ def test_typed_publisher_secondary_rate_limit_is_one_typed_attempt(tmp_path, gh_
         "import json,sys\nfrom pathlib import Path\n"
         "args = sys.argv[1:]\nbody = sys.stdin.read()\n"
         f"with Path({str(calls)!r}).open('a') as out: out.write(json.dumps({{'argv':args,'body':body}})+'\\n')\n"
+        "if '--method' in args and args[args.index('--method') + 1] == 'GET':\n"
+        "    endpoint = args[args.index('--method') + 2]\n"
+        "    if '/compare/' in endpoint:\n"
+        "        payload = {'files': [{'filename': 'lu_machinery/example.py', 'status': 'modified'}]}\n"
+        "    elif '/issues/' in endpoint:\n"
+        "        payload = {'number': 42, 'state': 'open', 'milestone': None}\n"
+        "    elif 'state=open' in endpoint:\n"
+        "        payload = []\n"
+        "    else:\n"
+        "        payload = []\n"
+        "    print('HTTP/1.1 200 OK\\nContent-Type: application/json\\n\\n' + json.dumps(payload))\n"
+        "    sys.exit(0)\n"
         "print('HTTP/1.1 403 Forbidden\\nRetry-After: 120\\nX-RateLimit-Remaining: 99\\nX-RateLimit-Reset: 2000000000\\n\\n'"
         " + json.dumps({'message':'You have exceeded a secondary rate limit.'}))\n"
         "sys.exit(1)\n"
@@ -3053,9 +3065,10 @@ def test_typed_publisher_secondary_rate_limit_is_one_typed_attempt(tmp_path, gh_
     args = (
         ["--head", "unit-branch", "--base", "main", "--title", "clean"] if verb == "pr-create" else ["--number", "5146"]
     )
+    expected_body = "preserved comment body\n\nCloses #42\n" if verb == "pr-create" else "preserved comment body\n"
     proc = subprocess.run(
         [sys.executable, "-m", "lu_machinery.publish", verb, *args, "--body-file", "-"],
-        input="preserved comment body\n",
+        input=expected_body,
         cwd=root,
         capture_output=True,
         text=True,
@@ -3074,9 +3087,11 @@ def test_typed_publisher_secondary_rate_limit_is_one_typed_attempt(tmp_path, gh_
     )
     assert proc.returncode == 75
     sent = [json.loads(line) for line in calls.read_text().splitlines()]
-    assert len(sent) == 1
-    assert sent[0]["argv"][:4] == ["api", "--include", "--method", "POST"]
-    assert json.loads(sent[0]["body"])["body"] == "preserved comment body\n"
+    writes = [row for row in sent if row["argv"][:4] == ["api", "--include", "--method", "POST"]]
+    assert len(writes) == 1
+    if verb != "pr-create":
+        assert len(sent) == 1
+    assert json.loads(writes[0]["body"])["body"] == expected_body
     result = json.loads(proc.stdout)
     assert result["error"] == "github_rate_limited"
     assert result["reset_at"] is not None
@@ -3946,7 +3961,9 @@ def test_pr_create_applies_explicit_and_inherited_milestones_and_refuses_invalid
     """Defect class: pr-create drops milestones on POST /pulls, ignores linked issues, or creates PRs on invalid milestones."""
     from lu_machinery.opsec import prepublish as gate
     from lu_machinery.publish import github as pub
+    from lu_machinery.review import tiers as review_tiers
 
+    monkeypatch.setattr(review_tiers, "classify_pr_files", lambda _rows: "trivial")
     scanned: list[tuple[str, str]] = []
 
     def fake_check_texts(_dest, texts, *, environment=None, field_names=None):
@@ -3963,10 +3980,10 @@ def test_pr_create_applies_explicit_and_inherited_milestones_and_refuses_invalid
         {"number": 4, "title": "v0.9.0 - Closed", "state": "closed"},
     ]]
     issues = {
-        42: {"number": 42, "milestone": {"number": 13, "title": "v0.11.0 - CI and GitHub budget reliability", "state": "open"}},
-        43: {"number": 43, "milestone": None},
-        44: {"number": 44, "milestone": {"number": 2, "title": "13", "state": "open"}},
-        45: {"number": 45, "milestone": {"number": 4, "title": "v0.9.0 - Closed", "state": "closed"}},
+        42: {"number": 42, "state": "open", "milestone": {"number": 13, "title": "v0.11.0 - CI and GitHub budget reliability", "state": "open"}},
+        43: {"number": 43, "state": "open", "milestone": None},
+        44: {"number": 44, "state": "open", "milestone": {"number": 2, "title": "13", "state": "open"}},
+        45: {"number": 45, "state": "open", "milestone": {"number": 4, "title": "v0.9.0 - Closed", "state": "closed"}},
     }
     sent: list[tuple[list[str], dict | None]] = []
 
@@ -3977,6 +3994,12 @@ def test_pr_create_applies_explicit_and_inherited_milestones_and_refuses_invalid
         sent.append((list(argv), payload))
         if argv[:4] == ["gh", "api", "--method", "GET"]:
             endpoint = argv[4]
+            if "/compare/" in endpoint:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"files": [{"filename": "README.md", "status": "modified"}]}), "")
+            if "/pulls?state=open" in endpoint:
+                return subprocess.CompletedProcess(argv, 0, json.dumps([[]]), "")
+            if "/pulls?state=closed" in endpoint:
+                return subprocess.CompletedProcess(argv, 0, json.dumps([]), "")
             if "/milestones?" in endpoint:
                 return subprocess.CompletedProcess(argv, 0, json.dumps(milestones_page), "")
             if "/issues/" in endpoint:
@@ -4046,9 +4069,22 @@ def test_pr_create_milestone_patch_confirmation_not_found_and_rate_limit(tmp_pat
     from lu_machinery.common import github_client
     from lu_machinery.opsec import prepublish as gate
     from lu_machinery.publish import github as pub
+    from lu_machinery.review import tiers as review_tiers
 
     monkeypatch.setattr(gate, "check_texts", lambda *_a, **_kw: None)
+    monkeypatch.setattr(review_tiers, "classify_pr_files", lambda _rows: "trivial")
     milestones_page = [[{"number": 13, "title": "v0.11.0", "state": "open"}]]
+
+    def _guard_get(argv):
+        if argv[:4] == ["gh", "api", "--method", "GET"]:
+            endpoint = argv[4]
+            if "/compare/" in endpoint:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"files": [{"filename": "README.md", "status": "modified"}]}), "")
+            if "/pulls?state=open" in endpoint:
+                return subprocess.CompletedProcess(argv, 0, json.dumps([[]]), "")
+            if "/pulls?state=closed" in endpoint:
+                return subprocess.CompletedProcess(argv, 0, json.dumps([]), "")
+        return None
 
     # 1. PATCH responses that do not confirm milestone #13 must fail closed with MILESTONE_FAILED.
     for bad_patch_stdout in (
@@ -4060,6 +4096,8 @@ def test_pr_create_milestone_patch_confirmation_not_found_and_rate_limit(tmp_pat
         json.dumps({"number": 77, "milestone": {"number": True}}),
     ):
         def patch_runner(argv, _out=bad_patch_stdout, **_kwargs):
+            if (guard := _guard_get(argv)) is not None:
+                return guard
             if argv[:4] == ["gh", "api", "--method", "GET"] and "/milestones?" in argv[4]:
                 return subprocess.CompletedProcess(argv, 0, json.dumps(milestones_page), "")
             if argv[:3] == ["gh", "pr", "create"]:
@@ -4076,6 +4114,8 @@ def test_pr_create_milestone_patch_confirmation_not_found_and_rate_limit(tmp_pat
 
     # 2. A 500 error whose stderr contains '404' (e.g. request ID) must NOT be treated as 404.
     def server_error_404_id_runner(argv, **_kwargs):
+        if (guard := _guard_get(argv)) is not None:
+            return guard
         proc = subprocess.CompletedProcess(argv, 1, "", "HTTP 500 Internal Server Error (request-404)")
         proc.github_result = github_client.Result(status=500, error="server_error", reason="request-404")
         return proc
@@ -4088,6 +4128,8 @@ def test_pr_create_milestone_patch_confirmation_not_found_and_rate_limit(tmp_pat
 
     # Also without github_result (raw subprocess stderr with request-404): must fail closed.
     def raw_500_runner(argv, **_kwargs):
+        if (guard := _guard_get(argv)) is not None:
+            return guard
         return subprocess.CompletedProcess(argv, 1, "", "HTTP 500 Internal Server Error (request-404)")
 
     with pytest.raises(gate.PublishBlocked, match="MILESTONE_REFUSED"):
