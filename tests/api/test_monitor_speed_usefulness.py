@@ -1063,5 +1063,18 @@ const staleHtml = renderProjects({...ms, stale: true, age_seconds: 441}, {stale:
 assert.doesNotMatch(staleHtml, /cached \(expired\)|cached/);
 assert.match(staleHtml, /Last known: 8 of 12 closed/);
 assert.match(staleHtml, /stale \(7 min old\)/);
+
+// Overview merge-queue By repository table retains default-branch Main CI and per-project Live workers (F1).
+const queueHtml = renderQueueSummary({
+  status: 'ok',
+  live_workers_unattributed: 1,
+  repositories: [
+    {name: 'machinery', status: 'ok', open_total: 1, pull_requests: [{number: 1, ci: 'success', review: 'success', queue: null}], default_branch: {ci: 'failure'}, live_workers: 3},
+    {name: 'learn-ukrainian', status: 'ok', open_total: 0, pull_requests: [], default_branch: {ci: 'success'}, live_workers: 1},
+  ],
+}, 'fresh', 60);
+assert.match(queueHtml, /<th>Main CI<\/th><th>Live workers<\/th><th>Status<\/th>/);
+assert.match(queueHtml, /<td>machinery<\/td><td[^>]*>1<\/td><td[^>]*>0<\/td><td[^>]*>0<\/td><td class="bad">red<\/td><td class="num ok">3<\/td>/);
+assert.match(queueHtml, /1 live worker not counted above/);
 """
     )

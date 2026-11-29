@@ -859,7 +859,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "index.html",
         "/machinery",
-        "Machinery overview: firing alerts and Alertmanager heartbeat, unspent subscription headroom per pool, live working agents, a compact Projects progress card per registry project (first attention-worthy goal, done/total counts, blocker or stale status, and link to /projects), and merge queue status across fleet repositories.",
+        "Machinery overview: firing alerts and Alertmanager heartbeat, unspent subscription headroom per pool, live working agents, a compact Projects progress card per registry project (first attention-worthy goal, done/total counts, blocker or stale status, and link to /projects), and merge queue status with per-repository open PRs, default-branch CI, and live workers across fleet repositories.",
         "GET /api/ops/v1/alerts, /api/runtime/subscriptions, /api/runtime/logins, /api/delegate/active, /api/milestones, /api/fleet/model-stats/planning, and /api/git/pull-requests.",
         "HTTP reads every 30 seconds; the header shows one honest 'as of' observation time derived from server snapshot ages, and a local one-second clock advances ages and marks any stale or unavailable panel in plain English. No model calls or agent polling.",
         ("humans", "operators"),

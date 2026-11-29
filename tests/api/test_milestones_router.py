@@ -1296,3 +1296,29 @@ def test_private_repository_titles_or_numbers_do_not_leak_into_history_key(tmp_p
             d["covered"] is False and d["issues_closed"] is None and d["prs_merged"] is None
             for d in trunc_pub["days"]
         )
+
+    # F2: a PR row whose pull_request object omits merged_at must fail closed (never treated as a covered zero).
+    missing_merged_cache = GitHubRestCache(
+        github_client.GitHubClient(
+            cache_dir=tmp_path / "github-missing-merged",
+            env={"GH_CONFIG_DIR": str(tmp_path)},
+            transport=lambda method, path, headers, body, timeout: github_client.Response(
+                200,
+                {},
+                json.dumps([
+                    {"number": 301, "state": "closed", "title": "No merged_at key",
+                     "closed_at": "2030-01-14T01:00:00Z", "pull_request": {"url": "u"}},
+                ]).encode(),
+            ),
+        )
+    )
+    monkeypatch.setattr(milestones, "shared_cache", lambda: missing_merged_cache)
+    monkeypatch.setattr(milestones, "load_fleet_repos", lambda: {"public": repos["public"]})
+    missing_hist = milestones.collect_history()["repositories"][0]
+    assert missing_hist["status"] == "unknown"
+    assert missing_hist["reason"] == "invalid_history_source"
+    assert missing_hist["covered"] is False
+    assert all(
+        d["covered"] is False and d["issues_closed"] is None and d["prs_merged"] is None
+        for d in missing_hist["days"]
+    )

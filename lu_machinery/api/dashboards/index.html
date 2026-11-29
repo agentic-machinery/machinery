@@ -206,13 +206,16 @@ function renderQueueSummary(prs, prState = null, ageS = null) {
   const queuedRows = [];
   const repoRows = [];
   for (const repo of repos) {
+    const workers = typeof repo.live_workers === "number" && Number.isFinite(repo.live_workers) && repo.live_workers >= 0
+      ? repo.live_workers : null;
+    const workersCell = text(workers ?? "?", workers === null ? "num warn" : workers ? "num ok" : "num");
     if (unavailable || repo.status !== "ok") {
       if (repo.status !== "ok") unknownRepos += 1;
       const reason = repo.status !== "ok"
         ? (repo.reason ? String(repo.reason).replaceAll("_", " ") : "unknown")
         : "data unavailable";
       const since = repo.status !== "ok" && toDate(repo.unknown_since) ? ` since ${utc(repo.unknown_since)}` : "";
-      repoRows.push([text(repo.name), text("?"), text("?"), text("?"), text(reason + since, "warn")]);
+      repoRows.push([text(repo.name), text("?"), text("?"), text("?"), text("?", "warn"), workersCell, text(reason + since, "warn")]);
       continue;
     }
     const list = Array.isArray(repo.pull_requests) ? repo.pull_requests : [];
@@ -221,6 +224,12 @@ function renderQueueSummary(prs, prState = null, ageS = null) {
     const open = typeof repo.open_total === "number" && Number.isFinite(repo.open_total) && repo.open_total >= 0 ? repo.open_total : null;
     const queued = list.filter(pr => pr.queue);
     const red = list.filter(pr => pr.ci === "failure" || pr.ci === "error").length;
+    const branch = repo.default_branch && typeof repo.default_branch === "object" ? repo.default_branch : null;
+    const ciState = branch ? branch.ci : null;
+    const [mainCi, mainCiClass] = ciLabel(ciState);
+    const mainCiCell = branch
+      ? text(ciState ? mainCi.replace(/^CI /, "") : "none reported", mainCiClass)
+      : text("?", "warn");
     totalOpen += repoOpenCount(repo);
     totalRed += red;
     repoRows.push([
@@ -228,6 +237,8 @@ function renderQueueSummary(prs, prState = null, ageS = null) {
       text(open ?? "?", open === null ? "num warn" : "num"),
       text(truncated ? `${queued.length} shown` : queued.length, truncated ? "num warn" : queued.length ? "num ok" : "num"),
       text(truncated ? `${red} shown` : red, red ? "num bad" : truncated ? "num warn" : "num"),
+      mainCiCell,
+      workersCell,
       truncated
         ? text(open !== null ? `showing ${list.length} of ${open}` : "open total unknown", "warn")
         : text("ok", "ok"),
@@ -294,11 +305,16 @@ function renderQueueSummary(prs, prState = null, ageS = null) {
               : incomplete
                 ? '<p class="warn">Merge queue coverage is incomplete: no queued PRs in the rows shown, but unreadable or truncated repositories may hide queued PRs.</p>'
                 : '<p class="muted">No PRs currently in the merge queue.</p>';
+  const unattributed = prs.live_workers_unattributed;
+  const workerNote = typeof unattributed === "number" && unattributed > 0
+    ? `<p class="muted">${escapeHtml(`${unattributed} live worker${unattributed === 1 ? "" : "s"} not counted above: no repository, or one outside the registry.`)}</p>`
+    : "";
   return expiredNote
     + `<div class="summary-stats">${stats.join("")}</div>`
     + queueBlock
     + "<h3>By repository</h3>"
-    + table(["Repository", "Open", "Queued", "CI red", "Status"], repoRows);
+    + table(["Repository", "Open", "Queued", "CI red", "Main CI", "Live workers", "Status"], repoRows)
+    + workerNote;
 }
 
 // Compact Projects progress card: one line per visible project with a project link, its first

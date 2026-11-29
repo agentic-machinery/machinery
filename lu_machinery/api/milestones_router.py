@@ -311,9 +311,9 @@ def _history_repository(
     for row in rows:
         if "pull_request" in row and row["pull_request"] is not None:
             pr_info = row["pull_request"]
-            if not isinstance(pr_info, dict):
+            if not isinstance(pr_info, dict) or "merged_at" not in pr_info:
                 return {**entry, "status": "unknown", "reason": "invalid_history_source"}
-            raw_merged = pr_info.get("merged_at")
+            raw_merged = pr_info["merged_at"]
             if raw_merged is None:
                 # Closed-unmerged pull requests are excluded from both daily series and landed list.
                 continue
