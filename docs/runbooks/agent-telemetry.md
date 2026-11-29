@@ -49,6 +49,10 @@ How to read the answers:
 - **triggers**: per reviewed head, `observed_trigger` (an exactly bound CI attempt, or a merge group blaming this
   PR, failed), `exact_pass`, or `missing_coverage` (no exact CI evidence at that head: missing, ambiguous, stale or
   pending). Missing coverage is never a pass. `candidate_only_failures` counts merge-group failures that named no PR.
+  `ci.result` events come from the merge-queue keeper (`lu_machinery/orchestration/merge_queue_keeper.py`, both
+  `--report` and `--apply`): one per completed CI Gate attempt of an open PR head, bound to the task its head
+  commit's `X-Agent` trailer names. A repository with no keeper running for it has no `ci.result`, so its heads
+  read `missing_coverage`.
 - **tests**: `failing_tests` holds `file::[Class::]test_name` ids with `[...]` parameters stripped, from the
   attempt's own JUnit (default: the newest recorded attempt). `evidence` is `exact_attempt_junit`,
   `missing_junit` (the run id is then in `queue_missing_junit_run_ids`: no JUnit is not zero failures) or
