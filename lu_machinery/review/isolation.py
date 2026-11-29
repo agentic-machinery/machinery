@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery import host_context
+from lu_machinery.agent_runtime.redacted_env import RedactedEnv
 from lu_machinery.common import json_depth
 from lu_machinery.common.git_context import GIT_REDIRECT_ENV_KEYS
 from lu_machinery.common.jsonl import jsonl_lines
@@ -1067,6 +1068,9 @@ class IsolatedReviewLaunch:
     capabilities: EngineCapabilities
     sandbox: SandboxCapability
     evidence: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "env", RedactedEnv(self.env))
 
 
 def is_within(path: Path, root: Path) -> bool:

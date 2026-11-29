@@ -44,6 +44,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+from lu_machinery.agent_runtime.redacted_env import RedactedEnv
 from lu_machinery.common import json_depth, profile
 from lu_machinery.common.repo_root import MachineryConfigError
 
@@ -133,6 +134,9 @@ class LaunchPlan:
     cwd: str
     env: dict[str, str] = field(default_factory=dict)
     wrapper: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "env", RedactedEnv(self.env))
 
     @property
     def command(self) -> str:

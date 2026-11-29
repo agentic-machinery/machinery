@@ -7,6 +7,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Literal, TypedDict
 
+from lu_machinery.agent_runtime.redacted_env import RedactedEnv
+
 ReviewAccess = Literal["isolated", "full"]
 NEVER_STARTED = "never_started"
 
@@ -53,6 +55,9 @@ class Invocation:
     stdin: bytes | None
     env: dict[str, str]
     final_file: Path | None  # file the CLI writes its final message to, if it does
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "env", RedactedEnv(self.env))
 
 
 @dataclass(frozen=True)

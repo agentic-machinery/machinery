@@ -5,6 +5,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from lu_machinery.agent_runtime.env_sanitize import sanitize_dispatcher_env
 from lu_machinery.agent_runtime.read_only_tmp import dispatch_lease
 from lu_machinery.common.git_credentials import SELECTOR_ENV
 from lu_machinery.common.repo_root import (
@@ -323,4 +324,4 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
         env["LU_INBOX_WORKER"] = f"{spec.task_id}-{run_nonce}"
         env["SESSION_HANDOFF_AGENT"] = identity.slot
         env["SESSION_EPIC"] = identity.session_epic
-    return env
+    return sanitize_dispatcher_env(env, agent=spec.agent, provider=spec.provider)

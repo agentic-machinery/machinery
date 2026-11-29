@@ -699,3 +699,81 @@ def test_tool_cache_dirs_pass_through_for_every_dispatch_provider() -> None:
     for provider, env in envs.items():
         for name, value in caches.items():
             assert env[name] == value, (provider, name)
+
+
+def test_dispatcher_child_env_uses_env_sanitize_to_drop_unneeded_secrets(tmp_path, monkeypatch) -> None:
+    """Defect class: dispatcher child_env bypassing env_sanitize and leaking foreign credentials or secret values."""
+    import sys
+
+    from lu_machinery.agent_runtime import env_sanitize
+    from lu_machinery.dispatcher import environment
+    from lu_machinery.dispatcher.types import TaskSpec
+
+    assert {agent: frozenset(names) for agent, names in environment._AUTH.items()} == env_sanitize.DISPATCHER_PROVIDER_AUTH
+
+    seeded = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "LANG": "C.UTF-8",
+        "TERM": "sk-leaked-context-value-1234567890",
+        "LU_TASKS_DIR": str(tmp_path / "tasks"),
+        "LEARN_UKRAINIAN_PYTHON": sys.executable,
+        "CURSOR_API_KEY": "sentinel-cursor-key-value",
+        "OPENAI_API_KEY": "sentinel-openai-key-value",
+        "CODEX_API_KEY": "sentinel-codex-key-value",
+        "ANTHROPIC_API_KEY": "sentinel-anthropic-key-value",
+        "ANTHROPIC_AUTH_TOKEN": "sentinel-anthropic-token-value",
+        "CLAUDE_API_KEY": "sentinel-claude-key-value",
+        "AGY_API_KEY": "sentinel-agy-key-value",
+        "AGY_TOKEN": "sentinel-agy-token-value",
+        "GEMINI_API_KEY": "sentinel-gemini-key-value",
+        "GOOGLE_API_KEY": "sentinel-google-key-value",
+        "GOOGLE_GENERATIVE_AI_API_KEY": "sentinel-gai-key-value",
+        "MUSE_API_KEY": "sentinel-muse-key-value",
+        "MUSE_TOKEN": "sentinel-muse-token-value",
+        "DEEPSEEK_API_KEY": "sentinel-deepseek-key-value",
+        "OPENROUTER_API_KEY": "sentinel-openrouter-key-value",
+        "GH_TOKEN": "ghp_sentinelghtokenvalue",
+        "GITHUB_TOKEN": "ghp_sentinelgithubtokenvalue",
+        "CUSTOM_SECRET": "sentinel-custom-secret-value",
+        "CUSTOM_TOKEN": "sentinel-custom-token-value",
+    }
+    calls: list[tuple[str, str | None]] = []
+    real_sanitize = env_sanitize.sanitize_dispatcher_env
+
+    def _spy(env, *, agent, provider=None):
+        calls.append((agent, provider))
+        return real_sanitize(env, agent=agent, provider=provider)
+
+    monkeypatch.setattr(environment, "sanitize_dispatcher_env", _spy)
+    all_secret_names = {
+        name for name in seeded if name not in {"PATH", "HOME", "LANG", "TERM", "LU_TASKS_DIR", "LEARN_UKRAINIAN_PYTHON"}
+    }
+    cases = [(agent, None) for agent in sorted(env_sanitize.DISPATCHER_PROVIDER_AUTH)] + [("opencode", "openrouter")]
+    with patch.dict("os.environ", seeded, clear=True):
+        for agent, upstream in cases:
+            spec = TaskSpec(
+                f"task-{agent}",
+                agent,
+                "stub-model",
+                None,
+                "read-only",
+                tmp_path,
+                tmp_path / "prompt.txt",
+                tmp_path / "final.txt",
+                provider=upstream,
+            )
+            child = environment.child_env(spec)
+            allowed = env_sanitize.dispatcher_provider_auth(agent, provider=upstream)
+            assert set(child) & all_secret_names <= allowed
+            if agent != "cursor":
+                assert "CURSOR_API_KEY" not in child
+            assert "GH_TOKEN" not in child
+            assert "GITHUB_TOKEN" not in child
+            assert "CUSTOM_SECRET" not in child
+            assert "CUSTOM_TOKEN" not in child
+            assert "TERM" not in child
+
+    assert calls == cases
+    with pytest.raises(ValueError, match="unsupported_dispatcher_agent"):
+        real_sanitize({"PATH": "/usr/bin"}, agent="unknown")

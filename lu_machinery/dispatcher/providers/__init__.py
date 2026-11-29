@@ -14,6 +14,7 @@ from pathlib import Path
 from types import ModuleType
 from urllib.parse import urlsplit
 
+from lu_machinery.agent_runtime.redacted_env import RedactedEnv
 from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import product_root
@@ -35,6 +36,10 @@ class SourcesServerSpec:
     env: Mapping[str, str] = field(default_factory=dict)
     cwd: str | None = None
     headers: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "env", RedactedEnv(self.env))
+        object.__setattr__(self, "headers", RedactedEnv(self.headers))
 
 
 def _has_control_chars(text: str) -> bool:
