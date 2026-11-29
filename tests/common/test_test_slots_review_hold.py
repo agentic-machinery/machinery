@@ -150,6 +150,9 @@ def test_a_marked_run_never_writes_the_pool(read_only_pool: Path, review: test_s
 def _bwrap() -> list[str] | None:
     """A read-only, user-namespaced sandbox like Codex's (only this user mapped), or ``None`` where unavailable."""
     prefix = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-user", "--unshare-pid"]
+    binding_dir = test_slots.DEFAULT_HOST_CONTEXT_PATH.parent
+    if binding_dir.is_dir():
+        prefix += ["--tmpfs", str(binding_dir), "--remount-ro", str(binding_dir)]
     probe = [*prefix, "--die-with-parent", sys.executable, "-I", "-c", "import os; print(os.lstat('/').st_uid)"]
     try:
         result = subprocess.run(probe, capture_output=True, text=True, timeout=30, check=False)
