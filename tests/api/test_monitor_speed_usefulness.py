@@ -1065,16 +1065,30 @@ assert.match(staleHtml, /Last known: 8 of 12 closed/);
 assert.match(staleHtml, /stale \(7 min old\)/);
 
 // Overview merge-queue By repository table retains default-branch Main CI and per-project Live workers (F1).
-const queueHtml = renderQueueSummary({
+const queueFixture = {
   status: 'ok',
   live_workers_unattributed: 1,
   repositories: [
     {name: 'machinery', status: 'ok', open_total: 1, pull_requests: [{number: 1, ci: 'success', review: 'success', queue: null}], default_branch: {ci: 'failure'}, live_workers: 3},
     {name: 'learn-ukrainian', status: 'ok', open_total: 0, pull_requests: [], default_branch: {ci: 'success'}, live_workers: 1},
   ],
-}, 'fresh', 60);
+};
+const queueHtml = renderQueueSummary(queueFixture, 'fresh', 60);
 assert.match(queueHtml, /<th>Main CI<\/th><th>Live workers<\/th><th>Status<\/th>/);
-assert.match(queueHtml, /<td>machinery<\/td><td[^>]*>1<\/td><td[^>]*>0<\/td><td[^>]*>0<\/td><td class="bad">red<\/td><td class="num ok">3<\/td>/);
+assert.match(queueHtml, /<td>machinery<\/td><td[^>]*>1<\/td><td[^>]*>0<\/td><td[^>]*>0<\/td><td class="bad">red<\/td><td class="num ok">3<\/td><td class="ok">ok<\/td>/);
 assert.match(queueHtml, /1 live worker not counted above/);
+
+// F4: expired, age-unknown, and unbounded PR snapshots qualify Main CI and Status as warn without hiding local Live workers.
+const expiredQueueHtml = renderQueueSummary(queueFixture, 'expired', 240);
+assert.match(expiredQueueHtml, /default-branch CI below may be out of date/);
+assert.match(expiredQueueHtml, /<td class="warn">red \(stale\)<\/td><td class="num ok">3<\/td><td class="warn">stale \(4 min old\)<\/td>/);
+assert.match(expiredQueueHtml, /<td class="warn">green \(stale\)<\/td><td class="num ok">1<\/td><td class="warn">stale \(4 min old\)<\/td>/);
+assert.doesNotMatch(expiredQueueHtml, /class="ok">green<|class="ok">ok</);
+
+for (const [state, label] of [['unknown', 'age unknown'], ['unbounded', 'freshness unknown']]) {
+  const unqualified = renderQueueSummary(queueFixture, state, state === 'unknown' ? null : 60);
+  assert.match(unqualified, new RegExp(`<td class="warn">green \\(${label}\\)<\\/td><td class="num ok">1<\\/td><td class="warn">${label}<\\/td>`));
+  assert.doesNotMatch(unqualified, /class="ok">green<|class="ok">ok</);
+}
 """
     )

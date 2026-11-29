@@ -598,8 +598,9 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "covered only when paging finishes inside the page cap and deadline, closed-unmerged PRs are excluded, and "
         "reopened issues are a documented limitation.",
         ("projects.html", "milestones.html", "index.html", "operators"),
-        "Private repositories (by registry role/visibility or PR snapshot isPrivate/error) return aggregate counts only "
-        "for milestones and history: titles, descriptions, dates, issue details, URLs, and recent merges are withheld.",
+        "Private repositories (by registry role/visibility or missing, expired, or non-public PR snapshot privacy "
+        "evidence) fail closed and return aggregate counts only for milestones and history: titles, descriptions, "
+        "dates, issue details, URLs, and recent merges are withheld.",
         "medium if a stale, partial, or uncovered collection is mistaken for complete live progress",
         "keep as the projects and milestones progress and history reading",
         response_schema_version="milestones.v1",

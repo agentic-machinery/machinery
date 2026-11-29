@@ -202,6 +202,14 @@ function renderQueueSummary(prs, prState = null, ageS = null) {
   const unbounded = !unavailable && prState === "unbounded";
   const expired = !unavailable && !ageUnknown && !unbounded && (prState === "expired" || prState === true);
   const ageText = unavailable || ageUnknown ? null : plainAge(ageS);
+  const freshnessLabel = expired
+    ? (ageText ? `stale (${ageText})` : "stale")
+    : ageUnknown
+      ? "age unknown"
+      : unbounded
+        ? "freshness unknown"
+        : null;
+  const freshnessQualifier = expired ? "stale" : freshnessLabel;
   let totalOpen = 0, totalRed = 0, unknownRepos = 0, truncatedRepos = 0;
   const queuedRows = [];
   const repoRows = [];
@@ -227,21 +235,26 @@ function renderQueueSummary(prs, prState = null, ageS = null) {
     const branch = repo.default_branch && typeof repo.default_branch === "object" ? repo.default_branch : null;
     const ciState = branch ? branch.ci : null;
     const [mainCi, mainCiClass] = ciLabel(ciState);
+    const mainCiBase = ciState ? mainCi.replace(/^CI /, "") : "none reported";
     const mainCiCell = branch
-      ? text(ciState ? mainCi.replace(/^CI /, "") : "none reported", mainCiClass)
+      ? (freshnessQualifier ? text(`${mainCiBase} (${freshnessQualifier})`, "warn") : text(mainCiBase, mainCiClass))
       : text("?", "warn");
+    const truncText = open !== null ? `showing ${list.length} of ${open}` : "open total unknown";
+    const statusCell = truncated
+      ? text(freshnessLabel ? `${truncText} · ${freshnessLabel}` : truncText, "warn")
+      : freshnessLabel
+        ? text(freshnessLabel, "warn")
+        : text("ok", "ok");
     totalOpen += repoOpenCount(repo);
     totalRed += red;
     repoRows.push([
       text(repo.name),
       text(open ?? "?", open === null ? "num warn" : "num"),
-      text(truncated ? `${queued.length} shown` : queued.length, truncated ? "num warn" : queued.length ? "num ok" : "num"),
-      text(truncated ? `${red} shown` : red, red ? "num bad" : truncated ? "num warn" : "num"),
+      text(truncated ? `${queued.length} shown` : queued.length, truncated || freshnessLabel ? "num warn" : queued.length ? "num ok" : "num"),
+      text(truncated ? `${red} shown` : red, red ? "num bad" : truncated || freshnessLabel ? "num warn" : "num"),
       mainCiCell,
       workersCell,
-      truncated
-        ? text(open !== null ? `showing ${list.length} of ${open}` : "open total unknown", "warn")
-        : text("ok", "ok"),
+      statusCell,
     ]);
     for (const pr of queued) {
       const [ci, ciClass] = ciLabel(pr.ci);
@@ -250,18 +263,18 @@ function renderQueueSummary(prs, prState = null, ageS = null) {
         td(pr.number === null ? escapeHtml(`${repo.name} (private)`) : prLink(repo.name, pr)),
         text(ci, ciClass),
         text(review, reviewClass),
-        text(`position ${pr.queue.position ?? "?"}${pr.queue.state ? ` · ${pr.queue.state.replaceAll("_", " ")}` : ""}${expired ? " (stale)" : ""}`, expired ? "warn" : "ok"),
+        text(`position ${pr.queue.position ?? "?"}${pr.queue.state ? ` · ${pr.queue.state.replaceAll("_", " ")}` : ""}${freshnessQualifier ? ` (${freshnessQualifier})` : ""}`, freshnessQualifier ? "warn" : "ok"),
         text(ageSpan(pr.created_at), "num"),
       ]);
     }
   }
   const incomplete = repos.length === 0 || unknownRepos > 0 || truncatedRepos > 0;
   const expiredNote = expired
-    ? `<p class="warn">Pull request data is stale${ageText ? ` (${escapeHtml(ageText)})` : ""}; counts and queue positions below may be out of date.</p>`
+    ? `<p class="warn">Pull request data is stale${ageText ? ` (${escapeHtml(ageText)})` : ""}; counts, queue positions, and default-branch CI below may be out of date.</p>`
     : ageUnknown
-      ? '<p class="warn">Pull request age is unknown; counts and queue positions below are not confirmed as current.</p>'
+      ? '<p class="warn">Pull request age is unknown; counts, queue positions, and default-branch CI below are not confirmed as current.</p>'
       : unbounded
-        ? '<p class="warn">Pull request freshness is unknown; counts and queue positions below are not confirmed as current.</p>'
+        ? '<p class="warn">Pull request freshness is unknown; counts, queue positions, and default-branch CI below are not confirmed as current.</p>'
         : "";
   const summaryNotes = [];
   if (ageText) summaryNotes.push(ageText);

@@ -18,6 +18,7 @@ from lu_machinery.orchestration.fleet_repos import (
     resolve_active_fleet_repo,
 )
 
+from .git_hygiene_router import PULL_REQUESTS_FRESHNESS_BOUND_S
 from .monitor_context import MonitorContext, get_ctx
 from .opsec_sanitize import sanitize_text
 from .panel_values import snapshot_headers, timestamp
@@ -67,19 +68,26 @@ def _parse_utc_timestamp(value: Any) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
-def _pr_snapshot_privacy(ctx: MonitorContext | None) -> tuple[dict[str, bool], bool] | None:
+def _pr_snapshot_privacy(ctx: MonitorContext | None) -> tuple[dict[str, bool], bool]:
     """Read repository privacy from the cached PR snapshot without making any network call.
 
-    Returns ``None`` when no PR snapshot is cached yet, else ``(private_by_key, all_private)``.
-    Any unreadable row or missing/non-False ``private`` flag counts as private (fail closed).
+    Returns ``(private_by_key, all_private)``. Missing, expired, or unreadable PR privacy
+    evidence fails closed (``({}, True)``) so repository details are never released without
+    a fresh, explicit public confirmation.
     """
     if ctx is None:
-        return None
-    pr_key = ctx_scoped_ttl_key(ctx, "git", "pull-requests", (ctx.roots.batch_state_dir / "tasks").resolve())
+        return {}, True
+    try:
+        tasks_dir = (ctx.roots.batch_state_dir / "tasks").resolve()
+    except (OSError, RuntimeError):
+        return {}, True
+    pr_key = ctx_scoped_ttl_key(ctx, "git", "pull-requests", tasks_dir)
     stored = cache_get_stored(pr_key)
     if stored is None:
-        return None
-    payload = stored[0]
+        return {}, True
+    payload, age = stored
+    if age > PULL_REQUESTS_FRESHNESS_BOUND_S:
+        return {}, True
     if not isinstance(payload, dict):
         return {}, True
     repos = payload.get("repositories")
@@ -96,27 +104,25 @@ def _pr_snapshot_privacy(ctx: MonitorContext | None) -> tuple[dict[str, bool], b
 
 
 def _repo_is_private(repo: FleetRepo, pr_privacy: tuple[dict[str, bool], bool] | None = None) -> bool:
-    """Treat a repository as private if either registry role/visibility or PR snapshot isPrivate says so."""
+    """Treat a repository as private unless both registry role/visibility and a fresh PR snapshot confirm public."""
     if not repo.role.startswith("public-"):
         return True
     if repo.visibility is not None and repo.visibility != "public":
         return True
-    if pr_privacy is not None:
-        by_key, all_private = pr_privacy
-        if all_private or by_key.get(repo.key, True):
-            return True
-    return False
+    if pr_privacy is None:
+        return True
+    by_key, all_private = pr_privacy
+    return all_private or by_key.get(repo.key, True)
 
 
 def _row_is_private(row: dict[str, Any], pr_privacy: tuple[dict[str, bool], bool] | None) -> bool:
     if row.get("private") is not False:
         return True
-    if pr_privacy is not None:
-        by_key, all_private = pr_privacy
-        key = row.get("key")
-        if all_private or not isinstance(key, str) or by_key.get(key, True):
-            return True
-    return False
+    if pr_privacy is None:
+        return True
+    by_key, all_private = pr_privacy
+    key = row.get("key")
+    return all_private or not isinstance(key, str) or by_key.get(key, True)
 
 
 def _milestone(raw: dict[str, Any], *, private: bool) -> dict[str, Any]:
@@ -227,20 +233,53 @@ def _repository(repo: FleetRepo, *, pr_privacy: tuple[dict[str, bool], bool] | N
     return entry
 
 
+def _confirmed_public_keys(pr_privacy: tuple[dict[str, bool], bool] | None) -> frozenset[str]:
+    if pr_privacy is None or pr_privacy[1]:
+        return frozenset()
+    return frozenset(key for key, is_private in pr_privacy[0].items() if not is_private)
+
+
+def _has_uncollected_public_keys(
+    snapshot: object,
+    pr_privacy: tuple[dict[str, bool], bool],
+) -> bool:
+    current_public = _confirmed_public_keys(pr_privacy)
+    if not current_public or not isinstance(snapshot, dict):
+        return False
+    collected_public = snapshot.get("_confirmed_public_keys")
+    if not isinstance(collected_public, frozenset):
+        return True
+    return bool(current_public - collected_public)
+
+
 def collect_milestones(*, pr_privacy: tuple[dict[str, bool], bool] | None = None) -> dict[str, Any]:
     """One collector for the live registry; failures never become zero milestones."""
     observed_at = _utc_now().isoformat()
+    confirmed_public = _confirmed_public_keys(pr_privacy)
     try:
         repos = list(load_fleet_repos().values())
     except FleetRepoError:
-        return {"status": "unknown", "reason": "registry_unavailable", "observed_at": observed_at, "repositories": []}
+        return {
+            "status": "unknown",
+            "reason": "registry_unavailable",
+            "observed_at": observed_at,
+            "_confirmed_public_keys": confirmed_public,
+            "repositories": [],
+        }
     if not repos:
-        return {"status": "ok", "observed_at": observed_at, "repositories": []}
+        return {
+            "status": "ok",
+            "observed_at": observed_at,
+            "_confirmed_public_keys": confirmed_public,
+            "repositories": [],
+        }
     with ThreadPoolExecutor(max_workers=min(8, len(repos))) as pool:
         rows = list(pool.map(lambda repo: _repository(repo, pr_privacy=pr_privacy), repos))
     return {
         "status": "ok" if all(row["status"] == "ok" for row in rows) else "partial",
-        "observed_at": observed_at, "repositories": rows,
+        "observed_at": observed_at,
+        "_confirmed_public_keys": confirmed_public,
+        "repositories": rows,
     }
 
 
@@ -309,7 +348,7 @@ def _history_repository(
     merges: list[tuple[datetime, int, dict[str, Any]]] = []
 
     for row in rows:
-        if "pull_request" in row and row["pull_request"] is not None:
+        if "pull_request" in row:
             pr_info = row["pull_request"]
             if not isinstance(pr_info, dict) or "merged_at" not in pr_info:
                 return {**entry, "status": "unknown", "reason": "invalid_history_source"}
@@ -375,6 +414,7 @@ def collect_history(*, pr_privacy: tuple[dict[str, bool], bool] | None = None) -
         "window_days": HISTORY_DAYS,
         "window_start": window_start,
         "window_end": window_end,
+        "_confirmed_public_keys": _confirmed_public_keys(pr_privacy),
         "limitations": ["reopened_issues_not_tracked"],
     }
     try:
@@ -440,13 +480,20 @@ def _redact_history_row(row: dict[str, Any], *, pr_privacy: tuple[dict[str, bool
     }
 
 
-def _history_needs_refresh(stored: tuple[object, float] | None, *, today_utc: str) -> bool:
+def _history_needs_refresh(
+    stored: tuple[object, float] | None,
+    *,
+    today_utc: str,
+    pr_privacy: tuple[dict[str, bool], bool] = ({}, True),
+) -> bool:
     if stored is None:
         return True
     payload, age = stored
     if age >= HISTORY_REFRESH_SECONDS:
         return True
-    return not isinstance(payload, dict) or payload.get("utc_day") != today_utc
+    if not isinstance(payload, dict) or payload.get("utc_day") != today_utc:
+        return True
+    return _has_uncollected_public_keys(payload, pr_privacy)
 
 
 def _history_with_age(
@@ -491,7 +538,7 @@ def _history_with_age(
             "stale": row_age > HISTORY_FRESHNESS_BOUND_SECONDS or day_changed,
         })
     return {
-        **snapshot,
+        **{k: v for k, v in snapshot.items() if k != "_confirmed_public_keys"},
         "age_seconds": snap_age,
         "refresh_seconds": HISTORY_REFRESH_SECONDS,
         "stale_after_seconds": HISTORY_FRESHNESS_BOUND_SECONDS,
@@ -523,7 +570,7 @@ def _with_age(
         })
     snap_age = age(snapshot["observed_at"])
     return {
-        **snapshot,
+        **{k: v for k, v in snapshot.items() if k != "_confirmed_public_keys"},
         "response_schema_version": "milestones.v1",
         "age_seconds": snap_age,
         "refresh_seconds": REFRESH_SECONDS,
@@ -543,12 +590,13 @@ def milestones(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
 
     key = ctx_scoped_ttl_key(ctx, "milestones")
     stored = cache_get_stored(key)
-    if stored is None or stored[1] >= REFRESH_SECONDS:
+    milestones_unconfirmed = stored is not None and _has_uncollected_public_keys(stored[0], pr_privacy)
+    if stored is None or stored[1] >= REFRESH_SECONDS or milestones_unconfirmed:
         schedule_cache_refresh(key, REFRESH_SECONDS, lambda: collect_milestones(pr_privacy=_pr_snapshot_privacy(ctx)))
 
     history_key = ctx_scoped_ttl_key(ctx, "milestones_history")
     history_stored = cache_get_stored(history_key)
-    if _history_needs_refresh(history_stored, today_utc=today_utc):
+    if _history_needs_refresh(history_stored, today_utc=today_utc, pr_privacy=pr_privacy):
         schedule_cache_refresh(
             history_key,
             HISTORY_REFRESH_SECONDS,
