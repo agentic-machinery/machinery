@@ -470,6 +470,49 @@ def test_guard_resolves_from_release_without_product_copy(monkeypatch, capsys, s
             assert "unavailable" not in captured.err
 
 
+def test_seeded_secret_echo_refused_on_every_supported_harness(tmp_path):
+    """Defect class: a supported harness accepting a seeded *_API_KEY, *_TOKEN, or *_SECRET echo or leaking its value."""
+    from lu_machinery.dispatcher.providers import PROVIDERS, load
+    from lu_machinery.dispatcher.types import TaskSpec
+
+    seeded_secrets = {
+        "SEEDED_API_KEY": "sentinel_api_key_83f1c9a2",
+        "SEEDED_TOKEN": "sentinel_token_47b6d2e5",
+        "SEEDED_SECRET": "sentinel_secret_91a8f3c4",
+    }
+    env = {**NATIVE_ENV, **seeded_secrets}
+    shell_harnesses = sorted(set(HARNESS_NAMES) | (set(PROVIDERS) - {"muse"}))
+    for harness in shell_harnesses:
+        for var_name in seeded_secrets:
+            command = f'echo "${var_name}"'
+            result = subprocess.run(
+                [sys.executable, "-I", "-m", "lu_machinery.agent_runtime.secret_print_hook", "--harness", harness],
+                input=json.dumps(event(harness, command)),
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=10,
+            )
+            assert_decision(harness, result.returncode, result.stdout, result.stderr, False)
+            combined = result.stdout + result.stderr
+            for secret_value in seeded_secrets.values():
+                assert secret_value not in combined
+
+    # Muse has no shell execution surface: verify its dispatcher invocation always disables shell and write tools.
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    muse_worktree = repo / ".worktrees" / "dispatch" / "muse" / "muse-check"
+    muse_worktree.mkdir(parents=True)
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("review only", encoding="utf-8")
+    muse_spec = TaskSpec(
+        "muse-check", "muse", "muse-spark-1.3", None, "read-only", muse_worktree, prompt, tmp_path / "final"
+    )
+    muse_inv = load("muse").build(muse_spec, {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)})
+    assert "--disable-shell" in muse_inv.argv
+    assert "--disable-write" in muse_inv.argv
+
+
 @pytest.fixture(autouse=True)
 def secret_print_product(host_layout, monkeypatch):
     """Select a product checkout that has no guard copy: the adapter must run the release's guard.

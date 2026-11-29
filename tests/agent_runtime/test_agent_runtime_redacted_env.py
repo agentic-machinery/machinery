@@ -261,3 +261,113 @@ def test_real_subprocess_receives_original_env_values(plan_type, conversion, val
     )
     assert result.stdout == value + "\n"
     assert result.stderr == ""
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "invocation",
+        "sources_server_spec",
+        "launch_plan",
+        "user_bus",
+        "isolated_review_launch",
+        "github_identity",
+        "claude_account_binding",
+        "codex_account_binding",
+    ),
+)
+def test_secret_bearing_dataclasses_expose_names_only_repr(case, tmp_path):
+    """Defect class: secret-bearing dataclass fields exposing credential values in repr/str/pformat."""
+    from decimal import Decimal
+
+    from lu_machinery.agent_runtime.agent_github_identity import GitHubIdentity
+    from lu_machinery.agent_runtime.attempt_boundary import ClaudeAccountBinding
+    from lu_machinery.agent_runtime.codex_accounts import CodexAccountBinding
+    from lu_machinery.dispatcher.providers import SourcesServerSpec
+    from lu_machinery.dispatcher.types import Invocation
+    from lu_machinery.ops.driver_lanes import LaunchPlan
+    from lu_machinery.orchestration.dispatch_isolation import UserBus
+    from lu_machinery.review.isolation import EngineCapabilities, IsolatedReviewLaunch, SandboxCapability
+
+    if case == "invocation":
+        obj = Invocation(argv=["codex"], stdin=None, env={"OPENAI_API_KEY": SENTINEL, "PATH": "/usr/bin"}, final_file=None)
+        mappings = (obj.env,)
+        expected_repr_fragment = "RedactedEnv(names=['OPENAI_API_KEY', 'PATH'])"
+    elif case == "sources_server_spec":
+        obj = SourcesServerSpec(
+            url="https://example.invalid/mcp",
+            env={"MCP_SECRET": SENTINEL},
+            headers={"Authorization": f"Bearer {SENTINEL}"},
+        )
+        mappings = (obj.env, obj.headers)
+        expected_repr_fragment = "RedactedEnv(names=['Authorization'])"
+    elif case == "launch_plan":
+        obj = LaunchPlan(
+            session="cto",
+            argv=("start-claude-cto.sh",),
+            cwd=str(tmp_path),
+            env={"ANTHROPIC_API_KEY": SENTINEL},
+        )
+        mappings = (obj.env,)
+        expected_repr_fragment = "RedactedEnv(names=['ANTHROPIC_API_KEY'])"
+    elif case == "user_bus":
+        obj = UserBus(env={"CURSOR_API_KEY": SENTINEL, "XDG_RUNTIME_DIR": "/run/user/1000"})
+        mappings = (obj.env,)
+        expected_repr_fragment = "RedactedEnv(names=['CURSOR_API_KEY', 'XDG_RUNTIME_DIR'])"
+    elif case == "isolated_review_launch":
+        caps = EngineCapabilities(
+            engine="claude",
+            binary=Path("/usr/bin/claude"),
+            version_text="2.1.200",
+            capabilities=frozenset({"safe-mode"}),
+            missing=frozenset(),
+        )
+        sandbox = SandboxCapability(
+            mechanism="bwrap",
+            binary=Path("/usr/bin/bwrap"),
+            profile_path=None,
+            read_roots=(str(tmp_path),),
+            write_root=str(tmp_path),
+            verified=True,
+        )
+        obj = IsolatedReviewLaunch(
+            argv=["claude"],
+            env={"CLAUDE_CODE_OAUTH_TOKEN": SENTINEL},
+            cwd=tmp_path,
+            write_root=tmp_path,
+            snapshot_root=tmp_path,
+            engine="claude",
+            policy_version="v2",
+            capabilities=caps,
+            sandbox=sandbox,
+        )
+        mappings = (obj.env,)
+        expected_repr_fragment = "RedactedEnv(names=['CLAUDE_CODE_OAUTH_TOKEN'])"
+    elif case == "github_identity":
+        obj = GitHubIdentity(token=SENTINEL, source="app")
+        mappings = ()
+        expected_repr_fragment = "GitHubIdentity("
+    elif case == "claude_account_binding":
+        obj = ClaudeAccountBinding(
+            label="kk",
+            config_dir=tmp_path / SENTINEL,
+            account_uuid=SENTINEL,
+            credential=SENTINEL,
+        )
+        mappings = ()
+        expected_repr_fragment = "ClaudeAccountBinding("
+    else:
+        secret_dir = tmp_path / SENTINEL
+        obj = CodexAccountBinding(codex_home=secret_dir, budget_usd=Decimal("200"))
+        mappings = ()
+        expected_repr_fragment = "CodexAccountBinding("
+
+    for candidate in (obj, copy.copy(obj), copy.deepcopy(obj), dataclasses.replace(obj)):
+        for rendered in (repr(candidate), str(candidate), f"{candidate}", pprint.pformat(candidate, width=1)):
+            assert SENTINEL not in rendered
+        assert expected_repr_fragment in repr(candidate)
+
+    for mapping in mappings:
+        assert isinstance(mapping, RedactedEnv)
+        assert any(SENTINEL in str(val) for val in mapping.values())
+        assert SENTINEL not in repr(mapping.copy())

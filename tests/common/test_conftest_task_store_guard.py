@@ -211,3 +211,59 @@ def test_task_store_consumers_use_call_time_resolver() -> None:
     parent = _REAL_TASKS_DIR.parent
     assert (parent / "preflight_fast_fail.jsonl").resolve() in _DERIVED_LIVE_TASK_PATHS
     assert (parent / worktree_claims.LOCK_DIR_NAME).resolve() in _DERIVED_LIVE_TASK_PATHS
+
+
+def test_conftest_strips_seeded_secrets_and_fails_on_captured_echo(tmp_path: Path) -> None:
+    """Defect class: ambient *_API_KEY, *_TOKEN, or *_SECRET variables surviving conftest import or leaking in captured output."""
+    repo = Path(__file__).resolve().parents[2]
+    secret_api = "alpha9k2x4m7q1w8z5"
+    secret_tok = "bravo3n6p9r2t5v8y1"
+    secret_sec = "charlie4j7l0s3u6d9"
+    probe = tmp_path / "test_secret_scrub_probe.py"
+    probe.write_text(
+        "import os, sys\n\n"
+        "def test_seeded_secrets_are_stripped() -> None:\n"
+        '    assert "SEED_API_KEY" not in os.environ\n'
+        '    assert "SEED_TOKEN" not in os.environ\n'
+        '    assert "SEED_SECRET" not in os.environ\n\n'
+        "def test_captured_echo_fails() -> None:\n"
+        f"    print({secret_api!r})\n"
+        f"    print({secret_tok!r}, file=sys.stderr)\n",
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(repo),
+        "SEED_API_KEY": secret_api,
+        "SEED_TOKEN": secret_tok,
+        "SEED_SECRET": secret_sec,
+    }
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "tests.conftest",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:cacheprovider",
+            "--color=no",
+            str(probe),
+        ],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    combined = result.stdout + result.stderr
+    assert result.returncode == 1, combined
+    assert "1 failed, 1 passed" in combined, combined
+    assert "captured output contained the value of scrubbed env var" in combined, combined
+    assert "SEED_API_KEY" in combined and "SEED_TOKEN" in combined, combined
+    assert "SEED_SECRET" not in combined, combined
+    assert "[REDACTED]" in combined, combined
+    for secret in (secret_api, secret_tok, secret_sec):
+        assert secret not in combined, combined

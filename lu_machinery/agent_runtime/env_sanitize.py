@@ -126,6 +126,36 @@ _SAFE_VALUE_NAME_ALLOWLIST = {
     "LU_X_AGENT_TRAILER",
 }
 
+# Non-credential host/task paths and control identifiers emitted by
+# ``lu_machinery.dispatcher.environment.child_env``; a task id or directory
+# component can contain a ``sk-`` substring without being a credential.
+_DISPATCHER_SAFE_VALUE_NAMES = frozenset({
+    "FLEET_COMMS_ROOT",
+    "LEARN_UKRAINIAN_PYTHON",
+    "LEARN_UKRAINIAN_STATE_ROOT",
+    "LU_DRIVER_STATE_CLI",
+    "LU_FLEET_REPO_SELECTOR_FILE",
+    "LU_INBOX_WORKER",
+    "LU_NODE_TOOLCHAIN_DIRS",
+    "LU_PROFILE_PATH",
+    "LU_REPOS_ROOT",
+    "LU_SENSE_PROOF_DIR",
+    "LU_STATE_ROOT",
+    "LU_TASKS_DIR",
+    "LU_TASK_SCRATCH",
+})
+
+# Provider auth and login variables authorized for each minimal-dispatcher agent.
+# Kept distinct from ``_PROVIDER_SECRET_ALLOWLIST`` (legacy runner matrix).
+DISPATCHER_PROVIDER_AUTH: dict[str, frozenset[str]] = {
+    "codex": frozenset({"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME"}),
+    "claude": frozenset({"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_API_KEY", "CLAUDE_CONFIG_DIR"}),
+    "cursor": frozenset({"CURSOR_API_KEY"}),
+    "agy": frozenset({"AGY_API_KEY", "AGY_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"}),
+    "muse": frozenset({"MUSE_API_KEY", "MUSE_TOKEN"}),
+    "opencode": frozenset({"DEEPSEEK_API_KEY"}),
+}
+
 # Launcher metadata whose names resemble credentials. Session fencing and
 # context capacities are decimal counters; Git author fields are identity text.
 # The dispatcher still excludes this parent context and rebuilds Git identity.
@@ -338,6 +368,40 @@ def without_unneeded_secrets(env: Mapping[str, str], provider: str, *, harness: 
     """Copy ``env`` using the shared CLI child credential policy."""
     dropped = set(unneeded_env_var_names(env, provider, harness=harness))
     return {name: value for name, value in env.items() if name not in dropped}
+
+
+def dispatcher_provider_auth(agent: str, *, provider: str | None = None) -> frozenset[str]:
+    """Authorized auth/login env var names for one minimal-dispatcher child start."""
+    if agent not in DISPATCHER_PROVIDER_AUTH:
+        raise ValueError(f"unsupported_dispatcher_agent: {agent!r}")
+    if agent == "opencode" and provider == "openrouter":
+        return frozenset({"OPENROUTER_API_KEY"})
+    return DISPATCHER_PROVIDER_AUTH[agent]
+
+
+def sanitize_dispatcher_env(
+    env: Mapping[str, str],
+    *,
+    agent: str,
+    provider: str | None = None,
+) -> dict[str, str]:
+    """Drop any secret-shaped name or sensitive value not authorized for ``agent``."""
+    allowed_auth = dispatcher_provider_auth(agent, provider=provider)
+    sanitized: dict[str, str] = {}
+    for name, value in env.items():
+        upper = name.upper()
+        if upper in allowed_auth:
+            sanitized[name] = value
+            continue
+        if _looks_sensitive_name(name):
+            continue
+        if _is_safe_value_name(name) or upper in _DISPATCHER_SAFE_VALUE_NAMES:
+            sanitized[name] = value
+            continue
+        if _looks_sensitive_value(value):
+            continue
+        sanitized[name] = value
+    return sanitized
 
 
 def _normalized_provider(provider: str) -> str:

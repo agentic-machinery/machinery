@@ -58,6 +58,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from lu_machinery.agent_runtime.redacted_env import RedactedEnv
+
 SLICE_UNIT = "lu-dispatch.slice"
 LIMITS_DROPIN = "lu-dispatch.slice.d/10-limits.conf"
 
@@ -531,6 +533,9 @@ class UserBus:
     env: dict[str, str]
     derived: tuple[str, ...] = ()
     unavailable: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "env", RedactedEnv(self.env))
 
     def as_state(self) -> dict[str, Any]:
         if self.derived:
