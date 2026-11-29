@@ -89,6 +89,12 @@ WORKSPACE_PROJECT=""
 if context_outside_checkouts "${CLAUDE_PROJECT_DIR:-$PROJECT_DIR}"; then
   WORKSPACE_PROJECT="${CLAUDE_PROJECT_DIR:-$PROJECT_DIR}"
 fi
+# A workspace is never deployed at launch: the launcher only checks it, and its
+# sources change only through an explicit apply (lu_machinery.agent_deploy --help).
+# Every workspace deployment hint names those two commands, never the checkout deploy.
+# shellcheck disable=SC2016 # The hint shows $LU_PYTHON literally, for the reader to expand.
+WORKSPACE_DEPLOY='"$LU_PYTHON" -I -m lu_machinery.agent_deploy --workspace --project-root <workspace>'
+WORKSPACE_DEPLOY_HINT="Check: $WORKSPACE_DEPLOY --check. Apply explicitly after a trusted source or release change: $WORKSPACE_DEPLOY"
 
 _LU_REPO="${WORKSPACE_PROJECT:-$PROJECT_DIR}"
 if [ -z "$WORKSPACE_PROJECT" ] && [ "$(_hook_deadline 2 git -C "$_LU_REPO" config --get core.bare 2>/dev/null)" = "true" ]; then
@@ -302,7 +308,9 @@ if [ ! -x "$SHARED_PYTHON" ]; then
 fi
 
 # 2. Claude-only environment diagnostics do not belong in Codex context.
-if [ "$IS_CODEX_SESSION" = "0" ] && [ -z "$CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS" ]; then
+if [ "$IS_CODEX_SESSION" = "0" ] && [ -z "$CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS" ] && [ -n "$WORKSPACE_PROJECT" ]; then
+  ISSUES+=("ENV MISSING: CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS not set. In this workspace it comes from the env block of the Claude settings source named by agents_extensions/deployment.v1.json, deployed to .claude/settings.json; add it there. $WORKSPACE_DEPLOY_HINT")
+elif [ "$IS_CODEX_SESSION" = "0" ] && [ -z "$CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS" ]; then
   ISSUES+=("ENV MISSING: CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS not set. It comes from the env block of agents_extensions/shared/settings.json, deployed to .claude/settings.json; run the agent-extensions deploy.")
 fi
 
@@ -465,7 +473,7 @@ if [ -f "$PREDEPLOY_STATUS" ] && head -1 "$PREDEPLOY_STATUS" 2>/dev/null | grep 
   PD_REASON=$(grep -m1 -E '^(❌|  ⚠️)' "$DEPLOY_TARGET/.agent/last-deploy-failure.log" 2>/dev/null | sed 's/^[[:space:]]*//')
   [ -z "$PD_REASON" ] && PD_REASON="see .agent/last-deploy-failure.log"
   PD_COMMAND="npm run ${PD_SCRIPT:-agents:deploy}"
-  [ "${#DEPLOY_CHECK_MODE[@]}" -eq 0 ] || PD_COMMAND="${PD_SCRIPT:-agent_deploy --workspace}"
+  [ "${#DEPLOY_CHECK_MODE[@]}" -eq 0 ] || PD_COMMAND="$WORKSPACE_DEPLOY"
   ISSUES+=("PREDEPLOY FAILED at launch ($PD_COMMAND, exit ${PD_EXIT:-?}) — deploy targets are STALE, this session may be running outdated hooks/skills/settings. Reason: $PD_REASON")
 fi
 
@@ -513,13 +521,13 @@ if [ "$IS_CODEX_SESSION" = "0" ] \
       DRIFT_COUNT=$((DRIFT_COUNT + 1))
     done
     if [ "${#DEPLOY_CHECK_MODE[@]}" -gt 0 ]; then
-      ISSUES+=("DEPLOY DRIFT: $DRIFT_COUNT file(s) differ in this workspace's deployment. Run: \"\$LU_PYTHON\" -I -m lu_machinery.agent_deploy --workspace --project-root <workspace>")
+      ISSUES+=("DEPLOY DRIFT: $DRIFT_COUNT file(s) differ in this workspace's deployment. $WORKSPACE_DEPLOY_HINT")
     else
       ISSUES+=("DEPLOY DRIFT: $DRIFT_COUNT file(s) differ between agents_extensions/shared/ and .claude/. Run: npm run agents:deploy")
     fi
   elif [ "$DEPLOY_CHECK_RC" -ne 0 ]; then
     if [ -n "$WORKSPACE_PROJECT" ]; then
-      ISSUES+=("DEPLOY DRIFT CHECK COULD NOT RUN (rc=$DEPLOY_CHECK_RC): deployed agent extensions are unverified. Detail: \"\$LU_PYTHON\" -I -m lu_machinery.agent_deploy --workspace --project-root <workspace> --check")
+      ISSUES+=("DEPLOY DRIFT CHECK COULD NOT RUN (rc=$DEPLOY_CHECK_RC): deployed agent extensions are unverified. Detail: $WORKSPACE_DEPLOY --check")
     else
       ISSUES+=("DEPLOY DRIFT CHECK COULD NOT RUN (rc=$DEPLOY_CHECK_RC): deployed agent extensions are unverified. Detail: .venv/bin/python -I -m lu_machinery.agent_deploy --project-root <checkout root> --check")
     fi
