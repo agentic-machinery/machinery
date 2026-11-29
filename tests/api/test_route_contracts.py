@@ -823,6 +823,45 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
       assert.equal(document.getElementById('filter-state').value, 'dead_lettered');
       assert.match(document.getElementById('deliveries-content').innerHTML, /Dead-lettered/);
       assert.equal(deliveryFetches.length, 2, 'No duplicate fetch after follow-up settles');
+
+      // F2 regression: clicking the already-active filter while a load for the same URL is in flight must not abort it as timed out.
+      let thirdSignal = null;
+      globalThis.fetch = (url, opts) => {
+        const u = String(url);
+        if (u.startsWith('/api/fleet/deliveries')) {
+          deliveryFetches.push(u);
+          thirdSignal = opts && opts.signal ? opts.signal : null;
+          return new Promise((resolve, reject) => {
+            held.set(u + '#3', resolve);
+            if (thirdSignal) thirdSignal.addEventListener('abort', () => {
+              const err = new Error('aborted'); err.name = 'AbortError'; reject(err);
+            });
+          });
+        }
+        return Promise.resolve({
+          ok: true, status: 200, headers: {get: () => null},
+          text: async () => JSON.stringify({driver_roster: 'available', external_roster: 'available', availability: 'available', seats: []}),
+        });
+      };
+      raceApi.navigateFilters('?state=dead_lettered');
+      assert.equal(deliveryFetches.length, 3);
+      assert.equal(thirdSignal && thirdSignal.aborted, false);
+      // Same-URL reload while #3 is in flight must not abort #3 or show a timeout error.
+      raceApi.navigateFilters('?state=dead_lettered');
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(thirdSignal && thirdSignal.aborted, false);
+      assert.doesNotMatch(document.getElementById('deliveries-content').innerHTML, /timed out/i);
+      held.get('/api/fleet/deliveries?state=dead_lettered&limit=25#3')({
+        ok: true, status: 200, headers: {get: () => null},
+        text: async () => JSON.stringify({
+          availability: 'available', driver_roster: 'available', external_roster: 'available',
+          filters: {seat: null, state: 'dead_lettered', since: '7d'}, total: 1, limit: 25, offset: 0, next_offset: null,
+          deliveries: [{message_id: secondId, sender: 'cto', recipient: 'cto', kind: 'delivery-error', state: 'dead_lettered', attempt_count: 3, created_at: '2026-11-26T11:05:00Z', completed_at: null, waited_s: 5}],
+        }),
+      });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(deliveryFetches.length, 3);
+      assert.match(document.getElementById('deliveries-content').innerHTML, /Dead-lettered/);
     } finally {
       globalThis.location = savedLoc;
       globalThis.history = savedHist;

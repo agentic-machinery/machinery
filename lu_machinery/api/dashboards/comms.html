@@ -631,7 +631,7 @@ async function commsFetchJson(url) {
       url,
     };
   } catch (error) {
-    if (!timedOut && error && error.name === "AbortError" && url !== deliveryUrl()) {
+    if (!timedOut && error && error.name === "AbortError" && ((controller && controller._commsSuperseded) || url !== deliveryUrl())) {
       return {data: {_superseded: true}, ageHeader: null, boundHeader: null, state: null, snapshot: false, receivedAt: Date.now(), url};
     }
     if (error && typeof error === "object" && !error.url) error.url = url;
@@ -1121,8 +1121,12 @@ function schedulePendingDeliveriesReload() {
 function requestDeliveriesReload() {
   const desired = deliveryUrl();
   DELIVERIES_PANEL.urls = [desired];
+  if (activeDeliveriesController && activeDeliveriesUrl === desired) {
+    return;
+  }
   deliveriesReloadPending = true;
   if (activeDeliveriesController && typeof activeDeliveriesController.abort === "function") {
+    activeDeliveriesController._commsSuperseded = true;
     activeDeliveriesController.abort();
   }
   runner.retryPanel("deliveries");
