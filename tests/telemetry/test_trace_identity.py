@@ -345,3 +345,68 @@ def test_ownership_transfer_cancellation_and_missing_or_ambiguous_ci_are_explici
     odd_group = emit.merge_group_event(jobs_attempt=1, repo="pub", visibility="public", jobs=None, receipt=None, now=NOW,
                                        run={**_run(id=[1], head_sha=CANDIDATE)})
     assert emit.validate_event(odd_group) is None and odd_group["run_id"] is None
+
+
+def _gate(status: str = "completed", run_id: int = 9001, check_id: int = 2) -> dict:
+    return {"id": check_id, "name": "CI Gate", "head_sha": HEAD, "status": status, "conclusion": "success",
+            "app": {"id": 15368, "slug": "github-actions"},
+            "details_url": f"https://github.com/example-org/pub/actions/runs/{run_id}/job/{check_id}"}
+
+
+class _PrCiGitHub:
+    """The keeper's reads of one PR head's CI: the run, its attempt's jobs, the gate's notice and the head commit."""
+
+    repository = "example-org/pub"
+
+    def __init__(self) -> None:
+        self.runs = {9001: _run()}
+        self.gate_id = 2  # each attempt's CI Gate job is a check run of its own
+        self.reads: list[str] = []
+
+    def run(self, run_id: int) -> dict:
+        return self.runs[run_id]
+
+    def attempt_jobs(self, run_id: int, attempt: int) -> list[dict]:
+        self.reads.append("jobs")
+        return [_jobs(run_id, attempt=attempt)[0], {**_jobs(run_id, attempt=attempt)[1], "id": self.gate_id}]
+
+    def check_annotations(self, check_run_id: int) -> list[dict]:
+        self.reads.append("notice")
+        run = self.runs[9001]
+        note = {"kind": "ci-tested-commit", "head_sha": HEAD, "tested_sha": MERGE, "run_id": run["id"],
+                "run_attempt": run["run_attempt"]}
+        return [{"path": ".github", "line": 1, "level": "notice", "message": json.dumps(note)}]
+
+    def head_commit_message(self, sha: str) -> str:
+        self.reads.append("commit")
+        return "feat: a change\n\nX-Agent: claude/owner-task\n"
+
+
+def test_pr_ci_gate_attempt_emits_exactly_one_ci_result(batch_state: Path) -> None:
+    """Defect class: a PR head's CI Gate outcome is missing from telemetry, or one observed attempt is written
+    more than once (every keeper pass re-observes it)."""
+    store._write(store.record_path("owner-task"), {"task_id": "owner-task", "repo": "pub", **TRACE}, exclusive=True)
+    gh = _PrCiGitHub()
+
+    assert merge_queue_keeper._emit_ci_result(gh, 7, HEAD, [_gate(status="in_progress")]) == "pending"
+    assert _events(batch_state) == [] and gh.reads == []
+    seen: dict = {}
+    assert merge_queue_keeper._emit_ci_result(gh, 7, HEAD, [_gate()], seen) == "written"
+    assert merge_queue_keeper._emit_ci_result(gh, 7, HEAD, [_gate()], seen) == "duplicate"  # this pass's cache
+    assert merge_queue_keeper._emit_ci_result(gh, 7, HEAD, [_gate()]) == "duplicate"  # a later pass: the log
+    assert gh.reads == ["jobs", "notice", "commit"]  # a re-observation reads nothing beyond the run
+    (event,) = _events(batch_state)
+    assert (event["event_type"], event["repo"], event["pr"], event["pr_head_sha"], event["run_id"],
+            event["run_attempt"]) == ("ci.result", "pub", 7, HEAD, 9001, 1)
+    assert (event["ci_binding"], event["conclusion"], event["tested_sha"], event["failed_jobs"]) == (
+        "exact", "success", MERGE, 0)
+    assert (event["ownership"], event["trace_id"], event["span_id"]) == ("single", TRACE["trace_id"],
+                                                                         TRACE["span_id"])
+    # Two writers that both missed the cache still write one line: the log re-checks under its lock.
+    assert emit.emit_v2(event, batch_state, unique_key=emit.CI_RESULT_KEY) == "duplicate"
+
+    gh.runs[9001], gh.gate_id = _run(run_attempt=2, conclusion="failure"), 3  # a rerun: its own observed attempt
+    assert merge_queue_keeper._emit_ci_result(gh, 7, HEAD, [_gate(check_id=3)], seen) == "written"
+    assert merge_queue_keeper._emit_ci_result(gh, 7, HEAD, [_gate(check_id=3)], seen) == "duplicate"
+    assert [(item["run_attempt"], item["conclusion"]) for item in _events(batch_state)] == [(1, "success"),
+                                                                                         (2, "failure")]

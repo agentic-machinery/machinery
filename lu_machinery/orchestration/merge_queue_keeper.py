@@ -7,6 +7,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -26,7 +27,12 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.github_client import GitHubRateLimited
 from lu_machinery.common.repo_root import MachineryConfigError, configured_github_slug, state_root
 from lu_machinery.gh_merge_queue_status import extract_pr_number
-from lu_machinery.github_check_rollup import bind_workflow_runs, group_collapsed_by_name, project_check_runs
+from lu_machinery.github_check_rollup import (
+    actions_run_id,
+    bind_workflow_runs,
+    group_collapsed_by_name,
+    project_check_runs,
+)
 from lu_machinery.ops import verify_run as ops_verify_run
 from lu_machinery.opsec.prepublish import (
     PublishBlocked,
@@ -66,6 +72,7 @@ from lu_machinery.review.tiers import ReviewTier, classify_pr_files, review_sati
 # are also its directories in checkout-relative paths.
 _PACKAGE = f"{Path(os.path.abspath(__file__)).parents[1].name}.{Path(os.path.abspath(__file__)).parent.name}"
 _MODULE = f"{_PACKAGE}.{Path(__file__).stem}"
+_logger = logging.getLogger(__name__)
 
 FLOOR = 500
 # Unchanged errors are printed again once an hour. Steady PR lines print only when they change.
@@ -230,6 +237,7 @@ class GitHub:
     def __init__(self, root: Path, repository: str) -> None:
         self.root, self.repository = root, repository
         self.queue_jump = False
+        self._run_reads: dict[int, Any] = {}  # Actions runs read this pass, by id (``checks`` binds through them)
 
     @publication_boundary(KeeperError)
     def call(self, *args: str | Request) -> str:
@@ -342,12 +350,40 @@ class GitHub:
         ):
             raise KeeperError("check-runs page incomplete")
         repo = self.repository.removeprefix("github.com/")
-        rows = bind_workflow_runs(
-            data["check_runs"], head, repo,
-            lambda number: self.json(Request("read-run", repo=self.repository, number=number)),
-        )
+        rows = bind_workflow_runs(data["check_runs"], head, repo, self._read_run)
         if rows is None:
             raise KeeperError("check workflow provenance unknown")
+        return rows
+
+    def _read_run(self, run_id: int) -> Any:
+        self._run_reads[run_id] = self.json(Request("read-run", repo=self.repository, number=run_id))
+        return self._run_reads[run_id]
+
+    def run(self, run_id: int) -> Any:
+        """The Actions run as the latest ``checks`` binding read it, or a fresh read when no binding has."""
+        return self._run_reads[run_id] if run_id in self._run_reads else self._read_run(run_id)
+
+    def head_commit_message(self, sha: str) -> str:
+        """The full message of commit ``sha``; fails closed when the read names another commit."""
+        data = self.json(Request("read-commit", repo=self.repository, sha=sha))
+        commit = data.get("commit") if isinstance(data, dict) else None
+        message = commit.get("message") if isinstance(commit, dict) else None
+        if not isinstance(data, dict) or data.get("sha") != sha or not isinstance(message, str):
+            raise KeeperError("head commit message unknown")
+        return message
+
+    def check_annotations(self, check_run_id: int) -> list[dict[str, Any]]:
+        """Every annotation of one check run, through the publisher's projection (one JSON array per page)."""
+        text = self.call(Request("read-check-annotations", repo=self.repository, number=check_run_id))
+        decoder, rows, at = json.JSONDecoder(), [], 0
+        try:
+            while (at := len(text) - len(text[at:].lstrip())) < len(text):
+                page, at = decoder.raw_decode(text, at)
+                if not isinstance(page, list) or not all(isinstance(row, dict) for row in page):
+                    raise KeeperError("check annotation page incomplete")
+                rows.extend(page)
+        except (ValueError, RecursionError) as exc:
+            raise KeeperError("invalid check annotation JSON") from exc
         return rows
 
     def current(self, number: int) -> dict[str, Any]:
@@ -2453,6 +2489,137 @@ def _emit_merge_group_result(gh: Any, run: Mapping[str, Any]) -> str:
         return f"error: {type(exc).__name__}"
 
 
+CI_GATE = "CI Gate"
+TESTED_COMMIT_KIND = "ci-tested-commit"
+_TESTED_COMMIT_KEYS = frozenset({"kind", "head_sha", "tested_sha", "run_id", "run_attempt"})
+
+
+def _tested_commit(gh: Any, gates: Sequence[Mapping[str, Any]], run: Mapping[str, Any], jobs: object) -> str | None:
+    """The commit this run attempt checked out, from its own CI Gate job's ``ci-tested-commit`` notice, or None.
+
+    A pull-request run tests GitHub's merge commit, which no run, suite or check field names; the CI Gate job of
+    each attempt records it (``.github/workflows/ci-gate.yml``). The notice counts only on the CI Gate check run
+    that is one of this attempt's own jobs, only once, and only when it names this run, attempt and PR head.
+    """
+    from lu_machinery.telemetry import emit  # lazy-ok: telemetry stays off the keeper's import path
+
+    if not isinstance(jobs, list):
+        return None
+    job_ids = {job.get("id") for job in jobs if isinstance(job, Mapping) and type(job.get("id")) is int}
+    own = [row for row in gates if type(row.get("id")) is int and row["id"] in job_ids]
+    if len(own) != 1:
+        return None
+    notes = []
+    for note in gh.check_annotations(own[0]["id"]):
+        message = note.get("message") if isinstance(note, Mapping) else None
+        if not (isinstance(message, str) and TESTED_COMMIT_KIND in message):
+            continue
+        try:
+            notes.append(json_depth.loads(message, max_depth=2, object_pairs_hook=emit.unique_members))
+        except (ValueError, RecursionError):
+            return None  # a damaged record proves nothing
+    if len(notes) != 1:
+        return None
+    note = notes[0]
+    tested = note.get("tested_sha") if isinstance(note, dict) else None
+    if not (isinstance(note, dict) and set(note) == _TESTED_COMMIT_KEYS and note["kind"] == TESTED_COMMIT_KIND
+            and note["head_sha"] == run.get("head_sha") and type(note["run_id"]) is int
+            and note["run_id"] == run.get("id") and type(note["run_attempt"]) is int
+            and note["run_attempt"] == run.get("run_attempt") and isinstance(tested, str) and SHA.fullmatch(tested)):
+        return None
+    return tested
+
+
+def _head_owners(gh: Any, number: int, head: str, repo_key: str) -> list[dict[str, Any]]:
+    """The task records that own ``head``: the tasks its commit's ``X-Agent`` trailers name, in this repository.
+
+    The trailer is the repository's commit attribution rule, so it binds a task to this exact head; the PR is the
+    one whose head it is. A head with no trailer (a GitHub update-branch merge, say) has no owner, never a guessed
+    one. A record that cannot be read now raises (nothing is written; the next pass retries), and a damaged one
+    makes the whole answer empty (ownership unknown), never a smaller owner set.
+    """
+    from lu_machinery.dispatcher import store  # lazy-ok: only the CI telemetry join reads the task store
+
+    headline, _, body = gh.head_commit_message(head).partition("\n")
+    named = pr_ownership._head_task_ids(
+        {"headRefOid": head, "commits": [{"oid": head, "messageHeadline": headline, "messageBody": body}]}
+    )
+    owners = []
+    for task_id in dict.fromkeys(named):
+        try:
+            store.record_path(task_id)
+        except ValueError:
+            continue  # a trailer naming no id the task store can hold names no owner
+        try:
+            record = store.read(task_id, missing_ok=True)
+        except store.TaskRecordError as exc:
+            if exc.code == "TASK_RECORD_UNREADABLE":
+                raise
+            return []
+        if isinstance(record, dict) and record.get("task_id") == task_id and record.get("repo") == repo_key:
+            owners.append({**record, "pr": number, "head_sha": head})
+    return owners
+
+
+def _emit_ci_result(gh: Any, number: int, head: str, check_rows: Sequence[Mapping[str, Any]],
+                    seen: dict[str, set[Any]] | None = None) -> str:
+    """Write the one ``ci.result`` telemetry event of this PR head's completed CI Gate attempt (TRACETEL Slice 3b).
+
+    It emits only once every CI Gate check run on ``head`` and its Actions run have completed, at most once per
+    ``(repository, PR, head, run, attempt)`` (``emit.CI_RESULT_KEY``, checked in the event log before any further
+    read). The attempt's own jobs, its tested commit (``_tested_commit``) and the head's owners
+    (``_head_owners``) feed ``emit.ci_result_event``, which decides the binding. Never raises: a failure is one
+    typed log line and changes nothing the keeper decides. ``seen`` caches the log's keys for one keeper pass;
+    the write itself re-checks under the log's lock.
+    """
+    try:
+        from lu_machinery.telemetry import emit, reader  # lazy-ok: telemetry stays off the keeper's import path
+
+        gates = [row for row in check_rows
+                 if isinstance(row, Mapping) and row.get("name") == CI_GATE and row.get("head_sha") == head]
+        if not gates or any(row.get("status") != "completed" for row in gates):
+            return "pending"
+        key, visibility = emit.fleet_repo_of(gh.repository)
+        if key is None:
+            return "unregistered"
+        slug = gh.repository.removeprefix("github.com/")
+        run_ids = {actions_run_id(dict(row), slug) for row in gates}
+        runs: list[Mapping[str, Any]] = [gh.run(run_id) for run_id in sorted(i for i in run_ids if i is not None)]
+        runs += [{}] if None in run_ids else []  # a CI Gate check that is no Actions run: ambiguous
+        run = runs[0] if len(runs) == 1 and isinstance(runs[0], Mapping) else None
+        if run is not None and run.get("status") != "completed":
+            return "pending"  # a rerun is under way: its attempt is not an outcome yet
+        # The builder alone decides the identity: the same call without the attempt's evidence names the same key.
+        probe = emit.event_key(emit.ci_result_event(repo=key, visibility=visibility, pr=number, pr_head_sha=head,
+                                                    runs=runs, tested_sha=None, jobs=None, jobs_attempt=None,
+                                                    owners=()), emit.CI_RESULT_KEY)
+        batch_state = emit.default_batch_state()
+        cache = {} if seen is None else seen
+        if visibility not in cache:
+            cache[visibility] = reader.event_keys(batch_state, visibility, emit.CI_EVENT, emit.CI_RESULT_KEY)
+        if probe in cache[visibility]:
+            return "duplicate"
+        # Every read below that fails raises: a written event is final, so a transient failure writes nothing and
+        # the next pass observes the attempt again.
+        jobs: object = None
+        attempt = run.get("run_attempt") if run is not None else None
+        if run is not None and type(run.get("id")) is int and type(attempt) is int and attempt > 0:
+            jobs = gh.attempt_jobs(run["id"], attempt)
+        tested = _tested_commit(gh, gates, run, jobs) if run is not None else None
+        event = emit.ci_result_event(repo=key, visibility=visibility, pr=number, pr_head_sha=head,
+                                     runs=runs, tested_sha=tested, jobs=jobs,
+                                     jobs_attempt=attempt if jobs is not None else None,
+                                     owners=_head_owners(gh, number, head, key))
+        result = emit.emit_v2(event, batch_state, unique_key=emit.CI_RESULT_KEY)
+        if result in {"written", "duplicate"}:
+            cache[visibility].add(probe)
+    except Exception as exc:  # telemetry never changes what the keeper decides
+        result = f"error: {type(exc).__name__}"
+    if result not in {"written", "duplicate"}:
+        _logger.warning("telemetry ci.result for PR %s not written: %s", number, result)
+    return result
+
+
 def _repeated_failures(failures: Any) -> dict[tuple[str, str], tuple[list[int], list[str]]]:
     """Group by failed node ID, falling back to the job only without a node; keep the keys
     that failed on at least ``REPEATED_FAILURE_PRS`` distinct PRs."""
@@ -2670,6 +2837,7 @@ def run(
     report_heads_delta: dict[str, tuple[str | None, str]] = {}
     direct_merged_this_tick = 0
     base_ci_cache: dict[str, tuple[str, str | None, list[int]]] = {}
+    ci_seen: dict[str, set[Any]] = {}  # ci.result keys already in the event log, read once per pass
     observed = datetime.now(UTC).isoformat()
     open_numbers = {str(pr.get("number")) for pr in snap["prs"]}
     # Unknown membership or an incomplete row cannot erase a previously observed queue stay.
@@ -2911,6 +3079,8 @@ def run(
             )
         except KeeperError:
             check_rows, checks = [], "CI-unknown"
+        # Both modes observe this head's CI: the once-only telemetry write is no keeper decision.
+        _emit_ci_result(gh, number, head, check_rows, ci_seen)
         if comment_safe and _recorded_approval_for_head(comments, head, verdict_login, low_tier=low_tier):
             approved_before = True
         if approved_before:
@@ -3972,7 +4142,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Guard and replenish approved, green pull requests in configured merge queues.\nUse --report to inspect and --apply only for authorized local scheduling.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
+        epilog=f"Examples:\n  .venv/bin/python -m {_MODULE} --report\n  .venv/bin/python -m {_MODULE} --apply\nHold mechanisms: labels (needs-operator-go, hold, do-not-merge, blocked) and the [hold] or [needs operator go] title marker.\nOutputs: PR states. --apply reprints a steady line only when it changes, and an unchanged error at most hourly. A skip or stop that did not read the queue leaves those lines in place. It also mutates queue/comments and local batch_state, and runs the\nownerless-PR alert to the CTO inbox (pr_ownership.py, every 5 minutes).\nBoth modes write one ci.result telemetry event per completed CI Gate attempt of an open PR head (once per PR, head,\nrun and attempt; a telemetry failure is one log line and changes nothing else).\nThe keeper enqueues only a PR that was never in the merge queue (P4); every later enqueue is the owner's pr-merge. It\nholds such a PR, comments once per head and reports it to the CTO inbox once per head; an unread timeline holds a PR\nuntil a later pass reads it. A test failing merge_group runs of two PRs within 24 hours is reported to the CTO inbox once per test. Job failures with no failing test node that share one PR set and one run-id set are one report.\nEnvironment: MQ_KEEPER_MIN_INTERVAL_SECONDS or an existing MQ_KEEPER_SLOW_FLAG file (300 s) throttles --apply.\nExit codes: 0 success/lock overlap/slow-mode skip; 1 lookup or mutation failure.\nRelated: #8564, integration_sweep.py, record_cf_verdict.py.",
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--report", action="store_true", help="Read-only report (default).")

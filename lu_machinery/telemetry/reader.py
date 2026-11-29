@@ -112,6 +112,22 @@ def settlements(batch_state: Path, scope: str, *, limits: emit.EventLogLimits | 
     return list(by_key.values())
 
 
+def event_keys(batch_state: Path, scope: str, event_type: str, names: tuple[str, ...], *,
+               limits: emit.EventLogLimits | None = None,
+               today: datetime | None = None) -> set[tuple[tuple[str, object], ...]]:
+    """``emit.event_key`` of every retained valid ``event_type`` line one scope holds (the write-once check).
+
+    Unlike the serving readers it does not re-classify public lines against the registry: a line written once
+    counts as written whatever the registry says now, so an unreadable registry never lets a key be written twice.
+    """
+    limits = limits or emit.DEFAULT_LIMITS
+    scope_dir = emit.checked_scope_dir(Path(batch_state), scope)
+    return {emit.event_key(event, names) for _day, path, _size in _window(scope_dir, limits, today)
+            for line in _scope_lines(path, limits)
+            if (event := _decode(line, limits)) is not None and event["visibility"] == scope
+            and event["event_type"] == event_type}
+
+
 def trace(batch_state: Path, task_id: str, *, limits: emit.EventLogLimits | None = None,
           today: datetime | None = None, repos: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
     """Internal-only: every deduplicated settlement of ``task_id`` across both scopes, oldest event first."""

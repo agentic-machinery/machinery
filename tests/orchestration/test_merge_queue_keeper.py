@@ -2230,3 +2230,61 @@ def test_merge_queue_keeper_refuses_non_ascii_pr_keys_and_slugs(tmp_path):
     assert keeper._canonical_slug("\u00a0learn-ukrainian/machinery") == "unknown"
     assert keeper._repeat_kind("#42 remains queued") == "steady"
     assert keeper._repeat_kind("#\u0664\u0662 remains queued") == "once"
+
+
+@pytest.mark.parametrize("failure", ["event-log", "github-read"])
+def test_ci_result_telemetry_failure_never_changes_the_keeper_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, failure: str
+) -> None:
+    """Defect class: a ci.result telemetry failure (the event-log write or one of its GitHub reads) escapes the
+    keeper pass or changes what it decides, prints or mutates; or it fails silently, with no typed log line."""
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+    from lu_machinery.telemetry import emit
+
+    repos = {"pub": FleetRepo(key="pub", github="unit/public", local_name="pub", role="public-labs")}
+    monkeypatch.setattr(emit, "load_fleet_repos", lambda: repos)
+    batch = tmp_path / "batch"
+    batch.mkdir()
+    monkeypatch.setattr(emit, "default_batch_state", lambda: batch)
+
+    class TelemetryGitHub(FakeGitHub):
+        repository = "unit/public"
+
+        def __init__(self) -> None:
+            super().__init__()
+            actions_row = {"id": 2, "app": {"id": 15368, "slug": "github-actions"},
+                           "details_url": "https://github.com/unit/public/actions/runs/9001/job/2"}
+            self.check_rows = [{**row, **actions_row} if row["name"] == "CI Gate" else row for row in self.check_rows]
+
+        def run(self, run_id: int) -> dict[str, Any]:
+            if failure == "github-read":
+                raise keeper.KeeperError("run read failed")
+            return {"id": run_id, "run_attempt": 1, "head_sha": HEAD_A, "status": "completed", "conclusion": "success"}
+
+        def attempt_jobs(self, run_id: int, attempt: int) -> list[dict[str, Any]]:
+            return [{"id": 2, "run_id": run_id, "head_sha": HEAD_A, "conclusion": "success"}]
+
+        def check_annotations(self, check_run_id: int) -> list[dict[str, Any]]:
+            return []
+
+        def head_commit_message(self, sha: str) -> str:
+            return "a change"
+
+    def keeper_pass(name: str) -> tuple[list[str], bool, list[tuple[str, Any]]]:
+        fake = TelemetryGitHub()
+        lines, failed = keeper.run(fake, tmp_path / f"{name}.json", apply=True)
+        return lines, failed, fake.actions
+
+    if failure == "event-log":
+        def broken_append(*_args: Any, **_kwargs: Any) -> str:
+            raise OSError("event log unwritable")
+
+        monkeypatch.setattr(emit, "append_event", broken_append)
+    with caplog.at_level("WARNING", logger=keeper.__name__):
+        failing = keeper_pass("failing")
+    assert f"telemetry ci.result for PR 42 not written: {'error' if failure == 'event-log' else 'error: KeeperError'}" in [
+        record.getMessage() for record in caplog.records if record.name == keeper.__name__]
+    assert not list(emit.events_root(batch).rglob("*.jsonl"))
+    monkeypatch.setattr(keeper, "_emit_ci_result", lambda *_args, **_kwargs: "off")
+    assert failing == keeper_pass("baseline")  # same lines, failure flag and GitHub mutations as with no telemetry
+    assert ("enqueue", (42, HEAD_A)) in failing[2]

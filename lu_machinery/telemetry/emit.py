@@ -149,6 +149,8 @@ SETTLEMENT_EVENT = "task.settled"
 REVIEW_EVENT = "review.round"
 CI_EVENT = "ci.result"
 MERGE_GROUP_EVENT = "merge_group.result"
+# One ci.result per observed PR CI attempt: ``ci_result_event``'s join identity (plan of record row 3).
+CI_RESULT_KEY = ("repo", "pr", "pr_head_sha", "run_id", "run_attempt")
 EVENT_TYPES = frozenset({SETTLEMENT_EVENT, REVIEW_EVENT, CI_EVENT, MERGE_GROUP_EVENT})
 PUBLIC = "public"
 PRIVATE = "private"
@@ -647,9 +649,20 @@ class _ScopeLock:
             os.close(self._fd)  # closing releases the flock
 
 
+def event_key(event: Mapping[str, Any], names: tuple[str, ...]) -> tuple[tuple[str, object], ...]:
+    """The members ``names`` of ``event`` with their JSON types, so ``7``, ``7.0`` and ``true`` never compare equal;
+    an absent member and a null one are the same (an optional member may be either)."""
+    return tuple((type(event.get(name)).__name__, event.get(name)) for name in names)
+
+
 def append_event(batch_state: Path, event: dict[str, Any], *, limits: EventLogLimits | None = None,
-                 disk: DiskProbe | None = None, now: datetime | None = None) -> str:
+                 disk: DiskProbe | None = None, now: datetime | None = None,
+                 unique_key: tuple[str, ...] | None = None) -> str:
     """Append one v2 event to its visibility scope; return ``written`` or the typed drop reason.
+
+    With ``unique_key``, the event is written at most once: when the scope's retained log already holds an event
+    of the same type whose ``event_key`` over those members is equal, nothing is written and the result is
+    ``duplicate``. The check runs under the scope lock, so concurrent writers of one key write one line.
 
     Never raises: telemetry must not fail the settlement that emits it. An invalid event is dropped and counted
     in the private scope (it cannot be trusted to name its own scope).
@@ -679,6 +692,8 @@ def append_event(batch_state: Path, event: dict[str, Any], *, limits: EventLogLi
             return "reserve"
         _ensure_dir(scope_dir)
         with _ScopeLock(scope_dir):
+            if unique_key is not None and _already_written(batch_state, event, unique_key, limits, day):
+                return "duplicate"
             result = _append_locked(scope_dir, segment, day, line, limits)
             if result == "written" and _regular_size(counters) is None:
                 _write_counters(counters, _zero_counters())  # admitted with this append: later drops count in place
@@ -692,6 +707,14 @@ def append_event(batch_state: Path, event: dict[str, Any], *, limits: EventLogLi
         except Exception as count_exc:  # pragma: no cover - degraded mode only
             _logger.warning("telemetry %s emit error not counted: %s", scope, type(count_exc).__name__)
         return "error"
+
+
+def _already_written(batch_state: Path, event: Mapping[str, Any], names: tuple[str, ...], limits: EventLogLimits,
+                     day: datetime) -> bool:
+    from lu_machinery.telemetry import reader  # lazy-ok: the reader imports this module
+
+    keys = reader.event_keys(batch_state, event["visibility"], event["event_type"], names, limits=limits, today=day)
+    return event_key(event, names) in keys
 
 
 def _append_locked(scope_dir: Path, segment: Path, day: datetime, line: bytes, limits: EventLogLimits) -> str:
@@ -1107,14 +1130,21 @@ def fleet_repo_of(slug: object, repos: Mapping[str, Any] | None = None) -> tuple
     return key, record_visibility({"repo": key}, repos)
 
 
-def emit_v2(event: Mapping[str, Any], batch_state: Path | None = None) -> str:
-    """Append one built v2 event beside the task store (default: the configured one); never raises."""
-    try:
-        if batch_state is None:
-            from lu_machinery.common.task_store_paths import tasks_dir  # lazy-ok: keeps emit import-light
+def default_batch_state() -> Path:
+    """The batch state beside the configured task store: where producers write their v2 events."""
+    from lu_machinery.common.task_store_paths import tasks_dir  # lazy-ok: keeps emit import-light
 
-            batch_state = tasks_dir().parent
-        return append_event(batch_state, dict(event))
+    return tasks_dir().parent
+
+
+def emit_v2(event: Mapping[str, Any], batch_state: Path | None = None, *,
+            unique_key: tuple[str, ...] | None = None) -> str:
+    """Append one built v2 event beside the task store (default: the configured one); never raises.
+
+    ``unique_key`` makes the write once-only (``append_event``)."""
+    try:
+        return append_event(default_batch_state() if batch_state is None else batch_state, dict(event),
+                            unique_key=unique_key)
     except Exception as exc:
         _logger.warning("telemetry %s event not written: %s", event.get("event_type"), type(exc).__name__)
         return "error"
