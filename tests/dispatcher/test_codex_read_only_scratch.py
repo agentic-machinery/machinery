@@ -833,6 +833,8 @@ def _installed_review_schema_fixture(tmp_path: Path):
     from lu_machinery import host_context
 
     repo_root = Path(__file__).resolve().parents[2]
+    pkg_root = Path(host_context.__file__).resolve().parent
+    agents_ext_root = pkg_root.parent / "agents_extensions"
     venv_dir = tmp_path / "venv"
     venv.EnvBuilder(with_pip=False, symlinks=True).create(venv_dir)
     python = venv_dir / "bin" / "python"
@@ -846,12 +848,12 @@ def _installed_review_schema_fixture(tmp_path: Path):
         ).stdout.strip()
     )
     shutil.copytree(
-        repo_root / "lu_machinery",
+        pkg_root,
         purelib / "lu_machinery",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
     shutil.copytree(
-        repo_root / "agents_extensions",
+        agents_ext_root,
         purelib / "agents_extensions",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
@@ -908,12 +910,12 @@ def _installed_review_schema_fixture(tmp_path: Path):
 
     machinery_primary = checkouts / "machinery"
     shutil.copytree(
-        repo_root / "lu_machinery",
+        pkg_root,
         machinery_primary / "lu_machinery",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
     shutil.copytree(
-        repo_root / "agents_extensions",
+        agents_ext_root,
         machinery_primary / "agents_extensions",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
