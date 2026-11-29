@@ -1,0 +1,983 @@
+"""Short-transaction Postgres driver tracker for Python 3.14 and newer."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import hashlib
+import json
+import os
+import re
+import shlex
+import sys
+from datetime import UTC, datetime
+from importlib.resources import files  # nosemgrep: python.lang.compatibility.python37-compatibility-importlib2
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlsplit
+
+import yaml
+
+from lu_machinery.common import json_depth
+
+if TYPE_CHECKING:
+    import psycopg
+    from psycopg.rows import DictRow
+
+KINDS = (
+    "operator_order",
+    "commitment",
+    "goal",
+    "inflight",
+    "blocker",
+    "next_action",
+    "decision",
+    "standing_order",
+    "handoff_note",
+)
+STATUSES = ("open", "in_progress", "blocked", "done", "dropped")
+LINKS = ("issue", "pr", "task", "branch", "deploy", "fleet_message", "doc")
+JOURNAL_TYPES = (
+    "decision",
+    "landed",
+    "applied",
+    "started",
+    "stopped",
+    "incident",
+    "escalation",
+    "correction",
+    "note",
+)
+RENDER_LIMIT = 40_000
+TERMINAL_TASK_STATUSES = {
+    "done",
+    "failed",
+    "timeout",
+    "rate_limited",
+    "cancelled",
+    "crashed",
+    "no_deliverable",
+}
+
+
+def timestamp(value: str) -> datetime:
+    """Require an actual timezone-aware instant, never guess an incomplete date."""
+    try:
+        result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if result.tzinfo is None:
+            raise ValueError
+        return result.astimezone(UTC)
+    except ValueError as exc:
+        raise ValueError("timestamp must be ISO 8601 with timezone, e.g. 2026-10-22T12:00Z") from exc
+
+
+def _format_utc(value: datetime) -> str:
+    rendered = value.astimezone(UTC).isoformat()
+    if rendered.endswith("+00:00"):
+        return rendered[:-6] + "Z"
+    return rendered
+
+
+def _leading_utc_timestamp(text: str) -> tuple[str, datetime] | None:
+    """Return the leading ISO-8601 UTC instant, or none.
+
+    The instant is the longest prefix of the first token that
+    ``datetime.fromisoformat`` accepts, so a fractional second stays attached
+    to its designator and a numeric offset is never shortened. That parse is
+    a UTC timestamp only when its offset is zero (``Z``, ``±00:00``,
+    ``±0000``, or ``±00``). A naive value or any other offset is not one.
+    """
+    if not text or text[0].isspace():
+        return None
+    token = text.split(None, 1)[0]
+    found: tuple[str, datetime] | None = None
+    for end in range(len(token), 0, -1):
+        raw = token[:end]
+        if "T" not in raw and "t" not in raw:
+            continue
+        candidate = raw[:-1] + "+00:00" if raw[-1] in "Zz" else raw
+        try:
+            parsed = datetime.fromisoformat(candidate)
+        except ValueError:
+            continue
+        found = (raw, parsed)
+        break
+    if found is None:
+        return None
+    raw, parsed = found
+    offset = parsed.utcoffset()
+    if offset is None or offset.total_seconds() != 0:
+        return None
+    return raw, parsed.astimezone(UTC)
+
+
+def refuse_leading_timestamp(text: str, now: datetime) -> None:
+    """Refuse a leading UTC timestamp more than 120 seconds from the clock.
+
+    Text with no leading timestamp is unchanged: the database already records
+    every event's time.
+    """
+    found = _leading_utc_timestamp(text)
+    if found is None:
+        return
+    raw, stated = found
+    if abs((stated - now).total_seconds()) > 120:
+        raise ValueError(f"leading timestamp {raw} differs from clock {_format_utc(now)} by more than 120 seconds")
+
+
+def connect() -> psycopg.Connection[DictRow]:
+    """Preserve DSN settings; append safety timeouts and UTC so they win conflicts.
+
+    DSN options accept runtime assignments (-c name=value, -cname=value, or
+    --name=value). As in libpq, backslashes escape whitespace/backslashes;
+    quotes are literal, not shell quoting. PostgreSQL validates setting names
+    and values. No password lookup, migration, retry, or persistent connection.
+    """
+    dsn = os.environ.get("LU_DRIVER_STATE_DSN")
+    if not dsn or not dsn.strip():
+        raise ValueError("DRIVER_STATE_DSN_UNSET: set LU_DRIVER_STATE_DSN")
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict
+    from psycopg.rows import dict_row
+
+    try:
+        options = cast(str, conninfo_to_dict(dsn).get("options", ""))
+        # Match PostgreSQL's pg_split_opts, not shell quote/comment semantics.
+        lexer = shlex.shlex(options, posix=True)
+        lexer.whitespace = " \t\n\r\v\f"
+        lexer.whitespace_split = True
+        lexer.quotes = ""
+        lexer.commenters = ""
+        tokens = iter(lexer)
+        for token in tokens:
+            if token == "-c":
+                assignment = next(tokens)
+            elif token.startswith("-c") or token.startswith("--"):
+                assignment = token[2:]
+            else:
+                raise ValueError
+            name, separator, _ = assignment.partition("=")
+            if not separator or not name or name.startswith("-"):
+                raise ValueError
+    except psycopg.ProgrammingError, ValueError, StopIteration:
+        # Both libpq and tokenization errors can include private input.
+        raise ValueError("invalid driver-state connection options") from None
+    safety_options = (
+        "-c statement_timeout=10000 -c lock_timeout=5000 "
+        "-c transaction_timeout=10000 -c idle_in_transaction_session_timeout=10000 -c timezone=UTC"
+    )
+    return psycopg.connect(
+        dsn,
+        connect_timeout=3,
+        row_factory=dict_row,
+        options=(options + " " if options.strip() else "") + safety_options,
+    )
+
+
+def context(conn: psycopg.Connection[DictRow], actor: str, reason: str = "") -> None:
+    conn.execute("SELECT set_config('driver_state.actor', %s, true)", (actor,))
+    conn.execute("SELECT set_config('driver_state.reason', %s, true)", (reason,))
+
+
+def resolve(conn: psycopg.Connection[DictRow], ident: str) -> str:
+    rows = conn.execute("SELECT id FROM driver_state.item WHERE id = %s OR alias = %s", (ident, ident)).fetchall()
+    if len(rows) > 1:
+        raise ValueError(f"ambiguous item identifier: {ident}")
+    if not rows:
+        raise ValueError("item or alias does not exist")
+    return cast(str, rows[0]["id"])
+
+
+def add(conn: psycopg.Connection[DictRow], **values: Any) -> str:
+    if "id" in values:
+        raise ValueError("explicit item IDs are reserved")
+    task_ids = values.get("task_ids") or []
+    if task_ids and values.get("kind") != "inflight":
+        raise ValueError("--task-id requires --kind inflight")
+    for task_id in task_ids:
+        validate_task_id(task_id)
+    handoff = values.get("kind") == "handoff_note"
+    if handoff:
+        # Lock before inserting so concurrent adds also serialize on an empty lane.
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('driver_state.handoff_note'), hashtext(%s))",
+            (values["lane"],),
+        )
+    alias = values.get("alias")
+    if alias is not None:
+        if re.fullmatch(r"C-[0-9]{4,}", alias):
+            raise ValueError(f"alias uses reserved item ID shape: {alias}")
+        if conn.execute("SELECT id FROM driver_state.item WHERE id=%s OR alias=%s", (alias, alias)).fetchone():
+            raise ValueError(f"alias already exists: {alias}")
+    columns = (
+        "alias",
+        "lane",
+        "kind",
+        "parent_id",
+        "statement",
+        "source_ref",
+        "owner",
+        "target_utc",
+        "done_when",
+    )
+    row = conn.execute(
+        "INSERT INTO driver_state.item ("
+        + ",".join(columns)
+        + ") VALUES ("
+        + ",".join(["%s"] * len(columns))
+        + ") RETURNING id",
+        tuple(values.get(c) for c in columns),
+    ).fetchone()
+    if row is None:
+        raise ValueError("item insert returned no ID")
+    ident = cast(str, row["id"])
+    if handoff:
+        prior = conn.execute(
+            "SELECT id FROM driver_state.item "
+            "WHERE lane=%s AND kind='handoff_note' AND status NOT IN ('done','dropped') AND id<>%s "
+            "ORDER BY id FOR UPDATE",
+            (values["lane"], ident),
+        ).fetchall()
+        reason = f"Superseded by handoff note {ident}"
+        for old in prior:
+            record_evidence(conn, old["id"], reason, "add --kind handoff_note", ident)
+            change_status(conn, old["id"], "done", reason)
+    for task_id in dict.fromkeys(task_ids):
+        conn.execute(
+            "INSERT INTO driver_state.link (item_id,kind,ref) VALUES (%s,'task',%s)",
+            (ident, task_id),
+        )
+        record_event(conn, ident, "link", "", f"task:{task_id}")
+    return ident
+
+
+def validate_task_id(task_id: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", task_id):
+        raise ValueError("task ID must be a filename-safe identifier")
+
+
+def settle_inflight(conn: psycopg.Connection[DictRow], lane: str | None, tasks_dir: Path) -> None:
+    """Only explicit task links with readable terminal records prove settlement."""
+    rows = conn.execute(
+        "SELECT id FROM driver_state.item WHERE kind='inflight' "
+        "AND status NOT IN ('done','dropped') AND (%s::text IS NULL OR lane=%s) "
+        "ORDER BY id FOR UPDATE",
+        (lane, lane),
+    ).fetchall()
+    for row in rows:
+        refs = conn.execute(
+            "SELECT ref FROM driver_state.link WHERE item_id=%s AND kind='task' ORDER BY ref",
+            (row["id"],),
+        ).fetchall()
+        settled = {}
+        for ref in refs:
+            task_id = ref["ref"]
+            try:
+                validate_task_id(task_id)
+                record = json_depth.loads((tasks_dir / f"{task_id}.json").read_text(encoding="utf-8"), max_depth=512)
+            except OSError, ValueError, RecursionError:
+                break
+            if (
+                not isinstance(record, dict)
+                or not isinstance(record.get("status"), str)
+                or record["status"] not in TERMINAL_TASK_STATUSES
+            ):
+                break
+            settled[task_id] = record["status"]
+        else:
+            if settled:
+                reason = "All linked tasks settled: " + ", ".join(
+                    f"{task_id}={status}" for task_id, status in settled.items()
+                )
+                record_evidence(
+                    conn,
+                    row["id"],
+                    "All linked tasks settled",
+                    "check task records",
+                    json.dumps(settled, sort_keys=True),
+                )
+                change_status(conn, row["id"], "done", reason)
+
+
+def record_event(
+    conn: psycopg.Connection[DictRow],
+    ident: str,
+    what: str,
+    reason: str,
+    to_value: str | None = None,
+) -> None:
+    conn.execute(
+        "INSERT INTO driver_state.event (item_id,actor,what,to_value,reason) "
+        "VALUES (%s,current_setting('driver_state.actor'),%s,%s,%s)",
+        (ident, what, to_value, reason),
+    )
+
+
+def record_evidence(
+    conn: psycopg.Connection[DictRow],
+    ident: str,
+    claim: str,
+    command: str,
+    excerpt: str,
+) -> None:
+    conn.execute(
+        "INSERT INTO driver_state.evidence (item_id,claim,command,excerpt,excerpt_sha256) VALUES (%s,%s,%s,%s,%s)",
+        (ident, claim, command, excerpt[:500], hashlib.sha256(excerpt.encode()).hexdigest()),
+    )
+    record_event(conn, ident, "evidence", "", claim)
+
+
+def change_status(conn: psycopg.Connection[DictRow], ident: str, status: str, reason: str) -> None:
+    if status == "dropped" and not re.search(r"\boperator\b.*\S|\bOO-\d+\b", reason, re.IGNORECASE):
+        raise ValueError("dropping requires an operator reference in --reason")
+    conn.execute("SELECT set_config('driver_state.reason', %s, true)", (reason,))
+    conn.execute("UPDATE driver_state.item SET status=%s WHERE id=%s", (status, ident))
+
+
+def list_items(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> list[dict]:
+    clauses, params = [], []
+    if not args.all and not args.status:
+        clauses.append("status NOT IN ('done','dropped')")
+    for name in ("lane", "kind", "status", "owner"):
+        if value := getattr(args, name, None):
+            clauses.append(f"{name} = %s")
+            params.append(value)
+    if args.overdue:
+        clauses.append("target_utc < now() AND status NOT IN ('done','dropped')")
+    where = " AND ".join(clauses) or "true"
+    return conn.execute(
+        f"SELECT * FROM driver_state.item WHERE {where} ORDER BY created_utc DESC, id DESC",
+        params,
+    ).fetchall()
+
+
+def flags_for(
+    item: dict,
+    link_kinds: set[str],
+    last_event: datetime | None,
+    evidence_count: int,
+    now: datetime,
+) -> list[str]:
+    flags = []
+    active = item["status"] not in {"done", "dropped"}
+    if (
+        active
+        and item["kind"] != "goal"
+        and item["status"] != "blocked"
+        and (now - item["created_utc"]).total_seconds() >= 7200
+        and not link_kinds & {"task", "pr"}
+    ):
+        flags.append("UNOWNED")
+    if (
+        item["status"] in {"open", "in_progress"}
+        and (now - (last_event or item["created_utc"])).total_seconds() >= 43200
+    ):
+        flags.append("STALE")
+    if active and item["target_utc"] and item["target_utc"] < now:
+        flags.append("OVERDUE")
+    if item["status"] == "done" and not evidence_count:
+        flags.append("DONE_WITHOUT_EVIDENCE")
+    return flags
+
+
+def check(conn: psycopg.Connection[DictRow], lane: str | None) -> list[dict]:
+    rows = conn.execute(
+        "SELECT i.*, (SELECT max(utc) FROM driver_state.event WHERE item_id=i.id) AS last_event,"
+        " (SELECT count(*) FROM driver_state.evidence WHERE item_id=i.id) AS evidence_count,"
+        " ARRAY(SELECT kind FROM driver_state.link WHERE item_id=i.id) AS link_kinds,"
+        " now() AS checked_utc FROM driver_state.item i WHERE (%s::text IS NULL OR lane=%s)",
+        (lane, lane),
+    ).fetchall()
+    return [
+        {"id": row["id"], "lane": row["lane"], "owner": row["owner"], "flag": flag}
+        for row in rows
+        for flag in flags_for(
+            row,
+            set(row["link_kinds"]),
+            row["last_event"],
+            row["evidence_count"],
+            row["checked_utc"],
+        )
+    ]
+
+
+def text(value: Any) -> str:
+    """Keep user text on one output line, including Unicode line separators."""
+    return " ".join(str(value or "-").splitlines())
+
+
+def render(items: list[dict], lane: str, *, all_items: bool = False) -> str:
+    if all_items:
+        return render_all(items, lane)
+    active = [i for i in items if i["status"] not in {"done", "dropped"}]
+    active.sort(
+        key=lambda i: (i.get("created_utc", datetime.min.replace(tzinfo=UTC)), i["id"]),
+        reverse=True,
+    )
+    header = (
+        f"# Driver state: {text(lane)[:200]}\n\nGenerated from Postgres. Do not edit.\n"
+        "Startup view. Use render --all for the full view. Decisions and blockers waiting "
+        "on the operator cannot be identified by this data model.\n"
+    ).encode()
+    newest = next((i for i in active if i["kind"] == "handoff_note"), None)
+    handoff = b""
+    if newest:
+        heading = f"\n## handoff_note\n\n- {text(newest['id'])}"
+        statement = text(newest["statement"])
+        handoff = (
+            f"{heading} {text(newest['alias'])} "
+            f"[{newest['status']}] owner={text(newest['owner'])}; "
+            f"target={text(newest['target_utc'])}\n"
+            f"  {statement}\n  Done when: {text(newest['done_when'])}\n"
+        ).encode()
+    lines = []
+    for item in active:
+        if item is newest:
+            continue
+        kind = item["kind"]
+        if kind == "handoff_note":
+            lines.append(f"- {text(item['id'])} (older open handoff note)\n".encode())
+        elif kind in {"operator_order", "standing_order", "inflight"} or (item.get("alias") or "").startswith("ML-"):
+            prefix = f"- {text(item['id'])} {text(item['alias'])} [{item['status']}] {kind}: "
+            excerpt = text(item["statement"]).encode()[:200].decode("utf-8", errors="ignore")
+            lines.append(f"{prefix}{excerpt}\n".encode())
+
+    def footer(count: int) -> bytes:
+        return f"{count} more open items omitted; use render --all\n".encode() if count else b""
+
+    remaining = RENDER_LIMIT - 1 - len(header)  # main() prints a final newline.
+    if len(handoff) + sum(map(len, lines)) <= remaining:
+        return (header + handoff + b"".join(lines)).decode()
+
+    omitted = len(lines)
+    handoff_budget = remaining - len(footer(omitted))
+    if newest and len(handoff) > handoff_budget:
+        pointer = f"\nRun lu-driver-state show {text(newest['id'])} for the full note.\n".encode()
+        preview = f"{heading}\n  {statement}".encode()
+        preview = preview[: handoff_budget - len(pointer)].decode("utf-8", errors="ignore").encode()
+        handoff = preview + pointer
+
+    parts = [header, handoff]
+    remaining -= len(handoff)
+    for line in lines:
+        if len(line) + len(footer(omitted - 1)) > remaining:
+            break
+        parts.append(line)
+        remaining -= len(line)
+        omitted -= 1
+    parts.append(footer(omitted))
+    return b"".join(parts).decode()
+
+
+def render_all(items: list[dict], lane: str) -> str:
+    output = f"# Driver state: {text(lane)[:200]}\n\nGenerated from Postgres. Do not edit.\n"
+    order = (
+        "handoff_note",
+        "inflight",
+        "blocker",
+        "goal",
+        "next_action",
+        "operator_order",
+        "standing_order",
+        "decision",
+        "commitment",
+    )
+    groups = {
+        kind: sorted(
+            (i for i in items if i["kind"] == kind),
+            key=lambda i: (i.get("created_utc", datetime.min.replace(tzinfo=UTC)), i["id"]),
+            reverse=True,
+        )
+        for kind in order
+    }
+
+    def footer(counts: dict[str, int]) -> str:
+        omitted = ", ".join(f"{kind}={count}" for kind, count in counts.items() if count)
+        return (
+            f"\nOmitted items by kind: {omitted}.\n"
+            f"Use lu-driver-state list --lane {shlex.quote(text(lane)[:200])} --json "
+            "and lu-driver-state show <ID> for full entries.\n"
+        )
+
+    omitted = {kind: len(group) for kind, group in groups.items()}
+    budget = RENDER_LIMIT - len(footer(omitted).encode())
+    # Leave half the pin for compact entries when the lane is too large.
+    full_budget = budget // 2
+    compact_only = False
+    for kind, group in groups.items():
+        if not group:
+            continue
+        section = f"\n## {kind}\n"
+        for index, item in enumerate(group):
+            full = (
+                f"\n- {text(item['id'])} {text(item['alias'])} [{item['status']}] "
+                f"owner={text(item['owner'])}; target={text(item['target_utc'])}\n"
+                f"  {text(item['statement'])}\n  Done when: {text(item['done_when'])}\n"
+            )
+            compact = (
+                f"- {text(item['id'])} {text(item['alias'])} [{item['status']}] "
+                f"owner={text(item['owner'])}: {text(item['statement'])[:200]}\n"
+            )
+            older_handoff = kind == "handoff_note" and index > 0
+            if not older_handoff and len((output + section + full).encode()) > full_budget:
+                compact_only = True
+            line = compact if older_handoff or compact_only else full
+            if len((output + section + line).encode()) > budget:
+                continue
+            output += section + line
+            section = ""
+            omitted[kind] -= 1
+    if any(omitted.values()):
+        output += footer(omitted)
+    return output
+
+
+def journal_project(project: str) -> str:
+    if project == "fleet":
+        return project
+    try:
+        resource = files("lu_machinery").joinpath("config", "fleet_repos.yaml")
+        registry = yaml.safe_load(resource.read_text(encoding="utf-8"))
+    except OSError, UnicodeError, yaml.YAMLError:
+        raise argparse.ArgumentTypeError("installed fleet repository registry is unreadable") from None
+    repos = registry.get("repos") if isinstance(registry, dict) else None
+    if not isinstance(repos, dict) or not repos:
+        raise argparse.ArgumentTypeError("installed fleet repository registry is invalid")
+    if project not in repos:
+        raise argparse.ArgumentTypeError("project must be an installed fleet repository key or fleet")
+    return project
+
+
+def journal_timestamp(value: str, *, utc_only: bool = False) -> datetime:
+    date = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    seconds = r":[0-5][0-9](?:\.[0-9]+)?"
+    clock = r"[0-9]{2}:[0-9]{2}" + (f"(?:{seconds})?" if utc_only else seconds)
+    zone = r"(?:Z|\+00:00)" if utc_only else r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+    if re.fullmatch(f"{date}T{clock}{zone}", value, re.IGNORECASE):
+        try:
+            return timestamp(value.upper())
+        except ValueError, OverflowError:
+            pass
+    if utc_only:
+        raise ValueError("--occurred-at requires a UTC timestamp, e.g. 2026-11-24T12:00:00Z")
+    raise ValueError("--since requires an RFC 3339 timestamp, e.g. 2026-11-24T12:00:00Z")
+
+
+def journal_link(raw: str) -> dict[str, str]:
+    label, separator, url = raw.partition("=")
+    if separator and label.strip() and not re.search(r"[\s\x00-\x1f\x7f\\]", url):
+        try:
+            parsed = urlsplit(url)
+            _ = parsed.port  # Refuse non-numeric and out-of-range ports.
+            if parsed.scheme in {"http", "https"} and parsed.hostname:
+                return {"label": label, "url": url}
+        except ValueError:
+            pass
+    raise argparse.ArgumentTypeError("link must be LABEL=URL with an absolute HTTP(S) URL")
+
+
+def journal_parser(subs: argparse._SubParsersAction) -> None:
+    journal = subs.add_parser("journal", help="Append and read the project journal.")
+    commands = journal.add_subparsers(dest="journal_verb", required=True)
+
+    def epilog(example: str, outputs: str) -> str:
+        return (
+            f"Example:\n  .venv/bin/python -m lu_machinery.control_plane.driver_tracker journal {example}\n\n"
+            f"Outputs: {outputs}\n"
+            "Exit codes: 0 success, 2 invalid or refused input, 3 database operation failed.\n"
+            "Related: project keys come from the packaged fleet repository registry."
+        )
+
+    append = commands.add_parser(
+        "add",
+        description="Append a journal entry as LU_INBOX_WORKER. Use a source key for retries.",
+        epilog=epilog(
+            "add --project fleet --type note --headline Progress --body 'Recorded a result'",
+            "Append one entry and print its ID to stdout.",
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    listing = commands.add_parser(
+        "list",
+        description="Read journal entries. Use filters to select a project or event type.",
+        epilog=epilog("list --project fleet --json", "Print one journal.v1 JSON object to stdout."),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    for command in (append, listing):
+        default_help = "" if command is append else "; defaults to all"
+        command.add_argument(
+            "--project",
+            type=journal_project,
+            required=command is append,
+            help=f"Project key from the packaged registry, or fleet{default_help}",
+        )
+        command.add_argument(
+            "--type",
+            choices=JOURNAL_TYPES,
+            required=command is append,
+            help=f"Journal entry type, e.g. note{default_help}",
+        )
+    append.add_argument("--headline", required=True, help="1 to 140 characters")
+    append.add_argument("--body", required=True, help="Up to 2,000 characters")
+    append.add_argument(
+        "--link",
+        type=journal_link,
+        action="append",
+        default=[],
+        metavar="LABEL=URL",
+        help="Optional HTTP(S) reference, e.g. Report=https://example.test/report. Repeat up to 10 times.",
+    )
+    append.add_argument("--occurred-at", metavar="UTC", help="Event time, defaults to DB time")
+    append.add_argument("--source-key", help="A repeat of this key prints the existing entry ID")
+    append.add_argument("--source-item", metavar="C-n", help="Optional driver-state item ID")
+    append.add_argument("--corrects", type=int, metavar="ID", help="Existing ID for a correction")
+    listing.add_argument("--json", action="store_true", required=True, help="Emit journal.v1 JSON")
+    listing.add_argument("--since", metavar="RFC3339", help="Inclusive event-time lower bound")
+    listing.add_argument("--after-id", type=int, help="Exclusive ID lower bound")
+    listing.add_argument("--limit", type=int, default=50, help="1 to 100 entries, default 50")
+    listing.add_argument("--offset", type=int, default=0, help="Skip this many matching entries")
+
+
+def validate_journal(args: argparse.Namespace) -> None:
+    max_bigint = (1 << 63) - 1
+    if args.journal_verb == "list":
+        if args.since is not None:
+            args.since = journal_timestamp(args.since)
+        if args.after_id is not None and not 0 <= args.after_id <= max_bigint:
+            raise ValueError("--after-id must be a nonnegative bigint")
+        if not 1 <= args.limit <= 100:
+            raise ValueError("--limit must be between 1 and 100")
+        if not 0 <= args.offset <= max_bigint:
+            raise ValueError("--offset must be a nonnegative bigint")
+        return
+    if not 1 <= len(args.headline) <= 140:
+        raise ValueError("--headline must contain 1 to 140 characters")
+    if len(args.body) > 2000:
+        raise ValueError("--body must contain at most 2000 characters")
+    if len(args.link) > 10:
+        raise ValueError("at most 10 --link values are allowed")
+    if args.occurred_at is not None:
+        args.occurred_at = journal_timestamp(args.occurred_at, utc_only=True)
+    if args.source_item is not None and not re.fullmatch(r"C-[0-9]+", args.source_item):
+        raise ValueError("--source-item must be a driver-state item ID such as C-0001")
+    if args.corrects is not None and (args.type != "correction" or not 1 <= args.corrects <= max_bigint):
+        raise ValueError("--corrects must be a positive bigint and requires --type correction")
+    args.author_seat = os.environ.get("LU_INBOX_WORKER")
+    if not args.author_seat or not args.author_seat.strip():
+        raise ValueError("set LU_INBOX_WORKER to the author seat")
+
+
+def add_journal(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> int:
+    import psycopg
+    from psycopg.types.json import Jsonb
+
+    # In READ COMMITTED, the lookup after a conflict sees the winning insert.
+    conn.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+    try:
+        entry = conn.execute(
+            """
+            INSERT INTO driver_state.journal_entries
+                (occurred_at, project, entry_type, headline, body, links, author_seat,
+                 source_key, source_item_id, corrects_id)
+            VALUES (COALESCE(%s, now()), %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (source_key) DO NOTHING
+            RETURNING id
+            """,
+            (
+                args.occurred_at,
+                args.project,
+                args.type,
+                args.headline,
+                args.body,
+                Jsonb(args.link),
+                args.author_seat,
+                args.source_key,
+                args.source_item,
+                args.corrects,
+            ),
+        ).fetchone()
+    except psycopg.errors.ForeignKeyViolation as exc:
+        raise ValueError("--corrects entry does not exist") from exc
+    except psycopg.errors.CheckViolation as exc:
+        if exc.diag.constraint_name == "journal_corrects_earlier_entry":
+            raise ValueError("--corrects must identify an earlier entry") from exc
+        raise
+    if entry is None:
+        entry = conn.execute(
+            "SELECT id FROM driver_state.journal_entries WHERE source_key = %s", (args.source_key,)
+        ).fetchone()
+    if entry is None:
+        raise ValueError("journal insert returned no ID")
+    return cast(int, entry["id"])
+
+
+def list_journal(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> dict:
+    from psycopg import IsolationLevel
+
+    # Counts and page rows must describe the same snapshot, including empty pages.
+    conn.isolation_level = IsolationLevel.REPEATABLE_READ
+    conn.read_only = True
+    conditions = []
+    params = []
+    for condition, value in (
+        ("project = %s", args.project),
+        ("entry_type = %s", args.type),
+        ("occurred_at >= %s", args.since),
+        ("id > %s", args.after_id),
+    ):
+        if value is not None:
+            conditions.append(condition)
+            params.append(value)
+    where = " WHERE " + " AND ".join(conditions) if conditions else ""
+    counts = conn.execute(
+        "SELECT count(*) AS total, max(id) AS latest_id FROM driver_state.journal_entries" + where,
+        params,
+    ).fetchone()
+    assert counts is not None  # Aggregate SELECT always returns a row.
+    entries = conn.execute(
+        """
+        SELECT id, occurred_at, recorded_at, project, entry_type AS type, headline, body,
+               links, author_seat, source_key, source_item_id, corrects_id
+        FROM driver_state.journal_entries
+        """
+        + where
+        + " ORDER BY occurred_at DESC, id DESC LIMIT %s OFFSET %s",
+        [*params, args.limit, args.offset],
+    ).fetchall()
+    for entry in entries:
+        entry["occurred_at"] = _format_utc(entry["occurred_at"])
+        entry["recorded_at"] = _format_utc(entry["recorded_at"])
+    return {"schema": "journal.v1", **counts, "entries": entries}
+
+
+def parser() -> argparse.ArgumentParser:
+    examples = {
+        "add": "add --lane infra --kind goal --owner infra --statement 'Track work' "
+        "--done-when 'All items have owners'",
+        "link": "link C-0001 task task-example",
+        "evidence": "evidence C-0001 --claim 'Test passed' --command 'pytest -q test_example.py' --excerpt '1 passed'",
+        "status": "status C-0001 in_progress --reason 'Task started'",
+        "note": "note C-0001 'Waiting for review'",
+        "list": "list --lane infra --overdue --json",
+        "show": "show C-0001",
+        "check": "check --lane infra --json",
+        "render": "render --lane infra",
+    }
+    purposes = {
+        "add": "Create a durable item. A new handoff note supersedes older notes on its lane.",
+        "link": "Attach an issue, task, PR, or other reference idempotently.",
+        "evidence": "Append evidence, a command, and an excerpt with its full-input SHA-256.",
+        "status": "Change status. Done requires evidence; dropping needs an operator reference.",
+        "note": "Append a note to item history.",
+        "list": "Retrieve items, newest first. Terminal items are hidden by default.",
+        "show": "Retrieve an item with every link, evidence row, and event.",
+        "check": "Settle explicitly task-linked inflight items, then report tracker flags.",
+        "render": "Print startup context, at most 40,000 UTF-8 bytes; --all restores full view.",
+    }
+
+    def epilog(example: str) -> str:
+        return (
+            f"Example:\n  .venv/bin/python -m lu_machinery.control_plane.driver_tracker {example}\n\n"
+            "Outputs: results on stdout, errors on stderr. Write verbs update driver_state in one transaction.\n"
+            "Exit codes: 0 success; 2 invalid/refused/DB unavailable; 3 check flags present.\n"
+            "Related: set LU_DRIVER_STATE_DSN for the tracker database and LU_TASKS_DIR for check."
+        )
+
+    p = argparse.ArgumentParser(
+        description="Track durable driver work in Postgres.\n"
+        "Use for task memory and SessionStart context, never as a dispatch/merge gate.",
+        epilog=epilog(examples["list"]),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    subs = p.add_subparsers(dest="verb", required=True, help="Tracker operation; VERB --help for usage")
+    for name, purpose in purposes.items():
+        sub = subs.add_parser(
+            name,
+            help=purpose,
+            description=purpose + "\nUse for driver state, not execution control.",
+            epilog=epilog(examples[name]),
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+        )
+        sub.add_argument(
+            "--actor",
+            default=os.environ.get("LU_INBOX_WORKER") or os.environ.get("LU_DRIVER_STATE_ACTOR") or getpass.getuser(),
+            help="Self-reported actor; default LU_INBOX_WORKER, LU_DRIVER_STATE_ACTOR, or OS user",
+        )
+        if name in {"link", "evidence", "status", "note", "show"}:
+            sub.add_argument("id", help="Item ID or alias, e.g. C-0001")
+        if name in {"add", "render"}:
+            sub.add_argument("--lane", required=True, help="Owning lane, e.g. infra or cto")
+        if name == "add":
+            for flag, required, help_text in (
+                ("statement", True, "Work to remember, e.g. 'Restore task tracking'"),
+                ("owner", True, "Accountable driver, e.g. infra"),
+                ("done-when", True, "Acceptance condition, e.g. 'Affected tests pass'"),
+                ("alias", False, "Optional unique alias, e.g. sample-order; default none"),
+                ("source", False, "Source reference, e.g. issue:123; default none"),
+                ("parent", False, "Parent item ID or alias, e.g. C-0001; default none"),
+                ("target", False, "Due UTC instant, e.g. 2026-10-22T12:00Z; default none"),
+            ):
+                sub.add_argument(f"--{flag}", required=required, help=help_text)
+            sub.add_argument("--kind", required=True, choices=KINDS, help="Item kind, e.g. goal")
+            sub.add_argument(
+                "--task-id",
+                action="append",
+                default=[],
+                help="Explicit inflight task ID; repeat for each task",
+            )
+        if name == "link":
+            sub.add_argument("kind", choices=LINKS, help="Reference kind, e.g. task")
+            sub.add_argument("ref", help="Reference value, e.g. task-example or issue URL")
+        if name == "evidence":
+            for flag in ("claim", "command", "excerpt"):
+                sub.add_argument(
+                    f"--{flag}",
+                    required=True,
+                    help=f"Evidence {flag}; excerpt stores first 500 characters",
+                )
+        if name == "status":
+            sub.add_argument("status", choices=STATUSES, help="New status, e.g. in_progress")
+            sub.add_argument("--reason", required=True, help="Why; dropped requires operator ref")
+        if name == "note":
+            sub.add_argument("text", help="History note, e.g. 'Waiting for review'")
+        if name in {"list", "check"}:
+            sub.add_argument("--lane", help="Exact lane filter, e.g. infra; default all lanes")
+            sub.add_argument("--json", action="store_true", help="Emit JSON; default text")
+        if name == "list":
+            for flag, choices in (("kind", KINDS), ("status", STATUSES), ("owner", None)):
+                sub.add_argument(f"--{flag}", choices=choices, help=f"Exact {flag} filter; default no filter")
+            sub.add_argument("--all", action="store_true", help="Include terminal items; default false")
+            sub.add_argument("--overdue", action="store_true", help="Only overdue active items; default false")
+        if name == "render":
+            sub.add_argument("--all", action="store_true", help="Use the previous full open-item view")
+        if name == "check":
+            sub.add_argument(
+                "--tasks-dir",
+                type=Path,
+                default=os.environ.get("LU_TASKS_DIR") or None,
+                help="Task record directory; defaults to LU_TASKS_DIR",
+            )
+    journal_parser(subs)
+    return p
+
+
+def execute(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> tuple[Any, int]:
+    if args.verb == "journal":
+        output = add_journal(conn, args) if args.journal_verb == "add" else list_journal(conn, args)
+        return output, 0
+    if args.verb in {"add", "note"}:
+        # One clock read covers the statement or the note, whichever this call accepts.
+        now = datetime.now(UTC)
+        prose = args.statement if args.verb == "add" else args.text
+        refuse_leading_timestamp(prose, now)
+    context(conn, args.actor)
+    verb = args.verb
+    if verb == "add":
+        return add(
+            conn,
+            alias=args.alias,
+            lane=args.lane,
+            kind=args.kind,
+            parent_id=resolve(conn, args.parent) if args.parent else None,
+            statement=args.statement,
+            source_ref=args.source,
+            owner=args.owner,
+            target_utc=timestamp(args.target) if args.target else None,
+            done_when=args.done_when,
+            task_ids=args.task_id,
+        ), 0
+    if verb in {"list", "render"}:
+        full_view = verb == "render" and args.all
+        if verb == "render":
+            args.all, args.status, args.kind, args.owner, args.overdue = (
+                False,
+                None,
+                None,
+                None,
+                False,
+            )
+        items = list_items(conn, args)
+        if verb == "render":
+            return render(items, args.lane, all_items=full_view), 0
+        return items if args.json else "\n".join(
+            f"{text(i['id'])} {text(i['alias'])} {text(i['lane'])} {i['kind']} {i['status']} {text(i['owner'])} | {text(i['statement'])}"
+            for i in items
+        ), 0
+    if verb == "check":
+        settle_inflight(conn, args.lane, args.tasks_dir)
+        flags = check(conn, args.lane)
+        return (
+            flags
+            if args.json
+            else "\n".join(f"{text(f['id'])} {text(f['lane'])} {text(f['owner'])} {f['flag']}" for f in flags)
+        ), 3 if flags else 0
+    ident = resolve(conn, args.id)
+    if verb == "show":
+        row = conn.execute("SELECT * FROM driver_state.item WHERE id=%s", (ident,)).fetchone()
+        if row is None:
+            raise ValueError("item no longer exists")
+        for table, order in (("link", "added_utc"), ("evidence", "utc"), ("event", "utc")):
+            row[table] = conn.execute(
+                f"SELECT * FROM driver_state.{table} WHERE item_id=%s ORDER BY {order}", (ident,)
+            ).fetchall()
+        return row, 0
+    if verb == "link":
+        inserted = conn.execute(
+            "INSERT INTO driver_state.link (item_id,kind,ref) VALUES (%s,%s,%s) "
+            "ON CONFLICT DO NOTHING RETURNING item_id",
+            (ident, args.kind, args.ref),
+        ).fetchone()
+        if inserted:
+            record_event(conn, ident, "link", "", f"{args.kind}:{args.ref}")
+    elif verb == "evidence":
+        record_evidence(conn, ident, args.claim, args.command, args.excerpt)
+    elif verb == "status":
+        change_status(conn, ident, args.status, args.reason)
+    elif verb == "note":
+        record_event(conn, ident, "note", args.text)
+    return ident, 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    try:
+        import psycopg
+    except ModuleNotFoundError as exc:
+        if exc.name != "psycopg":
+            raise
+        print("driver-state: DRIVER_STATE_POSTGRES_EXTRA_REQUIRED: install lu-machinery[postgres]", file=sys.stderr)
+        return 2
+    try:
+        if args.verb == "journal":
+            validate_journal(args)
+        if args.verb == "check" and args.tasks_dir is None:
+            raise ValueError("DRIVER_STATE_TASKS_DIR_UNSET: set LU_TASKS_DIR or pass --tasks-dir")
+        with connect() as conn:
+            if args.verb == "add" and args.kind == "handoff_note":
+                # The supersession query must see handoffs committed while the lock waited.
+                conn.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+            output, code = execute(conn, args)
+        # Commit (including deferred constraints) must succeed before printing success.
+        print(output if isinstance(output, str) else json.dumps(output, default=str, sort_keys=True))
+        return code
+    except psycopg.Error as exc:
+        print(
+            f"driver-state: database operation failed (SQLSTATE {exc.sqlstate or 'unavailable'}); continue other work",
+            file=sys.stderr,
+        )
+        return 3 if args.verb == "journal" else 2
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        # Deliberate validation errors contain no connection or file contents.
+        # OS/parser exceptions may contain private paths/data; keep those redacted.
+        detail = text(exc) if isinstance(exc, ValueError) and not isinstance(exc, UnicodeError) else type(exc).__name__
+        print(
+            f"driver-state: invalid or refused input ({detail}); see --help; continue other work",
+            file=sys.stderr,
+        )
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
