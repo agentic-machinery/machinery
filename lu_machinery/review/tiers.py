@@ -20,6 +20,7 @@ import yaml
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.orchestration.integration_sweep import pr_file_paths
+from lu_machinery.review.security_paths import effective_review_risk, is_security_sensitive_change
 
 ReviewTier = Literal["trivial", "low", "medium", "ukrainian-content", "high"]
 _RANK: dict[ReviewTier, int] = {"trivial": 0, "low": 1, "medium": 2, "ukrainian-content": 3, "high": 4}
@@ -180,8 +181,6 @@ def classify_pr_files(rows: object, *, table_path: Path | None = None) -> Review
             from lu_machinery.orchestration.integration_sweep import (
                 changes_learner_content,
             )
-            from lu_machinery.review.security_paths import is_security_sensitive_change
-
             if is_security_sensitive_change(paths):
                 return "medium"
             try:
@@ -235,7 +234,7 @@ REVIEW_REQUIRED: dict[ReviewTier, str] = {
     "low": "one quick red-team pass: one non-author reviewer, --risk low, at most one fix confirmation",
     "medium": "one cross-family review",
     "ukrainian-content": "the Ukrainian profile's seats",
-    "high": "one cross-family review at --risk high, raised to critical on security paths (the resolver picks)",
+    "high": "one cross-family review at --risk high (the resolver picks)",
 }
 
 
@@ -245,14 +244,16 @@ def main(argv: list[str] | None = None) -> int:
     import sys
 
     parser = argparse.ArgumentParser(
-        description="Print a pull request's review tier and the review it needs before merge.\n"
-        "Use before review-loop round 1; the merge gates compute the same tier themselves.",
+        description="Print a pull request's landing tier and reviewer risk.\n"
+        "Use risk for the code or infra resolver before review-loop round 1.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
             "  .venv/bin/python -m lu_machinery.review.tiers --repository owner/name --pr 714\n"
             "  .venv/bin/python -m lu_machinery.review.tiers --rows-file pr-files.json\n"
-            "Outputs: one JSON object on stdout: {\"tier\": ..., \"review\": ...}; no writes.\n"
+            "Outputs: one JSON object on stdout with tier, risk, and review. No writes.\n"
+            "Security paths raise risk to critical. Risk is null for tiers without a code/infra review\n"
+            "unless the security floor applies.\n"
             "Exit codes: 0 tier printed (an unreadable file list or table prints high); 2 invalid arguments.\n"
             "Related: lu_machinery/config/review_tiers.yaml; agents_extensions/shared/skills/review-loop/"
             "references/policy.md section 2."
@@ -285,7 +286,18 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError):
         rows = None
     tier = classify_pr_files(rows)
-    json.dump({"tier": tier, "review": REVIEW_REQUIRED[tier]}, sys.stdout)
+    try:
+        paths = pr_file_paths(rows)
+    except ValueError:
+        paths = []
+    risk = effective_review_risk(tier, paths)
+    review = REVIEW_REQUIRED[tier]
+    if risk == "critical":
+        review = "one cross-family review at --risk critical (the resolver picks)"
+        if tier == "ukrainian-content":
+            review = f"{review}; {REVIEW_REQUIRED[tier]} for learner content"
+    json.dump({"tier": tier, "risk": None if risk in {"trivial", "ukrainian-content"} else risk, "review": review},
+              sys.stdout)
     sys.stdout.write("\n")
     return 0
 
