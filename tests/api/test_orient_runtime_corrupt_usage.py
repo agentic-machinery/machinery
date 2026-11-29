@@ -23,6 +23,12 @@ from lu_machinery.api import main as api_main
 from lu_machinery.api.monitor_context import fixture_context
 
 
+def _local_client(app) -> TestClient:
+    """A client the shared local guard accepts, which ``?fresh=true`` requires: loopback peer and Host."""
+    return TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+
+
+
 def _record(agent: str, outcome: str) -> dict:
     return {
         "ts": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
@@ -102,7 +108,7 @@ def _make_client(root: Path, monkeypatch: pytest.MonkeyPatch, *, stub_adapter: b
     monkeypatch.setattr(usage_mod, "_usage_dir", lambda: _usage_dir(root))
     if stub_adapter:
         _stub_codex_adapter(root)
-    return TestClient(api_main.create_app(fixture_context(root)))
+    return _local_client(api_main.create_app(fixture_context(root)))
 
 
 def _get_runtime(client: TestClient) -> dict:

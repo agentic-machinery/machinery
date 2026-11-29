@@ -18,6 +18,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
+from lu_machinery.api.runtime_router import local_body_read_refusal_response
 from lu_machinery.api.state_helpers import (
     Demand,
     cache_get,
@@ -645,7 +646,14 @@ async def work_projection(
     fresh: bool = Query(False, description="Bypass warm projection cache."),
     ctx: MonitorContext = Depends(get_ctx),
 ) -> JSONResponse:
-    """Normalized public attention list for one lane, inside the orientation byte bound."""
+    """Normalized public attention list for one lane, inside the orientation byte bound.
+
+    ``?fresh=true`` drops the warm cache and rebuilds the projection, so only a
+    caller the shared local guard accepts may ask for it; any other caller gets
+    that guard's 403.
+    """
+    if fresh and (refusal := local_body_read_refusal_response(request)) is not None:
+        return refusal
     # Forbidden keys fail before the lane check, so a private query is still
     # invalid_saved_view even when stream is absent.
     filters = _filters_from_request(request)

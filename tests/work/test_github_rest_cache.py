@@ -58,6 +58,12 @@ def _load_app():
 
 
 client = _Lazy(lambda: TestClient(_load_app(), raise_server_exceptions=False))
+# ``?fresh=true`` needs a caller the shared local guard accepts: loopback peer and Host.
+local_client = _Lazy(
+    lambda: TestClient(
+        _load_app(), base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000), raise_server_exceptions=False
+    )
+)
 
 
 @pytest.fixture
@@ -730,7 +736,7 @@ def test_work_projection_endpoint_contract(make_cache, monkeypatch):
     )
     cache_invalidate("work:v1:projection")
 
-    response = client.get("/api/work/v1/projection?fresh=true&stream=infra-harness")
+    response = local_client.get("/api/work/v1/projection?fresh=true&stream=infra-harness")
 
     assert response.status_code == 200
     items = response.json()["items"]

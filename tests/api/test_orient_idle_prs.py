@@ -225,3 +225,24 @@ def test_timeout_refresh_degrades_to_absent_cache():
 
     assert result is None
     assert meta["error"] == "gh_timeout"
+
+
+def test_review_comment_that_names_no_head_cannot_clear_the_gate():
+    """Defect class: a review comment without the PR's exact head SHA counts as approval of any head."""
+    now = NOW
+    pr = _pr(
+        110,
+        updated_at=now - timedelta(hours=2),
+        reviewDecision="",
+        comments=[{"body": "## Cross-family CF (Grok / xAI)\n**VERDICT: APPROVE**", "createdAt": _iso(now)}],
+    )
+    stale = _pr(
+        111,
+        updated_at=now - timedelta(hours=2),
+        reviewDecision="",
+        comments=[{"body": f"## Cross-family CF\n**VERDICT: APPROVE** at head `{111:040x}`.", "createdAt": _iso(now)}],
+        headRefOid=None,
+    )
+
+    assert api_main._idle_pr_has_review_gate(pr) is False
+    assert api_main._idle_pr_has_review_gate(stale) is False

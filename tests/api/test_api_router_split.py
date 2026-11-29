@@ -68,12 +68,26 @@ class TestStaticServing:
             response = local.get(url)
             assert response.status_code == 200, url
             assert response.text == page, url
-            assert "content-security-policy" not in response.headers, url
+            assert "sandbox" not in response.headers.get("content-security-policy", ""), url
 
         asset = local.get("/monitor.js")
         assert asset.status_code == 200
         assert asset.text == script
         assert asset.headers["content-type"].split(";")[0] in {"application/javascript", "text/javascript"}
+
+    def test_machinery_pages_refuse_framing_and_type_sniffing(self, tmp_path):
+        """Defect class: a Monitor dashboard page can be framed by another site or type-sniffed."""
+        dashboards = tmp_path / "dashboards"
+        dashboards.mkdir()
+        (dashboards / "index.html").write_text("<main>Monitor</main>", encoding="utf-8")
+        local = TestClient(create_app(fixture_context(tmp_path), product=EMPTY))
+
+        response = local.get("/machinery")
+
+        assert response.status_code == 200
+        assert response.headers["x-frame-options"] == "DENY"
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["content-security-policy"] == "frame-ancestors 'none'"
 
     def test_static_path_traversal_is_rejected(self, tmp_path, monkeypatch):
 

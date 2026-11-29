@@ -47,6 +47,12 @@ def _load_app():
 
 app = _Lazy(_load_app)
 client = _Lazy(lambda: TestClient(app._get(), raise_server_exceptions=False))
+# ``?fresh=true`` needs a caller the shared local guard accepts: loopback peer and Host.
+local_client = _Lazy(
+    lambda: TestClient(
+        app._get(), base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000), raise_server_exceptions=False
+    )
+)
 REPO = "learn-ukrainian/learn-ukrainian.github.io"
 
 
@@ -481,7 +487,7 @@ def test_pr_snapshot_http_cold_refresh_and_warm_stale(monkeypatch):
     _patch_known_streams(monkeypatch)
     try:
         before = time.perf_counter()
-        response = client.get("/api/work/v1/projection?fresh=true&stream=infra-harness")
+        response = local_client.get("/api/work/v1/projection?fresh=true&stream=infra-harness")
         assert time.perf_counter() - before < work_router.TIMEOUT_S
         assert response.status_code == 200
         cold = response.json()
@@ -493,7 +499,7 @@ def test_pr_snapshot_http_cold_refresh_and_warm_stale(monkeypatch):
         snapshot._thread.join(timeout=10)
         assert not snapshot._thread.is_alive()
 
-    warm = client.get("/api/work/v1/projection?fresh=true&stream=infra-harness")
+    warm = local_client.get("/api/work/v1/projection?fresh=true&stream=infra-harness")
     assert warm.status_code == 200
     assert warm.json()["denominator"]["prs_open"] == 40
     from lu_machinery.api.state_helpers import cache_get_with_age
