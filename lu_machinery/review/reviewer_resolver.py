@@ -54,6 +54,7 @@ from lu_machinery.review.app_bot_authorship import VERIFIED_APP_BOT
 from lu_machinery.review.capacity import ReviewCapacity, review_capacity, review_capacity_action
 from lu_machinery.review.mixed_review_sets import MIXED_REVIEW_SETS
 from lu_machinery.review.model_catalog import (
+    REVIEW_SELECTION_PROFILES,
     VALID_REVIEW_PROFILES,
     VALID_RISKS,
     invocation_model,
@@ -69,6 +70,7 @@ from lu_machinery.review.reviewer_scheduler import (
 )
 from lu_machinery.review.security_paths import effective_review_risk, is_security_sensitive_change
 from lu_machinery.review.subject_seat import prepare_subject_exclusion, subject_exclusion_reason
+from lu_machinery.review.ukrainian_seats import UKRAINIAN_SEAT_FAMILIES
 
 CandidateStatus = Literal["eligible", "selected", "advisory_only", "excluded"]
 _SEALED_REVIEW_EXECUTABLE = "agent_runtime.runner:invoke_inter_agent"
@@ -745,6 +747,7 @@ class ResolverInputs:
     owned_paths: tuple[str, ...] = ()
     # Normalized paths that inferred a subject seat. Trace text only.
     subject_evidence: tuple[str, ...] = ()
+    first_reviewer_family: str | None = None
     # Complete branch authorship (#9739): every committed author family plus an
     # incoming writer's (``record_cf_verdict.collect_branch_review_facts``).
     # Selection checks the whole set and partitions the approved mixed-family pair.
@@ -1126,6 +1129,14 @@ def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs)
         ):
             return "formal-review capacity configuration is invalid"
     review_profile = inputs.review_profile.strip().casefold()
+    if inputs.first_reviewer_family == candidate.family:
+        return "sampled second review requires a family outside the first reviewer's family"
+    if review_profile == "ukrainian" and (
+        inputs.subject_seats
+        or inputs.subject_families
+        or is_security_sensitive_change(inputs.changed_paths, inputs.owned_paths)
+    ):
+        return "protected scope needs a code-profile review"
     if review_profile not in candidate.review_profiles:
         return (
             f"review profile exclusion: {candidate.name} supports "
@@ -1725,7 +1736,14 @@ def resolve_reviewer(
     )
     risk = (inputs.risk or "").strip().lower()
     review_profile = (inputs.review_profile or "").strip().casefold()
-    if review_profile not in VALID_REVIEW_PROFILES:
+    ukrainian_red_team = review_profile == "ukrainian" and review_mode == "red_team"
+    first_family = inputs.first_reviewer_family
+    invalid_first_family = first_family is not None and (
+        review_profile != "ukrainian"
+        or not isinstance(first_family, str)
+        or first_family not in UKRAINIAN_SEAT_FAMILIES
+    )
+    if review_profile not in REVIEW_SELECTION_PROFILES or ukrainian_red_team or invalid_first_family:
         return resolution_type(
             selected=None,
             advisory=(),
@@ -1735,8 +1753,12 @@ def resolve_reviewer(
             catalog_reviewed_on=_MODEL_CATALOG["reviewed_on"],
             resolved_risk=risk,
             fail_closed_reason=(
+                "A first reviewer family requires the Ukrainian profile and an eligible family"
+                if invalid_first_family else
+                "Ukrainian review requires cross-family review mode"
+                if ukrainian_red_team else
                 f"unsupported local-code-review profile {inputs.review_profile!r}; "
-                f"expected one of {sorted(VALID_REVIEW_PROFILES)}. Learner-content semantic "
+                f"expected one of {sorted(REVIEW_SELECTION_PROFILES)}. Learner-content semantic "
                 "review belongs to track-completion via post-build-review; seats come from "
                 "agents_extensions/shared/skills/review-loop/references/ukrainian.md, § Seats."
             ),
@@ -1821,7 +1843,16 @@ def resolve_reviewer(
         )
 
     author_family = resolve_author_family(inputs.author_model, inputs.author_family)
-    if inputs.author_families and complete_author_families(inputs, author_family) is None:
+    complete_authors = complete_author_families(inputs, author_family)
+    if first_family is not None and (complete_authors is None or first_family in complete_authors):
+        return resolution_type(
+            selected=None, advisory=(), trace=(), substitution_note=None,
+            policy_version=_SCHEDULER_POLICY_VERSION,
+            catalog_reviewed_on=_MODEL_CATALOG["reviewed_on"],
+            resolved_risk=risk,
+            fail_closed_reason="The first Ukrainian reviewer must be outside the author families",
+        )
+    if inputs.author_families and complete_authors is None:
         return resolution_type(
             selected=None,
             advisory=(),

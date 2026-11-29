@@ -72,9 +72,9 @@ from lu_machinery.review.capability_failure import run_started as _started
 from lu_machinery.review.language_lane import is_ukrainian_review
 from lu_machinery.review.reviewer_resolver import resolve_family
 from lu_machinery.review.ukrainian_seats import (
-    UKRAINIAN_SEAT_FAMILIES,
     attested_author_families,
-    required_ukrainian_seats,
+    eligible_ukrainian_marker,
+    ukrainian_quorum,
 )
 from lu_machinery.review.verdict_parser import recognized_verdicts
 
@@ -1053,16 +1053,15 @@ def check_lineage(
             for family, marker in latest.items()
             if marker["sha"] == approved
             and marker["verdict"] not in REJECTED
-            and family in UKRAINIAN_SEAT_FAMILIES
-            and is_ukrainian_review(marker)
+            and eligible_ukrainian_marker(marker)
         }
         head_markers = [
             marker for _, marker in markers if marker["sha"] == approved and is_ukrainian_review(marker)
         ]
-        missing = sorted(required_ukrainian_seats(attested_author_families(head_markers)) - approving)
+        contributing, missing = ukrainian_quorum(attested_author_families(head_markers), approving)
         if missing:
             raise LineageRefused(
-                f"{len(approving)} Ukrainian seat(s) approved {approved}; missing {','.join(missing)}"
+                f"{len(contributing)} Ukrainian seat(s) approved {approved}; missing {missing} independent approval(s)"
             )
     elif not seats:
         raise LineageRefused(f"0 seat(s) approved {approved}; this profile requires 1")

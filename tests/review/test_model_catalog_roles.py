@@ -35,6 +35,7 @@ from tests.review.test_model_catalog import (
     CURRENT_CATALOG_REVIEW_DATE,
     FIXED_NOW,
     GROK_REVIEW_CANDIDATE,
+    UKRAINIAN_REVIEW_CANDIDATES,
     assert_frozen_surfaces,
     encode,
     observed,
@@ -119,10 +120,12 @@ def test_wire_ids_belong_to_identity_and_transport_and_opus_has_native_and_agy_p
         "native_claude": "claude-opus-5-5",
         "agy": "claude-opus-5-5-high",
     }
-    assert approved_dispatcher_spelling(expanded_legacy_view(catalog)["review_candidates"]) == {
-        **{name: row for name, row in APPROVED_BASELINE["catalog"]["review_candidates"].items() if name != "muse"},
-        "grok-4.7-cursor-fallback": GROK_REVIEW_CANDIDATE,
-    }
+    expected_candidates = deepcopy(APPROVED_BASELINE["catalog"]["review_candidates"])
+    expected_candidates.pop("muse", None)
+    expected_candidates["grok-4.7-cursor-fallback"] = GROK_REVIEW_CANDIDATE
+    for name in UKRAINIAN_REVIEW_CANDIDATES:
+        expected_candidates[name]["review_profiles"].append("ukrainian")
+    assert approved_dispatcher_spelling(expanded_legacy_view(catalog)["review_candidates"]) == expected_candidates
 
 
 def test_launch_explicitly_pins_current_review_models():

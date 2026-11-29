@@ -119,6 +119,11 @@ review_scheduler:
       high: [standard_review, critical_review, security_review, strong_review, long_context_review]
       medium: [standard_review, critical_review, strong_review, security_review, long_context_review, routine_review]
       low: [standard_review, critical_review, routine_review, strong_review, security_review, long_context_review]
+    # The risk ladders also serve Ukrainian selection. Only Sources-enabled routes carry this profile.
+    ukrainian:
+      high: [ukrainian_review]
+      medium: [ukrainian_review]
+      low: [ukrainian_review]
   # Operator decision 2026-10-03 (#9583): activity admission reads a pinned
   # model's catalog `roles`. A review, critique or approval of record (delegate
   # review dispatch, bridge review, recorded verdict) needs a `review` role; an
@@ -643,6 +648,7 @@ models:
       - standard_review
       - critical_review
       - security_review
+      - ukrainian_review
     transports: [native_claude, agy]
     strengths: [agentic_coding_at_medium_effort, code_review_precision, grounded_analysis, visual_input_reading]
     weaknesses: [thinking_cannot_be_disabled, longer_turns_at_xhigh_max, broader_refusal_classifiers]
@@ -1538,6 +1544,7 @@ seats:
         review_profiles:
         - code
         - infra
+        - ukrainian
         capabilities:
         - code_review
         - isolation
@@ -1553,6 +1560,7 @@ seats:
         review_profiles:
         - code
         - infra
+        - ukrainian
         capabilities:
         - code_review
         - isolation
@@ -1576,6 +1584,7 @@ seats:
         review_profiles:
         - code
         - infra
+        - ukrainian
         capabilities:
         - code_review
         - isolation
@@ -1656,7 +1665,7 @@ seats:
     routes:
       native:
         legacy_name: gemini-4-neon-high
-        review_profiles: [code, infra]
+        review_profiles: [code, infra, ukrainian]
         capabilities: [code_review]
         health_keys: [agy, gemini]
         route: agy

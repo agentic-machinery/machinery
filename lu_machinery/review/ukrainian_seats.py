@@ -1,15 +1,7 @@
 """The Ukrainian review seats. Every gate reads this module and no other copy.
 
-Operator order of 2026-10-30, recorded in
-``agents_extensions/shared/skills/review-loop/references/ukrainian.md`` § Seats:
-
-| Author families | Review of record |
-| --- | --- |
-| exactly ``openai`` | Gemini (``google``) |
-| exactly ``google`` | Sol (``openai``) |
-| any other set | Gemini and Sol |
-
-No author gets a Claude seat. An unattested author is "any other".
+CLAUDE-UK-REVIEW-1129 adds native Opus to the independent Sources-backed seats.
+A single OpenAI or Google author needs one approval. Other heads need two.
 """
 
 from __future__ import annotations
@@ -19,27 +11,57 @@ from typing import Any
 
 GEMINI = "google"
 SOL = "openai"
-# Families that can fill a Ukrainian seat. Anthropic is never one of them.
-UKRAINIAN_SEAT_FAMILIES = frozenset({GEMINI, SOL})
-# Harness and family of each seat. A Claude route is not a seat.
-UKRAINIAN_SEAT_ROUTES = frozenset({("agy", GEMINI), ("codex", SOL)})
+ANTHROPIC = "anthropic"
+OPUS = "claude-opus-5-5"
+UKRAINIAN_SEAT_FAMILIES = frozenset({GEMINI, SOL, ANTHROPIC})
+UKRAINIAN_SEAT_ROUTES = frozenset({("agy", GEMINI), ("codex", SOL), ("claude", ANTHROPIC)})
 
 
-def required_ukrainian_seats(author_families: Iterable[str]) -> frozenset[str]:
-    """The reviewer families that must approve a Ukrainian head for these authors."""
+def eligible_ukrainian_seat(route: str, family: str, model: str) -> bool:
+    """Check the dispatch route and canonical model for a Ukrainian seat."""
+    return (route, family) in UKRAINIAN_SEAT_ROUTES and (family != ANTHROPIC or model == OPUS)
+
+
+def eligible_ukrainian_marker(marker: Mapping[str, Any]) -> bool:
+    """A recorded same-model Ukrainian approval may contribute to a seat."""
+    from lu_machinery.identity import resolve_author_family
+    from lu_machinery.review.language_lane import is_ukrainian_review
+
+    model, family = marker.get("model"), marker.get("family")
+    return (
+        isinstance(model, str)
+        and isinstance(family, str)
+        and family in UKRAINIAN_SEAT_FAMILIES
+        and resolve_author_family(model) == family
+        and (family != ANTHROPIC or model == OPUS)
+        and marker.get("review_mode", "cross_family") == "cross_family"
+        and is_ukrainian_review(marker)
+    )
+
+
+def ukrainian_quorum(
+    author_families: Iterable[str], approving_families: Iterable[str]
+) -> tuple[tuple[str, ...], int]:
+    """Return the contributing families and remaining approvals needed for this head."""
+    from lu_machinery.identity import UNKNOWN_AUTHOR_FAMILY
+
     authors = frozenset(author_families)
-    if authors == frozenset({SOL}):
-        return frozenset({GEMINI})
-    if authors == frozenset({GEMINI}):
-        return frozenset({SOL})
-    return UKRAINIAN_SEAT_FAMILIES
+    required = 1 if authors in (frozenset({SOL}), frozenset({GEMINI})) else 2
+    available = frozenset(approving_families) - authors
+    if not authors or UNKNOWN_AUTHOR_FAMILY in authors:
+        # Legacy unknown authorship requires the historical pair. It cannot
+        # establish the independence needed for an Opus substitution.
+        available &= {GEMINI, SOL}
+    # Prefer the previously required seats when more families approved than needed.
+    contributing = tuple(family for family in (GEMINI, SOL, ANTHROPIC) if family in available)[:required]
+    return contributing, required - len(contributing)
 
 
 def attested_author_families(markers: Iterable[Mapping[str, Any]]) -> frozenset[str]:
     """Author families named on these verdict markers.
 
-    A missing, malformed or unresolved author is unattested, which requires both
-    seats. The markers are the recorder's own comments, so the names are the
+    A missing, malformed or unresolved author adds unknown attribution alongside
+    the attested author families. The markers are the recorder's own comments, so the names are the
     models it wrote on ``Authored by``.
 
     The identity import stays inside this function. Catalog validation imports
@@ -52,25 +74,14 @@ def attested_author_families(markers: Iterable[Mapping[str, Any]]) -> frozenset[
         resolve_author_family,
     )
 
-    models: list[str] = []
-    for marker in markers:
-        # A missing or empty attestation is not "no extra authors". One blank
-        # marker beside an attested one would otherwise drop the blank and
-        # approve on a single seat.
-        if "author_models" not in marker:
-            return frozenset({UNKNOWN_AUTHOR_FAMILY})
-        recorded = marker["author_models"]
-        if not isinstance(recorded, (tuple, list)) or not recorded:
-            return frozenset({UNKNOWN_AUTHOR_FAMILY})
-        if not all(isinstance(model, str) and model for model in recorded):
-            return frozenset({UNKNOWN_AUTHOR_FAMILY})
-        models.extend(recorded)
-    if not models:
-        return frozenset({UNKNOWN_AUTHOR_FAMILY})
     families: set[str] = set()
-    for model in models:
-        family = resolve_author_family(model)
-        if family in UNRESOLVED_AUTHOR_FAMILIES or family not in _VALID_CONCRETE_FAMILIES:
-            return frozenset({UNKNOWN_AUTHOR_FAMILY})
-        families.add(family)
-    return frozenset(families)
+    for marker in markers:
+        recorded = marker.get("author_models")
+        if not isinstance(recorded, (tuple, list)) or not recorded:
+            families.add(UNKNOWN_AUTHOR_FAMILY)
+            continue
+        for model in recorded:
+            family = resolve_author_family(model) if isinstance(model, str) and model else UNKNOWN_AUTHOR_FAMILY
+            families.add(family if family in _VALID_CONCRETE_FAMILIES and family not in UNRESOLVED_AUTHOR_FAMILIES
+                         else UNKNOWN_AUTHOR_FAMILY)
+    return frozenset(families or {UNKNOWN_AUTHOR_FAMILY})
