@@ -879,13 +879,40 @@ class Cut:
         if issue_ref is None:
             return None
         checked = _validate_release_issue(issue_ref, repo_label=f"{label} ({repo})")
+        from lu_machinery.common import github_client
         from lu_machinery.opsec.prepublish import PublishBlocked
         from lu_machinery.publish import github as publish_github
 
         try:
             return publish_github.verify_open_issue(repo, checked, cwd=self.primary, env=self.env())
-        except PublishBlocked as exc:
+        except (PublishBlocked, github_client.GitHubRateLimited) as exc:
             raise CutError(str(exc)) from None
+
+    def release_duplicate_conflicts(
+        self, repo: str, title: str, body: str,
+    ) -> list[tuple[int, str, str, list[str]]]:
+        """Return prior open or recent-unmerged-closed PRs conflicting with a release PR."""
+        from lu_machinery.common import github_client
+        from lu_machinery.opsec.prepublish import PublishBlocked
+        from lu_machinery.publish import github as publish_github
+
+        try:
+            return publish_github.pr_duplicate_conflicts(repo, title, body, cwd=self.primary, env=self.env())
+        except (PublishBlocked, github_client.GitHubRateLimited) as exc:
+            raise CutError(str(exc)) from None
+
+    def _with_release_supersedes(self, repo: str, title: str, body_text: str) -> str:
+        """Append Supersedes/Replacement reason when an earlier release PR conflicts on title or issue."""
+        conflicts = self.release_duplicate_conflicts(repo, title, body_text)
+        if not conflicts:
+            return body_text
+        nums = ", ".join(f"#{num}" for num, _state, _title, _reasons in conflicts)
+        return (
+            body_text
+            + f"\nSupersedes {nums}\n"
+            + f"Replacement reason: Release cut for lu-machinery {self.version} "
+            + f"re-opened after earlier release PR ({nums}) was open or closed unmerged.\n"
+        )
 
     def report_release_milestones(self, *, include_adopt: bool = True) -> None:
         """Verify and print the release PR milestones and tracking issues configured for this cut."""
@@ -1254,21 +1281,23 @@ class Cut:
         pin_summary = "`pyproject.toml` points to the release wheel and `uv.lock` pins its verified SHA-256."
         if snapshot is not None:
             pin_summary += f" The release cut measured `{snapshot}` from the candidate wheel."
+        title = f"chore(deps): adopt lu-machinery {self.version}"
         issue_line = (
             f"\nRefs {_validate_release_issue(self.product_release_issue, repo_label=self.product_repo)}\n"
             if self.product_release_issue is not None
             else ""
         )
-        body.write_text(
+        adopt_text = (
             f"Adopts [lu-machinery {self.version}](https://github.com/{self.machinery_repo}/releases/tag/"
             f"v{self.version}). {pin_summary}\n\n"
             "Opened as a draft by the release cut. It is marked ready when release acceptance passes; "
             "it still needs a review of record and a green CI Gate.\n"
-            f"{issue_line}",
-            encoding="utf-8",
+            f"{issue_line}"
         )
+        adopt_text = self._with_release_supersedes(self.product_repo, title, adopt_text)
+        body.write_text(adopt_text, encoding="utf-8")
         argv = ["pr-create", "--repo", self.product_repo, "--title",
-                f"chore(deps): adopt lu-machinery {self.version}", "--body-file", str(body),
+                title, "--body-file", str(body),
                 "--base", "main", "--head", branch, "--draft"]
         if self.product_milestone is not None:
             argv.extend(["--milestone", _validate_release_milestone(self.product_milestone, repo_label=self.product_repo)])
@@ -1763,14 +1792,15 @@ class Cut:
             if self.machinery_release_issue is not None
             else ""
         )
-        body.write_text(
+        post_text = (
             f"Records the {self.version} section of `CHANGELOG.md`, generated from the merged PR titles in "
             f"`v{self.baseline}..v{self.version}`, and updates the version files to {upcoming}, "
             "the version the next release cut tags.\n\n"
             "Opened by the release cut (`docs/release.md`). It needs a review of record and a green CI Gate.\n"
-            f"{issue_line}",
-            encoding="utf-8",
+            f"{issue_line}"
         )
+        post_text = self._with_release_supersedes(self.machinery_repo, title, post_text)
+        body.write_text(post_text, encoding="utf-8")
         argv = ["pr-create", "--repo", self.machinery_repo, "--title", title,
                 "--body-file", str(body.absolute()), "--base", "main", "--head", branch]
         if self.machinery_milestone is not None:

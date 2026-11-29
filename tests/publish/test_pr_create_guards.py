@@ -213,22 +213,29 @@ def test_pr_create_refuses_duplicate_pr_by_linked_issue_without_supersedes_and_r
         ("unit/public", 101): {"number": 101, "state": "open"},
         ("unit/public", 102): {"number": 102, "state": "open"},
         ("unit/public", 103): {"number": 103, "state": "open"},
+        ("unit/public", 104): {"number": 104, "state": "open"},
     }
     open_prs = [
         {"number": 10, "state": "open", "title": "feat: first attempt", "body": "Closes #100\n", "updated_at": _iso(_NOW - timedelta(days=30))},
     ]
     closed_prs = [
-        # Closed unmerged 3 days ago -> conflict on #101.
+        # Closed unmerged 3 days ago with a closing claim -> conflict on #101.
         {
             "number": 11, "state": "closed", "merged_at": None,
             "closed_at": _iso(_NOW - timedelta(days=3)), "updated_at": _iso(_NOW - timedelta(days=3)),
-            "title": "feat: abandoned attempt", "body": "Refs #101\n",
+            "title": "feat: abandoned attempt", "body": "Fixes #101\n",
+        },
+        # Closed unmerged 1 day ago with non-closing Refs (shared tracking/epic issue) -> NOT a conflict on #104.
+        {
+            "number": 14, "state": "closed", "merged_at": None,
+            "closed_at": _iso(_NOW - timedelta(days=1)), "updated_at": _iso(_NOW - timedelta(days=1)),
+            "title": "chore(deps): adopt lu-machinery 0.1.87", "body": "Refs #104\n",
         },
         # Merged 2 days ago -> NOT a conflict on #102.
         {
             "number": 12, "state": "closed", "merged_at": _iso(_NOW - timedelta(days=2)),
             "closed_at": _iso(_NOW - timedelta(days=2)), "updated_at": _iso(_NOW - timedelta(days=2)),
-            "title": "feat: part 1", "body": "Refs #102\n",
+            "title": "feat: part 1", "body": "Closes #102\n",
         },
         # Closed unmerged 15 days ago (outside 14-day window) -> NOT a conflict on #103.
         {
@@ -263,11 +270,12 @@ def test_pr_create_refuses_duplicate_pr_by_linked_issue_without_supersedes_and_r
                 base="main", head="feat/new", runner=runner, cwd=tmp_path, capture_output=True, text=True,
             )
 
-    # 3. Valid Supersedes #N + Replacement reason (>= 20 visible chars), merged PR #12, and >14d closed PR #13 all pass.
+    # 3. Valid Supersedes #N + Replacement reason (>= 20 visible chars), shared non-closing Refs (#14), merged PR #12, and >14d closed PR #13 all pass.
     for body in (
         "Closes #100\nSupersedes #10\nReplacement reason: Prior PR #10 hit the review cap; CTO approved a fresh branch.\n",
         "Closes #101\nSupersedes #11\nReplacement reason: Prior PR #11 was closed unmerged after base refactor.\n",
-        "Refs #102\n",
+        "Refs #104\n",
+        "Closes #102\n",
         "Closes #103\n",
     ):
         res = pub.publish(

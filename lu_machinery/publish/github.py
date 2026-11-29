@@ -2273,14 +2273,20 @@ def _find_duplicate_pr_conflicts(
             "within the 14-day duplicate window; nothing was created."
         )
 
-    new_issues = {(repo_name.lower(), num) for repo_name, num, _ in _pr_issue_links(body, gh_repo)}
+    # Only closing links (Closes/Fixes/Resolves) claim exclusive issue ownership for duplicate detection;
+    # non-closing Refs links record shared tracking/epic context and must not block distinct PRs.
+    new_issues = {(repo_name.lower(), num) for repo_name, num, is_closing in _pr_issue_links(body, gh_repo) if is_closing}
     norm_title = _normalize_pr_title(title)
     conflicts: list[tuple[int, str, str, list[str]]] = []
     for num in sorted(candidates):
         state, pr_title, pr_body = candidates[num]
         reasons: list[str] = []
         if new_issues:
-            pr_issues = {(repo_name.lower(), issue_num) for repo_name, issue_num, _ in _pr_issue_links(pr_body, gh_repo)}
+            pr_issues = {
+                (repo_name.lower(), issue_num)
+                for repo_name, issue_num, is_closing in _pr_issue_links(pr_body, gh_repo)
+                if is_closing
+            }
             shared = sorted(new_issues & pr_issues)
             if shared:
                 labels = [

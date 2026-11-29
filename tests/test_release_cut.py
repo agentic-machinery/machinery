@@ -460,6 +460,7 @@ def test_created_commit_message_declares_x_agent_and_x_verified(tmp_path, monkey
         return original_run(argv, **kwargs)
 
     cut.run = run
+    cut.release_duplicate_conflicts = lambda *_args: []
     cut.publisher = lambda *_args: "https://github.com/learn-ukrainian/machinery/pull/633\n"
     assert cut.post_release("### Changed\n\n- Note\n") == 633
     post = subprocess.run(
@@ -604,6 +605,7 @@ def test_adopt_pr_commits_candidate_snapshot(tmp_path, monkeypatch):
 
     cut.run = run_adoption
     cut._install_venv = install_candidate
+    cut.release_duplicate_conflicts = lambda *_args: []
     cut.publisher = lambda *args: "https://github.com/example/product/pull/701\n"
     cut.open_adopt_pr(product)
 
@@ -1064,6 +1066,7 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
     monkeypatch.setattr(Cut, "wheelhouse", wheelhouse)
     monkeypatch.setattr(Cut, "install", lambda *_: candidate)
     monkeypatch.setattr(Cut, "publish", publish)
+    monkeypatch.setattr(Cut, "release_duplicate_conflicts", lambda *_a, **_k: [])
     monkeypatch.setattr(Cut, "publisher", publisher_call)
     monkeypatch.setattr(Cut, "run", run)
     monkeypatch.setattr(Cut, "_consumer_interpreter", lambda _cut, python, _product: python)
@@ -1514,6 +1517,9 @@ def test_release_prs_pass_configured_milestones_and_dry_run_reports_them(
         return f"https://github.com/{repo}/pull/701\n"
 
     cut.publisher = fake_publisher
+    cut.release_duplicate_conflicts = lambda repo, title, _body: (
+        [(13464, "closed", title, ["same title"])] if repo == cut.product_repo else []
+    )
 
     assert cut.post_release("### Changed\n\n- Note\n") == 701
     assert published_calls[-1][published_calls[-1].index("--repo") + 1] == machinery_repo
@@ -1524,6 +1530,7 @@ def test_release_prs_pass_configured_milestones_and_dry_run_reports_them(
     assert published_calls[-1][published_calls[-1].index("--milestone") + 1] == "v0.11.0 - CI and GitHub budget reliability"
     post_body = Path(published_calls[-1][published_calls[-1].index("--body-file") + 1]).read_text(encoding="utf-8")
     assert "Refs agentic-machinery/machinery#1705" in post_body
+    assert "Supersedes" not in post_body
 
     _stub_adopt_input_refresh(cut, monkeypatch)
     cut.open_adopt_pr(product)
@@ -1531,6 +1538,9 @@ def test_release_prs_pass_configured_milestones_and_dry_run_reports_them(
     assert published_calls[-1][published_calls[-1].index("--milestone") + 1] == "Machinery simplification (product side)"
     adopt_body = Path(published_calls[-1][published_calls[-1].index("--body-file") + 1]).read_text(encoding="utf-8")
     assert "Refs agentic-machinery/machinery#1705" in adopt_body
+    assert 13464 in publish_github._pr_supersedes_numbers(adopt_body, cut.product_repo)
+    reason = publish_github._pr_replacement_reason(adopt_body)
+    assert reason is not None and len(reason) >= 20
 
     # Dry-run milestone and tracking-issue verification reports resolved values and fails closed on invalid ones.
     def fake_resolve(repo: str, milestone: str, **_kwargs):
@@ -1803,6 +1813,7 @@ def test_publisher_uses_release_interpreter_not_stale_host_python(tmp_path, monk
         return original_run(argv, **kwargs)
 
     cut.run = run
+    cut.release_duplicate_conflicts = lambda *_args: []
 
     # 1. After install(), every publisher verb in cut runs accept/bin/python -I (never stale host_python).
     installed = cut.install(lock, "0.1.62")
