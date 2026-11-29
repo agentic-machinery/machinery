@@ -108,6 +108,10 @@ def test_live_probe_fanout_is_cached_and_file_removal_is_tolerated(tmp_path, mon
     research = app.state.ctx.roots.curriculum_root / "track" / "research"
     research.mkdir(parents=True)
     (research / "gone-research.md").touch()
+    (research / "healthy-research.md").touch()
+    loop = research.parent / "orchestration" / "loop"
+    loop.parent.mkdir()
+    loop.symlink_to(loop.name)
     original_stat = Path.stat
     failed_stats = []
 
@@ -128,5 +132,5 @@ def test_live_probe_fanout_is_cached_and_file_removal_is_tolerated(tmp_path, mon
     for minutes in (1, 120):
         response = client.get("/comms/live-activity", params={"minutes": minutes})
         assert response.status_code == 200
-        assert response.json()["recent_completions"] == []
+        assert [row["slug"] for row in response.json()["recent_completions"]] == ["healthy"]
     assert failed_stats == ["gone-research.md"]

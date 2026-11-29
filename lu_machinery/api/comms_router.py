@@ -85,11 +85,14 @@ _LIVE_ACTIVITY_MAX_MINUTES = 120
 _LIVE_STATE_MAX_BYTES = 1024 * 1024
 
 
-def _directory_entries(path: Path) -> Iterator[Path]:
+def _directory_entries(path: Path, *, root: bool = False) -> Iterator[Path]:
     try:
         yield from path.iterdir()
-    except (FileNotFoundError, NotADirectoryError):
+    except FileNotFoundError:
         return
+    except OSError:
+        if root:
+            raise
 
 
 def _scan_live_activity(ctx: MonitorContext, minutes: int) -> list[dict]:
@@ -100,7 +103,7 @@ def _scan_live_activity(ctx: MonitorContext, minutes: int) -> list[dict]:
     curriculum_root = ctx.roots.curriculum_root
 
     # 1. Scan all orchestration state files modified recently
-    for track_dir in _directory_entries(curriculum_root):
+    for track_dir in _directory_entries(curriculum_root, root=True):
         orch_dir = track_dir / "orchestration"
         track = track_dir.name
         for module_dir in _directory_entries(orch_dir):
@@ -113,7 +116,7 @@ def _scan_live_activity(ctx: MonitorContext, minutes: int) -> list[dict]:
             for state_file in state_files:
                 try:
                     file_stat = state_file.stat()
-                except (FileNotFoundError, NotADirectoryError):
+                except OSError:
                     continue
                 mtime = file_stat.st_mtime
                 if not stat.S_ISREG(file_stat.st_mode) or mtime < cutoff or mtime <= recent_mtime:
@@ -129,7 +132,7 @@ def _scan_live_activity(ctx: MonitorContext, minutes: int) -> list[dict]:
                 if len(raw) > _LIVE_STATE_MAX_BYTES:
                     continue
                 state = json_depth.loads(raw, max_depth=512)
-            except (ValueError, RecursionError, FileNotFoundError):
+            except (ValueError, RecursionError, OSError):
                 continue
             if not isinstance(state, dict):
                 continue
@@ -163,7 +166,7 @@ def _scan_live_activity(ctx: MonitorContext, minutes: int) -> list[dict]:
             for f in _directory_entries(module_dir):
                 try:
                     file_stat = f.stat()
-                except FileNotFoundError:
+                except OSError:
                     continue
                 if stat.S_ISREG(file_stat.st_mode) and file_stat.st_mtime > cutoff:
                     recent_files.append((f.name, int(now - file_stat.st_mtime)))
@@ -194,7 +197,7 @@ def _scan_recent_completions(ctx: MonitorContext, minutes: int = 60) -> list[dic
     completions: list[dict] = []
     curriculum_root = ctx.roots.curriculum_root
 
-    for track_dir in _directory_entries(curriculum_root):
+    for track_dir in _directory_entries(curriculum_root, root=True):
         research_dir = track_dir / "research"
         track = track_dir.name
         for rf in _directory_entries(research_dir):
@@ -202,7 +205,7 @@ def _scan_recent_completions(ctx: MonitorContext, minutes: int = 60) -> list[dic
                 continue
             try:
                 file_stat = rf.stat()
-            except FileNotFoundError:
+            except OSError:
                 continue
             mtime = file_stat.st_mtime
             if not stat.S_ISREG(file_stat.st_mode) or mtime < cutoff:

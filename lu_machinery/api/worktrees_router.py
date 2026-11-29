@@ -51,12 +51,13 @@ def _worktree_git_env() -> dict[str, str]:
     return sanitized_git_env()
 
 
-def _run(cmd: list[str], cwd: Path, timeout_s: float = _GIT_TIMEOUT_S) -> tuple[int, str]:
+def _run(args: list[str], cwd: Path, timeout_s: float = _GIT_TIMEOUT_S) -> tuple[int, str]:
     """Run a read-only Git probe with a bounded deadline and stdout."""
     deadline = time.monotonic() + timeout_s
     try:
-        with subprocess.Popen(
-            cmd,
+        # Callers supply fixed, read-only Git arguments. The checkout only selects cwd.
+        with subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            ["git", "--no-optional-locks", *args],
             cwd=cwd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -142,7 +143,7 @@ def _wt_status(path: Path) -> dict[str, Any]:
     if not path.is_dir():
         return {"error": "worktree path missing on disk"}
 
-    code, stdout = _run(["git", "--no-optional-locks", "status", "--porcelain=v1"], cwd=path)
+    code, stdout = _run(["status", "--porcelain=v1"], cwd=path)
     if code != 0:
         out["status_error"] = "git status failed"
     else:
@@ -155,7 +156,7 @@ def _wt_status(path: Path) -> dict[str, Any]:
         out["change_types"] = sorted(types)
 
     code, stdout = _run(
-        ["git", "--no-optional-locks", "log", "-1", "--format=%h %cI %s"],
+        ["log", "-1", "--format=%h %cI %s"],
         cwd=path,
     )
     if code == 0 and stdout.strip():
@@ -205,7 +206,7 @@ async def list_worktrees(ctx: MonitorContext = Depends(get_ctx)):
 
     def _compute() -> dict:
         code, stdout = _run(
-            ["git", "--no-optional-locks", "worktree", "list", "--porcelain"],
+            ["worktree", "list", "--porcelain"],
             cwd=live_repo_root,
         )
         if code != 0:

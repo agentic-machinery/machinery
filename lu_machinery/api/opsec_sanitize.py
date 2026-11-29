@@ -12,6 +12,7 @@ re-emit an absolute path that the scanner already knows how to name.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
@@ -104,14 +105,23 @@ async def _read_response_body(response: Response) -> bytes | None:
     return bytes(body)
 
 
-def _sanitize_body(raw: bytes, *, json_content: bool) -> bytes:
+def _sanitize_body(raw: bytes, *, json_content: bool, file_bytes: bool) -> bytes:
     if json_content:
-        payload = json_depth.loads(raw, max_depth=512)
-        sanitized = sanitize_document(payload)
-        return raw if sanitized is payload else bytes(JSONResponse(sanitized).body)
-    text = raw.decode("utf-8")
+        try:
+            payload = json_depth.loads(raw, max_depth=512)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            if not file_bytes:
+                raise
+        else:
+            sanitized = sanitize_document(payload)
+            return raw if sanitized is payload else bytes(JSONResponse(sanitized).body)
+
+    # A file range can start inside a multibyte character. Keep those bytes so
+    # safe ranges preserve the original offsets.
+    errors = "surrogateescape" if file_bytes else "strict"
+    text = raw.decode("utf-8", errors=errors)
     safe_text = sanitize_text(text)
-    return raw if safe_text == text else safe_text.encode("utf-8")
+    return raw if safe_text == text else safe_text.encode("utf-8", errors=errors)
 
 
 async def opsec_path_sanitizer_middleware(
@@ -122,12 +132,14 @@ async def opsec_path_sanitizer_middleware(
     response = await call_next(request)
     content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
     json_content = content_type == "application/json" or content_type.endswith("+json")
-    api_text = request.url.path.startswith("/api/") and content_type.startswith("text/")
+    api = request.url.path.startswith("/api/")
+    api_text = api and content_type.startswith("text/")
     if not (json_content or api_text) or request.method == "HEAD" or response.status_code in (204, 304):
         return response
 
     encoding = response.headers.get("content-encoding", "identity").lower()
-    if encoding != "identity" or response.status_code == 206:
+    partial = response.status_code == 206
+    if encoding != "identity" or (api and partial):
         return JSONResponse({"detail": "unsupported representation for response sanitization"}, status_code=502)
     raw = await _read_response_body(response)
     if raw is None:
@@ -135,9 +147,14 @@ async def opsec_path_sanitizer_middleware(
     body = raw
     if raw:
         try:
-            body = await run_in_threadpool(_sanitize_body, raw, json_content=json_content)
+            body = await run_in_threadpool(
+                _sanitize_body, raw, json_content=json_content and not partial, file_bytes=not api
+            )
         except (ValueError, RecursionError):
             return JSONResponse({"detail": "invalid response for sanitization"}, status_code=502)
+
+    if partial and body is not raw:
+        return JSONResponse({"detail": "response range requires sanitization"}, status_code=502)
 
     rebuilt = Response(body, status_code=response.status_code, background=response.background)
     if body is raw:
