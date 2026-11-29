@@ -8,6 +8,7 @@ import contextlib
 import http.client
 import math
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -449,8 +450,12 @@ def claim_turn(stream: str, task_id: str, run_nonce: str, *, agent: str, ttl_s: 
         )
     except RemoteClaimConflictError as exc:
         if exc.detail.startswith(f"{TURN_CONFLICT_PREFIX}:"):
+            detail = exc.detail[len(TURN_CONFLICT_PREFIX) + 1:].strip()
+            match = _LEASE_DIGEST_RE.search(detail)
+            note = _held_turn_lease_note(stream, lease_digest=match.group(1)) if match else None
+            suffix = f"; {note}" if note else ""
             raise _lease_refused(f"orchestrator_stream_leased: {stream} has an active lease that no turn supersedes "
-                                 f"({exc.detail[len(TURN_CONFLICT_PREFIX) + 1:].strip():.300})") from None
+                                 f"({detail:.300}){suffix}") from None
         raise _lease_refused(f"orchestrator_lease_unknown: Monitor refused the claim without naming a turn conflict "
                              f"({exc.detail:.160}); nothing started") from None
     except Exception as exc:  # the lease authority's boundary: any failure is unknown, never "no lease"
@@ -646,9 +651,93 @@ def turn_lease_probe(stream):
     if state == "released":
         return None
     holder = lease["holder"]
+    from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
+
+    note = (_held_turn_lease_note(stream, lease_digest=lease["lease_digest"], task_id=holder.get("task_id"))
+            if holder.get("harness") == TURN_HOLDER_HARNESS else None)
+    suffix = f"; {note}" if note else ""
     return (f"orchestrator_stream_leased: {stream} has an active lease, which no turn supersedes "
             f"(holder {holder.get('agent')!s:.64}/{holder.get('harness')!s:.64}, {state}, "
-            f"expires {lease['expires_at']!s:.40})")
+            f"expires {lease['expires_at']!s:.40}){suffix}")
+
+
+_LEASE_DIGEST_RE = re.compile(r"\blease_digest=([0-9a-f]{64})\b")
+
+
+def _single_line(text: object, limit: int = 160) -> str | None:
+    if not isinstance(text, str):
+        return None
+    cleaned = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())
+    if not cleaned:
+        return None
+    return cleaned if len(cleaned) <= limit else cleaned[: limit - 3] + "..."
+
+
+def _record_matches_turn_lease(record: object, stream: str, digest: str) -> bool:
+    from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
+    from lu_machinery.session_supervisor.remote import envelope_digest
+
+    if not isinstance(record, dict):
+        return False
+    try:
+        if orchestrator_stream(record) != stream:
+            return False
+        envelope = record.get(TURN_LEASE_KEY)
+        lease = envelope.get("lease") if isinstance(envelope, dict) else None
+        return isinstance(lease, dict) and envelope_digest(lease) == digest
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _held_turn_lease_reason(record: dict) -> str | None:
+    if reason := _single_line(record.get("turn_lease_disposition_reason"), limit=160):
+        return reason
+    parts: list[str] = []
+    for label, key in (("live", "orphaned_child_tasks"), ("unknown", "unknown_child_tasks"),
+                       ("unreadable", "unreadable_child_records")):
+        raw = record.get(key)
+        if isinstance(raw, list):
+            names = [item for item in raw if isinstance(item, str) and item]
+            if names:
+                parts.append(f"{label}={', '.join(names)}")
+    if parts:
+        return _single_line(f"children_unsettled: {'; '.join(parts)}", limit=160)
+    return None
+
+
+def _held_turn_lease_note(stream: str, *, lease_digest: str | None = None, task_id: str | None = None) -> str | None:
+    """Best-effort explanation from the matching local turn record for an active ``dispatch-turn`` lease.
+
+    Matches only by exact ``lease_digest`` on ``stream`` so an unrelated or overwritten task record is never
+    attributed to the current lease. Never raises and never alters a refusal decision.
+    """
+    if not (isinstance(lease_digest, str) and len(lease_digest) == 64
+            and all(ch in "0123456789abcdef" for ch in lease_digest)):
+        return None
+    try:
+        matched: dict | None = None
+        if isinstance(task_id, str) and task_id:
+            candidate = store.read(task_id, missing_ok=True)
+            if _record_matches_turn_lease(candidate, stream, lease_digest):
+                matched = candidate
+        if matched is None:
+            for candidate in store.list_tasks():
+                if _record_matches_turn_lease(candidate, stream, lease_digest):
+                    matched = candidate
+                    break
+        if matched is None:
+            return None
+        tid = _single_line(matched.get("task_id"), limit=64)
+        status = _single_line(matched.get("status"), limit=32)
+        if not tid or not status:
+            return None
+        if status in store.ACTIVE:
+            return f"holder_task={tid} status={status}"
+        if held := _held_turn_lease_reason(matched):
+            return f"holder_task={tid} status={status} held_reason={held}"
+        return f"holder_task={tid} status={status}"
+    except Exception:
+        return None
 
 
 # The schema and states Monitor's /api/epics/v1 projection names (epics_router.SCHEMA, _lease_payload; SessionState).
@@ -793,7 +882,10 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
             # A known pre-launch abort: this dispatch never started a supervisor and no record of the run can
             # start one. The hold's cleanup is independent: whatever it finds or raises, this still runs.
             if (turn_lease is not None
-                    and ((not launch_started and unclaimed)
+                    and ((not launch_started
+                          and (unclaimed or _launch_failed_unstarted(
+                              task_id, run_nonce, orchestrator["stream"], turn_lease,
+                              reasons=_UNSTARTED_SETUP_REASONS)))
                          or (refused_unstarted
                              and _launch_failed_unstarted(task_id, run_nonce, orchestrator["stream"], turn_lease)))
                     and (reason := release_turn(turn_lease, stream=orchestrator["stream"], task_id=task_id,
@@ -801,28 +893,37 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                 print(f"dispatcher: {orchestrator['stream']} stays leased: {reason}", file=sys.stderr)
 
 
-# The failure codes worker._record_failed_launch writes for a placement refusal (admission.spawn_supervisor).
+# The failure codes worker._record_failed_launch writes for a placement refusal (admission.spawn_supervisor)
+# or a pre-spawn setup failure before admission.spawn_supervisor is entered.
 _UNSTARTED_LAUNCH_REASONS = frozenset({"dispatch_fallback_refused", "dispatch_isolation_failed"})
+_UNSTARTED_SETUP_REASONS = frozenset({"spawn_setup_failed"})
 
 
-def _launch_failed_unstarted(task_id, run_nonce, stream, envelope) -> bool:
+def _launch_failed_unstarted(
+    task_id, run_nonce, stream, envelope, *, reasons=_UNSTARTED_LAUNCH_REASONS,
+) -> bool:
     """True when this run's record reads back as its own launch that failed before any process started (C-6991).
 
-    That record is this task's and run's, a turn on ``stream``, terminal ``failed``, names no pid, holds exactly
-    the claimed lease (same JSON types) and a placement refusal's failure code, so no supervisor runs for it or can
-    start from it. Anything else, a malformed or unreadable record included, is False and never raises.
+    That record is this task's and run's, a turn on ``stream``, terminal ``failed``, names no pid or launch
+    identity, holds exactly the claimed lease (same JSON types) and a failure code in ``reasons`` with its
+    matching ``never_started_reason``, so no supervisor runs for it or can start from it. Anything else, a
+    malformed or unreadable record included, is False and never raises.
     """
-    from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
+    from lu_machinery.dispatcher.types import StartRefusal
+    from lu_machinery.orchestration.dispatch_admission import NEVER_STARTED_LAUNCH_FIELDS, orchestrator_stream
 
+    expected_refusal = str(StartRefusal.SETUP if reasons == _UNSTARTED_SETUP_REASONS else StartRefusal.PLACEMENT)
     try:
         with task_state_lock(store.record_path(task_id)):
             current = store.read(task_id, missing_ok=True)
         return bool(isinstance(current, dict) and same_typed(current.get("task_id"), task_id)
                     and same_typed(current.get("run_nonce"), run_nonce) and same_typed(current.get("status"), "failed")
-                    and "pid" in current and current["pid"] is None and orchestrator_stream(current) == stream
+                    and "pid" in current and all(current.get(field) is None for field in NEVER_STARTED_LAUNCH_FIELDS)
+                    and orchestrator_stream(current) == stream
                     and same_typed(current.get(TURN_LEASE_KEY), envelope)
                     and isinstance(reason := current.get("returncode_reason"), str)
-                    and reason in _UNSTARTED_LAUNCH_REASONS)
+                    and reason in reasons
+                    and same_typed(current.get("never_started_reason"), expected_refusal))
     except Exception:  # the proof's boundary: anything unreadable or unexpected is not proof
         return False
 
