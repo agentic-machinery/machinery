@@ -1867,6 +1867,111 @@ def test_agy_claude_group_survives_when_gemini_group_is_absent(monkeypatch):
     assert _agy_window(projected, "gemini_models", "5h") is None
 
 
+def test_agy_claude_missing_group_and_epoch_reset_are_unknown_not_epoch_placeholder(monkeypatch):
+    """Defect class: a missing AGY Claude group is reported as 0% used with an epoch reset
+    instead of unknown, or an unset Unix-epoch reset (1970-01-01T00:00:00Z / <= 0) is
+    published as a past reset instant instead of None."""
+    # Case 1: missing Claude/GPT group emits explicit unknown (None), never 0% or epoch.
+    gemini_only = _agy_usage_payload(
+        {
+            "name": "Gemini Models",
+            "buckets": [
+                {"window": "5h", "remaining_fraction": 0.85, "reset_time": "2026-11-29T21:06:08Z"},
+                {"window": "weekly", "remaining_fraction": 0.48, "reset_time": "2026-12-03T07:02:25Z"},
+            ],
+        }
+    )
+    record_missing = _probe_agy_stdout(monkeypatch, json.dumps(gemini_only))
+    assert record_missing["status"] == "healthy"
+    assert record_missing["weekly_remaining_pct"] == pytest.approx(48.0)
+    for key in ("five_hour", "weekly"):
+        win = record_missing["claude_gpt_windows"][key]
+        assert win["used_pct"] is None
+        assert win["remaining_pct"] is None
+        assert win["resets_at"] is None
+
+    # Case 2: real untouched Claude/GPT pool (remaining_fraction=1, protobuf zero reset_time)
+    # keeps its measured 0% used / 100% remaining and drops the Unix-epoch sentinel to None.
+    untouched = _agy_usage_payload(
+        {
+            "name": "Gemini Models",
+            "buckets": [
+                {"window": "5h", "remaining_fraction": 0.85, "reset_time": "2026-11-29T21:06:08Z"},
+                {"window": "weekly", "remaining_fraction": 0.48, "reset_time": "2026-12-03T07:02:25Z"},
+            ],
+        },
+        {
+            "name": "Claude and GPT models",
+            "buckets": [
+                {"window": "weekly", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+                {"window": "5h", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+            ],
+        },
+    )
+    record_untouched = _probe_agy_stdout(monkeypatch, json.dumps(untouched))
+    for key in ("five_hour", "weekly"):
+        win = record_untouched["claude_gpt_windows"][key]
+        assert win["used_pct"] == 0.0
+        assert win["remaining_pct"] == 100.0
+        assert win["resets_at"] is None
+    assert record_untouched["windows"]["primary"]["resets_at"] == "2026-11-29T21:06:08Z"
+    assert record_untouched["windows"]["secondary"]["resets_at"] == "2026-12-03T07:02:25Z"
+    projected = subscription_usage_mod.project_agy_for_status(subscription_usage_mod.get_agy_quota_observation())
+    assert _agy_window(projected, "claude_gpt", "weekly")["resets_at"] is None
+    assert _agy_window(projected, "claude_gpt", "5h")["resets_at"] is None
+    assert _agy_window(projected, "gemini_models", "weekly")["resets_at"] == "2026-12-03T07:02:25Z"
+
+    # Case 3: active Claude/GPT pool preserves real percentages and resets; credit group skipped.
+    active = _agy_usage_payload(
+        {
+            "name": "Gemini Credits",
+            "buckets": [{"window": "weekly", "remaining_fraction": 0.0, "reset_time": "1970-01-01T00:00:00Z"}],
+        },
+        {
+            "name": "Gemini Models",
+            "buckets": [{"window": "weekly", "remaining_fraction": 0.48, "reset_time": "2026-12-03T07:02:25Z"}],
+        },
+        {
+            "name": "Claude Credits",
+            "buckets": [{"window": "weekly", "remaining_fraction": 0.0, "reset_time": "1970-01-01T00:00:00Z"}],
+        },
+        {
+            "name": "Claude and GPT models",
+            "buckets": [
+                {"window": "5h", "remaining_fraction": 0.75, "reset_time": "2026-11-29T23:00:00Z"},
+                {"window": "weekly", "remaining_fraction": 0.9, "reset_time": "2026-12-06T00:00:00Z"},
+            ],
+        },
+    )
+    record_active = _probe_agy_stdout(monkeypatch, json.dumps(active))
+    assert record_active["weekly_remaining_pct"] == pytest.approx(48.0)
+    assert record_active["claude_gpt_windows"]["five_hour"]["used_pct"] == pytest.approx(25.0)
+    assert record_active["claude_gpt_windows"]["five_hour"]["resets_at"] == "2026-11-29T23:00:00Z"
+    assert record_active["claude_gpt_windows"]["weekly"]["used_pct"] == pytest.approx(10.0)
+    assert record_active["claude_gpt_windows"]["weekly"]["resets_at"] == "2026-12-06T00:00:00Z"
+
+    # Case 4: raw _normalize_provider_data and pace delta also treat epoch <= 0 as unset.
+    raw_norm = subscription_usage_mod._normalize_provider_data(
+        "gemini",
+        {
+            "provider": "gemini",
+            "usage": {
+                "primary": {"windowMinutes": 300, "usedPercent": 0.0, "resetsAt": "1970-01-01T00:00:00Z"},
+                "secondary": {"windowMinutes": 10080, "usedPercent": 0.0, "resetsAt": 0},
+                "claude_gpt_windows": {
+                    "five_hour": {"windowMinutes": 300, "usedPercent": 0.0, "resetsAt": "1970-01-01T00:00:00Z"},
+                    "weekly": {"windowMinutes": 10080, "usedPercent": 0.0, "resetsAt": 0},
+                },
+            },
+        },
+    )
+    assert raw_norm["weekly_resets_at"] is None
+    assert raw_norm["windows"]["primary"]["resets_at"] is None
+    assert raw_norm["claude_gpt_windows"]["five_hour"]["resets_at"] is None
+    assert raw_norm["claude_gpt_windows"]["weekly"]["resets_at"] is None
+    assert subscription_usage_mod.compute_weekly_pace_delta_pct(0.0, "1970-01-01T00:00:00Z") is None
+
+
 def test_agy_duplicate_group_keys_stay_distinct(monkeypatch):
     payload = _agy_usage_payload(
         {
@@ -1993,6 +2098,10 @@ def test_public_quota_errors_are_fixed_and_bounded(kind, code, expected):
         (True, None),
         (float("inf"), None),
         (10**400, None),
+        ("1970-01-01T00:00:00Z", None),
+        ("1969-12-31T23:59:59Z", None),
+        (0, None),
+        (-1, None),
         ("2026-10-20T02:00:00+02:00", "2026-10-20T00:00:00Z"),
         (1792454400000, "2026-10-20T00:00:00Z"),
     ],

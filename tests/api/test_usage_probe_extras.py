@@ -312,7 +312,7 @@ def test_recorded_codex_near_cap_reaches_note_without_relaxing(monkeypatch, tmp_
     assert row["credit"]["state"] == "credits_unverified"
 
 
-@pytest.mark.parametrize("raw", [SENTINEL, IDENTIFIER, None])
+@pytest.mark.parametrize("raw", [SENTINEL, IDENTIFIER, None, "1970-01-01T00:00:00Z", 0])
 def test_window_helper_drops_invalid_reset_text(raw):
     assert probes._window_from_used_pct(0, window_minutes=300, resets_at=raw) == {
         "usedPercent": 0,

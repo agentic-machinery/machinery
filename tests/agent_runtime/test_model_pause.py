@@ -576,9 +576,14 @@ def test_reading_with_a_past_resets_at_is_not_used_as_headroom(monkeypatch) -> N
         row["weekly"]["resets_at"] = resets_at
         assert read("claude", _accounts_payload(row), account("b")) == expected
 
-    # AGY Claude windows: either window past its reset
+    # AGY Claude windows: unset Unix-epoch sentinels (<= 1970-01-01T00:00:00Z) mean
+    # no reset was reported, not a passed window; real past resets still fail closed.
     fresh = _agy_window_payload(10.0)
     windows = fresh["agents"]["gemini"]["claude_gpt_windows"]
+    for sentinel in ("1970-01-01T00:00:00Z", "1969-12-31T23:59:59Z", 0, -1):
+        for key in ("five_hour", "weekly"):
+            windows[key]["resets_at"] = sentinel
+        assert read(mp.AGY_CLAUDE_WINDOW_LANE, fresh) == 10.0
     for key in ("five_hour", "weekly"):
         windows[key]["resets_at"] = after
     assert read(mp.AGY_CLAUDE_WINDOW_LANE, fresh) == 10.0

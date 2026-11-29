@@ -708,7 +708,7 @@ def _window_from_used_pct(used_pct: float, *, window_minutes: int, resets_at: st
     return {
         "windowMinutes": window_minutes,
         "usedPercent": used_pct,
-        "resetsAt": resets_at if _parse_resets_at_any(resets_at) is not None else None,
+        "resetsAt": _reported_resets_at(resets_at),
     }
 
 
@@ -795,7 +795,7 @@ def _agy_usage_buckets_by_window(group: dict[str, Any]) -> dict[str, dict[str, A
             continue
         window = str(bucket.get("window") or "").strip().lower()
         if window:
-            out[window] = bucket
+            out.setdefault(window, bucket)
     return out
 
 
@@ -1131,7 +1131,12 @@ def _probe_antigravity_native(*, timeout_s: float) -> dict[str, Any]:
     groups = data.get("groups") if isinstance(data.get("groups"), list) else []
     gemini_group: dict[str, Any] | None = None
     for group in groups:
-        if isinstance(group, dict) and "gemini" in str(group.get("name") or "").lower():
+        if not isinstance(group, dict):
+            continue
+        name = str(group.get("name") or "").lower()
+        if "credit" in name:
+            continue
+        if "gemini" in name:
             gemini_group = group
             break
     if gemini_group is None:
@@ -1148,7 +1153,7 @@ def _probe_antigravity_native(*, timeout_s: float) -> dict[str, Any]:
         if not isinstance(group, dict):
             continue
         name = str(group.get("name") or "").lower()
-        if "claude" not in name and "gpt" not in name:
+        if "credit" in name or ("claude" not in name and "gpt" not in name):
             continue
         buckets = _agy_usage_buckets_by_window(group)
         for key, aliases, minutes in (
@@ -1397,31 +1402,49 @@ def fetch_codexbar_usage(provider: str, *, timeout_s: float | None = None) -> di
     return fetch_provider_usage(provider, timeout_s=timeout_s)
 
 
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
 def _parse_resets_at_any(resets_at: str | int | float | None) -> datetime | None:
     """Parse ISO-8601 strings and epoch seconds/milliseconds.
 
     Codex has been observed to emit raw epoch ints for ``resetsAt`` instead of
     the usual ISO-8601 string; accept both so pace math never silently drops
-    that lane.
+    that lane. Timestamps at or before the Unix epoch (such as protobuf zero
+    ``1970-01-01T00:00:00Z`` or ``0``) mean no reset was reported and return
+    ``None``.
     """
     if resets_at is None or isinstance(resets_at, bool):
         return None
+    parsed: datetime | None = None
     if isinstance(resets_at, (int, float)):
-        ts = float(resets_at)
+        try:
+            ts = float(resets_at)
+        except OverflowError:
+            return None
+        if not math.isfinite(ts) or ts <= 0:
+            return None
         if ts > 1e12:  # milliseconds
             ts /= 1000.0
         try:
-            return datetime.fromtimestamp(ts, tz=UTC)
+            parsed = datetime.fromtimestamp(ts, tz=UTC)
         except (OverflowError, OSError, ValueError):
             return None
-    if isinstance(resets_at, str):
+    elif isinstance(resets_at, str):
         try:
-            dt_str = resets_at.replace("Z", "+00:00")
+            dt_str = resets_at.strip().replace("Z", "+00:00")
             resets_at_dt = datetime.fromisoformat(dt_str)
-        except (TypeError, ValueError):
+            parsed = resets_at_dt.replace(tzinfo=UTC) if resets_at_dt.tzinfo is None else resets_at_dt.astimezone(UTC)
+        except (OverflowError, TypeError, ValueError):
             return None
-        return resets_at_dt.replace(tzinfo=UTC) if resets_at_dt.tzinfo is None else resets_at_dt.astimezone(UTC)
-    return None
+    if parsed is None or parsed <= _UNIX_EPOCH:
+        return None
+    return parsed
+
+
+def _reported_resets_at(value: Any) -> Any:
+    """Return ``value`` only when it parses as a real post-epoch reset instant, else ``None``."""
+    return value if _parse_resets_at_any(value) is not None else None
 
 
 def compute_usage_pace(
@@ -1834,11 +1857,11 @@ def _normalize_provider_data(provider: str, data: dict[str, Any]) -> dict[str, A
         auto_used = _used_pct(auto_win) if auto_win else _used_pct(named_secondary)
         api_used = _used_pct(api_win) if api_win else _used_pct(named_tertiary)
         resets_at = None
-        if auto_win and auto_win.get("resetsAt"):
+        if auto_win and _reported_resets_at(auto_win.get("resetsAt")):
             resets_at = auto_win.get("resetsAt")
-        elif api_win and api_win.get("resetsAt"):
+        elif api_win and _reported_resets_at(api_win.get("resetsAt")):
             resets_at = api_win.get("resetsAt")
-        elif named_primary and named_primary.get("resetsAt"):
+        elif named_primary and _reported_resets_at(named_primary.get("resetsAt")):
             resets_at = named_primary.get("resetsAt")
         cursor_provider_windows = {
             "auto": {
@@ -1890,13 +1913,13 @@ def _normalize_provider_data(provider: str, data: dict[str, Any]) -> dict[str, A
 
     weekly_resets_at = None
     if weekly_win:
-        weekly_resets_at = weekly_win.get("resetsAt")
+        weekly_resets_at = _reported_resets_at(weekly_win.get("resetsAt"))
     if not weekly_resets_at and primary_win:
-        weekly_resets_at = primary_win.get("resetsAt")
+        weekly_resets_at = _reported_resets_at(primary_win.get("resetsAt"))
     if not weekly_resets_at and named_secondary:
-        weekly_resets_at = named_secondary.get("resetsAt")
+        weekly_resets_at = _reported_resets_at(named_secondary.get("resetsAt"))
     if not weekly_resets_at and named_primary:
-        weekly_resets_at = named_primary.get("resetsAt")
+        weekly_resets_at = _reported_resets_at(named_primary.get("resetsAt"))
     if lane == "cursor" and cursor_provider_windows:
         auto_resets = cursor_provider_windows["auto"].get("resets_at")
         if auto_resets:
@@ -1997,7 +2020,7 @@ def _normalize_provider_data(provider: str, data: dict[str, Any]) -> dict[str, A
         block = {
             "used_pct": used,
             "remaining_pct": _remaining_pct(used),
-            "resets_at": (win or {}).get("resetsAt") if isinstance(win, dict) else None,
+            "resets_at": _reported_resets_at(win.get("resetsAt")) if isinstance(win, dict) else None,
             "window_minutes": (win or {}).get("windowMinutes") if isinstance(win, dict) else None,
             "reset_description": (win or {}).get("resetDescription") if isinstance(win, dict) else None,
         }

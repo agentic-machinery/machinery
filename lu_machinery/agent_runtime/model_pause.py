@@ -421,27 +421,42 @@ def _agy_claude_windows_used_pct(
     return max(readings)
 
 
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
 def _reset_instant(value: object) -> datetime | None:
     """A window ``resets_at`` as an instant, or None.
 
     Accepts what the Monitor producers emit (``subscription_usage._parse_resets_at_any``):
     an ISO-8601 string (no offset means UTC) or epoch seconds or milliseconds.
+    Timestamps at or before the Unix epoch (e.g. protobuf zero ``1970-01-01T00:00:00Z``
+    or ``0``) mean no reset was reported and return ``None``.
     """
     if isinstance(value, bool):
         return None
+    parsed: datetime | None = None
     if isinstance(value, int | float):
         try:
-            seconds = float(value) / 1000.0 if value > 1e12 else float(value)
-            return datetime.fromtimestamp(seconds, UTC)
+            seconds = float(value)
+        except OverflowError:
+            return None
+        if not math.isfinite(seconds) or seconds <= 0:
+            return None
+        if seconds > 1e12:
+            seconds /= 1000.0
+        try:
+            parsed = datetime.fromtimestamp(seconds, UTC)
         except (OverflowError, OSError, ValueError):
             return None
-    if isinstance(value, str):
+    elif isinstance(value, str):
         try:
-            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-        except ValueError:
+            raw = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            parsed = raw.replace(tzinfo=UTC) if raw.tzinfo is None else raw.astimezone(UTC)
+        except (OverflowError, ValueError):
             return None
-        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
-    return None
+    if parsed is None or parsed <= _UNIX_EPOCH:
+        return None
+    return parsed
 
 
 def _window_reset_passed(block: object, now: datetime) -> bool:
