@@ -375,15 +375,19 @@ class GitHub:
     def check_annotations(self, check_run_id: int) -> list[dict[str, Any]]:
         """Every annotation of one check run, through the publisher's projection (one JSON array per page)."""
         text = self.call(Request("read-check-annotations", repo=self.repository, number=check_run_id))
-        decoder, rows, at = json.JSONDecoder(), [], 0
+        rows: list[dict[str, Any]] = []
+        at = pages = 0
         try:
             while (at := len(text) - len(text[at:].lstrip())) < len(text):
-                page, at = decoder.raw_decode(text, at)
+                page, at = json_depth.raw_decode(text, at, max_depth=3)
                 if not isinstance(page, list) or not all(isinstance(row, dict) for row in page):
                     raise KeeperError("check annotation page incomplete")
                 rows.extend(page)
+                pages += 1
         except (ValueError, RecursionError) as exc:
             raise KeeperError("invalid check annotation JSON") from exc
+        if not pages:
+            raise KeeperError("check annotation read returned no page")  # even no annotations is one page, []
         return rows
 
     def current(self, number: int) -> dict[str, Any]:
