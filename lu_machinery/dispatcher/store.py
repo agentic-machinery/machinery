@@ -164,7 +164,7 @@ def new_record(
     spec, repository: dict, branch: str, sha: str, metadata: dict, *,
     binding: ReviewAttempt | None = None, admission_hold: dict | None = None,
 ) -> dict:
-    record = dict(pid=None, process_start=None, finished_at=None, duration_s=None, returncode=None)
+    record: dict[str, Any] = dict(pid=None, process_start=None, finished_at=None, duration_s=None, returncode=None)
     record.update(result_sha256=None, usage=None, head_sha=None, remote_head_sha=None, commits_ahead=None)
     record.update(worktree_dirty_on_exit=None, error=None, never_started_reason=None)
     record["owned_paths"] = list(metadata.get("owned_path") or [])
@@ -226,7 +226,18 @@ def new_record(
         for name in ("run_nonce", "started_at", "admission", "admission_hold"):
             if name in admission_hold:
                 record[name] = admission_hold[name]
+        record["admitted_at"] = hold_admitted_at(admission_hold)
     return record
+
+
+_ADMISSION_HOLD = "admission_hold"  # dispatch_admission.ADMISSION_HOLD_KEY; that module imports this one
+
+
+def hold_admitted_at(hold: dict) -> str | None:
+    """When the hold's slot was admitted (its owner's ``admitted_at``): the end of the task's admission wait."""
+    owner = hold.get(_ADMISSION_HOLD)
+    value = owner.get("admitted_at") if isinstance(owner, dict) else None
+    return value if isinstance(value, str) else None
 
 
 def capture_task_start_remote_refs(record: dict) -> None:
@@ -392,9 +403,12 @@ def _write(path: Path, record: dict, exclusive: bool = False, *, grant: dict | N
 
 
 def _write_atomic(path: Path, record: dict, exclusive: bool) -> None:
-    # A PID transfers the slot to the supervisor. Every terminal path releases it.
+    # A PID transfers the slot to the supervisor. Every terminal path releases it. The hold's admit time outlives
+    # it as the record's admitted_at, whichever writer releases it (a healed orphan hold settles itself).
     if record.get("pid") is not None or record.get("status") not in ACTIVE:
-        record.pop("admission_hold", None)
+        if record.get("admitted_at") is None and (admitted := hold_admitted_at(record)) is not None:
+            record["admitted_at"] = admitted
+        record.pop(_ADMISSION_HOLD, None)
     try:
         text = record_json(record) + "\n"
     except NonFiniteRecordValue as exc:
@@ -501,7 +515,7 @@ def record_admission_refusal(
     """
     when = now()
     refusal_id = uuid.uuid4().hex
-    record = {name: metadata.get(name) for name in (
+    record: dict[str, Any] = {name: metadata.get(name) for name in (
         "model", "effort", "mode", "repo", "pr", "pinned_head", "research_task_family", "data_class",
     )}
     record.update(
@@ -527,6 +541,8 @@ def record_admission_refusal(
                     and current.get("status") == "spawning" and "prompt_file" not in current):
                 return  # A caller cannot settle another run or a hold already handed to a supervisor.
             record["started_at"] = hold["started_at"]
+            # Admitted, then refused during setup: a refusal under a new id keeps the hold's admission wait.
+            record.update(requested_at=hold.get("requested_at"), admitted_at=hold_admitted_at(hold))
             elapsed = datetime.fromisoformat(when) - datetime.fromisoformat(hold["started_at"])
             record["duration_s"] = max(0, elapsed.total_seconds())
             if _worktree_may_exist(current.get("worktree_path")):

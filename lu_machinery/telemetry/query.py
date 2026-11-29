@@ -244,7 +244,23 @@ def _outcome(event: Mapping[str, Any]) -> str:
 
 _ENTRY_FIELDS = ("status", "never_started_reason", "agent", "model", "repo", "pr", "pinned_head", "reviewed_sha",
                  "review_round", "verdict", "pr_head_sha", "tested_sha", "run_id", "run_attempt", "ci_binding",
-                 "conclusion", "failed_jobs", "attribution", "blamed_pr", "receipt_state", "trace_id", "span_id")
+                 "conclusion", "failed_jobs", "attribution", "blamed_pr", "receipt_state", "trace_id", "span_id",
+                 *emit.STAGE_TIMES)
+# A run's stages: each lasts from one stage time to the next (emit.STAGE_TIMES order).
+RUN_STAGES = ("admission", "setup", "execution", "closeout")
+
+
+def _run_stages(event: Mapping[str, Any]) -> tuple[dict[str, float | None], str | None]:
+    """Seconds per run stage, and the slowest one. A stage with either end missing, or ending before it starts (a
+    clock step), is null: unknown, never zero. The slowest stage is named only when every stage is known."""
+    times = [_parse_ts(value) if isinstance(value := event.get(name), str) else None for name in emit.STAGE_TIMES]
+    seconds: dict[str, float | None] = {}
+    for stage, start, end in zip(RUN_STAGES, times[:-1], times[1:], strict=True):
+        span = None if start is None or end is None else (end - start).total_seconds()
+        seconds[stage] = None if span is None or span < 0 else round(span, 3)
+    known = {stage: value for stage, value in seconds.items() if value is not None}
+    slowest = max(known, key=lambda stage: known[stage]) if len(known) == len(RUN_STAGES) else None
+    return seconds, slowest
 
 
 def _entry(event: Mapping[str, Any]) -> dict[str, Any]:
@@ -254,6 +270,8 @@ def _entry(event: Mapping[str, Any]) -> dict[str, Any]:
         entry["task_id"] = event["task_id"]
         entry["run_nonce"] = event["run_nonce"]
     entry.update({name: event[name] for name in _ENTRY_FIELDS if event.get(name) is not None})
+    if event["event_type"] == emit.SETTLEMENT_EVENT:
+        entry["run_stages_s"], entry["slowest_run_stage"] = _run_stages(event)
     return entry
 
 

@@ -233,7 +233,7 @@ def _field_ok(name: str, value: object) -> bool:
         return value == EVENT_SCHEMA_V2
     if name == "event_type":
         return value in EVENT_TYPES
-    if name == "ts":
+    if name == "ts" or (name in STAGE_TIMES and value is not None):
         return isinstance(value, str) and bool(_UTC_TS.match(value)) and _parses(value)
     if name == "visibility":
         return value in SCOPES
@@ -322,8 +322,10 @@ _RECEIPT_KEYS = frozenset({"pr", "head_sha"})
 _SPAN_LINK_KEYS = frozenset({"trace_id", "span_id", "pr", "head_sha"})
 
 _COMMON_REQUIRED = ("schema", "event_type", "ts", "visibility")
+# The run's stage times, in order: dispatch requested, slot admitted, provider running, provider exited, settled.
+STAGE_TIMES = ("requested_at", "admitted_at", "running_at", "provider_exited_at", "finished_at")
 _SETTLEMENT_OPTIONAL = ("never_started_reason", "agent", "model", "effort", "mode", "repo", "duration_s", "pr",
-                        "pinned_head", "trace_id", "span_id", "invalid_fields")
+                        "pinned_head", "trace_id", "span_id", *STAGE_TIMES, "invalid_fields")
 # Required and optional members of each event type. A required member is present and never null; an optional
 # one may be absent or null.
 _SCHEMAS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {

@@ -528,6 +528,7 @@ def _dispatch(args) -> int:
     from lu_machinery.telemetry import emit
 
     trace = emit.mint_trace()
+    requested_at = store.now()  # the admission wait runs from here to the hold's admitted_at
     record_refusal = functools.partial(admission.record_refusal, trace=trace)
     with record_refusal(args, ALIASES.get(args.agent, args.agent), StartRefusal.ELIGIBILITY):
         emit.join_inbound_trace(trace, os.environ)
@@ -656,7 +657,7 @@ def _dispatch(args) -> int:
         raise ValueError("task id already exists; choose a new task id")
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         linkage = _parent_linkage(task_id)
-        linkage.update(trace)  # the hold publishes its linkage, and the record copies it
+        linkage.update(trace, requested_at=requested_at)  # the hold publishes its linkage, and the record copies it
         # A turn's child never borrows a tree, its turn's or any other: settlement judges the turn on its own. An
         # inherited turn id counts even when the turn's record is gone or lost its orchestrator key.
         parent = os.environ.get(ownership.TASK_ID_ENV) or ""

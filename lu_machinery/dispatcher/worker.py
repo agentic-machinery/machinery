@@ -1975,6 +1975,13 @@ def _settle_left(record: dict, salvage: bool) -> None:
             store.replace(current, path)
 
 
+def _mark_running(record: dict, **fields: object) -> None:
+    """Switch the record to ``running``; ``running_at`` keeps the first switch, so a relaunch never moves it."""
+    record.update(status="running", **fields)
+    if record.get("running_at") is None:
+        record["running_at"] = store.now()
+
+
 def _end_lingering(child: subprocess.Popen, spec: TaskSpec) -> None:
     """End a provider that outlived its terminal result, keeping what its launcher still has to write.
 
@@ -2352,7 +2359,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             from lu_machinery.dispatcher import review_attempt
 
             prompt = spec.prompt_file.read_bytes()
-            record.update(status="running", runtime_input_sha256=hashlib.sha256(prompt).hexdigest())
+            _mark_running(record, runtime_input_sha256=hashlib.sha256(prompt).hexdigest())
             store.replace(record, path, require_existing=True)
             interruptible = True  # cancel unwinds the runtime, which kills the seat and tears the boundary down
             try:
@@ -2361,6 +2368,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                                              (hard_timeout, silence_timeout, initial_response_timeout))
             finally:
                 interruptible = False
+                record["provider_exited_at"] = store.now()  # the runtime has stopped the seat, however it ended
             status, error, text, sources_calls = outcome.status, outcome.error, outcome.text, outcome.sources_calls
             start_refusal = outcome.start_refusal
             record.update(outcome.identity)
@@ -2509,7 +2517,8 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                     record["log_paths"]["provider"] = (
                         str((spec.worktree / provider_log).absolute()) if provider_log is not None else None
                     )
-                record.update(status="running", provider_pgid=child.pid)
+                record.pop("provider_exited_at", None)  # absent while a provider runs: a relaunch reopens it
+                _mark_running(record, provider_pgid=child.pid)
                 store.replace(record, path, require_existing=True)
                 terminal_observer = getattr(provider, "terminal_result_observer", None)
                 source = getattr(provider, "MODEL_SOURCE", None)
@@ -2532,6 +2541,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                                        terminal_observer(stdout_path) if terminal_observer else None, watch)
             if lingered:
                 _end_lingering(child, spec)
+            record["provider_exited_at"] = store.now()
             returncode = child.returncode
             # A provider ended after its terminal result is judged by that result, not by how it was ended.
             exit_code = 0 if lingered else returncode
@@ -2730,6 +2740,8 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             if child and (child.returncode is None or status in {"cancelled", "timeout", "crashed"}):
                 terminate(grace_s=min(TERMINAL_EXIT_GRACE_S, 5) if scope_runtime_timeout else TERMINAL_EXIT_GRACE_S)
                 returncode = child.returncode
+            if child is not None and "provider_exited_at" not in record:
+                record["provider_exited_at"] = store.now()  # a launch that ended by deadline, cancel or a crash
             if not record.get("settling_at"):
                 try:
                     store.begin_settlement(record)
