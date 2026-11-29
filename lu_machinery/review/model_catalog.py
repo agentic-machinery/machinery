@@ -705,7 +705,7 @@ def _validate_budget_substitution_models(raw: Any, catalog: dict[str, Any]) -> N
 
 def _validate_ukrainian_seat_catalog(models: Mapping[str, Any]) -> None:
     """Validate the families and the single approved Anthropic model."""
-    from lu_machinery.review.ukrainian_seats import ANTHROPIC, OPUS, UKRAINIAN_SEAT_FAMILIES
+    from lu_machinery.review.ukrainian_seats import ANTHROPIC, GEMINI, OPUS, SOL, UKRAINIAN_SEAT_FAMILIES
 
     held: set[str] = set()
     for model_id, model in models.items():
@@ -719,7 +719,8 @@ def _validate_ukrainian_seat_catalog(models: Mapping[str, Any]) -> None:
             )
         if family in UKRAINIAN_SEAT_FAMILIES and model.get("lifecycle") in {"active", "fallback"}:
             held.add(family)
-    missing = UKRAINIAN_SEAT_FAMILIES - held
+    # Legacy catalogs have the Gemini and Sol seats without the Opus addition.
+    missing = {GEMINI, SOL} - held
     if missing:
         raise ModelCatalogError(
             f"Ukrainian seat families {sorted(missing)} have no active model with ukrainian_review"

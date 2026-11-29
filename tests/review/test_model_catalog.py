@@ -1156,6 +1156,9 @@ def approved_dispatcher_spelling(value):
     return value
 
 
+UKRAINIAN_REVIEW_CANDIDATES = ("openai_frontier", "openai_frontier_b", "claude-opus-5-5", "gemini-4-neon-high")
+
+
 def assert_frozen_surfaces(actual, *, surfaces):
     """Compare surviving catalog/resolver results with the literal current fixture."""
     assert set(actual) == set(surfaces)
@@ -1208,8 +1211,7 @@ def assert_frozen_surfaces(actual, *, surfaces):
             expected["review_scheduler"]["profile_risk_role_order"]["ukrainian"] = {
                 risk: ["ukrainian_review"] for risk in ("high", "medium", "low")
             }
-            ukrainian_candidates = ("openai_frontier", "openai_frontier_b", "claude-opus-5-5", "gemini-4-neon-high")
-            for candidate in ukrainian_candidates:
+            for candidate in UKRAINIAN_REVIEW_CANDIDATES:
                 expected["review_candidates"][candidate]["review_profiles"].append("ukrainian")
             # Savant's routes (read-only trials, public write drafts #898) leave the formal reviewer receipts intact.
             savant = value["models"].pop("subq-savant-1.4")

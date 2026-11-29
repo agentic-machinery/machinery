@@ -614,7 +614,7 @@ def _resolve_review_target(
     author_model: str | None,
     risk: str | None,
     profile: str,
-    ukrainian_review: bool,
+    ukrainian_review: bool = False,
     attempt: bool,
     snapshot: Mapping[str, Any] | None,
     budget_seat: str,
@@ -799,6 +799,7 @@ def _resolve_review_target(
         # Cursor passes the actual slug unchanged, including any suffix.
         return dispatch_model == (requested_model if candidate.transport == "cursor" else concrete)
 
+    ukrainian_review = ukrainian_review or profile == "ukrainian"
     if ukrainian_review and not any(
         "ukrainian" in candidate.review_profiles and matches_requested_selector(candidate)
         for candidate in REVIEW_CANDIDATES.values()
