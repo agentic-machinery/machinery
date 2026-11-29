@@ -8,11 +8,14 @@ reader: it validates the file, imports the named module through the shared
 ``scripts.ops.product_entry.load_configured_module`` boundary (which refuses
 SQLite modules) and calls the named function with the recorded arguments.
 
-The file is trusted because of where it is read from: the product checkout
-that ``scripts.common.repo_root.product_root`` selects (``LU_PRODUCT_ROOT``, else
-the marker-bearing checkout this package is in; C-4746), and the named module
-must come from that same checkout. Changing an entry point is a reviewed
-commit to that file.
+The file is trusted because of where it is read from: the committing checkout
+(primary or linked worktree) when its Git repository identity matches the bound
+product checkout that ``lu_machinery.common.repo_root.product_root`` selects
+(C-4746), and the named module must come from that same committing checkout.
+Commits from any other repository, with mismatched ``GIT_DIR`` / ``GIT_WORK_TREE``
+/ ``GIT_COMMON_DIR``, or outside a valid worktree fail closed with
+:class:`EntryPointError`. Changing an entry point is a reviewed commit to that
+file.
 
 Fail closed. :func:`load_entry_point` raises :class:`EntryPointError` when the
 file is missing, a symlink, not a regular file or too large; is not strict
@@ -29,6 +32,7 @@ Example:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -39,7 +43,11 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery.common import json_depth
-from lu_machinery.common.repo_root import ProductRootError, product_root
+from lu_machinery.common.repo_root import ProductRootError, product_root, resolve_path
+from lu_machinery.guardrails.worktree_containment import (
+    NotAGitRepositoryError,
+    resolve_main_root_without_git,
+)
 from lu_machinery.ops.product_entry import load_configured_module
 
 SCHEMA = "learn-ukrainian.pre-commit-entry-points"
@@ -106,12 +114,126 @@ def _fields(value: Any, expected: frozenset[str], where: str) -> dict[str, Any]:
     return value
 
 
-def _product_checkout() -> Path:
-    """The product checkout ``product_root`` selects (C-4746); a hook without one refuses."""
+def _resolve_existing_dir(path: Path, label: str) -> Path:
     try:
-        return product_root()
+        physical = resolve_path(path, strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise EntryPointError(f"{label} ({path}) cannot be resolved: {exc}") from None
+    if not physical.is_dir():
+        raise EntryPointError(f"{label} ({path}) is not a directory")
+    return physical
+
+
+def _validated_checkout(checkout: Path, label: str) -> tuple[Path, Path, Path]:
+    """Return ``(checkout, primary, git_dir)`` for a physical Git checkout root, or fail closed."""
+    physical = _resolve_existing_dir(checkout, label)
+    try:
+        primary = resolve_main_root_without_git(physical)
+    except NotAGitRepositoryError as exc:
+        raise EntryPointError(f"{label} ({physical}) is not a valid Git checkout: {exc}") from None
+    if os.path.lexists(primary / ".git" / "commondir"):
+        raise EntryPointError(f"{label} ({physical}) primary has an unexpected .git/commondir")
+    dotgit = physical / ".git"
+    try:
+        expected = dotgit.lstat()
+    except OSError as exc:
+        raise EntryPointError(f"{label} ({physical}) .git cannot be inspected: {exc.strerror}") from None
+    if stat.S_ISDIR(expected.st_mode):
+        git_dir = dotgit
+        if git_dir != primary / ".git":
+            raise EntryPointError(f"{label} ({physical}) .git disagrees with primary {primary}")
+    elif stat.S_ISREG(expected.st_mode):
+        try:
+            descriptor = os.open(
+                dotgit,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+            )
+            with os.fdopen(descriptor, "rb") as handle:
+                opened = os.fstat(handle.fileno())
+                if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (
+                    expected.st_dev,
+                    expected.st_ino,
+                ):
+                    raise EntryPointError(f"{label} ({physical}) .git changed while it was opened")
+                raw = handle.read(4097)
+        except OSError as exc:
+            raise EntryPointError(f"{label} ({physical}) .git link cannot be read: {exc.strerror}") from None
+        if len(raw) > 4096 or b"\x00" in raw:
+            raise EntryPointError(f"{label} ({physical}) .git link is malformed")
+        try:
+            lines = raw.decode("utf-8").splitlines()
+        except UnicodeDecodeError as exc:
+            raise EntryPointError(f"{label} ({physical}) .git link is not UTF-8: {exc}") from None
+        if len(lines) != 1 or not lines[0].strip().startswith("gitdir:"):
+            raise EntryPointError(f"{label} ({physical}) .git is not a gitdir link")
+        git_dir = Path(os.path.normpath(physical / lines[0].strip().removeprefix("gitdir:").strip()))
+        if git_dir.parent != primary / ".git" / "worktrees":
+            raise EntryPointError(f"{label} ({physical}) .git link disagrees with primary {primary}")
+    else:
+        raise EntryPointError(f"{label} ({physical}) .git is neither a directory nor a regular file")
+    return physical, primary, git_dir
+
+
+def _find_enclosing_checkout(start: Path) -> Path:
+    """Return the nearest enclosing Git checkout root for ``start``, refusing paths inside ``.git``."""
+    physical = _resolve_existing_dir(start, "committing working directory")
+    for candidate in (physical, *physical.parents):
+        dotgit = candidate / ".git"
+        try:
+            dotgit.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise EntryPointError(f"cannot inspect {dotgit}: {exc.strerror}") from None
+        if physical == dotgit or physical.is_relative_to(dotgit):
+            raise EntryPointError(
+                f"committing working directory ({physical}) is inside .git metadata, not a working tree"
+            )
+        return candidate
+    raise EntryPointError(f"committing working directory ({physical}) is not inside a Git checkout")
+
+
+def _env_path(name: str, base: Path) -> Path | None:
+    raw = os.environ.get(name, "")
+    if not raw:
+        return None
+    if "\x00" in raw:
+        raise EntryPointError(f"{name} contains a NUL byte")
+    path = Path(raw)
+    candidate = path if path.is_absolute() else base / path
+    return _resolve_existing_dir(candidate, name)
+
+
+def _product_checkout() -> Path:
+    """Return the committing checkout when it is a worktree of the bound product repository."""
+    try:
+        bound = product_root()
     except ProductRootError as exc:
         raise EntryPointError(str(exc)) from None
+    _, bound_primary, _ = _validated_checkout(bound, "bound product checkout")
+    try:
+        cwd = Path.cwd()
+    except OSError as exc:
+        raise EntryPointError(f"cannot determine current working directory: {exc.strerror}") from None
+    work_tree = _env_path("GIT_WORK_TREE", cwd)
+    candidate = work_tree if work_tree is not None else _find_enclosing_checkout(cwd)
+    checkout, primary, expected_git_dir = _validated_checkout(candidate, "committing checkout")
+    if primary != bound_primary:
+        raise EntryPointError(
+            f"committing checkout ({checkout}, repository {primary}) "
+            f"does not belong to bound product repository ({bound_primary})"
+        )
+    git_dir = _env_path("GIT_DIR", cwd)
+    if git_dir is not None and git_dir != expected_git_dir:
+        raise EntryPointError(
+            f"GIT_DIR ({git_dir}) does not match committing checkout {checkout} ({expected_git_dir})"
+        )
+    git_common_dir = _env_path("GIT_COMMON_DIR", cwd)
+    if git_common_dir is not None and git_common_dir != bound_primary / ".git":
+        raise EntryPointError(
+            f"GIT_COMMON_DIR ({git_common_dir}) does not match bound product repository ({bound_primary / '.git'})"
+        )
+    return checkout
 
 
 def load_entry_point(hook_id: str, path: Path | None = None) -> EntryPoint:
@@ -151,11 +273,15 @@ def _entry_point(hook_id: str, raw: Any) -> EntryPoint:
 
 def run_entry_point(hook_id: str) -> int:
     """Import and call the product entry point for ``hook_id``; return its exit code."""
+    checkout = _product_checkout()
     entry = load_entry_point(hook_id)
-    function: Callable[[list[str]], object] | None = getattr(load_configured_module(entry.module), entry.function, None)
+    function: Callable[[list[str]], object] | None = getattr(
+        load_configured_module(entry.module, product_root=checkout), entry.function, None
+    )
     if not callable(function):
         raise EntryPointError(f"{entry.module} has no callable {entry.function!r}")
-    result = function(list(entry.argv))
+    with contextlib.chdir(checkout):
+        result = function(list(entry.argv))
     if type(result) is not int:
         raise EntryPointError(f"{entry.module}:{entry.function} returned {type(result).__name__}, not an exit code")
     return result
