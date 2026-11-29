@@ -754,29 +754,136 @@ def test_a_launch_refused_before_any_process_releases_only_its_own_lease(task_st
         assert (state["status"], state["pid"], state["returncode_reason"]) == ("failed", None, "dispatch_isolation_failed")
 
 
+def test_pre_launch_spawn_setup_failure_releases_only_its_own_turn_lease(task_store, monkeypatch, tmp_path):
+    """Defect class: a pre-spawn setup failure after store.create writes prompt_file (prompt creation or stderr log
+    open raising before spawn_supervisor starts) leaks the turn's Monitor stream lease, or a post-start/tampered
+    record releases a lease a running supervisor may hold."""
+    from lu_machinery.dispatcher import admission
+    from lu_machinery.dispatcher.types import TaskSpec
+
+    envelope = {"monitor": "http://127.0.0.1:8765", "lease": {"stream_id": STREAM, "generation": 4}}
+    releases: list[tuple] = []
+    monkeypatch.setattr(host_admission, "claim_turn", lambda *_a, **_k: envelope)
+    monkeypatch.setattr(host_admission, "release_turn", lambda lease, **kwargs: releases.append((lease, kwargs)))
+    decision = host_admission.evaluate("workspace-write", sweep=False, orchestrator=True)
+
+    def _run_setup_failure(task_id: str, fail_at: str, *, record_change: dict | None = None):
+        releases.clear()
+        for existing in task_store.glob(f"{task_id}*"):
+            if existing.is_file():
+                existing.unlink()
+        nonce = "d" * 32
+        launch = {"record": False, "started": False}
+        real_cleanup = worker._guard_launch_cleanup
+        real_create = store.create
+
+        def cleanup(path, spec, record, exc):
+            real_cleanup(path, spec, record, exc)
+            if record_change is not None:
+                data = json.loads(path.read_text())
+                for k, v in record_change.items():
+                    if v is _MISSING:
+                        data.pop(k, None)
+                    else:
+                        data[k] = v
+                path.write_text(json.dumps(data))
+
+        def create_fail_prompt(rec, prompt_bytes):
+            path = store.record_path(rec["task_id"])
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            store._write(path, rec, exclusive=False)
+            raise FileExistsError(17, "File exists", rec["prompt_file"])
+
+        def fail_spawn(*_a, **_k):
+            raise RuntimeError("ambiguous spawn error after started=True")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_guard_launch_cleanup", cleanup)
+            if fail_at == "prompt":
+                patch.setattr(store, "create", create_fail_prompt)
+            elif fail_at == "stderr":
+                patch.setattr(store, "create", real_create)
+                logs_blocker = task_store / "logs"
+                if logs_blocker.is_dir():
+                    import shutil
+
+                    shutil.rmtree(logs_blocker)
+                logs_blocker.write_text("not a directory")
+            elif fail_at == "after_started":
+                patch.setattr(admission, "spawn_supervisor", fail_spawn)
+            with pytest.raises((FileExistsError, OSError, RuntimeError)), host_admission.reserve(
+                task_id, "workspace-write", decision, agent="claude", disk_guard=lambda: False,
+                orchestrator={"stream": STREAM}, run_nonce=nonce, turn_ttl_s=3600, launch=launch,
+            ) as hold:
+                path = store.record_path(task_id)
+                spec = TaskSpec(task_id, "claude", "m", None, "workspace-write", tmp_path,
+                                path.with_suffix(".prompt"), path.with_suffix(".result"))
+                record = {**hold, "status": "spawning", "pid": None, "prompt_file": str(spec.prompt_file)}
+                worker.start(spec, record, b"prompt", 60, progress=launch, scope_limits=(660, 30, 4e9))
+            logs_path = task_store / "logs"
+            if logs_path.is_file():
+                logs_path.unlink()
+        return nonce, list(releases)
+
+    # Pre-spawn failures after store.create writes prompt_file release the exact lease.
+    for case_id, fail_at in (("turn-setup-prompt", "prompt"), ("turn-setup-stderr", "stderr")):
+        nonce, rel = _run_setup_failure(case_id, fail_at)
+        assert rel == [(envelope, {"stream": STREAM, "task_id": case_id, "run_nonce": nonce})], (fail_at, rel)
+        state = store.read(case_id)
+        assert (state["status"], state["pid"], state["returncode_reason"], state["never_started_reason"]) == (
+            "failed", None, "spawn_setup_failed", "setup_refusal",
+        )
+
+    # An unexpected error AFTER progress["started"]=True must NOT release, even though pid is None.
+    _nonce, rel = _run_setup_failure("turn-after-started", "after_started")
+    assert rel == []
+
+    # Tampered, replaced, or incomplete records on disk fail closed and keep the lease held.
+    for idx, bad in enumerate((
+        {"run_nonce": "f" * 32},
+        {"turn_lease": {"monitor": "http://127.0.0.1:9", "lease": {"stream_id": STREAM}}},
+        {"pid": 4242},
+        {"launch_mode": "scope"},
+        {"status": "spawning"},
+        {"orchestrator": {"stream": OTHER_STREAM}},
+        {"never_started_reason": _MISSING},
+        {"never_started_reason": "worker_placement"},
+    )):
+        _nonce, rel = _run_setup_failure(f"turn-bad-{idx}", "prompt", record_change=bad)
+        assert rel == [], (bad, rel)
+
+
 @pytest.mark.parametrize(
-    ("change", "released"),
+    ("change", "released", "expected_disp", "expected_reason"),
     [
-        ({}, True),  # terminal, a scope launch whose probe proves every descendant gone, no task service
-        ({"status": "timeout"}, True),
-        ({"probe": True}, False),  # a process of the run lingers
-        ({"probe": None}, False),  # liveness unknown
-        ({"probe": "raise"}, False),  # a probe error is not proof
-        ({"launch_mode": "popen-fallback"}, False),  # a descendant can leave a fallback launch's process group
-        ({"launch_mode": None}, False),
-        ({"status": "running"}, False),  # not terminal on disk
-        ({"status": ["done"]}, False),
-        ({"task_services": ["lu-task-x"]}, False),  # a service is its own unit, outside the scope probe
-        ({"task_services": "lu-task-x"}, False),  # an unreadable service list
-        ({"orchestrator": {"stream": "epic:8"}}, False),  # the published record names another stream
-        ({"orchestrator": None}, False),
-        ({"run_nonce": "f" * 32}, False),  # the published record is another run's
-        ({"turn_lease": {"monitor": "http://127.0.0.1:9", "lease": {"stream_id": STREAM}}}, False),  # rewritten
+        ({}, True, "released", "settled"),  # terminal, a scope launch whose probe proves every descendant gone
+        ({"status": "failed"}, True, "released", "settled"),
+        ({"status": "timeout"}, True, "released", "settled"),
+        ({"status": "rate_limited"}, True, "released", "settled"),
+        ({"status": "cancelled"}, True, "released", "settled"),
+        ({"status": "crashed"}, True, "released", "settled"),
+        ({"status": "no_deliverable"}, True, "released", "settled"),
+        ({"probe": True}, False, "held", "provider_processes_alive"),  # a process of the run lingers
+        ({"probe": None}, False, "held", "provider_liveness_unknown"),  # liveness unknown
+        ({"probe": "raise"}, False, "held", "proof_check_failed: ValueError"),  # a probe error is not proof
+        ({"launch_mode": "popen-fallback"}, False, "held", "launch_mode_not_scope"),
+        ({"launch_mode": None}, False, "held", "launch_mode_not_scope"),
+        ({"status": "running"}, False, None, None),  # not terminal on disk
+        ({"status": ["done"]}, False, None, None),
+        ({"task_services": ["lu-task-x"]}, False, "held", "task_services_present: lu-task-x"),
+        ({"task_services": "lu-task-x"}, False, "held", "task_services_unreadable"),
+        ({"orchestrator": {"stream": "epic:8"}}, False, None, None),  # the published record names another stream
+        ({"orchestrator": None}, False, None, None),
+        ({"run_nonce": "f" * 32}, False, None, None),  # the published record is another run's
+        ({"turn_lease": {"monitor": "http://127.0.0.1:9", "lease": {"stream_id": STREAM}}}, False, None, None),
     ],
 )
-def test_settlement_releases_the_lease_only_on_proof_the_run_is_gone(task_store, monkeypatch, change, released):
+def test_settlement_releases_the_lease_only_on_proof_the_run_is_gone(
+    task_store, monkeypatch, change, released, expected_disp, expected_reason,
+):
     """Defect class T4: settlement releases a stream's lease while a process or service of the turn may still write,
-    or from a record that is not this run's terminal one."""
+    or from a record that is not this run's terminal one; every terminal status releases once proven gone and records
+    its release or withholding reason."""
     envelope = {"monitor": "http://127.0.0.1:8765", "lease": {"stream_id": STREAM}}
     releases = []
     monkeypatch.setattr(host_admission, "release_turn", lambda lease, **kwargs: releases.append((lease, kwargs)))
@@ -794,9 +901,25 @@ def test_settlement_releases_the_lease_only_on_proof_the_run_is_gone(task_store,
     monkeypatch.setattr(worker, "_provider_alive", probe)
     worker._release_stream(record, evidence_lost=True)  # the record had to be rebuilt at publication
     assert releases == []
+    assert "turn_lease_disposition" not in record
     worker._release_stream(record, evidence_lost=False)
     expected = [(envelope, {"stream": STREAM, "task_id": "turn-1", "run_nonce": record["run_nonce"]})]
     assert releases == (expected if released else [])
+    on_disk = json.loads(store.record_path("turn-1").read_text())
+    assert on_disk.get("turn_lease_disposition") == expected_disp
+    assert on_disk.get("turn_lease_disposition_reason") == expected_reason
+    if change == {}:
+        # A failed Monitor release records held with the exact release refusal reason.
+        monkeypatch.setattr(
+            host_admission, "release_turn",
+            lambda *_a, **_k: "orchestrator_lease_release_unknown: (RemoteUnreachableError)",
+        )
+        worker._release_stream(record, evidence_lost=False)
+        failed_disk = json.loads(store.record_path("turn-1").read_text())
+        assert failed_disk["turn_lease_disposition"] == "held"
+        assert failed_disk["turn_lease_disposition_reason"] == (
+            "orchestrator_lease_release_unknown: (RemoteUnreachableError)"
+        )
 
 
 def test_a_release_is_exact_one_shot_and_fenced_from_a_successor(task_store, monitor, monkeypatch):
@@ -864,6 +987,16 @@ def test_a_release_is_exact_one_shot_and_fenced_from_a_successor(task_store, mon
         assert host_admission.release_turn(envelope, **exact).startswith("orchestrator_lease_release_unknown")
     assert len(calls) == 1 and "force" not in calls[0]
     assert monitor.client.stream(STREAM)["lease"]["state"] == "active"  # the outage kept it
+    # A next turn's refusal (both live claim and dry-run probe) explains why the holder kept the stream.
+    store.replace({**hold, "status": "no_deliverable",
+                   "turn_lease_disposition": "held",
+                   "turn_lease_disposition_reason": "children_unsettled: live=turn-1-child"})
+    probe_refusal = host_admission.turn_lease_probe(STREAM)
+    assert "holder_task=turn-1 status=no_deliverable held_reason=children_unsettled: live=turn-1-child" in probe_refusal
+    with pytest.raises(host_admission.Refused) as claim_refusal:
+        _reserve("turn-blocked")
+    assert ("holder_task=turn-1 status=no_deliverable held_reason=children_unsettled: live=turn-1-child"
+            in str(claim_refusal.value))
     monitor.store.force_release_remote_session(stream_id=STREAM, actor_agent="claude-cto", actor_host_id="host-a",
                                                reason="the turn's scope is proven gone")
     store.replace({**hold, "status": "crashed"})
@@ -1314,7 +1447,8 @@ def test_a_turn_end_to_end_holds_its_lease_links_children_and_never_shares_its_t
     assert (launch["task_id"], launch["run_nonce"], launch["allow_fallback"]) == ("turn-1", nonce, False)
     assert {"--property=RuntimeMaxSec=1200", "--property=TimeoutStopSec=30",
             "--property=KillMode=control-group"} <= set(launch["argv"])
-    assert f"orchestrator_stream_leased: {STREAM}" in box.turn("turn-2", expected=3).stderr
+    turn2_err = box.turn("turn-2", expected=3).stderr
+    assert f"orchestrator_stream_leased: {STREAM}" in turn2_err and "holder_task=turn-1 status=" in turn2_err
     with pytest.raises(remote.RemoteClaimConflictError, match="turn_lease_uncleared"):
         _legacy_claim(box.monitor.client)
     await_file(box.tasks / "turn-1.started")  # the turn's provider runs, as when it dispatches
@@ -1346,7 +1480,8 @@ def test_a_turn_end_to_end_holds_its_lease_links_children_and_never_shares_its_t
     assert "orchestrator_parent_not_running" in late.stderr
     # Nor afterwards: the settled turn keeps its stream's lease until an operator releases it.
     assert box.monitor.client.stream(STREAM)["lease"]["state"] == "active"
-    assert "orchestrator_stream_leased" in box.turn("turn-3", expected=3).stderr
+    turn3_err = box.turn("turn-3", expected=3).stderr
+    assert "orchestrator_stream_leased" in turn3_err and "holder_task=turn-1 status=no_deliverable" in turn3_err
     box.monitor.store.force_release_remote_session(
         stream_id=STREAM, actor_agent="claude-cto", actor_host_id="host-a", reason="turn-1 scope proven gone"
     )
@@ -1394,6 +1529,8 @@ def test_live_unknown_or_unreadable_child_blocks_turn_done_keeps_lease_and_recor
     assert turn["no_deliverable_reason"].startswith("orchestrator_orphaned_children:")
     assert turn["orphaned_child_tasks"] == ["child-live"]
     assert turn["child_tasks"] == [{"task_id": "child-live", "run_nonce": full_nonce, "status": "running"}]
+    assert turn["turn_lease_disposition"] == "held"
+    assert turn["turn_lease_disposition_reason"] == "children_unsettled: live=child-live"
     assert rel == []
 
     # 2. Unknown-status child: blocks done and keeps stream held.
@@ -1405,12 +1542,16 @@ def test_live_unknown_or_unreadable_child_blocks_turn_done_keeps_lease_and_recor
     )
     assert turn["status"] == "no_deliverable"
     assert turn["unknown_child_tasks"] == ["child-unknown"]
+    assert turn["turn_lease_disposition"] == "held"
+    assert turn["turn_lease_disposition_reason"] == "children_unsettled: unknown=child-unknown"
     assert rel == []
 
     # 3. Unreadable hot task record: fails closed, blocks done, keeps stream held.
     turn, rel = _run_case(lambda _t: store.record_path("child-corrupt").write_text("{"))
     assert turn["status"] == "no_deliverable"
     assert "child-corrupt.json" in turn["unreadable_child_records"]
+    assert turn["turn_lease_disposition"] == "held"
+    assert turn["turn_lease_disposition_reason"] == "children_unsettled: unreadable=child-corrupt.json"
     assert rel == []
 
     # 4. Terminal child still retaining live/unknown processes fails closed (F2); settled terminal child passes.
@@ -1459,6 +1600,8 @@ def test_live_unknown_or_unreadable_child_blocks_turn_done_keeps_lease_and_recor
     )
     assert turn["status"] == "done"
     assert turn["child_tasks"] == [{"task_id": "child-done", "run_nonce": full_nonce, "status": "done"}]
+    assert turn["turn_lease_disposition"] == "released"
+    assert turn["turn_lease_disposition_reason"] == "settled"
     assert len(rel) == 1
 
     # 5. _agy_follow_up waits on running children for orchestrator turns, and settlement maps its child deadline

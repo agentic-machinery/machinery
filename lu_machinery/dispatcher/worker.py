@@ -1046,15 +1046,68 @@ def _turn_tree_unproven(record: dict) -> bool:
         return True
 
 
+def _turn_lease_child_block_reason(published: dict, scan: dict | None = None) -> str | None:
+    """Summarize unsettled child state that withholds stream-claim release, or None when clear."""
+    def _collect(field: str, extra: list[str]) -> tuple[list[str], bool]:
+        raw = published.get(field)
+        if raw is None:
+            names: list[str] = []
+        elif isinstance(raw, list) and all(isinstance(item, str) and item for item in raw):
+            names = list(raw)
+        else:
+            return [], True
+        return sorted(set(names + extra)), False
+
+    live, bad_live = _collect("orphaned_child_tasks", scan["live"] if scan else [])
+    unknown, bad_unknown = _collect("unknown_child_tasks", scan["unknown"] if scan else [])
+    unreadable, bad_unreadable = _collect("unreadable_child_records", scan["unreadable"] if scan else [])
+    parts: list[str] = []
+    if live:
+        parts.append(f"live={', '.join(live)}")
+    if unknown:
+        parts.append(f"unknown={', '.join(unknown)}")
+    if unreadable:
+        parts.append(f"unreadable={', '.join(unreadable)}")
+    if bad_live or bad_unknown or bad_unreadable:
+        parts.append("malformed_child_state")
+    if not parts:
+        return None
+    return f"children_unsettled: {'; '.join(parts)}"
+
+
+def _record_turn_lease_disposition(record: dict, disposition: str, reason: str) -> None:
+    """Persist ``turn_lease_disposition`` and its bounded reason on this exact settled turn's record."""
+    from lu_machinery.dispatcher import host_admission
+
+    cleaned = " ".join("".join(ch if ch.isprintable() else " " for ch in reason).split())[:300]
+    record["turn_lease_disposition"] = disposition
+    record["turn_lease_disposition_reason"] = cleaned
+    try:
+        path = store.record_path(record["task_id"])
+        with store.task_state_lock(path):
+            current = store.read(record["task_id"], record["run_nonce"], missing_ok=True)
+            if (not isinstance(current, dict) or not _finished(current)
+                    or not host_admission.same_typed(current.get(host_admission.TURN_LEASE_KEY),
+                                                     record.get(host_admission.TURN_LEASE_KEY))):
+                return
+            current["turn_lease_disposition"] = disposition
+            current["turn_lease_disposition_reason"] = cleaned
+            store.replace(current, path, require_existing=True)
+    except Exception as exc:  # diagnostic persistence never raises out of settlement
+        logging.getLogger(__name__).warning("turn lease disposition not recorded: %s", type(exc).__name__)
+
+
 def _release_stream(record: dict, *, evidence_lost: bool) -> None:
     """Release a settled orchestrator turn's Monitor stream lease once nothing of its run can write (DRIVERS-1122).
 
     Only on proof: the published record is terminal and still this run's turn, its launch was a scope whose
-    probe (``_provider_alive``) answers False, so every descendant has exited, and it lists no task service.
-    ``evidence_lost`` (the record was found damaged, replaced or missing and had to be rebuilt) keeps the
-    lease, as do a fallback launch, a probe error and anything unknown; so does a supervisor that dies
-    first. Only the exact lease this run claimed is released, at the Monitor that granted it; a Monitor
-    outage or a lost answer keeps it held until its exact holder or an operator releases it.
+    probe (``_provider_alive``) answers False, so every descendant has exited, it lists no task service, and
+    no child task is live, unknown or unreadable. ``evidence_lost`` (the record was found damaged, replaced or
+    missing and had to be rebuilt) keeps the lease, as do a fallback launch, a probe error and anything unknown;
+    so does a supervisor that dies first. Only the exact lease this run claimed is released, at the Monitor that
+    granted it; a Monitor outage or a lost answer keeps it held until its exact holder or an operator releases
+    it. Once the published record is verified as this run's terminal turn, ``turn_lease_disposition`` and
+    ``turn_lease_disposition_reason`` record whether the claim was released or why it stayed held.
     """
     if evidence_lost:
         return
@@ -1068,25 +1121,39 @@ def _release_stream(record: dict, *, evidence_lost: bool) -> None:
             return
         stream = orchestrator_stream(published)
         if (stream is None or stream != orchestrator_stream(record) or not _finished(published)
-                or published.get("launch_mode") != "scope"
-                or dispatch_isolation.listed_task_services(published) != []
                 # The lease the dispatcher claimed and handed this supervisor, never one a rewritten record names.
                 or not host_admission.same_typed(published.get(host_admission.TURN_LEASE_KEY),
-                                                 record.get(host_admission.TURN_LEASE_KEY))
-                or _provider_alive(published) is not False):
+                                                 record.get(host_admission.TURN_LEASE_KEY))):
             return
-        # A live, unknown or unreadable child keeps the stream held until reconciled.
-        if (published.get("orphaned_child_tasks") or published.get("unknown_child_tasks")
-                or published.get("unreadable_child_records")):
-            return
-        child_scan = _scan_turn_children(published)
-        if child_scan["live"] or child_scan["unknown"] or child_scan["unreadable"]:
-            return
-    except Exception:  # any unreadable state is not proof, and never ends this settlement
+    except Exception:  # unreadable or foreign record: never release and never write
+        return
+
+    withheld: str | None = None
+    try:
+        if published.get("launch_mode") != "scope":
+            withheld = "launch_mode_not_scope"
+        elif (services := dispatch_isolation.listed_task_services(published)) != []:
+            withheld = ("task_services_unreadable" if services is None
+                        else f"task_services_present: {', '.join(services)}")
+        elif (alive := _provider_alive(published)) is not False:
+            withheld = "provider_processes_alive" if alive is True else "provider_liveness_unknown"
+        elif (child_reason := _turn_lease_child_block_reason(published)) is not None:
+            withheld = child_reason
+        else:
+            child_scan = _scan_turn_children(published)
+            withheld = _turn_lease_child_block_reason(published, child_scan)
+    except Exception as exc:  # any unreadable state is not proof, and never ends this settlement
+        withheld = f"proof_check_failed: {type(exc).__name__}"
+
+    if withheld is not None:
+        _record_turn_lease_disposition(record, "held", withheld)
         return
     if reason := host_admission.release_turn(published.get(host_admission.TURN_LEASE_KEY), stream=stream,
                                              task_id=published["task_id"], run_nonce=published["run_nonce"]):
+        _record_turn_lease_disposition(record, "held", reason)
         print(f"dispatcher: {stream} stays leased: {reason}", file=sys.stderr)
+        return
+    _record_turn_lease_disposition(record, "released", "settled")
 
 
 def _enforce_delivery(record: dict) -> None:
