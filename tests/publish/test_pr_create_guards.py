@@ -144,6 +144,19 @@ def test_pr_create_and_edit_refuse_missing_or_invalid_issue_link_on_non_trivial_
     for head, body in (
         ("feat/code", "No issue link here"),
         ("feat/code", "<!-- Closes #42 -->\n```md\nFixes #42\n```\n`Refs #42`"),
+        # Every CommonMark/GFM code form hides its link: tilde fence, unclosed fence, a shorter closing
+        # fence that does not close, space- and tab-indented blocks (also inside a list), a fence inside a
+        # blockquote, a double-backtick span holding a backtick, and inline or block HTML code.
+        ("feat/code", "~~~\nCloses #42\n~~~\n"),
+        ("feat/code", "```\nCloses #42\n"),
+        ("feat/code", "````\nx\n```\nCloses #42\n````\n"),
+        ("feat/code", "Intro\n\n    Closes #42\n"),
+        ("feat/code", "Intro\n\n\tCloses #42\n"),
+        ("feat/code", "- item\n\n      Closes #42\n"),
+        ("feat/code", "> ```\n> Closes #42\n> ```\n"),
+        ("feat/code", "Example ``Closes ` #42`` here"),
+        ("feat/code", "See <code>Closes #42</code>"),
+        ("feat/code", "<pre>\nCloses #42\n</pre>\n"),
         ("feat/code", "Closes #43"),
         ("feat/code", "Refs #99999"),
         ("feat/code", "Refs #44"),
@@ -167,7 +180,8 @@ def test_pr_create_and_edit_refuse_missing_or_invalid_issue_link_on_non_trivial_
     issue_gets = [call for call in sent if call[:4] == ["gh", "api", "--method", "GET"] and "/issues/42" in call[4]]
     assert len(issue_gets) == 1, f"expected cached single issue GET, got {issue_gets!r}"
 
-    for body in ("Refs #42\n", "Refs other/repo#55\n"):
+    # Prose after a closing fence longer than the opening fence is outside the code block and counts.
+    for body in ("Refs #42\n", "Refs other/repo#55\n", "```\nexample\n`````\nCloses #42\n"):
         res = pub.publish(
             "pr-create", repo="unit/public", title=f"feat: {body.strip()}", body=body,
             base="main", head="feat/code", runner=runner, cwd=tmp_path, capture_output=True, text=True,
@@ -263,6 +277,7 @@ def test_pr_create_refuses_duplicate_pr_by_linked_issue_without_supersedes_and_r
         "Closes #100\nSupersedes #10\nReplacement reason: " + "\u200b" * 25 + "\n",
         "Closes #100\nSupersedes #999\nReplacement reason: Citing an unrelated PR number must not pass.\n",
         "Closes #100\n```md\nSupersedes #10\nReplacement reason: Hidden inside a fenced code block.\n```\n",
+        "Closes #100\n\n    Supersedes #10\n    Replacement reason: Hidden inside an indented code block.\n",
     ):
         with pytest.raises(gate.PublishBlocked, match="PR_DUPLICATE_REFUSED"):
             pub.publish(

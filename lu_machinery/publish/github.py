@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import contextvars
+import functools
 import hashlib
 import json
 import os
@@ -1524,9 +1525,6 @@ def _link_created_issue(created, parent_ref, parent_node, gh_repo, read_runner, 
 
 # --- pr-create milestone resolution and application -----------------------------------------
 
-_FENCED_CODE_RE = re.compile(r"(?ms)^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]{0,3}\1[ \t]*$|\Z)")
-_INLINE_CODE_RE = re.compile(r"(`+)([^`]*?)\1")
-_HTML_COMMENT_RE = re.compile(r"(?s)<!--.*?-->")
 _CLOSING_ISSUE_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?ai:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[ \t\r\n]*:?[ \t\r\n]+"
     r"(?:(?P<url>(?ai:https://github\.com)/(?P<url_repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?ai:issues)/(?P<url_num>[1-9][0-9]*))"
@@ -1562,11 +1560,56 @@ _MAX_CLOSED_PR_PAGES = 50
 valid_milestone_text = github_client.valid_milestone_text
 
 
-def _strip_markdown_code(text: str) -> str:
-    """Drop fenced/inline code spans and HTML comments so examples/templates do not link issues."""
-    without_fences = _FENCED_CODE_RE.sub("", text)
-    without_comments = _HTML_COMMENT_RE.sub("", without_fences)
-    return _INLINE_CODE_RE.sub("", without_comments)
+_HTML_CODE_OPEN_RE = re.compile(r"<(?:code|pre|kbd|samp|tt)(?![A-Za-z0-9-])(?![^>]*/>)", re.IGNORECASE | re.ASCII)
+_HTML_CODE_CLOSE_RE = re.compile(r"</(?:code|pre|kbd|samp|tt)[ \t\r\n]*>", re.IGNORECASE | re.ASCII)
+
+
+@functools.cache
+def _markdown_parser():
+    """CommonMark parser with the GFM table rule; code blocks follow CommonMark, which GFM does not change."""
+    from markdown_it import MarkdownIt
+
+    return MarkdownIt("commonmark").enable("table")
+
+
+def _markdown_prose(text: str) -> str:
+    """Return the Markdown prose of *text*, one line per paragraph line, for issue and PR reference parsing.
+
+    Code never counts: fenced blocks (any opening length, longer closing fences), indented blocks
+    (spaces or tabs, inside containers too) and inline spans of any backtick length are dropped by a
+    CommonMark parser, not by regular expressions. Raw HTML is dropped: HTML blocks whole (comments,
+    ``<pre>`` and every other block), inline tags, and the text inside an inline code-like element
+    (``<code>``, ``<pre>``, ``<kbd>``, ``<samp>``, ``<tt>``) up to its closing tag or the paragraph's end.
+    A body nested past the parser's limit is not trusted (the parser would read deeper code as text),
+    so it yields no prose and links nothing.
+    """
+    parser = _markdown_parser()
+    limit = parser.options["maxNesting"] - 1
+    lines: list[str] = []
+    for token in parser.parse(text):
+        if token.level >= limit:
+            return ""
+        if token.type != "inline":
+            continue
+        parts: list[str] = []
+        code_depth = 0
+        for child in token.children or ():
+            if child.level >= limit:
+                return ""
+            if child.type == "html_inline":
+                if _HTML_CODE_OPEN_RE.match(child.content):
+                    code_depth += 1
+                elif code_depth and _HTML_CODE_CLOSE_RE.match(child.content):
+                    code_depth -= 1
+                continue
+            if code_depth:
+                continue
+            if child.type == "text":
+                parts.append(child.content)
+            elif child.type in {"softbreak", "hardbreak"}:
+                parts.append("\n")
+        lines.append("".join(parts))
+    return "\n".join(lines)
 
 
 def _visible_text(text: str) -> str:
@@ -1594,7 +1637,7 @@ def _pr_issue_links(body: str, gh_repo: str) -> list[tuple[str, int, bool]]:
     """Canonical ``(repo, number, is_closing)`` issue links from *body* (excluding code and comments)."""
     from lu_machinery.orchestration.fleet_repos import parse_ascii_positive_int
 
-    cleaned = _strip_markdown_code(body)
+    cleaned = _markdown_prose(body)
     ordered: list[tuple[str, int]] = []
     closing_by_key: dict[tuple[str, int], tuple[str, int, bool]] = {}
     for match in _ISSUE_LINK_RE.finditer(cleaned):
@@ -1622,7 +1665,7 @@ def _pr_supersedes_numbers(body: str, gh_repo: str) -> set[int]:
     """Same-repository PR numbers named by ``Supersedes #N`` in *body* (excluding code and comments)."""
     from lu_machinery.orchestration.fleet_repos import parse_ascii_positive_int
 
-    cleaned = _strip_markdown_code(body)
+    cleaned = _markdown_prose(body)
     found: set[int] = set()
     for match in _SUPERSEDES_LINE_RE.finditer(cleaned):
         for token in _PR_REF_TOKEN_RE.finditer(match.group("refs")):
@@ -1643,7 +1686,7 @@ def _pr_supersedes_numbers(body: str, gh_repo: str) -> set[int]:
 
 def _pr_replacement_reason(body: str) -> str | None:
     """Longest normalized visible text from a ``Replacement reason: <text>`` line, or ``None``."""
-    cleaned = _strip_markdown_code(body)
+    cleaned = _markdown_prose(body)
     best: str | None = None
     for match in _REPLACEMENT_REASON_RE.finditer(cleaned):
         normalized = _visible_text(match.group("reason"))
@@ -1656,7 +1699,7 @@ def _pr_closing_issues(body: str, gh_repo: str) -> list[int]:
     """Same-repository issue numbers referenced by GitHub closing keywords in *body*."""
     from lu_machinery.orchestration.fleet_repos import parse_ascii_positive_int
 
-    cleaned = _strip_markdown_code(body)
+    cleaned = _markdown_prose(body)
     found: list[int] = []
     for match in _CLOSING_ISSUE_RE.finditer(cleaned):
         if match.group("url"):
@@ -2083,7 +2126,7 @@ def _require_pr_issue_link(
             problems.append(f"{label} is a pull request, not an issue")
             continue
         state = document.get("state")
-        if state not in {"open", "closed"}:
+        if not isinstance(state, str) or state not in {"open", "closed"}:
             raise gate.PublishBlocked(
                 f"PR_ISSUE_LINK_UNVERIFIABLE: linked issue {label} has malformed state {state!r}; {action_tail}."
             )
@@ -2162,6 +2205,7 @@ def _find_duplicate_pr_conflicts(
             or number <= 0
             or not isinstance(pr_title, str)
             or (pr_body is not None and not isinstance(pr_body, str))
+            or not isinstance(state, str)
             or state not in {"open", "closed"}
         ):
             raise ValueError("malformed PR row")

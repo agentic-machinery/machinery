@@ -1273,18 +1273,6 @@ class Cut:
         snapshot = self.refresh_adopt_snapshot(product)
         self.step = "adopt PR"
         branch = f"release/lu-machinery-{self.version}"
-        self.git(product, "switch", "--quiet", "-c", branch)
-        self.update_adopt_inputs(product)
-        verified = _ADOPT_VERIFIED
-        files: tuple[str, ...] = ("pyproject.toml", "uv.lock")
-        if snapshot is not None:
-            files = (*files, snapshot)
-            verified += ", candidate adoption snapshot"
-        self.git(product, "add", "--", *files)
-        self.git(product, *self.committer(), "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m",
-                 f"chore(deps): adopt lu-machinery {self.version}\n\nX-Agent: {self.x_agent}\n{verified}")
-        self.run(["git", "-C", product, "push", self.product_remote, f"HEAD:refs/heads/{branch}"], timeout=300)
-        body = self.work / "adopt-body.md"
         pin_summary = "`pyproject.toml` points to the release wheel and `uv.lock` pins its verified SHA-256."
         if snapshot is not None:
             pin_summary += f" The release cut measured `{snapshot}` from the candidate wheel."
@@ -1301,7 +1289,20 @@ class Cut:
             "it still needs a review of record and a green CI Gate.\n"
             f"{issue_line}"
         )
+        # Check duplicates before the branch is created or pushed: an open conflict leaves no remote residue.
         adopt_text = self._with_release_supersedes(self.product_repo, title, adopt_text)
+        self.git(product, "switch", "--quiet", "-c", branch)
+        self.update_adopt_inputs(product)
+        verified = _ADOPT_VERIFIED
+        files: tuple[str, ...] = ("pyproject.toml", "uv.lock")
+        if snapshot is not None:
+            files = (*files, snapshot)
+            verified += ", candidate adoption snapshot"
+        self.git(product, "add", "--", *files)
+        self.git(product, *self.committer(), "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m",
+                 f"{title}\n\nX-Agent: {self.x_agent}\n{verified}")
+        self.run(["git", "-C", product, "push", self.product_remote, f"HEAD:refs/heads/{branch}"], timeout=300)
+        body = self.work / "adopt-body.md"
         body.write_text(adopt_text, encoding="utf-8")
         argv = ["pr-create", "--repo", self.product_repo, "--title",
                 title, "--body-file", str(body),

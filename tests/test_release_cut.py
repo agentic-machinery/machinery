@@ -1506,9 +1506,15 @@ def test_release_prs_pass_configured_milestones_and_dry_run_reports_them(
         product_release_issue="agentic-machinery/machinery#1705",
     )
     original_run = cut.run
-    cut.run = lambda argv, **kwargs: (
-        subprocess.CompletedProcess([], 0, "", "") if "push" in [str(part) for part in argv] else original_run(argv, **kwargs)
-    )
+    pushes: list[list[str]] = []
+
+    def run(argv, **kwargs):
+        if "push" in [str(part) for part in argv]:
+            pushes.append([str(part) for part in argv])
+            return subprocess.CompletedProcess([], 0, "", "")
+        return original_run(argv, **kwargs)
+
+    cut.run = run
     published_calls: list[tuple[str, ...]] = []
 
     def fake_publisher(*args: str) -> str:
@@ -1541,10 +1547,19 @@ def test_release_prs_pass_configured_milestones_and_dry_run_reports_them(
     assert 13464 in publish_github._pr_supersedes_numbers(adopt_body, cut.product_repo)
     reason = publish_github._pr_replacement_reason(adopt_body)
     assert reason is not None and len(reason) >= 20
-    # An OPEN conflicting release PR must fail closed instead of auto-superseding.
+    # An OPEN conflicting release PR fails closed before the adopt branch is created, pushed or opened.
+    _git(product, "switch", "--quiet", "main")
+    _git(product, "branch", "--quiet", "-D", "release/lu-machinery-0.1.22")
+    pushes_before, calls_before = len(pushes), len(published_calls)
     cut.release_duplicate_conflicts = lambda _repo, title, _body: [(13465, "open", title, ["same title"])]
     with pytest.raises(CutError, match=r"PR_DUPLICATE_REFUSED.*#13465"):
-        cut._with_release_supersedes(cut.product_repo, "chore(deps): adopt lu-machinery 0.1.22", "Body\n")
+        cut.open_adopt_pr(product)
+    assert len(pushes) == pushes_before
+    assert len(published_calls) == calls_before
+    assert subprocess.run(
+        ["git", "-C", str(product), "branch", "--list", "release/lu-machinery-0.1.22"],
+        check=True, capture_output=True, text=True,
+    ).stdout == ""
 
     # Dry-run milestone and tracking-issue verification reports resolved values and fails closed on invalid ones.
     def fake_resolve(repo: str, milestone: str, **_kwargs):
