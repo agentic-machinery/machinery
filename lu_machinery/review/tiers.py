@@ -254,7 +254,8 @@ def main(argv: list[str] | None = None) -> int:
             "Outputs: one JSON object on stdout with tier, risk, and review. No writes.\n"
             "Security paths raise risk to critical. Risk is null for tiers without a code/infra review\n"
             "unless the security floor applies.\n"
-            "Exit codes: 0 tier printed (an unreadable file list or table prints high); 2 invalid arguments.\n"
+            "Exit codes: 0 result printed (an unreadable file list prints tier high, risk critical);\n"
+            "2 invalid arguments. An unreadable tier table falls back to tier high.\n"
             "Related: lu_machinery/config/review_tiers.yaml; agents_extensions/shared/skills/review-loop/"
             "references/policy.md section 2."
         ),
@@ -287,10 +288,9 @@ def main(argv: list[str] | None = None) -> int:
         rows = None
     tier = classify_pr_files(rows)
     try:
-        paths = pr_file_paths(rows)
+        risk = effective_review_risk(tier, pr_file_paths(rows))
     except ValueError:
-        paths = []
-    risk = effective_review_risk(tier, paths)
+        risk = "critical"  # An incomplete file list cannot rule out security paths.
     review = REVIEW_REQUIRED[tier]
     if risk == "critical":
         review = "one cross-family review at --risk critical (the resolver picks)"

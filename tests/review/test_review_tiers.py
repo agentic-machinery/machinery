@@ -12,7 +12,7 @@ import pytest
 
 from lu_machinery.common import git_credentials
 from lu_machinery.dispatcher.checks import check_model_admission
-from lu_machinery.orchestration.integration_sweep import reviews_of_record
+from lu_machinery.orchestration.integration_sweep import PR_FILES_LIMIT, GitHubAdapter, SweepError, reviews_of_record
 from lu_machinery.publish import github as publisher
 from lu_machinery.review import record_cf_verdict as recorder
 from lu_machinery.review.reviewer_resolver import resolve_reviewer
@@ -83,7 +83,7 @@ def test_mixed_pr_takes_highest_tier():
     assert classify_pr_files(files) == "high"
 
 
-def test_tier_cli_does_not_understate_recorder_security_risk(tmp_path, capsys):
+def test_tier_cli_does_not_understate_recorder_security_risk(tmp_path, capsys, monkeypatch):
     """The review recommendation and resolver agree with the recorder's critical floor."""
     cases = (
         ([
@@ -115,6 +115,25 @@ def test_tier_cli_does_not_understate_recorder_security_risk(tmp_path, capsys):
         assert main(["--rows-file", str(rows_file)]) == 0
         assert json.loads(capsys.readouterr().out)["risk"] == resolution.resolved_risk == expected
         assert recorder._critical_review({}, facts) is (expected == "critical")
+
+    def assert_unknown_scope_is_critical(args):
+        assert main(args) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert (payload["tier"], payload["risk"]) == ("high", "critical")
+
+    assert_unknown_scope_is_critical(["--rows-file", str(tmp_path / "missing.json")])
+    for incomplete in (
+        [{"filename": "ordinary.py", "status": "renamed"}],
+        [{"filename": "lu_machinery/dispatcher/cli.py", "status": "modified"}] * PR_FILES_LIMIT,
+    ):
+        rows_file.write_text(json.dumps(incomplete), encoding="utf-8")
+        assert_unknown_scope_is_critical(["--rows-file", str(rows_file)])
+
+    def unavailable(*_args):
+        raise SweepError("PR files unavailable")
+
+    monkeypatch.setattr(GitHubAdapter, "pr_file_rows", unavailable)
+    assert_unknown_scope_is_critical(["--pr", "1670", "--repository", "agentic-machinery/machinery"])
 
 
 # Binding second review (operator 2026-11-11; ordered list Muse, Carbon, Sol, Opus since 2026-11-12).
