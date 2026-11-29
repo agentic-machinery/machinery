@@ -424,12 +424,15 @@ def _claimed_lease(response, stream: str, holder: dict, session_id: str, lease_i
     return {name: lease[name] for name in _TURN_LEASE_FIELDS}
 
 
-def claim_turn(stream: str, task_id: str, run_nonce: str, *, agent: str, ttl_s: int) -> dict:
+def claim_turn(stream: str, task_id: str, run_nonce: str, *, agent: str, ttl_s: int,
+               _released_predecessor: bool = False) -> dict:
     """Claim ``stream``'s Monitor lease for this turn: the envelope to keep, or a typed Refused (exit 3).
 
     ``orchestrator_stream_leased`` only for a verified conflict (Monitor's turn-conflict detail); every other
-    answer, an outage, a malformed or replayed one included, is ``orchestrator_lease_unknown``. Neither retries:
-    an unknown answer may hide a committed claim, which then holds the stream until an operator releases it.
+    answer, an outage, a malformed or replayed one included, is ``orchestrator_lease_unknown``. An unknown
+    answer is not retried: it may hide a committed claim, which then holds the stream until an operator
+    releases it. A verified conflict is retried once, and only after this call released the exact lease of
+    a settled turn whose children no longer block (the turn kept the claim while they were live).
     """
     from lu_machinery.session_streams.store import TURN_CONFLICT_PREFIX
     from lu_machinery.session_supervisor.remote import RemoteClaimConflictError, RemoteEpicClient
@@ -451,6 +454,8 @@ def claim_turn(stream: str, task_id: str, run_nonce: str, *, agent: str, ttl_s: 
     except RemoteClaimConflictError as exc:
         if exc.detail.startswith(f"{TURN_CONFLICT_PREFIX}:"):
             detail = exc.detail[len(TURN_CONFLICT_PREFIX) + 1:].strip()
+            if not _released_predecessor and _release_cleared_predecessor(stream, detail):
+                return claim_turn(stream, task_id, run_nonce, agent=agent, ttl_s=ttl_s, _released_predecessor=True)
             match = _LEASE_DIGEST_RE.search(detail)
             note = _held_turn_lease_note(stream, lease_digest=match.group(1)) if match else None
             suffix = f"; {note}" if note else ""
@@ -738,6 +743,31 @@ def _held_turn_lease_note(stream: str, *, lease_digest: str | None = None, task_
         return f"holder_task={tid} status={status}"
     except Exception:
         return None
+
+
+def _release_cleared_predecessor(stream: str, detail: str) -> bool:
+    """Release the settled turn that holds ``stream`` when a fresh proof says nothing of it still blocks.
+
+    Matches only the lease digest in this conflict's detail, then runs the turn's own release proof.
+    A running turn, a child that still blocks, or any unreadable state stays held. One attempt. Never raises.
+    """
+    match = _LEASE_DIGEST_RE.search(detail)
+    if match is None:
+        return False
+    digest = match.group(1)
+    try:
+        from lu_machinery.dispatcher import worker
+
+        matched = None
+        for candidate in store.list_tasks():
+            if _record_matches_turn_lease(candidate, stream, digest):
+                matched = candidate
+                break
+        if not isinstance(matched, dict) or matched.get("status") in store.ACTIVE:
+            return False
+        return worker._release_stream(matched, evidence_lost=False) is True
+    except Exception:
+        return False
 
 
 # The schema and states Monitor's /api/epics/v1 projection names (epics_router.SCHEMA, _lease_payload; SessionState).

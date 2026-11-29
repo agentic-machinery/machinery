@@ -988,11 +988,16 @@ def test_a_release_is_exact_one_shot_and_fenced_from_a_successor(task_store, mon
     assert len(calls) == 1 and "force" not in calls[0]
     assert monitor.client.stream(STREAM)["lease"]["state"] == "active"  # the outage kept it
     # A next turn's refusal (both live claim and dry-run probe) explains why the holder kept the stream.
-    store.replace({**hold, "status": "no_deliverable",
+    # The claim re-checks the turn, so the live child has to be on disk or that check would replace the reason.
+    store.replace({**hold, "status": "no_deliverable", "launch_mode": "scope", "provider_pgid": None,
                    "turn_lease_disposition": "held",
                    "turn_lease_disposition_reason": "children_unsettled: live=turn-1-child"})
+    _write(dict(schema_version=2, task_id="turn-1-child", agent="claude", mode="workspace-write", status="running",
+                run_nonce="a1b2c3d4e5f60718293a4b5c6d7e8f90", parent_task_id="turn-1",
+                parent_run_nonce=hold["run_nonce"], parent_stream=STREAM))
     probe_refusal = host_admission.turn_lease_probe(STREAM)
     assert "holder_task=turn-1 status=no_deliverable held_reason=children_unsettled: live=turn-1-child" in probe_refusal
+    monkeypatch.setattr(worker, "_provider_alive", lambda _record: False)
     with pytest.raises(host_admission.Refused) as claim_refusal:
         _reserve("turn-blocked")
     assert ("holder_task=turn-1 status=no_deliverable held_reason=children_unsettled: live=turn-1-child"
@@ -1008,6 +1013,95 @@ def test_a_release_is_exact_one_shot_and_fenced_from_a_successor(task_store, mon
     assert _reserve("turn-2", launch={"started": False}) is not None  # pre-launch abort released it again
     assert host_admission.release_turn(_reserve("turn-3", launch={"started": True})["turn_lease"], stream=STREAM,
                                        task_id="turn-3", run_nonce=store.read("turn-3")["run_nonce"]) is None
+
+
+def test_settled_turn_releases_stream_claim_when_its_last_blocking_child_is_terminal(
+    task_store, monitor, monkeypatch,
+):
+    """Defect class: a settled orchestrator turn keeps its exact stream claim after every live, unknown or
+    unreadable child is terminal, so the next turn is refused until the claim's TTL.
+
+    The turn's own settlement keeps the claim while any child still blocks (PR #1310). That settlement does
+    not run again. A running turn keeps the claim. A settled turn with a sibling still blocking keeps it.
+    Once nothing blocks, the next turn's admission releases the exact claim and starts, and the child's own
+    terminal transition releases it without waiting for that next turn.
+    """
+    monkeypatch.setattr(worker, "_provider_alive", lambda _record: False)
+    parent_hold = _reserve("turn-parent", launch={"started": True})
+    parent_nonce = parent_hold["run_nonce"]
+    child_nonces: dict[str, str] = {}
+
+    def child(task_id, status):
+        row = dict(schema_version=2, task_id=task_id, agent="claude", mode="workspace-write", status=status,
+                   run_nonce=child_nonces.setdefault(task_id, uuid.uuid4().hex), parent_task_id="turn-parent",
+                   parent_run_nonce=parent_nonce, parent_stream=STREAM, pid=_DEAD_PID, process_start="boot:1")
+        if status not in store.ACTIVE:
+            row.update(launch_mode="scope", launch_unit=f"lu-worker-{task_id}", worktree_disposition="removed")
+        _write(row)
+
+    # A running turn keeps the claim even after its child is terminal.
+    child("child-early", "done")
+    with pytest.raises(host_admission.Refused, match=f"orchestrator_stream_leased: {STREAM}"):
+        _reserve("turn-beside-running")
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "active"
+
+    # Parent settles while a child is still live: the claim stays.
+    child("child-live", "running")
+    parent = store.read("turn-parent")
+    parent.update(status="no_deliverable", launch_mode="scope", launch_unit="lu-worker-turn-parent",
+                  provider_pgid=None, finished_at=store.now(),
+                  error="orchestrator_orphaned_children: child state blocks completion (live=child-live)",
+                  no_deliverable_reason="orchestrator_orphaned_children: child state blocks completion (live=child-live)")
+    store.replace(parent)
+    worker._release_stream(parent, evidence_lost=False)
+    held = store.read("turn-parent")
+    assert held["turn_lease_disposition"] == "held"
+    assert held["turn_lease_disposition_reason"] == "children_unsettled: live=child-live"
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "active"
+    with pytest.raises(host_admission.Refused, match="orchestrator_stream_leased"):
+        _reserve("turn-while-live")
+
+    # Settling one child while a sibling is still live does not free the stream.
+    child("child-live", "done")
+    child("child-still", "running")
+    with pytest.raises(host_admission.Refused, match="orchestrator_stream_leased"):
+        _reserve("turn-while-sibling")
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "active"
+
+    # The incident state: every blocking child is already terminal, and nobody re-ran the release.
+    # The next turn's admission releases the exact claim and starts.
+    child("child-still", "done")
+    successor = _reserve("turn-next", launch={"started": False})
+    assert successor["task_id"] == "turn-next"
+    assert store.read("turn-parent")["turn_lease_disposition"] == "released"
+    assert store.read("turn-parent")["turn_lease_disposition_reason"] == "settled"
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "released"
+
+    # The child's own terminal transition releases the claim before any later turn asks.
+    later = _reserve("turn-later", launch={"started": True})
+    later_nonce = later["run_nonce"]
+    later_child_nonce = uuid.uuid4().hex
+    _write(dict(schema_version=2, task_id="child-later", agent="claude", mode="workspace-write", status="running",
+                run_nonce=later_child_nonce, parent_task_id="turn-later", parent_run_nonce=later_nonce,
+                parent_stream=STREAM, pid=_DEAD_PID, process_start="boot:1"))
+    later_rec = store.read("turn-later")
+    later_rec.update(status="no_deliverable", launch_mode="scope", launch_unit="lu-worker-turn-later",
+                     provider_pgid=None, finished_at=store.now(),
+                     error="orchestrator_orphaned_children: child state blocks completion (live=child-later)",
+                     no_deliverable_reason="orchestrator_orphaned_children: child state blocks completion (live=child-later)")
+    store.replace(later_rec)
+    worker._release_stream(later_rec, evidence_lost=False)
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "active"
+    done = dict(schema_version=2, task_id="child-later", agent="claude", mode="workspace-write", status="done",
+                run_nonce=later_child_nonce, parent_task_id="turn-later", parent_run_nonce=later_nonce,
+                parent_stream=STREAM, pid=_DEAD_PID, process_start="boot:1", launch_mode="scope",
+                launch_unit="lu-worker-child-later", worktree_disposition="removed")
+    _write(done)
+    worker._release_parent_stream_if_settled(done)
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "released"
+    assert store.read("turn-later")["turn_lease_disposition"] == "released"
+    assert store.read("turn-later")["turn_lease_disposition_reason"] == "settled"
+    assert _reserve("turn-after", launch={"started": False})["task_id"] == "turn-after"
 
 
 # --- the turn's bounds --------------------------------------------------------------------------------------------
