@@ -414,7 +414,9 @@ def test_launcher_library_python_children_never_import_from_the_cwd(tmp_path: Pa
 def test_workspace_session_reads_its_account_memory_and_writes_state_to_the_state_root(tmp_path: Path, host_layout) -> None:
     """Defect class: hooks reading another account's or another root's memory or state. From a
     non-Git project directory (the CTO workspace) the memory check reads the workspace's directory
-    under CLAUDE_CONFIG_DIR, and session state goes to the configured state root, never the workspace."""
+    under CLAUDE_CONFIG_DIR, and session state goes to the configured state root, never the workspace.
+    Also: a workspace hint naming the checkout deploy, which cannot fix a workspace; every workspace
+    deployment hint names the workspace check and its explicit apply (#1675)."""
     primary = Path(host_layout.data["repos"]["machinery"])
     fixture_git(primary, "symbolic-ref", "HEAD", "refs/heads/main")
     (primary / ".python-version").write_text(platform.python_version() + "\n")
@@ -474,6 +476,21 @@ def test_workspace_session_reads_its_account_memory_and_writes_state_to_the_stat
         return [line.strip() for line in lines if "DEPLOY" in line]
 
     assert deploy_issues() == []
+    workspace_hint = (
+        'Check: "$LU_PYTHON" -I -m lu_machinery.agent_deploy --workspace --project-root <workspace> --check. '
+        "Apply explicitly after a trusted source or release change: "
+        '"$LU_PYTHON" -I -m lu_machinery.agent_deploy --workspace --project-root <workspace>'
+    )
+    no_env = {k: v for k, v in drift_env.items() if k != "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS"}
+    ran = _invoke_session_setup(_HOOK, cwd=workspace, env=no_env, payload=drift_payload)
+    assert ran.returncode == 0, ran.stderr
+    env_lines = [line.strip() for line in json.loads(ran.stdout)["hookSpecificOutput"]["additionalContext"].splitlines()
+                 if "ENV MISSING" in line]
+    assert env_lines == [
+        "- ENV MISSING: CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS not set. In this workspace it comes from the env "
+        "block of the Claude settings source named by agents_extensions/deployment.v1.json, deployed to "
+        ".claude/settings.json; add it there. " + workspace_hint
+    ], env_lines
     record = state / ".agent" / "sessions" / "workspace-with-product.json"
     assert record.is_file()
     assert not (primary / ".agent" / "sessions" / record.name).exists()
@@ -499,6 +516,5 @@ def test_workspace_session_reads_its_account_memory_and_writes_state_to_the_stat
     # An inherited Git context naming another checkout cannot redirect the workspace check.
     drift_env["GIT_DIR"] = str(primary / ".git")
     assert deploy_issues() == [
-        "- DEPLOY DRIFT: 1 file(s) differ in this workspace's deployment. Run: "
-        '"$LU_PYTHON" -I -m lu_machinery.agent_deploy --workspace --project-root <workspace>'
+        "- DEPLOY DRIFT: 1 file(s) differ in this workspace's deployment. " + workspace_hint
     ]
