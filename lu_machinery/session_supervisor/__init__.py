@@ -271,10 +271,15 @@ def _read_claude_config(path: Path) -> tuple[dict[str, Any], os.stat_result]:
         reason = "config-not-regular" if os.path.islink(path) else "config-unreadable"
         raise ClaudeTrustRefusedError(reason, f"cannot open {path}: {os.strerror(exc.errno or 0)}") from None
     with os.fdopen(fd, "rb") as handle:
-        status = os.fstat(handle.fileno())
-        if not stat.S_ISREG(status.st_mode):
-            raise ClaudeTrustRefusedError("config-not-regular", f"{path} is not a regular file")
-        data = handle.read(_CLAUDE_CONFIG_MAX_BYTES + 1)
+        try:
+            status = os.fstat(handle.fileno())
+            if not stat.S_ISREG(status.st_mode):
+                raise ClaudeTrustRefusedError("config-not-regular", f"{path} is not a regular file")
+            data = handle.read(_CLAUDE_CONFIG_MAX_BYTES + 1)
+        except OSError as exc:
+            raise ClaudeTrustRefusedError(
+                "config-unreadable", f"cannot read {path}: {os.strerror(exc.errno or 0)}"
+            ) from None
     if len(data) > _CLAUDE_CONFIG_MAX_BYTES:
         raise ClaudeTrustRefusedError("config-too-large", f"{path} exceeds {_CLAUDE_CONFIG_MAX_BYTES} bytes")
     try:
@@ -301,6 +306,9 @@ def _is_trusted(config: Mapping[str, Any], workspace: str, path: Path) -> bool:
 
 def _replace_claude_config(path: Path, config: dict[str, Any], read: os.stat_result) -> bool:
     """Replace ``path`` with ``config`` unless it changed since ``read``; keep its mode."""
+    # ASCII escapes keep every string JSON can carry, lone surrogates included, byte for byte
+    # as a JSON reader decodes them; serialize before any file exists.
+    data = json.dumps(config, indent=2).encode("ascii")
     current = os.lstat(path)
     if (current.st_ino, current.st_size, current.st_mtime_ns) != (read.st_ino, read.st_size, read.st_mtime_ns):
         return False
@@ -309,7 +317,7 @@ def _replace_claude_config(path: Path, config: dict[str, Any], read: os.stat_res
     try:
         with os.fdopen(fd, "wb") as handle:
             os.fchmod(handle.fileno(), stat.S_IMODE(read.st_mode))
-            handle.write(json.dumps(config, ensure_ascii=False, indent=2).encode())
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
@@ -360,7 +368,8 @@ def claude_workspace_trust(
                     f"{lock} stayed held for {lock_wait:g} s; retry, or remove it once no Claude Code process "
                     f"uses {path.parent}",
                 ) from None
-            time.sleep(_CLAUDE_LOCK_POLL_SECONDS)
+            # A directory lock has no blocking acquire; the deadline above bounds this poll.
+            time.sleep(_CLAUDE_LOCK_POLL_SECONDS)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
         except OSError as exc:
             raise ClaudeTrustRefusedError(
                 "config-unwritable", f"cannot lock {path}: {os.strerror(exc.errno or 0)}"
