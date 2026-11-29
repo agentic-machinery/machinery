@@ -746,6 +746,89 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
       globalThis.setInterval = originalInterval;
       globalThis.fetch = fetchPanel;
     }
+
+    // F1 regression: filter change while /api/fleet/deliveries is in flight must not drop the reload or snap dropdowns back.
+    const savedLoc = globalThis.location;
+    const savedHist = globalThis.history;
+    const savedFetch2 = globalThis.fetch;
+    const savedInterval2 = globalThis.setInterval;
+    try {
+      const makeSelect = (opts, initial = '') => ({
+        options: opts.map(([value, textContent]) => ({value, textContent})),
+        value: initial,
+        add() {},
+        append(opt) { this.options.push(opt); },
+        replaceChildren() { this.options = []; },
+      });
+      const fakeLoc = {origin: 'http://127.0.0.1:8765', pathname: '/comms', search: '', hash: ''};
+      globalThis.location = fakeLoc;
+      globalThis.history = {
+        pushState(_state, _title, url) {
+          const parsed = new URL(url, fakeLoc.origin);
+          fakeLoc.pathname = parsed.pathname;
+          fakeLoc.search = parsed.search;
+          fakeLoc.hash = parsed.hash;
+        },
+      };
+      elements.set('filter-seat', makeSelect([['', 'All agents']], ''));
+      elements.set('filter-state', makeSelect([['', 'Any state'], ['dead_lettered', 'Dead-lettered'], ['queued', 'Queued']], ''));
+      elements.set('filter-since', makeSelect([['24h', 'Last 24 hours'], ['7d', 'Last 7 days'], ['all', 'All time']], '7d'));
+      elements.set('deliveries-content', {innerHTML: '', textContent: ''});
+      const held = new Map();
+      const deliveryFetches = [];
+      globalThis.fetch = (url) => {
+        const u = String(url);
+        if (u.startsWith('/api/fleet/deliveries')) {
+          deliveryFetches.push(u);
+          return new Promise(resolve => held.set(u, resolve));
+        }
+        return Promise.resolve({
+          ok: true, status: 200, headers: {get: () => null},
+          text: async () => JSON.stringify({driver_roster: 'available', external_roster: 'available', availability: 'available', seats: []}),
+        });
+      };
+      globalThis.setInterval = () => 1;
+      document._commsBound = false;
+      const raceApi = new Function('Machinery', commsBody + '\nrunner.start();\nreturn {navigateFilters};')(M);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(deliveryFetches, ['/api/fleet/deliveries?limit=25']);
+      // Change filter while initial deliveries GET is still pending.
+      raceApi.navigateFilters('?state=dead_lettered');
+      assert.equal(fakeLoc.search, '?state=dead_lettered');
+      assert.equal(document.getElementById('filter-state').value, 'dead_lettered');
+      // Resolve the stale initial GET (ignoring AbortController, simulating a slow/in-flight response arriving right at change).
+      held.get('/api/fleet/deliveries?limit=25')({
+        ok: true, status: 200, headers: {get: () => null},
+        text: async () => JSON.stringify({
+          availability: 'available', driver_roster: 'available', external_roster: 'available',
+          filters: {seat: null, state: null, since: '7d'}, total: 1, limit: 25, offset: 0, next_offset: null,
+          deliveries: [{message_id: firstId, sender: 'cto', recipient: 'cto', kind: 'message', state: 'acknowledged', attempt_count: 1, created_at: '2026-11-26T11:00:00Z', completed_at: null, waited_s: 1}],
+        }),
+      });
+      await new Promise(resolve => setImmediate(resolve));
+      await new Promise(resolve => setImmediate(resolve));
+      // Stale row must NOT be painted, dropdown must NOT snap back, and the follow-up dead_lettered GET must have started.
+      assert.equal(document.getElementById('filter-state').value, 'dead_lettered');
+      assert.doesNotMatch(document.getElementById('deliveries-content').innerHTML, /Delivered · acknowledged/);
+      assert.deepEqual(deliveryFetches, ['/api/fleet/deliveries?limit=25', '/api/fleet/deliveries?state=dead_lettered&limit=25']);
+      held.get('/api/fleet/deliveries?state=dead_lettered&limit=25')({
+        ok: true, status: 200, headers: {get: () => null},
+        text: async () => JSON.stringify({
+          availability: 'available', driver_roster: 'available', external_roster: 'available',
+          filters: {seat: null, state: 'dead_lettered', since: '7d'}, total: 1, limit: 25, offset: 0, next_offset: null,
+          deliveries: [{message_id: secondId, sender: 'cto', recipient: 'cto', kind: 'delivery-error', state: 'dead_lettered', attempt_count: 3, created_at: '2026-11-26T11:05:00Z', completed_at: null, waited_s: 5}],
+        }),
+      });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(document.getElementById('filter-state').value, 'dead_lettered');
+      assert.match(document.getElementById('deliveries-content').innerHTML, /Dead-lettered/);
+      assert.equal(deliveryFetches.length, 2, 'No duplicate fetch after follow-up settles');
+    } finally {
+      globalThis.location = savedLoc;
+      globalThis.history = savedHist;
+      globalThis.fetch = savedFetch2;
+      globalThis.setInterval = savedInterval2;
+    }
   }
 
   // F1 local-clock expiry + F6 on Overview and Pull requests (no extra API request on tick).

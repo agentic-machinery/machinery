@@ -186,6 +186,24 @@ function deliveryUrl(page = pageQuery()) {
   return `${DELIVERIES_URL}?${deliveryQuery(page).toString()}`;
 }
 
+function expectedFilters(page = pageQuery()) {
+  const seat = page.get("seat") || null;
+  const state = page.get("state") || null;
+  const since = page.get("since") || (state === "queued" ? "all" : "7d");
+  return {seat, state, since};
+}
+
+function payloadMatchesCurrentQuery(payload, fetchedUrl) {
+  if (typeof fetchedUrl === "string" && fetchedUrl !== deliveryUrl()) return false;
+  const filters = payload && payload.filters;
+  if (!filters || typeof filters !== "object") return true;
+  const expected = expectedFilters();
+  const seat = typeof filters.seat === "string" && filters.seat ? filters.seat : null;
+  const state = typeof filters.state === "string" && filters.state ? filters.state : null;
+  const since = typeof filters.since === "string" && filters.since ? filters.since : null;
+  return seat === expected.seat && state === expected.state && (since === null || since === expected.since);
+}
+
 function rawFragment() {
   if (typeof location !== "object" || !location || typeof location.hash !== "string") return "";
   return location.hash.startsWith("#") ? location.hash.slice(1) : location.hash;
@@ -277,7 +295,10 @@ let applyingFilters = false;
 let lastKnownSeats = null;
 let loadedDeliveries = [];
 let deliveryByKey = new Map();
-let lastRequestedDeliveriesUrl = deliveryUrl();
+let activeDeliveriesUrl = null;
+let activeDeliveriesController = null;
+let deliveriesReloadPending = false;
+let deliveriesReloadScheduled = false;
 let lastLoadedSearch = typeof location === "object" && location && typeof location.search === "string" ? location.search : "";
 
 function setChoice(id, value) {
@@ -409,7 +430,12 @@ function updateSelectedRowHighlight() {
   }
 }
 
-function renderDeliveries(payload) {
+function renderDeliveries(payload, readings = null) {
+  const fetchedUrl = Array.isArray(readings) && readings[0] && typeof readings[0].url === "string" ? readings[0].url : null;
+  if ((payload && payload._superseded) || !payloadMatchesCurrentQuery(payload, fetchedUrl)) {
+    deliveriesReloadPending = true;
+    return '<p class="muted">Loading deliveries…</p>';
+  }
   syncAppliedFilters(payload);
   loadedDeliveries = [];
   deliveryByKey = new Map();
@@ -527,6 +553,10 @@ function renderDeliveries(payload) {
 }
 
 function renderDeliveriesError(error) {
+  if ((error && error.superseded) || (error && typeof error.url === "string" && error.url !== deliveryUrl())) {
+    deliveriesReloadPending = true;
+    return '<p class="muted">Loading deliveries…</p>';
+  }
   const status = error && typeof error.status === "number" ? error.status : null;
   const detail = error && typeof error.detail === "string" ? error.detail : null;
   if (status === 422 && detail && Object.hasOwn(FILTER_DETAIL_REASONS, detail)) {
@@ -550,12 +580,19 @@ function renderDeliveriesError(error) {
 
 async function commsFetchJson(url) {
   if (!url.startsWith(DELIVERIES_URL)) return fetchJson(url);
+  activeDeliveriesUrl = url;
+  if (url === deliveryUrl()) deliveriesReloadPending = false;
   const controller = typeof AbortController === "function" ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), Machinery.API_TIMEOUT_MS) : null;
+  activeDeliveriesController = controller;
+  let timedOut = false;
+  const timer = controller ? setTimeout(() => { timedOut = true; controller.abort(); }, Machinery.API_TIMEOUT_MS) : null;
   try {
     const opts = {headers: {Accept: "application/json"}};
     if (controller) opts.signal = controller.signal;
     const response = await fetch(url, opts);
+    if (url !== deliveryUrl()) {
+      return {data: {_superseded: true}, ageHeader: null, boundHeader: null, state: null, snapshot: false, receivedAt: Date.now(), url};
+    }
     if (!response.ok) {
       let detail = null;
       try {
@@ -564,15 +601,22 @@ async function commsFetchJson(url) {
       } catch {
         detail = null;
       }
+      if (url !== deliveryUrl()) {
+        return {data: {_superseded: true}, ageHeader: null, boundHeader: null, state: null, snapshot: false, receivedAt: Date.now(), url};
+      }
       const err = new Error(`${url}: HTTP ${response.status}`);
       err.status = response.status;
       err.detail = detail;
+      err.url = url;
       throw err;
     }
     const receivedAt = Date.now();
     const receivedMono = Machinery.snapshotClockStamp();
     let data;
     try { data = JSON.parse(await response.text()); } catch { throw new Error(`${url}: Invalid JSON`); }
+    if (url !== deliveryUrl()) {
+      return {data: {_superseded: true}, ageHeader: null, boundHeader: null, state: null, snapshot: false, receivedAt: Date.now(), url};
+    }
     if (data === null || typeof data !== "object" || Array.isArray(data)) throw new Error(`${url}: Invalid JSON shape`);
     const headers = response.headers && typeof response.headers.get === "function" ? response.headers : null;
     const state = headers ? headers.get("X-Snapshot-State") : null;
@@ -586,8 +630,15 @@ async function commsFetchJson(url) {
       ...(receivedMono === null ? {} : {receivedMono}),
       url,
     };
+  } catch (error) {
+    if (!timedOut && error && error.name === "AbortError" && url !== deliveryUrl()) {
+      return {data: {_superseded: true}, ageHeader: null, boundHeader: null, state: null, snapshot: false, receivedAt: Date.now(), url};
+    }
+    if (error && typeof error === "object" && !error.url) error.url = url;
+    throw error;
   } finally {
     if (timer !== null) clearTimeout(timer);
+    if (activeDeliveriesController === controller) activeDeliveriesController = null;
   }
 }
 
@@ -931,14 +982,14 @@ async function loadMessageThread(anchorId, offset = 0) {
       `${MESSAGE_URL}/${encodeURIComponent(anchorId)}/thread?limit=${DEFAULT_LIMIT}&offset=${offset}`,
       options,
     );
-    if (seq !== messageThreadRequest || !selectedMessageId) return;
+    if (seq !== messageThreadRequest || !selectedMessageId || anchorId !== activeThreadAnchorId) return;
     let payload = null;
     try {
       payload = typeof response.text === "function" ? JSON.parse(await response.text()) : await response.json();
     } catch {
       payload = null;
     }
-    if (seq !== messageThreadRequest || !selectedMessageId) return;
+    if (seq !== messageThreadRequest || !selectedMessageId || anchorId !== activeThreadAnchorId) return;
 
     if (!response.ok) {
       const mapped = classifyReaderError(response.status, payload);
@@ -1050,23 +1101,43 @@ function selectMessage(id, {deliveryKey = null, pushHistory = true, focusReader 
 
 // ---- Panels & navigation ----
 
-function checkQueuedDeliveriesReload() {
+function flushPendingDeliveriesReload() {
+  deliveriesReloadScheduled = false;
   const desired = deliveryUrl();
-  if (desired !== lastRequestedDeliveriesUrl) {
-    lastRequestedDeliveriesUrl = desired;
-    DELIVERIES_PANEL.urls = [desired];
-    runner.retryPanel("deliveries");
+  if (!deliveriesReloadPending && activeDeliveriesUrl === desired) return;
+  deliveriesReloadPending = false;
+  DELIVERIES_PANEL.urls = [desired];
+  runner.retryPanel("deliveries");
+}
+
+function schedulePendingDeliveriesReload() {
+  const desired = deliveryUrl();
+  if (!deliveriesReloadPending && activeDeliveriesUrl === desired) return;
+  if (deliveriesReloadScheduled) return;
+  deliveriesReloadScheduled = true;
+  Promise.resolve().then(flushPendingDeliveriesReload);
+}
+
+function requestDeliveriesReload() {
+  const desired = deliveryUrl();
+  DELIVERIES_PANEL.urls = [desired];
+  deliveriesReloadPending = true;
+  if (activeDeliveriesController && typeof activeDeliveriesController.abort === "function") {
+    activeDeliveriesController.abort();
   }
+  runner.retryPanel("deliveries");
 }
 
 const DELIVERIES_PANEL = {
   id: "deliveries",
   label: "Deliveries",
   urls: [deliveryUrl()],
+  withReadings: true,
   render: renderDeliveries,
   renderError: renderDeliveriesError,
-  onData: () => {
-    checkQueuedDeliveriesReload();
+  onData: ([payload]) => {
+    schedulePendingDeliveriesReload();
+    if (payload && payload._superseded) return;
     if (selectedMessageId && !selectedDelivery) {
       const box = document.getElementById("message-body");
       if (box && box.firstChild && box.firstChild.className === "comms-reader-head") {
@@ -1075,7 +1146,7 @@ const DELIVERIES_PANEL = {
       }
     }
   },
-  onError: () => checkQueuedDeliveriesReload(),
+  onError: () => schedulePendingDeliveriesReload(),
 };
 
 const PANELS = [
@@ -1098,10 +1169,7 @@ function navigateFilters(searchText, {clearSelected = false} = {}) {
   lastLoadedSearch = normalized;
   if (clearSelected && selectedMessageId) clearSelection({restoreFocus: false, updateUrl: false});
   syncFilterFormFromUrl();
-  const nextApiUrl = deliveryUrl();
-  lastRequestedDeliveriesUrl = nextApiUrl;
-  DELIVERIES_PANEL.urls = [nextApiUrl];
-  runner.retryPanel("deliveries");
+  requestDeliveriesReload();
 }
 
 function buildFilterSearch(changedField = null) {
@@ -1135,10 +1203,7 @@ function syncFromLocationChange() {
   if (currentSearch !== lastLoadedSearch) {
     lastLoadedSearch = currentSearch;
     syncFilterFormFromUrl();
-    const nextApiUrl = deliveryUrl();
-    lastRequestedDeliveriesUrl = nextApiUrl;
-    DELIVERIES_PANEL.urls = [nextApiUrl];
-    runner.retryPanel("deliveries");
+    requestDeliveriesReload();
   }
   const rawHash = rawFragment();
   if (!rawHash) {
