@@ -151,10 +151,43 @@ def test_full_slots_answer_busy_and_malformed_requests_take_none(app: FastAPI) -
             telemetry_router._query_slots.release()
     assert busy.status_code == 503 and busy.json() == {"detail": "telemetry_busy"}
     assert busy.headers["retry-after"] == "1"
-    assert malformed.status_code == 422
+    assert malformed.status_code == 422 and malformed.json() == {
+        "detail": "invalid_query",
+        "message": "Invalid telemetry query parameters",
+    }
     with _client(app) as client:
         for _ in range(telemetry_router.QUERY_CONCURRENCY + 1):  # every slot came back
             assert client.get("/api/telemetry/v1/errors?hours=1").status_code == 200
+
+
+def test_internal_exception_message_never_reaches_telemetry_error_response_body(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Defect class: an internal exception message reaches the HTTP response body."""
+    sentinel = "internal-query-error-secret-detail-98765"
+
+    def _raise_query_error(*_args: object, **_kwargs: object) -> dict[str, object]:
+        raise telemetry_query.QueryError(sentinel)
+
+    monkeypatch.setattr(telemetry_query, "errors", _raise_query_error)
+    with caplog.at_level("WARNING", logger=telemetry_router.__name__), _client(app) as client:
+        injected = client.get("/api/telemetry/v1/errors?hours=1")
+        validation = client.get("/api/telemetry/v1/tasks?hours=0")
+
+    expected = {"detail": "invalid_query", "message": "Invalid telemetry query parameters"}
+    for response in (injected, validation):
+        assert response.status_code == 422
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json() == expected
+        assert "reason" not in response.json()
+
+    assert sentinel not in injected.text
+    assert "hours must be" not in validation.text
+    logged = [record.getMessage() for record in caplog.records]
+    assert any(sentinel in message for message in logged)
+    assert any("hours must be" in message for message in logged)
 
 
 def test_telemetry_tasks_endpoint_caller_scoping_and_private_isolation(
@@ -230,8 +263,16 @@ def test_telemetry_tasks_endpoint_caller_scoping_and_private_isolation(
 
     # Malformed arguments fail 422 before taking a scan slot.
     with _client(app) as trusted:
-        assert trusted.get("/api/telemetry/v1/tasks?hours=0").status_code == 422
-        assert trusted.get("/api/telemetry/v1/tasks?hours=1&since=2026-11-28T00:00:00%2B00:00").status_code == 422
+        bad_hours = trusted.get("/api/telemetry/v1/tasks?hours=0")
+        assert bad_hours.status_code == 422 and bad_hours.json() == {
+            "detail": "invalid_query",
+            "message": "Invalid telemetry query parameters",
+        }
+        both_args = trusted.get("/api/telemetry/v1/tasks?hours=1&since=2026-11-28T00:00:00%2B00:00")
+        assert both_args.status_code == 422 and both_args.json() == {
+            "detail": "invalid_query",
+            "message": "Invalid telemetry query parameters",
+        }
 
     # F4 + F5 regression: repeated reviews on one unchanged head never trigger quadratic _entry rebuilds,
     # and a task without its own trace_id never inherits a joined reviewer's trace_id.
