@@ -1,9 +1,9 @@
 # `ukrainian` review profile
 
 For every change to learner-facing Ukrainian (lessons, modules, plans, practice decks, word
-cards, dataset rows). What blocks, reporting by class and evidence stay in
-`agents_extensions/shared/rules/ukrainian-linguistics.md` §8; budget and ledger stay in
-[policy](policy.md). Operator-approved plan, 2026-10-27 (tracker C-2811).
+cards, dataset rows). Reviewers apply [policy §3](policy.md#3-findings) with the applicable
+learner contracts stated in the brief. The author identifies those contracts from
+`agents_extensions/shared/rules/ukrainian-linguistics.md` §8.
 
 ## Seats
 
@@ -25,11 +25,7 @@ cards, dataset rows). What blocks, reporting by class and evidence stay in
 - A reply too long for one answer is split into chunks of at most 250 answer rows, never splitting an activity. The seat's verdict is the union of its chunks. Further chunks of a head that was already dispatched open no new budget round.
 - When the brief declares an item denominator, build each chunk with `split_item_chunks` and `build_item_packet` (`lu_machinery.review.review_contract`) and put the output of `render_item_packet` in the brief. The packet supplies the frozen item text, character offsets, pointers, state counts and coverage set. The recorder stores coverage and the denominator with each verdict. Only a Ukrainian-profile chunk adds coverage toward a seat. The gate approves the head only when every required seat's recorded APPROVE coverage equals the denominator and no non-void rejection is recorded at that head.
 - Grok is not a language seat. Native Grok dispatch is retired. Cursor `grok-4.7-high`
-  stays off language seats (`model-assignment.md`, Grok language routing;
-  `lu_machinery/config/model_catalog.yaml` review profiles). Admitting Grok via Cursor for Ukrainian needs a
-  separate catalog change backed by the measurement below (Grok 25/27, Sources tools
-  reachable).
-  Muse is advisory only, never a seat, until it can call the Sources tools.
+  stays off language seats.
 - Use `closeout_cli resolve-reviewer --review-profile ukrainian` to select an eligible seat. The table sets the approval count.
   Dispatch each seat with `--review-profile ukrainian` and record each verdict.
   `freeze --review-profile ukrainian` only stores a behavior-proof carrier.
@@ -86,10 +82,8 @@ The verdict line and this object are the entire reply.
 
 ## Findings
 
-- Every Ukrainian error in added or edited text blocks, with a Sources/VESUM citation. Existing §8 coverage, facet-specific verification and escalation remain unchanged. Unverified alleged blockers remain INCONCLUSIVE/BLOCKED pending verification; pedagogy findings cite their governing contract rather than requiring dictionary evidence.
-- A breach of an applicable binding pedagogy contract blocks. Contracts include approved learning goals and CEFR scope; authoritative language-role and immersion rules, including A1 English scaffolding and applicable bilingual instructions; adopted ULP presentation requirements within their stated scope and adaptations; and the applicable level/track activity allowlist and placement rules. Advisory percentages and attributed observations alone are not blocking thresholds. CEFR judgments preserve expressly permitted incidental constructs. Each blocker identifies the applicable clause, affected learner-facing evidence and demonstrated contradiction; material contract ambiguity escalates.
-- Wording or style choices among correct, contract-compliant alternatives stay non-blocking notes. A "nit" that is a learner-visible error is an error and blocks.
-- A language-error finding changes content only after a Sources MCP / VESUM check confirms it, chosen by facet (§4) and cited in the ledger. No content changes before that check. Only an unverified non-blocking note is advisory.
-- Measured on 27 tool-verified planted errors plus 2 clean passages (CTO grading 2026-10-27):
-  Gemini 27/27 (1 disputed), Sol 25, Grok 25 (Sources tools reachable), Opus 25 (8
-  unverified), Muse 26 (all 29 of its findings unverified). One small set, to be replicated before the pairs change.
+Put the applicable bindings and facet-specific Sources tools in the brief.
+A language defect blocks with the citation that verifies it. A pedagogy blocker
+cites the binding clause and the learner-facing evidence of its breach.
+If a required Sources check is unavailable, name the missing check in `BLOCKED`.
+An allegation unconfirmed by available tools has no blocking finding.

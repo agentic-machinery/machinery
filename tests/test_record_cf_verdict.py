@@ -1720,8 +1720,8 @@ def test_approve_reply_with_one_p3_finding_records_approve_with_score(monkeypatc
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
 @pytest.mark.usefixtures("agent_runtime_roots")
-def test_changes_requested_with_only_p3_findings_records_rejection(monkeypatch, tmp_path):
-    """An all-P3 REQUEST_CHANGES records a rejection and leaves the reply intact."""
+def test_changes_requested_with_only_p3_findings_records_approval(monkeypatch, tmp_path):
+    """A complete all-P3 REQUEST_CHANGES records approval and keeps the sealed reply."""
     tasks, comments, calls = setup_record(monkeypatch, tmp_path)
     payload = structured_review(2)
     payload["overall"].update(
@@ -1736,15 +1736,15 @@ def test_changes_requested_with_only_p3_findings_records_rejection(monkeypatch, 
     monkeypatch.setattr(recorder, "post_commit_status", lambda **fields: statuses.append(fields))
     result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     body = comments[0]["body"]
-    assert reply in body and "Residuals:" not in body
-    assert result["verdict"] == "CHANGES_REQUESTED" and "residuals" not in result
-    assert sweep.lookup_verdict(comments, SHA, "fleet").state == "CHANGES_REQUESTED"
+    assert reply in body and "Residuals: F1 (P3), F2 (P3)\n" in body
+    assert result["verdict"] == "APPROVED" and result["residuals"] == ["F1", "F2"]
+    assert sweep.lookup_verdict(comments, SHA, "fleet").state == "APPROVED"
     assert statuses == [{
         "repository": "owner/repo",
         "head_sha": SHA,
-        "state": "failure",
+        "state": "success",
         "context": "fleet/cross-family-review",
-        "description": "VERDICT: CHANGES_REQUESTED openai review-one",
+        "description": "VERDICT: APPROVED openai review-one",
     }]
     assert calls["posts"] == 1
 

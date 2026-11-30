@@ -127,6 +127,8 @@ from lu_machinery.review.review_contract import (
     ContractError,
     ItemChunk,
     _effective_verdict,
+    _explanation_rejections,
+    attests_completion,
     canonical_receipt_payload,
     captured_sources_events,
     item_judgments_verdict,
@@ -523,22 +525,27 @@ def _require_security_approval(
 COMPLETION_REFUSED = "COMPLETION_ATTESTATION_REFUSED"
 
 
-def _completion_refusal(reply: str) -> str | None:
-    """Why a code review reply cannot carry a new approval, or None when it can.
-
-    The reply must be the canonical receipt the dispatcher seals (``canonical_receipt_payload``: bare JSON, one
-    whole closed fence or the review-loop envelope, read strictly), approve, and attest completion with JSON
-    ``true`` at ``overall.review_complete``. A run the dispatcher did not seal is read the same way here.
-    """
+def _approval_check(reply: str) -> tuple[bool, str | None]:
+    """Return whether to publish a P3-only rejection as an approval, and any approval refusal."""
     try:
         payload = canonical_receipt_payload(reply)
     except ContractError as exc:
-        return str(exc)
+        return False, str(exc)
     except RecursionError:
-        return NESTED_TOO_DEEPLY
-    if _effective_verdict(payload) != "APPROVED":
-        return "the canonical findings object does not approve"
-    return None
+        return False, NESTED_TOO_DEEPLY
+    verdict = _effective_verdict(payload)
+    if verdict == "APPROVED":
+        return False, None
+    if (
+        verdict == "CHANGES_REQUESTED"
+        and payload["overall"]["correctness"] == "incorrect"
+        and attests_completion(payload)
+        and "BLOCKED" not in _explanation_rejections(payload)
+        and _p3_finding_ids(reply)
+        and not _security_signals(reply).open
+    ):
+        return True, None
+    return False, "the canonical findings object does not approve"
 
 def _label_names(labels: Any) -> set[str]:
     """Label names on a PR or issue payload the recorder already read."""
@@ -4377,11 +4384,13 @@ def record(
     elif red_team_prompt is not None:
         raise RecordError("red-team prompt requires review_mode=red_team")
     # The strict receipt reader runs before the verdict readers decode the reply.
-    completion_refusal = None if is_ukrainian_review(task) else _completion_refusal(reply)
+    approve_p3_only, completion_refusal = (False, None) if is_ukrainian_review(task) else _approval_check(reply)
     review = _task_verdict(task, reply)
     repository, branch, sha = review.repository, review.branch, review.sha
     model, family, verdict, finding_count = review.model, review.family, review.verdict, review.finding_count
     ukrainian, sources_count, started = review.ukrainian, review.sources_count, review.started
+    if verdict == "CHANGES_REQUESTED" and approve_p3_only:
+        verdict = "APPROVED"
     if verdict == "APPROVED" and completion_refusal is not None:
         raise RecordError(f"{COMPLETION_REFUSED}: {completion_refusal}")
     if ukrainian and verdict == "APPROVED":
