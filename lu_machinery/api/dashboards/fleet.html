@@ -13,7 +13,7 @@
   <div class="header-top">
     <div class="title">
       <h1>Fleet</h1>
-      <p class="purpose">Live workers, recently finished dispatches, seats with queued mail, ACP discussions, and Fleet Comms metrics.</p>
+      <p class="purpose">Task records awaiting a keep/close decision, Fleet Comms failures, seats with queued mail, live workers, recently finished dispatches, and ACP discussions.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -30,28 +30,36 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
-  <div class="wide">
-    <div id="token-use-content"><a href="/model-stats#token-use">Tokens, last 7 days</a> · Loading…</div>
-    <small class="age" id="token-use-age"></small>
-  </div>
-  <section class="wide" id="fleet">
-    <h2>Agent fleet <span class="age" id="workers-age">Loading…</span></h2>
-    <p id="workers-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
-    <div id="workers-content">Loading…</div>
-    <h3>Recently finished <span class="age muted" id="recent-age">Loading…</span></h3>
-    <p id="recent-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
-    <div id="recent-content">Loading…</div>
-  </section>
-  <section class="wide stacked" id="seats">
-    <h2>Seats <span class="age" id="seats-age">Loading…</span></h2>
-    <p id="seats-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
-    <div id="seats-content">Loading…</div>
+  <!-- Shared section order: needs a decision, blocked or broken, at risk, moving, done and history. -->
+  <section class="wide" id="decisions">
+    <h2>Needs a keep/close decision <span class="age" id="decisions-age">Loading…</span></h2>
+    <p id="decisions-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="decisions-content">Loading…</div>
   </section>
   <section class="wide" id="comms">
     <h2>Fleet Comms <span class="age" id="comms-age">Loading…</span></h2>
     <p id="comms-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="comms-content">Loading…</div>
   </section>
+  <section class="wide stacked" id="seats">
+    <h2>Seats <span class="age" id="seats-age">Loading…</span></h2>
+    <p id="seats-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="seats-content">Loading…</div>
+  </section>
+  <section class="wide" id="fleet">
+    <h2>Agent fleet <span class="age" id="workers-age">Loading…</span></h2>
+    <p id="workers-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="workers-content">Loading…</div>
+  </section>
+  <section class="wide" id="finished">
+    <h2>Recently finished <span class="age" id="recent-age">Loading…</span></h2>
+    <p id="recent-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="recent-content">Loading…</div>
+  </section>
+  <div class="wide">
+    <div id="token-use-content"><a href="/model-stats#token-use">Tokens, last 7 days</a> · Loading…</div>
+    <small class="age" id="token-use-age"></small>
+  </div>
   <section class="wide" id="discussions">
     <details id="discussions-disclosure">
       <summary>Discussions (ACP transcripts)</summary>
@@ -151,11 +159,6 @@ const OUTCOME_CLASS = {
 
 function renderRecent(list) {
   const tasks = (Array.isArray(list.tasks) ? list.tasks : []).filter(task => !ACTIVE.has(task.status));
-  const attention = list.needs_attention || {};
-  const pending = Array.isArray(attention.tasks) ? attention.tasks : [];
-  const attentionHtml = attention.total ? `<details><summary class="warn">${escapeHtml(attention.total)} unfinished task records need a keep/close decision. Showing up to ${pending.length}.</summary>`
-    + table(["Task", "Model", "State"], pending.map(task => [text(task.task_id),
-      text(modelOf(task) || task.agent), text(task.status, "bad")])) + "</details>" : "";
   return table(["Task", "Model", "Outcome", "Finished", "Took", "PR"], tasks.map(task => [
     text(task.task_id),
     text(modelOf(task) || task.agent),
@@ -163,8 +166,30 @@ function renderRecent(list) {
     text(task.finished_at ? relative(task.finished_at) : null, "num"),
     text(span(task.duration_s), "num"),
     text(task.delivery_pr || null, task.delivery_pr ? "" : "muted"),
-  ])) + attentionHtml;
+  ]));
 }
+
+// A missing or malformed count is unknown, never "nothing to decide".
+function renderDecisions(list) {
+  const attention = list.needs_attention;
+  const total = attention?.total;
+  if (!Number.isInteger(total) || total < 0) return unknown("keep/close decision count unavailable");
+  if (total === 0) return '<p class="muted">No task records need a keep/close decision.</p>';
+  const pending = Array.isArray(attention.tasks) ? attention.tasks : [];
+  return `<p class="warn">${escapeHtml(total)} unfinished task records need a keep/close decision. Showing up to ${pending.length}.</p>`
+    + table(["Task", "Model", "State"], pending.map(task => [text(task.task_id),
+      text(modelOf(task) || task.agent), text(task.status, "bad")]));
+}
+
+// One line when a section has nothing to act on; the same data stays one click away.
+// The reader's open state survives the periodic repaint.
+function collapsed(panelId, summary, body) {
+  const shown = typeof document === "object" && document
+    ? document.querySelector?.(`#${panelId}-content > details`) : null;
+  return `<details${shown?.open ? " open" : ""}><summary class="muted">${escapeHtml(summary)}</summary>${body}</details>`;
+}
+
+const FAILURE_KINDS = [["dead_letters", "Dead letters"], ["failed_deliveries", "Deliveries failed"], ["failed_jobs", "Jobs failed"]];
 
 function renderComms(metrics) {
   if (metrics.db_error || metrics.db_missing) return unknown("Fleet Comms is unavailable");
@@ -176,13 +201,16 @@ function renderComms(metrics) {
     [text("Deliveries queued"), text(deliveries.queued, "num"), text(""), text(""), text("")],
     [text("Jobs queued"), text(jobs.queued, "num"), text(""), text(""), text("")],
   ];
-  for (const [key, label] of [["dead_letters", "Dead letters"], ["failed_deliveries", "Deliveries failed"], ["failed_jobs", "Jobs failed"]]) {
+  for (const [key, label] of FAILURE_KINDS) {
     const day = windows["24h"]?.[key], week = windows["7d"]?.[key];
     rows.push([text(label), text(""), text(day?.total ?? "?", day?.total ? "num warn" : "num"), text(week?.total ?? "?", week?.total ? "num warn" : "num"), text(lifetime[key] ?? "?", "num")]);
     const recipients = new Set([...Object.keys(day?.by_recipient || {}), ...Object.keys(week?.by_recipient || {})]);
     for (const recipient of [...recipients].sort()) rows.push([text(`  ${recipient}`), text(""), text(day?.by_recipient?.[recipient] ?? 0, "num"), text(week?.by_recipient?.[recipient] ?? 0, "num"), text("")]);
   }
-  return table(["Measure", "Current", "24 h", "7 d", "Lifetime"], rows);
+  const full = table(["Measure", "Current", "24 h", "7 d", "Lifetime"], rows);
+  const healthy = reachable === true
+    && FAILURE_KINDS.every(([key]) => ["24h", "7d"].every(span => windows[span]?.[key]?.total === 0));
+  return healthy ? collapsed("comms", "Reachable. No dead letters or failures in the last 7 days.", full) : full;
 }
 
 const SEATS_URL = "/api/fleet/seats";
@@ -295,7 +323,7 @@ function renderSeats(payload) {
     return notice("Seat list unavailable", "seats", "Seats");
   }
   recoverNotice("seats", "Seats");
-  return table(SEAT_HEADERS, payload.seats.map(row => [
+  const full = table(SEAT_HEADERS, payload.seats.map(row => [
     text(row.seat),
     tokenCell(row.kind),
     stateCell(row),
@@ -303,19 +331,23 @@ function renderSeats(payload) {
     oldestCell(row),
     activityCell(row),
   ]), true);
+  const quiet = payload.seats.length > 0 && waitingSeats(payload) === 0
+    && payload.lease_availability === "available"
+    && payload.seats.every(row => typeof row.lease_state === "string" && row.lease_state);
+  return quiet ? collapsed("seats", `No seats have queued mail (${payload.seats.length} listed).`, full) : full;
 }
 
 function renderChips(latest) {
   const out = [];
-  if (latest.workers) out.push(chip("#fleet", (latest.workers.tasks || []).length, "live workers"));
-  if (latest.seats) {
-    const waiting = waitingSeats(latest.seats);
-    out.push(chip("#seats", waiting === null ? "?" : waiting, "seats waiting", waiting === null || waiting > 0 ? "warn" : ""));
-  }
   if (latest.comms) {
     const dead = latest.comms.failure_windows?.["24h"]?.dead_letters?.total;
     out.push(chip("#comms", dead ?? "?", "dead letters / 24 h", dead ? "warn" : ""));
   }
+  if (latest.seats) {
+    const waiting = waitingSeats(latest.seats);
+    out.push(chip("#seats", waiting === null ? "?" : waiting, "seats waiting", waiting === null || waiting > 0 ? "warn" : ""));
+  }
+  if (latest.workers) out.push(chip("#fleet", (latest.workers.tasks || []).length, "live workers"));
   return out.join("");
 }
 
@@ -365,6 +397,7 @@ function renderTokenUse(payload) {
 const PANELS = [
   {id: "workers", label: "Agent fleet", urls: ["/api/delegate/active"], render: renderWorkers, onData: () => enrichWorkerPrs(), onTick: expireWorkerPrsIfStale, onError: () => { latestPrsReading = null; }},
   {id: "recent", label: "Recently finished", urls: ["/api/delegate/recent"], render: renderRecent},
+  {id: "decisions", label: "Keep/close decisions", urls: ["/api/delegate/recent"], render: renderDecisions},
   {id: "comms", label: "Fleet Comms", urls: ["/api/comms/v1/metrics"], render: renderComms},
   {id: "seats", label: "Seats", urls: [SEATS_URL], render: renderSeats},
   {id: "token-use", label: "Token use", urls: ["/api/fleet/model-stats?window=7d&view=tokens"],

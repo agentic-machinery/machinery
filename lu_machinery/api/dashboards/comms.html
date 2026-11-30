@@ -13,7 +13,7 @@
   <div class="header-top">
     <div class="title">
       <h1>Comms</h1>
-      <p class="purpose">Filtered Fleet Comms deliveries, dead letters, and on-demand message and thread reading.</p>
+      <p class="purpose">Dead-lettered and failed deliveries, then queued and in-progress ones, then the filtered delivery history with on-demand message and thread reading.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -31,40 +31,57 @@
 </header>
 <main id="main" tabindex="-1">
   <div class="comms-workspace" id="comms-workspace">
-    <section class="comms-list-pane" id="deliveries" aria-labelledby="deliveries-heading">
-      <h2 id="deliveries-heading" tabindex="-1">Deliveries <span class="age" id="deliveries-age">Loading…</span></h2>
-      <div class="comms-attention">
-        <a id="dead-letter-shortcut" class="comms-attention-link" href="/comms?state=dead_lettered">Delivery needs attention · Dead-lettered</a>
+    <div class="comms-list-pane">
+      <!-- Shared section order: blocked or broken, at risk, moving, done and history. -->
+      <div style="display: grid; gap: 14px">
+        <section id="broken">
+          <h2>Dead-lettered and failed <span class="age" id="broken-age">Loading…</span></h2>
+          <p id="broken-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+          <div id="broken-content">Loading…</div>
+        </section>
+        <section id="waiting">
+          <h2>Queued <span class="age" id="waiting-age">Loading…</span></h2>
+          <p id="waiting-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+          <div id="waiting-content">Loading…</div>
+        </section>
+        <section id="moving">
+          <h2>In progress <span class="age" id="moving-age">Loading…</span></h2>
+          <p id="moving-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+          <div id="moving-content">Loading…</div>
+        </section>
+        <section id="deliveries" aria-labelledby="deliveries-heading">
+          <h2 id="deliveries-heading" tabindex="-1">Deliveries <span class="age" id="deliveries-age">Loading…</span></h2>
+          <form id="delivery-filters" class="filters comms-filters" method="get" action="/comms">
+            <label>To agent
+              <select id="filter-seat" name="seat" autocomplete="off">
+                <option value="">All agents</option>
+              </select>
+            </label>
+            <label>Delivery state
+              <select id="filter-state" name="state" autocomplete="off">
+                <option value="">Any state</option>
+                <option value="queued">Queued</option>
+                <option value="running">In progress</option>
+                <option value="acknowledged">Delivered · acknowledged</option>
+                <option value="dead_lettered">Dead-lettered</option>
+                <option value="failed">Failed</option>
+                <option value="expired">Expired</option>
+              </select>
+            </label>
+            <label>When
+              <select id="filter-since" name="since" autocomplete="off">
+                <option value="24h">Last 24 hours</option>
+                <option value="7d" selected>Last 7 days</option>
+                <option value="all">All time</option>
+              </select>
+            </label>
+            <button type="button" class="retry comms-action-btn" data-clear-filters>Clear filters</button>
+          </form>
+          <p id="deliveries-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+          <div id="deliveries-content">Loading…</div>
+        </section>
       </div>
-      <form id="delivery-filters" class="filters comms-filters" method="get" action="/comms">
-        <label>To agent
-          <select id="filter-seat" name="seat" autocomplete="off">
-            <option value="">All agents</option>
-          </select>
-        </label>
-        <label>Delivery state
-          <select id="filter-state" name="state" autocomplete="off">
-            <option value="">Any state</option>
-            <option value="queued">Queued</option>
-            <option value="running">In progress</option>
-            <option value="acknowledged">Delivered · acknowledged</option>
-            <option value="dead_lettered">Dead-lettered</option>
-            <option value="failed">Failed</option>
-            <option value="expired">Expired</option>
-          </select>
-        </label>
-        <label>When
-          <select id="filter-since" name="since" autocomplete="off">
-            <option value="24h">Last 24 hours</option>
-            <option value="7d" selected>Last 7 days</option>
-            <option value="all">All time</option>
-          </select>
-        </label>
-        <button type="button" class="retry comms-action-btn" data-clear-filters>Clear filters</button>
-      </form>
-      <p id="deliveries-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
-      <div id="deliveries-content">Loading…</div>
-    </section>
+    </div>
     <section class="comms-reader-pane" id="message-reader" aria-label="Message reader" tabindex="-1">
       <button type="button" class="comms-back" id="reader-back" aria-label="Back to messages">← Back to messages</button>
       <p class="muted" id="reader-redaction-notice">Loopback-only message reader. Redaction is best-effort for secrets and paths only (hostnames and IP addresses are not redacted).</p>
@@ -344,14 +361,6 @@ function fillSeatOptions(payload = lastKnownSeats) {
   finally { applyingFilters = false; }
 }
 
-function syncDeadLetterShortcut(activeState) {
-  const link = typeof document === "object" && document && document.getElementById
-    ? document.getElementById("dead-letter-shortcut") : null;
-  if (!link || typeof link.setAttribute !== "function") return;
-  if (activeState === "dead_lettered") link.setAttribute("aria-current", "true");
-  else if (typeof link.removeAttribute === "function") link.removeAttribute("aria-current");
-}
-
 function syncFilterFormFromUrl() {
   const params = pageQuery();
   const state = params.get("state") || "";
@@ -360,7 +369,6 @@ function syncFilterFormFromUrl() {
   setChoice("filter-state", state);
   setChoice("filter-since", since);
   setChoice("filter-seat", params.get("seat") || "");
-  syncDeadLetterShortcut(state);
 }
 
 function syncAppliedFilters(payload) {
@@ -371,7 +379,6 @@ function syncAppliedFilters(payload) {
   setChoice("filter-state", state);
   setChoice("filter-since", since);
   setChoice("filter-seat", typeof filters.seat === "string" ? filters.seat : "");
-  syncDeadLetterShortcut(state);
 }
 
 function pageHref(offset) {
@@ -578,8 +585,44 @@ function renderDeliveriesError(error) {
   return unavailableDeliveries("Deliveries could not load.");
 }
 
+// Counts for the sections above the list: one row each, read for its total, across all agents.
+// limit comes first so a count URL never equals the list's URL, which always ends with limit.
+function countSpec(state, since, label) {
+  return {state, since, label, url: `${DELIVERIES_URL}?limit=1&state=${state}&since=${since}`};
+}
+
+const COUNT_SECTIONS = [
+  {id: "broken", label: "Dead-lettered and failed", empty: "No dead-lettered or failed deliveries created in the last 7 days.",
+    specs: [countSpec("dead_lettered", "7d", "dead-lettered, created in the last 7 days"),
+      countSpec("failed", "7d", "failed, created in the last 7 days")]},
+  {id: "waiting", label: "Queued", empty: "No deliveries are queued.",
+    specs: [countSpec("queued", "all", "queued, all time")]},
+  {id: "moving", label: "In progress", empty: "No deliveries are in progress.",
+    specs: [countSpec("running", "all", "in progress, all time")]},
+];
+const COUNT_URLS = new Set(COUNT_SECTIONS.flatMap(section => section.specs.map(spec => spec.url)));
+
+// null means unknown: an unavailable store or roster, an unreadable total, or another filter's answer.
+function deliveryCount(payload, spec) {
+  const filters = payload?.filters;
+  if (payload?.availability !== "available" || payload.driver_roster !== "available" || payload.external_roster !== "available"
+    || filters?.state !== spec.state || filters.since !== spec.since || filters.seat !== null) return null;
+  return Number.isInteger(payload.total) && payload.total >= 0 ? payload.total : null;
+}
+
+function renderCounts(section, payloads) {
+  const counts = section.specs.map((spec, index) => ({spec, total: deliveryCount(payloads[index], spec)}));
+  if (counts.every(item => item.total === 0)) return `<p class="muted">${escapeHtml(section.empty)}</p>`;
+  const items = counts.filter(item => item.total !== 0).map(({spec, total}) => {
+    const href = `/comms?state=${spec.state}&since=${spec.since}`;
+    return `<a class="comms-attention-link" data-page-link href="${escapeHtml(href)}">`
+      + `${escapeHtml(total === null ? "? (count unavailable)" : total)} ${escapeHtml(spec.label)}</a>`;
+  });
+  return `<div class="comms-attention">${items.join(" ")}</div>`;
+}
+
 async function commsFetchJson(url) {
-  if (!url.startsWith(DELIVERIES_URL)) return fetchJson(url);
+  if (!url.startsWith(DELIVERIES_URL) || COUNT_URLS.has(url)) return fetchJson(url);
   activeDeliveriesUrl = url;
   if (url === deliveryUrl()) deliveriesReloadPending = false;
   const controller = typeof AbortController === "function" ? new AbortController() : null;
@@ -1154,6 +1197,12 @@ const DELIVERIES_PANEL = {
 };
 
 const PANELS = [
+  ...COUNT_SECTIONS.map(section => ({
+    id: section.id,
+    label: section.label,
+    urls: section.specs.map(spec => spec.url),
+    render: (...payloads) => renderCounts(section, payloads),
+  })),
   DELIVERIES_PANEL,
   {id: "seats", label: "Seats", urls: [SEATS_URL], render: () => "", onData: ([payload]) => fillSeatOptions(payload)},
 ];
@@ -1255,13 +1304,6 @@ function bindComms() {
     }
 
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-
-    const shortcut = target.closest("#dead-letter-shortcut");
-    if (shortcut) {
-      event.preventDefault();
-      navigateFilters("?state=dead_lettered", {clearSelected: false});
-      return;
-    }
 
     const pageLink = target.closest("a[data-page-link]");
     if (pageLink && typeof pageLink.getAttribute === "function") {
