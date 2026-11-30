@@ -245,18 +245,59 @@ def approved_findings(rejected_findings):
     }
 
 
+# The first 14 strings are quoted verbatim in the round-one review's F1.
+_REVIEWER_SUFFIXES = (
+    "Not yet complete.",
+    "Still reviewing the tests.",
+    "I will continue in the next message.",
+    "Not done yet.",
+    "Review in progress.",
+    "More findings to follow.",
+    "I ran out of time.",
+    "CI is still pending.",
+    "I could not read the schema.",
+    "This is a draft review.",
+    "Перевірку не завершено.",
+    "Changes requested.",
+    "Request changes please.",
+    "Reject.",
+)
+
+_RECONSTRUCTED_SUFFIXES = (
+    "The last check is still outstanding.",
+    "The review has yet to start.",
+    "This is a placeholder until I can see the test result.",
+    "I cannot sign off on this.",
+    "My recommendation is to decline this patch.",
+    "I would approve after the fixture passes.",
+    "I approve the tests but reject the implementation.",
+    "Treat the preceding object as a draft.",
+    "My final verdict is __REQUEST_CHANGES__.",
+    "Actual outcome is `BLOCKED` until the source is available.",
+)
+
+
 @pytest.mark.parametrize("stderr", ["", "credential-save: EBUSY"], ids=["clean", "stderr-noise"])
-@pytest.mark.parametrize(("case", "failure"), [
-    ("reject", None),
-    ("approve-with-suffix", "review_completion_not_attested"),
-    ("completion-added", "review_completion_not_attested"),
-    ("security-added", "review_security_attestation_refused"),
-    ("security-upgraded", "review_security_attestation_refused"),
-    ("security-objection-removed", "review_security_attestation_refused"),
-    ("security-kept", None),
+@pytest.mark.parametrize(("case", "failure", "suffix"), [
+    ("reject", None, ""),
+    ("approve-with-suffix", "review_completion_not_attested", "I checked the settlement path."),
+    ("approve-with-suffix", "review_completion_not_attested", " I checked the settlement path."),
+    ("completion-added", "review_completion_not_attested", ""),
+    ("security-added", "review_security_attestation_refused", ""),
+    ("security-upgraded", "review_security_attestation_refused", ""),
+    ("security-objection-removed", "review_security_attestation_refused", ""),
+    ("security-kept", None, ""),
+    *(
+        pytest.param("approve-with-suffix", "review_completion_not_attested", suffix, id=f"verbatim-{index}")
+        for index, suffix in enumerate(_REVIEWER_SUFFIXES, 1)
+    ),
+    *(
+        pytest.param("approve-with-suffix", "review_completion_not_attested", suffix, id=f"reconstructed-{index}")
+        for index, suffix in enumerate(_RECONSTRUCTED_SUFFIXES, 1)
+    ),
 ])
 def test_same_verdict_first_and_corrected_replies_settle_as_that_verdict(
-    approved_findings, rejected_findings, stderr, case, failure,
+    approved_findings, rejected_findings, stderr, case, failure, suffix,
 ):
     """Defect class: a format correction changes the attestation supporting the verdict."""
     from lu_machinery.fleet_comms.review_publication import resolve_verdict_and_evidence
@@ -276,7 +317,7 @@ def test_same_verdict_first_and_corrected_replies_settle_as_that_verdict(
 
     first = json.dumps(original)
     if case == "approve-with-suffix":
-        first += "I checked the settlement path."
+        first += suffix
     elif case == "reject":
         first = "I finished checking the settlement path.\n\n" + first
     assert resolve_verdict_and_evidence(corrected)[0] == ("CHANGES_REQUESTED" if case == "reject" else "APPROVED")
@@ -284,9 +325,17 @@ def test_same_verdict_first_and_corrected_replies_settle_as_that_verdict(
 
 
 @pytest.mark.parametrize("stderr", ["", "credential-save: EBUSY"], ids=["clean", "stderr-noise"])
-@pytest.mark.parametrize("conflict", ["changed-verdict", "second-json", "suffix-verdict"])
+@pytest.mark.parametrize(("conflict", "completion"), [
+    ("changed-verdict", True),
+    ("second-json", True),
+    ("suffix-verdict", True),
+    ("rejection-to-approval", None),
+    ("rejection-to-approval", False),
+    ("rejection-line-to-approval", None),
+    ("blocked-line-to-approval", None),
+])
 def test_conflicting_first_and_corrected_verdicts_still_fail_ambiguous(
-    approved_findings, rejected_findings, stderr, conflict,
+    approved_findings, rejected_findings, stderr, conflict, completion,
 ):
     """Defect class: format correction accepts conflicting review declarations."""
     if conflict == "changed-verdict":
@@ -301,10 +350,20 @@ def test_conflicting_first_and_corrected_verdicts_still_fail_ambiguous(
     else:
         corrected = approved_findings
         approval = json.dumps(corrected)
-        if conflict == "second-json":
+        if conflict == "rejection-to-approval":
+            first = "I finished checking the settlement path.\n\n" + json.dumps(rejected_findings)
+        elif conflict == "rejection-line-to-approval":
+            first = "VERDICT: REQUEST_CHANGES"
+        elif conflict == "blocked-line-to-approval":
+            first = "VERDICT: BLOCKED"
+        elif conflict == "second-json":
             first = f"```json\n{approval}\n```\n\n```json\n{json.dumps(rejected_findings)}\n```"
         else:
             first = approval + "\nVERDICT: REQUEST_CHANGES"
+    if completion is None:
+        corrected["overall"].pop("review_complete")
+    else:
+        corrected["overall"]["review_complete"] = completion
     assert _cursor_correction_replay(first, corrected, stderr) == "review_ambiguous_verdict"
 
 
