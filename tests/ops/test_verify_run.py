@@ -9,6 +9,8 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pytest
+
 from lu_machinery.api.route_contracts import RouteContract
 from lu_machinery.ops import verify_run
 from tests.helpers.wheel import install_release, release_wheel
@@ -53,24 +55,119 @@ def _contract(pattern: str, match: str) -> RouteContract:
     )
 
 
-def test_timed_out_get_that_recovers_passes_with_both_timings(monkeypatch) -> None:
-    """A transient timeout must not fail a route that answers on the next GET."""
-    attempts = iter([(None, b"", 1.001, "timed out"), (200, b"", 0.125, "")])
-    monkeypatch.setattr(verify_run, "_exchange", lambda *args, **kwargs: next(attempts))
-    result = verify_run.check_get("http://127.0.0.1:8765", "/route", budget=1.0)
-    assert result["ok"] is True
-    assert result["status"] == 200
-    assert result["attempt_elapsed_s"] == [1.001, 0.125]
+def test_healthy_slow_route_passes_below_cap_and_above_cap_fails() -> None:
+    """Defect class: a healthy route slower than the per-probe budget fails the gate."""
+    release = threading.Event()
+
+    class _LatencyHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/slow":
+                if release.wait(timeout=1.15):
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+                return
+            if self.path == "/above-cap":
+                if release.wait(timeout=0.5):
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"too late")
+                return
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _LatencyHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        receipt = verify_run.run(["api"], base_url=base, api_paths=["/slow"])
+        capped = verify_run.run(
+            ["api"], base_url=base, budget=0.15, api_paths=["/above-cap"]
+        )
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+
+    assert receipt["ok"] is True
+    area = receipt["areas"][0]
+    assert area["passed"] == 1
+    assert area["failed"] == []
+    assert area["slow"] == ["/slow"]
+    assert area["slow_threshold_s"] == verify_run.DEFAULT_SLOW_THRESHOLD_S
+    check = area["checks"][0]
+    assert check["target"] == "/slow"
+    assert check["ok"] is True
+    assert check["status"] == 200
+    assert check["elapsed_s"] >= verify_run.DEFAULT_SLOW_THRESHOLD_S
+
+    assert capped["ok"] is False
+    capped_area = capped["areas"][0]
+    assert capped_area["failed"] == ["/above-cap"]
+    assert capped_area["checks"][0]["ok"] is False
+    assert capped_area["checks"][0]["detail"] in {"timed out", "slower than 0.15s"}
+
+    with pytest.raises(verify_run.VerifyFailure):
+        verify_run.run(["api"], base_url=base, budget=float("nan"), api_paths=["/slow"])
+    with pytest.raises(verify_run.VerifyFailure):
+        verify_run.run(["api"], base_url=base, budget=float("inf"), api_paths=["/slow"])
 
 
-def test_get_that_times_out_twice_still_fails(monkeypatch) -> None:
-    """A persistently slow route must fail even after the retry."""
-    attempts = iter([(None, b"", 1.001, "timed out"), (None, b"", 1.002, "timed out")])
-    monkeypatch.setattr(verify_run, "_exchange", lambda *args, **kwargs: next(attempts))
-    result = verify_run.check_get("http://127.0.0.1:8765", "/route", budget=1.0)
-    assert result["ok"] is False
-    assert result["detail"] == "timed out"
-    assert result["attempt_elapsed_s"] == [1.001, 1.002]
+def test_5xx_and_bad_openapi_shape_are_never_retried_into_a_pass() -> None:
+    """Defect class: a 5xx is retried into a pass."""
+    hits: dict[str, int] = {}
+
+    class _FlakyFailureHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            count = hits.get(self.path, 0) + 1
+            hits[self.path] = count
+            if self.path == "/flaky-500":
+                code = 500 if count == 1 else 200
+                self.send_response(code)
+                self.end_headers()
+                self.wfile.write(b"err" if code == 500 else b"ok")
+                return
+            if self.path == "/openapi.json":
+                self.send_response(200)
+                self.end_headers()
+                if count == 1:
+                    self.wfile.write(b"not-json")
+                else:
+                    self.wfile.write(b'{"paths": {"/ok": {"get": {}}}}')
+                return
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FlakyFailureHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        receipt = verify_run.run(["api"], base_url=base, api_paths=["/flaky-500"])
+        bad_shape = verify_run.run(["api"], base_url=base)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert receipt["ok"] is False
+    assert hits["/flaky-500"] == 1
+    check = receipt["areas"][0]["checks"][0]
+    assert check["ok"] is False
+    assert check["status"] == 500
+    assert check["detail"] == "HTTP 500"
+
+    assert bad_shape["ok"] is False
+    assert hits["/openapi.json"] == 1
+    assert bad_shape["areas"][0]["checks"][0]["detail"] == "openapi.json was not JSON"
 
 
 class _Handler(BaseHTTPRequestHandler):
