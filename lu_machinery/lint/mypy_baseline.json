@@ -6920,11 +6920,6 @@
     {
       "path": "lu_machinery/review/record_cf_verdict.py",
       "code": "arg-type",
-      "message": "Argument 1 to \"set\" has incompatible type \"int | str | tuple[None | str, ...]\"; expected \"Iterable[None | str]\""
-    },
-    {
-      "path": "lu_machinery/review/record_cf_verdict.py",
-      "code": "arg-type",
       "message": "Argument 2 to \"_reviewed_tree_entries\" has incompatible type \"Any | None\"; expected \"str\""
     },
     {

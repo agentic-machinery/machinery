@@ -4537,6 +4537,7 @@ def record(
             record_admission,
             require_repair_verified,
         )
+        from lu_machinery.review.review_lineage import LineageRefused
 
         repair = budget_receipt.get("repair_round")
         repaired = repair or receipt_at(
@@ -4598,8 +4599,8 @@ def record(
                 )
                 if repaired is not None:
                     require_repair_verified(reply, repaired)
-            except RecordError:
-                if not publish_p3_approval:
+            except RecordError as exc:
+                if not publish_p3_approval or isinstance(exc, LineageRefused):
                     raise
             else:
                 verdict = "APPROVED"
