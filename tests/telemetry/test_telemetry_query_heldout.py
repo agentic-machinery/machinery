@@ -7,7 +7,7 @@ agent run recorded in the PR body used the same builder and only the CLI.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -33,7 +33,7 @@ def _read(built: dict, caller: query.Caller = query.TRUSTED_CALLER) -> query._Re
 def test_fix_names_ci_as_the_failed_stage_not_the_retried_run(built: dict) -> None:
     """Defect class: a superseded run failure, or an approving review, is reported as the stage to fix."""
     result = query.trace(_read(built), built["fix"]["task_id"])["result"]
-    assert result["stages"] == {"run": "ok", "review": "ok", "ci": "failed"}
+    assert result["stages"] == {"run": "ok", "review": "approved", "ci": "failed"}
     assert result["failed_stage"] == "ci"
     assert [entry["stage"] for entry in result["timeline"]] == ["run", "run", "review", "ci"]
 
@@ -79,3 +79,136 @@ def test_capacity_separates_a_recorded_constraint_from_unknown(built: dict) -> N
         "run_nonce": "c1", "ts": None, "status": "failed", "admission": "constraint_recorded",
         "constraint": "admission_capacity"}
     assert query.capacity(_read(built), task_id=second)["result"]["latest"] == "unknown"
+
+
+def test_delegated_no_deliverable_is_excluded_from_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a turn that leaves live children is counted as a failed delivery."""
+    batch_state = tmp_path
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    at = NOW - timedelta(minutes=10)
+    base = emit_mod.settlement_event(
+        {"task_id": "driver-turn", "run_nonce": "current", "status": "no_deliverable", "repo": "pub"},
+        now=at, repos=fixtures.REPOS,
+    )
+    settlements = [
+        {**base, "delegated_children": ["active-child"]},
+        {**base, "run_nonce": "typed", "settle_cause": "orchestrator_orphaned_children"},
+        {**base, "run_nonce": "legacy", "error": "orchestrator_orphaned_children: live children remain"},
+        {**base, "task_id": "typed-failure", "run_nonce": "failed", "settle_cause": "no_commits"},
+    ]
+    fixtures._settle(batch_state, at, task_id="legacy-unknown", run_nonce="unknown",
+                     status="no_deliverable", repo="pub")
+    fixtures._settle(batch_state, at, task_id="genuine-failure", run_nonce="failed", status="failed", repo="pub")
+    original = query.reader.events
+
+    def read_events(*args, **kwargs):
+        yield from original(*args, **kwargs)
+        if args[1] == emit_mod.PUBLIC:
+            yield from settlements
+
+    monkeypatch.setattr(query.reader, "events", read_events)
+    read = query.open_read(batch_state, query.TRUSTED_CALLER, repos=fixtures.REPOS)
+    result = query.errors(read, hours=1)["result"]
+    assert result["delegated"] == 3
+    assert result["failures_by_code"]["run:no_commits"] == 1
+    assert result["unknown_by_reason"]["settlement_cause_not_recorded"] == 1
+    assert not any(event.get("task_id") in {"driver-turn", "legacy-unknown"} for event in result["failures"])
+    assert any(event.get("task_id") == "genuine-failure" and event["failure_code"] == "failed"
+               for event in result["failures"])
+    assert query.trace(read, "driver-turn")["result"]["stages"]["run"] == "delegated"
+
+
+def test_review_verdicts_have_their_own_outcomes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a reviewer requesting changes or recording a blocked verdict inflates failure counts."""
+    batch_state = tmp_path
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    at = NOW - timedelta(minutes=5)
+    for index, verdict in enumerate(("APPROVED", "CHANGES_REQUESTED", "BLOCKED"), start=1):
+        fixtures._append(batch_state, emit_mod.review_round_event(
+            {"task_id": f"verdict-{index}", "run_nonce": "r", "repo": "pub"},
+            pr=199, reviewed_sha=fixtures.SHA["fix"], review_round=index, verdict=verdict, now=at,
+            repos=fixtures.REPOS,
+        ), at)
+    read = query.open_read(batch_state, query.PUBLIC_CALLER, repos=fixtures.REPOS)
+    result = query.errors(read, hours=1)["result"]
+    assert result["review_outcomes"] == {"approved": 1, "changes_requested": 1, "unrecorded": 1}
+    assert "review" not in result["failures_by_stage"]
+
+
+def test_ticket_pr_and_task_find_the_same_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: querying a recorded ticket or PR loses the author, reviewed heads, CI or landing."""
+    batch_state = tmp_path
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    at = NOW - timedelta(minutes=15)
+    ticket = "example-org/pub#1780"
+    pr = 198
+    heads = [fixtures.SHA["review_a"], fixtures.SHA["review_b"]]
+    fixtures._settle(batch_state, at, task_id="work-author", run_nonce="a", status="done", repo="pub",
+                     ticket=ticket, pr=pr)
+    for index, (head, verdict) in enumerate(zip(heads, ("CHANGES_REQUESTED", "APPROVED"), strict=True), start=1):
+        review_at = at + timedelta(minutes=index)
+        fixtures._append(batch_state, emit_mod.review_round_event(
+            {"task_id": f"work-review-{index}", "run_nonce": "r", "repo": "pub"},
+            pr=pr, reviewed_sha=head, review_round=index, verdict=verdict, now=review_at, repos=fixtures.REPOS,
+        ), review_at)
+    ci_at = at + timedelta(minutes=3)
+    fixtures._ci(batch_state, ci_at, repo="pub", pr=pr, head=heads[-1], run_id=9550, conclusion="success")
+    group_at = at + timedelta(minutes=4)
+    run, jobs = fixtures._run(9551, 1, fixtures.SHA["fix"], "success")
+    fixtures._append(batch_state, emit_mod.merge_group_event(
+        repo="pub", visibility="public", run=run, jobs=jobs, jobs_attempt=1,
+        receipt={"tested_sha": run["head_sha"], "entries": [{"pr": pr, "head_sha": heads[-1]}]},
+        now=group_at, repos=fixtures.REPOS,
+    ), group_at)
+    merged_at = at + timedelta(minutes=5)
+    fixtures._append(batch_state, emit_mod.pr_landed_event(
+        repo="pub", visibility="public", pr=pr, head_sha=heads[-1],
+        merged_at=merged_at.isoformat(), timeline=[], attempts=[], now=merged_at,
+    ), merged_at)
+
+    read = query.open_read(batch_state, query.PUBLIC_CALLER, repos=fixtures.REPOS)
+    results = (
+        query.trace(read, "work-author")["result"],
+        query.work_item(read, ticket=ticket)["result"],
+        query.work_item(read, repo="pub", pr=pr)["result"],
+    )
+    for result in results:
+        assert result["ticket"] == ticket
+        assert result["prs"] == [{"repo": "pub", "number": pr}]
+        assert [event["event_type"] for event in result["timeline"]] == [
+            "task.settled", "review.round", "review.round", "ci.result", "merge_group.result", "pr.landed",
+        ]
+        assert [event["review_round"] for event in result["timeline"] if event["stage"] == "review"] == [1, 2]
+        assert result["stages"]["landing"] == "ok"
+    settings = query.QuerySettings(max_items=4)
+    newest = query.work_item(read, ticket=ticket, settings=settings)["result"]
+    older = query.work_item(read, ticket=ticket, offset=newest["next_offset"], settings=settings)["result"]
+    assert newest["timeline_total"] == 6 and older["next_offset"] is None
+    assert older["timeline"] + newest["timeline"] == results[0]["timeline"]
+
+
+def test_paging_pinned_window_returns_each_task_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: truncation or a re-emitted settlement between pages hides or duplicates tasks."""
+    from lu_machinery.api.telemetry_router import _tasks_summary
+
+    batch_state = tmp_path
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    at = NOW - timedelta(minutes=2)
+    task_ids = [f"page-task-{index:03d}" for index in range(203)]
+    for task_id in task_ids:
+        fixtures._settle(batch_state, at, task_id=task_id, run_nonce="first", status="done", repo="pub")
+
+    def read():
+        return query.open_read(batch_state, query.PUBLIC_CALLER, repos=fixtures.REPOS)
+
+    page = _tasks_summary(read(), hours=1)["result"]
+    assert page["total_tasks"] == 203
+    assert page["tasks_truncated"] is True and page["next_offset"] == 200
+    after = NOW + timedelta(minutes=1)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: after)
+    fixtures._settle(batch_state, after, task_id=task_ids[-1], run_nonce="first", status="done", repo="pub")
+    fixtures._settle(batch_state, after, task_id="new-task", run_nonce="first", status="done", repo="pub")
+    next_page = _tasks_summary(read(), hours=1, until=page["page_until"],
+                               offset=page["next_offset"])["result"]
+    assert next_page["total_tasks"] == 203 and next_page["next_offset"] is None
+    assert [row["task_id"] for row in page["tasks"] + next_page["tasks"]] == task_ids

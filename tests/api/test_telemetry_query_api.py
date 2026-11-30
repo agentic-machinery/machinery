@@ -10,10 +10,12 @@ import json
 import re
 import subprocess
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Barrier, Event
 
 import pytest
 from fastapi import FastAPI
@@ -34,12 +36,14 @@ PRIVATE_PATHS = (
     "/api/telemetry/v1/capacity?task_id=heldout-capacity-1",
     "/api/telemetry/v1/tests?repo=priv&run_id=9001",
     "/api/telemetry/v1/triggers?repo=priv&pr=103",
+    "/api/telemetry/v1/work-item?repo=priv&pr=103",
 )
 UNKNOWN_PATHS = (
     "/api/telemetry/v1/trace/never-dispatched",
     "/api/telemetry/v1/capacity?task_id=never-dispatched",
     "/api/telemetry/v1/tests?repo=priv&run_id=424242",
     "/api/telemetry/v1/triggers?repo=priv&pr=999",
+    "/api/telemetry/v1/work-item?repo=priv&pr=999",
 )
 
 
@@ -138,26 +142,37 @@ def test_build_info_series_names_the_live_revision_or_is_absent(tmp_path: Path, 
     assert all(family.name != "lu_build_info" for family in collector.collect())
 
 
-def test_full_slots_answer_busy_and_malformed_requests_take_none(app: FastAPI) -> None:
-    """Defect class: scans beyond the bound queue up, a malformed request needs a slot, or a slot leaks."""
-    taken = [telemetry_router._query_slots.acquire(blocking=False) for _ in range(telemetry_router.QUERY_CONCURRENCY)]
-    assert all(taken)
-    try:
-        with _client(app) as client:
-            busy = client.get("/api/telemetry/v1/errors?hours=1")
-            malformed = client.get("/api/telemetry/v1/errors?hours=1&since=2026-11-28T00:00:00%2B00:00")
-    finally:
-        for _ in taken:
-            telemetry_router._query_slots.release()
-    assert busy.status_code == 503 and busy.json() == {"detail": "telemetry_busy"}
-    assert busy.headers["retry-after"] == "1"
-    assert malformed.status_code == 422 and malformed.json() == {
-        "detail": "invalid_query",
-        "message": "Invalid telemetry query parameters",
-    }
-    with _client(app) as client:
-        for _ in range(telemetry_router.QUERY_CONCURRENCY + 1):  # every slot came back
-            assert client.get("/api/telemetry/v1/errors?hours=1").status_code == 200
+def test_concurrent_queries_wait_for_a_scan_slot(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: coincident Monitor queries receive telemetry_busy instead of a result."""
+    request_count = 4
+    start = Barrier(request_count)
+    queued = Event()
+    original_answer = telemetry_router._answer
+    original_errors = telemetry_query.errors
+    waiting = 0
+
+    async def answer(*args, **kwargs):
+        nonlocal waiting
+        waiting += 1
+        if waiting == request_count:
+            queued.set()
+        return await original_answer(*args, **kwargs)
+
+    def errors(*args, **kwargs):
+        assert queued.wait(timeout=5), "concurrent requests failed to get to the telemetry route"
+        return original_errors(*args, **kwargs)
+
+    monkeypatch.setattr(telemetry_router, "_answer", answer)
+    monkeypatch.setattr(telemetry_query, "errors", errors)
+    with _client(app) as client, ThreadPoolExecutor(max_workers=request_count) as pool:
+        def fetch():
+            start.wait(timeout=5)
+            return client.get("/api/telemetry/v1/errors?hours=1")
+
+        responses = [pool.submit(fetch) for _ in range(request_count)]
+        results = [future.result(timeout=10) for future in responses]
+    assert [response.status_code for response in results] == [200] * request_count
+    assert all(response.json()["query"] == "errors" for response in results)
 
 
 def test_internal_exception_message_never_reaches_telemetry_error_response_body(
@@ -206,7 +221,7 @@ def test_telemetry_tasks_endpoint_caller_scoping_and_private_isolation(
     assert "heldout-fix-1" in trusted_by_id
     assert "heldout-capacity-1" in trusted_by_id
     assert "heldout-capacity-2" in trusted_by_id
-    assert trusted_by_id["heldout-fix-1"]["stages"] == {"run": "ok", "review": "ok", "ci": "failed"}
+    assert trusted_by_id["heldout-fix-1"]["stages"] == {"run": "ok", "review": "approved", "ci": "failed"}
     assert trusted_by_id["heldout-fix-1"]["failed_stage"] == "ci"
     assert trusted_by_id["heldout-fix-1"]["review_rounds"] == 1
     assert trusted_by_id["heldout-capacity-1"]["never_started_reason"] == "admission_capacity"
@@ -316,9 +331,10 @@ def test_telemetry_tasks_endpoint_caller_scoping_and_private_isolation(
     assert burst_rows["author-no-trace"]["trace_id"] is None
 
 
-def test_merge_group_result_is_not_double_counted_across_task_heads(
+def test_task_summary_distinguishes_candidate_failures_from_pr_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Defect class: a candidate-only failure blames every receipt PR or is counted twice for a multi-PR task."""
     monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: fixtures.REPOS)
     monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
     context = fixture_context(tmp_path)
@@ -331,18 +347,33 @@ def test_merge_group_result_is_not_double_counted_across_task_heads(
             batch_state, at, task_id="multi-pr", run_nonce=str(head["pr"]), status="done",
             repo="pub", pr=head["pr"], pinned_head=head["head_sha"],
         )
-    run, jobs = fixtures._run(9500, 1, "c" * 40, "success")
-    fixtures._append(batch_state, emit_mod.merge_group_event(
-        repo="pub", visibility="public", run=run, jobs=jobs, jobs_attempt=1,
-        receipt={"tested_sha": run["head_sha"], "entries": heads}, now=at, repos=fixtures.REPOS,
-    ), at)
+    blamed = {"pr": 203, "head_sha": "c" * 40}
+    fixtures._settle(
+        batch_state, at, task_id="blamed-pr", run_nonce="one", status="done",
+        repo="pub", pr=blamed["pr"], pinned_head=blamed["head_sha"],
+    )
+    for run_id, entries in ((9500, heads), (9501, [blamed])):
+        run, jobs = fixtures._run(run_id, 1, "d" * 40, "failure")
+        fixtures._append(batch_state, emit_mod.merge_group_event(
+            repo="pub", visibility="public", run=run, jobs=jobs, jobs_attempt=1,
+            receipt={"tested_sha": run["head_sha"], "entries": entries}, now=at, repos=fixtures.REPOS,
+        ), at)
 
     app = create_app(context, lifespan=_no_lifespan, product=ProductContribution())
     with _client(app) as client:
         response = client.get("/api/telemetry/v1/tasks?hours=24")
+        trace = client.get("/api/telemetry/v1/trace/multi-pr").json()["result"]
+        errors = client.get("/api/telemetry/v1/errors?hours=24").json()["result"]
     assert response.status_code == 200
-    counts = {row["task_id"]: row["event_count"] for row in response.json()["result"]["tasks"]}
-    assert counts == {"multi-pr": 3}
+    rows = {row["task_id"]: row for row in response.json()["result"]["tasks"]}
+    assert {key: row["event_count"] for key, row in rows.items()} == {"multi-pr": 3, "blamed-pr": 2}
+    assert rows["multi-pr"]["failed_stage"] is None
+    assert rows["multi-pr"]["stages"]["merge_group"] == trace["stages"]["merge_group"] == "unknown"
+    assert rows["multi-pr"]["unknown_reasons"]["merge_group"] == (
+        trace["unknown_reasons"]["merge_group"]
+    ) == "merge_group_failure_not_attributed_to_selected_pr"
+    assert rows["blamed-pr"]["failed_stage"] == "merge_group"
+    assert errors["failures_by_stage"] == {"merge_group": 2}
 
 
 def test_telemetry_grafana_url_settings_validation_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:

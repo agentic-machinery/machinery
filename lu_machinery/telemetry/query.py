@@ -1,9 +1,9 @@
 """Caller-scoped telemetry queries over the ``telemetry-event.v2`` log (TRACETEL-1128 plan Slice 4).
 
 One reader for the Monitor routes under ``/api/telemetry/v1`` and for the agent CLI
-(``.venv/bin/python -m lu_machinery.telemetry.query``). Seven queries answer the workflow questions of the plan of
-record: ``trace`` (one task's timeline from dispatch through review, CI and the merge group, with the failed stage),
-``errors`` (failures in a window), ``triggers`` (per reviewed head: an observed CI trigger, a clean exact run, or
+(``.venv/bin/python -m lu_machinery.telemetry.query``). ``trace`` and ``work-item`` show a timeline by task,
+ticket or PR, from dispatch through review, CI and merge.
+Other queries include ``errors`` (failures in a window), ``triggers`` (per reviewed head: an observed CI trigger, a clean exact run, or
 missing coverage), ``tests`` (the exact failing tests of one CI attempt), ``deploy-check`` (the live service
 revision and a regression check against a comparable baseline), ``capacity`` (recorded admission constraints
 versus unknown) and ``stage-aggregate`` (where delivered runs spend their execution: queue, review, CI or authoring).
@@ -25,8 +25,8 @@ import re
 import stat
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -77,12 +77,8 @@ class Unavailable(RuntimeError):
     """A scope the caller may read cannot be read safely (for example a symlinked telemetry directory)."""
 
 
-class Busy(Unavailable):
-    """The caller's gate refused another concurrent log scan."""
-
-
 _FAILED_CI = frozenset({"failure", "timed_out", "startup_failure", "cancelled", "action_required", "stale"})
-_PIPELINE = ("admission", "run", "review", "ci", "merge_group")
+_PIPELINE = ("admission", "run", "review", "ci", "merge_group", "landing")
 _REPO_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 # A served test id: a repository-relative ``*.py`` path of plain segments, then ``::``-separated identifiers.
 _TEST_FILE = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.py")
@@ -107,34 +103,16 @@ def _event_time(event: Mapping[str, Any]) -> datetime:
     return _parse_ts(event["ts"])
 
 
-Gate = Callable[[], AbstractContextManager[bool]]
-
-
-@contextmanager
-def _always() -> Iterator[bool]:
-    yield True
-
-
 class _Read:
-    """The validated events one caller may see, with provenance and denominators.
-
-    Nothing is read until a query first needs the events, so every query validates its own arguments before any
-    file is touched. ``gate`` bounds concurrent queries: it yields False when no slot is free (``Busy``); a slot it
-    grants stays held until :meth:`close`, through the query's processing and any JUnit parsing.
-    """
+    """The validated events one caller may see, loaded after argument validation."""
 
     def __init__(self, batch_state: Path, caller: Caller, *, repos: Mapping[str, Any] | None,
-                 limits: emit.EventLogLimits | None, today: datetime | None, gate: Gate = _always) -> None:
+                 limits: emit.EventLogLimits | None, today: datetime | None) -> None:
         self.batch_state = batch_state
         self.caller = caller
-        self._source = (repos, limits, today, gate)
+        self._source = (repos, limits, today)
         self._events: list[dict[str, Any]] | None = None
-        self._held = ExitStack()  # the gate's slot, held from the first load until close()
         self.counters: dict[str, Any] = {}
-
-    def close(self) -> None:
-        """Release the gate's slot (if a load took one). The caller closes once the query has answered."""
-        self._held.close()
 
     @property
     def events(self) -> list[dict[str, Any]]:
@@ -142,11 +120,16 @@ class _Read:
             self._events = self._load()
         return self._events
 
-    def _load(self) -> list[dict[str, Any]]:
-        repos, limits, today, gate = self._source
+    def as_of(self, until: datetime) -> _Read:
+        """Pin the read before deduplication, so an append cannot replace a row on a later page."""
+        repos, limits, today = self._source
+        snapshot = _Read(self.batch_state, self.caller, repos=repos, limits=limits, today=today)
+        snapshot._events = snapshot._load(until=until)
+        return snapshot
+
+    def _load(self, *, until: datetime | None = None) -> list[dict[str, Any]]:
+        repos, limits, today = self._source
         found: list[dict[str, Any]] = []
-        if not self._held.enter_context(gate()):
-            raise Busy("another telemetry scan is running")
         for scope in self.caller.scopes:
             try:
                 found.extend(reader.events(self.batch_state, scope, limits=limits, today=today, repos=repos,
@@ -154,7 +137,7 @@ class _Read:
             except OSError as exc:
                 raise Unavailable(f"telemetry scope {scope} is unreadable") from exc
             self.counters[scope] = reader.scope_counters(self.batch_state, scope)
-        events = _dedupe(found)
+        events = _dedupe(found if until is None else (event for event in found if _event_time(event) <= until))
         events.sort(key=_event_time)
         return events
 
@@ -198,10 +181,11 @@ def _key(event: Mapping[str, Any]) -> tuple[Any, ...]:
     if kind == emit.REVIEW_EVENT:
         return (kind, event["task_id"], event["run_nonce"], event["reviewed_sha"], event["review_round"])
     if kind == emit.CI_EVENT:
-        return (kind, event["repo"], event["pr"], event["pr_head_sha"], event.get("run_id"), event.get("run_attempt"))
+        return (kind, tuple(sorted(_pr_keys(event))), _ci_head(event), event.get("run_id"), event.get("run_attempt"))
     if kind == emit.LANDING_EVENT:
         return (kind, event["repo"], event["pr"])
-    return (kind, event["repo"], event.get("tested_sha"), event.get("run_id"), event.get("run_attempt"))
+    return (kind, event["repo"], event.get("tested_sha") or _ci_head(event),
+            event.get("run_id"), event.get("run_attempt"))
 
 
 def _dedupe(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -212,7 +196,7 @@ def _dedupe(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
         key = _key(event)
         kept = latest.get(key)
         if (kept is not None and event["event_type"] in {emit.CI_EVENT, emit.MERGE_GROUP_EVENT}
-                and kept.get("ci_binding") == "exact" and event.get("ci_binding") != "exact"):
+                and _exact_attempt(kept) and not _exact_attempt(event)):
             continue
         latest[key] = event
     return list(latest.values())
@@ -230,29 +214,106 @@ def _reason_unknown(event: Mapping[str, Any]) -> bool:
     return "never_started_reason" in (event.get("invalid_fields") or ())
 
 
+def _binding(event: Mapping[str, Any]) -> str | None:
+    binding = event.get("binding", event.get("ci_binding"))
+    return binding if isinstance(binding, str) else None
+
+
+def _exact_attempt(event: Mapping[str, Any]) -> bool:
+    # A PR association and evidence for the Actions attempt are independent.
+    if "ci_binding" in event:
+        attempt_binding = event["ci_binding"]
+        return isinstance(attempt_binding, str) and attempt_binding == "exact"
+    return _binding(event) in {"exact", "by_head_sha"}
+
+
+_REVIEW_OUTCOMES = {"APPROVED": "approved", "CHANGES_REQUESTED": "changes_requested"}
+
+
 def _outcome(event: Mapping[str, Any]) -> str:
-    """``ok``, ``failed``, ``pending`` or ``unknown`` for one event; CI needs an exact binding to be ok or failed."""
     kind = event["event_type"]
     if kind == emit.SETTLEMENT_EVENT:
-        return "ok" if event["status"] == "done" else "failed"
+        status = event["status"]
+        if status == "no_deliverable":
+            cause = event.get("settle_cause")
+            legacy_error = str(event.get("error") or "").partition(":")[0]
+            if event.get("delegated_children") or "orchestrator_orphaned_children" in (cause, legacy_error):
+                return "delegated"
+            if not cause and not event.get("never_started_reason"):
+                return "unknown"
+        return "ok" if status == "done" else "failed"
     if kind == emit.REVIEW_EVENT:
-        return "ok" if event["verdict"] == "APPROVED" else "failed"
+        return _REVIEW_OUTCOMES.get(event["verdict"], "unrecorded")
     if kind == emit.LANDING_EVENT:
         return "ok"  # written only for a PR proven MERGED
     conclusion = event.get("conclusion")
     if conclusion == "pending":
         return "pending"
-    if event.get("ci_binding") != "exact":
-        return "unknown"  # an unbound cancellation stays visible in the timeline but is never a failure
+    if not _exact_attempt(event):
+        return "unknown"
     if conclusion == "success":
         return "ok"
     return "failed" if conclusion in _FAILED_CI else "unknown"
 
 
+def _failure_code(event: Mapping[str, Any]) -> str:
+    if _reason_unknown(event):
+        return "reason_unknown"
+    code = (event.get("never_started_reason") or event.get("settle_cause")
+            or event.get("status") or event.get("conclusion"))
+    return code if isinstance(code, str) else "failed"
+
+
+def _pr_keys(event: Mapping[str, Any]) -> set[tuple[str, int]]:
+    """Explicit associations, including the old integer PR, landing and merge-group receipt fields."""
+    value, repo = event.get("pr"), event.get("repo")
+    if not isinstance(repo, str):
+        return set()
+    refs = value if isinstance(value, list) else [value]
+    keys = {(repo, ref) for ref in refs if type(ref) is int}
+    keys.update((repo, number) for number in event.get("delivery_prs") or ())
+    keys.update((repo, receipt["pr"]) for receipt in event.get("receipts") or ())
+    return keys
+
+
+def _ci_head(event: Mapping[str, Any]) -> str | None:
+    head = event.get("head_sha") or event.get("pr_head_sha")
+    return head if isinstance(head, str) else None
+
+
+def _matches_task(event: Mapping[str, Any], task_id: str) -> bool:
+    return task_id in (event.get("task_id"), event.get("requested_task_id"))
+
+
+def _ticket(event: Mapping[str, Any]) -> str | None:
+    ticket = emit.ticket_reference(event.get("ticket"))
+    return ticket.lower() if ticket is not None and ticket != "none" else None
+
+
+def _unknown_reason(event: Mapping[str, Any]) -> str | None:
+    if _stage(event) in {"ci", "merge_group"}:
+        binding = _binding(event)
+        if binding not in {"exact", "by_head_sha"}:
+            reason = event.get("binding_reason")
+            if isinstance(reason, str):
+                return reason
+            if binding in {"stale_head", "ambiguous", "missing"}:
+                return f"legacy_ci_binding_{binding}"
+            return "ci_binding_reason_not_recorded"
+        if event.get("conclusion") != "pending" and _outcome(event) == "unknown":
+            if not _exact_attempt(event):
+                return "ci_attempt_not_bound"
+            return "ci_conclusion_unavailable"
+    if event["event_type"] == emit.SETTLEMENT_EVENT and _outcome(event) == "unknown":
+        return "settlement_cause_not_recorded"
+    return None
+
+
 _ENTRY_FIELDS = ("status", "never_started_reason", "agent", "model", "repo", "pr", "ticket", "pinned_head", "reviewed_sha",
                  "review_round", "verdict", "pr_head_sha", "tested_sha", "run_id", "run_attempt", "ci_binding",
                  "conclusion", "failed_jobs", "attribution", "blamed_pr", "receipt_state", "trace_id", "span_id",
-                 "delivery_prs", "head_sha", "merged_at", "timeline_state", "ci_state", *emit.STAGE_TIMES)
+                 "delivery_prs", "head_sha", "merged_at", "timeline_state", "ci_state", "binding", "binding_reason",
+                 "requested_task_id", "settle_cause", *emit.STAGE_TIMES)
 # A run's stages: each lasts from one stage time to the next (emit.STAGE_TIMES order).
 RUN_STAGES = ("admission", "setup", "execution", "closeout")
 
@@ -271,12 +332,16 @@ def _run_stages(event: Mapping[str, Any]) -> tuple[dict[str, float | None], str 
 
 
 def _entry(event: Mapping[str, Any]) -> dict[str, Any]:
-    entry = {"ts": event["ts"], "stage": _stage(event), "event_type": event["event_type"],
+    entry = {"ts": event.get("merged_at", event["ts"]), "stage": _stage(event), "event_type": event["event_type"],
              "outcome": _outcome(event), "visibility": event["visibility"]}
     if "task_id" in event:
         entry["task_id"] = event["task_id"]
         entry["run_nonce"] = event["run_nonce"]
     entry.update({name: event[name] for name in _ENTRY_FIELDS if event.get(name) is not None})
+    if entry["outcome"] == "failed":
+        entry["failure_code"] = _failure_code(event)
+    if (reason := _unknown_reason(event)) is not None:
+        entry["unknown_reason"] = reason
     if event["event_type"] == emit.SETTLEMENT_EVENT:
         entry["run_stages_s"], entry["slowest_run_stage"] = _run_stages(event)
     return entry
@@ -297,6 +362,11 @@ def _task_id(value: object) -> str:
     return value
 
 
+def _validate_offset(offset: int) -> None:
+    if type(offset) is not int or offset < 0:
+        raise QueryError("offset must be nonnegative")
+
+
 def _caller_time(value: object, name: str) -> datetime:
     """A caller-supplied ISO 8601 time with an offset, in UTC; anything else (including an out-of-range value whose
     conversion overflows) is a QueryError."""
@@ -314,20 +384,24 @@ def _caller_time(value: object, name: str) -> datetime:
         raise QueryError(f"{name} is out of range") from exc
 
 
-def _window(since: str | None, hours: int | None, settings: QuerySettings) -> tuple[datetime, datetime]:
+def _window(since: str | None, hours: int | None, settings: QuerySettings, *,
+            until: str | None = None) -> tuple[datetime, datetime]:
     if since is not None and hours is not None:
         raise QueryError("give since or hours, not both")
-    until = _now()
+    now = _now()
+    end = now if until is None else _caller_time(until, "until")
+    if not now - timedelta(hours=settings.max_window_hours) <= end <= now:
+        raise QueryError(f"until must be within the last {settings.max_window_hours} hours")
     if since is not None:
         start = _caller_time(since, "since")
     else:
         span = settings.default_window_hours if hours is None else hours
         if type(span) is not int or not 1 <= span <= settings.max_window_hours:
             raise QueryError(f"hours must be 1..{settings.max_window_hours}")
-        start = until - timedelta(hours=span)
-    if not until - timedelta(hours=settings.max_window_hours) <= start <= until:
+        start = end - timedelta(hours=span)
+    if not end - timedelta(hours=settings.max_window_hours) <= start <= end:
         raise QueryError(f"since must be within the last {settings.max_window_hours} hours")
-    return start, until
+    return start, end
 
 
 def _criterion_state(criterion: Mapping[str, Any], valid_evidence: object) -> str:
@@ -361,46 +435,78 @@ def _acceptance_criteria(root: Path, repository: str, number: int) -> list[dict[
             for criterion in ledger["ac_snapshot"]["criteria"]]
 
 
-def trace(read: _Read, task_id: str, *, state_root: Path | None = None,
-          settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
-    """One task's timeline: its settlements, review rounds and the CI and merge-group runs of its heads.
-
-    Joins are exact: a review round by its task, (trusted scope) its parent task, the head it reviewed, or a parent
-    span that is one of the task's own ``(trace_id, span_id)`` spans; CI by ``(repo, pr, pr_head_sha)`` of a head the
-    task owned or reviewed, or by one of its spans; a merge group by a receipt entry naming such a head, or by a span
-    link to one of its spans. A bare trace id never joins: sibling tasks of one traced driver turn share it.
-    """
-    task_id = _task_id(task_id)
-    # A child's own settlement names its parent too (#1752); it is the child's run, never this task's.
-    own = [event for event in read.events if event.get("task_id") == task_id
-           or (event.get("parent_task_id") == task_id and event["event_type"] != emit.SETTLEMENT_EVENT)]
+def _task_events(events: Sequence[dict[str, Any]], task_id: str) -> list[dict[str, Any]]:
+    own = [
+        event for event in events
+        if _matches_task(event, task_id)
+        or (event.get("parent_task_id") == task_id and event["event_type"] != emit.SETTLEMENT_EVENT)
+    ]
     if not own:
         raise NotFound(task_id)
-    spans = {(event["trace_id"], event["span_id"]) for event in own if event["event_type"] == emit.SETTLEMENT_EVENT
-             and event["task_id"] == task_id and event.get("trace_id") and event.get("span_id")}
-    heads = {(event.get("repo"), event["pr"], event[field]) for event in own
-             for field in ("pinned_head", "reviewed_sha") if event.get("pr") and event.get(field)}
-    own_ids = {id(event) for event in own}
+    spans = {(event.get("trace_id"), event.get("span_id")) for event in own
+             if event["event_type"] == emit.SETTLEMENT_EVENT and event.get("trace_id") and event.get("span_id")}
+    for event in events:
+        kind = event["event_type"]
+        if kind == emit.SETTLEMENT_EVENT:
+            continue
+        if ((kind == emit.REVIEW_EVENT and (event.get("trace_id"), event.get("parent_span_id")) in spans)
+                or (kind == emit.CI_EVENT and (event.get("trace_id"), event.get("span_id")) in spans)
+                or any((link["trace_id"], link["span_id"]) in spans for link in event.get("span_links") or ())):
+            own.append(event)
+    return own
 
-    def linked(event: Mapping[str, Any]) -> bool:
-        if id(event) in own_ids:
-            return True
-        if any((link.get("trace_id"), link.get("span_id")) in spans for link in event.get("span_links") or ()):
-            return True
-        if event["event_type"] == emit.REVIEW_EVENT:
-            return ((event.get("trace_id"), event.get("parent_span_id")) in spans
-                    or (event["repo"], event["pr"], event["reviewed_sha"]) in heads)
-        if event["event_type"] == emit.CI_EVENT:
-            return ((event.get("trace_id"), event.get("span_id")) in spans
-                    or (event["repo"], event["pr"], event["pr_head_sha"]) in heads)
-        if event["event_type"] == emit.MERGE_GROUP_EVENT:
-            return any((event["repo"], item["pr"], item["head_sha"]) in heads for item in event.get("receipts") or ())
-        return False  # a pr.landed event feeds the run split (``runs``), not the stage timeline
 
-    entries = [_entry(event) for event in read.events if linked(event)]
-    stages, failed, unknown = _stage_summary(entries)
-    ticket = emit.ticket_reference(next((event.get("ticket") for event in reversed(own)
-                                         if event.get("task_id") == task_id), None))
+def _work_events(events: Sequence[dict[str, Any]], seed: Sequence[dict[str, Any]],
+                 tickets: set[str], prs: set[tuple[str, int]]) -> list[dict[str, Any]]:
+    # A ticket can establish its PRs. A candidate listing multiple PRs cannot make those PRs
+    # part of the same work item. Likewise a repo+PR lookup does not expand to sibling PRs on its ticket.
+    ticket_events = [event for event in events if _ticket(event) in tickets] if tickets else []
+    for event in ticket_events:
+        if event["event_type"] != emit.MERGE_GROUP_EVENT:
+            prs.update(_pr_keys(event))
+    selected = {id(event) for event in (*seed, *ticket_events)}
+    if prs:
+        selected.update(id(event) for event in events if _pr_keys(event) & prs)
+    review_runs = {(event["task_id"], event["run_nonce"]) for event in events
+                   if id(event) in selected and event["event_type"] == emit.REVIEW_EVENT}
+    return [event for event in events if id(event) in selected
+            or (event["event_type"] == emit.SETTLEMENT_EVENT
+                and (event["task_id"], event["run_nonce"]) in review_runs)]
+
+
+_MERGE_GROUP_UNATTRIBUTED = "merge_group_failure_not_attributed_to_selected_pr"
+
+
+def _unattributed_merge_group_failure(event: Mapping[str, Any], outcome: str,
+                                      prs: set[tuple[str, int]]) -> bool:
+    return (outcome == "failed" and event["event_type"] == emit.MERGE_GROUP_EVENT
+            and (event.get("repo"), event.get("blamed_pr")) not in prs)
+
+
+def _linked_ticket(events: Sequence[Mapping[str, Any]]) -> str | None:
+    linked = {_ticket(event) for event in events} - {None}
+    return next(iter(linked)) if len(linked) == 1 else None
+
+
+def _work_result(read: _Read, events: Sequence[dict[str, Any]], *, query: str, task_id: str | None,
+                 ticket: str | None, prs: set[tuple[str, int]], state_root: Path | None,
+                 offset: int, settings: QuerySettings) -> dict[str, Any]:
+    review_runs = {(event["task_id"], event["run_nonce"]) for event in events
+                   if event["event_type"] == emit.REVIEW_EVENT}
+    if ticket is None:
+        ticket = _linked_ticket(events)
+    entries = sorted((_entry(event) for event in events), key=_event_time)
+    for entry in entries:
+        if _unattributed_merge_group_failure(entry, entry["outcome"], prs):
+            entry["outcome"] = "unknown"
+            entry["unknown_reason"] = _MERGE_GROUP_UNATTRIBUTED
+            entry.pop("failure_code", None)
+        if (entry["event_type"] == emit.SETTLEMENT_EVENT
+                and (entry["task_id"], entry["run_nonce"]) in review_runs):
+            entry["run_role"] = "review"
+    stages, failed, unknown = _stage_summary(
+        [entry for entry in entries if entry.get("run_role") != "review" or entry["task_id"] == task_id]
+    )
     ticket_url = None
     criteria = None
     if ticket is not None and ticket != "none":
@@ -408,11 +514,65 @@ def trace(read: _Read, task_id: str, *, state_root: Path | None = None,
         ticket_url = f"https://github.com/{repository}/issues/{number}"
         if read.caller is TRUSTED_CALLER:
             criteria = _acceptance_criteria(state_root or read.batch_state.parent, repository, int(number))
+    recorded = set(stages)
+    unknown_reasons = {
+        stage: "no_linked_event_in_retained_log" for stage in _PIPELINE if stage not in recorded
+    }
+    for entry in entries:
+        stage = entry["stage"]
+        if stage in unknown and entry.get("unknown_reason"):
+            unknown_reasons[stage] = entry["unknown_reason"]
+    if not prs:
+        unknown_reasons["pr"] = "no_recorded_pr_link"
+    if ticket is None:
+        unknown_reasons["ticket"] = "no_recorded_ticket_link"
+    end = max(0, len(entries) - offset)
+    start = max(0, end - settings.max_items)
+    page = entries[start:end]
     result = {"task_id": task_id, "stages": stages, "failed_stage": failed, "unknown_stages": unknown,
               "ticket": ticket, "ticket_url": ticket_url, "acceptance_criteria": criteria,
-              "timeline": entries[-settings.max_items:], "timeline_truncated": len(entries) > settings.max_items,
-              "runs": [run for run in _task_runs(read.events, task_id)][-settings.max_items:]}
-    return read.envelope("trace", result, considered=len(entries))
+              "prs": [{"repo": repo, "number": number} for repo, number in sorted(prs)],
+              "unknown_reasons": unknown_reasons,
+              "timeline": page, "timeline_truncated": len(page) < len(entries), "timeline_total": len(entries),
+              "next_offset": offset + len(page) if start else None,
+              "runs": _task_runs(read.events, task_id)[-settings.max_items:] if task_id is not None else []}
+    return read.envelope(query, result, considered=len(entries))
+
+
+def trace(read: _Read, task_id: str, *, state_root: Path | None = None, offset: int = 0,
+          settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
+    """A task and its work item's timeline. Links come from recorded identities, never task name similarity."""
+    task_id = _task_id(task_id)
+    _validate_offset(offset)
+    own = _task_events(read.events, task_id)
+    ordered = sorted(own, key=_event_time)
+    ticket = next((event["ticket"] for event in reversed(ordered)
+                   if _matches_task(event, task_id) and event.get("ticket") is not None), None)
+    tickets = {ticket.lower()} if ticket is not None and ticket != "none" else set()
+    prs = set().union(*(_pr_keys(event) for event in own if event["event_type"] != emit.MERGE_GROUP_EVENT))
+    selected = _work_events(read.events, own, tickets, prs)
+    return _work_result(read, selected, query="trace", task_id=task_id, ticket=ticket, prs=prs,
+                        state_root=state_root, offset=offset, settings=settings)
+
+
+def work_item(read: _Read, *, ticket: str | None = None, repo: str | None = None, pr: int | None = None,
+              state_root: Path | None = None, offset: int = 0,
+              settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
+    """A timeline selected by a qualified issue ticket or by a fleet repository key and PR number."""
+    _validate_offset(offset)
+    prs: set[tuple[str, int]] = set()
+    tickets: set[str] = set()
+    if ticket is not None:
+        if repo is not None or pr is not None or emit.ticket_reference(ticket) in (None, "none"):
+            raise QueryError("give a qualified ticket or repo and pr")
+        tickets.add(ticket.lower())
+    else:
+        prs.add((_repo(repo), _pr(pr)))
+    selected = _work_events(read.events, (), tickets, prs)
+    if not selected:
+        raise NotFound("work item")
+    return _work_result(read, selected, query="work-item", task_id=None, ticket=ticket, prs=prs,
+                        state_root=state_root, offset=offset, settings=settings)
 
 
 # --- Stage spans inside a run (#1752) ------------------------------------------------------------------------------
@@ -595,7 +755,7 @@ def _slowest(seconds: Mapping[str, float | None]) -> str:
 
 def _task_runs(events: Sequence[Mapping[str, Any]], task_id: str) -> list[dict[str, Any]]:
     settled = [event for event in events if event["event_type"] == emit.SETTLEMENT_EVENT
-               and event["task_id"] == task_id]
+               and _matches_task(event, task_id)]
     return [run_split(events, run, len(settled)) for run in settled]
 
 
@@ -653,18 +813,19 @@ def errors(read: _Read, *, since: str | None = None, hours: int | None = None,
            settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     """Failures in a window by stage and typed code; newest failures first. Counts cover only readable scopes."""
     window = _window(since, hours, settings)
-    events = read.in_window(window)
-    entries = [_entry(event) for event in events]
+    entries = [_entry(event) for event in read.in_window(window)]
     failures = [entry for entry in entries if entry["outcome"] == "failed"]
     by_stage = Counter(entry["stage"] for entry in failures)
-    codes: Counter[str] = Counter()
-    for entry in failures:
-        code = entry.get("never_started_reason") or ("reason_unknown" if entry["stage"] == "admission" else None) \
-            or entry.get("status") or entry.get("verdict") or entry.get("conclusion") or "failed"
-        codes[f"{entry['stage']}:{code}"] += 1
+    codes = Counter(f"{entry['stage']}:{entry['failure_code']}" for entry in failures)
     unknown = Counter(entry["stage"] for entry in entries if entry["outcome"] == "unknown")
+    unknown_reasons = Counter(entry["unknown_reason"] for entry in entries if entry.get("unknown_reason"))
+    reviews = Counter(entry["outcome"] for entry in entries if entry["stage"] == "review")
+    delegated = sum(entry["outcome"] == "delegated" for entry in entries)
     result = {"failures_by_stage": dict(sorted(by_stage.items())), "failures_by_code": dict(sorted(codes.items())),
-              "unknown_by_stage": dict(sorted(unknown.items())), "failures": failures[::-1][:settings.max_items]}
+              "unknown_by_stage": dict(sorted(unknown.items())),
+              "unknown_by_reason": dict(sorted(unknown_reasons.items())),
+              "review_outcomes": {key: reviews[key] for key in ("approved", "changes_requested", "unrecorded")},
+              "delegated": delegated, "failures": failures[::-1][:settings.max_items]}
     return read.envelope("errors", result, window=window, considered=len(entries))
 
 
@@ -684,19 +845,19 @@ def triggers(read: _Read, repo: str, pr: int, *, settings: QuerySettings = DEFAU
     """Per reviewed head of one PR: did an exact CI attempt observe a failure (``observed_trigger``), pass
     (``exact_pass``), or is there no exact evidence (``missing_coverage``)? Missing coverage is never a pass."""
     repo, pr = _repo(repo), _pr(pr)
-    mine = [event for event in read.events if event.get("repo") == repo and event.get("pr") == pr]
-    groups = [event for event in read.events if event["event_type"] == emit.MERGE_GROUP_EVENT
-              and event["repo"] == repo and any(item["pr"] == pr for item in event.get("receipts") or ())]
+    linked = [event for event in read.events if (repo, pr) in _pr_keys(event)]
+    mine = [event for event in linked if event["event_type"] != emit.MERGE_GROUP_EVENT]
+    groups = [event for event in linked if event["event_type"] == emit.MERGE_GROUP_EVENT]
     if not mine and not groups:
         raise NotFound(f"{repo}#{pr}")
     rounds = [event for event in mine if event["event_type"] == emit.REVIEW_EVENT]
     heads = list(dict.fromkeys([event["reviewed_sha"] for event in rounds]
-                               + [event["pr_head_sha"] for event in mine if event["event_type"] == emit.CI_EVENT]))
+                               + [head for event in mine if event["event_type"] == emit.CI_EVENT and (head := _ci_head(event)) is not None]))
     rows = []
     for head in heads:
-        runs = [event for event in mine if event["event_type"] == emit.CI_EVENT and event["pr_head_sha"] == head]
+        runs = [event for event in mine if event["event_type"] == emit.CI_EVENT and _ci_head(event) == head]
         runs += [event for event in groups if {"pr": pr, "head_sha": head} in (event.get("receipts") or ())]
-        exact = [event for event in runs if event.get("ci_binding") == "exact"]
+        exact = [event for event in runs if _exact_attempt(event)]
         failed = [event for event in exact if _outcome(event) == "failed"
                   and (event["event_type"] == emit.CI_EVENT or event.get("blamed_pr") == pr)]
         if failed:
@@ -705,7 +866,7 @@ def triggers(read: _Read, repo: str, pr: int, *, settings: QuerySettings = DEFAU
             state = "exact_pass"
         else:
             state = "missing_coverage"
-        bindings = Counter(event.get("ci_binding") for event in runs)
+        bindings = Counter(_binding(event) for event in runs)
         rows.append({
             "head_sha": head,
             "evidence": state,
@@ -788,7 +949,7 @@ def tests(read: _Read, repo: str, run_id: int, *, run_attempt: int | None = None
     selected = [event for event in runs if event.get("run_attempt") == chosen]
     if not selected:
         raise NotFound(f"{repo}:{run_id}")
-    exact_events = [event for event in selected if event.get("ci_binding") == "exact"]
+    exact_events = [event for event in selected if _exact_attempt(event)]
     exact = bool(exact_events)
     shown = exact_events[-1] if exact_events else selected[-1]  # the attempt's own exact record, else the newest
     files = _junit_files(junit, (repo, str(run_id), str(chosen)), settings) if exact else None
@@ -813,7 +974,7 @@ def tests(read: _Read, repo: str, run_id: int, *, run_attempt: int | None = None
     result = {
         "repo": repo, "run_id": run_id, "run_attempt": chosen, "recorded_attempts": attempts,
         "evidence": evidence,
-        "conclusion": shown.get("conclusion"), "ci_binding": shown.get("ci_binding"),
+        "conclusion": shown.get("conclusion"), "ci_binding": shown.get("ci_binding", _binding(shown)),
         "failed_jobs": shown.get("failed_jobs"),
         "failing_tests": sorted(set(failing))[: settings.max_items],
         "unrecognized_failing_ids": None if files is None else unservable,
@@ -831,7 +992,7 @@ def _rate(events: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "failure_rate": round(failed / len(judged), 4) if judged else None}
 
 
-def deploy_check(read: _Read, *, deployed_at: str, live_revision: str | None | Callable[[], str | None],
+def deploy_check(read: _Read, *, deployed_at: str, live_revision: str | Callable[[], str | None] | None,
                  expected_sha: str | None = None, settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     """Whether the live service runs the expected commit, and whether failures rose after the deploy.
 
@@ -876,9 +1037,9 @@ def deploy_check(read: _Read, *, deployed_at: str, live_revision: str | None | C
                      "comparable": "same scopes, same event types, equal window length"},
         "min_samples": settings.deploy_min_samples,
         "verdict": verdict,
-        "new_failure_codes": sorted({f"{_stage(event)}:{event.get('status') or event.get('conclusion')}"
+        "new_failure_codes": sorted({f"{_stage(event)}:{_failure_code(event)}"
                                      for event in after if _outcome(event) == "failed"}
-                                    - {f"{_stage(event)}:{event.get('status') or event.get('conclusion')}"
+                                    - {f"{_stage(event)}:{_failure_code(event)}"
                                        for event in before if _outcome(event) == "failed"}),
     }
     return read.envelope("deploy-check", result, window=(baseline_window[0], until), considered=len(after) + len(before))
@@ -901,7 +1062,7 @@ def capacity(read: _Read, *, task_id: str | None = None, since: str | None = Non
             raise QueryError("give task_id or a window (since or hours), not both")
         task_id = _task_id(task_id)
         mine = [event for event in read.events
-                if event["event_type"] == emit.SETTLEMENT_EVENT and event["task_id"] == task_id]
+                if event["event_type"] == emit.SETTLEMENT_EVENT and _matches_task(event, task_id)]
         if not mine:
             raise NotFound(task_id)
         attempts = [{"run_nonce": event["run_nonce"], "ts": event["ts"], "status": event["status"],
@@ -925,12 +1086,11 @@ def capacity(read: _Read, *, task_id: str | None = None, since: str | None = Non
 
 
 def open_read(batch_state: Path, caller: Caller, *, repos: Mapping[str, Any] | None = None,
-              limits: emit.EventLogLimits | None = None, today: datetime | None = None,
-              gate: Gate = _always) -> _Read:
+              limits: emit.EventLogLimits | None = None, today: datetime | None = None) -> _Read:
     """The caller's scopes, read once on first use. ``caller`` comes from trusted code, never from the request."""
     if caller is not PUBLIC_CALLER and caller is not TRUSTED_CALLER:
         raise QueryError("unknown caller scope")
-    return _Read(Path(batch_state), caller, repos=repos, limits=limits, today=today, gate=gate)
+    return _Read(Path(batch_state), caller, repos=repos, limits=limits, today=today)
 
 
 # --- CLI -----------------------------------------------------------------------------------------------------------
@@ -970,6 +1130,12 @@ def _parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="query", required=True)
     one = sub.add_parser("trace", help="one task's ticket, timeline and failed stage")
     one.add_argument("task_id")
+    one.add_argument("--offset", type=int, default=0, help="skip this many newest timeline events")
+    work = sub.add_parser("work-item", help="the timeline for a ticket or a repository PR")
+    work.add_argument("--ticket", help="qualified issue reference, e.g. owner/repository#123")
+    work.add_argument("--repo", help="fleet repository key, e.g. machinery")
+    work.add_argument("--pr", type=int)
+    work.add_argument("--offset", type=int, default=0, help="skip this many newest timeline events")
     err = sub.add_parser("errors", help="failures in a window by stage and code")
     err.add_argument("--hours", type=int, default=None, help="window length in hours (default 24)")
     err.add_argument("--since", default=None, help="window start, ISO 8601 with offset")
@@ -1003,14 +1169,11 @@ def _default_batch_state() -> Path:
 def run(args: argparse.Namespace) -> dict[str, Any]:
     batch_state = args.batch_state or _default_batch_state()
     read = open_read(batch_state, TRUSTED_CALLER if args.scope == "all" else PUBLIC_CALLER)
-    try:
-        return _run(read, args, batch_state)
-    finally:
-        read.close()
+    return _run(read, args, batch_state)
 
 
 def _run(read: _Read, args: argparse.Namespace, batch_state: Path) -> dict[str, Any]:
-    if args.query == "trace":
+    if args.query in {"trace", "work-item"}:
         state_root = None
         if args.batch_state is None and read.caller is TRUSTED_CALLER:
             from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
@@ -1018,7 +1181,9 @@ def _run(read: _Read, args: argparse.Namespace, batch_state: Path) -> dict[str, 
             # A standalone task-store override can still answer from its own files.
             with suppress(MachineryConfigError):
                 state_root = configured_state_root()
-        return trace(read, args.task_id, state_root=state_root)
+        if args.query == "trace":
+            return trace(read, args.task_id, state_root=state_root, offset=args.offset)
+        return work_item(read, ticket=args.ticket, repo=args.repo, pr=args.pr, state_root=state_root, offset=args.offset)
     if args.query == "errors":
         return errors(read, since=args.since, hours=args.hours)
     if args.query == "triggers":
