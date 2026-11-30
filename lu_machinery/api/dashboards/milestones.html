@@ -79,6 +79,15 @@ function isFiniteNonNeg(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
+function plural(n, one, many) {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+// A count read from an incomplete source is a floor, not an unknown: show it as "N known".
+function knownCount(n, exact) {
+  return exact ? String(n) : `${n} known`;
+}
+
 function renderTable(headers, rows, numericCols = [], caption = null) {
   const numSet = new Set(numericCols);
   const head = headers
@@ -302,11 +311,11 @@ function isIssueReadyNow(enriched, plan) {
 }
 
 // A row's private blocker count is exact only over complete Planning; an invalid count is unknown.
-// Over incomplete Planning even zero known private blockers is no proof: unresolved edges (public
-// or private) may block the row, so the row says so.
+// Over incomplete Planning the known private blockers are a floor and unresolved edges (public or
+// private) may block the row too, so the row says so.
 function privateBlockersText(count, plan) {
   if (!isNonNegInt(count)) return "private blockers unknown";
-  if (!plan.complete) return count > 0 ? "+private (count unknown)" : "other blockers unknown";
+  if (!plan.complete) return count > 0 ? `+${count} private, other blockers unknown` : "other blockers unknown";
   return count > 0 ? `+${count} private` : null;
 }
 
@@ -420,27 +429,29 @@ function collectMilestones(data, globalPlan, now, milestoneReading = null, captu
         }
       }
 
-      // One coverage rule for every per-milestone count: a count is shown only when the list it
-      // counts is complete and current and, where it splits by Planning, Planning itself is
-      // complete and every listed issue has a Planning verdict. Otherwise it reads "unknown"
-      // (private: "withheld"), never a cached or partial number; the listed issues themselves stay
-      // visible below.
+      // Each listed issue's verdict is final on its own (blocked, ready, or no verdict), so a
+      // milestone's counts depend on its own list and verdicts, not on dependency coverage across
+      // the fleet. A count is exact when its list is complete and current and, where it splits by
+      // Planning, every listed issue has a verdict; otherwise a positive count is a floor ("N+",
+      // "N known", "N listed") and a zero floor reads "unknown" (private: "withheld").
       const listComplete = !isPrivate && !expired && issuesStatus === "ok";
-      const verdictsComplete = plan.complete && unaccountedCount === 0;
-      const blockedKnown = listComplete && verdictsComplete;
+      const blockedKnown = listComplete && plan.usable && unaccountedCount === 0;
+      // Ready now and the rest split on worker paths too; unknown paths can move an issue across.
+      const splitKnown = !plan.usable ? listComplete : blockedKnown && plan.workers === "ok";
       const counts = {
         blocked: blockedKnown,
-        readyNow: blockedKnown && plan.workers === "ok",
-        open: listComplete && (!plan.usable || verdictsComplete),
-        // Ready now and the rest split on worker paths too; unknown paths can move an issue across.
-        split: listComplete && (!plan.usable || (verdictsComplete && plan.workers === "ok")),
+        readyNow: splitKnown,
+        open: listComplete,
+        split: splitKnown,
       };
       let blockedCell;
       let blockedCountKnown = null;
       if (isPrivate) {
         blockedCell = {text: "withheld", tone: "muted"};
       } else if (!blockedKnown) {
-        blockedCell = {text: "unknown", tone: "warn"};
+        blockedCell = plan.usable && blockedIssues.length > 0
+          ? {text: `${blockedIssues.length}+`, tone: "bad"}
+          : {text: "unknown", tone: "warn"};
       } else {
         blockedCountKnown = blockedIssues.length;
         blockedCell = {
@@ -525,7 +536,7 @@ function readyStatusBadge(enriched, plan) {
   if (readyStatus) return '<span class="ms-badge ok">Ready</span>';
   return plan.status === "partial"
     ? '<span class="ms-badge muted">Status unknown (partial)</span>'
-    : '<span class="ms-badge muted">Deps unknown</span>';
+    : '<span class="ms-badge muted">No planning verdict</span>';
 }
 
 function renderIssueLabels(labels) {
@@ -566,8 +577,9 @@ function renderMilestoneCard(entry) {
     `</div>`,
     `<p class="milestone-counts">${escapeHtml(closedCountText(entry.openCount, entry.closedCount))}</p>`,
   ];
-  // A section heading counts its rows only when that count is proven (collectMilestones).
-  const heading = (name, count, known) => `<h4>${escapeHtml(name)} (${known ? count : "count unknown"})</h4>`;
+  // A section heading counts its rows exactly when that count is proven (collectMilestones);
+  // otherwise it names the rows it has as a floor.
+  const heading = (name, count) => `<h4>${escapeHtml(name)} (${count})</h4>`;
   if (entry.description) {
     parts.push(`<p class="muted">${escapeHtml(entry.description)}</p>`);
   }
@@ -583,8 +595,8 @@ function renderMilestoneCard(entry) {
   } else {
     if (entry.unaccountedCount > 0) {
       parts.push(entry.listComplete
-        ? `<p class="warn">${entry.unaccountedCount} open ${entry.unaccountedCount === 1 ? "issue has" : "issues have"} no planning verdict; blocker count is incomplete.</p>`
-        : '<p class="warn">Some listed open issues have no planning verdict; blocker count is incomplete.</p>');
+        ? `<p class="warn">${plural(entry.unaccountedCount, "open issue has", "open issues have")} no planning verdict (dependencies not fully resolved, or not read); the blocked and ready counts are lower bounds.</p>`
+        : '<p class="warn">Some listed open issues have no planning verdict; the blocked and ready counts are lower bounds.</p>');
     }
     if (plan.workers === "unknown") {
       parts.push('<p class="warn">Worker paths are unavailable; ready-now status is withheld.</p>');
@@ -607,7 +619,7 @@ function renderMilestoneCard(entry) {
         td(renderIssueLabels(issue.labels)),
       ];
     });
-    parts.push(heading("Blocked", entry.blockedIssues.length, entry.counts.blocked));
+    parts.push(heading("Blocked", knownCount(entry.blockedIssues.length, entry.counts.blocked)));
     parts.push(renderTable(["Issue", "Blocked by", "Labels"], rows));
   }
 
@@ -617,19 +629,20 @@ function renderMilestoneCard(entry) {
         ...entry.unblockedIssues.filter(item => isIssueReadyNow(item, plan)),
         ...entry.unblockedIssues.filter(item => !isIssueReadyNow(item, plan)),
       ];
-      parts.push(heading("Overdue", readyFirst.length, entry.counts.open));
+      parts.push(heading("Overdue", entry.counts.blocked || !plan.usable
+        ? knownCount(readyFirst.length, entry.counts.open) : `${readyFirst.length} listed`));
       parts.push(renderIssueStatusTable(readyFirst, plan));
     } else {
       const readyNowIssues = entry.unblockedIssues.filter(item => isIssueReadyNow(item, plan));
       const otherOpenIssues = entry.unblockedIssues.filter(item => !isIssueReadyNow(item, plan));
       if (readyNowIssues.length) {
-        parts.push(heading("Ready now", readyNowIssues.length, entry.counts.readyNow));
+        parts.push(heading("Ready now", knownCount(readyNowIssues.length, entry.counts.readyNow)));
         parts.push(renderIssueStatusTable(readyNowIssues, plan));
       }
       if (otherOpenIssues.length) {
         const name = !plan.usable ? "Open issues"
           : (entry.blockedIssues.length || readyNowIssues.length) ? "Other open" : "Open";
-        parts.push(heading(name, otherOpenIssues.length, entry.counts.split));
+        parts.push(heading(name, entry.counts.split ? otherOpenIssues.length : `${otherOpenIssues.length} listed`));
         parts.push(renderIssueStatusTable(otherOpenIssues, plan));
       }
     }
@@ -655,23 +668,26 @@ function renderTopBlockers(plan) {
   if (plan.partialNote) {
     out.push(`<p class="warn">Planning coverage is ${escapeHtml(plan.partialNote)}.</p>`);
   }
-  // Rankings over partial coverage or unresolved dependencies miss dependents, so their counts are unknown.
+  // Rankings over partial coverage or unresolved dependencies miss dependents, so their counts are lower bounds.
   const complete = plan.complete;
+  const unknownDeps = plan.coverage.dependency_unknown;
+  const depsNote = !complete && isNonNegInt(unknownDeps) && unknownDeps > 0
+    ? `${plural(unknownDeps, "open issue has", "open issues have")} dependencies that could not be fully resolved`
+    : null;
   if (!plan.blockers.length) {
     out.push(complete
       ? '<p class="muted">No ranked blockers in the current snapshot.</p>'
-      : '<p class="warn">No ranked blockers in the repositories read; the rest are unknown.</p>');
+      : `<p class="warn">${escapeHtml(`No ranked blockers in the repositories read.${depsNote ? ` ${depsNote}.` : ""}`)}</p>`);
     return out.join("");
   }
-  const rows = plan.blockers.map(row => {
-    const total = complete && isNonNegInt(row.total) ? row.total : "unknown";
-    const direct = complete && isNonNegInt(row.direct) ? row.direct : "unknown";
-    return [
-      td(issueRefLink(row.ref)),
-      td(`unblocks ${escapeHtml(total)} (direct ${escapeHtml(direct)})`, "num"),
-    ];
-  });
-  out.push(renderTable(["Issue", "Impact"], rows, [1]));
+  if (depsNote) out.push(`<p class="warn">${escapeHtml(depsNote)}, so dependent counts are lower bounds.</p>`);
+  // Known edges give a floor even when other issues' dependencies are unknown.
+  const impact = value => (!isNonNegInt(value) ? "unknown" : complete ? String(value) : `at least ${value}`);
+  const rows = plan.blockers.map(row => [
+    td(issueRefLink(row.ref)),
+    td(`${escapeHtml(impact(row.total))} dependent ${row.total === 1 ? "issue" : "issues"} (${escapeHtml(impact(row.direct))} direct)`),
+  ]);
+  out.push(renderTable(["Issue", "Dependents"], rows));
   return out.join("");
 }
 
@@ -688,25 +704,26 @@ function renderReadyNow(plan) {
     out.push('<p class="warn">Worker paths are unavailable; ready-now results are withheld.</p>');
     return out.join("");
   }
-  // Card counts are exact only over complete Planning and worker coverage; otherwise no number.
   const complete = plan.complete && plan.workers === "ok";
-  const cardNote = (count, many, some) => complete ? `${count} ${many}` : some;
+  // Path counts are exact over the issues read: every ready verdict is final on its own.
   const notes = [];
   if (plan.partialNote) notes.push(`Planning coverage is ${plan.partialNote}.`);
   if (plan.workers === "partial") notes.push("Some worker paths are unknown; affected ready-now results are withheld.");
   if (isNonNegInt(plan.coverage.path_conflicts) && plan.coverage.path_conflicts > 0) {
-    notes.push(cardNote(plan.coverage.path_conflicts, "ready cards overlap a live worker.",
-      "Some ready cards overlap a live worker."));
+    notes.push(`${plural(plan.coverage.path_conflicts, "ready card overlaps", "ready cards overlap")} a live worker.`);
   }
   if (isNonNegInt(plan.coverage.scope_unknown) && plan.coverage.scope_unknown > 0) {
-    notes.push(cardNote(plan.coverage.scope_unknown, "ready cards have no comparable scope paths.",
-      "Some ready cards have no comparable scope paths."));
+    notes.push(`${plural(plan.coverage.scope_unknown, "ready card has", "ready cards have")} no comparable scope paths, so they cannot be checked against live workers.`);
+  }
+  const unknownDeps = plan.coverage.dependency_unknown;
+  if (!plan.complete && isNonNegInt(unknownDeps) && unknownDeps > 0) {
+    notes.push(`${plural(unknownDeps, "open issue has", "open issues have")} dependencies that could not be fully resolved, so they cannot be marked ready.`);
   }
   if (notes.length) out.push(`<p class="warn">${escapeHtml(notes.join(" "))}</p>`);
   if (!plan.readyNow.length) {
     out.push(complete
       ? '<p class="muted">No public issues with closed dependencies and clear paths in the current snapshot.</p>'
-      : '<p class="warn">No ready-now issues in the results read; the rest are unknown.</p>');
+      : '<p class="muted">No public issue is ready now among the issues that could be checked.</p>');
     return out.join("");
   }
   const rows = plan.readyNow.map(row => [td(issueRefLink(row.ref))]);
@@ -739,10 +756,10 @@ function renderBlockedRefTable(list, plan) {
 }
 
 // The two disclosure summaries count Planning's blocked list, which is complete only when Planning
-// is complete. Any issue of unknown membership may also lie outside open milestones, so the
-// outside count is exact only when that list is empty.
+// is complete; otherwise the count is a floor ("N known"). Any issue of unknown membership may
+// also lie outside open milestones, so the outside count is exact only when that list is empty.
 function otherBlockedSummaries(plan, outside, unknownMembership) {
-  const count = (list, known) => (known ? String(list.length) : "count unknown");
+  const count = (list, known) => knownCount(list.length, known);
   return {
     outside: `Blocked issues outside open milestones (${count(outside, plan.complete && !unknownMembership.length)})`,
     unknownMembership: `Blocked issues (milestone membership unknown: ${count(unknownMembership, plan.complete)})`,
@@ -784,9 +801,7 @@ function renderFreshnessStrip(data, plan, fresh) {
   const warn = fresh.stale || fresh.partial || plan.status !== "ok";
   const notes = [`${dataPart}, ${planPart}.`];
   if (plan.usable && isNonNegInt(plan.coverage.dependency_unknown) && plan.coverage.dependency_unknown > 0) {
-    notes.push(plan.status === "ok"
-      ? `${plan.coverage.dependency_unknown} open issues have unresolved dependencies.`
-      : "Some open issues have unresolved dependencies.");
+    notes.push(`${plural(plan.coverage.dependency_unknown, "open issue", "open issues")}${plan.status === "ok" ? "" : " in the repositories read"} ${plan.coverage.dependency_unknown === 1 ? "has" : "have"} unresolved dependencies.`);
   }
   if (plan.coverage.private_open_issues) notes.push("Private issue details are withheld.");
   notes.push("Private repositories show counts only; titles, due dates, and blockers are withheld.");
@@ -882,7 +897,7 @@ function renderMilestones(data, planning = null, now = Date.now(), planningReadi
 }
 
 // One rule for every header count: any source gap ("partial", "incomplete", "stale") makes the
-// count "unknown", never a cached or partial number. A scope ("public") names what an exact count
+// count "unknown", never a cached or partial number (Planning floors: planChip). A scope ("public") names what an exact count
 // covers when private items are withheld from the page.
 function countChip(href, count, label, gap, positiveTone, scope = null) {
   const qualifiers = [scope, gap].filter(Boolean);
@@ -910,12 +925,17 @@ function renderMilestoneChips(latest, now = Date.now(), planningReading = null, 
   // issues, those counts cover public issues only and say so.
   const planScope = isNonNegInt(plan.coverage.private_open_issues) && plan.coverage.private_open_issues === 0
     ? null : "public";
+  // Planning lists only issues it read, so over a gap a positive count is a floor ("N+"); a zero
+  // over a gap stays unknown.
+  const planChip = (href, count, label, gap, tone) => (gap && isNonNegInt(count) && count > 0
+    ? chip(href, `${count}+`, `${label} (${[planScope, gap].filter(Boolean).join(", ")})`, tone)
+    : countChip(href, count, label, gap, tone, planScope));
   const out = [];
 
   if (!plan.usable) {
     out.push(chip("#top-blockers", "unknown", "blocked", "warn"));
   } else {
-    out.push(countChip("#top-blockers", plan.blockedList.length, "blocked", planGap, "bad", planScope));
+    out.push(planChip("#top-blockers", plan.blockedList.length, "blocked", planGap, "bad"));
   }
 
   let allReposFailed = true;
@@ -947,7 +967,7 @@ function renderMilestoneChips(latest, now = Date.now(), planningReading = null, 
     out.push(chip("#ready-now", "unknown", "ready now", "warn"));
   } else {
     const readyGap = plan.workers === "partial" ? "partial" : planGap;
-    out.push(countChip("#ready-now", plan.readyNow.length, "ready now", readyGap, "info", planScope));
+    out.push(planChip("#ready-now", plan.readyNow.length, "ready now", readyGap, "info"));
   }
 
   if (collected && !allReposFailed) {

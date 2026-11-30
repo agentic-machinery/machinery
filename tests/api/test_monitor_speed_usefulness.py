@@ -1176,3 +1176,31 @@ assert.match(exactChips, /<b>1<\/b> blocked</);
 assert.doesNotMatch(ready, /Some ready cards|the rest are unknown/);
 assert.equal(privateBlockersText(2, partial), "+2 private, other blockers unknown");
 """)
+
+
+def _overview_script() -> str:
+    return (_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nlet overviewPlanning = null;")
+            # The Projects page's freshness helper is not on the Overview.
+            + _PROJECTS_FIXTURE.split("\nconst fresh = ", 1)[0])
+
+
+def test_overview_goal_blocked_count_does_not_depend_on_fleet_wide_dependency_coverage():
+    """Defect class: the Overview goal's blocked count is hidden because other issues fleet-wide lack dependency lines."""
+    _node(_overview_script() + r"""
+const allClassified = planningWith(40);
+allClassified.issues.ready.push({ref: `${slug}#13`, path_status: 'ready_now'});
+assert.match(renderProjects(ms, null, allClassified, null, now), /<span class="bad">1 blocked<\/span><\/div>/);
+assert.match(renderProjects(ms, null, planningWith(40), null, now),
+  /<span class="bad">1 blocked<\/span> <span class="warn">· 1 without planning verdict<\/span>/);
+""")
+
+
+def test_overview_blocked_issue_is_not_labelled_as_a_blocker():
+    """Defect class: the Overview card counts blocked issues as 'known blockers', inverting who blocks whom."""
+    _node(_overview_script() + r"""
+const partialList = JSON.parse(JSON.stringify(ms));
+partialList.repositories[0].milestones[0].issues_status = 'partial';
+const html = renderProjects(partialList, null, planningWith(40), null, now);
+assert.doesNotMatch(html, /known blocker/);
+assert.match(html, /<span class="warn">1 known blocked<\/span>/);
+""")
