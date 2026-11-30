@@ -40,7 +40,16 @@ ISSUE_LINK_RE = re.compile(
     r"|(?:(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#(?P<num>[1-9][0-9]*)))(?!\w)"
 )
 
-_HTML_CODE_OPEN_RE = re.compile(r"<(?:code|pre|kbd|samp|tt)(?![A-Za-z0-9-])(?![^>]*/>)", re.IGNORECASE | re.ASCII)
+# A CommonMark open tag of a code-like element. Attribute values are matched by the spec's grammar, so
+# a "/" inside a quoted or unquoted value is never read as the self-closing slash.
+_HTML_ATTRIBUTE = (
+    r"(?:[ \t\r\n]+[A-Za-z_:][A-Za-z0-9_.:-]*"
+    r"(?:[ \t\r\n]*=[ \t\r\n]*(?:[^\"'=<>`\x00-\x20]+|'[^']*'|\"[^\"]*\"))?)"
+)
+_HTML_CODE_NAME_RE = re.compile(r"<(?:code|pre|kbd|samp|tt)(?![A-Za-z0-9-])", re.IGNORECASE | re.ASCII)
+_HTML_CODE_OPEN_RE = re.compile(
+    rf"<(?:code|pre|kbd|samp|tt){_HTML_ATTRIBUTE}*[ \t\r\n]*(?P<slash>/?)>", re.IGNORECASE | re.ASCII
+)
 _HTML_CODE_CLOSE_RE = re.compile(r"</(?:code|pre|kbd|samp|tt)[ \t\r\n]*>", re.IGNORECASE | re.ASCII)
 
 # Stands in for every dropped span. It is not whitespace and not a word character, so no reference
@@ -98,8 +107,11 @@ def markdown_prose(text: str) -> str:
             elif in_autolink:
                 continue
             elif child.type == "html_inline":
-                if _HTML_CODE_OPEN_RE.match(child.content):
-                    code_depth += 1
+                if _HTML_CODE_NAME_RE.match(child.content):
+                    # An open tag this grammar cannot read is treated as opening: its text never counts.
+                    opening = _HTML_CODE_OPEN_RE.fullmatch(child.content)
+                    if opening is None or not opening["slash"]:
+                        code_depth += 1
                 elif code_depth and _HTML_CODE_CLOSE_RE.match(child.content):
                     code_depth -= 1
                 parts.append(PROSE_GAP)
