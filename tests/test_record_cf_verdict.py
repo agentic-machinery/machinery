@@ -3957,7 +3957,7 @@ def test_record_verdict_emits_effort_resolves_prior_findings_and_reads_back(monk
 
     def git(*args: str) -> str:
         return subprocess.run(
-            ["git", "-C", str(repo), *args], env=git_env, capture_output=True, text=True, check=True,
+            ["git", "-C", str(repo), *args], env=git_env, capture_output=True, text=True, check=True, timeout=30,
         ).stdout.strip()
 
     git("init", "-b", "main")
@@ -3973,6 +3973,11 @@ def test_record_verdict_emits_effort_resolves_prior_findings_and_reads_back(monk
     git("commit", "-m", "fix a.py only")
     head2 = git("rev-parse", "HEAD")
 
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    git("add", "a.py")
+    git("commit", "-m", "revert a.py on head3")
+    head3 = git("rev-parse", "HEAD")
+
     head_state = {"sha": head1}
     tasks, comments, _calls = setup_record(monkeypatch, tmp_path)
     monkeypatch.setattr(recorder, "_review_repository_root", lambda *_args, **_kwargs: repo)
@@ -3982,15 +3987,20 @@ def test_record_verdict_emits_effort_resolves_prior_findings_and_reads_back(monk
 
     blocking_reply = json.dumps({
         "schema_version": "code-review-findings.v1",
-        "overall": {"correctness": "incorrect", "explanation": "Three issues.", "confidence": 0.9, "review_complete": True},
+        "overall": {"correctness": "incorrect", "explanation": "Four issues.", "confidence": 0.9, "review_complete": True},
         "findings": [
             {
                 "id": fid, "title": f"Defect {fid}", "body": "Fix it.", "priority": prio,
-                "confidence": 0.9, "category": "correctness",
+                "confidence": 0.9, "category": cat,
                 "location": {"path": path, "start_line": 1, "end_line": 1, "claim_type": "present"},
                 "verbatim": "x = 1", "why_wrong": "Bad.", "smallest_fix": "Change.", "sources": ["none"],
             }
-            for fid, prio, path in (("F1", "P1", "a.py"), ("F2", "P2", "b.py"), ("F3", "P2", "c.py"))
+            for fid, prio, path, cat in (
+                ("F1", "P1", "a.py", "correctness"),
+                ("F2", "P2", "b.py", "correctness"),
+                ("F3", "P2", "c.py", "correctness"),
+                ("F4", "P3", "a.py", "security"),
+            )
         ],
     })
     write_task(
@@ -4003,35 +4013,91 @@ def test_record_verdict_emits_effort_resolves_prior_findings_and_reads_back(monk
     assert "Reviewer effort: high\n" in comments[0]["body"]
     assert sweep.parse_marker(comments[0]["body"])["effort"] == "high"
 
-    # Author explicitly refutes F3; F1 and F2 have no explicit author label.
+    # Author explicitly refutes F3; F1, F2, and P3 security finding F4 have no explicit author label.
     labelled = recorder.record_finding_outcome(
         "rev-r1", pr_number=42, finding_id="F3", label="wrong", evidence="c.py already guards z", task_root=tasks,
     )
     assert labelled["disposition"] == "refuted"
 
     # Round 2 approves on head2 (which modified a.py, leaving b.py and c.py untouched).
+    # Inherited security finding F4 requires a critical_review seat with SECURITY_VERDICT: PASS.
     head_state["sha"] = head2
     write_task(
-        tasks, task_id="rev-r2", worktree_base_sha=head2, reply=attested_approval("LGTM.", attestation=None),
+        tasks, task_id="rev-r2", worktree_base_sha=head2, reply=attested_approval("LGTM."),
         agent="codex", model=CURRENT_SOL, effort="medium",
         started_at="2026-09-23T12:10:00.000001+00:00",
     )
     r2 = recorder.record("rev-r2", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert r2["verdict"] == "APPROVED" and r2["effort"] == "medium"
-    assert "stored against rev-r1: F1=confirmed, F2=refuted, F3=refuted" in r2["finding_resolutions"]
+    assert "stored against rev-r1: F1=confirmed, F2=refuted, F3=refuted, F4=confirmed" in r2["finding_resolutions"]
 
-    # Read back rev-r1 via API and CLI: explicit author label takes precedence on F3; F1/F2 use diff resolution.
+    # Round 3 approves on head3 (where head1..head3 has no change to a.py): ledger retains F1/F4=confirmed from rev-r2,
+    # and the receipt must report the retained outcomes as already recorded rather than claiming F1=refuted was stored.
+    head_state["sha"] = head3
+    write_task(
+        tasks, task_id="rev-r3", worktree_base_sha=head3, reply=attested_approval("Still good."),
+        agent="codex", model=CURRENT_SOL, effort="high",
+        started_at="2026-09-23T12:20:00.000001+00:00",
+    )
+    r3 = recorder.record("rev-r3", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert "already recorded against rev-r1: F1=confirmed, F2=refuted, F3=refuted, F4=confirmed" in r3["finding_resolutions"]
+    assert "stored against" not in r3["finding_resolutions"]
+
+    # Read back rev-r1 via API and CLI: explicit author label takes precedence on F3; F1/F2/F4 use diff resolution.
     monkeypatch.setattr(task_store_paths, "tasks_dir", lambda *_args, **_kwargs: tasks)
     assert recorder.main(["show-verdict", "--task-id", "rev-r1", "--pr", "42"]) == 0
     readback = json.loads(capsys.readouterr().out)
-    assert readback["effort"] == "high" and readback["effort_source"] == "publication"
-    assert readback["findings_structured"] is True
+    assert readback["effort"] == "high" and readback["effort_source"] == "verdict_marker"
+    assert readback["second_review"] is False and readback["findings_structured"] is True
     by_id = {item["finding_id"]: item for item in readback["findings"]}
     assert by_id["F1"]["outcome"] == "confirmed" and by_id["F1"]["source"] == "later_approval_diff"
     assert by_id["F1"]["resolved_by"] == "rev-r2" and by_id["F1"]["resolved_head"] == head2
     assert by_id["F2"]["outcome"] == "refuted" and by_id["F2"]["source"] == "later_approval_diff"
     assert by_id["F3"]["outcome"] == "refuted" and by_id["F3"]["source"] == "author_label"
     assert by_id["F3"]["label"] == "wrong"
+    assert by_id["F4"]["outcome"] == "confirmed" and by_id["F4"]["priority"] == "P3"
+
+    # Binding second review stays out of publications.jsonl, yet its effort is readable through show-verdict.
+    write_task(
+        tasks, task_id="rev-second", worktree_base_sha=head2, reply="VERDICT: APPROVE\nSecond check ok.\n",
+        agent="claude", model="claude-opus-5-5", effort="medium",
+        started_at="2026-09-23T12:15:00.000001+00:00",
+    )
+    second_comment = {
+        "created_at": "2026-09-23T12:16:00Z",
+        "body": recorder.build_comment(
+            sha=head2, task_id="rev-second", started="2026-09-23T12:15:00.000001+00:00",
+            verdict="APPROVED", model="claude-opus-5-5", family="anthropic",
+            reply="VERDICT: APPROVE\nSecond check ok.\n",
+            second_review=True, effort="medium",
+        ),
+    }
+    assert recorder._store_publication(tasks, repository="owner/repo", number=42, comment=second_comment) == (
+        "not stored: not a reviewer of record"
+    )
+    assert "rev-second" not in model_stats_rows.read_publications(tmp_path)[0]
+    second_readback = recorder.read_verdict("rev-second", pr_number=42, task_root=tasks)
+    assert second_readback["effort"] == "medium" and second_readback["effort_source"] == "verdict_marker"
+    assert second_readback["second_review"] is True
+
+    # Malformed reviewer field (unhashable agent=[]) returns typed RecordError instead of TypeError.
+    write_task(
+        tasks, task_id="rev-bad-agent", worktree_base_sha=head1, reply="VERDICT: APPROVE\nOk.\n",
+        agent="codex", model=CURRENT_SOL, effort="high",
+        started_at="2026-09-23T11:30:00.000001+00:00",
+    )
+    bad_path = tasks / "rev-bad-agent.json"
+    bad_data = json.loads(bad_path.read_text(encoding="utf-8"))
+    bad_data["agent"] = []
+    bad_path.write_text(json.dumps(bad_data), encoding="utf-8")
+    model_stats_rows.record_publications(tmp_path, [model_stats_rows.publication(
+        task_id="rev-bad-agent", repository="owner/repo", pr=42, head=head1, verdict="APPROVED",
+        published_at="2026-09-23T11:35:00Z", effort="high",
+    )])
+    with pytest.raises(recorder.RecordError, match="malformed"):
+        recorder.read_verdict("rev-bad-agent", pr_number=42, task_root=tasks)
+    assert recorder.main(["show-verdict", "--task-id", "rev-bad-agent", "--pr", "42"]) == 1
+    assert "malformed" in capsys.readouterr().out
 
     # Legacy verdict (publication without effort, unstructured prose reply) still reads back cleanly.
     write_task(

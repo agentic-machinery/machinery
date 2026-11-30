@@ -63,42 +63,29 @@ def _split_review_class(review_class: str) -> tuple[str, str]:
     return (review_class or "unknown", "unknown")
 
 
-def _match_publication(
-    row: Mapping[str, Any],
-    publications: Mapping[str, list[dict[str, Any]]],
-    repo_keys: Mapping[str, str],
+def _match_row(
+    pub: Mapping[str, Any],
+    review_rows_by_task: Mapping[str, dict[str, Any]],
+    repo_key: str | None,
 ) -> dict[str, Any] | None:
-    if row.get("role") != "review":
+    if repo_key is None:
         return None
-    row_repo = row.get("repo") or "public"
-    for entry in publications.get(str(row["task_id"]), ()):
-        repository = entry.get("repository")
-        if (
-            entry.get("head") == row.get("pinned_head")
-            and isinstance(repository, str)
-            and repository.isascii()
-            and repo_keys.get(repository.lower()) == row_repo
-            and row.get("pr") in (None, entry.get("pr"))
-        ):
-            return entry
+    raw = review_rows_by_task.get(str(pub["task_id"]))
+    if raw is None:
+        return None
+    if (
+        pub.get("head") == raw.get("pinned_head")
+        and (raw.get("repo") or "public") == repo_key
+        and raw.get("pr") in (None, pub.get("pr"))
+    ):
+        return raw
     return None
 
 
-def _row_moment(row: Mapping[str, Any], pub: Mapping[str, Any]) -> datetime | None:
-    return (
-        msr.timestamp(row.get("finished_at"))
-        or msr.timestamp(row.get("started_at"))
-        or msr.timestamp(pub.get("published_at"))
-    )
-
-
-def _row_started(row: Mapping[str, Any], pub: Mapping[str, Any]) -> datetime:
-    return (
-        msr.timestamp(row.get("started_at"))
-        or msr.timestamp(row.get("finished_at"))
-        or msr.timestamp(pub.get("published_at"))
-        or datetime.max.replace(tzinfo=UTC)
-    )
+def _row_started(row: Mapping[str, Any] | None, pub_at: datetime) -> datetime:
+    if row is None:
+        return pub_at
+    return msr.timestamp(row.get("started_at")) or msr.timestamp(row.get("finished_at")) or pub_at
 
 
 def build_first_pass_report(
@@ -126,8 +113,13 @@ def build_first_pass_report(
         resolutions, resolution_counts = {}, Counter({"registry_unreadable": 1})
 
     write_families_by_pr: dict[tuple[str, int], set[str]] = defaultdict(set)
+    review_rows_by_task: dict[str, dict[str, Any]] = {}
     for raw in raw_rows:
-        if raw.get("role") != "write":
+        role = raw.get("role")
+        if role == "review":
+            review_rows_by_task[str(raw["task_id"])] = raw
+            continue
+        if role != "write":
             continue
         task_class = str(raw.get("class") or "unclassified")
         if task_class == "unclassified":
@@ -136,55 +128,60 @@ def build_first_pass_report(
         if isinstance(landing, Mapping) and isinstance(landing.get("pr"), int):
             write_families_by_pr[(str(raw.get("repo") or "public"), landing["pr"])].add(task_class)
 
-    joined_pub_ids: set[tuple[str, str, int, str, str]] = set()
-    by_pr: dict[tuple[str, int], dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
-    for raw in raw_rows:
-        pub = _match_publication(raw, publications, repo_keys)
-        if pub is None:
-            continue
-        moment = _row_moment(raw, pub)
-        if moment is None or moment >= until:
-            continue
-        model = str(raw.get("model") or "unknown")
-        if msr.retired_subscription_model(model):
-            continue
-        effort = msr.comparison_effort(raw.get("effort"))
-        if effort == msr.UNKNOWN_EFFORT:
-            effort = msr.comparison_effort(pub.get("effort"))
-        repo = str(raw.get("repo") or "public")
-        pr_num = int(pub["pr"])
-        head = str(raw.get("pinned_head") or raw["task_id"])
-        joined_pub_ids.add((str(pub["task_id"]), str(pub["repository"]).lower(), pr_num, str(pub["head"]), str(pub["verdict"])))
-        by_pr[(repo, pr_num)][head].append({
-            "started": _row_started(raw, pub),
-            "moment": moment,
-            "task_id": str(raw["task_id"]),
-            "verdict": str(pub["verdict"]),
-            "model": model,
-            "effort": effort,
-            "class": str(raw.get("class") or "code/unknown"),
-        })
-
-    unjoined_in_window = 0
-    cr_pubs_in_window: list[dict[str, Any]] = []
+    # Deduplicate publications by key (keeping earliest published_at when duplicates exist) and build each PR's
+    # complete publication history before joining task metadata, so missing/superseded/retired task rows never
+    # erase an earlier rejection and promote a later approval to first-pass.
+    unique_pubs: dict[tuple[str, str, int, str, str], tuple[datetime, dict[str, Any]]] = {}
     for entries in publications.values():
         for entry in entries:
             pub_at = msr.timestamp(entry.get("published_at"))
-            if pub_at is None or pub_at < since or pub_at >= until:
+            if pub_at is None or pub_at >= until:
                 continue
-            key = (
+            pub_key = (
                 str(entry["task_id"]),
                 str(entry["repository"]).lower(),
                 int(entry["pr"]),
                 str(entry["head"]),
                 str(entry["verdict"]),
             )
-            if key not in joined_pub_ids:
-                unjoined_in_window += 1
-            if entry.get("verdict") == "CHANGES_REQUESTED":
-                cr_pubs_in_window.append(entry)
+            previous = unique_pubs.get(pub_key)
+            if previous is None or pub_at < previous[0]:
+                unique_pubs[pub_key] = (pub_at, entry)
 
-    # First-pass PR outcomes whose first published review falls in [since, until).
+    unjoined_in_window = 0
+    cr_pubs_in_window: list[dict[str, Any]] = []
+    by_pr: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
+    for pub_at, pub in unique_pubs.values():
+        repository = str(pub["repository"])
+        repo_key = repo_keys.get(repository.lower()) if repository.isascii() else None
+        pr_group_repo = repo_key if repo_key is not None else repository.lower()
+        pr_num = int(pub["pr"])
+        matched_row = _match_row(pub, review_rows_by_task, repo_key)
+        if matched_row is None:
+            model = "unknown"
+            effort = msr.comparison_effort(pub.get("effort"))
+            review_class = "unknown/unknown"
+            if since <= pub_at < until:
+                unjoined_in_window += 1
+        else:
+            model = str(matched_row.get("model") or "unknown")
+            effort = msr.comparison_effort(matched_row.get("effort"))
+            if effort == msr.UNKNOWN_EFFORT:
+                effort = msr.comparison_effort(pub.get("effort"))
+            review_class = str(matched_row.get("class") or "code/unknown")
+        if since <= pub_at < until and pub.get("verdict") == "CHANGES_REQUESTED":
+            cr_pubs_in_window.append(pub)
+        by_pr[(pr_group_repo, pr_num)].append({
+            "published_at": pub_at,
+            "started": _row_started(matched_row, pub_at),
+            "task_id": str(pub["task_id"]),
+            "verdict": str(pub["verdict"]),
+            "model": model,
+            "effort": effort,
+            "class": review_class,
+        })
+
+    # First-pass PR outcomes whose first published review of record falls in [since, until).
     overall_approved = 0
     overall_prs = 0
     unknown_effort_prs = 0
@@ -194,18 +191,18 @@ def build_first_pass_report(
     )
     write_family_risk_totals: dict[tuple[str, str], list[int]] = defaultdict(lambda: [0, 0])
 
-    for (repo, pr_num), heads_map in by_pr.items():
-        ordered_heads = sorted(
-            (sorted(reviews, key=lambda item: (item["started"], item["task_id"])) for reviews in heads_map.values()),
-            key=lambda reviews: (reviews[0]["started"], reviews[0]["task_id"]),
+    for (repo, pr_num), reviews in by_pr.items():
+        ordered = sorted(
+            reviews,
+            key=lambda item: (item["published_at"], item["started"], item["task_id"], item["verdict"]),
         )
-        first = ordered_heads[0][0]
-        if first["moment"] < since or first["moment"] >= until:
+        first = ordered[0]
+        if first["published_at"] < since or first["published_at"] >= until:
             continue
         approved = first["verdict"] == "APPROVED"
         overall_prs += 1
         overall_approved += int(approved)
-        if any(item["effort"] == msr.UNKNOWN_EFFORT for head_reviews in ordered_heads for item in head_reviews):
+        if any(item["effort"] == msr.UNKNOWN_EFFORT for item in ordered):
             unknown_effort_prs += 1
         task_family, risk_tier = _split_review_class(first["class"])
         cell = family_risk_totals[(task_family, risk_tier)]
@@ -342,24 +339,24 @@ def format_first_pass_report(
     overall = report["overall"]
     outcomes = report["finding_outcomes"]
     coverage = report["coverage"]
+    overall_line = (
+        f"Overall: {overall['approved']}/{overall['prs']} ({_fmt_pct(overall['rate'])}, "
+        f"95% CI {_fmt_ci(overall['ci_95'])})"
+    )
+    if coverage["unknown_effort_prs"]:
+        overall_line += f" | unknown-effort PRs: {coverage['unknown_effort_prs']}"
+    if coverage["unjoined_publications_in_window"]:
+        overall_line += f" | unjoined publications in window: {coverage['unjoined_publications_in_window']}"
+    blocking_line = (
+        f"Blocking verdicts in window: {outcomes['blocking_verdicts']} "
+        f"(author-labelled: {outcomes['verdicts_with_author_label']}, "
+        f"diff-resolved: {outcomes['verdicts_with_resolution_only']}, "
+        f"no outcome: {outcomes['verdicts_without_outcome']})"
+    )
     lines = [
         f"First-pass review approval ({window['days']}d: {window['since'][:10]} to {window['until'][:10]} UTC)",
-        (
-            f"Overall: {overall['approved']}/{overall['prs']} ({_fmt_pct(overall['rate'])}, "
-            f"95% CI {_fmt_ci(overall['ci_95'])})"
-            + (f" | unknown-effort PRs: {coverage['unknown_effort_prs']}" if coverage["unknown_effort_prs"] else "")
-            + (
-                f" | unjoined publications in window: {coverage['unjoined_publications_in_window']}"
-                if coverage["unjoined_publications_in_window"]
-                else ""
-            )
-        ),
-        (
-            f"Blocking verdicts in window: {outcomes['blocking_verdicts']} "
-            f"(author-labelled: {outcomes['verdicts_with_author_label']}, "
-            f"diff-resolved: {outcomes['verdicts_with_resolution_only']}, "
-            f"no outcome: {outcomes['verdicts_without_outcome']})"
-        ),
+        overall_line,
+        blocking_line,
         "",
         "By task family (review profile) and risk tier:",
         f"{'Task family':<14} {'Risk tier':<10} {'Approved':>8} {'PRs':>6} {'Rate':>7} {'95% CI':>16}  Note",

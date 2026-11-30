@@ -4365,6 +4365,9 @@ def test_first_pass_report_groups_by_task_family_and_risk_tier(tmp_path):
     t2 = (now - timedelta(days=4)).isoformat()
     t3 = (now - timedelta(days=3)).isoformat()
     t_old = (now - timedelta(days=45)).isoformat()
+    t_31d = (now - timedelta(days=31)).isoformat()
+    t_29d = (now - timedelta(days=29)).isoformat()
+    t_future = (now + timedelta(days=1)).isoformat()
 
     def review_row(task_id: str, pr: int, head: str, cls: str, finished: str, *, effort: str = "high",
                    model: str = "gpt-6.2-sol", verdict: str = "correct") -> dict[str, object]:
@@ -4389,6 +4392,15 @@ def test_first_pass_report_groups_by_task_family_and_risk_tier(tmp_path):
         review_row("r-pr2-2", 2, head_b, "infra/critical", t2, verdict="correct"),
         review_row("r-pr3-1", 3, head_c, "code/low", t3, effort="unset", model="claude-sonnet-5-5"),
         review_row("r-old-1", 4, head_d, "code/medium", t_old, verdict="correct"),
+        # Delayed publication (F1): finished 31d ago, published 29d ago -> included by publication time.
+        review_row("r-delayed-1", 6, head_a, "code/high", t_31d, verdict="correct"),
+        # Post-snapshot publication (F1): finished inside window, published after `now` -> excluded.
+        review_row("r-future-1", 7, head_a, "code/high", t3, verdict="correct"),
+        # PR #8 (F2): round-1 rejection has no task row, round-2 approval has a task row -> stays 0/1 first-pass.
+        review_row("r-pr8-2", 8, head_b, "infra/high", t2, verdict="correct"),
+        # PR #9 (F2): reused task_id supersedes round-1 row -> round-1 rejection still prevents 1/1 first-pass.
+        review_row("r-reused", 9, head_a, "infra/high", t1, verdict="incorrect"),
+        review_row("r-reused", 9, head_b, "infra/high", t2, verdict="correct"),
     ):
         rows.append_row(batch_state, row)
 
@@ -4405,6 +4417,18 @@ def test_first_pass_report_groups_by_task_family_and_risk_tier(tmp_path):
                          verdict="APPROVED", published_at=t_old, effort="high"),
         rows.publication(task_id="r-unjoined", repository="agentic-machinery/machinery", pr=5, head=head_c,
                          verdict="APPROVED", published_at=t3, effort="high"),
+        rows.publication(task_id="r-delayed-1", repository="agentic-machinery/machinery", pr=6, head=head_a,
+                         verdict="APPROVED", published_at=t_29d, effort="high"),
+        rows.publication(task_id="r-future-1", repository="agentic-machinery/machinery", pr=7, head=head_a,
+                         verdict="APPROVED", published_at=t_future, effort="high"),
+        rows.publication(task_id="r-pr8-missing", repository="agentic-machinery/machinery", pr=8, head=head_a,
+                         verdict="CHANGES_REQUESTED", published_at=t1, effort="high"),
+        rows.publication(task_id="r-pr8-2", repository="agentic-machinery/machinery", pr=8, head=head_b,
+                         verdict="APPROVED", published_at=t2, effort="high"),
+        rows.publication(task_id="r-reused", repository="agentic-machinery/machinery", pr=9, head=head_a,
+                         verdict="CHANGES_REQUESTED", published_at=t1, effort="high"),
+        rows.publication(task_id="r-reused", repository="agentic-machinery/machinery", pr=9, head=head_b,
+                         verdict="APPROVED", published_at=t2, effort="high"),
     ])
     # Plant a resolution for PR #2 and a malformed line in publications.jsonl.
     rows.record_finding_outcomes(batch_state, [rows.finding_outcome(
@@ -4416,16 +4440,22 @@ def test_first_pass_report_groups_by_task_family_and_risk_tier(tmp_path):
         stream.write(b"{not valid json\n")
 
     report = report_mod.build_first_pass_report(batch_state, days=30, now=now)
-    assert report["overall"]["approved"] == 2 and report["overall"]["prs"] == 3
+    # Cohort in [since, until) by published_at: PR #1 (A), #2 (CR), #3 (A), #5 (A, unjoined),
+    # #6 (A, delayed), #8 (CR, missing r1 row), #9 (CR, superseded r1 row) => 4/7.
+    # PR #4 (45d old) and PR #7 (published after snapshot) are excluded.
+    assert report["overall"]["approved"] == 4 and report["overall"]["prs"] == 7
     by_cell = {(c["task_family"], c["risk_tier"]): c for c in report["by_task_family_and_risk"]}
     assert by_cell[("infra", "critical")]["approved"] == 1 and by_cell[("infra", "critical")]["prs"] == 2
     assert by_cell[("code", "low")]["approved"] == 1 and by_cell[("code", "low")]["prs"] == 1
+    assert by_cell[("code", "high")]["approved"] == 1 and by_cell[("code", "high")]["prs"] == 1
+    assert by_cell[("unknown", "unknown")]["approved"] == 1 and by_cell[("unknown", "unknown")]["prs"] == 3
+    assert ("infra", "high") not in by_cell  # PR #8 and #9 were rejected on round 1, never first-pass approved
     assert ("code", "medium") not in by_cell  # outside 30-day window
     assert report["coverage"]["unknown_effort_prs"] == 1
-    assert report["coverage"]["unjoined_publications_in_window"] == 1
+    assert report["coverage"]["unjoined_publications_in_window"] == 3
     assert report["coverage"]["publications"]["malformed_lines"] == 1
-    assert report["finding_outcomes"]["blocking_verdicts"] == 1
+    assert report["finding_outcomes"]["blocking_verdicts"] == 3
     assert report["finding_outcomes"]["verdicts_with_resolution_only"] == 1
     assert report["finding_outcomes"]["findings_by_disposition"]["confirmed"] == 1
     rendered = report_mod.format_first_pass_report(report, by_reviewer=True)
-    assert "infra" in rendered and "critical" in rendered and "2/3" in rendered
+    assert "infra" in rendered and "critical" in rendered and "4/7" in rendered
