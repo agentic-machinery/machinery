@@ -143,11 +143,12 @@ The recorder implements the rounds above. Resolve `PRIMARY_REPO` and `PY` as in 
   complete code or infra rejection with only non-security P3 findings is published as an
   approval with those IDs as residuals when the reply clears the approval gates. Otherwise the
   rejection stands. Open P0, P1, and security findings or a blocked review prevent approval.
-- **Carried findings.** On a final-round APPROVE carrying eligible P3s or non-security P2s
-  ([§4](#4-convergence)) — or any round's APPROVE carrying eligible P3s — the existing landing
-  hold stays in place until `claude-cto` files each carried ID as an owned `known-issue` ticket
-  and every ticket link is verified in the PR ledger on the approved head. The release notes list
-  the known issues fixed by the release and those still open.
+- **Carried findings.** An APPROVE can carry eligible non-security P3s in any round and
+  eligible non-security P2s in the final round ([§4](#4-convergence)). Set each carried
+  ID's state in the PR ledger for the approved head to `carried, ticket pending (claude-cto)`.
+  The PR can land as soon as it meets the other landing gates. In its cycle after merge,
+  and before the next release, `claude-cto` files an owned `known-issue` ticket for each
+  carried ID and names the PR and ID in the ticket.
 - **A recorded rejection** (`CHANGES_REQUESTED` or `BLOCKED`) is cleared only by an APPROVE at
   a new head.
 - **Pending CI is not a verdict.** Review runs in parallel with PR CI. A `BLOCKED` reply with no

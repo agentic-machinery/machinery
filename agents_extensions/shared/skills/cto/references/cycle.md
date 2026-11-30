@@ -86,6 +86,10 @@ never fine.
    `ahead` or `identical` only when it does.
    Read keeper reasons for approved green PRs not enqueued. List every `hold` with its
    owning tracker item and removal condition; clear it when that condition is met.
+   Sweep merged PRs for carried IDs in the PR ledger for each approved head. For every
+   carried ID without an owned `known-issue` ticket naming the PR and ID, `claude-cto`
+   files one in this cycle and before the next release. Use the recorder's
+   `Residuals:` comment to cross-check the ledger.
    Measure stage time across dispatch, review, PR admission CI, queue CI, merge and closeout
    in both repositories. Act on the slowest stage this cycle, with an owner and next check.
    Read a task's stage timeline with `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.query --scope all trace <task-id>`
