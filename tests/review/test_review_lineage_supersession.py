@@ -690,3 +690,51 @@ def test_a_rate_limited_codex_run_is_skipped_only_beside_its_bound_published_ret
                    else r"review task rl-r0 \(rate_limited\) has no reply on record")
         with pytest.raises(LineageRefused, match=refusal):
             lineage((limited, None), retry, approve)
+
+
+
+ROTATED_HEADS = ("4" * 40, "5" * 40)
+
+
+def _rotated_round(task, sha, reply, *, minute, family, monkeypatch):
+    """One round of the rotation: Sol, then native AGY Neon, then attested Cursor Grok."""
+    monkeypatch.setitem(SEATS, "google", ("gemini-4-neon-high", "agy"))
+    monkeypatch.setitem(SEATS, "xai", ("grok-4.7", "cursor"))
+    run, comment = review(task, sha, reply, minute=minute, family=family)
+    if family == "xai":
+        attested = {"resolved_model": "Grok 4.7 256K High", "resolved_model_known": True,
+                    "resolved_model_source": "cursor-stream-json"}
+        run = ReviewRun(run.task_id, {**run.record, **attested}, run.reply)
+    return run, comment
+
+
+def test_rotated_family_rejection_on_an_older_head_does_not_block_the_repair_round(monkeypatch):
+    """Defect class: a superseded older-head rejection blocks the approval of record (#1738).
+
+    Replays learn-ukrainian PR #13475: Sol and Neon each rejected an older head, then Grok approved the
+    last reviewed head. Each rejection is answered by that later APPROVE at a new head (review policy,
+    a recorded rejection is cleared only by an APPROVE at a new head), so the repair round is admitted.
+    """
+    first, second = ROTATED_HEADS
+    rounds = (
+        _rotated_round("sol-r1", first, ORPHAN_REJECTION, minute=1, family="openai", monkeypatch=monkeypatch),
+        _rotated_round("neon-r2", second, ORPHAN_REJECTION, minute=2, family="google", monkeypatch=monkeypatch),
+        _rotated_round("grok-r3", APPROVED, "VERDICT: APPROVE", minute=3, family="xai", monkeypatch=monkeypatch),
+    )
+    assert lineage(*rounds, exclude_head=CANDIDATE) == (["xai"], [])
+
+
+def test_a_rejection_on_the_approved_head_still_refuses_the_repair_round(monkeypatch):
+    """Defect class: the fix admits an unapproved last head.
+
+    The rotation's last round rejects the last reviewed head after another family approved it there; a
+    recorded rejection stands for its exact head, so no repair round is admitted.
+    """
+    first, _ = ROTATED_HEADS
+    rounds = (
+        _rotated_round("sol-r1", first, ORPHAN_REJECTION, minute=1, family="openai", monkeypatch=monkeypatch),
+        _rotated_round("grok-r2", APPROVED, "VERDICT: APPROVE", minute=2, family="xai", monkeypatch=monkeypatch),
+        _rotated_round("neon-r3", APPROVED, ORPHAN_REJECTION, minute=3, family="google", monkeypatch=monkeypatch),
+    )
+    with pytest.raises(LineageRefused, match=rf"approved head {APPROVED} reads as CHANGES_REQUESTED, not APPROVED"):
+        lineage(*rounds, exclude_head=CANDIDATE)
