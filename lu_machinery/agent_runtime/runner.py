@@ -2034,6 +2034,10 @@ def _execute_invocation_once(
     observed_output_stdout_lines = 0
     streamed_output_bytes = 0
     kill_reason: str | None = None
+    # The last stdout time as the deadline saw it. Read before the kill: the drainers flush an
+    # unterminated tail at EOF, which would otherwise stamp the kill time (#1726).
+    deadline_output_at: str | None = None
+    deadline_fired = False
     escaped_primary: list[str] = []
     cwd_pin: _ChildCwdPin | None = None
     transcript = None
@@ -2227,6 +2231,8 @@ def _execute_invocation_once(
                 if returncode is not None:
                     kill_reason = None
                     break
+                deadline_fired = True
+                deadline_output_at = getattr(watchdog_state, "last_output_at", None)
                 _kill_process_tree(proc)
                 break
 
@@ -2355,7 +2361,7 @@ def _execute_invocation_once(
             stderr_text=stderr_text,
             liveness_paths=liveness_paths,
             # Partial start_watchdog stand-ins (tests/agent_runtime/adapters) carry no output time.
-            last_output_at=getattr(watchdog_state, "last_output_at", None),
+            last_output_at=deadline_output_at if deadline_fired else getattr(watchdog_state, "last_output_at", None),
             isolation_evidence=isolation_evidence,
             isolation_capability_digest=isolation_capability_digest,
             isolation_prompt_digest=isolation_prompt_digest,
