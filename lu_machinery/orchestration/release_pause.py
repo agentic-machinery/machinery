@@ -63,7 +63,7 @@ AUTHENTICATION_NOTE = (
     "against the task-store pause record."
 )
 
-_MAX_RECORD_BYTES = 256 * 1024
+_MAX_RECORD_BYTES = 2 * 1024 * 1024
 _MAX_HANDOFF_BYTES = 2 * 1024 * 1024
 _JSON_MAX_DEPTH = 32
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -620,30 +620,6 @@ def _resolve_pause_id(tasks_dir: Path, pause_id: str | None) -> str:
         raise ReleasePauseError("NO_PAUSE_FOUND", "no valid release-pause records exist in the task store")
     candidates.sort()
     return candidates[-1][1]
-
-
-def active_pauses(*, tasks_dir: Path | None = None) -> list[dict[str, Any]]:
-    """Return every active release-pause record currently stored under ``tasks_dir``."""
-    root = _resolve_tasks_dir(tasks_dir)
-    try:
-        store_fd = _open_dir_chain(root, PAUSE_DIR_NAME, create=False)
-    except FileNotFoundError:
-        return []
-    try:
-        names = sorted(os.listdir(store_fd))
-    finally:
-        os.close(store_fd)
-    found: list[dict[str, Any]] = []
-    for name in names:
-        if not _SLUG_RE.fullmatch(name):
-            continue
-        try:
-            rec = _load_pause_record(root, name)
-        except ReleasePauseError:
-            continue
-        if rec.get("state") == "active":
-            found.append(rec)
-    return found
 
 
 def send_pause(
@@ -1249,7 +1225,9 @@ def _verify_live_pr_for_takeover(
     if not isinstance(state, str) or state.lower() != "open":
         return f"pr_not_open:{state!r}"
 
-    base_repo = ((pr_data.get("base") or {}).get("repo") or {}).get("full_name") if isinstance(pr_data.get("base"), dict) else None
+    base_obj = pr_data.get("base")
+    base_repo_obj = base_obj.get("repo") if isinstance(base_obj, dict) else None
+    base_repo = base_repo_obj.get("full_name") if isinstance(base_repo_obj, dict) else None
     if isinstance(base_repo, str) and base_repo and base_repo.lower() != repo_slug.lower():
         return "pr_repo_mismatch"
 
@@ -1375,6 +1353,10 @@ def _reconcile_reserved_resume(
             }
             _write_json_anchored(tasks_dir, (PAUSE_DIR_NAME, pause_id, "resumes"), f"{tid}.json", promoted)
             return "already_dispatched", promoted
+        never_started = existing.get("never_started_reason")
+        if isinstance(status_val, str) and status_val in TERMINAL_STATUSES and isinstance(never_started, str) and never_started.strip():
+            # Admission/headroom/eligibility/setup refusal before launch: proven never started, safe to retry with a fresh ID.
+            return "reserved_never_started_retry_fresh", resumed
         return "reserved_failed_needs_operator", resumed
     return "reserved_never_started", resumed
 
@@ -1493,7 +1475,10 @@ def resume_pause(
                             }
                         )
                         continue
-                    reuse_takeover_id = str(reconciled["takeover_task_id"])
+                    if outcome == "reserved_never_started_retry_fresh":
+                        reuse_takeover_id = None
+                    else:
+                        reuse_takeover_id = str(reconciled["takeover_task_id"])
                 else:
                     failed.append({"task_id": tid, "error": f"resume_receipt_invalid_state:{rstate!r}"})
                     continue
@@ -1555,8 +1540,6 @@ def resume_pause(
                 str(use_repo),
                 "--branch",
                 str(entry["branch"]),
-                "--pinned-head",
-                str(entry["pushed_head"]),
                 "--task-id",
                 takeover_id,
                 "--prompt-file",
@@ -1618,11 +1601,40 @@ def resume_pause(
                 )
                 continue
             actual_task_id, run_nonce = lines[0], lines[1]
+            # Verify post-dispatch start SHA against the handed-off head (FD-2: keeps git.publish_start exact=True
+            # + --no-replace-objects while failing closed if the remote branch moved between inspect and dispatch).
+            launched_rec, launched_err = _load_task_record_strict(root, actual_task_id)
+            observed_start = (
+                launched_rec.get("worktree_start_sha") or launched_rec.get("worktree_base_sha")
+                if launched_err is None and isinstance(launched_rec, dict)
+                else None
+            )
+            if isinstance(observed_start, str) and observed_start and observed_start != entry["pushed_head"]:
+                mismatch_receipt = {
+                    **reserved_receipt,
+                    "state": "start_sha_mismatch",
+                    "takeover_task_id": actual_task_id,
+                    "takeover_run_nonce": run_nonce,
+                    "observed_start_sha": observed_start,
+                    "resumed_at": _utc_now(),
+                }
+                _write_json_anchored(root, (PAUSE_DIR_NAME, resolved_id, "resumes"), f"{tid}.json", mismatch_receipt)
+                failed.append(
+                    {
+                        "task_id": tid,
+                        "takeover_task_id": actual_task_id,
+                        "error": "takeover_start_sha_mismatch",
+                        "expected_head": entry["pushed_head"],
+                        "observed_start_sha": observed_start,
+                    }
+                )
+                continue
             dispatched_receipt = {
                 **reserved_receipt,
                 "state": "dispatched",
                 "takeover_task_id": actual_task_id,
                 "takeover_run_nonce": run_nonce,
+                "observed_start_sha": observed_start if isinstance(observed_start, str) else None,
                 "resumed_at": _utc_now(),
             }
             _write_json_anchored(root, (PAUSE_DIR_NAME, resolved_id, "resumes"), f"{tid}.json", dispatched_receipt)

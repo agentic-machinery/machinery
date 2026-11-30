@@ -457,7 +457,7 @@ def test_resume_starts_takeover_for_task_that_did_not_hand_off(
     assert refused.value.code == "HANDOFF_INCOMPLETE"
     assert calls == []
 
-    # Resuming dispatches ONLY w-good-stop with --pinned-head and full-stop preservation (F7, F8).
+    # Resuming dispatches ONLY w-good-stop with --branch only (no --pinned-head, FD-2) and full-stop preservation (F7).
     resumed = rp.resume_pause(
         pause_id="rp-resume-01",
         tasks_dir=tasks_dir,
@@ -471,7 +471,7 @@ def test_resume_starts_takeover_for_task_that_did_not_hand_off(
     assert resumed["dispatched"][0]["source_task_id"] == "w-good-stop"
     assert resumed["dispatched"][0]["state"] == "dispatched"
     assert calls[0][calls[0].index("--branch") + 1] == "claude/w-good-stop"
-    assert calls[0][calls[0].index("--pinned-head") + 1] == HEAD_A
+    assert "--pinned-head" not in calls[0]
     prompt_text = Path(resumed["dispatched"][0]["prompt_file"]).read_text(encoding="utf-8")
     assert "takeover #501 then full-stop" in prompt_text
     assert "keep the `hold` label" in prompt_text
@@ -486,7 +486,7 @@ def test_resume_starts_takeover_for_task_that_did_not_hand_off(
         "w-file-tampered": "handoff_file_changed",
     }
 
-    # Simulated crash after pre-launch reservation: existing reserved task reconciles instead of double-launching (F9).
+    # Simulated crash after pre-launch reservation: running reserved task reconciles instead of double-launching (F9).
     res_file = tasks_dir / "release-pauses" / "rp-resume-01" / "resumes" / "w-good-stop.json"
     saved = json.loads(res_file.read_text(encoding="utf-8"))
     saved["state"] = "reserved"
@@ -504,3 +504,46 @@ def test_resume_starts_takeover_for_task_that_did_not_hand_off(
     assert reconciled["dispatched"] == []
     assert {item["task_id"]: item["reason"] for item in reconciled["skipped"]}["w-good-stop"] == "already_resumed"
     assert json.loads(res_file.read_text(encoding="utf-8"))["state"] == "dispatched"
+
+    # Admission refusal (never_started_reason set) retries cleanly with a fresh takeover_task_id (FD-1).
+    saved_refused = json.loads(res_file.read_text(encoding="utf-8"))
+    old_takeover_id = saved_refused["takeover_task_id"]
+    saved_refused["state"] = "reserved"
+    res_file.write_text(json.dumps(saved_refused) + "\n", encoding="utf-8")
+    _write_task_record(tasks_dir, old_takeover_id, status="failed", never_started_reason="capacity_full")
+    retried = rp.resume_pause(
+        pause_id="rp-resume-01",
+        tasks_dir=tasks_dir,
+        python_executable="/fake/python",
+        environ=CTO_ENV,
+        dispatch_runner=fake_dispatch,
+        pr_inspector=fake_pr_inspector,
+    )
+    assert len(calls) == 2
+    assert len(retried["dispatched"]) == 1
+    assert retried["dispatched"][0]["takeover_task_id"] != old_takeover_id
+    assert json.loads(res_file.read_text(encoding="utf-8"))["state"] == "dispatched"
+
+    # Post-dispatch start SHA drift fails closed and marks receipt start_sha_mismatch (FD-2).
+    saved_drift = json.loads(res_file.read_text(encoding="utf-8"))
+    saved_drift["state"] = "reserved"
+    res_file.write_text(json.dumps(saved_drift) + "\n", encoding="utf-8")
+    _write_task_record(tasks_dir, saved_drift["takeover_task_id"], status="failed", never_started_reason="capacity_full")
+
+    def drift_dispatch(argv: list[str]) -> tuple[int, str, str]:
+        tid = argv[argv.index("--task-id") + 1]
+        _write_task_record(tasks_dir, tid, status="running", worktree_start_sha=HEAD_C)
+        return 0, f"{tid}\nnonce-{tid}\n", ""
+
+    with pytest.raises(rp.ReleasePauseError) as drifted:
+        rp.resume_pause(
+            pause_id="rp-resume-01",
+            tasks_dir=tasks_dir,
+            python_executable="/fake/python",
+            environ=CTO_ENV,
+            dispatch_runner=drift_dispatch,
+            pr_inspector=fake_pr_inspector,
+        )
+    assert drifted.value.code == "RESUME_DISPATCH_FAILED"
+    assert drifted.value.details["failed"][0]["error"] == "takeover_start_sha_mismatch"
+    assert json.loads(res_file.read_text(encoding="utf-8"))["state"] == "start_sha_mismatch"
