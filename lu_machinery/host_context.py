@@ -265,7 +265,7 @@ def _check_assertions(assertions: Mapping[str, Path | str | None], env: Mapping[
 def _assert_legacy(
     context: HostContext, env: Mapping[str, str], registry: Mapping[str, dict[str, Any]],
 ) -> None:
-    # Compare normalized spellings before filesystem probes, even for the state role.
+    # Check fixed assertions before inspecting any linked-worktree metadata.
     primary = context.repos["machinery"]
     product = context.repos[context.products[context.default_product].repo]
     assertions: dict[str, Path | str | None] = {
@@ -274,7 +274,6 @@ def _assert_legacy(
         "LEARN_UKRAINIAN_GITHUB_SLUG": registry["machinery"]["github"],
         "LU_PRIMARY_REPO_ROOT": primary,
         "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT": primary,
-        "LU_PRODUCT_ROOT": product,
         "LEARN_UK_REPO_ROOT": product,
         "LU_PYTHON": context.runtime.python,
         "LEARN_UKRAINIAN_PYTHON": context.runtime.python,
@@ -296,6 +295,22 @@ def _assert_legacy(
         )
         assertions["LU_REPOS_ROOT"] = next(iter(parents)) if same_layout else None
     _check_assertions(assertions, env)
+    if (value := env.get("LU_PRODUCT_ROOT")) is not None and value != str(product):
+        from lu_machinery.guardrails.worktree_containment import (
+            NotAGitRepositoryError,
+            resolve_main_root_without_git,
+        )
+
+        try:
+            worktree = _path(value, "LU_PRODUCT_ROOT")
+            if (
+                (product / ".worktrees" / "dispatch") in worktree.parents
+                and resolve_main_root_without_git(worktree) == product
+            ):
+                return
+        except (HostContextError, NotAGitRepositoryError):
+            pass
+        raise HostContextError("legacy_conflict", "LU_PRODUCT_ROOT disagrees with host context")
 
 
 def _outside_git(path: Path, *, code: str, label: str) -> None:

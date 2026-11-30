@@ -380,3 +380,45 @@ def test_read_only_claude_still_requires_the_sources_server_outside_a_registered
     monkeypatch.setenv("LU_PRODUCT_ROOT", str(root))
     with pytest.raises(FileNotFoundError):
         _read_only(root, None)
+
+
+def test_review_route_effort_reaches_provider_argv(tmp_path, monkeypatch):
+    """Defect class: a declared review effort silently drops before provider launch."""
+    import shlex
+
+    from lu_machinery.dispatcher import checks, providers
+    from lu_machinery.dispatcher.providers import agy, claude, codex
+    from lu_machinery.dispatcher.types import TaskSpec
+    from lu_machinery.review.model_catalog import load_model_catalog
+
+    monkeypatch.setattr(checks, "check_model_admission", lambda *args: None)
+    for provider in (claude, codex):
+        monkeypatch.setattr(provider, "sources_tool_sets", lambda: ((), ()))
+    monkeypatch.setattr(claude, "_sources_mcp_config", lambda _: "fixture-mcp.json")
+    monkeypatch.setattr(agy, "read_only_refusal", lambda _: None)
+    monkeypatch.setattr(agy.agy_sandbox, "launcher", lambda _, argv: argv)
+
+    brief = tmp_path / "review.md"
+    brief.write_text("Review this change.", encoding="utf-8")
+    catalog = load_model_catalog()
+    for seat_name, seat in catalog["seats"].items():
+        for route_name, route in seat["routes"].items():
+            if not route.get("review_profiles"):
+                continue
+            review_route = f"{seat_name}/{route_name}"
+            wire_id = catalog["models"][seat["model_id"]]["routing_wire_ids"][route["transport"]]
+            dispatch = shlex.split(route["invocation"].format(wire_id=wire_id))
+            effort = dispatch[dispatch.index("--effort") + 1] if "--effort" in dispatch else None
+            agent = dispatch[dispatch.index("--agent") + 1]
+            model = dispatch[dispatch.index("--model") + 1]
+            argv = providers.load(agent).build(
+                TaskSpec("review-effort", agent, model, effort, "read-only", tmp_path, brief, tmp_path / "reply"),
+                {},
+            ).argv
+            declared = route["effort"]
+            if agent == "cursor":
+                assert effort is None and argv[argv.index("--model") + 1] == f"grok-4.7-{declared}", review_route
+            elif agent == "codex":
+                assert f"model_reasoning_effort={declared}" in argv, review_route
+            else:
+                assert "--effort" in argv and argv[argv.index("--effort") + 1] == declared, review_route

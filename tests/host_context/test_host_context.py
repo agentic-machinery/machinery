@@ -67,6 +67,26 @@ def test_missing_context_fails_closed_before_state_io(host_layout, monkeypatch):
     assert not (Path(host_layout.data["state_root"]) / "batch_state").exists()
 
 
+def test_product_root_accepts_only_registered_dispatch_worktree(host_layout):
+    """Catch the defect class where worktrees are rejected or arbitrary paths are accepted."""
+    primary = Path(host_layout.data["repos"]["public"])
+    git(primary, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "-m", "Fixture")
+    linked = primary / ".worktrees" / "dispatch" / "fixture" / "linked"
+    git(primary, "worktree", "add", "--detach", str(linked))
+    unregistered = linked.with_name("unregistered")
+    unregistered.mkdir()
+    (unregistered / ".git").write_bytes((linked / ".git").read_bytes())
+
+    env = {**host_layout.env, "LU_PRODUCT_ROOT": str(linked), "LEARN_UK_REPO_ROOT": str(primary)}
+    result = host_layout.check("--role", "state", env=env)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert json.loads(result.stdout) == {"schema": "machinery.host.v1", "ok": True}
+    result = host_layout.check("--role", "state", env={**env, "LU_PRODUCT_ROOT": str(unregistered)})
+    assert_refused(result, "legacy_conflict")
+    assert json.loads(result.stdout)["message"] == "LU_PRODUCT_ROOT disagrees with host context"
+
+
 def test_state_root_inside_git_tree_refused(host_layout):
     checkout = Path(host_layout.data["repos"]["machinery"])
     state = checkout / "state"

@@ -72,8 +72,8 @@ it, so a genuine cancellation after such a header is not lost.
 Differences from the kubedojo source:
 
 - ``effort: str | None = None`` parameter added on ``build_invocation``
-  to match this repo's ``AgentAdapter`` protocol; treated as a no-op with
-  a debug log (mirrors the Gemini adapter; follow-up #1396).
+  to match this repo's ``AgentAdapter`` protocol. Review invocations pass it
+  to AGY.
 """
 
 from __future__ import annotations
@@ -1040,7 +1040,7 @@ class AgyAdapter:
         Slugs and display strings resolve to an allowlisted ``--model`` slug.
         Missing models use the configured default; unknown explicit models
         fail before subprocesses. Claude high pins use the existing worker or
-        permission-denied review route. ``effort`` remains a no-op (#1396).
+        permission-denied review route. Review invocations forward explicit effort to AGY.
         """
         if mode not in self.supported_modes:
             raise ValueError(f"AgyAdapter: unsupported mode {mode!r}")
@@ -1074,7 +1074,7 @@ class AgyAdapter:
         if max_budget_usd is not None:
             _logger.warning("non-claude adapter ignoring max_budget_usd; use hard-timeout/silence-timeout instead")
 
-        if effort is not None:
+        if effort is not None and not review_route:
             _logger.debug("agy effort not yet wired through CLI — using TUI-selected model default (#1396 follow-up)")
 
         review_isolation = bool(tc.get("review_isolation"))
@@ -1157,6 +1157,8 @@ class AgyAdapter:
 
         if resolved_model:
             cmd += ["--model", resolved_model]
+        if review_route and effort is not None:
+            cmd += ["--effort", effort]
 
         if session_id and not review_isolation:
             cmd.append(f"--conversation={session_id}")

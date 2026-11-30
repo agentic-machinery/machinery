@@ -1239,16 +1239,17 @@ def test_pr_mode_target_keeps_the_base_name_for_authorship_exclusion(tmp_path, m
 # NEON-SOLTIER-1120 (2026-11-20) adds Neon as an eligible critical trace row on security paths; Opus stays selected.
 # REVIEW-ROTATION-GROK-1127 added the four-peer rotation below critical. The
 # 2026-11-28 extension adds the pinned Cursor trace row to the security-path receipt.
+# #1667 re-pins only the invocation strings for the four Claude/AGY routes and Cursor.
 @pytest.mark.parametrize(
     "author,risk,path,digest",
     [
-        (CURRENT_SOL, "medium", "ordinary.py", "966174c485764da99f62466e0eccebc42de63bd70bd985def13ee3e48802cc8d"),
-        ("claude-opus-5-5", "low", "ordinary.py", "a9674a242f7d35c92c391b937b7c6a837f19081e9196b14df19c036a67ca98d8"),
+        (CURRENT_SOL, "medium", "ordinary.py", "ba3a6a649cd6770e5e076b7a8caf01da01487fb7eaf2cf1469bdef01571e6461"),
+        ("claude-opus-5-5", "low", "ordinary.py", "a7eb98c097a3587164fcb87399f40f994801ca1e8a831991615a1e5eda87f476"),
         (
             CURRENT_SOL,
             "low",
             "lu_machinery/agent_runtime/target_admission.py",
-            "fe99c6bc60fa431553664b54f00863bd3e8591f164aefa5d1abec3d86c34b3ab",
+            "cd617fabd514121411145045e70b42765f3defb39520f6fd533ecfb2e873c0c8",
         ),
     ],
 )

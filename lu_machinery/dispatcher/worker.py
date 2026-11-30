@@ -2748,6 +2748,8 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 correction := _format_correction(record, text, correction_launches)
             ):
                 pending_correction, locked = correction
+                if spec.agent == "cursor":
+                    pending_correction = spec.prompt_file.read_bytes() + b"\n\n" + pending_correction
                 correction_launches += 1
                 continue
             break
