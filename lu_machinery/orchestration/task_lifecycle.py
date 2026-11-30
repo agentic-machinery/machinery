@@ -1290,8 +1290,13 @@ def lifecycle_path(repo_root: Path, identity: Mapping[str, Any]) -> Path:
     issue = canonical.get("github_issue_number")
     if issue is None:
         raise LifecycleError("lifecycle path requires a GitHub issue")
-    repository_digest = hashlib.sha256(canonical["repository"].encode("utf-8")).hexdigest()[:16]
-    return canonical_state_root(repo_root) / ".agent" / "task-lifecycle" / repository_digest / f"issue-{issue}.json"
+    return issue_lifecycle_path(canonical_state_root(repo_root), canonical["repository"], issue)
+
+
+def issue_lifecycle_path(root: Path, repository: str, issue: int) -> Path:
+    """Locate an issue's canonical ledger under an already selected state root."""
+    repository_digest = hashlib.sha256(repository.encode("utf-8")).hexdigest()[:16]
+    return root / ".agent" / "task-lifecycle" / repository_digest / f"issue-{issue}.json"
 
 
 def load_lifecycle(path: Path) -> dict[str, Any]:

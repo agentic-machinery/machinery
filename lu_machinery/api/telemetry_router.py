@@ -334,8 +334,8 @@ def _answer(request: Request, ctx: MonitorContext, run: Any) -> JSONResponse:
 
 @router.get("/v1/trace/{task_id}")
 def telemetry_v1_trace(task_id: str, request: Request, ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
-    """One task's timeline from dispatch through review, CI and the merge group, with its failed stage."""
-    return _answer(request, ctx, lambda read: telemetry_query.trace(read, task_id))
+    """One task's ticket, acceptance criteria and timeline through review, CI and the merge group."""
+    return _answer(request, ctx, lambda read: telemetry_query.trace(read, task_id, state_root=ctx.roots.state_root))
 
 
 @router.get("/v1/errors")

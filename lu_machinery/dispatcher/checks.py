@@ -444,7 +444,7 @@ def check_review_family(author_model: str | None, reviewer_model: str, *, review
 
 def check_branch_author_families(
     args, repo: Path, repository: dict, head_sha: str, reviewer_model: str, low_tier: bool = False,
-) -> None:
+) -> str | None:
     """Keep a branch review outside every author family committed on the branch (FR-23, C-2902).
 
     Families are derived from the branch itself, read with the facts the
@@ -457,6 +457,8 @@ def check_branch_author_families(
     (the git author is not read): a readable catalog trailer is trusted as
     that family. A red-team review differs only in its seat rule, which the
     recorder applies: it may share an author family.
+
+    Return the attributed task of the exact head, or the sole author task of a clean merge's reviewed range.
     """
     from lu_machinery.review.app_bot_authorship import VERIFIED_APP_BOT
     from lu_machinery.review.record_cf_verdict import (
@@ -489,6 +491,10 @@ def check_branch_author_families(
         raise ValueError(f"review independence: branch author families unavailable ({exc})") from None
     if not facts.existing_families:
         raise ValueError("review independence: the reviewed range has no attributed author commits")
+    contributions = [commit for commit in facts.commits if commit.family is not None]
+    head_contributions = [commit for commit in contributions if commit.sha == head_sha]
+    author_ids = {commit.task_store_id for commit in (head_contributions or contributions)}
+    author_task_id = author_ids.pop() if len(author_ids) == 1 else None
     reviewer = _model_families().get(reviewer_model)
     protected = is_security_sensitive_change(facts.changed_paths)
     if low_tier:
@@ -543,9 +549,9 @@ def check_branch_author_families(
                 require_no_outside_review_in_flight(store.tasks_dir(), repository["github"], head_sha)
             except RecordError as exc:
                 raise ValueError(str(exc)) from None
-        return
+        return author_task_id
     if low_tier:
-        return
+        return author_task_id
     scope = facts
     if facts.mixed_family and args.review_profile in {"code", "infra"}:
         try:
@@ -560,6 +566,7 @@ def check_branch_author_families(
             f"review independence: reviewer family {reviewer or 'unknown'} is not outside the branch's author "
             f"families {sorted(facts.excluded_families)}; choose a reviewer from another family"
         )
+    return author_task_id
 
 
 # ``#N`` or ``owner/repo#N``: the card flag, an override, and the only dependency entry the gate reads.

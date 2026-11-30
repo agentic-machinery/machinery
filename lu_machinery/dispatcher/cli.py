@@ -234,8 +234,9 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument(
         "--task-card", metavar="CARD",
         help="Task card, e.g. '#583', owner/name#583 or a card file. Each '## Dependencies' line must "
-        "be #N or owner/repo#N alone, or 'none'; refuse while one is open, unreadable or another line. The record "
-        "names the dependencies (default: no card, no check)",
+        "be #N or owner/repo#N alone, or 'none'. An explicit card refuses an open, unreadable or unparseable "
+        "dependency unless allowed and records an issue reference if supplied. With no flag, the brief's 'Card:' "
+        "line records the ticket without a dependency check.",
     )
     dispatch.add_argument(
         "--allow-open-dependency", action="append", default=[], metavar="REF",
@@ -536,6 +537,36 @@ def _parent_linkage(task_id: str) -> dict:
     return fields
 
 
+def _dispatch_ticket(card: str | None, brief: str, repository: str) -> str | None:
+    from lu_machinery.telemetry.emit import ticket_reference
+
+    if card is not None:
+        return ticket_reference(card.strip(), repository=repository)
+    references = re.findall(r"^[ \t]*Card:[ \t]*([^ \t\r\n]*)", brief, re.MULTILINE)
+    if not references:
+        return "none"
+    if len(references) == 1:
+        return ticket_reference(references[0], repository=repository)
+    return None
+
+
+def _review_ticket(author_task_id: str | None, repo_key: str) -> dict[str, object]:
+    from lu_machinery.telemetry import emit
+
+    if author_task_id is None:
+        return {}
+    try:
+        author = store.read(author_task_id, missing_ok=True)
+    except (OSError, ValueError):
+        return {}  # absent telemetry must not change admission
+    if not author or author.get("task_id") != author_task_id or author.get("repo") != repo_key:
+        return {}
+    ticket = emit.ticket_reference(author.get("ticket"))
+    if ticket is None:
+        return {}
+    return {"ticket": ticket, "ticket_source_private": emit.record_visibility(author) != emit.PUBLIC}
+
+
 def _dispatch(args) -> int:
     # One trace identity per dispatch, minted before anything of it exists: every refusal record, the admission hold,
     # the task record, the supervisor and a provider launched from ``child_env`` carry it. A dispatch started inside a traced run joins that trace
@@ -584,7 +615,7 @@ def _dispatch(args) -> int:
         if source == "-"
         else (args.prompt.encode() if args.prompt is not None else Path(source).read_bytes())
     )
-    prompt.decode("utf-8")
+    brief = prompt.decode("utf-8")
     # Every worker and review seat needs the rules core: without it nothing is dispatched, and this
     # runs before any check, worktree or task record.
     from lu_machinery.lib import rules_core
@@ -749,7 +780,7 @@ def _dispatch(args) -> int:
     # Work that cannot land yet, or that collides with a live worker, is caught before anything is spent (#583).
     if args.allow_open_dependency and not args.task_card:
         raise ValueError("--allow-open-dependency requires --task-card")
-    gate_fields: dict[str, object] = {}
+    gate_fields: dict[str, object] = {"ticket": _dispatch_ticket(args.task_card, brief, github)}
     if args.task_card:
         with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
             gate_fields["task_card"] = checks.check_task_card(args.task_card, args.allow_open_dependency, info.get("github"))
@@ -958,7 +989,8 @@ def _dispatch(args) -> int:
         or any((args.risk, args.review_mode, args.language_lane, args.subject_seat, args.subject_family, args.branch))
     ):
         with record_refusal(args, agent, StartRefusal.REVIEW_SETUP):
-            checks.check_branch_author_families(args, repo, info, sha, args.model, low_tier)
+            author_task_id = checks.check_branch_author_families(args, repo, info, sha, args.model, low_tier)
+            gate_fields.update(_review_ticket(author_task_id, info["key"]))
     review = any((args.review_profile, args.language_lane, args.review_author_model, args.risk,
                   args.review_mode, args.pr, args.require_review_verdict, args.subject_seat,
                   args.subject_family))

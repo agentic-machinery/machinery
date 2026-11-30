@@ -26,7 +26,7 @@ import stat
 import sys
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -125,8 +125,9 @@ class _Read:
 
     def __init__(self, batch_state: Path, caller: Caller, *, repos: Mapping[str, Any] | None,
                  limits: emit.EventLogLimits | None, today: datetime | None, gate: Gate = _always) -> None:
+        self.batch_state = batch_state
         self.caller = caller
-        self._source = (batch_state, repos, limits, today, gate)
+        self._source = (repos, limits, today, gate)
         self._events: list[dict[str, Any]] | None = None
         self._held = ExitStack()  # the gate's slot, held from the first load until close()
         self.counters: dict[str, Any] = {}
@@ -142,17 +143,17 @@ class _Read:
         return self._events
 
     def _load(self) -> list[dict[str, Any]]:
-        batch_state, repos, limits, today, gate = self._source
+        repos, limits, today, gate = self._source
         found: list[dict[str, Any]] = []
         if not self._held.enter_context(gate()):
             raise Busy("another telemetry scan is running")
         for scope in self.caller.scopes:
             try:
-                found.extend(reader.events(batch_state, scope, limits=limits, today=today, repos=repos,
-                                           trusted=self.caller is TRUSTED_CALLER))
+                found.extend(reader.events(self.batch_state, scope, limits=limits, today=today, repos=repos,
+                                            trusted=self.caller is TRUSTED_CALLER))
             except OSError as exc:
                 raise Unavailable(f"telemetry scope {scope} is unreadable") from exc
-            self.counters[scope] = reader.scope_counters(batch_state, scope)
+            self.counters[scope] = reader.scope_counters(self.batch_state, scope)
         events = _dedupe(found)
         events.sort(key=_event_time)
         return events
@@ -248,7 +249,7 @@ def _outcome(event: Mapping[str, Any]) -> str:
     return "failed" if conclusion in _FAILED_CI else "unknown"
 
 
-_ENTRY_FIELDS = ("status", "never_started_reason", "agent", "model", "repo", "pr", "pinned_head", "reviewed_sha",
+_ENTRY_FIELDS = ("status", "never_started_reason", "agent", "model", "repo", "pr", "ticket", "pinned_head", "reviewed_sha",
                  "review_round", "verdict", "pr_head_sha", "tested_sha", "run_id", "run_attempt", "ci_binding",
                  "conclusion", "failed_jobs", "attribution", "blamed_pr", "receipt_state", "trace_id", "span_id",
                  "delivery_prs", "head_sha", "merged_at", "timeline_state", "ci_state", *emit.STAGE_TIMES)
@@ -329,7 +330,39 @@ def _window(since: str | None, hours: int | None, settings: QuerySettings) -> tu
     return start, until
 
 
-def trace(read: _Read, task_id: str, *, settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
+def _criterion_state(criterion: Mapping[str, Any], valid_evidence: object) -> str:
+    if not criterion["applicable"]:
+        return "not_applicable"
+    if not isinstance(valid_evidence, Mapping):
+        return "unknown"
+    observed = valid_evidence.get(criterion["id"], [])
+    if not isinstance(observed, list) or not all(isinstance(kind, str) for kind in observed):
+        return "unknown"
+    return "evidenced" if set(criterion["required_evidence"]).issubset(observed) else "pending"
+
+
+def _acceptance_criteria(root: Path, repository: str, number: int) -> list[dict[str, str]] | None:
+    from lu_machinery.orchestration import task_lifecycle
+
+    path = task_lifecycle.issue_lifecycle_path(root, repository, number)
+    try:
+        if not path.is_file():
+            return None
+        ledger = task_lifecycle.load_lifecycle(path)
+    except (OSError, ValueError, RecursionError):
+        return None
+    identity = ledger["identity"]
+    if identity["repository"] != repository or identity["github_issue_number"] != number:
+        return None
+    receipts = ledger["observation_receipts"]
+    projection = receipts[-1]["observation"].get("projection") if receipts else None
+    evidence = projection.get("valid_evidence") if isinstance(projection, Mapping) else None
+    return [{"id": criterion["id"], "due_state": criterion["due_state"], "state": _criterion_state(criterion, evidence)}
+            for criterion in ledger["ac_snapshot"]["criteria"]]
+
+
+def trace(read: _Read, task_id: str, *, state_root: Path | None = None,
+          settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     """One task's timeline: its settlements, review rounds and the CI and merge-group runs of its heads.
 
     Joins are exact: a review round by its task, (trusted scope) its parent task, the head it reviewed, or a parent
@@ -366,7 +399,17 @@ def trace(read: _Read, task_id: str, *, settings: QuerySettings = DEFAULT_SETTIN
 
     entries = [_entry(event) for event in read.events if linked(event)]
     stages, failed, unknown = _stage_summary(entries)
+    ticket = emit.ticket_reference(next((event.get("ticket") for event in reversed(own)
+                                         if event.get("task_id") == task_id), None))
+    ticket_url = None
+    criteria = None
+    if ticket is not None and ticket != "none":
+        repository, _, number = ticket.partition("#")
+        ticket_url = f"https://github.com/{repository}/issues/{number}"
+        if read.caller is TRUSTED_CALLER:
+            criteria = _acceptance_criteria(state_root or read.batch_state.parent, repository, int(number))
     result = {"task_id": task_id, "stages": stages, "failed_stage": failed, "unknown_stages": unknown,
+              "ticket": ticket, "ticket_url": ticket_url, "acceptance_criteria": criteria,
               "timeline": entries[-settings.max_items:], "timeline_truncated": len(entries) > settings.max_items,
               "runs": [run for run in _task_runs(read.events, task_id)][-settings.max_items:]}
     return read.envelope("trace", result, considered=len(entries))
@@ -925,7 +968,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--junit-root", type=Path, default=None,
                         help="Staged attempt JUnit root (default <batch-state>/telemetry/junit)")
     sub = parser.add_subparsers(dest="query", required=True)
-    one = sub.add_parser("trace", help="one task's timeline and failed stage")
+    one = sub.add_parser("trace", help="one task's ticket, timeline and failed stage")
     one.add_argument("task_id")
     err = sub.add_parser("errors", help="failures in a window by stage and code")
     err.add_argument("--hours", type=int, default=None, help="window length in hours (default 24)")
@@ -968,7 +1011,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
 def _run(read: _Read, args: argparse.Namespace, batch_state: Path) -> dict[str, Any]:
     if args.query == "trace":
-        return trace(read, args.task_id)
+        state_root = None
+        if args.batch_state is None and read.caller is TRUSTED_CALLER:
+            from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
+
+            # A standalone task-store override can still answer from its own files.
+            with suppress(MachineryConfigError):
+                state_root = configured_state_root()
+        return trace(read, args.task_id, state_root=state_root)
     if args.query == "errors":
         return errors(read, since=args.since, hours=args.hours)
     if args.query == "triggers":
