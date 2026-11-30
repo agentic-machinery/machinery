@@ -818,7 +818,7 @@ def _watch_bound_agy(tmp_path, monkeypatch, stdout, stderr, clock, advance, *,
     monkeypatch.setattr(runner._ChildCwdPin, "start", lambda **_kwargs: None)
     monkeypatch.setattr(runner.PrimaryTreeWatch, "start", lambda **_kwargs: None)
 
-    def start_watchdog(_child, paths, *, track_process_activity, **_kwargs):
+    def start_watchdog(_child, **_kwargs):
         state = WatchdogState(0, 0)
         offsets = {stdout: 0, stderr: 0}
 
@@ -831,8 +831,6 @@ def _watch_bound_agy(tmp_path, monkeypatch, stdout, stderr, clock, advance, *,
                     for line in stream:
                         _emit_line(state, line, is_stderr=is_stderr)
                     offsets[path] = stream.tell()
-            if track_process_activity or (paths and log.exists()):
-                state.last_activity, state.observed_io = clock.monotonic(), True
 
         clock.sleep = sleep
         return state, []

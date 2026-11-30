@@ -115,6 +115,7 @@ from .usage import has_headroom as _usage_has_headroom
 from .usage import write_record
 from .watchdog import (
     WatchdogState,
+    model_activity_observer,
     should_kill,
     start_watchdog,
     stop_watchdog,
@@ -1327,6 +1328,8 @@ class _ExecutionOutcome:
     # child; None otherwise.
     cwd_pin_detail: tuple[str, str] | None = None
     process_group_exited: bool = False
+    # UTC ISO-8601 time of the child's last stdout line; None when it printed none.
+    last_output_at: str | None = None
 
 
 @dataclass
@@ -2007,13 +2010,10 @@ def _execute_invocation_once(
         (stdout_silence_timeout is not None and stdout_silence_timeout > 0)
         or (initial_response_timeout is not None and initial_response_timeout > 0)
     )
-    agy_log_activity = None
+    # The dispatcher watchdog's rule (#1718, #1726): only stdout and this probe reset the deadlines.
+    model_activity = model_activity_observer(agent_name, plan.cmd) if track_activity else None
     if agent_name == "agy":
         _AGY_OBSERVED_IDENTITY.set(None)
-        if track_activity:
-            from lu_machinery.dispatcher.providers.agy import model_request_observer
-
-            agy_log_activity = model_request_observer(plan.cmd)
     if agy_identity_launch:
         import hashlib
         import uuid
@@ -2156,16 +2156,10 @@ def _execute_invocation_once(
         stdout_line_transform = _bounded_acpx_progress_filter() if output_limit is not None else None
         watchdog_state, watchdog_threads = start_watchdog(
             proc,
-            list(liveness_paths) if agy_log_activity is None else [],
             stdout_master_fd=stdout_master_fd,
             stderr_master_fd=stderr_master_fd,
-            track_process_activity=track_activity and agy_log_activity is None,
             stdout_line_transform=stdout_line_transform,
         )
-        deadline_state = watchdog_state
-        if agy_log_activity is not None:
-            # Keep draining stderr for diagnostics. AGY's deadlines use stdout and model requests.
-            deadline_state = WatchdogState(watchdog_state.start_time, watchdog_state.start_time)
         mcp_observer = _McpRuntimeObserver.from_tool_config(
             agent_name=agent_name,
             task_id=task_id,
@@ -2219,13 +2213,10 @@ def _execute_invocation_once(
                 except Exception:
                     pass
 
-            if agy_log_activity is not None:
-                if agy_log_activity():
-                    deadline_state.last_activity = time.monotonic()
-                deadline_state.last_activity = max(deadline_state.last_activity, watchdog_state.last_stdout_activity)
-                deadline_state.observed_io = deadline_state.last_activity > deadline_state.start_time
+            if model_activity is not None and model_activity():
+                watchdog_state.last_activity, watchdog_state.observed_io = time.monotonic(), True
             kill_reason = should_kill(
-                deadline_state,
+                watchdog_state,
                 stall_timeout,
                 hard_timeout,
                 stdout_silence_timeout=stdout_silence_timeout,
@@ -2363,6 +2354,8 @@ def _execute_invocation_once(
             stdout_text=stdout_text,
             stderr_text=stderr_text,
             liveness_paths=liveness_paths,
+            # Partial start_watchdog stand-ins (tests/agent_runtime/adapters) carry no output time.
+            last_output_at=getattr(watchdog_state, "last_output_at", None),
             isolation_evidence=isolation_evidence,
             isolation_capability_digest=isolation_capability_digest,
             isolation_prompt_digest=isolation_prompt_digest,
@@ -2624,6 +2617,7 @@ def _raise_for_kill_reason(
             kind="stdout_silence_timeout",
             substitution=record_substitution,
             agy_telemetry=getattr(parse, "agy_telemetry", None),
+            last_output_at=execution.last_output_at,
         )
 
     if kill_reason == "initial_response_timeout":
@@ -2647,9 +2641,7 @@ def _raise_for_kill_reason(
                 or execution.stderr_text[:500]
                 or (
                     f"initial_response_timeout: {agent_name} produced no "
-                    f"observable startup activity (stdout, stderr, liveness "
-                    f"file, or process-tree CPU/disk work) within "
-                    f"{initial_response_timeout}s"
+                    f"stdout output within {initial_response_timeout}s"
                 )
             ),
             tokens=None,  # TODO(#3153 PR2): extract tokens for this result path.
@@ -2679,6 +2671,7 @@ def _raise_for_kill_reason(
             kind="initial_response_timeout",
             substitution=record_substitution,
             agy_telemetry=getattr(parse, "agy_telemetry", None),
+            last_output_at=execution.last_output_at,
         )
 
     if kill_reason == "hard_timeout" and not parse.ok:
@@ -2727,6 +2720,7 @@ def _raise_for_kill_reason(
             hard_timeout,
             substitution=record_substitution,
             agy_telemetry=getattr(parse, "agy_telemetry", None),
+            last_output_at=execution.last_output_at,
         )
 
 
@@ -3612,14 +3606,13 @@ def _invoke_impl(
             successful long-running calls were killed as false-positive
             stalls. See watchdog.py::should_kill() docstring for the
             full incident chain. hard_timeout is the only safety net now.
-        stdout_silence_timeout: Optional per-call composite silence watchdog in
-            seconds. Disabled by default. Uses stdout/stderr, liveness-file
-            updates, and process-tree CPU/disk activity.
+        stdout_silence_timeout: Optional per-call silence watchdog in seconds.
+            Disabled by default. Only stdout (and AGY's per-task model-request
+            log) resets it; stderr, liveness files and process-tree work do
+            not (#1726). A kill raises AgentStalledError with last_output_at.
         initial_response_timeout: Optional startup probe in seconds. When set,
-            the runtime kills the subprocess if it produces no stdout/stderr,
-            liveness-file, or process-tree CPU/disk activity within this
-            window (#2071). Distinct from ``stdout_silence_timeout``, which
-            watches composite activity after startup.
+            the runtime kills the subprocess if it produces no stdout (or AGY
+            model request) within this window (#2071).
         event_sink: Optional ``event_sink(event_name, **fields)`` callback for
             dispatch JSONL observability events.
         effort: Cross-agent reasoning/effort level. First-class peer of

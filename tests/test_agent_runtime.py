@@ -67,8 +67,6 @@ from lu_machinery.agent_runtime.runner import (
 from lu_machinery.agent_runtime.usage import _reset_rate_limit_cache_for_tests
 from lu_machinery.agent_runtime.watchdog import (
     WatchdogState,
-    _process_activity_poller,
-    _process_tree_has_activity,
     should_kill,
     start_watchdog,
     stop_watchdog,
@@ -1836,8 +1834,8 @@ def test_should_kill_detects_hard_timeout():
     assert should_kill(state, stall_timeout=180, hard_timeout=3600) == "hard_timeout"
 
 
-def test_should_kill_silence_timeout_accepts_liveness_activity():
-    """Silence timeout is a hang backstop, not a stdout-only heuristic."""
+def test_should_kill_silence_timeout_accepts_model_request_activity():
+    """The silence clock reads ``last_activity``, which an AGY model request also refreshes, not stdout alone."""
     now = time.monotonic()
     state = WatchdogState(
         start_time=now - 2400,
@@ -1876,8 +1874,8 @@ def test_should_kill_silence_timeout_kills_fully_silent_process():
     )
 
 
-def test_initial_response_timeout_accepts_process_tree_activity():
-    """Startup probing treats quiet work as activity, not a missing response."""
+def test_initial_response_timeout_accepts_observed_model_activity():
+    """Startup probing accepts any observed deadline activity (stdout or an AGY model request)."""
     now = time.monotonic()
     state = WatchdogState(
         start_time=now - 120,
@@ -1894,113 +1892,6 @@ def test_initial_response_timeout_accepts_process_tree_activity():
         )
         is None
     )
-
-
-def test_process_tree_has_activity_tracks_descendant_cpu(monkeypatch):
-    """CPU baselines survive fresh psutil.Process wrappers across polls."""
-
-    class FakeProcess:
-        def __init__(self, pid, cpu_seconds, children=()):
-            self.pid = pid
-            self._cpu_seconds = cpu_seconds
-            self._children = list(children)
-
-        def cpu_times(self):
-            return SimpleNamespace(user=self._cpu_seconds, system=0.0)
-
-        def io_counters(self):
-            raise AttributeError("not available on this platform")
-
-        def children(self, recursive=False):
-            assert recursive is True
-            return list(self._children)
-
-    import lu_machinery.agent_runtime.watchdog as watchdog_module
-
-    samples = iter([(0.0, 0.0), (0.0, 1.5)])
-
-    def fake_process(_pid):
-        root_cpu, child_cpu = next(samples)
-        child = FakeProcess(pid=456, cpu_seconds=child_cpu)
-        return FakeProcess(pid=123, cpu_seconds=root_cpu, children=[child])
-
-    monkeypatch.setattr(watchdog_module.psutil, "Process", fake_process)
-
-    primed_pids: set[int] = set()
-    cpu_baselines: dict[int, float] = {}
-    io_baselines: dict[int, tuple[int, int, int, int]] = {}
-    proc = SimpleNamespace(pid=123)
-
-    assert _process_tree_has_activity(proc, primed_pids, cpu_baselines, io_baselines) is False
-    assert _process_tree_has_activity(proc, primed_pids, cpu_baselines, io_baselines) is True
-
-
-def test_process_tree_has_activity_ignores_idle_cpu_noise(monkeypatch):
-    """Idle-runtime CPU blips must not read as work (#6888).
-
-    A wedged/idle ``agy`` CLI measurably burns ~0.03s CPU per 5s poll with
-    spikes past the old 0.05s bar; each blip refreshed ``last_activity`` and
-    kept ``stdout_silence_timeout`` dead for the full 7200s hard-timeout.
-    Sub-threshold noise must NOT count as activity, while work-grade CPU
-    (compiles, test runs, tool subprocesses) still does.
-    """
-
-    class FakeProcess:
-        def __init__(self, pid, cpu_seconds):
-            self.pid = pid
-            self._cpu_seconds = cpu_seconds
-
-        def cpu_times(self):
-            return SimpleNamespace(user=self._cpu_seconds, system=0.0)
-
-        def io_counters(self):
-            raise AttributeError("not available on this platform")
-
-        def children(self, recursive=False):
-            assert recursive is True
-            return []
-
-    import lu_machinery.agent_runtime.watchdog as watchdog_module
-
-    samples = iter([0.0, 0.06, 0.12, 2.12])
-    monkeypatch.setattr(
-        watchdog_module.psutil,
-        "Process",
-        lambda _pid: FakeProcess(pid=123, cpu_seconds=next(samples)),
-    )
-
-    primed_pids: set[int] = set()
-    cpu_baselines: dict[int, float] = {}
-    io_baselines: dict[int, tuple[int, int, int, int]] = {}
-    proc = SimpleNamespace(pid=123)
-
-    # First poll only primes the baseline.
-    assert _process_tree_has_activity(proc, primed_pids, cpu_baselines, io_baselines) is False
-    # +0.06s: idle-noise blip — above the pre-#6888 0.05s bar, below the
-    # work-grade bar. Must NOT count as activity.
-    assert _process_tree_has_activity(proc, primed_pids, cpu_baselines, io_baselines) is False
-    # +0.06s again: repeated idle noise still does not count.
-    assert _process_tree_has_activity(proc, primed_pids, cpu_baselines, io_baselines) is False
-    # +2.0s: real work crosses the bar and counts.
-    assert _process_tree_has_activity(proc, primed_pids, cpu_baselines, io_baselines) is True
-
-
-def test_process_activity_poller_counts_work_as_startup_activity(monkeypatch):
-    """CPU/disk work satisfies the startup probe as well as a silence probe."""
-    import lu_machinery.agent_runtime.watchdog as watchdog_module
-
-    state = WatchdogState(start_time=time.monotonic(), last_activity=time.monotonic())
-    proc = SimpleNamespace(poll=lambda: None)
-    monkeypatch.setattr(watchdog_module, "_process_tree_has_activity", lambda *_args: True)
-    monkeypatch.setattr(
-        watchdog_module,
-        "_sleep_until_stop",
-        lambda current_state, _duration: setattr(current_state, "stop", True),
-    )
-
-    _process_activity_poller(proc, state)
-
-    assert state.observed_io is True
 
 
 def test_tail_liveness_skips_binary_sqlite(tmp_path):
@@ -2058,7 +1949,7 @@ def test_stderr_streamer_drains_large_volume_without_hanging():
         bufsize=1,
     )
     try:
-        state, threads = start_watchdog(proc, liveness_paths=[])
+        state, threads = start_watchdog(proc)
         # The child should exit in well under 2 seconds if the streamer
         # is draining. Before the fix, it would block forever on a full
         # stderr pipe.
@@ -2106,7 +1997,7 @@ def test_stop_watchdog_unblocks_stdout_streamer():
         bufsize=1,
     )
     try:
-        state, threads = start_watchdog(proc, liveness_paths=[])
+        state, threads = start_watchdog(proc)
         # Find the streamer thread
         streamer = next((t for t in threads if "stdout" in t.name), None)
         assert streamer is not None, "streamer thread was not started"
