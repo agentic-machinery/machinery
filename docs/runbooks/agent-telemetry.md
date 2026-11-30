@@ -63,7 +63,7 @@ How to read the answers:
   | Event | Fields |
   | --- | --- |
   | `task.settled` | `repo` and integer `pr` identify the PR when known; `pr_source` says where it came from: `dispatched` (the PR the task was dispatched for), `merged_delivery` (its verified merged delivery) or `opened` (the one PR it opened, in any state, so an author run joins its PR while it is open, closed or merged by a successor). `opened_prs` lists the PRs the task opened from its own branch since it started (empty when none); it is null when the settlement could not read them (`opened_prs_lookup` in the task record) and on runs settled before it was recorded. `requested_task_id` is the ID supplied to a refused dispatch. `delegated_children` holds the known live child IDs when visible to the caller. `settle_cause` holds the typed cause, including `orchestrator_orphaned_children`. |
-  | `ci.result` | `repo`, integer `pr`, and `head_sha` identify the PR and its head. `ticket` names the issue when resolvable. `binding` is `exact` when the run names the PR and its head, `by_head_sha` when the run identifies the head alone, or `unbound` with a `binding_reason`. |
+  | `ci.result` | `repo`, integer `pr`, and `head_sha` identify the PR and its head. `ticket` names the issue when resolvable. `binding` is `exact` when the run ran this head and its `pull_requests[]` names this PR alone. It is `by_head_sha` when the run ran this head but the list is unreadable (missing, not a list, or with any malformed row) or names this PR with others. Otherwise it is `unbound` with a `binding_reason`. The keeper writes no event for a readable list that excludes this PR, including an empty one. |
   | `merge_group.result` | `pr` is a list of PR numbers for the candidate's observed queue ref. `head_sha`, `ticket`, `binding`, and `binding_reason` describe that association. `receipts` names candidate membership, and `blamed_pr` identifies a PR when the evidence attributes a failure to it. |
 
   Trusted local traces also read the issue's canonical lifecycle ledger when available. Each
@@ -120,9 +120,12 @@ How to read the answers:
   PR, failed), `exact_pass`, or `missing_coverage` (no exact CI evidence at that head: missing, ambiguous, stale or
   pending). Missing coverage is never a pass. `candidate_only_failures` counts merge-group failures that named no PR.
   `ci.result` events come from the merge-queue keeper (`lu_machinery/orchestration/merge_queue_keeper.py`, both
-  `--report` and `--apply`), one event per completed CI Gate run attempt of an open PR head. The Actions run's
-  `pull_requests[]` can identify the PR exactly. A run that matches the head without naming a single PR is
-  `by_head_sha`. Ownership remains unknown unless the task attributed to the head names the same PR and head.
+  `--report` and `--apply`), one event per completed CI Gate run attempt of an open PR head, except a run whose
+  readable `pull_requests[]` excludes that PR (including an empty list), which it skips. PR association is `exact`
+  only when the list names that PR alone and the run's head matches the PR's. With a matching head, a list naming
+  that PR with others, or an unreadable list, gives `by_head_sha`: `ci_binding` is `ambiguous` and the conclusion
+  is `unknown` (a cancelled run stays `cancelled`). Ownership remains unknown unless the task attributed to the
+  head names the same PR and head.
   A repository with no keeper running for it has no `ci.result` events. `triggers` answers `not_found` for a PR
   with no events and `missing_coverage` for a head known from review. Recorded events remain readable throughout
   retention.
