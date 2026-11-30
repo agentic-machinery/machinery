@@ -62,6 +62,8 @@ UNPUSHED_STATUSES = frozenset({"needs_finalize", "failed", "timeout", "timed_out
 TERMINAL = RELEASED_TASK_STATUSES | UNPUSHED_STATUSES
 MAX_AGE_DAYS = 14
 GRACE_SECONDS = 2 * 3600
+# GitHub merge-queue candidate branches: gh-readonly-queue/<base>/pr-<number>-<base sha>.
+MERGE_QUEUE_PREFIX = "gh-readonly-queue/"
 # A held dispatch-turn lease after settlement or past its run budget is surfaced to claude-cto
 # (DRIVERS-1122). Short settle grace avoids racing an in-flight supervisor release call.
 TURN_LEASE_SETTLE_GRACE_SECONDS = 60
@@ -194,11 +196,32 @@ def load_records(tasks: Path, now: datetime) -> tuple[list[stale.Candidate], lis
     return records, errors
 
 
-def git_value(checkout: Path, args: list[str], *, stdin: str | None = None) -> str:
-    result = stale._git(args, cwd=checkout, timeout=30, stdin=stdin)
+def _local_git(checkout: Path, args: list[str], *, stdin: str | None = None) -> str:
+    """Raw stdout of a local evidence read; a partial clone must not fetch missing objects for it."""
+    result = stale._git(["--no-lazy-fetch", *args], cwd=checkout, timeout=30, stdin=stdin)
     if result is None or result.returncode:
         raise RuntimeError("git evidence unavailable: " + args[0])
-    return result.stdout.strip()
+    return result.stdout
+
+
+def git_value(checkout: Path, args: list[str], *, stdin: str | None = None) -> str:
+    return _local_git(checkout, args, stdin=stdin).strip()
+
+
+def local_objects(checkout: Path, shas: tuple[str, ...]) -> dict[str, bool]:
+    """Whether this checkout holds each object id: cat-file answers "<id>" or "<id> missing" per line."""
+    if not shas:
+        return {}
+    listing = _local_git(checkout, ["cat-file", "--batch-check=%(objectname)"], stdin="".join(f"{sha}\n" for sha in shas))
+    lines = listing.split("\n")
+    if len(lines) != len(shas) + 1 or lines[-1] != "":
+        raise RuntimeError("git evidence unavailable: cat-file")
+    held = {}
+    for sha, line in zip(shas, lines, strict=False):
+        if line not in (sha, f"{sha} missing"):
+            raise RuntimeError("git evidence unavailable: cat-file")
+        held[sha] = line == sha
+    return held
 
 
 def related(candidate: stale.Candidate, pr: dict[str, Any]) -> bool:
@@ -392,12 +415,23 @@ def scan(
     lanes = owner_lanes()
     rows: list[dict[str, Any]] = []
     groups: dict[str, list[stale.Candidate]] = defaultdict(list)
+    unbound: Counter[str] = Counter()
     for candidate in candidates:
         record = candidate.record
         try:
             slug = record_repository(record, repos)
         except RecordRepositoryRefusal as exc:
-            if record.get("worktree_branch") or record.get("review_branch") or record.get("pr"):
+            if (
+                record.get("status") in TERMINAL
+                and record.get("mode") == "read-only"
+                and not record.get("worktree_branch")
+                and not record.get("worktree_path")
+                and not stale.recorded_work_commits(record)
+            ):
+                # A settled read-only record that never had a worktree has no work to deliver and
+                # yields no row of its own, so its unknown repository is a disposition, not an error.
+                unbound[exc.code] += 1
+            elif record.get("worktree_branch") or record.get("review_branch") or record.get("pr"):
                 errors.append(f"{candidate.task_id}: {exc.code}")
             continue
         # The reused classifier expects its input's repository field to be the slug.
@@ -450,17 +484,30 @@ def scan(
         # Cache reachability across reused worktrees and repeated task records.
         reachability: dict[tuple[str, tuple[str, ...]], str] = {}
         remote_heads = facts.remote_heads or {}
-        published_tips = tuple(sorted(set(remote_heads.values())))
+        # A merge-queue candidate is built from the base and the queued PR head, each listed on its own,
+        # and is rarely fetched: it proves no extra publication, so it is no exclusion.
+        published_tips = tuple(
+            sorted({sha for name, sha in remote_heads.items() if not name.startswith(MERGE_QUEUE_PREFIX)})
+        )
+        held: dict[str, bool] = {}
 
-        def ahead(tip, exclusions, reachability=reachability, checkout=checkout):
+        def ahead(tip, exclusions, reachability=reachability, checkout=checkout, held=held):
             if tip in exclusions:
                 return ""
             key = (tip, exclusions)
             if key not in reachability:
-                reachability[key] = git_value(
+                # ls-remote can name a head this checkout has not fetched yet (a merge-queue
+                # candidate, a push from another clone); rev-list refuses an unknown ^object.
+                held.update(local_objects(checkout, tuple(sha for sha in exclusions if sha not in held)))
+                known = tuple(sha for sha in exclusions if held[sha])
+                commit = git_value(
                     checkout, ["rev-list", "--max-count=1", tip, "--stdin"],
-                    stdin="".join(f"^{sha}\n" for sha in exclusions),
+                    stdin="".join(f"^{sha}\n" for sha in known),
                 )
+                # Reachable from a fetched head is proof; otherwise an unfetched head may still hold it.
+                if commit and len(known) != len(exclusions):
+                    raise RuntimeError("git evidence unavailable: unfetched remote head")
+                reachability[key] = commit
             return reachability[key]
 
         for c in terminal:
@@ -573,7 +620,13 @@ def scan(
         if streams is not None:
             rows.extend(_held_turn_lease_rows(candidates, streams, now=now, errors=errors))
     rows.sort(key=lambda row: (row["lane"], row["task_id"], row["kind"]))
-    return {"rows": rows, "errors": errors, "terminal_records": terminal_count, "open_prs": open_count}
+    return {
+        "rows": rows,
+        "errors": errors,
+        "terminal_records": terminal_count,
+        "open_prs": open_count,
+        "unbound_terminal_records": dict(sorted(unbound.items())),
+    }
 
 
 def route(report: dict[str, Any], *, cycle: int, service: AuthorityService) -> list[str]:

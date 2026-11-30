@@ -35,14 +35,30 @@ def host(tmp_path, monkeypatch):
     facts = mod.stale.RepoFacts(SLUG, tmp_path, target, {"main": BASE}, {})
     prs, comments, calls, closed = [], {}, [], []
     merged = {BASE}
+    # Object ids the fixture checkout has not fetched; real Git refuses them as rev-list input.
+    unfetched = set()
+    # A replacement cat-file reply, to model malformed Git output.
+    catfile_reply = []
 
     def git(args, **kwargs):
         calls.append(args)
-        assert args[0] in {"rev-list", "rev-parse"}, args
-        if args[0] == "rev-parse":
+        # The scan's own evidence reads never let a partial clone fetch a missing object.
+        lazy = args[0] != "--no-lazy-fetch"
+        args = args[lazy is False:]
+        assert args[0] in {"rev-list", "rev-parse", "cat-file"}, args
+        assert not lazy or "--count" in args, args  # Only the reused classifier's count read is its own.
+        if args[0] == "cat-file":
+            assert args[1] == "--batch-check=%(objectname)"
+            output = "".join(
+                f"{sha} missing\n" if sha in unfetched else f"{sha}\n" for sha in kwargs["stdin"].splitlines()
+            )
+            output = catfile_reply[0] if catfile_reply else output
+        elif args[0] == "rev-parse":
             output = LOCAL
         elif "--count" in args:
             output = "1"
+        elif args[2] in unfetched or any(line[1:] in unfetched for line in kwargs["stdin"].splitlines()):
+            return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: bad object")
         elif args[2] in merged:
             output = ""
         else:
@@ -259,6 +275,82 @@ def test_renamed_local_branch_retains_recorded_work(host):
     host.record()
     host.facts.local_branches["codex/renamed"] = LOCAL
     assert host.scan()["rows"][0]["commit"] == LOCAL
+
+
+UNFETCHED, QUEUED = "d" * 40, "e" * 40
+SETTLED_REVIEW = {
+    "status": "failed",
+    "mode": "read-only",
+    "pr": 42,
+    "worktree_branch": None,
+    "worktree_path": None,
+    "final_branch_head_commit": None,
+    "worktree_base_sha": None,
+    "commits_ahead": None,
+}
+
+
+def test_a_cleared_task_with_a_removed_worktree_is_not_an_error(host):
+    """Defect class: a settled, cleared task is reported as an error every tick.
+
+    A failed review that never had a worktree and whose record names no
+    repository has no work to deliver. A pushed task is still pushed while
+    ls-remote also lists a head this checkout has not fetched yet, and an
+    unpushed one is a row, not an error, beside an unfetched merge-queue head.
+    """
+    host.record("review-none", repository=None, repo=None, **SETTLED_REVIEW)
+    host.record("review-empty", repository=None, repo="", **SETTLED_REVIEW)
+    host.record(status="failed")
+    host.facts.local_branches["codex/fix"] = LOCAL
+    host.facts.remote_heads.update(
+        {"codex/fix": REMOTE, "codex/elsewhere": UNFETCHED, f"gh-readonly-queue/main/pr-9-{BASE}": QUEUED}
+    )
+    host.merged.update({LOCAL, REMOTE})  # The pushed branch holds the local commit and has landed.
+    host.unfetched.update({UNFETCHED, QUEUED})
+    report = host.scan()
+    assert report["errors"] == []
+    assert report["rows"] == []
+    assert report["unbound_terminal_records"] == {"task_repository_missing": 1, "task_repository_unregistered": 1}
+    lines, journal = mod.journal_lines(report, mod._empty_journal(), NOW)
+    assert mod.journal_lines(host.scan(), journal, NOW + timedelta(hours=2))[0] == []
+    assert not any("error" in line for line in lines)
+    del host.facts.remote_heads["codex/fix"], host.facts.remote_heads["codex/elsewhere"]
+    host.merged.discard(LOCAL)
+    report = host.scan()
+    assert report["errors"] == []
+    assert [(row["kind"], row["commit"]) for row in report["rows"]] == [("unpushed", LOCAL)]
+
+
+def test_a_live_task_with_unreadable_git_evidence_is_still_an_error(host):
+    """Defect class: the fix hides a real stall.
+
+    A live, branch-holding or writable record without a repository, an unpushed
+    commit that only an unfetched remote head might contain, and a malformed
+    object listing all stay errors.
+    """
+    host.record("live", repository=None, repo=None, status="running", worktree_branch="codex/live", pr=7)
+    host.record("branch", repository=None, repo=None, status="failed", worktree_branch="codex/other")
+    host.record("writer", repository=None, repo=None, status="failed", worktree_branch=None, pr=8)
+    host.record("reviewtree", repository=None, repo=None, **{**SETTLED_REVIEW, "worktree_path": str(host.tmp_path)})
+    host.record(status="failed")
+    host.facts.local_branches["codex/fix"] = LOCAL
+    host.facts.remote_heads["codex/elsewhere"] = UNFETCHED
+    host.unfetched.add(UNFETCHED)
+    report = host.scan()
+    assert report["errors"] == [
+        "branch: task_repository_missing",
+        "live: task_repository_missing",
+        "reviewtree: task_repository_missing",
+        "writer: task_repository_missing",
+        "one: git evidence unavailable: unfetched remote head",
+    ]
+    assert report["rows"] == []
+    assert report["unbound_terminal_records"] == {}
+    host.unfetched.clear()
+    host.merged.add(LOCAL)
+    for reply in (f"{BASE}\n{LOCAL}\n", f"{BASE}\n{UNFETCHED}\n\n", f"{BASE}\n{LOCAL} unknown\n", ""):
+        host.catfile_reply[:] = [reply]
+        assert host.scan()["errors"][-1] == "one: git evidence unavailable: cat-file", reply
 
 
 def test_rejection_of_current_head_without_live_task_is_detected(host):
