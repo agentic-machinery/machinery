@@ -85,6 +85,7 @@ def test_rate_limiting_read_as_zero_traffic(exporter):
     https_open.side_effect = [
         _response(200, b'{"total":12,"total_events":2}'),
         _response(429, X_Rate_Limit_Reset="120"),
+        _response(429, X_Rate_Limit_Reset="999999999"),
         _response(200, b'{"total":0,"total_events":0}'),
     ]
     middleware.snapshot.refresh()
@@ -98,7 +99,14 @@ def test_rate_limiting_read_as_zero_traffic(exporter):
     assert https_open.call_count == 2
     clock.return_value = 180
     middleware.snapshot.refresh()
-    assert _samples(client) == _expected({"rate_limited": 1}, counts=(0, 0))
+    assert _samples(client) == _expected({"rate_limited": 2})
+    clock.return_value = 3779
+    middleware.snapshot.refresh()
+    assert _samples(client) == _expected({"rate_limited": 2})
+    assert https_open.call_count == 3
+    clock.return_value = 3780
+    middleware.snapshot.refresh()
+    assert _samples(client) == _expected({"rate_limited": 2}, counts=(0, 0))
 
 
 def test_missing_data_read_as_zero_traffic(exporter):
@@ -108,7 +116,7 @@ def test_missing_data_read_as_zero_traffic(exporter):
         b'{"total":4}',
         b'{"total":true,"total_events":0}',
         b"[",
-        b'{"total":4,"total_events":0,"stats":' + b"[" * 10 + b"]" * 10 + b"}",
+        b'{"total":4,"total_events":0,"stats":' + b"[" * 50_000 + b"]" * 50_000 + b"}",
     )
     for attempt, body in enumerate(missing, start=1):
         clock.return_value = attempt * 60

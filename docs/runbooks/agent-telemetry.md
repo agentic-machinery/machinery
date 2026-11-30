@@ -119,7 +119,7 @@ with the Stats permission. Configure a site whose aggregate counts may appear on
 The collector is disabled unless both settings are valid.
 
 The Monitor snapshot worker requests `GET /api/v0/stats/total` at most once a minute.
-On HTTP 429 it also honors the API's numeric `X-Rate-Limit-Reset` delay. [GoatCounter API](https://www.goatcounter.com/help/api)
+On HTTP 429 it also applies the API's numeric `X-Rate-Limit-Reset` delay, capped at one hour. [GoatCounter API](https://www.goatcounter.com/help/api)
 
 | Metric | Meaning |
 | --- | --- |

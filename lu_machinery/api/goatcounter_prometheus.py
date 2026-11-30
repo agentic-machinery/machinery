@@ -18,6 +18,7 @@ from lu_machinery.common import json_depth
 logger = logging.getLogger(__name__)
 
 _REFRESH_SECONDS = 60
+_MAX_RATE_LIMIT_DELAY_SECONDS = 3600
 _TIMEOUT_SECONDS = 2
 _MAX_RESPONSE_BYTES = 256 * 1024
 _MAX_JSON_DEPTH = 8
@@ -86,7 +87,8 @@ class GoatCounterCollector:
                     self._errors["rate_limited"] += 1
                     reset = exc.headers.get("X-Rate-Limit-Reset", "").strip()
                     if reset.isascii() and reset.isdecimal() and len(reset) <= 9:
-                        self._next_fetch = max(self._next_fetch, monotonic() + int(reset))
+                        delay = min(int(reset), _MAX_RATE_LIMIT_DELAY_SECONDS)
+                        self._next_fetch = max(self._next_fetch, monotonic() + delay)
                 else:
                     self._errors["upstream"] += 1
             return
