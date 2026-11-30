@@ -1527,12 +1527,12 @@ def _link_created_issue(created, parent_ref, parent_node, gh_repo, read_runner, 
 # --- pr-create milestone resolution and application -----------------------------------------
 
 _CLOSING_ISSUE_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?ai:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[ \t\r\n]*:?[ \t\r\n]+"
+    r"(?<![A-Za-z0-9_])(?ai:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:[ \t\r\n]*:[ \t\r\n]+|[ \t\r\n]+)"
     r"(?:(?P<url>(?ai:https://github\.com)/(?P<url_repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?ai:issues)/(?P<url_num>[1-9][0-9]*))"
     r"|(?:(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#(?P<num>[1-9][0-9]*)))(?!\w)"
 )
 _SUPERSEDES_LINE_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?ai:supersedes)[ \t]*:?[ \t]+"
+    r"(?<![A-Za-z0-9_])(?ai:supersedes)(?:[ \t]*:[ \t]+|[ \t]+)"
     r"(?P<refs>(?:(?:(?ai:https://github\.com)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?ai:pull)/[1-9][0-9]*)"
     r"|(?:(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[1-9][0-9]*))"
     r"(?:(?:[ \t]*,[ \t]*|[ \t]+(?ai:and)[ \t]+)"

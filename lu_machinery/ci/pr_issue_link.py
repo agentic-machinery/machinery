@@ -35,22 +35,15 @@ _DEPENDABOT = next(bot for bot in APP_BOT_ALLOWLIST if bot.login == "dependabot[
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 ISSUE_LINK_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?P<kw>(?ai:close[sd]?|fix(?:e[sd])?|resolve[sd]?|ref(?:s|erences?)?))[ \t\r\n]*:?[ \t\r\n]+"
+    r"(?<![A-Za-z0-9_])(?P<kw>(?ai:close[sd]?|fix(?:e[sd])?|resolve[sd]?|ref(?:s|erences?)?))(?:[ \t\r\n]*:[ \t\r\n]+|[ \t\r\n]+)"
     r"(?:(?P<url>(?ai:https://github\.com)/(?P<url_repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?ai:issues)/(?P<url_num>[1-9][0-9]*))"
     r"|(?:(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#(?P<num>[1-9][0-9]*)))(?!\w)"
 )
 
-# A CommonMark open tag of a code-like element. Attribute values are matched by the spec's grammar, so
-# a "/" inside a quoted or unquoted value is never read as the self-closing slash.
-_HTML_ATTRIBUTE = (
-    r"(?:[ \t\r\n]+[A-Za-z_:][A-Za-z0-9_.:-]*"
-    r"(?:[ \t\r\n]*=[ \t\r\n]*(?:[^\"'=<>`\x00-\x20]+|'[^']*'|\"[^\"]*\"))?)"
-)
-_HTML_CODE_NAME_RE = re.compile(r"<(?:code|pre|kbd|samp|tt)(?![A-Za-z0-9-])", re.IGNORECASE | re.ASCII)
-_HTML_CODE_OPEN_RE = re.compile(
-    rf"<(?:code|pre|kbd|samp|tt){_HTML_ATTRIBUTE}*[ \t\r\n]*(?P<slash>/?)>", re.IGNORECASE | re.ASCII
-)
-_HTML_CODE_CLOSE_RE = re.compile(r"</(?:code|pre|kbd|samp|tt)[ \t\r\n]*>", re.IGNORECASE | re.ASCII)
+# Code-like elements, opening and closing, by name. HTML5 has no self-closing form for them: a parser
+# ignores the "/" of "<code/>" and opens the element, so every opening tag opens one.
+_HTML_CODE_OPEN_RE = re.compile(r"<(code|pre|kbd|samp|tt)(?![A-Za-z0-9-])", re.IGNORECASE | re.ASCII)
+_HTML_CODE_CLOSE_RE = re.compile(r"</(code|pre|kbd|samp|tt)[ \t\r\n]*>", re.IGNORECASE | re.ASCII)
 
 # Stands in for every dropped span. It is not whitespace and not a word character, so no reference
 # pattern matches across it; the parser turns a NUL in the input into U+FFFD, so input cannot forge it.
@@ -78,7 +71,9 @@ def markdown_prose(text: str) -> str:
     (spaces or tabs, inside containers too) and inline spans of any backtick length are dropped by a
     CommonMark parser, not by regular expressions. Raw HTML is dropped: HTML blocks whole (comments,
     ``<pre>`` and every other block), inline tags, and the text inside an inline code-like element
-    (``<code>``, ``<pre>``, ``<kbd>``, ``<samp>``, ``<tt>``) up to its closing tag or the paragraph's end.
+    (``<code>``, ``<pre>``, ``<kbd>``, ``<samp>``, ``<tt>``, a ``/`` before ``>`` included, since HTML5
+    opens these elements either way) up to the closing tag of the innermost open element. A closing tag
+    for any other element closes nothing, and an element left open hides the rest of the body.
     Each dropped inline span, image, autolink (its text is percent-decoded), backslash escape and
     character reference becomes ``PROSE_GAP``, and
     blocks are separated by a ``PROSE_GAP`` line, so text around a dropped span never joins into a
@@ -89,13 +84,13 @@ def markdown_prose(text: str) -> str:
     parser = _markdown_parser()
     limit = parser.options["maxNesting"] - 1
     lines: list[str] = []
+    open_code: list[str] = []
     for token in parser.parse(text):
         if token.level >= limit:
             return ""
         if token.type != "inline":
             continue
         parts: list[str] = []
-        code_depth = 0
         in_autolink = False
         for child in token.children or ():
             if child.level >= limit:
@@ -107,15 +102,14 @@ def markdown_prose(text: str) -> str:
             elif in_autolink:
                 continue
             elif child.type == "html_inline":
-                if _HTML_CODE_NAME_RE.match(child.content):
-                    # An open tag this grammar cannot read is treated as opening: its text never counts.
-                    opening = _HTML_CODE_OPEN_RE.fullmatch(child.content)
-                    if opening is None or not opening["slash"]:
-                        code_depth += 1
-                elif code_depth and _HTML_CODE_CLOSE_RE.match(child.content):
-                    code_depth -= 1
+                opening = _HTML_CODE_OPEN_RE.match(child.content)
+                closing = _HTML_CODE_CLOSE_RE.match(child.content)
+                if opening:
+                    open_code.append(opening[1].lower())
+                elif closing and open_code and open_code[-1] == closing[1].lower():
+                    open_code.pop()
                 parts.append(PROSE_GAP)
-            elif code_depth:
+            elif open_code:
                 continue
             elif child.type == "text":
                 parts.append(child.content)
