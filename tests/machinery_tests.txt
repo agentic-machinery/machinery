@@ -539,6 +539,7 @@ tests/orchestration/test_pr_ownership.py
 tests/orchestration/test_reaper_restore_safe_git.py
 tests/orchestration/test_reconcile_sweep.py
 tests/orchestration/test_red_ci_known_failures.py
+tests/orchestration/test_release_pause.py
 tests/orchestration/test_reused_worktree_retention.py
 tests/orchestration/test_run_scheduled_backup.py
 tests/orchestration/test_safe_git_context.py

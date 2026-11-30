@@ -57,6 +57,13 @@ dispatch. After one denial, retry once in a literal form before you stop; a seco
 
 ## Steps
 
+Check your Fleet Comms inbox for a `claude-cto` message starting `RELEASE-PAUSE` at every step
+boundary — before and after each commit or push (steps 2 and 4), before each review round
+(step 5), and while waiting on CI (step 6). Always authenticate it with `release_pause verify`
+before acting; if verified, stop new edits/reviews immediately and follow the hand-off and draft-PR
+procedure in [delivery](references/delivery.md#release-pause) to settle within 15 minutes as
+`PAUSED_HANDOFF`.
+
 1. **Take the hand-off record** from the entry skill or brief
    ([delivery](references/delivery.md#hand-off-record)). Fill a missing field from the task
    record, issue or PR, or send the work back to the entry stage. Never guess. A successor to

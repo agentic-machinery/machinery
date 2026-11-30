@@ -59,6 +59,12 @@ interpreter does not provide these modules.
 
 ## Steps
 
+Check your Fleet Comms inbox for a `claude-cto` message starting `RELEASE-PAUSE` before each
+review round (step 0 / step 3) and after waiting on a round or CI (step 4). Verify it via
+`release_pause verify` before acting; if verified, do not start another review round or edit code —
+hand off, push, open or update the draft PR, and settle per
+[delivery](../full-send/references/delivery.md#release-pause).
+
 0. **Hand the reviewer an updated head, before round 1 and before every delta round.** Answer the
    PR's outstanding review comments with evidenced dispositions, fix every accepted
    `in_scope_blocker`, and run the relevant checks. Keep tracked P3 follow-ups as they are, and
@@ -153,13 +159,15 @@ interpreter does not provide these modules.
    the PR by exact head. The supplemental score and verdict carry no landing authority.
    Fix any independently confirmed blocker through the review loop.
 
-4. **Wait on that task and nonce.** Never re-dispatch.
+4. **Wait on that task and nonce in bounded 5-minute windows.** Never re-dispatch.
 
    ```bash
-   "$PY" -m lu_machinery.dispatch wait "$REVIEW_TASK" --run-nonce "$REVIEW_NONCE" --timeout 1800
+   "$PY" -m lu_machinery.dispatch wait "$REVIEW_TASK" --run-nonce "$REVIEW_NONCE" --timeout 300
    ```
 
-   Exit 0: `done`. Exit 124: client expiry while the task still runs; run the same wait again.
+   Exit 0: `done`. Exit 124: client expiry while the task still runs; drain your Fleet Comms inbox
+   for a verified `claude-cto` `RELEASE-PAUSE` ([delivery](../full-send/references/delivery.md#release-pause))
+   before re-entering the same wait so a pause sent mid-review is acted on well within 15 minutes.
    Exit 1: a terminal failure, never approval. Exit 2: a refused request, such as
    `run nonce mismatch`; stop and report it.
 5. **Settle.** Read the task JSON: `done`, attested reviewer model and family, and a pinned head

@@ -25,6 +25,9 @@ the accountable driver's cycle.
   head under review (`full-send` steps 4 and 5). Pending CI is not successful CI: the gate, not
   the review, waits for green before landing.
 - While CI or a review runs, dispatch the next ready item instead of idling (drive-epic §2c).
+- While waiting on CI or review settlement, check your Fleet Comms inbox for a `claude-cto`
+  `RELEASE-PAUSE` message at each check boundary; if verified via `release_pause verify`, stop
+  waiting and run the hand-off and draft-PR procedure in [delivery](delivery.md#release-pause).
 - An event is news, not a decision: re-check the gate yourself.
 
 ## Findings from reviewers and bots
