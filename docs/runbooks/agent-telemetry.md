@@ -118,14 +118,20 @@ Set `LU_GOATCOUNTER_SITE_URL` to the HTTPS site origin and `LU_GOATCOUNTER_API_T
 with the Stats permission. Configure a site whose aggregate counts may appear on `/metrics`.
 The collector is disabled unless both settings are valid.
 
-The Monitor snapshot worker requests `GET /api/v0/stats/total` at most once a minute.
+The exporter schedules one background request to `GET /api/v0/stats/total` at most once a
+minute. Monitor metrics refresh from the cached result while the request runs.
+The socket timeout applies to individual operations. DNS, response status and headers can
+exceed it, and it sets no total request deadline. A stuck request holds one GoatCounter
+thread while the Monitor continues publishing other metrics.
 On HTTP 429 it also applies the API's numeric `X-Rate-Limit-Reset` delay, capped at one hour. [GoatCounter API](https://www.goatcounter.com/help/api)
 
 | Metric | Meaning |
 | --- | --- |
 | `lu_goatcounter_visitors` | Visitors including events over GoatCounter's default window of about one week. |
 | `lu_goatcounter_event_visitors` | Event visitors over the same window. |
-| `lu_goatcounter_collection_success` | 1 when the last request returned valid counts, 0 on failure. |
+| `lu_goatcounter_collection_success` | 1 when valid counts are current, 0 before the first success, after the counts expire, or after a failure. |
+| `lu_goatcounter_snapshot_age_seconds` | Age of the last successful count at snapshot collection. Absent before the first success. |
+| `lu_goatcounter_last_error{reason}` | 1 with the error reason if the most recent completed request failed. Absent otherwise. |
 | `lu_goatcounter_collection_errors_total{reason}` | Failed attempts since process start. The fixed reasons are `rate_limited` for HTTP 429, `upstream` for other HTTP or connection failures, and `missing_data` for absent or invalid counts. |
 
-After a failed collection, both traffic gauges are absent until the next success.
+Both traffic gauges are absent when the exporter has no current counts.
