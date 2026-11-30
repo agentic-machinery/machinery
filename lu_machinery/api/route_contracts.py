@@ -872,9 +872,10 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "projects.html",
         "/projects",
-        "Projects: one card per visible fleet project with open goals, native done/total progress bars, overdue and "
-        "blocked work first, stale-data warnings, a 14-day completed UTC activity strip (issues closed and PRs merged "
-        "in CSS bars with accessible daily counts), up to three recent public merges, and planning details below; "
+        "Projects: first one Top blockers list across all projects (most blocked work first, then oldest, with project "
+        "and issue age), then one card per visible fleet project with open goals, native done/total progress bars, "
+        "overdue and blocked work first, stale-data warnings, a 14-day completed UTC activity strip (issues closed and "
+        "PRs merged in CSS bars with accessible daily counts), up to three recent public merges, and planning details below; "
         "private repositories show counts only.",
         "GET /api/milestones (including its hourly history key) and GET /api/fleet/model-stats/planning.",
         "HTTP reads every 30 seconds against the 300-second shared GitHub milestones cache (420-second display bound), "

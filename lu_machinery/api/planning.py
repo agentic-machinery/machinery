@@ -76,6 +76,7 @@ type Ref = tuple[str, int]
 class Issue:
     title: str
     body: str
+    created_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -103,7 +104,7 @@ def _inventory(slug: str) -> tuple[dict[Ref, Issue], bool]:
                 or row.get("state") != "OPEN" or (slug, value) in found):
             complete = False
             continue
-        found[slug, value] = Issue(title, body if isinstance(body, str) else "")
+        found[slug, value] = Issue(title, body if isinstance(body, str) else "", timestamp(row.get("createdAt")))
     return found, complete
 
 
@@ -421,7 +422,8 @@ def project_issues(
                      "open_issues": len(snap.issues), "dependency_unknown": len(snap.unresolved),
                      "private_open_issues": sum(repo not in snap.public for repo, _ in snap.issues), **states},
         "blockers": [{"ref": _ref_text(ref) if ref[0] in snap.public else None,
-                      "direct": direct_count, "total": blocked_count}
+                      "direct": direct_count, "total": blocked_count,
+                      "created_at": snap.issues[ref].created_at if ref[0] in snap.public and ref in snap.issues else None}
                      for blocked_count, direct_count, ref in sorted(ranking, key=lambda row: (-row[0], -row[1], row[2]))],
         "ready": ready, "ready_now": ready_now, "blocked": blocked,
     }

@@ -152,7 +152,7 @@ def test_planning_ranks_product_blocker_and_withholds_colliding_cards(tmp_path, 
 
     ambiguous_scopes = ["N/A", "CI/CD", machinery, private, "github.com/docs/readme.md"]
     inventories = {
-        product: [issue(13032, title, "None", "src/shared.py")],
+        product: [{**issue(13032, title, "None", "src/shared.py"), "createdAt": "2026-01-02T03:04:05Z"}],
         machinery: [
             issue(503, "Redirect runtime callers", title),
             issue(505, "Remove duplicate API", product_ref),
@@ -170,7 +170,7 @@ def test_planning_ranks_product_blocker_and_withholds_colliding_cards(tmp_path, 
             *(issue(number, "Ready card with a slash in prose", "None", scope)
               for number, scope in enumerate(ambiguous_scopes, start=592)),
         ],
-        private: [issue(999, "Private work", product_ref)],
+        private: [{**issue(999, "Private work", product_ref), "createdAt": "2026-01-03T00:00:00Z"}],
     }
     monkeypatch.setattr(planning, "load_fleet_repos", lambda: repos)
     monkeypatch.setattr(planning.github, "list_open_issues",
@@ -211,8 +211,9 @@ def test_planning_ranks_product_blocker_and_withholds_colliding_cards(tmp_path, 
         assert result["coverage"]["repositories_read"] == result["coverage"]["repositories_total"] == 3
         assert result["coverage"]["open_issues"] == 19
         assert result["coverage"]["dependency_unknown"] == 1
-        assert result["blockers"][0] == {"ref": product_ref, "direct": 3, "total": 6}
-        assert {"ref": None, "direct": 1, "total": 1} in result["blockers"]
+        assert result["blockers"][0] == {
+            "ref": product_ref, "direct": 3, "total": 6, "created_at": "2026-01-02T03:04:05Z"}
+        assert {"ref": None, "direct": 1, "total": 1, "created_at": None} in result["blockers"]
         assert result["blocked"][0] == {"ref": f"{machinery}#503", "blocked_by": [product_ref], "private_blockers": 0}
         assert result["ready_now"] == [{"ref": f"{machinery}#585"}, {"ref": product_ref}]
         assert result["coverage"]["path_conflicts"] == 1
