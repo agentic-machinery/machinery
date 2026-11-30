@@ -79,6 +79,7 @@ from lu_machinery.review.findings import (
     EVIDENCED_OUTCOME_LABELS,
     FINDING_OUTCOME_LABELS,
     PRIOR_RELEASE_OUTCOME_LABELS,
+    RESOLUTION_OUTCOMES,
 )
 from lu_machinery.review.model_catalog import VARIANT_SUFFIX, canonical_model_id, load_model_catalog
 from lu_machinery.review.review_contract import SCHEMA_VERSION, ContractError, parse_reviewer_json
@@ -999,6 +1000,7 @@ PUBLICATIONS_FILE = "publications.jsonl"
 PUBLISHED_VERDICTS = frozenset({"APPROVED", "CHANGES_REQUESTED", "BLOCKED"})
 _PUBLICATION_KEYS = frozenset({"schema", "task_id", "repository", "pr", "head", "verdict", "published_at"})
 _PUBLICATION_SELECTOR = "fleet_repo_selector"
+_PUBLICATION_EFFORT = "effort"
 REPOSITORY_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}\Z")
 
 
@@ -1025,10 +1027,19 @@ def _selector_ok(receipt: object) -> bool:
     return _is_selector_slug(receipt["selector_value"]) and isinstance(digest, str) and _SHA256.fullmatch(digest) is not None
 
 
+def _publication_effort_ok(effort: object) -> bool:
+    """The optional recorded reviewer effort uses the catalog effort vocabulary or ``unknown``."""
+    if effort is None:
+        return True
+    return isinstance(effort, str) and (effort == UNKNOWN_EFFORT or VARIANT_SUFFIX.fullmatch(effort) is not None)
+
+
 def _publication_ok(entry: object) -> bool:
-    if not isinstance(entry, dict) or entry.keys() - {_PUBLICATION_SELECTOR} != _PUBLICATION_KEYS:
+    if not isinstance(entry, dict) or entry.keys() - {_PUBLICATION_SELECTOR, _PUBLICATION_EFFORT} != _PUBLICATION_KEYS:
         return False
     if not _selector_ok(entry.get(_PUBLICATION_SELECTOR)):
+        return False
+    if _PUBLICATION_EFFORT in entry and (entry[_PUBLICATION_EFFORT] is None or not _publication_effort_ok(entry[_PUBLICATION_EFFORT])):
         return False
     pr, repository = entry["pr"], entry["repository"]
     return (entry["schema"] == PUBLICATION_SCHEMA and valid_task_id(entry["task_id"])
@@ -1039,16 +1050,22 @@ def _publication_ok(entry: object) -> bool:
 
 
 def publication(*, task_id: str, repository: str, pr: int, head: str, verdict: str,
-                published_at: object, fleet_repo_selector: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                published_at: object, fleet_repo_selector: Mapping[str, Any] | None = None,
+                effort: str | None = None) -> dict[str, Any]:
     """One ledger line: which review task's verdict was published on which PR head, and when GitHub stored it.
 
     ``published_at`` is GitHub's comment time as read back (any value; only an ISO timestamp is accepted).
     ``fleet_repo_selector`` is the selector receipt the writer resolved a dual-slug repository with; the line carries
-    it only when it is not None. Raises ValueError when a field has the wrong shape, so a malformed line is never
+    it only when it is not None. ``effort`` is the reviewer effort recorded on the verdict; omitted when None so
+    legacy entries stay unchanged. Raises ValueError when a field has the wrong shape, so a malformed line is never
     written.
     """
     entry: dict[str, Any] = {"schema": PUBLICATION_SCHEMA, "task_id": task_id, "repository": repository, "pr": pr,
                              "head": head, "verdict": verdict, "published_at": published_at}
+    if effort is not None:
+        if not isinstance(effort, str):
+            raise ValueError("publication field has the wrong shape")
+        entry[_PUBLICATION_EFFORT] = str.__str__(effort)
     if fleet_repo_selector is not None:
         if not isinstance(fleet_repo_selector, Mapping):
             raise ValueError("publication field has the wrong shape")
@@ -1148,6 +1165,169 @@ def read_publications(batch_state_dir: Path) -> tuple[dict[str, list[dict[str, A
             for task, found in by_task.items()}, counts
 
 
+# Local readback receipts for recorded verdicts intentionally kept out of ``publications.jsonl`` (binding second
+# reviews and voided chunks). First-pass statistics read ``publications.jsonl`` only and never include these.
+VERDICT_RECEIPT_SCHEMA = "review-verdict-receipt.v1"
+VERDICT_RECEIPTS_FILE = "verdict-receipts.jsonl"
+_RECEIPT_KEYS = frozenset({"schema", "task_id", "repository", "pr", "head", "verdict", "published_at", "second_review"})
+_RECEIPT_OPTIONAL_KEYS = frozenset({_PUBLICATION_SELECTOR, _PUBLICATION_EFFORT, "void"})
+_RECEIPT_VOID = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
+
+
+def _verdict_receipt_ok(entry: object) -> bool:
+    if not isinstance(entry, dict) or not (_RECEIPT_KEYS <= entry.keys() <= (_RECEIPT_KEYS | _RECEIPT_OPTIONAL_KEYS)):
+        return False
+    if not _selector_ok(entry.get(_PUBLICATION_SELECTOR)):
+        return False
+    if _PUBLICATION_EFFORT in entry and (
+        entry[_PUBLICATION_EFFORT] is None or not _publication_effort_ok(entry[_PUBLICATION_EFFORT])
+    ):
+        return False
+    if "void" in entry and (not isinstance(entry["void"], str) or _RECEIPT_VOID.fullmatch(entry["void"]) is None):
+        return False
+    pr, repository = entry["pr"], entry["repository"]
+    return (
+        entry["schema"] == VERDICT_RECEIPT_SCHEMA
+        and valid_task_id(entry["task_id"])
+        and isinstance(repository, str)
+        and REPOSITORY_SLUG.fullmatch(repository) is not None
+        and _count_value(pr)
+        and pr > 0
+        and _sha(entry["head"])
+        and isinstance(entry["verdict"], str)
+        and entry["verdict"] in PUBLISHED_VERDICTS
+        and timestamp(entry["published_at"]) is not None
+        and type(entry["second_review"]) is bool
+    )
+
+
+def verdict_receipt(
+    *,
+    task_id: str,
+    repository: str,
+    pr: int,
+    head: str,
+    verdict: str,
+    published_at: object,
+    second_review: bool = False,
+    void: str | None = None,
+    fleet_repo_selector: Mapping[str, Any] | None = None,
+    effort: str | None = None,
+) -> dict[str, Any]:
+    """One local readback receipt for a recorded verdict excluded from ``publications.jsonl``."""
+    entry: dict[str, Any] = {
+        "schema": VERDICT_RECEIPT_SCHEMA,
+        "task_id": task_id,
+        "repository": repository,
+        "pr": pr,
+        "head": head,
+        "verdict": verdict,
+        "published_at": published_at,
+        "second_review": second_review,
+    }
+    if void is not None:
+        if not isinstance(void, str):
+            raise ValueError("verdict receipt field has the wrong shape")
+        entry["void"] = str.__str__(void)
+    if effort is not None:
+        if not isinstance(effort, str):
+            raise ValueError("verdict receipt field has the wrong shape")
+        entry[_PUBLICATION_EFFORT] = str.__str__(effort)
+    if fleet_repo_selector is not None:
+        if not isinstance(fleet_repo_selector, Mapping):
+            raise ValueError("verdict receipt field has the wrong shape")
+        receipt: dict[str, str] = {}
+        for key, value in dict(fleet_repo_selector).items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise ValueError("verdict receipt field has the wrong shape")
+            name = str.__str__(key)
+            if name in receipt:
+                raise ValueError("verdict receipt field has the wrong shape")
+            receipt[name] = str.__str__(value)
+        entry[_PUBLICATION_SELECTOR] = receipt
+    if not _verdict_receipt_ok(entry):
+        raise ValueError("verdict receipt field has the wrong shape")
+    return entry
+
+
+def _verdict_receipt_lines(path: Path, counts: Counter[str]) -> list[dict[str, Any]]:
+    try:
+        fd = _open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        counts["missing"] += 1
+        return []
+    entries = []
+    with os.fdopen(fd, "rb") as stream:
+        for line in stream:
+            try:
+                entry = _load_line(line)
+            except (ValueError, RecursionError):
+                entry = None
+            if not _verdict_receipt_ok(entry):
+                counts["malformed_lines"] += 1
+                continue
+            entries.append(entry)
+    counts["lines"] = len(entries)
+    return entries
+
+
+def _verdict_receipt_key(entry: Mapping[str, Any]) -> tuple[str, int | str, int, str, str, bool, str | None]:
+    return (
+        entry["task_id"],
+        repository_identity(entry["repository"]),
+        entry["pr"],
+        entry["head"],
+        entry["verdict"],
+        bool(entry["second_review"]),
+        entry.get("void"),
+    )
+
+
+def record_verdict_receipts(
+    batch_state_dir: Path, entries: Iterable[Mapping[str, Any]], wait_s: float | None = None,
+) -> int:
+    """Append, under ``rows.lock``, each verdict receipt the local readback ledger does not hold yet."""
+    checked = []
+    for entry in entries:
+        try:
+            row = dict(entry)
+            if not _count_value(row.get("pr")):
+                raise ValueError("verdict receipt PR must be an integer in range")
+            line = _line(row)
+            snapshot = _load_line(line)
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise ValueError("verdict receipt field has the wrong shape") from exc
+        if not _verdict_receipt_ok(snapshot):
+            raise ValueError("verdict receipt field has the wrong shape")
+        checked.append((_verdict_receipt_key(snapshot), line))
+    with _locked(batch_state_dir, wait_s) as rows_file:
+        path = rows_file.with_name(VERDICT_RECEIPTS_FILE)
+        present = {_verdict_receipt_key(e) for e in _verdict_receipt_lines(path, Counter())}
+        added = 0
+        for key, line in checked:
+            if key not in present:
+                _append_line(path, line)
+                present.add(key)
+                added += 1
+        return added
+
+
+def read_verdict_receipts(batch_state_dir: Path) -> tuple[dict[str, list[dict[str, Any]]], Counter[str]]:
+    """Each review task's non-statistics verdict receipts (second reviews, voided chunks), newest first."""
+    counts: Counter[str] = Counter()
+    by_task: dict[str, list[tuple[datetime, int, dict[str, Any]]]] = {}
+    lines = _verdict_receipt_lines(batch_state_dir / ROWS_DIR / VERDICT_RECEIPTS_FILE, counts)
+    for index, entry in enumerate(lines):
+        by_task.setdefault(entry["task_id"], []).append(
+            (cast(datetime, timestamp(entry["published_at"])), index, entry)
+        )
+    counts["tasks"] = len(by_task)
+    return {
+        task: [entry for *_, entry in sorted(found, key=lambda item: item[:2], reverse=True)]
+        for task, found in by_task.items()
+    }, counts
+
+
 OUTCOME_SCHEMA = "review-finding-outcome.v1"
 OUTCOMES_FILE = "finding-outcomes.jsonl"
 _FINDING_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
@@ -1161,6 +1341,8 @@ _OUTCOME_KEYS = {
                         "recorded_by", "recorded_at"}),
     "contest": frozenset({"schema", "kind", "task_id", "repository", "pr", "finding_id", "contested_by",
                           "recorded_at"}),
+    "resolution": frozenset({"schema", "kind", "task_id", "repository", "pr", "finding_id", "head", "started_at",
+                             "reviewer_model", "outcome", "resolved_by", "resolved_head", "recorded_at"}),
 }
 
 
@@ -1175,9 +1357,13 @@ def _outcome_ok(entry: object, *, require_run_binding: bool = False, any_label: 
     if not isinstance(kind, str) or kind not in _OUTCOME_KEYS:
         return False
     expected = _OUTCOME_KEYS[kind]
-    optional = _OUTCOME_RUN_KEYS | ({_OUTCOME_REVIEWER_MODEL} if kind == "label" else frozenset())
-    if not (expected <= entry.keys() <= (expected | optional)):
-        return False
+    if kind == "resolution":
+        if entry.keys() != expected:
+            return False
+    else:
+        optional = _OUTCOME_RUN_KEYS | ({_OUTCOME_REVIEWER_MODEL} if kind == "label" else frozenset())
+        if not (expected <= entry.keys() <= (expected | optional)):
+            return False
     has_head, has_started = "head" in entry, "started_at" in entry
     if has_head != has_started:
         return False
@@ -1200,6 +1386,13 @@ def _outcome_ok(entry: object, *, require_run_binding: bool = False, any_label: 
         return False
     if kind == "contest":
         return valid_task_id(entry["contested_by"]) and entry["contested_by"] != entry["task_id"]
+    if kind == "resolution":
+        return (
+            isinstance(entry["outcome"], str) and entry["outcome"] in RESOLUTION_OUTCOMES
+            and valid_task_id(entry["resolved_by"]) and entry["resolved_by"] != entry["task_id"]
+            and isinstance(entry["resolved_head"], str) and _GIT_HEAD_SHA.fullmatch(entry["resolved_head"]) is not None
+            and entry["resolved_head"] != entry["head"]
+        )
     evidence, label = entry["evidence_sha256"], entry["label"]
     known = isinstance(label, str) and label in FINDING_OUTCOME_LABELS
     return ((known or (any_label and isinstance(label, str) and _OUTCOME_LABEL.fullmatch(label) is not None))
@@ -1211,20 +1404,30 @@ def _outcome_ok(entry: object, *, require_run_binding: bool = False, any_label: 
 def finding_outcome(*, kind: str, task_id: str, repository: str, pr: int, finding_id: str, recorded_at: str,
                     head: str | None = None, started_at: str | None = None, reviewer_model: str | None = None,
                     label: str | None = None, evidence: str | None = None, recorded_by: str | None = None,
-                    contested_by: str | None = None) -> dict[str, Any]:
+                    contested_by: str | None = None, outcome: str | None = None,
+                    resolved_by: str | None = None, resolved_head: str | None = None) -> dict[str, Any]:
     """One outcome-ledger line: the author's ``label`` for one blocking finding of the published review ``task_id``
-    (carrying ``head``, ``started_at``, and ``reviewer_model`` at write time), or a later review's ``contest`` of that
-    label (carrying the target run's ``head`` and ``started_at``). The evidence line is kept only as its SHA-256: the
-    text stays in the PR and the delta brief. Raises ValueError when a field has the wrong shape, so a malformed line
-    is never written."""
+    (carrying ``head``, ``started_at``, and ``reviewer_model`` at write time), a later review's ``contest`` of that
+    label (carrying the target run's ``head`` and ``started_at``), or a later approving verdict's diff-based
+    ``resolution`` (``confirmed`` or ``refuted``). The evidence line is kept only as its SHA-256: the text stays in
+    the PR and the delta brief. Raises ValueError when a field has the wrong shape, so a malformed line is never
+    written."""
     entry: dict[str, Any] = {"schema": OUTCOME_SCHEMA, "kind": kind, "task_id": task_id, "repository": repository,
                              "pr": pr, "finding_id": finding_id, "head": head, "started_at": started_at,
                              "recorded_at": recorded_at}
     if kind == "label":
+        if any(value is not None for value in (contested_by, outcome, resolved_by, resolved_head)):
+            raise ValueError("finding outcome field has the wrong shape")
         entry.update(reviewer_model=reviewer_model, label=label, recorded_by=recorded_by,
                      evidence_sha256=None if evidence is None else hashlib.sha256(evidence.encode()).hexdigest())
+    elif kind == "resolution":
+        if any(value is not None for value in (label, evidence, recorded_by, contested_by)):
+            raise ValueError("finding outcome field has the wrong shape")
+        entry.update(reviewer_model=reviewer_model, outcome=outcome, resolved_by=resolved_by,
+                     resolved_head=resolved_head)
     else:
-        if reviewer_model is not None:
+        if any(value is not None for value in (reviewer_model, label, evidence, recorded_by, outcome,
+                                               resolved_by, resolved_head)):
             raise ValueError("finding outcome field has the wrong shape")
         entry["contested_by"] = contested_by
     if not _outcome_ok(entry, require_run_binding=True):
@@ -1414,6 +1617,9 @@ def read_finding_outcomes(batch_state_dir: Path) -> tuple[
                     labels[finding_key] = (model_id(reviewer), entry["label"], moment)
                 elif held[1] != entry["label"]:
                     counts["conflicting_labels"] += 1
+        elif entry["kind"] == "resolution":
+            counts["resolutions"] += 1
+            continue
         else:
             if "head" not in entry:
                 counts["unbound_contests"] += 1
@@ -1426,6 +1632,31 @@ def read_finding_outcomes(batch_state_dir: Path) -> tuple[
             if previous is None or moment < previous:
                 contests[finding_key] = moment
     return labels, contests, counts
+
+
+def read_finding_resolutions(batch_state_dir: Path) -> tuple[dict[OutcomeFindingKey, dict[str, Any]], Counter[str]]:
+    """The first later-approval diff resolution (``kind == 'resolution'``) of each run-bound blocking finding, and
+    read counts. A missing ledger gives none. FleetRepoError when the fleet registry cannot be read."""
+    counts: Counter[str] = Counter()
+    resolutions: dict[OutcomeFindingKey, dict[str, Any]] = {}
+    for entry in _outcome_lines(batch_state_dir / ROWS_DIR / OUTCOMES_FILE, counts):
+        if entry["kind"] != "resolution":
+            continue
+        repo_id = repository_identity(entry["repository"])
+        finding_key: OutcomeFindingKey = (
+            entry["task_id"], repo_id, entry["pr"], entry["finding_id"],
+            entry["head"], cast(datetime, timestamp(entry["started_at"])),
+        )
+        if finding_key not in resolutions:
+            resolutions[finding_key] = {
+                "reviewer_model": model_id(entry["reviewer_model"]),
+                "outcome": entry["outcome"],
+                "resolved_by": entry["resolved_by"],
+                "resolved_head": entry["resolved_head"],
+                "recorded_at": cast(datetime, timestamp(entry["recorded_at"])),
+            }
+    counts["resolutions"] = len(resolutions)
+    return resolutions, counts
 
 
 def refresh_readings() -> None:

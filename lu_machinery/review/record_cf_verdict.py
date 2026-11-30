@@ -117,6 +117,7 @@ from lu_machinery.review.app_bot_authorship import VERIFIED_APP_BOT, listing_app
 from lu_machinery.review.language_lane import is_ukrainian_review
 from lu_machinery.review.model_catalog import (
     REVIEW_ACTIVITY,
+    VARIANT_SUFFIX,
     activity_role_refusal,
     load_model_catalog,
     resolve_catalog_model_id,
@@ -289,6 +290,7 @@ def _review_verdict_and_count(reply: str) -> tuple[str, int | Literal["unknown"]
 _SECURITY_VERDICT = re.compile(r"(?i)\*{0,2}security(?:[_\- ]+)verdict\*{0,2}\s*[:\u2014\u2013\-=]?\s*")
 _SECURITY_PASS = re.compile(r"(?i)\*{0,2}PASS\*{0,2}\.?\s*(?:\n|$)")
 _RESIDUAL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
+_EFFORT_TOKEN = re.compile(rf"(?:unknown|{VARIANT_SUFFIX.pattern})\Z")
 TRUNCATION_FLAG = "[Review reply truncated to fit GitHub's comment limit.]"
 REPAIR_WITHHELD = "Repair round: P3 mapping withheld"
 
@@ -2028,6 +2030,7 @@ def _withheld_comment(fields: Mapping[str, Any], finding_count: int | Literal["u
         residuals=fields["residuals"],
         scope_commits=fields["scope_commits"],
         second_review=fields["second_review"],
+        effort=fields.get("effort"),
     )
 
 
@@ -2055,6 +2058,7 @@ def build_comment(
     repair_withheld: bool = False,
     scope_commits: Iterable[str] | None = None,
     second_review: bool = False,
+    effort: str | None = None,
 ) -> str:
     if not SHA.fullmatch(sha):
         raise RecordError("reviewed SHA must be a full 40-hex commit SHA")
@@ -2108,10 +2112,16 @@ def build_comment(
             raise RecordError("a second review is a whole-head cross-family code/infra record")
         second_field = f" second_review={SECOND_REVIEW_TOKEN}"
         second_line = f"{SECOND_REVIEW_LINE}\n"
+    effort_field = effort_line = ""
+    if effort is not None:
+        if not isinstance(effort, str) or _EFFORT_TOKEN.fullmatch(effort) is None:
+            raise RecordError("invalid reviewer effort")
+        effort_field = f" effort={effort}"
+        effort_line = f"Reviewer effort: {effort}\n"
     marker = (
         f"<!-- cf-verdict v1 sha={sha} task={task_id} started={started} verdict={verdict} "
         f"model={model} family={family}{mode_field}{history_field}{authorship_field}{profile_field}{sources_field}"
-        f"{coverage_field}{pair_field}{second_field} -->"
+        f"{coverage_field}{pair_field}{second_field}{effort_field} -->"
     )
     prefix = (
         ("### Adversarial red-team review\n" if review_mode == "red_team" else "### Cross-family review\n")
@@ -2128,7 +2138,8 @@ def build_comment(
         f"Reviewer family: {family}\n"
         f"VERDICT: {verdict}\n"
         f"Reviewer model: {model}\n"
-        f"Review score: {score_text}\n"
+        + effort_line
+        + f"Review score: {score_text}\n"
         + (f"Authored by: {', '.join(authors)}\n" if authors else "")
         + f"Task id: {task_id}\n"
         + coverage_lines
@@ -3208,8 +3219,11 @@ def reviewer_identity(task: Mapping[str, Any], *, historical_second_review: bool
     """
     if any(task.get(key) for key in ("trial_label", "trial_role", "trial_qualified_task")):
         raise RecordError("MODEL_ROLE_TRIAL_REFUSED: a trial never supplies review of record")
-    cursor = task.get("agent") == "cursor"
-    native_grok = task.get("agent") in {"grok", "grok-build"}
+    agent = task.get("agent")
+    if agent is not None and not isinstance(agent, str):
+        raise RecordError("reviewer agent malformed")
+    cursor = agent == "cursor"
+    native_grok = agent in {"grok", "grok-build"}
     reported = task.get("resolved_model") if cursor or native_grok else task.get("model")
     if cursor and task.get("resolved_model_known") is not True:
         raise RecordError("Cursor reviewer model unknown")
@@ -3260,6 +3274,14 @@ class _TaskVerdict:
     ukrainian: bool
     sources_count: int | None
     started: str
+    effort: str
+
+
+def _task_effort(task: Mapping[str, Any]) -> str:
+    """Canonical reviewer effort for ``task``, or ``unknown`` when unreported or unattested."""
+    from lu_machinery.api import model_stats_rows
+
+    return model_stats_rows.comparison_effort(model_stats_rows.effective_effort(task))
 
 
 def _task_verdict(task: dict[str, Any], reply: str) -> _TaskVerdict:
@@ -3294,6 +3316,7 @@ def _task_verdict(task: dict[str, Any], reply: str) -> _TaskVerdict:
         is_ukrainian_review(task),
         sources_count,
         started,
+        _task_effort(task),
     )
 
 
@@ -3383,6 +3406,7 @@ def publication_of(
         entry = model_stats_rows.publication(
             task_id=marker["task"], repository=repository, pr=number, head=marker["sha"], verdict=verdict,
             published_at=comment.get("created_at"), fleet_repo_selector=fleet_repo_selector,
+            effort=marker.get("effort"),
         )
     except ValueError:
         return None, "malformed field"
@@ -3393,6 +3417,34 @@ def _recovery_command(repository: str, number: int) -> str:
     return f"{RECORDER_COMMAND} import-publications --repository {repository} --pr {number}"
 
 
+def verdict_receipt_of(
+    repository: str, number: int, comment: Mapping[str, Any], *, fleet_repo_selector: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """A local readback receipt for a posted verdict excluded from ``publications.jsonl`` (second review / voided)."""
+    from lu_machinery.api import model_stats_rows
+
+    body = comment.get("body")
+    marker = parse_marker(body) if isinstance(body, str) else None
+    if marker is None:
+        return None
+    verdict = integration_sweep.VERDICT_ALIASES.get(marker["verdict"], marker["verdict"])
+    try:
+        return model_stats_rows.verdict_receipt(
+            task_id=marker["task"],
+            repository=repository,
+            pr=number,
+            head=marker["sha"],
+            verdict=verdict,
+            published_at=comment.get("created_at"),
+            second_review=is_second_review(marker),
+            void=marker.get("void"),
+            fleet_repo_selector=fleet_repo_selector,
+            effort=marker.get("effort"),
+        )
+    except ValueError:
+        return None
+
+
 def _store_publication(
     task_root: Path, *, repository: str, number: int, comment: Mapping[str, Any],
     fleet_repo_selector: Mapping[str, Any] | None = None,
@@ -3400,13 +3452,23 @@ def _store_publication(
     """Store the local marker of a verdict that is now on the PR (#902); the model statistics count only these.
 
     The marker goes to the publication ledger beside the task store (``model_stats_rows.record_publications``). A
-    failure never undoes the publication: the result names it and the one-PR import that stores it later.
+    failure never undoes the publication: the result names it and the one-PR import that stores it later. Binding
+    second reviews and voided chunks stay out of ``publications.jsonl`` and store a separate local readback receipt
+    in ``verdict-receipts.jsonl`` so ``show-verdict`` can still read their recorded effort.
     """
     from lu_machinery.api import model_stats_rows
 
     try:
         entry, reason = publication_of(repository, number, comment, fleet_repo_selector=fleet_repo_selector)
         if entry is None:
+            if reason in ("not a reviewer of record", "voided chunk"):
+                receipt = verdict_receipt_of(
+                    repository, number, comment, fleet_repo_selector=fleet_repo_selector,
+                )
+                if receipt is not None:
+                    model_stats_rows.record_verdict_receipts(
+                        task_root.parent, [receipt], wait_s=model_stats_rows.SETTLEMENT_LOCK_WAIT_S,
+                    )
             return f"not stored: {reason}"
         model_stats_rows.record_publications(task_root.parent, [entry], wait_s=model_stats_rows.SETTLEMENT_LOCK_WAIT_S)
     except Exception as exc:  # the verdict is already published; name the failure, never raise past it
@@ -3512,7 +3574,7 @@ def record_finding_outcome(
     holds on PR ``pr_number``. One label per finding: the same label again is a no-op, another one is refused."""
     from lu_machinery.api import model_stats_rows
     from lu_machinery.common.task_store_paths import tasks_dir
-    from lu_machinery.review.findings import EVIDENCED_OUTCOME_LABELS, FINDING_OUTCOME_LABELS
+    from lu_machinery.review.findings import EVIDENCED_OUTCOME_LABELS, FINDING_OUTCOME_LABELS, outcome_disposition
 
     task_root = task_root or tasks_dir()
     if label not in FINDING_OUTCOME_LABELS:
@@ -3579,6 +3641,7 @@ def record_finding_outcome(
     except (FleetRepoError, TimeoutError, OSError) as exc:
         raise RecordError(f"finding-outcome ledger unavailable: {type(exc).__name__}") from None
     return {"task": task_id, "pr": pr_number, "finding": finding_id, "label": label,
+            "disposition": outcome_disposition(label),
             "reviewer_model": reviewer_model, "status": "recorded" if added else "already recorded"}
 
 
@@ -3672,6 +3735,358 @@ def _store_contests(task_root: Path, task_id: str, reply: str, *,
         return f"failed: {type(exc).__name__}"
     return (f"stored against {target['task_id']}: {', '.join(matched)}"
             + (f"; unmatched: {', '.join(unmatched)}" if unmatched else ""))
+
+
+def _diff_changed_paths(review_root: Path, blocked_head: str, approved_head: str) -> frozenset[str] | None:
+    """Repository-relative paths modified between ``blocked_head`` and ``approved_head`` in ``review_root``.
+
+    Reads only local objects through ``isolated_object_store`` (never fetches); returns None fail-closed when either
+    commit or the object store is unavailable.
+    """
+    if not (SHA.fullmatch(blocked_head) and SHA.fullmatch(approved_head)):
+        return None
+    try:
+        with isolated_object_store(review_root) as env:
+            for commit in (blocked_head, approved_head):
+                probe = subprocess.run(
+                    ["git", "cat-file", "-e", f"{commit}^{{commit}}"],
+                    env=env, capture_output=True, text=True, check=False, timeout=30,
+                )
+                if probe.returncode != 0:
+                    return None
+            diff = subprocess.run(
+                ["git", "diff-tree", "--no-commit-id", "--no-renames", "--name-only", "-r", "-z",
+                 blocked_head, approved_head],
+                env=env, capture_output=True, check=False, timeout=30,
+            )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if diff.returncode != 0:
+        return None
+    parts = diff.stdout.split(b"\0")
+    if parts and parts[-1] == b"":
+        parts.pop()
+    return frozenset(part.decode("utf-8", "surrogateescape") for part in parts if part)
+
+
+def _blocking_findings(reply: str) -> tuple[tuple[str, str, str], ...] | None:
+    """``(finding_id, priority, path)`` for every blocking finding (P0-P2 or security at any priority) of a structured
+    reply, else None."""
+    structured = _structured_reply(reply)
+    if structured is None:
+        return None
+    return tuple(
+        (finding.finding_id, finding.priority, finding.path)
+        for finding in structured[1].findings
+        if finding.priority in LABELLED_PRIORITIES or finding.category == "security"
+    )
+
+
+def _store_resolutions(
+    task_root: Path, task_id: str, *, review_root: Path, head: str, started: str,
+    publications: Sequence[tuple[Mapping[str, Any], str]],
+) -> str | None:
+    """Record diff-based ``confirmed`` / ``refuted`` finding resolutions for earlier blocking rounds on this PR.
+
+    Runs only when ``task_id`` records an ``APPROVED`` verdict on a new head ``head``. Each earlier trusted
+    ``CHANGES_REQUESTED`` review of another task at an earlier head ``prev_head != head`` whose task record matches
+    its marker has its blocking findings (P0-P2 and security findings at any priority) compared against
+    ``git diff-tree prev_head head``: a finding whose cited file changed resolves ``confirmed``; one whose file
+    stayed unchanged resolves ``refuted``. Never overwrites or conflicts with explicit author labels
+    (``kind == 'label'``), reports only what the durable ledger actually retained (distinguishing newly stored from
+    already recorded resolutions), and never raises past the published verdict.
+    """
+    from lu_machinery.api import model_stats_rows
+
+    try:
+        own = next((index for index, (entry, run) in enumerate(publications)
+                    if entry["task_id"] == task_id and entry["head"] == head and run == started), None)
+        if own is None:
+            return None
+        earlier = [
+            (entry, run) for entry, run in publications[:own]
+            if entry["head"] != head and entry["verdict"] == "CHANGES_REQUESTED" and entry["task_id"] != task_id
+        ]
+        if not earlier:
+            return None
+        before, _ = model_stats_rows.read_finding_resolutions(task_root.parent)
+        entries: list[dict[str, Any]] = []
+        # Track each target's evaluated finding keys in order so the receipt reports what the ledger retained.
+        evaluated: list[tuple[str, list[tuple[str, tuple[str, int | str, int, str, str, datetime]]]]] = []
+        skipped: list[str] = []
+        seen_targets: set[tuple[str, str, str]] = set()
+        diff_cache: dict[str, frozenset[str] | None] = {}
+        moment = datetime.now(UTC).isoformat()
+        for target, target_started in earlier:
+            target_key = (target["task_id"], target["head"], target_started)
+            if target_key in seen_targets:
+                continue
+            seen_targets.add(target_key)
+            try:
+                record, target_reply = _task(target["task_id"], task_root)
+            except RecordError:
+                skipped.append(f"{target['task_id']} (record unavailable)")
+                continue
+            if record.get("worktree_base_sha") != target["head"] or _normalized_started(record) != target_started:
+                skipped.append(f"{target['task_id']} (run mismatch)")
+                continue
+            findings = _blocking_findings(target_reply)
+            if not findings:
+                continue
+            try:
+                attested_model, _ = reviewer_identity(record)
+            except RecordError:
+                skipped.append(f"{target['task_id']} (reviewer unattested)")
+                continue
+            reviewer_model = model_stats_rows.model_id(attested_model)
+            if reviewer_model == "unknown":
+                skipped.append(f"{target['task_id']} (reviewer unknown)")
+                continue
+            target_started_at = model_stats_rows.timestamp(target_started)
+            if target_started_at is None:
+                skipped.append(f"{target['task_id']} (invalid start timestamp)")
+                continue
+            repo_id = repository_identity(target["repository"])
+            if target["head"] not in diff_cache:
+                diff_cache[target["head"]] = _diff_changed_paths(review_root, target["head"], head)
+            changed = diff_cache[target["head"]]
+            if changed is None:
+                skipped.append(f"{target['task_id']} (diff unavailable)")
+                continue
+            target_keys: list[tuple[str, tuple[str, int | str, int, str, str, datetime]]] = []
+            for finding_id, _priority, finding_path in findings:
+                finding_key = (target["task_id"], repo_id, target["pr"], finding_id, target["head"], target_started_at)
+                target_keys.append((finding_id, finding_key))
+                if finding_key in before:
+                    continue
+                outcome = "confirmed" if finding_path in changed else "refuted"
+                entries.append(model_stats_rows.finding_outcome(
+                    kind="resolution",
+                    task_id=target["task_id"],
+                    repository=target["repository"],
+                    pr=target["pr"],
+                    finding_id=finding_id,
+                    head=target["head"],
+                    started_at=target_started,
+                    reviewer_model=reviewer_model,
+                    outcome=outcome,
+                    resolved_by=task_id,
+                    resolved_head=head,
+                    recorded_at=moment,
+                ))
+            evaluated.append((target["task_id"], target_keys))
+        if entries:
+            model_stats_rows.record_finding_outcomes(
+                task_root.parent, entries, wait_s=model_stats_rows.SETTLEMENT_LOCK_WAIT_S,
+            )
+        after = model_stats_rows.read_finding_resolutions(task_root.parent)[0] if evaluated else {}
+        stored_parts: list[str] = []
+        existing_parts: list[str] = []
+        for target_task_id, target_keys in evaluated:
+            stored_desc: list[str] = []
+            existing_desc: list[str] = []
+            for finding_id, finding_key in target_keys:
+                retained = after.get(finding_key)
+                if retained is None:
+                    continue
+                if (
+                    finding_key not in before
+                    and retained["resolved_by"] == task_id
+                    and retained["resolved_head"] == head
+                ):
+                    stored_desc.append(f"{finding_id}={retained['outcome']}")
+                else:
+                    existing_desc.append(f"{finding_id}={retained['outcome']}")
+            if stored_desc:
+                stored_parts.append(f"{target_task_id}: {', '.join(stored_desc)}")
+            if existing_desc:
+                existing_parts.append(f"{target_task_id}: {', '.join(existing_desc)}")
+    except Exception as exc:  # the verdict is already published; name the failure, never raise past it
+        return f"failed: {type(exc).__name__}"
+    if not stored_parts and not existing_parts and not skipped:
+        return None
+    parts = []
+    if stored_parts:
+        parts.append("stored against " + "; ".join(stored_parts))
+    if existing_parts:
+        parts.append("already recorded against " + "; ".join(existing_parts))
+    if skipped:
+        parts.append("skipped: " + "; ".join(skipped))
+    return "; ".join(parts)
+
+
+def _validate_readback_task_fields(task: Mapping[str, Any]) -> None:
+    """Reject malformed reviewer/effort field types in a task record before readback resolves identity or effort."""
+    for field in ("agent", "model", "resolved_model", "effort", "resolved_model_source"):
+        value = task.get(field)
+        if value is not None and not isinstance(value, str):
+            raise RecordError(f"review task field {field!r} is malformed")
+    options = task.get("options")
+    if options is not None:
+        if not isinstance(options, Mapping):
+            raise RecordError("review task field 'options' is malformed")
+        opt_effort = options.get("effort")
+        if opt_effort is not None and not isinstance(opt_effort, str):
+            raise RecordError("review task field 'options.effort' is malformed")
+
+
+def read_verdict(
+    task_id: str, *, pr_number: int | None = None, task_root: Path | None = None,
+) -> dict[str, Any]:
+    """Read back a recorded verdict's reviewer effort and per-finding outcomes from local ledgers.
+
+    Works on new verdicts (whose marker/publication or second-review receipt carries ``effort`` and whose blocking
+    findings have explicit labels or later-approval resolutions) and legacy verdicts (whose publication omits
+    ``effort``, falling back to the task record's ``effective_effort``, or whose reply has no structured findings).
+    Read-only; makes no GitHub calls.
+    """
+    from lu_machinery.api import model_stats_rows
+    from lu_machinery.common.task_store_paths import tasks_dir
+    from lu_machinery.review.findings import outcome_disposition
+
+    task_root = task_root or tasks_dir()
+    with task_archive_lock(task_root):
+        task, reply = _task_in_archive_lock(task_id, task_root)
+    _validate_readback_task_fields(task)
+    repository, reviewed = task.get("repository"), task.get("worktree_base_sha")
+    if not isinstance(repository, str) or not isinstance(reviewed, str) or not SHA.fullmatch(reviewed):
+        raise RecordError(f"review {task_id} names no repository and reviewed head")
+    if task.get("pinned_head") is not None and task["pinned_head"] != reviewed:
+        raise RecordError("reviewed SHA conflicts with pinned head")
+    started = _normalized_started(task)
+    started_at = model_stats_rows.timestamp(started) if started is not None else None
+    if started is None or started_at is None:
+        raise RecordError(f"review {task_id} has no valid start timestamp")
+    started_floor = started_at.replace(microsecond=0)
+    try:
+        pub_entries = model_stats_rows.read_publications(task_root.parent)[0].get(task_id, [])
+        receipt_entries = model_stats_rows.read_verdict_receipts(task_root.parent)[0].get(task_id, [])
+        candidates: list[dict[str, Any]] = []
+        seen_candidates: set[tuple[int | str, int, str, str]] = set()
+        for entry in (*pub_entries, *receipt_entries):
+            if (
+                entry["head"] == reviewed
+                and same_repository(entry["repository"], repository)
+                and (pr_number is None or entry["pr"] == pr_number)
+                and (pub_at := model_stats_rows.timestamp(entry["published_at"])) is not None
+                and pub_at >= started_floor
+            ):
+                dedupe = (repository_identity(entry["repository"]), entry["pr"], entry["head"], entry["verdict"])
+                if dedupe not in seen_candidates:
+                    seen_candidates.add(dedupe)
+                    candidates.append(entry)
+    except FleetRepoError as exc:
+        raise RecordError(f"fleet repository registry unavailable: {exc}") from None
+    if not candidates:
+        pr_clause = f" on PR {pr_number}" if pr_number is not None else ""
+        raise RecordError(
+            f"no published verdict of review {task_id}{pr_clause} of {repository} at its reviewed head "
+            "in the publication ledger"
+        )
+    prs_matched = sorted({entry["pr"] for entry in candidates})
+    if len(prs_matched) > 1 and pr_number is None:
+        raise RecordError(
+            f"review {task_id} has published verdicts on multiple PRs ({', '.join(str(p) for p in prs_matched)}); "
+            "pass --pr N"
+        )
+    pub = candidates[0]
+    if "effort" in pub:
+        effort = str(pub["effort"])
+        effort_source = "verdict_marker"
+    else:
+        effort = _task_effort(task)
+        effort_source = "task_record"
+    try:
+        model, family = reviewer_identity(task, historical_second_review=bool(pub.get("second_review")))
+    except RecordError:
+        model = model_stats_rows.concrete_model(task)
+        family = resolve_family(model)
+    try:
+        labels, contests, _ = model_stats_rows.read_finding_outcomes(task_root.parent)
+        resolutions, _ = model_stats_rows.read_finding_resolutions(task_root.parent)
+        repo_id = repository_identity(pub["repository"])
+    except FleetRepoError as exc:
+        raise RecordError(f"fleet repository registry unavailable: {exc}") from None
+    blocking = _blocking_findings(reply)
+    findings_out: list[dict[str, Any]] = []
+    if blocking is not None:
+        for finding_id, priority, _path in blocking:
+            key = (task_id, repo_id, pub["pr"], finding_id, reviewed, started_at)
+            if key in labels:
+                _, raw_label, recorded_at = labels[key]
+                contested = key in contests
+                findings_out.append({
+                    "finding_id": finding_id,
+                    "priority": priority,
+                    "outcome": outcome_disposition(raw_label, contested=contested),
+                    "source": "contested_label" if contested else "author_label",
+                    "label": raw_label,
+                    "contested": contested,
+                    "recorded_at": recorded_at.isoformat(),
+                })
+            elif key in resolutions:
+                res = resolutions[key]
+                findings_out.append({
+                    "finding_id": finding_id,
+                    "priority": priority,
+                    "outcome": res["outcome"],
+                    "source": "later_approval_diff",
+                    "label": None,
+                    "contested": False,
+                    "resolved_by": res["resolved_by"],
+                    "resolved_head": res["resolved_head"],
+                    "recorded_at": res["recorded_at"].isoformat(),
+                })
+            else:
+                findings_out.append({
+                    "finding_id": finding_id,
+                    "priority": priority,
+                    "outcome": "pending",
+                    "source": "none",
+                    "label": None,
+                    "contested": False,
+                })
+    result: dict[str, Any] = {
+        "task": task_id,
+        "repository": pub["repository"],
+        "pr": pub["pr"],
+        "head": reviewed,
+        "started": started,
+        "verdict": pub["verdict"],
+        "model": model,
+        "family": family,
+        "effort": effort,
+        "effort_source": effort_source,
+        "published_at": pub["published_at"],
+        "second_review": bool(pub.get("second_review", False)),
+        "findings_structured": blocking is not None,
+        "findings": findings_out,
+    }
+    if "void" in pub:
+        result["void"] = pub["void"]
+    return result
+
+
+def show_verdict_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog=f"{RECORDER_COMMAND} show-verdict",
+        description="Read back a recorded review verdict's reviewer effort and per-finding outcomes from local ledgers.\n"
+        "Read-only; works on both new and legacy verdicts without calling GitHub.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"Examples:\n  {RECORDER_COMMAND} show-verdict --task-id review-unit --pr 42\n"
+        "Outputs: JSON object on stdout with verdict metadata, effort, effort_source, and per-finding outcomes.\n"
+        "Exit codes: 0: read succeeded; 1: refused; 2: primary bootstrap refused.",
+    )
+    parser.add_argument("--task-id", required=True, help="Recorded review task id")
+    parser.add_argument("--pr", type=int, help="Optional PR number when the task appears on more than one PR")
+    args = parser.parse_args(argv)
+    try:
+        result = read_verdict(args.task_id, pr_number=args.pr)
+    except RecordError as exc:
+        print(f"verdict lookup refused: {exc}")
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0
 
 
 def finding_outcome_main(argv: list[str]) -> int:
@@ -4071,6 +4486,7 @@ def record(
         residuals=residuals,
         scope_commits=tuple(commit.sha for commit in scope.commits) if mixed_pair else None,
         second_review=second_review,
+        effort=review.effort,
     )
     comment = build_comment(**comment_fields)
     destination = normalize_repository(github.active)
@@ -4139,6 +4555,7 @@ def record(
                         marker["started"] != started
                         or marker["model"] != model
                         or marker["family"] != family
+                        or (marker.get("effort") is not None and marker.get("effort") != review.effort)
                         or marker.get("review_mode", "cross_family") != review_mode
                         or is_second_review(marker) != second_review
                         or marker.get("unknown_history", []) != list(facts.unknown_history)
@@ -4243,15 +4660,24 @@ def record(
             fleet_repo_selector=github.selector,
         )
         _emit_review_round(task, task_root, number=number, sha=sha, verdict=verdict, comments=comments, login=login)
-        # The PR's own verdict comments name the round a contest binds, whatever the local ledger holds.
-        contests = _store_contests(task_root, task_id, reply, head=sha, started=started,
-                                   publications=_pr_verdict_entries(comments, login, repository=github.stored,
-                                                                    number=number, selector=github.selector)[0])
+        # The PR's own verdict comments name the round a contest or resolution binds, whatever the local ledger holds.
+        verdict_entries = _pr_verdict_entries(
+            comments, login, repository=github.stored, number=number, selector=github.selector,
+        )[0]
+        contests = _store_contests(task_root, task_id, reply, head=sha, started=started, publications=verdict_entries)
+        resolutions = (
+            _store_resolutions(
+                task_root, task_id, review_root=review_root, head=sha, started=started, publications=verdict_entries,
+            )
+            if verdict == "APPROVED"
+            else None
+        )
     result = {
         "pr": number,
         "head": sha,
         "task": task_id,
         "verdict": verdict,
+        "effort": review.effort,
         "score": comment_fields["score"],
         "review_mode": review_mode,
         "unknown_history": list(facts.unknown_history),
@@ -4263,6 +4689,8 @@ def record(
         result["residuals"] = list(residuals)
     if contests is not None:
         result["outcome_contests"] = contests
+    if resolutions is not None:
+        result["finding_resolutions"] = resolutions
     if github.selector is not None:
         result["fleet_repo_selector"] = github.selector
     if facts.app_bot_commits:
@@ -4520,10 +4948,11 @@ def republish_withheld(
     )
     reply = repository_relative_reply(reply, task=task, primary_root=review_root)
 
-    def rendered(second: bool, verdict: str, scoped: bool) -> tuple[str, list[str]]:
+    def rendered(second: bool, verdict: str, scoped: bool, recorded_effort: str | None) -> tuple[str, list[str]]:
         """Known forms of this recorded comment, and the full form to publish.
 
         ``scoped`` is the recorded marker's own form: a Low-tier record is unscoped even on a pair branch.
+        ``recorded_effort`` preserves the withheld marker's effort presence so legacy records still match.
         """
         mixed_pair = (
             scoped and review_mode == "cross_family" and not review.ukrainian and not second and facts.mixed_family
@@ -4556,6 +4985,7 @@ def republish_withheld(
             residuals=residuals,
             scope_commits=tuple(commit.sha for commit in scope.commits) if mixed_pair else None,
             second_review=second,
+            effort=recorded_effort,
         )
         comment = build_comment(**comment_fields)
         withheld = _withheld_comment(comment_fields, review.finding_count)
@@ -4598,7 +5028,11 @@ def republish_withheld(
             not second and not reviews_of_record(review.model)
         ):
             raise RecordError("a recorded verdict of this task does not match its record and sealed reply")
-        withheld, full_forms = rendered(second, verdict, scoped=bool(marker.get("review_pair")))
+        recorded_effort = marker.get("effort")
+        if recorded_effort is not None and recorded_effort != review.effort:
+            raise RecordError("a recorded verdict of this task does not match its record and sealed reply")
+        withheld, full_forms = rendered(second, verdict, scoped=bool(marker.get("review_pair")),
+                                        recorded_effort=recorded_effort)
         if any(item["body"] != withheld and item["body"] not in full_forms for item in own):
             raise RecordError("a recorded verdict of this task does not match its record and sealed reply")
         comment = full_forms[0]
@@ -4647,6 +5081,8 @@ def main(argv: list[str] | None = None) -> int:
         return import_publications_main(argv[1:])
     if argv[:1] == ["finding-outcome"]:
         return finding_outcome_main(argv[1:])
+    if argv[:1] == ["show-verdict"]:
+        return show_verdict_main(argv[1:])
     if argv[:1] == ["capability-failure"]:
         # The capability failure verb builds on this module, so it is imported only when chosen.
         from lu_machinery.review.capability_failure import main as capability_failure_main
@@ -4677,6 +5113,8 @@ def main(argv: list[str] | None = None) -> int:
         "    (classify a finished run that only lacked a capability; see capability-failure --help)\n"
         f"  {RECORDER_COMMAND} finding-outcome --task-id review-unit --pr 1 --finding F1 --label fixed\n"
         "    (label one blocking finding of a published review; see finding-outcome --help)\n"
+        f"  {RECORDER_COMMAND} show-verdict --task-id review-unit --pr 1\n"
+        "    (read back a recorded verdict's reviewer effort and per-finding outcomes; see show-verdict --help)\n"
         "Outputs: GitHub review comment and commit status; JSON publication receipt on stdout.\n"
         "Exit codes: 0: recorded; 1: refused or status publication failed; 2: primary bootstrap refused.\nRelated: #9297, #9951",
     )

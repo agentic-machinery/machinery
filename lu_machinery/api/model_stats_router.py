@@ -588,9 +588,12 @@ def _rows(raw_rows: Iterable[Mapping[str, Any]], landing: Landing,
                 sample = raw_sample if reason != "missing_result" and isinstance(raw_sample, str) else None
                 row_review = ("unparsed", None, reason, sample)
         counts = cast(dict[str, Any], raw.get("tokens")) if isinstance(raw.get("tokens"), Mapping) else {}
+        effort = comparison_effort(raw.get("effort"))
+        if effort == UNKNOWN_EFFORT and publication is not None:
+            effort = comparison_effort(publication.get("effort"))
         yield _Row(
             task_id=raw["task_id"], model=resolve(str(raw.get("model") or "unknown"), moment),
-            effort=comparison_effort(raw.get("effort")),
+            effort=effort,
             role=role, task_class=str(raw.get("class") or "unclassified"),
             status=row_status, moment=moment, started=timestamp(raw.get("started_at")),
             duration=None if row_status == NEVER_STARTED else _number(raw.get("duration_s")),

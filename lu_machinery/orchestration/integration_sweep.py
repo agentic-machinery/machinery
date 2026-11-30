@@ -63,6 +63,7 @@ from lu_machinery.github_check_rollup import group_collapsed_by_name
 from lu_machinery.publish.github import CF_VERDICT_MARKER_PREFIX, Request, request_run
 from lu_machinery.review.language_lane import is_ukrainian_review
 from lu_machinery.review.mixed_review_sets import MIXED_REVIEW_SETS
+from lu_machinery.review.model_catalog import VARIANT_SUFFIX
 from lu_machinery.review.ukrainian_seats import (
     UKRAINIAN_SEAT_ROUTES,
     attested_author_families,
@@ -92,6 +93,7 @@ VOID_REVIEWER_BOOKKEEPING = "reviewer-bookkeeping"
 CHUNK_VOIDS = frozenset({VOID_QUOTE_MISMATCH, VOID_REVIEWER_BOOKKEEPING})
 # A pair token names a MIXED_REVIEW_SETS member's sorted families; the recorder writes the same spelling.
 _REVIEW_PAIRS = "|".join(sorted(re.escape("_".join(sorted(pair))) for pair in MIXED_REVIEW_SETS))
+_EFFORT_PATTERN = rf"unknown|{VARIANT_SUFFIX.pattern}"
 # Applied with fullmatch to one trailer line: literal-keyed optional tokens, anchored at \Z, no nested quantifier.
 MARKER = re.compile(  # nosemgrep: python.lang.security.audit.regex_dos
     r"<!-- cf-verdict v1 sha=(?P<sha>[0-9a-f]{40}) task=(?P<task>[^\s]+) "
@@ -104,7 +106,8 @@ MARKER = re.compile(  # nosemgrep: python.lang.security.audit.regex_dos
     rf"(?: void=(?P<void>{VOID_QUOTE_MISMATCH}|{VOID_REVIEWER_BOOKKEEPING}))?"
     rf"(?: review_pair=(?P<review_pair>{_REVIEW_PAIRS})"
     r" scope_commits=(?P<scope_commits>[0-9a-f]{40}(?:,[0-9a-f]{40})*))?"
-    r"(?: second_review=(?P<second_review>carbon))? -->\Z"
+    r"(?: second_review=(?P<second_review>carbon))?"
+    rf"(?: effort=(?P<effort>{_EFFORT_PATTERN}))? -->\Z"
 )
 # The marker token, and its readable line, of a binding second review (operator 2026-11-11).
 # The token is a fixed wire value, whichever model is the second reviewer: renaming it
@@ -369,6 +372,7 @@ def parse_marker(body: str) -> dict[str, Any] | None:
     raw_void = item.pop("void")
     pair = item.pop("review_pair")
     second = item.pop("second_review")
+    effort = item.pop("effort")
     raw_scope = item.pop("scope_commits")
     scope = raw_scope.split(",") if raw_scope is not None else None
     # A pair token names the sorted author families of a MIXED_REVIEW_SETS member.
@@ -460,7 +464,11 @@ def parse_marker(body: str) -> dict[str, Any] | None:
         identity.append(f"Chunk void: {raw_void}")
     if second is not None:
         identity.append(SECOND_REVIEW_LINE)
+    if effort is not None:
+        identity.append(f"Reviewer effort: {effort}")
     if any(line not in readable for line in identity):
+        return None
+    if sum(line.casefold().startswith("reviewer effort:") for line in readable) != (1 if effort is not None else 0):
         return None
     # Every readable line is one the recorder writes for these trailer fields, so an
     # altered or added statement, such as a review profile in any spelling, refuses the
@@ -499,6 +507,8 @@ def parse_marker(body: str) -> dict[str, Any] | None:
         item["scope_commits"] = tuple(scope)
     if second is not None:
         item["second_review"] = second
+    if effort is not None:
+        item["effort"] = effort
     item["verdict"] = VERDICT_ALIASES.get(item["verdict"], item["verdict"])
     if raw_denominator is not None:
         item["denominator"] = denominator

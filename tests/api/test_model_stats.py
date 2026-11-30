@@ -4315,3 +4315,147 @@ def test_ruff_collector_reads_forward_every_attempt_and_reports_incomplete_inter
     assert full["ruff_quality"]["report_only"] is True and "ruff_quality" not in page
     # The existing figures are still served beside it (AC-13).
     assert {"models", "coverage", "weeks", "first_record"} <= set(full) and "models" in page
+
+
+def test_model_stats_route_returns_200_through_create_app_and_preserves_browser_guard(tmp_path):
+    """Defect class: /api/fleet/model-stats returns 403 to local or same-origin loopback callers
+    through the full create_app middleware stack, or loses 403 refusal on cross-site/unlisted-host
+    browser requests."""
+    from fastapi.testclient import TestClient
+
+    from lu_machinery.api import config as api_config
+    from lu_machinery.api.main import create_app
+    from lu_machinery.api.monitor_context import fixture_context
+    from lu_machinery.api.product_contribution import EMPTY
+
+    origin = f"http://{api_config.API_HOST}:{api_config.API_PORT}"
+    app = create_app(fixture_context(tmp_path), product=EMPTY)
+    with TestClient(app, client=("127.0.0.1", 50000), base_url=origin, raise_server_exceptions=False) as client:
+        for path in (
+            "/api/fleet/model-stats",
+            "/api/fleet/model-stats?window=30d&view=page",
+            "/api/fleet/model-stats?window=30d&view=samples",
+            "/api/fleet/model-stats?window=7d&view=tokens",
+            "/api/fleet/model-stats/planning",
+        ):
+            assert client.get(path).status_code == 200, path
+        for same_origin_headers in (
+            {"Sec-Fetch-Site": "same-origin"},
+            {"Origin": origin, "Sec-Fetch-Site": "same-origin"},
+        ):
+            resp = client.get("/api/fleet/model-stats?window=30d&view=page", headers=same_origin_headers)
+            assert resp.status_code == 200, same_origin_headers
+        for blocked_headers, reason in (
+            ({"Sec-Fetch-Site": "cross-site"}, "cross_site_request"),
+            ({"Origin": "https://other.example"}, "invalid_origin"),
+            ({"Host": "unlisted.example:8765", "Sec-Fetch-Site": "same-origin"}, "invalid_host"),
+        ):
+            denied = client.get("/api/fleet/model-stats?window=30d&view=page", headers=blocked_headers)
+            assert denied.status_code == 403 and denied.json()["reason"] == reason
+
+
+def test_first_pass_report_groups_by_task_family_and_risk_tier(tmp_path):
+    """Defect class: first-pass approval report miscomputes rates by task family and risk tier,
+    silently drops unknown-effort/unjoined verdicts from coverage, or crashes on malformed ledger lines."""
+    from lu_machinery.review import first_pass_report as report_mod
+
+    batch_state, _ = _state(tmp_path)
+    now = datetime(2026, 11, 30, 0, 0, tzinfo=UTC)
+    t1 = (now - timedelta(days=5)).isoformat()
+    t2 = (now - timedelta(days=4)).isoformat()
+    t3 = (now - timedelta(days=3)).isoformat()
+    t_old = (now - timedelta(days=45)).isoformat()
+    t_31d = (now - timedelta(days=31)).isoformat()
+    t_29d = (now - timedelta(days=29)).isoformat()
+    t_future = (now + timedelta(days=1)).isoformat()
+
+    def review_row(task_id: str, pr: int, head: str, cls: str, finished: str, *, effort: str = "high",
+                   model: str = "gpt-6.2-sol", verdict: str = "correct") -> dict[str, object]:
+        return {
+            "schema": rows.ROW_SCHEMA, "task_id": task_id, "harness": "codex", "model": model,
+            "effort": effort, "role": "review", "class": cls, "status": "done",
+            "never_started_reason": None, "no_deliverable_cause": None,
+            "started_at": finished, "finished_at": finished, "duration_s": 60.0,
+            "tokens": {"fresh_input": 10, "cached_input": 0, "output": 5}, "usage_known": True,
+            "implementation": False, "allowance": None,
+            "review": {"verdict": verdict, "priorities": {}}, "repo": "machinery",
+            "visibility": "public", "repository": "agentic-machinery/machinery", "data_class": None,
+            "pr": pr, "pinned_head": head, "author_model": "claude-opus-5-5", "landing": None,
+            "run_nonce": "a" * 32, "resolved_model_known": True, "resolved_model": model,
+            "credited_commits": None, "source_mtime_ns": 1,
+        }
+
+    head_a, head_b, head_c, head_d = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+    for row in (
+        review_row("r-pr1-1", 1, head_a, "infra/critical", t1, verdict="correct"),
+        review_row("r-pr2-1", 2, head_a, "infra/critical", t1, verdict="incorrect"),
+        review_row("r-pr2-2", 2, head_b, "infra/critical", t2, verdict="correct"),
+        review_row("r-pr3-1", 3, head_c, "code/low", t3, effort="unset", model="claude-sonnet-5-5"),
+        review_row("r-old-1", 4, head_d, "code/medium", t_old, verdict="correct"),
+        # Delayed publication (F1): finished 31d ago, published 29d ago -> included by publication time.
+        review_row("r-delayed-1", 6, head_a, "code/high", t_31d, verdict="correct"),
+        # Post-snapshot publication (F1): finished inside window, published after `now` -> excluded.
+        review_row("r-future-1", 7, head_a, "code/high", t3, verdict="correct"),
+        # PR #8 (F2): round-1 rejection has no task row, round-2 approval has a task row -> stays 0/1 first-pass.
+        review_row("r-pr8-2", 8, head_b, "infra/high", t2, verdict="correct"),
+        # PR #9 (F2): reused task_id supersedes round-1 row -> round-1 rejection still prevents 1/1 first-pass.
+        review_row("r-reused", 9, head_a, "infra/high", t1, verdict="incorrect"),
+        review_row("r-reused", 9, head_b, "infra/high", t2, verdict="correct"),
+    ):
+        rows.append_row(batch_state, row)
+
+    rows.record_publications(batch_state, [
+        rows.publication(task_id="r-pr1-1", repository="agentic-machinery/machinery", pr=1, head=head_a,
+                         verdict="APPROVED", published_at=t1, effort="high"),
+        rows.publication(task_id="r-pr2-1", repository="agentic-machinery/machinery", pr=2, head=head_a,
+                         verdict="CHANGES_REQUESTED", published_at=t1, effort="high"),
+        rows.publication(task_id="r-pr2-2", repository="agentic-machinery/machinery", pr=2, head=head_b,
+                         verdict="APPROVED", published_at=t2, effort="high"),
+        rows.publication(task_id="r-pr3-1", repository="agentic-machinery/machinery", pr=3, head=head_c,
+                         verdict="APPROVED", published_at=t3),
+        rows.publication(task_id="r-old-1", repository="agentic-machinery/machinery", pr=4, head=head_d,
+                         verdict="APPROVED", published_at=t_old, effort="high"),
+        rows.publication(task_id="r-unjoined", repository="agentic-machinery/machinery", pr=5, head=head_c,
+                         verdict="APPROVED", published_at=t3, effort="high"),
+        rows.publication(task_id="r-delayed-1", repository="agentic-machinery/machinery", pr=6, head=head_a,
+                         verdict="APPROVED", published_at=t_29d, effort="high"),
+        rows.publication(task_id="r-future-1", repository="agentic-machinery/machinery", pr=7, head=head_a,
+                         verdict="APPROVED", published_at=t_future, effort="high"),
+        rows.publication(task_id="r-pr8-missing", repository="agentic-machinery/machinery", pr=8, head=head_a,
+                         verdict="CHANGES_REQUESTED", published_at=t1, effort="high"),
+        rows.publication(task_id="r-pr8-2", repository="agentic-machinery/machinery", pr=8, head=head_b,
+                         verdict="APPROVED", published_at=t2, effort="high"),
+        rows.publication(task_id="r-reused", repository="agentic-machinery/machinery", pr=9, head=head_a,
+                         verdict="CHANGES_REQUESTED", published_at=t1, effort="high"),
+        rows.publication(task_id="r-reused", repository="agentic-machinery/machinery", pr=9, head=head_b,
+                         verdict="APPROVED", published_at=t2, effort="high"),
+    ])
+    # Plant a resolution for PR #2 and a malformed line in publications.jsonl.
+    rows.record_finding_outcomes(batch_state, [rows.finding_outcome(
+        kind="resolution", task_id="r-pr2-1", repository="agentic-machinery/machinery", pr=2,
+        finding_id="F1", head=head_a, started_at=t1, reviewer_model="gpt-6.2-sol",
+        outcome="confirmed", resolved_by="r-pr2-2", resolved_head=head_b, recorded_at=t2,
+    )])
+    with (batch_state / rows.ROWS_DIR / rows.PUBLICATIONS_FILE).open("ab") as stream:
+        stream.write(b"{not valid json\n")
+
+    report = report_mod.build_first_pass_report(batch_state, days=30, now=now)
+    # Cohort in [since, until) by published_at: PR #1 (A), #2 (CR), #3 (A), #5 (A, unjoined),
+    # #6 (A, delayed), #8 (CR, missing r1 row), #9 (CR, superseded r1 row) => 4/7.
+    # PR #4 (45d old) and PR #7 (published after snapshot) are excluded.
+    assert report["overall"]["approved"] == 4 and report["overall"]["prs"] == 7
+    by_cell = {(c["task_family"], c["risk_tier"]): c for c in report["by_task_family_and_risk"]}
+    assert by_cell[("infra", "critical")]["approved"] == 1 and by_cell[("infra", "critical")]["prs"] == 2
+    assert by_cell[("code", "low")]["approved"] == 1 and by_cell[("code", "low")]["prs"] == 1
+    assert by_cell[("code", "high")]["approved"] == 1 and by_cell[("code", "high")]["prs"] == 1
+    assert by_cell[("unknown", "unknown")]["approved"] == 1 and by_cell[("unknown", "unknown")]["prs"] == 3
+    assert ("infra", "high") not in by_cell  # PR #8 and #9 were rejected on round 1, never first-pass approved
+    assert ("code", "medium") not in by_cell  # outside 30-day window
+    assert report["coverage"]["unknown_effort_prs"] == 1
+    assert report["coverage"]["unjoined_publications_in_window"] == 3
+    assert report["coverage"]["publications"]["malformed_lines"] == 1
+    assert report["finding_outcomes"]["blocking_verdicts"] == 3
+    assert report["finding_outcomes"]["verdicts_with_resolution_only"] == 1
+    assert report["finding_outcomes"]["findings_by_disposition"]["confirmed"] == 1
+    rendered = report_mod.format_first_pass_report(report, by_reviewer=True)
+    assert "infra" in rendered and "critical" in rendered and "4/7" in rendered

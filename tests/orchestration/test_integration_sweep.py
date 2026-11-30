@@ -244,3 +244,29 @@ def test_carbon_rejection_blocks_even_with_p3_only_findings(repository, tokened)
     assert sweep.lookup_verdict(
         [record(task="review-sol"), rejection], SHA, "fleet", second_review=True, repository=repository,
     ).state == "CHANGES_REQUESTED"
+
+
+def test_parse_marker_accepts_effort_and_rejects_mismatched_effort_header():
+    """Defect class: parse_marker rejects valid effort=<level> / Reviewer effort header, accepts a
+    mismatched or spoofed Reviewer effort header, or breaks legacy verdicts without effort."""
+    # Legacy comment without effort still parses cleanly.
+    legacy = record(task="review-legacy")
+    legacy_marker = sweep.parse_marker(legacy["body"])
+    assert legacy_marker is not None and "effort" not in legacy_marker
+
+    # New comments with valid effort levels parse and expose marker["effort"].
+    for level in ("high", "medium", "low", "xhigh", "thinking-high", "unknown"):
+        item = record(task=f"review-{level}", effort=level)
+        parsed = sweep.parse_marker(item["body"])
+        assert parsed is not None and parsed["effort"] == level
+        assert sweep.lookup_verdict([item], SHA, "fleet").state == "APPROVED"
+
+    # Mismatched header vs marker, missing header, duplicate header, or spoofed header on legacy comment are rejected.
+    with_effort = record(task="review-mismatch", effort="high")["body"]
+    assert sweep.parse_marker(with_effort.replace("Reviewer effort: high\n", "Reviewer effort: low\n")) is None
+    assert sweep.parse_marker(with_effort.replace("Reviewer effort: high\n", "")) is None
+    assert sweep.parse_marker(
+        with_effort.replace("Reviewer effort: high\n", "Reviewer effort: high\nReviewer effort: high\n")
+    ) is None
+    spoofed_legacy = legacy["body"].replace("Review score: absent\n", "Reviewer effort: high\nReview score: absent\n")
+    assert sweep.parse_marker(spoofed_legacy) is None
