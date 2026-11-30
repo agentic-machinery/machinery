@@ -9,6 +9,29 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.88"></a>
+## [0.1.88] - 2026-11-30
+
+### Added
+
+- Admit native Opus to Ukrainian review ([#1715](https://github.com/agentic-machinery/machinery/pull/1715))
+
+### Changed
+
+- Use one queue-status reader and settlement closeout in full-send ([#1706](https://github.com/agentic-machinery/machinery/pull/1706))
+- Hold CTO design rulings to the worker evidence bar ([#1729](https://github.com/agentic-machinery/machinery/pull/1729))
+
+### Fixed
+
+- Run product entry points against the committing worktree ([#1701](https://github.com/agentic-machinery/machinery/pull/1701))
+- Return fixed error body for invalid telemetry queries ([#1702](https://github.com/agentic-machinery/machinery/pull/1702))
+- Treat Unix-epoch reset sentinels as unset so AGY Opus 5.5 admits ([#1709](https://github.com/agentic-machinery/machinery/pull/1709))
+- Keep an unset weekly reset unknown instead of the five-hour window ([#1719](https://github.com/agentic-machinery/machinery/pull/1719))
+- Enforce stdout silence timeout across all adapters and record last_output_at ([#1724](https://github.com/agentic-machinery/machinery/pull/1724))
+- Propose kinds left over by the error digest cap oldest first ([#1721](https://github.com/agentic-machinery/machinery/pull/1721))
+- Classify protected-root worktrees as own worktrees for git apply ([#1725](https://github.com/agentic-machinery/machinery/pull/1725))
+- Refuse unlinked and duplicate PRs, parse bodies with CommonMark ([#1716](https://github.com/agentic-machinery/machinery/pull/1716))
+
 <a id="v0.1.87"></a>
 ## [0.1.87] - 2026-11-29
 
@@ -2026,7 +2049,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.87...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.88...HEAD
+[0.1.88]: https://github.com/agentic-machinery/machinery/compare/v0.1.87...v0.1.88
 [0.1.87]: https://github.com/agentic-machinery/machinery/compare/v0.1.86...v0.1.87
 [0.1.86]: https://github.com/agentic-machinery/machinery/compare/v0.1.85...v0.1.86
 [0.1.85]: https://github.com/agentic-machinery/machinery/compare/v0.1.84...v0.1.85
