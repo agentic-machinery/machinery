@@ -596,6 +596,7 @@ tests/storage/test_reactivation.py
 tests/storage/test_test_baseline.py
 tests/storage/test_wal_permissions.py
 tests/storage_callers/test_agy_store_layout.py
+tests/storage_callers/test_generation_restore.py
 tests/storage_callers/test_store_scanner.py
 tests/storage_callers/test_write_contract.py
 tests/storage_callers/test_writer_lock.py
