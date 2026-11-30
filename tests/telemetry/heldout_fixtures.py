@@ -11,7 +11,8 @@ Five cases in one batch state, built with the real event builders and appended t
 * ``deploy``: settlements before and after a deploy of a known live commit; the failure rate rises after it.
 * ``capacity``: one dispatch refused with a recorded admission constraint, one whose refusal reason is unreadable;
   both name the task id their caller requested.
-* ``delegation``: an orchestrator turn that settled while handing two live (public) children on (#1780).
+* ``delegation``: an orchestrator turn that settled while handing two live (public) children on, with its typed
+  ``settle_cause`` (#1780).
 * ``binding`` (#1780): an author whose PR comes from its verified merged delivery, and a failed merge-group run
   bound to that PR's queued head with the ticket of the head's owner.
 
@@ -154,7 +155,8 @@ def build(root: Path, now: datetime) -> dict[str, Any]:
     # delegation: an orchestrator turn settles while two public children it dispatched still run.
     children = ["heldout-turn-1-a", "heldout-turn-1-b"]
     _settle(batch_state, early + timedelta(minutes=60), public_children=frozenset(children), task_id="heldout-turn-1",
-            run_nonce="t1", status="no_deliverable", repo="pub", orphaned_child_tasks=children)
+            run_nonce="t1", status="no_deliverable", repo="pub", orchestrator={"stream": "heldout"},
+            orphaned_child_tasks=children, no_deliverable_reason="orchestrator_orphaned_children: live children")
 
     # binding: an author's PR from its merged delivery, and a failed merge-group run of that PR's queued head.
     author = {"task_id": "heldout-author-1", "repo": "pub", "ticket": TICKET, **TRACE_AUTHOR}

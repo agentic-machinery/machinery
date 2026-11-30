@@ -172,6 +172,8 @@ _COUNTERS_MAX_DEPTH = 3
 _LABEL_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-]{0,63}\Z")
 _TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _TICKET_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/(?!\.{1,2}#)[A-Za-z0-9_.-]+#[1-9][0-9]{0,18}")
+_SETTLE_CAUSE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+ORCHESTRATOR_ORPHANED_CHILDREN = "orchestrator_orphaned_children"
 _RUN_NONCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _UTC_TS = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?\+00:00\Z")
@@ -304,6 +306,8 @@ def _field_ok(name: str, value: object) -> bool:
         return _bounded_list(value, _CI_ATTEMPT_KEYS, _ci_attempt_ok)
     if name == "requested_task_id":
         return isinstance(value, str) and bool(_TASK_ID.match(value))
+    if name == "settle_cause":
+        return isinstance(value, str) and bool(_SETTLE_CAUSE.fullmatch(value))
     if name == "delegated_children":
         return (isinstance(value, list) and 1 <= len(value) <= MAX_GROUP_LINKS and len(set(value)) == len(value)
                 and all(isinstance(item, str) and _TASK_ID.match(item) for item in value))
@@ -396,10 +400,11 @@ STAGE_TIMES = ("requested_at", "admitted_at", "running_at", "provider_exited_at"
 # ``parent_*``: the dispatching task's run (private scope only); ``delivery_prs``: the merged PRs the dispatcher
 # verified as this run's delivery (#1752). ``pr`` is the PR the task was dispatched for (``--pr``), else its verified
 # merged delivery; ``requested_task_id`` the id an admission refusal's caller asked for; ``delegated_children`` the
-# live children an orchestrator turn handed on (#1780). ``invalid_fields`` stays last.
+# live children an orchestrator turn handed on, and ``settle_cause`` the typed cause of the settlement (#1780).
+# ``invalid_fields`` stays last.
 _SETTLEMENT_OPTIONAL = ("never_started_reason", "agent", "model", "effort", "mode", "repo", "duration_s", "pr", "ticket",
                         "pinned_head", "trace_id", "span_id", *STAGE_TIMES, "parent_task_id", "parent_run_nonce",
-                        "delivery_prs", "requested_task_id", "delegated_children", "invalid_fields")
+                        "delivery_prs", "requested_task_id", "delegated_children", "settle_cause", "invalid_fields")
 # Required and optional members of each event type. A required member is present and never null; an optional
 # one may be absent or null.
 _SCHEMAS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -529,8 +534,9 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
     Optional fields that fail validation are written as null and named in ``invalid_fields``. ``pr`` is the record's
     own ``pr`` (the PR it was dispatched for), else the PR of its verified merged delivery (``delivery_pr``) when that
     is in the record's own repository. ``delegated_children`` are the live children an orchestrator turn left running
-    (``orphaned_child_tasks``); in the public scope they are cross-task linkage, so they are written only when every
-    one is in ``public_children`` (children whose own records the caller proved public), else null.
+    (``orphaned_child_tasks``; any other task's live children are no delegation); in the public scope they are
+    cross-task linkage, so they are written only when every one is in ``public_children`` (children whose own records
+    the caller proved public), else null. ``settle_cause`` is ``_settle_cause``.
     """
     when = now or _utcnow()
     event: dict[str, Any] = {
@@ -557,8 +563,10 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
             value = value[0] if isinstance(value, list) and len(value) == 1 and isinstance(value[0], int) else value
         if name == "pr" and isinstance(value, str) and value.isascii() and value.isdigit():
             value = int(value)
+        if name == "settle_cause":
+            value = _settle_cause(record)
         if name == "delegated_children":
-            value = record.get("orphaned_child_tasks") or None
+            value = (record.get("orphaned_child_tasks") or None) if "orchestrator" in record else None
             if value is not None and event["visibility"] == PUBLIC and not (
                     isinstance(value, list) and all(isinstance(item, str) and item in public_children
                                                     for item in value)):
@@ -573,6 +581,18 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
     if invalid:
         event["invalid_fields"] = invalid
     return event
+
+
+def _settle_cause(record: Mapping[str, Any]) -> object:
+    """The typed cause of a settlement: ``orchestrator_orphaned_children`` for an orchestrator turn that settled with
+    live children (whatever its status), else the code of the dispatcher's typed ``no_deliverable_reason`` (the text
+    before its first ``:``), else None. A code that is not a lowercase identifier fails validation (named invalid)."""
+    if "orchestrator" in record and record.get("orphaned_child_tasks"):
+        return ORCHESTRATOR_ORPHANED_CHILDREN
+    reason = record.get("no_deliverable_reason")
+    if reason is None:
+        return None
+    return reason.partition(":")[0] if isinstance(reason, str) else reason
 
 
 def _delivery_numbers(value: object, repo: object, repos: Mapping[str, Any] | None) -> object:
@@ -899,7 +919,7 @@ def _public_children(record: Mapping[str, Any], batch_state: Path) -> frozenset[
     """The ids among the record's live children (``orphaned_child_tasks``) whose own records, read from this task
     store, are public. An unreadable, missing or private child is left out (fail closed)."""
     children = record.get("orphaned_child_tasks")
-    if not isinstance(children, list) or record_visibility(record) != PUBLIC:
+    if "orchestrator" not in record or not isinstance(children, list) or record_visibility(record) != PUBLIC:
         return frozenset()
     from lu_machinery.dispatcher import store  # lazy-ok: the dispatcher store imports this module lazily
 

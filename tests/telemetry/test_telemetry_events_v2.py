@@ -375,8 +375,9 @@ def test_rerun_attempt_keeps_its_own_start() -> None:
 
 
 def test_orchestrator_settle_records_delegated_children(batch_state: Path) -> None:
-    """Defect class: a turn that handed live children on settles with no record of them, so a delegation reads as
-    a turn that delivered nothing; or a private child's id leaks into the public scope through the list."""
+    """Defect class: a turn that handed live children on settles with no record of them or of its typed cause, so a
+    delegation reads as a turn that delivered nothing; a worker's abandoned children read as a delegation; or a
+    private child's id leaks into the public scope through the list."""
     for child, repo in (("turn-1-a", "pub"), ("turn-1-b", "pub"), ("turn-2-a", "priv")):
         store._write(store.record_path(child), {"schema_version": 2, **_record(child, repo=repo), "status": "running",
                                                 "pid": None}, exclusive=True)
@@ -389,9 +390,15 @@ def test_orchestrator_settle_records_delegated_children(batch_state: Path) -> No
     assert events["turn-1"]["delegated_children"] == ["turn-1-a", "turn-1-b"]
     assert events["turn-2"]["delegated_children"] is None  # one child is private: never named in public
     assert "invalid_fields" not in events["turn-2"]
-    private = emit_mod.settlement_event({**_record("turn-3", repo="priv"), "orphaned_child_tasks": ["turn-2-a"]},
-                                        repos=REPOS)
+    assert [events[turn]["settle_cause"] for turn in ("turn-1", "turn-2")] == ["orchestrator_orphaned_children"] * 2
+    private = emit_mod.settlement_event({**_record("turn-3", repo="priv"), "orchestrator": {"stream": "s"},
+                                         "orphaned_child_tasks": ["turn-2-a"]}, repos=REPOS)
     assert private["delegated_children"] == ["turn-2-a"]
+    # A worker that left its own children running delegated nothing: its typed cause is its no-deliverable code.
+    worker = emit_mod.settlement_event({**_record("worker-1", repo="priv"), "status": "no_deliverable",
+                                        "orphaned_child_tasks": ["turn-2-a"],
+                                        "no_deliverable_reason": "no_commits_or_unknown"}, repos=REPOS)
+    assert (worker["delegated_children"], worker["settle_cause"]) == (None, "no_commits_or_unknown")
 
 
 def test_author_settle_records_its_pr(batch_state: Path) -> None:
