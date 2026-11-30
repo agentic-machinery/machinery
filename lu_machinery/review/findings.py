@@ -34,6 +34,28 @@ EVIDENCED_OUTCOME_LABELS = frozenset(FINDING_OUTCOME_LABELS) - {"fixed"}
 # Labels the finding-outcome writer in release 0.1.84 admits. A label outside this set is invisible to that
 # writer's conflict check. Do not add a new label here: the writer stores a separate occupying line for it.
 PRIOR_RELEASE_OUTCOME_LABELS = frozenset({"fixed", "wrong", "invented", "out_of_scope", "duplicate"})
+# Canonical per-finding disposition values: confirmed (real defect fixed), refuted (false positive / approved
+# without changing the cited file), dismissed (out_of_scope or duplicate), contested (later reviewer contested
+# the author's label), or pending (no label or later-approval resolution recorded yet).
+FINDING_DISPOSITIONS = frozenset({"confirmed", "refuted", "dismissed", "contested", "pending"})
+RESOLUTION_OUTCOMES = frozenset({"confirmed", "refuted"})
+REFUTED_OUTCOME_LABELS = frozenset({"wrong", "invented", "no_live_trigger"})
+DISMISSED_OUTCOME_LABELS = frozenset({"out_of_scope", "duplicate"})
+
+
+def outcome_disposition(label: str, *, contested: bool = False) -> str:
+    """Collapse a finding-outcome label to ``confirmed``, ``refuted``, ``dismissed`` or ``contested``."""
+    if label not in FINDING_OUTCOME_LABELS:
+        raise ValueError(f"unknown outcome label {label!r}")
+    if contested:
+        return "contested"
+    if label == "fixed":
+        return "confirmed"
+    if label in REFUTED_OUTCOME_LABELS:
+        return "refuted"
+    if label in DISMISSED_OUTCOME_LABELS:
+        return "dismissed"
+    raise ValueError(f"unmapped outcome label {label!r}")
 
 
 class FindingsLedgerError(RuntimeError):
