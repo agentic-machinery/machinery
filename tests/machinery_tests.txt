@@ -249,6 +249,7 @@ tests/api/test_git_no_optional_locks.py
 tests/api/test_github_graphql_budget.py
 tests/api/test_host_path_guard.py
 tests/api/test_hramatka_teacher_dashboard_contract.py
+tests/api/test_http_route_metrics.py
 tests/api/test_issues_auth_api.py
 tests/api/test_journal_router.py
 tests/api/test_lane_health.py
@@ -256,6 +257,7 @@ tests/api/test_lane_health_redaction.py
 tests/api/test_launchd_supervisor.py
 tests/api/test_load_samples.py
 tests/api/test_metrics_telemetry_public.py
+tests/api/test_milestones_router.py
 tests/api/test_model_stats.py
 tests/api/test_monitor_api_telemetry.py
 tests/api/test_monitor_client_failover.py
@@ -670,6 +672,7 @@ tests/dispatcher/test_retention_inventory.py
 tests/dispatcher/test_review_metadata.py
 tests/dispatcher/test_review_attempt.py
 tests/dispatcher/test_review_tools.py
+tests/dispatcher/test_site_deps_node.py
 tests/review/test_review_verdict_parser.py
 tests/review/test_routing_amendment_11327.py
 tests/review/test_second_seat.py
@@ -721,6 +724,7 @@ tests/fleet_comms/test_artifacts_pg_byte_plane.py
 tests/fleet_comms/test_artifacts_pg_transactions.py
 tests/fleet_comms/test_pg_schema_ledger.py
 tests/fleet_comms/test_request_executor_pg.py
+tests/fleet_comms/test_supervisory_expiry_notice.py
 tests/test_pg_skip_guard.py
 # VERIFY-ADOPT item 4: reviewer-grading runner.
 tests/bakeoff/test_review_eval.py

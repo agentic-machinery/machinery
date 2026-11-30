@@ -10,10 +10,12 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tests.helpers.wheel import install_release, release_wheel
 
@@ -224,6 +226,48 @@ def test_product_defaults_control_shards_guards_and_stack_names(
                 "--event-path", str(tmp_path / "absent-event.json"))
     assert size.returncode == 0, size.stderr
     assert json.loads(size.stdout.splitlines()[0])["status"] == "unknown"
+
+
+def test_tracked_test_missing_from_all_manifest_sections_fails_ci(tmp_path: Path) -> None:
+    """A tracked test omitted from the manifest must fail the job before sharding."""
+    workflow = yaml.safe_load((REPO / ".github/workflows/tests.yml").read_text(encoding="utf-8"))
+    step = next(
+        step["run"] for step in workflow["jobs"]["pytest"]["steps"]
+        if step.get("name") == "Read the [run] files from the manifest"
+    )
+    manifest = tmp_path / "tests" / "machinery_tests.txt"
+    manifest.parent.mkdir()
+    unlisted = "tests/test_unlisted.py"
+    for path in ["tests/test_run.py", "tests/test_support.py", unlisted]:
+        (tmp_path / path).touch()
+    manifest.write_text(
+        "# [run]\ntests/test_run.py\n# [support]\ntests/test_support.py\n# [held]\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "init")
+    _git(tmp_path, "add", "tests")
+    runner_temp = tmp_path / "runner"
+    env = {
+        **os.environ,
+        "MANIFEST": "tests/machinery_tests.txt",
+        "PATH": os.pathsep.join((str(Path(sys.executable).parent), os.environ["PATH"])),
+        "RUNNER_TEMP": str(runner_temp),
+    }
+
+    refused = subprocess.run(
+        ["bash", "-c", step], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert refused.returncode == 1, refused.stdout + refused.stderr
+    assert f"::error file=tests/machinery_tests.txt::{unlisted!r} needs" in refused.stdout
+    assert not (runner_temp / "pytest" / "all-run-files").exists()
+
+    with manifest.open("a", encoding="utf-8") as handle:
+        handle.write(f"# {unlisted}: needs a fixture absent from this checkout.\n")
+    accepted = subprocess.run(
+        ["bash", "-c", step], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    assert (runner_temp / "pytest" / "all-run-files").read_text(encoding="utf-8") == "tests/test_run.py\n"
 
 
 def test_selection_names_only_manifest_run_files(tmp_path: Path, installed: tuple[Path, Path]) -> None:
