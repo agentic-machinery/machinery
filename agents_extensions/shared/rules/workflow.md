@@ -242,6 +242,21 @@ PR body (`Size justification: <reason>`) stating why the change is one outcome.
 Review tiers and rounds are in the
 [`review-loop` policy](../skills/review-loop/references/policy.md).
 
+**Issue link (owner decision 2026-11-30, machinery #1742).** Every PR body links the
+issue it serves: a tracking keyword (`Closes`, `Fixes`, `Resolves` or `Refs`, any of
+their GitHub forms, optional colon) followed by `#N`, `owner/repo#N` or
+`https://github.com/owner/repo/issues/N`, in prose. A reference inside code (fenced,
+indented or inline), an HTML comment or other raw HTML does not count, nor does a bare
+`#N` or URL without a keyword. The only exception is the `no-issue` label, applied when
+the change has no issue; any other label, tier or title does not exempt a PR. Dependabot
+PRs are exempt when GitHub reports the verified `dependabot[bot]` account as their author
+(login, account id and `Bot` type), so no per-repository label configuration is needed.
+`lu_machinery.ci.pr_issue_link` enforces the rule in the PR CI Gate of each fleet
+repository that wires it in. It reads the PR's current body and labels when it runs, so
+after adding the link or the label, re-run the failed CI Gate job; that re-run
+re-evaluates PR metadata, not tests. The publisher's `pr-create` issue-link guard reads
+bodies with the same parser.
+
 **Revert first (trial until 2026-11-05).** When a merged change breaks main
 (red CI on main), bypasses a gate, or breaks a deployed service, the owning
 driver's default mitigation is a clean `git revert` of exactly that merge as a
