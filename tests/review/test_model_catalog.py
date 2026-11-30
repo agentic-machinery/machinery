@@ -1071,6 +1071,36 @@ def assert_frozen_routing_fixture_pinned(root: Path) -> None:
         assert actual == expected, f"{name} pinned digest mismatch"
 
 
+def approved_review_effort_1667_baseline(baseline):
+    """Apply #1667's five invocation changes to catalog and resolver expectations."""
+    prefix = ".venv/bin/python scripts/dispatch.py dispatch --agent "
+    invocations = {
+        f"{prefix}{agent} --model {model}": f"{prefix}{agent} --model {model} --effort high"
+        for agent, model in (
+            ("claude", "claude-opus-5-5"),
+            ("claude", "claude-sonnet-5-5"),
+            ("agy", "claude-opus-5-5-high"),
+            ("agy", "claude-sonnet-5-5-high"),
+        )
+    }
+    cursor = f"{prefix}cursor --model grok-4.7-high"
+    invocations[f"{cursor} --effort high"] = cursor
+
+    def update_invocation(row):
+        if row and row.get("invocation") in invocations:
+            row["invocation"] = invocations[row["invocation"]]
+
+    baseline = deepcopy(baseline)
+    for row in baseline["catalog"]["review_candidates"].values():
+        update_invocation(row)
+    for receipt in baseline["reviewer"]:
+        value = receipt["value"]
+        update_invocation(value["selected"])
+        for row in value["trace"]:
+            update_invocation(row)
+    return baseline
+
+
 # The current fixture contains only the expanded catalog and the existing 1432
 # reviewer cases. It was computed with pure resolver calls, without launching workers.
 _V2_BASELINE_PATH = FIXTURE / "v2-baseline.json.gz"
@@ -1079,13 +1109,13 @@ _V2_BASELINE = json.loads(gzip.decompress(_V2_BASELINE_PATH.read_bytes()))
 # The Sol 6.2 recapture (2026-11-17) also carries the corrected hramatka Gemma text.
 # The NEON-SOLTIER-1120 recapture (2026-11-20) admits Neon on infra and critical/security review.
 # The 2026-11-28 recapture extends the four-peer rotation to critical and security review.
-CURRENT_BASELINE = _V2_BASELINE["baseline"]
+CURRENT_BASELINE = approved_review_effort_1667_baseline(_V2_BASELINE["baseline"])
 CURRENT_INPUTS = _V2_BASELINE["inputs"]
 CURRENT_CATALOG_REVIEW_DATE = "2026-11-23"
 
 GROK_REVIEW_CANDIDATE = {
     "model_id": "grok-4.7", "route": "cursor", "transport": "cursor",
-    "invocation": ".venv/bin/python scripts/dispatch.py dispatch --agent cursor --model grok-4.7-high --effort high",
+    "invocation": ".venv/bin/python scripts/dispatch.py dispatch --agent cursor --model grok-4.7-high",
     "review_profiles": ["code", "infra"], "capabilities": ["code_review"],
     "suitability_roles": ["standard_review", "critical_review"],
 }
@@ -1213,13 +1243,6 @@ def assert_frozen_surfaces(actual, *, surfaces):
             }
             for candidate in UKRAINIAN_REVIEW_CANDIDATES:
                 expected["review_candidates"][candidate]["review_profiles"].append("ukrainian")
-            # #1667 changes only the review invocation flags for these five routes.
-            for candidate in (
-                "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy",
-            ):
-                expected["review_candidates"][candidate]["invocation"] += " --effort high"
-            cursor = expected["review_candidates"]["grok-4.7-cursor-fallback"]
-            cursor["invocation"] = cursor["invocation"].removesuffix(" --effort high")
             # Savant's routes (read-only trials, public write drafts #898) leave the formal reviewer receipts intact.
             savant = value["models"].pop("subq-savant-1.4")
             assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"
