@@ -339,6 +339,14 @@ def test_duplicate_queue_edges_add_no_stay() -> None:
                 {"event": "commented", "created_at": "not a time"}]
     assert emit_mod.queue_stays(timeline) == ("recorded", [
         {"entered_at": "2026-11-30T09:00:00+00:00", "left_at": "2026-11-30T09:05:00+00:00"}])
+    # A removal and a re-entry in the same second (GitHub's timeline has one-second times) keep timeline order.
+    requeued = [{"event": "added_to_merge_queue", "created_at": "2026-11-30T09:00:00Z"},
+                {"event": "removed_from_merge_queue", "created_at": "2026-11-30T09:05:00Z"},
+                {"event": "added_to_merge_queue", "created_at": "2026-11-30T09:05:00Z"},
+                {"event": "merged", "created_at": "2026-11-30T09:10:00Z"}]
+    assert emit_mod.queue_stays(requeued) == ("recorded", [
+        {"entered_at": "2026-11-30T09:00:00+00:00", "left_at": "2026-11-30T09:05:00+00:00"},
+        {"entered_at": "2026-11-30T09:05:00+00:00", "left_at": "2026-11-30T09:10:00+00:00"}])
 
 
 def test_queue_stay_ending_in_a_merge_between_sweeps_is_recorded() -> None:

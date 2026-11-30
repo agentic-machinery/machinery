@@ -362,12 +362,8 @@ def trace(read: _Read, task_id: str, *, settings: QuerySettings = DEFAULT_SETTIN
                     or (event["repo"], event["pr"], event["pr_head_sha"]) in heads)
         if event["event_type"] == emit.MERGE_GROUP_EVENT:
             return any((event["repo"], item["pr"], item["head_sha"]) in heads for item in event.get("receipts") or ())
-        if event["event_type"] == emit.LANDING_EVENT:
-            return (event["repo"], event["pr"]) in delivered
-        return False
+        return False  # a pr.landed event feeds the run split (``runs``), not the stage timeline
 
-    delivered = {(event.get("repo"), pr) for event in own if event["event_type"] == emit.SETTLEMENT_EVENT
-                 and event["task_id"] == task_id for pr in event.get("delivery_prs") or ()}
     entries = [_entry(event) for event in read.events if linked(event)]
     stages, failed, unknown = _stage_summary(entries)
     result = {"task_id": task_id, "stages": stages, "failed_stage": failed, "unknown_stages": unknown,
@@ -442,15 +438,18 @@ def _run_spans(events: Sequence[Mapping[str, Any]], run: Mapping[str, Any], runs
         parent, parent_nonce = review.get("parent_task_id"), review.get("parent_run_nonce")
         if parent == task_id and parent_nonce is not None and parent_nonce != run["run_nonce"]:
             continue  # this task's other run dispatched it
-        if parent == task_id and parent_nonce is None and runs_of_task > 1:
-            unknown["review"] = "review_run_unattributed"  # never guess which of the task's runs asked for it
+        if parent in (None, task_id) and parent_nonce is None and runs_of_task > 1:
+            # No run named (a public event carries no parent ids): never guess which of the task's runs asked.
+            unknown["review"] = "review_run_unattributed"
         verdict = verdicts.get(key)
         spans.append(_span("review", review["pr"], review.get("pinned_head"),
                            verdict["review_round"] if verdict else None, _time(review.get("requested_at")),
                            _time(review.get("finished_at")), verdict["verdict"] if verdict else "no_verdict"))
     for key, verdict in verdicts.items():
         during = execution is not None and execution[0] <= _event_time(verdict) <= execution[1]
-        if during and key not in reviewers and verdict["task_id"] != task_id:
+        other_run = (verdict.get("parent_task_id") == task_id and verdict.get("parent_run_nonce") is not None
+                     and verdict["parent_run_nonce"] != run["run_nonce"])
+        if during and not other_run and key not in reviewers and verdict["task_id"] != task_id:
             unknown.setdefault("review", "review_settlement_missing")  # a verdict whose review run is unseen
     heads: dict[int, set[str]] = {pr: set() for pr in prs}
     for verdict in verdicts.values():
@@ -513,6 +512,10 @@ def run_split(events: Sequence[Mapping[str, Any]], run: Mapping[str, Any], runs_
                              "reconciliation_delta_s": None, "unknown_reasons": {}}
     if "delivery_prs" not in run:
         return {**block, "split_state": "legacy"}
+    if "delivery_prs" in (run.get("invalid_fields") or ()):
+        # A delivery the dispatcher recorded but the event could not carry: delivered, split unknown.
+        return {**block, "split_state": "incomplete",
+                "unknown_reasons": dict.fromkeys(SPAN_STAGES, "delivery_prs_invalid")}
     if not run.get("delivery_prs"):
         return {**block, "split_state": "no_delivery"}
     spans, unknown = _run_spans(events, run, runs_of_task, execution)
@@ -556,14 +559,17 @@ def stage_aggregate(read: _Read, *, since: str | None = None, hours: int | None 
     The denominator is tasks: each task with a delivering run settled in the window counts once, by its latest
     delivering run's settlement time, with its delivering runs' splits summed. A task's split is known only when
     every one of its delivering runs is complete; p50 and p95 cover known tasks only. Runs settled before delivery
-    was recorded (``legacy``) cannot be classified, so ``denominator_complete`` is false while any is in the window.
+    was recorded (``legacy``), or whose recorded delivery the event could not carry (``delivery_prs`` invalid),
+    cannot be classified: ``legacy_unclassified_runs`` counts them and ``denominator_complete`` is false while any
+    is in the window.
     """
     if since is None and hours is None:
         hours = settings.stage_window_hours
     window = _window(since, hours, settings)
     settled = [event for event in read.in_window(window) if event["event_type"] == emit.SETTLEMENT_EVENT
                and event["status"] == "done"]
-    legacy = sum(1 for event in settled if "delivery_prs" not in event and event.get("mode") != _REVIEW_MODE)
+    legacy = sum(1 for event in settled if event.get("mode") != _REVIEW_MODE and (
+        "delivery_prs" not in event or "delivery_prs" in (event.get("invalid_fields") or ())))
     tasks = sorted({event["task_id"] for event in settled if event.get("delivery_prs")})
     rows = []
     for task_id in tasks:

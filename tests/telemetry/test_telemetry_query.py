@@ -448,16 +448,17 @@ def _put(state: Path, event: dict) -> None:
 
 
 def _author(state: Path, *, nonce: str = "run-1", start: float = 0, end: float = 100, prs=(7,),
-            task_id: str = "author") -> None:
+            task_id: str = "author", repo: str = "priv") -> None:
     _put(state, emit_mod.settlement_event({
-        "task_id": task_id, "run_nonce": nonce, "status": "done", "repo": "priv", "mode": "workspace-write",
+        "task_id": task_id, "run_nonce": nonce, "status": "done", "repo": repo, "mode": "workspace-write",
         "running_at": _at(start), "provider_exited_at": _at(end),
-        "delivery_prs": [f"example-org/priv#{pr}" for pr in prs]}, now=_T0 + timedelta(minutes=end), repos=REPOS))
+        "delivery_prs": [f"example-org/{repo}#{pr}" for pr in prs]}, now=_T0 + timedelta(minutes=end), repos=REPOS))
 
 
 def _review(state: Path, task_id: str, *, start: float, end: float, head: str = _HEAD_A, pr: int = 7,
-            parent: str | None = None, parent_nonce: str | None = None, verdict: str | None = "APPROVED") -> None:
-    record = {"task_id": task_id, "run_nonce": f"{task_id}-n", "status": "done", "repo": "priv", "mode": "read-only",
+            parent: str | None = None, parent_nonce: str | None = None, verdict: str | None = "APPROVED",
+            repo: str = "priv") -> None:
+    record = {"task_id": task_id, "run_nonce": f"{task_id}-n", "status": "done", "repo": repo, "mode": "read-only",
               "pr": pr, "pinned_head": head, "requested_at": _at(start), "finished_at": _at(end),
               "parent_task_id": parent, "parent_run_nonce": parent_nonce}
     _put(state, emit_mod.settlement_event(record, now=_T0 + timedelta(minutes=end), repos=REPOS))
@@ -467,7 +468,7 @@ def _review(state: Path, task_id: str, *, start: float, end: float, head: str = 
 
 
 def _landing(state: Path, *, pr: int = 7, head: str = _HEAD_A, stays=((80, 90),), attempts=((_HEAD_A, 1, 1, 20, 30),),
-             timeline: list | None = None) -> None:
+             timeline: list | None = None, repo: str = "priv") -> None:
     edges = timeline if timeline is not None else [
         item for entered, left in stays for item in (
             {"event": "added_to_merge_queue", "created_at": _gh(entered)},
@@ -475,7 +476,8 @@ def _landing(state: Path, *, pr: int = 7, head: str = _HEAD_A, stays=((80, 90),)
     runs = [{"id": run_id, "run_attempt": attempt, "head_sha": sha, "run_started_at": _gh(start),
              "updated_at": _gh(end) if end is not None else _gh(start), "status": "completed" if end is not None
              else "in_progress"} for sha, run_id, attempt, start, end in attempts]
-    _put(state, emit_mod.pr_landed_event(repo="priv", visibility="private", pr=pr, head_sha=head,
+    _put(state, emit_mod.pr_landed_event(repo=repo, visibility="public" if repo == "pub" else "private", pr=pr,
+                                         head_sha=head,
                                          merged_at=_gh(95), timeline=edges, attempts=runs, now=NOW))
 
 
@@ -519,13 +521,17 @@ def test_slowest_stage_uses_clipped_not_raw_totals(spans_state: Path) -> None:
     assert run["slowest_stage"] == "review"
 
 
-def test_review_child_without_nonce_of_multi_run_task_is_unattributed(spans_state: Path) -> None:
+@pytest.mark.parametrize(("repo", "parent_nonce"), [("priv", None), ("pub", "run-1")])
+def test_review_child_without_nonce_of_multi_run_task_is_unattributed(spans_state: Path, repo: str,
+                                                                      parent_nonce: str | None) -> None:
     """Defect class: cross-nonce join guessing the run (approval condition 2). The author task ran twice; its review
-    child names the task but not the run, so neither run (never the newer one) gets a review total."""
-    _author(spans_state, nonce="run-1", start=0, end=50)
-    _author(spans_state, nonce="run-2", start=60, end=100)
-    _review(spans_state, "rev-1", start=65, end=70, parent="author")
-    _landing(spans_state, attempts=((_HEAD_A, 1, 1, 61, 62),))
+    child names the task but not the run (private), or its public settlement carries no parent ids at all (the
+    scope rule nulls them even when the record names run-1), so neither run (never the newer one) gets a review
+    total."""
+    _author(spans_state, nonce="run-1", start=0, end=50, repo=repo)
+    _author(spans_state, nonce="run-2", start=60, end=100, repo=repo)
+    _review(spans_state, "rev-1", start=65, end=70, parent="author", parent_nonce=parent_nonce, repo=repo)
+    _landing(spans_state, attempts=((_HEAD_A, 1, 1, 61, 62),), repo=repo)
     runs = {run["run_nonce"]: run for run in _runs(spans_state)}
     assert runs["run-2"]["stage_seconds"]["review"] is None
     assert runs["run-2"]["unknown_reasons"]["review"] == "review_run_unattributed"
