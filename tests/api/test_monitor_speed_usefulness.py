@@ -1097,3 +1097,82 @@ for (const [state, label] of [['unknown', 'age unknown'], ['unbounded', 'freshne
 }
 """
     )
+
+
+_PROJECTS_FIXTURE = r"""
+const now = Date.parse('2030-01-10T00:00:00Z');
+const slug = 'agentic-machinery/machinery';
+const issue = (number, title) => ({number, title, url: `https://github.com/${slug}/issues/${number}`, labels: []});
+const ms = {
+  status: 'ok', age_seconds: 60, stale: false,
+  repositories: [{
+    key: 'machinery', name: 'machinery', repository: slug, private: false, status: 'ok', stale: false, age_seconds: 60,
+    milestones: [
+      {number: 20, title: 'Stabilize', due_on: null, open_issues: 3, closed_issues: 5, issues_status: 'ok',
+       issues: [issue(11, 'Blocked work'), issue(12, 'Ready work'), issue(13, 'No dependency line')]},
+      {number: 21, title: 'Finished goal', due_on: null, open_issues: 0, closed_issues: 1, issues_status: 'ok', issues: []},
+    ],
+  }],
+};
+const planningWith = dependencyUnknown => ({issues: {
+  status: 'ok', workers: 'ok', age_s: 30,
+  coverage: {repositories_read: 1, repositories_total: 1, open_issues: 4, dependency_unknown: dependencyUnknown,
+             private_open_issues: 0, ready: 1, scope_unknown: 1, blocked: 1},
+  blockers: [{ref: `${slug}#9`, direct: 1, total: 2, created_at: '2030-01-01T00:00:00Z'}],
+  ready: [{ref: `${slug}#12`, path_status: 'scope_unknown'}],
+  ready_now: [],
+  blocked: [{ref: `${slug}#11`, blocked_by: [`${slug}#9`], private_blockers: 0}],
+}});
+const fresh = milestoneFreshness(ms, null, now);
+"""
+
+
+def _projects_script() -> str:
+    return _DOM + _machinery_js_prelude() + _page_script("projects.html", until="\nlet planningGeneration = 0;") + _PROJECTS_FIXTURE
+
+
+def test_projects_goal_counts_do_not_depend_on_fleet_wide_dependency_coverage():
+    """Defect class: a goal's open and blocked counts are hidden as 'count unknown' because other issues fleet-wide lack dependency lines."""
+    _node(_projects_script() + r"""
+const plan = analyzePlanning(planningWith(40), null, now);
+const html = renderProjectsOverview(ms, plan, now, null, fresh).html;
+assert.doesNotMatch(html, /count unknown|Blocker count unknown/);
+assert.match(html, /Open issues \(3\)/);
+assert.match(html, /<span class="bad">1 blocked<\/span> <span class="warn">· 1 of 3 open issues has no planning verdict<\/span>/);
+assert.match(html, /<h4>Blocked \(1 known\)<\/h4>/);
+assert.match(html, /<h4>Other open \(2 listed\)<\/h4>/);
+assert.match(html, /1 of 1 issue closed\.<\/span><\/div><div class="goal-meta"><span class="ok">No blockers<\/span>/);
+""")
+
+
+def test_projects_blocked_issue_is_not_labelled_as_a_blocker():
+    """Defect class: a blocked issue is labelled 'Open blocker' or 'known blocker', inverting who blocks whom."""
+    _node(_projects_script() + r"""
+const html = renderProjectsOverview(ms, analyzePlanning(planningWith(40), null, now), now, null, fresh).html;
+assert.doesNotMatch(html, /Open blocker|known blocker/);
+assert.match(html, /<li><a href="[^"]+\/issues\/11">#11 Blocked work<\/a> <span class="bad">blocked<\/span> by <a href="[^"]+\/issues\/9">#9<\/a>/);
+""")
+
+
+def test_projects_known_floor_counts_are_not_shown_as_unknown():
+    """Defect class: known lower-bound counts (impact, blocked chip, scope gaps) render as 'unknown' when dependency coverage is incomplete."""
+    _node(_projects_script() + r"""
+const partial = analyzePlanning(planningWith(40), null, now);
+const top = renderTopBlockers(partial, ms, now);
+assert.match(top, /at least 2 dependent issues \(at least 1 direct\)/);
+assert.match(top, /40 open issues have dependencies that could not be fully resolved, so dependent counts are lower bounds\./);
+const complete = analyzePlanning(planningWith(0), null, now);
+assert.match(renderTopBlockers(complete, ms, now), /2 dependent issues \(1 direct\)/);
+const chips = renderProjectChips({projects: ms, planning: planningWith(40)}, now, null, null, {plan: partial, fresh});
+assert.match(chips, /<b>1\+<\/b> blocked \(incomplete\)/);
+const ready = renderReadyNow(partial);
+assert.match(ready, /1 ready card has no comparable scope paths/);
+assert.match(ready, /40 open issues have dependencies that could not be fully resolved/);
+// The blocked chip counts planning rows: stale milestones do not turn an exact planning count into a floor.
+const staleMs = {...ms, stale: true};
+const exactChips = renderProjectChips({projects: staleMs, planning: planningWith(0)}, now, null, null,
+  {plan: complete, fresh: milestoneFreshness(staleMs, null, now)});
+assert.match(exactChips, /<b>1<\/b> blocked</);
+assert.doesNotMatch(ready, /Some ready cards|the rest are unknown/);
+assert.equal(privateBlockersText(2, partial), "+2 private, other blockers unknown");
+""")
