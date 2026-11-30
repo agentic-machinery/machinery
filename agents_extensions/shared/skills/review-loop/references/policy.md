@@ -141,8 +141,8 @@ The recorder implements the rounds above. Resolve `PRIMARY_REPO` and `PY` as in 
   across rounds; the PR body ledger lists id, New or Pre-existing, blocking or not, and state.
   Blocking thresholds follow [§3](#3-findings). The recorder preserves the sealed reply. A
   complete code or infra rejection with only non-security P3 findings is published as an
-  approval with those IDs as residuals. Open P0, P1, and security findings or a blocked review
-  still prevent approval.
+  approval with those IDs as residuals when the reply clears the approval gates. Otherwise the
+  rejection stands. Open P0, P1, and security findings or a blocked review prevent approval.
 - **Carried findings.** On a final-round APPROVE carrying eligible P3s or non-security P2s
   ([§4](#4-convergence)) — or any round's APPROVE carrying eligible P3s — the existing landing
   hold stays in place until `claude-cto` files each carried ID as an owned `known-issue` ticket

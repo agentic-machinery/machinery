@@ -525,27 +525,28 @@ def _require_security_approval(
 COMPLETION_REFUSED = "COMPLETION_ATTESTATION_REFUSED"
 
 
-def _approval_check(reply: str) -> tuple[bool, str | None]:
-    """Return whether to publish a P3-only rejection as an approval, and any approval refusal."""
+def _completion_refusal(reply: str, *, allow_p3_only: bool = False) -> str | None:
+    """Check completion for an approval, including a P3-only rejection eligible for publication."""
     try:
         payload = canonical_receipt_payload(reply)
     except ContractError as exc:
-        return False, str(exc)
+        return str(exc)
     except RecursionError:
-        return False, NESTED_TOO_DEEPLY
+        return NESTED_TOO_DEEPLY
     verdict = _effective_verdict(payload)
     if verdict == "APPROVED":
-        return False, None
+        return None
     if (
-        verdict == "CHANGES_REQUESTED"
+        allow_p3_only
+        and verdict == "CHANGES_REQUESTED"
         and payload["overall"]["correctness"] == "incorrect"
         and attests_completion(payload)
         and "BLOCKED" not in _explanation_rejections(payload)
         and _p3_finding_ids(reply)
         and not _security_signals(reply).open
     ):
-        return True, None
-    return False, "the canonical findings object does not approve"
+        return None
+    return "the canonical findings object does not approve"
 
 def _label_names(labels: Any) -> set[str]:
     """Label names on a PR or issue payload the recorder already read."""
@@ -4384,13 +4385,12 @@ def record(
     elif red_team_prompt is not None:
         raise RecordError("red-team prompt requires review_mode=red_team")
     # The strict receipt reader runs before the verdict readers decode the reply.
-    approve_p3_only, completion_refusal = (False, None) if is_ukrainian_review(task) else _approval_check(reply)
+    completion_refusal = None if is_ukrainian_review(task) else _completion_refusal(reply, allow_p3_only=True)
     review = _task_verdict(task, reply)
     repository, branch, sha = review.repository, review.branch, review.sha
     model, family, verdict, finding_count = review.model, review.family, review.verdict, review.finding_count
     ukrainian, sources_count, started = review.ukrainian, review.sources_count, review.started
-    if verdict == "CHANGES_REQUESTED" and approve_p3_only:
-        verdict = "APPROVED"
+    publish_p3_approval = verdict == "CHANGES_REQUESTED" and not ukrainian and completion_refusal is None
     if verdict == "APPROVED" and completion_refusal is not None:
         raise RecordError(f"{COMPLETION_REFUSED}: {completion_refusal}")
     if ukrainian and verdict == "APPROVED":
@@ -4480,12 +4480,11 @@ def record(
     login = adapter.identity()
     reply = repository_relative_reply(reply, task=task, primary_root=review_root)
     chunk = _item_chunk(task, reply, verdict, source_claims_validated=ukrainian and verdict == "APPROVED")
-    residuals = _p3_finding_ids(reply) if verdict == "APPROVED" else ()
+    scope_commits = tuple(commit.sha for commit in scope.commits) if mixed_pair else None
     comment_fields = dict(
         sha=sha,
         task_id=task_id,
         started=started,
-        verdict=verdict,
         model=model,
         family=family,
         reply=reply,
@@ -4499,22 +4498,10 @@ def record(
         denominator=None if chunk is None else chunk.denominator,
         coverage=None if chunk is None else chunk.coverage,
         void=None if chunk is None else chunk.void,
-        residuals=residuals,
-        scope_commits=tuple(commit.sha for commit in scope.commits) if mixed_pair else None,
+        scope_commits=scope_commits,
         second_review=second_review,
         effort=review.effort,
     )
-    comment = build_comment(**comment_fields)
-    destination = normalize_repository(github.active)
-    try:
-        check_texts(destination, [comment], environment={})
-    except PublishBlocked as exc:
-        # Only a finding in this body permits a projection. Scanner availability
-        # and publication failures retain their existing refusal behavior.
-        if exc.indices != frozenset({0}):
-            raise
-        comment = _withheld_comment(comment_fields, finding_count)
-        check_texts(destination, [comment], environment={})
     posted = False
     with pr_lock(repository, number, lock_root):
         # The PR may move while an earlier recorder owns the lock.
@@ -4545,13 +4532,18 @@ def record(
             recording_run=(task_id, task["run_nonce"]) if isinstance(task.get("run_nonce"), str) else None,
             recording_seat=(family, "ukrainian" if ukrainian else "code"),
         )
-        from lu_machinery.review.repair_round import receipt_at, record_admission, require_repair_verified
+        from lu_machinery.review.repair_round import (
+            receipt_at,
+            record_admission,
+            require_repair_verified,
+        )
 
         repair = budget_receipt.get("repair_round")
         repaired = repair or receipt_at(
             _repair_receipts(task_root), repository=repository, number=number, branch=branch, head=sha
         )
         existing = None
+        existing_verdict = None
         for item in comments:
             body = item.get("body")
             if not isinstance(body, str):
@@ -4581,28 +4573,51 @@ def record(
                         or list(marker.get("denominator") or ()) != list(chunk.denominator if chunk else ())
                         or list(marker.get("coverage") or ()) != list(chunk.coverage if chunk else ())
                         or marker.get("void") != (chunk.void if chunk else None)
-                        or tuple(marker.get("scope_commits") or ()) != tuple(sorted(set(comment_fields["scope_commits"] or ())))
+                        or tuple(marker.get("scope_commits") or ()) != tuple(sorted(set(scope_commits or ())))
                         or item.get("created_at") != item.get("updated_at")
                     ):
                         raise RecordError("existing verdict marker was edited or conflicts with task")
-                    if marker["verdict"] == verdict:
-                        existing = item
-                        break
-                    raise RecordError("existing verdict marker was edited or conflicts with task")
-        require_no_same_head_rejection(comments, sha, login, verdict)
-        if verdict == "APPROVED":
-            # Read under the lock, so a security finding another review just posted still binds.
-            _require_security_approval(
-                reply,
-                critical=_critical_review(task, facts),
-                critical_seat=_critical_review_seat(task, model),
-                inherited=_inherited_security_reviews(
-                    comments, login, task_root=task_root, task_id=task_id, started=started,
-                    repository=repository, number=number, branch=branch,
-                ),
-            )
-        if repaired is not None and verdict == "APPROVED":
-            require_repair_verified(reply, repaired)
+                    existing_verdict = marker["verdict"]
+                    if not publish_p3_approval and existing_verdict != verdict:
+                        raise RecordError("existing verdict marker was edited or conflicts with task")
+                    existing = item
+                    break
+        if verdict == "APPROVED" or publish_p3_approval:
+            # A P3-only rejection can publish as an approval only when this reply clears every approval-only gate.
+            # Check inherited security under the PR lock so a finding just posted still binds.
+            try:
+                require_no_same_head_rejection(comments, sha, login, "APPROVED")
+                _require_security_approval(
+                    reply,
+                    critical=_critical_review(task, facts),
+                    critical_seat=_critical_review_seat(task, model),
+                    inherited=_inherited_security_reviews(
+                        comments, login, task_root=task_root, task_id=task_id, started=started,
+                        repository=repository, number=number, branch=branch,
+                    ),
+                )
+                if repaired is not None:
+                    require_repair_verified(reply, repaired)
+            except RecordError:
+                if not publish_p3_approval:
+                    raise
+            else:
+                verdict = "APPROVED"
+        if publish_p3_approval and existing_verdict is not None and existing_verdict != verdict:
+            raise RecordError("existing verdict marker was edited or conflicts with task")
+        residuals = _p3_finding_ids(reply) if verdict == "APPROVED" else ()
+        comment_fields.update(verdict=verdict, residuals=residuals)
+        comment = build_comment(**comment_fields)
+        destination = normalize_repository(github.active)
+        try:
+            check_texts(destination, [comment], environment={})
+        except PublishBlocked as exc:
+            # Only a finding in this body permits a projection. Scanner availability
+            # and publication failures retain their existing refusal behavior.
+            if exc.indices != frozenset({0}):
+                raise
+            comment = _withheld_comment(comment_fields, finding_count)
+            check_texts(destination, [comment], environment={})
         if repair is not None:
             # The admission receipt is durable before the verdict exists, so the round is spent even if posting fails.
             record_admission(_repair_receipts(task_root), repair)
