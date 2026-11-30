@@ -7538,11 +7538,6 @@
       "message": "Need type annotation for \"result\" (hint: \"result: list[<type>] = ...\")"
     },
     {
-      "path": "lu_machinery/storage/generations.py",
-      "code": "no-any-return",
-      "message": "Returning Any from function declared to return \"None | dict[str, Any]\""
-    },
-    {
       "path": "lu_machinery/storage/paths.py",
       "code": "no-any-return",
       "message": "Returning Any from function declared to return \"dict[Any, Any]\""

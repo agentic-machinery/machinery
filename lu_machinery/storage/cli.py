@@ -167,20 +167,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="Select a generation restored under its own name in data/sources-generations/.",
         description=(
             "Used by restore: GENERATION must already sit in the store's generation\n"
-            "directory under its own name. Takes the writer lock, holds the file\n"
-            "read-only and switches the selector to it through the publisher. Works\n"
-            "with no selector yet (a fresh restore) or an existing one."
+            "directory under its own name. Takes the writer lock, validates SQLite\n"
+            "read state and receipt, holds the file read-only and switches the\n"
+            "selector through the publisher. Leaves a verified published receipt\n"
+            "byte-identical; pass --expect-sha256 to re-attest a mismatched receipt.\n"
+            "Works with no selector yet (a fresh restore) or an existing one."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     restore.add_argument("generation", type=Path, help="Restored generation file.")
     restore.add_argument("--store", type=Path, default=None, help=store_help)
+    restore.add_argument(
+        "--expect-sha256",
+        default=None,
+        help="Expected 64-hex SHA-256 digest of the generation; required to re-attest a mismatched receipt.",
+    )
     return parser
 
 
-def _restore_generation(selector: Path, generation: Path) -> generations.Publication:
+def _restore_generation(
+    selector: Path,
+    generation: Path,
+    *,
+    expect_sha256: str | None = None,
+) -> generations.Publication:
     with generations.writer_lock(selector, allow_missing=True) as held:
-        return generations.publish_generation(generation, held, mode="restore")
+        return generations.publish_generation(generation, held, mode="restore", expect_sha256=expect_sha256)
 
 
 def _selector(argument: Path | None) -> Path:
@@ -285,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"selector now selects {publication.generation.name}")
                 return 0
             if args.command == "restore-generation":
-                publication = _restore_generation(selector, args.generation)
+                publication = _restore_generation(selector, args.generation, expect_sha256=args.expect_sha256)
                 print(f"selector now selects {publication.generation.name}")
                 return 0
         except generations.GenerationError as error:
