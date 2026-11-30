@@ -1578,9 +1578,10 @@ class Cut:
             self.step = "product tests the release changes"
             # As in product CI, the project interpreter is the checkout's .venv: no interpreter variable.
             # Two xdist workers, so two host test slots: the run queues with every other test run on the host.
+            # The candidate takes them, so a release carries its own launcher fix into its own cut.
             result = self._sandboxed(argv, cwd=product, env=self.scratch_env(
                 LU_PRODUCT_ROOT=str(product), LEARN_UKRAINIAN_PRIMARY_REPO_ROOT=str(product),
-            ), timeout=1800, slots=2)
+            ), timeout=1800, slots=(2, python))
         except subprocess.TimeoutExpired as exc:
             raise CutError(f"product tests the release changes did not finish in {exc.timeout} s; see cut.log") from exc
         finally:
@@ -1604,7 +1605,7 @@ class Cut:
         return summary
 
     def _sandboxed(self, argv: Sequence[str | Path], *, cwd: Path, env: Mapping[str, str],
-                   timeout: int, slots: int | None = None) -> subprocess.CompletedProcess[str]:
+                   timeout: int, slots: tuple[int, Path] | None = None) -> subprocess.CompletedProcess[str]:
         """Run one product command under bubblewrap with product CI's view of the machine.
 
         The host is read-only, the work directory writable and the host binding hidden. The sandbox keeps
@@ -1615,9 +1616,10 @@ class Cut:
         The work directory is bound last, so a work directory under ``/tmp`` stays reachable. A private
         network namespace and user runtime directory keep the host's loopback services (the Monitor) and its
         user sockets (agents, session bus) out, as on a runner; gpg puts its agent socket in that directory.
-        With ``slots``, the command first waits for that many host test slots (``test_slots run``), taken
-        outside the sandbox, where the pool is writable, and held by the sandbox process until it exits. The
-        holder marker stays outside: inside, the pool is read-only, so a test run could not join the hold.
+        With ``slots`` (a count and the interpreter that runs the launcher), the command first waits for that
+        many host test slots (``test_slots run``), taken outside the sandbox, where the pool is writable, and held
+        by the sandbox process until it exits. The holder marker stays outside: inside, the pool is read-only, so
+        a test run could not join the hold.
         """
         bwrap = shutil.which("bwrap")
         if bwrap is None:
@@ -1642,8 +1644,7 @@ class Cut:
         if default_context_dir.exists():
             boundary += ["--tmpfs", default_context_dir, "--remount-ro", default_context_dir]
         lease: list[str | Path] = [] if slots is None else [
-            self.runtime_python or self.host_python, "-I", "-m", "lu_machinery.common.test_slots", "run",
-            "--slots", str(slots), "--"]
+            slots[1], "-I", "-m", "lu_machinery.common.test_slots", "run", "--slots", str(slots[0]), "--"]
         if slots is not None:
             boundary[2:2] = ["--unsetenv", test_slots.HOLDER_ENV, "--unsetenv", test_slots.SESSION_ENV]
         return self.run([*lease, *boundary, "--", *argv], cwd=cwd, env={**env, "TMPDIR": "/tmp"},
