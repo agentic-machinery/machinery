@@ -141,14 +141,19 @@ const runner = Machinery.createPanelRunner({panels: PANELS, optionalUrls: new Se
     )
     fleet_script = _page_script("fleet.html", until="\nconst PANELS = [")
     _node(_DOM + _machinery_js_prelude() + fleet_script + r"""
-const recent = renderRecent({tasks: [{task_id: 'finished', status: 'done'}],
+const payload = {tasks: [{task_id: 'finished', status: 'done'}],
   needs_attention: {total: 1530, tasks: [{task_id: 'unfinished', status: 'needs_finalize'},
-    {task_id: 'crashed', status: 'zombie'}]}});
-assert.match(recent, /1530 unfinished task records need a keep\/close decision/);
-assert.match(recent, /Showing up to 2/);
-assert.match(recent, /needs_finalize/);
-assert.match(recent, /zombie/);
+    {task_id: 'crashed', status: 'zombie'}]}};
+const decisions = renderDecisions(payload);
+assert.match(decisions, /1530 unfinished task records need a keep\/close decision/);
+assert.match(decisions, /Showing up to 2/);
+assert.match(decisions, /needs_finalize/);
+assert.match(decisions, /zombie/);
+assert.match(renderDecisions({needs_attention: {total: 0, tasks: []}}), /No task records need a keep\/close decision/);
+assert.doesNotMatch(renderDecisions({needs_attention: {total: null}}), /No task records/);
+const recent = renderRecent(payload);
 assert.match(recent, /finished/);
+assert.doesNotMatch(recent, /needs_finalize|zombie|keep\/close/);
 assert.doesNotMatch(renderWorkers({tasks: []}), /unfinished|zombie/);
 """)
 
@@ -385,8 +390,8 @@ def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
     subs_page = (dashboards / "subscriptions.html").read_text()
     assert subs_page.count('aria-live="polite"') == 1
     assert "Which subscription has unspent headroom before reset, when it resets, and whether anything is signed out." in subs_page
-    assert (dashboards / "fleet.html").read_text().count('aria-live="polite"') == 4
-    assert (dashboards / "comms.html").read_text().count('aria-live="polite"') == 2
+    assert (dashboards / "fleet.html").read_text().count('aria-live="polite"') == 5
+    assert (dashboards / "comms.html").read_text().count('aria-live="polite"') == 5
     assert (dashboards / "pull-requests.html").read_text().count('aria-live="polite"') == 1
     assert (dashboards / "milestones.html").read_text().count('aria-live="polite"') == 1
     assert (dashboards / "journal.html").read_text().count('aria-live="polite"') == 1

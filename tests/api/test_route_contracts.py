@@ -785,8 +785,14 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
       elements.set('deliveries-content', {innerHTML: '', textContent: ''});
       const held = new Map();
       const deliveryFetches = [];
+      const countFetches = [];
       globalThis.fetch = (url) => {
         const u = String(url);
+        // The section counts above the list read the same route; they are recorded apart from the list's reads.
+        if (u.startsWith('/api/fleet/deliveries?limit=1&')) {
+          countFetches.push(u);
+          return new Promise(() => {});
+        }
         if (u.startsWith('/api/fleet/deliveries')) {
           deliveryFetches.push(u);
           return new Promise(resolve => held.set(u, resolve));
@@ -801,6 +807,8 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
       const raceApi = new Function('Machinery', commsBody + '\nrunner.start();\nreturn {navigateFilters};')(M);
       await new Promise(resolve => setImmediate(resolve));
       assert.deepEqual(deliveryFetches, ['/api/fleet/deliveries?limit=25']);
+      assert.deepEqual(countFetches, ['dead_lettered&since=7d', 'failed&since=7d', 'queued&since=all', 'running&since=all']
+        .map(query => `/api/fleet/deliveries?limit=1&state=${query}`));
       // Change filter while initial deliveries GET is still pending.
       raceApi.navigateFilters('?state=dead_lettered');
       assert.equal(fakeLoc.search, '?state=dead_lettered');

@@ -14,7 +14,7 @@
     <div class="title">
       <h1>Machinery</h1>
       <span class="muted" id="machinery-version" data-version="__MACHINERY_VERSION__" data-repository="__MACHINERY_REPOSITORY__"></span>
-      <p class="purpose">What needs attention now: firing alerts, unspent subscription headroom, agents working now, projects, and merge queue status.</p>
+      <p class="purpose">What needs attention now: firing alerts, unspent subscription headroom, projects, agents working now, and merge queue status.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -31,6 +31,7 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
+  <!-- Shared section order: blocked or broken (alerts), at risk (capacity, projects), moving (working, queue). -->
   <section class="wide stacked" id="alerts">
     <h2>Alerts firing <span class="age" id="alerts-age"></span></h2>
     <p id="alerts-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
@@ -41,15 +42,15 @@
     <p id="usage-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="usage-content">Loading…</div>
   </section>
-  <section class="wide stacked" id="working">
-    <h2>Working now <span class="age" id="working-age"></span> <a class="more" href="/fleet">Full fleet →</a></h2>
-    <p id="working-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
-    <div id="working-content">Loading…</div>
-  </section>
   <section class="wide stacked" id="projects">
     <h2>Projects <span class="age" id="projects-age"></span> <a class="more" href="/projects">View all projects →</a></h2>
     <p id="projects-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="projects-content">Loading…</div>
+  </section>
+  <section class="wide stacked" id="working">
+    <h2>Working now <span class="age" id="working-age"></span> <a class="more" href="/fleet">Full fleet →</a></h2>
+    <p id="working-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="working-content">Loading…</div>
   </section>
   <section id="queue">
     <h2>Merge queue status <span class="age" id="prs-age"></span> <a class="more" href="/pull-requests">All pull requests →</a></h2>
@@ -119,6 +120,7 @@ function renderAlerts(alerts) {
   const info = alertGroups(items.filter(alert => alert.severity === "info"));
   const beat = alerts.heartbeat ? '<p class="ok">Alertmanager heartbeat present.</p>'
     : '<p class="bad">Alertmanager heartbeat (Watchdog) missing: alerting may be down.</p>';
+  if (!items.length && alerts.heartbeat) return '<p class="ok">Nothing firing. Alertmanager heartbeat present.</p>';
   const problemBlock = problems.length ? table(ALERT_HEAD, problems.map(alertRow), true)
     : `<p class="ok">${info.length ? "No problems firing." : "Nothing firing."}</p>`;
   const infoBlock = info.length ? `<h3>Recent information</h3>${table(INFO_HEAD, info.map(alertRow), true)}` : "";
@@ -137,6 +139,7 @@ function renderCapacitySummary(subs, logins, now = Date.now()) {
   const summary = summarizeSubscriptions(subs, logins, now);
   const staleAfter = subs?.stale_after_s;
   const accounts = liveAccounts(subs);
+  if (!accounts.length) return '<p class="muted">No active subscriptions reported.</p>';
   const stats = [
     `<span><b>${summary.total}</b> active pools</span>`,
     summary.redCount ? `<span class="bad"><b>${summary.redCount}</b> unspent headroom (≤ ${HEADROOM_URGENT_DAYS}d)</span>` : "",
@@ -165,9 +168,7 @@ function renderCapacitySummary(subs, logins, now = Date.now()) {
   ];
   if (logins === null || logins === undefined) notes.push("Sign-in state unknown: the sign-in reader did not answer.");
   else if (logins.state === "pending") notes.push("Sign-in state is refreshing…");
-  const body = poolRows.length
-    ? table(["Pool", "Headroom", "Weekly left", "Resets", "Sign-in", "Reading"], poolRows, true)
-    : '<p class="muted">No active subscriptions reported.</p>';
+  const body = table(["Pool", "Headroom", "Weekly left", "Resets", "Sign-in", "Reading"], poolRows, true);
   return `<div class="summary-stats">${stats.join("")}</div>`
     + body + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("");
 }
