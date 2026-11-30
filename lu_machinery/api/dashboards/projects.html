@@ -455,11 +455,12 @@ function collectProjects(data, globalPlan, now, milestoneReading = null, capture
       // counts depend on its own list and verdicts, not on dependency coverage across the fleet.
       const listComplete = !isPrivate && !expired && issuesStatus === "ok";
       const blockedKnown = listComplete && plan.usable && unaccountedCount === 0;
+      const splitKnown = !plan.usable ? listComplete : blockedKnown && plan.workers === "ok";
       const counts = {
         blocked: blockedKnown,
-        readyNow: listComplete && plan.usable && plan.workers === "ok",
+        readyNow: splitKnown,
         open: listComplete,
-        split: listComplete,
+        split: splitKnown,
       };
 
       const goal = {
@@ -536,7 +537,7 @@ function readyStatusBadge(enriched, plan) {
   if (readyStatus) return '<span class="ms-badge ok">Ready</span>';
   return plan.status === "partial"
     ? '<span class="ms-badge muted">Status unknown (partial)</span>'
-    : '<span class="ms-badge muted">Dependencies unknown</span>';
+    : '<span class="ms-badge muted">No planning verdict</span>';
 }
 
 function renderIssueLabels(labels) {
@@ -602,7 +603,7 @@ function renderGoalBlockerSummary(goal) {
   const n = goal.blockedIssues.length;
   if (plan.usable && goal.listComplete && goal.unaccountedCount > 0) {
     const total = n + goal.unblockedIssues.length;
-    const gap = `${goal.unaccountedCount} of ${plural(total, "open issue", "open issues")} ${goal.unaccountedCount === 1 ? "has" : "have"} unknown dependencies`;
+    const gap = `${goal.unaccountedCount} of ${plural(total, "open issue", "open issues")} ${goal.unaccountedCount === 1 ? "has" : "have"} no planning verdict`;
     return n > 0
       ? `<span class="bad">${n} blocked</span> <span class="warn">· ${escapeHtml(gap)}</span>`
       : `<span class="warn">No known blockers · ${escapeHtml(gap)}</span>`;
@@ -654,8 +655,8 @@ function renderGoalItem(goal) {
       detailParts.push(`<p class="warn">Blocker and ready-now status unknown (${escapeHtml(why)}).</p>`);
     } else if (goal.unaccountedCount > 0) {
       detailParts.push(goal.listComplete
-        ? `<p class="warn">${plural(goal.unaccountedCount, "open issue has", "open issues have")} unknown dependencies (no readable Dependencies section); the blocked count is a lower bound.</p>`
-        : '<p class="warn">Some listed open issues have unknown dependencies; the blocked count is a lower bound.</p>');
+        ? `<p class="warn">${plural(goal.unaccountedCount, "open issue has", "open issues have")} no planning verdict (dependencies not fully resolved, or not read); the blocked and ready counts are lower bounds.</p>`
+        : '<p class="warn">Some listed open issues have no planning verdict; the blocked and ready counts are lower bounds.</p>');
     }
 
     if (plan.usable && goal.blockedIssues.length) {
@@ -678,7 +679,7 @@ function renderGoalItem(goal) {
           ...goal.unblockedIssues.filter(item => isIssueReadyNow(item, plan)),
           ...goal.unblockedIssues.filter(item => !isIssueReadyNow(item, plan)),
         ];
-        detailParts.push(`<h4>Overdue (${knownCount(readyFirst.length, goal.counts.open)})</h4>`);
+        detailParts.push(`<h4>Overdue (${goal.counts.blocked || !plan.usable ? knownCount(readyFirst.length, goal.counts.open) : `${readyFirst.length} listed`})</h4>`);
         detailParts.push(renderIssueStatusTable(readyFirst, plan));
       } else {
         const readyNowIssues = goal.unblockedIssues.filter(item => isIssueReadyNow(item, plan));
@@ -690,7 +691,7 @@ function renderGoalItem(goal) {
         if (otherOpenIssues.length) {
           const name = !plan.usable ? "Open issues"
             : (goal.blockedIssues.length || readyNowIssues.length) ? "Other open" : "Open";
-          detailParts.push(`<h4>${escapeHtml(name)} (${knownCount(otherOpenIssues.length, goal.counts.split)})</h4>`);
+          detailParts.push(`<h4>${escapeHtml(name)} (${goal.counts.split ? otherOpenIssues.length : `${otherOpenIssues.length} listed`})</h4>`);
           detailParts.push(renderIssueStatusTable(otherOpenIssues, plan));
         }
       }
@@ -946,17 +947,17 @@ function renderTopBlockers(plan, data = null, now = Date.now()) {
   const ranked = rankBlockers(plan.blockers);
   const unknownDeps = plan.coverage.dependency_unknown;
   const depsNote = !complete && isNonNegInt(unknownDeps) && unknownDeps > 0
-    ? `${plural(unknownDeps, "open issue has", "open issues have")} unknown dependencies (no readable Dependencies section)`
+    ? `${plural(unknownDeps, "open issue has", "open issues have")} dependencies that could not be fully resolved`
     : null;
   if (!ranked.length) {
     const note = plan.partialNote ? ` (${plan.partialNote})` : "";
     out.push(complete
       ? '<p class="muted">No ranked blockers in the current snapshot.</p>'
-      : `<p class="warn">${escapeHtml(`No known blockers in the repositories read${note}.${depsNote ? ` ${depsNote}.` : ""}`)}</p>`);
+      : `<p class="warn">${escapeHtml(`No ranked blockers in the repositories read${note}.${depsNote ? ` ${depsNote}.` : ""}`)}</p>`);
     return out.join("");
   }
   if (plan.partialNote) out.push(`<p class="warn">Planning coverage is ${escapeHtml(plan.partialNote)}.</p>`);
-  if (depsNote) out.push(`<p class="warn">${escapeHtml(depsNote)}, so impact counts are lower bounds.</p>`);
+  if (depsNote) out.push(`<p class="warn">${escapeHtml(depsNote)}, so dependent counts are lower bounds.</p>`);
   const repos = Array.isArray(data?.repositories) ? data.repositories : [];
   // Known edges give a floor even when other issues' dependencies are unknown.
   const impact = value => (!isNonNegInt(value) ? "unknown" : complete ? String(value) : `at least ${value}`);
@@ -964,9 +965,9 @@ function renderTopBlockers(plan, data = null, now = Date.now()) {
     td(issueRefLink(row.ref)),
     td(escapeHtml(blockerProjectName(row.ref, repos))),
     blockerAge(row, now),
-    td(`unblocks ${escapeHtml(impact(row.total))} (direct ${escapeHtml(impact(row.direct))})`),
+    td(`${escapeHtml(impact(row.total))} dependent ${row.total === 1 ? "issue" : "issues"} (${escapeHtml(impact(row.direct))} direct)`),
   ]);
-  out.push(renderTable(["Issue", "Project", "Age", "Impact"], rows));
+  out.push(renderTable(["Issue", "Project", "Age", "Dependents"], rows));
   return out.join("");
 }
 
@@ -996,7 +997,7 @@ function renderReadyNow(plan) {
   }
   const unknownDeps = plan.coverage.dependency_unknown;
   if (!plan.complete && isNonNegInt(unknownDeps) && unknownDeps > 0) {
-    notes.push(`${plural(unknownDeps, "open issue has", "open issues have")} unknown dependencies (no readable Dependencies section) and cannot be ready now.`);
+    notes.push(`${plural(unknownDeps, "open issue has", "open issues have")} dependencies that could not be fully resolved, so they cannot be marked ready.`);
   }
   if (notes.length) out.push(`<p class="warn">${escapeHtml(notes.join(" "))}</p>`);
   if (!plan.readyNow.length) {
@@ -1097,12 +1098,7 @@ function renderProjectChips(latest, now = Date.now(), planningReading = null, mi
   const hasData = Boolean(data && typeof data === "object" && data.status !== "pending");
   const fresh = hasData ? (captured?.fresh ?? milestoneFreshness(data, milestoneReading, now)) : null;
   const collected = hasData ? collectProjects(data, plan, now, milestoneReading, fresh) : null;
-  const complete = collected ? completeMilestoneRepos(data, milestoneReading, now, fresh) : null;
-  const milestoneGap = !collected || !collected.repos.length
-    || collected.repos.some(repo => repo && !repo.private
-      && (typeof repo.repository !== "string" || !complete.has(repo.repository.toLowerCase())))
-    || collected.entries.some(entry => !entry.isPrivate && entry.unaccountedCount > 0);
-  const planGap = plan.status === "partial" ? "partial" : (milestoneGap || !plan.complete) ? "incomplete" : null;
+  const planGap = plan.status === "partial" ? "partial" : !plan.complete ? "incomplete" : null;
   const planScope = isNonNegInt(plan.coverage.private_open_issues) && plan.coverage.private_open_issues === 0
     ? null : "public";
   const out = [];
