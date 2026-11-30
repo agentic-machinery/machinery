@@ -882,8 +882,7 @@ def test_product_sandbox_runs_pytest_and_npm_children_with_private_writable_temp
     product = work / "product"
     product.mkdir(parents=True)
     (work / "tmp").mkdir()
-    # Reproduce a TMPDIR path the scratch plugin cannot trust, even on runners
-    # where the rest of the fixture's ancestry is safe.
+    # The scratch plugin would not trust this TMPDIR; the sandbox's own /tmp replaces it.
     (work / "tmp").chmod(0o770)
     (work / "home").mkdir()
     outside = tmp_path / "outside"
@@ -910,14 +909,15 @@ def test_boundary(capfd):
         assert device.read(1) == b""
         assert device.write(b"probe") == 5
     temp = Path(os.environ["TMPDIR"])
-    assert temp.is_relative_to("/dev/shm")
+    assert temp.is_relative_to("/tmp")
     (temp / "scratch-probe").write_text("private temp")
     Path("inside").write_text("sandbox data")
     for path in (Path({str(outside)!r}), Path("/dev/release-cut-probe")):
         try:
             path.write_text("sandbox data")
         except OSError as error:
-            assert error.errno == errno.EROFS
+            # A host path under /tmp is not in the sandbox at all.
+            assert error.errno in {{errno.EROFS, errno.ENOENT}}
         else:
             raise AssertionError(f"the sandbox wrote outside its work directory: {{path}}")
     assert not Path({str(context)!r}).exists()
@@ -1002,7 +1002,7 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
     def build(_cut, _version):
         sums = work / "SHA256SUMS"
         sums.write_text("fixture checksums\n")
-        return {"sums": sums}
+        return {"sums": sums, "wheel": work / "lu_machinery-0.1.22-py3-none-any.whl"}
 
     def wheelhouse(_cut, _files, _version):
         lock = work / "consumer.lock"
@@ -1035,12 +1035,20 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
         if command[0] != str(sandbox):
             return real_run(cut, argv, **kwargs)
         delimiter = command.index("--")
+        root = []
+        for entry in sorted(os.scandir("/"), key=lambda entry: entry.name):
+            if entry.name not in {"dev", "tmp"}:
+                root += (["--symlink", os.readlink(entry.path), entry.path] if entry.is_symlink()
+                         else ["--ro-bind", entry.path, entry.path])
+        runtime = Path("/run/user", str(os.getuid()))
         assert command[:delimiter] == [
-            str(sandbox), "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--remount-ro", "/dev",
+            str(sandbox), "--die-with-parent", "--unshare-net", *root, "--dev", "/dev", "--remount-ro", "/dev",
             "--perms", "0700", "--tmpfs", "/dev/shm",
-            "--bind", str(work), str(work),
+            "--perms", "0700", "--tmpfs", "/tmp", "--bind", str(work), str(work),
+            *(["--perms", "0700", "--tmpfs", str(runtime)] if runtime.is_dir() else []),
             "--tmpfs", str(context_file.parent), "--remount-ro", str(context_file.parent),
         ]
+        assert kwargs["env"]["TMPDIR"] == "/tmp"
         consumer = command[delimiter + 1:]
         if consumer[:3] == [str(candidate), "-m", "pytest"]:
             assert hook_test in consumer
@@ -1076,6 +1084,7 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
     })
     for step in ("node_refusals", "node_isolation", "resources"):
         monkeypatch.setattr(Cut, step, lambda *_: None)
+    monkeypatch.setattr(Cut, "affected_product_tests", lambda *_: "1 file(s), 1 case(s) passed with the candidate")
     monkeypatch.setattr(Cut, "contract_canary", lambda *_: subprocess.CompletedProcess([], 0, "code: PASS", ""))
     monkeypatch.setattr(Cut, "remote_state", lambda *_: (True, "prerelease", [42]))
     monkeypatch.setattr(Cut, "post_release", lambda *_a, **_k: 43)
@@ -1345,7 +1354,7 @@ def test_success_reaps_only_rebuildable_scratch_and_failure_preserves_it(monkeyp
                   machinery_repo=REPO, product_repo="learn-ukrainian/learn-ukrainian", host_python=tmp_path / "python",
                   primary=tmp_path, alert=False, x_agent="codex/cto-45ff-cutclean-sol")
         monkeypatch.setattr(cut, "preflight", lambda: (decide(), TITLES, "0.1.22"))
-        monkeypatch.setattr(cut, "build", lambda *_: {"sums": sums})
+        monkeypatch.setattr(cut, "build", lambda *_: {"sums": sums, "wheel": Path("lu_machinery-0.1.22-py3-none-any.whl")})
         monkeypatch.setattr(cut, "wheelhouse", lambda *_: lock)
         monkeypatch.setattr(cut, "install", lambda *_: work / "accept/bin/python")
         monkeypatch.setattr(cut, "run", lambda *_a, **_k: subprocess.CompletedProcess([], 0, "", ""))
@@ -1355,6 +1364,7 @@ def test_success_reaps_only_rebuildable_scratch_and_failure_preserves_it(monkeyp
             "prefix": str(work / "accept/node"), "node": "node", "npm": "npm",
             "node_version": "22", "npm_version": "10",
         })
+        monkeypatch.setattr(cut, "affected_product_tests", lambda *_a: "1 file(s), 1 case(s) passed with the candidate")
         monkeypatch.setattr(cut, "consumer_collection", lambda *_a, **_k: "1 test collected")
         monkeypatch.setattr(cut, "contract_canary", lambda: subprocess.CompletedProcess([], 0, "code: PASS", ""))
         monkeypatch.setattr(cut, "post_release", lambda *_: 1)
