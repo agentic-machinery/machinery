@@ -1,6 +1,7 @@
 """The issue-link check admits exactly the PRs #1742 allows.
 
 Defect classes: a PR body with no issue link is admitted (or a valid link form is refused),
+including text that renders as code or raw text counted as a link,
 and the no-issue exception is ignored or any other label or author bypasses the check.
 """
 
@@ -54,6 +55,20 @@ HUMAN = {"login": "someone", "id": 7, "type": "User"}
     ("<code>\nx\n</code>\n\nCloses #12", True),
     ("<!-- <code> -->\n\nCloses #12", True),
     ("<code a=/>Closes #12</code>", False),
+    # Tag spellings that are not tags (attribute value, comment, CDATA, PI), raw text, and markup a
+    # renderer could read differently all leave the code element open or hide the rest.
+    ('<code title="</code>">Closes #12</code>', False),
+    ('<code title="</code>">\n\nCloses #12', False),
+    ("<code><!-- </code> -->Closes #12</code>", False),
+    ("<code><![CDATA[</code>]]>Closes #12</code>", False),
+    ("<code><?x </code> ?>Closes #12</code>", False),
+    ("<!-- --!> <code> -->\n\nCloses #12", False),
+    ("<code>a <xmp></code>Closes #12</xmp>", False),
+    ("<xmp/></code>Closes #12", False),
+    ("<plaintext>x</plaintext>Closes #12", False),
+    ("<div>\n<!--\n\nCloses #12", False),
+    ("<svg>\n</svg>\n\nCloses #12", False),
+    ("<div>\n<![CDATA[ x ]]>\n</div>\n\nCloses #12", False),
     ("Closes \\#12", False),
     ("Closes &#35;12", False),
     ("Closes\n\n```\ncode\n```\n\n#12", False),
