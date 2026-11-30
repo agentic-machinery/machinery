@@ -24,6 +24,7 @@ import os
 import re
 import sys
 from collections.abc import Callable, Mapping
+from html.parser import HTMLParser
 from pathlib import Path
 
 from lu_machinery.ci._location import module_name
@@ -40,12 +41,15 @@ ISSUE_LINK_RE = re.compile(
     r"|(?:(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#(?P<num>[1-9][0-9]*)))(?!\w)"
 )
 
-# Code-like elements, opening and closing, by name. HTML5 has no self-closing form for them: a parser
-# ignores the "/" of "<code/>" and opens the element, so every opening tag opens one.
-_HTML_CODE_TAG_RE = re.compile(
-    r"<(?P<open>code|pre|kbd|samp|tt)(?![A-Za-z0-9-])|</(?P<close>code|pre|kbd|samp|tt)[ \t\r\n]*>",
-    re.IGNORECASE | re.ASCII,
-)
+# Elements whose text is never prose: code-like elements, and those whose content an HTML5 tokenizer
+# reads as raw text (no tags inside) up to their own end tag; plaintext has none.
+_RAW_TEXT_ELEMENTS = frozenset({*HTMLParser.CDATA_CONTENT_ELEMENTS, *HTMLParser.RCDATA_CONTENT_ELEMENTS, "plaintext"})
+_HIDING_ELEMENTS = frozenset({"code", "pre", "kbd", "samp", "tt", *_RAW_TEXT_ELEMENTS})
+# Where this reader and a renderer can disagree on what is a tag: foreign content (CDATA sections,
+# HTML breakout and integration points) and noscript (raw text only when scripting is on).
+_AMBIGUOUS_ELEMENTS = frozenset({"svg", "math", "noscript"})
+# Names an element no end tag can close, so the rest of the body stays hidden.
+_REST_HIDDEN = ""
 
 # Stands in for every dropped span. It is not whitespace and not a word character, so no reference
 # pattern matches across it; the parser turns a NUL in the input into U+FFFD, so input cannot forge it.
@@ -66,17 +70,45 @@ def _markdown_parser():
     return MarkdownIt("commonmark").enable("table").disable("text_join")
 
 
-def _track_code_elements(html: str, open_code: list[str]) -> None:
-    """Apply the code-like tags in *html*, in order, to the stack of open code-like element names.
+class _OpenElements(HTMLParser):
+    """The elements a body's raw HTML leaves open whose text is never prose, read by an HTML5 tokenizer.
 
-    A closing tag closes only the innermost open element, and only when the names match, so a stray
-    or mismatched closing tag leaves the element open and its text still never counts.
+    Every HTML block and inline HTML token is fed in document order to this one tokenizer, so a tag
+    spelling inside an attribute value, comment, CDATA section, processing instruction or raw text
+    is not a tag. An end tag closes only the innermost open element, and only when the names match.
+    Where the tokenizer could disagree with a renderer (markup left unfinished at the end of a piece,
+    a CDATA section, foreign content, noscript), the rest of the body is hidden: fail closed.
     """
-    for tag in _HTML_CODE_TAG_RE.finditer(html):
-        if tag["open"]:
-            open_code.append(tag["open"].lower())
-        elif open_code and open_code[-1] == tag["close"].lower():
-            open_code.pop()
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.open: list[str] = []
+
+    def feed_markup(self, html: str) -> None:
+        if _REST_HIDDEN in self.open:
+            return
+        self.feed(html)
+        if self.rawdata:  # Unfinished markup: a renderer reads the text that follows into it.
+            self.open.append(_REST_HIDDEN)
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        if tag in _AMBIGUOUS_ELEMENTS:
+            self.open.append(_REST_HIDDEN)
+        elif tag in _HIDING_ELEMENTS:
+            self.open.append(tag)
+
+    def handle_startendtag(self, tag: str, attrs: list) -> None:
+        # HTML5 ignores the "/" of a non-void element: "<code/>" opens code and "<xmp/>" starts raw text.
+        self.handle_starttag(tag, attrs)
+        if tag in _RAW_TEXT_ELEMENTS:
+            self.set_cdata_mode(tag, escapable=tag in self.RCDATA_CONTENT_ELEMENTS)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.open and self.open[-1] == tag:
+            self.open.pop()
+
+    def unknown_decl(self, data: str) -> None:
+        self.open.append(_REST_HIDDEN)  # A CDATA section: in HTML content a renderer ends it at the first ">".
 
 
 def markdown_prose(text: str) -> str:
@@ -85,27 +117,28 @@ def markdown_prose(text: str) -> str:
     Code never counts: fenced blocks (any opening length, longer closing fences), indented blocks
     (spaces or tabs, inside containers too) and inline spans of any backtick length are dropped by a
     CommonMark parser, not by regular expressions. Raw HTML is dropped: HTML blocks whole (comments,
-    ``<pre>`` and every other block), inline tags, and the text inside an inline code-like element
-    (``<code>``, ``<pre>``, ``<kbd>``, ``<samp>``, ``<tt>``, a ``/`` before ``>`` included, since HTML5
-    opens these elements either way) up to the closing tag of the innermost open element. A closing tag
-    for any other element closes nothing, and an element left open hides the rest of the body.
+    ``<pre>`` and every other block) and inline tags. The raw HTML of blocks and inline tags is also
+    read in order by an HTML5 tokenizer (``_OpenElements``), and text inside a code-like element
+    (``<code>``, ``<pre>``, ``<kbd>``, ``<samp>``, ``<tt>``, a ``/`` before ``>`` included) or a
+    raw-text element (``<xmp>``, ``<textarea>``, ``<plaintext>``, ...) is dropped up to the end tag of
+    the innermost open element. Any other end tag closes nothing, an element left open hides the
+    rest of the body, and so does raw HTML the tokenizer could read differently from a renderer.
     Each dropped inline span, image, autolink (its text is percent-decoded), backslash escape and
     character reference becomes ``PROSE_GAP``, and
     blocks are separated by a ``PROSE_GAP`` line, so text around a dropped span never joins into a
-    reference the raw body does not contain and an escaped ``\\#`` never reads as ``#``. Code-like tags
-    inside an HTML block open and close elements too (an HTML block that is one comment does not). Emphasis and
+    reference the raw body does not contain and an escaped ``\\#`` never reads as ``#``. Emphasis and
     link markup are not gaps: ``Closes **#42**`` still counts. A body nested past the parser's limit is
     not trusted (the parser would read deeper code as text), so it yields no prose and links nothing.
     """
     parser = _markdown_parser()
     limit = parser.options["maxNesting"] - 1
     lines: list[str] = []
-    open_code: list[str] = []
+    elements = _OpenElements()
     for token in parser.parse(text):
         if token.level >= limit:
             return ""
-        if token.type == "html_block" and not token.content.startswith("<!--"):
-            _track_code_elements(token.content, open_code)
+        if token.type == "html_block":
+            elements.feed_markup(token.content)
         if token.type != "inline":
             continue
         parts: list[str] = []
@@ -120,9 +153,9 @@ def markdown_prose(text: str) -> str:
             elif in_autolink:
                 continue
             elif child.type == "html_inline":
-                _track_code_elements(child.content, open_code)
+                elements.feed_markup(child.content)
                 parts.append(PROSE_GAP)
-            elif open_code:
+            elif elements.open:
                 continue
             elif child.type == "text":
                 parts.append(child.content)
