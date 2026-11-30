@@ -96,11 +96,7 @@ DEFAULT_CODEXBAR_CACHE_TTL_S = (
 # scheduler pass as the CodexBar lanes (_run_all_refreshes), so by default
 # they stay fresh for that pass's window (_codexbar_cache_ttl_s). A shorter
 # window of their own goes stale before the next pass can replace the reading.
-# CURSOR_CACHE_TTL_S and API_ACCOUNT_CACHE_TTL_S still replace it exactly.
-# These two names stay only because codexbar_usage re-exports them.
-DEFAULT_CURSOR_CACHE_TTL_S = DEFAULT_CODEXBAR_CACHE_TTL_S
-DEFAULT_API_ACCOUNT_CACHE_TTL_S = DEFAULT_CODEXBAR_CACHE_TTL_S
-# A NEED_LOGIN probe result gets a much shorter fresh-window than a healthy
+# CURSOR_CACHE_TTL_S and API_ACCOUNT_CACHE_TTL_S still replace it exactly.# A NEED_LOGIN probe result gets a much shorter fresh-window than a healthy
 # one. NEED_LOGIN routinely reflects a transient state — a CLI status race,
 # an operator finishing `cursor-agent login` mid-session, or a key file
 # written after the driver started — and serving it as "fresh" for the whole
