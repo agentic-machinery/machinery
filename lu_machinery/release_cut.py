@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Literal
 
 from lu_machinery import host_context
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, test_slots
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import (
     ENV_ALIASES,
@@ -1577,33 +1577,34 @@ class Cut:
             self.refresh_adopt_snapshot(product)
             self.step = "product tests the release changes"
             # As in product CI, the project interpreter is the checkout's .venv: no interpreter variable.
+            # Two xdist workers, so two host test slots: the run queues with every other test run on the host.
             result = self._sandboxed(argv, cwd=product, env=self.scratch_env(
                 LU_PRODUCT_ROOT=str(product), LEARN_UKRAINIAN_PRIMARY_REPO_ROOT=str(product),
-            ), timeout=1800)
+            ), timeout=1800, slots=2)
         except subprocess.TimeoutExpired as exc:
             raise CutError(f"product tests the release changes did not finish in {exc.timeout} s; see cut.log") from exc
         finally:
             # Adoption starts from product main as cloned: drop whatever the tests left in the checkout.
             self.git(product, "reset", "--quiet", "--hard", "HEAD")
             self.git(product, "clean", "-ffdxq")
-        failed = [] if not junit.is_file() else [
-            case.node_id for case in parse_junit([junit]) if case.outcome in {"failed", "error"}]
+        cases = parse_junit([junit]) if junit.is_file() else []
+        failed = [case.node_id for case in cases if case.outcome in {"failed", "error"}]
         if failed:
             more = f"; {len(failed) - SUMMARY_ROW_CAP} more in {junit}" if len(failed) > SUMMARY_ROW_CAP else ""
             raise CutError(f"{len(failed)} product test node(s) the release changes failed with the candidate: "
                            + ", ".join(failed[:SUMMARY_ROW_CAP]) + more)
-        cases = len(parse_junit([junit])) if junit.is_file() else 0
-        # Exit 5 is a selection whose every case the markers deselect.
-        if result.returncode and not (result.returncode == 5 and cases == 0):
+        # No report, no case or a non-zero exit is no proof: crashed workers end in "no tests ran" (exit 5).
+        if result.returncode or not cases:
             failure = ("product runtime sandbox could not start" if result.stderr.startswith("bwrap:")
                        else "product tests the release changes failed")
-            raise CutError(f"{failure} (exit {result.returncode}) with no failing node reported; see cut.log")
-        summary = f"{len(selected)} file(s), {cases} case(s) passed with the candidate"
+            raise CutError(f"{failure} (exit {result.returncode}, {len(cases)} case(s) reported, no failing node); "
+                           "see cut.log")
+        summary = f"{len(selected)} file(s), {len(cases)} case(s) passed with the candidate"
         self.say(f"product tests the release changes: {summary}")
         return summary
 
     def _sandboxed(self, argv: Sequence[str | Path], *, cwd: Path, env: Mapping[str, str],
-                   timeout: int) -> subprocess.CompletedProcess[str]:
+                   timeout: int, slots: int | None = None) -> subprocess.CompletedProcess[str]:
         """Run one product command under bubblewrap with product CI's view of the machine.
 
         The host is read-only, the work directory writable and the host binding hidden. The sandbox keeps
@@ -1614,6 +1615,9 @@ class Cut:
         The work directory is bound last, so a work directory under ``/tmp`` stays reachable. A private
         network namespace and user runtime directory keep the host's loopback services (the Monitor) and its
         user sockets (agents, session bus) out, as on a runner; gpg puts its agent socket in that directory.
+        With ``slots``, the command first waits for that many host test slots (``test_slots run``), taken
+        outside the sandbox, where the pool is writable, and held by the sandbox process until it exits. The
+        holder marker stays outside: inside, the pool is read-only, so a test run could not join the hold.
         """
         bwrap = shutil.which("bwrap")
         if bwrap is None:
@@ -1637,8 +1641,13 @@ class Cut:
         default_context_dir = host_context.DEFAULT_PATH.parent
         if default_context_dir.exists():
             boundary += ["--tmpfs", default_context_dir, "--remount-ro", default_context_dir]
-        return self.run([*boundary, "--", *argv], cwd=cwd, env={**env, "TMPDIR": "/tmp"}, timeout=timeout,
-                        check=False, kill_group=True)
+        lease: list[str | Path] = [] if slots is None else [
+            self.runtime_python or self.host_python, "-I", "-m", "lu_machinery.common.test_slots", "run",
+            "--slots", str(slots), "--"]
+        if slots is not None:
+            boundary[2:2] = ["--unsetenv", test_slots.HOLDER_ENV, "--unsetenv", test_slots.SESSION_ENV]
+        return self.run([*lease, *boundary, "--", *argv], cwd=cwd, env={**env, "TMPDIR": "/tmp"},
+                        timeout=timeout, check=False, kill_group=True)
 
     def consumer_collection(
         self, python: Path, product: Path, *, node_tools: tuple[str, str] | None = None,

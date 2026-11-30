@@ -388,13 +388,20 @@ does these steps in order:
      --strict-markers --junitxml="$WORK/product-affected.xml" <selected files>
    ```
 
-   Afterwards `git reset --hard` and `git clean -ffdx` return the checkout to
-   the cloned commit, so adoption starts from product `main` as cloned. The
-   run has 1800 seconds; running out of time stops the cut. A failed or
+   The run first takes two host test slots outside the sandbox
+   (`python -m lu_machinery.common.test_slots run --slots 2 -- <bwrap ...>`,
+   with the running machinery interpreter), so it queues with every other
+   test run on the host, and the sandbox process holds the slots until it
+   ends. The holder marker (`LU_TEST_SLOTS_HOLDER`, `LU_TEST_SLOTS_SESSION`)
+   is unset at the boundary, because the pool is read-only inside and a test
+   run there could not join the hold. A refusal (exit 75) stops the cut. Afterwards `git reset --hard` and `git clean -ffdx`
+   return the checkout to the cloned commit, so adoption starts from product
+   `main` as cloned. The run has 1800 seconds, any wait for slots included;
+   running out of time stops the cut. A failed or
    erroring node stops the cut, and the failure names the node ids (the first
-   50; the JUnit report in `$WORK` holds the rest). A
-   non-zero exit with no failing node also stops it, except pytest's exit 5
-   when the markers deselect every case. The Acceptance notes record the
+   50; the JUnit report in `$WORK` holds the rest). A non-zero exit, a
+   missing report or a report with no case also stops it, pytest's exit 5
+   included: crashed xdist workers end in "no tests ran". The Acceptance notes record the
    selection and the passed case count. Each of the product failures that
    0.1.87's adoption first surfaced imported a changed module directly, and
    so is in this selection.
