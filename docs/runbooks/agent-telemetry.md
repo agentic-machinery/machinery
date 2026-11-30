@@ -111,3 +111,21 @@ The Monitor page at `/telemetry` (`lu_machinery/api/dashboards/telemetry.html`) 
 cached for a minute; absent when unknown). Private numbers are never exported there.
 
 Related: [model-stats](model-stats.md), [ci-gate](ci-gate.md), [flake-quarantine](flake-quarantine.md).
+
+## GoatCounter metrics
+
+Set `LU_GOATCOUNTER_SITE_URL` to the HTTPS site origin and `LU_GOATCOUNTER_API_TOKEN` to a token
+with the Stats permission. Configure a site whose aggregate counts may appear on `/metrics`.
+The collector is disabled unless both settings are valid.
+
+The Monitor snapshot worker requests `GET /api/v0/stats/total` at most once a minute.
+On HTTP 429 it also honors the API's numeric `X-Rate-Limit-Reset` delay. [GoatCounter API](https://www.goatcounter.com/help/api)
+
+| Metric | Meaning |
+| --- | --- |
+| `lu_goatcounter_visitors` | Visitors including events over GoatCounter's default window of about one week. |
+| `lu_goatcounter_event_visitors` | Event visitors over the same window. |
+| `lu_goatcounter_collection_success` | 1 when the last request returned valid counts, 0 on failure. |
+| `lu_goatcounter_collection_errors_total{reason}` | Failed attempts since process start. The fixed reasons are `rate_limited` for HTTP 429, `upstream` for other HTTP or connection failures, and `missing_data` for absent or invalid counts. |
+
+After a failed collection, both traffic gauges are absent until the next success.

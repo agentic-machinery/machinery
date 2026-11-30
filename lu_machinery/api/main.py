@@ -35,6 +35,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from prometheus_client import CollectorRegistry, Counter, Histogram, generate_latest
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metric
 from prometheus_client.exposition import CONTENT_TYPE_PLAIN_0_0_4
+from prometheus_client.registry import Collector
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -78,6 +79,7 @@ from .fleet_router import router as fleet_router
 from .fleet_workers_router import router as fleet_workers_router
 from .git_hygiene_router import refresh_pull_requests_periodically, warm_pull_requests
 from .git_hygiene_router import router as git_hygiene_router
+from .goatcounter_prometheus import GoatCounterCollector
 from .issues_router import router as issues_router
 from .journal_router import router as journal_router
 from .knowledge_router import router as knowledge_router
@@ -2091,7 +2093,7 @@ class PrometheusMetricsMiddleware:
             registry=None,
         )
         # Preserve exposition order and which collectors the registry indexes for name[].
-        self._collectors = (
+        self._collectors: tuple[tuple[Collector, bool], ...] = (
             (CommsCollector(context), False),
             (ModelStatsCollector(context), False),
             (PublicTelemetryCollector(context), False),
@@ -2100,6 +2102,8 @@ class PrometheusMetricsMiddleware:
             (self._latency, True),
             (subscriptions.PoolPaceCollector(), False),
         )
+        if (goatcounter := GoatCounterCollector.from_env()) is not None:
+            self._collectors += ((goatcounter, True),)
         self.snapshot = PeriodicSnapshot(self._collect_snapshot, _METRICS_REFRESH_S, dormant_wait_s=0)
 
     def _collect_snapshot(self) -> tuple[bytes, CollectorRegistry]:

@@ -247,6 +247,7 @@ tests/api/test_get_routes_no_5xx.py
 tests/api/test_git_cleanup_router.py
 tests/api/test_git_no_optional_locks.py
 tests/api/test_github_graphql_budget.py
+tests/api/test_goatcounter_prometheus.py
 tests/api/test_host_path_guard.py
 tests/api/test_hramatka_teacher_dashboard_contract.py
 tests/api/test_issues_auth_api.py
