@@ -4,16 +4,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from lu_machinery import cto_safe_mode
 from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.dispatcher import checks as dispatch_checks
+from lu_machinery.dispatcher import cli as dispatch_cli
+from lu_machinery.dispatcher import git as dispatch_git
+from lu_machinery.dispatcher import headroom as dispatch_headroom
+from lu_machinery.dispatcher import host_admission as dispatch_host_admission
 from lu_machinery.dispatcher import store as dispatch_store
+from lu_machinery.dispatcher import worker as dispatch_worker
 from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.fleet_comms.authority import AuthorityService
+from lu_machinery.orchestration import dispatch_admission as adm
 from lu_machinery.orchestration import release_pause as rp
+from tests.helpers.product_tree import configured_roots as configured_roots
 
 CTO_ENV = {"SESSION_SEAT": "cto"}
 WORKER_ENV = {"LEARN_UKRAINIAN_DISPATCH_TASK_ID": "worker-rogue"}
@@ -429,7 +439,17 @@ def test_resume_starts_takeover_for_task_that_did_not_hand_off(
     def fake_dispatch(argv: list[str]) -> tuple[int, str, str]:
         calls.append(argv)
         tid = argv[argv.index("--task-id") + 1]
-        return 0, f"{tid}\nnonce-{tid}\n", ""
+        expected = argv[argv.index("--expected-head") + 1]
+        nonce = f"nonce-{tid}"
+        _write_task_record(
+            tasks_dir,
+            tid,
+            run_nonce=nonce,
+            status="running",
+            worktree_start_sha=expected,
+            worktree_base_sha=expected,
+        )
+        return 0, f"{tid}\n{nonce}\n", ""
 
     # Duplicate --task-id is refused (F9).
     with pytest.raises(rp.ReleasePauseError) as dup:
@@ -472,6 +492,7 @@ def test_resume_starts_takeover_for_task_that_did_not_hand_off(
     assert resumed["dispatched"][0]["source_task_id"] == "w-good-stop"
     assert resumed["dispatched"][0]["state"] == "dispatched"
     assert calls[0][calls[0].index("--branch") + 1] == "claude/w-good-stop"
+    assert calls[0][calls[0].index("--expected-head") + 1] == HEAD_A
     assert "--pinned-head" not in calls[0]
     prompt_text = Path(resumed["dispatched"][0]["prompt_file"]).read_text(encoding="utf-8")
     assert "takeover #501 then full-stop" in prompt_text
@@ -492,7 +513,13 @@ def test_resume_starts_takeover_for_task_that_did_not_hand_off(
     saved = json.loads(res_file.read_text(encoding="utf-8"))
     saved["state"] = "reserved"
     res_file.write_text(json.dumps(saved) + "\n", encoding="utf-8")
-    _write_task_record(tasks_dir, saved["takeover_task_id"], status="running")
+    _write_task_record(
+        tasks_dir,
+        saved["takeover_task_id"],
+        status="running",
+        worktree_start_sha=HEAD_A,
+        worktree_base_sha=HEAD_A,
+    )
     reconciled = rp.resume_pause(
         pause_id="rp-resume-01",
         tasks_dir=tasks_dir,
@@ -572,10 +599,16 @@ def test_resume_starts_takeover_for_task_that_did_not_hand_off(
         never_started_reason=StartRefusal.CAPACITY.value,
     )
 
+    drift_cancels: list[list[str]] = []
+
     def drift_dispatch(argv: list[str]) -> tuple[int, str, str]:
+        if "cancel" in argv:
+            drift_cancels.append(argv)
+            return 0, json.dumps({"status": "cancelled"}), ""
         tid = argv[argv.index("--task-id") + 1]
-        _write_task_record(tasks_dir, tid, status="running", worktree_start_sha=HEAD_C)
-        return 0, f"{tid}\nnonce-{tid}\n", ""
+        nonce = f"nonce-{tid}"
+        _write_task_record(tasks_dir, tid, run_nonce=nonce, status="running", worktree_start_sha=HEAD_C)
+        return 0, f"{tid}\n{nonce}\n", ""
 
     with pytest.raises(rp.ReleasePauseError) as drifted:
         rp.resume_pause(
@@ -588,4 +621,517 @@ def test_resume_starts_takeover_for_task_that_did_not_hand_off(
         )
     assert drifted.value.code == "RESUME_DISPATCH_FAILED"
     assert drifted.value.details["failed"][0]["error"] == "takeover_start_sha_mismatch"
+    assert drifted.value.details["failed"][0]["cancel_attempted"] is True
+    assert drifted.value.details["failed"][0]["cancel_returncode"] == 0
+    assert len(drift_cancels) == 1
+    assert drift_cancels[0][drift_cancels[0].index("cancel") + 1] == drifted.value.details["failed"][0]["takeover_task_id"]
     assert json.loads(res_file.read_text(encoding="utf-8"))["state"] == "start_sha_mismatch"
+
+
+def _run_git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    ).stdout.strip()
+
+
+def _setup_hermetic_dispatch_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tasks_dir: Path,
+    *,
+    branch: str,
+) -> tuple[Path, Path, str]:
+    """Create a hermetic local git repo + bare remote and configure dispatcher seams under tmp_path."""
+    remote = tmp_path / "remote.git"
+    repo = tmp_path / "machinery"
+    remote.mkdir(parents=True, exist_ok=True)
+    repo.mkdir(parents=True, exist_ok=True)
+    _run_git(remote, "init", "--bare", "-b", "main")
+    _run_git(repo, "init", "-b", "main")
+    _run_git(repo, "config", "user.email", "test@example.invalid")
+    _run_git(repo, "config", "user.name", "Test User")
+    _run_git(repo, "remote", "add", "origin", str(remote))
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    _run_git(repo, "add", "README.md")
+    _run_git(repo, "commit", "-m", "initial")
+    _run_git(remote, "fetch", str(repo), "main:refs/heads/main")
+    _run_git(repo, "fetch", "origin")
+
+    _run_git(repo, "checkout", "-b", branch)
+    docs_dir = repo / "docs"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    (docs_dir / "target.md").write_text("paused work\n", encoding="utf-8")
+    _run_git(repo, "add", "docs/target.md")
+    _run_git(repo, "commit", "-m", "paused commit")
+    head1 = _run_git(repo, "rev-parse", "HEAD")
+    _run_git(remote, "fetch", str(repo), f"{branch}:refs/heads/{branch}")
+    _run_git(repo, "fetch", "origin")
+    _run_git(repo, "checkout", "main")
+
+    fleet_repos = tmp_path / "fleet_repos.yaml"
+    fleet_repos.write_text(
+        json.dumps(
+            {
+                "repos": {
+                    "machinery": {
+                        "default": True,
+                        "local_name": "machinery",
+                        "github": str(remote),
+                        "transport": "file",
+                        "role": "public-monorepo",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks_dir))
+    monkeypatch.setenv("LU_REPOS_ROOT", str(tmp_path))
+    monkeypatch.setenv("LU_TEST_DISPATCH_HEALTHY_HOST", "1")
+    monkeypatch.setenv("LU_CLAUDE_ACCOUNTS_FILE", str(tmp_path / "absent-claude-accounts.json"))
+    monkeypatch.setenv("LU_CODEX_ACCOUNTS_FILE", str(tmp_path / "absent-codex-accounts.json"))
+    monkeypatch.setenv("LU_MODEL_PAUSE_FILE", str(tmp_path / "absent-model-pause.json"))
+    for key in (
+        "LEARN_UKRAINIAN_DISPATCH_TASK_ID",
+        "LU_WRITE_BOUNDARY_BROKER",
+        "SESSION_SEAT",
+        "SESSION_EPIC",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "TRACEPARENT",
+        "TRACESTATE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    monkeypatch.setattr(dispatch_git, "_fleet_repos_path", lambda: fleet_repos)
+    monkeypatch.setattr(
+        dispatch_git,
+        "resolve_repo",
+        lambda _key=None: (
+            repo.resolve(),
+            {
+                "key": "machinery",
+                "default": True,
+                "local_name": "machinery",
+                "github": str(remote),
+                "transport": "file",
+                "role": "public-monorepo",
+            },
+        ),
+    )
+    monkeypatch.setattr(cto_safe_mode, "read_state", lambda *_a, **_k: None)
+    monkeypatch.setattr(dispatch_headroom, "check_plan", lambda *_a, **_k: None)
+    monkeypatch.setattr(dispatch_headroom, "check_runtime", lambda *_a, **_k: None)
+    monkeypatch.setattr(dispatch_host_admission, "check_credit", lambda *_a, **_k: None)
+    monkeypatch.setattr(dispatch_checks, "check_model_admission", lambda *_a, **_k: None)
+    monkeypatch.setattr(dispatch_checks, "check_bounded_advisory", lambda *_a, **_k: {})
+    monkeypatch.setattr(dispatch_checks, "check_advisory_role", lambda *_a, **_k: {})
+    return repo, remote, head1
+
+
+def test_resume_start_unproven(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: resume records 'dispatched' when the takeover record is unreadable, missing, or lacks a start SHA."""
+    tasks_dir, fleet_root = _setup_plane(tmp_path, monkeypatch)
+    _write_task_record(tasks_dir, "w-unproven")
+    rp.send_pause(
+        confirm_owner_go="OWNER-GO-1130",
+        pause_id="rp-unproven-01",
+        tasks_dir=tasks_dir,
+        fleet_root=fleet_root,
+        environ=CTO_ENV,
+    )
+    pause_data = json.loads((tasks_dir / "release-pauses" / "rp-unproven-01" / "pause.json").read_text(encoding="utf-8"))
+    token = pause_data["token"]
+    h_file, h_sha = _write_handoff_file(tasks_dir, "w-unproven", HEAD_A, pr=601)
+    rp.record_handoff(
+        pause_id="rp-unproven-01",
+        token=token,
+        task_id="w-unproven",
+        branch="claude/w-unproven",
+        head_sha=HEAD_A,
+        pr_number=601,
+        handoff_path=h_file,
+        handoff_sha256=h_sha,
+        tasks_dir=tasks_dir,
+    )
+    _write_task_record(
+        tasks_dir, "w-unproven", status="done", push_state="pushed", head_sha=HEAD_A, remote_head_sha=HEAD_A
+    )
+    live_pr = {
+        "state": "open",
+        "draft": True,
+        "base": {"repo": {"full_name": "agentic-machinery/machinery"}},
+        "head": {"ref": "claude/w-unproven", "sha": HEAD_A},
+        "labels": [],
+        "auto_merge": None,
+    }
+    res_file = tasks_dir / "release-pauses" / "rp-unproven-01" / "resumes" / "w-unproven.json"
+
+    for case in ("missing_record", "unreadable_record", "missing_start_sha"):
+        if res_file.exists():
+            res_file.unlink()
+        cancel_calls: list[list[str]] = []
+
+        def _runner(argv: list[str], *, _case: str = case, _cancels: list[list[str]] = cancel_calls) -> tuple[int, str, str]:
+            if "cancel" in argv:
+                _cancels.append(argv)
+                return 0, json.dumps({"status": "cancelled"}), ""
+            tid = argv[argv.index("--task-id") + 1]
+            nonce = f"nonce-{tid}"
+            if _case == "unreadable_record":
+                (tasks_dir / f"{tid}.json").write_text("{not valid json", encoding="utf-8")
+            elif _case == "missing_start_sha":
+                _write_task_record(tasks_dir, tid, run_nonce=nonce, status="running")
+            return 0, f"{tid}\n{nonce}\n", ""
+
+        with pytest.raises(rp.ReleasePauseError) as err:
+            rp.resume_pause(
+                pause_id="rp-unproven-01",
+                tasks_dir=tasks_dir,
+                python_executable="/fake/python",
+                environ=CTO_ENV,
+                dispatch_runner=_runner,
+                pr_inspector=lambda _repo, _pr: live_pr,
+            )
+        assert err.value.code == "RESUME_DISPATCH_FAILED", case
+        assert err.value.details["failed"][0]["error"] == "takeover_start_unproven", case
+        receipt = json.loads(res_file.read_text(encoding="utf-8"))
+        assert receipt["state"] == "start_unproven", case
+        assert receipt["state"] != "dispatched", case
+        assert len(cancel_calls) == 1, case
+        assert cancel_calls[0][cancel_calls[0].index("cancel") + 1] == receipt["takeover_task_id"], case
+
+    # Sibling: reconciling an interrupted 'reserved' receipt against a running record without start SHA must not promote.
+    saved = json.loads(res_file.read_text(encoding="utf-8"))
+    saved["state"] = "reserved"
+    res_file.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+    _write_task_record(tasks_dir, saved["takeover_task_id"], status="running")
+    with pytest.raises(rp.ReleasePauseError) as recon_err:
+        rp.resume_pause(
+            pause_id="rp-unproven-01",
+            tasks_dir=tasks_dir,
+            python_executable="/fake/python",
+            environ=CTO_ENV,
+            dispatch_runner=lambda _argv: pytest.fail("must not relaunch reserved record with unproven start SHA"),
+            pr_inspector=lambda _repo, _pr: live_pr,
+        )
+    assert recon_err.value.code == "RESUME_DISPATCH_FAILED"
+    assert recon_err.value.details["failed"][0]["error"] == "reserved_takeover_start_unproven_needs_reconciliation"
+    assert json.loads(res_file.read_text(encoding="utf-8"))["state"] != "dispatched"
+
+
+def test_resume_wrong_head_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured_roots: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Defect class: remote branch moves between PR inspect and dispatch, yet takeover spawns a worker on the wrong head."""
+    del configured_roots
+    tasks_dir, fleet_root = _setup_plane(tmp_path, monkeypatch)
+    branch = "claude/w-moved"
+    repo, remote, head1 = _setup_dispatch_env = _setup_hermetic_dispatch_env(
+        tmp_path, monkeypatch, tasks_dir, branch=branch
+    )
+    _write_task_record(
+        tasks_dir,
+        "w-moved",
+        repo="machinery",
+        repository=str(remote),
+        worktree_branch=branch,
+        owned_paths=["docs/target.md"],
+    )
+    rp.send_pause(
+        confirm_owner_go="OWNER-GO-1130",
+        pause_id="rp-moved-01",
+        tasks_dir=tasks_dir,
+        fleet_root=fleet_root,
+        environ=CTO_ENV,
+    )
+    pause_data = json.loads((tasks_dir / "release-pauses" / "rp-moved-01" / "pause.json").read_text(encoding="utf-8"))
+    token = pause_data["token"]
+    h_file, h_sha = _write_handoff_file(tasks_dir, "w-moved", head1, pr=602)
+    rp.record_handoff(
+        pause_id="rp-moved-01",
+        token=token,
+        task_id="w-moved",
+        branch=branch,
+        head_sha=head1,
+        pr_number=602,
+        handoff_path=h_file,
+        handoff_sha256=h_sha,
+        tasks_dir=tasks_dir,
+    )
+    _write_task_record(
+        tasks_dir,
+        "w-moved",
+        repo="machinery",
+        repository=str(remote),
+        worktree_branch=branch,
+        owned_paths=["docs/target.md"],
+        status="done",
+        push_state="pushed",
+        head_sha=head1,
+        remote_head_sha=head1,
+    )
+
+    # Advance the remote branch AFTER hand-off / PR inspect (simulating remote drift between inspect and dispatch).
+    _run_git(repo, "checkout", branch)
+    (repo / "docs" / "target.md").write_text("remote drifted\n", encoding="utf-8")
+    _run_git(repo, "add", "docs/target.md")
+    _run_git(repo, "commit", "-m", "remote drift")
+    head2 = _run_git(repo, "rev-parse", "HEAD")
+    assert head2 != head1
+    _run_git(remote, "fetch", str(repo), f"{branch}:refs/heads/{branch}")
+    _run_git(repo, "checkout", "main")
+
+    spawned: list[str] = []
+    worktrees_created: list[str] = []
+    monkeypatch.setattr(dispatch_worker, "start", lambda *_a, **_k: spawned.append("started"))
+    monkeypatch.setattr(dispatch_git, "create_worktree", lambda *_a, **_k: worktrees_created.append("created"))
+
+    seen_argvs: list[list[str]] = []
+
+    def real_cli_runner(argv: list[str]) -> tuple[int, str, str]:
+        seen_argvs.append(argv)
+        monkeypatch.setenv("SESSION_SEAT", "cto")
+        cli_args = argv[argv.index("lu_machinery.dispatch") + 1 :]
+        rc = dispatch_cli.main(cli_args)
+        captured = capsys.readouterr()
+        return rc, captured.out, captured.err
+
+    live_pr = {
+        "state": "open",
+        "draft": True,
+        "base": {"repo": {"full_name": str(remote)}},
+        "head": {"ref": branch, "sha": head1},
+        "labels": [],
+        "auto_merge": None,
+    }
+
+    with pytest.raises(rp.ReleasePauseError) as err:
+        rp.resume_pause(
+            pause_id="rp-moved-01",
+            tasks_dir=tasks_dir,
+            python_executable="/fake/python",
+            environ=CTO_ENV,
+            dispatch_runner=real_cli_runner,
+            pr_inspector=lambda _repo, _pr: live_pr,
+        )
+    assert err.value.code == "RESUME_DISPATCH_FAILED"
+    assert len(seen_argvs) == 1
+    assert "--expected-head" in seen_argvs[0]
+    assert seen_argvs[0][seen_argvs[0].index("--expected-head") + 1] == head1
+    assert err.value.details["failed"][0]["returncode"] == 2
+    assert "expected_head_mismatch" in err.value.details["failed"][0]["stderr"]
+    assert spawned == []
+    assert worktrees_created == []
+    res_file = tasks_dir / "release-pauses" / "rp-moved-01" / "resumes" / "w-moved.json"
+    assert json.loads(res_file.read_text(encoding="utf-8"))["state"] == "reserved"
+
+
+@pytest.mark.parametrize(
+    "start_path",
+    ["cli_dispatch", "review_dispatch", "orchestrator_child", "takeover_allowed"],
+)
+def test_admission_during_pause(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    configured_roots: Any,
+    capsys: pytest.CaptureFixture[str],
+    start_path: str,
+) -> None:
+    """Defect class: new work starts during an active release pause, or an authorized takeover resume is blocked."""
+    del configured_roots
+    tasks_dir, fleet_root = _setup_plane(tmp_path, monkeypatch)
+    branch = "claude/w-paused"
+    _repo, remote, head1 = _setup_hermetic_dispatch_env(tmp_path, monkeypatch, tasks_dir, branch=branch)
+    _write_task_record(
+        tasks_dir,
+        "w-paused",
+        repo="machinery",
+        repository=str(remote),
+        worktree_branch=branch,
+        owned_paths=["docs/target.md"],
+    )
+    rp.send_pause(
+        confirm_owner_go="OWNER-GO-1130",
+        pause_id="rp-admit-01",
+        tasks_dir=tasks_dir,
+        fleet_root=fleet_root,
+        environ=CTO_ENV,
+    )
+    pause_data = json.loads((tasks_dir / "release-pauses" / "rp-admit-01" / "pause.json").read_text(encoding="utf-8"))
+    token = pause_data["token"]
+    h_file, h_sha = _write_handoff_file(tasks_dir, "w-paused", head1, pr=603)
+    rp.record_handoff(
+        pause_id="rp-admit-01",
+        token=token,
+        task_id="w-paused",
+        branch=branch,
+        head_sha=head1,
+        pr_number=603,
+        handoff_path=h_file,
+        handoff_sha256=h_sha,
+        tasks_dir=tasks_dir,
+    )
+    _write_task_record(
+        tasks_dir,
+        "w-paused",
+        repo="machinery",
+        repository=str(remote),
+        worktree_branch=branch,
+        owned_paths=["docs/target.md"],
+        status="done",
+        push_state="pushed",
+        head_sha=head1,
+        remote_head_sha=head1,
+    )
+
+    spawned: list[dict[str, Any]] = []
+    monkeypatch.setattr(dispatch_git, "create_worktree", lambda *_a, **_k: None)
+
+    def _fake_worker_start(spec: Any, record: dict[str, Any], *_a: Any, **_k: Any) -> None:
+        spawned.append(dict(record))
+        saved = {**record, "status": "running", "pid": 999999}
+        (tasks_dir / f"{spec.task_id}.json").write_text(json.dumps(saved) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(dispatch_worker, "start", _fake_worker_start)
+    monkeypatch.setattr(dispatch_store, "capture_task_start_remote_refs", lambda _rec: None)
+
+    if start_path == "cli_dispatch":
+        monkeypatch.setenv("SESSION_SEAT", "cto")
+        rc = dispatch_cli.main(
+            [
+                "dispatch",
+                "--agent",
+                "claude",
+                "--model",
+                "claude-sonnet-5-5",
+                "--mode",
+                "workspace-write",
+                "--repo",
+                "machinery",
+                "--prompt",
+                "new unrelated feature",
+                "--force-admission",
+                "attempt override during pause",
+            ]
+        )
+        err = capsys.readouterr().err
+        assert rc == 3
+        assert "release_pause_active" in err
+        assert spawned == []
+        eval_decision = adm.evaluate("workspace-write", tasks_dir)
+        assert eval_decision.admitted is False
+        assert eval_decision.release_pause_refused is True
+        return
+
+    if start_path == "review_dispatch":
+        rc = dispatch_cli.main(
+            [
+                "dispatch",
+                "--agent",
+                "codex",
+                "--model",
+                "gpt-6.2-sol",
+                "--mode",
+                "read-only",
+                "--repo",
+                "machinery",
+                "--pr",
+                "603",
+                "--branch",
+                branch,
+                "--review-profile",
+                "code",
+                "--review-author-model",
+                "gemini-4-neon-high",
+                "--risk",
+                "high",
+                "--review-mode",
+                "cross_family",
+                "--require-review-verdict",
+                "--prompt",
+                "review change",
+            ]
+        )
+        err = capsys.readouterr().err
+        assert rc == 3
+        assert "release_pause_active" in err
+        assert spawned == []
+        eval_decision = adm.evaluate("read-only", tasks_dir)
+        assert eval_decision.admitted is False
+        assert eval_decision.release_pause_refused is True
+        return
+
+    if start_path == "orchestrator_child":
+        _write_task_record(
+            tasks_dir,
+            "turn-orch-1",
+            status="running",
+            mode="workspace-write",
+            orchestrator={"stream": "epic:1707"},
+        )
+        monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "turn-orch-1")
+        rc = dispatch_cli.main(
+            [
+                "dispatch",
+                "--agent",
+                "claude",
+                "--model",
+                "claude-sonnet-5-5",
+                "--mode",
+                "workspace-write",
+                "--repo",
+                "machinery",
+                "--prompt",
+                "orchestrator child work",
+            ]
+        )
+        err = capsys.readouterr().err
+        assert rc == 3
+        assert "release_pause_active" in err
+        assert spawned == []
+        return
+
+    # takeover_allowed: while pause is still active, authorized CTO takeover resume proceeds with proven head.
+    assert start_path == "takeover_allowed"
+    live_pr = {
+        "state": "open",
+        "draft": True,
+        "base": {"repo": {"full_name": str(remote)}},
+        "head": {"ref": branch, "sha": head1},
+        "labels": [],
+        "auto_merge": None,
+    }
+
+    def real_cli_runner(argv: list[str]) -> tuple[int, str, str]:
+        monkeypatch.setenv("SESSION_SEAT", "cto")
+        cli_args = argv[argv.index("lu_machinery.dispatch") + 1 :]
+        rc = dispatch_cli.main(cli_args)
+        captured = capsys.readouterr()
+        return rc, captured.out, captured.err
+
+    resumed = rp.resume_pause(
+        pause_id="rp-admit-01",
+        tasks_dir=tasks_dir,
+        python_executable="/fake/python",
+        environ=CTO_ENV,
+        dispatch_runner=real_cli_runner,
+        pr_inspector=lambda _repo, _pr: live_pr,
+    )
+    assert resumed["ok"] is True
+    assert len(resumed["dispatched"]) == 1
+    assert resumed["dispatched"][0]["state"] == "dispatched"
+    assert resumed["dispatched"][0]["observed_start_sha"] == head1
+    assert len(spawned) == 1
+    assert spawned[0]["worktree_start_sha"] == head1
+
+    # Closing the pause restores normal admission.
+    rp.close_pause(pause_id="rp-admit-01", tasks_dir=tasks_dir, environ=CTO_ENV)
+    after_close = adm.evaluate("workspace-write", tasks_dir)
+    assert after_close.release_pause_refused is False
+    assert after_close.admitted is True

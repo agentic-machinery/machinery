@@ -29,6 +29,7 @@ import subprocess
 import sys
 import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -44,7 +45,11 @@ from lu_machinery.dispatcher.store import TERMINAL as TERMINAL_STATUSES
 from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.fleet_comms.authority import AuthorityService, AuthorityServiceError
 from lu_machinery.fleet_comms.paths import default_plane_root
-from lu_machinery.orchestration.dispatch_admission import classify_never_started_refusal
+from lu_machinery.orchestration.dispatch_admission import (
+    AdmissionLockTimeout,
+    admission_lock,
+    classify_never_started_refusal,
+)
 from lu_machinery.orchestration.task_record_store import (
     ARCHIVE_DIR_NAME,
     iter_task_records,
@@ -625,6 +630,330 @@ def _resolve_pause_id(tasks_dir: Path, pause_id: str | None) -> str:
     return candidates[-1][1]
 
 
+@dataclass(frozen=True)
+class TakeoverAdmissionGrant:
+    """Verified authorization for one CTO takeover resume during an active release pause."""
+
+    tasks_dir: Path
+    pause_id: str
+    source_task_id: str
+    takeover_task_id: str
+    branch: str
+    expected_head: str
+    prompt_file: str
+    prompt_sha256: str
+
+
+def inspect_active_pauses(tasks_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Return every active release-pause record under ``tasks_dir``; fail closed on unsafe or unreadable state."""
+    root = _resolve_tasks_dir(tasks_dir)
+    try:
+        store_fd = _open_dir_chain(root, PAUSE_DIR_NAME, create=False)
+    except FileNotFoundError:
+        return []
+    except ReleasePauseError as exc:
+        raise ReleasePauseError("RELEASE_PAUSE_UNREADABLE", exc.reason) from None
+    try:
+        names = sorted(os.listdir(store_fd))
+    except OSError as exc:
+        raise ReleasePauseError(
+            "RELEASE_PAUSE_UNREADABLE",
+            f"cannot list {PAUSE_DIR_NAME} ({type(exc).__name__})",
+        ) from None
+    finally:
+        os.close(store_fd)
+
+    active: list[dict[str, Any]] = []
+    for name in names:
+        if not _SLUG_RE.fullmatch(name) or ".." in name:
+            raise ReleasePauseError(
+                "RELEASE_PAUSE_UNREADABLE",
+                f"unexpected entry {name!r} inside {PAUSE_DIR_NAME}",
+            )
+        try:
+            rec = _load_pause_record(root, name)
+        except ReleasePauseError as exc:
+            raise ReleasePauseError(
+                "RELEASE_PAUSE_UNREADABLE",
+                f"release pause {name!r} is unreadable ({exc.code})",
+            ) from None
+        if rec.get("state") == "active":
+            active.append(rec)
+    return active
+
+
+def _verify_reserved_prompt_file(
+    root: Path,
+    pause_id: str,
+    source_task_id: str,
+    supplied_prompt_file: str,
+    recorded_prompt_file: Any,
+) -> str | None:
+    """Verify ``supplied_prompt_file`` names the exact regular prompt file recorded under ``resumes/``."""
+    expected_name = f"{source_task_id}.prompt.md"
+    expected_path = root / PAUSE_DIR_NAME / pause_id / "resumes" / expected_name
+    if not isinstance(recorded_prompt_file, str) or recorded_prompt_file != str(expected_path):
+        return None
+    supplied = Path(supplied_prompt_file).expanduser()
+    try:
+        if supplied.is_symlink():
+            return None
+        if supplied.resolve(strict=True) != expected_path.resolve(strict=True):
+            return None
+        dir_fd = _open_dir_chain(root, PAUSE_DIR_NAME, pause_id, "resumes", create=False)
+    except (OSError, ReleasePauseError):
+        return None
+    try:
+        fd = safe_open_below(dir_fd, expected_name, os.O_RDONLY)
+        os.close(fd)
+    except (FileNotFoundError, UnsafeEntryError, OSError):
+        return None
+    finally:
+        os.close(dir_fd)
+    return str(expected_path)
+
+
+def _match_reserved_takeover(
+    root: Path,
+    pause_record: Mapping[str, Any],
+    *,
+    task_id: str | None,
+    branch: str | None,
+    expected_head: str | None,
+    prompt_file: str | None,
+    prompt_sha256: str | None = None,
+    repo_key: str | None = None,
+    owned_paths: Sequence[str] | None = None,
+    check_target_metadata: bool = True,
+) -> TakeoverAdmissionGrant | None:
+    """Match a dispatch request against a durable ``state=='reserved'`` takeover receipt under an active pause."""
+    if (
+        not isinstance(task_id, str)
+        or not _SLUG_RE.fullmatch(task_id)
+        or ".." in task_id
+        or not isinstance(branch, str)
+        or not branch
+        or not isinstance(expected_head, str)
+        or not _SHA40_RE.fullmatch(expected_head)
+        or not isinstance(prompt_file, str)
+        or not prompt_file
+        or prompt_file == "-"
+        or not isinstance(prompt_sha256, str)
+        or not _SHA256_RE.fullmatch(prompt_sha256)
+    ):
+        return None
+    pause_id = str(pause_record["pause_id"])
+    targets = pause_record.get("targets")
+    if not isinstance(targets, Mapping):
+        raise ReleasePauseError("RELEASE_PAUSE_UNREADABLE", f"pause {pause_id!r} targets invalid")
+    try:
+        resumes_fd = _open_dir_chain(root, PAUSE_DIR_NAME, pause_id, "resumes", create=False)
+    except FileNotFoundError:
+        return None
+    except ReleasePauseError as exc:
+        raise ReleasePauseError("RELEASE_PAUSE_UNREADABLE", exc.reason) from None
+    try:
+        entries = sorted(os.listdir(resumes_fd))
+    except OSError as exc:
+        raise ReleasePauseError(
+            "RELEASE_PAUSE_UNREADABLE",
+            f"cannot list resumes for {pause_id!r} ({type(exc).__name__})",
+        ) from None
+    finally:
+        os.close(resumes_fd)
+
+    matches: list[TakeoverAdmissionGrant] = []
+    for filename in entries:
+        if filename.startswith(".") or not filename.endswith(".json"):
+            continue
+        try:
+            receipt = _read_json_anchored(
+                root,
+                (PAUSE_DIR_NAME, pause_id, "resumes"),
+                filename,
+                not_found_code="RECEIPT_MISSING",
+                invalid_code="RECEIPT_INVALID",
+            )
+        except ReleasePauseError as exc:
+            if exc.code == "RECEIPT_MISSING":
+                continue
+            raise ReleasePauseError(
+                "RELEASE_PAUSE_UNREADABLE",
+                f"resume receipt {filename!r} in {pause_id!r} is unreadable ({exc.code})",
+            ) from None
+        if (
+            receipt.get("schema_version") != SCHEMA_VERSION
+            or receipt.get("pause_id") != pause_id
+            or receipt.get("state") != "reserved"
+            or receipt.get("takeover_task_id") != task_id
+            or receipt.get("source_branch") != branch
+            or receipt.get("source_head_sha") != expected_head
+        ):
+            continue
+        source_tid = receipt.get("source_task_id")
+        if not isinstance(source_tid, str) or filename != f"{source_tid}.json" or source_tid not in targets:
+            continue
+        target = targets[source_tid]
+        if not isinstance(target, Mapping):
+            continue
+        if check_target_metadata:
+            target_repo = target.get("repo")
+            if isinstance(target_repo, str) and target_repo and repo_key != target_repo:
+                continue
+            target_owned = [item for item in (target.get("owned_paths") or []) if isinstance(item, str) and item]
+            req_owned = [item for item in (owned_paths or []) if isinstance(item, str) and item]
+            if req_owned != target_owned:
+                continue
+        verified_prompt = _verify_reserved_prompt_file(
+            root, pause_id, source_tid, prompt_file, receipt.get("prompt_file")
+        )
+        if verified_prompt is None:
+            continue
+        recorded_prompt_sha = receipt.get("prompt_sha256")
+        if (
+            not isinstance(recorded_prompt_sha, str)
+            or not _SHA256_RE.fullmatch(recorded_prompt_sha)
+            or not hmac.compare_digest(recorded_prompt_sha, prompt_sha256)
+        ):
+            continue
+        matches.append(
+            TakeoverAdmissionGrant(
+                tasks_dir=root.resolve(),
+                pause_id=pause_id,
+                source_task_id=source_tid,
+                takeover_task_id=task_id,
+                branch=branch,
+                expected_head=expected_head,
+                prompt_file=verified_prompt,
+                prompt_sha256=recorded_prompt_sha,
+            )
+        )
+    if len(matches) > 1:
+        raise ReleasePauseError(
+            "RELEASE_PAUSE_UNREADABLE",
+            f"multiple reserved takeover receipts matched {task_id!r} in pause {pause_id!r}",
+        )
+    return matches[0] if matches else None
+
+
+def evaluate_dispatch_admission(
+    tasks_dir: Path | None,
+    *,
+    mode: str,
+    orchestrator: bool,
+    review: bool,
+    task_id: str | None,
+    branch: str | None,
+    expected_head: str | None,
+    prompt_file: str | None,
+    prompt_bytes: bytes | None,
+    cwd: str | None,
+    pinned_head: str | None,
+    repo_key: str | None,
+    owned_paths: Sequence[str] | None,
+    initiator: str | None,
+    environ: Mapping[str, str] | None = None,
+    parent_task_id: str | None = None,
+) -> tuple[TakeoverAdmissionGrant | None, str | None]:
+    """Check whether a dispatch may start while a release pause is open.
+
+    Returns ``(grant, refusal_message)``. When no release pause is active, returns ``(None, None)``.
+    When a pause is active, only a CTO-initiated ``workspace-write`` takeover resume matching a
+    durable ``state=='reserved'`` receipt under the sole active pause is allowed.
+    """
+    root = _resolve_tasks_dir(tasks_dir)
+    try:
+        active = inspect_active_pauses(root)
+    except ReleasePauseError as exc:
+        return None, f"release_pause_unreadable: {exc.reason}"
+    if not active:
+        return None, None
+
+    pause_ids = ", ".join(str(rec["pause_id"]) for rec in active)
+    refused = (
+        f"release_pause_active: active release pause {pause_ids} blocks new dispatches "
+        "(only a CTO takeover resume matching a reserved hand-off is allowed)"
+    )
+    env = os.environ if environ is None else environ
+    is_cto = (
+        not any(marker in env for marker in cto_safe_mode._WORKER_MARKERS)
+        and cto_safe_mode.is_cto_caller(env, initiator)
+    )
+    if (
+        len(active) != 1
+        or not is_cto
+        or parent_task_id is not None
+        or mode != "workspace-write"
+        or orchestrator
+        or review
+        or cwd is not None
+        or pinned_head is not None
+    ):
+        return None, refused
+
+    prompt_sha256 = hashlib.sha256(prompt_bytes).hexdigest() if isinstance(prompt_bytes, bytes) else None
+    try:
+        grant = _match_reserved_takeover(
+            root,
+            active[0],
+            task_id=task_id,
+            branch=branch,
+            expected_head=expected_head,
+            prompt_file=prompt_file,
+            prompt_sha256=prompt_sha256,
+            repo_key=repo_key,
+            owned_paths=owned_paths,
+            check_target_metadata=True,
+        )
+    except ReleasePauseError as exc:
+        return None, f"release_pause_unreadable: {exc.reason}"
+    if grant is not None:
+        return grant, None
+    return None, refused
+
+
+def active_pause_refusal(
+    tasks_dir: Path | None = None,
+    *,
+    takeover_grant: TakeoverAdmissionGrant | None = None,
+) -> str | None:
+    """Return a typed refusal string when an active or unreadable release pause blocks admission, else ``None``."""
+    root = _resolve_tasks_dir(tasks_dir)
+    try:
+        active = inspect_active_pauses(root)
+    except ReleasePauseError as exc:
+        return f"release_pause_unreadable: {exc.reason}"
+    if not active:
+        return None
+    if takeover_grant is not None and isinstance(takeover_grant, TakeoverAdmissionGrant):
+        try:
+            if (
+                root.resolve() == takeover_grant.tasks_dir
+                and len(active) == 1
+                and active[0].get("pause_id") == takeover_grant.pause_id
+            ):
+                verified = _match_reserved_takeover(
+                    root,
+                    active[0],
+                    task_id=takeover_grant.takeover_task_id,
+                    branch=takeover_grant.branch,
+                    expected_head=takeover_grant.expected_head,
+                    prompt_file=takeover_grant.prompt_file,
+                    prompt_sha256=takeover_grant.prompt_sha256,
+                    check_target_metadata=False,
+                )
+                if verified is not None and verified.source_task_id == takeover_grant.source_task_id:
+                    return None
+        except (OSError, ReleasePauseError) as exc:
+            detail = exc.reason if isinstance(exc, ReleasePauseError) else type(exc).__name__
+            return f"release_pause_unreadable: {detail}"
+    pause_ids = ", ".join(str(rec["pause_id"]) for rec in active)
+    return (
+        f"release_pause_active: active release pause {pause_ids} blocks new dispatches "
+        "(only a CTO takeover resume matching a reserved hand-off is allowed)"
+    )
+
+
 def send_pause(
     *,
     confirm_owner_go: str | None,
@@ -658,74 +987,85 @@ def send_pause(
     else:
         resolved_pause_id = _validate_slug(pause_id, field="pause_id", code="PAUSE_ID_INVALID")
 
-    live_write = _discover_live_write_tasks(root)
-    pause_root_fd = _open_dir_chain(root, PAUSE_DIR_NAME, create=True)
+    # Verify the task store exists and is owned before taking the admission lock (never auto-create a missing store).
     try:
-        try:
-            os.lstat(resolved_pause_id, dir_fd=pause_root_fd)
-        except FileNotFoundError:
-            pass
-        else:
-            raise ReleasePauseError("PAUSE_ALREADY_EXISTS", f"pause_id {resolved_pause_id!r} already exists")
-    finally:
-        os.close(pause_root_fd)
-    if task_ids:
-        selected: dict[str, dict[str, Any]] = {}
-        seen_ids: set[str] = set()
-        for raw_tid in task_ids:
-            tid = _validate_slug(raw_tid, field="task_id", code="TASK_ID_INVALID")
-            if tid in seen_ids:
-                raise ReleasePauseError("DUPLICATE_TARGET", f"duplicate --task-id {tid!r}")
-            seen_ids.add(tid)
-            if tid not in live_write:
-                raise ReleasePauseError(
-                    "TARGET_NOT_LIVE_WRITE_TASK",
-                    f"task {tid!r} is not a live workspace-write worker in {root}",
-                )
-            selected[tid] = live_write[tid]
-    else:
-        selected = live_write
+        root_fd = _open_owned_dir(root)
+    except FileNotFoundError:
+        raise ReleasePauseError("TASKS_DIR_MISSING", f"task store directory does not exist: {root}") from None
+    os.close(root_fd)
 
     token = secrets.token_hex(16)
     created_at = _utc_now()
     targets: dict[str, dict[str, Any]] = {}
-    for tid in sorted(selected):
-        rec = selected[tid]
-        branch = rec.get("publish_branch") or rec.get("worktree_branch")
-        if branch is not None and not isinstance(branch, str):
-            raise ReleasePauseError("TASK_RECORD_INVALID", f"task {tid!r} has non-string branch")
-        run_nonce = _validate_nonempty_nonce(rec.get("run_nonce"), field=f"{tid}.run_nonce", code="TASK_RECORD_INVALID")
-        owned_paths = _validate_string_list(rec.get("owned_paths"), field=f"{tid}.owned_paths", code="TASK_RECORD_INVALID")
-        targets[tid] = {
-            "task_id": tid,
-            "run_nonce": run_nonce,
-            "repo": rec.get("repo") if isinstance(rec.get("repo"), str) else None,
-            "repository": rec.get("repository") if isinstance(rec.get("repository"), str) else None,
-            "branch": branch,
-            "agent": rec.get("agent") if isinstance(rec.get("agent"), str) else None,
-            "model": rec.get("model") if isinstance(rec.get("model"), str) else None,
-            "effort": rec.get("effort") if isinstance(rec.get("effort"), str) else "high",
-            "owned_paths": owned_paths,
-            "prompt_file": rec.get("prompt_file") if isinstance(rec.get("prompt_file"), str) else None,
-            "worktree_path": rec.get("worktree_path") if isinstance(rec.get("worktree_path"), str) else None,
-            "started_at": rec.get("started_at") if isinstance(rec.get("started_at"), str) else None,
-            "message_id": None,
-            "delivery_ids": [],
-        }
+    try:
+        with admission_lock(root):
+            live_write = _discover_live_write_tasks(root)
+            pause_root_fd = _open_dir_chain(root, PAUSE_DIR_NAME, create=True)
+            try:
+                try:
+                    os.lstat(resolved_pause_id, dir_fd=pause_root_fd)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise ReleasePauseError("PAUSE_ALREADY_EXISTS", f"pause_id {resolved_pause_id!r} already exists")
+            finally:
+                os.close(pause_root_fd)
+            if task_ids:
+                selected: dict[str, dict[str, Any]] = {}
+                seen_ids: set[str] = set()
+                for raw_tid in task_ids:
+                    tid = _validate_slug(raw_tid, field="task_id", code="TASK_ID_INVALID")
+                    if tid in seen_ids:
+                        raise ReleasePauseError("DUPLICATE_TARGET", f"duplicate --task-id {tid!r}")
+                    seen_ids.add(tid)
+                    if tid not in live_write:
+                        raise ReleasePauseError(
+                            "TARGET_NOT_LIVE_WRITE_TASK",
+                            f"task {tid!r} is not a live workspace-write worker in {root}",
+                        )
+                    selected[tid] = live_write[tid]
+            else:
+                selected = live_write
 
-    pause_record: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        "pause_id": resolved_pause_id,
-        "state": "active",
-        "sender": CTO_SENDER,
-        "owner_go_ref": owner_go,
-        "reason": clean_reason,
-        "token": token,
-        "created_at": created_at,
-        "channel": clean_channel,
-        "targets": targets,
-    }
-    record_path = _write_json_anchored(root, (PAUSE_DIR_NAME, resolved_pause_id), "pause.json", pause_record)
+            for tid in sorted(selected):
+                rec = selected[tid]
+                branch = rec.get("publish_branch") or rec.get("worktree_branch")
+                if branch is not None and not isinstance(branch, str):
+                    raise ReleasePauseError("TASK_RECORD_INVALID", f"task {tid!r} has non-string branch")
+                run_nonce = _validate_nonempty_nonce(rec.get("run_nonce"), field=f"{tid}.run_nonce", code="TASK_RECORD_INVALID")
+                owned_paths = _validate_string_list(rec.get("owned_paths"), field=f"{tid}.owned_paths", code="TASK_RECORD_INVALID")
+                targets[tid] = {
+                    "task_id": tid,
+                    "run_nonce": run_nonce,
+                    "repo": rec.get("repo") if isinstance(rec.get("repo"), str) else None,
+                    "repository": rec.get("repository") if isinstance(rec.get("repository"), str) else None,
+                    "branch": branch,
+                    "agent": rec.get("agent") if isinstance(rec.get("agent"), str) else None,
+                    "model": rec.get("model") if isinstance(rec.get("model"), str) else None,
+                    "effort": rec.get("effort") if isinstance(rec.get("effort"), str) else "high",
+                    "owned_paths": owned_paths,
+                    "prompt_file": rec.get("prompt_file") if isinstance(rec.get("prompt_file"), str) else None,
+                    "worktree_path": rec.get("worktree_path") if isinstance(rec.get("worktree_path"), str) else None,
+                    "started_at": rec.get("started_at") if isinstance(rec.get("started_at"), str) else None,
+                    "message_id": None,
+                    "delivery_ids": [],
+                }
+
+            pause_record: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "pause_id": resolved_pause_id,
+                "state": "active",
+                "sender": CTO_SENDER,
+                "owner_go_ref": owner_go,
+                "reason": clean_reason,
+                "token": token,
+                "created_at": created_at,
+                "channel": clean_channel,
+                "targets": targets,
+            }
+            record_path = _write_json_anchored(root, (PAUSE_DIR_NAME, resolved_pause_id), "pause.json", pause_record)
+    except AdmissionLockTimeout as exc:
+        raise ReleasePauseError("ADMISSION_LOCK_TIMEOUT", str(exc)) from None
 
     failed_publishes: list[dict[str, str]] = []
     sent_count = 0
@@ -1126,7 +1466,7 @@ def pause_status(
             not_handed_off_reason = "head_mismatch"
 
         handed_off = not_handed_off_reason is None
-        resume_state = resumed.get("state", "dispatched") if isinstance(resumed, dict) else None
+        resume_state = resumed.get("state") if isinstance(resumed, dict) else None
         already_resumed = resumed_err is None and resumed is not None and resume_state == "dispatched"
         resume_eligible = handed_off and resumed_err is None and resumed is None
         if handed_off:
@@ -1331,6 +1671,65 @@ def _build_takeover_brief(
     )
 
 
+def _extract_proven_start_sha(
+    record: Mapping[str, Any] | None,
+    load_err: str | None,
+    *,
+    expected_run_nonce: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Extract a proven 40-char lowercase start SHA from a launched takeover task record.
+
+    Returns ``(sha, error_reason)``. Fails closed when the record is missing/unreadable, the
+    ``run_nonce`` disagrees, neither start-SHA field is present, a field is malformed, or
+    ``worktree_start_sha`` and ``worktree_base_sha`` disagree.
+    """
+    if load_err is not None:
+        return None, f"task_record_unreadable:{load_err}"
+    if not isinstance(record, Mapping):
+        return None, "task_record_missing"
+    if expected_run_nonce is not None:
+        rec_nonce = record.get("run_nonce")
+        if not isinstance(rec_nonce, str) or rec_nonce != expected_run_nonce:
+            return None, "run_nonce_mismatch"
+    raw_start = record.get("worktree_start_sha")
+    raw_base = record.get("worktree_base_sha")
+    if raw_start is not None and (not isinstance(raw_start, str) or not _SHA40_RE.fullmatch(raw_start)):
+        return None, "start_sha_invalid"
+    if raw_base is not None and (not isinstance(raw_base, str) or not _SHA40_RE.fullmatch(raw_base)):
+        return None, "base_sha_invalid"
+    if raw_start is not None and raw_base is not None and raw_start != raw_base:
+        return None, "start_base_sha_disagree"
+    proven = raw_start or raw_base
+    if proven is None:
+        return None, "start_sha_missing"
+    return proven, None
+
+
+def _cancel_launched_takeover(
+    runner: DispatchRunner,
+    py_exe: str,
+    task_id: str,
+    run_nonce: str,
+) -> tuple[bool, int | None, str]:
+    """Best-effort cancel for a takeover that launched with a mismatched or unproven start head."""
+    if not isinstance(task_id, str) or not _SLUG_RE.fullmatch(task_id) or ".." in task_id:
+        return False, None, "invalid_task_id"
+    if not isinstance(run_nonce, str) or not run_nonce.strip() or _has_forbidden_chars(run_nonce):
+        return False, None, "invalid_run_nonce"
+    cancel_argv = [
+        py_exe,
+        "-I",
+        "-m",
+        "lu_machinery.dispatch",
+        "cancel",
+        task_id,
+        "--run-nonce",
+        run_nonce,
+    ]
+    cancel_rc, _cancel_out, cancel_err = runner(cancel_argv)
+    return True, cancel_rc, cancel_err.strip()[:400]
+
+
 def _reconcile_reserved_resume(
     tasks_dir: Path,
     pause_id: str,
@@ -1341,6 +1740,9 @@ def _reconcile_reserved_resume(
     reserved_id = resumed.get("takeover_task_id")
     if not isinstance(reserved_id, str) or not _SLUG_RE.fullmatch(reserved_id):
         raise ReleasePauseError("RESUME_RECEIPT_INVALID", f"corrupt reserved takeover_task_id for {tid!r}")
+    expected_head = resumed.get("source_head_sha")
+    if not isinstance(expected_head, str) or not _SHA40_RE.fullmatch(expected_head):
+        raise ReleasePauseError("RESUME_RECEIPT_INVALID", f"corrupt reserved source_head_sha for {tid!r}")
     existing, err = _load_task_record_strict(tasks_dir, reserved_id)
     if err is not None:
         raise ReleasePauseError("RESUME_RECONCILE_UNREADABLE", f"cannot reconcile reserved task {reserved_id!r}: {err}")
@@ -1348,10 +1750,16 @@ def _reconcile_reserved_resume(
         status_val = existing.get("status")
         nonce_val = existing.get("run_nonce")
         if isinstance(status_val, str) and (status_val in ACTIVE_STATUSES or status_val == "done"):
+            observed_start, prove_err = _extract_proven_start_sha(existing, None)
+            if prove_err is not None:
+                return "reserved_start_unproven", resumed
+            if observed_start != expected_head:
+                return "reserved_start_sha_mismatch", resumed
             promoted = {
                 **resumed,
                 "state": "dispatched",
                 "takeover_run_nonce": nonce_val if isinstance(nonce_val, str) else resumed.get("takeover_run_nonce"),
+                "observed_start_sha": observed_start,
                 "reconciled_at": _utc_now(),
             }
             _write_json_anchored(tasks_dir, (PAUSE_DIR_NAME, pause_id, "resumes"), f"{tid}.json", promoted)
@@ -1423,7 +1831,7 @@ def resume_pause(
                         f"refusing takeover for {tid!r}: did not hand off ({entry['not_handed_off_reason']})",
                         details={"task_id": tid, "not_handed_off_reason": entry["not_handed_off_reason"]},
                     )
-                if entry["resumed"] is not None and entry["resumed"].get("state", "dispatched") == "dispatched":
+                if entry["resumed"] is not None and entry["resumed"].get("state") == "dispatched":
                     raise ReleasePauseError(
                         "ALREADY_RESUMED",
                         f"task {tid!r} was already resumed by {entry['resumed'].get('takeover_task_id')!r}",
@@ -1455,7 +1863,7 @@ def resume_pause(
             existing_resume = entry["resumed"]
             reuse_takeover_id: str | None = None
             if existing_resume is not None:
-                rstate = existing_resume.get("state", "dispatched")
+                rstate = existing_resume.get("state")
                 if rstate == "dispatched":
                     skipped.append(
                         {
@@ -1485,6 +1893,24 @@ def resume_pause(
                             }
                         )
                         continue
+                    if outcome == "reserved_start_unproven":
+                        failed.append(
+                            {
+                                "task_id": tid,
+                                "takeover_task_id": reconciled.get("takeover_task_id"),
+                                "error": "reserved_takeover_start_unproven_needs_reconciliation",
+                            }
+                        )
+                        continue
+                    if outcome == "reserved_start_sha_mismatch":
+                        failed.append(
+                            {
+                                "task_id": tid,
+                                "takeover_task_id": reconciled.get("takeover_task_id"),
+                                "error": "reserved_takeover_start_sha_mismatch_needs_reconciliation",
+                            }
+                        )
+                        continue
                     if outcome == "reserved_never_started_retry_fresh":
                         reuse_takeover_id = None
                     elif outcome == "reserved_never_started":
@@ -1498,6 +1924,15 @@ def resume_pause(
                             }
                         )
                         continue
+                elif rstate in {"start_sha_mismatch", "start_unproven"}:
+                    failed.append(
+                        {
+                            "task_id": tid,
+                            "takeover_task_id": existing_resume.get("takeover_task_id"),
+                            "error": f"previous_takeover_{rstate}_needs_reconciliation",
+                        }
+                    )
+                    continue
                 else:
                     failed.append({"task_id": tid, "error": f"resume_receipt_invalid_state:{rstate!r}"})
                     continue
@@ -1559,6 +1994,8 @@ def resume_pause(
                 str(use_repo),
                 "--branch",
                 str(entry["branch"]),
+                "--expected-head",
+                str(entry["pushed_head"]),
                 "--task-id",
                 takeover_id,
                 "--prompt-file",
@@ -1587,7 +2024,9 @@ def resume_pause(
                 continue
 
             # Reserve prompt and durable takeover identity BEFORE invoking dispatcher so retries cannot double-launch.
-            _write_bytes_anchored(root, (PAUSE_DIR_NAME, resolved_id, "resumes"), prompt_path.name, brief_text.encode("utf-8"))
+            brief_bytes = brief_text.encode("utf-8")
+            brief_sha256 = hashlib.sha256(brief_bytes).hexdigest()
+            _write_bytes_anchored(root, (PAUSE_DIR_NAME, resolved_id, "resumes"), prompt_path.name, brief_bytes)
             reserved_receipt: dict[str, Any] = {
                 "schema_version": SCHEMA_VERSION,
                 "state": "reserved",
@@ -1602,6 +2041,7 @@ def resume_pause(
                 "takeover_task_id": takeover_id,
                 "takeover_run_nonce": None,
                 "prompt_file": str(prompt_path),
+                "prompt_sha256": brief_sha256,
                 "reserved_at": _utc_now(),
             }
             _write_json_anchored(root, (PAUSE_DIR_NAME, resolved_id, "resumes"), f"{tid}.json", reserved_receipt)
@@ -1620,21 +2060,59 @@ def resume_pause(
                 )
                 continue
             actual_task_id, run_nonce = lines[0], lines[1]
-            # Verify post-dispatch start SHA against the handed-off head (FD-2: keeps git.publish_start exact=True
-            # + --no-replace-objects while failing closed if the remote branch moved between inspect and dispatch).
-            launched_rec, launched_err = _load_task_record_strict(root, actual_task_id)
-            observed_start = (
-                launched_rec.get("worktree_start_sha") or launched_rec.get("worktree_base_sha")
-                if launched_err is None and isinstance(launched_rec, dict)
-                else None
-            )
-            if isinstance(observed_start, str) and observed_start and observed_start != entry["pushed_head"]:
+            # Fail closed unless the launched task record proves an exact matching start head; cancel any
+            # launched takeover whose start head is unproven or disagrees with the handed-off head.
+            observed_start: str | None
+            prove_err: str | None
+            if actual_task_id != takeover_id:
+                observed_start, prove_err = None, "takeover_task_id_mismatch"
+            else:
+                launched_rec, launched_err = _load_task_record_strict(root, actual_task_id)
+                observed_start, prove_err = _extract_proven_start_sha(
+                    launched_rec, launched_err, expected_run_nonce=run_nonce
+                )
+            if prove_err is not None:
+                cancel_attempted, cancel_rc, cancel_stderr = _cancel_launched_takeover(
+                    runner, py_exe, actual_task_id, run_nonce
+                )
+                unproven_receipt = {
+                    **reserved_receipt,
+                    "state": "start_unproven",
+                    "takeover_task_id": actual_task_id,
+                    "takeover_run_nonce": run_nonce,
+                    "observed_start_sha": None,
+                    "unproven_reason": prove_err,
+                    "cancel_attempted": cancel_attempted,
+                    "cancel_returncode": cancel_rc,
+                    "cancel_stderr": cancel_stderr or None,
+                    "resumed_at": _utc_now(),
+                }
+                _write_json_anchored(root, (PAUSE_DIR_NAME, resolved_id, "resumes"), f"{tid}.json", unproven_receipt)
+                failed.append(
+                    {
+                        "task_id": tid,
+                        "takeover_task_id": actual_task_id,
+                        "error": "takeover_start_unproven",
+                        "reason": prove_err,
+                        "expected_head": entry["pushed_head"],
+                        "cancel_attempted": cancel_attempted,
+                        "cancel_returncode": cancel_rc,
+                    }
+                )
+                continue
+            if observed_start != entry["pushed_head"]:
+                cancel_attempted, cancel_rc, cancel_stderr = _cancel_launched_takeover(
+                    runner, py_exe, actual_task_id, run_nonce
+                )
                 mismatch_receipt = {
                     **reserved_receipt,
                     "state": "start_sha_mismatch",
                     "takeover_task_id": actual_task_id,
                     "takeover_run_nonce": run_nonce,
                     "observed_start_sha": observed_start,
+                    "cancel_attempted": cancel_attempted,
+                    "cancel_returncode": cancel_rc,
+                    "cancel_stderr": cancel_stderr or None,
                     "resumed_at": _utc_now(),
                 }
                 _write_json_anchored(root, (PAUSE_DIR_NAME, resolved_id, "resumes"), f"{tid}.json", mismatch_receipt)
@@ -1645,6 +2123,8 @@ def resume_pause(
                         "error": "takeover_start_sha_mismatch",
                         "expected_head": entry["pushed_head"],
                         "observed_start_sha": observed_start,
+                        "cancel_attempted": cancel_attempted,
+                        "cancel_returncode": cancel_rc,
                     }
                 )
                 continue
@@ -1653,7 +2133,7 @@ def resume_pause(
                 "state": "dispatched",
                 "takeover_task_id": actual_task_id,
                 "takeover_run_nonce": run_nonce,
-                "observed_start_sha": observed_start if isinstance(observed_start, str) else None,
+                "observed_start_sha": observed_start,
                 "resumed_at": _utc_now(),
             }
             _write_json_anchored(root, (PAUSE_DIR_NAME, resolved_id, "resumes"), f"{tid}.json", dispatched_receipt)

@@ -109,6 +109,7 @@ import it cheaply.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import fcntl
 import json
 import logging
@@ -420,6 +421,7 @@ class AdmissionDecision:
     meter: MeterCheck | None = None
     live_orchestrator_ids: tuple[str, ...] = ()
     orchestrator_cap_refused: bool = False
+    release_pause_refused: bool = False
 
     @property
     def live_write_workers(self) -> int:
@@ -440,11 +442,15 @@ class AdmissionDecision:
 
     def summary(self) -> str:
         """Measured value against threshold for every check, in one clause list."""
+        if self.release_pause_refused and (self.thresholds is None or self.probe is None):
+            return "; ".join(self.failures) or "release pause active"
         if self.exempt or self.thresholds is None or self.probe is None:
             return f"mode {self.mode} is exempt (read-only dispatches are not admission-checked)"
         limits = self.thresholds
         probe = self.probe
         parts = [f"live write workers {self.live_write_workers}/{limits.max_live_write_workers}"]
+        if self.release_pause_refused:
+            parts.append("release pause active")
         if self.meter is not None:
             parts.append(self.meter.clause())
         mem = probe.mem_available_gib
@@ -500,6 +506,12 @@ class AdmissionDecision:
         details = "; ".join(self.failures)
         if not self.meter_refused:
             details = f"{details}; {self.meter_status_clause()}"
+        if self.release_pause_refused:
+            return (
+                f"dispatch admission refused for a {self.mode} worker: {details}. "
+                "Close the active release pause once the install finishes; "
+                "--force-admission cannot override a release pause."
+            )
         if self.disk_refused:
             return (
                 f"dispatch admission refused for a {self.mode} worker: {details}. "
@@ -549,7 +561,12 @@ class AdmissionDecision:
             "forced": (
                 force_reason is not None
                 and not self.admitted
-                and not (self.disk_refused or self.meter_refused or self.orchestrator_cap_refused)
+                and not (
+                    self.disk_refused
+                    or self.meter_refused
+                    or self.orchestrator_cap_refused
+                    or self.release_pause_refused
+                )
             ),
             "force_reason": force_reason,
             "failures": list(self.failures),
@@ -558,6 +575,7 @@ class AdmissionDecision:
             "live_orchestrators": len(self.live_orchestrator_ids),
             "max_live_orchestrators": limits.max_live_orchestrators if limits else None,
             "orchestrator_cap_refused": self.orchestrator_cap_refused,
+            "release_pause_refused": self.release_pause_refused,
             "mem_available_gib": round(mem, 2) if mem is not None else None,
             "min_mem_available_gib": limits.min_mem_available_gib if limits else None,
             "load1": probe.load1 if probe else None,
@@ -2197,6 +2215,34 @@ def precheck(mode: str, *, thresholds: Thresholds | None = None) -> AdmissionDec
     return replace(decision, psi_shadow=observe_pressure(probe, limits, phase="precheck", decision=decision))
 
 
+_ACTIVE_TAKEOVER_GRANT: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "dispatch_admission_release_pause_takeover_grant",
+    default=None,
+)
+
+
+@contextlib.contextmanager
+def allow_release_pause_takeover(grant: Any) -> Iterator[None]:
+    """Scope a verified release-pause takeover grant across host admission checks."""
+    from lu_machinery.orchestration.release_pause import TakeoverAdmissionGrant
+
+    if not isinstance(grant, TakeoverAdmissionGrant):
+        raise TypeError("grant must be a verified TakeoverAdmissionGrant")
+    token = _ACTIVE_TAKEOVER_GRANT.set(grant)
+    try:
+        yield
+    finally:
+        _ACTIVE_TAKEOVER_GRANT.reset(token)
+
+
+def release_pause_refusal(tasks_dir: Path, *, takeover_grant: Any = None) -> str | None:
+    """Return a typed refusal when an active or unreadable release pause blocks admission, else ``None``."""
+    from lu_machinery.orchestration.release_pause import active_pause_refusal
+
+    grant = _ACTIVE_TAKEOVER_GRANT.get() if takeover_grant is None else takeover_grant
+    return active_pause_refusal(tasks_dir, takeover_grant=grant)
+
+
 def evaluate(
     mode: str,
     tasks_dir: Path,
@@ -2232,7 +2278,16 @@ def evaluate(
     and meter budget, rate-limit and cadence check still does (DRIVERS-1122).
     """
     load_product_policy()
+    pause_failure = release_pause_refusal(tasks_dir)
     if mode not in WRITE_CAPABLE_MODES:
+        if pause_failure is not None:
+            return AdmissionDecision(
+                mode=mode,
+                exempt=False,
+                admitted=False,
+                failures=(pause_failure,),
+                release_pause_refused=True,
+            )
         return AdmissionDecision(mode=mode, exempt=True, admitted=True)
     limits = thresholds or load_thresholds()
     clock = now or datetime.now(UTC)
@@ -2250,6 +2305,9 @@ def evaluate(
                 swept_ids.append(task_id)
     probe = probe_host()
     failures: list[str] = []
+    release_pause_refused = pause_failure is not None
+    if pause_failure is not None:
+        failures.append(pause_failure)
     live = len(scan.live_task_ids)
     if not orchestrator and live >= limits.max_live_write_workers:
         failures.append(
@@ -2336,6 +2394,7 @@ def evaluate(
         meter=meter_check,
         live_orchestrator_ids=scan.live_orchestrator_ids,
         orchestrator_cap_refused=orchestrator_cap_refused,
+        release_pause_refused=release_pause_refused,
     )
     return replace(
         decision,
