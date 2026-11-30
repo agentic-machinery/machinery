@@ -483,3 +483,144 @@ def get_journal(
         projects=projects,
         entries=entries,
     )
+
+
+# ---- Owner waits (#1753): decisions and actions waiting on the owner ----
+
+owner_waits_router = APIRouter()
+
+OWNER_WAITS_SCHEMA_VERSION = "owner_waits.v1"
+OWNER_WAIT_CLI_SCHEMA = "owner_wait.v1"
+_OWNER_WAIT_MAX_ITEMS = 500
+_OWNER_WAIT_TEXT_MAX = 200
+_OWNER_WAIT_BLOCKS_MAX = 20
+_ITEM_ID_RE = re.compile(r"C-[0-9]{4,}")
+_LANE_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+_REPO_REF_RE = re.compile(r"([a-z0-9][a-z0-9.-]{0,99})#([1-9][0-9]{0,9})")
+
+
+def _instant(value: Any) -> datetime | None:
+    return _parse_rfc3339(value) if isinstance(value, str) else None
+
+
+def _plain_line(value: Any, *, maximum: int) -> str | None:
+    if not _is_utf8_str(value) or not value.strip() or len(value) > maximum:
+        return None
+    if any(not ch.isprintable() for ch in value):
+        return None
+    return value
+
+
+def _project_blocks(refs: Any, repos: dict[str, FleetRepo] | None) -> dict[str, Any] | None:
+    """Item IDs and public issue/PR numbers as typed refs; private or unknown repositories as a count."""
+    if not isinstance(refs, list) or len(refs) > _OWNER_WAIT_BLOCKS_MAX:
+        return None
+    items: list[str] = []
+    public: list[dict[str, Any]] = []
+    private_count = 0
+    for ref in refs:
+        if not isinstance(ref, str):
+            return None
+        if _ITEM_ID_RE.fullmatch(ref):
+            items.append(ref)
+            continue
+        match = _REPO_REF_RE.fullmatch(ref)
+        if match is None:
+            return None
+        repo = (repos or {}).get(match.group(1))
+        if repo is None or _is_private_repo(repo):
+            private_count += 1
+            continue
+        number = int(match.group(2))
+        public.append({"repo": repo.key, "number": number, "url": f"https://github.com/{repo.github}/issues/{number}"})
+    return {"items": items, "public": public, "private_count": private_count}
+
+
+def _parse_owner_wait_payload(
+    stdout: str, repos: dict[str, FleetRepo] | None
+) -> tuple[str, list[dict[str, Any]]] | None:
+    """Validate the whole CLI payload and keep only allowlisted fields; any bad row fails the read."""
+    try:
+        parsed = json_depth.loads(stdout, max_depth=_JSON_MAX_DEPTH, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError, RecursionError, TypeError):
+        return None
+    if not isinstance(parsed, dict) or parsed.get("schema") != OWNER_WAIT_CLI_SCHEMA:
+        return None
+    as_of = _instant(parsed.get("as_of"))
+    raw_items = parsed.get("items")
+    if as_of is None or not isinstance(raw_items, list) or len(raw_items) > _OWNER_WAIT_MAX_ITEMS:
+        return None
+    items: list[dict[str, Any]] = []
+    for raw in raw_items:
+        if not isinstance(raw, dict):
+            return None
+        item_id = raw.get("id")
+        lane = raw.get("lane") if isinstance(raw.get("lane"), str) and _LANE_RE.fullmatch(raw["lane"]) else None
+        what = _plain_line(raw.get("what"), maximum=_OWNER_WAIT_TEXT_MAX)
+        since = _instant(raw.get("since"))
+        blocks = _project_blocks(raw.get("blocks"), repos)
+        if not isinstance(item_id, str) or not _ITEM_ID_RE.fullmatch(item_id):
+            return None
+        if lane is None or what is None or since is None or blocks is None:
+            return None
+        # The feed lists open asks only; a resolved row here means the CLI contract changed.
+        if raw.get("resolved_at") is not None:
+            return None
+        items.append({"id": item_id, "lane": lane, "what": what, "since": since, "blocks": blocks, "resolved_at": None})
+    # Oldest first; equal instants keep a stable order by item number.
+    items.sort(key=lambda item: (item["since"], len(item["id"]), item["id"]))
+    return _isoformat_z(as_of), [{**item, "since": _isoformat_z(item["since"])} for item in items]
+
+
+def _owner_waits_response(
+    availability: str, observed_at: str, as_of: str | None, items: list[dict[str, Any]]
+) -> JSONResponse:
+    unavailable = availability != "available"
+    payload = {
+        "response_schema_version": OWNER_WAITS_SCHEMA_VERSION,
+        "availability": availability,
+        "observed_at": observed_at,
+        "as_of": None if unavailable else as_of,
+        "total": None if unavailable else len(items),
+        "items": [] if unavailable else items,
+    }
+    headers = panel_values.snapshot_headers(
+        None if unavailable else 0.0, JOURNAL_FRESHNESS_BOUND_S, unavailable=unavailable
+    )
+    return JSONResponse(content=payload, headers=headers)
+
+
+@owner_waits_router.get("")
+def get_owner_waits(request: Request) -> JSONResponse:
+    """Read open owner waits on every lane, oldest first, via the configured driver-state CLI."""
+    refusal = local_body_read_refusal_response(request)
+    if refusal is not None:
+        return refusal
+    observed_at = _isoformat_z(datetime.now(UTC))
+    cli = _resolve_cli()
+    if cli is None:
+        return _owner_waits_response("cli_unavailable", observed_at, None, [])
+    try:
+        completed = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            [cli, "owner-wait", "list", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=JOURNAL_CLI_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return _owner_waits_response("cli_unavailable", observed_at, None, [])
+    if completed.returncode == 3:
+        return _owner_waits_response("db_unavailable", observed_at, None, [])
+    if completed.returncode != 0:
+        return _owner_waits_response("cli_unavailable", observed_at, None, [])
+    try:
+        repos: dict[str, FleetRepo] | None = load_fleet_repos()
+    except FleetRepoError:
+        repos = None
+    parsed = _parse_owner_wait_payload(completed.stdout, repos)
+    if parsed is None:
+        return _owner_waits_response("invalid_payload", observed_at, None, [])
+    as_of, items = parsed
+    return _owner_waits_response("available", observed_at, as_of, items)

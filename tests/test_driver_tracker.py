@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from datetime import UTC, datetime, timedelta
@@ -90,7 +91,7 @@ def test_cli_filters_and_retains_history(tracker_db, capsys):
     item = json.loads(run("show", "example-item"))
     assert [link["ref"] for link in item["link"]] == ["sample-task"]
     assert [entry["claim"] for entry in item["evidence"]] == ["Passed"]
-    assert [event["what"] for event in item["event"]] == ["link", "note", "evidence"]
+    assert [event["what"] for event in item["event"]] == ["link", "note", "evidence", "status"]
     assert json.loads(run("check", "--lane", "sample", "--json")) == []
     assert "Generated from Postgres" in run("render", "--lane", "sample")
 
@@ -249,3 +250,95 @@ def test_actor_defaults_use_worker_then_explicit_environment_and_cli_override(mo
     monkeypatch.setenv("LU_INBOX_WORKER", "assigned-worker")
     assert tracker.parser().parse_args(["list"]).actor == "assigned-worker"
     assert tracker.parser().parse_args(["list", "--actor", "chosen-driver"]).actor == "chosen-driver"
+
+
+def test_owner_wait_is_not_flagged_unowned_or_stale():
+    """Catch the tracker flagging an ask that only the owner can answer (UNOWNED after 2 h, STALE after 12 h)."""
+    now = datetime(2026, 11, 30, tzinfo=UTC)
+    row = {"status": "open", "kind": "owner_wait", "created_utc": now - timedelta(hours=3), "target_utc": None}
+    assert tracker.flags_for(row, set(), None, 0, now) == []
+    assert tracker.flags_for({**row, "created_utc": now - timedelta(hours=13)}, set(), None, 0, now) == []
+    assert tracker.flags_for({**row, "kind": "commitment"}, set(), None, 0, now) == ["UNOWNED"]
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        'Owner said "ship the release tonight"',
+        "Owner said “ship it”",
+        "Grant access to /home/ops/learn-ukrainian/.venv",
+        "Approve the move of 10.0.0.12",
+    ],
+)
+def test_owner_wait_summary_with_owner_words_or_host_detail_is_refused(monkeypatch, capsys, summary):
+    """Catch an owner quote or a host path or address being written into the shared feed's only free text."""
+    monkeypatch.setattr(tracker, "connect", lambda: pytest.fail("a refused summary reached the database"))
+    with pytest.raises(SystemExit) as exited:
+        tracker.main(["owner-wait", "add", "--lane", "infra", "--alias", "ask-1", "--summary", summary])
+    assert exited.value.code == 2
+    assert "--summary" in capsys.readouterr().err
+
+
+def test_owner_wait_blocks_and_lane_accept_only_safe_grammar():
+    """Catch free-form blocked refs or lanes (URLs, paths, unknown repositories) that the feed could not project safely."""
+    assert tracker.owner_wait_lane("curriculum-upgrade") == "curriculum-upgrade"
+    for lane in ("../infra", "Infra lane", "/srv/x", ""):
+        with pytest.raises(argparse.ArgumentTypeError):
+            tracker.owner_wait_lane(lane)
+    for ref in ("C-0001", "machinery#1753", "infra-private#4"):
+        assert tracker.owner_wait_block(ref) == ref
+    for ref in ("C-1", "https://example.test/x", "nope#1", "machinery#0", "machinery#12 ", "/tmp/x#1"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            tracker.owner_wait_block(ref)
+
+
+@pytest.mark.postgres
+def test_owner_wait_add_is_atomic_idempotent_and_lists_every_lane(tracker_db, capsys):
+    """Catch partial link writes, a repeated alias that fails or duplicates, and lanes missing from the list."""
+
+    def run(*args, code=0):
+        assert tracker.main(list(args)) == code
+        return capsys.readouterr()
+
+    def wait(lane, alias, *blocks):
+        args = ["owner-wait", "add", "--lane", lane, "--alias", alias, "--summary", f"Decide {alias}"]
+        for ref in blocks:
+            args += ["--blocks", ref]
+        return args
+
+    assert run(*wait("infra", "ask-a", "machinery#12")).out == "C-0001\n"
+    # A missing blocked item refuses the whole ask: no item and no link survive.
+    assert "does not exist: C-0099" in run(*wait("infra", "ask-b", "machinery#13", "C-0099"), code=2).err
+    assert run(*wait("infra", "ask-a", "machinery#99")).out == "C-0001\n"
+    assert run(*wait("curriculum", "ask-c", "C-0001")).out == "C-0002\n"
+    listed = json.loads(run("owner-wait", "list", "--json").out)
+    assert listed["schema"] == "owner_wait.v1"
+    assert [(row["id"], row["lane"], row["blocks"]) for row in listed["items"]] == [
+        ("C-0001", "infra", ["machinery#12"]),
+        ("C-0002", "curriculum", ["C-0001"]),
+    ]
+    assert all(row["resolved_at"] is None for row in listed["items"])
+    shown = json.loads(run("show", "ask-a").out)
+    assert [(link["kind"], link["ref"]) for link in shown["link"]] == [("blocks", "machinery#12")]
+    assert "create owner waits with owner-wait add" in run(
+        "add", "--lane", "infra", "--kind", "owner_wait", "--owner", "x", "--statement", "s", "--done-when", "d", code=2
+    ).err
+
+
+@pytest.mark.postgres
+def test_owner_wait_repeated_resolve_keeps_the_first_resolution(tracker_db, capsys):
+    """Catch a repeated resolve that adds history, moves resolved_at, or leaves the ask in the open list."""
+
+    def run(*args):
+        assert tracker.main(list(args)) == 0
+        return capsys.readouterr().out
+
+    run("owner-wait", "add", "--lane", "infra", "--alias", "ask-a", "--summary", "Decide the grant")
+    first = json.loads(run("owner-wait", "resolve", "ask-a", "--reason", "Grant recorded"))
+    again = json.loads(run("owner-wait", "resolve", "C-0001", "--reason", "Second click"))
+    assert first["resolved_at"] is not None
+    assert again == first
+    assert json.loads(run("owner-wait", "list", "--json"))["items"] == []
+    history = json.loads(run("show", "ask-a"))
+    assert [row["claim"] for row in history["evidence"]] == ["The owner resolved the ask"]
+    assert [event["to_value"] for event in history["event"] if event["what"] == "status"] == ["done"]

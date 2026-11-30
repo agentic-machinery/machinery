@@ -81,6 +81,7 @@ from .git_hygiene_router import refresh_pull_requests_periodically, warm_pull_re
 from .git_hygiene_router import router as git_hygiene_router
 from .goatcounter_prometheus import GoatCounterCollector
 from .issues_router import router as issues_router
+from .journal_router import owner_waits_router
 from .journal_router import router as journal_router
 from .knowledge_router import router as knowledge_router
 from .milestones_router import router as milestones_router
@@ -2352,6 +2353,7 @@ def create_app(
     factory_app.include_router(ops_router, prefix="/api/ops", tags=["ops"])
     factory_app.include_router(issues_router, prefix="/api/issues", tags=["issues"])
     factory_app.include_router(journal_router, prefix="/api/journal", tags=["journal"])
+    factory_app.include_router(owner_waits_router, prefix="/api/state/owner-waits/v1", tags=["state"])
     factory_app.include_router(knowledge_router, prefix="/api/knowledge", tags=["knowledge"])
     factory_app.include_router(rules_router, prefix="/api/rules", tags=["rules"])
     factory_app.include_router(runtime_router, prefix="/api/runtime")
