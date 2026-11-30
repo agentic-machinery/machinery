@@ -1,17 +1,12 @@
-"""Legacy composite deadlines over the dispatcher's file-backed child output."""
+"""Hard, initial-response, and stdout-silence deadlines over the dispatcher's file-backed child output."""
 
 import math
 import subprocess
 import time
-from pathlib import Path
+from collections.abc import Callable
+from datetime import UTC, datetime
 
-from lu_machinery.agent_runtime.watchdog import (
-    _MAX_LIVENESS_PATHS,
-    _PROCESS_ACTIVITY_POLL_INTERVAL_S,
-    WatchdogState,
-    _process_tree_has_activity,
-    should_kill,
-)
+from lu_machinery.agent_runtime.watchdog import WatchdogState, should_kill
 
 DEFAULT_HARD_TIMEOUT_S = 7200
 DEFAULT_SILENCE_TIMEOUT_S = 3600
@@ -21,19 +16,29 @@ TERMINAL_EXIT_GRACE_S = 30
 
 
 class DeadlineExpired(subprocess.TimeoutExpired):
-    def __init__(self, argv, kind, seconds, *, activity_sources=None):
+    def __init__(
+        self,
+        argv,
+        kind,
+        seconds,
+        *,
+        activity_sources: str | None = None,
+        last_output_at: str | None = None,
+    ):
         super().__init__(argv, seconds)
         self.kind = kind
+        self.last_output_at = last_output_at
+        sources = activity_sources or "stdout output"
         if kind == "initial_response_timeout":
-            sources = activity_sources or "stdout, stderr, liveness file, or process-tree work"
             self.diagnostic = (
                 f"initial_response_timeout fired after {seconds:g}s with no first observable startup activity "
                 f"({sources}) "
                 f"— raise it with --initial-response-timeout (current default {DEFAULT_INITIAL_RESPONSE_TIMEOUT_S}s)"
             )
         elif kind == "stdout_silence_timeout":
+            last = f" (last output at {last_output_at})" if last_output_at else " (no stdout output observed)"
             self.diagnostic = (
-                f"stdout_silence_timeout fired after {seconds:g}s without watchdog activity "
+                f"stdout_silence_timeout fired after {seconds:g}s without {sources}{last} "
                 f"— raise it with --silence-timeout (current default {DEFAULT_SILENCE_TIMEOUT_S}s)"
             )
         else:
@@ -51,51 +56,70 @@ def deadlines(options):
     return values
 
 
-def liveness_paths(spec, invocation):
+def activity_observer(spec, invocation) -> Callable[[], bool] | None:
+    """Per-invocation model-activity probe beyond stdout, or None when stdout alone decides silence.
+
+    Every supervised provider streams structured JSONL on stdout. AGY also logs outbound
+    ``streamGenerateContent`` RPCs to its per-task ``--log-file`` before tokens appear on stdout;
+    other adapters have no per-task non-stdout progress signal (shared config/session files,
+    stderr noise, and process-tree I/O counters keep silent live workers alive past silence_timeout).
+    """
     if spec.agent == "agy":
-        # AGY's diagnostic log is shared with its language server. The watchdog uses native activity below.
-        return None
-    if spec.agent in {"claude", "codex"}:
-        from lu_machinery.agent_runtime.adapters.base import InvocationPlan
-        from lu_machinery.agent_runtime.adapters.claude import ClaudeAdapter
-        from lu_machinery.agent_runtime.adapters.codex import CodexAdapter
+        from lu_machinery.dispatcher.providers import agy
 
-        adapter = ClaudeAdapter() if spec.agent == "claude" else CodexAdapter()
-        plan = InvocationPlan(cmd=invocation.argv, cwd=spec.worktree,
-                              output_file=invocation.final_file, env_overrides=invocation.env)
-        return lambda: adapter.liveness_signal_paths(plan)
-    paths = (invocation.final_file,) if invocation.final_file else ()
-    return lambda: paths
+        return agy.model_request_observer(invocation.argv)
+    return None
 
 
-def communicate(child, invocation, stdout_path, stderr_path, hard_timeout, silence_timeout,
-                initial_response_timeout, liveness, output_sizes, terminal_result=None, checkpoint=None):
-    """Wait for a file-fed child while observing I/O, session files and tree work.
+def communicate(
+    child,
+    invocation,
+    stdout_path,
+    hard_timeout,
+    silence_timeout,
+    initial_response_timeout,
+    activity=None,
+    stdout_offset=0,
+    terminal_result=None,
+    checkpoint=None,
+    *,
+    on_output=None,
+    initial_last_output_at=None,
+):
+    """Wait for a file-fed child while enforcing hard, initial-response, and stdout-silence deadlines.
+
+    ``activity`` is an optional per-invocation probe (AGY model RPCs) beyond ``stdout_path``.
+    ``stderr``, shared session files, and process-tree counters never reset silence.
+    ``on_output`` receives the UTC ISO-8601 timestamp each time ``stdout_path`` grows.
 
     ``checkpoint`` runs between waits; whatever it raises ends the wait with the child still running.
     Returns True when the child was still alive ``TERMINAL_EXIT_GRACE_S`` after its terminal result, so
     the caller ends it and settles on that result; None when the child exited by itself.
     """
     started = time.monotonic()
-    state = WatchdogState(start_time=started, last_activity=started)
-    paths = (stdout_path, stderr_path)
-    sizes = dict(zip(paths, output_sizes, strict=True))
-    mtimes, primed, cpu, io = {}, set(), {}, {}
-    agy_activity = None
-    if liveness is None:
-        from lu_machinery.dispatcher.providers import agy
-
-        # In stream-json mode, stdout carries the conversation. Stderr and tree work also carry maintenance.
-        paths = (stdout_path,)
-        agy_activity = agy.model_request_observer(invocation.argv)
-    else:
-        for path in tuple(liveness())[:_MAX_LIVENESS_PATHS]:
-            try:
-                mtimes[Path(path)] = Path(path).stat().st_mtime_ns
-            except OSError:
-                mtimes[Path(path)] = 0
-    next_activity_poll = started
+    state = WatchdogState(start_time=started, last_activity=started, last_stdout_activity=started)
+    stdout_size = stdout_offset
+    last_output_at = initial_last_output_at
     terminal_at = None
+
+    def observe_stdout(now):
+        nonlocal stdout_size, last_output_at
+        try:
+            size = stdout_path.stat().st_size
+        except OSError:
+            return
+        if size > stdout_size:
+            stdout_size = size
+            last_output_at = datetime.now(UTC).isoformat()
+            if terminal_at is None:
+                state.last_stdout_activity = now
+                state.last_activity = now
+                state.observed_io = True
+            if on_output is not None:
+                on_output(last_output_at)
+        elif size < stdout_size:
+            stdout_size = size
+
     while True:
         now = time.monotonic()
         waits = [0.1]
@@ -109,9 +133,11 @@ def communicate(child, invocation, stdout_path, stderr_path, hard_timeout, silen
                 waits.append(silence_timeout - (now - state.last_activity))
         try:
             child.wait(timeout=max(0, min(waits)))
+            observe_stdout(time.monotonic())
             return
         except subprocess.TimeoutExpired:
             pass
+        observe_stdout(time.monotonic())
         if checkpoint:
             checkpoint()
         now = time.monotonic()
@@ -120,34 +146,10 @@ def communicate(child, invocation, stdout_path, stderr_path, hard_timeout, silen
             state.last_activity, state.observed_io = now, True
         elif terminal_at is not None and now - terminal_at >= TERMINAL_EXIT_GRACE_S:
             return True
-        for path in paths:
-            if terminal_at is not None:
-                break
-            try:
-                size = path.stat().st_size
-            except OSError:
-                continue
-            if size != sizes[path]:
-                state.last_activity, state.observed_io = now, True
-                sizes[path] = size
         # A terminal envelope ends provider work. Housekeeping cannot extend its exit deadline;
         # normal exit and parsing still decide success, otherwise the configured timeout settles it.
-        if terminal_at is None and agy_activity is not None and agy_activity():
+        if terminal_at is None and activity is not None and activity():
             state.last_activity, state.observed_io = now, True
-        if terminal_at is None and liveness is not None and now >= next_activity_poll:
-            if _process_tree_has_activity(child, primed, cpu, io):
-                state.last_activity, state.observed_io = now, True
-            for path in tuple(liveness())[:_MAX_LIVENESS_PATHS]:
-                path = Path(path)
-                try:
-                    mtime = path.stat().st_mtime_ns
-                except OSError:
-                    mtime = 0
-                baseline = mtimes.setdefault(path, 0)
-                if mtime > baseline:
-                    state.last_activity, state.observed_io = now, True
-                    mtimes[path] = mtime
-            next_activity_poll = now + _PROCESS_ACTIVITY_POLL_INTERVAL_S
         if terminal_at is None and (reason := should_kill(
             state, stall_timeout=0, hard_timeout=hard_timeout or math.inf,
             stdout_silence_timeout=silence_timeout, initial_response_timeout=initial_response_timeout,
@@ -156,5 +158,6 @@ def communicate(child, invocation, stdout_path, stderr_path, hard_timeout, silen
                        "initial_response_timeout": initial_response_timeout}[reason]
             raise DeadlineExpired(
                 invocation.argv, reason, seconds,
-                activity_sources="AGY conversation stream or model request" if liveness is None else None,
+                activity_sources="AGY conversation stream or model request" if activity is not None else None,
+                last_output_at=last_output_at,
             )

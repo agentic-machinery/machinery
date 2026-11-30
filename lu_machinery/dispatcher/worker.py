@@ -56,9 +56,9 @@ from lu_machinery.dispatcher.types import ParsedResult, StartRefusal, TaskSpec
 from lu_machinery.dispatcher.watchdog import (
     TERMINAL_EXIT_GRACE_S,
     DeadlineExpired,
+    activity_observer,
     communicate,
     deadlines,
-    liveness_paths,
 )
 from lu_machinery.fleet import claude_account_lane
 from lu_machinery.orchestration.fleet_repos import ascii_repo_slug, same_repository
@@ -2380,6 +2380,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
     spec = _spec(record, options or {})
     options = spec.options
     record["allowance"] = _allowance(record, "start")
+    record.setdefault("last_output_at", None)
     hard_timeout, silence_timeout, initial_response_timeout = deadlines({
         **options, **{key: record[key] for key in ("hard_timeout", "silence_timeout", "initial_response_timeout")
                      if key in record},
@@ -2617,7 +2618,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             ) as err:
                 stdin.write(invocation.stdin or b"")
                 stdin.seek(0)
-                output_sizes = out.tell(), err.tell()
+                stdout_offset = out.tell()
                 checkpoint()  # the last one before the provider starts: a cancelled run launches nothing
                 if _in_boundary(spec):
                     # Native reviewers run inside the OS boundary (#423, #100); there is no unsandboxed fallback.
@@ -2679,9 +2680,16 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                         record.update(fields)
                         store.replace(record, path, require_existing=True)
 
-                lingered = communicate(child, invocation, stdout_path, stderr_path, launch_hard, silence_timeout,
-                                       initial_response_timeout, liveness_paths(spec, invocation), output_sizes,
-                                       terminal_observer(stdout_path) if terminal_observer else None, watch)
+                def record_output(at: str) -> None:
+                    record["last_output_at"] = at
+
+                lingered = communicate(
+                    child, invocation, stdout_path, launch_hard, silence_timeout, initial_response_timeout,
+                    activity_observer(spec, invocation), stdout_offset,
+                    terminal_observer(stdout_path) if terminal_observer else None, watch,
+                    on_output=record_output,
+                    initial_last_output_at=record.get("last_output_at"),
+                )
             if lingered:
                 _end_lingering(child, spec)
             record["provider_exited_at"] = store.now()
@@ -2857,6 +2865,8 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
     except DeadlineExpired as exc:
         status, error = "timeout", exc.diagnostic
         record.update(kill_reason=exc.kind, stderr_excerpt=exc.diagnostic)
+        if exc.last_output_at is not None:
+            record["last_output_at"] = exc.last_output_at
     except subprocess.TimeoutExpired:
         status, error = "timeout", "process deadline exceeded"
     except store.TaskRecordError as exc:
