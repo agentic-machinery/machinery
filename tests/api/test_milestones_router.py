@@ -438,7 +438,7 @@ assert.match(otherSection, /Scope unknown/);
 
 // Top blockers and Ready now moved from model-stats.
 assert.match(html, /<h2 id="top-blockers">Top blockers<\\/h2>/);
-assert.match(html, /unblocks 2 \\(direct 2\\)/);
+assert.match(html, /2 dependent issues \\(2 direct\\)/);
 assert.match(html, /Private issue/);
 assert.match(html, /<h2 id="ready-now">Ready now<\\/h2>/);
 
@@ -549,8 +549,8 @@ const privateOnly = {{
 const privateChips = renderMilestoneChips({{milestones: privateOnly, planning: null}}, now);
 assert.match(privateChips, /<b>withheld<\\/b> overdue/);
 
-// Partial planning withholds Planning-derived milestone counts (even when every listed issue has a
-// verdict) while keeping the blocked rows visible, "partial: N of M repos", and milestone-only counts.
+// Partial planning keeps a milestone's Planning-derived counts exact when every listed issue has a
+// verdict (each verdict is final on its own), beside "partial: N of M repos" and milestone-only counts.
 const partialPlanning = {{
   issues: {{
     status: "partial",
@@ -565,9 +565,9 @@ const partialPlanning = {{
 }};
 const partialHtml = renderMilestones(data, partialPlanning, now);
 assert.match(partialHtml, /partial: 2 of 3 repos/);
-assert.equal(summaryCellsFor(partialHtml, "v0.4.0")[1], "unknown");
+assert.equal(summaryCellsFor(partialHtml, "v0.4.0")[1], "1");
 assert.equal(summaryCellsFor(partialHtml, "v0.4.0")[4], "2");
-assert.match(partialHtml, /<h4>Blocked \\(count unknown\\)<\\/h4>/);
+assert.match(partialHtml, /<h4>Blocked \\(1\\)<\\/h4>/);
 assert.match(partialHtml, /#10/);
 assert.equal(summaryCellsFor(partialHtml, "Private milestone")[1], "withheld");
 assert.equal(summaryCellsFor(partialHtml, "Private milestone")[2], "withheld");
@@ -575,8 +575,8 @@ assert.equal(summaryCellsFor(partialHtml, "Private milestone")[2], "withheld");
 const partialChips = renderMilestoneChips({{milestones: data, planning: partialPlanning}}, now);
 assert.match(partialChips, /<b>unknown<\\/b> ready now/);
 assert.match(partialHtml, /Worker paths are unavailable; ready-now results are withheld/);
-// Same rule for ok Planning with unresolved dependencies (or missing dependency_unknown) across
-// Blocked, Ready now, Other open and Overdue remainder headings, while milestone-only counts stay.
+// Same rule for ok Planning with unresolved dependencies elsewhere in the fleet: a milestone whose
+// listed issues all have verdicts keeps exact Blocked and Overdue remainder headings.
 const overdueIncomplete = JSON.parse(JSON.stringify(data));
 overdueIncomplete.repositories[0].milestones[0].due_on = "2030-01-05T00:00:00Z";
 overdueIncomplete.repositories[0].milestones[0].issues.push({{
@@ -593,22 +593,22 @@ const partialBoth = {{
   }},
 }};
 const partialCardHtml = renderMilestones(data, partialBoth, now);
-assert.equal(summaryCellsFor(partialCardHtml, "v0.4.0")[1], "unknown");
-assert.match(partialCardHtml, /<h4>Blocked \\(count unknown\\)<\\/h4>/);
+assert.equal(summaryCellsFor(partialCardHtml, "v0.4.0")[1], "1");
+assert.match(partialCardHtml, /<h4>Blocked \\(1\\)<\\/h4>/);
 const partialOverdueHtml = renderMilestones(overdueIncomplete, partialBoth, now);
-assert.equal(summaryCellsFor(partialOverdueHtml, "v0.4.0")[1], "unknown");
+assert.equal(summaryCellsFor(partialOverdueHtml, "v0.4.0")[1], "1");
 assert.equal(summaryCellsFor(partialOverdueHtml, "v0.4.0")[2], "2");
-assert.match(partialOverdueHtml, /<h4>Overdue \\(count unknown\\)<\\/h4>/);
+assert.match(partialOverdueHtml, /<h4>Overdue \\(1\\)<\\/h4>/);
 const depUnknownBoth = JSON.parse(JSON.stringify(partialBoth));
 depUnknownBoth.issues.status = "ok";
 depUnknownBoth.issues.coverage.dependency_unknown = 1;
 const depUnknownHtml = renderMilestones(overdueIncomplete, depUnknownBoth, now);
-assert.equal(summaryCellsFor(depUnknownHtml, "v0.4.0")[1], "unknown");
-assert.match(depUnknownHtml, /<h4>Blocked \\(count unknown\\)<\\/h4>/);
-assert.match(depUnknownHtml, /<h4>Overdue \\(count unknown\\)<\\/h4>/);
+assert.equal(summaryCellsFor(depUnknownHtml, "v0.4.0")[1], "1");
+assert.match(depUnknownHtml, /<h4>Blocked \\(1\\)<\\/h4>/);
+assert.match(depUnknownHtml, /<h4>Overdue \\(1\\)<\\/h4>/);
 
 // F1: When planning misses a milestone issue (unaccounted in both blocked and ready),
-// 0 observed blockers renders "unknown" (never "0"), and >0 observed renders "<n> observed".
+// 0 known blockers renders "unknown" (never "0"), and >0 known renders the floor "<n>+".
 const missedPlanning = {{
   issues: {{
     status: "partial",
@@ -623,7 +623,7 @@ const missedPlanning = {{
 }};
 const missedHtml = renderMilestones(data, missedPlanning, now);
 assert.equal(summaryCellsFor(missedHtml, "v0.4.0")[1], "unknown", "unaccounted milestone issue must never report 0 blocked");
-assert.match(missedHtml, /no planning verdict; blocker count is incomplete/);
+assert.match(missedHtml, /1 open issue has no planning verdict \\(dependencies not fully resolved, or not read\\); the blocked and ready counts are lower bounds\\./);
 const missedChips = renderMilestoneChips({{milestones: data, planning: missedPlanning}}, now);
 assert.match(missedChips, /<b>unknown<\\/b> blocked \\(partial\\)/);
 assert.match(missedChips, /<b>unknown<\\/b> ready now \\(partial\\)/, "partial planning with an unaccounted issue never reports 0 ready now");
@@ -656,9 +656,9 @@ twoIssueData.repositories[0].milestones[0].issues.push({{
   labels: [],
 }});
 const observedHtml = renderMilestones(twoIssueData, partialPlanning, now);
-assert.equal(summaryCellsFor(observedHtml, "v0.4.0")[1], "unknown", "a partial count is never shown as observed");
-assert.match(observedHtml, /<h4>Blocked \\(count unknown\\)<\\/h4>/);
-assert.match(observedHtml, /<h4>Other open \\(count unknown\\)<\\/h4>/);
+assert.equal(summaryCellsFor(observedHtml, "v0.4.0")[1], "1+", "a count with an unclassified issue is a floor, never exact");
+assert.match(observedHtml, /<h4>Blocked \\(1 known\\)<\\/h4>/);
+assert.match(observedHtml, /<h4>Other open \\(1 listed\\)<\\/h4>/);
 
 // F2: Unmatched blockers are classified outside open milestones ONLY when repo milestone & issue coverage is complete and fresh.
 const completeWithOutside = {{
@@ -758,8 +758,8 @@ assert.match(partialSnapshotHtml, /broken: github unavailable/);
 const brokenBlocker = JSON.parse(JSON.stringify(completeWithOutside));
 brokenBlocker.issues.blocked.push({{ref: "fixture/broken#5", blocked_by: ["fixture/broken#4"], private_blockers: 0}});
 const mixedHtml = renderMilestones(partialSnapshot, brokenBlocker, now, null, partialReading);
-// An issue of unknown membership may also lie outside open milestones: the outside count is unknown.
-assert.match(mixedHtml, /Blocked issues outside open milestones \\(count unknown\\)/);
+// An issue of unknown membership may also lie outside open milestones: the outside count is a floor.
+assert.match(mixedHtml, /Blocked issues outside open milestones \\(1 known\\)/);
 assert.match(mixedHtml, /Blocked issues \\(milestone membership unknown: 1\\)/);
 const expiredPartialHtml = renderMilestones(partialSnapshot, completeWithOutside, now + 391000, null, partialReading);
 assert.match(expiredPartialHtml, /STALE/);
@@ -851,7 +851,7 @@ assert.match(matchExpiredHtml, /milestone snapshot is stale; issues below are la
 assert.match(matchExpiredHtml, /Blocked issues \\(milestone membership unknown: 2\\)/);
 assert.match(matchExpiredHtml, /<caption class="warn">Last known milestones: the milestone snapshot is STALE, so their counts and due dates are unknown\\.<\\/caption>/);
 const matchExpiredChips = renderMilestoneChips({{milestones: data, planning: matchedPlanning}}, now + 400000, null, matchReading);
-assert.match(matchExpiredChips, /<b>unknown<\\/b> blocked \\(incomplete\\)/, "a positive count over a coverage gap is unknown");
+assert.match(matchExpiredChips, /<b>2\\+<\\/b> blocked \\(incomplete\\)/, "a positive count over a coverage gap is a floor");
 assert.match(matchExpiredChips, /<b>unknown<\\/b> ready now \\(incomplete\\)/);
 assert.match(matchExpiredChips, /<b>unknown<\\/b> open \\(stale\\)/);
 // A fresh partial snapshot keeps the positive match from its fresh repository.
@@ -884,8 +884,8 @@ assert.equal(badDueCells[3], "unknown");
 assert.match(renderMilestoneChips({{milestones: badDue, planning: okPlanning}}, now), /<b>unknown<\\/b> overdue \\(public, incomplete\\)/);
 assert.match(renderMilestoneChips({{milestones: data, planning: okPlanning}}, now), /<b>0<\\/b> overdue \\(public\\)/);
 
-// Partial Planning: no partial number anywhere. Chips, rankings, card counts, disclosure counts and
-// coverage notes read unknown or carry no number; empty lists do not claim none.
+// Partial Planning: every partial number is a floor. Chips, rankings, card counts, disclosure counts
+// and coverage notes show the known count as a lower bound; empty lists do not claim none.
 const partialRich = JSON.parse(JSON.stringify(completeWithOutside));
 Object.assign(partialRich.issues, {{
   status: "partial", workers: "partial",
@@ -895,48 +895,48 @@ Object.assign(partialRich.issues, {{
 }});
 const partialRichHtml = renderMilestones(data, partialRich, now);
 const partialRichChips = renderMilestoneChips({{milestones: data, planning: partialRich}}, now);
-assert.match(partialRichChips, /<b>unknown<\\/b> blocked \\(partial\\)/, "a positive partial count is unknown");
-assert.match(partialRichHtml, /unblocks unknown \\(direct unknown\\)/);
-assert.match(partialRichHtml, /Blocked issues outside open milestones \\(count unknown\\)/);
-assert.match(partialRichHtml, /<h4>Ready now \\(count unknown\\)<\\/h4>/);
-assert.match(partialRichHtml, /Some open issues have unresolved dependencies\\./);
-assert.match(partialRichHtml, /Some ready cards overlap a live worker\\. Some ready cards have no comparable scope paths\\./);
-assert.doesNotMatch(partialRichHtml, /\\b[234] (open issues have|ready cards)/);
+assert.match(partialRichChips, /<b>1\\+<\\/b> blocked \\(partial\\)/, "a positive partial count is a floor");
+assert.match(partialRichHtml, /at least 1 dependent issue \\(at least 1 direct\\)/);
+assert.match(partialRichHtml, /Blocked issues outside open milestones \\(1 known\\)/);
+assert.match(partialRichHtml, /<h4>Ready now \\(1 known\\)<\\/h4>/);
+assert.match(partialRichHtml, /2 open issues in the repositories read have unresolved dependencies\\./);
+assert.match(partialRichHtml, /3 ready cards overlap a live worker\\. 4 ready cards have no comparable scope paths, so they cannot be checked against live workers\\. 2 open issues have dependencies that could not be fully resolved, so they cannot be marked ready\\./);
+assert.doesNotMatch(partialRichHtml, /count unknown|the rest are unknown|Some ready cards/);
 const partialEmpty = JSON.parse(JSON.stringify(partialRich));
 Object.assign(partialEmpty.issues, {{blockers: [], ready_now: []}});
 const partialEmptyHtml = renderMilestones(data, partialEmpty, now);
-assert.match(partialEmptyHtml, /No ranked blockers in the repositories read; the rest are unknown\\./);
-assert.match(partialEmptyHtml, /No ready-now issues in the results read; the rest are unknown\\./);
+assert.match(partialEmptyHtml, /No ranked blockers in the repositories read\\. 2 open issues have dependencies that could not be fully resolved\\./);
+assert.match(partialEmptyHtml, /No public issue is ready now among the issues that could be checked\\./);
 assert.doesNotMatch(partialEmptyHtml, /in the current snapshot\\./);
 
 // Planning "ok" with unresolved dependencies (or no dependency tally) is not complete: graph-derived
-// numbers read unknown, and the header gap holds even when the tally field is missing.
+// numbers are floors, and the header gap holds even when the tally field is missing.
 const unresolved = JSON.parse(JSON.stringify(completeWithOutside));
 unresolved.issues.coverage.dependency_unknown = 2;
 unresolved.issues.blockers = [{{ref: "fixture/machinery#1", direct: 2, total: 2}}];
 unresolved.issues.blocked[0].private_blockers = 1;
 const unresolvedHtml = renderMilestones(data, unresolved, now);
-assert.match(unresolvedHtml, /unblocks unknown \\(direct unknown\\)/);
-assert.match(unresolvedHtml, /Blocked issues outside open milestones \\(count unknown\\)/);
-assert.match(unresolvedHtml, /\\+private \\(count unknown\\)/);
-assert.doesNotMatch(unresolvedHtml, /\\+1 private/);
+assert.match(unresolvedHtml, /at least 2 dependent issues \\(at least 2 direct\\)/);
+assert.match(unresolvedHtml, /2 open issues have dependencies that could not be fully resolved, so dependent counts are lower bounds\\./);
+assert.match(unresolvedHtml, /Blocked issues outside open milestones \\(1 known\\)/);
+assert.match(unresolvedHtml, /\\+1 private, other blockers unknown/);
 const unresolvedZero = JSON.parse(JSON.stringify(unresolved));
 unresolvedZero.issues.blocked[0].private_blockers = 0;
 assert.match(renderMilestones(data, unresolvedZero, now), /other blockers unknown/, "zero known private blockers is no proof");
-assert.match(renderMilestoneChips({{milestones: data, planning: unresolved}}, now), /<b>unknown<\\/b> blocked \\(incomplete\\)/);
+assert.match(renderMilestoneChips({{milestones: data, planning: unresolved}}, now), /<b>1\\+<\\/b> blocked \\(incomplete\\)/);
 const noTally = JSON.parse(JSON.stringify(completeWithOutside));
 delete noTally.issues.coverage.dependency_unknown;
-assert.match(renderMilestoneChips({{milestones: data, planning: noTally}}, now), /<b>unknown<\\/b> blocked \\(incomplete\\)/);
+assert.match(renderMilestoneChips({{milestones: data, planning: noTally}}, now), /<b>1\\+<\\/b> blocked \\(incomplete\\)/);
 const unresolvedEmpty = JSON.parse(JSON.stringify(unresolved));
 Object.assign(unresolvedEmpty.issues, {{blockers: [], ready_now: [], ready: []}});
 const unresolvedEmptyHtml = renderMilestones(data, unresolvedEmpty, now);
-assert.match(unresolvedEmptyHtml, /No ranked blockers in the repositories read; the rest are unknown\\./);
-assert.match(unresolvedEmptyHtml, /No ready-now issues in the results read; the rest are unknown\\./);
+assert.match(unresolvedEmptyHtml, /No ranked blockers in the repositories read\\. 2 open issues have dependencies that could not be fully resolved\\./);
+assert.match(unresolvedEmptyHtml, /No public issue is ready now among the issues that could be checked\\./);
 const badPrivate = JSON.parse(JSON.stringify(completeWithOutside));
 badPrivate.issues.blocked[0].private_blockers = "1";
 assert.match(renderMilestones(data, badPrivate, now), /private blockers unknown/);
 
-// Unknown worker paths can move an issue between Ready now and the rest: both counts are unknown.
+// Unknown worker paths can move an issue between Ready now and the rest: both counts are floors.
 const splitData = JSON.parse(JSON.stringify(data));
 splitData.repositories[0].milestones[0].issues.push({{
   number: 11, title: "Task B", url: "https://github.com/fixture/machinery/issues/11", labels: [],
@@ -945,8 +945,8 @@ const splitPlanning = JSON.parse(JSON.stringify(completeWithOutside));
 splitPlanning.issues.workers = "partial";
 splitPlanning.issues.ready.push({{ref: "fixture/machinery#11", path_status: "worker_scope_unknown"}});
 const splitHtml = renderMilestones(splitData, splitPlanning, now);
-assert.match(splitHtml, /<h4>Ready now \\(count unknown\\)<\\/h4>/);
-assert.match(splitHtml, /<h4>Other open \\(count unknown\\)<\\/h4>/);
+assert.match(splitHtml, /<h4>Ready now \\(1 known\\)<\\/h4>/);
+assert.match(splitHtml, /<h4>Other open \\(1 listed\\)<\\/h4>/);
 splitPlanning.issues.workers = "ok";
 splitPlanning.issues.ready[1].path_status = "path_conflicts";
 assert.match(renderMilestones(splitData, splitPlanning, now), /<h4>Other open \\(1\\)<\\/h4>/);
@@ -1054,7 +1054,7 @@ try {{
     const loadContent = els["milestones-content"].innerHTML;
     const loadChips = els["chips"].innerHTML;
     assert.equal(/STALE/.test(loadContent), /open \(stale\)/.test(loadChips), "load: freshness strip and chips agree");
-    assert.equal(/STALE/.test(loadContent), /unknown<\/b> blocked/.test(loadChips), "load: freshness strip and blocked chip agree");
+    assert.equal(/STALE/.test(loadContent), /blocked \(incomplete\)/.test(loadChips), "load: freshness strip and blocked chip agree");
     // Simulate 1s runner tick: updatePanelAge + onTick across expiry boundary.
     mono = 1100.2;
     Machinery.updatePanelAge(PANELS[0], now);
@@ -1063,7 +1063,7 @@ try {{
     const tickChips = els["chips"].innerHTML;
     assert.match(tickContent, /STALE/, "tick flips freshness strip to STALE");
     assert.match(tickChips, /open \(stale\)/, "tick flips open chip to stale");
-    assert.match(tickChips, /<b>unknown<\/b> blocked/, "tick flips blocked chip to unknown");
+    assert.match(tickChips, /<b>1\+<\/b> blocked \(incomplete\)/, "tick flips blocked chip to a floor");
     assert.doesNotMatch(tickContent, /<td[^>]*>1<\/td>/, "tick withholds numeric summary counts");
   } finally {
     performance.now = origPerf;

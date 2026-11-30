@@ -367,7 +367,7 @@ function overviewMilestoneState(data, reading = null, now = Date.now()) {
 
 function overviewPlanningSummary(planning, reading = null, now = Date.now()) {
   const issues = planning && typeof planning === "object" ? planning.issues : null;
-  if (!issues || typeof issues !== "object") return {usable: false, complete: false, blockedByRef: new Map(), readySet: new Set()};
+  if (!issues || typeof issues !== "object") return {usable: false, blockedByRef: new Map(), readySet: new Set()};
   const rawStatus = typeof issues.status === "string" ? issues.status : "unknown";
   const baseAge = overviewIsFiniteNonNeg(issues.age_s) ? issues.age_s : null;
   let ageS = baseAge;
@@ -393,8 +393,6 @@ function overviewPlanningSummary(planning, reading = null, now = Date.now()) {
     }
   }
   const usable = (rawStatus === "ok" || rawStatus === "partial") && ageS !== null && ageS <= PROJECTS_STALE_AFTER_S;
-  const coverage = issues.coverage && typeof issues.coverage === "object" ? issues.coverage : {};
-  const complete = rawStatus === "ok" && usable && overviewIsNonNegInt(coverage.dependency_unknown) && coverage.dependency_unknown === 0;
   const blockedByRef = new Map();
   const readySet = new Set();
   if (usable) {
@@ -405,7 +403,7 @@ function overviewPlanningSummary(planning, reading = null, now = Date.now()) {
       if (row && typeof row.ref === "string") readySet.add(row.ref.toLowerCase());
     }
   }
-  return {usable, complete, blockedByRef, readySet};
+  return {usable, blockedByRef, readySet};
 }
 
 function pickAttentionGoal(repo, expired, plan, now) {
@@ -432,11 +430,14 @@ function pickAttentionGoal(repo, expired, plan, now) {
     const overdue = dueMs !== null && Number.isFinite(now) && dueMs < now;
     const overdueDays = overdue ? Math.floor(Math.abs(dueMs - now) / OVERVIEW_DAY_MS) : 0;
     const listComplete = !isPrivate && !expired && item.issues_status === "ok";
-    const blockedKnown = listComplete && plan.complete && unaccounted === 0;
+    // Each listed issue's verdict is final on its own, so the goal's blocked count depends on its own
+    // list and verdicts, not on dependency coverage across the fleet.
+    const verdictsRead = listComplete && plan.usable;
+    const blockedKnown = verdictsRead && unaccounted === 0;
     const bucket = overdue ? 0 : blockedCount > 0 ? 1 : dueMs !== null ? 2 : 3;
     return {
       title: isPrivate ? "Private goal" : String(item.title || "(untitled goal)"),
-      rawOpen, rawClosed, blockedCount, blockedKnown, overdue, overdueDays, dueMs, bucket,
+      rawOpen, rawClosed, blockedCount, blockedKnown, verdictsRead, unaccounted, overdue, overdueDays, dueMs, bucket,
     };
   });
   scored.sort((a, b) => {
@@ -521,14 +522,19 @@ function renderProjects(data, msFresh = null, planning = null, planningReading =
       labelHtml = '<span class="muted">private · counts only</span>';
     } else if (goal.overdue) {
       const spanText = goal.overdueDays >= 1 ? `${goal.overdueDays}d` : "<1d";
-      const extra = goal.blockedCount > 0 ? ` · ${goal.blockedCount} blocked` : "";
+      const extra = goal.blockedCount > 0 ? ` · ${goal.blockedCount} ${goal.blockedKnown ? "" : "known "}blocked` : "";
       labelHtml = `<span class="bad">overdue ${escapeHtml(spanText + extra)}</span>`;
     } else if (goal.blockedKnown) {
       labelHtml = goal.blockedCount > 0
         ? `<span class="bad">${goal.blockedCount} blocked</span>`
         : '<span class="ok">no blockers</span>';
+    } else if (goal.verdictsRead) {
+      const gap = `${goal.unaccounted} without planning verdict`;
+      labelHtml = goal.blockedCount > 0
+        ? `<span class="bad">${goal.blockedCount} blocked</span> <span class="warn">· ${escapeHtml(gap)}</span>`
+        : `<span class="warn">no known blockers · ${escapeHtml(gap)}</span>`;
     } else if (goal.blockedCount > 0) {
-      labelHtml = `<span class="warn">${goal.blockedCount} known ${goal.blockedCount === 1 ? "blocker" : "blockers"}</span>`;
+      labelHtml = `<span class="warn">${goal.blockedCount} known blocked</span>`;
     } else {
       labelHtml = '<span class="warn">blockers unknown</span>';
     }
