@@ -69,6 +69,10 @@ HUMAN = {"login": "someone", "id": 7, "type": "User"}
     ("<div>\n<!--\n\nCloses #12", False),
     ("<svg>\n</svg>\n\nCloses #12", False),
     ("<div>\n<![CDATA[ x ]]>\n</div>\n\nCloses #12", False),
+    ("<script>\n<!--<script></script>\n\nCloses #12", False),
+    # A closed raw-text example does not hide the tracking line after it.
+    ("Example: <textarea><b>sample</b></textarea>\n\nCloses #12", True),
+    ("<xmp>\nfoo\n\n</xmp>\n\nCloses #12", True),
     ("Closes \\#12", False),
     ("Closes &#35;12", False),
     ("Closes\n\n```\ncode\n```\n\n#12", False),

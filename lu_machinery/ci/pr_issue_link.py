@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import functools
 import os
+import platform
 import re
 import sys
 from collections.abc import Callable, Mapping
@@ -41,13 +42,18 @@ ISSUE_LINK_RE = re.compile(
     r"|(?:(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#(?P<num>[1-9][0-9]*)))(?!\w)"
 )
 
+# The stdlib tokenizer reads raw-text and RCDATA elements, plaintext and comments as HTML5 does from
+# CPython 3.14.7 on (3.14.0 lacks the raw-text elements and plaintext; up to 3.14.6 "<!-->" opens a comment).
+_TOKENIZER_MIN_PYTHON = (3, 14, 7)
 # Elements whose text is never prose: code-like elements, and those whose content an HTML5 tokenizer
-# reads as raw text (no tags inside) up to their own end tag; plaintext has none.
-_RAW_TEXT_ELEMENTS = frozenset({*HTMLParser.CDATA_CONTENT_ELEMENTS, *HTMLParser.RCDATA_CONTENT_ELEMENTS, "plaintext"})
+# reads as raw text (RAWTEXT, or RCDATA with character references) up to their own end tag; plaintext has none.
+_RCDATA_ELEMENTS = frozenset({"textarea", "title"})
+_RAW_TEXT_ELEMENTS = frozenset({"style", "xmp", "iframe", "noembed", "noframes", "plaintext", *_RCDATA_ELEMENTS})
 _HIDING_ELEMENTS = frozenset({"code", "pre", "kbd", "samp", "tt", *_RAW_TEXT_ELEMENTS})
-# Where this reader and a renderer can disagree on what is a tag: foreign content (CDATA sections,
-# HTML breakout and integration points) and noscript (raw text only when scripting is on).
-_AMBIGUOUS_ELEMENTS = frozenset({"svg", "math", "noscript"})
+# Where this reader and a renderer can disagree on what is a tag: script (HTML5 script data has escape
+# states the stdlib tokenizer does not model), noscript (raw text only when scripting is on), and
+# foreign content (CDATA sections, HTML breakout and integration points).
+_AMBIGUOUS_ELEMENTS = frozenset({"script", "noscript", "svg", "math"})
 # Names an element no end tag can close, so the rest of the body stays hidden.
 _REST_HIDDEN = ""
 
@@ -77,7 +83,7 @@ class _OpenElements(HTMLParser):
     spelling inside an attribute value, comment, CDATA section, processing instruction or raw text
     is not a tag. An end tag closes only the innermost open element, and only when the names match.
     Where the tokenizer could disagree with a renderer (markup left unfinished at the end of a piece,
-    a CDATA section, foreign content, noscript), the rest of the body is hidden: fail closed.
+    a CDATA section, script, noscript, foreign content), the rest of the body is hidden: fail closed.
     """
 
     def __init__(self) -> None:
@@ -87,8 +93,20 @@ class _OpenElements(HTMLParser):
     def feed_markup(self, html: str) -> None:
         if _REST_HIDDEN in self.open:
             return
+        if sys.version_info < _TOKENIZER_MIN_PYTHON:
+            raise RuntimeError(
+                f"the HTML tokenizer of Python {platform.python_version()} reads raw HTML differently from HTML5; "
+                "run the issue-link check on Python 3.14.7 or later"
+            )
         self.feed(html)
-        if self.rawdata:  # Unfinished markup: a renderer reads the text that follows into it.
+        if not self.rawdata:
+            return
+        raw_text = self.cdata_elem
+        if raw_text in _RAW_TEXT_ELEMENTS:
+            # Text of the open raw-text element, already hidden, waiting for its end tag: drop it and keep reading.
+            self.reset()
+            self.set_cdata_mode(raw_text, escapable=raw_text in _RCDATA_ELEMENTS)
+        else:  # Unfinished markup: a renderer reads the text that follows into it.
             self.open.append(_REST_HIDDEN)
 
     def handle_starttag(self, tag: str, attrs: list) -> None:
@@ -101,7 +119,7 @@ class _OpenElements(HTMLParser):
         # HTML5 ignores the "/" of a non-void element: "<code/>" opens code and "<xmp/>" starts raw text.
         self.handle_starttag(tag, attrs)
         if tag in _RAW_TEXT_ELEMENTS:
-            self.set_cdata_mode(tag, escapable=tag in self.RCDATA_CONTENT_ELEMENTS)
+            self.set_cdata_mode(tag, escapable=tag in _RCDATA_ELEMENTS)
 
     def handle_endtag(self, tag: str) -> None:
         if self.open and self.open[-1] == tag:
