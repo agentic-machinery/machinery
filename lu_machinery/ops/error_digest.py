@@ -808,7 +808,10 @@ def _collect_for_publish(
             _post_journal(cli, current, headline, body, sender, deadline)
     # The target is the last day in the collection. Its note includes the
     # outcome of this invocation's Fleet attempt.
-    return _rank(list(candidates.values())), report, count
+    # A capped proposal leaves kinds unrecorded; the saved reports collect them
+    # again. Oldest first, so later and busier kinds cannot starve them.
+    queue = sorted(_rank(list(candidates.values())), key=lambda kind: kind["first_seen"])
+    return queue, report, count
 
 
 def _prepare_proposal(day: date, kinds: list[dict[str, Any]], max_new: int) -> tuple[str, dict[str, Any]]:

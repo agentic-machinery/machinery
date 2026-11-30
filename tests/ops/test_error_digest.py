@@ -220,7 +220,7 @@ def _publish(directory: Path, day: str = _DAY) -> subprocess.CompletedProcess[st
     env = {
         name: os.environ[name] for name in (
             "PATH", "DIGEST_FIXTURE", "DIGEST_FIXTURE_EXIT", "DIGEST_FAKE_FLEET_FAIL",
-            "DIGEST_FAKE_JOURNAL_FAIL", "LU_HOST_CONTEXT",
+            "DIGEST_FAKE_JOURNAL_FAIL", "LU_HOST_CONTEXT", "ERROR_DIGEST_MAX_NEW",
             "LU_DRIVER_STATE_CLI", "LU_ERROR_DIGEST_FLEET_CLI",
         ) if name in os.environ
     }
@@ -336,3 +336,51 @@ def test_failed_publish_leaves_ledger_unchanged(journal, destinations, monkeypat
     assert {sig: row["proposal_day"] for sig, row in rows.items()} == {kind: _DAY, new_kind: next_day}
     assert json.loads(state.read_bytes()) == {"attempt": None}
     assert sorted(destinations("journal")) == [key, next_key]
+
+
+def test_kinds_above_the_proposal_cap_are_never_dropped_or_reproposed(journal, destinations, monkeypatch):
+    """New error kinds above the proposal cap are silently dropped or re-proposed."""
+    monkeypatch.setenv("ERROR_DIGEST_MAX_NEW", "5")
+    # Words only: normalisation would merge messages that differ by a number.
+    first = [f"first {letter}{letter} failed" for letter in "ghijklmnopqr"]
+    later = [f"later {letter}{letter} failed" for letter in "ghijklmnop"]
+
+    def day(offset, messages, repeats):
+        stamp = str(_START + offset * 86_400_000_000)
+        return journal([
+            _entry(PRIORITY="3", MESSAGE=message, __REALTIME_TIMESTAMP=stamp)
+            for message in messages for _ in range(repeats)
+        ])
+
+    def listed():
+        return [
+            line.rsplit(" - ", 1)[1] for body in destinations("fleet").values()
+            for line in body.splitlines() if " - " in line
+        ]
+
+    directory = day(0, first, 2)
+    run = _publish(directory)
+    assert run.returncode == 0, run.stderr
+    assert len(set(listed())) == len(listed()) == 10
+    left_over = set(first) - set(listed())
+
+    # Busier new kinds overflow the next day. Fleet commits, then reports failure.
+    day(1, later, 3)
+    monkeypatch.setenv("DIGEST_FAKE_FLEET_FAIL", "after_write")
+    assert _publish(directory, "2025-02-02").returncode == 1
+    sent = destinations("fleet")
+    assert left_over <= set(listed())
+    monkeypatch.delenv("DIGEST_FAKE_FLEET_FAIL")
+    for _ in range(2):
+        retry = _publish(directory, "2025-02-02")
+        assert retry.returncode == 0, retry.stderr
+        assert destinations("fleet") == sent
+
+    day(2, [], 0)
+    for _ in range(2):
+        drained = _publish(directory, "2025-02-03")
+        assert drained.returncode == 0, drained.stderr
+    assert sorted(listed()) == sorted(first + later)
+    ledger = json.loads((directory / "error-digest-kinds.v1.json").read_bytes())
+    assert len(ledger) == len(first + later)
+    assert _proposal_days(destinations("fleet")) == [_DAY, "2025-02-02", "2025-02-03"]

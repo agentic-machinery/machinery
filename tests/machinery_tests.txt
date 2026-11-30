@@ -479,6 +479,7 @@ tests/ops/test_context_cost_report.py
 tests/ops/test_context_guard.py
 tests/ops/test_context_guard_anchors.py
 tests/ops/test_driver_lanes.py
+tests/ops/test_error_digest.py
 tests/ops/test_host_stack_drift.py
 tests/ops/test_lane_relaunch.py
 tests/ops/test_lu_slice_apply.py
