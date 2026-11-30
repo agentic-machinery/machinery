@@ -1564,12 +1564,20 @@ _HTML_CODE_OPEN_RE = re.compile(r"<(?:code|pre|kbd|samp|tt)(?![A-Za-z0-9-])(?![^
 _HTML_CODE_CLOSE_RE = re.compile(r"</(?:code|pre|kbd|samp|tt)[ \t\r\n]*>", re.IGNORECASE | re.ASCII)
 
 
+# Stands in for every dropped span. It is not whitespace and not a word character, so no reference
+# pattern matches across it; the parser turns a NUL in the input into U+FFFD, so input cannot forge it.
+_PROSE_GAP = "\x00"
+
+
 @functools.cache
 def _markdown_parser():
-    """CommonMark parser with the GFM table rule; code blocks follow CommonMark, which GFM does not change."""
+    """CommonMark parser with the GFM table rule; code blocks follow CommonMark, which GFM does not change.
+
+    ``text_join`` is off so backslash escapes and character references stay ``text_special`` tokens.
+    """
     from markdown_it import MarkdownIt
 
-    return MarkdownIt("commonmark").enable("table")
+    return MarkdownIt("commonmark").enable("table").disable("text_join")
 
 
 def _markdown_prose(text: str) -> str:
@@ -1580,8 +1588,12 @@ def _markdown_prose(text: str) -> str:
     CommonMark parser, not by regular expressions. Raw HTML is dropped: HTML blocks whole (comments,
     ``<pre>`` and every other block), inline tags, and the text inside an inline code-like element
     (``<code>``, ``<pre>``, ``<kbd>``, ``<samp>``, ``<tt>``) up to its closing tag or the paragraph's end.
-    A body nested past the parser's limit is not trusted (the parser would read deeper code as text),
-    so it yields no prose and links nothing.
+    Each dropped inline span, image, autolink (its text is percent-decoded), backslash escape and
+    character reference becomes ``_PROSE_GAP``, and
+    blocks are separated by a ``_PROSE_GAP`` line, so text around a dropped span never joins into a
+    reference the raw body does not contain and an escaped ``\\#`` never reads as ``#``. Emphasis and
+    link markup are not gaps: ``Closes **#42**`` still counts. A body nested past the parser's limit is
+    not trusted (the parser would read deeper code as text), so it yields no prose and links nothing.
     """
     parser = _markdown_parser()
     limit = parser.options["maxNesting"] - 1
@@ -1593,23 +1605,32 @@ def _markdown_prose(text: str) -> str:
             continue
         parts: list[str] = []
         code_depth = 0
+        in_autolink = False
         for child in token.children or ():
             if child.level >= limit:
                 return ""
-            if child.type == "html_inline":
+            if child.markup == "autolink" and child.type in {"link_open", "link_close"}:
+                # The parser percent-decodes autolink text, so it is not the raw body's text.
+                in_autolink = child.type == "link_open"
+                parts.append(_PROSE_GAP)
+            elif in_autolink:
+                continue
+            elif child.type == "html_inline":
                 if _HTML_CODE_OPEN_RE.match(child.content):
                     code_depth += 1
                 elif code_depth and _HTML_CODE_CLOSE_RE.match(child.content):
                     code_depth -= 1
+                parts.append(_PROSE_GAP)
+            elif code_depth:
                 continue
-            if code_depth:
-                continue
-            if child.type == "text":
+            elif child.type == "text":
                 parts.append(child.content)
             elif child.type in {"softbreak", "hardbreak"}:
                 parts.append("\n")
+            elif child.type in {"code_inline", "image", "text_special"}:
+                parts.append(_PROSE_GAP)
         lines.append("".join(parts))
-    return "\n".join(lines)
+    return f"\n{_PROSE_GAP}\n".join(lines)
 
 
 def _visible_text(text: str) -> str:

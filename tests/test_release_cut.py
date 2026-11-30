@@ -1560,6 +1560,18 @@ def test_release_prs_pass_configured_milestones_and_dry_run_reports_them(
         ["git", "-C", str(product), "branch", "--list", "release/lu-machinery-0.1.22"],
         check=True, capture_output=True, text=True,
     ).stdout == ""
+    # The post-release PR refuses an open conflict the same way, before its branch or commit exists.
+    _git(machinery, "switch", "--quiet", "--detach")
+    _git(machinery, "branch", "--quiet", "-D", "release/start-0.1.23")
+    pushes_before, calls_before = len(pushes), len(published_calls)
+    with pytest.raises(CutError, match=r"PR_DUPLICATE_REFUSED.*#13465"):
+        cut.post_release("### Changed\n\n- Note\n")
+    assert len(pushes) == pushes_before
+    assert len(published_calls) == calls_before
+    assert subprocess.run(
+        ["git", "-C", str(machinery), "branch", "--list", "release/start-0.1.23"],
+        check=True, capture_output=True, text=True,
+    ).stdout == ""
 
     # Dry-run milestone and tracking-issue verification reports resolved values and fails closed on invalid ones.
     def fake_resolve(repo: str, milestone: str, **_kwargs):

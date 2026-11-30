@@ -1770,6 +1770,21 @@ class Cut:
         clone = self.work / "machinery"
         upcoming = next_version(self.version)
         branch = f"release/start-{upcoming}"
+        title = BUMP_TITLE.format(released=self.version, next=upcoming)
+        issue_line = (
+            f"\nRefs {_validate_release_issue(self.machinery_release_issue, repo_label=self.machinery_repo)}\n"
+            if self.machinery_release_issue is not None
+            else ""
+        )
+        post_text = (
+            f"Records the {self.version} section of `CHANGELOG.md`, generated from the merged PR titles in "
+            f"`v{self.baseline}..v{self.version}`, and updates the version files to {upcoming}, "
+            "the version the next release cut tags.\n\n"
+            "Opened by the release cut (`docs/release.md`). It needs a review of record and a green CI Gate.\n"
+            f"{issue_line}"
+        )
+        # Check duplicates before the branch is created or committed: an open conflict leaves no residue.
+        post_text = self._with_release_supersedes(self.machinery_repo, title, post_text)
         self.run(["git", "-C", clone, "fetch", "--quiet", self.machinery_remote,
                   "+refs/heads/main:refs/remotes/origin/main"], timeout=300)
         self.git(clone, "switch", "--quiet", "-c", branch, "refs/remotes/origin/main")
@@ -1790,24 +1805,10 @@ class Cut:
             self.run([uv, "lock", "--no-python-downloads", "--python", self.host_python], cwd=clone,
                      env=self.scratch_env())
             version_files.append("uv.lock")
-        title = BUMP_TITLE.format(released=self.version, next=upcoming)
         self.git(clone, "add", "CHANGELOG.md", *version_files)
         self.git(clone, *self.committer(), "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m",
                  f"{title}\n\nX-Agent: {self.x_agent}\n{_POST_RELEASE_VERIFIED}")
         body = self.work / "post-release-body.md"
-        issue_line = (
-            f"\nRefs {_validate_release_issue(self.machinery_release_issue, repo_label=self.machinery_repo)}\n"
-            if self.machinery_release_issue is not None
-            else ""
-        )
-        post_text = (
-            f"Records the {self.version} section of `CHANGELOG.md`, generated from the merged PR titles in "
-            f"`v{self.baseline}..v{self.version}`, and updates the version files to {upcoming}, "
-            "the version the next release cut tags.\n\n"
-            "Opened by the release cut (`docs/release.md`). It needs a review of record and a green CI Gate.\n"
-            f"{issue_line}"
-        )
-        post_text = self._with_release_supersedes(self.machinery_repo, title, post_text)
         body.write_text(post_text, encoding="utf-8")
         argv = ["pr-create", "--repo", self.machinery_repo, "--title", title,
                 "--body-file", str(body.absolute()), "--base", "main", "--head", branch]

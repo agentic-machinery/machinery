@@ -157,6 +157,13 @@ def test_pr_create_and_edit_refuse_missing_or_invalid_issue_link_on_non_trivial_
         ("feat/code", "Example ``Closes ` #42`` here"),
         ("feat/code", "See <code>Closes #42</code>"),
         ("feat/code", "<pre>\nCloses #42\n</pre>\n"),
+        # Text around a dropped span never joins into a reference the raw body lacks, and an escaped or
+        # character-reference hash is not a reference: each body below would read as "Closes #42" if joined.
+        ("feat/code", "Closes #4`2`"),
+        ("feat/code", "Closes <!-- hidden --> #42"),
+        ("feat/code", "Closes \\#42"),
+        ("feat/code", "Closes &#35;42"),
+        ("feat/code", "Closes\n\n```\ncode\n```\n\n#42"),
         ("feat/code", "Closes #43"),
         ("feat/code", "Refs #99999"),
         ("feat/code", "Refs #44"),
@@ -181,7 +188,8 @@ def test_pr_create_and_edit_refuse_missing_or_invalid_issue_link_on_non_trivial_
     assert len(issue_gets) == 1, f"expected cached single issue GET, got {issue_gets!r}"
 
     # Prose after a closing fence longer than the opening fence is outside the code block and counts.
-    for body in ("Refs #42\n", "Refs other/repo#55\n", "```\nexample\n`````\nCloses #42\n"):
+    # Emphasis is not a gap: "Closes **#42**" is a reference.
+    for body in ("Refs #42\n", "Refs other/repo#55\n", "```\nexample\n`````\nCloses #42\n", "Closes **#42**\n"):
         res = pub.publish(
             "pr-create", repo="unit/public", title=f"feat: {body.strip()}", body=body,
             base="main", head="feat/code", runner=runner, cwd=tmp_path, capture_output=True, text=True,
@@ -278,6 +286,7 @@ def test_pr_create_refuses_duplicate_pr_by_linked_issue_without_supersedes_and_r
         "Closes #100\nSupersedes #999\nReplacement reason: Citing an unrelated PR number must not pass.\n",
         "Closes #100\n```md\nSupersedes #10\nReplacement reason: Hidden inside a fenced code block.\n```\n",
         "Closes #100\n\n    Supersedes #10\n    Replacement reason: Hidden inside an indented code block.\n",
+        "Closes #100\nSuper`x`sedes #10\nReplacement rea`x`son: Split by code spans must not pass the check.\n",
     ):
         with pytest.raises(gate.PublishBlocked, match="PR_DUPLICATE_REFUSED"):
             pub.publish(
