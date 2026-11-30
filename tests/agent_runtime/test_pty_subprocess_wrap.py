@@ -163,7 +163,6 @@ def test_pty_breaks_block_buffering_for_unflushed_child(clean_env, tmp_path):
     try:
         state, threads = start_watchdog(
             proc,
-            liveness_paths=[],
             stdout_master_fd=stdout_fd,
             stderr_master_fd=stderr_fd,
         )
@@ -331,7 +330,6 @@ def test_stop_watchdog_closes_pty_master_fds(clean_env, tmp_path):
     )
     state, threads = start_watchdog(
         proc,
-        liveness_paths=[],
         stdout_master_fd=stdout_fd,
         stderr_master_fd=stderr_fd,
     )
@@ -427,7 +425,6 @@ def test_streamer_threads_join_quickly_after_child_kill(clean_env, tmp_path):
     )
     state, threads = start_watchdog(
         proc,
-        liveness_paths=[],
         stdout_master_fd=stdout_fd,
         stderr_master_fd=stderr_fd,
     )

@@ -37,6 +37,11 @@
 # post-release PR in machinery). Omitting the key leaves release PRs without a
 # milestone; an invalid, closed, or ambiguous value refuses before publication.
 #
+# `release_issue` (optional, '#N' or 'owner/repo#N') names the open tracking
+# issue referenced (`Refs ...`) by `lu_machinery.release_cut` on non-Trivial
+# release PRs opened in this repository. An invalid or closed value refuses
+# before publication.
+#
 # `sources_server` and `admission_policy` (optional) declare the product's Sources MCP
 # server and dispatch admission policy at the only locations machinery reads:
 # `.mcp/servers/sources/server.py` and `scripts/curriculum/admission_policy.v1.json`
@@ -97,6 +102,7 @@ repos:
     default: true
     sources_server: .mcp/servers/sources/server.py
     admission_policy: scripts/curriculum/admission_policy.v1.json
+    release_issue: agentic-machinery/machinery#1705
   infra-private:
     github: agentic-machinery/machinery-infra
     alternate_github: learn-ukrainian/learn-ukrainian-infra-private
@@ -165,6 +171,7 @@ repos:
     role: public-machinery
     verdict_recorder: true
     required_workflow: .github/workflows/ci-gate.yml
+    release_issue: agentic-machinery/machinery#1705
   # ukrainian-llm-eval: the public model-evaluation repository (EVAL-PROJECT-1103). Reuses the
   # public-labs role: consumers only read the "public-" / "private" prefix, and it runs studies.
   ukrainian-llm-eval:

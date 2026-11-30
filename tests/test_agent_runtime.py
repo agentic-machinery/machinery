@@ -67,8 +67,6 @@ from lu_machinery.agent_runtime.runner import (
 from lu_machinery.agent_runtime.usage import _reset_rate_limit_cache_for_tests
 from lu_machinery.agent_runtime.watchdog import (
     WatchdogState,
-    _process_activity_poller,
-    _process_tree_has_activity,
     should_kill,
     start_watchdog,
     stop_watchdog,
@@ -1836,8 +1834,8 @@ def test_should_kill_detects_hard_timeout():
     assert should_kill(state, stall_timeout=180, hard_timeout=3600) == "hard_timeout"
 
 
-def test_should_kill_silence_timeout_accepts_liveness_activity():
-    """Silence timeout is a hang backstop, not a stdout-only heuristic."""
+def test_should_kill_silence_timeout_accepts_model_request_activity():
+    """The silence clock reads ``last_activity``, which an AGY model request also refreshes, not stdout alone."""
     now = time.monotonic()
     state = WatchdogState(
         start_time=now - 2400,
@@ -1876,8 +1874,8 @@ def test_should_kill_silence_timeout_kills_fully_silent_process():
     )
 
 
-def test_initial_response_timeout_accepts_process_tree_activity():
-    """Startup probing treats quiet work as activity, not a missing response."""
+def test_initial_response_timeout_accepts_observed_model_activity():
+    """Startup probing accepts any observed deadline activity (stdout or an AGY model request)."""
     now = time.monotonic()
     state = WatchdogState(
         start_time=now - 120,
@@ -1894,113 +1892,6 @@ def test_initial_response_timeout_accepts_process_tree_activity():
         )
         is None
     )
-
-
-def test_process_tree_has_activity_tracks_descendant_cpu(monkeypatch):
-    """CPU baselines survive fresh psutil.Process wrappers across polls."""
-
-    class FakeProcess:
-        def __init__(self, pid, cpu_seconds, children=()):
-            self.pid = pid
-            self._cpu_seconds = cpu_seconds
-            self._children = list(children)
-
-        def cpu_times(self):
-            return SimpleNamespace(user=self._cpu_seconds, system=0.0)
-
-        def io_counters(self):
-            raise AttributeError("not available on this platform")
-
-        def children(self, recursive=False):
-            assert recursive is True
-            return list(self._children)
-
-    import lu_machinery.agent_runtime.watchdog as watchdog_module
-
-    samples = iter([(0.0, 0.0), (0.0, 1.5)])
-
-    def fake_process(_pid):
-        root_cpu, child_cpu = next(samples)
-        child = FakeProcess(pid=456, cpu_seconds=child_cpu)
-        return FakeProcess(pid=123, cpu_seconds=root_cpu, children=[child])
-
-    monkeypatch.setattr(watchdog_module.psutil, "Process", fake_process)
-
-    primed_pids: set[int] = set()
-    cpu_baselines: dict[int, float] = {}
-    io_baselines: dict[int, tuple[int, int, int, int]] = {}
-    proc = SimpleNamespace(pid=123)
-
-    assert _process_tree_has_activity(proc, primed_pids, cpu_baselines, io_baselines) is False
-    assert _process_tree_has_activity(proc, primed_pids, cpu_baselines, io_baselines) is True
-
-
-def test_process_tree_has_activity_ignores_idle_cpu_noise(monkeypatch):
-    """Idle-runtime CPU blips must not read as work (#6888).
-
-    A wedged/idle ``agy`` CLI measurably burns ~0.03s CPU per 5s poll with
-    spikes past the old 0.05s bar; each blip refreshed ``last_activity`` and
-    kept ``stdout_silence_timeout`` dead for the full 7200s hard-timeout.
-    Sub-threshold noise must NOT count as activity, while work-grade CPU
-    (compiles, test runs, tool subprocesses) still does.
-    """
-
-    class FakeProcess:
-        def __init__(self, pid, cpu_seconds):
-            self.pid = pid
-            self._cpu_seconds = cpu_seconds
-
-        def cpu_times(self):
-            return SimpleNamespace(user=self._cpu_seconds, system=0.0)
-
-        def io_counters(self):
-            raise AttributeError("not available on this platform")
-
-        def children(self, recursive=False):
-            assert recursive is True
-            return []
-
-    import lu_machinery.agent_runtime.watchdog as watchdog_module
-
-    samples = iter([0.0, 0.06, 0.12, 2.12])
-    monkeypatch.setattr(
-        watchdog_module.psutil,
-        "Process",
-        lambda _pid: FakeProcess(pid=123, cpu_seconds=next(samples)),
-    )
-
-    primed_pids: set[int] = set()
-    cpu_baselines: dict[int, float] = {}
-    io_baselines: dict[int, tuple[int, int, int, int]] = {}
-    proc = SimpleNamespace(pid=123)
-
-    # First poll only primes the baseline.
-    assert _process_tree_has_activity(proc, primed_pids, cpu_baselines, io_baselines) is False
-    # +0.06s: idle-noise blip — above the pre-#6888 0.05s bar, below the
-    # work-grade bar. Must NOT count as activity.
-    assert _process_tree_has_activity(proc, primed_pids, cpu_baselines, io_baselines) is False
-    # +0.06s again: repeated idle noise still does not count.
-    assert _process_tree_has_activity(proc, primed_pids, cpu_baselines, io_baselines) is False
-    # +2.0s: real work crosses the bar and counts.
-    assert _process_tree_has_activity(proc, primed_pids, cpu_baselines, io_baselines) is True
-
-
-def test_process_activity_poller_counts_work_as_startup_activity(monkeypatch):
-    """CPU/disk work satisfies the startup probe as well as a silence probe."""
-    import lu_machinery.agent_runtime.watchdog as watchdog_module
-
-    state = WatchdogState(start_time=time.monotonic(), last_activity=time.monotonic())
-    proc = SimpleNamespace(poll=lambda: None)
-    monkeypatch.setattr(watchdog_module, "_process_tree_has_activity", lambda *_args: True)
-    monkeypatch.setattr(
-        watchdog_module,
-        "_sleep_until_stop",
-        lambda current_state, _duration: setattr(current_state, "stop", True),
-    )
-
-    _process_activity_poller(proc, state)
-
-    assert state.observed_io is True
 
 
 def test_tail_liveness_skips_binary_sqlite(tmp_path):
@@ -2058,7 +1949,7 @@ def test_stderr_streamer_drains_large_volume_without_hanging():
         bufsize=1,
     )
     try:
-        state, threads = start_watchdog(proc, liveness_paths=[])
+        state, threads = start_watchdog(proc)
         # The child should exit in well under 2 seconds if the streamer
         # is draining. Before the fix, it would block forever on a full
         # stderr pipe.
@@ -2106,7 +1997,7 @@ def test_stop_watchdog_unblocks_stdout_streamer():
         bufsize=1,
     )
     try:
-        state, threads = start_watchdog(proc, liveness_paths=[])
+        state, threads = start_watchdog(proc)
         # Find the streamer thread
         streamer = next((t for t in threads if "stdout" in t.name), None)
         assert streamer is not None, "streamer thread was not started"
@@ -3045,6 +2936,18 @@ def test_typed_publisher_secondary_rate_limit_is_one_typed_attempt(tmp_path, gh_
         "import json,sys\nfrom pathlib import Path\n"
         "args = sys.argv[1:]\nbody = sys.stdin.read()\n"
         f"with Path({str(calls)!r}).open('a') as out: out.write(json.dumps({{'argv':args,'body':body}})+'\\n')\n"
+        "if '--method' in args and args[args.index('--method') + 1] == 'GET':\n"
+        "    endpoint = args[args.index('--method') + 2]\n"
+        "    if '/compare/' in endpoint:\n"
+        "        payload = {'files': [{'filename': 'lu_machinery/example.py', 'status': 'modified'}]}\n"
+        "    elif '/issues/' in endpoint:\n"
+        "        payload = {'number': 42, 'state': 'open', 'milestone': None}\n"
+        "    elif 'state=open' in endpoint:\n"
+        "        payload = []\n"
+        "    else:\n"
+        "        payload = []\n"
+        "    print('HTTP/1.1 200 OK\\nContent-Type: application/json\\n\\n' + json.dumps(payload))\n"
+        "    sys.exit(0)\n"
         "print('HTTP/1.1 403 Forbidden\\nRetry-After: 120\\nX-RateLimit-Remaining: 99\\nX-RateLimit-Reset: 2000000000\\n\\n'"
         " + json.dumps({'message':'You have exceeded a secondary rate limit.'}))\n"
         "sys.exit(1)\n"
@@ -3053,9 +2956,10 @@ def test_typed_publisher_secondary_rate_limit_is_one_typed_attempt(tmp_path, gh_
     args = (
         ["--head", "unit-branch", "--base", "main", "--title", "clean"] if verb == "pr-create" else ["--number", "5146"]
     )
+    expected_body = "preserved comment body\n\nCloses #42\n" if verb == "pr-create" else "preserved comment body\n"
     proc = subprocess.run(
         [sys.executable, "-m", "lu_machinery.publish", verb, *args, "--body-file", "-"],
-        input="preserved comment body\n",
+        input=expected_body,
         cwd=root,
         capture_output=True,
         text=True,
@@ -3074,9 +2978,11 @@ def test_typed_publisher_secondary_rate_limit_is_one_typed_attempt(tmp_path, gh_
     )
     assert proc.returncode == 75
     sent = [json.loads(line) for line in calls.read_text().splitlines()]
-    assert len(sent) == 1
-    assert sent[0]["argv"][:4] == ["api", "--include", "--method", "POST"]
-    assert json.loads(sent[0]["body"])["body"] == "preserved comment body\n"
+    writes = [row for row in sent if row["argv"][:4] == ["api", "--include", "--method", "POST"]]
+    assert len(writes) == 1
+    if verb != "pr-create":
+        assert len(sent) == 1
+    assert json.loads(writes[0]["body"])["body"] == expected_body
     result = json.loads(proc.stdout)
     assert result["error"] == "github_rate_limited"
     assert result["reset_at"] is not None
@@ -3946,7 +3852,9 @@ def test_pr_create_applies_explicit_and_inherited_milestones_and_refuses_invalid
     """Defect class: pr-create drops milestones on POST /pulls, ignores linked issues, or creates PRs on invalid milestones."""
     from lu_machinery.opsec import prepublish as gate
     from lu_machinery.publish import github as pub
+    from lu_machinery.review import tiers as review_tiers
 
+    monkeypatch.setattr(review_tiers, "classify_pr_files", lambda _rows: "trivial")
     scanned: list[tuple[str, str]] = []
 
     def fake_check_texts(_dest, texts, *, environment=None, field_names=None):
@@ -3963,10 +3871,10 @@ def test_pr_create_applies_explicit_and_inherited_milestones_and_refuses_invalid
         {"number": 4, "title": "v0.9.0 - Closed", "state": "closed"},
     ]]
     issues = {
-        42: {"number": 42, "milestone": {"number": 13, "title": "v0.11.0 - CI and GitHub budget reliability", "state": "open"}},
-        43: {"number": 43, "milestone": None},
-        44: {"number": 44, "milestone": {"number": 2, "title": "13", "state": "open"}},
-        45: {"number": 45, "milestone": {"number": 4, "title": "v0.9.0 - Closed", "state": "closed"}},
+        42: {"number": 42, "state": "open", "milestone": {"number": 13, "title": "v0.11.0 - CI and GitHub budget reliability", "state": "open"}},
+        43: {"number": 43, "state": "open", "milestone": None},
+        44: {"number": 44, "state": "open", "milestone": {"number": 2, "title": "13", "state": "open"}},
+        45: {"number": 45, "state": "open", "milestone": {"number": 4, "title": "v0.9.0 - Closed", "state": "closed"}},
     }
     sent: list[tuple[list[str], dict | None]] = []
 
@@ -3977,6 +3885,12 @@ def test_pr_create_applies_explicit_and_inherited_milestones_and_refuses_invalid
         sent.append((list(argv), payload))
         if argv[:4] == ["gh", "api", "--method", "GET"]:
             endpoint = argv[4]
+            if "/compare/" in endpoint:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"files": [{"filename": "README.md", "status": "modified"}]}), "")
+            if "/pulls?state=open" in endpoint:
+                return subprocess.CompletedProcess(argv, 0, json.dumps([[]]), "")
+            if "/pulls?state=closed" in endpoint:
+                return subprocess.CompletedProcess(argv, 0, json.dumps([]), "")
             if "/milestones?" in endpoint:
                 return subprocess.CompletedProcess(argv, 0, json.dumps(milestones_page), "")
             if "/issues/" in endpoint:
@@ -4046,9 +3960,22 @@ def test_pr_create_milestone_patch_confirmation_not_found_and_rate_limit(tmp_pat
     from lu_machinery.common import github_client
     from lu_machinery.opsec import prepublish as gate
     from lu_machinery.publish import github as pub
+    from lu_machinery.review import tiers as review_tiers
 
     monkeypatch.setattr(gate, "check_texts", lambda *_a, **_kw: None)
+    monkeypatch.setattr(review_tiers, "classify_pr_files", lambda _rows: "trivial")
     milestones_page = [[{"number": 13, "title": "v0.11.0", "state": "open"}]]
+
+    def _guard_get(argv):
+        if argv[:4] == ["gh", "api", "--method", "GET"]:
+            endpoint = argv[4]
+            if "/compare/" in endpoint:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"files": [{"filename": "README.md", "status": "modified"}]}), "")
+            if "/pulls?state=open" in endpoint:
+                return subprocess.CompletedProcess(argv, 0, json.dumps([[]]), "")
+            if "/pulls?state=closed" in endpoint:
+                return subprocess.CompletedProcess(argv, 0, json.dumps([]), "")
+        return None
 
     # 1. PATCH responses that do not confirm milestone #13 must fail closed with MILESTONE_FAILED.
     for bad_patch_stdout in (
@@ -4060,6 +3987,8 @@ def test_pr_create_milestone_patch_confirmation_not_found_and_rate_limit(tmp_pat
         json.dumps({"number": 77, "milestone": {"number": True}}),
     ):
         def patch_runner(argv, _out=bad_patch_stdout, **_kwargs):
+            if (guard := _guard_get(argv)) is not None:
+                return guard
             if argv[:4] == ["gh", "api", "--method", "GET"] and "/milestones?" in argv[4]:
                 return subprocess.CompletedProcess(argv, 0, json.dumps(milestones_page), "")
             if argv[:3] == ["gh", "pr", "create"]:
@@ -4076,6 +4005,8 @@ def test_pr_create_milestone_patch_confirmation_not_found_and_rate_limit(tmp_pat
 
     # 2. A 500 error whose stderr contains '404' (e.g. request ID) must NOT be treated as 404.
     def server_error_404_id_runner(argv, **_kwargs):
+        if (guard := _guard_get(argv)) is not None:
+            return guard
         proc = subprocess.CompletedProcess(argv, 1, "", "HTTP 500 Internal Server Error (request-404)")
         proc.github_result = github_client.Result(status=500, error="server_error", reason="request-404")
         return proc
@@ -4088,6 +4019,8 @@ def test_pr_create_milestone_patch_confirmation_not_found_and_rate_limit(tmp_pat
 
     # Also without github_result (raw subprocess stderr with request-404): must fail closed.
     def raw_500_runner(argv, **_kwargs):
+        if (guard := _guard_get(argv)) is not None:
+            return guard
         return subprocess.CompletedProcess(argv, 1, "", "HTTP 500 Internal Server Error (request-404)")
 
     with pytest.raises(gate.PublishBlocked, match="MILESTONE_REFUSED"):

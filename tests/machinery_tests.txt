@@ -247,8 +247,10 @@ tests/api/test_get_routes_no_5xx.py
 tests/api/test_git_cleanup_router.py
 tests/api/test_git_no_optional_locks.py
 tests/api/test_github_graphql_budget.py
+tests/api/test_goatcounter_prometheus.py
 tests/api/test_host_path_guard.py
 tests/api/test_hramatka_teacher_dashboard_contract.py
+tests/api/test_http_route_metrics.py
 tests/api/test_issues_auth_api.py
 tests/api/test_journal_router.py
 tests/api/test_lane_health.py
@@ -256,6 +258,7 @@ tests/api/test_lane_health_redaction.py
 tests/api/test_launchd_supervisor.py
 tests/api/test_load_samples.py
 tests/api/test_metrics_telemetry_public.py
+tests/api/test_milestones_router.py
 tests/api/test_model_stats.py
 tests/api/test_monitor_api_telemetry.py
 tests/api/test_monitor_client_failover.py
@@ -539,6 +542,7 @@ tests/orchestration/test_pr_ownership.py
 tests/orchestration/test_reaper_restore_safe_git.py
 tests/orchestration/test_reconcile_sweep.py
 tests/orchestration/test_red_ci_known_failures.py
+tests/orchestration/test_release_pause.py
 tests/orchestration/test_reused_worktree_retention.py
 tests/orchestration/test_run_scheduled_backup.py
 tests/orchestration/test_safe_git_context.py
@@ -670,6 +674,7 @@ tests/dispatcher/test_retention_inventory.py
 tests/dispatcher/test_review_metadata.py
 tests/dispatcher/test_review_attempt.py
 tests/dispatcher/test_review_tools.py
+tests/dispatcher/test_site_deps_node.py
 tests/review/test_review_verdict_parser.py
 tests/review/test_routing_amendment_11327.py
 tests/review/test_second_seat.py
@@ -682,6 +687,7 @@ tests/publish/test_guard_pr_merge.py
 tests/publish/test_merge_guard.py
 tests/publish/test_merge_queue_keeper_untrusted_text.py
 tests/publish/test_repo_admin_verbs.py
+tests/publish/test_pr_create_guards.py
 tests/lint/test_boundary_ratchet.py
 tests/lint/test_lint_fleet_roster.py
 tests/lint/test_lint_prompts.py
@@ -721,6 +727,7 @@ tests/fleet_comms/test_artifacts_pg_byte_plane.py
 tests/fleet_comms/test_artifacts_pg_transactions.py
 tests/fleet_comms/test_pg_schema_ledger.py
 tests/fleet_comms/test_request_executor_pg.py
+tests/fleet_comms/test_supervisory_expiry_notice.py
 tests/test_pg_skip_guard.py
 # VERIFY-ADOPT item 4: reviewer-grading runner.
 tests/bakeoff/test_review_eval.py

@@ -5,7 +5,7 @@
 # manifest is the only list for that full suite: the job never discovers
 # tests by itself, and it fails when the manifest is malformed, names anything
 # but a tracked regular file under tests/ (a symlink or gitlink is refused),
-# or lists no [run] file.
+# lists no [run] file, or leaves any tracked tests/**/test_*.py unlisted.
 #
 # On pull_request the same job runs one shard. That shard replaces the manifest
 # with the file list from the base commit's lu_machinery.ci.pr_affected_tests
@@ -292,6 +292,7 @@ jobs:
           current = None
           seen = set()
           problems = []
+          test_file = re.compile(r"tests/(?:[^/]+/)*test_[^/]*\.py")
           with open(manifest, encoding="utf-8") as handle:
               for number, line in enumerate(handle.read().splitlines(), 1):
                   header = re.fullmatch(r"# \[(\w+)\]", line)
@@ -302,6 +303,15 @@ jobs:
                           break
                       order.pop(0)
                       current = name
+                      continue
+                  if current == "held" and line.startswith("# tests/"):
+                      path, _, reason = line[2:].partition(": ")
+                      if not test_file.fullmatch(path) or not reason.strip():
+                          problems.append(f"line {number}: [held] entry must give a test path and a reason")
+                      elif path in seen:
+                          problems.append(f"line {number}: {path!r} is listed twice")
+                      else:
+                          seen.add(path)
                       continue
                   if not line.strip() or line.startswith("#"):
                       continue
@@ -325,17 +335,13 @@ jobs:
               problems.append(f"sections missing: {order}")
           if not sections["run"]:
               problems.append("the [run] section lists no file")
+          for path in sorted(tracked.keys() - seen):
+              if test_file.fullmatch(path):
+                  problems.append(f"{path!r} needs a [run], [support], or reasoned [held] entry")
           for problem in problems:
               print(f"::error file={manifest}::{problem}")
           if problems:
               sys.exit(1)
-          unlisted = sorted(
-              path
-              for path in tracked
-              if path not in seen and re.fullmatch(r"tests/(?:[\w-]+/)*test_\w+\.py", path)
-          )
-          for path in unlisted:
-              print(f"::warning file={path}::{path} is not in {manifest}; the pytest job does not run it")
           # Sorted so every directory is contiguous: pytest binds a directory's
           # conftest fixtures to one collector node, and a directory split in
           # the argument list gets a second node without them.

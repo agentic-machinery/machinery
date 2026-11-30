@@ -70,11 +70,15 @@ class AgentTimeoutError(AgentRuntimeError):
         *,
         substitution: dict[str, Any] | None = None,
         agy_telemetry: AgyTelemetry | None = None,
+        last_output_at: str | None = None,
     ):
         self.agent = agent
         self.hard_timeout = hard_timeout
+        self.kind = "hard_timeout"
         self.substitution = substitution
         self.agy_telemetry = agy_telemetry
+        # UTC ISO-8601 time of the provider's last stdout line; None when unknown or none.
+        self.last_output_at = last_output_at
         super().__init__(f"{agent} exceeded hard_timeout={hard_timeout}s")
 
 
@@ -82,8 +86,8 @@ class AgentStalledError(AgentRuntimeError):
     """Agent produced no activity for longer than ``stall_timeout``.
 
     Distinct from AgentTimeoutError. Raised when the last observed activity is
-    older than ``stall_timeout``. Activity includes watchdog-observed
-    stdout/stderr, liveness files, and process-tree CPU/disk work.
+    older than ``stall_timeout``. Activity is the provider's stdout, plus AGY's
+    per-task model requests (``watchdog.model_activity_observer``).
     The agent might have been alive earlier but is now genuinely stuck —
     waiting for input, deadlocked, or the provider dropped the connection.
 
@@ -101,6 +105,7 @@ class AgentStalledError(AgentRuntimeError):
         kind: str = "stall",
         substitution: dict[str, Any] | None = None,
         agy_telemetry: AgyTelemetry | None = None,
+        last_output_at: str | None = None,
     ):
         self.agent = agent
         self.stall_timeout = stall_timeout
@@ -108,6 +113,8 @@ class AgentStalledError(AgentRuntimeError):
         self.kind = kind
         self.substitution = substitution
         self.agy_telemetry = agy_telemetry
+        # UTC ISO-8601 time of the provider's last stdout line; None when it printed none.
+        self.last_output_at = last_output_at
         super().__init__(
             f"{agent} stalled: {last_activity_age:.0f}s since last activity (stall_timeout={stall_timeout}s)"
         )

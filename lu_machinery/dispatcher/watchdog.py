@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 
-from lu_machinery.agent_runtime.watchdog import WatchdogState, should_kill
+from lu_machinery.agent_runtime.watchdog import WatchdogState, model_activity_observer, should_kill
 
 DEFAULT_HARD_TIMEOUT_S = 7200
 DEFAULT_SILENCE_TIMEOUT_S = 3600
@@ -57,18 +57,8 @@ def deadlines(options):
 
 
 def activity_observer(spec, invocation) -> Callable[[], bool] | None:
-    """Per-invocation model-activity probe beyond stdout, or None when stdout alone decides silence.
-
-    Every supervised provider streams structured JSONL on stdout. AGY also logs outbound
-    ``streamGenerateContent`` RPCs to its per-task ``--log-file`` before tokens appear on stdout;
-    other adapters have no per-task non-stdout progress signal (shared config/session files,
-    stderr noise, and process-tree I/O counters keep silent live workers alive past silence_timeout).
-    """
-    if spec.agent == "agy":
-        from lu_machinery.dispatcher.providers import agy
-
-        return agy.model_request_observer(invocation.argv)
-    return None
+    """This invocation's model-activity probe beyond stdout (``model_activity_observer``), or None."""
+    return model_activity_observer(spec.agent, invocation.argv)
 
 
 def communicate(

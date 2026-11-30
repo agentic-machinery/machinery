@@ -2899,6 +2899,22 @@ def _long_option(tok: str, name: str) -> bool:
     return len(word) > 2 and word.startswith("--") and name.startswith(word)
 
 
+def _git_process_cwd(segment_cwd: str, options: list[str]) -> str:
+    """Process working directory after Git's ``-C`` options (independent of ``--work-tree``)."""
+    current = segment_cwd
+    i = 0
+    while i < len(options):
+        tok = options[i]
+        if tok == "-C" and i + 1 < len(options):
+            current = str(_resolve(options[i + 1], current, expand_user=False))
+            i += 2
+            continue
+        if tok.startswith("-C") and len(tok) > 2:
+            current = str(_resolve(tok[2:], current, expand_user=False))
+        i += 1
+    return current
+
+
 def _is_git_binary(cmd: str) -> bool:
     return cmd in {"git", "git.exe"} or cmd.endswith("/git")
 
@@ -3048,11 +3064,39 @@ def bash_git_write_intents(
         pathspec_from_file = any(_long_option(tok, "--pathspec-from-file") for tok in option_args)
 
         if sub in {"apply", "am"}:
+            unsafe_paths = False
+            output_paths: list[str] = []
+            if sub == "apply":
+                i = 0
+                while i < len(option_args):
+                    tok = option_args[i]
+                    if _long_option(tok, "--unsafe-paths"):
+                        unsafe_paths = True
+                    elif _long_option(tok, "--build-fake-ancestor"):
+                        if "=" in tok:
+                            eq = tok.index("=")
+                            value = tok.tail(eq + 1) if isinstance(tok, ShellWord) else tok[eq + 1 :]
+                            if value:
+                                output_paths.append(value)
+                            else:
+                                unsafe_paths = True
+                        elif i + 1 < len(option_args):
+                            value = option_args[i + 1]
+                            if value:
+                                output_paths.append(value)
+                            else:
+                                unsafe_paths = True
+                            i += 1
+                        else:
+                            unsafe_paths = True
+                    i += 1
             record(
                 {
                     "kind": "apply" if sub == "apply" else "am",
                     "c_path": c_path,
                     "paths": [],
+                    "output_paths": output_paths,
+                    "unsafe_paths": unsafe_paths,
                     "summary": f"git {sub}",
                     "allowlisted": False,
                 }
@@ -3709,12 +3753,14 @@ def _main(payload: dict | None) -> int:
 
     # --- #5396: git-mediated mutations against the primary worktree ----------
     allow_primary_git = os.environ.get("LEARN_UK_ALLOW_PRIMARY_GIT_WRITE", "") == "1"
-    if is_shell_tool(tool_name) and command and not allow_primary_git:
+    if is_shell_tool(tool_name) and command and git_intents and not allow_primary_git:
         try:
-            for intent_root, intent in ((root, intent) for root in protected_roots for intent in git_intents):
+            redirects = set(wc.GIT_REDIRECT_ENV_KEYS)
+            protected_targets: list[tuple[Path, object]] | None = None
+            protected_common_dirs: set[Path] = set()
+            for intent in git_intents:
                 summary = str(intent.get("summary") or "git write")
                 options = intent.get("git_options") or []
-                redirects = set(wc.GIT_REDIRECT_ENV_KEYS)
                 environment = intent.get("git_environment") or frozenset()
                 if (
                     redirects.intersection(environment) or redirects.intersection(os.environ)
@@ -3724,57 +3770,78 @@ def _main(payload: dict | None) -> int:
                     return _block_uncertain("undecidable_git_environment")
                 if intent.get("kind") == "unparsed_option":
                     return _block_uncertain("undecidable_git_global_option")
+                if intent.get("unsafe_paths"):
+                    return _block_uncertain("undecidable_git_apply_unsafe_paths")
                 if any(getattr(option, "unresolved_at", None) is not None for option in options):
-                    return _block_git_mediated(summary, intent_root, reason="unresolved_shell_variable")
+                    return _block_git_mediated(summary, protected_roots[0], reason="unresolved_shell_variable")
                 segment_cwd = intent.get("segment_cwd", cwd)
                 if not isinstance(segment_cwd, str):
                     return _block_uncertain("undecidable_git_cwd_after_cd")
-                # The hook's own repository is protected, regardless of the
-                # payload cwd or the repository selected by Git's options.
-                protected = wc.resolve_git_worktree(intent_root, [])
+                if protected_targets is None:
+                    # Protected roots are resolved once per command so a linked worktree
+                    # of one configured protected root is not misclassified as a foreign
+                    # repository when checked against another configured protected root (#1717).
+                    protected_targets = [(root, wc.resolve_git_worktree(root, [])) for root in protected_roots]
+                    protected_common_dirs = {protected.common_dir for _, protected in protected_targets}
                 target = wc.resolve_git_worktree(segment_cwd, options)
                 git_cwd = target.cwd
-                if not wc.is_protected_branch(intent_root):
-                    continue
-                if intent.get("kind") == "worktree_remove":
-                    for raw in intent.get("paths") or []:
+                output_paths = list(intent.get("output_paths") or [])
+                output_bases = [str(git_cwd)]
+                if output_paths:
+                    process_cwd = _git_process_cwd(segment_cwd, options)
+                    if process_cwd != str(git_cwd):
+                        output_bases.append(process_cwd)
+                for intent_root, protected in protected_targets:
+                    for raw in output_paths:
+                        for base in output_bases:
+                            decision = _bash_path_decision(raw, base, wc, intent_root)
+                            if not decision.allowed:
+                                return _block_git_mediated(summary, intent_root, reason=decision.reason)
+                    if not wc.is_protected_branch(intent_root):
+                        continue
+                    if intent.get("kind") == "worktree_remove":
+                        for raw in intent.get("paths") or []:
+                            decision = _bash_path_decision(raw, str(git_cwd), wc, intent_root)
+                            if not decision.allowed:
+                                return _block_git_mediated(summary, intent_root, reason=decision.reason)
+                        continue
+                    # Git mutates the work tree, not its cwd: a cwd inside a dispatch
+                    # worktree can still select the primary (`--work-tree`), and a
+                    # work tree that contains the primary reaches it too (#29).
+                    reaches_primary = (
+                        wc.classify_repo_path(target.worktree, cwd=intent_root) == "primary_checkout"
+                        or protected.worktree.is_relative_to(target.worktree)
+                    )
+                    # A foreign index can still explicitly target our primary.
+                    # A worktree belonging to another configured protected root is not a
+                    # foreign repository once we have verified it does not reach this primary.
+                    if target.common_dir != protected.common_dir and not reaches_primary:
+                        if target.common_dir in protected_common_dirs:
+                            continue
+                        if not _is_plain_foreign_git_write(command):
+                            return _block_uncertain("foreign_git_target_requires_plain_git_write")
+                        continue
+                    # Primary Git metadata stays protected even with a foreign worktree.
+                    if wc.classify_repo_path(git_cwd, cwd=intent_root) != "primary_checkout":
+                        if target.git_dir == protected.common_dir:
+                            return _block_git_mediated(summary, intent_root, reason="git_mediated_primary_worktree")
+                        if not reaches_primary:
+                            continue
+                    # Rescue forms restore the primary from its own index, never another one.
+                    if intent.get("allowlisted") and target.git_dir == protected.common_dir:
+                        continue
+                    paths = list(intent.get("paths") or [])
+                    if not paths:
+                        # Whole-tree mutator (apply / am / stash pop|apply / bare add).
+                        return _block_git_mediated(summary, intent_root, reason="git_mediated_primary_worktree")
+                    # Path-scoped mutators: block if any path is a protected primary write.
+                    for raw in paths:
+                        # Magic pathspecs (`:/`, `:(top)`, `:!`) select from the work-tree root, not Git's cwd.
+                        if raw.startswith(":"):
+                            return _block_git_mediated(summary, intent_root, reason="git_pathspec_magic")
                         decision = _bash_path_decision(raw, str(git_cwd), wc, intent_root)
                         if not decision.allowed:
                             return _block_git_mediated(summary, intent_root, reason=decision.reason)
-                    continue
-                # Git mutates the work tree, not its cwd: a cwd inside a dispatch
-                # worktree can still select the primary (`--work-tree`), and a
-                # work tree that contains the primary reaches it too (#29).
-                reaches_primary = (
-                    wc.classify_repo_path(target.worktree, cwd=intent_root) == "primary_checkout"
-                    or protected.worktree.is_relative_to(target.worktree)
-                )
-                # A foreign index can still explicitly target our primary.
-                if target.common_dir != protected.common_dir and not reaches_primary:
-                    if not _is_plain_foreign_git_write(command):
-                        return _block_uncertain("foreign_git_target_requires_plain_git_write")
-                    continue
-                # Primary Git metadata stays protected even with a foreign worktree.
-                if wc.classify_repo_path(git_cwd, cwd=intent_root) != "primary_checkout":
-                    if target.git_dir == protected.common_dir:
-                        return _block_git_mediated(summary, intent_root, reason="git_mediated_primary_worktree")
-                    if not reaches_primary:
-                        continue
-                # Rescue forms restore the primary from its own index, never another one.
-                if intent.get("allowlisted") and target.git_dir == protected.common_dir:
-                    continue
-                paths = list(intent.get("paths") or [])
-                if not paths:
-                    # Whole-tree mutator (apply / am / stash pop|apply / bare add).
-                    return _block_git_mediated(summary, intent_root, reason="git_mediated_primary_worktree")
-                # Path-scoped mutators: block if any path is a protected primary write.
-                for raw in paths:
-                    # Magic pathspecs (`:/`, `:(top)`, `:!`) select from the work-tree root, not Git's cwd.
-                    if raw.startswith(":"):
-                        return _block_git_mediated(summary, intent_root, reason="git_pathspec_magic")
-                    decision = _bash_path_decision(raw, str(git_cwd), wc, intent_root)
-                    if not decision.allowed:
-                        return _block_git_mediated(summary, intent_root, reason=decision.reason)
         except Exception:
             return _block_uncertain("undecidable_git_target")
 
