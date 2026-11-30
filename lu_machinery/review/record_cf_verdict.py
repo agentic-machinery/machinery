@@ -107,6 +107,7 @@ from lu_machinery.orchestration.integration_sweep import (
 from lu_machinery.orchestration.task_record_store import (
     ARCHIVE_DIR_NAME,
     TaskIdentityMismatch,
+    _is_dispatcher_sidecar,
     is_identical_copy,
     misnamed_record_refusal,
     read_listed_task_record,
@@ -1771,7 +1772,11 @@ def admitted_unknown_history(
     receipts = []
     try:
         with task_archive_lock(task_root):
-            paths = (*task_root.glob("*.json"), *(task_root / ARCHIVE_DIR_NAME).glob("*.json"))
+            paths = tuple(
+                path
+                for path in (*sorted(task_root.glob("*.json")), *sorted((task_root / ARCHIVE_DIR_NAME).glob("*.json")))
+                if not _is_dispatcher_sidecar(path)
+            )
             for path in paths:
                 try:
                     task = read_listed_task_record(path, tasks_dir=task_root)
@@ -3104,7 +3109,9 @@ def require_no_outside_review_in_flight(task_root: Path, repository: str, sha: s
             # The shared iterator suppresses enumeration errors. Read locally so
             # both an unreadable directory and a failed glob refuse this guard.
             list(task_root.iterdir())
-            for path in sorted(path for path in task_root.glob("*.json") if path.is_file()):
+            for path in sorted(
+                path for path in task_root.glob("*.json") if not _is_dispatcher_sidecar(path) and path.is_file()
+            ):
                 try:
                     task = read_listed_task_record(path, tasks_dir=task_root)
                 except TaskIdentityMismatch as exc:
