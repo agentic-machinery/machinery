@@ -1213,6 +1213,13 @@ def assert_frozen_surfaces(actual, *, surfaces):
             }
             for candidate in UKRAINIAN_REVIEW_CANDIDATES:
                 expected["review_candidates"][candidate]["review_profiles"].append("ukrainian")
+            # #1667 changes only the review invocation flags for these five routes.
+            for candidate in (
+                "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy",
+            ):
+                expected["review_candidates"][candidate]["invocation"] += " --effort high"
+            cursor = expected["review_candidates"]["grok-4.7-cursor-fallback"]
+            cursor["invocation"] = cursor["invocation"].removesuffix(" --effort high")
             # Savant's routes (read-only trials, public write drafts #898) leave the formal reviewer receipts intact.
             savant = value["models"].pop("subq-savant-1.4")
             assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"

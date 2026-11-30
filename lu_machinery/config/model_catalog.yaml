@@ -1520,11 +1520,11 @@ seats:
     routes:
       cursor_fallback:
         legacy_name: grok-4.7-cursor-fallback
-        effort: high
+        effort: high  # Cursor selects effort through --model grok-4.7-high.
         suitability_roles: [standard_review, critical_review]
         route: cursor
         transport: cursor
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent cursor --model {wire_id} --effort high
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent cursor --model {wire_id}
         review_profiles: [code, infra]
         capabilities: [code_review]
   openai_frontier:
@@ -1580,7 +1580,7 @@ seats:
         effort: high
         route: claude
         transport: native_claude
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent claude --model {wire_id}
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent claude --model {wire_id} --effort high
         review_profiles:
         - code
         - infra
@@ -1595,7 +1595,7 @@ seats:
         route: agy
         transport: agy
         transport_fallback_for: claude-opus-5-5
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model {wire_id}
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model {wire_id} --effort high
         review_profiles:
         - code
         - infra
@@ -1613,7 +1613,7 @@ seats:
         effort: high
         route: claude
         transport: native_claude
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent claude --model {wire_id}
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent claude --model {wire_id} --effort high
         review_profiles:
         - code
         - infra
@@ -1627,7 +1627,7 @@ seats:
         route: agy
         transport: agy
         transport_fallback_for: claude-sonnet-5-5
-        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model {wire_id}
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model {wire_id} --effort high
         review_profiles:
         - code
         - infra
