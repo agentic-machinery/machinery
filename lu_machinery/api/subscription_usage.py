@@ -1911,15 +1911,23 @@ def _normalize_provider_data(provider: str, data: dict[str, Any]) -> dict[str, A
     elif secondary_used_pct is None and weekly_used_pct is not None:
         secondary_used_pct = weekly_used_pct
 
+    def _is_five_hour_window(win: dict[str, Any] | None) -> bool:
+        """A session window is not a weekly reset. With no duration, the primary slot is the five-hour window."""
+        if not isinstance(win, dict):
+            return False
+        minutes = win.get("windowMinutes")
+        if isinstance(minutes, bool) or not isinstance(minutes, (int, float)):
+            return win is primary_win
+        return int(minutes) <= SESSION_WINDOW_MAX_MINUTES
+
+    # Weekly reset comes only from a weekly window (weekly_win, else named_secondary)
+    # or the Cursor Auto rule below. An unset or epoch value stays None: never the
+    # five-hour reset, including when a missing weekly window was aliased onto primary_win.
     weekly_resets_at = None
-    if weekly_win:
+    if isinstance(weekly_win, dict) and not _is_five_hour_window(weekly_win):
         weekly_resets_at = _reported_resets_at(weekly_win.get("resetsAt"))
-    if not weekly_resets_at and primary_win:
-        weekly_resets_at = _reported_resets_at(primary_win.get("resetsAt"))
-    if not weekly_resets_at and named_secondary:
+    if not weekly_resets_at and isinstance(named_secondary, dict) and not _is_five_hour_window(named_secondary):
         weekly_resets_at = _reported_resets_at(named_secondary.get("resetsAt"))
-    if not weekly_resets_at and named_primary:
-        weekly_resets_at = _reported_resets_at(named_primary.get("resetsAt"))
     if lane == "cursor" and cursor_provider_windows:
         auto_resets = cursor_provider_windows["auto"].get("resets_at")
         if auto_resets:

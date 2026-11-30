@@ -542,6 +542,9 @@ def test_monthly_window_only_does_not_mislabel_weekly_used_pct():
     assert res["primary_used_pct"] == 10.0
     assert res["weekly_used_pct"] != 75.0
     assert res["weekly_used_pct"] == 10.0
+    # No weekly window: the five-hour reset is not the weekly reset.
+    assert res["weekly_resets_at"] is None
+    assert res["windows"]["primary"]["resets_at"] == "2026-07-09T16:09:59Z"
 
 
 # Kimi healthy usage snapshot (weekly + primary windows present)
@@ -1950,13 +1953,15 @@ def test_agy_claude_missing_group_and_epoch_reset_are_unknown_not_epoch_placehol
     assert record_active["claude_gpt_windows"]["weekly"]["used_pct"] == pytest.approx(10.0)
     assert record_active["claude_gpt_windows"]["weekly"]["resets_at"] == "2026-12-06T00:00:00Z"
 
-    # Case 4: raw _normalize_provider_data and pace delta also treat epoch <= 0 as unset.
+    # Case 4: an unset weekly reset stays unknown when the five-hour window has a real reset.
+    # Epoch resets on the weekly window and on Claude/GPT stay unset. A real weekly reset is covered above.
+    five_hour_reset = "2026-11-29T21:06:08Z"
     raw_norm = subscription_usage_mod._normalize_provider_data(
         "gemini",
         {
             "provider": "gemini",
             "usage": {
-                "primary": {"windowMinutes": 300, "usedPercent": 0.0, "resetsAt": "1970-01-01T00:00:00Z"},
+                "primary": {"windowMinutes": 300, "usedPercent": 0.0, "resetsAt": five_hour_reset},
                 "secondary": {"windowMinutes": 10080, "usedPercent": 0.0, "resetsAt": 0},
                 "claude_gpt_windows": {
                     "five_hour": {"windowMinutes": 300, "usedPercent": 0.0, "resetsAt": "1970-01-01T00:00:00Z"},
@@ -1966,7 +1971,10 @@ def test_agy_claude_missing_group_and_epoch_reset_are_unknown_not_epoch_placehol
         },
     )
     assert raw_norm["weekly_resets_at"] is None
-    assert raw_norm["windows"]["primary"]["resets_at"] is None
+    assert raw_norm["weekly_pace_delta_pct"] is None
+    assert raw_norm["will_last_to_reset"] is None
+    assert raw_norm["windows"]["primary"]["resets_at"] == five_hour_reset
+    assert raw_norm["windows"]["secondary"]["resets_at"] is None
     assert raw_norm["claude_gpt_windows"]["five_hour"]["resets_at"] is None
     assert raw_norm["claude_gpt_windows"]["weekly"]["resets_at"] is None
     assert subscription_usage_mod.compute_weekly_pace_delta_pct(0.0, "1970-01-01T00:00:00Z") is None
