@@ -1004,7 +1004,7 @@ def test_namespace_refuses_fail_closed_when_host_binding_cannot_be_hidden(
         bwrap.write_text("#!/bin/sh\necho 'bwrap: denied' >&2\nexit 1\n", encoding="utf-8")
         bwrap.chmod(0o700)
     elif failure_mode == "bwrap_does_not_hide":
-        # Runs the command after '--' without creating a mount namespace or reporting a namespaced child.
+        # Runs the holder after '--' without creating a namespace: joining it must refuse, not run the command.
         bwrap = fake_bin / "bwrap"
         bwrap.write_text(
             "#!/bin/sh\n"
@@ -1019,7 +1019,6 @@ def test_namespace_refuses_fail_closed_when_host_binding_cannot_be_hidden(
 
     monkeypatch.setattr(test_slots, "DEFAULT_HOST_CONTEXT_PATH", binding_path)
     monkeypatch.setattr(test_slots, "DEFAULT_SCRATCH_ROOT", tmp_path / "default-scratch")
-    monkeypatch.setattr(test_slots, "_NAMESPACE_PROBE_TIMEOUT_S", 2.0)  # a holder that never reports times out
     if failure_mode != "non_review_outer_hold":
         monkeypatch.setattr(test_slots, "_BWRAP_SEARCH_DIRS", (str(fake_bin),))
     if failure_mode == "disabled_still_refuses":

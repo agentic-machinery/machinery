@@ -92,7 +92,7 @@ _BWRAP_SEARCH_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
 _NAMESPACE_PROBE_TIMEOUT_S = 15.0
 _PR_CAPBSET_DROP = 24
 # The namespace holder lives until its stdin closes, so the runner can join its namespaces first.
-_HOLDER_WAIT = "import sys; sys.stdin.buffer.read()"
+_HOLDER_WAIT = "import os, sys; print(os.getpid(), flush=True); sys.stdin.buffer.read()"
 
 ENABLE_ENV = "LU_TEST_SLOTS"
 COUNT_ENV = "LU_TEST_SLOTS_COUNT"
@@ -1555,23 +1555,27 @@ def _namespace_prefix(binding_path: Path, *, pool_mounts: tuple[str, ...] = ()) 
     ]
 
 
-def _holder_pid(info_fd: int) -> int:
-    """The namespaced child's pid from ``bwrap --info-fd``, read to end of file within the probe timeout."""
+def _holder_pid(stream: int) -> int:
+    """The pid the holder prints, within the probe timeout.
+
+    ``bwrap`` execs the holder only after it has built every mount, so the printed line also proves the namespace is
+    complete (``bwrap --info-fd`` reports its child before the mounts exist).
+    """
     deadline = time.monotonic() + _NAMESPACE_PROBE_TIMEOUT_S
     data = b""
-    pid: object = None
-    while len(data) <= 4096 and select.select([info_fd], [], [], max(0.0, deadline - time.monotonic()))[0]:
-        chunk = os.read(info_fd, 4096)
-        if not chunk:
-            try:
-                pid = json.loads(data)["child-pid"]
-            except (ValueError, TypeError, KeyError):
-                pid = None
-            break
-        data += chunk
-    if type(pid) is not int or pid <= 0:
+    try:
+        while not data.endswith(b"\n") and len(data) <= 16:
+            if not select.select([stream], [], [], max(0.0, deadline - time.monotonic()))[0]:
+                break
+            chunk = os.read(stream, 32)
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        data = b""
+    if re.fullmatch(rb"[1-9][0-9]{0,9}\n", data) is None:
         raise SlotError("namespace_unavailable", "cannot create a mount namespace that hides the host binding")
-    return pid
+    return int(data)
 
 
 def _enter_namespaces(pid: int) -> None:
@@ -1615,36 +1619,36 @@ def _join_isolated_namespace(binding_path: Path, *, pool_mounts: tuple[str, ...]
     as a locked mount. The runner itself becomes the command, so no runner can die and orphan it.
     """
     prefix = _namespace_prefix(binding_path, pool_mounts=pool_mounts)
-    cwd = os.getcwd()
-    read_fd, write_fd = os.pipe()
     try:
+        cwd = os.getcwd()
         holder = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            [prefix[0], "--info-fd", str(write_fd), *prefix[1:], "--", sys.executable, "-I", "-c", _HOLDER_WAIT],
+            [*prefix, "--", sys.executable, "-I", "-c", _HOLDER_WAIT],
             cwd="/",
             stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            pass_fds=(write_fd,),
         )
     except (OSError, subprocess.SubprocessError) as error:
-        os.close(read_fd)
         raise SlotError(
             "namespace_unavailable",
             f"cannot create a mount namespace to hide the host binding ({type(error).__name__})",
         ) from None
-    finally:
-        os.close(write_fd)
+    assert holder.stdin is not None and holder.stdout is not None
+    status: int | None = None
     try:
-        _enter_namespaces(_holder_pid(read_fd))
+        _enter_namespaces(_holder_pid(holder.stdout.fileno()))
     finally:
-        os.close(read_fd)
-        assert holder.stdin is not None
-        holder.stdin.close()
+        for stream in (holder.stdin, holder.stdout):
+            with contextlib.suppress(OSError):
+                stream.close()
         try:
-            holder.wait(timeout=_NAMESPACE_PROBE_TIMEOUT_S)
+            status = holder.wait(timeout=_NAMESPACE_PROBE_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             holder.kill()
-            holder.wait()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                holder.wait(timeout=_NAMESPACE_PROBE_TIMEOUT_S)
+    if status != 0:  # a holder that failed, or had to be killed, proves no namespace
+        raise SlotError("namespace_unavailable", "the namespace holder did not exit cleanly")
     try:
         os.lstat(binding_path)
     except FileNotFoundError:
