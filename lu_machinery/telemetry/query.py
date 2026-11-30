@@ -384,6 +384,7 @@ def trace(read: _Read, task_id: str, *, settings: QuerySettings = DEFAULT_SETTIN
 # equal endpoints.
 
 SPAN_STAGES = ("queue", "review", "ci", "authoring_other")
+_UNDELIVERED = frozenset({"legacy", "no_delivery"})
 _SPAN_ORDER = SPAN_STAGES[:-1]
 _REVIEW_MODE = "read-only"
 
@@ -439,18 +440,23 @@ def _run_spans(events: Sequence[Mapping[str, Any]], run: Mapping[str, Any], runs
         if parent == task_id and parent_nonce is not None and parent_nonce != run["run_nonce"]:
             continue  # this task's other run dispatched it
         if parent in (None, task_id) and parent_nonce is None and runs_of_task > 1:
-            # No run named (a public event carries no parent ids): never guess which of the task's runs asked.
+            # No run named (a public event carries no parent ids): never guess which of the task's runs asked,
+            # and keep its span out of every run's spans.
             unknown["review"] = "review_run_unattributed"
+            continue
         verdict = verdicts.get(key)
         spans.append(_span("review", review["pr"], review.get("pinned_head"),
                            verdict["review_round"] if verdict else None, _time(review.get("requested_at")),
                            _time(review.get("finished_at")), verdict["verdict"] if verdict else "no_verdict"))
     for key, verdict in verdicts.items():
+        if key in reviewers or verdict["task_id"] == task_id:
+            continue
+        # A verdict whose review run is unseen (its settlement event was never written or is not visible): unknown
+        # when it names this run, whenever it was published, or names no run and was published during this one.
+        named = verdict.get("parent_task_id") == task_id and verdict.get("parent_run_nonce") is not None
         during = execution is not None and execution[0] <= _event_time(verdict) <= execution[1]
-        other_run = (verdict.get("parent_task_id") == task_id and verdict.get("parent_run_nonce") is not None
-                     and verdict["parent_run_nonce"] != run["run_nonce"])
-        if during and not other_run and key not in reviewers and verdict["task_id"] != task_id:
-            unknown.setdefault("review", "review_settlement_missing")  # a verdict whose review run is unseen
+        if (verdict["parent_run_nonce"] == run["run_nonce"]) if named else during:
+            unknown.setdefault("review", "review_settlement_missing")
     heads: dict[int, set[str]] = {pr: set() for pr in prs}
     for verdict in verdicts.values():
         heads[verdict["pr"]].add(verdict["reviewed_sha"])
@@ -573,7 +579,9 @@ def stage_aggregate(read: _Read, *, since: str | None = None, hours: int | None 
     tasks = sorted({event["task_id"] for event in settled if event.get("delivery_prs")})
     rows = []
     for task_id in tasks:
-        runs = [run for run in _task_runs(read.events, task_id) if run["delivery_prs"]]
+        # Every run whose delivery was recorded, carried or not: one that could not be carried keeps the task's split
+        # unknown, wherever it falls in the task's history.
+        runs = [run for run in _task_runs(read.events, task_id) if run["split_state"] not in _UNDELIVERED]
         complete = all(run["split_state"] == "complete" for run in runs)
         totals = {stage: round(sum(run["stage_seconds"][stage] for run in runs), 3) if complete else None
                   for stage in SPAN_STAGES}
