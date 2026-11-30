@@ -2109,10 +2109,14 @@ def test_a_v2_policy_admits_the_anthropic_ukrainian_seat_and_v1_still_refuses_it
         adm.is_ukrainian_review_seat("codex", "openai", model="gpt-6.2-sol", transport="native_codex", sources_available=True)
         is True
     )
+    assert (
+        adm.is_ukrainian_review_seat("agy", "google", model="gemini-4-neon-high", transport="agy", sources_available=True)
+        is True
+    )
     assert adm.precheck("workspace-write", thresholds=_LIMITS) is None
     assert adm.evaluate("workspace-write", tmp_path / "tasks", thresholds=_LIMITS).admitted
 
-    # Omitted or mismatched model/transport/Sources fail closed on v2.
+    # Omitted or mismatched model/transport/Sources fail closed on v2 (and cross-family models fail closed on v1 too).
     assert adm.is_ukrainian_review_seat("claude", "anthropic") is False
     assert (
         adm.is_ukrainian_review_seat(
@@ -2135,12 +2139,28 @@ def test_a_v2_policy_admits_the_anthropic_ukrainian_seat_and_v1_still_refuses_it
     assert (
         adm.is_ukrainian_review_seat("claude", "anthropic", model="claude-opus-5-5", transport="native_claude") is False
     )
-    assert (
-        adm.is_ukrainian_review_seat(
-            "codex", "openai", model="claude-opus-5-5", transport="native_codex", sources_available=True
+    for bad_codex_model in (
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "gemini-4-neon-high",
+        "grok-4.7-high",
+        "gpt-6.2-sol-claude",
+        "GPT-6.2-Sol",
+        "codex",
+        "openai",
+        "codex-tools",
+        "unknown",
+    ):
+        assert (
+            adm.is_ukrainian_review_seat(
+                "codex", "openai", model=bad_codex_model, transport="native_codex", sources_available=True
+            )
+            is False
         )
-        is False
-    )
+    for bad_agy_model in ("gpt-6.2-sol", "claude-opus-5-5", "claude-sonnet-5-5", "grok-4.7-high", "agy", "google"):
+        assert adm.is_ukrainian_review_seat("agy", "google", model=bad_agy_model, transport="agy", sources_available=True) is False
+    assert v1_policy.is_ukrainian_review_seat("codex", "openai", model="claude-sonnet-5-5") is False
+    assert v1_policy.is_ukrainian_review_seat("agy", "google", model="gpt-6.2-sol") is False
     assert adm.is_ukrainian_review_seat("codex", "openai", transport="native_codex", sources_available=False) is False
 
     # Lookalike model/transport and invalid sources_available fail closed with typed errors.
@@ -2216,10 +2236,29 @@ def test_a_v2_policy_with_any_other_new_seat_is_refused():
         {"route": "codex", "family": "openai", "model": None, "transport": "native_codex", "requires_sources": True},
     ]
 
-    # Positive tightening control: v2 with only the v1 seats (without anthropic) is admitted.
+    # Positive tightening control: v2 with only the v1 seats (without anthropic) is admitted,
+    # and still rejects cross-family models (including claude-opus-5-5) supplied to unpinned seats.
     tight_v2 = product_policy.parse_policy(_v2_policy_doc(seats=base_v1_seats_in_v2), file_name="admission_policy.v2.json")
     assert tight_v2.schema_version == 2
     assert not any(seat.family == "anthropic" for seat in tight_v2.ukrainian_review_seats)
+    assert (
+        tight_v2.is_ukrainian_review_seat(
+            "codex", "openai", model="claude-opus-5-5", transport="native_codex", sources_available=True
+        )
+        is False
+    )
+    assert (
+        tight_v2.is_ukrainian_review_seat(
+            "codex", "openai", model="claude-sonnet-5-5", transport="native_codex", sources_available=True
+        )
+        is False
+    )
+    assert tight_v2.is_ukrainian_review_seat("agy", "google", model="gpt-6.2-sol", transport="agy", sources_available=True) is False
+    assert (
+        tight_v2.is_ukrainian_review_seat("codex", "openai", model="gpt-6.2-sol", transport="native_codex", sources_available=True)
+        is True
+    )
+    assert tight_v2.is_ukrainian_review_seat("agy", "google", model="gemini-4-neon-high", transport="agy", sources_available=True) is True
 
     # Any other Anthropic model, transport, route, or Sources bypass is refused by the v2 envelope.
     forbidden_extra_seats = [

@@ -268,7 +268,7 @@ class ProductPolicy:
             return False
         if seat.model is not None and model != seat.model:
             return False
-        if seat.model is None and model is not None and model in models:
+        if seat.model is None and model is not None and not _model_matches_family(model, seat.family):
             return False
         if seat.transport is not None and transport != seat.transport:
             return False
@@ -333,6 +333,30 @@ def _name_decision(name: Any, known: Iterable[str]) -> bool:
     if any(_skeleton(entry) == folded for entry in known):
         raise ProductPolicyError("lookalike_seat_name", f"{name!r} is a lookalike of a policy seat name")
     return False
+
+
+def _model_matches_family(model: str, family: str) -> bool:
+    """True when ``model`` is a canonical concrete model id whose unambiguous family equals ``family``."""
+    from lu_machinery.identity import (
+        _VALID_CONCRETE_FAMILIES,
+        KNOWN_HARNESS_EXECUTABLES,
+        UNRESOLVED_AUTHOR_FAMILIES,
+        resolve_author_family,
+    )
+    from lu_machinery.model_families import _FAMILY_PATTERNS
+
+    if (
+        not _NAME_RE.match(model)
+        or model in KNOWN_HARNESS_EXECUTABLES
+        or model in _VALID_CONCRETE_FAMILIES
+        or model.endswith("-tools")
+    ):
+        return False
+    resolved = resolve_author_family(model)
+    if resolved in UNRESOLVED_AUTHOR_FAMILIES or resolved != family:
+        return False
+    matched_families = {candidate.value for pattern, candidate in _FAMILY_PATTERNS if pattern.search(model)}
+    return matched_families == {family}
 
 
 def _pattern_matches(pattern: str, path: str) -> bool:
