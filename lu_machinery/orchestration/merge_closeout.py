@@ -28,6 +28,7 @@ from dataclasses import asdict, dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 _IMPORT_ROOT = str(Path(__file__).resolve().parents[2])
 if _IMPORT_ROOT not in sys.path:
@@ -686,6 +687,110 @@ def run_merge_closeout(
     )
 
 
+# --- Landing telemetry (#1752) ------------------------------------------------------------------------------------
+#
+# Merged closeout runs once for every merged PR, so it reads the PR's history once: GitHub's issue timeline (queue
+# add/remove edges and the merge) and the PR CI workflow's run attempts on the PR branch (every head, including heads
+# superseded before any keeper sweep saw them). One ``pr.landed`` event per PR, written once. Telemetry never
+# changes the closeout result: every failure is logged and the read state says what is unknown.
+
+_CI_GATE = "CI Gate"
+
+
+def _gh_json(repo_root: Path, path: str, *, paginate: bool = False) -> Any:
+    args = ["gh", "api", "-X", "GET", *(("--paginate", "--slurp") if paginate else ()), path]
+    proc = _run_gh(args, cwd=repo_root, timeout=LIVE_PR_FETCH_TIMEOUT)
+    if proc.returncode != 0:
+        raise MergeCloseoutError(f"GitHub read failed: exit {proc.returncode}")
+    return json_depth.loads(proc.stdout or "null", max_depth=64)
+
+
+def _pages(pages: Any, member: str | None = None) -> list[Any] | None:
+    """The items of a ``--slurp`` read (a list of pages), or None when any page is malformed."""
+    if not isinstance(pages, list):
+        return None
+    items: list[Any] = []
+    for page in pages:
+        rows = page.get(member) if member is not None and isinstance(page, dict) else page
+        if not isinstance(rows, list):
+            return None
+        items.extend(rows)
+    return items
+
+
+def _ci_attempts(repo_root: Path, slug: str, head_sha: str, head_ref: str, created_at: str) -> list[Any] | None:
+    """Every attempt of the PR CI workflow (the one whose run carries the final head's CI Gate check) on the PR
+    branch since the PR was created; None when it cannot be read. Reads stop once more attempts exist than one
+    event may carry (the event then says ``oversize``)."""
+    from lu_machinery.github_check_rollup import actions_run_id  # lazy-ok: telemetry only
+    from lu_machinery.telemetry import emit  # lazy-ok: telemetry stays off the closeout import path
+
+    checks = _gh_json(repo_root, f"repos/{slug}/commits/{head_sha}/check-runs?check_name={_CI_GATE.replace(' ', '%20')}"
+                                 "&filter=all&per_page=100")
+    rows = checks.get("check_runs") if isinstance(checks, dict) else None
+    run_ids = sorted(run_id for row in rows or () if isinstance(row, dict)
+                     and (run_id := actions_run_id(row, slug)) is not None)
+    if not run_ids:
+        return None
+    gate_run = _gh_json(repo_root, f"repos/{slug}/actions/runs/{run_ids[0]}")
+    workflow = gate_run.get("workflow_id") if isinstance(gate_run, dict) else None
+    if type(workflow) is not int:
+        return None
+    runs = _pages(_gh_json(repo_root, f"repos/{slug}/actions/workflows/{workflow}/runs?event=pull_request"
+                                      f"&branch={quote(head_ref, safe='')}&per_page=100", paginate=True),
+                  "workflow_runs")
+    if runs is None:
+        return None
+    since = emit.github_ts(created_at)
+    attempts: list[Any] = []
+    for run in runs:
+        if not isinstance(run, dict) or since is None or (emit.github_ts(run.get("created_at")) or "") < since:
+            continue  # an earlier PR from a reused branch name
+        attempts.append(run)
+        latest = run.get("run_attempt")
+        for number in range(1, latest if type(latest) is int else 1):
+            if len(attempts) > emit.MAX_GROUP_LINKS:
+                return attempts  # oversize already: no further reads
+            attempts.append(_gh_json(repo_root, f"repos/{slug}/actions/runs/{run.get('id')}/attempts/{number}"))
+    return attempts
+
+
+def emit_landing(repo_root: Path, pr: PullRequestInfo, *, batch_state: Path | None = None) -> str:
+    """Write the merged PR's ``pr.landed`` event once (``emit.LANDING_KEY``); never raises."""
+    try:
+        from lu_machinery.telemetry import emit, reader  # lazy-ok: telemetry stays off the closeout import path
+
+        slug = pr.repository or rw._pr_repository(repo_root)
+        key, visibility = emit.fleet_repo_of(slug)
+        if key is None or slug is None or not pr.head_sha:
+            return "unregistered"
+        state = emit.default_batch_state() if batch_state is None else batch_state
+        probe = emit.event_key({"repo": key, "pr": pr.number}, emit.LANDING_KEY)
+        if probe in reader.event_keys(state, visibility, emit.LANDING_EVENT, emit.LANDING_KEY):
+            return "duplicate"  # before any GitHub read
+        pull = _gh_json(repo_root, f"repos/{slug}/pulls/{pr.number}")
+        if not isinstance(pull, dict) or not pull.get("merged_at"):
+            return "not_merged"
+        if pull.get("head", {}).get("sha") != pr.head_sha:
+            return "head_moved"
+        timeline: Any = None
+        attempts: Any = None
+        with contextlib.suppress(MergeCloseoutError, ValueError, TypeError, AttributeError):
+            timeline = _pages(_gh_json(repo_root, f"repos/{slug}/issues/{pr.number}/timeline?per_page=100",
+                                       paginate=True))
+        with contextlib.suppress(MergeCloseoutError, ValueError, TypeError, AttributeError):
+            attempts = _ci_attempts(repo_root, slug, pr.head_sha, str(pull["head"].get("ref") or ""),
+                                    str(pull.get("created_at")))
+        event = emit.pr_landed_event(repo=key, visibility=visibility, pr=pr.number, head_sha=pr.head_sha,
+                                     merged_at=str(pull["merged_at"]), timeline=timeline, attempts=attempts)
+        result = emit.emit_v2(event, state, unique_key=emit.LANDING_KEY)
+    except Exception as exc:  # telemetry never changes the closeout result
+        result = f"error: {type(exc).__name__}"
+    if result not in {"written", "duplicate"}:
+        print(f"telemetry pr.landed for PR {pr.number} not written: {result}", file=sys.stderr)
+    return result
+
+
 def _result_to_dict(result: CloseoutResult) -> dict[str, Any]:
     return {
         "pr": asdict(result.pr),
@@ -814,6 +919,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"merge_closeout: {exc}", file=sys.stderr)
         return 2
 
+    if args.apply:  # the PR is proven MERGED here; the dispatcher's settlement runs this apply for every delivery
+        emit_landing(repo_root, result.pr)
     if args.json:
         print(json.dumps(_result_to_dict(result), indent=2))
     else:

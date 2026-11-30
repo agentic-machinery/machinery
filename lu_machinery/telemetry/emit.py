@@ -149,9 +149,12 @@ SETTLEMENT_EVENT = "task.settled"
 REVIEW_EVENT = "review.round"
 CI_EVENT = "ci.result"
 MERGE_GROUP_EVENT = "merge_group.result"
+# One pr.landed per merged PR, written once at merged closeout: its queue stays and PR CI attempts (#1752).
+LANDING_EVENT = "pr.landed"
+LANDING_KEY = ("repo", "pr")
 # One ci.result per observed PR CI attempt: ``ci_result_event``'s join identity (plan of record row 3).
 CI_RESULT_KEY = ("repo", "pr", "pr_head_sha", "run_id", "run_attempt")
-EVENT_TYPES = frozenset({SETTLEMENT_EVENT, REVIEW_EVENT, CI_EVENT, MERGE_GROUP_EVENT})
+EVENT_TYPES = frozenset({SETTLEMENT_EVENT, REVIEW_EVENT, CI_EVENT, MERGE_GROUP_EVENT, LANDING_EVENT})
 PUBLIC = "public"
 PRIVATE = "private"
 SCOPES = (PUBLIC, PRIVATE)
@@ -233,8 +236,8 @@ def _field_ok(name: str, value: object) -> bool:
         return value == EVENT_SCHEMA_V2
     if name == "event_type":
         return value in EVENT_TYPES
-    if name == "ts" or (name in STAGE_TIMES and value is not None):
-        return isinstance(value, str) and bool(_UTC_TS.match(value)) and _parses(value)
+    if name in {"ts", "merged_at"} or (name in STAGE_TIMES and value is not None):
+        return _utc_ts(value)
     if name == "visibility":
         return value in SCOPES
     if name in {"task_id", "parent_task_id"} and value is not None:
@@ -286,10 +289,45 @@ def _field_ok(name: str, value: object) -> bool:
     if name == "span_links":
         return (isinstance(value, list) and len(value) <= MAX_GROUP_LINKS
                 and all(_link_ok(item, _SPAN_LINK_KEYS) for item in value))
+    if name == "delivery_prs":
+        return (isinstance(value, list) and 1 <= len(value) <= MAX_GROUP_LINKS and len(set(value)) == len(value)
+                and all(_int_in(item, 1, 2**31 - 1) for item in value))
+    if name in {"timeline_state", "ci_state"}:
+        return isinstance(value, str) and value in LANDING_STATES
+    if name == "queue_stays":
+        return _bounded_list(value, _QUEUE_STAY_KEYS, _queue_stay_ok)
+    if name == "ci_attempts":
+        return _bounded_list(value, _CI_ATTEMPT_KEYS, _ci_attempt_ok)
     if name == "invalid_fields":
         return (isinstance(value, list) and len(value) <= len(_SETTLEMENT_OPTIONAL)
                 and all(item in _SETTLEMENT_OPTIONAL for item in value))
     return False
+
+
+def _utc_ts(value: object) -> bool:
+    return isinstance(value, str) and bool(_UTC_TS.match(value)) and _parses(value)
+
+
+def _bounded_list(value: object, keys: frozenset[str], item_ok: Callable[[Mapping[str, Any]], bool]) -> bool:
+    return (isinstance(value, list) and len(value) <= MAX_GROUP_LINKS
+            and all(isinstance(item, dict) and set(item) == keys and item_ok(item) for item in value))
+
+
+def _queue_stay_ok(item: Mapping[str, Any]) -> bool:
+    """A stay enters at a time and leaves at a later (or equal) one, or has not been seen leaving (null)."""
+    left = item["left_at"]
+    return _utc_ts(item["entered_at"]) and (left is None or _ordered(item["entered_at"], left))
+
+
+def _ci_attempt_ok(item: Mapping[str, Any]) -> bool:
+    done = item["completed_at"]
+    return (_field_ok("head_sha", item["head_sha"]) and _int_in(item["run_id"], 1, 2**63 - 1)
+            and _int_in(item["run_attempt"], 1, MAX_RUN_ATTEMPT) and _utc_ts(item["started_at"])
+            and (done is None or _ordered(item["started_at"], done)))
+
+
+def _ordered(start: str, end: object) -> bool:
+    return _utc_ts(end) and datetime.fromisoformat(str(end)) >= datetime.fromisoformat(start)
 
 
 def _parses(value: str) -> bool:
@@ -320,12 +358,19 @@ ATTRIBUTIONS = frozenset({"pr", "candidate_only"})
 RECEIPT_STATES = frozenset({"recorded", "missing", "mismatch", "oversize"})
 _RECEIPT_KEYS = frozenset({"pr", "head_sha"})
 _SPAN_LINK_KEYS = frozenset({"trace_id", "span_id", "pr", "head_sha"})
+# recorded: read in full; missing: not read (a failed or refused read); oversize: more than MAX_GROUP_LINKS items.
+LANDING_STATES = frozenset({"recorded", "missing", "oversize"})
+_QUEUE_STAY_KEYS = frozenset({"entered_at", "left_at"})
+_CI_ATTEMPT_KEYS = frozenset({"head_sha", "run_id", "run_attempt", "started_at", "completed_at"})
 
 _COMMON_REQUIRED = ("schema", "event_type", "ts", "visibility")
 # The run's stage times, in order: dispatch requested, slot admitted, provider running, provider exited, settled.
 STAGE_TIMES = ("requested_at", "admitted_at", "running_at", "provider_exited_at", "finished_at")
+# ``parent_*``: the dispatching task's run (private scope only); ``delivery_prs``: the merged PRs the dispatcher
+# verified as this run's delivery (#1752). ``invalid_fields`` stays last.
 _SETTLEMENT_OPTIONAL = ("never_started_reason", "agent", "model", "effort", "mode", "repo", "duration_s", "pr",
-                        "pinned_head", "trace_id", "span_id", *STAGE_TIMES, "invalid_fields")
+                        "pinned_head", "trace_id", "span_id", *STAGE_TIMES, "parent_task_id", "parent_run_nonce",
+                        "delivery_prs", "invalid_fields")
 # Required and optional members of each event type. A required member is present and never null; an optional
 # one may be absent or null.
 _SCHEMAS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -336,6 +381,8 @@ _SCHEMAS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
                ("tested_sha", "run_id", "run_attempt", "failed_jobs", "trace_id", "span_id", "span_links")),
     MERGE_GROUP_EVENT: (("repo", "ci_binding", "conclusion", "attribution", "receipt_state"),
                         ("tested_sha", "run_id", "run_attempt", "blamed_pr", "failed_jobs", "receipts", "span_links")),
+    LANDING_EVENT: (("repo", "pr", "head_sha", "merged_at", "timeline_state", "ci_state"),
+                    ("queue_stays", "ci_attempts")),
 }
 _NULLABLE_FIELDS = frozenset(name for _required, optional in _SCHEMAS.values() for name in optional)
 # Settlement callers and tests read these names (Slice 2).
@@ -443,15 +490,34 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
         value = record.get(name)
         if name == "pr" and isinstance(value, str) and value.isascii() and value.isdigit():
             value = int(value)
+        if name == "delivery_prs" and value is not None:
+            value = _delivery_numbers(value, record.get("repo"), repos)
         if value is not None and not _field_ok(name, value):
             invalid.append(name)
             value = None
         event[name] = value
     if invalid:
         event["invalid_fields"] = invalid
-    if event["visibility"] == PUBLIC and inherited_linkage(record):
-        event["trace_id"] = None  # an inherited trace may be a private parent's: never in the public scope
+    if event["visibility"] == PUBLIC:
+        event["parent_task_id"] = event["parent_run_nonce"] = None  # scope rule: no unproven cross-task linkage
+        if inherited_linkage(record):
+            event["trace_id"] = None  # an inherited trace may be a private parent's: never in the public scope
     return event
+
+
+def _delivery_numbers(value: object, repo: object, repos: Mapping[str, Any] | None) -> object:
+    """The PR numbers of a record's ``delivery_prs`` (``owner/name#N``), sorted, when every entry names a PR of the
+    record's own fleet repository; otherwise the raw value, which then fails validation (a foreign or malformed
+    entry is never silently dropped from the denominator)."""
+    if not isinstance(value, list) or not value:
+        return value
+    numbers = []
+    for item in value:
+        slug, _, number = item.rpartition("#") if isinstance(item, str) else ("", "", "")
+        if not (number.isascii() and number.isdigit()) or fleet_repo_of(slug, repos)[0] != repo or repo is None:
+            return value
+        numbers.append(int(number))
+    return sorted(set(numbers))
 
 
 def _blocks(size: int, limits: EventLogLimits) -> int:
@@ -1089,6 +1155,94 @@ def merge_group_event(*, repo: str, visibility: str, run: Mapping[str, Any], job
     else:
         event.update(attribution="candidate_only", blamed_pr=None)
     return event
+
+
+def github_ts(value: object) -> str | None:
+    """A GitHub ``...Z`` (or offset) timestamp as this log's ``+00:00`` form, or None when it is not one."""
+    if not isinstance(value, str) or not value.isascii():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(UTC).isoformat(timespec="seconds")
+
+
+_QUEUE_ENTER = "added_to_merge_queue"
+_QUEUE_EXITS = frozenset({"removed_from_merge_queue", "merged"})
+
+
+def queue_stays(timeline: object) -> tuple[str, list[dict[str, Any]] | None]:
+    """``(state, stays)`` from a PR's complete issue timeline (GitHub REST ``issues/{n}/timeline``).
+
+    Each stay runs from an ``added_to_merge_queue`` edge to the first later ``removed_from_merge_queue`` or
+    ``merged`` edge; a repeated entry while a stay is open and an exit with no open stay are duplicate edges and add
+    nothing. A stay with no exit keeps ``left_at`` null (still queued, or the exit was not recorded). An unreadable
+    timeline or a queue edge without a valid time is ``missing`` (no stays: unknown, never zero queue time).
+    """
+    if not isinstance(timeline, list):
+        return "missing", None
+    edges = []
+    for item in timeline:
+        kind = item.get("event") if isinstance(item, Mapping) else None
+        if kind != _QUEUE_ENTER and kind not in _QUEUE_EXITS:
+            continue
+        when = github_ts(item.get("created_at"))
+        if when is None:
+            return "missing", None
+        edges.append((datetime.fromisoformat(when), kind != _QUEUE_ENTER, when, kind))
+    stays: list[dict[str, Any]] = []
+    open_at: str | None = None
+    for _moment, _exit_first, when, kind in sorted(edges):
+        if kind == _QUEUE_ENTER:
+            open_at = open_at or when
+        elif open_at is not None:
+            stays.append({"entered_at": open_at, "left_at": when})
+            open_at = None
+    if open_at is not None:
+        stays.append({"entered_at": open_at, "left_at": None})
+    if len(stays) > MAX_GROUP_LINKS:
+        return "oversize", None
+    return "recorded", stays
+
+
+def ci_attempts(attempts: object) -> tuple[str, list[dict[str, Any]] | None]:
+    """``(state, attempts)`` from the PR CI workflow's run attempts (GitHub Actions run or attempt payloads).
+
+    Each attempt is keyed by ``(run_id, run_attempt)`` (a repeated read adds nothing) and starts at its own
+    ``run_started_at``, so a rerun never inherits its first attempt's times; it ends at ``updated_at`` once its
+    status is ``completed``, else null. ``None`` (not read) or any malformed attempt is ``missing``.
+    """
+    if not isinstance(attempts, list):
+        return "missing", None
+    found: dict[tuple[int, int], dict[str, Any]] = {}
+    for run in attempts:
+        if not isinstance(run, Mapping):
+            return "missing", None
+        item: dict[str, Any] = {"head_sha": run.get("head_sha"), "run_id": run.get("id"),
+                                "run_attempt": run.get("run_attempt"),
+                                "started_at": github_ts(run.get("run_started_at")),
+                                "completed_at": github_ts(run.get("updated_at")) if run.get("status") == "completed"
+                                else None}
+        if not _ci_attempt_ok(item):
+            return "missing", None
+        found[(item["run_id"], item["run_attempt"])] = item
+    if len(found) > MAX_GROUP_LINKS:
+        return "oversize", None
+    return "recorded", [found[key] for key in sorted(found, key=lambda key: (found[key]["started_at"], key))]
+
+
+def pr_landed_event(*, repo: str, visibility: str, pr: int, head_sha: str, merged_at: str, timeline: object,
+                    attempts: object, now: datetime | None = None) -> dict[str, Any]:
+    """The ``pr.landed`` event of one merged PR: its final verified head, merge time, queue stays and PR CI
+    attempts (``queue_stays`` and ``ci_attempts``). Written once per ``(repo, pr)`` (``LANDING_KEY``)."""
+    timeline_state, stays = queue_stays(timeline)
+    ci_state, runs = ci_attempts(attempts)
+    return {"schema": EVENT_SCHEMA_V2, "event_type": LANDING_EVENT, "ts": _now_ts(now), "visibility": visibility,
+            "repo": repo, "pr": pr, "head_sha": head_sha, "merged_at": github_ts(merged_at),
+            "timeline_state": timeline_state, "queue_stays": stays, "ci_state": ci_state, "ci_attempts": runs}
 
 
 def task_trace_refusal(record: Mapping[str, Any], options: object, environ: Mapping[str, str]) -> str | None:
