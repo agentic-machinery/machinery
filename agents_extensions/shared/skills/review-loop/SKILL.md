@@ -59,6 +59,12 @@ interpreter does not provide these modules.
 
 ## Steps
 
+Check your Fleet Comms inbox for a `claude-cto` message starting `RELEASE-PAUSE` before each
+review round (step 0 / step 3) and after waiting on a round or CI (step 4). Verify it via
+`release_pause verify` before acting; if verified, do not start another review round or edit code —
+hand off, push, open or update the draft PR, and settle per
+[delivery](../full-send/references/delivery.md#release-pause).
+
 0. **Hand the reviewer an updated head, before round 1 and before every delta round.** Answer the
    PR's outstanding review comments with evidenced dispositions, fix every accepted
    `in_scope_blocker`, and run the relevant checks. Keep tracked P3 follow-ups as they are, and

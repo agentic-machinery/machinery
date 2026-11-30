@@ -46,4 +46,5 @@ or the operator's words in a title or body (rules core P8).
 ```
 
 `pr-create` takes no labels. Open a non-draft PR so PR CI and review bots run, unless the
-skill you run says otherwise (`full-stop` opens with a `[hold]` title).
+skill you run says otherwise (`full-stop` opens with a `[hold]` title; a verified `RELEASE-PAUSE`
+hand-off opens a draft PR with `pr-create --draft`, see [delivery](delivery.md#release-pause)).
