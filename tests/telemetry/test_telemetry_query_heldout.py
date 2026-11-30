@@ -118,9 +118,10 @@ def test_delegated_no_deliverable_is_excluded_from_errors(tmp_path: Path, monkey
     assert query.trace(read, "driver-turn")["result"]["stages"]["run"] == "delegated"
 
 
-def test_review_verdicts_have_their_own_outcomes(built: dict) -> None:
+def test_review_verdicts_have_their_own_outcomes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: a reviewer requesting changes or recording a blocked verdict inflates failure counts."""
-    batch_state = Path(built["batch_state"])
+    batch_state = tmp_path
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
     at = NOW - timedelta(minutes=5)
     for index, verdict in enumerate(("APPROVED", "CHANGES_REQUESTED", "BLOCKED"), start=1):
         fixtures._append(batch_state, emit_mod.review_round_event(
@@ -128,14 +129,16 @@ def test_review_verdicts_have_their_own_outcomes(built: dict) -> None:
             pr=199, reviewed_sha=fixtures.SHA["fix"], review_round=index, verdict=verdict, now=at,
             repos=fixtures.REPOS,
         ), at)
-    result = query.errors(_read(built), hours=1)["result"]
+    read = query.open_read(batch_state, query.PUBLIC_CALLER, repos=fixtures.REPOS)
+    result = query.errors(read, hours=1)["result"]
     assert result["review_outcomes"] == {"approved": 1, "changes_requested": 1, "unrecorded": 1}
     assert "review" not in result["failures_by_stage"]
 
 
-def test_ticket_pr_and_task_find_the_same_work(built: dict) -> None:
+def test_ticket_pr_and_task_find_the_same_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: querying a recorded ticket or PR loses the author, reviewed heads, CI or landing."""
-    batch_state = Path(built["batch_state"])
+    batch_state = tmp_path
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
     at = NOW - timedelta(minutes=15)
     ticket = "example-org/pub#1780"
     pr = 198
@@ -163,7 +166,7 @@ def test_ticket_pr_and_task_find_the_same_work(built: dict) -> None:
         merged_at=merged_at.isoformat(), timeline=[], attempts=[], now=merged_at,
     ), merged_at)
 
-    read = _read(built, query.PUBLIC_CALLER)
+    read = query.open_read(batch_state, query.PUBLIC_CALLER, repos=fixtures.REPOS)
     results = (
         query.trace(read, "work-author")["result"],
         query.work_item(read, ticket=ticket)["result"],
