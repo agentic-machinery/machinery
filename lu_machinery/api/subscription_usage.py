@@ -92,18 +92,18 @@ DEFAULT_CODEXBAR_CACHE_TTL_S = (
     DEFAULT_CODEXBAR_REFRESH_INTERVAL_S + _CLAUDE_ACCOUNT_PROBE_BUDGET_S + _CLAUDE_ACCOUNT_TTL_SLACK_S
 )
 
-# Native Cursor login + dashboard probe can exceed a dashboard's 5s request timeout.
-# Cache HTTP reads for 10 minutes; background refresh keeps snapshots warm.
-DEFAULT_CURSOR_CACHE_TTL_S = 600.0
-# A NEED_LOGIN probe result gets a much shorter fresh-window than a healthy
+# The Cursor and prepaid API account readings are written by the same
+# scheduler pass as the CodexBar lanes (_run_all_refreshes), so by default
+# they stay fresh for that pass's window (_codexbar_cache_ttl_s). A shorter
+# window of their own goes stale before the next pass can replace the reading.
+# CURSOR_CACHE_TTL_S and API_ACCOUNT_CACHE_TTL_S still replace it exactly.# A NEED_LOGIN probe result gets a much shorter fresh-window than a healthy
 # one. NEED_LOGIN routinely reflects a transient state — a CLI status race,
 # an operator finishing `cursor-agent login` mid-session, or a key file
-# written after the driver started — and serving it as "fresh" for the full
-# 10-minute CURSOR_CACHE_TTL_S froze the lane in NEED_LOGIN long after
-# login/API-key access was actually restored. Keep this well under
-# CURSOR_CACHE_TTL_S so a resolved login state recovers fast.
+# written after the driver started — and serving it as "fresh" for the whole
+# Cursor window froze the lane in NEED_LOGIN long after login/API-key access
+# was actually restored. Keep this well under that window so a resolved login
+# state recovers fast.
 DEFAULT_CURSOR_NEED_LOGIN_CACHE_TTL_S = 30.0
-DEFAULT_API_ACCOUNT_CACHE_TTL_S = 600.0
 CURSOR_CACHE_KEY = "cursor_lane_usage"
 API_ACCOUNT_PROVIDERS: tuple[str, ...] = ("openrouter", "deepseek")
 
@@ -257,7 +257,10 @@ def _with_observation_metadata(
 
 
 def _env_positive_float(name: str, default: float) -> float:
-    """Read a positive float env override, else ``default``."""
+    """Read a positive finite float env override, else ``default``.
+
+    ``inf`` would keep a reading fresh forever and ``nan`` never fresh.
+    """
     raw = os.environ.get(name)
     if not raw:
         return default
@@ -265,7 +268,7 @@ def _env_positive_float(name: str, default: float) -> float:
         value = float(raw)
     except ValueError:
         return default
-    if value <= 0:
+    if not math.isfinite(value) or value <= 0:
         return default
     return value
 
@@ -295,8 +298,8 @@ def _codexbar_refresh_interval_s() -> float:
 
 
 def _cursor_cache_ttl_s() -> float:
-    """How long a successful Cursor native snapshot is labelled fresh."""
-    return _env_positive_float("CURSOR_CACHE_TTL_S", DEFAULT_CURSOR_CACHE_TTL_S)
+    """How long a successful Cursor native snapshot is labelled fresh; defaults to the pass window."""
+    return _env_positive_float("CURSOR_CACHE_TTL_S", _codexbar_cache_ttl_s())
 
 
 def _cursor_need_login_cache_ttl_s() -> float:
@@ -305,8 +308,8 @@ def _cursor_need_login_cache_ttl_s() -> float:
 
 
 def _api_account_cache_ttl_s() -> float:
-    """How long a prepaid API account snapshot is labelled fresh (5–10 min window)."""
-    return _env_positive_float("API_ACCOUNT_CACHE_TTL_S", DEFAULT_API_ACCOUNT_CACHE_TTL_S)
+    """How long a prepaid API account snapshot is labelled fresh; defaults to the pass window."""
+    return _env_positive_float("API_ACCOUNT_CACHE_TTL_S", _codexbar_cache_ttl_s())
 
 
 def _periodic_refresh_enabled() -> bool:

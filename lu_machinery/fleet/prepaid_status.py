@@ -8,15 +8,14 @@ only have a Monitor URL (no editable ``learn_ukrainian_v4_runtime``).
 from __future__ import annotations
 
 import math
-import os
 from pathlib import Path
 from typing import Any
 
+from lu_machinery.api.subscription_usage import _api_account_cache_ttl_s
 from lu_machinery.common.repo_root import machinery_path
 
 DEFAULT_NEAR_CAP_USD = 5.0
 DEFAULT_WARM_USD = 20.0
-DEFAULT_API_ACCOUNT_CACHE_TTL_S = 600.0
 
 
 def load_prepaid_budgets(budget_config_path: Path | None = None) -> dict[str, Any]:
@@ -30,18 +29,6 @@ def load_prepaid_budgets(budget_config_path: Path | None = None) -> dict[str, An
     except OSError:
         return {}
     return data if isinstance(data, dict) else {}
-
-
-def api_account_cache_ttl_s() -> float:
-    raw = os.environ.get("API_ACCOUNT_CACHE_TTL_S")
-    if raw:
-        try:
-            value = float(raw)
-            if math.isfinite(value) and value > 0:
-                return value
-        except ValueError:
-            pass
-    return DEFAULT_API_ACCOUNT_CACHE_TTL_S
 
 
 def api_account_remaining_usd(lane: str, account: dict[str, Any]) -> float | None:
@@ -74,7 +61,7 @@ def api_lane_status_from_account(
         or not isinstance(age, (int, float))
         or isinstance(age, bool)
         or not math.isfinite(age)
-        or not 0 <= age < api_account_cache_ttl_s()
+        or not 0 <= age < _api_account_cache_ttl_s()
     ):
         return "unknown"
     if lane == "deepseek" and account.get("is_available") is False:

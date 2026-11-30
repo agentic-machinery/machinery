@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from lu_machinery.api.subscription_usage import DEFAULT_CODEXBAR_CACHE_TTL_S
 from lu_machinery.fleet import capacity_pick, credit_lane
 from lu_machinery.fleet.reset_reserve import codex_reset_reserve_eligible
 from tests.helpers.product_tree import configured_roots  # noqa: F401
@@ -390,7 +391,8 @@ def test_main_strict_no_cool(monkeypatch, capsys):
         {"probe_state": "NEED_PROBE"},
         {"freshness": "unavailable"},
         {"freshness": "stale_last_good"},
-        {"age_s": 601},
+        # One second past the prepaid window, which is the refresh pass's window.
+        {"age_s": DEFAULT_CODEXBAR_CACHE_TTL_S + 1},
     ],
 )
 def test_prepaid_deepseek_avoid(change):
