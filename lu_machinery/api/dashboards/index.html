@@ -522,7 +522,7 @@ function renderProjects(data, msFresh = null, planning = null, planningReading =
       labelHtml = '<span class="muted">private · counts only</span>';
     } else if (goal.overdue) {
       const spanText = goal.overdueDays >= 1 ? `${goal.overdueDays}d` : "<1d";
-      const extra = goal.blockedCount > 0 ? ` · ${goal.blockedCount} blocked` : "";
+      const extra = goal.blockedCount > 0 ? ` · ${goal.blockedCount} ${goal.blockedKnown ? "" : "known "}blocked` : "";
       labelHtml = `<span class="bad">overdue ${escapeHtml(spanText + extra)}</span>`;
     } else if (goal.blockedKnown) {
       labelHtml = goal.blockedCount > 0

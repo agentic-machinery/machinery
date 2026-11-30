@@ -1192,6 +1192,10 @@ allClassified.issues.ready.push({ref: `${slug}#13`, path_status: 'ready_now'});
 assert.match(renderProjects(ms, null, allClassified, null, now), /<span class="bad">1 blocked<\/span><\/div>/);
 assert.match(renderProjects(ms, null, planningWith(40), null, now),
   /<span class="bad">1 blocked<\/span> <span class="warn">· 1 without planning verdict<\/span>/);
+const overdue = JSON.parse(JSON.stringify(ms));
+overdue.repositories[0].milestones[0].due_on = '2030-01-01T00:00:00Z';
+assert.match(renderProjects(overdue, null, allClassified, null, now), /<span class="bad">overdue 9d · 1 blocked<\/span>/);
+assert.match(renderProjects(overdue, null, planningWith(40), null, now), /<span class="bad">overdue 9d · 1 known blocked<\/span>/);
 """)
 
 
