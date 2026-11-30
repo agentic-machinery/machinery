@@ -2183,7 +2183,8 @@ def _correction_stdin(prior: str) -> bytes:
         "Keep the same verdict, the same findings, and the same meaning.\n"
         "Include confidence and verbatim where the schema requires them.\n"
         "Copy overall.review_complete exactly as the previous reply's findings object gave it; "
-        "omit it when that reply had none. A correction never attests completion.\n\n"
+        "omit it when that reply had none. A correction never attests completion.\n"
+        "Preserve any security verdict. Do not add or upgrade a security sign-off.\n\n"
         "Previous reply:\n"
         f"{prior}\n"
     ).encode()
@@ -2208,6 +2209,7 @@ def _format_correction(record: dict, text: str | None, launches: int) -> tuple[b
     # With nothing to lock, a second reply would be a new verdict.
     if lock["ambiguous"] or (lock.get("payload") is None and len(lock.get("verdicts") or []) != 1):
         return None
+    lock["original_reply"] = text
     return _correction_stdin(text), lock
 
 
@@ -2219,15 +2221,40 @@ def _receipt_failure(record: dict, text: str | None, *, lock: dict | None = None
     """
     if record.get("schema_version") != 2 or record.get("require_review_verdict") is not True:
         return None
-    from lu_machinery.review.review_contract import ContractError, canonical_receipt_payload, same_decision, schema_path
+    from lu_machinery.review.review_contract import (
+        ContractError,
+        _effective_verdict,
+        canonical_receipt_payload,
+        correction_refusal,
+        parse_reviewer_json,
+        schema_path,
+    )
 
+    reply = text or ""
     try:
         if schema_path(profile=record.get("review_profile"), task=record) is None:
             return _verdict_failure(record, text)
-        payload = canonical_receipt_payload(text or "")
-        if lock is not None and not same_decision(lock, payload):
-            return "review_ambiguous_verdict"
+        payload = canonical_receipt_payload(reply)
+        if lock is not None:
+            if refusal := correction_refusal(lock, payload):
+                return refusal
+            from lu_machinery.review.record_cf_verdict import _security_signals, _signed_off
+
+            original = lock["original_reply"]
+            original_security = _security_signals(original)
+            corrected_security = _security_signals(reply)
+            if (
+                (_signed_off(reply, corrected_security) and not _signed_off(original, original_security))
+                or (_effective_verdict(payload) == "APPROVED" and original_security.open and not corrected_security.open)
+            ):
+                return "review_security_attestation_refused"
     except ContractError as exc:
+        if str(exc).startswith("review_completion_not_attested:"):
+            # The receipt already passed parsing and schema validation.
+            # A correction that changed the verdict still reports that conflict.
+            if lock is not None and (refusal := correction_refusal(lock, parse_reviewer_json(reply))):
+                return refusal
+            return "review_completion_not_attested"
         # A present but invalid findings object is a contract failure. The
         # Markdown scanner is only needed to diagnose replies without one.
         if str(exc).startswith((

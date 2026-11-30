@@ -316,15 +316,6 @@ def _parse_review_loop_envelope(text: str) -> dict[str, Any]:
     return payload
 
 
-_CORRECTNESS_FOR_VERDICT = {
-    "APPROVE": "correct",
-    "APPROVED": "correct",
-    "REQUEST_CHANGES": "incorrect",
-    "CHANGES_REQUESTED": "incorrect",
-    "BLOCKED": "uncertain",
-}
-
-
 def canonical_receipt_payload(raw: str) -> dict[str, Any]:
     """Return the findings object when the reply can build a canonical receipt.
 
@@ -488,13 +479,7 @@ def decision_lock(raw: str) -> dict[str, Any]:
 
 
 def _locked_attestation(raw: str) -> bool:
-    """Whether the reply itself attests completion, read by the strict reader and nothing else.
-
-    True only when ``parse_reviewer_json`` reads the reply (bare JSON, one whole closed fence or the
-    review-loop envelope) as a ``code-review-findings.v1`` object with JSON ``true`` at
-    ``overall.review_complete``. An object anywhere else in the reply, in prose, code, a quotation or HTML,
-    attests nothing, so a correction of such a reply never carries completion.
-    """
+    """Read the first reply's typed completion claim for format correction."""
     try:
         payload = parse_reviewer_json(raw)
     except ContractError:
@@ -502,16 +487,15 @@ def _locked_attestation(raw: str) -> bool:
     return payload.get("schema_version") == SCHEMA_VERSION and attests_completion(payload)
 
 
-def same_decision(lock: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
-    """Whether a corrected reply kept the locked verdict and findings."""
+def correction_refusal(lock: Mapping[str, Any], payload: Mapping[str, Any]) -> str | None:
+    """Check that a corrected receipt preserves the verdict, findings and completion claim."""
+    from lu_machinery.fleet_comms.review_publication import _STATED_VERDICT_TOKENS
+
     if lock.get("ambiguous"):
-        return False
+        return "review_ambiguous_verdict"
     stated = False
     prior = lock.get("payload")
-    # The completion attestation is the reviewer's, never the correction's: a reply that did not attest
-    # (``_locked_attestation``) cannot gain it, and one that attested keeps it.
-    if attests_completion(payload) != (lock.get("attested") is True):
-        return False
+    later_verdict = _effective_verdict(payload)
     if isinstance(prior, Mapping):
         prior_overall = prior.get("overall")
         later = payload.get("overall")
@@ -519,22 +503,19 @@ def same_decision(lock: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
         if isinstance(prior_overall, Mapping) and "correctness" in prior_overall:
             stated = True
             if prior_overall.get("correctness") != later_correctness:
-                return False
+                return "review_ambiguous_verdict"
         if "findings" in prior and prior.get("findings") != payload.get("findings"):
-            return False
+            return "review_ambiguous_verdict"
     verdicts = list(lock.get("verdicts") or [])
     if len(verdicts) == 1:
         stated = True
-        expected = _CORRECTNESS_FOR_VERDICT.get(str(verdicts[0]).upper())
-        overall = payload.get("overall")
-        got = overall.get("correctness") if isinstance(overall, Mapping) else None
-        if expected is None or got != expected:
-            return False
+        expected = _STATED_VERDICT_TOKENS.get(str(verdicts[0]).upper())
+        if expected is None or later_verdict != expected:
+            return "review_ambiguous_verdict"
     if isinstance(prior, Mapping):
         prior_verdict = _effective_verdict(prior)
-        later_verdict = _effective_verdict(payload)
         if prior_verdict is not None and later_verdict != prior_verdict:
-            return False
+            return "review_ambiguous_verdict"
         # A missing required field can hide a rejection the explanation already states.
         # Filling the field cannot turn that rejection into an approval.
         if prior_verdict is None and (rejections := _explanation_rejections(prior)):
@@ -544,8 +525,21 @@ def same_decision(lock: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
             if "BLOCKED" in rejections:
                 allowed.add("BLOCKED")
             if later_verdict not in allowed:
-                return False
-    return stated
+                return "review_ambiguous_verdict"
+    if not stated:
+        return "review_ambiguous_verdict"
+    prior_attested = lock.get("attested") is True
+    # Only a strictly parsed first reply can attest completion for an approval.
+    # A rejection can copy the boolean already present in its locked findings object.
+    if (
+        later_verdict in {"CHANGES_REQUESTED", "BLOCKED"}
+        and isinstance(prior, Mapping)
+        and prior.get("schema_version") == SCHEMA_VERSION
+    ):
+        prior_attested = prior_attested or attests_completion(prior)
+    if attests_completion(payload) != prior_attested:
+        return "review_completion_not_attested"
+    return None
 
 
 def validate_reviewer_payload(

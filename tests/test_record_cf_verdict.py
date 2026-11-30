@@ -3896,7 +3896,7 @@ def test_format_correction_never_sets_review_complete(prior):
     approval, a missing or false value, or an object beside prose, quoted, shown as code or HTML, or
     unversioned) never gains it. Only a reply the strict reader reads as one findings object keeps it.
     """
-    from lu_machinery.review.review_contract import canonical_receipt_payload, decision_lock, same_decision
+    from lu_machinery.review.review_contract import canonical_receipt_payload, correction_refusal, decision_lock
 
     attested = _completion(attested_payload(attestation=None), True)
     v1 = json.dumps(attested)
@@ -3926,9 +3926,12 @@ def test_format_correction_never_sets_review_complete(prior):
     }[prior]
     lock = decision_lock(raw)
     keeps = prior in {"true", "schema-invalid-true"}
-    assert same_decision(lock, attested) is keeps
+    assert (correction_refusal(lock, attested) is None) is keeps
     if keeps:
-        assert same_decision(lock, _completion(attested_payload(attestation=None), ...)) is False
+        assert (
+            correction_refusal(lock, _completion(attested_payload(attestation=None), ...))
+            == "review_completion_not_attested"
+        )
         assert canonical_receipt_payload(v1) == attested
 
 
