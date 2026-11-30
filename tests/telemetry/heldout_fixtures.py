@@ -9,7 +9,15 @@ Five cases in one batch state, built with the real event builders and appended t
 * ``test``: a private repository's CI run with two attempts; the second attempt's JUnit holds two tests in one file
   and only one of them fails. A second run failed with no JUnit staged.
 * ``deploy``: settlements before and after a deploy of a known live commit; the failure rate rises after it.
-* ``capacity``: one dispatch refused with a recorded admission constraint, one whose refusal reason is unreadable.
+* ``capacity``: one dispatch refused with a recorded admission constraint, one whose refusal reason is unreadable;
+  both name the task id their caller requested.
+* ``delegation``: an orchestrator turn that settled while handing two live (public) children on, with its typed
+  ``settle_cause`` (#1780).
+* ``binding`` (#1780): an author whose PR comes from its verified merged delivery, and a failed merge-group run
+  bound to that PR's queued head with the ticket of the head's owner.
+
+Every CI event carries its PR-head binding (#1780): runs naming their PR are ``exact``, a head with no run is
+``unbound`` with its reason. The ``fix`` CI owner names a ticket, so its CI event carries it.
 
 ``python tests/telemetry/heldout_fixtures.py <dir>`` writes them under ``<dir>/batch_state`` relative to now and
 prints the inputs a query needs (never the answers), for an independent agent's run.
@@ -32,9 +40,11 @@ REPOS = {
 }
 LIVE_REVISION = "d" * 40
 SHA = {name: f"{index:x}" * 40 for index, name in enumerate(
-    ("fix", "review_a", "review_b", "test", "tested", "test_other", "group"), start=1)}
+    ("fix", "review_a", "review_b", "test", "tested", "test_other", "group", "author"), start=1)}
 TRACE_FIX = {"trace_id": "a1" * 16, "span_id": "b1" * 8}
 TRACE_REVIEW = {"trace_id": "a2" * 16, "span_id": "b2" * 8}
+TRACE_AUTHOR = {"trace_id": "a3" * 16, "span_id": "b3" * 8}
+TICKET = "example-org/pub#1780"
 JUNIT_TWO_TESTS = """<?xml version="1.0" encoding="utf-8"?>
 <testsuites><testsuite name="pytest" tests="2">
 <testcase classname="tests.test_widget" name="test_widget_renders" file="tests/test_widget.py"/>
@@ -61,8 +71,8 @@ def _append(batch_state: Path, event: dict[str, Any], at: datetime) -> None:
         raise RuntimeError(f"fixture event not written: {result}")
 
 
-def _settle(batch_state: Path, at: datetime, **record: Any) -> None:
-    _append(batch_state, emit.settlement_event(record, now=at, repos=REPOS), at)
+def _settle(batch_state: Path, at: datetime, public_children: frozenset[str] = frozenset(), **record: Any) -> None:
+    _append(batch_state, emit.settlement_event(record, now=at, repos=REPOS, public_children=public_children), at)
 
 
 def _run(run_id: int, attempt: int, head: str, conclusion: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -81,7 +91,8 @@ def _ci(batch_state: Path, at: datetime, *, repo: str, pr: int, head: str, run_i
     visibility = REPOS[repo].authorized_visibility
     event = emit.ci_result_event(repo=repo, visibility=visibility, pr=pr, pr_head_sha=head, runs=runs,
                                  tested_sha=SHA["tested"] if run_id else None, jobs=jobs,
-                                 jobs_attempt=attempt if run_id else None, owners=list(owners), now=at, repos=REPOS)
+                                 jobs_attempt=attempt if run_id else None, owners=list(owners), now=at, repos=REPOS,
+                                 run_names_pr=True if run_id else None)
     _append(batch_state, event, at)
 
 
@@ -100,7 +111,7 @@ def build(root: Path, now: datetime) -> dict[str, Any]:
     _append(batch_state, emit.review_round_event(review_task, pr=101, reviewed_sha=SHA["fix"], review_round=1,
                                                  verdict="APPROVED", now=early + timedelta(minutes=20), repos=REPOS),
             early + timedelta(minutes=20))
-    owner = {"pr": 101, "head_sha": SHA["fix"], "repo": "pub", **TRACE_FIX}
+    owner = {"pr": 101, "head_sha": SHA["fix"], "repo": "pub", "ticket": TICKET, **TRACE_FIX}
     _ci(batch_state, early + timedelta(minutes=30), repo="pub", pr=101, head=SHA["fix"], run_id=5101,
         conclusion="failure", owners=(owner,))
 
@@ -135,9 +146,28 @@ def build(root: Path, now: datetime) -> dict[str, Any]:
 
     # capacity: a recorded admission constraint and a refusal whose reason cannot be read.
     _settle(batch_state, early + timedelta(minutes=58), task_id="heldout-capacity-1", run_nonce="c1",
-            status="failed", never_started_reason="admission_capacity", repo="priv")
+            status="failed", never_started_reason="admission_capacity", repo="priv",
+            requested_task_id="heldout-capacity-asked-1")
     _settle(batch_state, early + timedelta(minutes=59), task_id="heldout-capacity-2", run_nonce="c2",
-            status="failed", never_started_reason="pool-exhausted-legacy-text", repo="priv")
+            status="failed", never_started_reason="pool-exhausted-legacy-text", repo="priv",
+            requested_task_id="heldout-capacity-asked-2")
+
+    # delegation: an orchestrator turn settles while two public children it dispatched still run.
+    children = ["heldout-turn-1-a", "heldout-turn-1-b"]
+    _settle(batch_state, early + timedelta(minutes=60), public_children=frozenset(children), task_id="heldout-turn-1",
+            run_nonce="t1", status="no_deliverable", repo="pub", orchestrator={"stream": "heldout"},
+            orphaned_child_tasks=children, no_deliverable_reason="orchestrator_orphaned_children: live children")
+
+    # binding: an author's PR from its merged delivery, and a failed merge-group run of that PR's queued head.
+    author = {"task_id": "heldout-author-1", "repo": "pub", "ticket": TICKET, **TRACE_AUTHOR}
+    _settle(batch_state, early + timedelta(minutes=61), **author, run_nonce="a1", status="done",
+            delivery_pr="example-org/pub#105", delivery_prs=["example-org/pub#105"])
+    group_run, group_jobs = _run(7105, 1, SHA["group"], "failure")
+    at = early + timedelta(minutes=62)
+    _append(batch_state, emit.merge_group_event(
+        repo="pub", visibility="public", run=group_run, jobs=group_jobs, jobs_attempt=1, receipt=None,
+        owners=[{**author, "pr": 105, "head_sha": SHA["author"]}], now=at, repos=REPOS, pr=105,
+        head_sha=SHA["author"]), at)
 
     return {
         "batch_state": str(batch_state),
@@ -147,6 +177,8 @@ def build(root: Path, now: datetime) -> dict[str, Any]:
         "deploy": {"deployed_at": deployed_at.isoformat(timespec="seconds"), "live_revision": LIVE_REVISION,
                    "expected_sha": LIVE_REVISION},
         "capacity": {"task_ids": ["heldout-capacity-1", "heldout-capacity-2"]},
+        "delegation": {"task_id": "heldout-turn-1"},
+        "binding": {"task_id": "heldout-author-1", "repo": "pub", "pr": 105, "merge_group_run_id": 7105},
     }
 
 
