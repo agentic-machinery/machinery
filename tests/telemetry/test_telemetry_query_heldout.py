@@ -81,9 +81,10 @@ def test_capacity_separates_a_recorded_constraint_from_unknown(built: dict) -> N
     assert query.capacity(_read(built), task_id=second)["result"]["latest"] == "unknown"
 
 
-def test_delegated_no_deliverable_is_excluded_from_errors(built: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_delegated_no_deliverable_is_excluded_from_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: a turn that leaves live children is counted as a failed delivery."""
-    batch_state = Path(built["batch_state"])
+    batch_state = tmp_path
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
     at = NOW - timedelta(minutes=10)
     base = emit_mod.settlement_event(
         {"task_id": "driver-turn", "run_nonce": "current", "status": "no_deliverable", "repo": "pub"},
@@ -104,13 +105,14 @@ def test_delegated_no_deliverable_is_excluded_from_errors(built: dict, monkeypat
             yield from delegated
 
     monkeypatch.setattr(query.reader, "events", read_events)
-    result = query.errors(_read(built), hours=1)["result"]
+    read = query.open_read(batch_state, query.TRUSTED_CALLER, repos=fixtures.REPOS)
+    result = query.errors(read, hours=1)["result"]
     assert result["delegated"] == 2
     assert result["unknown_by_reason"]["settlement_cause_not_recorded"] == 1
     assert not any(event.get("task_id") in {"driver-turn", "legacy-unknown"} for event in result["failures"])
     assert any(event.get("task_id") == "genuine-failure" and event["failure_code"] == "failed"
                for event in result["failures"])
-    assert query.trace(_read(built), "driver-turn")["result"]["stages"]["run"] == "delegated"
+    assert query.trace(read, "driver-turn")["result"]["stages"]["run"] == "delegated"
 
 
 def test_review_verdicts_have_their_own_outcomes(built: dict) -> None:

@@ -541,6 +541,7 @@ function renderEntryDetails(entry) {
   if (entry.run_id !== undefined && entry.run_id !== null) {
     parts.push(`run=${entry.run_id}${entry.run_attempt ? `#${entry.run_attempt}` : ""}`);
   }
+  if (entry.requested_task_id) parts.push(`requested task=${entry.requested_task_id}`);
   if (entry.run_nonce) parts.push(`nonce=${entry.run_nonce}`);
   if (entry.task_id && state.taskId && entry.task_id !== state.taskId) {
     parts.push(`task=${entry.task_id}`);
@@ -778,7 +779,7 @@ function renderTasks(doc, err, filter = {}) {
     if (mode === "refused" && !item.never_started_reason && item.stages?.admission !== "failed") return false;
     if (mode === "reviewed" && !(item.review_rounds > 0)) return false;
     if (search) {
-      const hay = [item.task_id, item.repo, item.agent, item.model, item.status, item.never_started_reason, item.failed_stage, item.pr != null ? `#${item.pr}` : ""]
+      const hay = [item.task_id, item.requested_task_id, item.repo, item.agent, item.model, item.status, item.never_started_reason, item.failed_stage, item.pr != null ? `#${item.pr}` : ""]
         .filter(Boolean).join(" ").toLowerCase();
       if (!hay.includes(search)) return false;
     }

@@ -45,8 +45,8 @@ How to read the answers:
   PR and span links. Use the qualified issue ticket for all its recorded PRs, or use a fleet repository
   key and PR number for one PR. A shared trace ID or a similar task name is insufficient evidence.
   `stages` holds the latest outcome per stage. `failed_stage` is the first stage whose latest outcome is
-  `failed`. Earlier outcomes remain in the timeline. `unknown_reasons` explains missing joins or stages,
-  and CI entries explain missing or legacy bindings. A legacy record with no ticket or PR can still have a
+  `failed`. Earlier outcomes remain in the timeline. `unknown_reasons` explains missing joins or stages.
+  A PR association (`binding`) can be known while the Actions attempt (`ci_binding`) is unknown. A legacy record with no ticket or PR can still have a
   task timeline. If the PR number is known, query that PR directly for its recorded history.
   Each timeline page is ordered oldest to newest. The first page shows the newest events. Use
   `next_offset` as the route's `offset` or the CLI's `--offset` to see older ones.

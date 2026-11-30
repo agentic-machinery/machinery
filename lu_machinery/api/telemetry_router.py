@@ -649,7 +649,7 @@ def _tasks_summary(
     limit: int | None = None,
     settings: telemetry_query.QuerySettings = telemetry_query.DEFAULT_SETTINGS,
 ) -> dict[str, Any]:
-    """Caller-scoped list of tasks active in a window, using O(1)-mergeable bucket summaries matching ``trace``."""
+    """Caller-scoped list of tasks active in a window, using O(1)-mergeable bucket summaries."""
     page_size = settings.max_items if limit is None else limit
     telemetry_query._validate_offset(offset)
     if type(page_size) is not int or not 1 <= page_size <= settings.max_items:
@@ -687,7 +687,7 @@ def _tasks_summary(
         private_mask.append(is_priv)
         ts_floats.append(ts.timestamp())
 
-        tid = telemetry_query._task_alias(event)
+        tid = event.get("task_id")
         if isinstance(tid, str):
             own_indices[tid].append(idx)
         ptid = event.get("parent_task_id")
@@ -840,9 +840,9 @@ def _tasks_summary(
 
         own_events = [all_events[idx] for idx in own]
         own_settlements = [
-            ev for ev in own_events if ev["event_type"] == telemetry_emit.SETTLEMENT_EVENT and telemetry_query._task_alias(ev) == tid
+            ev for ev in own_events if ev["event_type"] == telemetry_emit.SETTLEMENT_EVENT and ev.get("task_id") == tid
         ]
-        own_owned = [ev for ev in own_events if telemetry_query._task_alias(ev) == tid]
+        own_owned = [ev for ev in own_events if ev.get("task_id") == tid]
         latest_settlement = own_settlements[-1] if own_settlements else None
         repo = next((ev["repo"] for ev in reversed(own_events) if ev.get("repo")), None)
         newest_pr = next((keys for ev in reversed(own_events) if (keys := telemetry_query._pr_keys(ev))), set())
@@ -859,6 +859,7 @@ def _tasks_summary(
             tid,
             {
                 "task_id": tid,
+                "requested_task_id": latest_settlement.get("requested_task_id") if latest_settlement else None,
                 "first_ts": all_events[acc.first_idx]["ts"],
                 "last_ts": all_events[acc.last_idx]["ts"],
                 "visibility": "private" if acc.any_private else "public",

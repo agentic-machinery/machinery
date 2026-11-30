@@ -196,7 +196,7 @@ def _dedupe(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
         key = _key(event)
         kept = latest.get(key)
         if (kept is not None and event["event_type"] in {emit.CI_EVENT, emit.MERGE_GROUP_EVENT}
-                and _binding(kept) == "exact" and _binding(event) != "exact"):
+                and _exact_attempt(kept) and not _exact_attempt(event)):
             continue
         latest[key] = event
     return list(latest.values())
@@ -217,6 +217,13 @@ def _reason_unknown(event: Mapping[str, Any]) -> bool:
 def _binding(event: Mapping[str, Any]) -> str | None:
     binding = event.get("binding", event.get("ci_binding"))
     return binding if isinstance(binding, str) else None
+
+
+def _exact_attempt(event: Mapping[str, Any]) -> bool:
+    # A PR association and evidence for the Actions attempt are independent.
+    if "ci_binding" in event:
+        return event["ci_binding"] == "exact"
+    return _binding(event) in {"exact", "by_head_sha"}
 
 
 _REVIEW_OUTCOMES = {"APPROVED": "approved", "CHANGES_REQUESTED": "changes_requested"}
@@ -240,7 +247,7 @@ def _outcome(event: Mapping[str, Any]) -> str:
     conclusion = event.get("conclusion")
     if conclusion == "pending":
         return "pending"
-    if _binding(event) not in {"exact", "by_head_sha"}:
+    if not _exact_attempt(event):
         return "unknown"
     if conclusion == "success":
         return "ok"
@@ -261,8 +268,7 @@ def _pr_keys(event: Mapping[str, Any]) -> set[tuple[str, int]]:
     refs = value if isinstance(value, list) else [value]
     keys = {(ref["repo"], ref["number"]) for ref in refs if isinstance(ref, dict)}
     if isinstance(repo, str):
-        if type(value) is int:
-            keys.add((repo, value))
+        keys.update((repo, ref) for ref in refs if type(ref) is int)
         keys.update((repo, number) for number in event.get("delivery_prs") or ())
         keys.update((repo, receipt["pr"]) for receipt in event.get("receipts") or ())
     return keys
@@ -273,9 +279,8 @@ def _ci_head(event: Mapping[str, Any]) -> str | None:
     return head if isinstance(head, str) else None
 
 
-def _task_alias(event: Mapping[str, Any]) -> str | None:
-    task_id = event.get("requested_task_id") or event.get("task_id")
-    return task_id if isinstance(task_id, str) else None
+def _matches_task(event: Mapping[str, Any], task_id: str) -> bool:
+    return task_id in (event.get("task_id"), event.get("requested_task_id"))
 
 
 def _ticket(event: Mapping[str, Any]) -> str | None:
@@ -294,6 +299,8 @@ def _unknown_reason(event: Mapping[str, Any]) -> str | None:
                 return f"legacy_ci_binding_{binding}"
             return "ci_binding_reason_not_recorded"
         if event.get("conclusion") != "pending" and _outcome(event) == "unknown":
+            if not _exact_attempt(event):
+                return "ci_attempt_not_bound"
             return "ci_conclusion_unavailable"
     if event["event_type"] == emit.SETTLEMENT_EVENT and _outcome(event) == "unknown":
         return "settlement_cause_not_recorded"
@@ -429,7 +436,7 @@ def _acceptance_criteria(root: Path, repository: str, number: int) -> list[dict[
 def _task_events(events: Sequence[dict[str, Any]], task_id: str) -> list[dict[str, Any]]:
     own = [
         event for event in events
-        if task_id in (event.get("task_id"), event.get("requested_task_id"))
+        if _matches_task(event, task_id)
         or (event.get("parent_task_id") == task_id and event["event_type"] != emit.SETTLEMENT_EVENT)
     ]
     if not own:
@@ -531,7 +538,7 @@ def trace(read: _Read, task_id: str, *, state_root: Path | None = None, offset: 
     own = _task_events(read.events, task_id)
     ordered = sorted(own, key=_event_time)
     ticket = next((event["ticket"] for event in reversed(ordered)
-                   if _task_alias(event) == task_id and event.get("ticket") is not None), None)
+                   if _matches_task(event, task_id) and event.get("ticket") is not None), None)
     tickets = {ticket.lower()} if ticket is not None and ticket != "none" else set()
     prs = set().union(*(_pr_keys(event) for event in own if event["event_type"] != emit.MERGE_GROUP_EVENT))
     selected = _work_events(read.events, own, tickets, prs)
@@ -739,7 +746,7 @@ def _slowest(seconds: Mapping[str, float | None]) -> str:
 
 def _task_runs(events: Sequence[Mapping[str, Any]], task_id: str) -> list[dict[str, Any]]:
     settled = [event for event in events if event["event_type"] == emit.SETTLEMENT_EVENT
-               and event["task_id"] == task_id]
+               and _matches_task(event, task_id)]
     return [run_split(events, run, len(settled)) for run in settled]
 
 
@@ -841,7 +848,7 @@ def triggers(read: _Read, repo: str, pr: int, *, settings: QuerySettings = DEFAU
     for head in heads:
         runs = [event for event in mine if event["event_type"] == emit.CI_EVENT and _ci_head(event) == head]
         runs += [event for event in groups if {"pr": pr, "head_sha": head} in (event.get("receipts") or ())]
-        exact = [event for event in runs if _binding(event) == "exact"]
+        exact = [event for event in runs if _exact_attempt(event)]
         failed = [event for event in exact if _outcome(event) == "failed"
                   and (event["event_type"] == emit.CI_EVENT or event.get("blamed_pr") == pr)]
         if failed:
@@ -933,7 +940,7 @@ def tests(read: _Read, repo: str, run_id: int, *, run_attempt: int | None = None
     selected = [event for event in runs if event.get("run_attempt") == chosen]
     if not selected:
         raise NotFound(f"{repo}:{run_id}")
-    exact_events = [event for event in selected if _binding(event) == "exact"]
+    exact_events = [event for event in selected if _exact_attempt(event)]
     exact = bool(exact_events)
     shown = exact_events[-1] if exact_events else selected[-1]  # the attempt's own exact record, else the newest
     files = _junit_files(junit, (repo, str(run_id), str(chosen)), settings) if exact else None
@@ -958,7 +965,7 @@ def tests(read: _Read, repo: str, run_id: int, *, run_attempt: int | None = None
     result = {
         "repo": repo, "run_id": run_id, "run_attempt": chosen, "recorded_attempts": attempts,
         "evidence": evidence,
-        "conclusion": shown.get("conclusion"), "ci_binding": _binding(shown),
+        "conclusion": shown.get("conclusion"), "ci_binding": shown.get("ci_binding", _binding(shown)),
         "failed_jobs": shown.get("failed_jobs"),
         "failing_tests": sorted(set(failing))[: settings.max_items],
         "unrecognized_failing_ids": None if files is None else unservable,
@@ -1046,7 +1053,7 @@ def capacity(read: _Read, *, task_id: str | None = None, since: str | None = Non
             raise QueryError("give task_id or a window (since or hours), not both")
         task_id = _task_id(task_id)
         mine = [event for event in read.events
-                if event["event_type"] == emit.SETTLEMENT_EVENT and _task_alias(event) == task_id]
+                if event["event_type"] == emit.SETTLEMENT_EVENT and _matches_task(event, task_id)]
         if not mine:
             raise NotFound(task_id)
         attempts = [{"run_nonce": event["run_nonce"], "ts": event["ts"], "status": event["status"],
