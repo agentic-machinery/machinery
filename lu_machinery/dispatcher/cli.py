@@ -259,13 +259,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     dispatch.add_argument(
         "--silence-timeout", type=int, default=DEFAULT_SILENCE_TIMEOUT_S, metavar="SECS",
-        help="Kill with status timeout after no stdout/stderr, liveness-file or process-tree work "
-             "for SECS; 0 disables, --hard-timeout still applies (default: 3600)",
+        help="Kill with status timeout after no stdout output for SECS (AGY also counts model requests); "
+             "stderr and liveness files never count; 0 disables, --hard-timeout still applies (default: 3600)",
     )
     dispatch.add_argument(
         "--initial-response-timeout", type=int, default=DEFAULT_INITIAL_RESPONSE_TIMEOUT_S, metavar="SECS",
-        help="Kill with status timeout after no first stdout/stderr, liveness-file or process-tree work "
-             "within SECS; 0 disables (default: 600)",
+        help="Kill with status timeout if no first stdout output (AGY also counts model requests) "
+             "arrives within SECS; stderr never counts; 0 disables (default: 600)",
     )
     for flag in ("owned-path", "research-owned-path"):
         dispatch.add_argument(f"--{flag}", action="append", default=[], help="Path label (repeatable; default: empty)")
@@ -322,7 +322,8 @@ def build_parser() -> argparse.ArgumentParser:
                              help="Bounded wait seconds before returning 124; 0 is unlimited (default: 0; turns use e.g. 300 in a loop)")
             sub.add_argument("--poll-interval", type=float, default=1, help="Read interval in seconds (default: 1)")
             sub.add_argument("--keepalive-interval", type=float, default=60,
-                             help="Emit a stderr keepalive line every SECS while waiting to avoid stdout silence timeout; 0 disables (default: 60)")
+                             help="Emit a stderr keepalive line every SECS while waiting; stderr never resets a "
+                                  "child's stdout silence timeout, so keepalives do not keep a silent run alive; 0 disables (default: 60)")
             sub.add_argument("--reply", action="store_true",
                              help="Add the sealed reply of a done review this task dispatched, as result, or a typed "
                                   "result_unavailable (needs --run-nonce; default: the record only)")
