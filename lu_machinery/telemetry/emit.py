@@ -1183,13 +1183,16 @@ def queue_stays(timeline: object) -> tuple[str, list[dict[str, Any]] | None]:
     Each stay runs from an ``added_to_merge_queue`` edge to the first later ``removed_from_merge_queue`` or
     ``merged`` edge; a repeated entry while a stay is open and an exit with no open stay are duplicate edges and add
     nothing; edges in the same second keep the timeline's own order. A stay with no exit keeps ``left_at`` null (still queued, or the exit was not recorded). An unreadable
-    timeline or a queue edge without a valid time is ``missing`` (no stays: unknown, never zero queue time).
+    timeline, an item that is not an event, or a queue edge without a valid time is ``missing`` (no stays: unknown,
+    never zero queue time).
     """
     if not isinstance(timeline, list):
         return "missing", None
     edges = []
     for index, item in enumerate(timeline):
         kind = item.get("event") if isinstance(item, Mapping) else None
+        if not isinstance(kind, str):
+            return "missing", None  # an item that is not a timeline event could hide a queue edge: unknown
         if kind != _QUEUE_ENTER and kind not in _QUEUE_EXITS:
             continue
         when = github_ts(item.get("created_at"))

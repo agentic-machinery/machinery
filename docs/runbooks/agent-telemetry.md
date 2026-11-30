@@ -64,7 +64,11 @@ How to read the answers:
   `slowest_stage` is the largest clipped total. Missing, open-ended or conflicting evidence makes that stage, every
   later stage in the order and the remainder `null` (`unknown_reasons` says why), and `split_state` is then
   `incomplete`. Examples: no `pr.landed` record, a reviewed head without a recorded CI attempt, or a review child of
-  a task that ran twice which does not name the run that dispatched it. `split_state` is `legacy` for a run settled
+  a task that ran twice which does not name the run that dispatched it, or a review verdict on the PR whose review
+  run is not visible and that was not published before the run began. CI history is recorded only when every
+  candidate run is classified: a malformed run or listing, or a run inside the PR's branch, repository and
+  lifetime that names another PR, makes CI unknown; only a run outside those bounds is skipped as foreign.
+  `split_state` is `legacy` for a run settled
   before delivery was recorded and `no_delivery` for a run without a merged PR. Delivery is the merged PRs the
   dispatcher verified at settlement (`delivery_prs`). `pr.landed` is written once per merged PR by
   `merge_closeout --apply`, from the PR's own timeline and the PR CI workflow's run attempts on its branch, so heads

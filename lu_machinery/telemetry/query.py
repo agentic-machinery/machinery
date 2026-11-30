@@ -451,12 +451,16 @@ def _run_spans(events: Sequence[Mapping[str, Any]], run: Mapping[str, Any], runs
     for key, verdict in verdicts.items():
         if key in reviewers or verdict["task_id"] == task_id:
             continue
-        # A verdict whose review run is unseen (its settlement event was never written or is not visible): unknown
-        # when it names this run, whenever it was published, or names no run and was published during this one.
-        named = verdict.get("parent_task_id") == task_id and verdict.get("parent_run_nonce") is not None
-        during = execution is not None and execution[0] <= _event_time(verdict) <= execution[1]
-        if (verdict["parent_run_nonce"] == run["run_nonce"]) if named else during:
-            unknown.setdefault("review", "review_settlement_missing")
+        # A verdict whose review run is unseen (its settlement event was never written or is not visible) keeps
+        # review time unknown unless the evidence rules this run out: it names another run of this task, or it was
+        # published (after the review ended) before this run began. Publication after the run says nothing about
+        # when the review ran.
+        if verdict.get("parent_task_id") == task_id and verdict.get("parent_run_nonce") is not None:
+            if verdict["parent_run_nonce"] != run["run_nonce"]:
+                continue
+        elif execution is not None and _event_time(verdict) < execution[0]:
+            continue
+        unknown.setdefault("review", "review_settlement_missing")
     heads: dict[int, set[str]] = {pr: set() for pr in prs}
     for verdict in verdicts.values():
         heads[verdict["pr"]].add(verdict["reviewed_sha"])
@@ -469,6 +473,8 @@ def _run_spans(events: Sequence[Mapping[str, Any]], run: Mapping[str, Any], runs
         heads[pr].add(landing["head_sha"])
         if landing["timeline_state"] != "recorded":
             unknown.setdefault("queue", f"timeline_{landing['timeline_state']}")
+        elif landing.get("queue_stays") is None:
+            unknown.setdefault("queue", "queue_stays_missing")  # recorded state without its list: never zero
         for stay in landing.get("queue_stays") or ():
             # The timeline names no head per stay; an open stay (no exit seen) has a null end.
             spans.append(_span("queue", pr, None, None, _time(stay["entered_at"]), _time(stay["left_at"]),

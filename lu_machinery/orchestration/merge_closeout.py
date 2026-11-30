@@ -758,8 +758,10 @@ def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: d
     Membership is positive: the PR's head branch carried no other PR while this one was open
     (``_branch_is_this_prs``), and a run counts only when it ran on that branch from the PR's head repository and
     was created while the PR was open (``created_at`` to ``merged_at``). The workflow is the one whose pull-request
-    CI Gate run is for the final head on that branch. A missing branch, head repository or time, a malformed run,
-    membership or attempt payload, or a run naming another PR is None (unknown), never an empty or partial set. An
+    CI Gate run is for the final head on that branch. Every candidate, the CI Gate runs included, goes through one
+    three-way classifier (``ours``): the time, branch and repository bounds first, then the PR-number check. A
+    missing branch, head repository or time, a malformed or partial listing, run, membership or attempt payload, or
+    a run inside those bounds naming another PR is None (unknown), never an empty or partial set. An
     attempt that started after the merge is not part of the PR's CI wait. Reads stop once more attempts exist than
     one event may carry (the event then says ``oversize``).
     """
@@ -777,28 +779,39 @@ def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: d
         return None
 
     def ours(run: Any) -> bool | None:
-        """True for this PR's run, False for a run proven not to be, None when a field is malformed."""
+        """One three-way classifier for every candidate run: a malformed run is None (unknown); a run outside this
+        PR's event, branch, head repository or lifetime is False (foreign); a run inside those bounds is True
+        unless it names another PR, which contradicts ``_branch_is_this_prs`` and is None (unknown)."""
         if not isinstance(run, dict):
             return None
         created, repo, prs = emit.github_ts(run.get("created_at")), run.get("head_repository"), run.get("pull_requests")
-        if created is None or not isinstance(repo, dict) or not isinstance(prs, list) \
-                or any(not isinstance(item, dict) or type(item.get("number")) is not int for item in prs):
+        name = repo.get("full_name") if isinstance(repo, dict) else None
+        if (created is None or not isinstance(name, str) or not isinstance(run.get("event"), str)
+                or not isinstance(run.get("head_branch"), str) or not isinstance(prs, list)
+                or any(not isinstance(item, dict) or type(item.get("number")) is not int for item in prs)):
             return None
-        if any(item["number"] != number for item in prs):
-            return None  # names another PR on a branch only this PR used: contradictory evidence
-        return (run.get("event") == "pull_request" and run.get("head_branch") == head_ref
-                and str(repo.get("full_name")).casefold() == head_repo_name.casefold() and since <= created <= until)
+        if (run["event"] != "pull_request" or run["head_branch"] != head_ref
+                or name.casefold() != head_repo_name.casefold() or not since <= created <= until):
+            return False
+        return None if any(item["number"] != number for item in prs) else True
 
     checks = _gh_json(repo_root, f"repos/{slug}/commits/{head_sha}/check-runs?check_name={_CI_GATE.replace(' ', '%20')}"
                                  "&filter=all&per_page=100")
     rows = checks.get("check_runs") if isinstance(checks, dict) else None
-    run_ids = sorted({run_id for row in rows or () if isinstance(row, dict)
-                      and (run_id := actions_run_id(row, slug)) is not None})
+    if not isinstance(rows, list) or checks.get("total_count") != len(rows):
+        return None  # an unreadable or partial CI Gate listing
+    located = [actions_run_id(row, slug) if isinstance(row, dict) else None for row in rows]
+    if None in located:
+        return None  # a CI Gate check no Actions run can be located for: unknown, never skipped
     workflows = set()
-    for run_id in run_ids:
+    for run_id in sorted({run_id for run_id in located if run_id is not None}):
         gate_run = _gh_json(repo_root, f"repos/{slug}/actions/runs/{run_id}")
-        if ours(gate_run) and gate_run.get("head_sha") == head_sha and type(gate_run.get("workflow_id")) is int:
-            workflows.add(gate_run["workflow_id"])
+        verdict = ours(gate_run)
+        if verdict is False:
+            continue
+        if verdict is None or gate_run.get("head_sha") != head_sha or type(gate_run.get("workflow_id")) is not int:
+            return None  # a candidate that is malformed or contradicts its check run's head: unknown
+        workflows.add(gate_run["workflow_id"])
     if len(workflows) != 1:
         return None  # no CI Gate run of this PR for the final head, or several workflows claim it
     (workflow,) = workflows
