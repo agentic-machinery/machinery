@@ -718,40 +718,60 @@ def _pages(pages: Any, member: str | None = None) -> list[Any] | None:
     return items
 
 
-def _ci_attempts(repo_root: Path, slug: str, head_sha: str, head_ref: str, created_at: str) -> list[Any] | None:
-    """Every attempt of the PR CI workflow (the one whose run carries the final head's CI Gate check) on the PR
-    branch since the PR was created; None when it cannot be read. Reads stop once more attempts exist than one
-    event may carry (the event then says ``oversize``)."""
+def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: dict[str, Any]) -> list[Any] | None:
+    """Every attempt of the PR CI workflow on this PR, or None when that set cannot be established.
+
+    The workflow is the one whose pull-request run carries the final head's CI Gate check (that run must be for
+    that head). Its runs on the PR's head branch count only when they come from the PR's head repository, were
+    created while the PR was open (``created_at`` to ``merged_at``) and name no other PR. A missing branch, head
+    repository or time, or any malformed run row, is None (unknown), never an empty set. Reads stop once more
+    attempts exist than one event may carry (the event then says ``oversize``).
+    """
     from lu_machinery.github_check_rollup import actions_run_id  # lazy-ok: telemetry only
     from lu_machinery.telemetry import emit  # lazy-ok: telemetry stays off the closeout import path
 
+    head = pull.get("head")
+    head_ref = head.get("ref") if isinstance(head, dict) else None
+    head_repo = head.get("repo") if isinstance(head, dict) else None
+    head_repo_name = head_repo.get("full_name") if isinstance(head_repo, dict) else None
+    since, until = emit.github_ts(pull.get("created_at")), emit.github_ts(pull.get("merged_at"))
+    if not (isinstance(head_ref, str) and head_ref and isinstance(head_repo_name, str) and since and until):
+        return None
     checks = _gh_json(repo_root, f"repos/{slug}/commits/{head_sha}/check-runs?check_name={_CI_GATE.replace(' ', '%20')}"
                                  "&filter=all&per_page=100")
     rows = checks.get("check_runs") if isinstance(checks, dict) else None
-    run_ids = sorted(run_id for row in rows or () if isinstance(row, dict)
-                     and (run_id := actions_run_id(row, slug)) is not None)
-    if not run_ids:
-        return None
-    gate_run = _gh_json(repo_root, f"repos/{slug}/actions/runs/{run_ids[0]}")
-    workflow = gate_run.get("workflow_id") if isinstance(gate_run, dict) else None
-    if type(workflow) is not int:
-        return None
+    run_ids = sorted({run_id for row in rows or () if isinstance(row, dict)
+                      and (run_id := actions_run_id(row, slug)) is not None})
+    workflows = set()
+    for run_id in run_ids:
+        gate_run = _gh_json(repo_root, f"repos/{slug}/actions/runs/{run_id}")
+        if (isinstance(gate_run, dict) and gate_run.get("head_sha") == head_sha
+                and gate_run.get("event") == "pull_request" and type(gate_run.get("workflow_id")) is int):
+            workflows.add(gate_run["workflow_id"])
+    if len(workflows) != 1:
+        return None  # no pull-request CI Gate run for the final head, or several workflows claim it
+    (workflow,) = workflows
     runs = _pages(_gh_json(repo_root, f"repos/{slug}/actions/workflows/{workflow}/runs?event=pull_request"
                                       f"&branch={quote(head_ref, safe='')}&per_page=100", paginate=True),
                   "workflow_runs")
     if runs is None:
         return None
-    since = emit.github_ts(created_at)
     attempts: list[Any] = []
     for run in runs:
-        if not isinstance(run, dict) or since is None or (emit.github_ts(run.get("created_at")) or "") < since:
-            continue  # an earlier PR from a reused branch name
+        created = emit.github_ts(run.get("created_at")) if isinstance(run, dict) else None
+        repo = run.get("head_repository") if isinstance(run, dict) else None
+        prs = run.get("pull_requests") if isinstance(run, dict) else None
+        if created is None or not isinstance(repo, dict) or not isinstance(prs, list):
+            return None
+        if (str(repo.get("full_name")).casefold() != head_repo_name.casefold() or not since <= created <= until
+                or any(not isinstance(item, dict) or item.get("number") != number for item in prs)):
+            continue  # another PR's run: a reused branch name, a fork with the same branch, or a later PR
         attempts.append(run)
         latest = run.get("run_attempt")
-        for number in range(1, latest if type(latest) is int else 1):
+        for attempt in range(1, latest if type(latest) is int else 1):
             if len(attempts) > emit.MAX_GROUP_LINKS:
                 return attempts  # oversize already: no further reads
-            attempts.append(_gh_json(repo_root, f"repos/{slug}/actions/runs/{run.get('id')}/attempts/{number}"))
+            attempts.append(_gh_json(repo_root, f"repos/{slug}/actions/runs/{run.get('id')}/attempts/{attempt}"))
     return attempts
 
 
@@ -779,8 +799,7 @@ def emit_landing(repo_root: Path, pr: PullRequestInfo, *, batch_state: Path | No
             timeline = _pages(_gh_json(repo_root, f"repos/{slug}/issues/{pr.number}/timeline?per_page=100",
                                        paginate=True))
         with contextlib.suppress(MergeCloseoutError, ValueError, TypeError, AttributeError):
-            attempts = _ci_attempts(repo_root, slug, pr.head_sha, str(pull["head"].get("ref") or ""),
-                                    str(pull.get("created_at")))
+            attempts = _ci_attempts(repo_root, slug, pr.number, pr.head_sha, pull)
         event = emit.pr_landed_event(repo=key, visibility=visibility, pr=pr.number, head_sha=pr.head_sha,
                                      merged_at=str(pull["merged_at"]), timeline=timeline, attempts=attempts)
         result = emit.emit_v2(event, state, unique_key=emit.LANDING_KEY)

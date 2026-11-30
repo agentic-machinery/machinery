@@ -486,7 +486,14 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
         "status": record.get("status"),
     }
     invalid: list[str] = []
+    # Scope rule: a public event never carries cross-task linkage it cannot prove public, nor whether such linkage
+    # was malformed (``invalid_fields``), so these members are null and never validated in the public scope.
+    redacted = ({"parent_task_id", "parent_run_nonce", *(("trace_id",) if inherited_linkage(record) else ())}
+                if event["visibility"] == PUBLIC else set())
     for name in _OPTIONAL_FIELDS[:-1]:
+        if name in redacted:
+            event[name] = None
+            continue
         value = record.get(name)
         if name == "pr" and isinstance(value, str) and value.isascii() and value.isdigit():
             value = int(value)
@@ -498,10 +505,6 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
         event[name] = value
     if invalid:
         event["invalid_fields"] = invalid
-    if event["visibility"] == PUBLIC:
-        event["parent_task_id"] = event["parent_run_nonce"] = None  # scope rule: no unproven cross-task linkage
-        if inherited_linkage(record):
-            event["trace_id"] = None  # an inherited trace may be a private parent's: never in the public scope
     return event
 
 
@@ -1179,23 +1182,23 @@ def queue_stays(timeline: object) -> tuple[str, list[dict[str, Any]] | None]:
 
     Each stay runs from an ``added_to_merge_queue`` edge to the first later ``removed_from_merge_queue`` or
     ``merged`` edge; a repeated entry while a stay is open and an exit with no open stay are duplicate edges and add
-    nothing. A stay with no exit keeps ``left_at`` null (still queued, or the exit was not recorded). An unreadable
+    nothing; edges in the same second keep the timeline's own order. A stay with no exit keeps ``left_at`` null (still queued, or the exit was not recorded). An unreadable
     timeline or a queue edge without a valid time is ``missing`` (no stays: unknown, never zero queue time).
     """
     if not isinstance(timeline, list):
         return "missing", None
     edges = []
-    for item in timeline:
+    for index, item in enumerate(timeline):
         kind = item.get("event") if isinstance(item, Mapping) else None
         if kind != _QUEUE_ENTER and kind not in _QUEUE_EXITS:
             continue
         when = github_ts(item.get("created_at"))
         if when is None:
             return "missing", None
-        edges.append((datetime.fromisoformat(when), kind != _QUEUE_ENTER, when, kind))
+        edges.append((datetime.fromisoformat(when), index, when, kind))
     stays: list[dict[str, Any]] = []
     open_at: str | None = None
-    for _moment, _exit_first, when, kind in sorted(edges):
+    for _moment, _index, when, kind in sorted(edges):  # equal times keep GitHub's timeline order
         if kind == _QUEUE_ENTER:
             open_at = open_at or when
         elif open_at is not None:
