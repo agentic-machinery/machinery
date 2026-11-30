@@ -66,8 +66,9 @@ How to read the answers:
   `incomplete`. Examples: no `pr.landed` record, a reviewed head without a recorded CI attempt, or a review child of
   a task that ran twice which does not name the run that dispatched it, or a review verdict on the PR whose review
   run is not visible and that was not published before the run began. CI history is recorded only when every
-  candidate run is classified: a malformed run or listing, or a run inside the PR's branch, repository and
-  lifetime that names another PR, makes CI unknown; only a run outside those bounds is skipped as foreign.
+  candidate run is classified: a malformed run, a listing that is partial, duplicated or contradicts its own
+  filters, a CI Gate check that does not name the run fetched for it, or a run inside the PR's branch, repository
+  and lifetime that names another PR, makes CI unknown; only a run outside those bounds is skipped as foreign.
   `split_state` is `legacy` for a run settled
   before delivery was recorded and `no_delivery` for a run without a merged PR. Delivery is the merged PRs the
   dispatcher verified at settlement (`delivery_prs`). `pr.landed` is written once per merged PR by

@@ -1217,7 +1217,8 @@ def queue_stays(timeline: object) -> tuple[str, list[dict[str, Any]] | None]:
 def ci_attempts(attempts: object) -> tuple[str, list[dict[str, Any]] | None]:
     """``(state, attempts)`` from the PR CI workflow's run attempts (GitHub Actions run or attempt payloads).
 
-    Each attempt is keyed by ``(run_id, run_attempt)`` (a repeated read adds nothing) and starts at its own
+    Each attempt is keyed by ``(run_id, run_attempt)`` (an identical repeated read adds nothing; a conflicting one is
+    ``missing``) and starts at its own
     ``run_started_at``, so a rerun never inherits its first attempt's times; it ends at ``updated_at`` once its
     status is ``completed``, else null. ``None`` (not read) or any malformed attempt is ``missing``.
     """
@@ -1232,9 +1233,10 @@ def ci_attempts(attempts: object) -> tuple[str, list[dict[str, Any]] | None]:
                                 "started_at": github_ts(run.get("run_started_at")),
                                 "completed_at": github_ts(run.get("updated_at")) if run.get("status") == "completed"
                                 else None}
-        if not _ci_attempt_ok(item):
-            return "missing", None
-        found[(item["run_id"], item["run_attempt"])] = item
+        key = (item["run_id"], item["run_attempt"])
+        if not _ci_attempt_ok(item) or found.get(key, item) != item:
+            return "missing", None  # malformed, or one attempt read twice with different contents: unknown
+        found[key] = item
     if len(found) > MAX_GROUP_LINKS:
         return "oversize", None
     return "recorded", [found[key] for key in sorted(found, key=lambda key: (found[key]["started_at"], key))]

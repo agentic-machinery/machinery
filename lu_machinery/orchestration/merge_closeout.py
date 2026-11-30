@@ -706,15 +706,28 @@ def _gh_json(repo_root: Path, path: str, *, paginate: bool = False) -> Any:
 
 
 def _pages(pages: Any, member: str | None = None) -> list[Any] | None:
-    """The items of a ``--slurp`` read (a list of pages), or None when any page is malformed."""
-    if not isinstance(pages, list):
+    """The items of a ``--slurp`` read (a list of pages), or None unless the read is provably complete.
+
+    Without ``member`` every page is a bare list. With ``member`` (a counted listing such as ``workflow_runs``)
+    every page is an object whose ``member`` is a list and whose ``total_count`` is the same integer, equal to the
+    number of items read: a partial, capped or malformed listing is unknown, never a shorter set."""
+    if not isinstance(pages, list) or not pages:
         return None
     items: list[Any] = []
+    counts = set()
     for page in pages:
-        rows = page.get(member) if member is not None and isinstance(page, dict) else page
+        if member is None:
+            rows = page
+        elif isinstance(page, dict) and type(page.get("total_count")) is int:
+            rows = page.get(member)
+            counts.add(page["total_count"])
+        else:
+            return None
         if not isinstance(rows, list):
             return None
         items.extend(rows)
+    if member is not None and counts != {len(items)}:
+        return None
     return items
 
 
@@ -732,8 +745,10 @@ def _branch_is_this_prs(repo_root: Path, slug: str, number: int, head_repo: str,
         return False
     seen = False
     for pull in pulls:
-        if not isinstance(pull, dict) or type(pull.get("number")) is not int:
-            return False
+        head = pull.get("head") if isinstance(pull, dict) else None
+        if (type(pull.get("number") if isinstance(pull, dict) else None) is not int or not isinstance(head, dict)
+                or head.get("label") != f"{owner}:{head_ref}"):
+            return False  # malformed, or a row the head filter should have excluded: proves nothing
         if pull["number"] == number:
             seen = True
             continue
@@ -758,10 +773,13 @@ def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: d
     Membership is positive: the PR's head branch carried no other PR while this one was open
     (``_branch_is_this_prs``), and a run counts only when it ran on that branch from the PR's head repository and
     was created while the PR was open (``created_at`` to ``merged_at``). The workflow is the one whose pull-request
-    CI Gate run is for the final head on that branch. Every candidate, the CI Gate runs included, goes through one
-    three-way classifier (``ours``): the time, branch and repository bounds first, then the PR-number check. A
-    missing branch, head repository or time, a malformed or partial listing, run, membership or attempt payload, or
-    a run inside those bounds naming another PR is None (unknown), never an empty or partial set. An
+    CI Gate run is for the final head on that branch. Every listing must be provably complete (``_pages``) and every
+    row must match the listing's own filters (head, check name, workflow, event, branch); each CI Gate check row
+    must name the run fetched for it (id, head, check suite), and the workflow listing must hold every CI Gate run
+    of this PR, each once. Every candidate then goes through one three-way classifier (``ours``): the time, branch
+    and repository bounds first, then the PR-number check. A missing or blank branch, head repository, event or
+    time, a malformed, partial or contradictory listing, run, membership or attempt payload, or a run inside those
+    bounds naming another PR is None (unknown), never an empty or partial set. An
     attempt that started after the merge is not part of the PR's CI wait. Reads stop once more attempts exist than
     one event may carry (the event then says ``oversize``).
     """
@@ -786,8 +804,9 @@ def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: d
             return None
         created, repo, prs = emit.github_ts(run.get("created_at")), run.get("head_repository"), run.get("pull_requests")
         name = repo.get("full_name") if isinstance(repo, dict) else None
-        if (created is None or not isinstance(name, str) or not isinstance(run.get("event"), str)
-                or not isinstance(run.get("head_branch"), str) or not isinstance(prs, list)
+        if (created is None or not (isinstance(name, str) and name) or not (isinstance(run.get("event"), str)
+                and run["event"]) or not (isinstance(run.get("head_branch"), str) and run["head_branch"])
+                or not isinstance(prs, list)
                 or any(not isinstance(item, dict) or type(item.get("number")) is not int for item in prs)):
             return None
         if (run["event"] != "pull_request" or run["head_branch"] != head_ref
@@ -795,23 +814,33 @@ def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: d
             return False
         return None if any(item["number"] != number for item in prs) else True
 
-    checks = _gh_json(repo_root, f"repos/{slug}/commits/{head_sha}/check-runs?check_name={_CI_GATE.replace(' ', '%20')}"
-                                 "&filter=all&per_page=100")
-    rows = checks.get("check_runs") if isinstance(checks, dict) else None
-    if not isinstance(rows, list) or checks.get("total_count") != len(rows):
-        return None  # an unreadable or partial CI Gate listing
-    located = [actions_run_id(row, slug) if isinstance(row, dict) else None for row in rows]
-    if None in located:
-        return None  # a CI Gate check no Actions run can be located for: unknown, never skipped
-    workflows = set()
-    for run_id in sorted({run_id for run_id in located if run_id is not None}):
+    rows = _pages(_gh_json(repo_root, f"repos/{slug}/commits/{head_sha}/check-runs?check_name="
+                                      f"{quote(_CI_GATE, safe='')}&filter=all&per_page=100", paginate=True),
+                  "check_runs")
+    if rows is None:
+        return None  # an unreadable, partial or malformed CI Gate listing
+    suites: dict[int, set[Any]] = {}
+    for row in rows:
+        # Every row matches the listing's own filters and locates one Actions run; anything else is unknown.
+        run_id = actions_run_id(row, slug) if isinstance(row, dict) else None
+        if run_id is None or row.get("name") != _CI_GATE or row.get("head_sha") != head_sha:
+            return None
+        suite = row.get("check_suite")
+        suites.setdefault(run_id, set()).add(suite.get("id") if isinstance(suite, dict) else None)
+    workflows, gate_ids = set(), set()
+    for run_id, suite_ids in sorted(suites.items()):
         gate_run = _gh_json(repo_root, f"repos/{slug}/actions/runs/{run_id}")
+        if (not isinstance(gate_run, dict) or gate_run.get("id") != run_id or gate_run.get("head_sha") != head_sha
+                or type(gate_run.get("check_suite_id")) is not int or suite_ids != {gate_run["check_suite_id"]}
+                or type(gate_run.get("workflow_id")) is not int):
+            return None  # the fetched run is not the one its check rows name: unknown
         verdict = ours(gate_run)
         if verdict is False:
             continue
-        if verdict is None or gate_run.get("head_sha") != head_sha or type(gate_run.get("workflow_id")) is not int:
-            return None  # a candidate that is malformed or contradicts its check run's head: unknown
+        if verdict is None:
+            return None
         workflows.add(gate_run["workflow_id"])
+        gate_ids.add(run_id)
     if len(workflows) != 1:
         return None  # no CI Gate run of this PR for the final head, or several workflows claim it
     (workflow,) = workflows
@@ -820,6 +849,11 @@ def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: d
                   "workflow_runs")
     if runs is None:
         return None
+    ids = [run.get("id") if isinstance(run, dict) else None for run in runs]
+    if (any(type(run_id) is not int for run_id in ids) or len(set(ids)) != len(ids) or not gate_ids <= set(ids)
+            or any(run.get("workflow_id") != workflow or run.get("event") != "pull_request"
+                   or run.get("head_branch") != head_ref for run in runs)):
+        return None  # duplicate or missing runs, or rows the listing's own filters should have excluded
     attempts: list[Any] = []
     for run in runs:
         verdict = ours(run)
