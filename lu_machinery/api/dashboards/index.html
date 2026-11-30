@@ -139,7 +139,11 @@ function renderCapacitySummary(subs, logins, now = Date.now()) {
   const summary = summarizeSubscriptions(subs, logins, now);
   const staleAfter = subs?.stale_after_s;
   const accounts = liveAccounts(subs);
-  if (!accounts.length) return '<p class="muted">No active subscriptions reported.</p>';
+  // One calm line only for a settled empty reading: a readable list and every sign-in answered and signed in.
+  if (!accounts.length && Array.isArray(subs?.providers) && logins?.state === "ok"
+    && Array.isArray(logins.accounts) && logins.accounts.every(row => row.logged_in === true)) {
+    return '<p class="muted">No active subscriptions reported.</p>';
+  }
   const stats = [
     `<span><b>${summary.total}</b> active pools</span>`,
     summary.redCount ? `<span class="bad"><b>${summary.redCount}</b> unspent headroom (≤ ${HEADROOM_URGENT_DAYS}d)</span>` : "",
@@ -168,7 +172,9 @@ function renderCapacitySummary(subs, logins, now = Date.now()) {
   ];
   if (logins === null || logins === undefined) notes.push("Sign-in state unknown: the sign-in reader did not answer.");
   else if (logins.state === "pending") notes.push("Sign-in state is refreshing…");
-  const body = table(["Pool", "Headroom", "Weekly left", "Resets", "Sign-in", "Reading"], poolRows, true);
+  const body = poolRows.length
+    ? table(["Pool", "Headroom", "Weekly left", "Resets", "Sign-in", "Reading"], poolRows, true)
+    : '<p class="muted">No active subscriptions reported.</p>';
   return `<div class="summary-stats">${stats.join("")}</div>`
     + body + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("");
 }
