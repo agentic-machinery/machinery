@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from lu_machinery.api.opsec_scan import scan_text
 from lu_machinery.common import json_depth
 
 if TYPE_CHECKING:
@@ -34,9 +35,17 @@ KINDS = (
     "decision",
     "standing_order",
     "handoff_note",
+    "owner_wait",
 )
 STATUSES = ("open", "in_progress", "blocked", "done", "dropped")
 LINKS = ("issue", "pr", "task", "branch", "deploy", "fleet_message", "doc")
+# Owner-wait links are written only by `owner-wait add`, which validates their grammar.
+OWNER_WAIT_LINK = "blocks"
+OWNER_WAIT_SUMMARY_MAX = 200
+OWNER_WAIT_BLOCKS_MAX = 20
+OWNER_WAIT_DONE_WHEN = "The owner has answered or acted on the ask"
+# Quotation marks would let an owner's words be pasted verbatim into the shared feed.
+_QUOTE_MARKS = frozenset('"\u201c\u201d\u201e\u201f\u00ab\u00bb\u2039\u203a\u300c\u300d\u300e\u300f\uff02')
 JOURNAL_TYPES = (
     "decision",
     "landed",
@@ -365,8 +374,12 @@ def flags_for(
 ) -> list[str]:
     flags = []
     active = item["status"] not in {"done", "dropped"}
+    # An owner wait is the owner's to answer: it never has a task or PR, and its age is
+    # shown on the Monitor feed, so neither flag would ask the driver to do anything.
+    waiting_on_owner = item["kind"] == "owner_wait"
     if (
         active
+        and not waiting_on_owner
         and item["kind"] != "goal"
         and item["status"] != "blocked"
         and (now - item["created_utc"]).total_seconds() >= 7200
@@ -375,6 +388,7 @@ def flags_for(
         flags.append("UNOWNED")
     if (
         item["status"] in {"open", "in_progress"}
+        and not waiting_on_owner
         and (now - (last_event or item["created_utc"])).total_seconds() >= 43200
     ):
         flags.append("STALE")
@@ -421,8 +435,8 @@ def render(items: list[dict], lane: str, *, all_items: bool = False) -> str:
     )
     header = (
         f"# Driver state: {text(lane)[:200]}\n\nGenerated from Postgres. Do not edit.\n"
-        "Startup view. Use render --all for the full view. Decisions and blockers waiting "
-        "on the operator cannot be identified by this data model.\n"
+        "Startup view. Use render --all for the full view. Decisions and actions waiting "
+        "on the owner are owner_wait items; owner-wait list --json lists them for every lane.\n"
     ).encode()
     newest = next((i for i in active if i["kind"] == "handoff_note"), None)
     handoff = b""
@@ -442,7 +456,9 @@ def render(items: list[dict], lane: str, *, all_items: bool = False) -> str:
         kind = item["kind"]
         if kind == "handoff_note":
             lines.append(f"- {text(item['id'])} (older open handoff note)\n".encode())
-        elif kind in {"operator_order", "standing_order", "inflight"} or (item.get("alias") or "").startswith("ML-"):
+        elif kind in {"owner_wait", "operator_order", "standing_order", "inflight"} or (
+            item.get("alias") or ""
+        ).startswith("ML-"):
             prefix = f"- {text(item['id'])} {text(item['alias'])} [{item['status']}] {kind}: "
             excerpt = text(item["statement"]).encode()[:200].decode("utf-8", errors="ignore")
             lines.append(f"{prefix}{excerpt}\n".encode())
@@ -478,6 +494,7 @@ def render_all(items: list[dict], lane: str) -> str:
     output = f"# Driver state: {text(lane)[:200]}\n\nGenerated from Postgres. Do not edit.\n"
     order = (
         "handoff_note",
+        "owner_wait",
         "inflight",
         "blocker",
         "goal",
@@ -537,9 +554,8 @@ def render_all(items: list[dict], lane: str) -> str:
     return output
 
 
-def journal_project(project: str) -> str:
-    if project == "fleet":
-        return project
+def _registry_keys() -> set[str]:
+    """Repository keys from the packaged fleet registry, never a checkout path."""
     try:
         resource = files("lu_machinery").joinpath("config", "fleet_repos.yaml")
         registry = yaml.safe_load(resource.read_text(encoding="utf-8"))
@@ -548,9 +564,207 @@ def journal_project(project: str) -> str:
     repos = registry.get("repos") if isinstance(registry, dict) else None
     if not isinstance(repos, dict) or not repos:
         raise argparse.ArgumentTypeError("installed fleet repository registry is invalid")
-    if project not in repos:
+    return {str(key) for key in repos}
+
+
+def journal_project(project: str) -> str:
+    if project == "fleet":
+        return project
+    if project not in _registry_keys():
         raise argparse.ArgumentTypeError("project must be an installed fleet repository key or fleet")
     return project
+
+
+def owner_wait_summary(summary: str) -> str:
+    """Refuse summaries that could carry the owner's words or deployment detail.
+
+    The summary is the only free text the Monitor feed shows, so it is checked
+    where it is written: one line, at most OWNER_WAIT_SUMMARY_MAX characters,
+    no quotation marks, and no finding from the shared OPSEC scanner.
+    """
+    if not summary.strip() or len(summary) > OWNER_WAIT_SUMMARY_MAX:
+        raise argparse.ArgumentTypeError(f"--summary must contain 1 to {OWNER_WAIT_SUMMARY_MAX} characters")
+    if any(not ch.isprintable() for ch in summary):
+        raise argparse.ArgumentTypeError("--summary must be one line of printable text")
+    if _QUOTE_MARKS.intersection(summary):
+        raise argparse.ArgumentTypeError("--summary must not quote anyone; describe the ask in your own words")
+    if findings := scan_text(summary, field_path="summary"):
+        kinds = ", ".join(sorted({finding.kind for finding in findings}))
+        raise argparse.ArgumentTypeError(f"--summary contains deployment detail ({kinds})")
+    return summary
+
+
+def owner_wait_lane(lane: str) -> str:
+    """Lanes are seat names such as infra or curriculum-upgrade; the feed shows them verbatim."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", lane):
+        raise argparse.ArgumentTypeError("--lane must be a lane name such as infra or curriculum-upgrade")
+    return lane
+
+
+def owner_wait_block(ref: str) -> str:
+    """A blocked item: a driver-state item ID (C-0001) or a registry key and number (machinery#12)."""
+    if re.fullmatch(r"C-[0-9]{4,}", ref):
+        return ref
+    match = re.fullmatch(r"([a-z0-9][a-z0-9.-]{0,99})#([1-9][0-9]{0,9})", ref)
+    if match is None:
+        raise argparse.ArgumentTypeError("--blocks must be an item ID such as C-0001 or KEY#N such as machinery#12")
+    if match.group(1) not in _registry_keys():
+        raise argparse.ArgumentTypeError("--blocks repository must be an installed fleet repository key")
+    return ref
+
+
+def owner_wait_add(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> str:
+    """Create one owner wait with its blocked items, or return the item a repeated alias created."""
+    if re.fullmatch(r"C-[0-9]{4,}", args.alias):
+        raise ValueError(f"alias uses reserved item ID shape: {args.alias}")
+    refuse_leading_timestamp(args.summary, datetime.now(UTC))
+    blocks = list(dict.fromkeys(args.blocks))
+    if len(blocks) > OWNER_WAIT_BLOCKS_MAX:
+        raise ValueError(f"at most {OWNER_WAIT_BLOCKS_MAX} --blocks values are allowed")
+    # Serialize retries of one alias so a concurrent repeat returns the same item.
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('driver_state.owner_wait'), hashtext(%s))", (args.alias,))
+    existing = conn.execute(
+        "SELECT id, kind FROM driver_state.item WHERE id=%s OR alias=%s", (args.alias, args.alias)
+    ).fetchone()
+    if existing is not None:
+        if existing["kind"] != "owner_wait":
+            raise ValueError(f"alias already exists: {args.alias}")
+        return cast(str, existing["id"])
+    for ref in blocks:
+        if ref.startswith("C-") and not conn.execute("SELECT 1 FROM driver_state.item WHERE id=%s", (ref,)).fetchone():
+            raise ValueError(f"--blocks item does not exist: {ref}")
+    ident = add(
+        conn,
+        alias=args.alias,
+        lane=args.lane,
+        kind="owner_wait",
+        statement=args.summary,
+        owner=args.actor,
+        done_when=OWNER_WAIT_DONE_WHEN,
+    )
+    for ref in blocks:
+        conn.execute(
+            "INSERT INTO driver_state.link (item_id,kind,ref) VALUES (%s,%s,%s)",
+            (ident, OWNER_WAIT_LINK, ref),
+        )
+        record_event(conn, ident, "link", "", f"{OWNER_WAIT_LINK}:{ref}")
+    return ident
+
+
+_RESOLVED_AT = (
+    "CASE WHEN i.status IN ('done','dropped') THEN (SELECT max(e.utc) FROM driver_state.event e "
+    "WHERE e.item_id=i.id AND e.what='status' AND e.to_value IN ('done','dropped')) END"
+)
+
+
+def owner_wait_resolve(conn: psycopg.Connection[DictRow], ident: str, reason: str) -> dict:
+    """Mark an owner wait done once; repeating the call changes nothing and returns the same time."""
+    row = conn.execute("SELECT kind, status FROM driver_state.item WHERE id=%s FOR UPDATE", (ident,)).fetchone()
+    if row is None:
+        raise ValueError("item no longer exists")
+    if row["kind"] != "owner_wait":
+        raise ValueError("owner-wait resolve accepts only owner_wait items")
+    if row["status"] not in {"done", "dropped"}:
+        record_evidence(conn, ident, "The owner resolved the ask", "owner-wait resolve", reason)
+        change_status(conn, ident, "done", reason)
+    resolved = conn.execute(
+        f"SELECT {_RESOLVED_AT} AS resolved_at FROM driver_state.item i WHERE i.id=%s", (ident,)
+    ).fetchone()
+    resolved_at = resolved["resolved_at"] if resolved else None
+    return {"id": ident, "resolved_at": _format_utc(resolved_at) if resolved_at else None}
+
+
+def owner_wait_list(conn: psycopg.Connection[DictRow]) -> dict:
+    """Open owner waits on every lane, oldest first, as one owner_wait.v1 object."""
+    from psycopg import IsolationLevel
+
+    conn.isolation_level = IsolationLevel.REPEATABLE_READ
+    conn.read_only = True
+    as_of = conn.execute("SELECT now() AS as_of").fetchone()
+    assert as_of is not None  # A constant SELECT always returns a row.
+    rows = conn.execute(
+        "SELECT i.id, i.lane, i.statement AS what, i.created_utc AS since, "
+        f"{_RESOLVED_AT} AS resolved_at, "
+        "ARRAY(SELECT l.ref FROM driver_state.link l WHERE l.item_id=i.id AND l.kind=%s ORDER BY l.ref) AS blocks "
+        "FROM driver_state.item i WHERE i.kind='owner_wait' AND i.status NOT IN ('done','dropped') "
+        "ORDER BY i.created_utc, i.id",
+        (OWNER_WAIT_LINK,),
+    ).fetchall()
+    items = [
+        {
+            "id": row["id"],
+            "lane": row["lane"],
+            "what": row["what"],
+            "since": _format_utc(row["since"]),
+            "blocks": list(row["blocks"]),
+            "resolved_at": _format_utc(row["resolved_at"]) if row["resolved_at"] else None,
+        }
+        for row in rows
+    ]
+    return {"schema": "owner_wait.v1", "as_of": _format_utc(as_of["as_of"]), "items": items}
+
+
+def owner_wait_parser(subs: argparse._SubParsersAction) -> None:
+    group = subs.add_parser("owner-wait", help="Record and list decisions and actions waiting on the owner.")
+    commands = group.add_subparsers(dest="owner_wait_verb", required=True)
+
+    def epilog(example: str, outputs: str) -> str:
+        return (
+            f"Example:\n  .venv/bin/python -m lu_machinery.control_plane.driver_tracker owner-wait {example}\n\n"
+            f"Outputs: {outputs}\n"
+            "Exit codes: 0 success, 2 invalid or refused input, 3 database operation failed.\n"
+            "Related: the Monitor reads owner-wait list --json; resolve keeps the audited status history."
+        )
+
+    create = commands.add_parser(
+        "add",
+        description="Record one ask waiting on the owner. A repeated alias prints the existing item ID.",
+        epilog=epilog(
+            "add --lane infra --alias ask-merge-grant --summary 'Approve the queue grant' --blocks machinery#12",
+            "Print the item ID to stdout.",
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    create.add_argument("--lane", required=True, type=owner_wait_lane, help="Lane the ask blocks, e.g. infra")
+    create.add_argument("--alias", required=True, help="Unique retry key for this ask, e.g. ask-merge-grant")
+    create.add_argument(
+        "--summary",
+        required=True,
+        type=owner_wait_summary,
+        help=f"Your own one-line words, at most {OWNER_WAIT_SUMMARY_MAX} characters; no quotes or host detail",
+    )
+    create.add_argument(
+        "--blocks",
+        action="append",
+        default=[],
+        type=owner_wait_block,
+        metavar="REF",
+        help="Blocked item: C-0001 or KEY#N, e.g. machinery#12. Repeat up to 20 times",
+    )
+    done = commands.add_parser(
+        "resolve",
+        description="Mark an owner wait done with evidence. Repeating it changes nothing.",
+        epilog=epilog("resolve ask-merge-grant --reason 'Grant recorded'", "Print id and resolved_at as JSON."),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    done.add_argument("id", help="Item ID or alias, e.g. C-0001")
+    done.add_argument("--reason", required=True, help="Why the ask is resolved; kept in history, never shown")
+    listing = commands.add_parser(
+        "list",
+        description="List open owner waits on every lane, oldest first.",
+        epilog=epilog("list --json", "Print one owner_wait.v1 JSON object to stdout."),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    listing.add_argument("--json", action="store_true", required=True, help="Emit owner_wait.v1 JSON")
+    for command in (create, done, listing):
+        command.add_argument(
+            "--actor",
+            default=os.environ.get("LU_INBOX_WORKER") or os.environ.get("LU_DRIVER_STATE_ACTOR") or getpass.getuser(),
+            help="Self-reported actor; default LU_INBOX_WORKER, LU_DRIVER_STATE_ACTOR, or OS user",
+        )
 
 
 def journal_timestamp(value: str, *, utc_only: bool = False) -> datetime:
@@ -872,6 +1086,7 @@ def parser() -> argparse.ArgumentParser:
                 help="Task record directory; defaults to LU_TASKS_DIR",
             )
     journal_parser(subs)
+    owner_wait_parser(subs)
     return p
 
 
@@ -879,6 +1094,15 @@ def execute(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> tupl
     if args.verb == "journal":
         output = add_journal(conn, args) if args.journal_verb == "add" else list_journal(conn, args)
         return output, 0
+    if args.verb == "owner-wait":
+        if args.owner_wait_verb == "list":
+            return owner_wait_list(conn), 0
+        context(conn, args.actor)
+        if args.owner_wait_verb == "add":
+            return owner_wait_add(conn, args), 0
+        return owner_wait_resolve(conn, resolve(conn, args.id), args.reason), 0
+    if args.verb == "add" and args.kind == "owner_wait":
+        raise ValueError("create owner waits with owner-wait add")
     if args.verb in {"add", "note"}:
         # One clock read covers the statement or the note, whichever this call accepts.
         now = datetime.now(UTC)
@@ -979,7 +1203,7 @@ def main(argv: list[str] | None = None) -> int:
             f"driver-state: database operation failed (SQLSTATE {exc.sqlstate or 'unavailable'}); continue other work",
             file=sys.stderr,
         )
-        return 3 if args.verb == "journal" else 2
+        return 3 if args.verb in {"journal", "owner-wait"} else 2
     except (ValueError, OSError, KeyError, TypeError) as exc:
         # Deliberate validation errors contain no connection or file contents.
         # OS/parser exceptions may contain private paths/data; keep those redacted.

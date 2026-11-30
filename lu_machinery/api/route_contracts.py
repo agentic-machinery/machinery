@@ -621,6 +621,25 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         response_schema_version="journal.v1",
     ),
     RouteContract(
+        "/api/state/owner-waits/v1",
+        "exact",
+        "http",
+        "Loopback-only feed of decisions and actions waiting on the owner: open owner_wait items on every lane, "
+        "oldest first, with lane, summary, since and blocked items.",
+        "Read-only subprocess seam to the driver-state CLI configured by LU_DRIVER_STATE_CLI "
+        "(`owner-wait list --json`); never imports control_plane_pg.",
+        "Read live per request with bounded timeout; no route cache (Cache-Control: no-store). Unavailable CLI, DB, "
+        "or invalid CLI payload returns typed availability with items [] and total null, never an empty feed.",
+        ("machinery.js", "operators"),
+        "First section on every Monitor page through the shared script; driver-state render shows the same items.",
+        "low; uses the shared local body-read guard (403 is shown as not permitted), read-only, no-store. The "
+        "projection is allowlisted: summaries are checked at write time, private-repository refs become a count.",
+        "keep as the owner-wait read contract",
+        locality="cluster_authoritative",
+        mutates=False,
+        response_schema_version="owner_waits.v1",
+    ),
+    RouteContract(
         "/api/fleet/model-stats",
         "exact",
         "http",

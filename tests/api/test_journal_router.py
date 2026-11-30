@@ -908,3 +908,154 @@ for (const state of ['cli_unavailable', 'db_unavailable', 'invalid_payload']) {
 """
     )
     subprocess.run(["node", "-e", node_code], check=True, timeout=15)
+
+
+def _owner_waits_client(
+    *, client: tuple[str, int] = ("127.0.0.1", 50000), base_url: str = "http://127.0.0.1:8765"
+) -> TestClient:
+    app = FastAPI()
+    app.include_router(journal_router.owner_waits_router, prefix="/api/state/owner-waits/v1")
+    return TestClient(app, base_url=base_url, client=client)
+
+
+def _owner_wait_row(item_id: str, lane: str, since: str, blocks: list[str], **extra: Any) -> dict[str, Any]:
+    return {"id": item_id, "lane": lane, "what": f"Decide {item_id}", "since": since, "blocks": blocks, "resolved_at": None, **extra}
+
+
+def test_owner_waits_projection_withholds_private_refs_and_unlisted_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: public leakage - private-repo refs, status reasons or other unlisted CLI fields reach the feed."""
+    monkeypatch.setattr(journal_router, "load_fleet_repos", lambda: _FIXTURE_REPOS)
+    argv_log = tmp_path / "argv.json"
+    payload = {
+        "schema": "owner_wait.v1",
+        "as_of": "2026-11-30T12:00:00Z",
+        "items": [
+            _owner_wait_row(
+                "C-0010",
+                "infra",
+                "2026-11-30T09:00:00+00:00",
+                ["infra-private#7", "unknown-repo#3", "machinery#1753", "C-0002"],
+                reason="owner said ship it",
+                statement_history=["private words"],
+                owner="claude-cto",
+            ),
+            _owner_wait_row("C-0009", "curriculum", "2026-11-29T08:00:00Z", []),
+        ],
+        "reason": "top-level extra",
+    }
+    cli = _make_fake_cli(tmp_path, stdout=json.dumps(payload), argv_log=argv_log)
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(cli))
+
+    with _owner_waits_client() as client:
+        response = client.get("/api/state/owner-waits/v1")
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert json.loads(argv_log.read_text(encoding="utf-8")) == ["owner-wait", "list", "--json"]
+    body = response.json()
+    assert set(body) == {"response_schema_version", "availability", "observed_at", "as_of", "total", "items"}
+    assert body["availability"] == "available"
+    assert body["total"] == 2
+    # Every lane is kept, oldest first, whatever order the CLI used.
+    assert [(row["id"], row["lane"]) for row in body["items"]] == [("C-0009", "curriculum"), ("C-0010", "infra")]
+    newest = body["items"][1]
+    assert set(newest) == {"id", "lane", "what", "since", "blocks", "resolved_at"}
+    assert newest["since"] == "2026-11-30T09:00:00Z"
+    assert newest["blocks"] == {
+        "items": ["C-0002"],
+        "public": [{"repo": "machinery", "number": 1753, "url": "https://github.com/fixture/machinery/issues/1753"}],
+        "private_count": 2,
+    }
+    assert "infra-private" not in response.text and "owner said" not in response.text
+    assert "private words" not in response.text and "top-level extra" not in response.text
+
+
+def test_owner_waits_outage_or_refusal_is_never_an_empty_feed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: false empty on outage - a failed, refused or malformed read looks like nothing is waiting."""
+    monkeypatch.setattr(journal_router, "load_fleet_repos", lambda: _FIXTURE_REPOS)
+    good = {"schema": "owner_wait.v1", "as_of": "2026-11-30T12:00:00Z", "items": []}
+    bad_row = _owner_wait_row("C-0001", "infra", "2026-11-30T09:00:00Z", ["../etc#1"])
+    cases = {
+        "db_unavailable": _make_fake_cli(tmp_path, returncode=3, name="db-down"),
+        "cli_unavailable": _make_fake_cli(tmp_path, returncode=2, name="old-cli"),
+        "invalid_payload": _make_fake_cli(tmp_path, stdout=json.dumps({**good, "items": [bad_row]}), name="bad-row"),
+    }
+    for expected, cli in cases.items():
+        monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(cli))
+        with _owner_waits_client() as client:
+            body = client.get("/api/state/owner-waits/v1").json()
+        assert (expected, body["total"], body["items"]) == (body["availability"], None, [])
+
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(_make_fake_cli(tmp_path, stdout=json.dumps(good), name="empty")))
+    with _owner_waits_client() as client:
+        body = client.get("/api/state/owner-waits/v1").json()
+    assert (body["availability"], body["total"], body["items"]) == ("available", 0, [])
+
+    with _owner_waits_client(client=("203.0.113.9", 50000)) as client:
+        refused = client.get("/api/state/owner-waits/v1")
+    assert refused.status_code == 403
+    assert refused.headers["cache-control"] == "no-store"
+    assert "items" not in refused.json()
+
+
+def test_owner_waits_section_escapes_text_and_keeps_states_distinct() -> None:
+    """Defect class: HTML injection from item text, or empty, refused and unavailable rendering alike."""
+    dashboards = Path(journal_router.__file__).with_name("dashboards")
+    item = {
+        "id": "C-0003",
+        "lane": "<i>infra</i>",
+        "what": "Approve <img src=x onerror=alert(1)>",
+        "since": "2026-11-30T09:00:00Z",
+        "blocks": {
+            "items": ["C-0002"],
+            "public": [
+                {"repo": "machinery", "number": 12, "url": "https://github.com/fixture/machinery/issues/12"},
+                {"repo": "x", "number": 1, "url": "javascript:alert(1)"},
+            ],
+            "private_count": 2,
+        },
+        "resolved_at": None,
+    }
+    node_code = (
+        "const assert = require('node:assert/strict');\n"
+        f"const M = require({json.dumps(str(dashboards / 'machinery.js'))});\n"
+        f"const item = {json.dumps(item)};\n"
+        r"""
+const now = Date.parse('2026-11-30T12:00:00Z');
+const html = M.renderOwnerWaits('ready', {availability: 'available', items: [item]}, now);
+assert.doesNotMatch(html, /<img|<i>|javascript:/);
+assert.match(html, /Approve &lt;img src=x onerror=alert\(1\)&gt;/);
+assert.match(html, /waiting 3h 0m since 2026-11-30 09:00Z/);
+assert.match(html, /blocks C-0002, <a href="https:\/\/github\.com\/fixture\/machinery\/issues\/12">machinery#12<\/a>, x#1, 2 private/);
+const empty = M.renderOwnerWaits('ready', {availability: 'available', items: []}, now);
+const down = M.renderOwnerWaits('ready', {availability: 'db_unavailable', items: []}, now);
+const failed = M.renderOwnerWaits('unavailable', null, now);
+const refused = M.renderOwnerWaits('refused', null, now);
+assert.match(empty, /nothing is waiting/);
+for (const view of [down, failed, refused]) assert.doesNotMatch(view, /nothing is waiting/);
+assert.match(down, /Unavailable/);
+assert.equal(down, failed);
+assert.match(refused, /Not permitted/);
+assert.doesNotMatch(refused, /Unavailable/);
+
+// Mounted once, as the first child of <main>, from the shared script.
+const inserted = [];
+const main = {firstChild: 'existing', insertBefore: (node, ref) => inserted.push([node, ref])};
+let mounted = null;
+global.document = {
+  querySelector: sel => (sel === 'main' ? main : null),
+  getElementById: id => (id === 'owner-waits' ? mounted : null),
+  createElement: () => ({setAttribute() {}}),
+};
+const realSetInterval = global.setInterval;
+global.setInterval = () => 0;
+mounted = M.mountOwnerWaits(() => Promise.reject(new Error('/api/state/owner-waits/v1: HTTP 403')));
+assert.equal(M.mountOwnerWaits(() => Promise.reject(new Error('second mount'))), null);
+global.setInterval = realSetInterval;
+assert.deepEqual(inserted.map(([node, ref]) => [node.id, ref]), [['owner-waits', 'existing']]);
+setImmediate(() => assert.match(mounted.innerHTML, /Not permitted/));
+"""
+    )
+    subprocess.run(["node", "-e", node_code], check=True, timeout=15)

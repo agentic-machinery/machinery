@@ -96,6 +96,68 @@
     header.innerHTML = renderVersion(header.dataset?.version, header.dataset?.repository);
   }
 
+  // ---- Needs the owner (#1753): shown first on every page that loads this script ----
+
+  const OWNER_WAITS_URL = "/api/state/owner-waits/v1";
+  const GITHUB_ISSUE_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}\/issues\/[1-9][0-9]{0,9}$/;
+
+  function ownerWaitBlocks(blocks) {
+    if (!blocks || typeof blocks !== "object") return "";
+    const parts = [];
+    for (const id of Array.isArray(blocks.items) ? blocks.items : []) parts.push(escapeHtml(id));
+    for (const ref of Array.isArray(blocks.public) ? blocks.public : []) {
+      if (!ref || typeof ref !== "object") continue;
+      const label = escapeHtml(`${ref.repo}#${ref.number}`);
+      parts.push(typeof ref.url === "string" && GITHUB_ISSUE_URL.test(ref.url)
+        ? `<a href="${escapeHtml(ref.url)}">${label}</a>` : label);
+    }
+    const hidden = Number.isInteger(blocks.private_count) && blocks.private_count > 0 ? blocks.private_count : 0;
+    if (hidden) parts.push(`${hidden} private`);
+    return parts.length ? ` · blocks ${parts.join(", ")}` : "";
+  }
+
+  // state: "ready" with an API reading, "refused" for a 401/403, anything else is unavailable.
+  // An empty feed collapses to one line; a failure never reads as "nothing waiting".
+  function renderOwnerWaits(state, data, now = Date.now()) {
+    const heading = '<h2 id="owner-waits-title">Needs the owner</h2>';
+    if (state === "refused") return `${heading}<p class="muted">Not permitted in this view.</p>`;
+    if (state !== "ready" || !data || data.availability !== "available" || !Array.isArray(data.items)) {
+      return `${heading}<p class="error">Unavailable: the owner-wait list could not be read.</p>`;
+    }
+    if (!data.items.length) return '<p class="muted" id="owner-waits-title">Needs the owner: nothing is waiting.</p>';
+    const rows = data.items.map(item => {
+      const since = toDate(item && item.since);
+      const age = since ? span((now - since.getTime()) / 1000) : "—";
+      return `<li><b>${escapeHtml(item.what)}</b> <span class="muted">(${escapeHtml(item.lane)})</span>`
+        + ` · waiting ${escapeHtml(age)} since ${escapeHtml(utc(item.since))}${ownerWaitBlocks(item.blocks)}</li>`;
+    }).join("");
+    return `<h2 id="owner-waits-title">Needs the owner (${data.items.length})</h2><ol class="owner-waits">${rows}</ol>`;
+  }
+
+  function mountOwnerWaits(fetchImpl = fetchJson) {
+    if (typeof document !== "object" || !document || typeof document.querySelector !== "function"
+      || typeof document.createElement !== "function") return null;
+    const main = document.querySelector("main");
+    if (!main || document.getElementById("owner-waits")) return null;
+    const section = document.createElement("section");
+    section.id = "owner-waits";
+    section.className = "wide owner-waits";
+    section.setAttribute("aria-labelledby", "owner-waits-title");
+    section.setAttribute("aria-live", "polite");
+    main.insertBefore(section, main.firstChild);
+    async function load() {
+      try {
+        const reading = await fetchImpl(OWNER_WAITS_URL);
+        section.innerHTML = renderOwnerWaits("ready", reading && reading.data);
+      } catch (error) {
+        section.innerHTML = renderOwnerWaits(isRefusal(error) ? "refused" : "unavailable", null);
+      }
+    }
+    load();
+    setInterval(load, REFRESH_MS);
+    return section;
+  }
+
   function initChrome() {
     if (typeof document !== "object" || !document || !document.getElementById) return;
     let mode = applyTheme(readStoredTheme());
@@ -109,6 +171,7 @@
       });
     }
     loadVersion();
+    mountOwnerWaits();
   }
 
   // ---- Fetch & formatting ----
@@ -1033,6 +1096,8 @@
     renderVersion,
     loadVersion,
     initChrome,
+    renderOwnerWaits,
+    mountOwnerWaits,
     fetchJson,
     toDate,
     utc,
