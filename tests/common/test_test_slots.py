@@ -16,7 +16,6 @@ import textwrap
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -724,6 +723,29 @@ def test_disabled_pool_runs_the_command_unchanged(pool: Path) -> None:
 # ---- host-binding namespace isolation (#1642) ----------------------------------------------------------------
 
 
+def _namespace_prefix_or_skip(binding_path: Path) -> list[str]:
+    try:
+        prefix = test_slots._namespace_prefix(binding_path)
+    except test_slots.SlotError as error:
+        if error.reason == "namespace_unavailable":
+            pytest.skip(f"unprivileged bwrap namespace unavailable here: {error.detail}")
+        raise
+    probe = subprocess.run([*prefix, "--", "true"], capture_output=True, text=True, timeout=30, check=False)
+    if probe.returncode != 0:
+        pytest.skip(f"unprivileged bwrap namespace unavailable here: {probe.stderr.strip()[:200]}")
+    return prefix
+
+
+def _synthetic_binding_runner(binding_path: Path, *run_args: str) -> list[str]:
+    """``test_slots run`` with ``binding_path`` as its host binding, in a fresh interpreter."""
+    bootstrap = (
+        "import sys; from pathlib import Path; from lu_machinery.common import test_slots; "
+        "test_slots.DEFAULT_HOST_CONTEXT_PATH = Path(sys.argv[1]); "
+        "raise SystemExit(test_slots.main(sys.argv[2:]))"
+    )
+    return [sys.executable, "-c", bootstrap, str(binding_path), "run", *run_args]
+
+
 def test_namespace_setup_hides_host_binding_from_test_children(
     tmp_path: Path, pool: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -752,12 +774,7 @@ def test_namespace_setup_hides_host_binding_from_test_children(
         assert test_slots._host_binding_present(Path("/dev/null")) is True
 
     # Build and exercise a real bwrap namespace against the synthetic binding directory.
-    try:
-        prefix = test_slots._namespace_prefix(binding_path)
-    except test_slots.SlotError as error:
-        if error.reason == "namespace_unavailable":
-            pytest.skip(f"unprivileged bwrap namespace unavailable here: {error.detail}")
-        raise
+    prefix = _namespace_prefix_or_skip(binding_path)
     assert "--die-with-parent" in prefix and "--tmpfs" in prefix and "--remount-ro" in prefix and str(binding_dir) in prefix
 
     # Verify a real user-namespaced sandbox with --disable-userns and a /dev/null mask (as write_boundary mounts)
@@ -831,26 +848,35 @@ def test_namespace_setup_hides_host_binding_from_test_children(
     assert seen["ro_errno"] in {errno.EROFS, errno.EACCES, errno.EPERM}
     assert seen["grandchild_exists"] == "False"
 
-    # Verify _run constructs the namespace re-exec for governed, review-hold and disabled modes.
+    # Verify _run joins the namespace before it holds slots and execs the command unchanged, for governed and
+    # disabled modes. The join is recorded, not performed: setns would move this test process.
     default_scratch = tmp_path / "default-scratch"
     captured: list[tuple[list[str], dict[str, str], str | None]] = []
+    joined: list[tuple[Path, tuple[str, ...]]] = []
 
     def fake_exec(cmd: list[str], env: dict[str, str], *, on_error: str | None = None) -> int:
         captured.append((cmd, env, on_error))
         return 0
 
+    def fake_join(path: Path, *, pool_mounts: tuple[str, ...] = ()) -> None:
+        joined.append((path, pool_mounts))
+
+    def fake_exec_held(cmd: list[str], env: dict[str, str], hold: test_slots.Hold, _auto_cap: int | None) -> int:
+        hold.release()
+        return fake_exec(cmd, env)
+
     with monkeypatch.context() as patched:
         patched.setattr(test_slots, "DEFAULT_HOST_CONTEXT_PATH", binding_path)
         patched.setattr(test_slots, "DEFAULT_SCRATCH_ROOT", default_scratch)
         patched.setattr(test_slots, "_exec", fake_exec)
+        patched.setattr(test_slots, "_exec_held", fake_exec_held)
+        patched.setattr(test_slots, "_join_isolated_namespace", fake_join)
         assert test_slots.main(["run", "--slots", "1", "--", sys.executable, "-c", "pass"]) == 0
         cmd, child_env, on_error = captured.pop()
-        assert on_error == "namespace_unavailable"
-        assert "--die-with-parent" in cmd and "--die-with-parent-pid" in cmd
-        assert "--tmpfs" in cmd and "--remount-ro" in cmd and "--bind" in cmd
-        assert str(test_slots._default_pool()) in cmd
+        assert joined.pop() == (binding_path, ("--bind", os.path.realpath(pool), str(test_slots._default_pool())))
+        assert on_error is None
+        assert cmd == [sys.executable, "-c", "pass"]
         assert test_slots.DIR_ENV not in child_env
-        assert cmd[-6:] == ["--slots", "1", "--", sys.executable, "-c", "pass"]
 
         # Disabled pool still hides the host binding without creating the pool directory.
         untouched = tmp_path / "untouched-pool"
@@ -858,9 +884,8 @@ def test_namespace_setup_hides_host_binding_from_test_children(
         patched.setenv(test_slots.ENABLE_ENV, "off")
         assert test_slots.main(["run", "--", sys.executable, "-c", "pass"]) == 0
         cmd, _disabled_env, on_error = captured.pop()
-        assert on_error == "namespace_unavailable"
-        assert "--die-with-parent" in cmd and "--die-with-parent-pid" in cmd
-        assert "--tmpfs" in cmd and "--bind" not in cmd
+        assert joined.pop() == (binding_path, ())
+        assert cmd == [sys.executable, "-c", "pass"] and on_error is None
         assert not untouched.exists()
 
     # On a bound host, verify the live runner hides the real default host binding end to end.
@@ -877,6 +902,68 @@ def test_namespace_setup_hides_host_binding_from_test_children(
         )
         assert live.returncode == 0, live.stderr
         assert live.stdout.strip() == "False"
+
+
+def test_namespaced_command_can_start_its_own_sandbox(tmp_path: Path, pool: Path) -> None:
+    """Defect class: the slot launcher prevents a sandboxed child from creating its namespaces.
+
+    Run as a child of ``bwrap``, the command inherits what ``bwrap`` imposes on its children (no new privileges,
+    and any confinement a host security policy attaches to them), so a test command such as a release sandbox could
+    not start ``bwrap`` itself. The command must keep the runner's own confinement, still see the binding hidden,
+    hold no capabilities, and be able to start a nested sandbox that also sees the binding hidden.
+    """
+    binding_dir = tmp_path / "etc-machinery"
+    binding_dir.mkdir(mode=0o755)
+    binding_path = binding_dir / "host.v1.json"
+    binding_path.write_text('{"schema": "machinery.host.v1"}\n', encoding="utf-8")
+    bwrap = _namespace_prefix_or_skip(binding_path)[0]
+    child = textwrap.dedent(
+        """\
+        import json, os, subprocess, sys
+
+        def confinement():
+            try:
+                with open("/proc/self/attr/current", encoding="utf-8") as handle:
+                    return handle.read().strip()
+            except OSError:
+                return None
+
+        status = dict(line.split(":\\t", 1) for line in open("/proc/self/status", encoding="ascii").read().splitlines())
+        nested = subprocess.run(
+            [sys.argv[1], "--ro-bind", "/", "/", "--dev", "/dev", "--", sys.executable, "-c",
+             "import os, sys; print(os.path.lexists(sys.argv[1]))", sys.argv[2]],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        print(json.dumps({
+            "confinement": confinement(), "no_new_privs": status["NoNewPrivs"].strip(),
+            "cap_eff": status["CapEff"].strip(), "cap_bnd": status["CapBnd"].strip(),
+            "exists": os.path.lexists(sys.argv[2]), "nested": [nested.returncode, nested.stdout.strip(), nested.stderr],
+        }))
+        """
+    )
+    result = subprocess.run(
+        _synthetic_binding_runner(binding_path, "--slots", "1", "--", sys.executable, "-c", child, bwrap, str(binding_path)),
+        cwd=REPO_ROOT,
+        env=_child_env(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    seen = json.loads(result.stdout)
+    try:
+        with open("/proc/self/attr/current", encoding="utf-8") as handle:
+            own_confinement: str | None = handle.read().strip()
+    except OSError:
+        own_confinement = None
+    own_no_new_privs = next(
+        line.split(":", 1)[1].strip() for line in Path("/proc/self/status").read_text().splitlines() if line.startswith("NoNewPrivs:")
+    )
+    assert (seen["confinement"], seen["no_new_privs"]) == (own_confinement, own_no_new_privs)
+    assert seen["cap_eff"] == seen["cap_bnd"] == "0000000000000000"
+    assert seen["exists"] is False
+    assert seen["nested"] == [0, "False", ""]
 
 
 @pytest.mark.parametrize(
@@ -917,7 +1004,7 @@ def test_namespace_refuses_fail_closed_when_host_binding_cannot_be_hidden(
         bwrap.write_text("#!/bin/sh\necho 'bwrap: denied' >&2\nexit 1\n", encoding="utf-8")
         bwrap.chmod(0o700)
     elif failure_mode == "bwrap_does_not_hide":
-        # Runs the command after '--' without creating a mount namespace: probe must detect the leak.
+        # Runs the command after '--' without creating a mount namespace or reporting a namespaced child.
         bwrap = fake_bin / "bwrap"
         bwrap.write_text(
             "#!/bin/sh\n"
@@ -932,6 +1019,7 @@ def test_namespace_refuses_fail_closed_when_host_binding_cannot_be_hidden(
 
     monkeypatch.setattr(test_slots, "DEFAULT_HOST_CONTEXT_PATH", binding_path)
     monkeypatch.setattr(test_slots, "DEFAULT_SCRATCH_ROOT", tmp_path / "default-scratch")
+    monkeypatch.setattr(test_slots, "_NAMESPACE_PROBE_TIMEOUT_S", 2.0)  # a holder that never reports times out
     if failure_mode != "non_review_outer_hold":
         monkeypatch.setattr(test_slots, "_BWRAP_SEARCH_DIRS", (str(fake_bin),))
     if failure_mode == "disabled_still_refuses":
@@ -963,31 +1051,16 @@ def test_killed_runner_does_not_orphan_namespaced_test_child(
 ) -> None:
     """Defect class: a killed runner orphans its namespaced test child.
 
-    Verifies that ``_namespace_prefix`` passes ``--die-with-parent``, that ``_arm_die_with_parent``
-    fails closed on invalid parent PIDs or ``prctl`` failures, and that a single-PID ``SIGKILL``
-    of the runner terminates its namespaced test child and frees its slots in both enabled and
+    Verifies that the namespace holder dies with the runner (``--die-with-parent``), that the runner
+    joins the namespace and execs into the test command itself, and that a single-PID ``SIGKILL``
+    of the runner terminates the namespaced test command and frees its slots in both enabled and
     disabled pool modes.
     """
-    with pytest.raises(test_slots.SlotError) as bad_pid:
-        test_slots._arm_die_with_parent(0)
-    assert bad_pid.value.reason == "invalid_configuration"
-
-    with monkeypatch.context() as patched:
-        patched.setattr(test_slots.ctypes, "CDLL", lambda *_args, **_kwargs: SimpleNamespace(prctl=lambda *_a: -1))
-        with pytest.raises(test_slots.SlotError) as prctl_failed:
-            test_slots._arm_die_with_parent(os.getppid())
-        assert prctl_failed.value.reason == "namespace_unavailable"
-
     synthetic_dir = tmp_path / "etc-machinery"
     synthetic_dir.mkdir(mode=0o755)
     synthetic_binding = synthetic_dir / "host.v1.json"
     synthetic_binding.write_text('{"schema": "machinery.host.v1"}\n', encoding="utf-8")
-    try:
-        prefix = test_slots._namespace_prefix(synthetic_binding)
-    except test_slots.SlotError as error:
-        if error.reason == "namespace_unavailable":
-            pytest.skip(f"unprivileged bwrap namespace unavailable here: {error.detail}")
-        raise
+    prefix = _namespace_prefix_or_skip(synthetic_binding)
     assert "--die-with-parent" in prefix
 
     def _runner_exited(proc: subprocess.Popen[str]) -> bool:
@@ -1024,25 +1097,9 @@ def test_killed_runner_does_not_orphan_namespaced_test_child(
                 str(pid_file),
             ]
         else:
-            bootstrap = (
-                "import sys; from pathlib import Path; from lu_machinery.common import test_slots; "
-                "test_slots.DEFAULT_HOST_CONTEXT_PATH = Path(sys.argv[1]); "
-                "raise SystemExit(test_slots.main(sys.argv[2:]))"
+            argv = _synthetic_binding_runner(
+                synthetic_binding, "--slots", "1", "--", sys.executable, "-c", child_script, str(pid_file)
             )
-            argv = [
-                sys.executable,
-                "-c",
-                bootstrap,
-                str(synthetic_binding),
-                "run",
-                "--slots",
-                "1",
-                "--",
-                sys.executable,
-                "-c",
-                child_script,
-                str(pid_file),
-            ]
         runner = subprocess.Popen(
             argv,
             cwd=REPO_ROOT,
@@ -1055,7 +1112,7 @@ def test_killed_runner_does_not_orphan_namespaced_test_child(
         try:
             raw_pid = wait_for_line(pid_file, timeout=15.0, stop_if=functools.partial(_runner_exited, runner))
             child_pid = int(raw_pid)
-            assert child_pid != runner.pid
+            assert child_pid == runner.pid  # the runner execs into the command; no process sits between
             if mode == "on":
                 assert test_slots.status()["slots_in_use"] == 1
             os.kill(runner.pid, signal.SIGKILL)
