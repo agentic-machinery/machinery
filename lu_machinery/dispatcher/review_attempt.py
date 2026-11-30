@@ -186,7 +186,17 @@ def run(spec: Any, record: dict, prompt: str, deadlines: tuple[float, int, int])
             attempt_evidence=egress_evidence,
         )
     except (AgentTimeoutError, AgentStalledError) as exc:
-        return Outcome("timeout", str(exc)[:500], None, _ledger_count(ledger, plan.ledger_path), unknown)
+        # Record the deadline the way an ordinary dispatched task does (worker.supervise, DeadlineExpired).
+        from lu_machinery.dispatcher.watchdog import DeadlineExpired
+
+        seconds = exc.hard_timeout if isinstance(exc, AgentTimeoutError) else exc.stall_timeout
+        sources = "AGY conversation stream or model request" if spec.agent == "agy" else None
+        expired = DeadlineExpired([spec.agent], exc.kind, seconds, activity_sources=sources,
+                                  last_output_at=exc.last_output_at)
+        record.update(kill_reason=expired.kind, stderr_excerpt=expired.diagnostic)
+        if expired.last_output_at is not None:
+            record["last_output_at"] = expired.last_output_at
+        return Outcome("timeout", expired.diagnostic[:500], None, _ledger_count(ledger, plan.ledger_path), unknown)
     except RateLimitedError as exc:
         return Outcome("rate_limited", str(exc)[:500], None, _ledger_count(ledger, plan.ledger_path), unknown)
     except (AgentUnavailableError, RulesCoreDeliveryError, RulesCoreMissingError) as exc:
