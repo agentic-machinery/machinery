@@ -67,7 +67,12 @@ one cycle deduplicate; the next cycle repeats unresolved work. No tmux input,
 push, rebase, deletion or task-record write occurs. Missing Git or GitHub
 evidence produces errors, exit 1 and no routing from that report. The same
 applies if a registered checkout is missing or a task with a branch or PR
-has missing, unregistered or conflicting repository fields. An unknown
+has missing, unregistered or conflicting repository fields. A terminal
+record with no dispatch branch and no recorded commit (for example a failed
+read-only review) has no work to deliver; its repository refusal is counted by
+code under `unbound_terminal_records` instead. A remote head the checkout has
+not fetched yet is an error only when the work is not already reachable from
+a fetched head. An unknown
 PR verdict instead produces a `verdict_unknown` row for `claude-cto`, with the
 reason and unknown age, while other rows continue routing. The keeper's
 post-step ignores the observer's exit status so a scan failure does not mark
