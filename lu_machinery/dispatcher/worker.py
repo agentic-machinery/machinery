@@ -1921,6 +1921,36 @@ def _run_merge_closeout(request: dict) -> dict:
     return {"pr": pr, "returncode": returncode, "stdout": stdout.getvalue()[-4000:], "stderr": stderr.getvalue()[-2000:]}
 
 
+def _record_opened_prs(record: dict) -> None:
+    """Record ``opened_prs``: the PRs (``owner/name#N``, any state) opened from this task's recorded branches
+    since it started, so telemetry joins an author run to its PR while it is open, closed or merged by a successor.
+
+    It reads the same conditional branch listing ``merged_delivery`` just read (a 304 when unchanged). A PR opened
+    before the task started belongs to an earlier task on that branch. A failed read leaves ``opened_prs`` unset and
+    records the typed unknown ``opened_prs_lookup`` (exception type only), so a later pass retries it.
+    """
+    try:
+        repo, _base = git._repo_and_base(record)
+        if repo is None:
+            raise ValueError("the recorded remote is not a GitHub repository")
+        started = datetime.fromisoformat(record["started_at"].replace("Z", "+00:00"))
+        numbers: set[int] = set()
+        for branch in sorted({record["worktree_branch"], record.get("publish_branch")} - {None}):
+            for pr in git._branch_pulls(repo, branch):
+                head = pr.get("head")
+                number, created = pr.get("number"), pr.get("created_at")
+                if type(number) is not int or number <= 0 or not isinstance(created, str):
+                    raise ValueError("branch pull-request row has unexpected shape")
+                if (isinstance(head, dict) and head.get("ref") == branch and git._same_repo_pr(pr, repo)
+                        and datetime.fromisoformat(created.replace("Z", "+00:00")) >= started):
+                    numbers.add(number)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError) as exc:
+        record["opened_prs_lookup"] = f"error:{type(exc).__name__}"
+        return
+    record.pop("opened_prs_lookup", None)
+    record["opened_prs"] = [f"{repo}#{number}" for number in sorted(numbers)]
+
+
 def _reap_settled(record: dict, patience: float = 0, salvage: bool = False) -> None:
     """Settle services and the worktree, close out merged delivery, then remove scratch.
 
@@ -1940,6 +1970,8 @@ def _reap_settled(record: dict, patience: float = 0, salvage: bool = False) -> N
         record["delivery_pr"] = f"{merged['repo']}#{merged['number']}"
         record["delivery_merge_sha"] = merged["merge_sha"]
         record["delivery_prs"] = [f"{pr['repo']}#{pr['number']}" for pr in deliveries]
+    if record.get("mode") == "workspace-write" and "orchestrator" not in record and "opened_prs" not in record:
+        _record_opened_prs(record)
     _reap_worktree(record, patience=patience, salvage=salvage,
                    verified_merged_head=record.get("head_sha") if merged else None)
     if record.get("worktree_disposition") == "removed":

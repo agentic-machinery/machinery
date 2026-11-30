@@ -295,9 +295,11 @@ def _field_ok(name: str, value: object) -> bool:
     if name == "span_links":
         return (isinstance(value, list) and len(value) <= MAX_GROUP_LINKS
                 and all(_link_ok(item, _SPAN_LINK_KEYS) for item in value))
-    if name == "delivery_prs":
-        return (isinstance(value, list) and 1 <= len(value) <= MAX_GROUP_LINKS and len(set(value)) == len(value)
-                and all(_int_in(item, 1, 2**31 - 1) for item in value))
+    if name == "pr_source":
+        return isinstance(value, str) and value in PR_SOURCES
+    if name in {"delivery_prs", "opened_prs"}:  # a task that opened no PR records an empty ``opened_prs``
+        return (isinstance(value, list) and (name == "opened_prs" or bool(value)) and len(value) <= MAX_GROUP_LINKS
+                and len(set(value)) == len(value) and all(_int_in(item, 1, 2**31 - 1) for item in value))
     if name in {"timeline_state", "ci_state"}:
         return isinstance(value, str) and value in LANDING_STATES
     if name == "queue_stays":
@@ -386,6 +388,8 @@ BINDING_REASONS = frozenset({"no_run", "several_runs", "run_id_invalid", "run_he
                              "candidate_pr_unknown"})
 OWNERSHIP_STATES = frozenset({"single", "transferred", "unknown"})
 ATTRIBUTIONS = frozenset({"pr", "candidate_only"})
+# Where a settlement's ``pr`` came from: the dispatch request, the verified merged delivery, or the task's opened PR.
+PR_SOURCES = frozenset({"dispatched", "merged_delivery", "opened"})
 RECEIPT_STATES = frozenset({"recorded", "missing", "mismatch", "oversize"})
 _RECEIPT_KEYS = frozenset({"pr", "head_sha"})
 _SPAN_LINK_KEYS = frozenset({"trace_id", "span_id", "pr", "head_sha"})
@@ -398,13 +402,15 @@ _COMMON_REQUIRED = ("schema", "event_type", "ts", "visibility")
 # The run's stage times, in order: dispatch requested, slot admitted, provider running, provider exited, settled.
 STAGE_TIMES = ("requested_at", "admitted_at", "running_at", "provider_exited_at", "finished_at")
 # ``parent_*``: the dispatching task's run (private scope only); ``delivery_prs``: the merged PRs the dispatcher
-# verified as this run's delivery (#1752). ``pr`` is the PR the task was dispatched for (``--pr``), else its verified
-# merged delivery; ``requested_task_id`` the id an admission refusal's caller asked for; ``delegated_children`` the
+# verified as this run's delivery (#1752); ``opened_prs``: the PRs (any state) the task opened from its own branch
+# (#1786). ``pr`` is the PR the task was dispatched for (``--pr``), else its verified merged delivery, else the one PR
+# it opened, and ``pr_source`` (``dispatched``, ``merged_delivery`` or ``opened``) says which; ``requested_task_id`` the id an admission refusal's caller asked for; ``delegated_children`` the
 # live children an orchestrator turn handed on, and ``settle_cause`` the typed cause of the settlement (#1780).
 # ``invalid_fields`` stays last.
 _SETTLEMENT_OPTIONAL = ("never_started_reason", "agent", "model", "effort", "mode", "repo", "duration_s", "pr", "ticket",
                         "pinned_head", "trace_id", "span_id", *STAGE_TIMES, "parent_task_id", "parent_run_nonce",
-                        "delivery_prs", "requested_task_id", "delegated_children", "settle_cause", "invalid_fields")
+                        "delivery_prs", "opened_prs", "pr_source", "requested_task_id", "delegated_children",
+                        "settle_cause", "invalid_fields")
 # Required and optional members of each event type. A required member is present and never null; an optional
 # one may be absent or null.
 _SCHEMAS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -558,9 +564,10 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
             event[name] = None
             continue
         value = record.get(name)
-        if name == "pr" and value is None and record.get("delivery_pr") is not None:
-            value = _delivery_numbers([record.get("delivery_pr")], record.get("repo"), repos)
-            value = value[0] if isinstance(value, list) and len(value) == 1 and isinstance(value[0], int) else value
+        if name == "pr":
+            value, event["pr_source"] = _settled_pr(record, repos)
+        if name == "pr_source":
+            continue  # set with ``pr``: it names the source of a valid ``pr`` only
         if name == "pr" and isinstance(value, str) and value.isascii() and value.isdigit():
             value = int(value)
         if name == "settle_cause":
@@ -572,15 +579,33 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
                                                     for item in value)):
                 event[name] = None  # not proven public: withheld, and (scope rule) never named as invalid
                 continue
-        if name == "delivery_prs" and value is not None:
+        if name in {"delivery_prs", "opened_prs"} and value is not None:
             value = _delivery_numbers(value, record.get("repo"), repos)
         if value is not None and not _field_ok(name, value):
             invalid.append(name)
             value = None
         event[name] = value
+        if name == "pr" and value is None:
+            event["pr_source"] = None
     if invalid:
         event["invalid_fields"] = invalid
     return event
+
+
+def _settled_pr(record: Mapping[str, Any], repos: Mapping[str, Any] | None) -> tuple[object, str | None]:
+    """A settlement's ``pr`` and its ``pr_source``: the PR the task was dispatched for, else the PR of its verified
+    merged delivery (``delivery_pr``), else the one PR it opened (``opened_prs``, whatever that PR's state). A
+    delivery or opened PR in another repository is returned raw, so it fails validation (named invalid)."""
+    if record.get("pr") is not None:
+        return record.get("pr"), "dispatched"
+    if record.get("delivery_pr") is not None:
+        source, raw = "merged_delivery", [record.get("delivery_pr")]
+    elif isinstance(opened := record.get("opened_prs"), list) and len(opened) == 1:
+        source, raw = "opened", opened
+    else:
+        return None, None
+    value = _delivery_numbers(raw, record.get("repo"), repos)
+    return (value[0] if isinstance(value, list) and len(value) == 1 and isinstance(value[0], int) else value), source
 
 
 def _settle_cause(record: Mapping[str, Any]) -> object:
