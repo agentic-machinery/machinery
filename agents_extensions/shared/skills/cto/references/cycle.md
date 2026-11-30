@@ -10,6 +10,19 @@ never fine.
    (`lu_cto_source_ok == 0`) is an attention item. Use hand-run commands (`gh`, usage
    meters) only for what no metric covers; a missing or wrong metric is a monitoring task,
    not a reason to keep measuring by hand.
+   Read the orientation snapshot once per cycle with `curl -sS "http://127.0.0.1:8765/api/orient?lean=true"`
+   before reading individual sources by hand.
+   Read failures and refusals with `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.query --scope all errors --hours 6`
+   and `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.query --scope all capacity --hours 6`
+   (recipes: `docs/runbooks/agent-telemetry.md`). Telemetry comes first, never alone: when a
+   query does not answer for the task, stage, head or attempt in question (a non-zero exit, a stage missing from the timeline
+   or in `unknown_stages`, `log_complete: false`, `missing_coverage`, `missing_junit`,
+   `unbound_attempt`, a `null` or `unknown` value, or an empty list), read the task record,
+   failed-job logs or JUnit. An empty or unknown telemetry answer never shows that nothing failed.
+   **New releases.** For each machinery release since the last cycle, list its agent-facing
+   changes (a CLI, API endpoint, Monitor page or report) and check that the PR named the skill
+   line telling agents to use it ([pr-body](../../full-send/references/pr-body.md#agent-facing-capabilities));
+   a missing line is an order to the owning lane.
 1. **Inbox.** Drain the three driver recipients and, while no epics lane driver other than this
    CTO session holds the epics stream lease, `claude-epics` the same fenced way as `claude-cto`
    ([startup](startup.md#4-identity-and-inbox)) at cycle start, after workers settle and
@@ -21,6 +34,9 @@ never fine.
    waits there at most one cycle. Any backlog still queued at a `claude-cto-<id>` name is a
    leftover to drain once, then report it as a producer defect.
    Owner replies come through the Jean channel and Fleet Comms.
+   Check dead-lettered and failed deliveries with
+   `curl -sS "http://127.0.0.1:8765/api/fleet/deliveries?state=dead_lettered"`, then `state=failed`
+   (Monitor Comms page `/comms` for people).
 2. **Every pool's usage**, from the scorecard metrics when present, including unused ones:
    each Claude pool, Codex, Grok and Cursor, AGY and any other catalog pool. A pool with no
    metric gets a hand-read meter, and the gap is logged as a monitoring task. Grok and Cursor
@@ -72,6 +88,9 @@ never fine.
    owning tracker item and removal condition; clear it when that condition is met.
    Measure stage time across dispatch, review, PR admission CI, queue CI, merge and closeout
    in both repositories. Act on the slowest stage this cycle, with an owner and next check.
+   Read a task's stage timeline with `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.query --scope all trace <task-id>`
+   (Monitor page `/telemetry?task_id=<task-id>`) before task files and logs, which you read
+   where the trace lacks evidence (step 0).
    Run `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.orchestration.pr_ownership check` (exit 1 lists ownerless
    PRs, 2 is unknown). It is the replacement-owner check `lu_machinery.fleet.pr_owner_check` with
    accepted handoffs counted, and an owner whose supervisor cannot be observed is unknown, not
@@ -136,6 +155,13 @@ never fine.
 8. **Decide.** Rank PRs by leverage, audit drift, look ahead, choose by the binding
    constraint ([decisions](decisions.md#tactical-layer-per-cycle)); log any mistake found
    in the ledger ([learning](learning.md)).
+   Read portfolio progress with `curl -sS "http://127.0.0.1:8765/api/milestones"` and
+   `curl -sS "http://127.0.0.1:8765/api/fleet/model-stats/planning"` (Monitor Projects page
+   `/projects` for people), and recent lane
+   activity from `curl -sS "http://127.0.0.1:8765/api/journal?project=<key>&since=<ISO time>"`.
+   Weekly, and before choosing an author model for a task family, read
+   `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.review.first_pass_report --days 30` (`--by-reviewer` per seat;
+   `docs/runbooks/review-verdicts.md`).
    Before restarting a lane or ordering an item, check its latest state and linked PR or
    issue state. Honor stops; send stale-open items with merged PRs to the tracker owner.
 9. **Chase delivery.** Lanes deliver; the CTO does not take over their work. For each

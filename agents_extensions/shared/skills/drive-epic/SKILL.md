@@ -66,7 +66,8 @@ needs evidence, dropped needs an operator reference): [handoff](references/hando
 1. **§0 Orient.** Run the cold-start board, lean orient, Work API projection, stream `next` list and
    plane status commands in [orient](references/orient.md); read your lane with `lu-driver-state render --lane <lane>` and
    `lu-driver-state check --lane <lane>` (a launcher-provisioned wrapper, not part of the
-   release). The launcher holds your lease; never claim it.
+   release). The launcher holds your lease; never claim it. The lean orient call is
+   `curl -sS "http://127.0.0.1:8765/api/orient?lean=true"`.
 2. **§0a Inbox drain.** A CTO demand (an URGENT order or blocker-report request) outranks all
    lane work. Answer within its deadline (default 10 minutes), one blocker line per named
    deliverable ([lane-report](references/lane-report.md)). Then work the named deliverables and
@@ -91,7 +92,13 @@ needs evidence, dropped needs an operator reference): [handoff](references/hando
 9. **§5 Settle.** Arm `.venv/bin/python -m lu_machinery.dispatch wait <task-id> --run-nonce <nonce>`
    (or Monitor) in the dispatch turn; state a worker's status only after
    `.venv/bin/python -m lu_machinery.dispatch status <task-id>` this turn, and record its task ID,
-   full nonce, status and head in its tracker item.
+   full nonce, status and head in its tracker item. For a worker that ended other than `done`
+   or stalled in a stage, read `.venv/bin/python -m lu_machinery.telemetry.query --scope all trace <task-id>`
+   (`docs/runbooks/agent-telemetry.md`) before its logs. Telemetry comes first, never alone:
+   when a query does not answer for the task, stage, head or attempt in question (a non-zero exit, a stage missing from the timeline
+   or in `unknown_stages`, `log_complete: false`, `missing_coverage`, `missing_junit`,
+   `unbound_attempt`, a `null` or `unknown` value, or an empty list), read the task record,
+   failed-job logs or JUnit. An empty or unknown telemetry answer never shows that nothing failed.
 10. **§5a Inbox drain** after settle.
 11. **§6 Review, §7 landing, §7a closeout, §7-rollout** run through the delivery skills above;
     the mechanics a driver still needs (the review launch recipe, red CI and queue kicks, the

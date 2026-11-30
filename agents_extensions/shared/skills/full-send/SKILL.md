@@ -128,6 +128,17 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
    head. A failing test node is never rerun: fix it, or delete the test with the reason in the
    commit and a note on its issue. One evidenced rerun for an infrastructure failure (no test
    node failed), never more.
+   When CI or a stage fails, ask telemetry before reading raw logs
+   (`docs/runbooks/agent-telemetry.md`): `"$PY" -m lu_machinery.telemetry.query trace <task-id>`
+   for the failed stage, `"$PY" -m lu_machinery.telemetry.query --scope all tests --repo <fleet key> --run-id <id>`
+   for the exact failing tests, and `"$PY" -m lu_machinery.telemetry.query triggers --repo <fleet key> --pr "$PR"`
+   for whether CI covered a reviewer's trigger. Telemetry comes first, never alone: when a
+   query does not answer for the task, stage, head or attempt in question (a non-zero exit, a stage missing from the timeline
+   or in `unknown_stages`, `log_complete: false`, `missing_coverage`, `missing_junit`,
+   `unbound_attempt`, a `null` or `unknown` value, or an empty list), read the task record,
+   failed-job logs or JUnit. An empty or unknown telemetry answer never shows that nothing failed.
+   A `tests` answer with `test_counts.failed` or `test_counts.error` above zero is a failing test
+   node even when `failing_tests` is empty.
 7. **Check the gate on the live head** ([delivery](references/delivery.md#the-gate)). First
    read the base branch's landing kind (`data.repository.pullRequest.isMergeQueueEnabled`),
    queue membership (`isInMergeQueue` and `mergeQueueEntry`), and `headRefOid` from one

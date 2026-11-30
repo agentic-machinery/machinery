@@ -86,6 +86,9 @@ the resolver may still raise it. Edits to the `cto` skill's reference Markdown r
 change. No landing check compares the risk a review ran at with the tier, so the review must
 use the pushed head's tier.
 
+A CTO approval that widens a review-gate grammar (what a gate parser or matcher accepts) names,
+in the same message, the held-out adversarial input set the change must refuse.
+
 When a work item hits the review cap, record the
 [cap disposition](../../review-loop/references/policy.md#4-convergence) before dispatching any
 replacement. Confirm the predecessor task has settled before dispatch. Use the same parent
@@ -116,6 +119,10 @@ can reach: its own worktree, branch and remote, from its task record or a comman
 would run. An item's absence from a repository's default branch is not that evidence.
 
 ## Worktree disposition before re-dispatch
+
+A branch missing on the remote is not unpushed work until
+`gh pr list --repo <owner/name> --state all --head <branch>` shows no merged PR for it: a merged
+PR's branch is deleted after landing.
 
 A finished task's worktree and branch lease end when the dispatcher settles it and removes the
 worktree. Before dispatching the same branch again, read its `worktree_disposition`; if the
