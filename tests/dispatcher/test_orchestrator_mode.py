@@ -2098,8 +2098,7 @@ def test_orchestrator_turn_exports_unique_inbox_worker_registered_slot_and_sessi
 
 
 def test_bounded_wait_with_keepalive_survives_silence_timeout(task_store, tmp_path):
-    """Item 4 defect class: a turn waiting on a healthy child is killed by stdout_silence_timeout because dispatch
-    wait produces no keepalive activity."""
+    """Dispatch wait emits stderr keepalives and returns 124 with JSON; stderr-only noise never resets stdout silence (#1718)."""
     from lu_machinery.dispatcher import watchdog
     from lu_machinery.dispatcher.types import Invocation
 
@@ -2111,29 +2110,65 @@ def test_bounded_wait_with_keepalive_survives_silence_timeout(task_store, tmp_pa
     _write(live_child)
     stdout_path = tmp_path / "wait.stdout.log"
     stderr_path = tmp_path / "wait.stderr.log"
+    runner_prefix = (
+        "from pathlib import Path; from lu_machinery import host_context; "
+        f"host_context.DEFAULT_PATH = Path({str(tmp_path / 'absent-host.json')!r}); "
+        "from lu_machinery.dispatcher import cli; "
+    )
     argv = [
         sys.executable, "-c",
-        "from lu_machinery.dispatcher import cli; raise SystemExit(cli.main("
+        runner_prefix + "raise SystemExit(cli.main("
         "['wait', 'child-slow', '--run-nonce', 'nonce-slow', '--timeout', '2.0', "
-        "'--poll-interval', '0.1', '--keepalive-interval', '0.25']))",
+        "'--poll-interval', '0.1', '--keepalive-interval', '0.2']))",
     ]
-    env = {**os.environ, "LU_TASKS_DIR": str(task_store)}
+    env = {
+        key: value for key, value in os.environ.items()
+        if key not in {"LU_HOST_CONTEXT", "LU_STATE_ROOT", "LEARN_UKRAINIAN_STATE_ROOT"}
+    }
+    env["LU_TASKS_DIR"] = str(task_store)
     with stdout_path.open("wb") as out, stderr_path.open("wb") as err:
         proc = subprocess.Popen(argv, stdout=out, stderr=err, env=env)
         try:
             inv = Invocation(argv=argv, stdin=None, env=env, final_file=None)
+            with pytest.raises(watchdog.DeadlineExpired) as expired:
+                watchdog.communicate(
+                    proc, inv, stdout_path,
+                    hard_timeout=15.0, silence_timeout=0.7, initial_response_timeout=5.0,
+                    activity=None, stdout_offset=0,
+                )
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+    assert expired.value.kind == "stdout_silence_timeout"
+    assert expired.value.last_output_at is None
+    assert "wait keepalive: child-slow status=running" in stderr_path.read_text(encoding="utf-8")
+
+    # Bounded wait itself still emits stderr keepalives and returns exit 124 + JSON when within its silence budget.
+    short_argv = [
+        sys.executable, "-c",
+        runner_prefix + "raise SystemExit(cli.main("
+        "['wait', 'child-slow', '--run-nonce', 'nonce-slow', '--timeout', '0.6', "
+        "'--poll-interval', '0.1', '--keepalive-interval', '0.2']))",
+    ]
+    short_out = tmp_path / "wait-short.stdout.log"
+    short_err = tmp_path / "wait-short.stderr.log"
+    with short_out.open("wb") as out, short_err.open("wb") as err:
+        proc = subprocess.Popen(short_argv, stdout=out, stderr=err, env=env)
+        try:
+            inv = Invocation(argv=short_argv, stdin=None, env=env, final_file=None)
             watchdog.communicate(
-                proc, inv, stdout_path, stderr_path,
-                hard_timeout=15.0, silence_timeout=1.0, initial_response_timeout=1.5,
-                liveness=lambda: (), output_sizes=(0, 0),
+                proc, inv, short_out,
+                hard_timeout=15.0, silence_timeout=5.0, initial_response_timeout=5.0,
+                activity=None, stdout_offset=0,
             )
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
     assert proc.returncode == 124
-    assert "wait keepalive: child-slow status=running" in stderr_path.read_text(encoding="utf-8")
-    payload = json.loads(stdout_path.read_text(encoding="utf-8"))
+    assert "wait keepalive: child-slow status=running" in short_err.read_text(encoding="utf-8")
+    payload = json.loads(short_out.read_text(encoding="utf-8"))
     assert payload["task_id"] == "child-slow" and payload["status"] == "running"
 
 

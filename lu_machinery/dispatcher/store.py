@@ -166,7 +166,7 @@ def new_record(
 ) -> dict:
     record: dict[str, Any] = dict(pid=None, process_start=None, finished_at=None, duration_s=None, returncode=None)
     record.update(result_sha256=None, usage=None, head_sha=None, remote_head_sha=None, commits_ahead=None)
-    record.update(worktree_dirty_on_exit=None, error=None, never_started_reason=None)
+    record.update(worktree_dirty_on_exit=None, error=None, never_started_reason=None, last_output_at=None)
     record["owned_paths"] = list(metadata.get("owned_path") or [])
     record["worktree_base_ref"] = metadata.get("base") or "origin/main"
     from lu_machinery.dispatcher.git import canonical_origins, verification_origin

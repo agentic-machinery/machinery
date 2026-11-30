@@ -734,6 +734,8 @@ def test_run_worker_silence_timeout_kills_silent_subprocess(sandbox):
     assert elapsed < 15, f"elapsed={elapsed:.2f}s; a run held to the 60s hard timeout must not pass"
     assert record["returncode"] == -signal.SIGTERM  # the contained launcher's graceful shutdown runs first
     assert record["status"] == "timeout"
+    assert record["kill_reason"] == "stdout_silence_timeout"
+    assert record["last_output_at"] is None
     assert "stdout_silence_timeout" in record["stderr_excerpt"]
     assert record["silence_timeout"] == 1
     grandchild = int(Path(record["prompt_file"]).with_suffix(".grandchild").read_text())
@@ -784,12 +786,11 @@ def _watch_agy(tmp_path, monkeypatch, mode, tick):
         raise subprocess.TimeoutExpired(invocation.argv, timeout)
 
     monkeypatch.setattr(watchdog, "time", clock)
-    monkeypatch.setattr(watchdog, "_PROCESS_ACTIVITY_POLL_INTERVAL_S", 1)
     try:
         watchdog.communicate(
-            SimpleNamespace(wait=wait), invocation, stdout, stderr, hard_timeout=11,
+            SimpleNamespace(wait=wait), invocation, stdout, hard_timeout=11,
             silence_timeout=3, initial_response_timeout=2,
-            liveness=watchdog.liveness_paths(spec, invocation), output_sizes=(0, 0),
+            activity=watchdog.activity_observer(spec, invocation), stdout_offset=0,
         )
     except watchdog.DeadlineExpired as expired:
         return expired.kind, now
@@ -855,9 +856,6 @@ def _watch_bound_agy(tmp_path, monkeypatch, stdout, stderr, clock, advance, *,
 
 def test_agy_housekeeping_log_lines_do_not_reset_silence(tmp_path, monkeypatch):
     """Defect: AGY housekeeping keeps a model-silent worker alive until the hard timeout."""
-    from lu_machinery.dispatcher import watchdog
-
-    monkeypatch.setattr(watchdog, "_process_tree_has_activity", lambda *_args: True)
 
     def housekeeping(now, log, _stdout, stderr):
         line = b"fetchAvailableModels\n" if now % 2 else b"loadCodeAssist\n"
@@ -872,9 +870,6 @@ def test_agy_housekeeping_log_lines_do_not_reset_silence(tmp_path, monkeypatch):
 
 def test_agy_model_activity_keeps_worker_alive(tmp_path, monkeypatch):
     """Model requests and tool events keep an AGY run alive past its silence window."""
-    from lu_machinery.dispatcher import watchdog
-
-    monkeypatch.setattr(watchdog, "_process_tree_has_activity", lambda *_args: False)
 
     def model_and_tool(now, log, stdout, _stderr):
         if now == 2:
@@ -907,7 +902,6 @@ def test_provider_process_lingering_after_its_final_result_settles_with_that_res
     monkeypatch.setattr(worker, "_reap_settled", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(worker.headroom, "check_plan", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(worker.headroom, "check_runtime", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(watchdog, "_PROCESS_ACTIVITY_POLL_INTERVAL_S", 0.05)
     monkeypatch.setattr(watchdog, "TERMINAL_EXIT_GRACE_S", 1)
     monkeypatch.setattr(worker, "TERMINAL_EXIT_GRACE_S", 1)
     monkeypatch.setattr(worker.agy_sandbox, "verify", lambda *_args: ({}, None, None))
@@ -946,6 +940,8 @@ def test_provider_process_lingering_after_its_final_result_settles_with_that_res
     )
     assert result["error"] is None
     assert "kill_reason" not in result
+    assert isinstance(result["last_output_at"], str)
+    assert result["running_at"] <= result["last_output_at"] <= result["provider_exited_at"]
     assert elapsed < 15, f"elapsed={elapsed:.2f}s; a run held to the 60s timeout must not pass"
     assert worker._identity(result["provider_pgid"]) is None
     assert log.stat().st_size > 0
@@ -1190,21 +1186,40 @@ def test_run_worker_initial_response_timeout_still_reaps_silent_startup(sandbox)
 
 @pytest.mark.parametrize("output", ["sys.stdout", "sys.stderr"])
 def test_run_worker_periodic_stdout_avoids_silence_timeout(sandbox, output):
-    """Ported from tests/test_delegate.py with the same test name, observing both output streams."""
+    """Stdout output resets silence timeout and records last_output_at; stderr-only noise does not (#1718)."""
     stub = sandbox.repo / "lu_machinery/dispatcher/providers/codex.py"
+    if output == "sys.stdout":
+        injected = (
+            "    for i in range(5):\n"
+            "        print('tick', file=sys.stdout, flush=True)\n"
+            "        time.sleep(0.2)\n"
+        )
+    else:
+        injected = (
+            "    print('started', file=sys.stdout, flush=True)\n"
+            "    for i in range(15):\n"
+            "        print('tick', file=sys.stderr, flush=True)\n"
+            "        time.sleep(0.2)\n"
+        )
     stub.write_text(stub.read_text().replace(
         '    model, prompt, final = sys.argv[1:]',
-        f"    for i in range(5):\n        print('tick', file={output}, flush=True)\n        time.sleep(0.2)\n"
-        '    model, prompt, final = sys.argv[1:]',
+        f"{injected}    model, prompt, final = sys.argv[1:]",
     ))
     task = sandbox.dispatch("echo", "--hard-timeout", "10", "--silence-timeout", "1",
-                            "--initial-response-timeout", "1")
-    record = sandbox.settle(task)
-    assert record["status"] == "done"
-    expected = "tick\n" * 5 + "literal final response" if output == "sys.stdout" else "literal final response"
-    assert Path(record["result_file"]).read_text() == expected
+                            "--initial-response-timeout", "5")
+    record = sandbox.settle(task, expected=0 if output == "sys.stdout" else 1)
+    assert isinstance(record["last_output_at"], str)
+    assert record["running_at"] <= record["last_output_at"] <= record["provider_exited_at"]
     assert record["silence_timeout"] == 1
-    assert record["initial_response_timeout"] == 1
+    assert record["initial_response_timeout"] == 5
+    if output == "sys.stdout":
+        assert record["status"] == "done"
+        assert Path(record["result_file"]).read_text() == "tick\n" * 5 + "literal final response"
+    else:
+        assert record["status"] == "timeout"
+        assert record["kill_reason"] == "stdout_silence_timeout"
+        assert "stdout_silence_timeout" in record["stderr_excerpt"]
+        assert record["last_output_at"] in record["stderr_excerpt"]
 
 
 # Ports of the legacy status-or-fail and child identity contracts in tests/test_delegate.py.
