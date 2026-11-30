@@ -41,9 +41,9 @@ CURRENT_SOL = current_sol()
 
 @pytest.mark.parametrize("seat,route,launcher,agent,model,effort", [
     ("openai_frontier", "native", "lu_machinery.dispatch", "codex", CURRENT_SOL, "high"),
-    ("anthropic_authority", "agy", "lu_machinery.dispatch", "agy", "claude-opus-5-5", None),
-    ("anthropic_authority", "native", "lu_machinery.dispatch", "claude", "claude-opus-5-5", None),
-    ("anthropic_practical", "native", "lu_machinery.dispatch", "claude", "claude-sonnet-5-5", None),
+    ("anthropic_authority", "agy", "lu_machinery.dispatch", "agy", "claude-opus-5-5", "high"),
+    ("anthropic_authority", "native", "lu_machinery.dispatch", "claude", "claude-opus-5-5", "high"),
+    ("anthropic_practical", "native", "lu_machinery.dispatch", "claude", "claude-sonnet-5-5", "high"),
     ("mechanical_worker", "native", "lu_machinery.dispatch", "claude", "claude-haiku-5-5", "high"),
     ("bounded_worker", "native", "lu_machinery.dispatch", "codex", "gpt-6-luna", "high"),
     ("google_bounded", "native", "lu_machinery.dispatch", "agy", "gemini-4-neon-high", "high"),

@@ -319,6 +319,8 @@ def _workspace_sources_settings(*, require_server: bool) -> str | None:
 def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     argv = ["agy", "--mode", "auto", "--input-format", "stream-json", "--output-format", "stream-json"]
     argv += ["--model", transport_model(spec.model)]
+    if spec.mode == "read-only" and spec.effort is not None:
+        argv += ["--effort", spec.effort]
     argv += ["--dangerously-skip-permissions", "--print-timeout", _print_timeout(spec)]
     if (argument := schema_argument(spec.options)) is not None:
         argv += ["--json-schema", argument]
