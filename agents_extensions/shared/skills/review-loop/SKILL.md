@@ -159,13 +159,15 @@ hand off, push, open or update the draft PR, and settle per
    the PR by exact head. The supplemental score and verdict carry no landing authority.
    Fix any independently confirmed blocker through the review loop.
 
-4. **Wait on that task and nonce.** Never re-dispatch.
+4. **Wait on that task and nonce in bounded 5-minute windows.** Never re-dispatch.
 
    ```bash
-   "$PY" -m lu_machinery.dispatch wait "$REVIEW_TASK" --run-nonce "$REVIEW_NONCE" --timeout 1800
+   "$PY" -m lu_machinery.dispatch wait "$REVIEW_TASK" --run-nonce "$REVIEW_NONCE" --timeout 300
    ```
 
-   Exit 0: `done`. Exit 124: client expiry while the task still runs; run the same wait again.
+   Exit 0: `done`. Exit 124: client expiry while the task still runs; drain your Fleet Comms inbox
+   for a verified `claude-cto` `RELEASE-PAUSE` ([delivery](../full-send/references/delivery.md#release-pause))
+   before re-entering the same wait so a pause sent mid-review is acted on well within 15 minutes.
    Exit 1: a terminal failure, never approval. Exit 2: a refused request, such as
    `run nonce mismatch`; stop and report it.
 5. **Settle.** Read the task JSON: `done`, attested reviewer model and family, and a pinned head

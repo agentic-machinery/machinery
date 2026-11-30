@@ -116,9 +116,26 @@ def test_worker_keeps_writing_after_verified_release_pause(
     assert verified["verified"] is True
     assert verified["pause_id"] == "rp-test-01"
 
-    # Worker commits, pushes, opens draft PR #401, records hand-off, acks delivery, and settles cleanly.
-    handoff_file, handoff_sha = _write_handoff_file(tasks_dir, "w-alpha", HEAD_A, pr=401)
+    # Hand-off files outside the task's .artifacts directory are refused (F11).
     parsed = rp.parse_release_pause_message(body)
+    outside = tmp_path / "outside.md"
+    outside.write_text("escape\n", encoding="utf-8")
+    with pytest.raises(rp.ReleasePauseError) as escaped:
+        rp.record_handoff(
+            pause_id=parsed["pause_id"],
+            token=parsed["token"],
+            task_id="w-alpha",
+            branch="claude/w-alpha",
+            head_sha=HEAD_A,
+            pr_number=401,
+            handoff_path=outside,
+            handoff_sha256=hashlib.sha256(outside.read_bytes()).hexdigest(),
+            tasks_dir=tasks_dir,
+        )
+    assert escaped.value.code == "HANDOFF_OUTSIDE_ARTIFACTS"
+
+    # Worker commits, pushes, opens draft PR #401, records hand-off inside .artifacts, and settles cleanly.
+    handoff_file, handoff_sha = _write_handoff_file(tasks_dir, "w-alpha", HEAD_A, pr=401)
     receipt = rp.record_handoff(
         pause_id=parsed["pause_id"],
         token=parsed["token"],
@@ -138,7 +155,14 @@ def test_worker_keeps_writing_after_verified_release_pause(
     assert pre_settle["tasks"][0]["handed_off"] is False
     assert pre_settle["tasks"][0]["not_handed_off_reason"] == "task_still_running"
 
-    # Once settled with matching pushed head, status reports handed_off and head_matches_handoff.
+    # Missing task record must NEVER report all_settled=True (F4).
+    (tasks_dir / "w-alpha.json").unlink()
+    missing_status = rp.pause_status(pause_id="rp-test-01", tasks_dir=tasks_dir)
+    assert missing_status["all_settled"] is False
+    assert missing_status["counts"]["unknown"] == 1
+    assert missing_status["tasks"][0]["not_handed_off_reason"] == "task_record_missing"
+
+    # Once settled with matching pushed head and worker head, status reports handed_off and all_settled.
     _write_task_record(
         tasks_dir,
         "w-alpha",
@@ -152,15 +176,19 @@ def test_worker_keeps_writing_after_verified_release_pause(
     assert post_settle["counts"]["handed_off"] == 1
     assert post_settle["tasks"][0]["handed_off"] is True
     assert post_settle["tasks"][0]["head_matches_handoff"] is True
+    assert post_settle["tasks"][0]["handoff_file_verified"] is True
     assert post_settle["tasks"][0]["pr"] == 401
 
-    # Skill contracts bind workers in full-send, full-stop, review-loop, and takeover to verify and halt.
+    # Skill contracts bind workers in full-send, full-stop, review-loop, and takeover to verify, drain, and halt.
     for rel, required in (
         ("agents_extensions/shared/skills/full-send/SKILL.md", ("RELEASE-PAUSE", "release_pause verify", "PAUSED_HANDOFF")),
-        ("agents_extensions/shared/skills/full-send/references/delivery.md", ("release_pause verify", "pr-create --draft", "record-handoff")),
-        ("agents_extensions/shared/skills/full-stop/SKILL.md", ("RELEASE-PAUSE", "release_pause verify", "PAUSED_HANDOFF")),
-        ("agents_extensions/shared/skills/review-loop/SKILL.md", ("RELEASE-PAUSE", "release_pause verify")),
-        ("agents_extensions/shared/skills/takeover/SKILL.md", ("release-pause", "pr-ready")),
+        (
+            "agents_extensions/shared/skills/full-send/references/delivery.md",
+            ("release_pause verify", "pr-create --draft", "record-handoff", "HEAD:refs/heads/$BRANCH", "deliveries ack"),
+        ),
+        ("agents_extensions/shared/skills/full-stop/SKILL.md", ("RELEASE-PAUSE", "--terminal ready", "PAUSED_HANDOFF")),
+        ("agents_extensions/shared/skills/review-loop/SKILL.md", ("RELEASE-PAUSE", "release_pause verify", "--timeout 300")),
+        ("agents_extensions/shared/skills/takeover/SKILL.md", ("release-pause", "pr-ready", "added_hold")),
     ):
         text = machinery_path(rel).read_text(encoding="utf-8")
         for needle in required:
@@ -170,10 +198,20 @@ def test_worker_keeps_writing_after_verified_release_pause(
 def test_pause_from_non_cto_sender_is_obeyed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Defect class: a RELEASE-PAUSE from a non-CTO sender or an unverified/spoofed pause record is obeyed."""
+    """Defect class: a RELEASE-PAUSE from a non-CTO sender or an unverified/spoofed/malformed pause record is obeyed."""
     tasks_dir, fleet_root = _setup_plane(tmp_path, monkeypatch)
     _write_task_record(tasks_dir, "w-target")
     _write_task_record(tasks_dir, "w-other")
+
+    # Missing tasks_dir fails closed on send (F4).
+    with pytest.raises(rp.ReleasePauseError) as missing_dir:
+        rp.send_pause(
+            confirm_owner_go="OWNER-GO-1129",
+            tasks_dir=tmp_path / "no-such-dir",
+            fleet_root=fleet_root,
+            environ=CTO_ENV,
+        )
+    assert missing_dir.value.code == "TASKS_DIR_MISSING"
 
     # A dispatched worker cannot invoke send at all.
     with pytest.raises(rp.ReleasePauseError) as worker_send:
@@ -186,6 +224,18 @@ def test_pause_from_non_cto_sender_is_obeyed(
         )
     assert worker_send.value.code == "CTO_CALLER_REQUIRED"
 
+    # A live write task with an empty run_nonce fails closed during discovery (F10).
+    _write_task_record(tasks_dir, "w-bad-nonce", run_nonce="")
+    with pytest.raises(rp.ReleasePauseError) as bad_task_nonce:
+        rp.send_pause(
+            confirm_owner_go="OWNER-GO-1129",
+            tasks_dir=tasks_dir,
+            fleet_root=fleet_root,
+            environ=CTO_ENV,
+        )
+    assert bad_task_nonce.value.code == "TASK_RECORD_INVALID"
+    (tasks_dir / "w-bad-nonce.json").unlink()
+
     # Legitimate pause targets only w-target.
     rp.send_pause(
         confirm_owner_go="OWNER-GO-1129",
@@ -195,7 +245,8 @@ def test_pause_from_non_cto_sender_is_obeyed(
         fleet_root=fleet_root,
         environ=CTO_ENV,
     )
-    pause_data = json.loads((tasks_dir / "release-pauses" / "rp-auth-01" / "pause.json").read_text(encoding="utf-8"))
+    pause_path = tasks_dir / "release-pauses" / "rp-auth-01" / "pause.json"
+    pause_data = json.loads(pause_path.read_text(encoding="utf-8"))
     real_token = pause_data["token"]
 
     # 1. Non-CTO sender on Fleet Comms is refused immediately even with valid pause_id/token.
@@ -238,7 +289,15 @@ def test_pause_from_non_cto_sender_is_obeyed(
         rp.verify_pause_delivery(valid_delivery, task_id="w-target", run_nonce="stale-nonce", tasks_dir=tasks_dir)
     assert bad_nonce.value.code == "RUN_NONCE_MISMATCH"
 
-    # 5. Closed pause is refused.
+    # 5. Malformed target type inside pause.json fails closed with typed PAUSE_RECORD_INVALID (F10).
+    corrupt = dict(pause_data, targets={"w-target": ["not-a-dict"]})
+    pause_path.write_text(json.dumps(corrupt) + "\n", encoding="utf-8")
+    with pytest.raises(rp.ReleasePauseError) as bad_target:
+        rp.pause_status(pause_id="rp-auth-01", tasks_dir=tasks_dir)
+    assert bad_target.value.code == "PAUSE_RECORD_INVALID"
+    pause_path.write_text(json.dumps(pause_data) + "\n", encoding="utf-8")
+
+    # 6. Closed pause is refused.
     rp.close_pause(pause_id="rp-auth-01", tasks_dir=tasks_dir, environ=CTO_ENV)
     with pytest.raises(rp.ReleasePauseError) as closed:
         rp.verify_pause_delivery(valid_delivery, task_id="w-target", tasks_dir=tasks_dir)
@@ -248,12 +307,14 @@ def test_pause_from_non_cto_sender_is_obeyed(
 def test_resume_starts_takeover_for_task_that_did_not_hand_off(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Defect class: resume starts a takeover for a task that did not hand off or was already resumed."""
+    """Defect class: resume starts a takeover for a task that did not hand off, violates terminal, or double-launches."""
     tasks_dir, fleet_root = _setup_plane(tmp_path, monkeypatch)
-    _write_task_record(tasks_dir, "w-good")
+    _write_task_record(tasks_dir, "w-good-stop")
     _write_task_record(tasks_dir, "w-still-running")
     _write_task_record(tasks_dir, "w-no-handoff")
     _write_task_record(tasks_dir, "w-head-mismatch")
+    _write_task_record(tasks_dir, "w-pr-moved")
+    _write_task_record(tasks_dir, "w-file-tampered")
 
     rp.send_pause(
         confirm_owner_go="OWNER-GO-1129",
@@ -265,26 +326,31 @@ def test_resume_starts_takeover_for_task_that_did_not_hand_off(
     pause_data = json.loads((tasks_dir / "release-pauses" / "rp-resume-01" / "pause.json").read_text(encoding="utf-8"))
     token = pause_data["token"]
 
-    # w-good: valid hand-off + settled + pushed head matches.
-    h_good, sha_good = _write_handoff_file(tasks_dir, "w-good", HEAD_A, pr=501)
+    # w-good-stop: full-stop predecessor (terminal='ready'), valid hand-off + settled + pushed head matches.
+    h_good, sha_good = _write_handoff_file(tasks_dir, "w-good-stop", HEAD_A, pr=501)
     rp.record_handoff(
         pause_id="rp-resume-01",
         token=token,
-        task_id="w-good",
-        branch="claude/w-good",
+        task_id="w-good-stop",
+        branch="claude/w-good-stop",
         head_sha=HEAD_A,
         pr_number=501,
+        terminal="ready",
+        pr_state="draft",
         handoff_path=h_good,
         handoff_sha256=sha_good,
         tasks_dir=tasks_dir,
     )
-    _write_task_record(tasks_dir, "w-good", status="done", push_state="pushed", head_sha=HEAD_A, remote_head_sha=HEAD_A)
+    _write_task_record(
+        tasks_dir, "w-good-stop", status="done", push_state="pushed", head_sha=HEAD_A, remote_head_sha=HEAD_A
+    )
 
-    # w-still-running: never settled.
     # w-no-handoff: settled & pushed, but no hand-off receipt.
-    _write_task_record(tasks_dir, "w-no-handoff", status="done", push_state="pushed", head_sha=HEAD_B, remote_head_sha=HEAD_B)
+    _write_task_record(
+        tasks_dir, "w-no-handoff", status="done", push_state="pushed", head_sha=HEAD_B, remote_head_sha=HEAD_B
+    )
 
-    # w-head-mismatch: hand-off recorded HEAD_C, but remote head is HEAD_B (lost/unpushed commit).
+    # w-head-mismatch: hand-off recorded HEAD_C, but remote head is HEAD_B.
     h_mis, sha_mis = _write_handoff_file(tasks_dir, "w-head-mismatch", HEAD_C, pr=504)
     rp.record_handoff(
         pause_id="rp-resume-01",
@@ -298,20 +364,84 @@ def test_resume_starts_takeover_for_task_that_did_not_hand_off(
         tasks_dir=tasks_dir,
     )
     _write_task_record(
-        tasks_dir,
-        "w-head-mismatch",
-        status="done",
-        push_state="pushed",
-        head_sha=HEAD_C,
-        remote_head_sha=HEAD_B,
+        tasks_dir, "w-head-mismatch", status="done", push_state="pushed", head_sha=HEAD_C, remote_head_sha=HEAD_B
     )
 
+    # w-pr-moved: task record matches HEAD_B, but live GitHub PR head advanced to HEAD_C (F8).
+    h_moved, sha_moved = _write_handoff_file(tasks_dir, "w-pr-moved", HEAD_B, pr=505)
+    rp.record_handoff(
+        pause_id="rp-resume-01",
+        token=token,
+        task_id="w-pr-moved",
+        branch="claude/w-pr-moved",
+        head_sha=HEAD_B,
+        pr_number=505,
+        handoff_path=h_moved,
+        handoff_sha256=sha_moved,
+        tasks_dir=tasks_dir,
+    )
+    _write_task_record(
+        tasks_dir, "w-pr-moved", status="done", push_state="pushed", head_sha=HEAD_B, remote_head_sha=HEAD_B
+    )
+
+    # w-file-tampered: hand-off file altered after recording (F8).
+    h_tamp, sha_tamp = _write_handoff_file(tasks_dir, "w-file-tampered", HEAD_B, pr=506)
+    rp.record_handoff(
+        pause_id="rp-resume-01",
+        token=token,
+        task_id="w-file-tampered",
+        branch="claude/w-file-tampered",
+        head_sha=HEAD_B,
+        pr_number=506,
+        handoff_path=h_tamp,
+        handoff_sha256=sha_tamp,
+        tasks_dir=tasks_dir,
+    )
+    _write_task_record(
+        tasks_dir, "w-file-tampered", status="done", push_state="pushed", head_sha=HEAD_B, remote_head_sha=HEAD_B
+    )
+    h_tamp.write_text("tampered\n", encoding="utf-8")
+
+    live_prs: dict[int, dict[str, Any]] = {
+        501: {
+            "state": "open",
+            "draft": True,
+            "base": {"repo": {"full_name": "agentic-machinery/machinery"}},
+            "head": {"ref": "claude/w-good-stop", "sha": HEAD_A},
+            "labels": [{"name": "hold"}],
+            "auto_merge": None,
+        },
+        505: {
+            "state": "open",
+            "draft": True,
+            "base": {"repo": {"full_name": "agentic-machinery/machinery"}},
+            "head": {"ref": "claude/w-pr-moved", "sha": HEAD_C},
+            "labels": [],
+            "auto_merge": None,
+        },
+    }
     calls: list[list[str]] = []
+
+    def fake_pr_inspector(_repo: str, number: int) -> dict[str, Any]:
+        return live_prs[number]
 
     def fake_dispatch(argv: list[str]) -> tuple[int, str, str]:
         calls.append(argv)
         tid = argv[argv.index("--task-id") + 1]
         return 0, f"{tid}\nnonce-{tid}\n", ""
+
+    # Duplicate --task-id is refused (F9).
+    with pytest.raises(rp.ReleasePauseError) as dup:
+        rp.resume_pause(
+            pause_id="rp-resume-01",
+            task_ids=["w-good-stop", "w-good-stop"],
+            tasks_dir=tasks_dir,
+            python_executable="/fake/python",
+            environ=CTO_ENV,
+            dispatch_runner=fake_dispatch,
+            pr_inspector=fake_pr_inspector,
+        )
+    assert dup.value.code == "DUPLICATE_TARGET"
 
     # Explicit resume of a task that did not hand off fails closed and dispatches nothing.
     with pytest.raises(rp.ReleasePauseError) as refused:
@@ -322,25 +452,29 @@ def test_resume_starts_takeover_for_task_that_did_not_hand_off(
             python_executable="/fake/python",
             environ=CTO_ENV,
             dispatch_runner=fake_dispatch,
+            pr_inspector=fake_pr_inspector,
         )
     assert refused.value.code == "HANDOFF_INCOMPLETE"
     assert calls == []
 
-    # Resuming the pause dispatches ONLY w-good and skips every non-handed-off task with exact reasons.
+    # Resuming dispatches ONLY w-good-stop with --pinned-head and full-stop preservation (F7, F8).
     resumed = rp.resume_pause(
         pause_id="rp-resume-01",
         tasks_dir=tasks_dir,
         python_executable="/fake/python",
         environ=CTO_ENV,
         dispatch_runner=fake_dispatch,
+        pr_inspector=fake_pr_inspector,
     )
     assert len(calls) == 1
     assert len(resumed["dispatched"]) == 1
-    assert resumed["dispatched"][0]["source_task_id"] == "w-good"
-    assert resumed["dispatched"][0]["source_pr"] == 501
-    assert "--branch" in calls[0] and calls[0][calls[0].index("--branch") + 1] == "claude/w-good"
+    assert resumed["dispatched"][0]["source_task_id"] == "w-good-stop"
+    assert resumed["dispatched"][0]["state"] == "dispatched"
+    assert calls[0][calls[0].index("--branch") + 1] == "claude/w-good-stop"
+    assert calls[0][calls[0].index("--pinned-head") + 1] == HEAD_A
     prompt_text = Path(resumed["dispatched"][0]["prompt_file"]).read_text(encoding="utf-8")
-    assert "takeover #501 then full-send" in prompt_text
+    assert "takeover #501 then full-stop" in prompt_text
+    assert "keep the `hold` label" in prompt_text
     assert HEAD_A in prompt_text
 
     skipped_by_id = {item["task_id"]: item["reason"] for item in resumed["skipped"]}
@@ -348,16 +482,25 @@ def test_resume_starts_takeover_for_task_that_did_not_hand_off(
         "w-still-running": "task_still_running",
         "w-no-handoff": "handoff_missing",
         "w-head-mismatch": "head_mismatch",
+        "w-pr-moved": "pr_head_mismatch",
+        "w-file-tampered": "handoff_file_changed",
     }
 
-    # Re-running resume is idempotent and never double-dispatches w-good.
-    again = rp.resume_pause(
+    # Simulated crash after pre-launch reservation: existing reserved task reconciles instead of double-launching (F9).
+    res_file = tasks_dir / "release-pauses" / "rp-resume-01" / "resumes" / "w-good-stop.json"
+    saved = json.loads(res_file.read_text(encoding="utf-8"))
+    saved["state"] = "reserved"
+    res_file.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+    _write_task_record(tasks_dir, saved["takeover_task_id"], status="running")
+    reconciled = rp.resume_pause(
         pause_id="rp-resume-01",
         tasks_dir=tasks_dir,
         python_executable="/fake/python",
         environ=CTO_ENV,
         dispatch_runner=fake_dispatch,
+        pr_inspector=fake_pr_inspector,
     )
     assert len(calls) == 1
-    assert again["dispatched"] == []
-    assert {item["task_id"]: item["reason"] for item in again["skipped"]}["w-good"] == "already_resumed"
+    assert reconciled["dispatched"] == []
+    assert {item["task_id"]: item["reason"] for item in reconciled["skipped"]}["w-good-stop"] == "already_resumed"
+    assert json.loads(res_file.read_text(encoding="utf-8"))["state"] == "dispatched"

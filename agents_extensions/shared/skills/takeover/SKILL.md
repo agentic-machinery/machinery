@@ -64,11 +64,13 @@ PY="$LU_PYTHON"
    overwrite unrelated work. The finding ledger carries forward. A successor on the same PR
    also inherits its remaining review budget.
    A worker pushing to an existing PR branch is dispatched with `--branch <PR head branch>`.
-   When resuming a release-pause draft PR (`[release-pause]` / `PAUSED_HANDOFF`), read its
-   hand-off record (verifying its SHA-256 and that `origin/$BRANCH` matches the recorded pushed
-   head), continue in place on that same branch, and mark the draft PR ready via
-   `"$PY" -m lu_machinery.publish pr-ready --number "$PR"` (removing any `hold` label added for the
-   pause) when entering `full-send` step 4 so PR CI and `review-loop` run.
+   When resuming a release-pause PR (`[release-pause]` / `PAUSED_HANDOFF`), read its hand-off
+   record (verifying its SHA-256 and that `origin/$BRANCH` matches the recorded pushed head),
+   continue in place on that same branch, preserve the predecessor's `terminal` (`full-send` for
+   `merge`, `full-stop` for `ready`), mark a draft PR ready via
+   `"$PY" -m lu_machinery.publish pr-ready --number "$PR"` when entering step 4 (`pr_state: draft`),
+   and remove a `hold` label only when the hand-off receipt records `added_hold: true` and
+   `terminal: merge` (never remove a pre-existing or `full-stop` `hold`).
    If the predecessor capped, follow the recorded
    [CTO disposition](../review-loop/references/policy.md#4-convergence) on a fresh branch.
    Import only changes within the authorized scope and keep the original authorship. Check

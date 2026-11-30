@@ -5,16 +5,19 @@ record an authoritative pause in the task store and publish ``RELEASE-PAUSE`` on
 every live write worker. Because Fleet Comms ``AuthorityService`` records caller-supplied
 ``sender`` without cryptographic caller authentication and write workers run outside the write
 boundary, workers must verify both ``sender == "claude-cto"`` and the task-store pause record
-(``pause_id``, ``token``, ``owner_go_ref``, active state, target membership, and ``run_nonce``)
-via ``verify`` before stopping work. After the install, ``status`` reports each target's
-hand-off and pushed-head match, and ``resume`` dispatches one ``takeover`` worker per verified
-hand-off while refusing any task that did not hand off.
+(``pause_id``, ``token``, ``owner_go_ref``, active state, target membership, and exact nonempty
+``run_nonce``) via ``verify`` before stopping work. After the install, ``status`` reports each
+target's positive settlement evidence, hand-off digest, and pushed-head match, and ``resume``
+verifies the live PR and exact head, reserves a durable takeover identity under lock, and
+dispatches one ``takeover`` worker per verified hand-off while refusing any task that did not
+hand off.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import hmac
 import json
@@ -25,7 +28,7 @@ import stat
 import subprocess
 import sys
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -41,10 +44,9 @@ from lu_machinery.dispatcher.store import TERMINAL as TERMINAL_STATUSES
 from lu_machinery.fleet_comms.authority import AuthorityService, AuthorityServiceError
 from lu_machinery.fleet_comms.paths import default_plane_root
 from lu_machinery.orchestration.task_record_store import (
+    ARCHIVE_DIR_NAME,
     iter_task_records,
-    locate_task_record,
     parse_task_record,
-    read_regular_bytes,
 )
 
 SCHEMA_VERSION = 1
@@ -53,6 +55,8 @@ DEFAULT_CHANNEL = "cto"
 DEFAULT_REASON = "release install"
 PAUSE_DIR_NAME = "release-pauses"
 PAUSE_PREFIX = "RELEASE-PAUSE"
+VALID_TERMINALS = frozenset({"merge", "ready"})
+VALID_PR_STATES = frozenset({"draft", "ready_held"})
 AUTHENTICATION_NOTE = (
     "Fleet Comms authority records caller-supplied sender without cryptographic caller "
     "authentication; workers must require sender=='claude-cto' and verify pause_id+token "
@@ -73,6 +77,7 @@ _EXIT_REFUSED = 2
 _EXIT_ERROR = 1
 
 DispatchRunner = Callable[[list[str]], tuple[int, str, str]]
+PRInspector = Callable[[str, int], dict[str, Any]]
 
 
 class ReleasePauseError(ValueError):
@@ -105,13 +110,13 @@ def _has_forbidden_chars(text: str) -> bool:
     return False
 
 
-def _validate_slug(value: str, *, field: str, code: str) -> str:
+def _validate_slug(value: Any, *, field: str, code: str) -> str:
     if not isinstance(value, str) or not _SLUG_RE.fullmatch(value) or ".." in value:
         raise ReleasePauseError(code, f"{field} must match {_SLUG_RE.pattern} without '..'")
     return value
 
 
-def _validate_single_line(value: str | None, *, field: str, code: str, max_len: int = 200) -> str:
+def _validate_single_line(value: Any, *, field: str, code: str, max_len: int = 200) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ReleasePauseError(code, f"{field} must be a non-blank string")
     cleaned = value.strip()
@@ -120,19 +125,33 @@ def _validate_single_line(value: str | None, *, field: str, code: str, max_len: 
     return cleaned
 
 
-def _validate_token(value: str | None) -> str:
+def _validate_nonempty_nonce(value: Any, *, field: str = "run_nonce", code: str = "RUN_NONCE_INVALID") -> str:
+    if not isinstance(value, str) or not value.strip() or _has_forbidden_chars(value) or len(value) > 128:
+        raise ReleasePauseError(code, f"{field} must be a non-empty printable string")
+    return value
+
+
+def _validate_string_list(value: Any, *, field: str, code: str) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or any(not isinstance(item, str) or not item or _has_forbidden_chars(item) for item in value):
+        raise ReleasePauseError(code, f"{field} must be a list of non-empty printable strings")
+    return list(value)
+
+
+def _validate_token(value: Any) -> str:
     if not isinstance(value, str) or not _TOKEN_RE.fullmatch(value):
         raise ReleasePauseError("PAUSE_TOKEN_INVALID", "token must be a lowercase hex string (32-128 chars)")
     return value
 
 
-def _validate_sha40(value: str | None, *, field: str = "head") -> str:
+def _validate_sha40(value: Any, *, field: str = "head") -> str:
     if not isinstance(value, str) or not _SHA40_RE.fullmatch(value):
         raise ReleasePauseError("INVALID_HEAD_SHA", f"{field} must be a 40-character lowercase hex SHA")
     return value
 
 
-def _validate_sha256(value: str | None, *, field: str = "handoff_sha256") -> str:
+def _validate_sha256(value: Any, *, field: str = "handoff_sha256") -> str:
     if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
         raise ReleasePauseError("INVALID_HANDOFF_SHA256", f"{field} must be a 64-character lowercase hex SHA-256")
     return value
@@ -163,36 +182,8 @@ def _resolve_tasks_dir(tasks_dir: Path | None) -> Path:
     return root.expanduser()
 
 
-def _pause_store_root(tasks_dir: Path) -> Path:
-    return tasks_dir / PAUSE_DIR_NAME
-
-
-def _ensure_safe_dir(path: Path, *, anchor: Path | None = None) -> None:
-    """Create ``path`` without following symlinks at any component below ``anchor``."""
-    base = anchor if anchor is not None else path.parent
-    if base.is_symlink():
-        raise ReleasePauseError("UNSAFE_PAUSE_PATH", f"refusing symlink anchor: {base.name}")
-    try:
-        rel_parts = path.relative_to(base).parts
-    except ValueError:
-        rel_parts = ()
-    current = base
-    if not current.exists():
-        current.mkdir(parents=True, exist_ok=True, mode=0o700)
-    info = os.lstat(current)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
-        raise ReleasePauseError("UNSAFE_PAUSE_PATH", f"directory is not an owned directory: {current.name}")
-    for part in rel_parts:
-        current = current / part
-        if current.is_symlink():
-            raise ReleasePauseError("UNSAFE_PAUSE_PATH", f"refusing symlink directory: {current.name}")
-        current.mkdir(exist_ok=True, mode=0o700)
-        info = os.lstat(current)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
-            raise ReleasePauseError("UNSAFE_PAUSE_PATH", f"directory is not an owned directory: {current.name}")
-
-
 def _open_owned_dir(path: Path) -> int:
+    """Open ``path`` directly without following a leaf symlink and verify directory + UID ownership."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
@@ -206,26 +197,83 @@ def _open_owned_dir(path: Path) -> int:
     return fd
 
 
-def _read_json_below(directory: Path, filename: str, *, not_found_code: str, invalid_code: str) -> dict[str, Any]:
+def _open_dir_chain(anchor: Path, *components: str, create: bool = False) -> int:
+    """Open each path component relative to ``anchor`` using ``dir_fd`` + ``O_NOFOLLOW`` + UID check.
+
+    Prevents traversing any intermediate symlink below the trusted task-store anchor.
+    """
+    current_fd = _open_owned_dir(anchor)
     try:
-        dir_fd = _open_owned_dir(directory)
+        for part in components:
+            if not part or "/" in part or "\\" in part or part in {".", ".."}:
+                raise ReleasePauseError("UNSAFE_PAUSE_PATH", f"invalid directory component {part!r}")
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=current_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=current_fd)
+                try:
+                    next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=current_fd)
+                except OSError as exc:
+                    raise ReleasePauseError(
+                        "UNSAFE_PAUSE_PATH", f"cannot open created component {part!r} ({type(exc).__name__})"
+                    ) from None
+            except OSError as exc:
+                raise ReleasePauseError(
+                    "UNSAFE_PAUSE_PATH", f"component {part!r} is unsafe ({type(exc).__name__})"
+                ) from None
+            info = os.fstat(next_fd)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+                os.close(next_fd)
+                raise ReleasePauseError("UNSAFE_PAUSE_PATH", f"component {part!r} is not an owned directory")
+            os.close(current_fd)
+            current_fd = next_fd
+    except BaseException:
+        os.close(current_fd)
+        raise
+    return current_fd
+
+
+def _read_bounded_bytes_below(dir_fd: int, filename: str, *, max_bytes: int, not_found_code: str, invalid_code: str) -> bytes:
+    try:
+        fd = safe_open_below(dir_fd, filename, os.O_RDONLY)
+    except FileNotFoundError:
+        raise ReleasePauseError(not_found_code, f"{filename} does not exist") from None
+    except UnsafeEntryError:
+        raise ReleasePauseError(invalid_code, f"{filename} is a symlink, non-regular file, or foreign-owned") from None
+    except OSError as exc:
+        raise ReleasePauseError(invalid_code, f"{filename} could not be opened ({type(exc).__name__})") from None
+    with os.fdopen(fd, "rb") as handle:
+        raw = handle.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ReleasePauseError(invalid_code, f"{filename} exceeds {max_bytes} bytes")
+    return raw
+
+
+def _read_json_anchored(
+    anchor: Path,
+    components: Sequence[str],
+    filename: str,
+    *,
+    not_found_code: str,
+    invalid_code: str,
+) -> dict[str, Any]:
+    try:
+        dir_fd = _open_dir_chain(anchor, *components, create=False)
     except FileNotFoundError:
         raise ReleasePauseError(not_found_code, f"missing directory for {filename}") from None
     try:
-        try:
-            fd = safe_open_below(dir_fd, filename, os.O_RDONLY)
-        except FileNotFoundError:
-            raise ReleasePauseError(not_found_code, f"{filename} does not exist") from None
-        except UnsafeEntryError:
-            raise ReleasePauseError(invalid_code, f"{filename} is a symlink, non-regular file, or foreign-owned") from None
-        except OSError as exc:
-            raise ReleasePauseError(invalid_code, f"{filename} could not be opened ({type(exc).__name__})") from None
-        with os.fdopen(fd, "rb") as handle:
-            raw = handle.read(_MAX_RECORD_BYTES + 1)
+        raw = _read_bounded_bytes_below(
+            dir_fd,
+            filename,
+            max_bytes=_MAX_RECORD_BYTES,
+            not_found_code=not_found_code,
+            invalid_code=invalid_code,
+        )
     finally:
         os.close(dir_fd)
-    if len(raw) > _MAX_RECORD_BYTES:
-        raise ReleasePauseError(invalid_code, f"{filename} exceeds {_MAX_RECORD_BYTES} bytes")
     try:
         parsed = json_depth.loads(raw.decode("utf-8"), max_depth=_JSON_MAX_DEPTH)
     except (UnicodeDecodeError, ValueError, RecursionError):
@@ -235,17 +283,9 @@ def _read_json_below(directory: Path, filename: str, *, not_found_code: str, inv
     return parsed
 
 
-def _write_json_atomic(
-    directory: Path,
-    filename: str,
-    payload: Mapping[str, Any],
-    *,
-    anchor: Path | None = None,
-) -> Path:
-    _ensure_safe_dir(directory, anchor=anchor)
-    data = (json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+def _write_bytes_anchored(anchor: Path, components: Sequence[str], filename: str, data: bytes) -> Path:
+    dir_fd = _open_dir_chain(anchor, *components, create=True)
     tmp_name = f".{filename}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
-    dir_fd = _open_owned_dir(directory)
     try:
         try:
             fd = safe_open_below(dir_fd, tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -263,19 +303,68 @@ def _write_json_atomic(
             raise
     finally:
         os.close(dir_fd)
-    return directory / filename
+    return anchor.joinpath(*components, filename)
 
 
-def _read_regular_sha256(path: Path) -> str:
-    if path.is_symlink():
-        raise ReleasePauseError("UNSAFE_HANDOFF_FILE", "handoff_path must not be a symlink")
+def _write_json_anchored(anchor: Path, components: Sequence[str], filename: str, payload: Mapping[str, Any]) -> Path:
+    data = (json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    return _write_bytes_anchored(anchor, components, filename, data)
+
+
+@contextlib.contextmanager
+def _pause_lock(tasks_dir: Path, pause_id: str, lock_name: str) -> Iterator[None]:
     try:
-        dir_fd = _open_owned_dir(path.parent)
+        dir_fd = _open_dir_chain(tasks_dir, PAUSE_DIR_NAME, pause_id, create=False)
     except FileNotFoundError:
-        raise ReleasePauseError("HANDOFF_FILE_MISSING", "handoff_path parent directory does not exist") from None
+        raise ReleasePauseError("PAUSE_RECORD_NOT_FOUND", f"pause directory does not exist for {pause_id!r}") from None
+    try:
+        fd = safe_open_below(dir_fd, lock_name, os.O_RDWR | os.O_CREAT, 0o600)
+    except (UnsafeEntryError, OSError) as exc:
+        os.close(dir_fd)
+        raise ReleasePauseError("PAUSE_LOCK_FAILED", f"could not open lock {lock_name} ({type(exc).__name__})") from None
+    os.close(dir_fd)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _resolve_artifact_relpath(tasks_dir: Path, task_id: str, handoff_path: Path) -> tuple[tuple[str, ...], str, Path]:
+    """Require ``handoff_path`` to lie strictly inside ``<tasks_dir>/<task_id>.artifacts/``."""
+    artifacts_dir_name = f"{task_id}.artifacts"
+    artifacts_root = tasks_dir / artifacts_dir_name
+    expanded = handoff_path.expanduser()
+    if not expanded.is_absolute():
+        expanded = artifacts_root / expanded
+    # Lexical containment check before opening each component with O_NOFOLLOW.
+    try:
+        rel = expanded.relative_to(artifacts_root)
+    except ValueError:
+        try:
+            rel = expanded.relative_to(artifacts_root.resolve())
+        except (OSError, ValueError):
+            raise ReleasePauseError(
+                "HANDOFF_OUTSIDE_ARTIFACTS",
+                f"handoff_path must live inside {artifacts_dir_name}/",
+            ) from None
+    parts = rel.parts
+    if not parts or any(part in {"", ".", ".."} for part in parts):
+        raise ReleasePauseError("HANDOFF_OUTSIDE_ARTIFACTS", f"handoff_path must name a file inside {artifacts_dir_name}/")
+    return (artifacts_dir_name, *parts[:-1]), parts[-1], artifacts_root.joinpath(*parts)
+
+
+def _read_handoff_sha256_anchored(tasks_dir: Path, task_id: str, handoff_path: Path) -> tuple[str, Path]:
+    components, filename, canonical_path = _resolve_artifact_relpath(tasks_dir, task_id, handoff_path)
+    try:
+        dir_fd = _open_dir_chain(tasks_dir, *components, create=False)
+    except FileNotFoundError:
+        raise ReleasePauseError("HANDOFF_FILE_MISSING", "handoff_path directory does not exist") from None
     try:
         try:
-            fd = safe_open_below(dir_fd, path.name, os.O_RDONLY)
+            fd = safe_open_below(dir_fd, filename, os.O_RDONLY)
         except FileNotFoundError:
             raise ReleasePauseError("HANDOFF_FILE_MISSING", "handoff_path does not exist") from None
         except UnsafeEntryError:
@@ -297,43 +386,7 @@ def _read_regular_sha256(path: Path) -> str:
         os.close(dir_fd)
     if total == 0:
         raise ReleasePauseError("HANDOFF_FILE_EMPTY", "handoff_path must not be empty")
-    return hasher.hexdigest()
-
-
-def _load_task_record(tasks_dir: Path, task_id: str) -> dict[str, Any] | None:
-    path = locate_task_record(tasks_dir, task_id)
-    if path is None:
-        return None
-    try:
-        raw = read_regular_bytes(path)
-        record = parse_task_record(path, raw)
-    except (OSError, ValueError):
-        return None
-    return record if isinstance(record, dict) and record.get("task_id") == task_id else None
-
-
-def _discover_live_write_tasks(tasks_dir: Path) -> dict[str, dict[str, Any]]:
-    live: dict[str, dict[str, Any]] = {}
-    if not tasks_dir.is_dir():
-        return live
-    for path in iter_task_records(tasks_dir, include_archive=False):
-        try:
-            record = parse_task_record(path, read_regular_bytes(path))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(record, dict):
-            continue
-        task_id = record.get("task_id")
-        if not isinstance(task_id, str) or not _SLUG_RE.fullmatch(task_id):
-            continue
-        if record.get("status") not in ACTIVE_STATUSES:
-            continue
-        if record.get("mode") != "workspace-write":
-            continue
-        if "orchestrator" in record:
-            continue
-        live[task_id] = record
-    return live
+    return hasher.hexdigest(), canonical_path
 
 
 def _read_bounded_text(path: Path, *, max_bytes: int = _MAX_RECORD_BYTES) -> str:
@@ -345,24 +398,116 @@ def _read_bounded_text(path: Path, *, max_bytes: int = _MAX_RECORD_BYTES) -> str
     except FileNotFoundError:
         raise ReleasePauseError("MESSAGE_FILE_MISSING", "message_body_file parent directory does not exist") from None
     try:
-        try:
-            fd = safe_open_below(dir_fd, resolved.name, os.O_RDONLY)
-        except FileNotFoundError:
-            raise ReleasePauseError("MESSAGE_FILE_MISSING", "message_body_file does not exist") from None
-        except UnsafeEntryError:
-            raise ReleasePauseError("UNSAFE_MESSAGE_FILE", "message_body_file must be an owned regular file") from None
-        except OSError as exc:
-            raise ReleasePauseError("UNSAFE_MESSAGE_FILE", f"message_body_file unreadable ({type(exc).__name__})") from None
-        with os.fdopen(fd, "rb") as handle:
-            raw = handle.read(max_bytes + 1)
+        raw = _read_bounded_bytes_below(
+            dir_fd,
+            resolved.name,
+            max_bytes=max_bytes,
+            not_found_code="MESSAGE_FILE_MISSING",
+            invalid_code="UNSAFE_MESSAGE_FILE",
+        )
     finally:
         os.close(dir_fd)
-    if len(raw) > max_bytes:
-        raise ReleasePauseError("MESSAGE_FILE_TOO_LARGE", f"message_body_file exceeds {max_bytes} bytes")
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
         raise ReleasePauseError("MESSAGE_FILE_INVALID", "message_body_file is not valid UTF-8") from None
+
+
+def _load_task_record_strict(tasks_dir: Path, task_id: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Read ``task_id``'s hot or archived record with O_NOFOLLOW, UID check, and bounded size.
+
+    Returns ``(record, error_reason)``. ``(None, None)`` means proven absent.
+    """
+    filename = f"{task_id}.json"
+    for components in ((), (ARCHIVE_DIR_NAME,)):
+        try:
+            dir_fd = _open_dir_chain(tasks_dir, *components, create=False)
+        except FileNotFoundError:
+            continue
+        except ReleasePauseError as exc:
+            return None, exc.code
+        try:
+            raw = _read_bounded_bytes_below(
+                dir_fd,
+                filename,
+                max_bytes=_MAX_RECORD_BYTES,
+                not_found_code="TASK_RECORD_MISSING",
+                invalid_code="TASK_RECORD_UNSAFE",
+            )
+        except ReleasePauseError as exc:
+            if exc.code == "TASK_RECORD_MISSING":
+                continue
+            return None, exc.code
+        finally:
+            os.close(dir_fd)
+        candidate = tasks_dir.joinpath(*components, filename)
+        try:
+            record = parse_task_record(candidate, raw)
+        except ValueError:
+            return None, "task_record_invalid"
+        if not isinstance(record, dict) or record.get("task_id") != task_id:
+            return None, "task_record_identity_mismatch"
+        return record, None
+    return None, None
+
+
+def _discover_live_write_tasks(tasks_dir: Path) -> dict[str, dict[str, Any]]:
+    """Return every live workspace-write non-orchestrator task; fail closed on missing or unreadable store."""
+    try:
+        dir_fd = _open_owned_dir(tasks_dir)
+    except FileNotFoundError:
+        raise ReleasePauseError("TASKS_DIR_MISSING", f"task store directory does not exist: {tasks_dir}") from None
+
+    scan_errors: list[str] = []
+
+    def on_scan_error(path: Path, exc: OSError) -> None:
+        scan_errors.append(f"{path.name}: {type(exc).__name__}")
+
+    live: dict[str, dict[str, Any]] = {}
+    try:
+        for path in iter_task_records(tasks_dir, include_archive=False, on_error=on_scan_error, report_non_regular=True):
+            try:
+                raw = _read_bounded_bytes_below(
+                    dir_fd,
+                    path.name,
+                    max_bytes=_MAX_RECORD_BYTES,
+                    not_found_code="TASK_RECORD_VANISHED",
+                    invalid_code="TASK_RECORD_UNSAFE",
+                )
+            except ReleasePauseError as exc:
+                if exc.code == "TASK_RECORD_VANISHED":
+                    continue
+                raise ReleasePauseError(
+                    "TASK_STORE_UNREADABLE", f"unsafe or oversized task record {path.name}: {exc.reason}"
+                ) from None
+            try:
+                record = parse_task_record(path, raw)
+            except ValueError as exc:
+                raise ReleasePauseError("TASK_STORE_UNREADABLE", f"malformed task record {path.name}: {exc}") from None
+            if record is None:
+                continue
+            status = record.get("status")
+            if not isinstance(status, str):
+                raise ReleasePauseError("TASK_RECORD_INVALID", f"task record {path.name} has non-string status")
+            if status not in ACTIVE_STATUSES:
+                continue
+            if record.get("mode") != "workspace-write":
+                continue
+            if "orchestrator" in record:
+                continue
+            task_id = _validate_slug(record.get("task_id"), field="task_id", code="TASK_RECORD_INVALID")
+            _validate_nonempty_nonce(record.get("run_nonce"), field=f"{task_id}.run_nonce", code="TASK_RECORD_INVALID")
+            _validate_string_list(record.get("owned_paths"), field=f"{task_id}.owned_paths", code="TASK_RECORD_INVALID")
+            live[task_id] = record
+    finally:
+        os.close(dir_fd)
+
+    if scan_errors:
+        raise ReleasePauseError(
+            "TASK_STORE_UNREADABLE",
+            f"incomplete task-store scan ({len(scan_errors)} error(s)): {'; '.join(scan_errors[:3])}",
+        )
+    return live
 
 
 def parse_release_pause_message(body: str) -> dict[str, str]:
@@ -406,44 +551,71 @@ def _format_pause_message(
         "Verify before acting:\n"
         f'"$PY" -m lu_machinery.orchestration.release_pause verify '
         f"--pause-id {pause_id} --token {token} --task-id {task_id} --sender {CTO_SENDER}\n"
-        "After verification exits 0: stop new edits/reviews, commit and push your branch, open or update a "
-        "draft PR carrying your hand-off record, record the hand-off via release_pause record-handoff, "
-        "notify claude-cto on channel cto, ack this delivery, and settle with a clean worktree.\n"
+        "After verification exits 0: stop new edits/reviews, commit and push HEAD explicitly to your "
+        "designated publish branch, open or update a draft PR (or hold an existing ready PR) carrying "
+        "your hand-off record, record the hand-off via release_pause record-handoff, notify claude-cto "
+        "on channel cto, ack this delivery, and settle with a clean worktree.\n"
     )
+
+
+def _validate_pause_target(tid: Any, raw: Any) -> dict[str, Any]:
+    key_tid = _validate_slug(tid, field="targets key", code="PAUSE_RECORD_INVALID")
+    if not isinstance(raw, dict):
+        raise ReleasePauseError("PAUSE_RECORD_INVALID", f"target {key_tid!r} must be a JSON object")
+    if raw.get("task_id") != key_tid:
+        raise ReleasePauseError("PAUSE_RECORD_INVALID", f"target {key_tid!r} task_id mismatch")
+    _validate_nonempty_nonce(raw.get("run_nonce"), field=f"targets[{key_tid}].run_nonce", code="PAUSE_RECORD_INVALID")
+    _validate_string_list(raw.get("owned_paths"), field=f"targets[{key_tid}].owned_paths", code="PAUSE_RECORD_INVALID")
+    for opt_str in ("repo", "repository", "branch", "agent", "model", "effort"):
+        val = raw.get(opt_str)
+        if val is not None and not isinstance(val, str):
+            raise ReleasePauseError("PAUSE_RECORD_INVALID", f"targets[{key_tid}].{opt_str} must be a string or null")
+    return raw
 
 
 def _load_pause_record(tasks_dir: Path, pause_id: str) -> dict[str, Any]:
     validated = _validate_slug(pause_id, field="pause_id", code="PAUSE_ID_INVALID")
-    record = _read_json_below(
-        _pause_store_root(tasks_dir) / validated,
+    record = _read_json_anchored(
+        tasks_dir,
+        (PAUSE_DIR_NAME, validated),
         "pause.json",
         not_found_code="PAUSE_RECORD_NOT_FOUND",
         invalid_code="PAUSE_RECORD_INVALID",
     )
     if record.get("schema_version") != SCHEMA_VERSION or record.get("pause_id") != validated:
         raise ReleasePauseError("PAUSE_RECORD_INVALID", "pause.json schema_version or pause_id mismatch")
-    if not isinstance(record.get("targets"), dict):
+    if record.get("state") not in {"active", "closed"}:
+        raise ReleasePauseError("PAUSE_RECORD_INVALID", "pause.json state must be 'active' or 'closed'")
+    targets = record.get("targets")
+    if not isinstance(targets, dict):
         raise ReleasePauseError("PAUSE_RECORD_INVALID", "pause.json targets must be an object")
+    for tid, raw_target in targets.items():
+        _validate_pause_target(tid, raw_target)
     return record
 
 
 def _resolve_pause_id(tasks_dir: Path, pause_id: str | None) -> str:
     if pause_id is not None:
         return _validate_slug(pause_id, field="pause_id", code="PAUSE_ID_INVALID")
-    store_root = _pause_store_root(tasks_dir)
-    if not store_root.is_dir() or store_root.is_symlink():
-        raise ReleasePauseError("NO_PAUSE_FOUND", "no release-pause records exist in the task store")
+    try:
+        store_fd = _open_dir_chain(tasks_dir, PAUSE_DIR_NAME, create=False)
+    except FileNotFoundError:
+        raise ReleasePauseError("NO_PAUSE_FOUND", "no release-pause records exist in the task store") from None
     candidates: list[tuple[str, str]] = []
-    for entry in sorted(store_root.iterdir()):
-        if entry.is_symlink() or not entry.is_dir() or not _SLUG_RE.fullmatch(entry.name):
+    try:
+        names = sorted(os.listdir(store_fd))
+    finally:
+        os.close(store_fd)
+    for name in names:
+        if not _SLUG_RE.fullmatch(name):
             continue
         try:
-            rec = _load_pause_record(tasks_dir, entry.name)
+            rec = _load_pause_record(tasks_dir, name)
         except ReleasePauseError:
             continue
         created = rec.get("created_at")
         if isinstance(created, str):
-            candidates.append((created, entry.name))
+            candidates.append((created, name))
     if not candidates:
         raise ReleasePauseError("NO_PAUSE_FOUND", "no valid release-pause records exist in the task store")
     candidates.sort()
@@ -453,15 +625,20 @@ def _resolve_pause_id(tasks_dir: Path, pause_id: str | None) -> str:
 def active_pauses(*, tasks_dir: Path | None = None) -> list[dict[str, Any]]:
     """Return every active release-pause record currently stored under ``tasks_dir``."""
     root = _resolve_tasks_dir(tasks_dir)
-    store_root = _pause_store_root(root)
-    if not store_root.is_dir() or store_root.is_symlink():
+    try:
+        store_fd = _open_dir_chain(root, PAUSE_DIR_NAME, create=False)
+    except FileNotFoundError:
         return []
+    try:
+        names = sorted(os.listdir(store_fd))
+    finally:
+        os.close(store_fd)
     found: list[dict[str, Any]] = []
-    for entry in sorted(store_root.iterdir()):
-        if entry.is_symlink() or not entry.is_dir() or not _SLUG_RE.fullmatch(entry.name):
+    for name in names:
+        if not _SLUG_RE.fullmatch(name):
             continue
         try:
-            rec = _load_pause_record(root, entry.name)
+            rec = _load_pause_record(root, name)
         except ReleasePauseError:
             continue
         if rec.get("state") == "active":
@@ -502,15 +679,25 @@ def send_pause(
     else:
         resolved_pause_id = _validate_slug(pause_id, field="pause_id", code="PAUSE_ID_INVALID")
 
-    pause_dir = _pause_store_root(root) / resolved_pause_id
-    if pause_dir.exists() or pause_dir.is_symlink():
-        raise ReleasePauseError("PAUSE_ALREADY_EXISTS", f"pause_id {resolved_pause_id!r} already exists")
-
     live_write = _discover_live_write_tasks(root)
+    pause_root_fd = _open_dir_chain(root, PAUSE_DIR_NAME, create=True)
+    try:
+        try:
+            os.lstat(resolved_pause_id, dir_fd=pause_root_fd)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ReleasePauseError("PAUSE_ALREADY_EXISTS", f"pause_id {resolved_pause_id!r} already exists")
+    finally:
+        os.close(pause_root_fd)
     if task_ids:
         selected: dict[str, dict[str, Any]] = {}
+        seen_ids: set[str] = set()
         for raw_tid in task_ids:
             tid = _validate_slug(raw_tid, field="task_id", code="TASK_ID_INVALID")
+            if tid in seen_ids:
+                raise ReleasePauseError("DUPLICATE_TARGET", f"duplicate --task-id {tid!r}")
+            seen_ids.add(tid)
             if tid not in live_write:
                 raise ReleasePauseError(
                     "TARGET_NOT_LIVE_WRITE_TASK",
@@ -526,19 +713,23 @@ def send_pause(
     for tid in sorted(selected):
         rec = selected[tid]
         branch = rec.get("publish_branch") or rec.get("worktree_branch")
+        if branch is not None and not isinstance(branch, str):
+            raise ReleasePauseError("TASK_RECORD_INVALID", f"task {tid!r} has non-string branch")
+        run_nonce = _validate_nonempty_nonce(rec.get("run_nonce"), field=f"{tid}.run_nonce", code="TASK_RECORD_INVALID")
+        owned_paths = _validate_string_list(rec.get("owned_paths"), field=f"{tid}.owned_paths", code="TASK_RECORD_INVALID")
         targets[tid] = {
             "task_id": tid,
-            "run_nonce": str(rec.get("run_nonce") or ""),
-            "repo": rec.get("repo"),
-            "repository": rec.get("repository"),
+            "run_nonce": run_nonce,
+            "repo": rec.get("repo") if isinstance(rec.get("repo"), str) else None,
+            "repository": rec.get("repository") if isinstance(rec.get("repository"), str) else None,
             "branch": branch,
-            "agent": rec.get("agent"),
-            "model": rec.get("model"),
-            "effort": rec.get("effort") or "high",
-            "owned_paths": list(rec.get("owned_paths") or []),
-            "prompt_file": rec.get("prompt_file"),
-            "worktree_path": rec.get("worktree_path"),
-            "started_at": rec.get("started_at"),
+            "agent": rec.get("agent") if isinstance(rec.get("agent"), str) else None,
+            "model": rec.get("model") if isinstance(rec.get("model"), str) else None,
+            "effort": rec.get("effort") if isinstance(rec.get("effort"), str) else "high",
+            "owned_paths": owned_paths,
+            "prompt_file": rec.get("prompt_file") if isinstance(rec.get("prompt_file"), str) else None,
+            "worktree_path": rec.get("worktree_path") if isinstance(rec.get("worktree_path"), str) else None,
+            "started_at": rec.get("started_at") if isinstance(rec.get("started_at"), str) else None,
             "message_id": None,
             "delivery_ids": [],
         }
@@ -555,8 +746,7 @@ def send_pause(
         "channel": clean_channel,
         "targets": targets,
     }
-    # Write the authoritative pause record before publishing Fleet messages so workers never race verification.
-    record_path = _write_json_atomic(pause_dir, "pause.json", pause_record, anchor=root)
+    record_path = _write_json_anchored(root, (PAUSE_DIR_NAME, resolved_pause_id), "pause.json", pause_record)
 
     failed_publishes: list[dict[str, str]] = []
     sent_count = 0
@@ -591,7 +781,7 @@ def send_pause(
                     sent_count += 1
         except (AuthorityServiceError, OSError) as exc:
             raise ReleasePauseError("FLEET_PUBLISH_UNAVAILABLE", f"fleet comms publish failed: {exc}") from None
-        _write_json_atomic(pause_dir, "pause.json", pause_record, anchor=root)
+        _write_json_anchored(root, (PAUSE_DIR_NAME, resolved_pause_id), "pause.json", pause_record)
 
     result: dict[str, Any] = {
         "ok": len(failed_publishes) == 0,
@@ -654,28 +844,28 @@ def verify_pause(
     if not hmac.compare_digest(stored_token, clean_token):
         raise ReleasePauseError("PAUSE_TOKEN_MISMATCH", "token does not match the task-store pause record")
 
-    targets = record["targets"]
-    target = targets.get(clean_task_id)
+    target = record["targets"].get(clean_task_id)
     if not isinstance(target, dict):
         raise ReleasePauseError("TASK_NOT_TARGETED", f"task {clean_task_id!r} is not targeted by pause {clean_pause_id!r}")
 
-    expected_nonce = str(target.get("run_nonce") or "")
+    expected_nonce = _validate_nonempty_nonce(target.get("run_nonce"), field="target.run_nonce", code="PAUSE_RECORD_INVALID")
     effective_nonce = run_nonce
     if effective_nonce is None:
-        live_record = _load_task_record(root, clean_task_id)
-        if isinstance(live_record, dict) and isinstance(live_record.get("run_nonce"), str):
-            effective_nonce = live_record["run_nonce"]
-    if expected_nonce:
-        if effective_nonce is None:
+        live_record, load_err = _load_task_record_strict(root, clean_task_id)
+        if load_err is not None or not isinstance(live_record, dict):
             raise ReleasePauseError(
                 "RUN_NONCE_UNVERIFIABLE",
                 f"task {clean_task_id!r} run_nonce cannot be read to verify against the targeted pause run",
             )
-        if effective_nonce != expected_nonce:
-            raise ReleasePauseError(
-                "RUN_NONCE_MISMATCH",
-                f"task {clean_task_id!r} run_nonce does not match the targeted pause run",
-            )
+        raw_nonce = live_record.get("run_nonce")
+        if not isinstance(raw_nonce, str) or not raw_nonce.strip():
+            raise ReleasePauseError("RUN_NONCE_UNVERIFIABLE", f"task {clean_task_id!r} record has no valid run_nonce")
+        effective_nonce = raw_nonce
+    if effective_nonce != expected_nonce:
+        raise ReleasePauseError(
+            "RUN_NONCE_MISMATCH",
+            f"task {clean_task_id!r} run_nonce does not match the targeted pause run",
+        )
 
     return {
         "ok": True,
@@ -699,9 +889,7 @@ def verify_pause_delivery(
 ) -> dict[str, Any]:
     """Verify a raw Fleet Comms ``deliveries receive`` delivery object."""
     sender = delivery.get("sender")
-    if not isinstance(sender, str):
-        raise ReleasePauseError("NON_CTO_SENDER", "delivery is missing a string sender")
-    if sender != CTO_SENDER:
+    if not isinstance(sender, str) or sender != CTO_SENDER:
         raise ReleasePauseError(
             "NON_CTO_SENDER",
             f"refusing RELEASE-PAUSE from sender {sender!r}; only exact {CTO_SENDER!r} is authorized",
@@ -731,6 +919,9 @@ def record_handoff(
     pr_number: int,
     handoff_path: Path,
     handoff_sha256: str,
+    terminal: str = "merge",
+    pr_state: str = "draft",
+    added_hold: bool = False,
     repo: str | None = None,
     pr_url: str | None = None,
     run_nonce: str | None = None,
@@ -745,6 +936,13 @@ def record_handoff(
         run_nonce=run_nonce,
         tasks_dir=tasks_dir,
     )
+    if terminal not in VALID_TERMINALS:
+        raise ReleasePauseError("INVALID_TERMINAL", f"terminal must be one of {sorted(VALID_TERMINALS)}")
+    if pr_state not in VALID_PR_STATES:
+        raise ReleasePauseError("INVALID_PR_STATE", f"pr_state must be one of {sorted(VALID_PR_STATES)}")
+    if not isinstance(added_hold, bool):
+        raise ReleasePauseError("INVALID_ADDED_HOLD", "added_hold must be a boolean")
+
     root = _resolve_tasks_dir(tasks_dir)
     if not isinstance(branch, str) or _has_forbidden_chars(branch):
         raise ReleasePauseError("INVALID_BRANCH", "branch contains forbidden control or format characters")
@@ -757,8 +955,7 @@ def record_handoff(
     clean_head = _validate_sha40(head_sha)
     clean_pr = _validate_pr(pr_number)
     expected_digest = _validate_sha256(handoff_sha256)
-    resolved_handoff = handoff_path.expanduser()
-    actual_digest = _read_regular_sha256(resolved_handoff)
+    actual_digest, canonical_handoff = _read_handoff_sha256_anchored(root, verified["task_id"], handoff_path)
     if not hmac.compare_digest(actual_digest, expected_digest):
         raise ReleasePauseError(
             "HANDOFF_SHA256_MISMATCH",
@@ -785,28 +982,41 @@ def record_handoff(
         "branch": clean_branch,
         "head_sha": clean_head,
         "pr": clean_pr,
+        "pr_state": pr_state,
         "pr_url": clean_url,
-        "handoff_path": str(resolved_handoff),
+        "terminal": terminal,
+        "added_hold": added_hold,
+        "handoff_path": str(canonical_handoff),
         "handoff_sha256": actual_digest,
         "recorded_at": _utc_now(),
     }
-    handoffs_dir = _pause_store_root(root) / verified["pause_id"] / "handoffs"
-    receipt_path = _write_json_atomic(handoffs_dir, f"{verified['task_id']}.json", receipt, anchor=root)
+    receipt_path = _write_json_anchored(
+        root,
+        (PAUSE_DIR_NAME, verified["pause_id"], "handoffs"),
+        f"{verified['task_id']}.json",
+        receipt,
+    )
     return {"ok": True, "receipt_path": str(receipt_path), **receipt}
 
 
-def _read_optional_receipt(directory: Path, filename: str) -> dict[str, Any] | None:
+def _read_optional_receipt(
+    tasks_dir: Path,
+    components: Sequence[str],
+    filename: str,
+) -> tuple[dict[str, Any] | None, str | None]:
     try:
-        return _read_json_below(
-            directory,
+        data = _read_json_anchored(
+            tasks_dir,
+            components,
             filename,
             not_found_code="RECEIPT_MISSING",
             invalid_code="RECEIPT_INVALID",
         )
     except ReleasePauseError as exc:
         if exc.code == "RECEIPT_MISSING":
-            return None
-        return {"_invalid": exc.reason}
+            return None, None
+        return None, exc.code
+    return data, None
 
 
 def pause_status(
@@ -814,19 +1024,17 @@ def pause_status(
     pause_id: str | None = None,
     tasks_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Report who has handed off, pushed head verification, and resume eligibility for one pause."""
+    """Report positive settlement, hand-off digest verification, pushed head, and resume eligibility."""
     root = _resolve_tasks_dir(tasks_dir)
     resolved_id = _resolve_pause_id(root, pause_id)
     pause_record = _load_pause_record(root, resolved_id)
-    pause_dir = _pause_store_root(root) / resolved_id
-    handoffs_dir = pause_dir / "handoffs"
-    resumes_dir = pause_dir / "resumes"
 
     tasks_out: list[dict[str, Any]] = []
     counts = {
         "targeted": 0,
         "active": 0,
         "settled": 0,
+        "unknown": 0,
         "handed_off": 0,
         "not_handed_off": 0,
         "resumed": 0,
@@ -836,22 +1044,22 @@ def pause_status(
     for tid in sorted(pause_record["targets"]):
         target = pause_record["targets"][tid]
         counts["targeted"] += 1
-        expected_nonce = str(target.get("run_nonce") or "")
-        task_rec = _load_task_record(root, tid)
-        handoff = _read_optional_receipt(handoffs_dir, f"{tid}.json")
-        resumed = _read_optional_receipt(resumes_dir, f"{tid}.json")
-        if resumed is not None and "_invalid" in resumed:
-            resumed = None
+        expected_nonce = _validate_nonempty_nonce(target.get("run_nonce"), field=f"{tid}.run_nonce", code="PAUSE_RECORD_INVALID")
+        task_rec, task_err = _load_task_record_strict(root, tid)
+        handoff, handoff_err = _read_optional_receipt(root, (PAUSE_DIR_NAME, resolved_id, "handoffs"), f"{tid}.json")
+        resumed, resumed_err = _read_optional_receipt(root, (PAUSE_DIR_NAME, resolved_id, "resumes"), f"{tid}.json")
 
-        task_status = str(task_rec.get("status")) if isinstance(task_rec, dict) and task_rec.get("status") else "unknown"
-        nonce_matches = (
-            isinstance(task_rec, dict)
-            and (not expected_nonce or str(task_rec.get("run_nonce") or "") == expected_nonce)
-        )
-        if task_status in ACTIVE_STATUSES and nonce_matches:
+        raw_status = task_rec.get("status") if isinstance(task_rec, dict) else None
+        task_status = raw_status if isinstance(raw_status, str) and raw_status else "unknown"
+        raw_nonce = task_rec.get("run_nonce") if isinstance(task_rec, dict) else None
+        nonce_matches = isinstance(raw_nonce, str) and raw_nonce == expected_nonce
+
+        if task_err is None and task_rec is not None and nonce_matches and task_status in ACTIVE_STATUSES:
             counts["active"] += 1
-        elif task_status in TERMINAL_STATUSES and nonce_matches:
+        elif task_err is None and task_rec is not None and nonce_matches and task_status in TERMINAL_STATUSES:
             counts["settled"] += 1
+        else:
+            counts["unknown"] += 1
 
         pushed_head = (
             task_rec.get("remote_head_sha")
@@ -859,20 +1067,27 @@ def pause_status(
             and nonce_matches
             and task_rec.get("push_state") == "pushed"
             and isinstance(task_rec.get("remote_head_sha"), str)
+            and bool(_SHA40_RE.fullmatch(task_rec["remote_head_sha"]))
             else None
         )
         worker_head = (
             task_rec.get("head_sha")
-            if isinstance(task_rec, dict) and nonce_matches and isinstance(task_rec.get("head_sha"), str)
+            if isinstance(task_rec, dict)
+            and nonce_matches
+            and isinstance(task_rec.get("head_sha"), str)
+            and bool(_SHA40_RE.fullmatch(task_rec["head_sha"]))
             else None
         )
 
+        handoff_terminal = handoff.get("terminal", "merge") if isinstance(handoff, dict) else "merge"
+        handoff_pr_state = handoff.get("pr_state", "draft") if isinstance(handoff, dict) else "draft"
+        handoff_added_hold = handoff.get("added_hold", False) if isinstance(handoff, dict) else False
         handoff_valid = (
-            isinstance(handoff, dict)
-            and "_invalid" not in handoff
+            handoff_err is None
+            and isinstance(handoff, dict)
             and handoff.get("pause_id") == resolved_id
             and handoff.get("task_id") == tid
-            and (not expected_nonce or str(handoff.get("run_nonce") or "") == expected_nonce)
+            and handoff.get("run_nonce") == expected_nonce
             and isinstance(handoff.get("head_sha"), str)
             and bool(_SHA40_RE.fullmatch(handoff["head_sha"]))
             and isinstance(handoff.get("pr"), int)
@@ -884,17 +1099,31 @@ def pause_status(
             and bool(handoff["handoff_path"])
             and isinstance(handoff.get("handoff_sha256"), str)
             and bool(_SHA256_RE.fullmatch(handoff["handoff_sha256"]))
+            and handoff_terminal in VALID_TERMINALS
+            and handoff_pr_state in VALID_PR_STATES
+            and isinstance(handoff_added_hold, bool)
         )
         handoff_head = handoff["head_sha"] if handoff_valid and handoff is not None else None
+
+        handoff_file_ok = False
+        if handoff_valid and handoff is not None:
+            try:
+                actual_digest, _ = _read_handoff_sha256_anchored(root, tid, Path(handoff["handoff_path"]))
+                handoff_file_ok = hmac.compare_digest(actual_digest, handoff["handoff_sha256"])
+            except ReleasePauseError:
+                handoff_file_ok = False
+
         head_matches = bool(
-            handoff_head
-            and pushed_head
-            and handoff_head == pushed_head
-            and (worker_head is None or worker_head == handoff_head)
+            handoff_head is not None
+            and pushed_head is not None
+            and worker_head is not None
+            and handoff_head == pushed_head == worker_head
         )
 
         not_handed_off_reason: str | None = None
-        if task_rec is None:
+        if task_err is not None:
+            not_handed_off_reason = f"task_record_unreadable:{task_err}"
+        elif task_rec is None:
             not_handed_off_reason = "task_record_missing"
         elif not nonce_matches:
             not_handed_off_reason = "run_nonce_mismatch"
@@ -902,18 +1131,25 @@ def pause_status(
             not_handed_off_reason = "task_still_running"
         elif task_status not in TERMINAL_STATUSES:
             not_handed_off_reason = f"task_status_unknown:{task_status}"
+        elif handoff_err is not None:
+            not_handed_off_reason = f"handoff_unreadable:{handoff_err}"
         elif handoff is None:
             not_handed_off_reason = "handoff_missing"
         elif not handoff_valid:
             not_handed_off_reason = "handoff_invalid"
+        elif not handoff_file_ok:
+            not_handed_off_reason = "handoff_file_changed"
+        elif worker_head is None:
+            not_handed_off_reason = "worker_head_missing"
         elif pushed_head is None:
             not_handed_off_reason = "not_pushed"
         elif not head_matches:
             not_handed_off_reason = "head_mismatch"
 
         handed_off = not_handed_off_reason is None
-        already_resumed = resumed is not None
-        resume_eligible = handed_off and not already_resumed
+        resume_state = resumed.get("state", "dispatched") if isinstance(resumed, dict) else None
+        already_resumed = resumed_err is None and resumed is not None and resume_state == "dispatched"
+        resume_eligible = handed_off and resumed_err is None and resumed is None
         if handed_off:
             counts["handed_off"] += 1
         else:
@@ -932,22 +1168,28 @@ def pause_status(
                 "task_status": task_status,
                 "branch": (handoff["branch"] if handoff_valid and handoff is not None else target.get("branch")),
                 "pr": (handoff["pr"] if handoff_valid and handoff is not None else None),
+                "pr_state": (handoff_pr_state if handoff_valid else None),
                 "pr_url": (handoff.get("pr_url") if handoff_valid and handoff is not None else None),
+                "terminal": (handoff_terminal if handoff_valid else None),
+                "added_hold": (handoff_added_hold if handoff_valid else None),
                 "worker_head": worker_head,
                 "pushed_head": pushed_head,
                 "handoff_head": handoff_head,
                 "head_matches_handoff": head_matches,
                 "handoff_recorded": handoff_valid,
+                "handoff_file_verified": handoff_file_ok,
                 "handoff_path": (handoff.get("handoff_path") if handoff_valid and handoff is not None else None),
                 "handoff_sha256": (handoff.get("handoff_sha256") if handoff_valid and handoff is not None else None),
                 "handoff_recorded_at": (handoff.get("recorded_at") if handoff_valid and handoff is not None else None),
                 "handed_off": handed_off,
                 "not_handed_off_reason": not_handed_off_reason,
                 "resume_eligible": resume_eligible,
+                "resume_receipt_error": resumed_err,
                 "resumed": resumed,
             }
         )
 
+    all_settled = counts["targeted"] == counts["settled"] and counts["active"] == 0 and counts["unknown"] == 0
     return {
         "ok": True,
         "pause_id": resolved_id,
@@ -955,14 +1197,94 @@ def pause_status(
         "owner_go_ref": pause_record.get("owner_go_ref"),
         "reason": pause_record.get("reason"),
         "created_at": pause_record.get("created_at"),
-        "all_settled": counts["active"] == 0,
+        "all_settled": all_settled,
         "counts": counts,
         "tasks": tasks_out,
     }
 
 
+def _default_pr_inspector(repo_slug: str, pr_number: int) -> dict[str, Any]:
+    from lu_machinery.publish import github as publish_github
+
+    result = publish_github.read(
+        "pull",
+        repo=repo_slug,
+        number=pr_number,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        raise ReleasePauseError("PR_READ_FAILED", f"cannot inspect PR #{pr_number} in {repo_slug}")
+    try:
+        parsed = json_depth.loads(result.stdout, max_depth=_JSON_MAX_DEPTH)
+    except (ValueError, RecursionError):
+        raise ReleasePauseError("PR_READ_FAILED", f"invalid JSON while inspecting PR #{pr_number}") from None
+    if not isinstance(parsed, dict):
+        raise ReleasePauseError("PR_READ_FAILED", f"PR #{pr_number} response is not an object")
+    return parsed
+
+
+def _verify_live_pr_for_takeover(
+    inspector: PRInspector,
+    *,
+    repo_slug: str,
+    pr_number: int,
+    expected_branch: str,
+    expected_head: str,
+    expected_pr_state: str,
+) -> str | None:
+    """Return ``None`` when live PR matches the hand-off exactly, else a typed refusal reason."""
+    try:
+        pr_data = inspector(repo_slug, pr_number)
+    except ReleasePauseError as exc:
+        return f"pr_verify_failed:{exc.code}"
+    except Exception as exc:
+        return f"pr_verify_failed:{type(exc).__name__}"
+
+    if not isinstance(pr_data, dict):
+        return "pr_verify_invalid_response"
+    state = pr_data.get("state")
+    if not isinstance(state, str) or state.lower() != "open":
+        return f"pr_not_open:{state!r}"
+
+    base_repo = ((pr_data.get("base") or {}).get("repo") or {}).get("full_name") if isinstance(pr_data.get("base"), dict) else None
+    if isinstance(base_repo, str) and base_repo and base_repo.lower() != repo_slug.lower():
+        return "pr_repo_mismatch"
+
+    head = pr_data.get("head")
+    if not isinstance(head, dict):
+        return "pr_head_missing"
+    if head.get("ref") != expected_branch:
+        return "pr_branch_mismatch"
+    if head.get("sha") != expected_head:
+        return "pr_head_mismatch"
+
+    is_draft = pr_data.get("draft")
+    if expected_pr_state == "draft":
+        if is_draft is not True:
+            return "pr_not_draft"
+    else:
+        labels = pr_data.get("labels")
+        label_names = {
+            item.get("name")
+            for item in labels
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+        } if isinstance(labels, list) else set()
+        if "hold" not in label_names or pr_data.get("auto_merge") is not None:
+            return "pr_missing_hold_protection"
+    return None
+
+
 def _default_dispatch_runner(argv: list[str]) -> tuple[int, str, str]:
-    completed = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=120)
+    try:
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        completed = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=120)
+    except subprocess.TimeoutExpired:
+        return -1, "", "dispatch_timeout_after_120s"
+    except OSError as exc:
+        return -1, "", f"dispatch_os_error:{type(exc).__name__}"
     return completed.returncode, completed.stdout, completed.stderr
 
 
@@ -984,30 +1306,77 @@ def _build_takeover_brief(
     branch = entry["branch"]
     head_sha = entry["pushed_head"]
     repo = entry.get("repository") or entry.get("repo") or "unknown"
+    terminal = entry.get("terminal") or "merge"
+    pr_state = entry.get("pr_state") or "draft"
+    added_hold = bool(entry.get("added_hold"))
+    chain_skill = "full-stop" if terminal == "ready" else "full-send"
     owned_paths = list(target.get("owned_paths") or [])
     owned_line = ", ".join(owned_paths) if owned_paths else "(inherit from predecessor PR)"
+
+    step3_parts: list[str] = []
+    if pr_state == "draft":
+        step3_parts.append(
+            f'mark draft PR `#{pr}` ready via `"$PY" -m lu_machinery.publish pr-ready --number {pr}`'
+        )
+    if added_hold and terminal == "merge":
+        step3_parts.append(
+            f'remove the pause-added `hold` label via `"$PY" -m lu_machinery.publish pr-edit --number {pr} --remove-labels hold`'
+        )
+    elif terminal == "ready":
+        step3_parts.append("keep the `hold` label and never merge or enqueue (`full-stop` terminal is `ready`)")
+    else:
+        step3_parts.append("do not remove any pre-existing `hold` label that was not added by this pause")
+    step3_text = "; ".join(step3_parts)
+
     return (
         f"# Release-pause takeover: PR #{pr} ({entry['task_id']})\n\n"
-        f"Run the `takeover` skill (`takeover #{pr} then full-send`) to finish the work paused by "
+        f"Run the `takeover` skill (`takeover #{pr} then {chain_skill}`) to finish the work paused by "
         f"release pause `{pause_id}`.\n\n"
         "## Predecessor hand-off\n"
         f"- Predecessor task: `{entry['task_id']}` (run_nonce `{entry['run_nonce']}`)\n"
         f"- Repository: `{repo}`\n"
-        f"- Draft PR: `#{pr}`\n"
+        f"- PR: `#{pr}` (recorded state: `{pr_state}`, terminal: `{terminal}`, pause_added_hold: `{added_hold}`)\n"
         f"- Branch (continue in place): `{branch}`\n"
         f"- Verified pushed head at pause: `{head_sha}`\n"
         f"- Hand-off record path: `{entry['handoff_path']}`\n"
         f"- Hand-off record sha256: `{entry['handoff_sha256']}`\n"
         f"- Owned paths: {owned_line}\n\n"
         "## Instructions\n"
-        "1. Read the predecessor draft PR, the hand-off record above (verify its sha256), and confirm "
+        "1. Read the predecessor PR, the hand-off record above (verify its sha256), and confirm "
         f"`origin/{branch}` is at `{head_sha}`.\n"
         "2. Continue in place on the same branch (`--branch`) and preserve original contributor credit.\n"
-        f"3. When entering `full-send` step 4, mark draft PR `#{pr}` ready via "
-        f"`\"$PY\" -m lu_machinery.publish pr-ready --number {pr}` (remove any `hold` label if present) "
-        "so PR CI and `review-loop` run on the pushed head.\n"
-        "4. Complete `full-send` through review, green CI, landing, and clean exit.\n"
+        f"3. When entering `{chain_skill}` step 4: {step3_text}.\n"
+        f"4. Complete `{chain_skill}` cleanly and exit with an empty working tree.\n"
     )
+
+
+def _reconcile_reserved_resume(
+    tasks_dir: Path,
+    pause_id: str,
+    tid: str,
+    resumed: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    """Reconcile an existing ``state=='reserved'`` resume receipt against ``tasks_dir`` before retry."""
+    reserved_id = resumed.get("takeover_task_id")
+    if not isinstance(reserved_id, str) or not _SLUG_RE.fullmatch(reserved_id):
+        raise ReleasePauseError("RESUME_RECEIPT_INVALID", f"corrupt reserved takeover_task_id for {tid!r}")
+    existing, err = _load_task_record_strict(tasks_dir, reserved_id)
+    if err is not None:
+        raise ReleasePauseError("RESUME_RECONCILE_UNREADABLE", f"cannot reconcile reserved task {reserved_id!r}: {err}")
+    if existing is not None:
+        status_val = existing.get("status")
+        nonce_val = existing.get("run_nonce")
+        if isinstance(status_val, str) and (status_val in ACTIVE_STATUSES or status_val == "done"):
+            promoted = {
+                **resumed,
+                "state": "dispatched",
+                "takeover_run_nonce": nonce_val if isinstance(nonce_val, str) else resumed.get("takeover_run_nonce"),
+                "reconciled_at": _utc_now(),
+            }
+            _write_json_anchored(tasks_dir, (PAUSE_DIR_NAME, pause_id, "resumes"), f"{tid}.json", promoted)
+            return "already_dispatched", promoted
+        return "reserved_failed_needs_operator", resumed
+    return "reserved_never_started", resumed
 
 
 def resume_pause(
@@ -1023,175 +1392,257 @@ def resume_pause(
     python_executable: str | None = None,
     environ: Mapping[str, str] | None = None,
     dispatch_runner: DispatchRunner | None = None,
+    pr_inspector: PRInspector | None = None,
 ) -> dict[str, Any]:
-    """Dispatch one ``takeover`` worker per verified handed-off task; refuse tasks that did not hand off."""
+    """Verify live PR/head, reserve takeover IDs under lock, and dispatch one takeover per hand-off."""
     env = os.environ if environ is None else environ
     _require_cto_caller(env, initiator)
     root = _resolve_tasks_dir(tasks_dir)
-    status = pause_status(pause_id=pause_id, tasks_dir=root)
-    resolved_id = status["pause_id"]
-    pause_record = _load_pause_record(root, resolved_id)
-    by_id = {entry["task_id"]: entry for entry in status["tasks"]}
+    resolved_id = _resolve_pause_id(root, pause_id)
+    _load_pause_record(root, resolved_id)
 
-    explicit_ids: list[str] | None = None
-    if task_ids:
-        explicit_ids = []
-        for raw_tid in task_ids:
-            tid = _validate_slug(raw_tid, field="task_id", code="TASK_ID_INVALID")
-            if tid not in by_id:
-                raise ReleasePauseError("TASK_NOT_IN_PAUSE", f"task {tid!r} is not part of pause {resolved_id!r}")
-            explicit_ids.append(tid)
-        for tid in explicit_ids:
-            entry = by_id[tid]
+    with _pause_lock(root, resolved_id, "resume.lock"):
+        status = pause_status(pause_id=resolved_id, tasks_dir=root)
+        pause_record = _load_pause_record(root, resolved_id)
+        by_id = {entry["task_id"]: entry for entry in status["tasks"]}
+
+        explicit_ids: list[str] | None = None
+        if task_ids:
+            explicit_ids = []
+            seen_req: set[str] = set()
+            for raw_tid in task_ids:
+                tid = _validate_slug(raw_tid, field="task_id", code="TASK_ID_INVALID")
+                if tid in seen_req:
+                    raise ReleasePauseError("DUPLICATE_TARGET", f"duplicate --task-id {tid!r}")
+                seen_req.add(tid)
+                if tid not in by_id:
+                    raise ReleasePauseError("TASK_NOT_IN_PAUSE", f"task {tid!r} is not part of pause {resolved_id!r}")
+                explicit_ids.append(tid)
+            for tid in explicit_ids:
+                entry = by_id[tid]
+                if entry["resume_receipt_error"] is not None:
+                    raise ReleasePauseError(
+                        "RESUME_RECEIPT_INVALID",
+                        f"resume receipt for {tid!r} is unreadable ({entry['resume_receipt_error']})",
+                    )
+                if not entry["handed_off"]:
+                    raise ReleasePauseError(
+                        "HANDOFF_INCOMPLETE",
+                        f"refusing takeover for {tid!r}: did not hand off ({entry['not_handed_off_reason']})",
+                        details={"task_id": tid, "not_handed_off_reason": entry["not_handed_off_reason"]},
+                    )
+                if entry["resumed"] is not None and entry["resumed"].get("state", "dispatched") == "dispatched":
+                    raise ReleasePauseError(
+                        "ALREADY_RESUMED",
+                        f"task {tid!r} was already resumed by {entry['resumed'].get('takeover_task_id')!r}",
+                    )
+
+        candidates = [by_id[tid] for tid in explicit_ids] if explicit_ids is not None else status["tasks"]
+        runner = dispatch_runner or _default_dispatch_runner
+        inspector = pr_inspector or _default_pr_inspector
+        py_exe = python_executable or str(project_interpreter())
+        if dispatch_runner is None:
+            py_path = Path(py_exe)
+            if not py_path.is_absolute() or not py_path.is_file() or not os.access(py_path, os.X_OK):
+                raise ReleasePauseError("INVALID_PYTHON_EXECUTABLE", f"python executable is not valid: {py_exe!r}")
+
+        dispatched: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        seen_repo_pr: set[tuple[str, int]] = set()
+
+        for entry in candidates:
+            tid = entry["task_id"]
+            if entry["resume_receipt_error"] is not None:
+                failed.append({"task_id": tid, "error": f"resume_receipt_invalid:{entry['resume_receipt_error']}"})
+                continue
             if not entry["handed_off"]:
-                raise ReleasePauseError(
-                    "HANDOFF_INCOMPLETE",
-                    f"refusing takeover for {tid!r}: did not hand off ({entry['not_handed_off_reason']})",
-                    details={"task_id": tid, "not_handed_off_reason": entry["not_handed_off_reason"]},
+                skipped.append({"task_id": tid, "reason": entry["not_handed_off_reason"]})
+                continue
+
+            existing_resume = entry["resumed"]
+            reuse_takeover_id: str | None = None
+            if existing_resume is not None:
+                rstate = existing_resume.get("state", "dispatched")
+                if rstate == "dispatched":
+                    skipped.append(
+                        {
+                            "task_id": tid,
+                            "reason": "already_resumed",
+                            "takeover_task_id": existing_resume.get("takeover_task_id"),
+                        }
+                    )
+                    continue
+                if rstate == "reserved":
+                    outcome, reconciled = _reconcile_reserved_resume(root, resolved_id, tid, existing_resume)
+                    if outcome == "already_dispatched":
+                        skipped.append(
+                            {
+                                "task_id": tid,
+                                "reason": "already_resumed",
+                                "takeover_task_id": reconciled.get("takeover_task_id"),
+                            }
+                        )
+                        continue
+                    if outcome == "reserved_failed_needs_operator":
+                        failed.append(
+                            {
+                                "task_id": tid,
+                                "takeover_task_id": reconciled.get("takeover_task_id"),
+                                "error": "reserved_takeover_failed_needs_reconciliation",
+                            }
+                        )
+                        continue
+                    reuse_takeover_id = str(reconciled["takeover_task_id"])
+                else:
+                    failed.append({"task_id": tid, "error": f"resume_receipt_invalid_state:{rstate!r}"})
+                    continue
+
+            target = pause_record["targets"][tid]
+            use_agent = agent or target.get("agent")
+            use_model = model or target.get("model")
+            use_effort = effort or target.get("effort") or "high"
+            use_repo = target.get("repo")
+            repo_slug = target.get("repository") or use_repo
+            if not all(isinstance(v, str) and v.strip() for v in (use_agent, use_model, use_repo, repo_slug)):
+                failed.append({"task_id": tid, "error": "missing_dispatch_metadata (agent, model, or repo)"})
+                continue
+
+            repo_pr_key = (str(repo_slug).lower(), int(entry["pr"]))
+            if repo_pr_key in seen_repo_pr:
+                skipped.append({"task_id": tid, "reason": "duplicate_repo_pr", "pr": entry["pr"]})
+                continue
+            seen_repo_pr.add(repo_pr_key)
+
+            pr_refusal = _verify_live_pr_for_takeover(
+                inspector,
+                repo_slug=str(repo_slug),
+                pr_number=int(entry["pr"]),
+                expected_branch=str(entry["branch"]),
+                expected_head=str(entry["pushed_head"]),
+                expected_pr_state=str(entry.get("pr_state") or "draft"),
+            )
+            if pr_refusal is not None:
+                if explicit_ids is not None:
+                    raise ReleasePauseError(
+                        "LIVE_PR_MISMATCH",
+                        f"refusing takeover for {tid!r} PR #{entry['pr']}: {pr_refusal}",
+                        details={"task_id": tid, "pr": entry["pr"], "reason": pr_refusal},
+                    )
+                skipped.append({"task_id": tid, "reason": pr_refusal, "pr": entry["pr"]})
+                continue
+
+            takeover_id = reuse_takeover_id or _takeover_task_id(tid)
+            brief_text = _build_takeover_brief(pause_id=resolved_id, target=target, entry=entry)
+            prompt_path = root / PAUSE_DIR_NAME / resolved_id / "resumes" / f"{tid}.prompt.md"
+
+            argv = [
+                py_exe,
+                "-I",
+                "-m",
+                "lu_machinery.dispatch",
+                "dispatch",
+                "--agent",
+                str(use_agent),
+                "--model",
+                str(use_model),
+                "--effort",
+                str(use_effort),
+                "--mode",
+                "workspace-write",
+                "--worktree",
+                "--repo",
+                str(use_repo),
+                "--branch",
+                str(entry["branch"]),
+                "--pinned-head",
+                str(entry["pushed_head"]),
+                "--task-id",
+                takeover_id,
+                "--prompt-file",
+                str(prompt_path),
+                "--initiator",
+                CTO_SENDER,
+            ]
+            for owned in target.get("owned_paths") or []:
+                if isinstance(owned, str) and owned:
+                    argv.extend(["--owned-path", owned])
+
+            if dry_run:
+                dispatched.append(
+                    {
+                        "source_task_id": tid,
+                        "takeover_task_id": takeover_id,
+                        "pr": entry["pr"],
+                        "pr_state": entry.get("pr_state"),
+                        "terminal": entry.get("terminal"),
+                        "branch": entry["branch"],
+                        "head_sha": entry["pushed_head"],
+                        "dry_run": True,
+                        "argv": argv,
+                    }
                 )
-            if entry["resumed"] is not None:
-                raise ReleasePauseError(
-                    "ALREADY_RESUMED",
-                    f"task {tid!r} was already resumed by {entry['resumed'].get('takeover_task_id')!r}",
+                continue
+
+            # Reserve prompt and durable takeover identity BEFORE invoking dispatcher so retries cannot double-launch.
+            _write_bytes_anchored(root, (PAUSE_DIR_NAME, resolved_id, "resumes"), prompt_path.name, brief_text.encode("utf-8"))
+            reserved_receipt: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "state": "reserved",
+                "pause_id": resolved_id,
+                "source_task_id": tid,
+                "source_run_nonce": entry["run_nonce"],
+                "source_pr": entry["pr"],
+                "source_pr_state": entry.get("pr_state"),
+                "source_terminal": entry.get("terminal"),
+                "source_branch": entry["branch"],
+                "source_head_sha": entry["pushed_head"],
+                "takeover_task_id": takeover_id,
+                "takeover_run_nonce": None,
+                "prompt_file": str(prompt_path),
+                "reserved_at": _utc_now(),
+            }
+            _write_json_anchored(root, (PAUSE_DIR_NAME, resolved_id, "resumes"), f"{tid}.json", reserved_receipt)
+
+            rc, stdout, stderr = runner(argv)
+            lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+            if rc != 0 or len(lines) < 2:
+                failed.append(
+                    {
+                        "task_id": tid,
+                        "takeover_task_id": takeover_id,
+                        "reserved_state": "reserved",
+                        "returncode": rc,
+                        "stderr": stderr.strip()[:400],
+                    }
                 )
+                continue
+            actual_task_id, run_nonce = lines[0], lines[1]
+            dispatched_receipt = {
+                **reserved_receipt,
+                "state": "dispatched",
+                "takeover_task_id": actual_task_id,
+                "takeover_run_nonce": run_nonce,
+                "resumed_at": _utc_now(),
+            }
+            _write_json_anchored(root, (PAUSE_DIR_NAME, resolved_id, "resumes"), f"{tid}.json", dispatched_receipt)
+            dispatched.append(dispatched_receipt)
 
-    candidates = [by_id[tid] for tid in explicit_ids] if explicit_ids is not None else status["tasks"]
-    runner = dispatch_runner or _default_dispatch_runner
-    py_exe = python_executable or str(project_interpreter())
-    resumes_dir = _pause_store_root(root) / resolved_id / "resumes"
-
-    dispatched: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
-    failed: list[dict[str, Any]] = []
-
-    for entry in candidates:
-        tid = entry["task_id"]
-        if not entry["handed_off"]:
-            skipped.append({"task_id": tid, "reason": entry["not_handed_off_reason"]})
-            continue
-        if entry["resumed"] is not None:
-            skipped.append(
-                {
-                    "task_id": tid,
-                    "reason": "already_resumed",
-                    "takeover_task_id": entry["resumed"].get("takeover_task_id"),
-                }
-            )
-            continue
-
-        target = pause_record["targets"][tid]
-        use_agent = agent or target.get("agent")
-        use_model = model or target.get("model")
-        use_effort = effort or target.get("effort") or "high"
-        use_repo = target.get("repo")
-        if not all(isinstance(v, str) and v.strip() for v in (use_agent, use_model, use_repo)):
-            failed.append({"task_id": tid, "error": "missing_dispatch_metadata (agent, model, or repo)"})
-            continue
-
-        takeover_id = _takeover_task_id(tid)
-        brief_text = _build_takeover_brief(pause_id=resolved_id, target=target, entry=entry)
-        prompt_path = resumes_dir / f"{tid}.prompt.md"
-        if not dry_run:
-            _ensure_safe_dir(resumes_dir, anchor=root)
-            dir_fd = _open_owned_dir(resumes_dir)
-            try:
-                tmp_name = f".{tid}.prompt.tmp.{os.getpid()}.{secrets.token_hex(4)}"
-                fd = safe_open_below(dir_fd, tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(brief_text.encode("utf-8"))
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp_name, prompt_path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            finally:
-                os.close(dir_fd)
-
-        argv = [
-            py_exe,
-            "-m",
-            "lu_machinery.dispatch",
-            "dispatch",
-            "--agent",
-            str(use_agent),
-            "--model",
-            str(use_model),
-            "--effort",
-            str(use_effort),
-            "--mode",
-            "workspace-write",
-            "--worktree",
-            "--repo",
-            str(use_repo),
-            "--branch",
-            str(entry["branch"]),
-            "--task-id",
-            takeover_id,
-            "--prompt-file",
-            str(prompt_path),
-            "--initiator",
-            CTO_SENDER,
-        ]
-        for owned in target.get("owned_paths") or []:
-            if isinstance(owned, str) and owned:
-                argv.extend(["--owned-path", owned])
-
-        if dry_run:
-            dispatched.append(
-                {
-                    "source_task_id": tid,
-                    "takeover_task_id": takeover_id,
-                    "pr": entry["pr"],
-                    "branch": entry["branch"],
-                    "head_sha": entry["pushed_head"],
-                    "dry_run": True,
-                    "argv": argv,
-                }
-            )
-            continue
-
-        rc, stdout, stderr = runner(argv)
-        lines = [line.strip() for line in stdout.splitlines() if line.strip()]
-        if rc != 0 or len(lines) < 2:
-            failed.append(
-                {
-                    "task_id": tid,
-                    "takeover_task_id": takeover_id,
-                    "returncode": rc,
-                    "stderr": stderr.strip()[:400],
-                }
-            )
-            continue
-        actual_task_id, run_nonce = lines[0], lines[1]
-        resume_receipt = {
-            "schema_version": SCHEMA_VERSION,
+        result = {
+            "ok": len(failed) == 0,
             "pause_id": resolved_id,
-            "source_task_id": tid,
-            "source_run_nonce": entry["run_nonce"],
-            "source_pr": entry["pr"],
-            "source_branch": entry["branch"],
-            "source_head_sha": entry["pushed_head"],
-            "takeover_task_id": actual_task_id,
-            "takeover_run_nonce": run_nonce,
-            "prompt_file": str(prompt_path),
-            "resumed_at": _utc_now(),
+            "dry_run": dry_run,
+            "dispatched": dispatched,
+            "skipped": skipped,
+            "failed": failed,
         }
-        _write_json_atomic(resumes_dir, f"{tid}.json", resume_receipt, anchor=root)
-        dispatched.append(resume_receipt)
-
-    result = {
-        "ok": len(failed) == 0,
-        "pause_id": resolved_id,
-        "dry_run": dry_run,
-        "dispatched": dispatched,
-        "skipped": skipped,
-        "failed": failed,
-    }
-    if failed:
-        raise ReleasePauseError(
-            "RESUME_DISPATCH_FAILED",
-            f"failed to dispatch {len(failed)} takeover(s)",
-            details=result,
-        )
-    return result
+        if failed:
+            raise ReleasePauseError(
+                "RESUME_DISPATCH_FAILED",
+                f"failed to dispatch {len(failed)} takeover(s)",
+                details=result,
+            )
+        return result
 
 
 def close_pause(
@@ -1211,7 +1662,7 @@ def close_pause(
         return {"ok": True, "pause_id": resolved_id, "state": "closed", "closed_at": record.get("closed_at")}
     record["state"] = "closed"
     record["closed_at"] = _utc_now()
-    _write_json_atomic(_pause_store_root(root) / resolved_id, "pause.json", record, anchor=root)
+    _write_json_anchored(root, (PAUSE_DIR_NAME, resolved_id), "pause.json", record)
     return {"ok": True, "pause_id": resolved_id, "state": "closed", "closed_at": record["closed_at"]}
 
 
@@ -1327,16 +1778,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_record = subs.add_parser(
         "record-handoff",
-        help="Record a worker's verified pushed head, draft PR, and hand-off digest for a pause",
+        help="Record a worker's verified pushed head, PR state, terminal, and hand-off digest for a pause",
         description=(
-            "Durably record a worker's hand-off receipt after pushing its branch and opening/updating its draft PR.\n"
+            "Durably record a worker's hand-off receipt after pushing HEAD to its publish branch and updating its PR.\n"
             "Use after verify succeeds and before acking the RELEASE-PAUSE delivery and exiting."
         ),
         epilog=(
             "Examples:\n"
             "  $LU_PYTHON -m lu_machinery.orchestration.release_pause record-handoff --pause-id rp-1 --token <hex> "
-            "--task-id worker-1 --branch agy/worker-1 --head <40-hex> --pr 1710 "
-            "--handoff-path /path/handoff.md --handoff-sha256 <64-hex>\n"
+            "--task-id worker-1 --branch agy/worker-1 --head <40-hex> --pr 1710 --terminal merge --pr-state draft "
+            "--handoff-path /path/worker-1.artifacts/release-pause-handoff.md --handoff-sha256 <64-hex>\n"
             "Outputs: handoffs/<task-id>.json under the pause directory and JSON receipt on stdout.\n"
             "Exit codes: 0 when recorded, 2 on verification or digest mismatch.\n"
             "Related: verify, status."
@@ -1346,10 +1797,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_record.add_argument("--pause-id", required=True, help="Verified pause ID (e.g. rp-20261129-a1b2c3)")
     p_record.add_argument("--token", required=True, help="Verified pause hex token")
     p_record.add_argument("--task-id", required=True, help="This worker's dispatch task ID")
-    p_record.add_argument("--branch", required=True, help="Pushed branch name (e.g. agy/cto-1234-task)")
+    p_record.add_argument("--branch", required=True, help="Designated publish branch name (e.g. agy/cto-1234-task)")
     p_record.add_argument("--head", required=True, help="Exact pushed 40-char lowercase Git commit SHA")
-    p_record.add_argument("--pr", required=True, type=int, help="Open draft PR number (positive integer, e.g. 1710)")
-    p_record.add_argument("--handoff-path", required=True, type=Path, help="Path to the written hand-off markdown file")
+    p_record.add_argument("--pr", required=True, type=int, help="Open PR number (positive integer, e.g. 1710)")
+    p_record.add_argument(
+        "--terminal",
+        choices=sorted(VALID_TERMINALS),
+        default="merge",
+        help="Predecessor delivery terminal: 'merge' for full-send, 'ready' for full-stop (default: merge)",
+    )
+    p_record.add_argument(
+        "--pr-state",
+        choices=sorted(VALID_PR_STATES),
+        default="draft",
+        help="PR state at hand-off: 'draft' for draft PR, 'ready_held' for existing ready PR protected with hold (default: draft)",
+    )
+    p_record.add_argument(
+        "--added-hold",
+        action="store_true",
+        help="Record that this pause added the hold label (so a merge-terminal takeover may remove it; default: off)",
+    )
+    p_record.add_argument(
+        "--handoff-path",
+        required=True,
+        type=Path,
+        help="Path inside <tasks-dir>/<task-id>.artifacts/ to the written hand-off markdown file",
+    )
     p_record.add_argument("--handoff-sha256", required=True, help="Expected 64-char hex SHA-256 of --handoff-path")
     p_record.add_argument("--repo", default=None, help="Optional repository slug override (default: inherited from task record)")
     p_record.add_argument("--pr-url", default=None, help="Optional PR URL (default: none)")
@@ -1358,9 +1831,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_status = subs.add_parser(
         "status",
-        help="List targeted workers, hand-off receipts, draft PRs, and pushed-head verification",
+        help="List targeted workers, positive settlement evidence, PRs, and pushed-head verification",
         description=(
-            "Inspect which targeted workers have handed off and whether every pushed head matches.\n"
+            "Inspect which targeted workers have settled and handed off and whether every pushed head matches.\n"
             "Use before installing a release and before running resume."
         ),
         epilog=(
@@ -1378,9 +1851,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_resume = subs.add_parser(
         "resume",
-        help="Dispatch one takeover worker per verified handed-off draft PR",
+        help="Verify live PRs and heads, then dispatch one takeover worker per verified hand-off",
         description=(
-            "Dispatch one takeover worker (using the takeover skill) for each verified handed-off task.\n"
+            "Dispatch one takeover worker (preserving full-send vs full-stop terminal) for each verified hand-off.\n"
             "Use after the release install completes; tasks that did not hand off are never resumed."
         ),
         epilog=(
@@ -1406,7 +1879,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume.add_argument("--initiator", default=None, help="Optional CTO initiator seat when SESSION_SEAT is unset (default: none)")
     p_resume.add_argument("--dry-run", action="store_true", help="Print planned takeover dispatches without launching (default: off)")
     p_resume.add_argument("--tasks-dir", type=Path, default=None, help="Task store directory override (default: configured LU_TASKS_DIR)")
-    p_resume.add_argument("--python", default=None, help="Optional interpreter path for invoking lu_machinery.dispatch (default: bound runtime)")
 
     p_close = subs.add_parser(
         "close",
@@ -1467,6 +1939,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pr_number=args.pr,
                 handoff_path=args.handoff_path,
                 handoff_sha256=args.handoff_sha256,
+                terminal=args.terminal,
+                pr_state=args.pr_state,
+                added_hold=args.added_hold,
                 repo=args.repo,
                 pr_url=args.pr_url,
                 run_nonce=args.run_nonce,
@@ -1484,7 +1959,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 initiator=args.initiator,
                 dry_run=args.dry_run,
                 tasks_dir=args.tasks_dir,
-                python_executable=args.python,
             )
         elif args.command == "close":
             payload = close_pause(

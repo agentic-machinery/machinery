@@ -8,11 +8,12 @@ argument-hint: "[pr <number> | issue <number> | branch <name>]"
 
 Run the same work as [full-send](../full-send/SKILL.md) steps 1 to 7, then hand the PR over
 ready to merge. Anyone may run this skill, including workers. Its terminal is `ready`, never
-`merge`. At every step boundary (before and after each commit/push, before each review round, and
-while waiting on CI), check your Fleet Comms inbox for a `claude-cto` `RELEASE-PAUSE` message; if
-verified via `release_pause verify`, stop writing and follow
-[delivery](../full-send/references/delivery.md#release-pause) to push, open or update a draft PR
-with the hand-off record, record the hand-off, and settle as `PAUSED_HANDOFF`.
+`merge`. At every step boundary (before and after each commit/push, before each review round,
+before re-entering a bounded review wait, and while waiting on CI), drain your Fleet Comms inbox
+for a `claude-cto` `RELEASE-PAUSE` message; if verified via `release_pause verify`, stop writing
+and follow [delivery](../full-send/references/delivery.md#release-pause) with `--terminal ready`
+(keeping `hold` protection intact) to push, open or update a draft PR (or hold an existing ready
+PR) with the hand-off record, record the hand-off, and settle as `PAUSED_HANDOFF`.
 
 Recipes run with the bound machinery runtime interpreter (`LU_PYTHON`), resolved once
 ([delivery](../full-send/references/delivery.md#interpreter)):
