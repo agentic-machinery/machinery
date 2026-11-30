@@ -1989,3 +1989,350 @@ def test_strict_inventory_still_refuses_record_claims_that_fail_to_parse(tmp_pat
         adm.strict_task_inventory_in(tasks)
     with pytest.raises(ValueError, match="cannot verify turn child count"):
         adm.count_turn_children(tasks, "turn-parent", "nonce-turn-parent")
+
+
+def _signed_policy(document: dict) -> dict:
+    from lu_machinery.orchestration import product_policy
+
+    payload = json.loads(json.dumps(document))
+    payload[product_policy.DIGEST_FIELD] = product_policy.canonical_digest(payload)
+    return payload
+
+
+def _v1_policy_doc() -> dict:
+    from lu_machinery.orchestration import product_policy
+
+    return _signed_policy(
+        {
+            "schema": product_policy.SCHEMA,
+            "schema_version": product_policy.SCHEMA_VERSION,
+            "origin": product_policy.POLICY_REL,
+            "seats": {
+                "content_agent_types": sorted(product_policy._V1_CONTENT_AGENT_TYPE_FLOOR),
+                "ukrainian_content_families": sorted(product_policy._V1_UKRAINIAN_CONTENT_FAMILY_CEILING),
+                "ukrainian_review_seats": [
+                    {"route": route, "family": family}
+                    for route, family in sorted(product_policy._V1_REVIEW_SEAT_CEILING)
+                ],
+            },
+            "receipts": {
+                "learner_payload_paths": sorted(product_policy._V1_LEARNER_PAYLOAD_FLOOR),
+                "review_receipts_by_author_family": {
+                    author: sorted(families)
+                    for author, families in sorted(product_policy._V1_RECEIPTS_BY_AUTHOR_FLOOR.items())
+                },
+                "review_receipts_default": sorted(product_policy._V1_RECEIPTS_DEFAULT_FLOOR),
+            },
+        }
+    )
+
+
+def _v2_policy_doc(*, seats: list[dict] | None = None) -> dict:
+    from lu_machinery.orchestration import product_policy
+
+    doc = _v1_policy_doc()
+    doc["schema_version"] = product_policy.SCHEMA_VERSION_V2
+    doc["origin"] = product_policy.POLICY_REL_V2
+    doc["seats"]["ukrainian_review_seats"] = (
+        seats
+        if seats is not None
+        else [
+            {"route": "agy", "family": "google", "model": None, "transport": "agy", "requires_sources": True},
+            {"route": "codex", "family": "openai", "model": None, "transport": "native_codex", "requires_sources": True},
+            {
+                "route": "claude",
+                "family": "anthropic",
+                "model": "claude-opus-5-5",
+                "transport": "native_claude",
+                "requires_sources": True,
+            },
+        ]
+    )
+    return _signed_policy(doc)
+
+
+def test_a_v2_policy_admits_the_anthropic_ukrainian_seat_and_v1_still_refuses_it(
+    tmp_path, probe, monkeypatch, capsys
+):
+    """Defect class: the loader cannot admit the operator-ordered Opus Ukrainian seat in v2, or admits it under v1."""
+    from lu_machinery.orchestration import product_policy
+
+    # v1 loads unchanged and does not admit claude/anthropic.
+    v1_doc = _v1_policy_doc()
+    v1_policy = product_policy.parse_policy(v1_doc, file_name="admission_policy.v1.json")
+    assert v1_policy.schema_version == 1
+    assert v1_policy.is_ukrainian_review_seat("agy", "google") is True
+    assert v1_policy.is_ukrainian_review_seat("codex", "openai") is True
+    assert v1_policy.is_ukrainian_review_seat("codex", "openai", sources_available=False) is False
+    assert v1_policy.is_ukrainian_review_seat("claude", "anthropic") is False
+    assert (
+        v1_policy.is_ukrainian_review_seat(
+            "claude", "anthropic", model="claude-opus-5-5", transport="native_claude", sources_available=True
+        )
+        is False
+    )
+
+    # Adding claude/anthropic under v1 still fails closed with policy_outside_v1_envelope.
+    v1_plus_claude = json.loads(json.dumps(v1_doc))
+    v1_plus_claude["seats"]["ukrainian_review_seats"].append({"route": "claude", "family": "anthropic"})
+    with pytest.raises(product_policy.ProductPolicyError) as v1_refused:
+        product_policy.parse_policy(_signed_policy(v1_plus_claude), file_name="admission_policy.v1.json")
+    assert v1_refused.value.code == "policy_outside_v1_envelope"
+
+    # v2-only fields are refused under v1.
+    v1_extra_fields = json.loads(json.dumps(v1_doc))
+    v1_extra_fields["seats"]["ukrainian_review_seats"][0]["requires_sources"] = True
+    with pytest.raises(product_policy.ProductPolicyError) as v1_unknown:
+        product_policy.parse_policy(_signed_policy(v1_extra_fields), file_name="admission_policy.v1.json")
+    assert v1_unknown.value.code == "policy_field_unknown"
+
+    # A v2 policy loads from a product checkout and admits the operator-ordered Opus seat.
+    v2_doc = _v2_policy_doc()
+    root = _checkout(tmp_path / "lu-v2", _LEARN_UKRAINIAN_URL)
+    v2_path = root / product_policy.POLICY_REL_V2
+    v2_path.parent.mkdir(parents=True)
+    v2_path.write_text(json.dumps(v2_doc, indent=2), encoding="utf-8")
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(root))
+
+    assert product_policy.default_policy_path() == v2_path
+    loaded = adm.load_product_policy()
+    assert loaded.schema_version == 2
+    assert loaded.origin == product_policy.POLICY_REL_V2
+    assert (
+        adm.is_ukrainian_review_seat(
+            "claude", "anthropic", model="claude-opus-5-5", transport="native_claude", sources_available=True
+        )
+        is True
+    )
+    assert adm.is_ukrainian_review_seat("agy", "google", transport="agy", sources_available=True) is True
+    assert (
+        adm.is_ukrainian_review_seat("codex", "openai", model="gpt-6.2-sol", transport="native_codex", sources_available=True)
+        is True
+    )
+    assert (
+        adm.is_ukrainian_review_seat("agy", "google", model="gemini-4-neon-high", transport="agy", sources_available=True)
+        is True
+    )
+    assert adm.precheck("workspace-write", thresholds=_LIMITS) is None
+    assert adm.evaluate("workspace-write", tmp_path / "tasks", thresholds=_LIMITS).admitted
+
+    # Omitted or mismatched model/transport/Sources fail closed on v2 (and cross-family models fail closed on v1 too).
+    assert adm.is_ukrainian_review_seat("claude", "anthropic") is False
+    assert (
+        adm.is_ukrainian_review_seat(
+            "claude", "anthropic", model="claude-sonnet-5-5", transport="native_claude", sources_available=True
+        )
+        is False
+    )
+    assert (
+        adm.is_ukrainian_review_seat(
+            "claude", "anthropic", model="claude-opus-5-5", transport="agy", sources_available=True
+        )
+        is False
+    )
+    assert (
+        adm.is_ukrainian_review_seat(
+            "claude", "anthropic", model="claude-opus-5-5", transport="native_claude", sources_available=False
+        )
+        is False
+    )
+    assert (
+        adm.is_ukrainian_review_seat("claude", "anthropic", model="claude-opus-5-5", transport="native_claude") is False
+    )
+    for bad_codex_model in (
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "gemini-4-neon-high",
+        "grok-4.7-high",
+        "gpt-6.2-sol-claude",
+        "GPT-6.2-Sol",
+        "codex",
+        "openai",
+        "codex-tools",
+        "unknown",
+    ):
+        assert (
+            adm.is_ukrainian_review_seat(
+                "codex", "openai", model=bad_codex_model, transport="native_codex", sources_available=True
+            )
+            is False
+        )
+    for bad_agy_model in ("gpt-6.2-sol", "claude-opus-5-5", "claude-sonnet-5-5", "grok-4.7-high", "agy", "google"):
+        assert adm.is_ukrainian_review_seat("agy", "google", model=bad_agy_model, transport="agy", sources_available=True) is False
+    assert v1_policy.is_ukrainian_review_seat("codex", "openai", model="claude-sonnet-5-5") is False
+    assert v1_policy.is_ukrainian_review_seat("agy", "google", model="gpt-6.2-sol") is False
+    assert adm.is_ukrainian_review_seat("codex", "openai", transport="native_codex", sources_available=False) is False
+
+    # Lookalike model/transport and invalid sources_available fail closed with typed errors.
+    for call_kwargs in (
+        {"model": "Claude-Opus-5-5", "transport": "native_claude", "sources_available": True},
+        {"model": "claude-opus-5-5", "transport": "native-claude", "sources_available": True},
+    ):
+        with pytest.raises(product_policy.ProductPolicyError) as lookalike_exc:
+            loaded.is_ukrainian_review_seat("claude", "anthropic", **call_kwargs)
+        assert lookalike_exc.value.code == "lookalike_seat_name"
+    with pytest.raises(product_policy.ProductPolicyError) as bad_sources_exc:
+        loaded.is_ukrainian_review_seat(
+            "claude", "anthropic", model="claude-opus-5-5", transport="native_claude", sources_available="yes"  # type: ignore[arg-type]
+        )
+    assert bad_sources_exc.value.code == "decision_input_invalid"
+
+    # CLI validates v2 and reports schema v2.
+    assert product_policy.main([str(v2_path)]) == 0
+    assert f"valid: {product_policy.POLICY_REL_V2} schema v2" in capsys.readouterr().out
+
+    # Preserved v1/v2 refusals: wrong version, renamed origin, altered/truncated payload, symlink, and v1+v2 ambiguity.
+    for bad_version in (0, 3, True, "2", 2.0, None):
+        bad_ver_doc = _signed_policy({**v2_doc, "schema_version": bad_version})
+        with pytest.raises(product_policy.ProductPolicyError) as ver_exc:
+            product_policy.parse_policy(bad_ver_doc, file_name="admission_policy.v2.json")
+        assert ver_exc.value.code == "policy_version_incompatible"
+
+    for doc, fname in (
+        (_signed_policy({**v2_doc, "origin": product_policy.POLICY_REL}), "admission_policy.v1.json"),
+        (v2_doc, "admission_policy.v1.json"),
+        (v2_doc, "copied.json"),
+        (v1_doc, "admission_policy.v2.json"),
+    ):
+        with pytest.raises(product_policy.ProductPolicyError) as origin_exc:
+            product_policy.parse_policy(doc, file_name=fname)
+        assert origin_exc.value.code == "policy_origin_mismatch"
+
+    tampered = {**v2_doc, "content_sha256": "0" * 64}
+    with pytest.raises(product_policy.ProductPolicyError) as digest_exc:
+        product_policy.parse_policy(tampered, file_name="admission_policy.v2.json")
+    assert digest_exc.value.code == "policy_digest_mismatch"
+
+    truncated = tmp_path / "admission_policy.v2.json"
+    truncated.write_text(json.dumps(v2_doc)[:40], encoding="utf-8")
+    with pytest.raises(product_policy.ProductPolicyError) as trunc_exc:
+        product_policy.load_policy(truncated)
+    assert trunc_exc.value.code == "policy_not_json"
+
+    symlink_root = _checkout(tmp_path / "lu-symlink", _LEARN_UKRAINIAN_URL)
+    symlink_policy = symlink_root / product_policy.POLICY_REL_V2
+    symlink_policy.parent.mkdir(parents=True)
+    symlink_policy.symlink_to(v2_path)
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(symlink_root))
+    with pytest.raises(product_policy.ProductPolicyError) as sym_exc:
+        adm.load_product_policy()
+    assert sym_exc.value.code == "policy_not_regular_file"
+
+    # Both v1 and v2 present in one checkout fails closed with policy_ambiguous.
+    v1_beside_v2 = root / product_policy.POLICY_REL
+    v1_beside_v2.write_text(json.dumps(v1_doc, indent=2), encoding="utf-8")
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(root))
+    with pytest.raises(product_policy.ProductPolicyError) as amb_exc:
+        adm.load_product_policy()
+    assert amb_exc.value.code == "policy_ambiguous"
+
+
+def test_a_v2_policy_with_any_other_new_seat_is_refused():
+    """Defect class: schema v2 widens the safety envelope beyond the single operator-ordered Opus seat."""
+    from lu_machinery.orchestration import product_policy
+
+    base_v1_seats_in_v2 = [
+        {"route": "agy", "family": "google", "model": None, "transport": "agy", "requires_sources": True},
+        {"route": "codex", "family": "openai", "model": None, "transport": "native_codex", "requires_sources": True},
+    ]
+
+    # Positive tightening control: v2 with only the v1 seats (without anthropic) is admitted,
+    # and still rejects cross-family models (including claude-opus-5-5) supplied to unpinned seats.
+    tight_v2 = product_policy.parse_policy(_v2_policy_doc(seats=base_v1_seats_in_v2), file_name="admission_policy.v2.json")
+    assert tight_v2.schema_version == 2
+    assert not any(seat.family == "anthropic" for seat in tight_v2.ukrainian_review_seats)
+    assert (
+        tight_v2.is_ukrainian_review_seat(
+            "codex", "openai", model="claude-opus-5-5", transport="native_codex", sources_available=True
+        )
+        is False
+    )
+    assert (
+        tight_v2.is_ukrainian_review_seat(
+            "codex", "openai", model="claude-sonnet-5-5", transport="native_codex", sources_available=True
+        )
+        is False
+    )
+    assert tight_v2.is_ukrainian_review_seat("agy", "google", model="gpt-6.2-sol", transport="agy", sources_available=True) is False
+    assert (
+        tight_v2.is_ukrainian_review_seat("codex", "openai", model="gpt-6.2-sol", transport="native_codex", sources_available=True)
+        is True
+    )
+    assert tight_v2.is_ukrainian_review_seat("agy", "google", model="gemini-4-neon-high", transport="agy", sources_available=True) is True
+
+    # Any other Anthropic model, transport, route, or Sources bypass is refused by the v2 envelope.
+    forbidden_extra_seats = [
+        {"route": "claude", "family": "anthropic", "model": "claude-sonnet-5-5", "transport": "native_claude", "requires_sources": True},
+        {"route": "claude", "family": "anthropic", "model": "claude-haiku-5-5", "transport": "native_claude", "requires_sources": True},
+        {"route": "claude", "family": "anthropic", "model": "claude-fable-5-1", "transport": "native_claude", "requires_sources": True},
+        {"route": "claude", "family": "anthropic", "model": None, "transport": "native_claude", "requires_sources": True},
+        {"route": "claude", "family": "anthropic", "model": "claude-opus-5-5", "transport": "agy", "requires_sources": True},
+        {"route": "claude", "family": "anthropic", "model": "claude-opus-5-5", "transport": "native_claude", "requires_sources": False},
+        {"route": "opencode", "family": "anthropic", "model": "claude-opus-5-5", "transport": "opencode", "requires_sources": True},
+        {"route": "opencode", "family": "google", "model": None, "transport": "opencode", "requires_sources": True},
+        {"route": "cursor", "family": "openai", "model": None, "transport": "cursor", "requires_sources": True},
+    ]
+    for bad_seat in forbidden_extra_seats:
+        doc = _v2_policy_doc(seats=[*base_v1_seats_in_v2, bad_seat])
+        with pytest.raises(product_policy.ProductPolicyError) as exc_info:
+            product_policy.parse_policy(doc, file_name="admission_policy.v2.json")
+        assert exc_info.value.code in {"policy_outside_v2_envelope", "policy_lookalike_entries"}, bad_seat
+
+    # Dropping requires_sources on an existing seat or pinning an unapproved model on agy/google is refused.
+    for mutated_v2_seats in (
+        [
+            {"route": "agy", "family": "google", "model": None, "transport": "agy", "requires_sources": False},
+            base_v1_seats_in_v2[1],
+        ],
+        [
+            base_v1_seats_in_v2[0],
+            {"route": "codex", "family": "openai", "model": None, "transport": "native_codex", "requires_sources": False},
+        ],
+        [
+            {"route": "agy", "family": "google", "model": "gemini-4-neon", "transport": "agy", "requires_sources": True},
+            base_v1_seats_in_v2[1],
+        ],
+    ):
+        with pytest.raises(product_policy.ProductPolicyError) as exc_info:
+            product_policy.parse_policy(_v2_policy_doc(seats=mutated_v2_seats), file_name="admission_policy.v2.json")
+        assert exc_info.value.code == "policy_outside_v2_envelope"
+
+    # Adding a non-Ukrainian family seat (e.g. cursor/xai or opencode/deepseek) fails closed even if added to content families.
+    for route, family, transport in (("cursor", "xai", "cursor"), ("opencode", "deepseek", "opencode")):
+        doc = _v2_policy_doc(
+            seats=[
+                *base_v1_seats_in_v2,
+                {"route": route, "family": family, "model": None, "transport": transport, "requires_sources": True},
+            ]
+        )
+        doc["seats"]["ukrainian_content_families"].append(family)
+        with pytest.raises(product_policy.ProductPolicyError) as exc_info:
+            product_policy.parse_policy(_signed_policy(doc), file_name="admission_policy.v2.json")
+        assert exc_info.value.code == "policy_outside_v2_envelope"
+
+    # Missing required v2 seat fields or non-boolean requires_sources fail closed.
+    for missing_field in ("model", "transport", "requires_sources"):
+        doc = _v2_policy_doc()
+        del doc["seats"]["ukrainian_review_seats"][2][missing_field]
+        with pytest.raises(product_policy.ProductPolicyError) as exc_info:
+            product_policy.parse_policy(_signed_policy(doc), file_name="admission_policy.v2.json")
+        assert exc_info.value.code == "policy_field_missing"
+
+    for bad_bool in (1, "true", None):
+        doc = _v2_policy_doc()
+        doc["seats"]["ukrainian_review_seats"][2]["requires_sources"] = bad_bool
+        with pytest.raises(product_policy.ProductPolicyError) as exc_info:
+            product_policy.parse_policy(_signed_policy(doc), file_name="admission_policy.v2.json")
+        assert exc_info.value.code == "policy_field_invalid"
+
+    # Dropping any v1 floor under v2 (learner payload, content agent type, receipt floor) is refused.
+    dropped_payload = _v2_policy_doc()
+    dropped_payload["receipts"]["learner_payload_paths"].remove("curriculum/")
+    dropped_agent = _v2_policy_doc()
+    dropped_agent["seats"]["content_agent_types"] = ["other-orchestrator"]
+    dropped_receipt = _v2_policy_doc()
+    dropped_receipt["receipts"]["review_receipts_by_author_family"]["google"] = ["anthropic"]
+    for doc in (dropped_payload, dropped_agent, dropped_receipt):
+        with pytest.raises(product_policy.ProductPolicyError) as exc_info:
+            product_policy.parse_policy(_signed_policy(doc), file_name="admission_policy.v2.json")
+        assert exc_info.value.code == "policy_outside_v2_envelope"
