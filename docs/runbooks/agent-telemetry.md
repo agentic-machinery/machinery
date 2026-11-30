@@ -46,8 +46,9 @@ How to read the answers:
   key and PR number for one PR. A shared trace ID or a similar task name is insufficient evidence.
   `stages` holds the latest outcome per stage. `failed_stage` is the first stage whose latest outcome is
   `failed`. Earlier outcomes remain in the timeline. `unknown_reasons` explains missing joins or stages.
-  A PR association (`binding`) can be known while the Actions attempt (`ci_binding`) is unknown. A legacy record with no ticket or PR can still have a
-  task timeline. If the PR number is known, query that PR directly for its recorded history.
+  A PR association (`binding`) can be known while the Actions attempt (`ci_binding`) is unknown.
+  A legacy record with no ticket or PR can still have a task timeline. If you know the PR number, query the PR
+  directly for its recorded history.
   Each timeline page is ordered oldest to newest. The first page shows the newest events. Use
   `next_offset` as the route's `offset` or the CLI's `--offset` to see older ones.
 
@@ -58,6 +59,12 @@ How to read the answers:
   A review inherits the ticket from the author task attributed to its pinned head when that record has one.
   Settlement and review round entries carry their ticket in `timeline`. A dispatch with no issue uses `"none"`.
   Earlier events or an unreadable reference give `null`.
+
+  | Event | Fields |
+  | --- | --- |
+  | `task.settled` | `repo` and integer `pr` identify the PR when known. `requested_task_id` is the ID supplied to a refused dispatch. `delegated_children` holds the known live child IDs when visible to the caller. `settle_cause` holds the typed cause, including `orchestrator_orphaned_children`. |
+  | `ci.result` | `repo`, integer `pr`, and `head_sha` identify the PR and its head. `ticket` names the issue when resolvable. `binding` is `exact` when the run names the PR and its head, `by_head_sha` when the run identifies the head alone, or `unbound` with a `binding_reason`. |
+  | `merge_group.result` | `pr` is a list of PR numbers for the candidate's observed queue ref. `head_sha`, `ticket`, `binding`, and `binding_reason` describe that association. `receipts` names candidate membership, and `blamed_pr` identifies a PR when the evidence attributes a failure to it. |
 
   Trusted local traces also read the issue's canonical lifecycle ledger when available. Each
   `acceptance_criteria` entry gives the criterion ID, due state, and state at the latest reconciliation.
@@ -113,12 +120,15 @@ How to read the answers:
   PR, failed), `exact_pass`, or `missing_coverage` (no exact CI evidence at that head: missing, ambiguous, stale or
   pending). Missing coverage is never a pass. `candidate_only_failures` counts merge-group failures that named no PR.
   `ci.result` events come from the merge-queue keeper (`lu_machinery/orchestration/merge_queue_keeper.py`, both
-  `--report` and `--apply`): one per completed CI Gate run attempt of an open PR head, written only for the PR the
-  Actions run's own `pull_requests[]` names (a run naming several PRs is `ambiguous`, never `exact`). It joins the
-  task its head commit's `X-Agent` trailer names only when that task record itself names this PR and head;
-  otherwise ownership is `unknown`. A repository with no keeper running for it has no `ci.result`: `triggers`
-  answers `not_found` for a PR with no events at all, and `missing_coverage` for a head known from a review round.
-  Results a keeper wrote before it stopped stay readable for the retained window.
+  `--report` and `--apply`), one event per completed CI Gate run attempt of an open PR head. The Actions run's
+  `pull_requests[]` can identify the PR exactly. A run that matches the head without naming a single PR is
+  `by_head_sha`. Ownership remains unknown unless the task attributed to the head names the same PR and head.
+  A repository with no keeper running for it has no `ci.result` events. `triggers` answers `not_found` for a PR
+  with no events and `missing_coverage` for a head known from review. Recorded events remain readable throughout
+  retention.
+
+  The attempt also needs the tested commit and its own job list before `ci_binding` can be `exact`. Product
+  CI outcomes remain unknown until the product's CI Gate publishes the `ci-tested-commit` notice.
 - **tests**: `failing_tests` holds `file::[Class::]test_name` ids with `[...]` parameters stripped, from the
   attempt's own JUnit (default: the newest recorded attempt). `evidence` is `exact_attempt_junit`,
   `missing_junit` (the run id is then in `queue_missing_junit_run_ids`: no JUnit is not zero failures) or
