@@ -42,8 +42,10 @@ ISSUE_LINK_RE = re.compile(
 
 # Code-like elements, opening and closing, by name. HTML5 has no self-closing form for them: a parser
 # ignores the "/" of "<code/>" and opens the element, so every opening tag opens one.
-_HTML_CODE_OPEN_RE = re.compile(r"<(code|pre|kbd|samp|tt)(?![A-Za-z0-9-])", re.IGNORECASE | re.ASCII)
-_HTML_CODE_CLOSE_RE = re.compile(r"</(code|pre|kbd|samp|tt)[ \t\r\n]*>", re.IGNORECASE | re.ASCII)
+_HTML_CODE_TAG_RE = re.compile(
+    r"<(?P<open>code|pre|kbd|samp|tt)(?![A-Za-z0-9-])|</(?P<close>code|pre|kbd|samp|tt)[ \t\r\n]*>",
+    re.IGNORECASE | re.ASCII,
+)
 
 # Stands in for every dropped span. It is not whitespace and not a word character, so no reference
 # pattern matches across it; the parser turns a NUL in the input into U+FFFD, so input cannot forge it.
@@ -64,6 +66,19 @@ def _markdown_parser():
     return MarkdownIt("commonmark").enable("table").disable("text_join")
 
 
+def _track_code_elements(html: str, open_code: list[str]) -> None:
+    """Apply the code-like tags in *html*, in order, to the stack of open code-like element names.
+
+    A closing tag closes only the innermost open element, and only when the names match, so a stray
+    or mismatched closing tag leaves the element open and its text still never counts.
+    """
+    for tag in _HTML_CODE_TAG_RE.finditer(html):
+        if tag["open"]:
+            open_code.append(tag["open"].lower())
+        elif open_code and open_code[-1] == tag["close"].lower():
+            open_code.pop()
+
+
 def markdown_prose(text: str) -> str:
     """Return the Markdown prose of *text*, one line per paragraph line, for issue and PR reference parsing.
 
@@ -77,7 +92,8 @@ def markdown_prose(text: str) -> str:
     Each dropped inline span, image, autolink (its text is percent-decoded), backslash escape and
     character reference becomes ``PROSE_GAP``, and
     blocks are separated by a ``PROSE_GAP`` line, so text around a dropped span never joins into a
-    reference the raw body does not contain and an escaped ``\\#`` never reads as ``#``. Emphasis and
+    reference the raw body does not contain and an escaped ``\\#`` never reads as ``#``. Code-like tags
+    inside an HTML block open and close elements too (an HTML block that is one comment does not). Emphasis and
     link markup are not gaps: ``Closes **#42**`` still counts. A body nested past the parser's limit is
     not trusted (the parser would read deeper code as text), so it yields no prose and links nothing.
     """
@@ -88,6 +104,8 @@ def markdown_prose(text: str) -> str:
     for token in parser.parse(text):
         if token.level >= limit:
             return ""
+        if token.type == "html_block" and not token.content.startswith("<!--"):
+            _track_code_elements(token.content, open_code)
         if token.type != "inline":
             continue
         parts: list[str] = []
@@ -102,12 +120,7 @@ def markdown_prose(text: str) -> str:
             elif in_autolink:
                 continue
             elif child.type == "html_inline":
-                opening = _HTML_CODE_OPEN_RE.match(child.content)
-                closing = _HTML_CODE_CLOSE_RE.match(child.content)
-                if opening:
-                    open_code.append(opening[1].lower())
-                elif closing and open_code and open_code[-1] == closing[1].lower():
-                    open_code.pop()
+                _track_code_elements(child.content, open_code)
                 parts.append(PROSE_GAP)
             elif open_code:
                 continue
