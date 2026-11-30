@@ -190,6 +190,105 @@ case "$prompt" in
         assert record["error"] == "review_missing_verdict_line"
 
 
+def _cursor_correction_replay(first, corrected, stderr):
+    from lu_machinery.dispatcher.providers import cursor
+
+    record = {"schema_version": 2, "require_review_verdict": True, "review_profile": "code"}
+
+    def reply(text):
+        stream = json.dumps({"type": "result", "subtype": "success", "result": text})
+        parsed = cursor.parse(stream, stderr, 0, None)
+        assert parsed.error is None and parsed.text == text
+        return parsed.text
+
+    first = reply(first)
+    assert worker._receipt_failure(record, first) == "review_missing_verdict_line"
+    correction = worker._format_correction(record, first, 0)
+    assert correction is not None
+    _, lock = correction
+    return worker._receipt_failure(record, reply(json.dumps(corrected)), lock=lock)
+
+
+@pytest.fixture
+def rejected_findings():
+    return {
+        "schema_version": "code-review-findings.v1",
+        "overall": {
+            "correctness": "incorrect",
+            "explanation": "A failed reply is recorded as successful.",
+            "confidence": 0.9,
+            "review_complete": True,
+        },
+        "findings": [{
+            "id": "F1",
+            "title": "Failed reply is recorded as successful",
+            "body": "The status is set to done even when the provider fails.",
+            "priority": "P1",
+            "confidence": 0.9,
+            "category": "bug",
+            "location": {"path": "review.py", "start_line": 1, "end_line": 1, "claim_type": "present"},
+            "verbatim": "return 'done'",
+            "why_wrong": "Failure becomes success at the CLI.",
+            "smallest_fix": "Preserve the failure status.",
+            "sources": ["none"],
+        }],
+    }
+
+@pytest.fixture
+def approved_findings(rejected_findings):
+    return {
+        **rejected_findings,
+        "overall": {**rejected_findings["overall"], "correctness": "correct", "explanation": "The change is sound."},
+        "findings": [],
+    }
+
+
+@pytest.mark.parametrize("stderr", ["", "credential-save: EBUSY"], ids=["clean", "stderr-noise"])
+@pytest.mark.parametrize("verdict", ["APPROVED", "CHANGES_REQUESTED"])
+def test_same_verdict_first_and_corrected_replies_settle_as_that_verdict(
+    approved_findings, rejected_findings, stderr, verdict,
+):
+    """Defect class: an unambiguous verdict is classified ambiguous."""
+    from lu_machinery.fleet_comms.review_publication import resolve_verdict_and_evidence
+
+    if verdict == "APPROVED":
+        original = approved_findings
+        first = json.dumps(original) + "I checked the settlement path."
+        corrected = {
+            **original,
+            "overall": {**original["overall"], "explanation": "The change is sound. I checked the settlement path."},
+        }
+    else:
+        original = corrected = rejected_findings
+        first = "I finished checking the settlement path.\n\n" + json.dumps(original)
+    assert resolve_verdict_and_evidence(original)[0] == verdict
+    assert resolve_verdict_and_evidence(corrected)[0] == verdict
+    assert _cursor_correction_replay(first, corrected, stderr) is None
+
+
+@pytest.mark.parametrize("stderr", ["", "credential-save: EBUSY"], ids=["clean", "stderr-noise"])
+@pytest.mark.parametrize("conflict", ["changed-verdict", "second-json", "suffix-verdict"])
+def test_conflicting_first_and_corrected_verdicts_still_fail_ambiguous(
+    approved_findings, rejected_findings, stderr, conflict,
+):
+    """Defect class: format correction accepts conflicting or extra review declarations."""
+    if conflict == "changed-verdict":
+        first = "I finished checking the settlement path.\n\n" + json.dumps(rejected_findings)
+        corrected = {
+            **rejected_findings,
+            "overall": {
+                **rejected_findings["overall"], "correctness": "uncertain", "explanation": "The target is unavailable.",
+            },
+            "findings": [],
+        }
+    else:
+        corrected = approved_findings
+        approval = json.dumps(corrected)
+        suffix = approval if conflict == "second-json" else "My final verdict is __REQUEST_CHANGES__."
+        first = approval + suffix
+    assert _cursor_correction_replay(first, corrected, stderr) == "review_ambiguous_verdict"
+
+
 def test_review_gate_exception_cannot_leave_supervisor_running(sandbox):
     """Defect class: receipt parser exceptions lose terminal failure or expose exception contents."""
     review = sandbox.repo / "lu_machinery/review"
