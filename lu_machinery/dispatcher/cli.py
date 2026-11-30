@@ -495,7 +495,8 @@ def _parent_linkage(task_id: str) -> dict:
     """The parent fields of a task dispatched from inside another task's run.
 
     A child of an orchestrator turn also names the turn's run nonce and stream, so the CTO can find
-    it after a crash; a turn that is not running (settled or settling) dispatches nothing.
+    it after a crash; a turn that is not running (settled or settling) dispatches nothing. A child of
+    any other running task names that task's run nonce.
     """
     from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
 
@@ -513,12 +514,19 @@ def _parent_linkage(task_id: str) -> dict:
     except (OSError, ValueError, RecursionError):
         raise ValueError("parent_task_unreadable: the dispatching task's record cannot be read, so whether it "
                          "is an orchestrator turn is unknown") from None
-    if record is not None and stream is not None:
-        status = record.get("status")
-        if not isinstance(status, str) or status not in store.ACTIVE or record.get("settling_at"):
+    if record is None:
+        return fields
+    status = record.get("status")
+    running = isinstance(status, str) and status in store.ACTIVE and not record.get("settling_at")
+    if stream is not None:
+        if not running:
             raise ValueError("orchestrator_parent_not_running: an orchestrator turn that has settled, or is "
                              "settling, dispatches nothing")
         fields.update(parent_run_nonce=record.get("run_nonce"), parent_stream=stream)
+    elif running and isinstance(nonce := record.get("run_nonce"), str):
+        # Any running parent's current run is the dispatching run: name it, so a child (a review) joins that run
+        # and never another run of the same task (#1752). A settled parent's record may name a later run: omitted.
+        fields["parent_run_nonce"] = nonce
     return fields
 
 

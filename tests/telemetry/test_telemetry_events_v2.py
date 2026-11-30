@@ -324,3 +324,43 @@ def test_symlinked_segment_is_refused(batch_state: Path, tmp_path: Path) -> None
     assert emit_mod.append_event(batch_state, emit_mod.settlement_event(_record(), repos=REPOS)) == "error"
     assert target.read_bytes() == b"keep\n"
     assert _counters(batch_state, "public")["emit_errors"] == 1
+
+
+# --- pr.landed: queue stays and PR CI attempts of a merged PR (#1752) ---------------------------------------------
+
+
+def test_duplicate_queue_edges_add_no_stay() -> None:
+    """Defect class: duplicate timeline edges. A repeated entry while queued and a repeated exit add nothing; the
+    stay runs from the first entry to the first exit."""
+    timeline = [{"event": "added_to_merge_queue", "created_at": "2026-11-30T09:00:00Z"},
+                {"event": "added_to_merge_queue", "created_at": "2026-11-30T09:01:00Z"},
+                {"event": "removed_from_merge_queue", "created_at": "2026-11-30T09:05:00Z"},
+                {"event": "removed_from_merge_queue", "created_at": "2026-11-30T09:05:00Z"},
+                {"event": "commented", "created_at": "not a time"}]
+    assert emit_mod.queue_stays(timeline) == ("recorded", [
+        {"entered_at": "2026-11-30T09:00:00+00:00", "left_at": "2026-11-30T09:05:00+00:00"}])
+
+
+def test_queue_stay_ending_in_a_merge_between_sweeps_is_recorded() -> None:
+    """Defect class: missed queue sweeps. A PR that entered the queue and merged with no removal edge (no keeper
+    pass in between) still has one closed stay, read from the PR's own timeline; an unreadable timeline is
+    missing, never an empty (zero-time) one."""
+    timeline = [{"event": "added_to_merge_queue", "created_at": "2026-11-30T09:00:00Z"},
+                {"event": "merged", "created_at": "2026-11-30T09:12:00Z"}]
+    assert emit_mod.queue_stays(timeline) == ("recorded", [
+        {"entered_at": "2026-11-30T09:00:00+00:00", "left_at": "2026-11-30T09:12:00+00:00"}])
+    assert emit_mod.queue_stays(None) == ("missing", None)
+
+
+def test_rerun_attempt_keeps_its_own_start() -> None:
+    """Defect class: rerun misbinding. Attempt 2 of a run starts at its own run_started_at, never attempt 1's, and
+    a repeated read of one attempt is one attempt."""
+    first = {"id": 5, "run_attempt": 1, "head_sha": "a" * 40, "run_started_at": "2026-11-30T09:00:00Z",
+             "updated_at": "2026-11-30T09:04:00Z", "status": "completed"}
+    second = {**first, "run_attempt": 2, "run_started_at": "2026-11-30T09:10:00Z", "updated_at": "2026-11-30T09:13:00Z"}
+    state, attempts = emit_mod.ci_attempts([second, first, first])
+    assert state == "recorded"
+    assert [(item["run_attempt"], item["started_at"], item["completed_at"]) for item in attempts] == [
+        (1, "2026-11-30T09:00:00+00:00", "2026-11-30T09:04:00+00:00"),
+        (2, "2026-11-30T09:10:00+00:00", "2026-11-30T09:13:00+00:00")]
+

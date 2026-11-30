@@ -1,12 +1,12 @@
 """Caller-scoped telemetry queries over the ``telemetry-event.v2`` log (TRACETEL-1128 plan Slice 4).
 
 One reader for the Monitor routes under ``/api/telemetry/v1`` and for the agent CLI
-(``.venv/bin/python -m lu_machinery.telemetry.query``). Six queries answer the workflow questions of the plan of
+(``.venv/bin/python -m lu_machinery.telemetry.query``). Seven queries answer the workflow questions of the plan of
 record: ``trace`` (one task's timeline from dispatch through review, CI and the merge group, with the failed stage),
 ``errors`` (failures in a window), ``triggers`` (per reviewed head: an observed CI trigger, a clean exact run, or
 missing coverage), ``tests`` (the exact failing tests of one CI attempt), ``deploy-check`` (the live service
-revision and a regression check against a comparable baseline) and ``capacity`` (recorded admission constraints
-versus unknown).
+revision and a regression check against a comparable baseline), ``capacity`` (recorded admission constraints
+versus unknown) and ``stage-aggregate`` (where delivered runs spend their execution: queue, review, CI or authoring).
 
 Caller scope is decided by the caller of this module, never by a request parameter: :data:`PUBLIC_CALLER` reads
 only ``events/public/`` (re-classified against the fleet registry, so private, unclassified and legacy v1 records
@@ -54,6 +54,7 @@ class QuerySettings:
     """Bounds of one query. Production uses the defaults; tests and operators pass their own."""
 
     default_window_hours: int = 24
+    stage_window_hours: int = 7 * 24  # stage-aggregate's default window: the card's 7-day denominator (#1752)
     max_window_hours: int = 14 * 24
     max_items: int = 200  # timeline entries, failures and per-head rows returned
     deploy_min_samples: int = 5  # settlements each window needs before a regression verdict
@@ -197,6 +198,8 @@ def _key(event: Mapping[str, Any]) -> tuple[Any, ...]:
         return (kind, event["task_id"], event["run_nonce"], event["reviewed_sha"], event["review_round"])
     if kind == emit.CI_EVENT:
         return (kind, event["repo"], event["pr"], event["pr_head_sha"], event.get("run_id"), event.get("run_attempt"))
+    if kind == emit.LANDING_EVENT:
+        return (kind, event["repo"], event["pr"])
     return (kind, event["repo"], event.get("tested_sha"), event.get("run_id"), event.get("run_attempt"))
 
 
@@ -218,7 +221,8 @@ def _stage(event: Mapping[str, Any]) -> str:
     kind = event["event_type"]
     if kind == emit.SETTLEMENT_EVENT:
         return "admission" if event.get("never_started_reason") or _reason_unknown(event) else "run"
-    return {emit.REVIEW_EVENT: "review", emit.CI_EVENT: "ci", emit.MERGE_GROUP_EVENT: "merge_group"}[kind]
+    return {emit.REVIEW_EVENT: "review", emit.CI_EVENT: "ci", emit.MERGE_GROUP_EVENT: "merge_group",
+            emit.LANDING_EVENT: "landing"}[kind]
 
 
 def _reason_unknown(event: Mapping[str, Any]) -> bool:
@@ -232,6 +236,8 @@ def _outcome(event: Mapping[str, Any]) -> str:
         return "ok" if event["status"] == "done" else "failed"
     if kind == emit.REVIEW_EVENT:
         return "ok" if event["verdict"] == "APPROVED" else "failed"
+    if kind == emit.LANDING_EVENT:
+        return "ok"  # written only for a PR proven MERGED
     conclusion = event.get("conclusion")
     if conclusion == "pending":
         return "pending"
@@ -245,7 +251,7 @@ def _outcome(event: Mapping[str, Any]) -> str:
 _ENTRY_FIELDS = ("status", "never_started_reason", "agent", "model", "repo", "pr", "pinned_head", "reviewed_sha",
                  "review_round", "verdict", "pr_head_sha", "tested_sha", "run_id", "run_attempt", "ci_binding",
                  "conclusion", "failed_jobs", "attribution", "blamed_pr", "receipt_state", "trace_id", "span_id",
-                 *emit.STAGE_TIMES)
+                 "delivery_prs", "head_sha", "merged_at", "timeline_state", "ci_state", *emit.STAGE_TIMES)
 # A run's stages: each lasts from one stage time to the next (emit.STAGE_TIMES order).
 RUN_STAGES = ("admission", "setup", "execution", "closeout")
 
@@ -332,8 +338,9 @@ def trace(read: _Read, task_id: str, *, settings: QuerySettings = DEFAULT_SETTIN
     link to one of its spans. A bare trace id never joins: sibling tasks of one traced driver turn share it.
     """
     task_id = _task_id(task_id)
+    # A child's own settlement names its parent too (#1752); it is the child's run, never this task's.
     own = [event for event in read.events if event.get("task_id") == task_id
-           or event.get("parent_task_id") == task_id]
+           or (event.get("parent_task_id") == task_id and event["event_type"] != emit.SETTLEMENT_EVENT)]
     if not own:
         raise NotFound(task_id)
     spans = {(event["trace_id"], event["span_id"]) for event in own if event["event_type"] == emit.SETTLEMENT_EVENT
@@ -355,13 +362,228 @@ def trace(read: _Read, task_id: str, *, settings: QuerySettings = DEFAULT_SETTIN
                     or (event["repo"], event["pr"], event["pr_head_sha"]) in heads)
         if event["event_type"] == emit.MERGE_GROUP_EVENT:
             return any((event["repo"], item["pr"], item["head_sha"]) in heads for item in event.get("receipts") or ())
+        if event["event_type"] == emit.LANDING_EVENT:
+            return (event["repo"], event["pr"]) in delivered
         return False
 
+    delivered = {(event.get("repo"), pr) for event in own if event["event_type"] == emit.SETTLEMENT_EVENT
+                 and event["task_id"] == task_id for pr in event.get("delivery_prs") or ()}
     entries = [_entry(event) for event in read.events if linked(event)]
     stages, failed, unknown = _stage_summary(entries)
     result = {"task_id": task_id, "stages": stages, "failed_stage": failed, "unknown_stages": unknown,
-              "timeline": entries[-settings.max_items:], "timeline_truncated": len(entries) > settings.max_items}
+              "timeline": entries[-settings.max_items:], "timeline_truncated": len(entries) > settings.max_items,
+              "runs": [run for run in _task_runs(read.events, task_id)][-settings.max_items:]}
     return read.envelope("trace", result, considered=len(entries))
+
+
+# --- Stage spans inside a run (#1752) ------------------------------------------------------------------------------
+#
+# A delivered run's execution (``running_at`` to ``provider_exited_at``) splits into time with its PR in the merge
+# queue, time with a review of its PR outstanding, time with PR CI outstanding, and the remainder ("authoring / other
+# execution": the author's own work, local checks and anything else). Raw spans are kept as observed; the additive
+# split clips them to the execution interval and gives each instant to one stage in the order queue, review, CI, so
+# concurrent spans are never counted twice. Every stage total is clipped; ``slowest_stage`` is the largest clipped
+# total. Evidence that is missing, open-ended or conflicting makes that stage, every stage after it in that order and
+# the remainder null: unknown, never zero. Zero needs proof: a complete timeline with no queue stay, no review, or
+# equal endpoints.
+
+SPAN_STAGES = ("queue", "review", "ci", "authoring_other")
+_SPAN_ORDER = SPAN_STAGES[:-1]
+_REVIEW_MODE = "read-only"
+
+Interval = tuple[datetime, datetime]
+
+
+def _union(intervals: Iterable[Interval]) -> list[Interval]:
+    merged: list[Interval] = []
+    for start, end in sorted(intervals):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _length(intervals: Iterable[Interval]) -> float:
+    return sum((end - start).total_seconds() for start, end in intervals)
+
+
+def _clip(interval: Interval, bound: Interval) -> Interval | None:
+    start, end = max(interval[0], bound[0]), min(interval[1], bound[1])
+    return (start, end) if start <= end else None
+
+
+def _time(value: object) -> datetime | None:
+    return _parse_ts(value) if isinstance(value, str) else None
+
+
+def _span(stage: str, pr: int, head: str | None, number: int | None, start: datetime | None, end: datetime | None,
+          reason: str | None) -> dict[str, Any]:
+    seconds = None if start is None or end is None or end < start else round((end - start).total_seconds(), 3)
+    return {"stage": stage, "pr": pr, "head_sha": head, "round_or_attempt": number,
+            "start": None if start is None else _iso(start), "end": None if end is None else _iso(end),
+            "seconds": seconds, "reason": reason}
+
+
+def _run_spans(events: Sequence[Mapping[str, Any]], run: Mapping[str, Any], runs_of_task: int,
+               execution: Interval | None) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """The raw spans of one delivered run's PRs and, per stage, why its total is unknown (absent: known)."""
+    repo, prs, task_id = run.get("repo"), set(run.get("delivery_prs") or ()), run["task_id"]
+    spans: list[dict[str, Any]] = []
+    unknown: dict[str, str] = {}
+    landings = {event["pr"]: event for event in events
+                if event["event_type"] == emit.LANDING_EVENT and event["repo"] == repo and event["pr"] in prs}
+    verdicts = {(event["task_id"], event["run_nonce"]): event for event in events
+                if event["event_type"] == emit.REVIEW_EVENT and event["repo"] == repo and event["pr"] in prs}
+    reviewers = {(event["task_id"], event["run_nonce"]): event for event in events
+                 if event["event_type"] == emit.SETTLEMENT_EVENT and event.get("repo") == repo
+                 and event.get("pr") in prs and event.get("mode") == _REVIEW_MODE and event["task_id"] != task_id}
+    for key, review in sorted(reviewers.items(), key=lambda item: item[1]["ts"]):
+        parent, parent_nonce = review.get("parent_task_id"), review.get("parent_run_nonce")
+        if parent == task_id and parent_nonce is not None and parent_nonce != run["run_nonce"]:
+            continue  # this task's other run dispatched it
+        if parent == task_id and parent_nonce is None and runs_of_task > 1:
+            unknown["review"] = "review_run_unattributed"  # never guess which of the task's runs asked for it
+        verdict = verdicts.get(key)
+        spans.append(_span("review", review["pr"], review.get("pinned_head"),
+                           verdict["review_round"] if verdict else None, _time(review.get("requested_at")),
+                           _time(review.get("finished_at")), verdict["verdict"] if verdict else "no_verdict"))
+    for key, verdict in verdicts.items():
+        during = execution is not None and execution[0] <= _event_time(verdict) <= execution[1]
+        if during and key not in reviewers and verdict["task_id"] != task_id:
+            unknown.setdefault("review", "review_settlement_missing")  # a verdict whose review run is unseen
+    heads: dict[int, set[str]] = {pr: set() for pr in prs}
+    for verdict in verdicts.values():
+        heads[verdict["pr"]].add(verdict["reviewed_sha"])
+    for pr in sorted(prs):
+        landing = landings.get(pr)
+        if landing is None:
+            unknown.setdefault("queue", "landing_missing")
+            unknown.setdefault("ci", "landing_missing")
+            continue
+        heads[pr].add(landing["head_sha"])
+        if landing["timeline_state"] != "recorded":
+            unknown.setdefault("queue", f"timeline_{landing['timeline_state']}")
+        for stay in landing.get("queue_stays") or ():
+            # The timeline names no head per stay; an open stay (no exit seen) has a null end.
+            spans.append(_span("queue", pr, None, None, _time(stay["entered_at"]), _time(stay["left_at"]),
+                               None if stay["left_at"] else "exit_missing"))
+        if landing["ci_state"] != "recorded":
+            unknown.setdefault("ci", f"ci_{landing['ci_state']}")
+            continue
+        attempts = landing.get("ci_attempts") or ()
+        for attempt in attempts:
+            spans.append(_span("ci", pr, attempt["head_sha"], attempt["run_attempt"], _time(attempt["started_at"]),
+                               _time(attempt["completed_at"]), None))
+        if heads[pr] - {attempt["head_sha"] for attempt in attempts}:
+            unknown.setdefault("ci", "head_ci_missing")  # a reviewed or final head with no recorded CI attempt
+    for span in spans:
+        if span["seconds"] is None:
+            unknown.setdefault(span["stage"], "endpoint_missing")
+    return spans, unknown
+
+
+def _split(execution: Interval, spans: Sequence[Mapping[str, Any]],
+           unknown: Mapping[str, str]) -> dict[str, float | None]:
+    """Clipped, non-overlapping seconds per stage; a stage after an unknown one (and the remainder) is null."""
+    seconds: dict[str, float | None] = dict.fromkeys(SPAN_STAGES)
+    covered: list[Interval] = []
+    for stage in _SPAN_ORDER:
+        if stage in unknown:
+            return seconds
+        mine = [clipped for span in spans if span["stage"] == stage
+                and (clipped := _clip((_parse_ts(span["start"]), _parse_ts(span["end"])), execution)) is not None]
+        before = _length(covered)
+        covered = _union([*covered, *mine])
+        seconds[stage] = round(_length(covered) - before, 3)
+    seconds["authoring_other"] = round(_length([execution]) - _length(covered), 3)
+    return seconds
+
+
+def run_split(events: Sequence[Mapping[str, Any]], run: Mapping[str, Any], runs_of_task: int) -> dict[str, Any]:
+    """One run's stage spans and additive split (``runs[]`` of ``trace``; ``split_state`` says why it may be
+    incomplete: ``legacy`` (settled before delivery was recorded), ``no_delivery``, ``incomplete`` or
+    ``complete``)."""
+    start, end = _time(run.get("running_at")), _time(run.get("provider_exited_at"))
+    execution = None if start is None or end is None or end < start else (start, end)
+    block: dict[str, Any] = {"run_nonce": run["run_nonce"], "settled_at": run["ts"],
+                             "execution_s": None if execution is None else round(_length([execution]), 3),
+                             "delivery_prs": run.get("delivery_prs"), "spans": [],
+                             "stage_seconds": dict.fromkeys(SPAN_STAGES), "slowest_stage": None,
+                             "reconciliation_delta_s": None, "unknown_reasons": {}}
+    if "delivery_prs" not in run:
+        return {**block, "split_state": "legacy"}
+    if not run.get("delivery_prs"):
+        return {**block, "split_state": "no_delivery"}
+    spans, unknown = _run_spans(events, run, runs_of_task, execution)
+    if execution is None:
+        unknown = {**dict.fromkeys(_SPAN_ORDER, "execution_unknown"), **unknown}
+    block.update(spans=spans, unknown_reasons=dict(sorted(unknown.items())))
+    if execution is None:
+        return {**block, "split_state": "incomplete"}
+    seconds = _split(execution, spans, unknown)
+    block["stage_seconds"] = seconds
+    if any(value is None for value in seconds.values()):
+        return {**block, "split_state": "incomplete"}
+    block["slowest_stage"] = _slowest(seconds)
+    block["reconciliation_delta_s"] = round(block["execution_s"] - sum(value or 0 for value in seconds.values()), 3)
+    return {**block, "split_state": "complete"}
+
+
+def _slowest(seconds: Mapping[str, float | None]) -> str:
+    """The stage with the largest clipped total (ties: the earlier stage in SPAN_STAGES)."""
+    return max(SPAN_STAGES, key=lambda stage: seconds[stage] or 0.0)
+
+
+def _task_runs(events: Sequence[Mapping[str, Any]], task_id: str) -> list[dict[str, Any]]:
+    settled = [event for event in events if event["event_type"] == emit.SETTLEMENT_EVENT
+               and event["task_id"] == task_id]
+    return [run_split(events, run, len(settled)) for run in settled]
+
+
+def _percentile(values: Sequence[float], percent: int) -> float | None:
+    """Nearest-rank percentile (integer ``percent``) of ``values``; None for no values."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[max(0, -(-percent * len(ordered) // 100) - 1)]
+
+
+def stage_aggregate(read: _Read, *, since: str | None = None, hours: int | None = None,
+                    settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
+    """Per-stage split over delivered tasks settled in a window (default ``settings.stage_window_hours``).
+
+    The denominator is tasks: each task with a delivering run settled in the window counts once, by its latest
+    delivering run's settlement time, with its delivering runs' splits summed. A task's split is known only when
+    every one of its delivering runs is complete; p50 and p95 cover known tasks only. Runs settled before delivery
+    was recorded (``legacy``) cannot be classified, so ``denominator_complete`` is false while any is in the window.
+    """
+    if since is None and hours is None:
+        hours = settings.stage_window_hours
+    window = _window(since, hours, settings)
+    settled = [event for event in read.in_window(window) if event["event_type"] == emit.SETTLEMENT_EVENT
+               and event["status"] == "done"]
+    legacy = sum(1 for event in settled if "delivery_prs" not in event and event.get("mode") != _REVIEW_MODE)
+    tasks = sorted({event["task_id"] for event in settled if event.get("delivery_prs")})
+    rows = []
+    for task_id in tasks:
+        runs = [run for run in _task_runs(read.events, task_id) if run["delivery_prs"]]
+        complete = all(run["split_state"] == "complete" for run in runs)
+        totals = {stage: round(sum(run["stage_seconds"][stage] for run in runs), 3) if complete else None
+                  for stage in SPAN_STAGES}
+        rows.append({"task_id": task_id, "runs": len(runs), "complete": complete, "stage_seconds": totals,
+                     "slowest_stage": _slowest(totals) if complete else None})
+    stages = {}
+    for stage in SPAN_STAGES:
+        known = [row["stage_seconds"][stage] for row in rows if row["stage_seconds"][stage] is not None]
+        stages[stage] = {"known": len(known), "unknown": len(rows) - len(known),
+                         "p50_s": _percentile(known, 50), "p95_s": _percentile(known, 95)}
+    result = {"delivered_tasks": len(rows), "complete_splits": sum(1 for row in rows if row["complete"]),
+              "stages": stages, "slowest_stage_counts": dict(sorted(Counter(
+                  row["slowest_stage"] for row in rows if row["slowest_stage"]).items())),
+              "legacy_unclassified_runs": legacy, "denominator_complete": legacy == 0,
+              "tasks": rows[-settings.max_items:]}
+    return read.envelope("stage-aggregate", result, window=window, considered=len(settled))
 
 
 def errors(read: _Read, *, since: str | None = None, hours: int | None = None,
@@ -666,6 +888,7 @@ def _parser() -> argparse.ArgumentParser:
             "  .venv/bin/python -m lu_machinery.telemetry.query deploy-check --deployed-at 2026-11-28T20:00:00+00:00 "
             "--live-revision <40-hex sha>\n"
             "  .venv/bin/python -m lu_machinery.telemetry.query capacity --task-id cto-1234-fix-opus\n"
+            "  .venv/bin/python -m lu_machinery.telemetry.query --scope all stage-aggregate --hours 168\n"
             "Global options (--scope, --batch-state, --junit-root) go before the subcommand.\n"
             "Scope: 'public' (default) reads only confirmed-public events; 'all' also reads the private scope and "
             "is for callers that already hold read access to the state root. Never paste private results into a "
@@ -698,6 +921,9 @@ def _parser() -> argparse.ArgumentParser:
     dep.add_argument("--deployed-at", required=True, help="deploy time, ISO 8601 with offset")
     dep.add_argument("--live-revision", default=None, help="live service_code.commit_sha (GET /api/health)")
     dep.add_argument("--expected-sha", default=None, help="commit the deploy should be running")
+    agg = sub.add_parser("stage-aggregate", help="per-stage split (queue, review, CI, authoring) of delivered tasks")
+    agg.add_argument("--hours", type=int, default=None, help="window length in hours (default 168)")
+    agg.add_argument("--since", default=None, help="window start, ISO 8601 with offset")
     cap = sub.add_parser("capacity", help="recorded admission constraints versus unknown")
     cap.add_argument("--task-id", default=None)
     cap.add_argument("--hours", type=int, default=None)
@@ -730,6 +956,8 @@ def _run(read: _Read, args: argparse.Namespace, batch_state: Path) -> dict[str, 
     if args.query == "tests":
         return tests(read, args.repo, args.run_id, run_attempt=args.run_attempt,
                      junit=args.junit_root or junit_root(batch_state))
+    if args.query == "stage-aggregate":
+        return stage_aggregate(read, since=args.since, hours=args.hours)
     if args.query == "deploy-check":
         return deploy_check(read, deployed_at=args.deployed_at, live_revision=args.live_revision,
                             expected_sha=args.expected_sha)
