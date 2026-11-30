@@ -301,10 +301,25 @@ def _field_ok(name: str, value: object) -> bool:
         return _bounded_list(value, _QUEUE_STAY_KEYS, _queue_stay_ok)
     if name == "ci_attempts":
         return _bounded_list(value, _CI_ATTEMPT_KEYS, _ci_attempt_ok)
+    if name == "requested_task_id":
+        return isinstance(value, str) and bool(_TASK_ID.match(value))
+    if name == "delegated_children":
+        return (isinstance(value, list) and 1 <= len(value) <= MAX_GROUP_LINKS and len(set(value)) == len(value)
+                and all(isinstance(item, str) and _TASK_ID.match(item) for item in value))
+    if name == "binding":
+        return isinstance(value, str) and value in BINDINGS
+    if name == "binding_reason":
+        return isinstance(value, str) and value in BINDING_REASONS
     if name == "invalid_fields":
         return (isinstance(value, list) and len(value) <= len(_SETTLEMENT_OPTIONAL)
                 and all(item in _SETTLEMENT_OPTIONAL for item in value))
     return False
+
+
+def _pr_list_ok(value: object) -> bool:
+    """A merge-group candidate's PR numbers: one or more distinct PR numbers, bounded like its other lists."""
+    return (isinstance(value, list) and 1 <= len(value) <= MAX_GROUP_LINKS and len(set(value)) == len(value)
+            and all(_int_in(item, 1, 2**31 - 1) for item in value))
 
 
 def _utc_ts(value: object) -> bool:
@@ -356,6 +371,14 @@ CI_CONCLUSIONS = frozenset({"success", "failure", "cancelled", "timed_out", "ski
 # exact: the run tested the PR head and its jobs are that attempt's; stale_head: it tested another head (a rebase or
 # push since); ambiguous: its jobs are not provably that attempt's, or several runs match; missing: no run found.
 CI_BINDINGS = frozenset({"exact", "stale_head", "ambiguous", "missing"})
+# How a CI or merge-group event is bound to its PR and PR head (#1780), separate from ``ci_binding`` (run to tested
+# commit). exact: the run itself names this PR (a merge-group run: its queue ref names it) and ran its head;
+# by_head_sha: the run ran this PR head but does not name this PR alone (several PRs, or an unreadable list);
+# unbound: no run is provably this PR head's (none, several, a CI Gate check with no Actions run id, another head),
+# or no PR is known for a merge-group candidate, and ``binding_reason`` says why.
+BINDINGS = frozenset({"exact", "by_head_sha", "unbound"})
+BINDING_REASONS = frozenset({"no_run", "several_runs", "run_id_invalid", "run_head_invalid", "run_head_differs",
+                             "candidate_pr_unknown"})
 OWNERSHIP_STATES = frozenset({"single", "transferred", "unknown"})
 ATTRIBUTIONS = frozenset({"pr", "candidate_only"})
 RECEIPT_STATES = frozenset({"recorded", "missing", "mismatch", "oversize"})
@@ -370,10 +393,12 @@ _COMMON_REQUIRED = ("schema", "event_type", "ts", "visibility")
 # The run's stage times, in order: dispatch requested, slot admitted, provider running, provider exited, settled.
 STAGE_TIMES = ("requested_at", "admitted_at", "running_at", "provider_exited_at", "finished_at")
 # ``parent_*``: the dispatching task's run (private scope only); ``delivery_prs``: the merged PRs the dispatcher
-# verified as this run's delivery (#1752). ``invalid_fields`` stays last.
+# verified as this run's delivery (#1752). ``pr`` is the PR the task was dispatched for (``--pr``), else its verified
+# merged delivery; ``requested_task_id`` the id an admission refusal's caller asked for; ``delegated_children`` the
+# live children an orchestrator turn handed on (#1780). ``invalid_fields`` stays last.
 _SETTLEMENT_OPTIONAL = ("never_started_reason", "agent", "model", "effort", "mode", "repo", "duration_s", "pr", "ticket",
                         "pinned_head", "trace_id", "span_id", *STAGE_TIMES, "parent_task_id", "parent_run_nonce",
-                        "delivery_prs", "invalid_fields")
+                        "delivery_prs", "requested_task_id", "delegated_children", "invalid_fields")
 # Required and optional members of each event type. A required member is present and never null; an optional
 # one may be absent or null.
 _SCHEMAS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -381,9 +406,11 @@ _SCHEMAS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     REVIEW_EVENT: (("task_id", "run_nonce", "repo", "pr", "reviewed_sha", "review_round", "verdict"),
                    ("parent_task_id", "parent_run_nonce", "trace_id", "span_id", "parent_span_id", "ticket")),
     CI_EVENT: (("repo", "pr", "pr_head_sha", "ci_binding", "conclusion", "ownership"),
-               ("tested_sha", "run_id", "run_attempt", "failed_jobs", "trace_id", "span_id", "span_links")),
+               ("tested_sha", "run_id", "run_attempt", "failed_jobs", "trace_id", "span_id", "span_links",
+                "head_sha", "ticket", "binding", "binding_reason")),
     MERGE_GROUP_EVENT: (("repo", "ci_binding", "conclusion", "attribution", "receipt_state"),
-                        ("tested_sha", "run_id", "run_attempt", "blamed_pr", "failed_jobs", "receipts", "span_links")),
+                        ("tested_sha", "run_id", "run_attempt", "blamed_pr", "failed_jobs", "receipts", "span_links",
+                         "head_sha", "pr", "ticket", "binding", "binding_reason")),
     LANDING_EVENT: (("repo", "pr", "head_sha", "merged_at", "timeline_state", "ci_state"),
                     ("queue_stays", "ci_attempts")),
 }
@@ -424,9 +451,17 @@ def validate_event(event: object) -> str | None:
     if any(name not in event for name in required):
         return "missing_field"
     for name, value in event.items():
-        if not _field_ok(name, value) or (value is None and name in required):
+        check = _EVENT_FIELD_CHECKS.get((event["event_type"], name))
+        ok = (value is None or check(value)) if check is not None else _field_ok(name, value)
+        if not ok or (value is None and name in required):
             return f"bad_{name}"
+    if (event.get("binding") == "unbound") != (event.get("binding_reason") is not None):
+        return "bad_binding_reason"  # an unbound event says why; a bound one gives no reason
     return None
+
+
+# A member whose shape depends on the event type: a merge-group candidate names a list of PRs, every other event one.
+_EVENT_FIELD_CHECKS: dict[tuple[str, str], Callable[[object], bool]] = {(MERGE_GROUP_EVENT, "pr"): _pr_list_ok}
 
 
 def ticket_reference(value: object, *, repository: str | None = None) -> str | None:
@@ -488,10 +523,15 @@ def load_fleet_repos() -> Mapping[str, Any]:
 
 
 def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
-                     repos: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                     repos: Mapping[str, Any] | None = None,
+                     public_children: frozenset[str] = frozenset()) -> dict[str, Any]:
     """The allowlisted settlement event of one terminal task record, keyed by ``(task_id, run_nonce)``.
 
-    Optional fields that fail validation are written as null and named in ``invalid_fields``.
+    Optional fields that fail validation are written as null and named in ``invalid_fields``. ``pr`` is the record's
+    own ``pr`` (the PR it was dispatched for), else the PR of its verified merged delivery (``delivery_pr``) when that
+    is in the record's own repository. ``delegated_children`` are the live children an orchestrator turn left running
+    (``orphaned_child_tasks``); in the public scope they are cross-task linkage, so they are written only when every
+    one is in ``public_children`` (children whose own records the caller proved public), else null.
     """
     when = now or _utcnow()
     event: dict[str, Any] = {
@@ -513,8 +553,18 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
             event[name] = None
             continue
         value = record.get(name)
+        if name == "pr" and value is None and record.get("delivery_pr") is not None:
+            value = _delivery_numbers([record.get("delivery_pr")], record.get("repo"), repos)
+            value = value[0] if isinstance(value, list) and len(value) == 1 and isinstance(value[0], int) else value
         if name == "pr" and isinstance(value, str) and value.isascii() and value.isdigit():
             value = int(value)
+        if name == "delegated_children":
+            value = record.get("orphaned_child_tasks") or None
+            if value is not None and event["visibility"] == PUBLIC and not (
+                    isinstance(value, list) and all(isinstance(item, str) and item in public_children
+                                                    for item in value)):
+                event[name] = None  # not proven public: withheld, and (scope rule) never named as invalid
+                continue
         if name == "delivery_prs" and value is not None:
             value = _delivery_numbers(value, record.get("repo"), repos)
         if value is not None and not _field_ok(name, value):
@@ -846,10 +896,29 @@ def _append_locked(scope_dir: Path, segment: Path, day: datetime, line: bytes, l
     return "written"
 
 
+def _public_children(record: Mapping[str, Any], batch_state: Path) -> frozenset[str]:
+    """The ids among the record's live children (``orphaned_child_tasks``) whose own records, read from this task
+    store, are public. An unreadable, missing or private child is left out (fail closed)."""
+    children = record.get("orphaned_child_tasks")
+    if not isinstance(children, list) or record_visibility(record) != PUBLIC:
+        return frozenset()
+    from lu_machinery.dispatcher import store  # lazy-ok: the dispatcher store imports this module lazily
+
+    public = set()
+    for child in children:
+        try:
+            found = store.read(child, missing_ok=True, tasks_root=batch_state / "tasks") if isinstance(child, str) else None
+        except (OSError, ValueError, RecursionError):
+            continue
+        if isinstance(found, dict) and found.get("task_id") == child and record_visibility(found) == PUBLIC:
+            public.add(child)
+    return frozenset(public)
+
+
 def emit_settlement(record: Mapping[str, Any], batch_state: Path) -> str:
     """Write the settlement event of a terminal task record into ``batch_state``'s event log. Never raises."""
     try:
-        event = settlement_event(record)
+        event = settlement_event(record, public_children=_public_children(record, batch_state))
     except Exception as exc:
         _logger.warning("telemetry settlement event not built: %s", type(exc).__name__)
         return "error"
@@ -1068,7 +1137,7 @@ def _eligible_owners(owners: Sequence[Mapping[str, Any]], pr: int, head_sha: str
                 and isinstance(owner.get("head_sha"), str) and owner["head_sha"] == head_sha):
             continue  # a malformed identifier (7.0, true) is no owner, never an equal one
         trace = trace_of(owner) if visibility != PUBLIC else public_trace_of(owner, repos)
-        eligible.append({"trace": trace})
+        eligible.append({"trace": trace, "ticket": ticket_reference(owner.get("ticket"))})
     return eligible if visibility != PUBLIC else [item for item in eligible if item["trace"] is not None]
 
 
@@ -1081,7 +1150,7 @@ def _owner_links(owners: Sequence[Mapping[str, Any]], pr: int, head_sha: str, vi
 def ci_result_event(*, repo: str, visibility: str, pr: int, pr_head_sha: str, runs: Sequence[Mapping[str, Any]],
                     tested_sha: str | None, jobs: object, jobs_attempt: int | None,
                     owners: Sequence[Mapping[str, Any]], now: datetime | None = None,
-                    repos: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                    repos: Mapping[str, Any] | None = None, run_names_pr: bool | None = None) -> dict[str, Any]:
     """The ``ci.result`` event joining a PR head to its CI run by ``(repo, pr_head_sha, tested_sha, run_id,
     run_attempt)``.
 
@@ -1089,34 +1158,41 @@ def ci_result_event(*, repo: str, visibility: str, pr: int, pr_head_sha: str, ru
     ``tested_sha`` is the commit that attempt checked out (a pull-request run tests GitHub's merge commit, not the
     head), from attempt-bound checkout evidence, or None when the caller has none. ``jobs`` are that attempt's own
     jobs, read for ``jobs_attempt`` (``attempt_jobs_bound``); ``owners`` the task records that owned PR heads.
+    ``run_names_pr`` is whether the run's own ``pull_requests[]`` names this PR alone (None: it cannot tell).
 
-    Binding: no run is ``missing``; several runs, a malformed run id or a malformed head are ``ambiguous``; a run
-    for another valid head (a rebase or push since) is ``stale_head``; unbound jobs or no tested commit are
-    ``ambiguous``; only a run for this head with its attempt's jobs and a tested commit is ``exact``. Success and
-    failure are published only for ``exact``; otherwise only a cancellation or ``pending`` stays visible, else
-    ``unknown`` or ``missing``. One eligible owner of this exact head binds the event to its span; several (an
-    ownership transfer) are span links instead; none is ``unknown``.
+    ``ci_binding`` (run to tested commit): no run is ``missing``; several runs, a malformed run id or a malformed
+    head are ``ambiguous``; a run for another valid head (a rebase or push since) is ``stale_head``; unbound jobs or
+    no tested commit are ``ambiguous``; only a run for this head with its attempt's jobs and a tested commit is
+    ``exact``. ``binding`` (event to PR head, ``BINDINGS``): a run for this head is ``exact`` when it names this PR
+    alone, else ``by_head_sha``; anything else is ``unbound`` with its ``binding_reason``. Success and failure are
+    published only for ``ci_binding`` ``exact``; otherwise only a cancellation or ``pending`` stays visible, else
+    ``unknown`` or ``missing``. One eligible owner of this exact head binds the event to its span; several (an ownership transfer)
+    are span links instead; none is ``unknown``. ``ticket`` is the one ticket every eligible owner names, else null.
     """
     event: dict[str, Any] = {
         "schema": EVENT_SCHEMA_V2, "event_type": CI_EVENT, "ts": _now_ts(now), "visibility": visibility,
-        "repo": repo, "pr": pr, "pr_head_sha": pr_head_sha,
+        "repo": repo, "pr": pr, "pr_head_sha": pr_head_sha, "head_sha": _valid_or_none("head_sha", pr_head_sha),
     }
     run = runs[0] if len(runs) == 1 and isinstance(runs[0], Mapping) else None
     if not runs:
-        event.update(ci_binding="missing", conclusion="missing")
+        event.update(ci_binding="missing", conclusion="missing", binding="unbound", binding_reason="no_run")
     elif run is None or not _int_in(run.get("id"), 1, 2**63 - 1):
-        event.update(ci_binding="ambiguous", conclusion="unknown")
+        reason = "several_runs" if len(runs) > 1 else "run_id_invalid"
+        event.update(ci_binding="ambiguous", conclusion="unknown", binding="unbound", binding_reason=reason)
     else:
         event.update(run_id=run["id"], run_attempt=_valid_or_none("run_attempt", run.get("run_attempt")),
                      tested_sha=_valid_or_none("tested_sha", tested_sha))
         head = run.get("head_sha")
         if not _field_ok("head_sha", head):
-            event.update(ci_binding="ambiguous", conclusion="unknown")
+            event.update(ci_binding="ambiguous", conclusion="unknown", binding="unbound",
+                         binding_reason="run_head_invalid")
         elif head != pr_head_sha:
-            event.update(ci_binding="stale_head", conclusion="unknown")
+            event.update(ci_binding="stale_head", conclusion="unknown", binding="unbound",
+                         binding_reason="run_head_differs")
         else:
             bound = attempt_jobs_bound(run, jobs, jobs_attempt) and event["tested_sha"] is not None
-            event.update(ci_binding="exact" if bound else "ambiguous", conclusion=_run_conclusion(run, bound=bound))
+            event.update(ci_binding="exact" if bound else "ambiguous", conclusion=_run_conclusion(run, bound=bound),
+                         binding="exact" if run_names_pr is True else "by_head_sha", binding_reason=None)
             if bound and isinstance(jobs, list):
                 event["failed_jobs"] = _failed_jobs(jobs)
     owned = _eligible_owners(owners, pr, pr_head_sha, visibility, repos)
@@ -1127,12 +1203,20 @@ def ci_result_event(*, repo: str, visibility: str, pr: int, pr_head_sha: str, ru
         event.update(ownership="transferred", span_links=links[:MAX_GROUP_LINKS])
     else:
         event["ownership"] = "unknown"
+    event["ticket"] = _one_ticket(owned)
     return event
+
+
+def _one_ticket(owned: Sequence[Mapping[str, Any]]) -> str | None:
+    """The ticket all eligible owners name, when they name exactly one (an unticketed owner adds nothing)."""
+    tickets = {item["ticket"] for item in owned if item.get("ticket") is not None}
+    return next(iter(tickets)) if len(tickets) == 1 else None
 
 
 def merge_group_event(*, repo: str, visibility: str, run: Mapping[str, Any], jobs: object, jobs_attempt: int | None,
                       receipt: Mapping[str, Any] | None, owners: Sequence[Mapping[str, Any]] = (),
-                      now: datetime | None = None, repos: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                      now: datetime | None = None, repos: Mapping[str, Any] | None = None,
+                      pr: int | None = None, head_sha: str | None = None) -> dict[str, Any]:
     """The ``merge_group.result`` event of one merge-group run attempt.
 
     ``receipt`` is the explicit record ``{tested_sha, entries: [{pr, head_sha}, ...]}`` binding each constituent PR
@@ -1141,6 +1225,11 @@ def merge_group_event(*, repo: str, visibility: str, run: Mapping[str, Any], job
     failure is pinned on a PR (``attribution: "pr"``) only when that receipt names exactly one constituent and the
     attempt's own jobs read it; any other failure stays ``candidate_only`` and blames no PR. The conclusion follows
     ``ci_result_event``'s rule: success and failure only with the attempt's bound jobs.
+
+    ``pr`` and ``head_sha`` are the PR whose merge-queue ref the run tested and that PR's head, as the caller observed
+    them; they bind the event (``binding: "exact"``, ``pr`` as a one-item list, ``ticket`` from that head's eligible
+    owners). Without a valid pair the event is ``unbound`` (``candidate_pr_unknown``). They bind the event to a PR,
+    never membership: ``receipts`` alone prove which PRs a candidate held.
     """
     event: dict[str, Any] = {
         "schema": EVENT_SCHEMA_V2, "event_type": MERGE_GROUP_EVENT, "ts": _now_ts(now), "visibility": visibility,
@@ -1176,6 +1265,11 @@ def merge_group_event(*, repo: str, visibility: str, run: Mapping[str, Any], job
         event.update(attribution="pr", blamed_pr=entries[0]["pr"])
     else:
         event.update(attribution="candidate_only", blamed_pr=None)
+    if isinstance(pr, int) and _int_in(pr, 1, 2**31 - 1) and isinstance(head_sha, str) and _field_ok("head_sha", head_sha):
+        event.update(pr=[pr], head_sha=head_sha, binding="exact", binding_reason=None,
+                     ticket=_one_ticket(_eligible_owners(owners, pr, head_sha, visibility, repos)))
+    else:
+        event.update(pr=None, head_sha=None, binding="unbound", binding_reason="candidate_pr_unknown", ticket=None)
     return event
 
 

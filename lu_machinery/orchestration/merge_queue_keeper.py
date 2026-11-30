@@ -2433,7 +2433,7 @@ def _drop_detail(
         raise KeeperError("matching merge_group run has no valid id")
     run_ids = [item["id"] for item in sorted(runs, key=lambda item: item.get("created_at", "")) if type(item.get("id")) is int]
     run_detail = f" Failing merge_group: {run.get('html_url') or run['id']}"
-    _emit_merge_group_result(gh, run)
+    _emit_merge_group_result(gh, run, number, head)
     try:
         jobs = gh.jobs(run["id"])
     except KeeperError as exc:
@@ -2468,12 +2468,14 @@ def _drop_detail(
     return detail, failed, tests, run["id"], run_ids, setup_errors
 
 
-def _emit_merge_group_result(gh: Any, run: Mapping[str, Any]) -> str:
+def _emit_merge_group_result(gh: Any, run: Mapping[str, Any], number: int | None = None, head: str | None = None) -> str:
     """Write the ``merge_group.result`` telemetry event of one failing run attempt (TRACETEL-1128 Slice 3).
 
     Its jobs come from that attempt's own read. The keeper holds no receipt binding the group's constituent PR
     heads to the tested candidate, so the event says so (``receipt_state: "missing"``) and keeps the failure at
-    candidate level: the PR whose queue branch names the run is not blamed for it. Never raises.
+    candidate level: the PR whose queue branch names the run is not blamed for it. The event is bound to that PR
+    and the head the keeper observed for it (``number``, ``head``; #1780; without them it is ``unbound``), with the ticket of that head's owner
+    when one is proven; an owner lookup that fails leaves the ticket null and still writes the event. Never raises.
     """
     try:
         from lu_machinery.telemetry import emit
@@ -2486,8 +2488,14 @@ def _emit_merge_group_result(gh: Any, run: Mapping[str, Any]) -> str:
                 jobs = gh.attempt_jobs(run["id"], attempt)
         if key is None:
             return "unregistered"
+        owners: list[dict[str, Any]] = []
+        try:
+            owners = _head_owners(gh, head, key) if head is not None else []
+        except Exception as exc:  # the ticket is optional: the event is written without it
+            _logger.warning("merge_group.result owner lookup failed: %s", type(exc).__name__)
         event = emit.merge_group_event(repo=key, visibility=visibility, run=run, jobs=jobs,
-                                       jobs_attempt=attempt if jobs is not None else None, receipt=None)
+                                       jobs_attempt=attempt if jobs is not None else None, receipt=None,
+                                       owners=owners, pr=number, head_sha=head)
         return emit.emit_v2(event)
     except Exception as exc:  # telemetry never changes the diagnosis
         return f"error: {type(exc).__name__}"
@@ -2667,7 +2675,7 @@ def _emit_run_ci_result(gh: Any, number: int, head: str, slug: str, run_id: int 
         event = emit.ci_result_event(repo=key, visibility=visibility, pr=number, pr_head_sha=head,
                                      runs=runs, tested_sha=tested, jobs=jobs,
                                      jobs_attempt=attempt if jobs is not None else None,
-                                     owners=_head_owners(gh, head, key))
+                                     owners=_head_owners(gh, head, key), run_names_pr=names)
         result = emit.emit_v2(event, batch_state, unique_key=emit.CI_RESULT_KEY)
         if result in {"written", "duplicate"}:
             cache[visibility].add(probe)

@@ -9,7 +9,12 @@ Five cases in one batch state, built with the real event builders and appended t
 * ``test``: a private repository's CI run with two attempts; the second attempt's JUnit holds two tests in one file
   and only one of them fails. A second run failed with no JUnit staged.
 * ``deploy``: settlements before and after a deploy of a known live commit; the failure rate rises after it.
-* ``capacity``: one dispatch refused with a recorded admission constraint, one whose refusal reason is unreadable.
+* ``capacity``: one dispatch refused with a recorded admission constraint, one whose refusal reason is unreadable;
+  both name the task id their caller requested.
+* ``delegation``: an orchestrator turn that settled while handing two live (public) children on (#1780).
+
+Every CI event carries its PR-head binding (#1780): runs naming their PR are ``exact``, a head with no run is
+``unbound`` with its reason.
 
 ``python tests/telemetry/heldout_fixtures.py <dir>`` writes them under ``<dir>/batch_state`` relative to now and
 prints the inputs a query needs (never the answers), for an independent agent's run.
@@ -61,8 +66,8 @@ def _append(batch_state: Path, event: dict[str, Any], at: datetime) -> None:
         raise RuntimeError(f"fixture event not written: {result}")
 
 
-def _settle(batch_state: Path, at: datetime, **record: Any) -> None:
-    _append(batch_state, emit.settlement_event(record, now=at, repos=REPOS), at)
+def _settle(batch_state: Path, at: datetime, public_children: frozenset[str] = frozenset(), **record: Any) -> None:
+    _append(batch_state, emit.settlement_event(record, now=at, repos=REPOS, public_children=public_children), at)
 
 
 def _run(run_id: int, attempt: int, head: str, conclusion: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -81,7 +86,8 @@ def _ci(batch_state: Path, at: datetime, *, repo: str, pr: int, head: str, run_i
     visibility = REPOS[repo].authorized_visibility
     event = emit.ci_result_event(repo=repo, visibility=visibility, pr=pr, pr_head_sha=head, runs=runs,
                                  tested_sha=SHA["tested"] if run_id else None, jobs=jobs,
-                                 jobs_attempt=attempt if run_id else None, owners=list(owners), now=at, repos=REPOS)
+                                 jobs_attempt=attempt if run_id else None, owners=list(owners), now=at, repos=REPOS,
+                                 run_names_pr=True if run_id else None)
     _append(batch_state, event, at)
 
 
@@ -135,9 +141,16 @@ def build(root: Path, now: datetime) -> dict[str, Any]:
 
     # capacity: a recorded admission constraint and a refusal whose reason cannot be read.
     _settle(batch_state, early + timedelta(minutes=58), task_id="heldout-capacity-1", run_nonce="c1",
-            status="failed", never_started_reason="admission_capacity", repo="priv")
+            status="failed", never_started_reason="admission_capacity", repo="priv",
+            requested_task_id="heldout-capacity-asked-1")
     _settle(batch_state, early + timedelta(minutes=59), task_id="heldout-capacity-2", run_nonce="c2",
-            status="failed", never_started_reason="pool-exhausted-legacy-text", repo="priv")
+            status="failed", never_started_reason="pool-exhausted-legacy-text", repo="priv",
+            requested_task_id="heldout-capacity-asked-2")
+
+    # delegation: an orchestrator turn settles while two public children it dispatched still run.
+    children = ["heldout-turn-1-a", "heldout-turn-1-b"]
+    _settle(batch_state, early + timedelta(minutes=60), public_children=frozenset(children), task_id="heldout-turn-1",
+            run_nonce="t1", status="no_deliverable", repo="pub", orphaned_child_tasks=children)
 
     return {
         "batch_state": str(batch_state),
@@ -147,6 +160,7 @@ def build(root: Path, now: datetime) -> dict[str, Any]:
         "deploy": {"deployed_at": deployed_at.isoformat(timespec="seconds"), "live_revision": LIVE_REVISION,
                    "expected_sha": LIVE_REVISION},
         "capacity": {"task_ids": ["heldout-capacity-1", "heldout-capacity-2"]},
+        "delegation": {"task_id": "heldout-turn-1"},
     }
 
 

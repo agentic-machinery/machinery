@@ -372,3 +372,91 @@ def test_rerun_attempt_keeps_its_own_start() -> None:
         (1, "2026-11-30T09:00:00+00:00", "2026-11-30T09:04:00+00:00"),
         (2, "2026-11-30T09:10:00+00:00", "2026-11-30T09:13:00+00:00")]
 
+
+
+def test_orchestrator_settle_records_delegated_children(batch_state: Path) -> None:
+    """Defect class: a turn that handed live children on settles with no record of them, so a delegation reads as
+    a turn that delivered nothing; or a private child's id leaks into the public scope through the list."""
+    for child, repo in (("turn-1-a", "pub"), ("turn-1-b", "pub"), ("turn-2-a", "priv")):
+        store._write(store.record_path(child), {"schema_version": 2, **_record(child, repo=repo), "status": "running",
+                                                "pid": None}, exclusive=True)
+    for turn, children in (("turn-1", ["turn-1-a", "turn-1-b"]), ("turn-2", ["turn-1-a", "turn-2-a"])):
+        store._write(store.record_path(turn), {"schema_version": 2, **_record(turn), "status": "no_deliverable",
+                                               "orchestrator": {"stream": "s"}, "orphaned_child_tasks": children,
+                                               "pid": None}, exclusive=True)
+
+    events = {e["task_id"]: e for e in reader.settlements(batch_state, "public", today=NOW, repos=REPOS)}
+    assert events["turn-1"]["delegated_children"] == ["turn-1-a", "turn-1-b"]
+    assert events["turn-2"]["delegated_children"] is None  # one child is private: never named in public
+    assert "invalid_fields" not in events["turn-2"]
+    private = emit_mod.settlement_event({**_record("turn-3", repo="priv"), "orphaned_child_tasks": ["turn-2-a"]},
+                                        repos=REPOS)
+    assert private["delegated_children"] == ["turn-2-a"]
+
+
+def test_author_settle_records_its_pr(batch_state: Path) -> None:
+    """Defect class: an author task whose verified delivery merged as a PR settles with pr null, so its run cannot
+    be joined to its PR; or a delivery in another repository is credited as this task's PR."""
+    path = store.record_path("author-1")
+    store._write(path, {"schema_version": 2, **_record("author-1"), "pid": None,
+                        "delivery_pr": "Example-Org/pub#1780", "delivery_prs": ["Example-Org/pub#1780"]},
+                 exclusive=True)
+    (event,) = reader.settlements(batch_state, "public", today=NOW, repos=REPOS)
+    assert (event["repo"], event["pr"], event["delivery_prs"]) == ("pub", 1780, [1780])
+
+    dispatched = emit_mod.settlement_event(_record(pr=12, delivery_pr="example-org/pub#13"), repos=REPOS)
+    assert dispatched["pr"] == 12  # the PR the task was dispatched for wins
+    foreign = emit_mod.settlement_event(_record(delivery_pr="example-org/priv#14"), repos=REPOS)
+    assert (foreign["pr"], foreign["invalid_fields"]) == (None, ["pr"])
+
+
+def test_admission_refusal_records_requested_task_id(batch_state: Path) -> None:
+    """Defect class: a refused dispatch is visible only under its random refusal id, so the caller's task id finds
+    nothing."""
+    store.record_admission_refusal("cto-x-asked-for", "claude", {"repo": "pub"}, StartRefusal.CAPACITY)
+    store.record_admission_refusal(None, "claude", {"repo": "pub"}, StartRefusal.CAPACITY)
+
+    events = reader.settlements(batch_state, "public", today=NOW, repos=REPOS)
+    assert sorted((e["requested_task_id"] or "") for e in events) == ["", "cto-x-asked-for"]
+    assert all(e["task_id"] != e["requested_task_id"] for e in events)
+
+
+def test_ci_event_binds_by_head_sha_or_records_unbound_reason() -> None:
+    """Defect class: a CI or merge-group event is not bound to its PR head, or an event that cannot be bound gives
+    no reason (it then reads as an unexplained unknown)."""
+    head, other = "a" * 40, "b" * 40
+    run = {"id": 7, "run_attempt": 1, "head_sha": head, "status": "completed", "conclusion": "success"}
+    owner = {"task_id": "author-1", "repo": "pub", "pr": 5, "head_sha": head, "ticket": "example-org/pub#1780",
+             "trace_id": "c" * 32, "span_id": "d" * 16}
+
+    def ci(runs: list, names: bool | None) -> dict:
+        event = emit_mod.ci_result_event(repo="pub", visibility="public", pr=5, pr_head_sha=head, runs=runs,
+                                         tested_sha=None, jobs=None, jobs_attempt=None, owners=[owner], now=NOW,
+                                         repos=REPOS, run_names_pr=names)
+        assert emit_mod.validate_event(event) is None
+        return event
+
+    def binding(event: dict) -> tuple:
+        return event["head_sha"], event["binding"], event["binding_reason"]
+
+    assert binding(ci([run], True)) == (head, "exact", None)
+    assert binding(ci([run], None)) == (head, "by_head_sha", None)
+    assert ci([run], None)["ticket"] == "example-org/pub#1780"
+    assert binding(ci([], None)) == (head, "unbound", "no_run")
+    assert binding(ci([run, {**run, "id": 8}], None)) == (head, "unbound", "several_runs")
+    assert binding(ci([{}], None)) == (head, "unbound", "run_id_invalid")
+    assert binding(ci([{**run, "head_sha": other}], True)) == (head, "unbound", "run_head_differs")
+    assert binding(ci([{**run, "head_sha": "x"}], True)) == (head, "unbound", "run_head_invalid")
+
+    group = {**run, "head_sha": other, "conclusion": "failure"}
+    bound = emit_mod.merge_group_event(repo="pub", visibility="public", run=group, jobs=None, jobs_attempt=None,
+                                       receipt=None, owners=[owner], now=NOW, repos=REPOS, pr=5, head_sha=head)
+    assert (bound["pr"], bound["head_sha"], bound["binding"], bound["ticket"]) == ([5], head, "exact",
+                                                                                  "example-org/pub#1780")
+    unbound = emit_mod.merge_group_event(repo="pub", visibility="public", run=group, jobs=None, jobs_attempt=None,
+                                         receipt=None, now=NOW, repos=REPOS)
+    assert (unbound["pr"], unbound["binding"], unbound["binding_reason"]) == (None, "unbound", "candidate_pr_unknown")
+    assert [emit_mod.validate_event(event) for event in (bound, unbound)] == [None, None]
+    assert emit_mod.validate_event({**bound, "pr": 5}) == "bad_pr"
+    assert emit_mod.validate_event({**bound, "binding_reason": "no_run"}) == "bad_binding_reason"
+    assert emit_mod.validate_event({**unbound, "binding_reason": None}) == "bad_binding_reason"
