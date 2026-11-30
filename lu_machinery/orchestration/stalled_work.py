@@ -201,6 +201,17 @@ def git_value(checkout: Path, args: list[str], *, stdin: str | None = None) -> s
     return result.stdout.strip()
 
 
+def local_objects(checkout: Path, shas: tuple[str, ...]) -> frozenset[str]:
+    """The given object ids this checkout holds; cat-file prints "<id> missing" for the others."""
+    if not shas:
+        return frozenset()
+    listing = git_value(checkout, ["cat-file", "--batch-check=%(objectname)"], stdin="".join(f"{sha}\n" for sha in shas))
+    lines = [line.split() for line in listing.splitlines()]
+    if len(lines) != len(shas) or any(not line for line in lines):
+        raise RuntimeError("git evidence unavailable: cat-file")
+    return frozenset(line[0] for line, sha in zip(lines, shas, strict=True) if line == [sha])
+
+
 def related(candidate: stale.Candidate, pr: dict[str, Any]) -> bool:
     record = candidate.record
     return (
@@ -392,12 +403,21 @@ def scan(
     lanes = owner_lanes()
     rows: list[dict[str, Any]] = []
     groups: dict[str, list[stale.Candidate]] = defaultdict(list)
+    unbound: Counter[str] = Counter()
     for candidate in candidates:
         record = candidate.record
         try:
             slug = record_repository(record, repos)
         except RecordRepositoryRefusal as exc:
-            if record.get("worktree_branch") or record.get("review_branch") or record.get("pr"):
+            if (
+                record.get("status") in TERMINAL
+                and not record.get("worktree_branch")
+                and not stale.recorded_work_commits(record)
+            ):
+                # A settled record with no dispatch branch and no commit has no work to deliver and
+                # yields no row of its own, so its unknown repository is a disposition, not an error.
+                unbound[exc.code] += 1
+            elif record.get("worktree_branch") or record.get("review_branch") or record.get("pr"):
                 errors.append(f"{candidate.task_id}: {exc.code}")
             continue
         # The reused classifier expects its input's repository field to be the slug.
@@ -451,16 +471,26 @@ def scan(
         reachability: dict[tuple[str, tuple[str, ...]], str] = {}
         remote_heads = facts.remote_heads or {}
         published_tips = tuple(sorted(set(remote_heads.values())))
+        fetched: dict[str, frozenset[str]] = {}
 
-        def ahead(tip, exclusions, reachability=reachability, checkout=checkout):
+        def ahead(tip, exclusions, reachability=reachability, checkout=checkout, fetched=fetched, heads=published_tips):
             if tip in exclusions:
                 return ""
             key = (tip, exclusions)
             if key not in reachability:
-                reachability[key] = git_value(
+                # ls-remote can name a head this checkout has not fetched yet (a merge-queue
+                # candidate, a push from another clone); rev-list refuses an unknown ^object.
+                if "heads" not in fetched:
+                    fetched["heads"] = local_objects(checkout, heads)
+                known = tuple(sha for sha in exclusions if sha in fetched["heads"])
+                commit = git_value(
                     checkout, ["rev-list", "--max-count=1", tip, "--stdin"],
-                    stdin="".join(f"^{sha}\n" for sha in exclusions),
+                    stdin="".join(f"^{sha}\n" for sha in known),
                 )
+                # Reachable from a fetched head is proof; otherwise an unfetched head may still hold it.
+                if commit and len(known) != len(exclusions):
+                    raise RuntimeError("git evidence unavailable: unfetched remote head")
+                reachability[key] = commit
             return reachability[key]
 
         for c in terminal:
@@ -573,7 +603,13 @@ def scan(
         if streams is not None:
             rows.extend(_held_turn_lease_rows(candidates, streams, now=now, errors=errors))
     rows.sort(key=lambda row: (row["lane"], row["task_id"], row["kind"]))
-    return {"rows": rows, "errors": errors, "terminal_records": terminal_count, "open_prs": open_count}
+    return {
+        "rows": rows,
+        "errors": errors,
+        "terminal_records": terminal_count,
+        "open_prs": open_count,
+        "unbound_terminal_records": dict(sorted(unbound.items())),
+    }
 
 
 def route(report: dict[str, Any], *, cycle: int, service: AuthorityService) -> list[str]:
