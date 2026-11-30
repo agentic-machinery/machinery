@@ -69,7 +69,7 @@ import os
 import re
 import runpy
 import secrets
-import signal
+import select
 import stat
 import subprocess
 import sys
@@ -90,15 +90,9 @@ DEFAULT_SCRATCH_ROOT = Path("/var/tmp/lu")
 DEFAULT_HOST_CONTEXT_PATH = Path("/etc/machinery/host.v1.json")
 _BWRAP_SEARCH_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
 _NAMESPACE_PROBE_TIMEOUT_S = 15.0
-_PR_SET_PDEATHSIG = 1
-_HIDE_PROBE = (
-    "import os, sys\n"
-    "try:\n"
-    "    os.lstat(sys.argv[1])\n"
-    "except FileNotFoundError:\n"
-    "    raise SystemExit(0)\n"
-    "raise SystemExit(1)\n"
-)
+_PR_CAPBSET_DROP = 24
+# The namespace holder lives until its stdin closes, so the runner can join its namespaces first.
+_HOLDER_WAIT = "import os, sys; print(os.getpid(), flush=True); sys.stdin.buffer.read()"
 
 ENABLE_ENV = "LU_TEST_SLOTS"
 COUNT_ENV = "LU_TEST_SLOTS_COUNT"
@@ -1544,10 +1538,10 @@ def _find_bwrap() -> Path:
 
 
 def _namespace_prefix(binding_path: Path, *, pool_mounts: tuple[str, ...] = ()) -> list[str]:
-    """Build and verify a ``bwrap`` prefix that hides ``binding_path.parent`` as an empty read-only tmpfs."""
+    """Build the ``bwrap`` prefix that hides ``binding_path.parent`` as an empty read-only tmpfs."""
     binding_dir = _binding_mount_dir(binding_path)
     bwrap = _find_bwrap()
-    prefix = [
+    return [
         str(bwrap),
         "--die-with-parent",
         "--dev-bind",
@@ -1559,74 +1553,117 @@ def _namespace_prefix(binding_path: Path, *, pool_mounts: tuple[str, ...] = ()) 
         str(binding_dir),
         *pool_mounts,
     ]
+
+
+def _holder_pid(stream: int) -> int:
+    """The pid the holder prints, within the probe timeout.
+
+    ``bwrap`` execs the holder only after it has built every mount, so the printed line also proves the namespace is
+    complete (``bwrap --info-fd`` reports its child before the mounts exist).
+    """
+    deadline = time.monotonic() + _NAMESPACE_PROBE_TIMEOUT_S
+    data = b""
     try:
-        probe = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            [*prefix, "--", sys.executable, "-I", "-c", _HIDE_PROBE, str(binding_path)],
+        while not data.endswith(b"\n") and len(data) <= 16:
+            if not select.select([stream], [], [], max(0.0, deadline - time.monotonic()))[0]:
+                break
+            chunk = os.read(stream, 32)
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        data = b""
+    if re.fullmatch(rb"[1-9][0-9]{0,9}\n", data) is None:
+        raise SlotError("namespace_unavailable", "cannot create a mount namespace that hides the host binding")
+    return int(data)
+
+
+def _enter_namespaces(pid: int) -> None:
+    descriptors: list[int] = []
+    try:
+        descriptors = [os.open(f"/proc/{pid}/ns/{kind}", os.O_RDONLY) for kind in ("user", "mnt")]
+        joined, own = os.fstat(descriptors[0]), os.stat("/proc/self/ns/user")
+        if (joined.st_dev, joined.st_ino) != (own.st_dev, own.st_ino):  # a privileged bwrap keeps the user namespace
+            os.setns(descriptors[0], os.CLONE_NEWUSER)
+        os.setns(descriptors[1], os.CLONE_NEWNS)
+    except OSError as error:
+        raise SlotError(
+            "namespace_unavailable", f"cannot join the mount namespace that hides the host binding ({type(error).__name__})"
+        ) from None
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
+
+
+def _drop_capability_bounding_set() -> None:
+    try:
+        last = int(Path("/proc/sys/kernel/cap_last_cap").read_text(encoding="ascii"))
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+        prctl.argtypes = [ctypes.c_int, *([ctypes.c_ulong] * 4)]
+        prctl.restype = ctypes.c_int
+        failed = [cap for cap in range(last + 1) if prctl(_PR_CAPBSET_DROP, cap, 0, 0, 0) != 0]
+    except (AttributeError, OSError, ValueError) as error:
+        raise SlotError("namespace_unavailable", f"cannot drop capabilities ({type(error).__name__})") from None
+    if failed:
+        raise SlotError("namespace_unavailable", "cannot drop capabilities")
+
+
+def _join_isolated_namespace(binding_path: Path, *, pool_mounts: tuple[str, ...] = ()) -> None:
+    """Join, from outside, a ``bwrap`` mount namespace that hides ``binding_path.parent``, then drop capabilities.
+
+    A command started inside ``bwrap`` stays under any confinement a host security policy attaches to ``bwrap``'s
+    children; an AppArmor policy that restricts unprivileged user namespaces denies them every capability, so a test
+    command could never start a sandbox of its own. Joining the holder's user and mount namespaces with ``setns``
+    keeps this process's own confinement instead. With an empty bounding set and the unchanged non-root user, the
+    command execs with no capabilities, so it cannot unmount the mask, and a namespace it creates inherits the mask
+    as a locked mount. The runner itself becomes the command, so no runner can die and orphan it.
+    """
+    prefix = _namespace_prefix(binding_path, pool_mounts=pool_mounts)
+    try:
+        cwd = os.getcwd()
+        holder = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            [*prefix, "--", sys.executable, "-I", "-c", _HOLDER_WAIT],
             cwd="/",
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=_NAMESPACE_PROBE_TIMEOUT_S,
-            check=False,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError) as error:
         raise SlotError(
             "namespace_unavailable",
             f"cannot create a mount namespace to hide the host binding ({type(error).__name__})",
         ) from None
-    if probe.returncode != 0:
-        raise SlotError(
-            "namespace_unavailable",
-            "cannot create a mount namespace that hides the host binding",
-        )
-    return prefix
-
-
-def _arm_die_with_parent(parent_pid: int) -> None:
-    """Arm ``PR_SET_PDEATHSIG(SIGKILL)`` against ``parent_pid`` after entering the namespace.
-
-    An enforcing AppArmor ``bwrap`` profile can stack a child profile across ``bwrap``'s ``execve``,
-    which clears the kernel's ``PR_SET_PDEATHSIG`` set by ``bwrap --die-with-parent``. Re-arming it
-    here keeps ``PR_SET_PDEATHSIG`` intact across the subsequent ``os.execvpe`` into the test
-    command (which remains in the stacked profile), and checking ``os.getppid()`` closes the race
-    when the ``bwrap`` runner already died before ``prctl`` ran.
-    """
-    if parent_pid <= 0:
-        raise SlotError("invalid_configuration", "namespace parent pid must be a positive integer")
-    if sys.platform != "linux":
-        raise SlotError("namespace_unavailable", "parent-death signal is only supported on Linux")
+    assert holder.stdin is not None and holder.stdout is not None
+    status: int | None = None
     try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        prctl = libc.prctl
-        prctl.argtypes = [ctypes.c_int, *([ctypes.c_ulong] * 4)]
-        prctl.restype = ctypes.c_int
-        rc = prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
-    except (AttributeError, OSError) as error:
+        _enter_namespaces(_holder_pid(holder.stdout.fileno()))
+    finally:
+        for stream in (holder.stdin, holder.stdout):
+            with contextlib.suppress(OSError):
+                stream.close()
+        try:
+            status = holder.wait(timeout=_NAMESPACE_PROBE_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            holder.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                holder.wait(timeout=_NAMESPACE_PROBE_TIMEOUT_S)
+    if status != 0:  # a holder that failed, or had to be killed, proves no namespace
+        raise SlotError("namespace_unavailable", "the namespace holder did not exit cleanly")
+    try:
+        os.lstat(binding_path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        raise SlotError("namespace_unavailable", "cannot create a mount namespace that hides the host binding") from None
+    else:
+        raise SlotError("namespace_unavailable", "cannot create a mount namespace that hides the host binding")
+    try:
+        os.chdir(cwd)  # setns moves the working directory to the namespace root
+    except OSError as error:
         raise SlotError(
-            "namespace_unavailable",
-            f"cannot arm parent-death signal ({type(error).__name__})",
+            "namespace_unavailable", f"the working directory is not reachable in the namespace ({type(error).__name__})"
         ) from None
-    if rc != 0:
-        raise SlotError("namespace_unavailable", "cannot arm parent-death signal")
-    if os.getppid() != parent_pid:
-        os.kill(os.getpid(), signal.SIGKILL)
-
-
-def _self_entry() -> list[str]:
-    isolated = ["-I"] if sys.flags.isolated else []
-    if __spec__ is not None and __spec__.name:
-        return [sys.executable, *isolated, "-m", __spec__.name]
-    return [sys.executable, *isolated, os.fspath(__file__)]
-
-
-def _rerun_argv(arguments: argparse.Namespace, command: list[str], *, parent_pid: int | None = None) -> list[str]:
-    rerun = [*_self_entry(), "run"]
-    if parent_pid is not None:
-        rerun.extend(["--die-with-parent-pid", str(parent_pid)])
-    if arguments.slots is not None:
-        rerun.extend(["--slots", str(arguments.slots)])
-    rerun.extend(["--", *command])
-    return rerun
+    _drop_capability_bounding_set()
 
 
 def _ensure_default_pool_mountpoint() -> Path:
@@ -1666,27 +1703,16 @@ def _exec_held(command: list[str], env: dict[str, str], hold: Hold, auto_cap: in
     return _exec(limit_processes(command, hold.count, auto_cap), env)
 
 
-def _enter_isolated_namespace(
-    arguments: argparse.Namespace,
-    command: list[str],
-    env: dict[str, str],
-    *,
-    is_enabled: bool,
-) -> int:
-    """Re-enter ``test_slots run`` (or run the command directly when slots are off) with the host binding hidden.
+def _enter_isolated_namespace(env: dict[str, str], *, is_enabled: bool) -> dict[str, str]:
+    """Join a namespace that hides the host binding and return the command's environment.
 
-    Entering the mount namespace before slot acquisition keeps the runner, pytest, xdist workers and nested
+    Joining the mount namespace before slot acquisition keeps the runner, pytest, xdist workers and nested
     ``test_slots`` invocations in one user namespace while binding the host-verified pool at the default path.
     """
     binding_path = DEFAULT_HOST_CONTEXT_PATH
-    parent_pid = os.getpid()
     if not is_enabled:
-        prefix = _namespace_prefix(binding_path)
-        return _exec(
-            [*prefix, "--", *_rerun_argv(arguments, command, parent_pid=parent_pid)],
-            env,
-            on_error="namespace_unavailable",
-        )
+        _join_isolated_namespace(binding_path)
+        return env
     pool_size(env)
     wait_timeout(env)
     found = _live_holder(env)
@@ -1712,12 +1738,8 @@ def _enter_isolated_namespace(
             target = _default_pool() if pool == _default_pool() else _ensure_default_pool_mountpoint()
             pool_mounts = ("--bind", os.path.realpath(pool), str(target))
             child_env.pop(DIR_ENV, None)
-    prefix = _namespace_prefix(binding_path, pool_mounts=pool_mounts)
-    return _exec(
-        [*prefix, "--", *_rerun_argv(arguments, command, parent_pid=parent_pid)],
-        child_env,
-        on_error="namespace_unavailable",
-    )
+    _join_isolated_namespace(binding_path, pool_mounts=pool_mounts)
+    return child_env
 
 
 def _run(arguments: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
@@ -1727,11 +1749,9 @@ def _run(arguments: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     env = dict(os.environ)
     auto_cap = auto_worker_cap(env)
     try:
-        if arguments.die_with_parent_pid is not None:
-            _arm_die_with_parent(arguments.die_with_parent_pid)
         is_enabled = enabled(env)
         if _host_binding_present():
-            return _enter_isolated_namespace(arguments, command, env, is_enabled=is_enabled)
+            env = _enter_isolated_namespace(env, is_enabled=is_enabled)
         if not is_enabled:
             return _exec(command, env)
         size = pool_size(env)
@@ -1807,12 +1827,6 @@ def main(argv: list[str] | None = None) -> int:
         metavar="N",
         help="slots to request; default: the command's -n/--numprocesses value, the pool size for -n auto "
         "(or a lower PYTEST_XDIST_AUTO_NUM_WORKERS already set), otherwise 1 (capped at the pool size)",
-    )
-    run.add_argument(
-        "--die-with-parent-pid",
-        type=int,
-        default=None,
-        help=argparse.SUPPRESS,
     )
     run.add_argument("command", nargs=argparse.REMAINDER, help="the command to run, after --")
     view = commands.add_parser("status", help="read-only view of holders, the queue and wait times")
