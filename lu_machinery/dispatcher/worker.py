@@ -954,9 +954,15 @@ def _scan_turn_children(record: dict) -> dict:
 
 
 def _child_state_refusal(scan: dict) -> str | None:
+    """Why the turn's children keep it from settling ``done``, or None.
+
+    A turn hands its running children to the next turn and its stream lease stays held for them
+    (``_release_stream``), so a running child does not block ``done``. A child still ``spawning``
+    never proved it started, and an unknown or unreadable child proves nothing, so those block.
+    """
     parts: list[str] = []
-    if scan["live"]:
-        parts.append(f"live={', '.join(scan['live'])}")
+    if spawning := sorted({row["task_id"] for row in scan["children"] if row.get("status") == "spawning"}):
+        parts.append(f"not_started={', '.join(spawning)}")
     if scan["unknown"]:
         parts.append(f"unknown={', '.join(scan['unknown'])}")
     if scan["unreadable"]:
@@ -986,7 +992,8 @@ def _enforce_orchestrator(record: dict) -> None:
     """An orchestrator turn delivers its verified handoff receipt, never a product change (DRIVERS-1122).
 
     It settles ``done`` only when its worktree is clean and still at its start commit, every child task
-    is proven terminal (no live, unknown or unreadable child), its record holds the one valid receipt
+    is proven started (running or terminal, none spawning, unknown or unreadable; running children are
+    listed in ``orphaned_child_tasks`` and keep the stream lease held), its record holds the one valid receipt
     for its stream, task and run with ``outcome == "done"``, and ``lu-driver-state show`` verifies that
     the referenced handoff_note exists, has kind ``handoff_note``, belongs to the stream's lane and was
     created after the turn started. ``blocked`` and ``handoff`` outcomes settle ``no_deliverable`` with
@@ -997,13 +1004,6 @@ def _enforce_orchestrator(record: dict) -> None:
     record["owned_path_grants_used"] = []
     scan = _scan_turn_children(record)
     _record_turn_children(record, scan)
-    if (record["status"] == "failed" and not record.get("provider_terminal_failure")
-            and str(record.get("error") or "").startswith("agy_child_still_running:")):
-        agy_cause = _child_state_refusal(scan) or (
-            f"orchestrator_orphaned_children: child state blocks completion ({record['error']})"
-        )
-        record.update(status="no_deliverable", error=agy_cause, no_deliverable_reason=agy_cause)
-        return
     if record["status"] != "done":
         return
     cause: str | None
@@ -1502,7 +1502,8 @@ def _agy_follow_up(spec: TaskSpec, record: dict, parsed: ParsedResult, started: 
 
     Returns ``(conversation id, parsed)`` to launch again, or ``(None, parsed)``
     to settle ``parsed``. A child still active at the task deadline becomes a
-    typed failure naming that child. The resume flag is the adapter's
+    typed failure naming that child. An orchestrator turn never waits for its
+    children: it hands them to the next turn. The resume flag is the adapter's
     ``--conversation``.
     """
     from lu_machinery.dispatcher.providers.agy import CONTINUATION_LIMIT, conversation_id
@@ -1517,7 +1518,7 @@ def _agy_follow_up(spec: TaskSpec, record: dict, parsed: ParsedResult, started: 
     ):
         # Preserve genuine terminal AGY provider failures; settlement still scans children and holds the lease.
         return None, parsed
-    children = _running_children(record)
+    children = [] if "orchestrator" in record else _running_children(record)
     if not incomplete and not children:
         return None, parsed
     deadline = started + hard_timeout if hard_timeout > 0 else time.monotonic()

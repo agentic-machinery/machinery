@@ -1048,11 +1048,8 @@ def test_settled_turn_releases_stream_claim_when_its_last_blocking_child_is_term
     # Parent settles while a child is still live: the claim stays.
     child("child-live", "running")
     parent = store.read("turn-parent")
-    parent.update(status="no_deliverable", launch_mode="scope", launch_unit="lu-worker-turn-parent",
-                  provider_pgid=None, finished_at=store.now(),
-                  error="orchestrator_orphaned_children: child state blocks completion (live=child-live)",
-                  no_deliverable_reason="orchestrator_orphaned_children: child state blocks completion (live=child-live)",
-                  orphaned_child_tasks=["child-live"])
+    parent.update(status="done", launch_mode="scope", launch_unit="lu-worker-turn-parent",
+                  provider_pgid=None, finished_at=store.now(), error=None, orphaned_child_tasks=["child-live"])
     store.replace(parent)
     worker._release_stream(parent, evidence_lost=False)
     held = store.read("turn-parent")
@@ -1088,11 +1085,8 @@ def test_settled_turn_releases_stream_claim_when_its_last_blocking_child_is_term
                 run_nonce=later_child_nonce, parent_task_id="turn-later", parent_run_nonce=later_nonce,
                 parent_stream=STREAM, pid=_DEAD_PID, process_start="boot:1"))
     later_rec = store.read("turn-later")
-    later_rec.update(status="no_deliverable", launch_mode="scope", launch_unit="lu-worker-turn-later",
-                     provider_pgid=None, finished_at=store.now(),
-                     error="orchestrator_orphaned_children: child state blocks completion (live=child-later)",
-                     no_deliverable_reason="orchestrator_orphaned_children: child state blocks completion (live=child-later)",
-                     orphaned_child_tasks=["child-later"])
+    later_rec.update(status="done", launch_mode="scope", launch_unit="lu-worker-turn-later",
+                     provider_pgid=None, finished_at=store.now(), error=None, orphaned_child_tasks=["child-later"])
     store.replace(later_rec)
     worker._release_stream(later_rec, evidence_lost=False)
     assert monitor.client.stream(STREAM)["lease"]["state"] == "active"
@@ -1623,8 +1617,9 @@ def test_a_turn_end_to_end_holds_its_lease_links_children_and_never_shares_its_t
 def test_live_unknown_or_unreadable_child_blocks_turn_done_keeps_lease_and_records_child_nonces(
     task_store, tmp_path, monkeypatch
 ):
-    """Item 1 defect class: a live, unknown or unreadable child lets an orchestrator turn settle done, releases its
-    stream lease while children remain, bypasses _agy_follow_up child waiting, or drops full child nonces."""
+    """Item 1 defect class: an unknown, unreadable or never-started child lets an orchestrator turn settle done, a
+    running child it hands on fails a receipted turn, its stream lease is released while children remain, an AGY
+    turn waits out its deadline on children it hands on, or full child nonces are dropped (#1757)."""
     from lu_machinery.dispatcher.types import ParsedResult, TaskSpec
 
     cli = _fake_driver_state_cli(tmp_path, {"n1": _fresh_note("n1")})
@@ -1646,19 +1641,31 @@ def test_live_unknown_or_unreadable_child_blocks_turn_done_keeps_lease_and_recor
         worker._release_stream(turn, evidence_lost=False)
         return turn, list(releases)
 
-    # 1. Live child: turn settles non-done, records child_tasks + full nonce + orphaned_child_tasks, keeps lease held.
+    # 1. Running child of a receipted turn: the turn settles done, lists the child with its full nonce in
+    # child_tasks and orphaned_child_tasks, and keeps the lease held for it (#1757).
     full_nonce = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
     turn, rel = _run_case(
         lambda t: _write(dict(schema_version=2, task_id="child-live", agent="claude", mode="workspace-write",
                               status="running", run_nonce=full_nonce, parent_task_id=t["task_id"],
                               parent_run_nonce=t["run_nonce"], parent_stream=STREAM))
     )
-    assert turn["status"] == "no_deliverable"
-    assert turn["no_deliverable_reason"].startswith("orchestrator_orphaned_children:")
+    assert (turn["status"], turn["error"]) == ("done", None)
+    assert "no_deliverable_reason" not in turn
     assert turn["orphaned_child_tasks"] == ["child-live"]
     assert turn["child_tasks"] == [{"task_id": "child-live", "run_nonce": full_nonce, "status": "running"}]
     assert turn["turn_lease_disposition"] == "held"
     assert turn["turn_lease_disposition_reason"] == "children_unsettled: live=child-live"
+    assert rel == []
+    # A child still spawning never proved it started: done is refused, and the lease stays held.
+    turn, rel = _run_case(
+        lambda t: _write(dict(schema_version=2, task_id="child-spawning", agent="claude", mode="workspace-write",
+                              status="spawning", run_nonce=full_nonce, parent_task_id=t["task_id"],
+                              parent_run_nonce=t["run_nonce"], parent_stream=STREAM))
+    )
+    assert turn["status"] == "no_deliverable"
+    assert turn["no_deliverable_reason"] == (
+        "orchestrator_orphaned_children: child state blocks completion (not_started=child-spawning)")
+    assert turn["turn_lease_disposition_reason"] == "children_unsettled: live=child-spawning"
     assert rel == []
 
     # 2. Unknown-status child: blocks done and keeps stream held.
@@ -1690,7 +1697,7 @@ def test_live_unknown_or_unreadable_child_blocks_turn_done_keeps_lease_and_recor
                               launch_mode="scope", pid=_DEAD_PID, process_start="boot:1",
                               worktree_disposition="retained", worktree_disposition_reason="provider_processes_alive"))
     )
-    assert turn["status"] == "no_deliverable" and turn["orphaned_child_tasks"] == ["child-lingering"] and rel == []
+    assert turn["status"] == "done" and turn["orphaned_child_tasks"] == ["child-lingering"] and rel == []
     turn, rel = _run_case(
         lambda t: _write(dict(schema_version=2, task_id="child-liveness-unk", agent="claude", mode="workspace-write",
                               status="done", run_nonce=full_nonce, parent_task_id=t["task_id"],
@@ -1732,21 +1739,19 @@ def test_live_unknown_or_unreadable_child_blocks_turn_done_keeps_lease_and_recor
     assert turn["turn_lease_disposition_reason"] == "settled"
     assert len(rel) == 1
 
-    # 5. _agy_follow_up waits on running children for orchestrator turns, and settlement maps its child deadline
-    # to no_deliverable / orchestrator_orphaned_children while genuine provider failures stay failed (F8).
+    # 5. _agy_follow_up never waits on an orchestrator turn's running children: the turn settles as its provider
+    # ended and lists them, while genuine provider failures stay failed (F8, #1757).
     _write(dict(schema_version=2, task_id="child-agy-live", agent="claude", mode="workspace-write",
                 status="running", run_nonce=full_nonce, parent_task_id=turn["task_id"],
                 parent_run_nonce=turn["run_nonce"], parent_stream=STREAM))
     spec = TaskSpec(turn["task_id"], "agy", "gemini-4-neon-high", "high", "workspace-write",
                     tmp_path, tmp_path / "p.md", tmp_path / "r.md")
-    conv, parsed = worker._agy_follow_up(spec, turn, ParsedResult("ok", None, None), started=0.0, hard_timeout=0.0,
+    conv, parsed = worker._agy_follow_up(spec, turn, ParsedResult("ok", None, None), started=0.0, hard_timeout=3600.0,
                                          resumes=0, checkpoint=lambda: None)
-    assert conv is None and parsed.incomplete is True
-    assert parsed.error == "agy_child_still_running: child-agy-live"
-    agy_expired = {**turn, "status": "failed", "error": parsed.error, "provider_terminal_failure": False}
-    worker._enforce_delivery(agy_expired)
-    assert agy_expired["status"] == "no_deliverable"
-    assert agy_expired["no_deliverable_reason"].startswith("orchestrator_orphaned_children:")
+    assert conv is None and parsed == ParsedResult("ok", None, None)
+    agy_done = {**turn, "status": "done", "error": None}
+    worker._enforce_delivery(agy_done)
+    assert agy_done["status"] == "done" and agy_done["orphaned_child_tasks"] == ["child-agy-live"]
     genuine_fail = {**turn, "status": "failed", "error": "provider exited unsuccessfully", "provider_terminal_failure": True}
     worker._enforce_delivery(genuine_fail)
     assert genuine_fail["status"] == "failed"
@@ -1762,8 +1767,8 @@ def test_live_unknown_or_unreadable_child_blocks_turn_done_keeps_lease_and_recor
     )
     assert conv_err0 is None and parsed_err0.error == "agy: missing final text" and parsed_err0.incomplete is False
 
-    # F15: AGY incomplete=True alongside nonzero exit (e.g. background-work diagnostic + exit 9) still waits
-    # for active children and returns the resumable conversation when time remains.
+    # F15: AGY incomplete=True alongside nonzero exit (e.g. background-work diagnostic + exit 9) returns the
+    # resumable conversation when time remains, without waiting on the turn's running children (#1757).
     from lu_machinery.dispatcher.providers import agy as agy_provider
 
     agy_conv_id = "11111111-2222-3333-4444-555555555555"
@@ -1785,7 +1790,7 @@ def test_live_unknown_or_unreadable_child_blocks_turn_done_keeps_lease_and_recor
         spec, turn, parsed_f15, started=time.monotonic(), hard_timeout=60.0,
         resumes=0, checkpoint=lambda: None, exit_code=9,
     )
-    assert waited_children == ["child-agy-live"]
+    assert waited_children == []
     assert conv_f15 == agy_conv_id and out_f15.incomplete is True
 
     # Non-regular FIFO symlink in the hot task store fails closed in _scan_turn_children without blocking (F16 class).
