@@ -94,7 +94,7 @@ How to read the answers:
   superseded between keeper passes are covered.
 - **errors.** `failures_by_stage` and `failures_by_code` count failures using recorded typed causes.
   `review_outcomes` counts approved, changes requested and unrecorded verdicts. `delegated` counts
-  settled turns with recorded evidence that work continued in child tasks. A review verdict or delegation
+  turns with recorded `delegated_children` or the typed `settle_cause` `orchestrator_orphaned_children`. A review verdict or delegation
   contributes no failure. A legacy `no_deliverable` settlement without a recorded cause counts as unknown.
   See `unknown_by_reason` for the missing evidence.
 - **tasks.** The first page defaults to 200 rows. Supply `limit` from 1 to 200 and an optional nonnegative

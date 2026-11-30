@@ -235,8 +235,9 @@ def _outcome(event: Mapping[str, Any]) -> str:
     if kind == emit.SETTLEMENT_EVENT:
         status = event["status"]
         if status == "no_deliverable":
-            cause = event.get("failure_code") or str(event.get("error") or "").partition(":")[0]
-            if event.get("delegated_children") or cause == "orchestrator_orphaned_children":
+            cause = event.get("settle_cause")
+            legacy_error = str(event.get("error") or "").partition(":")[0]
+            if event.get("delegated_children") or "orchestrator_orphaned_children" in (cause, legacy_error):
                 return "delegated"
             if not cause and not event.get("never_started_reason"):
                 return "unknown"
@@ -258,7 +259,7 @@ def _outcome(event: Mapping[str, Any]) -> str:
 def _failure_code(event: Mapping[str, Any]) -> str:
     if _reason_unknown(event):
         return "reason_unknown"
-    code = (event.get("never_started_reason") or event.get("failure_code")
+    code = (event.get("never_started_reason") or event.get("settle_cause")
             or event.get("status") or event.get("conclusion"))
     return code if isinstance(code, str) else "failed"
 
@@ -266,12 +267,12 @@ def _failure_code(event: Mapping[str, Any]) -> str:
 def _pr_keys(event: Mapping[str, Any]) -> set[tuple[str, int]]:
     """Explicit associations, including the old integer PR, landing and merge-group receipt fields."""
     value, repo = event.get("pr"), event.get("repo")
+    if not isinstance(repo, str):
+        return set()
     refs = value if isinstance(value, list) else [value]
-    keys = {(ref["repo"], ref["number"]) for ref in refs if isinstance(ref, dict)}
-    if isinstance(repo, str):
-        keys.update((repo, ref) for ref in refs if type(ref) is int)
-        keys.update((repo, number) for number in event.get("delivery_prs") or ())
-        keys.update((repo, receipt["pr"]) for receipt in event.get("receipts") or ())
+    keys = {(repo, ref) for ref in refs if type(ref) is int}
+    keys.update((repo, number) for number in event.get("delivery_prs") or ())
+    keys.update((repo, receipt["pr"]) for receipt in event.get("receipts") or ())
     return keys
 
 
@@ -312,7 +313,7 @@ _ENTRY_FIELDS = ("status", "never_started_reason", "agent", "model", "repo", "pr
                  "review_round", "verdict", "pr_head_sha", "tested_sha", "run_id", "run_attempt", "ci_binding",
                  "conclusion", "failed_jobs", "attribution", "blamed_pr", "receipt_state", "trace_id", "span_id",
                  "delivery_prs", "head_sha", "merged_at", "timeline_state", "ci_state", "binding", "binding_reason",
-                 "requested_task_id", *emit.STAGE_TIMES)
+                 "requested_task_id", "settle_cause", *emit.STAGE_TIMES)
 # A run's stages: each lasts from one stage time to the next (emit.STAGE_TIMES order).
 RUN_STAGES = ("admission", "setup", "execution", "closeout")
 

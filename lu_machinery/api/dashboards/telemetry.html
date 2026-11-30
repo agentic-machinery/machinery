@@ -523,7 +523,8 @@ function renderEntryDetails(entry) {
   if (entry.verdict) parts.push(`verdict=${entry.verdict}`);
   if (entry.conclusion) parts.push(`conclusion=${entry.conclusion}`);
   if (entry.binding || entry.ci_binding) parts.push(`binding=${entry.binding || entry.ci_binding}`);
-  if (entry.failure_code && entry.failure_code !== entry.never_started_reason) parts.push(`cause=${entry.failure_code}`);
+  const cause = entry.failure_code ?? entry.settle_cause;
+  if (cause && cause !== entry.never_started_reason) parts.push(`cause=${cause}`);
   if (entry.unknown_reason) parts.push(`unknown: ${entry.unknown_reason}`);
   if (entry.failed_jobs !== undefined && entry.failed_jobs !== null) parts.push(`failed_jobs=${entry.failed_jobs}`);
   if (entry.attribution) parts.push(`attribution=${entry.attribution}`);
@@ -531,8 +532,7 @@ function renderEntryDetails(entry) {
   if (entry.receipt_state) parts.push(`receipt=${entry.receipt_state}`);
   const refs = Array.isArray(entry.pr) ? entry.pr : [entry.pr];
   for (const ref of refs) {
-    if (ref && typeof ref === "object") parts.push(`${ref.repo}#${ref.number}`);
-    else if (entry.repo) parts.push(`${entry.repo}${ref == null ? "" : `#${ref}`}`);
+    if (entry.repo) parts.push(`${entry.repo}${ref == null ? "" : `#${ref}`}`);
   }
   if (entry.pinned_head) parts.push(`head=${shortSha(entry.pinned_head)}`);
   if (entry.reviewed_sha) parts.push(`reviewed=${shortSha(entry.reviewed_sha)}`);

@@ -90,9 +90,11 @@ def test_delegated_no_deliverable_is_excluded_from_errors(tmp_path: Path, monkey
         {"task_id": "driver-turn", "run_nonce": "current", "status": "no_deliverable", "repo": "pub"},
         now=at, repos=fixtures.REPOS,
     )
-    delegated = [
+    settlements = [
         {**base, "delegated_children": ["active-child"]},
-        {**base, "run_nonce": "legacy", "error": "orchestrator_orphaned_children"},
+        {**base, "run_nonce": "typed", "settle_cause": "orchestrator_orphaned_children"},
+        {**base, "run_nonce": "legacy", "error": "orchestrator_orphaned_children: live children remain"},
+        {**base, "task_id": "typed-failure", "run_nonce": "failed", "settle_cause": "no_commits"},
     ]
     fixtures._settle(batch_state, at, task_id="legacy-unknown", run_nonce="unknown",
                      status="no_deliverable", repo="pub")
@@ -102,12 +104,13 @@ def test_delegated_no_deliverable_is_excluded_from_errors(tmp_path: Path, monkey
     def read_events(*args, **kwargs):
         yield from original(*args, **kwargs)
         if args[1] == emit_mod.PUBLIC:
-            yield from delegated
+            yield from settlements
 
     monkeypatch.setattr(query.reader, "events", read_events)
     read = query.open_read(batch_state, query.TRUSTED_CALLER, repos=fixtures.REPOS)
     result = query.errors(read, hours=1)["result"]
-    assert result["delegated"] == 2
+    assert result["delegated"] == 3
+    assert result["failures_by_code"]["run:no_commits"] == 1
     assert result["unknown_by_reason"]["settlement_cause_not_recorded"] == 1
     assert not any(event.get("task_id") in {"driver-turn", "legacy-unknown"} for event in result["failures"])
     assert any(event.get("task_id") == "genuine-failure" and event["failure_code"] == "failed"
