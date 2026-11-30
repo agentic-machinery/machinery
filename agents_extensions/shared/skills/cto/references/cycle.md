@@ -14,8 +14,11 @@ never fine.
    before reading individual sources by hand.
    Read failures and refusals with `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.query --scope all errors --hours 6`
    and `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.query --scope all capacity --hours 6`
-   (recipes: `docs/runbooks/agent-telemetry.md`); a `null` count or `unknown` state is unknown,
-   never zero.
+   (recipes: `docs/runbooks/agent-telemetry.md`). Telemetry comes first, never alone: when a
+   query does not answer for the task, stage, head or attempt in question (a non-zero exit, a stage missing from the timeline
+   or in `unknown_stages`, `log_complete: false`, `missing_coverage`, `missing_junit`,
+   `unbound_attempt`, a `null` or `unknown` value, or an empty list), read the task record,
+   failed-job logs or JUnit. An empty or unknown telemetry answer never shows that nothing failed.
    **New releases.** For each machinery release since the last cycle, list its agent-facing
    changes (a CLI, API endpoint, Monitor page or report) and check that the PR named the skill
    line telling agents to use it ([pr-body](../../full-send/references/pr-body.md#agent-facing-capabilities));
@@ -86,7 +89,8 @@ never fine.
    Measure stage time across dispatch, review, PR admission CI, queue CI, merge and closeout
    in both repositories. Act on the slowest stage this cycle, with an owner and next check.
    Read a task's stage timeline with `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.query --scope all trace <task-id>`
-   (Monitor page `/telemetry?task_id=<task-id>`), not by hand from task files and logs.
+   (Monitor page `/telemetry?task_id=<task-id>`) before task files and logs, which you read
+   where the trace lacks evidence (step 0).
    Run `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.orchestration.pr_ownership check` (exit 1 lists ownerless
    PRs, 2 is unknown). It is the replacement-owner check `lu_machinery.fleet.pr_owner_check` with
    accepted handoffs counted, and an owner whose supervisor cannot be observed is unknown, not

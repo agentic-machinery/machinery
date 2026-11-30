@@ -94,8 +94,11 @@ needs evidence, dropped needs an operator reference): [handoff](references/hando
    `.venv/bin/python -m lu_machinery.dispatch status <task-id>` this turn, and record its task ID,
    full nonce, status and head in its tracker item. For a worker that ended other than `done`
    or stalled in a stage, read `.venv/bin/python -m lu_machinery.telemetry.query --scope all trace <task-id>`
-   (`docs/runbooks/agent-telemetry.md`) before its logs; a stage in `unknown_stages` has no
-   evidence, so read its logs.
+   (`docs/runbooks/agent-telemetry.md`) before its logs. Telemetry comes first, never alone:
+   when a query does not answer for the task, stage, head or attempt in question (a non-zero exit, a stage missing from the timeline
+   or in `unknown_stages`, `log_complete: false`, `missing_coverage`, `missing_junit`,
+   `unbound_attempt`, a `null` or `unknown` value, or an empty list), read the task record,
+   failed-job logs or JUnit. An empty or unknown telemetry answer never shows that nothing failed.
 10. **§5a Inbox drain** after settle.
 11. **§6 Review, §7 landing, §7a closeout, §7-rollout** run through the delivery skills above;
     the mechanics a driver still needs (the review launch recipe, red CI and queue kicks, the
