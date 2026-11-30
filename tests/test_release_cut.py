@@ -969,6 +969,50 @@ Path("deployed").write_text("npm child")
     assert context.read_text() == "{}"
 
 
+def test_product_test_step_takes_host_slots_with_the_candidate_launcher(monkeypatch, tmp_path):
+    """Defect class: a release cut uses the installed launcher, so a launcher fix cannot ship."""
+    work = tmp_path / "work"
+    work.mkdir()
+    product = work / "product"
+    _init_repo(product)
+    (product / "tests").mkdir()
+    (product / "tests/test_slots_user.py").write_text("from lu_machinery.common import test_slots\n")
+    _git(product, "add", ".")
+    _git(product, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "test")
+    candidate = work / "tmp/candidate/bin/python"
+    sandbox = tmp_path / "bin/bwrap"
+    sandbox.parent.mkdir()
+    sandbox.write_text("#!/bin/sh\nexit 125\n")
+    sandbox.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{sandbox.parent}:{os.environ['PATH']}")
+    changed = "lu_machinery/common/test_slots.py"
+    monkeypatch.setattr(Cut, "release_targets", lambda *_: ({changed}, {changed: b""}))
+    monkeypatch.setattr(Cut, "_consumer_interpreter", lambda _cut, _python, _product, **_kwargs: candidate)
+    monkeypatch.setattr(Cut, "refresh_adopt_snapshot", lambda *_: None)
+    leases = []
+    real_run = Cut.run
+
+    def run(cut, argv, **kwargs):
+        command = [str(part) for part in argv]
+        if str(sandbox) not in command:
+            return real_run(cut, argv, **kwargs)
+        leases.append(command[:command.index(str(sandbox))])
+        (work / "product-affected.xml").write_text(
+            '<testsuites><testsuite><testcase classname="tests.test_slots_user" name="test_ok" '
+            'file="tests/test_slots_user.py"/></testsuite></testsuites>')
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(Cut, "run", run)
+    installed = tmp_path / "installed/bin/python"
+    cut = Cut(work=work, dry_run=True, machinery_remote="", product_remote="", machinery_repo=REPO,
+              product_repo="example/product", host_python=installed, runtime_python=installed, primary=tmp_path,
+              alert=False, x_agent="codex/test")
+    cut.baseline = "0.1.21"
+
+    assert cut.affected_product_tests(candidate, product, work / "candidate.whl").endswith("passed with the candidate")
+    assert leases == [[str(candidate), "-I", "-m", "lu_machinery.common.test_slots", "run", "--slots", "2", "--"]]
+
+
 def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
     """Run the cut's PR lifecycle against a fixture checkout and recorded external calls."""
     _host(monkeypatch, tmp_path, Path(sys.executable))
