@@ -66,7 +66,7 @@ needs evidence, dropped needs an operator reference): [handoff](references/hando
 1. **§0 Orient.** Run the cold-start board, lean orient, Work API projection, stream `next` list and
    plane status commands in [orient](references/orient.md); read your lane with `lu-driver-state render --lane <lane>` and
    `lu-driver-state check --lane <lane>` (a launcher-provisioned wrapper, not part of the
-   release). The launcher holds your lease; never claim it. Orientation is one call:
+   release). The launcher holds your lease; never claim it. The lean orient call is
    `curl -sS "http://127.0.0.1:8765/api/orient?lean=true"`.
 2. **§0a Inbox drain.** A CTO demand (an URGENT order or blocker-report request) outranks all
    lane work. Answer within its deadline (default 10 minutes), one blocker line per named
@@ -94,7 +94,8 @@ needs evidence, dropped needs an operator reference): [handoff](references/hando
    `.venv/bin/python -m lu_machinery.dispatch status <task-id>` this turn, and record its task ID,
    full nonce, status and head in its tracker item. For a worker that ended other than `done`
    or stalled in a stage, read `.venv/bin/python -m lu_machinery.telemetry.query --scope all trace <task-id>`
-   (`docs/runbooks/agent-telemetry.md`) before its logs.
+   (`docs/runbooks/agent-telemetry.md`) before its logs; a stage in `unknown_stages` has no
+   evidence, so read its logs.
 10. **§5a Inbox drain** after settle.
 11. **§6 Review, §7 landing, §7a closeout, §7-rollout** run through the delivery skills above;
     the mechanics a driver still needs (the review launch recipe, red CI and queue kicks, the

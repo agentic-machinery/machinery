@@ -14,7 +14,8 @@ never fine.
    before reading individual sources by hand.
    Read failures and refusals with `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.query --scope all errors --hours 6`
    and `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.query --scope all capacity --hours 6`
-   (recipes: `docs/runbooks/agent-telemetry.md`).
+   (recipes: `docs/runbooks/agent-telemetry.md`); a `null` count or `unknown` state is unknown,
+   never zero.
    **New releases.** For each machinery release since the last cycle, list its agent-facing
    changes (a CLI, API endpoint, Monitor page or report) and check that the PR named the skill
    line telling agents to use it ([pr-body](../../full-send/references/pr-body.md#agent-facing-capabilities));
@@ -30,8 +31,9 @@ never fine.
    waits there at most one cycle. Any backlog still queued at a `claude-cto-<id>` name is a
    leftover to drain once, then report it as a producer defect.
    Owner replies come through the Jean channel and Fleet Comms.
-   Check dead-lettered and failed deliveries on the Monitor Comms page
-   (`/comms?state=dead_lettered`, then `state=failed`).
+   Check dead-lettered and failed deliveries with
+   `curl -sS "http://127.0.0.1:8765/api/fleet/deliveries?state=dead_lettered"`, then `state=failed`
+   (Monitor Comms page `/comms` for people).
 2. **Every pool's usage**, from the scorecard metrics when present, including unused ones:
    each Claude pool, Codex, Grok and Cursor, AGY and any other catalog pool. A pool with no
    metric gets a hand-read meter, and the gap is logged as a monitoring task. Grok and Cursor
@@ -149,7 +151,9 @@ never fine.
 8. **Decide.** Rank PRs by leverage, audit drift, look ahead, choose by the binding
    constraint ([decisions](decisions.md#tactical-layer-per-cycle)); log any mistake found
    in the ledger ([learning](learning.md)).
-   Read portfolio progress from the Monitor Projects page (`/projects`) and recent lane
+   Read portfolio progress with `curl -sS "http://127.0.0.1:8765/api/milestones"` and
+   `curl -sS "http://127.0.0.1:8765/api/fleet/model-stats/planning"` (Monitor Projects page
+   `/projects` for people), and recent lane
    activity from `curl -sS "http://127.0.0.1:8765/api/journal?project=<key>&since=<ISO time>"`.
    Weekly, and before choosing an author model for a task family, read
    `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.review.first_pass_report --days 30` (`--by-reviewer` per seat;

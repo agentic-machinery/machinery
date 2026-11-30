@@ -132,7 +132,9 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
    (`docs/runbooks/agent-telemetry.md`): `"$PY" -m lu_machinery.telemetry.query trace <task-id>`
    for the failed stage, `"$PY" -m lu_machinery.telemetry.query --scope all tests --repo <fleet key> --run-id <id>`
    for the exact failing tests, and `"$PY" -m lu_machinery.telemetry.query triggers --repo <fleet key> --pr "$PR"`
-   for whether CI covered a reviewer's trigger. Exit 3 (not found) means read the logs.
+   for whether CI covered a reviewer's trigger. Exit 3 (not found), a stage in `unknown_stages`,
+   or `tests` evidence `missing_junit` or `unbound_attempt` means read the logs: an empty
+   `failing_tests` there is no evidence, never zero failing tests.
 7. **Check the gate on the live head** ([delivery](references/delivery.md#the-gate)). First
    read the base branch's landing kind (`data.repository.pullRequest.isMergeQueueEnabled`),
    queue membership (`isInMergeQueue` and `mergeQueueEntry`), and `headRefOid` from one
