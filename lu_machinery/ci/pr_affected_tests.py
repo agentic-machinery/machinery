@@ -85,9 +85,9 @@ FILL_SHARE = 0.5
 # extra room after the main selection. The timeout includes the runner-variance
 # margin for what they use: at most ceil((406 + 60) * 1.18) = 550 seconds.
 EXTRA_DEPENDENCY_SECONDS = 60
-TEST = re.compile(r"tests/(?:[^/]+/)*test_[^/]+\.py")
 # The PR tier's marker selection: nightly, release and frontend tests keep their own tiers.
 ADMISSION_MARKER = "not atlas_release and not slow and not site_toolchain"
+TEST = re.compile(r"tests/(?:[^/]+/)*test_[^/]+\.py")
 # A guard line is a test file, or `file::name[::name]` to pin one test (or Class::test) in a file
 # too slow to run whole under the PR cap. Names are plain identifiers, so a pinned id carries no
 # shell, glob or parametrize syntax and always runs every case of that test.
