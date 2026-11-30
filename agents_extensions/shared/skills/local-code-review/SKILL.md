@@ -58,32 +58,14 @@ resolver then selects that reviewer instead). The verdict is labelled
 `review_mode=red_team`; it never replaces cross-family clearance when an
 outside-family reviewer is available.
 
-## Execute
+## Coordinate the review
 
-Read and follow [`local-code-review-checklist.md`](local-code-review-checklist.md)
-in full. It drives `.venv/bin/python -m lu_machinery.review.closeout_cli` for every
-step that has a deterministic answer (target resolution, scope-baseline
-freeze and breakers, reviewer resolution, findings adjudication) and tells
-you exactly what to reason about yourself. Do not re-run test suites that the
-PR's CI runs; review the diff, run at most the specific tests that reproduce
-a finding you are checking, and cite CI run ids for suite results.
-
-The [review policy](../review-loop/references/policy.md) decides findings,
-dispositions and rounds; the checklist applies it (#10665). The round-1 brief
-freezes the outcome, the input contract and the dispositions (checklist Step 2).
-Findings, their IDs, the class sweep, `in_scope_blocker` and `follow_up`
-thresholds, reachability, uncertainty tie-breaks, security exceptions, and
-exclusion proof follow [policy section 3](../review-loop/references/policy.md#3-findings)
-(Steps 4–5). The author may answer with `not_applicable` and proof for the
-reviewer to confirm; delta-round, final-round carry, and authorized replacement
-duties follow [policy section 4](../review-loop/references/policy.md#4-convergence);
-a missing required capability is INCONCLUSIVE (`BLOCKED`), which still blocks;
-exact-head CI that answers the execution questions is valid evidence, a
-capability note is not a verdict, and new tests name their defect class
-(Step 5). Step 6 applies the policy's budget alongside the scope breakers.
-A code or infra reviewer's reply follows
-the [review-loop reply format](../review-loop/references/brief.md#code-or-infra),
-including its completion attestation, which every recorded approval needs.
+The author or review coordinator uses the [checklist](local-code-review-checklist.md)
+to resolve the target, freeze scope, seat the independent reviewer, adjudicate
+findings and record behavior proof. The reviewer uses the completed brief, trusted
+[policy §3](../review-loop/references/policy.md#3-findings) and the reply schema.
+The [review-loop brief](../review-loop/references/brief.md) supplies the round and
+reply instructions.
 
 ## Output
 

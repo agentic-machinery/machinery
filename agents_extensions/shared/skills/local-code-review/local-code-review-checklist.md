@@ -139,7 +139,18 @@ must never mutate the source tree:
 
 Report failures; do not silently correct them here.
 
-Check the diff against `agents_extensions/shared/rules/design-charter.md`, read from the base branch (for example `git show <base>:agents_extensions/shared/rules/design-charter.md`), never from the PR under review.
+The author checks the trusted charter with
+`git show <base>:agents_extensions/shared/rules/design-charter.md`.
+Run the installed reliability checklist on the exact diff to identify triggered
+checks and owners. Include relevant proof in the review brief.
+Use the base ref and exact head from Step 1 as `BASE_REF` and `HEAD_SHA`.
+
+```bash
+"$LU_PYTHON" -P -m lu_machinery.review.closeout_cli --state-file "$STATE_FILE" \
+  checklist --base "$BASE_REF" --head "$HEAD_SHA" --repo-root .
+```
+
+Escalate a failed check or unreadable checklist to the CTO.
 
 ---
 
@@ -215,26 +226,10 @@ it in the report so a substitution is never silent.
 Dispatch the actual review to `selected.concrete_model` (or the advisory
 model, clearly labeled as advisory, if `selected` is null); for Ukrainian-content
 changes, follow the [Ukrainian profile](../review-loop/references/ukrainian.md)
-and use its Sources-enabled seats. For code and infra, ask the reviewer to find
-bugs, logic errors, missed edge cases, and security/reuse issues in the
-frozen target's diff — nothing outside `frozen_files`, apart from the code the
-[policy section 3](../review-loop/references/policy.md#3-findings) class sweep
-reaches.
+and use its Sources-enabled seats. The [review-loop brief](../review-loop/references/brief.md)
+gives the reviewer the trusted policy and reply contract.
 
-**Findings (#10665)**: the reviewer applies
-[policy section 3](../review-loop/references/policy.md#3-findings) in full: its
-finding IDs, its class sweep before returning a round that reports a new finding
-or leaves one open, and its threat-model rules for blocking reachability,
-evidenced normal-use P2 triggers, security exceptions, follow-ups, and
-exclusions. Every blocking finding cites `sources` showing its trigger meets
-[policy section 3](../review-loop/references/policy.md#3-findings), which also
-decides when a one-shot run's pinned bytes bound its input. Reviewers keep their
-own independent adversarial cases; the author's matrix narrows nothing.
-
-For `verify_review.py`, a structured reply may use bare schema-valid JSON or
-the review-loop envelope: one leading `VERDICT:` line, one `SCORE:` line and
-exactly one fenced JSON object. Other prose is not evidence. The header must
-agree with `overall.correctness`; the digest covers the whole raw reply.
+`verify_review.py` binds its digest to the whole reply.
 An unchanged-file `follow_up` with a nonempty runner rationale is checked
 against a regular Git file at the exact head. Blocking findings outside the
 diff, missing head files and symlinks remain refused. See
@@ -257,20 +252,8 @@ For every finding, raise it, then adjudicate it:
 
 Disposition guide, subject to this round's scope under the review budget:
 
-- **`in_scope_blocker`** — a blocking finding under
-  [policy §3](../review-loop/references/policy.md#3-findings) (including
-  reachability, evidenced normal-use P2 triggers, regressions, and security
-  findings at any priority), shown by its `sources` (path:line in the tree, a
-  published-history entry, or a reproduction the author can run), subject to
-  [policy §4](../review-loop/references/policy.md#4-convergence).
-- **`follow_up`** — a non-blocking finding eligible for an owned follow-up
-  ticket under [policy §3](../review-loop/references/policy.md#3-findings) and
-  [§4](../review-loop/references/policy.md#4-convergence) (including
-  out-of-scope defects the PR neither introduces, exposes nor worsens,
-  hypothetical/unproven P2 triggers, and newly noticed pre-existing P2s in
-  later rounds that the PR and fix neither introduce, expose, nor worsen);
-  track it with an owner. Style, naming, cleanup and "consider"
-  items are not findings.
+- **`in_scope_blocker`** — a blocker under [policy §3](../review-loop/references/policy.md#3-findings), subject to [§4](../review-loop/references/policy.md#4-convergence).
+- **`follow_up`** — an eligible non-blocking finding under the same rules. Track it with an owner.
 - **`stop_and_escalate`** — fixing it would itself blow a breaker (Step 6):
   it changes the public/task contract, crosses an owner boundary, needs a
   canonical design decision, or the fix/review loop already failed to
@@ -288,11 +271,6 @@ reviewer set it, and the reviewer confirms or contests the claim in the delta
 round ([policy §3](../review-loop/references/policy.md#3-findings)).
 Every blocker states a reproducible failure, its impact and the required
 corrected behaviour; a code-level fix is a suggestion, not the requirement.
-A reviewer that lacks a capability the brief requires (shell, diff access,
-hashing, the `sources` tools) returns INCONCLUSIVE: the verdict line uses the
-`BLOCKED` token and names the missing capability. INCONCLUSIVE still blocks
-landing and is never reported as changes requested against the diff.
-
 **Exact-head CI is execution evidence.** Exact-head CI is valid execution
 evidence when it answers the review's execution questions; cite the run id. A
 reviewer that could not run something locally but has that evidence records a

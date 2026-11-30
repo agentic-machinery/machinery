@@ -8,8 +8,8 @@ argument-hint: "<branch> [pr <number>]"
 
 Take one pushed change to an exact-head verdict at the tier the review policy sets, within its
 rounds, and record that verdict on the PR. This skill owns rounds, the budget and the finding ledger.
-The reviewer's own procedure is `local-code-review`; learner-content review procedure stays
-with `track-completion` and `post-build-review`, seated by the `ukrainian` profile below.
+The reviewer uses the completed brief, policy §3 and the applicable reply schema.
+The `ukrainian` profile supplies the learner-content reply contract.
 ACP discussion is never review.
 
 **Who runs it.** The worker that owns the brief runs it itself (rules core P1), as do the
@@ -78,11 +78,8 @@ hand off, push, open or update the draft PR, and settle per
    Later rounds reuse the frozen sections unchanged: scope is frozen at round 1, and new code
    goes in a new PR ([policy](references/policy.md#4-convergence)). **A read-only Codex reviewer cannot read CI logs**, so every
    brief for one inlines the CI evidence of the exact head that exists when the brief is frozen:
-   the head SHA, the run and job ids, their conclusions or `pending`, and the test output or
-   log excerpts the review needs, never conclusions alone where the logs matter. A reviewer
-   still blocked by it replies BLOCKED with `missing_capabilities: ["ci-logs"]`. A brief for a
-   head whose CI is still running says so and tells the reviewer to withhold APPROVE when evidence
-   needed to resolve a material finding is not yet available ([brief](references/brief.md)).
+   the head SHA, run and job IDs, their conclusions or `pending`, and the relevant test
+   output or log excerpts. The [reply contract](references/brief.md#reply-format) covers missing evidence.
 2. **Resolve the target and the reviewer live.** Never pick a fixed model. Derive the review
    profile from the target and record it in the hand-off record (`review.profile`) and the
    frozen brief: `infra` when the change touches the build pipeline, gates, CI, deploy, the

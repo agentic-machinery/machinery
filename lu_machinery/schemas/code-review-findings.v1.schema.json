@@ -62,6 +62,7 @@
     },
     "category": {
       "type": "string",
+      "description": "Use the category of the evidenced defect. The style value is reserved for reading historical v1 replies.",
       "enum": [
         "bug",
         "security",

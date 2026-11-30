@@ -97,80 +97,23 @@ identity, attested model/family, unchanged branch/SHA, and complete reply; failu
 evidence, unknown identity, or moved head is not approval.
 
 
-### Review stopping rule
-
-Review tiers, findings, rounds and the ledger live only in the
-[`review-loop` policy](../../review-loop/references/policy.md); every reviewer and driver follows it.
-
 ### Review brief template (#10665)
 
-Every review brief, code or Ukrainian, uses these sections. Round 1 freezes sections 2 to 4;
-later rounds reuse them unchanged. From round 2 on, section 1 names both the last
-reviewed head and the new exact head, the fix diff, and each earlier blocker's
-resolution evidence. The reviewer brief states the delta scope of the
-[review policy](../../review-loop/references/policy.md#4-convergence). A review-typed
-dispatch whose brief has no heading naming the dispositions is still dispatched, with the
-typed warning `review_brief_no_dispositions` on stderr and in the task record. Phrase
-reviewer asks as questions or statements: a line that starts with a write verb refuses a
-read-only dispatch (#8703; [accepted wording](../../review-loop/references/brief.md#wording-that-read-only-admission-accepts)).
+Freeze sections 2 to 4 in round 1. Later rounds update the target and include the
+prior head, fix diff, finding dispositions and the delta scope from
+[policy §4](../../review-loop/references/policy.md#4-convergence).
+Use [read-only wording](../../review-loop/references/brief.md#wording-that-read-only-admission-accepts).
 
-1. **Target** — branch, exact head SHA, issue if one exists, review profile and risk.
-2. **Outcome** — the frozen intended behaviour, acceptance criteria and non-goals.
-3. **Input contract** — what executes, on which data, and who controls the input: a one-shot
-   run on the frozen tree at a named SHA (its invocation included), or a reusable tool and the
-   inputs its contract admits. Add the input classes in scope with one concrete case per
-   class, the non-goals, the residuals deliberately not handled, and the checks already run
-   with their CI run ids. Name classes; never a "try to break it" list of individual spellings.
-4. **Dispositions** (a `## Dispositions` heading; `local-code-review` checklist Step 5):
-   - `in_scope_blocker` — a blocking finding under
-     [policy §3](../../review-loop/references/policy.md#3-findings) (subject to
-     [§4](../../review-loop/references/policy.md#4-convergence));
-   - `follow_up` — a non-blocking finding eligible for an owned follow-up ticket under
-     [policy §3](../../review-loop/references/policy.md#3-findings) and
-     [§4](../../review-loop/references/policy.md#4-convergence);
-   - `stop_and_escalate` — material contract ambiguity, or a fix that would trip a breaker.
-5. **Reviewer duties** — apply [policy §3](../../review-loop/references/policy.md#3-findings)
-   (root-cause finding IDs, class sweep, blocking reachability, evidenced normal-use P2 triggers,
-   uncertainty tie-breaks, security exceptions, follow-ups, and exclusion proof) and
-   [§4](../../review-loop/references/policy.md#4-convergence) (delta-round scope, final-round
-   carry, and authorized replacement delta reviews); a Ukrainian review follows the Ukrainian
-   content variant below. Every blocking finding cites `sources` and states the demonstrated
-   failure, its impact and the required corrected behaviour; a code fix is a suggestion. A
-   missing required capability is INCONCLUSIVE: the verdict line uses `BLOCKED` and names the
-   capability; it still blocks.
-6. **Breakers** — the review budget and `local-code-review` checklist
-   Step 6 apply, even when the outstanding-finding count shrinks.
-7. **Reply format** — the complete section from
-   [`review-loop`'s Reply format](../../review-loop/references/brief.md#reply-format),
-   included verbatim in the brief. That section alone defines the literal reply lines and
-   how a structured findings request refers to the canonical schema.
-8. **Reliability checklist** — the `brief_section` printed by
-   `"$PY" -P -m lu_machinery.review.closeout_cli --state-file <file> checklist --base origin/<base> --head <sha> --repo-root .`
-   for this round's exact head, verbatim: the checklist items the diff triggers, the owner of
-   every area it touches, and the rule that judge inputs are read from the merge-base
-   ([`review-loop` brief](../../review-loop/references/brief.md#judge-inputs-come-from-the-merge-base)).
+1. **Target** includes the exact head, merge-base, branch, issue, profile, risk and round.
+2. **Outcome** gives the frozen behaviour, acceptance criteria and non-goals.
+3. **Input contract** names the invocation, supported inputs, actors and exact-head check evidence. For security, include the trust boundary and controls. For Ukrainian, name the learning goals, level, applicable contracts and required Sources evidence.
+4. **Dispositions** use the heading `## Dispositions`. State `in_scope_blocker`, `follow_up` and `stop_and_escalate` under [policy §3](../../review-loop/references/policy.md#3-findings), with the relevant [§4](../../review-loop/references/policy.md#4-convergence) limits in the brief.
+5. **Reviewer duties** point to policy §3 at the trusted merge-base or installed release. The reviewer states the verdict and supporting evidence in the reply. Use specific existing checks and exact-head CI evidence for verification.
+6. **Breakers** name the applicable scope and budget limits in the brief.
+7. **Reply format** uses the applicable [reply contract](../../review-loop/references/brief.md#reply-format) and names its schema.
 
-Every review brief requires the verdict and supporting evidence in the result text.
-Workers write additional artifacts under their own worktrees. Dispatch v2 does not
-preserve these artifacts automatically. Explicitly retrieve and verify required artifacts
-before cleanup or reuse, and cite their verified durable locations in the result.
-
-**Security-code variant** (hooks, launchers, credentials, admission, sandbox, guards):
-section 3 also states the trust boundary, the allowed inputs, the refusal behaviour, the
-attack classes in scope and the design: a fail-closed allowlist, or why not. The author brief
-and the round-2 stop are in [routing-and-dispatch](routing-and-dispatch.md) §4.
-
-**Ukrainian content variant** (lessons, modules, plans, practice decks, word cards, dataset
-rows): the contract is the unit's plan or acceptance (learning goals, CEFR level, scope,
-sources). Blocking, class reporting and evidence follow
-`agents_extensions/shared/rules/ukrainian-linguistics.md` §8: every Ukrainian error in added
-or edited text blocks, one finding per error class lists every occurrence with a
-source-verified correction, and an unsourced blocker is INCONCLUSIVE. Seats and finding
-verification: the `review-loop` [ukrainian profile](../../review-loop/references/ukrainian.md).
-
-Reviewers do not re-run test suites that the PR's CI runs: review the diff, run at
-most the specific existing tests that cover a finding you are checking, and cite CI run
-ids for suite results. Add no test and repeat no run.
+Retrieve any required artifact before the reviewer settles. Dispatch v2 does not
+preserve worktree artifacts automatically.
 
 ## §7. Landing
 
