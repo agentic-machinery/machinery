@@ -63,8 +63,8 @@ def test_task_trace_names_the_ticket_it_was_dispatched_for(
 
     monkeypatch.setattr(git, "_gh", gh)
     cases = (
-        ("explicit-card", ("--task-card", "example-org/pub#1712"), "example-org/pub#1712"),
-        ("brief-card", (), "example-org/pub#1713"),
+        ("codex-Explicit-Card", ("--task-card", "example-org/pub#1712"), "example-org/pub#1712"),
+        ("explicit-card", (), "example-org/pub#1713"),
     )
     brief = tmp_path / "brief.md"
     brief.write_text("Card: example-org/pub#1713 (trace correlation)\n", encoding="utf-8")
@@ -89,12 +89,15 @@ def test_task_trace_names_the_ticket_it_was_dispatched_for(
     monkeypatch.setattr(git, "worktree_lock", lambda _repo: nullcontext())
     monkeypatch.setattr(cf, "dispatch_budget_check", lambda *_a, **_kw: None)
     monkeypatch.setattr(cf, "default_branch_review_base", lambda *_a: (older, older))
-    monkeypatch.setattr(cf, "collect_branch_review_facts", lambda **kw: cf.BranchReviewFacts(
-        kw["repository"], older, kw["head_sha"], older,
-        (cf.CommitAttribution(head, "openai", "task-record", "explicit-card"),
-         cf.CommitAttribution(older, "openai", "task-record", "brief-card")),
-        frozenset({"openai"}), None, None, (), (), frozenset(), frozenset(), (),
-    ))
+
+    def review_facts(**kw):
+        commits = tuple(cf._attribute_trailer(  # read the real, case-sensitive task-store keys
+            sha, f"codex/{task_id}", repository=kw["repository"], task_root=kw["task_root"],
+        ) for sha, (task_id, _, _) in zip((head, older), cases, strict=True))
+        return cf.BranchReviewFacts(kw["repository"], older, kw["head_sha"], older, commits,
+                                    frozenset({"openai"}), None, None, (), (), frozenset(), frozenset(), ())
+
+    monkeypatch.setattr(cf, "collect_branch_review_facts", review_facts)
     assert cli.main([
         "dispatch", "--agent", "agy", "--model", "gemini-4-neon-high", "--mode", "read-only",
         "--task-id", "card-review", "--branch", "codex/fixture", "--risk", "medium", "--prompt-file", str(brief),
@@ -116,6 +119,14 @@ def test_task_trace_names_the_ticket_it_was_dispatched_for(
     ordered = query.trace(_public(batch_state), "ordered-brief")["result"]
     assert (ordered["ticket"], ordered["ticket_url"], ordered["acceptance_criteria"]) == ("none", None, None)
 
+    card_file = tmp_path / "card.md"
+    card_file.write_text("## Dependencies\nnone\n", encoding="utf-8")
+    assert cli.main([
+        "dispatch", "--agent", "codex", "--model", current_sol(), "--mode", "read-only",
+        "--task-id", "local-card", "--task-card", str(card_file), "--prompt-file", str(brief),
+    ]) == 0
+    assert query.trace(_public(batch_state), "local-card")["result"]["ticket"] is None
+
     assert cli.main([
         "dispatch", "--agent", "codex", "--model", current_sol(), "--mode", "read-only",
         "--task-id", "private-card", "--prompt", "Card: example-org/priv#1714\n",
@@ -128,7 +139,7 @@ def test_task_trace_names_the_ticket_it_was_dispatched_for(
     identity = task_identity.build_identity(
         repository="example-org/pub", github_issue_number=1712, github_issue_url=None,
         stream_epic=1, stream_epic_url=None, semantic_title="Correlate task tickets", task_family="telemetry",
-        role="implementation", fresh_task_id="explicit-card", terminal_goal="merge", lifecycle_state="active",
+        role="implementation", fresh_task_id="codex-Explicit-Card", terminal_goal="merge", lifecycle_state="active",
     )
     snapshot = task_lifecycle.build_ac_snapshot(
         "## Acceptance criteria\n- [ ] AC-01 — The trace names the ticket.\n",
@@ -157,6 +168,13 @@ def test_task_trace_names_the_ticket_it_was_dispatched_for(
     with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
         response = client.get("/api/telemetry/v1/trace/card-review")
     assert response.status_code == 200 and response.json()["result"] == traced
+
+    other_state = tmp_path / "other-state"
+    task_lifecycle.write_lifecycle(task_lifecycle.issue_lifecycle_path(other_state, "example-org/pub", 1712), ledger)
+    path.unlink()
+    monkeypatch.setenv("LU_STATE_ROOT", str(other_state))
+    assert query.main(["--scope", "all", "trace", "card-review"]) == 0
+    assert json.loads(capsys.readouterr().out)["result"] == traced
 
 
 def _public_answers(batch_state: Path) -> str:

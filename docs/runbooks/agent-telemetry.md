@@ -52,6 +52,7 @@ How to read the answers:
   `ticket` names the task's GitHub issue as `owner/repo#N`. `ticket_url` links to the issue, which holds the
   Definition of Ready and Definition of Done. Dispatch takes the reference from `--task-card` or, when the
   flag is omitted, a `Card: owner/repo#N` line in the brief. The dependency gate runs only for the explicit flag.
+  A file passed to `--task-card` supplies dependencies and yields an unknown ticket.
   A review inherits the ticket from the author task attributed to its pinned head when that record has one.
   Settlement and review round entries carry their ticket in `timeline`. A dispatch with no issue uses `"none"`.
   Earlier events or an unreadable reference give `null`.
@@ -60,7 +61,8 @@ How to read the answers:
   `acceptance_criteria` entry gives the criterion ID, due state, and state at the latest reconciliation.
   `evidenced` means all required evidence types were valid in that reconciliation. `pending` means some were
   missing. `not_applicable` comes from the criterion's policy, and `unknown` means no usable reconciliation was
-  available. Public callers and traces without a readable ledger get `null` for `acceptance_criteria`.
+  available. Public callers and traces without a readable ledger get `null` for `acceptance_criteria`. With
+  `--batch-state <dir>`, the CLI looks for the ledger under the parent of `<dir>`.
 
   Each settlement entry also says which part of the run was slow. The task record and its settlement event carry
   five UTC stage times: `requested_at` (the dispatch began), `admitted_at` (its slot was admitted), `running_at`

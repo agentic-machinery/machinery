@@ -493,7 +493,7 @@ def check_branch_author_families(
         raise ValueError("review independence: the reviewed range has no attributed author commits")
     contributions = [commit for commit in facts.commits if commit.family is not None]
     head_contributions = [commit for commit in contributions if commit.sha == head_sha]
-    author_ids = {commit.task_id for commit in (head_contributions or contributions)}
+    author_ids = {commit.task_store_id for commit in (head_contributions or contributions)}
     author_task_id = author_ids.pop() if len(author_ids) == 1 else None
     reviewer = _model_families().get(reviewer_model)
     protected = is_security_sensitive_change(facts.changed_paths)

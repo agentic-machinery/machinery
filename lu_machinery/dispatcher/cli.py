@@ -234,8 +234,9 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument(
         "--task-card", metavar="CARD",
         help="Task card, e.g. '#583', owner/name#583 or a card file. Each '## Dependencies' line must "
-        "be #N or owner/repo#N alone, or 'none'. An explicit card checks dependencies and records an issue "
-        "reference if supplied. With no flag, the brief's 'Card:' line records the ticket without a dependency check.",
+        "be #N or owner/repo#N alone, or 'none'. An explicit card refuses an open, unreadable or unparseable "
+        "dependency unless allowed and records an issue reference if supplied. With no flag, the brief's 'Card:' "
+        "line records the ticket without a dependency check.",
     )
     dispatch.add_argument(
         "--allow-open-dependency", action="append", default=[], metavar="REF",
@@ -540,7 +541,7 @@ def _dispatch_ticket(card: str | None, brief: str, repository: str) -> str | Non
     from lu_machinery.telemetry.emit import ticket_reference
 
     if card is not None:
-        return ticket_reference(card.strip(), repository=repository) or "none"  # the gate also accepts local files
+        return ticket_reference(card.strip(), repository=repository)
     references = re.findall(r"^[ \t]*Card:[ \t]*([^ \t\r\n]*)", brief, re.MULTILINE)
     if not references:
         return "none"

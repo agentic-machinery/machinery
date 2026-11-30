@@ -821,6 +821,7 @@ class CommitAttribution:
     record_task_id: str | None = None
     author_models: tuple[str, ...] = ()
     authorship: str | None = None
+    task_store_id: str | None = None  # exact key of a verified task record, before comparison normalization
 
 
 def _author_model_family(harness: str, model: str) -> str:
@@ -990,6 +991,7 @@ def _attribute_trailer(commit_sha: str | None, trailer: str, *, repository: str,
         normalize_review_task_id(task_id, agent=harness) if task_id is not None else None,
         normalize_review_task_id(record_task_id, agent=harness) if isinstance(record_task_id, str) else None,
         author_models,
+        task_store_id=model if has_record and record_task_id == model else None,
     )
 
 

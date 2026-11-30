@@ -26,7 +26,7 @@ import stat
 import sys
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -399,8 +399,8 @@ def trace(read: _Read, task_id: str, *, state_root: Path | None = None,
 
     entries = [_entry(event) for event in read.events if linked(event)]
     stages, failed, unknown = _stage_summary(entries)
-    latest = next((event for event in reversed(own) if event.get("task_id") == task_id), {})
-    ticket = emit.ticket_reference(latest.get("ticket"))
+    ticket = emit.ticket_reference(next((event.get("ticket") for event in reversed(own)
+                                         if event.get("task_id") == task_id), None))
     ticket_url = None
     criteria = None
     if ticket is not None and ticket != "none":
@@ -1011,7 +1011,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
 def _run(read: _Read, args: argparse.Namespace, batch_state: Path) -> dict[str, Any]:
     if args.query == "trace":
-        return trace(read, args.task_id)
+        state_root = None
+        if args.batch_state is None and read.caller is TRUSTED_CALLER:
+            from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
+
+            # A standalone task-store override can still answer from its own files.
+            with suppress(MachineryConfigError):
+                state_root = configured_state_root()
+        return trace(read, args.task_id, state_root=state_root)
     if args.query == "errors":
         return errors(read, since=args.since, hours=args.hours)
     if args.query == "triggers":
