@@ -1010,6 +1010,10 @@ def test_periodic_refresh_runs_immediately_then_stops(monkeypatch):
         assert claude_ran.is_set()
         assert codexbar_usage_mod.scheduler_status()["scheduler_running"] is True
         assert codexbar_usage_mod.scheduler_status()["cache_ttl_s"] == 810.0
+        # The same pass writes Cursor and the prepaid accounts; a shorter
+        # window of their own went stale before the next pass (cto-47b7).
+        assert subscription_usage_mod._cursor_cache_ttl_s() == 810.0
+        assert subscription_usage_mod._api_account_cache_ttl_s() == 810.0
         assert subscription_usage_mod.DEFAULT_CODEXBAR_CACHE_TTL_S == 810.0
         assert subscription_usage_mod.DEFAULT_CODEXBAR_CACHE_TTL_S > (
             subscription_usage_mod.DEFAULT_CODEXBAR_REFRESH_INTERVAL_S + 60.0
@@ -1202,7 +1206,7 @@ def test_coerce_float_accepts_numeric_strings_rejects_bool_empty():
 
 def test_cursor_need_login_is_not_served_fresh_past_short_ttl(monkeypatch):
     """NEED_LOGIN must re-probe quickly, not squat as "fresh" for the full
-    10-minute CURSOR_CACHE_TTL_S — and a later successful probe replaces it."""
+    Cursor window — and a later successful probe replaces it."""
     from lu_machinery.api import state_helpers as state_helpers_mod
 
     subscription_usage_mod._reset_cursor_usage_state_for_tests()
@@ -1219,7 +1223,7 @@ def test_cursor_need_login_is_not_served_fresh_past_short_ttl(monkeypatch):
     assert codexbar_usage_mod._record_cursor_probe_result(need_login) is True
 
     # Backdate the cached entry past the short NEED_LOGIN TTL (default 30s)
-    # but well within the full healthy-probe TTL (default 600s), so only the
+    # but well within the full healthy-probe TTL (the pass window), so only the
     # NEED_LOGIN-specific short window governs this read.
     entry_ts, entry_val = state_helpers_mod._ttl_cache[codexbar_usage_mod.CURSOR_CACHE_KEY]
     state_helpers_mod._ttl_cache[codexbar_usage_mod.CURSOR_CACHE_KEY] = (entry_ts - 60.0, entry_val)
