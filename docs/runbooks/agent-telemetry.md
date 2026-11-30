@@ -29,7 +29,7 @@ The global options (`--scope`, `--batch-state`, `--junit-root`) go before the su
 | Question | CLI | Monitor route |
 | --- | --- | --- |
 | Which tasks were active recently? | *(Monitor UI picker)* | `/api/telemetry/v1/tasks?hours=24` |
-| Which stage of my task failed? | `.venv/bin/python -m lu_machinery.telemetry.query trace <task-id>` | `/api/telemetry/v1/trace/<task-id>` |
+| What is my task's ticket, and which stage failed? | `.venv/bin/python -m lu_machinery.telemetry.query trace <task-id>` | `/api/telemetry/v1/trace/<task-id>` |
 | What failed recently? | `... query errors --hours 6` (or `--since <ISO time>`) | `/api/telemetry/v1/errors?hours=6` |
 | Did CI observe the reviewer's trigger, or is the path uncovered? | `... query triggers --repo <fleet key> --pr <N>` | `/api/telemetry/v1/triggers?repo=<key>&pr=<N>` |
 | Which exact test failed in this CI attempt? | `... query --scope all tests --repo <key> --run-id <id> [--run-attempt <n>]` | `/api/telemetry/v1/tests?repo=<key>&run_id=<id>` |
@@ -48,6 +48,20 @@ How to read the answers:
   own `(trace_id, span_id)` spans; a bare trace id never joins, because sibling tasks of one traced driver turn
   share it. A refused
   dispatch whose worktree never existed settles under a new refusal id; query that id.
+
+  `ticket` names the task's GitHub issue as `owner/repo#N`. `ticket_url` links to the issue, which holds the
+  Definition of Ready and Definition of Done. Dispatch takes the reference from `--task-card` or, when the
+  flag is omitted, a `Card: owner/repo#N` line in the brief. The dependency gate runs only for the explicit flag.
+  A review inherits the ticket from the author task attributed to its pinned head when that record has one.
+  Settlement and review round entries carry their ticket in `timeline`. A dispatch with no issue uses `"none"`.
+  Earlier events or an unreadable reference give `null`.
+
+  Trusted local traces also read the issue's canonical lifecycle ledger when available. Each
+  `acceptance_criteria` entry gives the criterion ID, due state, and state at the latest reconciliation.
+  `evidenced` means all required evidence types were valid in that reconciliation. `pending` means some were
+  missing. `not_applicable` comes from the criterion's policy, and `unknown` means no usable reconciliation was
+  available. Public callers and traces without a readable ledger get `null` for `acceptance_criteria`.
+
   Each settlement entry also says which part of the run was slow. The task record and its settlement event carry
   five UTC stage times: `requested_at` (the dispatch began), `admitted_at` (its slot was admitted), `running_at`
   (its provider first started), `provider_exited_at` (its last provider launch ended) and `finished_at` (it

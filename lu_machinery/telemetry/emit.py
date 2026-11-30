@@ -170,6 +170,7 @@ _COUNTERS_MAX_DEPTH = 3
 
 _LABEL_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-]{0,63}\Z")
 _TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+_TICKET_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/(?!\.{1,2}#)[A-Za-z0-9_.-]+#[1-9][0-9]{0,18}")
 _RUN_NONCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _UTC_TS = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?\+00:00\Z")
@@ -248,6 +249,8 @@ def _field_ok(name: str, value: object) -> bool:
         return isinstance(value, str) and value in _terminal_statuses()
     if value is None:
         return name in _NULLABLE_FIELDS
+    if name == "ticket":
+        return ticket_reference(value) is not None
     if name == "never_started_reason":
         return isinstance(value, str) and value in _start_refusals()
     if name in {"agent", "model", "effort", "mode", "repo"}:
@@ -368,7 +371,7 @@ _COMMON_REQUIRED = ("schema", "event_type", "ts", "visibility")
 STAGE_TIMES = ("requested_at", "admitted_at", "running_at", "provider_exited_at", "finished_at")
 # ``parent_*``: the dispatching task's run (private scope only); ``delivery_prs``: the merged PRs the dispatcher
 # verified as this run's delivery (#1752). ``invalid_fields`` stays last.
-_SETTLEMENT_OPTIONAL = ("never_started_reason", "agent", "model", "effort", "mode", "repo", "duration_s", "pr",
+_SETTLEMENT_OPTIONAL = ("never_started_reason", "agent", "model", "effort", "mode", "repo", "duration_s", "pr", "ticket",
                         "pinned_head", "trace_id", "span_id", *STAGE_TIMES, "parent_task_id", "parent_run_nonce",
                         "delivery_prs", "invalid_fields")
 # Required and optional members of each event type. A required member is present and never null; an optional
@@ -376,7 +379,7 @@ _SETTLEMENT_OPTIONAL = ("never_started_reason", "agent", "model", "effort", "mod
 _SCHEMAS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     SETTLEMENT_EVENT: (("task_id", "run_nonce", "status"), _SETTLEMENT_OPTIONAL),
     REVIEW_EVENT: (("task_id", "run_nonce", "repo", "pr", "reviewed_sha", "review_round", "verdict"),
-                   ("parent_task_id", "parent_run_nonce", "trace_id", "span_id", "parent_span_id")),
+                   ("parent_task_id", "parent_run_nonce", "trace_id", "span_id", "parent_span_id", "ticket")),
     CI_EVENT: (("repo", "pr", "pr_head_sha", "ci_binding", "conclusion", "ownership"),
                ("tested_sha", "run_id", "run_attempt", "failed_jobs", "trace_id", "span_id", "span_links")),
     MERGE_GROUP_EVENT: (("repo", "ci_binding", "conclusion", "attribution", "receipt_state"),
@@ -426,11 +429,22 @@ def validate_event(event: object) -> str | None:
     return None
 
 
+def ticket_reference(value: object, *, repository: str | None = None) -> str | None:
+    """A bounded GitHub issue reference or the explicit ``none`` marker."""
+    if value == "none":
+        return "none"
+    if not isinstance(value, str):
+        return None
+    if value.startswith("#") and repository is not None:
+        value = f"{repository}{value}"
+    return value if len(value) <= 220 and _TICKET_REF.fullmatch(value) else None
+
+
 def record_visibility(record: Mapping[str, Any], repos: Mapping[str, Any] | None = None) -> str:
     """``public`` only for a record bound to one registered public repository with no declared data class.
 
-    Every other record is ``private``: no repository, an unknown or private one, conflicting declarations, a
-    declared data class, or an unreadable registry (fail closed). ``repos`` defaults to the fleet registry.
+    A named ticket must also belong to a registered public repository, and an inherited ticket must come from
+    a public record. Unknown visibility is private. ``repos`` defaults to the fleet registry.
     """
     if repos is None:
         try:
@@ -440,9 +454,13 @@ def record_visibility(record: Mapping[str, Any], repos: Mapping[str, Any] | None
     raw_options = record.get("options")
     options: Mapping[str, Any] = raw_options if isinstance(raw_options, Mapping) else {}
     sources: tuple[Mapping[str, Any], ...] = (record, options)
-    if any(source.get("data_class") is not None for source in sources):
+    if record.get("ticket_source_private") is True or any(source.get("data_class") is not None for source in sources):
         return PRIVATE
     by_slug = {slug.lower(): key for key, repo in repos.items() for slug in repo.slugs if slug.isascii()}
+    if (ticket := ticket_reference(record.get("ticket"))) not in (None, "none"):
+        ticket_repo = by_slug.get(ticket.partition("#")[0].lower())
+        if ticket_repo is None or repos[ticket_repo].authorized_visibility != PUBLIC:
+            return PRIVATE
     keys: set[str] = set()
     for source in sources:
         value = source.get("repo")
@@ -966,6 +984,7 @@ def review_round_event(record: Mapping[str, Any], *, pr: int, reviewed_sha: str,
         "schema": EVENT_SCHEMA_V2, "event_type": REVIEW_EVENT, "ts": _now_ts(now), "visibility": visibility,
         "task_id": record.get("task_id"), "run_nonce": record.get("run_nonce"), "repo": record.get("repo"), "pr": pr,
         "reviewed_sha": reviewed_sha, "review_round": review_round, "verdict": verdict,
+        "ticket": ticket_reference(record.get("ticket")),
     }
     private = visibility != PUBLIC
     for name in _PARENT_FIELDS:
