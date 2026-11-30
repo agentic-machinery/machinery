@@ -61,12 +61,15 @@ every check passes. Read-only dispatches are exempt.
   (which agent types are content seats, which families may work on and
   review Ukrainian content, which changed paths are learner payloads, and
   whose review receipts a Ukrainian head needs) are product data in
-  ``scripts/curriculum/admission_policy.v1.json``, read only through
-  :mod:`scripts.orchestration.product_policy`. Every :func:`evaluate`, of any
+  ``scripts/curriculum/admission_policy.v1.json`` (schema v1) or
+  ``scripts/curriculum/admission_policy.v2.json`` (schema v2, adding the
+  operator-ordered native ``claude-opus-5-5`` Sources-required Ukrainian
+  review seat), read only through
+  :mod:`lu_machinery.orchestration.product_policy`. Every :func:`evaluate`, of any
   mode, loads it first, and a write-mode :func:`precheck` loads it before it
   admits (a host refusal comes first and needs no policy); a missing,
-  renamed, truncated or incompatible policy raises
-  :class:`~scripts.orchestration.product_policy.ProductPolicyError`, a
+  ambiguous, renamed, truncated or incompatible policy raises
+  :class:`~lu_machinery.orchestration.product_policy.ProductPolicyError`, a
   ``ValueError``, so callers refuse exactly as they do for an invalid
   threshold and ``--force-admission`` cannot override it. The policy is read
   from the checkout this module runs from, so a dispatch that runs the
@@ -610,9 +613,22 @@ def ukrainian_content_family_allowed(family: str) -> bool:
     return load_product_policy().ukrainian_content_family_allowed(family)
 
 
-def is_ukrainian_review_seat(route: str, family: str) -> bool:
-    """Seat decision: this (harness route, family) pair is a Ukrainian review seat."""
-    return load_product_policy().is_ukrainian_review_seat(route, family)
+def is_ukrainian_review_seat(
+    route: str,
+    family: str,
+    *,
+    model: str | None = None,
+    transport: str | None = None,
+    sources_available: bool | None = None,
+) -> bool:
+    """Seat decision: this seat is an admitted Ukrainian review seat."""
+    return load_product_policy().is_ukrainian_review_seat(
+        route,
+        family,
+        model=model,
+        transport=transport,
+        sources_available=sources_available,
+    )
 
 
 def requires_ukrainian_review(changes: Iterable[str | tuple[str, str]]) -> bool:

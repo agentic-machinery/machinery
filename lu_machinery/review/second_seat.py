@@ -30,6 +30,7 @@ import yaml
 
 from lu_machinery.common import json_depth
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection
+from lu_machinery.orchestration import product_policy
 from lu_machinery.review import findings_db
 from lu_machinery.review.reviewer_resolver import UNRESOLVED_AUTHOR_FAMILIES, resolve_author_family
 
@@ -84,6 +85,29 @@ def selected(level: str, slug: str, n: int, divisor: int) -> bool:
 
 def is_third_family(writer: str, first: str, second: str) -> bool:
     return len({writer, first, second}) == 3
+
+
+def eligible_second_seats(
+    writer: str,
+    first: str,
+    *,
+    policy: product_policy.ProductPolicy | None = None,
+) -> tuple[product_policy.ReviewSeat, ...]:
+    """Admitted Ukrainian review seats of a third family outside ``writer`` and ``first``.
+
+    ``writer`` and ``first`` may be family names, model ids or seat names; each is resolved
+    through :func:`concrete_family` (failing closed on unknown or ambiguous identities). When
+    ``policy`` is omitted, loads the active product admission policy.
+    """
+    writer_fam = concrete_family(writer, what="writer")
+    first_fam = concrete_family(first, what="first reviewer")
+    admitted = product_policy.load_policy() if policy is None else policy
+    seats = [
+        seat
+        for seat in admitted.ukrainian_review_seats
+        if is_third_family(writer_fam, first_fam, seat.family)
+    ]
+    return tuple(sorted(seats, key=lambda seat: (seat.family, seat.route, seat.model or "", seat.transport or "")))
 
 
 # --- comparison -------------------------------------------------------------------------
@@ -161,11 +185,14 @@ def check_eligible(
     second_family: str,
     writer: str,
     params: dict[str, Any],
+    policy: product_policy.ProductPolicy | None = None,
 ) -> sqlite3.Row:
     """The first attempt this second review is paired with; SecondSeatError when it may not run.
 
     It must be selected by the rule, a first-seat attempt accepted on the same manifest must
     exist, and the second reviewer's family must differ from the writer's and the first reviewer's.
+    When ``policy`` is supplied, ``second_family`` must also be an admitted Ukrainian review seat
+    family under ``policy``.
     """
     if not selected(level, slug, lesson_n, params["second_seat_divisor"]):
         raise SecondSeatError(f"lesson {lesson_n} of {level}/{slug} is not in the second-seat sample")
@@ -177,6 +204,15 @@ def check_eligible(
             f"the second seat must be a third family: writer {writer}, first seat {first['reviewer_family']}, "
             f"second seat {second_family}"
         )
+    if policy is not None:
+        admitted_families = {
+            seat.family for seat in eligible_second_seats(writer, first["reviewer_family"], policy=policy)
+        }
+        if second_family not in admitted_families:
+            raise SecondSeatError(
+                f"second seat family {second_family} is not an admitted third-family Ukrainian review seat "
+                f"under policy {policy.origin} (schema v{policy.schema_version})"
+            )
     return first
 
 

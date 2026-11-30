@@ -2,8 +2,9 @@
 
 Machinery decides *how* to admit a dispatch; the product decides which seats and
 which changed paths are curriculum business. Those product decisions live in one
-data file, ``scripts/curriculum/admission_policy.v1.json``, and this module is the
-only reader. It imports nothing from the product: the file is data, never code.
+data file — ``scripts/curriculum/admission_policy.v1.json`` (schema v1) or
+``scripts/curriculum/admission_policy.v2.json`` (schema v2) — and this module is
+the only reader. It imports nothing from the product: the file is data, never code.
 
 The file is trusted because of where it is read from, not because of what it says:
 the default path is in the product checkout ``scripts.common.repo_root.product_root``
@@ -13,44 +14,66 @@ this package is in, so a dispatcher that runs the primary checkout's code
 command-line flag redirects it; the ``path`` argument exists for tests. A registered
 repository whose ``lu_machinery/config/fleet_repos.yaml`` row omits ``admission_policy``
 (a non-curriculum consumer) gets :func:`machinery_default_policy` instead of a file.
+When a checkout holds both v1 and v2 policy files at once, :func:`default_policy_path`
+fails closed (``policy_ambiguous``); when a fleet row pins v2, it never falls back to v1.
 
 Fail closed. :func:`load_policy` raises :class:`ProductPolicyError` (a
 ``ValueError``, so admission callers that already refuse on an invalid threshold
 refuse here too) when the file is:
 
-- missing, a symlink, not a regular file, larger than :data:`MAX_POLICY_BYTES` or
-  unreadable (``policy_missing``, ``policy_not_regular_file``, ``policy_too_large``,
-  ``policy_unreadable``);
+- missing, a symlink, not a regular file, larger than :data:`MAX_POLICY_BYTES`,
+  unreadable, or ambiguous between v1 and v2 (``policy_missing``,
+  ``policy_not_regular_file``, ``policy_too_large``, ``policy_unreadable``,
+  ``policy_ambiguous``);
 - not strict UTF-8 JSON, has a duplicate key or a non-finite number (``policy_not_json``);
-- of another schema or schema version (``policy_schema_mismatch``,
-  ``policy_version_incompatible``);
-- copied or renamed from another origin: ``origin`` must name this file's
-  repository path, and the file's own name must be that path's name
-  (``policy_origin_mismatch``);
+- of another schema or unsupported schema version (``policy_schema_mismatch``,
+  ``policy_version_incompatible``; only integer versions 1 and 2 are supported);
+- copied or renamed from another origin: ``origin`` must name the canonical
+  repository path for its ``schema_version`` (``admission_policy.v1.json`` for v1,
+  ``admission_policy.v2.json`` for v2), and the file's own name must match that
+  path's basename (``policy_origin_mismatch``);
 - missing a field, carrying an unknown one, or holding a malformed value
   (``policy_field_missing``, ``policy_field_unknown``, ``policy_field_invalid``);
-- naming a seat or family outside the ASCII name grammar, or two entries that
-  are lookalikes of each other (``policy_name_invalid``, ``policy_lookalike_entries``);
+- naming a seat, family, model or transport outside the ASCII name grammar, or two
+  entries that are lookalikes of each other (``policy_name_invalid``,
+  ``policy_lookalike_entries``);
 - altered or truncated after its digest was computed: ``content_sha256`` is the
   SHA-256 of the canonical JSON of every other field (``policy_digest_mismatch``).
   The digest proves completeness, not authorship; authorship is the reviewed
-  commit that changed the file. ``python -m scripts.orchestration.product_policy
+  commit that changed the file. ``python -m lu_machinery.orchestration.product_policy
   --digest PATH`` prints the value to record after an edit;
-- outside the v1 safety envelope (``policy_outside_v1_envelope``), even with a
-  recomputed digest.
+- outside its schema's safety envelope (``policy_outside_v1_envelope`` for v1,
+  ``policy_outside_v2_envelope`` for v2), even with a recomputed digest.
 
-The v1 safety envelope is part of this interface's contract, not product data. A
-v1 policy may tighten within it, but never loosen it:
+The safety envelopes are part of this interface's contract, not product data. A
+policy may tighten within its version's envelope, never loosen it:
 
-- floors: every learner-payload pattern and every content agent type in the envelope
-  stays listed (more may be added);
-- ceilings: no Ukrainian content family and no Ukrainian review seat outside the
-  envelope (fewer is allowed);
-- receipts: for each author family, and for the default, the required reviewer
-  families include at least those the envelope requires.
+- **v1 envelope** (``schema_version: 1``, ``origin: scripts/curriculum/admission_policy.v1.json``):
+  - seat entries carry exact fields ``{"route", "family"}``;
+  - floors: every learner-payload pattern and every content agent type in the envelope
+    stays listed (more may be added);
+  - ceilings: no Ukrainian content family outside ``{"anthropic", "google", "openai"}``
+    and no Ukrainian review seat outside ``{("agy", "google"), ("codex", "openai")}``
+    (fewer is allowed);
+  - receipts: for each author family, and for the default, the required reviewer
+    families include at least those the envelope requires.
+- **v2 envelope** (``schema_version: 2``, ``origin: scripts/curriculum/admission_policy.v2.json``;
+  standing operator order ``CLAUDE-UK-REVIEW-1129``):
+  - keeps every v1 floor, content-family ceiling, and receipt floor;
+  - seat entries carry exact fields
+    ``{"route", "family", "model", "transport", "requires_sources"}`` where ``model``
+    is either ``null`` or an ASCII lowercase model id, ``transport`` is an ASCII
+    lowercase transport id, and ``requires_sources`` is a strict JSON boolean;
+  - review-seat ceiling adds exactly one new seat to the v1 seats:
+    ``route="claude"``, ``family="anthropic"``, ``model="claude-opus-5-5"``,
+    ``transport="native_claude"``, ``requires_sources=true``; the existing v1 seats
+    are ``("agy", "google", null, "agy", true)`` and
+    ``("codex", "openai", null, "native_codex", true)``; every admitted v2 seat
+    requires ``requires_sources: true``; no other new seat, model, or transport is
+    permitted.
 
-Loosening is an incompatible change: it needs schema v2 and a loader update here,
-reviewed as a change to dispatch admission (#12680 F1, CTO decision option B).
+Loosening beyond v2 is an incompatible change: it needs a new schema version and a
+loader update here, reviewed as a change to dispatch admission (#12680 F1, CTO decision option B).
 
 The decisions on a loaded :class:`ProductPolicy` match names and paths exactly.
 An input that is not exact but folds to a policy entry (case, Unicode lookalike
@@ -58,7 +81,8 @@ letters, dash or slash variants, padding) raises ``lookalike_seat_name`` or
 ``lookalike_learner_path`` instead of answering "not covered", and a changed path
 that is not a canonical repository-relative path raises ``change_path_not_canonical``
 (so does a bare string where a collection of paths belongs), and a bare string
-where a collection of author families belongs raises ``decision_input_invalid``.
+where a collection of author families belongs (or a non-boolean ``sources_available``)
+raises ``decision_input_invalid``.
 A rename is passed as an ``(origin, destination)`` pair and counts when either
 side is a learner payload.
 """
@@ -85,7 +109,14 @@ from lu_machinery.common.repo_root import ProductRootError, product_root
 
 SCHEMA = "learn-ukrainian.product-admission-policy"
 SCHEMA_VERSION = 1
+SCHEMA_VERSION_V2 = 2
+SUPPORTED_SCHEMA_VERSIONS = frozenset({SCHEMA_VERSION, SCHEMA_VERSION_V2})
 POLICY_REL = "scripts/curriculum/admission_policy.v1.json"
+POLICY_REL_V2 = "scripts/curriculum/admission_policy.v2.json"
+POLICY_REL_BY_VERSION: Mapping[int, str] = MappingProxyType({
+    SCHEMA_VERSION: POLICY_REL,
+    SCHEMA_VERSION_V2: POLICY_REL_V2,
+})
 MACHINERY_DEFAULT_ORIGIN = "lu_machinery:default"
 MAX_POLICY_BYTES = 64 * 1024
 DIGEST_FIELD = "content_sha256"
@@ -94,8 +125,10 @@ _TOP_FIELDS = frozenset({"schema", "schema_version", "origin", "seats", "receipt
 _SEAT_FIELDS = frozenset({"content_agent_types", "ukrainian_content_families", "ukrainian_review_seats"})
 _RECEIPT_FIELDS = frozenset({"learner_payload_paths", "review_receipts_by_author_family", "review_receipts_default"})
 _REVIEW_SEAT_FIELDS = frozenset({"route", "family"})
+_V2_REVIEW_SEAT_FIELDS = frozenset({"route", "family", "model", "transport", "requires_sources"})
 
 _NAME_RE = re.compile(r"[a-z][a-z0-9]*(?:[-.][a-z0-9]+)*\Z")
+_TRANSPORT_RE = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*\Z")
 # A learner payload pattern: canonical repository-relative segments of ASCII
 # letters, digits, ``.``, ``_``, ``-`` and ``*``; a directory prefix ends in ``/``.
 _PATTERN_SEGMENT = r"[A-Za-z0-9_.*-]+"
@@ -152,6 +185,25 @@ class ProductPolicyError(ValueError):
 class ReviewSeat:
     route: str
     family: str
+    model: str | None = None
+    transport: str | None = None
+    requires_sources: bool = True
+
+
+# Narrow v2 review-seat ceiling (CLAUDE-UK-REVIEW-1129): v1 seats plus native Claude Opus 5.5
+# with Sources required on every seat; no other new seat, model, or transport is permitted.
+_V2_ANTHROPIC_REVIEW_SEAT = ReviewSeat(
+    route="claude",
+    family="anthropic",
+    model="claude-opus-5-5",
+    transport="native_claude",
+    requires_sources=True,
+)
+_V2_REVIEW_SEAT_CEILING = frozenset({
+    ReviewSeat(route="agy", family="google", model=None, transport="agy", requires_sources=True),
+    ReviewSeat(route="codex", family="openai", model=None, transport="native_codex", requires_sources=True),
+    _V2_ANTHROPIC_REVIEW_SEAT,
+})
 
 
 @dataclass(frozen=True)
@@ -165,6 +217,7 @@ class ProductPolicy:
     learner_payload_paths: tuple[str, ...]
     review_receipts_by_author_family: Mapping[str, frozenset[str]]
     review_receipts_default: frozenset[str]
+    schema_version: int = SCHEMA_VERSION
 
     # --- seat decisions -------------------------------------------------
 
@@ -176,13 +229,55 @@ class ProductPolicy:
         """True when a model of this family may work on Ukrainian content."""
         return _name_decision(family, self.ukrainian_content_families)
 
-    def is_ukrainian_review_seat(self, route: str, family: str) -> bool:
-        """True when this (harness route, family) pair is a Ukrainian review seat."""
+    def is_ukrainian_review_seat(
+        self,
+        route: str,
+        family: str,
+        *,
+        model: str | None = None,
+        transport: str | None = None,
+        sources_available: bool | None = None,
+    ) -> bool:
+        """True when this seat is an admitted Ukrainian review seat.
+
+        In v1 policies, seats bind ``(route, family)`` and implicitly require Sources
+        (``sources_available=False`` returns ``False``). In v2 policies, seats also bind
+        ``transport``, optional pinned ``model`` (``claude-opus-5-5`` for ``claude``/``anthropic``),
+        and explicit ``requires_sources``: omitting a bound ``model``, ``transport``, or
+        ``sources_available=True`` fails closed and returns ``False``.
+        """
         routes = {seat.route for seat in self.ukrainian_review_seats}
         families = {seat.family for seat in self.ukrainian_review_seats}
         route_known = _name_decision(route, routes)
         family_known = _name_decision(family, families)
-        return route_known and family_known and ReviewSeat(route, family) in self.ukrainian_review_seats
+        if sources_available is not None and type(sources_available) is not bool:
+            raise ProductPolicyError("decision_input_invalid", "sources_available must be a boolean")
+        models = {seat.model for seat in self.ukrainian_review_seats if seat.model is not None}
+        transports = {seat.transport for seat in self.ukrainian_review_seats if seat.transport is not None}
+        if model is not None:
+            _name_decision(model, models)
+        if transport is not None:
+            _name_decision(transport, transports)
+        if not (route_known and family_known):
+            return False
+        seat = next(
+            (entry for entry in self.ukrainian_review_seats if entry.route == route and entry.family == family),
+            None,
+        )
+        if seat is None:
+            return False
+        if seat.model is not None and model != seat.model:
+            return False
+        if seat.model is None and model is not None and model in models:
+            return False
+        if seat.transport is not None and transport != seat.transport:
+            return False
+        if seat.requires_sources:
+            if sources_available is False:
+                return False
+            if self.schema_version >= SCHEMA_VERSION_V2 and sources_available is not True:
+                return False
+        return True
 
     # --- receipt decisions ----------------------------------------------
 
@@ -358,6 +453,37 @@ def _unique_skeletons(entries: list[str], where: str) -> None:
         seen[folded] = entry
 
 
+def _transport_name(value: Any, where: str) -> str:
+    if not isinstance(value, str) or not _TRANSPORT_RE.match(value):
+        raise ProductPolicyError("policy_name_invalid", f"{where} entry {value!r} is not an ASCII lowercase transport name")
+    return value
+
+
+def _common_envelope_loosened(
+    *,
+    patterns: frozenset[str],
+    content_agent_types: frozenset[str],
+    content_families: frozenset[str],
+    by_author: Mapping[str, frozenset[str]],
+    default: frozenset[str],
+) -> list[str]:
+    loosened: list[str] = []
+    if missing := sorted(_V1_LEARNER_PAYLOAD_FLOOR - patterns):
+        loosened.append(f"learner_payload_paths drops {', '.join(missing)}")
+    if missing := sorted(_V1_CONTENT_AGENT_TYPE_FLOOR - content_agent_types):
+        loosened.append(f"content_agent_types drops {', '.join(missing)}")
+    if extra := sorted(content_families - _V1_UKRAINIAN_CONTENT_FAMILY_CEILING):
+        loosened.append(f"ukrainian_content_families adds {', '.join(extra)}")
+    for author in sorted(set(by_author) | set(_V1_RECEIPTS_BY_AUTHOR_FLOOR)):
+        required = by_author.get(author, default)
+        floor = _V1_RECEIPTS_BY_AUTHOR_FLOOR.get(author, _V1_RECEIPTS_DEFAULT_FLOOR)
+        if missing := sorted(floor - required):
+            loosened.append(f"receipts for author {author} drop {', '.join(missing)}")
+    if missing := sorted(_V1_RECEIPTS_DEFAULT_FLOOR - default):
+        loosened.append(f"review_receipts_default drops {', '.join(missing)}")
+    return loosened
+
+
 def _require_v1_envelope(
     *,
     patterns: frozenset[str],
@@ -368,26 +494,55 @@ def _require_v1_envelope(
     default: frozenset[str],
 ) -> None:
     """Refuse a v1 policy that loosens the v1 safety envelope (it may only tighten)."""
-    loosened: list[str] = []
-    if missing := sorted(_V1_LEARNER_PAYLOAD_FLOOR - patterns):
-        loosened.append(f"learner_payload_paths drops {', '.join(missing)}")
-    if missing := sorted(_V1_CONTENT_AGENT_TYPE_FLOOR - content_agent_types):
-        loosened.append(f"content_agent_types drops {', '.join(missing)}")
-    if extra := sorted(content_families - _V1_UKRAINIAN_CONTENT_FAMILY_CEILING):
-        loosened.append(f"ukrainian_content_families adds {', '.join(extra)}")
+    loosened = _common_envelope_loosened(
+        patterns=patterns,
+        content_agent_types=content_agent_types,
+        content_families=content_families,
+        by_author=by_author,
+        default=default,
+    )
     if extra_seats := sorted(review_seats - _V1_REVIEW_SEAT_CEILING):
         loosened.append(f"ukrainian_review_seats adds {', '.join(f'{r}/{f}' for r, f in extra_seats)}")
-    for author in sorted(set(by_author) | set(_V1_RECEIPTS_BY_AUTHOR_FLOOR)):
-        required = by_author.get(author, default)
-        floor = _V1_RECEIPTS_BY_AUTHOR_FLOOR.get(author, _V1_RECEIPTS_DEFAULT_FLOOR)
-        if missing := sorted(floor - required):
-            loosened.append(f"receipts for author {author} drop {', '.join(missing)}")
-    if missing := sorted(_V1_RECEIPTS_DEFAULT_FLOOR - default):
-        loosened.append(f"review_receipts_default drops {', '.join(missing)}")
     if loosened:
         raise ProductPolicyError(
             "policy_outside_v1_envelope",
             "; ".join(loosened) + " (loosening needs schema v2 and a loader update)",
+        )
+
+
+def _format_v2_seat(seat: ReviewSeat) -> str:
+    return (
+        f"{seat.route}/{seat.family}"
+        f"(model={seat.model},transport={seat.transport},requires_sources={seat.requires_sources})"
+    )
+
+
+def _require_v2_envelope(
+    *,
+    patterns: frozenset[str],
+    content_agent_types: frozenset[str],
+    content_families: frozenset[str],
+    review_seats: frozenset[ReviewSeat],
+    by_author: Mapping[str, frozenset[str]],
+    default: frozenset[str],
+) -> None:
+    """Refuse a v2 policy that loosens the narrow v2 safety envelope (it may only tighten)."""
+    loosened = _common_envelope_loosened(
+        patterns=patterns,
+        content_agent_types=content_agent_types,
+        content_families=content_families,
+        by_author=by_author,
+        default=default,
+    )
+    if extra_seats := sorted(
+        review_seats - _V2_REVIEW_SEAT_CEILING,
+        key=lambda seat: (seat.route, seat.family, seat.model or "", seat.transport or "", seat.requires_sources),
+    ):
+        loosened.append(f"ukrainian_review_seats adds {', '.join(_format_v2_seat(seat) for seat in extra_seats)}")
+    if loosened:
+        raise ProductPolicyError(
+            "policy_outside_v2_envelope",
+            "; ".join(loosened) + " (loosening beyond v2 needs a new schema version and a loader update)",
         )
 
 
@@ -397,14 +552,18 @@ def parse_policy(document: Any, *, file_name: str | None = None) -> ProductPolic
     if top["schema"] != SCHEMA:
         raise ProductPolicyError("policy_schema_mismatch", f"schema {top['schema']!r} is not {SCHEMA!r}")
     version = top["schema_version"]
-    if type(version) is not int or version != SCHEMA_VERSION:
+    if type(version) is not int or version not in SUPPORTED_SCHEMA_VERSIONS:
         raise ProductPolicyError(
-            "policy_version_incompatible", f"schema_version {version!r} is not {SCHEMA_VERSION} (this loader reads v1 only)"
+            "policy_version_incompatible",
+            f"schema_version {version!r} is not supported (this loader reads v1 and v2 only)",
         )
-    if top["origin"] != POLICY_REL:
-        raise ProductPolicyError("policy_origin_mismatch", f"origin {top['origin']!r} is not {POLICY_REL!r}")
-    if file_name is not None and file_name != POLICY_REL.rsplit("/", 1)[-1]:
-        raise ProductPolicyError("policy_origin_mismatch", f"file name {file_name!r} does not match origin {POLICY_REL!r}")
+    expected_origin = POLICY_REL_BY_VERSION[version]
+    if top["origin"] != expected_origin:
+        raise ProductPolicyError("policy_origin_mismatch", f"origin {top['origin']!r} is not {expected_origin!r}")
+    if file_name is not None and file_name != expected_origin.rsplit("/", 1)[-1]:
+        raise ProductPolicyError(
+            "policy_origin_mismatch", f"file name {file_name!r} does not match origin {expected_origin!r}"
+        )
     digest = top[DIGEST_FIELD]
     if not isinstance(digest, str) or not _SHA256_RE.match(digest):
         raise ProductPolicyError("policy_field_invalid", f"{DIGEST_FIELD} must be 64 lowercase hex digits")
@@ -422,12 +581,40 @@ def parse_policy(document: Any, *, file_name: str | None = None) -> ProductPolic
     if not isinstance(raw_seats, list) or not raw_seats:
         raise ProductPolicyError("policy_field_invalid", "seats.ukrainian_review_seats must be a non-empty list")
     review_seats: list[ReviewSeat] = []
+    seat_fields = _REVIEW_SEAT_FIELDS if version == SCHEMA_VERSION else _V2_REVIEW_SEAT_FIELDS
     for index, raw in enumerate(raw_seats):
-        entry = _fields(raw, _REVIEW_SEAT_FIELDS, f"seats.ukrainian_review_seats[{index}]")
-        route = next(iter(_names([entry["route"]], f"seats.ukrainian_review_seats[{index}].route")))
-        family = next(iter(_names([entry["family"]], f"seats.ukrainian_review_seats[{index}].family")))
-        review_seats.append(ReviewSeat(route, family))
+        where = f"seats.ukrainian_review_seats[{index}]"
+        entry = _fields(raw, seat_fields, where)
+        route = next(iter(_names([entry["route"]], f"{where}.route")))
+        family = next(iter(_names([entry["family"]], f"{where}.family")))
+        if version == SCHEMA_VERSION:
+            review_seats.append(ReviewSeat(route, family))
+        else:
+            raw_model = entry["model"]
+            model = None if raw_model is None else next(iter(_names([raw_model], f"{where}.model")))
+            transport = _transport_name(entry["transport"], f"{where}.transport")
+            requires_sources = entry["requires_sources"]
+            if type(requires_sources) is not bool:
+                raise ProductPolicyError("policy_field_invalid", f"{where}.requires_sources must be a boolean")
+            review_seats.append(
+                ReviewSeat(
+                    route=route,
+                    family=family,
+                    model=model,
+                    transport=transport,
+                    requires_sources=requires_sources,
+                )
+            )
     _unique_skeletons([seat.route for seat in review_seats], "seats.ukrainian_review_seats routes")
+    _unique_skeletons([seat.family for seat in review_seats], "seats.ukrainian_review_seats families")
+    _unique_skeletons(
+        [seat.transport for seat in review_seats if seat.transport is not None],
+        "seats.ukrainian_review_seats transports",
+    )
+    _unique_skeletons(
+        [seat.model for seat in review_seats if seat.model is not None],
+        "seats.ukrainian_review_seats models",
+    )
     seat_families = {seat.family for seat in review_seats}
     if not seat_families <= content_families:
         raise ProductPolicyError(
@@ -457,14 +644,24 @@ def parse_policy(document: Any, *, file_name: str | None = None) -> ProductPolic
     default = _names(receipts["review_receipts_default"], "receipts.review_receipts_default")
     if not default <= seat_families:
         raise ProductPolicyError("policy_field_invalid", "receipts.review_receipts_default names a non-seat family")
-    _require_v1_envelope(
-        patterns=frozenset(patterns),
-        content_agent_types=content_agent_types,
-        content_families=content_families,
-        review_seats=frozenset((seat.route, seat.family) for seat in review_seats),
-        by_author=by_author,
-        default=default,
-    )
+    if version == SCHEMA_VERSION:
+        _require_v1_envelope(
+            patterns=frozenset(patterns),
+            content_agent_types=content_agent_types,
+            content_families=content_families,
+            review_seats=frozenset((seat.route, seat.family) for seat in review_seats),
+            by_author=by_author,
+            default=default,
+        )
+    else:
+        _require_v2_envelope(
+            patterns=frozenset(patterns),
+            content_agent_types=content_agent_types,
+            content_families=content_families,
+            review_seats=frozenset(review_seats),
+            by_author=by_author,
+            default=default,
+        )
 
     return ProductPolicy(
         origin=top["origin"],
@@ -474,6 +671,7 @@ def parse_policy(document: Any, *, file_name: str | None = None) -> ProductPolic
         learner_payload_paths=tuple(patterns),
         review_receipts_by_author_family=MappingProxyType(by_author),
         review_receipts_default=default,
+        schema_version=version,
     )
 
 
@@ -495,14 +693,26 @@ def machinery_default_policy() -> ProductPolicy:
     )
 
 
+def _path_status(path: Path) -> str:
+    """Return ``'present'``, ``'missing'``, or ``'error'`` for ``path`` using ``lstat``."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "error"
+    return "present"
+
+
 def default_policy_path() -> Path | None:
     """The selected product checkout's policy file, or ``None`` when its fleet row declares none.
 
     :func:`~lu_machinery.orchestration.fleet_repos.fleet_repo_for_checkout` identifies the
     checkout: a registered row that omits ``admission_policy`` gives ``None``; any other checkout
-    keeps :data:`POLICY_REL`, so a missing file still refuses. A declared value must be
-    :data:`POLICY_REL`, the origin every v1 policy carries. Refuse (``policy_missing``) without a
-    product checkout.
+    keeps the product policy requirement, so a missing file still refuses. A declared value must
+    be :data:`POLICY_REL` (v1) or :data:`POLICY_REL_V2` (v2). When both v1 and v2 files exist in
+    one checkout, fail closed (``policy_ambiguous``); when a fleet row pins v2, never fall back
+    to v1. Refuse (``policy_missing``) without a product checkout.
     """
     try:
         root = product_root()
@@ -517,9 +727,29 @@ def default_policy_path() -> Path | None:
         raise ProductPolicyError("policy_unreadable", str(exc)) from None
     if repo is not None and repo.admission_policy is None:
         return None
-    if repo is not None and repo.admission_policy != POLICY_REL:
-        raise ProductPolicyError("policy_origin_mismatch", f"fleet_repos[{repo.key!r}].admission_policy must be {POLICY_REL!r}")
-    return root / POLICY_REL
+    if repo is not None and repo.admission_policy not in POLICY_REL_BY_VERSION.values():
+        allowed = ", ".join(repr(p) for p in sorted(POLICY_REL_BY_VERSION.values()))
+        raise ProductPolicyError(
+            "policy_origin_mismatch", f"fleet_repos[{repo.key!r}].admission_policy must be one of {allowed}"
+        )
+    v1_path = root / POLICY_REL
+    v2_path = root / POLICY_REL_V2
+    v1_status = _path_status(v1_path)
+    v2_status = _path_status(v2_path)
+    if v1_status == "present" and v2_status == "present":
+        raise ProductPolicyError(
+            "policy_ambiguous",
+            f"both {POLICY_REL} and {POLICY_REL_V2} are present under product root; keep exactly one active policy",
+        )
+    if v2_status == "error":
+        return v2_path
+    if v1_status == "error":
+        return v1_path
+    if repo is not None and repo.admission_policy == POLICY_REL_V2:
+        return v2_path
+    if v2_status == "present":
+        return v2_path
+    return v1_path
 
 
 def load_policy(path: Path | None = None) -> ProductPolicy:
@@ -539,7 +769,13 @@ def main(argv: list[str] | None = None) -> int:
         description="Validate the product admission policy, or print the content_sha256 to record after an edit.",
         epilog="Exit codes: 0 valid (or digest printed), 2 usage error, 3 policy refused.",
     )
-    parser.add_argument("path", nargs="?", type=Path, default=None, help=f"policy file (default: {POLICY_REL} in the product checkout)")
+    parser.add_argument(
+        "path",
+        nargs="?",
+        type=Path,
+        default=None,
+        help=f"policy file (default: {POLICY_REL} or {POLICY_REL_V2} in the product checkout)",
+    )
     parser.add_argument("--digest", action="store_true", help="print the canonical content_sha256 without validating it")
     args = parser.parse_args(argv)
     try:
@@ -560,7 +796,7 @@ def main(argv: list[str] | None = None) -> int:
     except (TypeError, ValueError) as exc:
         print(f"product admission policy refused (policy_field_invalid): {exc}", file=sys.stderr)
         return 3
-    print(f"valid: {policy.origin} schema v{SCHEMA_VERSION}")
+    print(f"valid: {policy.origin} schema v{policy.schema_version}")
     return 0
 
 
@@ -571,8 +807,12 @@ if __name__ == "__main__":
 __all__ = [
     "MACHINERY_DEFAULT_ORIGIN",
     "POLICY_REL",
+    "POLICY_REL_BY_VERSION",
+    "POLICY_REL_V2",
     "SCHEMA",
     "SCHEMA_VERSION",
+    "SCHEMA_VERSION_V2",
+    "SUPPORTED_SCHEMA_VERSIONS",
     "ProductPolicy",
     "ProductPolicyError",
     "ReviewSeat",

@@ -5,14 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+
 import pytest
 import yaml
+
 from lu_machinery.review import findings_db as db
 from lu_machinery.review import second_seat as ss
-
-
-
-
 
 PARAMS = {"second_seat_divisor": 10}
 
@@ -279,3 +277,131 @@ def test_the_cli_reports_selection_without_writing(capsys: pytest.CaptureFixture
     assert listed["selected"] == [n for n in range(1, 41) if ss.selected("a1", "m", n, 10)]
     text = ss.build_parser().format_help()
     assert "Examples:" in text and "Outputs:" in text
+
+
+def _build_policy(schema_version: int):
+    from lu_machinery.orchestration import product_policy as pp
+
+    if schema_version == 1:
+        seats = [
+            {"route": "agy", "family": "google"},
+            {"route": "codex", "family": "openai"},
+        ]
+        origin = pp.POLICY_REL
+    else:
+        seats = [
+            {"route": "agy", "family": "google", "model": None, "transport": "agy", "requires_sources": True},
+            {"route": "codex", "family": "openai", "model": None, "transport": "native_codex", "requires_sources": True},
+            {
+                "route": "claude",
+                "family": "anthropic",
+                "model": "claude-opus-5-5",
+                "transport": "native_claude",
+                "requires_sources": True,
+            },
+        ]
+        origin = pp.POLICY_REL_V2
+    document = {
+        "schema": pp.SCHEMA,
+        "schema_version": schema_version,
+        "origin": origin,
+        "seats": {
+            "content_agent_types": sorted(pp._V1_CONTENT_AGENT_TYPE_FLOOR),
+            "ukrainian_content_families": sorted(pp._V1_UKRAINIAN_CONTENT_FAMILY_CEILING),
+            "ukrainian_review_seats": seats,
+        },
+        "receipts": {
+            "learner_payload_paths": sorted(pp._V1_LEARNER_PAYLOAD_FLOOR),
+            "review_receipts_by_author_family": {
+                author: sorted(families) for author, families in sorted(pp._V1_RECEIPTS_BY_AUTHOR_FLOOR.items())
+            },
+            "review_receipts_default": sorted(pp._V1_RECEIPTS_DEFAULT_FLOOR),
+        },
+    }
+    document[pp.DIGEST_FIELD] = pp.canonical_digest(document)
+    return pp.parse_policy(document, file_name=origin.rsplit("/", 1)[-1])
+
+
+def test_every_gpt_gemini_pairing_has_an_eligible_anthropic_second_seat(conn) -> None:
+    """Defect class: with only openai and google admitted, none of the four GPT/Gemini pairings has a third-family second seat."""
+    from lu_machinery.orchestration import product_policy as pp
+
+    v1 = _build_policy(1)
+    v2 = _build_policy(2)
+    expected_seat = pp.ReviewSeat(
+        route="claude",
+        family="anthropic",
+        model="claude-opus-5-5",
+        transport="native_claude",
+        requires_sources=True,
+    )
+    pairings = (
+        ("gpt-6.2-sol", "gemini-4-neon-high"),
+        ("gpt-6.2-sol", "gemini-4-hydrogen-medium"),
+        ("gemini-4-neon-high", "gpt-6.2-sol"),
+        ("gemini-4-hydrogen-medium", "gpt-6.2-sol"),
+    )
+    all_lessons = {"second_seat_divisor": 1}
+
+    for idx, (writer_model, first_model) in enumerate(pairings, start=1):
+        writer_fam = ss.concrete_family(writer_model, what="writer")
+        first_fam = ss.concrete_family(first_model, what="first reviewer")
+        manifest = f"{idx:02x}" * 32
+        store(conn, attempt("first", f"A{idx}", first_fam, manifest=manifest), [])
+
+        # Under v1, no third family is admitted and check_eligible fails closed.
+        assert ss.eligible_second_seats(writer_model, first_model, policy=v1) == ()
+        with pytest.raises(ss.SecondSeatError, match="not an admitted third-family"):
+            ss.check_eligible(
+                conn,
+                level="a1",
+                slug="m",
+                lesson_n=2,
+                manifest_sha256=manifest,
+                first_attempt=None,
+                second_family="anthropic",
+                writer=writer_fam,
+                params=all_lessons,
+                policy=v1,
+            )
+
+        # Under v2, the operator-ordered Opus seat is the eligible third-family second seat.
+        seats = ss.eligible_second_seats(writer_model, first_model, policy=v2)
+        assert seats == (expected_seat,)
+        [seat] = seats
+        assert (
+            v2.is_ukrainian_review_seat(
+                seat.route, seat.family, model=seat.model, transport=seat.transport, sources_available=True
+            )
+            is True
+        )
+        matched = ss.check_eligible(
+            conn,
+            level="a1",
+            slug="m",
+            lesson_n=2,
+            manifest_sha256=manifest,
+            first_attempt=None,
+            second_family=seat.family,
+            writer=writer_fam,
+            params=all_lessons,
+            policy=v2,
+        )
+        assert matched["attempt_id"] == f"A{idx}"
+
+    # Controls: same-family first reviews and unadmitted third families still fail closed under v2.
+    for same_writer, same_first in (("gpt-6.2-sol", "gpt-6.2-sol"), ("gemini-4-neon-high", "gemini-4-neon-high")):
+        assert ss.eligible_second_seats(same_writer, same_first, policy=v2) == ()
+    with pytest.raises(ss.SecondSeatError, match="not an admitted third-family"):
+        ss.check_eligible(
+            conn,
+            level="a1",
+            slug="m",
+            lesson_n=2,
+            manifest_sha256="01" * 32,
+            first_attempt=None,
+            second_family="xai",
+            writer="openai",
+            params=all_lessons,
+            policy=v2,
+        )
