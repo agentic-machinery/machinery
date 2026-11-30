@@ -2398,6 +2398,7 @@ def _drop_detail(
 ) -> tuple[str, list[str], dict[str, list[str]], int | None, list[int], dict[str, str]]:
     """Return the diagnosis text, the failed job names, failed tests per job, the latest run ID,
     every matching failed run (oldest first), and one setup-error line per job that had no test node.
+    ``head`` is the PR head the queue held when it dropped the PR; it binds the merge-group telemetry event.
     The PR comment and the repeated-failure records use it. Setup lines come only from the log fetch
     this diagnosis already makes, or from annotations already on the job payload."""
     timeline = gh.timeline(number)
@@ -3468,8 +3469,9 @@ def run(
         if queued is False and prior_drop_key in previous.get("undiagnosed", {}):
             try:
                 since = previous["undiagnosed"][prior_drop_key]
+                # The queue tested the head it held (a push leaves the queue), never a head pushed since the drop.
                 detail, failed_jobs, failed_tests, failed_run, run_ids, setup_errors = _drop_detail(
-                    gh, number, head, since
+                    gh, number, dropped_head, since
                 )
                 seen_runs = previous.setdefault("ejections", {}).setdefault(prior_drop_key, [])
                 new_runs = [run_id for run_id in run_ids if run_id not in seen_runs]

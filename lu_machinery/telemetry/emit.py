@@ -18,6 +18,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -248,7 +249,7 @@ def _field_ok(name: str, value: object) -> bool:
     if name == "status":
         return isinstance(value, str) and value in _terminal_statuses()
     if value is None:
-        return name in _NULLABLE_FIELDS
+        return False  # a null optional member is the event schema's decision (validate_event), never a valid value
     if name == "ticket":
         return ticket_reference(value) is not None
     if name == "never_started_reason":
@@ -414,7 +415,6 @@ _SCHEMAS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     LANDING_EVENT: (("repo", "pr", "head_sha", "merged_at", "timeline_state", "ci_state"),
                     ("queue_stays", "ci_attempts")),
 }
-_NULLABLE_FIELDS = frozenset(name for _required, optional in _SCHEMAS.values() for name in optional)
 # Settlement callers and tests read these names (Slice 2).
 _REQUIRED_FIELDS = (*_COMMON_REQUIRED, *_SCHEMAS[SETTLEMENT_EVENT][0])
 _OPTIONAL_FIELDS = _SETTLEMENT_OPTIONAL
@@ -451,10 +451,9 @@ def validate_event(event: object) -> str | None:
     if any(name not in event for name in required):
         return "missing_field"
     for name, value in event.items():
-        check = _EVENT_FIELD_CHECKS.get((event["event_type"], name))
-        ok = (value is None or check(value)) if check is not None else _field_ok(name, value)
-        if not ok or (value is None and name in required):
-            return f"bad_{name}"
+        check = _EVENT_FIELD_CHECKS.get((event["event_type"], name), partial(_field_ok, name))
+        if not (name in schema[1] if value is None else check(value)):
+            return f"bad_{name}"  # null only for this event type's optional members
     if (event.get("binding") == "unbound") != (event.get("binding_reason") is not None):
         return "bad_binding_reason"  # an unbound event says why; a bound one gives no reason
     return None

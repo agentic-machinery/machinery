@@ -12,9 +12,11 @@ Five cases in one batch state, built with the real event builders and appended t
 * ``capacity``: one dispatch refused with a recorded admission constraint, one whose refusal reason is unreadable;
   both name the task id their caller requested.
 * ``delegation``: an orchestrator turn that settled while handing two live (public) children on (#1780).
+* ``binding`` (#1780): an author whose PR comes from its verified merged delivery, and a failed merge-group run
+  bound to that PR's queued head with the ticket of the head's owner.
 
 Every CI event carries its PR-head binding (#1780): runs naming their PR are ``exact``, a head with no run is
-``unbound`` with its reason.
+``unbound`` with its reason. The ``fix`` CI owner names a ticket, so its CI event carries it.
 
 ``python tests/telemetry/heldout_fixtures.py <dir>`` writes them under ``<dir>/batch_state`` relative to now and
 prints the inputs a query needs (never the answers), for an independent agent's run.
@@ -37,9 +39,11 @@ REPOS = {
 }
 LIVE_REVISION = "d" * 40
 SHA = {name: f"{index:x}" * 40 for index, name in enumerate(
-    ("fix", "review_a", "review_b", "test", "tested", "test_other", "group"), start=1)}
+    ("fix", "review_a", "review_b", "test", "tested", "test_other", "group", "author"), start=1)}
 TRACE_FIX = {"trace_id": "a1" * 16, "span_id": "b1" * 8}
 TRACE_REVIEW = {"trace_id": "a2" * 16, "span_id": "b2" * 8}
+TRACE_AUTHOR = {"trace_id": "a3" * 16, "span_id": "b3" * 8}
+TICKET = "example-org/pub#1780"
 JUNIT_TWO_TESTS = """<?xml version="1.0" encoding="utf-8"?>
 <testsuites><testsuite name="pytest" tests="2">
 <testcase classname="tests.test_widget" name="test_widget_renders" file="tests/test_widget.py"/>
@@ -106,7 +110,7 @@ def build(root: Path, now: datetime) -> dict[str, Any]:
     _append(batch_state, emit.review_round_event(review_task, pr=101, reviewed_sha=SHA["fix"], review_round=1,
                                                  verdict="APPROVED", now=early + timedelta(minutes=20), repos=REPOS),
             early + timedelta(minutes=20))
-    owner = {"pr": 101, "head_sha": SHA["fix"], "repo": "pub", **TRACE_FIX}
+    owner = {"pr": 101, "head_sha": SHA["fix"], "repo": "pub", "ticket": TICKET, **TRACE_FIX}
     _ci(batch_state, early + timedelta(minutes=30), repo="pub", pr=101, head=SHA["fix"], run_id=5101,
         conclusion="failure", owners=(owner,))
 
@@ -152,6 +156,17 @@ def build(root: Path, now: datetime) -> dict[str, Any]:
     _settle(batch_state, early + timedelta(minutes=60), public_children=frozenset(children), task_id="heldout-turn-1",
             run_nonce="t1", status="no_deliverable", repo="pub", orphaned_child_tasks=children)
 
+    # binding: an author's PR from its merged delivery, and a failed merge-group run of that PR's queued head.
+    author = {"task_id": "heldout-author-1", "repo": "pub", "ticket": TICKET, **TRACE_AUTHOR}
+    _settle(batch_state, early + timedelta(minutes=61), **author, run_nonce="a1", status="done",
+            delivery_pr="example-org/pub#105", delivery_prs=["example-org/pub#105"])
+    group_run, group_jobs = _run(7105, 1, SHA["group"], "failure")
+    at = early + timedelta(minutes=62)
+    _append(batch_state, emit.merge_group_event(
+        repo="pub", visibility="public", run=group_run, jobs=group_jobs, jobs_attempt=1, receipt=None,
+        owners=[{**author, "pr": 105, "head_sha": SHA["author"]}], now=at, repos=REPOS, pr=105,
+        head_sha=SHA["author"]), at)
+
     return {
         "batch_state": str(batch_state),
         "fix": {"task_id": fix["task_id"]},
@@ -161,6 +176,7 @@ def build(root: Path, now: datetime) -> dict[str, Any]:
                    "expected_sha": LIVE_REVISION},
         "capacity": {"task_ids": ["heldout-capacity-1", "heldout-capacity-2"]},
         "delegation": {"task_id": "heldout-turn-1"},
+        "binding": {"task_id": "heldout-author-1", "repo": "pub", "pr": 105, "merge_group_run_id": 7105},
     }
 
 

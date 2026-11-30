@@ -423,7 +423,7 @@ def test_admission_refusal_records_requested_task_id(batch_state: Path) -> None:
 
 def test_ci_event_binds_by_head_sha_or_records_unbound_reason() -> None:
     """Defect class: a CI or merge-group event is not bound to its PR head, or an event that cannot be bound gives
-    no reason (it then reads as an unexplained unknown)."""
+    no reason (it then reads as an unexplained unknown); a missing run SHA is read as evidence of another head."""
     head, other = "a" * 40, "b" * 40
     run = {"id": 7, "run_attempt": 1, "head_sha": head, "status": "completed", "conclusion": "success"}
     owner = {"task_id": "author-1", "repo": "pub", "pr": 5, "head_sha": head, "ticket": "example-org/pub#1780",
@@ -447,6 +447,10 @@ def test_ci_event_binds_by_head_sha_or_records_unbound_reason() -> None:
     assert binding(ci([{}], None)) == (head, "unbound", "run_id_invalid")
     assert binding(ci([{**run, "head_sha": other}], True)) == (head, "unbound", "run_head_differs")
     assert binding(ci([{**run, "head_sha": "x"}], True)) == (head, "unbound", "run_head_invalid")
+    no_sha = ci([{**run, "head_sha": None}], True)  # a run with no SHA is no evidence of another head
+    assert (binding(no_sha), no_sha["ci_binding"]) == ((head, "unbound", "run_head_invalid"), "ambiguous")
+    assert emit_mod.ci_attempts([{**run, "head_sha": None, "run_started_at": "2026-11-28T11:00:00Z"}]) == (
+        "missing", None)
 
     group = {**run, "head_sha": other, "conclusion": "failure"}
     bound = emit_mod.merge_group_event(repo="pub", visibility="public", run=group, jobs=None, jobs_attempt=None,
