@@ -43,10 +43,9 @@ def host(tmp_path, monkeypatch):
     def git(args, **kwargs):
         calls.append(args)
         # The scan's own evidence reads never let a partial clone fetch a missing object.
-        lazy = args[0] != "--no-lazy-fetch"
-        args = args[lazy is False:]
+        assert args[0] == "--no-lazy-fetch", args
+        args = args[1:]
         assert args[0] in {"rev-list", "rev-parse", "cat-file"}, args
-        assert not lazy or "--count" in args, args  # Only the reused classifier's count read is its own.
         if args[0] == "cat-file":
             assert args[1] == "--batch-check=%(objectname)"
             output = "".join(
@@ -55,8 +54,6 @@ def host(tmp_path, monkeypatch):
             output = catfile_reply[0] if catfile_reply else output
         elif args[0] == "rev-parse":
             output = LOCAL
-        elif "--count" in args:
-            output = "1"
         elif args[2] in unfetched or any(line[1:] in unfetched for line in kwargs["stdin"].splitlines()):
             return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: bad object")
         elif args[2] in merged:
@@ -178,8 +175,6 @@ def test_detached_worktree_commit_is_detected(host):
     tree.mkdir()
     (tree / ".git").write_text("fixture")
     host.record(worktree_path=str(tree))
-    # The classifier's dirtiness probe is separate from commit reachability.
-    host.monkeypatch.setattr(mod.stale.worktree_claims, "worktree_is_dirty", lambda path: False)
     assert host.scan()["rows"][0]["commit"] == LOCAL
 
 
@@ -351,6 +346,30 @@ def test_a_live_task_with_unreadable_git_evidence_is_still_an_error(host):
     for reply in (f"{BASE}\n{LOCAL}\n", f"{BASE}\n{UNFETCHED}\n\n", f"{BASE}\n{LOCAL} unknown\n", ""):
         host.catfile_reply[:] = [reply]
         assert host.scan()["errors"][-1] == "one: git evidence unavailable: cat-file", reply
+
+    def failed_walk(args, **kwargs):
+        if args[:2] == ["--no-lazy-fetch", "rev-list"]:
+            return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: traversal failed")
+        return host.git(args, **kwargs)
+
+    host.catfile_reply.clear()
+    host.monkeypatch.setattr(mod.stale, "_git", failed_walk)
+    assert host.scan()["errors"][-1] == "one: git evidence unavailable: rev-list"
+
+
+def test_settled_task_with_deleted_branch_has_no_stalled_error(host):
+    """Defect class: a gone ref of a settled task reported as a stalled-work error."""
+    host.record(status="failed")
+    # The branch was deleted and its commit pruned after the local ref inventory.
+    host.facts.local_branches["codex/fix"] = LOCAL
+    host.unfetched.add(LOCAL)
+
+    report = host.scan()
+    assert report["terminal_records"] == 1
+    assert report["rows"] == []
+    assert report["errors"] == []
+    lines, _ = mod.journal_lines(report, mod._empty_journal(), NOW)
+    assert lines == []
 
 
 def test_rejection_of_current_head_without_live_task_is_detected(host):
