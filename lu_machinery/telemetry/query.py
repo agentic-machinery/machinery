@@ -222,7 +222,8 @@ def _binding(event: Mapping[str, Any]) -> str | None:
 def _exact_attempt(event: Mapping[str, Any]) -> bool:
     # A PR association and evidence for the Actions attempt are independent.
     if "ci_binding" in event:
-        return event["ci_binding"] == "exact"
+        attempt_binding = event["ci_binding"]
+        return isinstance(attempt_binding, str) and attempt_binding == "exact"
     return _binding(event) in {"exact", "by_head_sha"}
 
 
