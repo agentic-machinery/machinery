@@ -28,10 +28,12 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import errno
 import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -102,6 +104,8 @@ ENV_WRITER_FD = ENV_STORE_WRITER_FD
 ENV_WRITER_SELECTOR = ENV_STORE_WRITER_SELECTOR
 
 _WRITE_BITS = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+_SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
+_MAX_RECEIPT_BYTES = 1024 * 1024
 
 PublishMode = Literal["publish", "bootstrap", "restore"]
 
@@ -369,6 +373,12 @@ FREE_DISK_FLOOR_BYTES = 10 * 1024**3
 FREE_DISK_FLOOR_ENV = "LU_EVIDENCE_FREE_DISK_FLOOR_BYTES"
 
 
+# Restore switches the selector to an already-present generation file and writes
+# at most a small receipt and symlink, so rollback only needs a metadata margin.
+RESTORE_MARGIN_BYTES = 1024**2
+RESTORE_MARGIN_ENV = "LU_SOURCES_RESTORE_MARGIN_BYTES"
+
+
 def _limit(env_name: str, default: int) -> int:
     raw = os.environ.get(env_name)
     if raw is None or not raw.strip():
@@ -389,6 +399,11 @@ def free_disk_floor_bytes() -> int:
     return _limit(FREE_DISK_FLOOR_ENV, FREE_DISK_FLOOR_BYTES)
 
 
+def restore_margin_bytes() -> int:
+    """Current free-disk metadata margin required for restore."""
+    return _limit(RESTORE_MARGIN_ENV, RESTORE_MARGIN_BYTES)
+
+
 def required_free_bytes(generation_bytes: int) -> int:
     """A generation, plus the evidence readers' free-disk floor, plus room for a full WAL."""
     return generation_bytes + free_disk_floor_bytes() + wal_ceiling_bytes()
@@ -396,6 +411,13 @@ def required_free_bytes(generation_bytes: int) -> int:
 
 def require_free_space(directory: Path, generation_bytes: int) -> None:
     needed = required_free_bytes(generation_bytes)
+    free = shutil.disk_usage(directory).free
+    if free < needed:
+        raise GenerationError("insufficient_free_space", f"{free} bytes free, {needed} required")
+
+
+def require_restore_space(directory: Path) -> None:
+    needed = restore_margin_bytes()
     free = shutil.disk_usage(directory).free
     if free < needed:
         raise GenerationError("insufficient_free_space", f"{free} bytes free, {needed} required")
@@ -410,12 +432,43 @@ def _fsync_path(path: Path, *, directory: bool = False) -> None:
         os.close(fd)
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
+def _hash_held(path: Path) -> tuple[str, int]:
+    """Hash a held regular file without following symlinks; refuse if writable or mutated mid-read."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        raise GenerationError("candidate_missing") from None
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise GenerationError("candidate_not_regular_file") from None
+        raise
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise GenerationError("candidate_not_regular_file")
+        if before.st_mode & _WRITE_BITS:
+            raise GenerationError("candidate_not_held")
+        digest = hashlib.sha256()
+        total = 0
+        while chunk := os.read(fd, 1 << 20):
             digest.update(chunk)
-    return digest.hexdigest()
+            total += len(chunk)
+        after = os.fstat(fd)
+        if (
+            total != before.st_size
+            or after.st_dev != before.st_dev
+            or after.st_ino != before.st_ino
+            or after.st_size != before.st_size
+            or after.st_mtime_ns != before.st_mtime_ns
+        ):
+            raise GenerationError("candidate_changed_during_hash")
+        return digest.hexdigest(), before.st_size
+    finally:
+        os.close(fd)
+
+
+def _sha256(path: Path) -> str:
+    return _hash_held(path)[0]
 
 
 def receipt_path(generation: Path) -> Path:
@@ -423,29 +476,54 @@ def receipt_path(generation: Path) -> Path:
 
 
 def read_receipt(generation: Path) -> dict[str, Any] | None:
+    target = receipt_path(generation)
     try:
-        return json_depth.loads(receipt_path(generation).read_text(encoding="utf-8"), max_depth=512)
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:
         return None
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise GenerationError("receipt_not_regular_file") from None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise GenerationError("receipt_not_regular_file")
+        if info.st_size > _MAX_RECEIPT_BYTES:
+            raise GenerationError("receipt_malformed")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            raw = stream.read(_MAX_RECEIPT_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > _MAX_RECEIPT_BYTES:
+        raise GenerationError("receipt_malformed")
+    try:
+        text = raw.decode("utf-8")
+        loaded = json_depth.loads(text, max_depth=512)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise GenerationError("receipt_malformed") from None
+    if not isinstance(loaded, dict):
+        raise GenerationError("receipt_malformed")
+    return loaded
 
 
 def _write_receipt(generation: Path, payload: dict[str, Any]) -> None:
     target = receipt_path(generation)
     temporary = target.with_name(f".{target.name}.{secrets.token_hex(4)}.tmp")
-    with temporary.open("x", encoding="utf-8") as stream:
-        json.dump(payload, stream, indent=2, sort_keys=True)
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, target)
+    try:
+        with temporary.open("x", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            temporary.unlink()
+        raise
     _fsync_path(target.parent, directory=True)
-
-
-def _complete_receipt(generation: Path) -> None:
-    """The selector switch is the commit point: a selected ``staged`` receipt is published."""
-    receipt = read_receipt(generation)
-    if receipt is not None and receipt.get("state") != "published":
-        _write_receipt(generation, {**receipt, "state": "published"})
 
 
 def _ensure_generations_dir(selector: Path) -> Path:
@@ -461,12 +539,304 @@ def _ensure_generations_dir(selector: Path) -> Path:
 
 
 def _header_journal_mode(path: Path) -> str | None:
-    """Bytes 18-19 of the SQLite header: 2,2 is WAL."""
-    with path.open("rb") as stream:
-        header = stream.read(20)
+    """Bytes 18-19 of the SQLite header: 2,2 is WAL; 1,1 is rollback/DELETE."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        raise GenerationError("candidate_missing") from None
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise GenerationError("candidate_not_regular_file") from None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise GenerationError("candidate_not_regular_file")
+        header = os.read(fd, 20)
+    finally:
+        os.close(fd)
     if len(header) < 20 or header[:16] != b"SQLite format 3\x00":
         return None
-    return "wal" if header[18] == 2 and header[19] == 2 else "other"
+    if header[18] == 2 and header[19] == 2:
+        return "wal"
+    if header[18] == 1 and header[19] == 1:
+        return "delete"
+    return "unknown"
+
+
+def _inspect_companions(path: Path, *, sidecar_error: str) -> dict[str, os.stat_result]:
+    companions: dict[str, os.stat_result] = {}
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            info = sidecar.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise GenerationError(sidecar_error, suffix)
+        companions[suffix] = info
+    return companions
+
+
+def _is_live_restore_target(selector: Path, layout: Layout) -> bool:
+    """True when ``selector`` is the configured live store (or an existing selector with no root configured)."""
+    try:
+        live = live_store_path()
+    except (OSError, RuntimeError, ValueError):
+        return layout == "selector"
+    return _key(selector.parent) == _key(live.parent) and selector.name == live.name
+
+
+def _validate_restore_read_state(candidate: Path, *, live: bool) -> Literal["wal", "delete"]:
+    """Validate SQLite header and companion files before restoring a generation.
+
+    Rejects non-SQLite headers, non-regular sidecars, any rollback ``-journal``,
+    and any non-empty ``-wal`` (unauthenticated frames visible to ``mode=ro``).
+    DELETE generations must carry no sidecars; live WAL restores require held
+    ``-shm`` and held empty ``-wal`` so read-only mounts (AGY) can open them.
+    """
+    journal = _header_journal_mode(candidate)
+    if journal not in ("wal", "delete"):
+        raise GenerationError("candidate_not_sqlite")
+    companions = _inspect_companions(candidate, sidecar_error="restore_sidecar_not_regular_file")
+    if "-journal" in companions:
+        raise GenerationError("restore_journal_present")
+    wal = companions.get("-wal")
+    if wal is not None and wal.st_size > 0:
+        raise GenerationError("restore_wal_not_empty", f"{wal.st_size} bytes")
+    if journal == "delete":
+        if "-wal" in companions or "-shm" in companions:
+            raise GenerationError("restore_sidecars_unexpected", "DELETE generation must not carry -wal or -shm")
+        return "delete"
+    if live:
+        shm = companions.get("-shm")
+        if shm is None or wal is None or (shm.st_mode & _WRITE_BITS) or (wal.st_mode & _WRITE_BITS):
+            raise GenerationError(
+                "restore_wal_without_sidecars",
+                "live WAL restore requires held -shm and empty -wal; use rebaseline --source to convert to DELETE",
+            )
+    return "wal"
+
+
+def _validate_publish_sidecars(candidate: Path, *, mode: Literal["publish", "bootstrap"]) -> None:
+    companions = _inspect_companions(candidate, sidecar_error="candidate_sidecar_not_regular_file")
+    if "-journal" in companions:
+        raise GenerationError("candidate_has_journal")
+    wal = companions.get("-wal")
+    if wal is not None and wal.st_size > 0:
+        raise GenerationError("legacy_wal_not_empty" if mode == "bootstrap" else "candidate_has_wal")
+
+
+def _normalize_expected_sha256(expect_sha256: str | None, *, mode: PublishMode) -> str | None:
+    if expect_sha256 is None:
+        return None
+    if mode != "restore":
+        raise GenerationError("expect_sha256_only_for_restore")
+    if not isinstance(expect_sha256, str) or _SHA256_RE.fullmatch(expect_sha256) is None:
+        raise GenerationError("invalid_expected_sha256")
+    return expect_sha256.lower()
+
+
+def _receipt_matches(
+    receipt: dict[str, Any],
+    generation_name_: str,
+    digest: str,
+    size_bytes: int,
+    *,
+    state: str,
+) -> bool:
+    return (
+        receipt.get("schema") == RECEIPT_SCHEMA
+        and receipt.get("generation") == generation_name_
+        and receipt.get("state") == state
+        and isinstance(receipt.get("sha256"), str)
+        and receipt["sha256"] == digest
+        and type(receipt.get("size_bytes")) is int
+        and receipt["size_bytes"] == size_bytes
+    )
+
+
+def _verify_selected_legacy_receipt(previous: Path) -> None:
+    """Verify and promote a legacy ``staged`` selected receipt; refuse mismatch on ordinary publish."""
+    try:
+        receipt = read_receipt(previous)
+    except GenerationError:
+        raise GenerationError("selected_receipt_mismatch") from None
+    if receipt is None or receipt.get("state") == "published":
+        return
+    if receipt.get("state") != "staged":
+        raise GenerationError("selected_receipt_mismatch", f"unexpected state={receipt.get('state')!r}")
+    try:
+        _validate_restore_read_state(previous, live=False)
+        prev_digest, prev_size = _hash_held(previous)
+    except GenerationError:
+        raise GenerationError("selected_receipt_mismatch") from None
+    if not _receipt_matches(receipt, previous.name, prev_digest, prev_size, state="staged"):
+        raise GenerationError("selected_receipt_mismatch")
+    _write_receipt(
+        previous,
+        {
+            **receipt,
+            "schema": RECEIPT_SCHEMA,
+            "generation": previous.name,
+            "sha256": prev_digest,
+            "size_bytes": prev_size,
+            "state": "published",
+        },
+    )
+
+
+def _ensure_restore_receipt(
+    generation: Path,
+    *,
+    digest: str,
+    size_bytes: int,
+    previous: Path | None,
+    stamp: datetime,
+    expected_sha256: str | None,
+) -> None:
+    """Keep a verified published receipt byte-identical; re-attest only when expected_sha256 matches."""
+    malformed = False
+    try:
+        receipt = read_receipt(generation)
+    except GenerationError as error:
+        if error.reason == "receipt_not_regular_file":
+            raise
+        malformed = True
+        receipt = None
+
+    if not malformed and receipt is not None:
+        if _receipt_matches(receipt, generation.name, digest, size_bytes, state="published"):
+            if expected_sha256 is not None and expected_sha256 != digest:
+                raise GenerationError("restore_expected_digest_mismatch")
+            return
+        if _receipt_matches(receipt, generation.name, digest, size_bytes, state="staged"):
+            if expected_sha256 is not None and expected_sha256 != digest:
+                raise GenerationError("restore_expected_digest_mismatch")
+            _write_receipt(
+                generation,
+                {
+                    **receipt,
+                    "schema": RECEIPT_SCHEMA,
+                    "generation": generation.name,
+                    "sha256": digest,
+                    "size_bytes": size_bytes,
+                    "state": "published",
+                },
+            )
+            return
+        if expected_sha256 is None:
+            raise GenerationError("restore_receipt_mismatch")
+        if expected_sha256 != digest:
+            raise GenerationError("restore_expected_digest_mismatch")
+        prior_sha = receipt.get("sha256") if isinstance(receipt.get("sha256"), str) else None
+        prior_prev = receipt.get("previous") if isinstance(receipt.get("previous"), str) else None
+        prev_name = prior_prev if previous == generation else (None if previous is None else previous.name)
+        _write_receipt(
+            generation,
+            {
+                "schema": RECEIPT_SCHEMA,
+                "generation": generation.name,
+                "previous": prev_name,
+                "sha256": digest,
+                "size_bytes": size_bytes,
+                "published_at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "mode": "restore",
+                "state": "published",
+                "reattested_from_sha256": prior_sha,
+            },
+        )
+        return
+
+    if malformed:
+        if expected_sha256 is None:
+            raise GenerationError("restore_receipt_mismatch", "receipt is malformed")
+        if expected_sha256 != digest:
+            raise GenerationError("restore_expected_digest_mismatch")
+        prev_name = None if previous is None or previous == generation else previous.name
+        _write_receipt(
+            generation,
+            {
+                "schema": RECEIPT_SCHEMA,
+                "generation": generation.name,
+                "previous": prev_name,
+                "sha256": digest,
+                "size_bytes": size_bytes,
+                "published_at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "mode": "restore",
+                "state": "published",
+                "reattested_from_sha256": None,
+            },
+        )
+        return
+
+    # Absent receipt (for example a fresh restic scratch restore).
+    if expected_sha256 is not None and expected_sha256 != digest:
+        raise GenerationError("restore_expected_digest_mismatch")
+    prev_name = None if previous is None or previous == generation else previous.name
+    _write_receipt(
+        generation,
+        {
+            "schema": RECEIPT_SCHEMA,
+            "generation": generation.name,
+            "previous": prev_name,
+            "sha256": digest,
+            "size_bytes": size_bytes,
+            "published_at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "mode": "restore",
+            "state": "published",
+        },
+    )
+
+
+def _ensure_published_receipt(
+    generation: Path,
+    *,
+    digest: str,
+    size_bytes: int,
+    previous: Path | None,
+    mode: Literal["publish", "bootstrap"],
+    stamp: datetime,
+) -> None:
+    """Write a final ``published`` receipt before the selector moves; never trust a stale digest."""
+    try:
+        existing = read_receipt(generation)
+    except GenerationError as error:
+        if error.reason == "receipt_not_regular_file":
+            raise
+        raise GenerationError("generation_receipt_mismatch", "existing receipt is malformed") from None
+
+    if existing is not None:
+        if _receipt_matches(existing, generation.name, digest, size_bytes, state="published"):
+            return
+        if _receipt_matches(existing, generation.name, digest, size_bytes, state="staged"):
+            _write_receipt(
+                generation,
+                {
+                    **existing,
+                    "schema": RECEIPT_SCHEMA,
+                    "generation": generation.name,
+                    "sha256": digest,
+                    "size_bytes": size_bytes,
+                    "state": "published",
+                },
+            )
+            return
+        raise GenerationError("generation_receipt_mismatch")
+
+    _write_receipt(
+        generation,
+        {
+            "schema": RECEIPT_SCHEMA,
+            "generation": generation.name,
+            "previous": None if previous is None or mode == "bootstrap" else previous.name,
+            "sha256": digest,
+            "size_bytes": size_bytes,
+            "published_at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "mode": mode,
+            "state": "published",
+        },
+    )
 
 
 def _declare_wal(candidate: Path) -> None:
@@ -507,21 +877,28 @@ def publish_generation(
     *,
     mode: PublishMode = "publish",
     now: datetime | None = None,
+    expect_sha256: str | None = None,
 ) -> Publication:
     """Make ``candidate`` the selected generation, or refuse with ``GenerationError``.
 
     ``publish``: ``candidate`` is a complete, closed SQLite file on the store's
     filesystem, built from the current generation while ``held`` was held. It is
-    linked into the generation directory under a new name and the staging name
-    is removed. ``bootstrap``: the selector is still the legacy regular file,
-    which becomes the first generation (maintenance window only). ``restore``:
-    ``candidate`` is an existing generation file, restored under its own name.
+    held read-only before hashing, linked into the generation directory under a
+    new name, and the staging name is removed after the selector moves.
+    ``bootstrap``: the selector is still the legacy regular file, which becomes
+    the first generation (maintenance window only). ``restore``: ``candidate`` is
+    an existing generation file, restored under its own name after verifying its
+    SQLite read state and receipt (preserving a verified ``published`` receipt
+    byte-identical, and re-attesting a mismatch only when ``expect_sha256``
+    matches the held file's digest).
 
     Order: refuse on a changed or writable current generation and on low disk;
-    fsync the generation and its directory; write a ``staged`` receipt; replace
-    the selector with a temporary link through ``os.replace`` and fsync the data
-    directory (the commit point); mark the receipt ``published``.
+    hold read-only before hashing; fsync the generation and its directory; write
+    or verify the final ``published`` receipt before replacing the selector;
+    replace the selector with a temporary link through ``os.replace`` and fsync
+    the data directory (the commit point).
     """
+    expected_sha256 = _normalize_expected_sha256(expect_sha256, mode=mode)
     selector = held.selector
     with _held_lock:
         owns = _held.get(_key(held.data_dir)) is held
@@ -541,81 +918,99 @@ def publish_generation(
             raise GenerationError("current_generation_changed")
         if not is_held(previous):
             raise GenerationError("current_generation_writable")
-        if state.layout == "selector":
-            _complete_receipt(previous)
+        if mode == "publish" and state.layout == "selector":
+            _verify_selected_legacy_receipt(previous)
 
     candidate = Path(os.path.abspath(candidate))
-    info = candidate.lstat()
+    try:
+        info = candidate.lstat()
+    except FileNotFoundError:
+        raise GenerationError("candidate_missing") from None
     if not stat.S_ISREG(info.st_mode):
         raise GenerationError("candidate_not_regular_file")
     if info.st_dev != held.data_dir.stat().st_dev:
         raise GenerationError("candidate_on_other_filesystem")
     directory = _ensure_generations_dir(selector)
-    if mode == "bootstrap":
-        if candidate != selector:
-            raise GenerationError("bootstrap_candidate_not_selector")
-        if _wal_identity(candidate) is not None:
-            raise GenerationError("legacy_wal_not_empty")
-    elif mode == "restore":
+    stamp = (now or datetime.now(UTC)).astimezone(UTC)
+
+    if mode == "restore":
         if candidate.parent != directory or not is_generation_name(candidate.name):
             raise GenerationError("restore_candidate_not_generation")
-    else:
-        if candidate.parent == directory or candidate == selector:
-            raise GenerationError("candidate_is_store_file")
-        if _wal_identity(candidate) is not None:
-            raise GenerationError("candidate_has_wal")
-        journal = _header_journal_mode(candidate)
-        if journal is None:
-            raise GenerationError("candidate_not_sqlite")
-        if journal != "wal":
-            # A retry finds the candidate already in WAL and held read-only.
-            _declare_wal(candidate)
-    if _header_journal_mode(candidate) != "wal":
-        raise GenerationError("candidate_not_wal")
-    require_free_space(held.data_dir, candidate.stat().st_size)
-
-    stamp = (now or datetime.now(UTC)).astimezone(UTC)
-    digest = _sha256(candidate)
-    if mode == "restore":
+        require_restore_space(held.data_dir)
+        live = _is_live_restore_target(selector, state.layout)
+        journal = _validate_restore_read_state(candidate, live=live)
         generation = candidate
-        hold_database(generation, strict=False)
+        hold_database(generation)
+        digest, size_bytes = _hash_held(generation)
+        if _validate_restore_read_state(generation, live=live) != journal:
+            raise GenerationError("candidate_changed_during_hash")
+        _fsync_path(generation)
+        _fsync_path(directory, directory=True)
+        _ensure_restore_receipt(
+            generation,
+            digest=digest,
+            size_bytes=size_bytes,
+            previous=previous,
+            stamp=stamp,
+            expected_sha256=expected_sha256,
+        )
+        _switch_selector(selector, generation.name)
     else:
+        if mode == "bootstrap":
+            if candidate != selector:
+                raise GenerationError("bootstrap_candidate_not_selector")
+            _validate_publish_sidecars(candidate, mode="bootstrap")
+            if _header_journal_mode(candidate) != "wal":
+                raise GenerationError("candidate_not_wal")
+        else:
+            if candidate.parent == directory or candidate == selector:
+                raise GenerationError("candidate_is_store_file")
+            _validate_publish_sidecars(candidate, mode="publish")
+            journal_mode = _header_journal_mode(candidate)
+            if journal_mode not in ("wal", "delete"):
+                raise GenerationError("candidate_not_sqlite")
+            if journal_mode != "wal":
+                # A retry finds the candidate already in WAL and held read-only.
+                _declare_wal(candidate)
+            _validate_publish_sidecars(candidate, mode="publish")
+            if _header_journal_mode(candidate) != "wal":
+                raise GenerationError("candidate_not_wal")
+        require_free_space(held.data_dir, candidate.lstat().st_size)
+        hold_database(candidate)
+        digest, size_bytes = _hash_held(candidate)
+        _validate_publish_sidecars(candidate, mode=mode)
+        if _header_journal_mode(candidate) != "wal":
+            raise GenerationError("candidate_not_wal")
+        require_free_space(held.data_dir, size_bytes)
         generation = directory / generation_name(digest, stamp)
-        if mode == "publish":
-            hold_database(candidate)
         try:
             os.link(candidate, generation)
         except FileExistsError:
             # A retry after a failure past this point finds its own staged link.
             if not os.path.samefile(candidate, generation):
                 raise GenerationError("generation_name_taken") from None
-    _fsync_path(generation)
-    _fsync_path(directory, directory=True)
-    receipt = read_receipt(generation) or {}
-    _write_receipt(
-        generation,
-        {
-            **receipt,
-            "schema": RECEIPT_SCHEMA,
-            "generation": generation.name,
-            "previous": None if previous is None or mode == "bootstrap" else previous.name,
-            "sha256": receipt.get("sha256", digest),
-            "size_bytes": generation.stat().st_size,
-            "published_at": receipt.get("published_at", stamp.strftime("%Y-%m-%dT%H:%M:%SZ")),
-            "mode": mode,
-            "state": "staged",
-        },
-    )
-    _switch_selector(selector, generation.name)
-    if mode == "publish":
-        candidate.unlink()
-    elif mode == "bootstrap":
-        # New openers resolve the link and use the generation's sidecar names;
-        # the legacy names are empty (checked above) and no longer reachable.
-        for suffix in ("-wal", "-shm"):
-            with contextlib.suppress(FileNotFoundError):
-                Path(f"{selector}{suffix}").unlink()
-    _complete_receipt(generation)
+        _fsync_path(generation)
+        _fsync_path(directory, directory=True)
+        _ensure_published_receipt(
+            generation,
+            digest=digest,
+            size_bytes=size_bytes,
+            previous=previous,
+            mode=mode,
+            stamp=stamp,
+        )
+        _switch_selector(selector, generation.name)
+        if mode == "publish":
+            candidate.unlink()
+            _fsync_path(candidate.parent, directory=True)
+        else:
+            # New openers resolve the link and use the generation's sidecar names;
+            # the legacy names are empty (checked above) and no longer reachable.
+            for suffix in ("-wal", "-shm"):
+                with contextlib.suppress(FileNotFoundError):
+                    Path(f"{selector}{suffix}").unlink()
+            _fsync_path(selector.parent, directory=True)
+
     held.generation = generation
     held.fingerprint = fingerprint(generation)
     held.layout = "selector"
@@ -658,7 +1053,10 @@ def generation_status(selector: Path) -> dict[str, Any]:
     if directory.is_dir() and not directory.is_symlink():
         for path in sorted(directory.iterdir()):
             if is_generation_name(path.name):
-                receipt = read_receipt(path) or {}
+                try:
+                    receipt = read_receipt(path) or {}
+                except GenerationError as error:
+                    receipt = {"state": error.reason}
                 retained.append(
                     {
                         "name": path.name,
