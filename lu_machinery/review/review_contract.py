@@ -480,56 +480,54 @@ def decision_lock(raw: str) -> dict[str, Any]:
 
 def _locked_attestation(raw: str) -> bool:
     """Read the first reply's typed completion claim for format correction."""
-    from lu_machinery.review.verdict_parser import ACCEPTED_VERDICT_TOKENS, declares_incomplete_review
-
     try:
         payload = parse_reviewer_json(raw)
-    except ContractError as exc:
-        error = exc.__cause__
-        if (
-            not isinstance(error, json.JSONDecodeError)
-            or error.msg != "Extra data"
-            or error.doc != raw
-            or not raw.startswith("{")
-        ):
-            return False
-        # Some replies append narration directly after the review on the same line.
-        # The original review object must qualify for a receipt on its own.
-        prefix = raw[:error.pos].rstrip(" \t")
-        suffix = raw[error.pos:].rstrip(" \t\r\n")
-        if (
-            not prefix.endswith("}")
-            or not suffix[:1].isalpha()
-            or not suffix.isprintable()
-            or re.match(r"(?:true|false|null)\b", suffix)
-            or any(marker in suffix for marker in ("{", "}", "[", "]", "<", ">", "```", "~~~"))
-            or re.search(r"security[ _-]+verdict|verdict[*_` \t]*:", suffix, re.IGNORECASE)
-            or re.search(
-                r"(?<![^\W_])(?:"
-                + "|".join((*ACCEPTED_VERDICT_TOKENS, "incomplete", "partial(?:ly)?", "provisional", "unfinished"))
-                + r")(?![^\W_])",
-                suffix,
-                re.IGNORECASE,
-            )
-            or declares_incomplete_review(suffix)
-        ):
-            return False
-        try:
-            payload = canonical_receipt_payload(prefix)
-        except ContractError:
-            return False
+    except ContractError:
+        return False
     return payload.get("schema_version") == SCHEMA_VERSION and attests_completion(payload)
 
 
-def same_decision(lock: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
-    """Whether a corrected reply kept the locked verdict and findings."""
+def correction_refusal(lock: Mapping[str, Any], payload: Mapping[str, Any]) -> str | None:
+    """Check that a corrected receipt preserves the verdict, findings and completion claim."""
     from lu_machinery.fleet_comms.review_publication import _STATED_VERDICT_TOKENS
 
     if lock.get("ambiguous"):
-        return False
+        return "review_ambiguous_verdict"
     stated = False
     prior = lock.get("payload")
     later_verdict = _effective_verdict(payload)
+    if isinstance(prior, Mapping):
+        prior_overall = prior.get("overall")
+        later = payload.get("overall")
+        later_correctness = later.get("correctness") if isinstance(later, Mapping) else None
+        if isinstance(prior_overall, Mapping) and "correctness" in prior_overall:
+            stated = True
+            if prior_overall.get("correctness") != later_correctness:
+                return "review_ambiguous_verdict"
+        if "findings" in prior and prior.get("findings") != payload.get("findings"):
+            return "review_ambiguous_verdict"
+    verdicts = list(lock.get("verdicts") or [])
+    if len(verdicts) == 1:
+        stated = True
+        expected = _STATED_VERDICT_TOKENS.get(str(verdicts[0]).upper())
+        if expected is None or later_verdict != expected:
+            return "review_ambiguous_verdict"
+    if isinstance(prior, Mapping):
+        prior_verdict = _effective_verdict(prior)
+        if prior_verdict is not None and later_verdict != prior_verdict:
+            return "review_ambiguous_verdict"
+        # A missing required field can hide a rejection the explanation already states.
+        # Filling the field cannot turn that rejection into an approval.
+        if prior_verdict is None and (rejections := _explanation_rejections(prior)):
+            allowed = set()
+            if rejections & {"CHANGES_REQUESTED", "REQUEST_CHANGES"}:
+                allowed.add("CHANGES_REQUESTED")
+            if "BLOCKED" in rejections:
+                allowed.add("BLOCKED")
+            if later_verdict not in allowed:
+                return "review_ambiguous_verdict"
+    if not stated:
+        return "review_ambiguous_verdict"
     prior_attested = lock.get("attested") is True
     # Only a strictly parsed first reply can attest completion for an approval.
     # A rejection can copy the boolean already present in its locked findings object.
@@ -540,38 +538,8 @@ def same_decision(lock: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
     ):
         prior_attested = prior_attested or attests_completion(prior)
     if attests_completion(payload) != prior_attested:
-        return False
-    if isinstance(prior, Mapping):
-        prior_overall = prior.get("overall")
-        later = payload.get("overall")
-        later_correctness = later.get("correctness") if isinstance(later, Mapping) else None
-        if isinstance(prior_overall, Mapping) and "correctness" in prior_overall:
-            stated = True
-            if prior_overall.get("correctness") != later_correctness:
-                return False
-        if "findings" in prior and prior.get("findings") != payload.get("findings"):
-            return False
-    verdicts = list(lock.get("verdicts") or [])
-    if len(verdicts) == 1:
-        stated = True
-        expected = _STATED_VERDICT_TOKENS.get(str(verdicts[0]).upper())
-        if expected is None or later_verdict != expected:
-            return False
-    if isinstance(prior, Mapping):
-        prior_verdict = _effective_verdict(prior)
-        if prior_verdict is not None and later_verdict != prior_verdict:
-            return False
-        # A missing required field can hide a rejection the explanation already states.
-        # Filling the field cannot turn that rejection into an approval.
-        if prior_verdict is None and (rejections := _explanation_rejections(prior)):
-            allowed = set()
-            if rejections & {"CHANGES_REQUESTED", "REQUEST_CHANGES"}:
-                allowed.add("CHANGES_REQUESTED")
-            if "BLOCKED" in rejections:
-                allowed.add("BLOCKED")
-            if later_verdict not in allowed:
-                return False
-    return stated
+        return "review_completion_not_attested"
+    return None
 
 
 def validate_reviewer_payload(

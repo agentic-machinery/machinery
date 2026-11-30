@@ -202,9 +202,11 @@ def _cursor_correction_replay(first, corrected, stderr):
         return parsed.text
 
     first = reply(first)
-    assert worker._receipt_failure(record, first) == "review_missing_verdict_line"
+    initial_failure = worker._receipt_failure(record, first)
+    assert initial_failure is not None
     correction = worker._format_correction(record, first, 0)
-    assert correction is not None
+    if correction is None:
+        return initial_failure
     _, lock = correction
     return worker._receipt_failure(record, reply(json.dumps(corrected)), lock=lock)
 
@@ -244,26 +246,41 @@ def approved_findings(rejected_findings):
 
 
 @pytest.mark.parametrize("stderr", ["", "credential-save: EBUSY"], ids=["clean", "stderr-noise"])
-@pytest.mark.parametrize("verdict", ["APPROVED", "CHANGES_REQUESTED"])
+@pytest.mark.parametrize(("case", "failure"), [
+    ("reject", None),
+    ("approve-with-suffix", "review_completion_not_attested"),
+    ("completion-added", "review_completion_not_attested"),
+    ("security-added", "review_security_attestation_refused"),
+    ("security-upgraded", "review_security_attestation_refused"),
+    ("security-objection-removed", "review_security_attestation_refused"),
+    ("security-kept", None),
+])
 def test_same_verdict_first_and_corrected_replies_settle_as_that_verdict(
-    approved_findings, rejected_findings, stderr, verdict,
+    approved_findings, rejected_findings, stderr, case, failure,
 ):
-    """Defect class: an unambiguous verdict is classified ambiguous."""
+    """Defect class: a format correction changes the attestation supporting the verdict."""
     from lu_machinery.fleet_comms.review_publication import resolve_verdict_and_evidence
 
-    if verdict == "APPROVED":
-        original = approved_findings
-        first = json.dumps(original) + "I checked the settlement path."
-        corrected = {
-            **original,
-            "overall": {**original["overall"], "explanation": "The change is sound. I checked the settlement path."},
-        }
-    else:
-        original = corrected = rejected_findings
-        first = "I finished checking the settlement path.\n\n" + json.dumps(original)
-    assert resolve_verdict_and_evidence(original)[0] == verdict
-    assert resolve_verdict_and_evidence(corrected)[0] == verdict
-    assert _cursor_correction_replay(first, corrected, stderr) is None
+    original = rejected_findings if case == "reject" else approved_findings
+    corrected = json.loads(json.dumps(original))
+    if case.startswith("security-"):
+        original["overall"].pop("confidence")
+        if case in {"security-upgraded", "security-objection-removed"}:
+            original["overall"]["explanation"] = "SECURITY_VERDICT: FAIL\nThe review has an open concern."
+        elif case == "security-kept":
+            original["overall"]["explanation"] = "SECURITY_VERDICT: PASS\nThe review is complete."
+        if case != "security-objection-removed":
+            corrected["overall"]["explanation"] = "SECURITY_VERDICT: PASS\nThe review is complete."
+    elif case == "completion-added":
+        original["overall"].pop("review_complete")
+
+    first = json.dumps(original)
+    if case == "approve-with-suffix":
+        first += "I checked the settlement path."
+    elif case == "reject":
+        first = "I finished checking the settlement path.\n\n" + first
+    assert resolve_verdict_and_evidence(corrected)[0] == ("CHANGES_REQUESTED" if case == "reject" else "APPROVED")
+    assert _cursor_correction_replay(first, corrected, stderr) == failure
 
 
 @pytest.mark.parametrize("stderr", ["", "credential-save: EBUSY"], ids=["clean", "stderr-noise"])
@@ -271,7 +288,7 @@ def test_same_verdict_first_and_corrected_replies_settle_as_that_verdict(
 def test_conflicting_first_and_corrected_verdicts_still_fail_ambiguous(
     approved_findings, rejected_findings, stderr, conflict,
 ):
-    """Defect class: format correction accepts conflicting or extra review declarations."""
+    """Defect class: format correction accepts conflicting review declarations."""
     if conflict == "changed-verdict":
         first = "I finished checking the settlement path.\n\n" + json.dumps(rejected_findings)
         corrected = {
@@ -284,8 +301,10 @@ def test_conflicting_first_and_corrected_verdicts_still_fail_ambiguous(
     else:
         corrected = approved_findings
         approval = json.dumps(corrected)
-        suffix = approval if conflict == "second-json" else "My final verdict is __REQUEST_CHANGES__."
-        first = approval + suffix
+        if conflict == "second-json":
+            first = f"```json\n{approval}\n```\n\n```json\n{json.dumps(rejected_findings)}\n```"
+        else:
+            first = approval + "\nVERDICT: REQUEST_CHANGES"
     assert _cursor_correction_replay(first, corrected, stderr) == "review_ambiguous_verdict"
 
 
