@@ -44,6 +44,9 @@ Practices used:
   seat reviews security items. Record a reasoned accept, change, or reject decision. Slot only
   accepted items into a milestone and implement them.
 - Probe a claimed limit, outage or impossibility before routing around it.
+- Hold your own design rulings to the evidence bar set for workers: a ruling that overrides a
+  worker's proposal cites the probe, source or file:line that shows it works, and an
+  acceptance criterion in a brief names the evidence that makes it necessary.
 - Use the [CI recovery recipe](recipes.md#ci-recovery) before the single rerun, which is
   only for an infrastructure failure: a failing test node is fixed or deleted, never rerun.
 - For review scope and repeated findings, apply the canonical
