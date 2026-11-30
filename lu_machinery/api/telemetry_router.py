@@ -741,6 +741,7 @@ def _tasks_summary(
     for tid, own in own_indices.items():
         spans: set[tuple[str, str]] = set()
         heads: set[tuple[str | None, int, str]] = set()
+        owned_prs: set[tuple[str, int]] = set()
         acc = _BucketSummary(
             first_idx=own[0],
             last_idx=own[0],
@@ -766,7 +767,9 @@ def _tasks_summary(
                 and isinstance(event.get("span_id"), str)
             ):
                 spans.add((event["trace_id"], event["span_id"]))
-            for owned_repo, owned_pr in telemetry_query._pr_keys(event):
+            event_prs = telemetry_query._pr_keys(event)
+            owned_prs.update(event_prs)
+            for owned_repo, owned_pr in event_prs:
                 for field_name in ("pinned_head", "reviewed_sha"):
                     if event.get(field_name):
                         heads.add((owned_repo, owned_pr, event[field_name]))
@@ -835,6 +838,13 @@ def _tasks_summary(
             continue
 
         stages = {stg: outcomes_arr[acc.stage_last[stg]] for stg in telemetry_query._PIPELINE if stg in acc.stage_last}
+        unknown_reasons = {}
+        group_idx = acc.stage_last.get("merge_group")
+        if group_idx is not None and telemetry_query._unattributed_merge_group_failure(
+            all_events[group_idx], outcomes_arr[group_idx], owned_prs
+        ):
+            stages["merge_group"] = "unknown"
+            unknown_reasons["merge_group"] = telemetry_query._MERGE_GROUP_UNATTRIBUTED
         failed = next((stg for stg in telemetry_query._PIPELINE if stages.get(stg) == "failed"), None)
         unknown = [stg for stg in telemetry_query._PIPELINE if stages.get(stg) == "unknown"]
 
@@ -873,6 +883,7 @@ def _tasks_summary(
                 "stages": stages,
                 "failed_stage": failed,
                 "unknown_stages": unknown,
+                "unknown_reasons": unknown_reasons,
                 "review_rounds": review_rounds,
                 "event_count": event_count,
                 "trace_id": trace_id,

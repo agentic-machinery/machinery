@@ -331,9 +331,10 @@ def test_telemetry_tasks_endpoint_caller_scoping_and_private_isolation(
     assert burst_rows["author-no-trace"]["trace_id"] is None
 
 
-def test_merge_group_result_is_not_double_counted_across_task_heads(
+def test_task_summary_distinguishes_candidate_failures_from_pr_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Defect class: a candidate-only failure blames every receipt PR or is counted twice for a multi-PR task."""
     monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: fixtures.REPOS)
     monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
     context = fixture_context(tmp_path)
@@ -346,18 +347,33 @@ def test_merge_group_result_is_not_double_counted_across_task_heads(
             batch_state, at, task_id="multi-pr", run_nonce=str(head["pr"]), status="done",
             repo="pub", pr=head["pr"], pinned_head=head["head_sha"],
         )
-    run, jobs = fixtures._run(9500, 1, "c" * 40, "success")
-    fixtures._append(batch_state, emit_mod.merge_group_event(
-        repo="pub", visibility="public", run=run, jobs=jobs, jobs_attempt=1,
-        receipt={"tested_sha": run["head_sha"], "entries": heads}, now=at, repos=fixtures.REPOS,
-    ), at)
+    blamed = {"pr": 203, "head_sha": "c" * 40}
+    fixtures._settle(
+        batch_state, at, task_id="blamed-pr", run_nonce="one", status="done",
+        repo="pub", pr=blamed["pr"], pinned_head=blamed["head_sha"],
+    )
+    for run_id, entries in ((9500, heads), (9501, [blamed])):
+        run, jobs = fixtures._run(run_id, 1, "d" * 40, "failure")
+        fixtures._append(batch_state, emit_mod.merge_group_event(
+            repo="pub", visibility="public", run=run, jobs=jobs, jobs_attempt=1,
+            receipt={"tested_sha": run["head_sha"], "entries": entries}, now=at, repos=fixtures.REPOS,
+        ), at)
 
     app = create_app(context, lifespan=_no_lifespan, product=ProductContribution())
     with _client(app) as client:
         response = client.get("/api/telemetry/v1/tasks?hours=24")
+        trace = client.get("/api/telemetry/v1/trace/multi-pr").json()["result"]
+        errors = client.get("/api/telemetry/v1/errors?hours=24").json()["result"]
     assert response.status_code == 200
-    counts = {row["task_id"]: row["event_count"] for row in response.json()["result"]["tasks"]}
-    assert counts == {"multi-pr": 3}
+    rows = {row["task_id"]: row for row in response.json()["result"]["tasks"]}
+    assert {key: row["event_count"] for key, row in rows.items()} == {"multi-pr": 3, "blamed-pr": 2}
+    assert rows["multi-pr"]["failed_stage"] is None
+    assert rows["multi-pr"]["stages"]["merge_group"] == trace["stages"]["merge_group"] == "unknown"
+    assert rows["multi-pr"]["unknown_reasons"]["merge_group"] == (
+        trace["unknown_reasons"]["merge_group"]
+    ) == "merge_group_failure_not_attributed_to_selected_pr"
+    assert rows["blamed-pr"]["failed_stage"] == "merge_group"
+    assert errors["failures_by_stage"] == {"merge_group": 2}
 
 
 def test_telemetry_grafana_url_settings_validation_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:

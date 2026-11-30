@@ -96,7 +96,8 @@ How to read the answers:
   `review_outcomes` counts approved, changes requested and unrecorded verdicts. `delegated` counts
   turns with recorded `delegated_children` or the typed `settle_cause` `orchestrator_orphaned_children`. A review verdict or delegation
   contributes no failure. A legacy `no_deliverable` settlement without a recorded cause counts as unknown.
-  See `unknown_by_reason` for the missing evidence.
+  See `unknown_by_reason` for the missing evidence. A failed merge queue candidate counts once in errors.
+  The task and work-item views show unknown attribution for a PR when the result does not name it as the cause.
 - **tasks.** The first page defaults to 200 rows. Supply `limit` from 1 to 200 and an optional nonnegative
   `offset`. To continue, use `next_offset` and pass `page_until` back as `until` with the same `hours` or
   `since`. For example, the next request is

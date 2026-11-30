@@ -474,6 +474,15 @@ def _work_events(events: Sequence[dict[str, Any]], seed: Sequence[dict[str, Any]
                 and (event["task_id"], event["run_nonce"]) in review_runs)]
 
 
+_MERGE_GROUP_UNATTRIBUTED = "merge_group_failure_not_attributed_to_selected_pr"
+
+
+def _unattributed_merge_group_failure(event: Mapping[str, Any], outcome: str,
+                                      prs: set[tuple[str, int]]) -> bool:
+    return (outcome == "failed" and event["event_type"] == emit.MERGE_GROUP_EVENT
+            and (event.get("repo"), event.get("blamed_pr")) not in prs)
+
+
 def _linked_ticket(events: Sequence[Mapping[str, Any]]) -> str | None:
     linked = {_ticket(event) for event in events} - {None}
     return next(iter(linked)) if len(linked) == 1 else None
@@ -488,11 +497,9 @@ def _work_result(read: _Read, events: Sequence[dict[str, Any]], *, query: str, t
         ticket = _linked_ticket(events)
     entries = sorted((_entry(event) for event in events), key=_event_time)
     for entry in entries:
-        if entry["stage"] == "merge_group" and entry["outcome"] == "failed" and (
-            entry.get("repo"), entry.get("blamed_pr")
-        ) not in prs:
+        if _unattributed_merge_group_failure(entry, entry["outcome"], prs):
             entry["outcome"] = "unknown"
-            entry["unknown_reason"] = "merge_group_failure_not_attributed_to_selected_pr"
+            entry["unknown_reason"] = _MERGE_GROUP_UNATTRIBUTED
             entry.pop("failure_code", None)
         if (entry["event_type"] == emit.SETTLEMENT_EVENT
                 and (entry["task_id"], entry["run_nonce"]) in review_runs):

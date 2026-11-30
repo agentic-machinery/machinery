@@ -808,7 +808,8 @@ function renderTasks(doc, err, filter = {}) {
       .map(s => {
         const out = item.stages[s.key];
         const tone = OUTCOME_TONE[out] || "muted";
-        return `<span class="badge ${tone}">${escapeHtml(s.key)}:${escapeHtml(out)}</span>`;
+        const reason = item.unknown_reasons?.[s.key];
+        return `<span class="badge ${tone}"${reason ? ` title="${escapeHtml(reason.replaceAll("_", " "))}"` : ""}>${escapeHtml(s.key)}:${escapeHtml(out)}</span>`;
       }).join(" ");
     const statusText = item.never_started_reason
       ? `refused: ${item.never_started_reason}`
