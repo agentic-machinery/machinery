@@ -253,9 +253,13 @@ const PIPELINE_STAGES = [
   {key: "review", label: "Review rounds"},
   {key: "ci", label: "CI"},
   {key: "merge_group", label: "Merge group"},
+  {key: "landing", label: "Merge"},
 ];
 const STAGE_LABELS = Object.fromEntries(PIPELINE_STAGES.map(stage => [stage.key, stage.label]));
-const OUTCOME_TONE = {ok: "ok", failed: "bad", pending: "warn", unknown: "warn"};
+const OUTCOME_TONE = {
+  ok: "ok", failed: "bad", pending: "warn", unknown: "warn",
+  approved: "ok", changes_requested: "warn", unrecorded: "warn", delegated: "info",
+};
 const BUSY_RETRY_LIMIT = 2;
 const TIME_PAD_MS = 5 * 60 * 1000;
 const DEFAULT_LOKI_SELECTOR = '{job=~".+"}';
@@ -265,6 +269,8 @@ const state = {
   taskId: "",
   tasksDoc: null,
   tasksError: null,
+  tasksPageError: null,
+  tasksLoadingMore: false,
   errorsDoc: null,
   errorsError: null,
   capacityDoc: null,
@@ -516,17 +522,21 @@ function renderEntryDetails(entry) {
   }
   if (entry.verdict) parts.push(`verdict=${entry.verdict}`);
   if (entry.conclusion) parts.push(`conclusion=${entry.conclusion}`);
-  if (entry.ci_binding) parts.push(`binding=${entry.ci_binding}`);
+  if (entry.binding || entry.ci_binding) parts.push(`binding=${entry.binding || entry.ci_binding}`);
+  if (entry.failure_code && entry.failure_code !== entry.never_started_reason) parts.push(`cause=${entry.failure_code}`);
+  if (entry.unknown_reason) parts.push(`unknown: ${entry.unknown_reason}`);
   if (entry.failed_jobs !== undefined && entry.failed_jobs !== null) parts.push(`failed_jobs=${entry.failed_jobs}`);
   if (entry.attribution) parts.push(`attribution=${entry.attribution}`);
   if (entry.blamed_pr !== undefined && entry.blamed_pr !== null) parts.push(`blamed_pr=#${entry.blamed_pr}`);
   if (entry.receipt_state) parts.push(`receipt=${entry.receipt_state}`);
-  if (entry.repo || entry.pr !== undefined && entry.pr !== null) {
-    parts.push(`${entry.repo || "?"}${entry.pr !== undefined && entry.pr !== null ? `#${entry.pr}` : ""}`);
+  const refs = Array.isArray(entry.pr) ? entry.pr : [entry.pr];
+  for (const ref of refs) {
+    if (ref && typeof ref === "object") parts.push(`${ref.repo}#${ref.number}`);
+    else if (entry.repo) parts.push(`${entry.repo}${ref == null ? "" : `#${ref}`}`);
   }
   if (entry.pinned_head) parts.push(`head=${shortSha(entry.pinned_head)}`);
   if (entry.reviewed_sha) parts.push(`reviewed=${shortSha(entry.reviewed_sha)}`);
-  if (entry.pr_head_sha) parts.push(`pr_head=${shortSha(entry.pr_head_sha)}`);
+  if (entry.head_sha || entry.pr_head_sha) parts.push(`pr_head=${shortSha(entry.head_sha || entry.pr_head_sha)}`);
   if (entry.tested_sha) parts.push(`tested=${shortSha(entry.tested_sha)}`);
   if (entry.run_id !== undefined && entry.run_id !== null) {
     parts.push(`run=${entry.run_id}${entry.run_attempt ? `#${entry.run_attempt}` : ""}`);
@@ -683,8 +693,8 @@ function renderTrace(traceDoc, traceError, options = {}) {
   const unknownStages = Array.isArray(r.unknown_stages) ? r.unknown_stages : [];
   const isPrivate = timeline.some(item => item.visibility === "private");
   const prEntry = [...timeline].reverse().find(item => item.repo && item.pr !== undefined && item.pr !== null) || null;
-  const firstRepo = prEntry?.repo || [...timeline].reverse().find(item => item.repo)?.repo || null;
-  const firstPr = prEntry?.pr ?? null;
+  const firstRepo = r.prs?.[0]?.repo || prEntry?.repo || [...timeline].reverse().find(item => item.repo)?.repo || null;
+  const firstPr = r.prs?.[0]?.number ?? prEntry?.pr ?? null;
   // Bind traceId strictly to events owned by the selected task (never a joined reviewer/CI trace).
   const ownSettlementTrace = [...timeline].reverse().find(
     item => item.task_id === r.task_id && item.event_type === "task.settled" && item.trace_id,
@@ -711,7 +721,9 @@ function renderTrace(traceDoc, traceError, options = {}) {
   const pipelineHtml = `<div class="pipeline" aria-label="Task pipeline stages">${PIPELINE_STAGES.map(stage => {
     const outcome = stages[stage.key] || null;
     const tone = outcome ? (OUTCOME_TONE[outcome] || "muted") : "idle";
-    return `<div class="pstage ${tone}"><div class="stage-name">${escapeHtml(stage.label)}</div><div class="stage-state ${tone === "idle" ? "muted" : tone}">${escapeHtml(outcome || "not observed")}</div></div>`;
+    const reason = r.unknown_reasons?.[stage.key];
+    return `<div class="pstage ${tone}"><div class="stage-name">${escapeHtml(stage.label)}</div><div class="stage-state ${tone === "idle" ? "muted" : tone}">${escapeHtml(outcome || (reason ? "unknown" : "not observed"))}</div>`
+      + (reason ? `<small>${escapeHtml(reason.replaceAll("_", " "))}</small>` : "") + "</div>";
   }).join("")}</div>`;
 
   const truncated = r.timeline_truncated
@@ -742,7 +754,6 @@ function renderTrace(traceDoc, traceError, options = {}) {
     tasksError: options.tasksError ?? state.tasksError,
   });
   const timelineHtml = `<h3>Timeline (${timeline.length} event${timeline.length === 1 ? "" : "s"})</h3>`
-    + '<p class="muted">Slice 4 <code>telemetry-event.v2</code> records task settlements (admission/refusal + agent/model), review rounds, and CI/merge-group attempts.</p>'
     + table(["Time (UTC)", "Stage", "Event", "Outcome", "Details", "Trace / Span"], rows, true);
 
   return meta
@@ -775,13 +786,19 @@ function renderTasks(doc, err, filter = {}) {
   });
   const notes = [renderLogCompletenessNote(doc)];
   if (doc.result.tasks_truncated) {
-    notes.push(`<div class="callout warn">Showing newest ${allTasks.length} of ${escapeHtml(doc.result.total_tasks)} tasks in this window.</div>`);
+    notes.push(`<p class="muted">Loaded ${allTasks.length} of ${escapeHtml(doc.result.total_tasks)} tasks. Filters apply to loaded tasks.</p>`);
   }
+  const more = doc.result.next_offset != null
+    ? `<button type="button" class="retry" data-load-tasks${state.tasksLoadingMore ? " disabled" : ""}>${state.tasksLoadingMore ? "Loading…" : "Load more tasks"}</button>`
+    : "";
+  const paging = (state.tasksPageError
+    ? `<p class="bad">${escapeHtml(describeApiError(state.tasksPageError, "More tasks"))}</p>`
+    : "") + more;
   if (!allTasks.length) {
     return notes.join("") + '<p class="muted">No telemetry tasks recorded in this window for the current caller scope.</p>';
   }
   if (!filtered.length) {
-    return notes.join("") + '<p class="muted">No tasks match the current filter.</p>';
+    return notes.join("") + '<p class="muted">No tasks match the current filter.</p>' + paging;
   }
   const rows = filtered.map(item => {
     const selected = item.task_id === state.taskId;
@@ -796,7 +813,7 @@ function renderTasks(doc, err, filter = {}) {
       ? `refused: ${item.never_started_reason}`
       : item.failed_stage
         ? `failed: ${item.failed_stage}`
-        : item.status || "—";
+        : item.outcome === "delegated" ? "delegated" : item.status || "—";
     const statusCls = item.never_started_reason || item.failed_stage ? "bad" : item.status === "done" ? "ok" : "muted";
     return [
       td(`<button type="button" class="link-btn mono" data-select-task="${escapeHtml(item.task_id)}"${selected ? ' aria-current="true"' : ""}>${escapeHtml(item.task_id)}</button>${selected ? ' <span class="badge info">selected</span>' : ""}`),
@@ -809,7 +826,7 @@ function renderTasks(doc, err, filter = {}) {
       text(statusText, statusCls),
     ];
   });
-  return notes.join("") + table(["Task", "Latest (UTC)", "Visibility", "Repo / PR", "Agent / Model", "Stages", "Reviews", "Status / Refusal"], rows, true);
+  return notes.join("") + table(["Task", "Latest (UTC)", "Visibility", "Repo / PR", "Agent / Model", "Stages", "Reviews", "Status / Refusal"], rows, true) + paging;
 }
 
 function renderKvCard(title, obj, emptyText = "None observed.") {
@@ -868,6 +885,8 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError) {
   const cards = `<div class="summary-grid">`
     + renderKvCard("Failures by stage", errRes.failures_by_stage, "No failures in window.")
     + renderKvCard("Failures by code", errRes.failures_by_code, "No failure codes in window.")
+    + renderKvCard("Review outcomes", errRes.review_outcomes, "No review outcomes.")
+    + renderKvCard("Delegated turns", {delegated: errRes.delegated}, "No delegated outcomes.")
     + renderKvCard("Unknown outcomes by stage", errRes.unknown_by_stage, "No unknown outcomes.")
     + capCard
     + `</div>`;
@@ -1100,11 +1119,37 @@ function paintAll() {
   }
 }
 
+async function loadMoreTasks() {
+  const current = state.tasksDoc?.result;
+  if (!current || current.next_offset == null || state.tasksLoadingMore || !windowController) return;
+  const {signal} = windowController;
+  state.tasksLoadingMore = true;
+  state.tasksPageError = null;
+  paintAll();
+  try {
+    const qs = new URLSearchParams({hours: state.hours, offset: current.next_offset, until: current.page_until});
+    const page = await fetchTelemetry(`${API_TASKS}?${qs}`, signal);
+    if (signal.aborted) return;
+    const tasks = [...current.tasks, ...page.result.tasks];
+    state.tasksDoc = {...page, result: {...page.result, tasks, tasks_truncated: tasks.length < page.result.total_tasks}};
+  } catch (err) {
+    if (err?.name !== "AbortError" && !signal.aborted) state.tasksPageError = err;
+  } finally {
+    if (!signal.aborted) {
+      state.tasksLoadingMore = false;
+      paintAll();
+    }
+  }
+}
+
 async function loadWindow() {
   if (windowController) windowController.abort();
   windowController = new AbortController();
   const {signal} = windowController;
   const hours = state.hours;
+  state.tasksLoadingMore = false;
+  state.tasksPageError = null;
+  state.tasksDoc = null;
   setStatusText(`Loading telemetry for the last ${hours} hours.`);
 
   try {
@@ -1179,7 +1224,8 @@ async function loadSelectedTask(taskId) {
   paintAll();
 
   const timeline = Array.isArray(state.traceDoc?.result?.timeline) ? state.traceDoc.result.timeline : [];
-  const lastRepoEntry = [...timeline].reverse().find(item => item.repo && item.pr !== undefined && item.pr !== null);
+  const lastRepoEntry = state.traceDoc?.result?.prs?.[0]
+    || [...timeline].reverse().find(item => item.repo && validPositiveInt(item.pr));
   try {
     state.taskCapacityDoc = await fetchTelemetry(`${API_CAPACITY}?task_id=${encodeURIComponent(taskId)}`, signal);
     if (signal.aborted) return;
@@ -1191,7 +1237,7 @@ async function loadSelectedTask(taskId) {
   }
   if (lastRepoEntry) {
     try {
-      const qs = new URLSearchParams({repo: lastRepoEntry.repo, pr: String(lastRepoEntry.pr)}).toString();
+      const qs = new URLSearchParams({repo: lastRepoEntry.repo, pr: String(lastRepoEntry.number ?? lastRepoEntry.pr)}).toString();
       state.triggersDoc = await fetchTelemetry(`${API_TRIGGERS}?${qs}`, signal);
       if (signal.aborted) return;
       state.triggersError = null;
@@ -1360,6 +1406,10 @@ function bindTelemetryPage() {
     document.addEventListener("click", event => {
       const target = event.target;
       if (typeof target?.closest !== "function") return;
+      if (target.closest("button[data-load-tasks]")) {
+        loadMoreTasks();
+        return;
+      }
       const taskBtn = target.closest("button[data-select-task]");
       if (taskBtn) {
         const picked = taskBtn.dataset.selectTask || "";

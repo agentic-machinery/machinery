@@ -9,16 +9,16 @@ C-4687).
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
 import os
 import re
 import sqlite3
-import threading
 import time
 from collections import defaultdict
-from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -264,10 +264,8 @@ def read_tool_timings(
 # exactly like an unknown one (404 ``not_found``), so a public answer never depends on private data.
 
 _NO_STORE = {"Cache-Control": "no-store"}
-# Each query reads the retained log once (at most both 64 MiB scopes); with every slot taken a query answers 503 at
-# once instead of queueing more scans behind it.
-QUERY_CONCURRENCY = 2
-_query_slots = threading.BoundedSemaphore(QUERY_CONCURRENCY)
+# Queue scans off the event loop and the shared request pool. Each scan can read both retained scopes.
+_query_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="telemetry-query")
 _REVISION_TTL_S = 60.0
 _revision_cache: dict[str, tuple[float, str | None]] = {}
 
@@ -297,20 +295,12 @@ def live_revision(ctx: MonitorContext) -> str | None:
     return _revision_cache[key][1]
 
 
-@contextmanager
-def _query_slot() -> Iterator[bool]:
-    """One of the scan slots, or False at once when all are taken (no queueing behind running scans)."""
-    admitted = _query_slots.acquire(blocking=False)
-    try:
-        yield admitted
-    finally:
-        if admitted:
-            _query_slots.release()
+async def _answer(request: Request, ctx: MonitorContext, run: Any) -> JSONResponse:
+    read = telemetry_query.open_read(ctx.roots.batch_state_dir, _caller(request))
+    return await asyncio.get_running_loop().run_in_executor(_query_executor, _run_query, read, run)
 
 
-def _answer(request: Request, ctx: MonitorContext, run: Any) -> JSONResponse:
-    """Run one query; its arguments are validated before the log is read or a slot is taken."""
-    read = telemetry_query.open_read(ctx.roots.batch_state_dir, _caller(request), gate=_query_slot)
+def _run_query(read: telemetry_query._Read, run: Any) -> JSONResponse:
     try:
         body = run(read)
     except telemetry_query.NotFound:
@@ -322,58 +312,64 @@ def _answer(request: Request, ctx: MonitorContext, run: Any) -> JSONResponse:
             content={"detail": "invalid_query", "message": "Invalid telemetry query parameters"},
             headers=_NO_STORE,
         )
-    except telemetry_query.Busy:
-        return JSONResponse(status_code=503, content={"detail": "telemetry_busy"},
-                            headers={**_NO_STORE, "Retry-After": "1"})
     except telemetry_query.Unavailable:
         return JSONResponse(status_code=503, content={"detail": "telemetry_unavailable"}, headers=_NO_STORE)
-    finally:
-        read.close()  # the slot is held through the whole query, released only once it has answered
     return JSONResponse(content=body, headers=_NO_STORE)
 
 
 @router.get("/v1/trace/{task_id}")
-def telemetry_v1_trace(task_id: str, request: Request, ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+async def telemetry_v1_trace(task_id: str, request: Request, offset: int = Query(0),
+                             ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """One task's ticket, acceptance criteria and timeline through review, CI and the merge group."""
-    return _answer(request, ctx, lambda read: telemetry_query.trace(read, task_id, state_root=ctx.roots.state_root))
+    return await _answer(request, ctx, lambda read: telemetry_query.trace(
+        read, task_id, state_root=ctx.roots.state_root, offset=offset))
+
+
+@router.get("/v1/work-item")
+async def telemetry_v1_work_item(request: Request, ticket: str | None = Query(None),
+                                 repo: str | None = Query(None), pr: int | None = Query(None),
+                                 offset: int = Query(0), ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """One work item's timeline by ticket or by repository and PR."""
+    return await _answer(request, ctx, lambda read: telemetry_query.work_item(
+        read, ticket=ticket, repo=repo, pr=pr, state_root=ctx.roots.state_root, offset=offset))
 
 
 @router.get("/v1/errors")
-def telemetry_v1_errors(request: Request, hours: int | None = Query(None), since: str | None = Query(None),
+async def telemetry_v1_errors(request: Request, hours: int | None = Query(None), since: str | None = Query(None),
                         ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """Failures in a window by stage and typed code."""
-    return _answer(request, ctx, lambda read: telemetry_query.errors(read, since=since, hours=hours))
+    return await _answer(request, ctx, lambda read: telemetry_query.errors(read, since=since, hours=hours))
 
 
 @router.get("/v1/triggers")
-def telemetry_v1_triggers(request: Request, repo: str = Query(...), pr: int = Query(...),
+async def telemetry_v1_triggers(request: Request, repo: str = Query(...), pr: int = Query(...),
                           ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """Per reviewed head of one PR: observed CI trigger, exact pass, or missing coverage."""
-    return _answer(request, ctx, lambda read: telemetry_query.triggers(read, repo, pr))
+    return await _answer(request, ctx, lambda read: telemetry_query.triggers(read, repo, pr))
 
 
 @router.get("/v1/tests")
-def telemetry_v1_tests(request: Request, repo: str = Query(...), run_id: int = Query(...),
+async def telemetry_v1_tests(request: Request, repo: str = Query(...), run_id: int = Query(...),
                        run_attempt: int | None = Query(None), ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """The exact failing tests of one CI run attempt, from that attempt's staged JUnit."""
     junit = telemetry_query.junit_root(ctx.roots.batch_state_dir)
-    return _answer(request, ctx, lambda read: telemetry_query.tests(read, repo, run_id, run_attempt=run_attempt,
+    return await _answer(request, ctx, lambda read: telemetry_query.tests(read, repo, run_id, run_attempt=run_attempt,
                                                                     junit=junit))
 
 
 @router.get("/v1/deploy-check")
-def telemetry_v1_deploy_check(request: Request, deployed_at: str = Query(...), expected_sha: str | None = Query(None),
+async def telemetry_v1_deploy_check(request: Request, deployed_at: str = Query(...), expected_sha: str | None = Query(None),
                               ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """The live service revision and the failure rate after a deploy against the equal-length baseline before it."""
-    return _answer(request, ctx, lambda read: telemetry_query.deploy_check(
+    return await _answer(request, ctx, lambda read: telemetry_query.deploy_check(
         read, deployed_at=deployed_at, live_revision=lambda: live_revision(ctx), expected_sha=expected_sha))
 
 
 @router.get("/v1/capacity")
-def telemetry_v1_capacity(request: Request, task_id: str | None = Query(None), hours: int | None = Query(None),
+async def telemetry_v1_capacity(request: Request, task_id: str | None = Query(None), hours: int | None = Query(None),
                           since: str | None = Query(None), ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """Recorded admission constraints versus unknown, for one task or a window."""
-    return _answer(request, ctx, lambda read: telemetry_query.capacity(read, task_id=task_id, since=since,
+    return await _answer(request, ctx, lambda read: telemetry_query.capacity(read, task_id=task_id, since=since,
                                                                        hours=hours))
 
 
@@ -648,10 +644,18 @@ def _tasks_summary(
     *,
     since: str | None = None,
     hours: int | None = None,
+    until: str | None = None,
+    offset: int = 0,
+    limit: int | None = None,
     settings: telemetry_query.QuerySettings = telemetry_query.DEFAULT_SETTINGS,
 ) -> dict[str, Any]:
     """Caller-scoped list of tasks active in a window, using O(1)-mergeable bucket summaries matching ``trace``."""
-    window = telemetry_query._window(since, hours, settings)
+    page_size = settings.max_items if limit is None else limit
+    telemetry_query._validate_offset(offset)
+    if type(page_size) is not int or not 1 <= page_size <= settings.max_items:
+        raise telemetry_query.QueryError(f"limit must be 1..{settings.max_items}")
+    window = telemetry_query._window(since, hours, settings, until=until)
+    read = read.as_of(window[1])
     all_events = read.events
     since_dt, until_dt = window
 
@@ -683,7 +687,7 @@ def _tasks_summary(
         private_mask.append(is_priv)
         ts_floats.append(ts.timestamp())
 
-        tid = event.get("task_id")
+        tid = telemetry_query._task_alias(event)
         if isinstance(tid, str):
             own_indices[tid].append(idx)
         ptid = event.get("parent_task_id")
@@ -712,15 +716,10 @@ def _tasks_summary(
             trace_id, span_id = event.get("trace_id"), event.get("span_id")
             if isinstance(trace_id, str) and isinstance(span_id, str):
                 ci_by_span[(trace_id, span_id)].append(idx)
-            _add_to_bucket(
-                ci_by_head,
-                (event.get("repo"), event["pr"], event["pr_head_sha"]),
-                idx,
-                stage=stage,
-                in_window=in_win,
-                is_private=is_priv,
-                is_review=False,
-            )
+            if (ci_head := telemetry_query._ci_head(event)) is not None:
+                for ci_repo, ci_pr in telemetry_query._pr_keys(event):
+                    _add_to_bucket(ci_by_head, (ci_repo, ci_pr, ci_head), idx, stage=stage,
+                                   in_window=in_win, is_private=is_priv, is_review=False)
         elif kind == telemetry_emit.MERGE_GROUP_EVENT:
             receipts: list[dict[str, Any]] = event.get("receipts") or []
             for item in receipts:
@@ -767,10 +766,10 @@ def _tasks_summary(
                 and isinstance(event.get("span_id"), str)
             ):
                 spans.add((event["trace_id"], event["span_id"]))
-            if event.get("pr"):
+            for owned_repo, owned_pr in telemetry_query._pr_keys(event):
                 for field_name in ("pinned_head", "reviewed_sha"):
                     if event.get(field_name):
-                        heads.add((event.get("repo"), event["pr"], event[field_name]))
+                        heads.add((owned_repo, owned_pr, event[field_name]))
 
         review_rounds = 0
         event_count = len(own)
@@ -813,7 +812,9 @@ def _tasks_summary(
             kind = ev["event_type"]
             if kind == telemetry_emit.REVIEW_EVENT and (ev.get("repo"), ev["pr"], ev["reviewed_sha"]) in heads:
                 continue
-            if kind == telemetry_emit.CI_EVENT and (ev.get("repo"), ev["pr"], ev["pr_head_sha"]) in heads:
+            if kind == telemetry_emit.CI_EVENT and any(
+                (repo, pr, telemetry_query._ci_head(ev)) in heads for repo, pr in telemetry_query._pr_keys(ev)
+            ):
                 continue
             if kind == telemetry_emit.MERGE_GROUP_EVENT:
                 receipts = ev.get("receipts") or []
@@ -839,12 +840,15 @@ def _tasks_summary(
 
         own_events = [all_events[idx] for idx in own]
         own_settlements = [
-            ev for ev in own_events if ev["event_type"] == telemetry_emit.SETTLEMENT_EVENT and ev.get("task_id") == tid
+            ev for ev in own_events if ev["event_type"] == telemetry_emit.SETTLEMENT_EVENT and telemetry_query._task_alias(ev) == tid
         ]
-        own_owned = [ev for ev in own_events if ev.get("task_id") == tid]
+        own_owned = [ev for ev in own_events if telemetry_query._task_alias(ev) == tid]
         latest_settlement = own_settlements[-1] if own_settlements else None
         repo = next((ev["repo"] for ev in reversed(own_events) if ev.get("repo")), None)
-        pr = next((ev["pr"] for ev in reversed(own_events) if ev.get("pr") is not None), None)
+        newest_pr = next((keys for ev in reversed(own_events) if (keys := telemetry_query._pr_keys(ev))), set())
+        pr: int | None = None
+        if len(newest_pr) == 1:
+            repo, pr = next(iter(newest_pr))
         # Bind trace_id strictly to events owned by this task (never joined reviews/CI of another task).
         trace_id = next(
             (ev["trace_id"] for ev in reversed(own_settlements) if ev.get("trace_id")),
@@ -863,6 +867,7 @@ def _tasks_summary(
                 "agent": latest_settlement.get("agent") if latest_settlement else None,
                 "model": latest_settlement.get("model") if latest_settlement else None,
                 "status": latest_settlement.get("status") if latest_settlement else None,
+                "outcome": telemetry_query._outcome(latest_settlement) if latest_settlement else None,
                 "never_started_reason": latest_settlement.get("never_started_reason") if latest_settlement else None,
                 "stages": stages,
                 "failed_stage": failed,
@@ -874,11 +879,16 @@ def _tasks_summary(
         ))
 
     candidates.sort(key=lambda item: (item[0], item[1]))
-    rows = [item[2] for item in candidates[: settings.max_items]]
+    rows = [item[2] for item in candidates[offset:offset + page_size]]
+    page_end = offset + len(rows)
     result = {
         "tasks": rows,
         "total_tasks": len(candidates),
-        "tasks_truncated": len(candidates) > settings.max_items,
+        "tasks_truncated": len(rows) < len(candidates),
+        "offset": offset,
+        "limit": page_size,
+        "next_offset": page_end if page_end < len(candidates) else None,
+        "page_until": window[1].isoformat(),
         "observability": observability_links_config(read.caller),
     }
     considered = sum(1 for flag in in_window_mask if flag)
@@ -886,7 +896,9 @@ def _tasks_summary(
 
 
 @router.get("/v1/tasks")
-def telemetry_v1_tasks(request: Request, hours: int | None = Query(None), since: str | None = Query(None),
-                       ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+async def telemetry_v1_tasks(request: Request, hours: int | None = Query(None), since: str | None = Query(None),
+                             until: str | None = Query(None), offset: int = Query(0), limit: int | None = Query(None),
+                             ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """Caller-scoped tasks active in a window plus host-configured Grafana/Loki link settings."""
-    return _answer(request, ctx, lambda read: _tasks_summary(read, since=since, hours=hours))
+    return await _answer(request, ctx, lambda read: _tasks_summary(
+        read, since=since, hours=hours, until=until, offset=offset, limit=limit))

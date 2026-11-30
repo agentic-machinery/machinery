@@ -7,7 +7,7 @@ private data, and any identifier it may not see answers exactly like an unknown 
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -107,9 +107,10 @@ def test_task_trace_names_the_ticket_it_was_dispatched_for(
     fixtures._append(batch_state, emit_mod.review_round_event(
         review, pr=171, reviewed_sha=head, review_round=1, verdict="APPROVED", now=NOW, repos=REPOS,
     ), NOW)
-    assert [event["ticket"] for event in query.trace(_public(batch_state), "card-review")["result"]["timeline"]] == [
-        "example-org/pub#1712", "example-org/pub#1712",
-    ]
+    timeline = query.trace(_public(batch_state), "card-review")["result"]["timeline"]
+    assert len(timeline) == 3
+    assert {event["ticket"] for event in timeline} == {"example-org/pub#1712"}
+    assert {event["task_id"] for event in timeline} == {"codex-Explicit-Card", "card-review"}
     assert issue_reads == [("api", "repos/example-org/pub/issues/1712")]
 
     assert cli.main([
@@ -365,9 +366,9 @@ def test_sibling_tasks_of_one_driver_trace_never_join(batch_state: Path) -> None
                      owners=(owner,))
     read = query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS)
     green = query.trace(read, "worker-0")["result"]
-    assert green["stages"] == {"run": "ok", "review": "ok", "ci": "ok"} and green["failed_stage"] is None
+    assert green["stages"] == {"run": "ok", "review": "approved", "ci": "ok"} and green["failed_stage"] is None
     assert {entry.get("pr") for entry in green["timeline"]} == {120}
-    assert query.trace(read, "worker-1")["result"]["failed_stage"] == "review"
+    assert query.trace(read, "worker-1")["result"]["failed_stage"] == "ci"
 
 
 def test_trace_names_each_run_stage_duration_and_the_slowest_stage(batch_state: Path) -> None:
@@ -424,38 +425,20 @@ def test_out_of_range_or_naive_times_are_invalid_queries(batch_state: Path, valu
             call()
 
 
-def test_malformed_arguments_never_read_the_log_or_take_a_slot(batch_state: Path) -> None:
-    """Defect class: a malformed request scans the log or holds a scan slot before it is refused."""
-    entered: list[bool] = []
-
-    @contextmanager
-    def gate():
-        entered.append(True)
-        yield True
-
-    read = query.open_read(batch_state, query.PUBLIC_CALLER, repos=REPOS, gate=gate)
+def test_malformed_arguments_never_read_the_log(batch_state: Path) -> None:
+    """Defect class: a malformed request scans the log before it is refused."""
+    read = _public(batch_state)
     for call in (lambda: query.trace(read, "../x"), lambda: query.triggers(read, "a/b", 1),
                  lambda: query.tests(read, "pub", 0, junit=query.junit_root(batch_state)),
                  lambda: query.errors(read, hours=10_000), lambda: query.capacity(read, since="yesterday"),
                  lambda: query.deploy_check(read, deployed_at="yesterday", live_revision=None)):
         with pytest.raises(query.QueryError):
             call()
-    assert entered == []
+    assert read.counters == {}
     public = emit_mod.events_root(batch_state) / "public"
     public.rename(public.with_name("moved"))
     public.symlink_to(public.with_name("moved"), target_is_directory=True)
     assert query.main(["--batch-state", str(batch_state), "trace", "../etc"]) == 2  # invalid, not unavailable
-
-
-def test_busy_gate_answers_busy(batch_state: Path) -> None:
-    """Defect class: a scan beyond the concurrency bound queues or runs instead of refusing at once."""
-
-    @contextmanager
-    def full():
-        yield False
-
-    with pytest.raises(query.Busy):
-        query.errors(query.open_read(batch_state, query.PUBLIC_CALLER, repos=REPOS, gate=full), hours=1)
 
 
 def test_unreadable_junit_directory_is_unavailable(batch_state: Path) -> None:
@@ -528,25 +511,6 @@ def test_extreme_integer_in_a_line_is_skipped_not_raised(batch_state: Path) -> N
     with pytest.raises(query.NotFound):
         query.trace(_public(batch_state), "huge")
     assert query.errors(_public(batch_state), hours=24)["denominators"]["events_read"] > 0
-
-
-def test_the_gate_slot_is_held_until_the_query_is_closed(batch_state: Path) -> None:
-    """Defect class: the concurrency slot is released before the query's processing and JUnit parsing finish."""
-    held: list[str] = []
-
-    @contextmanager
-    def gate():
-        held.append("enter")
-        try:
-            yield True
-        finally:
-            held.append("exit")
-
-    read = query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS, gate=gate)
-    query.tests(read, "priv", 9001, junit=query.junit_root(batch_state))
-    assert held == ["enter"]  # still held after the answer was built: the caller decides when it is done
-    read.close()
-    assert held == ["enter", "exit"]
 
 
 def test_unbound_cancellation_not_counted_failed(batch_state: Path) -> None:

@@ -1,6 +1,6 @@
 # Agent telemetry queries
 
-Agents and the owner ask the `telemetry-event.v2` log (TRACETEL-1128) six questions through one reader,
+Agents and the owner query the `telemetry-event.v2` log through one reader,
 `lu_machinery/telemetry/query.py`. The Monitor serves it under `GET /api/telemetry/v1/*`; the CLI reads the
 same local files. Every answer is one JSON document (`telemetry-query.v1`) with `caller_scope`, the `scopes` read,
 `freshness.events_last_ts`, `denominators` (events read and considered, per-scope drop and emit-error counters in
@@ -28,8 +28,9 @@ The global options (`--scope`, `--batch-state`, `--junit-root`) go before the su
 
 | Question | CLI | Monitor route |
 | --- | --- | --- |
-| Which tasks were active recently? | *(Monitor UI picker)* | `/api/telemetry/v1/tasks?hours=24` |
+| Which tasks were active recently? | *(Monitor UI picker)* | `/api/telemetry/v1/tasks?hours=24&limit=200` |
 | What is my task's ticket, and which stage failed? | `.venv/bin/python -m lu_machinery.telemetry.query trace <task-id>` | `/api/telemetry/v1/trace/<task-id>` |
+| What happened on this ticket or PR? | `... query work-item --ticket owner/repo#N` or `... query work-item --repo <key> --pr <N>` | `/api/telemetry/v1/work-item?ticket=owner%2Frepo%23N` or `/api/telemetry/v1/work-item?repo=<key>&pr=<N>` |
 | What failed recently? | `... query errors --hours 6` (or `--since <ISO time>`) | `/api/telemetry/v1/errors?hours=6` |
 | Did CI observe the reviewer's trigger, or is the path uncovered? | `... query triggers --repo <fleet key> --pr <N>` | `/api/telemetry/v1/triggers?repo=<key>&pr=<N>` |
 | Which exact test failed in this CI attempt? | `... query --scope all tests --repo <key> --run-id <id> [--run-attempt <n>]` | `/api/telemetry/v1/tests?repo=<key>&run_id=<id>` |
@@ -39,15 +40,16 @@ The global options (`--scope`, `--batch-state`, `--junit-root`) go before the su
 
 How to read the answers:
 
-- **trace**: `stages` holds the latest outcome per stage (`admission`, `run`, `review`, `ci`, `merge_group`);
-  `failed_stage` is the earliest stage whose latest outcome is `failed` (fix that one first); `unknown_stages`
-  lists stages without exact evidence. A stage's earlier outcomes stay in `timeline`; a later outcome of the same
-  stage supersedes them (a failed attempt followed by a `done` retry reads `run: ok`). CI counts as `ok` or `failed`
-  only with an exact attempt binding; `tested_sha` differs from `pr_head_sha` because a pull-request run tests
-  GitHub's merge commit. Events join a task by its own task id, the PR heads it owned or reviewed, or one of its
-  own `(trace_id, span_id)` spans; a bare trace id never joins, because sibling tasks of one traced driver turn
-  share it. A refused
-  dispatch whose worktree never existed settles under a new refusal id; query that id.
+- **trace and work-item.** The timeline includes settlements, review rounds, CI, merge groups and the merge.
+  A task lookup starts with its recorded ID or the requested ID on a refusal. It follows recorded ticket,
+  PR and span links. Use the qualified issue ticket for all its recorded PRs, or use a fleet repository
+  key and PR number for one PR. A shared trace ID or a similar task name is insufficient evidence.
+  `stages` holds the latest outcome per stage. `failed_stage` is the first stage whose latest outcome is
+  `failed`. Earlier outcomes remain in the timeline. `unknown_reasons` explains missing joins or stages,
+  and CI entries explain missing or legacy bindings. A legacy record with no ticket or PR can still have a
+  task timeline. If the PR number is known, query that PR directly for its recorded history.
+  Each timeline page is ordered oldest to newest. The first page shows the newest events. Use
+  `next_offset` as the route's `offset` or the CLI's `--offset` to see older ones.
 
   `ticket` names the task's GitHub issue as `owner/repo#N`. `ticket_url` links to the issue, which holds the
   Definition of Ready and Definition of Done. Dispatch takes the reference from `--task-card` or, when the
@@ -90,6 +92,18 @@ How to read the answers:
   dispatcher verified at settlement (`delivery_prs`). `pr.landed` is written once per merged PR by
   `merge_closeout --apply`, from the PR's own timeline and the PR CI workflow's run attempts on its branch, so heads
   superseded between keeper passes are covered.
+- **errors.** `failures_by_stage` and `failures_by_code` count failures using recorded typed causes.
+  `review_outcomes` counts approved, changes requested and unrecorded verdicts. `delegated` counts
+  settled turns with recorded evidence that work continued in child tasks. A review verdict or delegation
+  contributes no failure. A legacy `no_deliverable` settlement without a recorded cause counts as unknown.
+  See `unknown_by_reason` for the missing evidence.
+- **tasks.** The first page defaults to 200 rows. Supply `limit` from 1 to 200 and an optional nonnegative
+  `offset`. To continue, use `next_offset` and pass `page_until` back as `until` with the same `hours` or
+  `since`. For example, the next request is
+  `/api/telemetry/v1/tasks?hours=24&offset=200&until=<URL-encoded-page_until>`.
+  `total_tasks` counts all matching tasks, `tasks_truncated` indicates the response has fewer rows than
+  the total, and a null `next_offset` ends the listing. The time bound excludes later events, including
+  new settlement writes for existing runs. Start a new listing if retention changes during paging.
 - **stage-aggregate**: delivered tasks settled in the window (default `QuerySettings.stage_window_hours`, 168).
   Each task counts once, by its delivering runs. `complete_splits` counts tasks whose every delivering run split
   completely; per stage, `known`/`unknown` counts and nearest-rank `p50_s`/`p95_s` over known tasks.
@@ -122,21 +136,25 @@ How to read the answers:
 
 Exit codes of the CLI: 0 answered, 2 malformed arguments, 3 not found, 4 telemetry unreadable (for example a
 symlinked scope directory; the route answers `503 telemetry_unavailable`). Arguments are checked before the log is
-read, so a malformed request is always 422 / exit 2; `since` with `hours`, or `task_id` with a window, is refused. The routes run at most two log scans at once; another request
-gets `503 telemetry_busy` with `Retry-After: 1`.
+read, so malformed query arguments return 422 or exit 2. Requests that arrive during two active scans wait
+for a scan slot. The scan pool is separate from the Monitor request worker pool.
 
 ## Bounds
 
 Reads go through `telemetry/reader.py`: retained window only (14 days, 64 MiB per scope, 4 KiB per record), no
 symlink followed. Window queries accept 1 to 336 hours; `deploy-check` accepts a deploy time within the last 168
-hours. Lists stop at 200 entries (`timeline_truncated` says when). Defaults live in `QuerySettings`.
+hours. Lists return up to 200 entries per response. `timeline_truncated` reports a shortened timeline, and the
+task listing supports additional pages. Defaults live in `QuerySettings`.
 
 ## Monitor UI (`/telemetry`)
 
 The Monitor page at `/telemetry` (`lu_machinery/api/dashboards/telemetry.html`) reads only `/api/telemetry/v1/*`:
 
-- Picks recent visible tasks from `GET /api/telemetry/v1/tasks?hours=<6|24|168|336>` or accepts any `task_id` via `?task_id=<id>`.
-- Renders the selected task's 5-stage Slice 4 pipeline (`admission`, `run`, `review`, `ci`, `merge_group`) from the four `telemetry-event.v2` event types (`task.settled`, `review.round`, `ci.result`, `merge_group.result`), review rounds and PR trigger coverage (`/triggers`), admission refusal attempts (`/capacity`), on-demand exact-attempt CI failing test inspection (`/tests`), window errors (`/errors`), and on-demand window-wide deploy regression checks (`/deploy-check`). Slice 4 does not emit separate dispatch-start, per-turn model-call, or per-task deploy events.
+- Lists recent visible tasks and fetches the next page when you select **Load more tasks**. Search and filters
+  apply to the pages you have loaded. You can also open any visible `task_id` via `?task_id=<id>`.
+- Shows the selected task's timeline through admission, execution, review, CI, the merge group and the merge.
+  The page also shows PR trigger coverage, admission constraints, exact-attempt CI test failures, errors and
+  deploy regression checks.
 - Inherits the exact `/api/telemetry/v1` caller boundary: untrusted callers see confirmed-public tasks only, receive uniform `404 not_found` for private/unclassified/unknown task IDs, and never receive host Grafana URLs.
 - Rebuilds no charting library; links to Grafana dashboards and Loki Explore are enabled only for trusted local callers when configured through host environment settings (never hardcoded to `localhost:PORT`):
   - `LU_GRAFANA_URL`: base `https://`/`http://` URL or root-relative prefix (e.g. `/grafana`); unset or invalid fails closed.
