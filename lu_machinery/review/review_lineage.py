@@ -3,7 +3,11 @@
 Rule (designated approval: CTO proposal, Sol 6.1 APPROVE, advisory task
 cto-7eba-adv-carryover2, condition 4): every review task of the PR is terminal,
 every review verdict is published and matches its run, and the approved head's
-APPROVE is the latest verdict of every reviewer seat. Unknown, unpublished or
+APPROVE is the latest verdict of every reviewer seat. A seat whose latest
+verdict sits on an older head is answered, and stops refusing, once a later
+seat's APPROVE at the approved head clears it: the rotation seats a new family
+each round, and a recorded rejection is cleared only by an APPROVE at a new
+head (review policy v2.2, Recording the verdict; #1738). Unknown, unpublished or
 in-flight evidence refuses. A finished run whose verdict was never published
 stops refusing only when its seat recorded a later verdict at another head
 (:func:`superseded_runs`; designated approval: CTO proposal, Sol 6.1 APPROVE
@@ -934,6 +938,10 @@ def check_lineage(
 ) -> list[str]:
     """Return the seats (reviewer families) whose latest verdict is the approved head's APPROVE.
 
+    Any other seat's latest verdict must sit on an older head and precede a
+    returned seat's APPROVE, which answers it; a verdict at the approved head
+    that is not its APPROVE, or one no later approval answers, refuses.
+
     Every published verdict must belong to a run on record, and every run must
     be terminal. A finished (``done``) run's verdict, model, family and start
     must match its published marker, unless a later verdict of its seat
@@ -1031,30 +1039,32 @@ def check_lineage(
     )
     if current.state != "APPROVED":
         raise LineageRefused(f"approved head {approved} reads as {current.state}, not APPROVED")
-    latest: dict[str, dict[str, Any]] = {}
-    for _, marker in sorted(markers, key=lambda item: item[0]):
+    latest: dict[str, tuple[tuple[str, str], dict[str, Any]]] = {}
+    for key, marker in sorted(markers, key=lambda item: item[0]):
         # A historical second review is not a seat. A rejection on this head already
         # failed the lookup above; an approval must not become the reviewer of record.
         if recorder.is_second_review(marker):
             continue
-        latest[marker["family"]] = marker
-    for family, marker in sorted(latest.items()):
-        if marker["sha"] != approved or marker["verdict"] in REJECTED:
-            raise LineageRefused(
-                f"seat {family}'s latest verdict is {marker['verdict']} at {marker['sha']}, not A's APPROVE"
-            )
-    seats = sorted(latest)
+        latest[marker["family"]] = (key, marker)
+    seats = sorted(
+        family for family, (_, marker) in latest.items() if marker["sha"] == approved and marker["verdict"] not in REJECTED
+    )
+    # The rotation seats a new family each round, so a family's latest verdict can sit on an older
+    # head. A seat's later APPROVE at the approved head answers it: a recorded rejection is cleared
+    # only by an APPROVE at a new head (review policy, Recording the verdict). A verdict at the
+    # approved head, or one no later approval answered, still refuses.
+    answered = max((latest[family][0] for family in seats), default=None)
+    for family, (key, marker) in sorted(latest.items()):
+        if family in seats or (marker["sha"] != approved and answered is not None and answered > key):
+            continue
+        raise LineageRefused(
+            f"seat {family}'s latest verdict is {marker['verdict']} at {marker['sha']}, not A's APPROVE"
+        )
     ukrainian = any(marker["sha"] == approved and is_ukrainian_review(marker) for _, marker in markers) or any(
         run.record.get("worktree_base_sha") == approved and is_ukrainian_review(run.record) for run in runs
     )
     if ukrainian:
-        approving = {
-            family
-            for family, marker in latest.items()
-            if marker["sha"] == approved
-            and marker["verdict"] not in REJECTED
-            and eligible_ukrainian_marker(marker)
-        }
+        approving = {family for family in seats if eligible_ukrainian_marker(latest[family][1])}
         head_markers = [
             marker for _, marker in markers if marker["sha"] == approved and is_ukrainian_review(marker)
         ]
