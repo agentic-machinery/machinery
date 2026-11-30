@@ -2,7 +2,8 @@
 
 ``docs/release.md`` ("Cut a release") is the procedure; this command is its only
 implementation. One run tags main's HEAD (there is no release PR), builds once,
-installs the wheelhouse into a clean environment, publishes a GitHub pre-release,
+installs the wheelhouse into a clean environment, runs the product tests that import
+or read a wheel file the release changes (a failure publishes nothing), publishes a GitHub pre-release,
 opens the product's draft adopt PR, runs acceptance, then promotes the release,
 marks the adopt PR ready and opens the post-release PR that records the
 changelog and moves main to the next version. A failed product check leaves
@@ -32,6 +33,7 @@ import textwrap
 import threading
 import time
 import tomllib
+import zipfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -1469,8 +1471,12 @@ class Cut:
         self.run([*deploy, "--check"], env=deploy_env)
         self.say("every module imports from the installed wheel; deployer apply and check pass on a scratch consumer")
 
-    def _consumer_interpreter(self, python: Path, product: Path) -> Path:
-        """Give product commands the verified candidate first and product-only dependencies after it."""
+    def _consumer_interpreter(self, python: Path, product: Path, *, overlay: Path | None = None) -> Path:
+        """Give product commands the verified candidate first and product-only dependencies after it.
+
+        During a cut the disposable install goes to ``overlay`` when given (a new directory under
+        ``work/tmp`` otherwise).
+        """
         # During a release cut, keep the verified publisher venv (work/accept) completely unmutated so
         # promotion and rollback always run a pure machinery-only environment; attach the consumer .pth
         # overlay to a disposable offline install under work/tmp instead.
@@ -1485,7 +1491,7 @@ class Cut:
         if same_venv:
             tmp_dir = self.work / "tmp"
             tmp_dir.mkdir(exist_ok=True)
-            overlay_venv = Path(tempfile.mkdtemp(prefix="collection-", dir=tmp_dir))
+            overlay_venv = overlay or Path(tempfile.mkdtemp(prefix="collection-", dir=tmp_dir))
             python = self._install_venv(overlay_venv, self._consumer_lock or (self.work / "consumer.lock"), self.built)
         paths = self.run([self.host_python, "-I", "-c", _SITE_PATHS]).stdout.split()
         site = self.run([python, "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"]).stdout.strip()
@@ -1495,6 +1501,144 @@ class Cut:
         if shown[0] != self.built or not Path(shown[1]).resolve().is_relative_to(Path(site).resolve()):
             raise CutError(f"overlay resolved lu-machinery {shown}, not the candidate")
         return python
+
+    def release_targets(self, wheel: Path) -> tuple[set[str], dict[str, bytes]]:
+        """The wheel files the release range changes, and the Python sources the selection scans.
+
+        The range is the notes' range, the last full release to the head: what adopters have not run yet.
+        A changed path counts when the wheel ships it, or when the range deletes it from a package the
+        wheel ships. A deleted module's last released source joins the scan, so a product test that still
+        imports it is selected.
+        """
+        clone = self.work / "machinery"
+        with zipfile.ZipFile(wheel) as archive:
+            names = [name for name in archive.namelist() if not name.endswith("/")]
+            shipped = {name: archive.read(name) for name in names if name.endswith(".py")}
+        tops = {name.split("/", 1)[0] for name in names
+                if "/" in name and not name.split("/", 1)[0].endswith((".dist-info", ".data"))}
+
+        def diff(*extra: str) -> list[str]:
+            listed = self.git(clone, "diff", "--no-renames", "--name-only", "-z", *extra,
+                              f"v{self.baseline}", self.head, "--")
+            return [path for path in listed.split("\0") if path]
+
+        deleted = {path for path in diff("--diff-filter=D") if path.split("/", 1)[0] in tops}
+        targets = {path for path in diff() if path in names} | deleted
+        for path in sorted(deleted):
+            if path.endswith(".py"):
+                shipped[path] = self.run(["git", "-C", clone, "show", f"v{self.baseline}:{path}"]).stdout.encode()
+        return targets, shipped
+
+    def affected_product_tests(self, python: Path, product: Path, wheel: Path) -> str:
+        """Run the product tests that import or read a file the release changes, before anything is published.
+
+        Product PR CI's selection rule (`pr_affected_tests`): one import scan of the product with the candidate
+        wheel's sources, so ``import lu_machinery.x`` resolves to the wheel's ``lu_machinery/x.py``. The tests
+        that import a changed file themselves, or name it in a string literal, run with the candidate first in
+        the product checkout, with the adoption snapshot the adopt commit carries, the PR tier's markers and no
+        ``repo_wide`` scan; the checkout is then reset to its cloned commit for adoption.
+        Tests reached only through a conftest or a second import edge are left to the adopt PR's product CI.
+        A failing or erroring node stops the cut with its node id.
+        """
+        from lu_machinery.ci import components, pr_affected_tests
+        from lu_machinery.ci.junit_results import SUMMARY_ROW_CAP, parse_junit
+
+        self.step = "product tests the release changes"
+        targets, shipped = self.release_targets(wheel)
+        if not targets:
+            summary = f"no wheel file changed since v{self.baseline}"
+            self.say(f"product tests the release changes: {summary}")
+            return summary
+        tracked = self.git(product, "ls-files", "-s", "-z", "--", "tests").split("\0")
+        regular = {entry.split("\t", 1)[1] for entry in tracked if entry
+                   and entry.split(" ", 1)[0] in {"100644", "100755"}
+                   and pr_affected_tests.TEST.fullmatch(entry.split("\t", 1)[1])}
+        own = components.python_sources(product)
+        # On a shared path the product's own file wins, as the product root precedes site-packages.
+        scan = components.scan_imports({**shipped, **own}, set(components.tracked_paths(product)) | set(shipped))
+        direct, _shared, _indirect = pr_affected_tests.dependent_tiers(
+            scan["file_edges"], scan["directory_edges"], targets, regular)
+        readers = pr_affected_tests.text_references({path: own[path] for path in regular if path in own}, targets)
+        selected = sorted(set(direct) | readers)
+        self.say(f"product tests the release changes: {len(selected)} file(s) import ({len(direct)}) or read "
+                 f"({len(readers - set(direct))}) {len(targets)} changed wheel file(s) since v{self.baseline}")
+        if not selected:
+            return f"no product test imports or reads the {len(targets)} changed wheel file(s)"
+        python = self._consumer_interpreter(python, product, overlay=product / ".venv")
+        junit = self.work / "product-affected.xml"
+        marker = f"({pr_affected_tests.ADMISSION_MARKER}) and not repo_wide"
+        argv: list[str | Path] = [
+            python, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-n", "2", "--dist=worksteal",
+            "--max-worker-restart=0", "--timeout=120", "--timeout-method=thread", "-m", marker,
+            "--strict-markers", f"--junitxml={junit}", *selected,
+        ]
+        try:
+            # The tests see the checkout the adopt commit carries: the snapshot measured from the candidate.
+            self.refresh_adopt_snapshot(product)
+            self.step = "product tests the release changes"
+            # As in product CI, the project interpreter is the checkout's .venv: no interpreter variable.
+            result = self._sandboxed(argv, cwd=product, env=self.scratch_env(
+                LU_PRODUCT_ROOT=str(product), LEARN_UKRAINIAN_PRIMARY_REPO_ROOT=str(product),
+            ), timeout=1800)
+        except subprocess.TimeoutExpired as exc:
+            raise CutError(f"product tests the release changes did not finish in {exc.timeout} s; see cut.log") from exc
+        finally:
+            # Adoption starts from product main as cloned: drop whatever the tests left in the checkout.
+            self.git(product, "reset", "--quiet", "--hard", "HEAD")
+            self.git(product, "clean", "-ffdxq")
+        failed = [] if not junit.is_file() else [
+            case.node_id for case in parse_junit([junit]) if case.outcome in {"failed", "error"}]
+        if failed:
+            more = f"; {len(failed) - SUMMARY_ROW_CAP} more in {junit}" if len(failed) > SUMMARY_ROW_CAP else ""
+            raise CutError(f"{len(failed)} product test node(s) the release changes failed with the candidate: "
+                           + ", ".join(failed[:SUMMARY_ROW_CAP]) + more)
+        cases = len(parse_junit([junit])) if junit.is_file() else 0
+        # Exit 5 is a selection whose every case the markers deselect.
+        if result.returncode and not (result.returncode == 5 and cases == 0):
+            failure = ("product runtime sandbox could not start" if result.stderr.startswith("bwrap:")
+                       else "product tests the release changes failed")
+            raise CutError(f"{failure} (exit {result.returncode}) with no failing node reported; see cut.log")
+        summary = f"{len(selected)} file(s), {cases} case(s) passed with the candidate"
+        self.say(f"product tests the release changes: {summary}")
+        return summary
+
+    def _sandboxed(self, argv: Sequence[str | Path], *, cwd: Path, env: Mapping[str, str],
+                   timeout: int) -> subprocess.CompletedProcess[str]:
+        """Run one product command under bubblewrap with product CI's view of the machine.
+
+        The host is read-only, the work directory writable and the host binding hidden. The sandbox keeps
+        bubblewrap's own root, which the caller owns, binds each top-level host entry into it read-only, and
+        gives ``/tmp`` (``TMPDIR``) and ``/dev/shm`` private memory, as a CI runner's user owns its temp. A
+        bound host ``/`` would show as the overflow user in the user namespace: the product's pytest scratch
+        then trusts no ``TMPDIR`` and falls back to ``/dev/shm``, which path redaction rightly does not know.
+        The work directory is bound last, so a work directory under ``/tmp`` stays reachable. A private
+        network namespace and user runtime directory keep the host's loopback services (the Monitor) and its
+        user sockets (agents, session bus) out, as on a runner; gpg puts its agent socket in that directory.
+        """
+        bwrap = shutil.which("bwrap")
+        if bwrap is None:
+            raise CutError("product runtime sandbox requires bubblewrap")
+        boundary: list[str | Path] = [Path(bwrap).absolute(), "--die-with-parent", "--unshare-net"]
+        with os.scandir("/") as entries:
+            for entry in sorted(entries, key=lambda entry: entry.name):
+                if entry.name in {"dev", "tmp"}:
+                    continue
+                if entry.is_symlink():
+                    boundary += ["--symlink", os.readlink(entry.path), entry.path]
+                else:
+                    boundary += ["--ro-bind", entry.path, entry.path]
+        boundary += [
+            "--dev", "/dev", "--remount-ro", "/dev", "--perms", "0700", "--tmpfs", "/dev/shm",
+            "--perms", "0700", "--tmpfs", "/tmp", "--bind", self.work, self.work,
+        ]
+        runtime = Path("/run/user", str(os.getuid()))
+        if runtime.is_dir():
+            boundary += ["--perms", "0700", "--tmpfs", runtime]
+        default_context_dir = host_context.DEFAULT_PATH.parent
+        if default_context_dir.exists():
+            boundary += ["--tmpfs", default_context_dir, "--remount-ro", default_context_dir]
+        return self.run([*boundary, "--", *argv], cwd=cwd, env={**env, "TMPDIR": "/tmp"}, timeout=timeout,
+                        check=False, kill_group=True)
 
     def consumer_collection(
         self, python: Path, product: Path, *, node_tools: tuple[str, str] | None = None,
@@ -1535,19 +1679,6 @@ class Cut:
             tests.append(line.removeprefix("test "))
         if not tests:
             raise CutError("product-consumer.pin names no key test")
-        self.step = "product runtime sandbox"
-        bwrap = shutil.which("bwrap")
-        if bwrap is None:
-            raise CutError("product runtime sandbox requires bubblewrap")
-        boundary: list[str | Path] = [
-            "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--remount-ro", "/dev",
-            # pytest_scratch falls back here if it cannot trust the ancestry of TMPDIR.
-            "--perms", "0700", "--tmpfs", "/dev/shm",
-            "--bind", self.work, self.work,
-        ]
-        default_context_dir = host_context.DEFAULT_PATH.parent
-        if default_context_dir.exists():
-            boundary += ["--tmpfs", default_context_dir, "--remount-ro", default_context_dir]
         # Product CI starts without a state binding. The collection binding would
         # hide a candidate that needs a state root before the test fixtures set one.
         env = self.scratch_env(
@@ -1556,7 +1687,7 @@ class Cut:
             LEARN_UKRAINIAN_PYTHON=str(python),
         )
         node, npm = node_tools
-        commands = (
+        commands: tuple[tuple[str, list[str | Path]], ...] = (
             ("product key tests", [python, "-m", "pytest", "-q", "--maxfail=1", *tests]),
             ("Verify Agent Deployment",
              [node, npm, "run", "--silent", "--if-present=false", "--script-shell=/bin/sh", "agents:deploy"]),
@@ -1574,10 +1705,7 @@ class Cut:
                         npm_config_offline="true",
                         npm_config_cache=str(self.work / "npm-cache"),
                     )
-                result = self.run(
-                    [Path(bwrap).absolute(), *boundary, "--", *argv],
-                    cwd=product, env=command_env, timeout=300, check=False, kill_group=True,
-                )
+                result = self._sandboxed(argv, cwd=product, env=command_env, timeout=300)
                 if result.returncode:
                     failure = "product runtime sandbox could not start" if result.stderr.startswith("bwrap:") else f"{name} failed"
                     raise CutError(f"{failure} (exit {result.returncode}); see cut.log")
@@ -1892,6 +2020,8 @@ def execute(cut: Cut) -> int:
     consumer_lock = cut.wheelhouse(files, built)
     python = cut.install(consumer_lock, built)
     product = cut.work / "product"
+    # Before the tag: a failing product test the release changes publishes nothing and consumes no version.
+    affected = cut.affected_product_tests(python, product, files["wheel"])
     ci = cut.ci
     pending = "Pre-release: acceptance is running. Adopt only after this release is no longer a pre-release.\n"
     if cut.dry_run:
@@ -1943,6 +2073,7 @@ def execute(cut: Cut) -> int:
         "(react-native-b4a positive control included).\n"
         "- Every module imports from the installed wheel; agent deployer apply and `--check` pass on a scratch "
         "consumer.\n"
+        f"- Product tests that import or read a wheel file changed since v{cut.baseline}, before the tag: {affected}.\n"
         f"- Product test collection with the candidate first: {collected}.\n"
         "- Product key tests and the Verify Agent Deployment entry point passed with the candidate wheel.\n"
         f"- Review-contract canary at `{cut.head}`: {'; '.join(table)}; receipt check passed."

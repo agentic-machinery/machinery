@@ -358,14 +358,69 @@ does these steps in order:
    shipped alongside the running `release_cut` module (with `-I` when installed
    in a venv, or `-P -s` and `PYTHONPATH` pinned to that package root when
    invoked from a source checkout).
-6. **Tag and publish a pre-release.** The command pushes the annotated tag
+6. **Product tests the release changes**, before the tag, so a failure
+   publishes nothing and consumes no version. The changed files are the wheel
+   files that `git diff v<full> $SHA` touches (the notes' range): a path the
+   built wheel ships, or a path deleted from a package the wheel ships. The
+   selection is product PR CI's rule (`lu_machinery.ci.pr_affected_tests`)
+   applied to one import scan of the product `main` checkout together with
+   the built wheel's Python sources, so `import lu_machinery.x` resolves to
+   the wheel's `lu_machinery/x.py`; a deleted module joins the scan with its
+   source at `v<full>`. It selects every product test file that imports a
+   changed file itself, or names its path or dotted module in a string
+   literal. Tests reached only through a `conftest.py` or a second import edge
+   are not selected: the product's root conftest imports the package, so that
+   tier is the whole suite, which the adopt PR's product CI runs.
+
+   The selected files run as product CI runs them. The checkout is a primary
+   checkout with the adoption snapshot of step 8 measured from the candidate.
+   The candidate wheelhouse is installed offline into its `.venv`, with the
+   `.pth` overlay of step 9's collection, so the candidate comes first and
+   product-only packages after it; no interpreter variable is set, so the
+   project interpreter is `.venv/bin/python` (`$C`). `LU_PRODUCT_ROOT` and
+   `LEARN_UKRAINIAN_PRIMARY_REPO_ROOT` name the checkout. The run uses the
+   product runtime sandbox (below), with product PR CI's flags:
+
+   ```bash
+   "$C" -m pytest -q -p no:cacheprovider -n 2 --dist=worksteal --max-worker-restart=0 \
+     --timeout=120 --timeout-method=thread \
+     -m '(not atlas_release and not slow and not site_toolchain) and not repo_wide' \
+     --strict-markers --junitxml="$WORK/product-affected.xml" <selected files>
+   ```
+
+   Afterwards `git reset --hard` and `git clean -ffdx` return the checkout to
+   the cloned commit, so adoption starts from product `main` as cloned. The
+   run has 1800 seconds; running out of time stops the cut. A failed or
+   erroring node stops the cut, and the failure names the node ids (the first
+   50; the JUnit report in `$WORK` holds the rest). A
+   non-zero exit with no failing node also stops it, except pytest's exit 5
+   when the markers deselect every case. The Acceptance notes record the
+   selection and the passed case count. Each of the product failures that
+   0.1.87's adoption first surfaced imported a changed module directly, and
+   so is in this selection.
+
+   The **product runtime sandbox** runs this step and step 9's product key
+   tests and Verify Agent Deployment under bubblewrap. It keeps bubblewrap's
+   own root, binds each top-level host entry into it read-only, mounts a
+   private `/dev` and private 0700 memory at `/dev/shm` and `/tmp` (`TMPDIR`),
+   binds `$WORK` writable last, gives the caller's `/run/user/<uid>` private
+   memory, runs in its own network namespace, and masks the host binding
+   directory (`/etc/machinery`). Product commands so start unbound as in
+   product CI, and reach neither the host's loopback services (the Monitor)
+   nor its user sockets (agents, session bus). The
+   root and `/tmp` belong to the caller, as a CI runner's temp belongs to its
+   user. Binding the host `/` instead shows it as the overflow user inside the
+   user namespace, and the product's pytest scratch then trusts no `TMPDIR`
+   and falls back to `/dev/shm`, a path the Monitor's path redaction does not
+   cover.
+7. **Tag and publish a pre-release.** The command pushes the annotated tag
    `v$V` on `$SHA`. Then it runs `lu_machinery.publish release-create --prerelease`
    with the wheel, the sdist and `SHA256SUMS` in one call. The notes are the
    changelog section, then the build commit, the CI Gate run, the Identity
    section (`SHA256SUMS` and the consumer lock) and a pending Acceptance
    section. The command downloads the published assets and compares them with
    `SHA256SUMS` and with the built files.
-7. **Draft adopt PR** in the product. The cut changes the wheel pin in
+8. **Draft adopt PR** in the product. The cut changes the wheel pin in
    `pyproject.toml`, runs `uv lock --upgrade-package lu-machinery` to refresh
    `uv.lock`, and verifies that the lock pins the published wheel's SHA-256.
    Product CI runs on drafts. The merge-queue keeper refuses drafts.
@@ -385,7 +440,7 @@ does these steps in order:
    writes that stdout to the tracked output and stages it with the pin. A
    failure stops the cut before it pushes an adoption commit. A dry run also
    generates the snapshot in the scratch checkout.
-8. **Acceptance.** The review-contract canary runs alongside these checks:
+9. **Acceptance.** The review-contract canary runs alongside these checks:
    - **Node dependencies:** the install-and-seal block below, then admission
      of the sealed prefix.
    - **Refusals:** each case runs in its own restored copy of the environment,
@@ -456,15 +511,15 @@ does these steps in order:
      At cut time, the candidate gate validates the models and catalog that this
      release installs together. A failing route or an incomplete run
      blocks the release. PR merge does not require these receipts.
-9. **Promote.** `release-edit --no-prerelease --latest` writes the final
-   Acceptance notes and sets the full release as Latest. The cut marks the
-   adopt PR ready for review only after GitHub's `releases/latest` returns
-   the new tag.
-10. **Post-release PR.** One machinery PR, titled
+10. **Promote.** `release-edit --no-prerelease --latest` writes the final
+    Acceptance notes and sets the full release as Latest. The cut marks the
+    adopt PR ready for review only after GitHub's `releases/latest` returns
+    the new tag.
+11. **Post-release PR.** One machinery PR, titled
     `chore(release): record $V and start <next>`, records the changelog
     section and moves the version files to the next patch version. It refreshes
     `uv.lock` offline so the updated project version passes locked CI.
-11. **Notice.** One Fleet message tells `claude-cto` that both PRs are open.
+12. **Notice.** One Fleet message tells `claude-cto` that both PRs are open.
     Each still needs a review of record and a green CI Gate.
 
 If a step fails before the tag push, nothing is published. If a step fails

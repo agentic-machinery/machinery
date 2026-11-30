@@ -86,6 +86,8 @@ FILL_SHARE = 0.5
 # margin for what they use: at most ceil((406 + 60) * 1.18) = 550 seconds.
 EXTRA_DEPENDENCY_SECONDS = 60
 TEST = re.compile(r"tests/(?:[^/]+/)*test_[^/]+\.py")
+# The PR tier's marker selection: nightly, release and frontend tests keep their own tiers.
+ADMISSION_MARKER = "not atlas_release and not slow and not site_toolchain"
 # A guard line is a test file, or `file::name[::name]` to pin one test (or Class::test) in a file
 # too slow to run whole under the PR cap. Names are plain identifiers, so a pinned id carries no
 # shell, glob or parametrize syntax and always runs every case of that test.
@@ -523,6 +525,17 @@ def importing_tests(
         edges = [*edges, *(edge for edge in scan["file_edges"] if edge[1] in deleted)]
         directories = [*directories, *scan["directory_edges"]]
     regular = {name for name, mode in entries.items() if TEST.fullmatch(name) and mode in {"100644", "100755"}}
+    return dependent_tiers(edges, directories, targets, regular)
+
+
+def dependent_tiers(
+    edges: list[tuple[str, str]], directories: list[tuple[str, str]], targets: set[str], regular: set[str],
+) -> tuple[list[str], list[str], list[str]]:
+    """The three tiers of `importing_tests` from one scan's file and directory edges.
+
+    The release cut applies the same rule to a product scan that also holds the
+    candidate wheel's sources (`release_cut.Cut.affected_product_tests`).
+    """
     file_dependents = {importer for importer, target in edges if target in targets}
     reached = file_dependents | {
         importer for importer, directory in directories
@@ -793,7 +806,7 @@ def main() -> int:
         stage, reason = "test_plan", "invalid_paths_tests_or_durations"
         record = plan(base, actual, importers=not args.repo_wide)
         record["event_base"] = pr["base"]["sha"]
-        marker = "not atlas_release and not slow and not site_toolchain"
+        marker = ADMISSION_MARKER
         if args.repo_wide:
             # Keep nightly, release and frontend tests in their existing tiers.
             marker = "repo_wide and " + marker
