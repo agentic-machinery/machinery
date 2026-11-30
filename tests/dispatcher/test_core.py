@@ -1183,7 +1183,7 @@ def test_run_worker_initial_response_timeout_still_reaps_silent_startup(sandbox)
 
 
 @pytest.mark.parametrize("output", ["sys.stdout", "sys.stderr"])
-def test_run_worker_periodic_stdout_avoids_silence_timeout(sandbox, output):
+def test_run_worker_only_stdout_resets_silence_timeout(sandbox, output):
     """Stdout output resets silence timeout and records last_output_at; stderr-only noise does not (#1718)."""
     stub = sandbox.repo / "lu_machinery/dispatcher/providers/codex.py"
     if output == "sys.stdout":

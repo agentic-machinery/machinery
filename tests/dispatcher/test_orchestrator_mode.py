@@ -2097,7 +2097,7 @@ def test_orchestrator_turn_exports_unique_inbox_worker_registered_slot_and_sessi
         environment.child_env(bad)
 
 
-def test_bounded_wait_with_keepalive_survives_silence_timeout(task_store, tmp_path):
+def test_bounded_wait_keepalive_never_resets_stdout_silence(task_store, tmp_path):
     """Dispatch wait emits stderr keepalives and returns 124 with JSON; stderr-only noise never resets stdout silence (#1718)."""
     from lu_machinery.dispatcher import watchdog
     from lu_machinery.dispatcher.types import Invocation
