@@ -62,6 +62,8 @@ UNPUSHED_STATUSES = frozenset({"needs_finalize", "failed", "timeout", "timed_out
 TERMINAL = RELEASED_TASK_STATUSES | UNPUSHED_STATUSES
 MAX_AGE_DAYS = 14
 GRACE_SECONDS = 2 * 3600
+# GitHub merge-queue candidate branches: gh-readonly-queue/<base>/pr-<number>-<base sha>.
+MERGE_QUEUE_PREFIX = "gh-readonly-queue/"
 # A held dispatch-turn lease after settlement or past its run budget is surfaced to claude-cto
 # (DRIVERS-1122). Short settle grace avoids racing an in-flight supervisor release call.
 TURN_LEASE_SETTLE_GRACE_SECONDS = 60
@@ -194,22 +196,32 @@ def load_records(tasks: Path, now: datetime) -> tuple[list[stale.Candidate], lis
     return records, errors
 
 
-def git_value(checkout: Path, args: list[str], *, stdin: str | None = None) -> str:
-    result = stale._git(args, cwd=checkout, timeout=30, stdin=stdin)
+def _local_git(checkout: Path, args: list[str], *, stdin: str | None = None) -> str:
+    """Raw stdout of a local evidence read; a partial clone must not fetch missing objects for it."""
+    result = stale._git(["--no-lazy-fetch", *args], cwd=checkout, timeout=30, stdin=stdin)
     if result is None or result.returncode:
         raise RuntimeError("git evidence unavailable: " + args[0])
-    return result.stdout.strip()
+    return result.stdout
 
 
-def local_objects(checkout: Path, shas: tuple[str, ...]) -> frozenset[str]:
-    """The given object ids this checkout holds; cat-file prints "<id> missing" for the others."""
+def git_value(checkout: Path, args: list[str], *, stdin: str | None = None) -> str:
+    return _local_git(checkout, args, stdin=stdin).strip()
+
+
+def local_objects(checkout: Path, shas: tuple[str, ...]) -> dict[str, bool]:
+    """Whether this checkout holds each object id: cat-file answers "<id>" or "<id> missing" per line."""
     if not shas:
-        return frozenset()
-    listing = git_value(checkout, ["cat-file", "--batch-check=%(objectname)"], stdin="".join(f"{sha}\n" for sha in shas))
-    lines = [line.split() for line in listing.splitlines()]
-    if len(lines) != len(shas) or any(not line for line in lines):
+        return {}
+    listing = _local_git(checkout, ["cat-file", "--batch-check=%(objectname)"], stdin="".join(f"{sha}\n" for sha in shas))
+    lines = listing.split("\n")
+    if len(lines) != len(shas) + 1 or lines[-1] != "":
         raise RuntimeError("git evidence unavailable: cat-file")
-    return frozenset(line[0] for line, sha in zip(lines, shas, strict=True) if line == [sha])
+    held = {}
+    for sha, line in zip(shas, lines, strict=False):
+        if line not in (sha, f"{sha} missing"):
+            raise RuntimeError("git evidence unavailable: cat-file")
+        held[sha] = line == sha
+    return held
 
 
 def related(candidate: stale.Candidate, pr: dict[str, Any]) -> bool:
@@ -411,10 +423,12 @@ def scan(
         except RecordRepositoryRefusal as exc:
             if (
                 record.get("status") in TERMINAL
+                and record.get("mode") == "read-only"
                 and not record.get("worktree_branch")
+                and not record.get("worktree_path")
                 and not stale.recorded_work_commits(record)
             ):
-                # A settled record with no dispatch branch and no commit has no work to deliver and
+                # A settled read-only record that never had a worktree has no work to deliver and
                 # yields no row of its own, so its unknown repository is a disposition, not an error.
                 unbound[exc.code] += 1
             elif record.get("worktree_branch") or record.get("review_branch") or record.get("pr"):
@@ -470,19 +484,22 @@ def scan(
         # Cache reachability across reused worktrees and repeated task records.
         reachability: dict[tuple[str, tuple[str, ...]], str] = {}
         remote_heads = facts.remote_heads or {}
-        published_tips = tuple(sorted(set(remote_heads.values())))
-        fetched: dict[str, frozenset[str]] = {}
+        # A merge-queue candidate is built from the base and the queued PR head, each listed on its own,
+        # and is rarely fetched: it proves no extra publication, so it is no exclusion.
+        published_tips = tuple(
+            sorted({sha for name, sha in remote_heads.items() if not name.startswith(MERGE_QUEUE_PREFIX)})
+        )
+        held: dict[str, bool] = {}
 
-        def ahead(tip, exclusions, reachability=reachability, checkout=checkout, fetched=fetched, heads=published_tips):
+        def ahead(tip, exclusions, reachability=reachability, checkout=checkout, held=held):
             if tip in exclusions:
                 return ""
             key = (tip, exclusions)
             if key not in reachability:
                 # ls-remote can name a head this checkout has not fetched yet (a merge-queue
                 # candidate, a push from another clone); rev-list refuses an unknown ^object.
-                if "heads" not in fetched:
-                    fetched["heads"] = local_objects(checkout, heads)
-                known = tuple(sha for sha in exclusions if sha in fetched["heads"])
+                held.update(local_objects(checkout, tuple(sha for sha in exclusions if sha not in held)))
+                known = tuple(sha for sha in exclusions if held[sha])
                 commit = git_value(
                     checkout, ["rev-list", "--max-count=1", tip, "--stdin"],
                     stdin="".join(f"^{sha}\n" for sha in known),
