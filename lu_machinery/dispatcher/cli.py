@@ -190,6 +190,12 @@ def build_parser() -> argparse.ArgumentParser:
              "(default: none)",
     )
     dispatch.add_argument(
+        "--expected-head", metavar="SHA", default=argparse.SUPPRESS,
+        help="Exact 40- or 64-character lowercase commit SHA that the published --branch tip must match before "
+             "creating a worktree or starting a worker; requires --branch and refuses --cwd or --pinned-head "
+             "(default: none)",
+    )
+    dispatch.add_argument(
         "--input", action="append", default=[], metavar="PATH",
         help="Regular file, e.g. notes.txt, mounted read-only at /agy-inputs/<n>; "
              "requires --agent agy and --mode read-only "
@@ -423,10 +429,10 @@ def _worktrees(repo_key: str | None, include_archive: bool) -> list[dict]:
 # What an orchestrator turn never takes: product scope, a branch or tree to write, review typing,
 # advisory envelopes and inputs mounted for other modes (DRIVERS-1122).
 _ORCHESTRATOR_REFUSED = (
-    "owned_path", "research_owned_path", "branch", "pinned_head", "cwd", "pr", "review_author_model", "review_profile",
-    "risk", "review_mode", "language_lane", "require_review_verdict", "subject_seat", "subject_family", "review_id",
-    "attempt_id", "review_attempt", "review_access", "advisory_task", "advisory_role", "advisory_binding",
-    "verify_command", "trial_role", "trial_qualified_task", "input", "read_path", "output_schema",
+    "owned_path", "research_owned_path", "branch", "pinned_head", "expected_head", "cwd", "pr", "review_author_model",
+    "review_profile", "risk", "review_mode", "language_lane", "require_review_verdict", "subject_seat",
+    "subject_family", "review_id", "attempt_id", "review_attempt", "review_access", "advisory_task", "advisory_role",
+    "advisory_binding", "verify_command", "trial_role", "trial_qualified_task", "input", "read_path", "output_schema",
     "print_advisory_binding",
 )
 
@@ -627,6 +633,16 @@ def _dispatch(args) -> int:
     deadlines(vars(args))
     if args.cwd and (args.branch or args.pinned_head or args.worktree is not None):
         raise ValueError("invalid process deadline or conflicting existing-worktree options")
+    expected_head = getattr(args, "expected_head", None)
+    if expected_head is not None:
+        if not isinstance(expected_head, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", expected_head):
+            raise ValueError(
+                "expected_head_invalid: --expected-head must be a full lowercase commit SHA (40 or 64 hex chars)"
+            )
+        if not args.branch:
+            raise ValueError("expected_head_requires_branch: --expected-head requires --branch")
+        if args.cwd or args.pinned_head:
+            raise ValueError("expected_head_conflict: --expected-head cannot be combined with --cwd or --pinned-head")
     with record_refusal(args, agent, StartRefusal.ACCOUNT):
         account_fields = admission.claude_account(agent, args.claude_account)
         args.claude_account = account_fields.get("claude_account", args.claude_account)
@@ -638,6 +654,7 @@ def _dispatch(args) -> int:
     if args.print_advisory_binding and (not args.task_id or source == "-"):
         raise ValueError("--print-advisory-binding requires --task-id and a non-stdin prompt")
     repo, info = git.resolve_repo(args.repo)
+    raw_owned_paths = list(args.owned_path or ())
     # The same repository-scoped paths feed advisory binding, bounded admission, the sparse checkout
     # and the task record. Hooks and settlement read them from the record.
     args.owned_path, generated = scope.with_generated_outputs(args.owned_path, info.get("key"))
@@ -665,6 +682,35 @@ def _dispatch(args) -> int:
         if args.cwd and (linkage.get("parent_stream") is not None or parent.startswith(host_admission.TURN_TASK_PREFIX)):
             raise ValueError("orchestrator_turn_writer_refused: a task an orchestrator turn dispatches cannot borrow "
                              "a tree (--cwd)")
+    from lu_machinery.orchestration import dispatch_admission as _dispatch_admission
+    from lu_machinery.orchestration import release_pause as _release_pause
+
+    review_flags = any((
+        args.review_profile, args.language_lane, args.review_author_model, args.risk,
+        args.review_mode, args.pr, args.require_review_verdict, args.subject_seat,
+        args.subject_family, binding,
+    ))
+    with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id):
+        takeover_grant, pause_refusal = _release_pause.evaluate_dispatch_admission(
+            store.tasks_dir(),
+            mode=args.mode,
+            orchestrator=orchestrator is not None,
+            review=review_flags,
+            task_id=args.task_id,
+            branch=args.branch,
+            expected_head=expected_head,
+            prompt_file=args.prompt_file,
+            prompt_bytes=prompt,
+            cwd=args.cwd,
+            pinned_head=args.pinned_head,
+            repo_key=info.get("key"),
+            owned_paths=raw_owned_paths,
+            initiator=args.initiator,
+            environ=os.environ,
+            parent_task_id=linkage.get("parent_task_id"),
+        )
+        if pause_refusal is not None:
+            raise host_admission.Refused(f"❌ {pause_refusal}", 3)
     with record_refusal(args, agent, StartRefusal.CAPACITY):
         host_admission.check_turn_child_cap(linkage)
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
@@ -771,21 +817,37 @@ def _dispatch(args) -> int:
     start = args.pinned_head or args.branch or args.base
     publish_remote = None
     exact = False
-    if args.mode == "workspace-write" and args.branch and not args.pinned_head:
-        # A dry-run resolves the same start as the real run: worktree_plan would otherwise
-        # rev-parse a local refs/heads/<branch> that may be absent or stale (#12468).
-        start, publish_remote = git.publish_start(repo, info, args.branch, task_id)
-        exact = True
-    elif args.mode == "read-only" and args.branch and not args.cwd and (review_pr is not None or not args.pinned_head):
-        # A branch-pinned review runs at the branch's remote head, never at a possibly
-        # stale local refs/heads/<branch> that worktree_plan would resolve (#12441).
-        start = git.review_branch_start(repo, info, args.branch, task_id, base=args.base)
-        exact = True
-    # A published start is created and recorded verbatim, never re-resolved in the shared repository.
-    exact_start = {"exact": True} if exact else {}
-    worktree, branch, sha = git.worktree_plan(
-        repo, agent, task_id, start, args.cwd, args.worktree, **exact_start
+    expected_refusal = (
+        record_refusal(args, agent, StartRefusal.SETUP, task_id=task_id)
+        if expected_head is not None
+        else contextlib.nullcontext()
     )
+    with expected_refusal:
+        if args.mode == "workspace-write" and args.branch and not args.pinned_head:
+            # A dry-run resolves the same start as the real run: worktree_plan would otherwise
+            # rev-parse a local refs/heads/<branch> that may be absent or stale (#12468).
+            start, publish_remote = git.publish_start(repo, info, args.branch, task_id)
+            exact = True
+        elif args.mode == "read-only" and args.branch and not args.cwd and (review_pr is not None or not args.pinned_head):
+            # A branch-pinned review runs at the branch's remote head, never at a possibly
+            # stale local refs/heads/<branch> that worktree_plan would resolve (#12441).
+            start = git.review_branch_start(repo, info, args.branch, task_id, base=args.base)
+            exact = True
+        # A published start is created and recorded verbatim, never re-resolved in the shared repository.
+        exact_start = {"exact": True} if exact else {}
+        worktree, branch, sha = git.worktree_plan(
+            repo, agent, task_id, start, args.cwd, args.worktree, **exact_start
+        )
+        if expected_head is not None:
+            if not exact or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+                raise ValueError(
+                    f"expected_head_unproven: could not prove exact published start head for branch {args.branch!r}"
+                )
+            if sha != expected_head:
+                raise ValueError(
+                    f"expected_head_mismatch: published start head of {args.branch!r} is {sha}, "
+                    f"expected {expected_head}"
+                )
     if args.pinned_head and not re.fullmatch(r"[0-9a-fA-F]{40}", args.pinned_head):
         raise ValueError("pinned head must be a full commit SHA")
     if review_pr is not None and args.pinned_head:
@@ -907,7 +969,12 @@ def _dispatch(args) -> int:
             (args.review_profile or "").strip().casefold() == "ukrainian" or args.language_lane
         ):
             raise ValueError("protected subject scope needs a code-profile review without --language-lane")
-    with record_refusal(args, agent, StartRefusal.CAPACITY):
+    takeover_ctx = (
+        _dispatch_admission.allow_release_pause_takeover(takeover_grant)
+        if takeover_grant is not None
+        else contextlib.nullcontext()
+    )
+    with takeover_ctx, record_refusal(args, agent, StartRefusal.CAPACITY):
         decision = host_admission.check(
             args.mode, dry_run=args.dry_run, disk_guard=not (args.worktree is not None and (worktree / ".git").exists()),
             force_reason=force_reason,
@@ -958,6 +1025,8 @@ def _dispatch(args) -> int:
         if not trusted_origin:
             raise ValueError("write task with owned paths refused: origin must match the registered canonical repository URL")
     with contextlib.ExitStack() as stack:
+        if takeover_grant is not None:
+            stack.enter_context(_dispatch_admission.allow_release_pause_takeover(takeover_grant))
         if args.mode == "read-only" and (args.pr or args.branch) and not args.advisory_role and (
             admission.review_typed(vars(args)) or args.risk or args.review_mode
         ):
@@ -975,6 +1044,9 @@ def _dispatch(args) -> int:
                 disk_guard=lambda: not (args.worktree is not None and (worktree / ".git").exists()),
                 orchestrator=orchestrator, linkage=linkage, launch=launch, **turn,
             ))
+        with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id, hold=hold):
+            if late_pause := _dispatch_admission.release_pause_refusal(store.tasks_dir()):
+                raise host_admission.Refused(f"❌ {late_pause}", 3)
         with record_refusal(args, agent, StartRefusal.SETUP, task_id=task_id, hold=hold):
             if binding:
                 store.check_review_attempt(binding)  # the supervisor claims it (review_attempt.run)
