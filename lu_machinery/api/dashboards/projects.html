@@ -34,13 +34,15 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
+  <section class="wide stacked" id="blockers">
+    <div id="planning-top-blockers"><h2>Top blockers</h2><p class="muted">Loading…</p></div>
+  </section>
   <section class="wide stacked" id="projects">
     <h2>Project goals and activity <span class="age" id="projects-age"></span> <a class="more" href="/milestones">Milestones table →</a></h2>
     <p id="projects-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="projects-content">Loading…</div>
   </section>
   <section class="wide stacked" id="planning-sections">
-    <div id="planning-top-blockers"><h2>Top blockers</h2><p class="muted">Loading…</p></div>
     <div id="planning-ready-now"><h2>Ready now</h2><p class="muted">Loading…</p></div>
     <details id="other-blocked" hidden>
       <summary id="other-blocked-summary">Blocked issues outside open milestones</summary>
@@ -893,7 +895,30 @@ function renderFreshnessBanner(data, plan, fresh, histFresh) {
   return `<p class="warn">${escapeHtml(notes.join(" "))}</p>`;
 }
 
-function renderTopBlockers(plan) {
+// Most blocked work first, then the oldest issue; an unknown age sorts last within its tie.
+function rankBlockers(rows) {
+  const total = row => (isNonNegInt(row?.total) ? row.total : -1);
+  const createdMs = row => toDate(row?.created_at)?.getTime() ?? Number.MAX_SAFE_INTEGER;
+  return rows.filter(row => row && typeof row === "object")
+    .sort((a, b) => total(b) - total(a) || createdMs(a) - createdMs(b));
+}
+
+function blockerProjectName(ref, repos) {
+  const slug = issueRefRepo(ref);
+  if (!slug) return ref === null || ref === undefined ? "Private project" : "Unknown project";
+  const repo = repos.find(item => item && !item.private && typeof item.repository === "string"
+    && item.repository.toLowerCase() === slug);
+  return repo ? projectDisplayName(repo) : shortRepoMap(repos)(slug);
+}
+
+function blockerAge(row, now) {
+  if (row.ref === null || row.ref === undefined) return td("withheld", "muted");
+  const created = toDate(row.created_at);
+  const label = created ? plainAge((now - created.getTime()) / 1000) : null;
+  return label ? td(escapeHtml(label)) : td("age unknown", "warn");
+}
+
+function renderTopBlockers(plan, data = null, now = Date.now()) {
   const out = ['<h2 id="top-blockers">Top blockers</h2>'];
   if (!plan.usable) {
     const reason = plan.status === "pending" ? "Planning data is loading."
@@ -902,20 +927,28 @@ function renderTopBlockers(plan) {
     out.push(`<p class="warn">${escapeHtml(reason)}</p>`);
     return out.join("");
   }
-  if (plan.partialNote) out.push(`<p class="warn">Planning coverage is ${escapeHtml(plan.partialNote)}.</p>`);
   const complete = plan.complete;
-  if (!plan.blockers.length) {
+  const ranked = rankBlockers(plan.blockers);
+  if (!ranked.length) {
+    const note = plan.partialNote ? ` (${plan.partialNote})` : "";
     out.push(complete
       ? '<p class="muted">No ranked blockers in the current snapshot.</p>'
-      : '<p class="warn">No ranked blockers in the repositories read; the rest are unknown.</p>');
+      : `<p class="warn">No ranked blockers in the repositories read${escapeHtml(note)}; the rest are unknown.</p>`);
     return out.join("");
   }
-  const rows = plan.blockers.map(row => {
+  if (plan.partialNote) out.push(`<p class="warn">Planning coverage is ${escapeHtml(plan.partialNote)}.</p>`);
+  const repos = Array.isArray(data?.repositories) ? data.repositories : [];
+  const rows = ranked.map(row => {
     const total = complete && isNonNegInt(row.total) ? row.total : "unknown";
     const direct = complete && isNonNegInt(row.direct) ? row.direct : "unknown";
-    return [td(issueRefLink(row.ref)), td(`unblocks ${escapeHtml(total)} (direct ${escapeHtml(direct)})`, "num")];
+    return [
+      td(issueRefLink(row.ref)),
+      td(escapeHtml(blockerProjectName(row.ref, repos))),
+      blockerAge(row, now),
+      td(`unblocks ${escapeHtml(total)} (direct ${escapeHtml(direct)})`, "num"),
+    ];
   });
-  out.push(renderTable(["Issue", "Impact"], rows, [1]));
+  out.push(renderTable(["Issue", "Project", "Age", "Impact"], rows, [3]));
   return out.join("");
 }
 
@@ -1029,27 +1062,6 @@ function renderProjectsOverview(data, plan, now, milestoneReading = null, captur
     completeRepos: completeMilestoneRepos(data, milestoneReading, now, fresh),
     timeKey: projectsTimeKey(data, fresh, now),
   };
-}
-
-function renderProjectsPage(data, planning = null, now = Date.now(), planningReading = null, milestoneReading = null) {
-  const plan = analyzePlanning(planning, planningReading, now);
-  const fresh = data && typeof data === "object" && data.status !== "pending"
-    ? milestoneFreshness(data, milestoneReading, now) : null;
-  const {html, shownRefs, completeRepos} = renderProjectsOverview(data, plan, now, milestoneReading, fresh);
-  const {outside, unknownMembership} = classifyUnmatchedBlocked(plan, shownRefs, completeRepos);
-  const summaries = otherBlockedSummaries(plan, outside, unknownMembership);
-  const extras = [];
-  if (outside.length) {
-    extras.push(`<details id="other-blocked"><summary>${escapeHtml(summaries.outside)}</summary>${renderBlockedRefTable(outside, plan)}</details>`);
-  }
-  if (unknownMembership.length) {
-    extras.push(
-      `<details id="unknown-milestone-blocked"><summary>${escapeHtml(summaries.unknownMembership)}</summary>`
-      + '<p class="warn">Milestone coverage for these repositories is incomplete, stale, or unavailable.</p>'
-      + renderBlockedRefTable(unknownMembership, plan) + "</details>"
-    );
-  }
-  return html + renderTopBlockers(plan) + renderReadyNow(plan) + extras.join("");
 }
 
 function countChip(href, count, label, gap, positiveTone, scope = null) {
@@ -1191,7 +1203,7 @@ function updatePlanningDom(now = Date.now(), captured = null) {
   const plan = paint.plan;
   const topEl = document.getElementById("planning-top-blockers");
   if (topEl) {
-    const html = renderTopBlockers(plan);
+    const html = renderTopBlockers(plan, paint.projects, paint.now);
     if (topEl.innerHTML !== html) topEl.innerHTML = html;
   }
   const readyEl = document.getElementById("planning-ready-now");
