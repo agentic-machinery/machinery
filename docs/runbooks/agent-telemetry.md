@@ -35,6 +35,7 @@ The global options (`--scope`, `--batch-state`, `--junit-root`) go before the su
 | Which exact test failed in this CI attempt? | `... query --scope all tests --repo <key> --run-id <id> [--run-attempt <n>]` | `/api/telemetry/v1/tests?repo=<key>&run_id=<id>` |
 | Did the deploy regress? | `... query deploy-check --deployed-at <ISO time> --live-revision <sha> [--expected-sha <sha>]` | `/api/telemetry/v1/deploy-check?deployed_at=<ISO time>` |
 | Was my dispatch refused for capacity? | `... query capacity --task-id <id>` or `--hours 24` | `/api/telemetry/v1/capacity?task_id=<id>` |
+| Where did delivered tasks spend their run: queue, review, CI or authoring? | `... query --scope all stage-aggregate` (default `--hours 168`) | *(CLI only; per task: `runs` in `trace`)* |
 
 How to read the answers:
 
@@ -54,6 +55,29 @@ How to read the answers:
   `closeout`. `slowest_run_stage` names the longest of the four, and only when all four are known. A stage with
   either end missing (a record from before these times existed, a run refused before it started, a supervisor that
   died) or ending before it starts (a clock step) is `null`: unknown, never zero.
+  `runs` splits each delivered run's execution (`running_at` to `provider_exited_at`) further. `spans` holds the
+  raw spans of its delivered PRs as observed: `queue` stays (merge-queue entry to exit), `review` runs (a reviewer
+  task pinned to the PR, from its dispatch request to its settlement, with its round and verdict) and `ci` attempts
+  (an attempt's own start to its completion). `stage_seconds` is additive. Each span is clipped to the execution,
+  and every instant goes to one stage, in the order queue, review, CI. The rest is `authoring_other` (the author's
+  work, local checks and anything else), so the four totals sum to `execution_s` (`reconciliation_delta_s`).
+  `slowest_stage` is the largest clipped total. Missing, open-ended or conflicting evidence makes that stage, every
+  later stage in the order and the remainder `null` (`unknown_reasons` says why), and `split_state` is then
+  `incomplete`. Examples: no `pr.landed` record, a reviewed head without a recorded CI attempt, or a review child of
+  a task that ran twice which does not name the run that dispatched it, or a review verdict on the PR whose review
+  run is not visible and that was not published before the run began. CI history is recorded only when every
+  candidate run is classified: a malformed run, a listing that is partial, duplicated or contradicts its own
+  filters, a CI Gate check that does not name the run fetched for it, or a run inside the PR's branch, repository
+  and lifetime that names another PR, makes CI unknown; only a run outside those bounds is skipped as foreign.
+  `split_state` is `legacy` for a run settled
+  before delivery was recorded and `no_delivery` for a run without a merged PR. Delivery is the merged PRs the
+  dispatcher verified at settlement (`delivery_prs`). `pr.landed` is written once per merged PR by
+  `merge_closeout --apply`, from the PR's own timeline and the PR CI workflow's run attempts on its branch, so heads
+  superseded between keeper passes are covered.
+- **stage-aggregate**: delivered tasks settled in the window (default `QuerySettings.stage_window_hours`, 168).
+  Each task counts once, by its delivering runs. `complete_splits` counts tasks whose every delivering run split
+  completely; per stage, `known`/`unknown` counts and nearest-rank `p50_s`/`p95_s` over known tasks.
+  `denominator_complete` is false while the window holds `legacy` runs whose eligibility cannot be established.
 - **triggers**: per reviewed head, `observed_trigger` (an exactly bound CI attempt, or a merge group blaming this
   PR, failed), `exact_pass`, or `missing_coverage` (no exact CI evidence at that head: missing, ambiguous, stale or
   pending). Missing coverage is never a pass. `candidate_only_failures` counts merge-group failures that named no PR.

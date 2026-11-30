@@ -427,3 +427,178 @@ def test_unbound_cancellation_not_counted_failed(batch_state: Path) -> None:
     errors = query.errors(query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS), hours=1)["result"]
     assert [entry for entry in errors["failures"] if entry.get("run_id") == 9600] == []
     assert "ci:cancelled" not in errors["failures_by_code"]
+
+
+# --- Stage spans inside a delivered run (#1752; fixtures named in its design approval) ----------------------------
+
+_T0 = NOW - timedelta(hours=3)
+_HEAD_A, _HEAD_B = "a" * 40, "b" * 40
+
+
+def _at(minutes: float) -> str:
+    return (_T0 + timedelta(minutes=minutes)).isoformat(timespec="microseconds")
+
+
+def _gh(minutes: float) -> str:
+    return (_T0 + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _put(state: Path, event: dict) -> None:
+    assert emit_mod.append_event(state, event, now=NOW, disk=fixtures._ample_disk) == "written"
+
+
+def _author(state: Path, *, nonce: str = "run-1", start: float = 0, end: float = 100, prs=(7,),
+            task_id: str = "author", repo: str = "priv") -> None:
+    _put(state, emit_mod.settlement_event({
+        "task_id": task_id, "run_nonce": nonce, "status": "done", "repo": repo, "mode": "workspace-write",
+        "running_at": _at(start), "provider_exited_at": _at(end),
+        "delivery_prs": [f"example-org/{repo}#{pr}" for pr in prs]}, now=_T0 + timedelta(minutes=end), repos=REPOS))
+
+
+def _review(state: Path, task_id: str, *, start: float, end: float, head: str = _HEAD_A, pr: int = 7,
+            parent: str | None = None, parent_nonce: str | None = None, verdict: str | None = "APPROVED",
+            repo: str = "priv") -> None:
+    record = {"task_id": task_id, "run_nonce": f"{task_id}-n", "status": "done", "repo": repo, "mode": "read-only",
+              "pr": pr, "pinned_head": head, "requested_at": _at(start), "finished_at": _at(end),
+              "parent_task_id": parent, "parent_run_nonce": parent_nonce}
+    _put(state, emit_mod.settlement_event(record, now=_T0 + timedelta(minutes=end), repos=REPOS))
+    if verdict:
+        _put(state, emit_mod.review_round_event(record, pr=pr, reviewed_sha=head, review_round=1, verdict=verdict,
+                                                now=_T0 + timedelta(minutes=end), repos=REPOS))
+
+
+def _landing(state: Path, *, pr: int = 7, head: str = _HEAD_A, stays=((80, 90),), attempts=((_HEAD_A, 1, 1, 20, 30),),
+             timeline: list | None = None, repo: str = "priv") -> None:
+    edges = timeline if timeline is not None else [
+        item for entered, left in stays for item in (
+            {"event": "added_to_merge_queue", "created_at": _gh(entered)},
+            *([{"event": "removed_from_merge_queue", "created_at": _gh(left)}] if left is not None else []))]
+    runs = [{"id": run_id, "run_attempt": attempt, "head_sha": sha, "run_started_at": _gh(start),
+             "updated_at": _gh(end) if end is not None else _gh(start), "status": "completed" if end is not None
+             else "in_progress"} for sha, run_id, attempt, start, end in attempts]
+    _put(state, emit_mod.pr_landed_event(repo=repo, visibility="public" if repo == "pub" else "private", pr=pr,
+                                         head_sha=head,
+                                         merged_at=_gh(95), timeline=edges, attempts=runs, now=NOW))
+
+
+def _runs(state: Path, task_id: str = "author") -> list[dict]:
+    read = query.open_read(state, query.TRUSTED_CALLER, repos=REPOS)
+    return [run for run in query.trace(read, task_id)["result"]["runs"] if run["split_state"] != "legacy"]
+
+
+@pytest.fixture
+def spans_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    (tmp_path / "batch_state").mkdir()
+    return tmp_path / "batch_state"
+
+
+def test_overlapping_review_and_ci_are_never_double_counted(spans_state: Path) -> None:
+    """Defect class: overlap double-counting. Review 10-40 and CI 20-30 overlap: CI under review counts once (as
+    review), the four clipped totals reconcile to the execution, and slowest_stage reads the clipped totals."""
+    _author(spans_state)
+    _review(spans_state, "rev-1", start=10, end=40)
+    _landing(spans_state, attempts=((_HEAD_A, 1, 1, 20, 50),))
+    (run,) = _runs(spans_state)
+    assert run["split_state"] == "complete"
+    assert run["stage_seconds"] == {"queue": 600.0, "review": 1800.0, "ci": 600.0, "authoring_other": 3000.0}
+    assert sum(run["stage_seconds"].values()) == run["execution_s"] == 6000.0
+    assert run["reconciliation_delta_s"] == 0.0
+    raw = {span["stage"]: span["seconds"] for span in run["spans"]}
+    assert raw["ci"] == 1800.0  # the raw span keeps its full length; only the additive split is clipped
+    assert run["slowest_stage"] == "authoring_other"
+
+
+def test_slowest_stage_uses_clipped_not_raw_totals(spans_state: Path) -> None:
+    """Defect class: mixing raw and clipped totals. CI's raw span (50 min) is the longest, but 40 of its minutes
+    fall under review, so its clipped total is the smaller one and review is the slowest stage."""
+    _author(spans_state, end=60)
+    _review(spans_state, "rev-1", start=0, end=40)
+    _landing(spans_state, stays=(), attempts=((_HEAD_A, 1, 1, 0, 50),))
+    (run,) = _runs(spans_state)
+    assert run["stage_seconds"]["ci"] == 600.0 and run["stage_seconds"]["review"] == 2400.0
+    assert run["slowest_stage"] == "review"
+
+
+@pytest.mark.parametrize(("repo", "parent_nonce"), [("priv", None), ("pub", "run-1")])
+def test_review_child_without_nonce_of_multi_run_task_is_unattributed(spans_state: Path, repo: str,
+                                                                      parent_nonce: str | None) -> None:
+    """Defect class: cross-nonce join guessing the run (approval condition 2). The author task ran twice; its review
+    child names the task but not the run (private), or its public settlement carries no parent ids at all (the
+    scope rule nulls them even when the record names run-1), so neither run (never the newer one) gets a review
+    total."""
+    _author(spans_state, nonce="run-1", start=0, end=50, repo=repo)
+    _author(spans_state, nonce="run-2", start=60, end=100, repo=repo)
+    _review(spans_state, "rev-1", start=65, end=70, parent="author", parent_nonce=parent_nonce, repo=repo)
+    _landing(spans_state, attempts=((_HEAD_A, 1, 1, 61, 62),), repo=repo)
+    runs = {run["run_nonce"]: run for run in _runs(spans_state)}
+    assert runs["run-2"]["stage_seconds"]["review"] is None
+    assert runs["run-2"]["unknown_reasons"]["review"] == "review_run_unattributed"
+    assert runs["run-2"]["slowest_stage"] is None and runs["run-2"]["stage_seconds"]["authoring_other"] is None
+
+
+def test_review_child_of_the_other_run_is_not_joined(spans_state: Path) -> None:
+    """Defect class: cross-nonce joins. A review dispatched by run-1 (its parent nonce) never counts in run-2."""
+    _author(spans_state, nonce="run-1", start=0, end=50)
+    _author(spans_state, nonce="run-2", start=60, end=100)
+    _review(spans_state, "rev-1", start=65, end=70, parent="author", parent_nonce="run-1")
+    _landing(spans_state, attempts=((_HEAD_A, 1, 1, 61, 62),))
+    runs = {run["run_nonce"]: run for run in _runs(spans_state)}
+    assert [span for span in runs["run-2"]["spans"] if span["stage"] == "review"] == []
+    assert runs["run-2"]["stage_seconds"]["review"] == 0.0
+
+
+def test_another_prs_ci_and_review_on_the_same_head_never_join(spans_state: Path) -> None:
+    """Defect class: cross-PR head reuse. PR 8 shares head A with the delivered PR 7; its review and CI stay out."""
+    _author(spans_state)
+    _review(spans_state, "rev-other", start=10, end=40, pr=8)
+    _landing(spans_state, stays=(), attempts=((_HEAD_A, 1, 1, 5, 6),))
+    _landing(spans_state, pr=8, stays=((10, 90),), attempts=((_HEAD_A, 2, 1, 10, 90),))
+    (run,) = _runs(spans_state)
+    assert run["stage_seconds"] == {"queue": 0.0, "review": 0.0, "ci": 60.0, "authoring_other": 5940.0}
+
+
+def test_superseded_head_without_ci_is_null_not_zero(spans_state: Path) -> None:
+    """Defect class: a head superseded before any CI record. Head A was reviewed, only head B has a CI attempt:
+    CI (and everything after it in the split) is unknown, never zero."""
+    _author(spans_state)
+    _review(spans_state, "rev-1", start=10, end=20, head=_HEAD_A)
+    _landing(spans_state, head=_HEAD_B, attempts=((_HEAD_B, 1, 1, 50, 60),))
+    (run,) = _runs(spans_state)
+    assert run["split_state"] == "incomplete"
+    assert run["stage_seconds"]["ci"] is None and run["stage_seconds"]["authoring_other"] is None
+    assert run["unknown_reasons"]["ci"] == "head_ci_missing"
+    assert run["stage_seconds"]["review"] == 600.0  # stages before CI in the split stay known
+
+
+@pytest.mark.parametrize("missing", ["queue_exit", "ci_end", "landing"])
+def test_missing_endpoint_leaves_the_stage_unknown(spans_state: Path, missing: str) -> None:
+    """Defect class: missing endpoints read as zero. An open queue stay, a CI attempt still running, or no landing
+    record at all leaves that stage and the remainder null."""
+    _author(spans_state)
+    if missing == "queue_exit":
+        _landing(spans_state, stays=((80, None),))
+    elif missing == "ci_end":
+        _landing(spans_state, attempts=((_HEAD_A, 1, 1, 20, None),))
+    (run,) = _runs(spans_state)
+    stage = "ci" if missing == "ci_end" else "queue"
+    assert run["stage_seconds"][stage] is None and run["stage_seconds"]["authoring_other"] is None
+    assert run["slowest_stage"] is None and run["reconciliation_delta_s"] is None
+
+
+def test_stage_aggregate_counts_each_delivered_task_once(spans_state: Path) -> None:
+    """Defect class: a denominator of runs instead of tasks (approval condition 3), and a hard-coded window
+    (condition 4): two delivering runs of one task are one task, and the window comes from QuerySettings."""
+    _author(spans_state, nonce="run-1", start=0, end=40, prs=(7,))
+    _author(spans_state, nonce="run-2", start=50, end=100, prs=(7,))
+    _landing(spans_state, stays=(), attempts=((_HEAD_A, 1, 1, 20, 30),))
+    read = query.open_read(spans_state, query.TRUSTED_CALLER, repos=REPOS)
+    result = query.stage_aggregate(read, settings=query.QuerySettings(stage_window_hours=4))["result"]
+    assert result["delivered_tasks"] == 1 and result["complete_splits"] == 1
+    assert result["tasks"][0]["runs"] == 2
+    assert result["stages"]["ci"] == {"known": 1, "unknown": 0, "p50_s": 600.0, "p95_s": 600.0}
+    assert result["denominator_complete"] is True
+    read = query.open_read(spans_state, query.TRUSTED_CALLER, repos=REPOS)
+    narrow = query.stage_aggregate(read, settings=query.QuerySettings(stage_window_hours=1))["result"]
+    assert narrow["delivered_tasks"] == 0

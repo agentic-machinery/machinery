@@ -687,7 +687,8 @@ def _tasks_summary(
         if isinstance(tid, str):
             own_indices[tid].append(idx)
         ptid = event.get("parent_task_id")
-        if isinstance(ptid, str) and ptid != tid:
+        # A child's own settlement names its parent too (#1752); it is the child's run, never the parent's.
+        if isinstance(ptid, str) and ptid != tid and event["event_type"] != telemetry_emit.SETTLEMENT_EVENT:
             own_indices[ptid].append(idx)
         for link in event.get("span_links") or ():
             ltid, lsid = link.get("trace_id"), link.get("span_id")

@@ -27,7 +27,8 @@ import sys
 from dataclasses import asdict, dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
+from urllib.parse import quote
 
 _IMPORT_ROOT = str(Path(__file__).resolve().parents[2])
 if _IMPORT_ROOT not in sys.path:
@@ -686,6 +687,255 @@ def run_merge_closeout(
     )
 
 
+# --- Landing telemetry (#1752) ------------------------------------------------------------------------------------
+#
+# Merged closeout runs once for every merged PR, so it reads the PR's history once: GitHub's issue timeline (queue
+# add/remove edges and the merge) and the PR CI workflow's run attempts on the PR branch (every head, including heads
+# superseded before any keeper sweep saw them). One ``pr.landed`` event per PR, written once. Telemetry never
+# changes the closeout result: every failure is logged and the read state says what is unknown.
+
+_CI_GATE = "CI Gate"
+
+
+def _gh_json(repo_root: Path, path: str, *, paginate: bool = False) -> Any:
+    args = ["gh", "api", "-X", "GET", *(("--paginate", "--slurp") if paginate else ()), path]
+    proc = _run_gh(args, cwd=repo_root, timeout=LIVE_PR_FETCH_TIMEOUT)
+    if proc.returncode != 0:
+        raise MergeCloseoutError(f"GitHub read failed: exit {proc.returncode}")
+    return json_depth.loads(proc.stdout or "null", max_depth=64)
+
+
+def _pages(pages: Any, member: str | None = None) -> list[Any] | None:
+    """The items of a ``--slurp`` read (a list of pages), or None unless the read is provably complete.
+
+    Without ``member`` every page is a bare list. With ``member`` (a counted listing such as ``workflow_runs``)
+    every page is an object whose ``member`` is a list and whose ``total_count`` is the same integer, equal to the
+    number of items read: a partial, capped or malformed listing is unknown, never a shorter set."""
+    if not isinstance(pages, list) or not pages:
+        return None
+    items: list[Any] = []
+    counts = set()
+    for page in pages:
+        if member is None:
+            rows = page
+        elif isinstance(page, dict) and type(page.get("total_count")) is int:
+            rows = page.get(member)
+            counts.add(page["total_count"])
+        else:
+            return None
+        if not isinstance(rows, list):
+            return None
+        items.extend(rows)
+    if member is not None and counts != {len(items)}:
+        return None
+    return items
+
+
+def _github_id(value: Any) -> bool:
+    """A GitHub numeric id: a positive int (a bool is not one, though ``True == 1``)."""
+    return type(value) is int and value > 0
+
+
+def _github_name(value: Any) -> TypeGuard[str]:
+    """A GitHub name (repository, branch, event): non-empty printable ASCII without whitespace. Anything else is
+    malformed, never a different name: blank or whitespace-only values and non-ASCII spellings that casefold onto
+    an ASCII name (U+212A KELVIN SIGN) cannot prove a run foreign or ours."""
+    return (isinstance(value, str) and bool(value) and value.isascii() and value.isprintable()
+            and not any(char.isspace() for char in value))
+
+
+def _branch_is_this_prs(repo_root: Path, slug: str, number: int, head_repo: str, head_ref: str, since: str,
+                        until: str) -> bool:
+    """True only when GitHub lists this PR, and no other PR, from ``head_repo:head_ref`` open at any time in
+    ``[since, until]``. A run's ``pull_requests`` is emptied once its PR merges, so this is the only positive proof
+    at closeout that a branch run is this PR's; a malformed listing proves nothing."""
+    from lu_machinery.telemetry import emit  # lazy-ok: telemetry stays off the closeout import path
+
+    owner = head_repo.split("/", 1)[0]
+    pulls = _pages(_gh_json(repo_root, f"repos/{slug}/pulls?state=all&per_page=100"
+                                       f"&head={quote(owner, safe='')}:{quote(head_ref, safe='')}", paginate=True))
+    if not pulls:
+        return False
+    seen = False
+    for pull in pulls:
+        head = pull.get("head") if isinstance(pull, dict) else None
+        if (not _github_id(pull.get("number") if isinstance(pull, dict) else None) or not isinstance(head, dict)
+                or head.get("label") != f"{owner}:{head_ref}"):
+            return False  # malformed, or a row the head filter should have excluded: proves nothing
+        if pull["number"] == number:
+            seen = True
+            continue
+        opened = emit.github_ts(pull.get("created_at"))
+        closed = emit.github_ts(pull.get("closed_at")) if pull.get("closed_at") is not None else None
+        if opened is None or (pull.get("closed_at") is not None and closed is None):
+            return False
+        if opened <= until and (closed is None or closed >= since):
+            return False  # another PR from this branch was open at the same time: its runs are indistinguishable
+    return seen
+
+
+def _attempt_of(run: dict[str, Any], attempt: Any, number: int) -> bool:
+    """A rerun-attempt payload is that run's own attempt ``number`` for the same head."""
+    return (isinstance(attempt, dict) and _github_id(attempt.get("id")) and attempt["id"] == run.get("id")
+            and type(attempt.get("run_attempt")) is int and attempt["run_attempt"] == number
+            and attempt.get("head_sha") == run.get("head_sha"))
+
+
+def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: dict[str, Any]) -> list[Any] | None:
+    """Every attempt of the PR CI workflow on this PR, or None when that set cannot be established.
+
+    Membership is positive: the PR's head branch carried no other PR while this one was open
+    (``_branch_is_this_prs``), and a run counts only when it ran on that branch from the PR's head repository and
+    was created while the PR was open (``created_at`` to ``merged_at``). The workflow is the one whose pull-request
+    CI Gate run is for the final head on that branch. Every listing must be provably complete (``_pages``) and every
+    row must match the listing's own filters (head, check name, workflow, event, branch); each CI Gate check row
+    must name the run fetched for it (id, head, check suite) and appear once, and the workflow listing must hold
+    every CI Gate run of this PR, each once. Ids must be positive ints (``_github_id``) and names well-formed
+    (``_github_name``). Every candidate then goes through one three-way classifier (``ours``): the time, branch
+    and repository bounds first, then the PR-number check. A missing or blank branch, head repository, event or
+    time, a malformed, partial or contradictory listing, run, membership or attempt payload, or a run inside those
+    bounds naming another PR is None (unknown), never an empty or partial set. An
+    attempt that started after the merge is not part of the PR's CI wait. Reads stop once more attempts exist than
+    one event may carry (the event then says ``oversize``).
+    """
+    from lu_machinery.github_check_rollup import actions_run_id  # lazy-ok: telemetry only
+    from lu_machinery.telemetry import emit  # lazy-ok: telemetry stays off the closeout import path
+
+    head = pull.get("head")
+    head_ref = head.get("ref") if isinstance(head, dict) else None
+    head_repo = head.get("repo") if isinstance(head, dict) else None
+    head_repo_name = head_repo.get("full_name") if isinstance(head_repo, dict) else None
+    since, until = emit.github_ts(pull.get("created_at")), emit.github_ts(pull.get("merged_at"))
+    if not (_github_name(head_ref) and _github_name(head_repo_name) and since and until):
+        return None
+    if not _branch_is_this_prs(repo_root, slug, number, head_repo_name, head_ref, since, until):
+        return None
+
+    def ours(run: Any) -> bool | None:
+        """One three-way classifier for every candidate run: a malformed run is None (unknown); a run outside this
+        PR's event, branch, head repository or lifetime is False (foreign); a run inside those bounds is True
+        unless it names another PR, which contradicts ``_branch_is_this_prs`` and is None (unknown)."""
+        if not isinstance(run, dict):
+            return None
+        created, repo, prs = emit.github_ts(run.get("created_at")), run.get("head_repository"), run.get("pull_requests")
+        name = repo.get("full_name") if isinstance(repo, dict) else None
+        if (created is None or not _github_name(name) or not _github_name(run.get("event"))
+                or not _github_name(run.get("head_branch")) or not isinstance(prs, list)
+                or any(not isinstance(item, dict) or not _github_id(item.get("number")) for item in prs)):
+            return None
+        if (run["event"] != "pull_request" or run["head_branch"] != head_ref
+                or name.casefold() != head_repo_name.casefold() or not since <= created <= until):
+            return False
+        return None if any(item["number"] != number for item in prs) else True
+
+    rows = _pages(_gh_json(repo_root, f"repos/{slug}/commits/{head_sha}/check-runs?check_name="
+                                      f"{quote(_CI_GATE, safe='')}&filter=all&per_page=100", paginate=True),
+                  "check_runs")
+    if rows is None:
+        return None  # an unreadable, partial or malformed CI Gate listing
+    suites: dict[int, set[Any]] = {}
+    check_ids = [row.get("id") if isinstance(row, dict) else None for row in rows]
+    if not all(_github_id(check_id) for check_id in check_ids) or len(set(check_ids)) != len(check_ids):
+        return None  # a repeated or malformed check run: the listing is not a set of distinct checks
+    for row in rows:
+        # Every row matches the listing's own filters and locates one Actions run; anything else is unknown.
+        run_id = actions_run_id(row, slug)
+        suite = row.get("check_suite")
+        suite_id = suite.get("id") if isinstance(suite, dict) else None
+        if run_id is None or row.get("name") != _CI_GATE or row.get("head_sha") != head_sha \
+                or not _github_id(suite_id):
+            return None
+        suites.setdefault(run_id, set()).add(suite_id)
+    workflows, gate_ids = set(), set()
+    for run_id, suite_ids in sorted(suites.items()):
+        gate_run = _gh_json(repo_root, f"repos/{slug}/actions/runs/{run_id}")
+        if (not isinstance(gate_run, dict) or not _github_id(gate_run.get("id")) or gate_run["id"] != run_id
+                or gate_run.get("head_sha") != head_sha or not _github_id(gate_run.get("check_suite_id"))
+                or suite_ids != {gate_run["check_suite_id"]} or not _github_id(gate_run.get("workflow_id"))):
+            return None  # the fetched run is not the one its check rows name: unknown
+        verdict = ours(gate_run)
+        if verdict is False:
+            continue
+        if verdict is None:
+            return None
+        workflows.add(gate_run["workflow_id"])
+        gate_ids.add(run_id)
+    if len(workflows) != 1:
+        return None  # no CI Gate run of this PR for the final head, or several workflows claim it
+    (workflow,) = workflows
+    runs = _pages(_gh_json(repo_root, f"repos/{slug}/actions/workflows/{workflow}/runs?event=pull_request"
+                                      f"&branch={quote(head_ref, safe='')}&per_page=100", paginate=True),
+                  "workflow_runs")
+    if runs is None:
+        return None
+    ids = [run.get("id") if isinstance(run, dict) else None for run in runs]
+    if (not all(_github_id(run_id) for run_id in ids) or len(set(ids)) != len(ids) or not gate_ids <= set(ids)
+            or any(not _github_id(run.get("workflow_id")) or run["workflow_id"] != workflow
+                   or run.get("event") != "pull_request"
+                   or run.get("head_branch") != head_ref for run in runs)):
+        return None  # duplicate or missing runs, or rows the listing's own filters should have excluded
+    attempts: list[Any] = []
+    for run in runs:
+        verdict = ours(run)
+        if verdict is None:
+            return None
+        if not verdict:
+            continue
+        latest = run.get("run_attempt")
+        if type(latest) is not int or latest < 1:
+            return None
+        for number_ in range(1, latest + 1):
+            if len(attempts) > emit.MAX_GROUP_LINKS:
+                return attempts  # oversize already: no further reads
+            attempt = run if number_ == latest else _gh_json(
+                repo_root, f"repos/{slug}/actions/runs/{run.get('id')}/attempts/{number_}")
+            if not _attempt_of(run, attempt, number_):
+                return None
+            started = emit.github_ts(attempt.get("run_started_at"))
+            if started is None:
+                return None
+            if started <= until:
+                attempts.append(attempt)
+    return attempts
+
+
+def emit_landing(repo_root: Path, pr: PullRequestInfo, *, batch_state: Path | None = None) -> str:
+    """Write the merged PR's ``pr.landed`` event once (``emit.LANDING_KEY``); never raises."""
+    try:
+        from lu_machinery.telemetry import emit, reader  # lazy-ok: telemetry stays off the closeout import path
+
+        slug = pr.repository or rw._pr_repository(repo_root)
+        key, visibility = emit.fleet_repo_of(slug)
+        if key is None or slug is None or not pr.head_sha:
+            return "unregistered"
+        state = emit.default_batch_state() if batch_state is None else batch_state
+        probe = emit.event_key({"repo": key, "pr": pr.number}, emit.LANDING_KEY)
+        if probe in reader.event_keys(state, visibility, emit.LANDING_EVENT, emit.LANDING_KEY):
+            return "duplicate"  # before any GitHub read
+        pull = _gh_json(repo_root, f"repos/{slug}/pulls/{pr.number}")
+        if not isinstance(pull, dict) or not pull.get("merged_at"):
+            return "not_merged"
+        if pull.get("number") != pr.number or not _github_id(pull.get("number")):
+            return "pr_mismatch"  # GitHub answered with another PR: nothing about this one is known
+        if pull.get("head", {}).get("sha") != pr.head_sha:
+            return "head_moved"
+        timeline: Any = None
+        attempts: Any = None
+        with contextlib.suppress(MergeCloseoutError, ValueError, TypeError, AttributeError):
+            timeline = _pages(_gh_json(repo_root, f"repos/{slug}/issues/{pr.number}/timeline?per_page=100",
+                                       paginate=True))
+        with contextlib.suppress(MergeCloseoutError, ValueError, TypeError, AttributeError):
+            attempts = _ci_attempts(repo_root, slug, pr.number, pr.head_sha, pull)
+        event = emit.pr_landed_event(repo=key, visibility=visibility, pr=pr.number, head_sha=pr.head_sha,
+                                     merged_at=str(pull["merged_at"]), timeline=timeline, attempts=attempts)
+        result = emit.emit_v2(event, state, unique_key=emit.LANDING_KEY)
+    except Exception as exc:  # telemetry never changes the closeout result
+        result = f"error: {type(exc).__name__}"
+    if result not in {"written", "duplicate"}:
+        print(f"telemetry pr.landed for PR {pr.number} not written: {result}", file=sys.stderr)
+    return result
+
+
 def _result_to_dict(result: CloseoutResult) -> dict[str, Any]:
     return {
         "pr": asdict(result.pr),
@@ -814,6 +1064,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"merge_closeout: {exc}", file=sys.stderr)
         return 2
 
+    if args.apply:  # the PR is proven MERGED here; the dispatcher's settlement runs this apply for every delivery
+        emit_landing(repo_root, result.pr)
     if args.json:
         print(json.dumps(_result_to_dict(result), indent=2))
     else:
