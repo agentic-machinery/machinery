@@ -8,12 +8,14 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.common import git_credentials
+from lu_machinery.orchestration import task_record_store
 from lu_machinery.review import record_cf_verdict as recorder
 from lu_machinery.review.review_lineage import (
     LineageRefused,
     ReviewRun,
     check_lineage,
     lineage_runs,
+    review_records,
     superseded_runs,
 )
 from tests.helpers import current_sol
@@ -738,3 +740,125 @@ def test_a_rejection_on_the_approved_head_still_refuses_the_repair_round(monkeyp
     )
     with pytest.raises(LineageRefused, match=rf"approved head {APPROVED} reads as CHANGES_REQUESTED, not APPROVED"):
         lineage(*rounds, exclude_head=CANDIDATE)
+
+
+def _valid_disk_review(task_id: str, repository: str = "org/repo") -> str:
+    return json.dumps({
+        "task_id": task_id,
+        "schema_version": 2,
+        "repository": repository,
+        "status": "done",
+        "review_profile": "code",
+    })
+
+
+def test_dispatcher_sidecar_json_is_never_read_as_a_task_record(tmp_path, monkeypatch):
+    """Defect class: a sidecar json next to task records is read as a task record.
+
+    A vanished or malformed dispatcher sidecar (``.tool-results.json``, ``.sandbox.json``,
+    ``.write-boundary.json``) in the hot or archive directory must never refuse review
+    admission scans (``review_records``, ``admitted_unknown_history``,
+    ``require_no_outside_review_in_flight``).
+    """
+    repository = "org/repo"
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (tmp_path / "a-review.json").write_text(_valid_disk_review("a-review", repository), encoding="utf-8")
+
+    # Malformed dispatcher sidecars in hot and archive directories are never read as records.
+    for directory in (tmp_path, archive):
+        for suffix in (".tool-results.json", ".sandbox.json", ".write-boundary.json"):
+            (directory / f"worker-malformed{suffix}").write_bytes(b'{"truncated":')
+
+    assert [path.name for path, _ in review_records(tmp_path, repository=repository)] == ["a-review.json"]
+    assert recorder.admitted_unknown_history(
+        repository=repository, branch="topic", head_sha=APPROVED, task_root=tmp_path, repo_root=tmp_path,
+    ) == ()
+    assert recorder.require_no_outside_review_in_flight(tmp_path, repository, APPROVED) is None
+
+    # A sidecar unlinked mid-scan (after listing, before read) never refuses any review-admission reader.
+    real_read_regular = task_record_store.read_regular_bytes
+    for reader_name, reader in (
+        ("review_records", lambda: [path.name for path, _ in review_records(tmp_path, repository=repository)]),
+        (
+            "admitted_unknown_history",
+            lambda: recorder.admitted_unknown_history(
+                repository=repository, branch="topic", head_sha=APPROVED, task_root=tmp_path, repo_root=tmp_path,
+            ),
+        ),
+        (
+            "require_no_outside_review_in_flight",
+            lambda: recorder.require_no_outside_review_in_flight(tmp_path, repository, APPROVED),
+        ),
+    ):
+        vanishing = tmp_path / "z-worker.tool-results.json"
+        vanishing.write_text('{"schema":"agy-tool-results.v1","calls":[]}', encoding="utf-8")
+
+        def unlink_sidecar_mid_scan(path, *, target=vanishing):
+            if target.exists() and path.name in ("a-review.json", target.name):
+                target.unlink()
+            return real_read_regular(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(task_record_store, "read_regular_bytes", unlink_sidecar_mid_scan)
+            result = reader()
+        assert not vanishing.exists(), reader_name
+        if reader_name == "review_records":
+            assert result == ["a-review.json"]
+        elif reader_name == "admitted_unknown_history":
+            assert result == ()
+        else:
+            assert result is None
+
+
+def test_unreadable_or_vanished_real_task_record_still_refuses(tmp_path, monkeypatch):
+    """Control: a vanished or unreadable real task record still refuses all review-admission readers."""
+    repository = "org/repo"
+    (tmp_path / "a-review.json").write_text(_valid_disk_review("a-review", repository), encoding="utf-8")
+    real_read_regular = task_record_store.read_regular_bytes
+
+    readers = (
+        (
+            "review_records",
+            lambda: review_records(tmp_path, repository=repository),
+            LineageRefused,
+            r"task record z-real\.json unreadable:",
+        ),
+        (
+            "admitted_unknown_history",
+            lambda: recorder.admitted_unknown_history(
+                repository=repository, branch="topic", head_sha=APPROVED, task_root=tmp_path, repo_root=tmp_path,
+            ),
+            recorder.BranchFactsError,
+            r"z-real\.json unreadable",
+        ),
+        (
+            "require_no_outside_review_in_flight",
+            lambda: recorder.require_no_outside_review_in_flight(tmp_path, repository, APPROVED),
+            recorder.RecordError,
+            r"RED_TEAM_REFUSED: task ledger unavailable",
+        ),
+    )
+
+    # 1. A real task record that vanishes between listing and read refuses (fail closed).
+    for name, reader, exc_type, pattern in readers:
+        vanishing = tmp_path / "z-real.json"
+        vanishing.write_text(_valid_disk_review("z-real", repository), encoding="utf-8")
+
+        def unlink_real_mid_scan(path, *, target=vanishing):
+            if target.exists() and path.name in ("a-review.json", target.name):
+                target.unlink()
+            return real_read_regular(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(task_record_store, "read_regular_bytes", unlink_real_mid_scan)
+            with pytest.raises(exc_type, match=pattern):
+                reader()
+        assert not vanishing.exists(), name
+
+    # 2. A malformed real task record refuses (fail closed).
+    damaged = tmp_path / "z-real.json"
+    damaged.write_bytes(b'{"schema_version":2,')
+    for _name, reader, exc_type, pattern in readers:
+        with pytest.raises(exc_type, match=pattern):
+            reader()

@@ -64,6 +64,7 @@ from lu_machinery.orchestration.integration_sweep import (
 from lu_machinery.orchestration.task_record_store import (
     ARCHIVE_DIR_NAME,
     TaskIdentityMismatch,
+    _is_dispatcher_sidecar,
     is_identical_copy,
     misnamed_record_refusal,
     parse_task_record,
@@ -380,7 +381,11 @@ def _warn_identical_copies(copies: list[tuple[str, str]]) -> None:
 
 
 def _review_records(task_root: Path, *, repository: str) -> list[tuple[Path, dict[str, Any]]]:
-    paths = [*sorted((task_root / ARCHIVE_DIR_NAME).glob("*.json")), *sorted(task_root.glob("*.json"))]
+    paths = [
+        path
+        for path in (*sorted((task_root / ARCHIVE_DIR_NAME).glob("*.json")), *sorted(task_root.glob("*.json")))
+        if not _is_dispatcher_sidecar(path)
+    ]
     target_repository = _repository_key(repository)
     records = []
     copies: list[tuple[str, str]] = []
