@@ -1,11 +1,13 @@
 """One smoke command for the Monitor API, the Sources server, and pinned host units.
 
 ``api`` GETs every ``all_page_contracts()`` URL and every parameter-free GET
-covered by an HTTP route contract. Each must answer within the budget with no
-5xx. ``sources`` checks the Sources server the host unit actually runs
-(loopback ``/health``, then one ``verify_word``). ``host`` requires every unit
-named by ``Requires=`` in the packaged
-``lu_machinery/packaging/systemd/learn-ukrainian-loopback.target``
+covered by an HTTP route contract. Each must answer within the bounded API
+budget (default ``DEFAULT_API_BUDGET_S``) with no 5xx and valid OpenAPI shape;
+passing routes at or above ``DEFAULT_SLOW_THRESHOLD_S`` are reported as latency
+data in ``slow`` rather than failing the gate. ``sources`` checks the Sources
+server the host unit actually runs (loopback ``/health``, then one
+``verify_word``). ``host`` requires every unit named by ``Requires=`` in the
+packaged ``lu_machinery/packaging/systemd/learn-ukrainian-loopback.target``
 to report ``active``.
 
 The JSON document on stdout is the receipt. It records status, elapsed time,
@@ -19,6 +21,7 @@ import contextlib
 import http.client
 import importlib.util
 import json
+import math
 import os
 import re
 import subprocess
@@ -39,8 +42,16 @@ DEFAULT_MONITOR = "http://127.0.0.1:8765"
 DEFAULT_SOURCES = "http://127.0.0.1:8766"
 DEFAULT_WORD = "мова"
 DEFAULT_BUDGET_S = 1.0
-# A cold verify_word on the live server takes several seconds. The 1s budget
-# is for /health and for Monitor GETs; the tool call has its own ceiling.
+# Monitor runs one worker on a shared host where healthy GETs routinely take
+# 1-2s under normal worker load. A 10s per-request ceiling absorbs load jitter
+# without abandoning in-flight work on that worker, while still failing hung
+# routes; passing routes at or above DEFAULT_SLOW_THRESHOLD_S stay visible as
+# latency data.
+DEFAULT_API_BUDGET_S = 10.0
+DEFAULT_SLOW_THRESHOLD_S = 1.0
+# A cold verify_word on the live server takes several seconds. DEFAULT_BUDGET_S
+# is for Sources /health, DEFAULT_API_BUDGET_S is for Monitor GETs, and the
+# tool call has its own ceiling.
 TOOL_TIMEOUT_S = 20.0
 JSON_LIMIT = 2_000_000
 TOOL_LIMIT = 65_536
@@ -236,29 +247,35 @@ def _check(
     }
 
 
-def check_get(base_url: str, path: str, *, budget: float) -> dict[str, Any]:
+def _validate_budget(budget: float) -> float:
+    if (
+        isinstance(budget, bool)
+        or not isinstance(budget, (int, float))
+        or not math.isfinite(budget)
+        or budget <= 0
+    ):
+        raise VerifyFailure("budget must be a finite positive number")
+    return float(budget)
+
+
+def check_get(
+    base_url: str, path: str, *, budget: float = DEFAULT_API_BUDGET_S
+) -> dict[str, Any]:
+    budget = _validate_budget(budget)
     url = base_url.rstrip("/") + path
     headers = {"Connection": "close", "Accept": "application/json, text/html;q=0.9"}
     status, _payload, elapsed, detail = _exchange(
         url, method="GET", timeout=budget, headers=headers
     )
-    attempts = [round(elapsed, 3)]
-    if status is None and detail == "timed out":
-        status, _payload, elapsed, detail = _exchange(
-            url, method="GET", timeout=budget, headers=headers
-        )
-        attempts.append(round(elapsed, 3))
     ok, detail = _judge(status, elapsed, detail, budget=budget)
-    check = _check(path, ok=ok, status=status, elapsed=elapsed, detail=detail)
-    if len(attempts) > 1:
-        check["attempt_elapsed_s"] = attempts
-    return check
+    return _check(path, ok=ok, status=status, elapsed=elapsed, detail=detail)
 
 
 def discover_api_paths(
-    base_url: str, *, budget: float = DEFAULT_BUDGET_S
+    base_url: str, *, budget: float = DEFAULT_API_BUDGET_S
 ) -> tuple[list[str], bool]:
     """Return the GET targets and whether the product route contracts were loaded."""
+    budget = _validate_budget(budget)
     pages, contracts, loaded = joined_contracts()
     status, payload, elapsed, detail = _exchange(
         base_url.rstrip("/") + "/openapi.json",
@@ -296,31 +313,45 @@ def discover_api_paths(
 def _wait_for_worker(base_url: str, *, budget: float) -> bool:
     """Wait until ``/`` answers inside the budget.
 
-    Monitor runs one worker. A GET that the client abandons at 1s keeps running
-    on that worker, so the next route would be timed while it is only queued.
-    This wait is not a check. It returns False when the worker never frees.
+    Monitor runs one worker. A GET that the client abandons at the budget keeps
+    running on that worker, so the next route would be timed while it is only
+    queued. This wait is not a check. It returns False immediately on a refused
+    connection or when the worker never frees within the bounded wait cap.
     """
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline:
-        status, _payload, elapsed, _detail = _exchange(
+    wait_cap = min(15.0, budget * 2.0)
+    deadline = time.monotonic() + wait_cap
+    for _ in range(2):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        status, _payload, elapsed, detail = _exchange(
             base_url.rstrip("/") + "/",
             method="GET",
-            timeout=budget,
+            timeout=min(budget, remaining),
             headers={"Connection": "close", "Accept": "text/html"},
         )
         if status is not None and elapsed < budget:
             return True
+        if status is None and detail == "connection failed":
+            return False
     return False
 
 
 def run_api(
-    base_url: str, paths: Sequence[str], *, budget: float, product_contracts: bool
+    base_url: str,
+    paths: Sequence[str],
+    *,
+    budget: float = DEFAULT_API_BUDGET_S,
+    product_contracts: bool,
+    slow_threshold: float = DEFAULT_SLOW_THRESHOLD_S,
 ) -> dict[str, Any]:
+    budget = _validate_budget(budget)
+    slow_threshold = _validate_budget(slow_threshold)
     checks: list[dict[str, Any]] = []
     for index, path in enumerate(paths):
         item = check_get(base_url, path, budget=budget)
         checks.append(item)
-        if item["status"] is not None:
+        if item["status"] is not None or index + 1 >= len(paths):
             continue
         if _wait_for_worker(base_url, budget=budget):
             continue
@@ -335,11 +366,18 @@ def run_api(
                 )
             )
         break
+    slow = [
+        item["target"]
+        for item in checks
+        if item["ok"] and item["elapsed_s"] >= slow_threshold
+    ]
     return _area(
         "api",
         checks,
         base_url=base_url,
         budget_s=budget,
+        slow_threshold_s=slow_threshold,
+        slow=slow,
         product_contracts=product_contracts,
     )
 
@@ -369,8 +407,11 @@ def _verify_word_ok(payload: bytes) -> bool:
     return isinstance(text, str) and "matches in VESUM" in text
 
 
-def run_sources(base_url: str, word: str, *, budget: float) -> dict[str, Any]:
+def run_sources(
+    base_url: str, word: str, *, budget: float = DEFAULT_BUDGET_S
+) -> dict[str, Any]:
     """Probe the running Sources server. A new stdio process would hide a down unit."""
+    budget = _validate_budget(budget)
     health_url = base_url.rstrip("/") + "/health"
     status, payload, elapsed, detail = _exchange(
         health_url,
@@ -553,7 +594,7 @@ def run(
     base_url: str = DEFAULT_MONITOR,
     sources_url: str = DEFAULT_SOURCES,
     word: str = DEFAULT_WORD,
-    budget: float = DEFAULT_BUDGET_S,
+    budget: float | None = None,
     api_paths: Sequence[str] | None = None,
     product_contracts: bool | None = None,
 ) -> dict[str, Any]:
@@ -561,26 +602,39 @@ def run(
     unknown = [area for area in areas if area not in AREAS]
     if unknown or not areas:
         raise VerifyFailure("area must be api, sources, or host")
+    if budget is not None:
+        budget = _validate_budget(budget)
+    api_budget = DEFAULT_API_BUDGET_S if budget is None else budget
+    sources_budget = DEFAULT_BUDGET_S if budget is None else budget
     results: list[dict[str, Any]] = []
     for area in areas:
         if area == "api":
             try:
                 if api_paths is None:
-                    paths, loaded = discover_api_paths(base_url, budget=budget)
+                    paths, loaded = discover_api_paths(base_url, budget=api_budget)
                 else:
                     paths, loaded = list(api_paths), bool(product_contracts)
                 results.append(
-                    run_api(base_url, paths, budget=budget, product_contracts=loaded)
+                    run_api(
+                        base_url,
+                        paths,
+                        budget=api_budget,
+                        product_contracts=loaded,
+                    )
                 )
             except VerifyFailure as exc:
                 results.append(
                     _failed_area(
-                        "api", exc.detail, check=exc.check, base_url=base_url, budget_s=budget
+                        "api",
+                        exc.detail,
+                        check=exc.check,
+                        base_url=base_url,
+                        budget_s=api_budget,
                     )
                 )
         elif area == "sources":
             try:
-                results.append(run_sources(sources_url, word, budget=budget))
+                results.append(run_sources(sources_url, word, budget=sources_budget))
             except VerifyFailure as exc:
                 results.append(
                     _failed_area("sources", exc.detail, base_url=sources_url)
@@ -656,10 +710,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--budget-seconds",
         type=float,
-        default=DEFAULT_BUDGET_S,
+        default=None,
         help=(
             "Seconds each API GET and the Sources /health check must finish within "
-            f"(default: {DEFAULT_BUDGET_S:g}). The verify_word call allows {TOOL_TIMEOUT_S:g}s."
+            f"(defaults: {DEFAULT_API_BUDGET_S:g}s for api, {DEFAULT_BUDGET_S:g}s for sources /health; "
+            f"passing api routes at or above {DEFAULT_SLOW_THRESHOLD_S:g}s are reported in slow). "
+            f"The verify_word call allows {TOOL_TIMEOUT_S:g}s."
         ),
     )
     parser.add_argument(
@@ -669,8 +725,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Also write the JSON receipt to this path. Stdout always receives it. Default: stdout only.",
     )
     args = parser.parse_args(argv)
-    if not args.word.strip() or args.budget_seconds <= 0:
-        parser.error("--word must be non-empty and --budget-seconds must be positive")
+    if not args.word.strip() or (
+        args.budget_seconds is not None
+        and (not math.isfinite(args.budget_seconds) or args.budget_seconds <= 0)
+    ):
+        parser.error(
+            "--word must be non-empty and --budget-seconds must be a finite positive number"
+        )
     try:
         receipt = run(
             args.area,
