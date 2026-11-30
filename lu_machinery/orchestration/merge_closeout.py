@@ -27,7 +27,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 from urllib.parse import quote
 
 _IMPORT_ROOT = str(Path(__file__).resolve().parents[2])
@@ -731,6 +731,19 @@ def _pages(pages: Any, member: str | None = None) -> list[Any] | None:
     return items
 
 
+def _github_id(value: Any) -> bool:
+    """A GitHub numeric id: a positive int (a bool is not one, though ``True == 1``)."""
+    return type(value) is int and value > 0
+
+
+def _github_name(value: Any) -> TypeGuard[str]:
+    """A GitHub name (repository, branch, event): non-empty printable ASCII without whitespace. Anything else is
+    malformed, never a different name: blank or whitespace-only values and non-ASCII spellings that casefold onto
+    an ASCII name (U+212A KELVIN SIGN) cannot prove a run foreign or ours."""
+    return (isinstance(value, str) and bool(value) and value.isascii() and value.isprintable()
+            and not any(char.isspace() for char in value))
+
+
 def _branch_is_this_prs(repo_root: Path, slug: str, number: int, head_repo: str, head_ref: str, since: str,
                         until: str) -> bool:
     """True only when GitHub lists this PR, and no other PR, from ``head_repo:head_ref`` open at any time in
@@ -746,7 +759,7 @@ def _branch_is_this_prs(repo_root: Path, slug: str, number: int, head_repo: str,
     seen = False
     for pull in pulls:
         head = pull.get("head") if isinstance(pull, dict) else None
-        if (type(pull.get("number") if isinstance(pull, dict) else None) is not int or not isinstance(head, dict)
+        if (not _github_id(pull.get("number") if isinstance(pull, dict) else None) or not isinstance(head, dict)
                 or head.get("label") != f"{owner}:{head_ref}"):
             return False  # malformed, or a row the head filter should have excluded: proves nothing
         if pull["number"] == number:
@@ -763,7 +776,8 @@ def _branch_is_this_prs(repo_root: Path, slug: str, number: int, head_repo: str,
 
 def _attempt_of(run: dict[str, Any], attempt: Any, number: int) -> bool:
     """A rerun-attempt payload is that run's own attempt ``number`` for the same head."""
-    return (isinstance(attempt, dict) and attempt.get("id") == run.get("id") and attempt.get("run_attempt") == number
+    return (isinstance(attempt, dict) and _github_id(attempt.get("id")) and attempt["id"] == run.get("id")
+            and type(attempt.get("run_attempt")) is int and attempt["run_attempt"] == number
             and attempt.get("head_sha") == run.get("head_sha"))
 
 
@@ -775,8 +789,9 @@ def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: d
     was created while the PR was open (``created_at`` to ``merged_at``). The workflow is the one whose pull-request
     CI Gate run is for the final head on that branch. Every listing must be provably complete (``_pages``) and every
     row must match the listing's own filters (head, check name, workflow, event, branch); each CI Gate check row
-    must name the run fetched for it (id, head, check suite), and the workflow listing must hold every CI Gate run
-    of this PR, each once. Every candidate then goes through one three-way classifier (``ours``): the time, branch
+    must name the run fetched for it (id, head, check suite) and appear once, and the workflow listing must hold
+    every CI Gate run of this PR, each once. Ids must be positive ints (``_github_id``) and names well-formed
+    (``_github_name``). Every candidate then goes through one three-way classifier (``ours``): the time, branch
     and repository bounds first, then the PR-number check. A missing or blank branch, head repository, event or
     time, a malformed, partial or contradictory listing, run, membership or attempt payload, or a run inside those
     bounds naming another PR is None (unknown), never an empty or partial set. An
@@ -791,7 +806,7 @@ def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: d
     head_repo = head.get("repo") if isinstance(head, dict) else None
     head_repo_name = head_repo.get("full_name") if isinstance(head_repo, dict) else None
     since, until = emit.github_ts(pull.get("created_at")), emit.github_ts(pull.get("merged_at"))
-    if not (isinstance(head_ref, str) and head_ref and isinstance(head_repo_name, str) and since and until):
+    if not (_github_name(head_ref) and _github_name(head_repo_name) and since and until):
         return None
     if not _branch_is_this_prs(repo_root, slug, number, head_repo_name, head_ref, since, until):
         return None
@@ -804,10 +819,9 @@ def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: d
             return None
         created, repo, prs = emit.github_ts(run.get("created_at")), run.get("head_repository"), run.get("pull_requests")
         name = repo.get("full_name") if isinstance(repo, dict) else None
-        if (created is None or not (isinstance(name, str) and name) or not (isinstance(run.get("event"), str)
-                and run["event"]) or not (isinstance(run.get("head_branch"), str) and run["head_branch"])
-                or not isinstance(prs, list)
-                or any(not isinstance(item, dict) or type(item.get("number")) is not int for item in prs)):
+        if (created is None or not _github_name(name) or not _github_name(run.get("event"))
+                or not _github_name(run.get("head_branch")) or not isinstance(prs, list)
+                or any(not isinstance(item, dict) or not _github_id(item.get("number")) for item in prs)):
             return None
         if (run["event"] != "pull_request" or run["head_branch"] != head_ref
                 or name.casefold() != head_repo_name.casefold() or not since <= created <= until):
@@ -820,19 +834,24 @@ def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: d
     if rows is None:
         return None  # an unreadable, partial or malformed CI Gate listing
     suites: dict[int, set[Any]] = {}
+    check_ids = [row.get("id") if isinstance(row, dict) else None for row in rows]
+    if not all(_github_id(check_id) for check_id in check_ids) or len(set(check_ids)) != len(check_ids):
+        return None  # a repeated or malformed check run: the listing is not a set of distinct checks
     for row in rows:
         # Every row matches the listing's own filters and locates one Actions run; anything else is unknown.
-        run_id = actions_run_id(row, slug) if isinstance(row, dict) else None
-        if run_id is None or row.get("name") != _CI_GATE or row.get("head_sha") != head_sha:
-            return None
+        run_id = actions_run_id(row, slug)
         suite = row.get("check_suite")
-        suites.setdefault(run_id, set()).add(suite.get("id") if isinstance(suite, dict) else None)
+        suite_id = suite.get("id") if isinstance(suite, dict) else None
+        if run_id is None or row.get("name") != _CI_GATE or row.get("head_sha") != head_sha \
+                or not _github_id(suite_id):
+            return None
+        suites.setdefault(run_id, set()).add(suite_id)
     workflows, gate_ids = set(), set()
     for run_id, suite_ids in sorted(suites.items()):
         gate_run = _gh_json(repo_root, f"repos/{slug}/actions/runs/{run_id}")
-        if (not isinstance(gate_run, dict) or gate_run.get("id") != run_id or gate_run.get("head_sha") != head_sha
-                or type(gate_run.get("check_suite_id")) is not int or suite_ids != {gate_run["check_suite_id"]}
-                or type(gate_run.get("workflow_id")) is not int):
+        if (not isinstance(gate_run, dict) or not _github_id(gate_run.get("id")) or gate_run["id"] != run_id
+                or gate_run.get("head_sha") != head_sha or not _github_id(gate_run.get("check_suite_id"))
+                or suite_ids != {gate_run["check_suite_id"]} or not _github_id(gate_run.get("workflow_id"))):
             return None  # the fetched run is not the one its check rows name: unknown
         verdict = ours(gate_run)
         if verdict is False:
@@ -850,8 +869,9 @@ def _ci_attempts(repo_root: Path, slug: str, number: int, head_sha: str, pull: d
     if runs is None:
         return None
     ids = [run.get("id") if isinstance(run, dict) else None for run in runs]
-    if (any(type(run_id) is not int for run_id in ids) or len(set(ids)) != len(ids) or not gate_ids <= set(ids)
-            or any(run.get("workflow_id") != workflow or run.get("event") != "pull_request"
+    if (not all(_github_id(run_id) for run_id in ids) or len(set(ids)) != len(ids) or not gate_ids <= set(ids)
+            or any(not _github_id(run.get("workflow_id")) or run["workflow_id"] != workflow
+                   or run.get("event") != "pull_request"
                    or run.get("head_branch") != head_ref for run in runs)):
         return None  # duplicate or missing runs, or rows the listing's own filters should have excluded
     attempts: list[Any] = []
@@ -895,6 +915,8 @@ def emit_landing(repo_root: Path, pr: PullRequestInfo, *, batch_state: Path | No
         pull = _gh_json(repo_root, f"repos/{slug}/pulls/{pr.number}")
         if not isinstance(pull, dict) or not pull.get("merged_at"):
             return "not_merged"
+        if pull.get("number") != pr.number or not _github_id(pull.get("number")):
+            return "pr_mismatch"  # GitHub answered with another PR: nothing about this one is known
         if pull.get("head", {}).get("sha") != pr.head_sha:
             return "head_moved"
         timeline: Any = None
