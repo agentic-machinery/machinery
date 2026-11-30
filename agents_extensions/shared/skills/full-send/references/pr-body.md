@@ -34,6 +34,13 @@ typed publisher (`docs/dev/agent-public-text.md`), which scans every field befor
 7. **Credit**: original contributors (after `takeover`), and the model and harness that wrote
    the change, as the harness reports them. Never guess a model name.
 
+## Agent-facing capabilities
+
+A PR that adds an agent-facing capability (a CLI, API endpoint, Monitor page or report agents
+should use) changes, in the same PR, the skill or rule line that tells agents when and how to use
+it, and its body names that line (`file`, the line's text). The reviewer checks both; a missing
+line is a finding.
+
 Never put host paths, server or deployment details, private task metadata, private transcripts
 or the operator's words in a title or body (rules core P8).
 

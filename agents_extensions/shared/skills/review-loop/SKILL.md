@@ -180,7 +180,9 @@ hand off, push, open or update the draft PR, and settle per
    not exist), `no_live_trigger` (the code exists, but a named guard, caller or configuration
    keeps its trigger from occurring on the real system), `out_of_scope` or `duplicate`. Every
    label except `fixed` needs one line of evidence, which also goes in the delta brief. Model
-   stats counts the labels per reviewer.
+   stats counts the labels per reviewer, and the first-pass report
+   (`"$PY" -m lu_machinery.review.first_pass_report`, `docs/runbooks/review-verdicts.md`) reads
+   these labels and every recorded verdict, so an unlabelled finding or unrecorded verdict leaves it incomplete.
 
    ```bash
    "$PY" -m lu_machinery.review.record_cf_verdict finding-outcome --task-id "$REVIEW_TASK" --pr "$PR" \

@@ -6,7 +6,8 @@ The one format for lane-to-CTO and CTO-to-operator status reports. Other files p
 
 At most 8 lines, in this order:
 
-1. **SHIPPED** since the last report: issues closed, PRs merged, user-visible features.
+1. **SHIPPED** since the last report: issues closed, PRs merged, user-visible features, and
+   each new agent-facing capability with the skill line that tells agents to use it.
 2. **IN PROGRESS**: outcome, PR or task, ETA.
 3. **BLOCKERS**: what, and who can fix it.
 4. **FRICTION**: a tool or process that cost time.
