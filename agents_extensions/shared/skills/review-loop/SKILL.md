@@ -222,10 +222,10 @@ hand off, push, open or update the draft PR, and settle per
    Exit 0 means recorded with a JSON receipt; exit 1 means refused, so nothing is recorded.
    If an accepted P0 or P1 finding lands on a PR that already has a recorded APPROVE, add the
    `hold` label at once: `"$PY" -m lu_machinery.publish pr-edit --number "$PR" --add-labels hold`.
-   On an APPROVE carrying eligible P3s or final-round non-security P2s
-   ([policy](references/policy.md#recording-the-verdict)), keep the `hold` label in place until
-   every carried ID is filed as an owned `known-issue` ticket and every ticket link verifies in
-   the PR ledger on the approved head.
+   On an APPROVE carrying eligible non-security P3s or final-round non-security P2s,
+   set each carried ID's state in the PR ledger for the approved head to
+   `carried, ticket pending (claude-cto)`. Proceed when the other landing gates pass.
+   The CTO files the tickets after merge ([policy](references/policy.md#recording-the-verdict)).
 
 ## Always true, whatever the round
 

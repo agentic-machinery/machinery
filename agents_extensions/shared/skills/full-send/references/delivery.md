@@ -141,12 +141,10 @@ Every item must hold on the **current** head. A moved head voids the verdict and
    landing. Where the base branch has a merge queue (`isMergeQueueEnabled`, `full-send` step 7),
    PR CI never replaces the merge-group CI Gate on the real queue candidate (`workflow.md` §
    Merge policy); without one, these same-head checks are the last CI gate.
-4. Carried findings and follow-ups: on an APPROVE carrying eligible P3s or final-round
-   non-security P2s ([policy §4](../../review-loop/references/policy.md#4-convergence),
-   [Recording the verdict](../../review-loop/references/policy.md#recording-the-verdict)), keep
-   the landing hold (`hold` label / `landing_state.hold`) in place until `claude-cto` files each
-   carried ID as an owned `known-issue` ticket and every ticket link is verified in the PR ledger
-   on the approved head. Once verified, a non-blocking carried follow-up does not block merge.
+4. On an APPROVE carrying eligible non-security P3s or final-round non-security P2s,
+   record `carried, ticket pending (claude-cto)` for each carried ID in the PR ledger for
+   the approved head. Land once the other gates pass. The CTO files the tickets after merge
+   ([review policy](../../review-loop/references/policy.md#recording-the-verdict)).
 5. The PR is open, not a draft, mergeable and not BEHIND or DIRTY against its base.
 
 After the gate, `full-send` lands through `pr-merge` (`full-send` step 8), which enqueues where

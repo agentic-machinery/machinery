@@ -23,7 +23,8 @@ PR has merged since the last full release, the command skips (exit 0,
 version files are behind or the `CI Gate` run has not passed), it refuses
 (exit 1) and publishes nothing.
 
-`claude-cto` runs every cut, on the host, as one command (Cut a release). A
+`claude-cto` [reconciles carried findings](#changelog) before running the
+cut command. `claude-cto` runs every cut, on the host, as one command (Cut a release). A
 worker or driver does not run it: when its change has merged, it tells
 `claude-cto` in its report. One runner means two cuts never overlap. The cut
 tags `main`'s HEAD; there is no release PR. `main` already carries the next
@@ -88,9 +89,13 @@ GitHub release is not a pre-release. A withdrawn pre-release, or a tag with no
 release, shipped nothing, so the PRs it held are listed again under the next
 version. `<full>` is the previous tag unless that tag was withdrawn.
 
-List every issue with the `known-issue` label that the release fixed or that
-is still open. Each issue records one P3 finding carried with the reviewer's
-approval.
+Before cutting the release, reconcile every carried ID in the PR ledger for
+each PR merged after `v<full>` through the candidate commit against an owned
+`known-issue` ticket that names the PR and ID. Use the recorder's
+`Residuals:` comment only to cross-check the ledger. The recorder omits that
+line when a review carries a P2. If a ticket is missing, wait for `claude-cto`
+to file it before cutting the release. List every `known-issue` ticket the
+release fixed or that is still open.
 
 The `/machinery` page links the installed version to
 `CHANGELOG.md#v<version>` on `main`, so the anchor line is required.
