@@ -409,12 +409,46 @@ def test_author_settle_records_its_pr(batch_state: Path) -> None:
                         "delivery_pr": "Example-Org/pub#1780", "delivery_prs": ["Example-Org/pub#1780"]},
                  exclusive=True)
     (event,) = reader.settlements(batch_state, "public", today=NOW, repos=REPOS)
-    assert (event["repo"], event["pr"], event["delivery_prs"]) == ("pub", 1780, [1780])
+    assert (event["repo"], event["pr"], event["delivery_prs"], event["pr_source"]) == ("pub", 1780, [1780],
+                                                                                         "merged_delivery")
 
     dispatched = emit_mod.settlement_event(_record(pr=12, delivery_pr="example-org/pub#13"), repos=REPOS)
-    assert dispatched["pr"] == 12  # the PR the task was dispatched for wins
+    assert (dispatched["pr"], dispatched["pr_source"]) == (12, "dispatched")  # the dispatched-for PR wins
     foreign = emit_mod.settlement_event(_record(delivery_pr="example-org/priv#14"), repos=REPOS)
-    assert (foreign["pr"], foreign["invalid_fields"]) == (None, ["pr"])
+    assert (foreign["pr"], foreign["pr_source"], foreign["invalid_fields"]) == (None, None, ["pr"])
+
+
+def test_author_settle_records_its_open_pr(batch_state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: author run unjoined to its open PR. An author task whose PR is still open (or closed, or merged
+    later by a successor) has no merged delivery, so it settled with pr null and no reader could join the run to the
+    PR it opened; a PR opened on the branch before the task started is an earlier task's, never this one's."""
+    from lu_machinery.dispatcher import git as git_mod
+    from lu_machinery.dispatcher import worker
+
+    started = "2026-11-30T10:00:00+00:00"
+    side = {"ref": "claude/author-2", "repo": {"full_name": "Example-Org/pub"}}
+    rows = [{"number": 41, "state": "open", "created_at": "2026-11-30T10:30:00Z", "head": side,
+             "base": {"repo": {"full_name": "Example-Org/pub"}}},
+            {"number": 7, "state": "closed", "created_at": "2026-11-29T10:30:00Z", "head": side,
+             "base": {"repo": {"full_name": "Example-Org/pub"}}}]
+    monkeypatch.setattr(git_mod, "_branch_pulls", lambda repo, branch: rows if branch == "claude/author-2" else [])
+    record = {"schema_version": 2, **_record("author-2"), "pid": None, "started_at": started,
+              "worktree_remote_url": "https://github.com/Example-Org/pub.git", "worktree_base_ref": "origin/main",
+              "worktree_branch": "claude/author-2"}
+    worker._record_opened_prs(record)
+    assert record["opened_prs"] == ["Example-Org/pub#41"]
+    store._write(store.record_path("author-2"), record, exclusive=True)
+    (event,) = reader.settlements(batch_state, "public", today=NOW, repos=REPOS)
+    assert (event["pr"], event["pr_source"], event["opened_prs"], event["delivery_prs"]) == (41, "opened", [41], None)
+
+    def refused(repo: str, branch: str) -> list[dict]:
+        raise git_mod.GitHubRefused("GitHub admission refused the read")
+
+    monkeypatch.setattr(git_mod, "_branch_pulls", refused)
+    unknown = {key: value for key, value in record.items() if key != "opened_prs"}
+    worker._record_opened_prs(unknown)
+    assert ("opened_prs" not in unknown, unknown["opened_prs_lookup"]) == (True, "error:GitHubRefused")
+    assert emit_mod.settlement_event(unknown, repos=REPOS)["pr"] is None
 
 
 def test_admission_refusal_records_requested_task_id(batch_state: Path) -> None:

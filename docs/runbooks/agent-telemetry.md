@@ -62,7 +62,7 @@ How to read the answers:
 
   | Event | Fields |
   | --- | --- |
-  | `task.settled` | `repo` and integer `pr` identify the PR when known. `requested_task_id` is the ID supplied to a refused dispatch. `delegated_children` holds the known live child IDs when visible to the caller. `settle_cause` holds the typed cause, including `orchestrator_orphaned_children`. |
+  | `task.settled` | `repo` and integer `pr` identify the PR when known; `pr_source` says where it came from: `dispatched` (the PR the task was dispatched for), `merged_delivery` (its verified merged delivery) or `opened` (the one PR it opened, in any state, so an author run joins its PR while it is open, closed or merged by a successor). `opened_prs` lists the PRs the task opened from its own branch since it started (empty when none); it is null when the settlement could not read them (`opened_prs_lookup` in the task record) and on runs settled before it was recorded. `requested_task_id` is the ID supplied to a refused dispatch. `delegated_children` holds the known live child IDs when visible to the caller. `settle_cause` holds the typed cause, including `orchestrator_orphaned_children`. |
   | `ci.result` | `repo`, integer `pr`, and `head_sha` identify the PR and its head. `ticket` names the issue when resolvable. `binding` is `exact` when the run names the PR and its head, `by_head_sha` when the run identifies the head alone, or `unbound` with a `binding_reason`. |
   | `merge_group.result` | `pr` is a list of PR numbers for the candidate's observed queue ref. `head_sha`, `ticket`, `binding`, and `binding_reason` describe that association. `receipts` names candidate membership, and `blamed_pr` identifies a PR when the evidence attributes a failure to it. |
 
