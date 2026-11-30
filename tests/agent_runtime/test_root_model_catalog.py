@@ -492,7 +492,7 @@ def test_catalog_refuses_gemini_on_other_review_transport():
 def test_catalog_rejects_learner_content_as_a_code_closeout_profile():
     broken = deepcopy(load_model_catalog())
     broken["review_candidates"]["openai_frontier"]["review_profiles"].append("content")
-    with pytest.raises(ModelCatalogError, match="unsupported code-closeout profiles"):
+    with pytest.raises(ModelCatalogError, match="unsupported review profiles"):
         validate_catalog(broken)
 
 
@@ -1285,6 +1285,32 @@ def test_unpinned_agy_review_runs_the_formal_review_default_not_the_work_model(m
     checks.check_model_admission("agy", formal, "read-only", review, b"review the change")
     with pytest.raises(ValueError, match="holds no review"):
         checks.check_model_admission("agy", work, "read-only", review, b"review the change")
+    checks.check_model_admission("claude", "claude-opus-5-5", "read-only", review, b"review the change")
+    with pytest.raises(ValueError, match="UKRAINIAN_REVIEW_SEAT_REFUSED"):
+        checks.check_model_admission("claude", "claude-sonnet-5-5", "read-only", review, b"review the change")
+    attempt = {
+        "mode": "read-only", "review_dispatch": True, "review_attempt": True,
+        "review_profile": "ukrainian", "claude_account": HOST_ACCOUNT,
+    }
+    (opus,) = target_admission.resolve_and_admit(("claude",), model="claude-opus-5-5", **attempt)
+    assert opus.recipient == "claude"
+    with pytest.raises(target_admission.ReviewAdmissionRefused, match="REVIEW_ATTEMPT_IDENTITY_REFUSED"):
+        target_admission.resolve_and_admit(("claude",), model="claude-sonnet-5-5", **attempt)
+    aliased = {**attempt, "review_profile": "code", "task_family": "ukrainian-review"}
+    with pytest.raises(target_admission.ReviewAdmissionRefused, match="REVIEW_ATTEMPT_IDENTITY_REFUSED"):
+        target_admission.resolve_and_admit(("claude",), model="claude-sonnet-5-5", **aliased)
+    with pytest.raises(ValueError, match="UKRAINIAN_REVIEW_SEAT_REFUSED"):
+        checks.check_model_admission("cursor", "grok-4.7-high", "read-only", review, b"review the change")
+    checks.check_model_admission(
+        "claude", "claude-sonnet-5-5", "read-only",
+        {"review_profile": "code", "language_lane": "False"}, b"review the change",
+    )
+    (ordinary_claude,) = target_admission.resolve_and_admit(
+        ("claude",), model="claude-sonnet-5-5",
+        **{**attempt, "review_profile": "code", "language_lane": "False"},
+    )
+    assert ordinary_claude.model == "claude-sonnet-5-5"
+
 
 
 @pytest.mark.parametrize(

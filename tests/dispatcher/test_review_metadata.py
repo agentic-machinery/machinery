@@ -408,7 +408,7 @@ pytestmark = pytest.mark.usefixtures("configured_roots")
 
 
 @pytest.mark.parametrize("agent,model,flags,refusal", [
-    ("claude", "claude-sonnet-5-5", ("--review-profile", "ukrainian"), "Ukrainian review needs a Gemini or Sol seat"),
+    ("claude", "claude-sonnet-5-5", ("--review-profile", "ukrainian"), "UKRAINIAN_REVIEW_SEAT_REFUSED"),
     ("agy", "gemini-4-neon-high", ("--review-profile", " Ukrainian "), "protected scope needs a code-profile review"),
     ("claude", "claude-sonnet-5-5", ("--review-profile", "Code"), "Sonnet is excluded from security review"),
     ("claude", "claude-sonnet-5-5", (), "Sonnet is excluded from security review"),
@@ -472,7 +472,8 @@ def test_mislabelled_review_dispatch_cannot_avoid_the_critical_floor(dispatch, m
         record = dispatch(*review, agent=agent, model=model)
         assert (record["model"], record["review_branch"], record["pinned_head"]) == (model, "review/target", head)
     else:
-        dispatch(*review, agent=agent, model=model, expected=2, refusal="review_setup_refusal")
+        stage = "route_eligibility" if refusal == "UKRAINIAN_REVIEW_SEAT_REFUSED" else "review_setup_refusal"
+        dispatch(*review, agent=agent, model=model, expected=2, refusal=stage)
         assert refusal in capsys.readouterr().err
 
 

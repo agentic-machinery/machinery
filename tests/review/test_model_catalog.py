@@ -24,6 +24,8 @@ from lu_machinery.review.model_catalog import (
 )
 from tests.helpers import machinery_package
 
+from tests.helpers.product_tree import configured_roots  # noqa: F401
+
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures/routing_baseline"
 BASELINE = json.loads(gzip.decompress((FIXTURE / "baseline.json.gz").read_bytes()))
 INPUTS = json.loads((FIXTURE / "inputs.json").read_bytes())
@@ -884,7 +886,7 @@ def test_retirement_11327_overlay_is_limited_to_fable_kimi_and_the_shared_meter(
 
 
 @pytest.mark.parametrize("configuration", ("host-cli", "no-cli"))
-def test_sources_tool_overlay_adds_only_approved_read_only_grants(configuration):
+def test_sources_tool_overlay_adds_only_approved_read_only_grants(configuration, configured_roots):
     """Only the approved word-card and cached Wikipedia grants alter the captured argv."""
     from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
 
@@ -1154,6 +1156,9 @@ def approved_dispatcher_spelling(value):
     return value
 
 
+UKRAINIAN_REVIEW_CANDIDATES = ("openai_frontier", "openai_frontier_b", "claude-opus-5-5", "gemini-4-neon-high")
+
+
 def assert_frozen_surfaces(actual, *, surfaces):
     """Compare surviving catalog/resolver results with the literal current fixture."""
     assert set(actual) == set(surfaces)
@@ -1202,6 +1207,12 @@ def assert_frozen_surfaces(actual, *, surfaces):
             previous_gemma = expected["models"].pop("google-ais/gemma-4-31b-it")
             assert hashlib.sha256(encode(previous_gemma)).hexdigest() == "9066a74a9f417fad51e9b1bf60102032a07d880bb4275ee5613012b0f001a271"
             expected["review_scheduler"]["activity_roles"]["review"].remove("surface_review")
+            expected["models"]["claude-opus-5-5"]["roles"].append("ukrainian_review")
+            expected["review_scheduler"]["profile_risk_role_order"]["ukrainian"] = {
+                risk: ["ukrainian_review"] for risk in ("high", "medium", "low")
+            }
+            for candidate in UKRAINIAN_REVIEW_CANDIDATES:
+                expected["review_candidates"][candidate]["review_profiles"].append("ukrainian")
             # Savant's routes (read-only trials, public write drafts #898) leave the formal reviewer receipts intact.
             savant = value["models"].pop("subq-savant-1.4")
             assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"

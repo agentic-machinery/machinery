@@ -341,13 +341,13 @@ def resolve_and_admit(
         raise ReviewAdmissionRefused("REVIEW_ROUTE_REFUSED: unsupported review mode")
     if review_mode == "red_team" and not review_dispatch:
         raise ReviewAdmissionRefused("RED_TEAM_REFUSED: red_team requires a review dispatch")
-    if review_mode == "red_team":
-        from lu_machinery.review.language_lane import is_ukrainian_review
+    from lu_machinery.review.language_lane import is_ukrainian_review
 
-        if is_ukrainian_review({**gate, "review_profile": review_profile, "task_family": task_family}) or str(
-            gate.get("research_track") or ""
-        ).strip().casefold().startswith("l2-uk"):
-            raise ReviewAdmissionRefused("RED_TEAM_REFUSED: Ukrainian-language reviews stay cross-family")
+    ukrainian_review = is_ukrainian_review({**gate, "review_profile": review_profile, "task_family": task_family})
+    if review_mode == "red_team" and (
+        ukrainian_review or str(gate.get("research_track") or "").strip().casefold().startswith("l2-uk")
+    ):
+        raise ReviewAdmissionRefused("RED_TEAM_REFUSED: Ukrainian-language reviews stay cross-family")
     if (review_profile or "code") in {"code", "infra"}:
         if callable(review_changed_paths):
             review_changed_paths = review_changed_paths()
@@ -416,6 +416,7 @@ def resolve_and_admit(
                 author_model=review_author_model,
                 risk=review_risk,
                 profile=review_profile or "code",
+                ukrainian_review=ukrainian_review,
                 attempt=review_attempt,
                 snapshot=snapshot if snapshot is not None else initial_snapshot,
                 budget_seat=budget_seat,
@@ -613,6 +614,7 @@ def _resolve_review_target(
     author_model: str | None,
     risk: str | None,
     profile: str,
+    ukrainian_review: bool = False,
     attempt: bool,
     snapshot: Mapping[str, Any] | None,
     budget_seat: str,
@@ -797,8 +799,15 @@ def _resolve_review_target(
         # Cursor passes the actual slug unchanged, including any suffix.
         return dispatch_model == (requested_model if candidate.transport == "cursor" else concrete)
 
+    ukrainian_review = ukrainian_review or profile == "ukrainian"
+    if ukrainian_review and not any(
+        "ukrainian" in candidate.review_profiles and matches_requested_selector(candidate)
+        for candidate in REVIEW_CANDIDATES.values()
+    ):
+        code = "REVIEW_ATTEMPT_IDENTITY_REFUSED" if attempt else "REVIEW_ROUTE_REFUSED"
+        raise ReviewAdmissionRefused(f"{code}: requested model {concrete!r} is ineligible for Ukrainian review")
     if profile == "ukrainian":
-        eligible = seat in {"claude", "codex", "agy"} and family in {"anthropic", "openai", "google"}
+        eligible = True
         exclusion = subject_exclusion_reason(
             SimpleNamespace(name=seat, route=seat, family=family, concrete_model=concrete, transport=seat),
             seats=subject.seats,
@@ -854,7 +863,10 @@ def _resolve_review_target(
     # subject-boundary exclusions. Per-candidate eligibility above is independent
     # of ladder membership; only a necessary substitute uses ladder selection.
     ladder = tuple(
-        tuple(candidate for candidate in rung if candidate.family not in forbidden)
+        tuple(
+            candidate for candidate in rung
+            if candidate.family not in forbidden and (not ukrainian_review or "ukrainian" in candidate.review_profiles)
+        )
         for rung in REVIEW_LADDERS[inputs.risk]
     )
     # The budget guard may be checking a reviewer already substituted during

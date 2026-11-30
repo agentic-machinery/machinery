@@ -15,9 +15,8 @@ from tests.review.record_support import write_task as write_task
 import time
 from lu_machinery.orchestration import integration_sweep as sweep
 from lu_machinery.orchestration import merge_queue_keeper as keeper
-from lu_machinery.review.ukrainian_seats import UKRAINIAN_SEAT_FAMILIES
 from lu_machinery.review.ukrainian_seats import attested_author_families
-from lu_machinery.review.ukrainian_seats import required_ukrainian_seats
+from lu_machinery.review.ukrainian_seats import ukrainian_quorum
 from tests.review.record_support import SHA as SHA, setup_record as _setup_record
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.agent_runtime.product_roots import agent_runtime_roots as agent_runtime_roots
@@ -2501,7 +2500,7 @@ def test_one_ukrainian_seat_leaves_the_status_pending_and_the_merge_refused(monk
     monkeypatch.setattr(recorder, "post_commit_status", lambda **kwargs: statuses.append(kwargs))
     record_seat(tasks, tmp_path, "review-one", agent="agy", model="gemini-4-neon-high")
     assert statuses[-1]["state"] == "pending"
-    assert statuses[-1]["description"].endswith("; awaiting Ukrainian seat: openai")
+    assert statuses[-1]["description"].endswith("; awaiting 1 independent Ukrainian approval(s)")
     assert sweep.lookup_verdict(comments, SHA, "fleet").state == sweep.NEEDS_SEAT
     with pytest.raises(gate.PublishBlocked, match="Ukrainian review seat has not approved"):
         merge(monkeypatch, comments)
@@ -2542,7 +2541,7 @@ def test_a_ukrainian_seat_approving_an_older_head_does_not_count(monkeypatch, tm
                      "created_at": stamp, "updated_at": stamp})
     record_seat(tasks, tmp_path, "review-one", agent="agy", model="gemini-4-neon-high")
     assert statuses[-1]["state"] == "pending"
-    assert statuses[-1]["description"].endswith("; awaiting Ukrainian seat: openai")
+    assert statuses[-1]["description"].endswith("; awaiting 1 independent Ukrainian approval(s)")
     assert sweep.lookup_verdict(comments, SHA, "fleet").state == sweep.NEEDS_SEAT
     with pytest.raises(gate.PublishBlocked, match="Ukrainian review seat has not approved"):
         merge(monkeypatch, comments)
@@ -2550,17 +2549,20 @@ def test_a_ukrainian_seat_approving_an_older_head_does_not_count(monkeypatch, tm
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
 @pytest.mark.usefixtures("agent_runtime_roots")
-def test_sol_authored_gemini_approval_passes_and_gemini_author_needs_sol(monkeypatch, tmp_path):
-    """A Sol-authored Ukrainian head with one Gemini APPROVE passes; a Gemini-authored one needs Sol."""
+def test_sol_authored_opus_approval_passes_and_gemini_author_needs_an_independent_seat(monkeypatch, tmp_path):
+    """Opus can approve a Sol head, and Gemini cannot approve its own head."""
     from lu_machinery.opsec import prepublish as gate
 
     sol_root = tmp_path / "sol"
     tasks, comments, _ = setup_record(monkeypatch, sol_root, families={"openai"})
     statuses = []
     monkeypatch.setattr(recorder, "post_commit_status", lambda **kwargs: statuses.append(kwargs))
-    record_seat(tasks, sol_root, "review-gemini", agent="agy", model="gemini-4-neon-high")
+    record_seat(tasks, sol_root, "review-opus", agent="claude", model="claude-opus-5-5")
     assert statuses[-1]["state"] == "success"
     assert sweep.lookup_verdict(comments, SHA, "fleet").state == "APPROVED"
+    [opus_comment] = comments
+    ineligible = {**opus_comment, "body": opus_comment["body"].replace("claude-opus-5-5", "claude-sonnet-5-5")}
+    assert sweep.lookup_verdict([ineligible], SHA, "fleet", learner_content=True).state != "APPROVED"
     assert len(merge(monkeypatch, comments)) == 1
 
     gemini_root = tmp_path / "gemini"
@@ -2599,7 +2601,7 @@ def test_a_blank_author_beside_an_attested_marker_still_needs_both_seats():
         {"author_models": False},
     )
     for blank in blanks:
-        assert required_ukrainian_seats(attested_author_families([blank, known])) == UKRAINIAN_SEAT_FAMILIES
+        assert ukrainian_quorum(attested_author_families([blank, known]), {"openai", "google", "anthropic"}) == (("google",), 1)
 
     def comment(body, number):
         stamp = "2026-09-23T13:00:00Z"
@@ -2610,19 +2612,19 @@ def test_a_blank_author_beside_an_attested_marker_still_needs_both_seats():
 
     bare = recorder.build_comment(
         sha=SHA, task_id="review-bare", started="2026-09-23T12:00:00.000001+00:00",
-        verdict="APPROVED", model="gemini-4-neon-high", family="google", reply="VERDICT: APPROVE",
+        verdict="APPROVED", model="claude-opus-5-5", family="anthropic", reply="VERDICT: APPROVE",
         review_profile="ukrainian", sources_mcp_call_count=3,
     )
     named = recorder.build_comment(
         sha=SHA, task_id="review-named", started="2026-09-23T12:00:01.000001+00:00",
         verdict="APPROVED", model="gemini-4-neon-high", family="google", reply="VERDICT: APPROVE",
-        review_profile="ukrainian", sources_mcp_call_count=3, author_models=(CURRENT_SOL,),
+        review_profile="ukrainian", sources_mcp_call_count=3, author_models=("claude-opus-5-5",),
     )
     alone = sweep.lookup_verdict([comment(bare, 1)], SHA, "fleet")
     assert alone.state == sweep.NEEDS_SEAT
     combined = sweep.lookup_verdict([comment(bare, 1), comment(named, 2)], SHA, "fleet")
     assert combined.state == sweep.NEEDS_SEAT
-    assert combined.ukrainian_seats == ("google",)
+    assert "google" in combined.ukrainian_seats
 
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
@@ -2635,14 +2637,14 @@ def test_a_blank_author_beside_an_attested_marker_still_needs_both_seats():
     {"task_family": "ukrainian-authoring"},
 ])
 @pytest.mark.usefixtures("agent_runtime_roots")
-def test_a_claude_ukrainian_alias_cannot_record_a_verdict(monkeypatch, tmp_path, alias):
+def test_a_sonnet_ukrainian_alias_cannot_record_a_verdict(monkeypatch, tmp_path, alias):
     """A code-profile task that the lane still classifies as Ukrainian needs a seat."""
     tasks, comments, calls = setup_record(monkeypatch, tmp_path, families={"openai"})
     write_task(
-        tasks, reply="VERDICT: REQUEST_CHANGES", agent="claude", model="claude-opus-5-5",
+        tasks, reply="VERDICT: REQUEST_CHANGES", agent="claude", model="claude-sonnet-5-5",
         review_profile="code", sources_mcp_call_count=3, **alias,
     )
-    with pytest.raises(recorder.RecordError, match="Gemini or Sol"):
+    with pytest.raises(recorder.RecordError, match="eligible Sources-enabled seat"):
         recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert not comments
     assert calls == {"posts": 0, "statuses": 0}

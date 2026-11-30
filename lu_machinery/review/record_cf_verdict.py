@@ -158,9 +158,9 @@ from lu_machinery.review.subject_seat import prepare_subject_exclusion
 from lu_machinery.review.target_resolution import TargetResolutionError, resolve_review_repository
 from lu_machinery.review.tiers import ReviewTier, classify_pr_files
 from lu_machinery.review.ukrainian_seats import (
-    UKRAINIAN_SEAT_ROUTES,
     attested_author_families,
-    required_ukrainian_seats,
+    eligible_ukrainian_seat,
+    ukrainian_quorum,
 )
 from lu_machinery.review.verdict_parser import (
     _REVIEW_VERDICT_LINE_RE,
@@ -1908,8 +1908,10 @@ def _require_qualified_reviewer(
     agent = normalize_seat(str(task.get("agent") or "")) or ""
     # Lane flags and task-family aliases classify a review as Ukrainian even
     # when the profile field says code. The seat allowlist covers that too.
-    if is_ukrainian_review(task) and (agent, family) not in UKRAINIAN_SEAT_ROUTES:
-        raise RecordError("reviewer not qualified: Ukrainian review needs a Gemini or Sol seat")
+    if is_ukrainian_review(task) and not eligible_ukrainian_seat(
+        agent, family, resolve_catalog_model_id(model) or model
+    ):
+        raise RecordError("reviewer not qualified: Ukrainian review needs an eligible Sources-enabled seat")
     candidates = _review_candidates(task, model)
     if not candidates:
         raise RecordError(f"reviewer not qualified: {agent}/{model} is not a catalog review candidate")
@@ -4209,12 +4211,8 @@ def record(
                     and marker.get("verdict") not in REJECTED
                     and is_ukrainian_review(marker)
                 ]
-                open_seats = sorted(
-                    required_ukrainian_seats(attested_author_families(profiled))
-                    - set(current.ukrainian_seats)
-                    - set(facts.excluded_families)
-                )
-                pending_reason = f"; awaiting Ukrainian seat: {'/'.join(open_seats) or 'none eligible'}"
+                _, missing = ukrainian_quorum(attested_author_families(profiled), current.ukrainian_seats)
+                pending_reason = f"; awaiting {missing} independent Ukrainian approval(s)"
             elif state == "pending":
                 pending_reason = f"; head reads {current.state}"
         description = (

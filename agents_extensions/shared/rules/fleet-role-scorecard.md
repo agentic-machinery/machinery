@@ -71,7 +71,7 @@ Never use a fixed unordered list that can pick the author’s family. For a form
 | Moonshot (K3 retired, Cursor Composer) | GPT-6.2 Sol, Opus 5.5, Gemini 4 Neon High; Sonnet 5.5 as the medium/low fallback (no Cursor seat) | Composer self-family; K3 is not a reviewer |
 | Zhipu (GLM) | GPT-6.2 Sol, Opus 5.5, Gemini 4 Neon High, Grok 4.7; Sonnet 5.5 as the medium/low fallback | GLM self-family |
 
-**Task-family qualification overrides:** language CF must be LANGUAGE-LANES-qualified; FOLK uses the review-loop ukrainian seats, with no Claude seat, per the folk rubric.
+**Task-family qualification overrides:** language CF must be LANGUAGE-LANES-qualified; FOLK uses the review-loop Ukrainian seats, per the folk rubric.
 
 ---
 
