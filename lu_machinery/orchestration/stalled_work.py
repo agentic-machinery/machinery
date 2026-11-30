@@ -491,14 +491,18 @@ def scan(
         )
         held: dict[str, bool] = {}
 
-        def ahead(tip, exclusions, reachability=reachability, checkout=checkout, held=held):
+        def ahead(tip, exclusions, *, local_tip=False, reachability=reachability, checkout=checkout, held=held):
             if tip in exclusions:
                 return ""
             key = (tip, exclusions)
             if key not in reachability:
                 # ls-remote can name a head this checkout has not fetched yet (a merge-queue
                 # candidate, a push from another clone); rev-list refuses an unknown ^object.
-                held.update(local_objects(checkout, tuple(sha for sha in exclusions if sha not in held)))
+                inputs = (*exclusions, tip) if local_tip else exclusions
+                held.update(local_objects(checkout, tuple(sha for sha in inputs if sha not in held)))
+                # A local ref snapshot can outlive a settled task's deleted branch or pruned tip.
+                if local_tip and not held[tip]:
+                    return ""
                 known = tuple(sha for sha in exclusions if held[sha])
                 commit = git_value(
                     checkout, ["rev-list", "--max-count=1", tip, "--stdin"],
@@ -516,15 +520,13 @@ def scan(
                 continue
             since = finished(c)
             try:
-                # Reuse the existing branch/worktree classifier without settlement.
-                stale._classify_one(c, facts)
-                local = c.evidence.get("local_branch_sha") or (facts.local_branches or {}).get(branch)
-                tree = c.record.get("worktree_path")
-                tips = [local] if local else []
-                if isinstance(tree, str) and (Path(tree) / ".git").exists():
-                    tips.append(git_value(Path(tree), ["rev-parse", "--verify", "HEAD"]))
                 unpushed = None
                 if c.record.get("status") in UNPUSHED_STATUSES:
+                    local = (facts.local_branches or {}).get(branch)
+                    tree = c.record.get("worktree_path")
+                    tips = [local] if local else []
+                    if isinstance(tree, str) and (Path(tree) / ".git").exists():
+                        tips.append(git_value(Path(tree), ["rev-parse", "--verify", "HEAD"]))
                     # A renamed branch can retain the recorded work after its
                     # original checkout and branch name disappear.
                     tips.extend(
@@ -533,7 +535,7 @@ def scan(
                         if sha in (facts.local_branches or {}).values()
                     )
                     for tip in dict.fromkeys(tips):
-                        unpushed = ahead(tip, published_tips)
+                        unpushed = ahead(tip, published_tips, local_tip=True)
                         if unpushed:
                             add(c, "unpushed", unpushed, since)
                             break
