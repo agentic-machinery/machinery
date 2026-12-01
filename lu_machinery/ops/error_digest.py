@@ -885,11 +885,10 @@ def _prepare_proposal(day: date, kinds: list[dict[str, Any]], max_new: int) -> t
         if groups:
             before_counts, after_counts = (" (", ")") if protect else (": ", "")
             lines.append("")
-            lines.extend(
-                f"- {_cell(group, protect=protect)}{before_counts}"
-                f"{distinct} new kinds, {occurrences} occurrences{after_counts}"
-                for group, (distinct, occurrences) in sorted(groups.items())
-            )
+            for group, (distinct, occurrences) in sorted(groups.items()):
+                label = _cell(group, protect=protect)
+                counts = f"{distinct} new kinds, {occurrences} occurrences"
+                lines.append(f"- {label}{before_counts}{counts}{after_counts}")
             lines.append("")
         lines.extend(_kind_line(kind, protect=protect) for kind in kinds)
         return _safe_output("\n".join(lines))
