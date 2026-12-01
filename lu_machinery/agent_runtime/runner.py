@@ -1694,6 +1694,12 @@ def _execute_invocation_plan(
     transcript_path: Path | None = None,
 ) -> _ExecutionOutcome:
     """Two launches maximum; cancellation, eligibility and provider faults share it."""
+    report_output = None
+    if entrypoint == "dispatch" and tool_config and tool_config.get("review_attempt_boundary"):
+        from lu_machinery.dispatcher.store import output_reporter, update_bound_provider
+
+        run_nonce = tool_config.get("run_nonce")
+        report_output = output_reporter(lambda at: update_bound_provider(task_id, run_nonce, last_output_at=at))
     kwargs = dict(
         agent_name=agent_name,
         adapter=adapter,
@@ -1713,6 +1719,7 @@ def _execute_invocation_plan(
         initial_response_timeout=initial_response_timeout,
         cli_version=cli_version,
         transcript_path=transcript_path,
+        report_output=report_output,
     )
     if agent_name != "agy":
         return _execute_invocation_once(**kwargs)
@@ -1934,6 +1941,7 @@ def _execute_invocation_once(
     initial_response_timeout: int | None = None,
     cli_version: str = "unknown",
     transcript_path: Path | None = None,
+    report_output: Callable[[str | None], None] | None = None,
 ) -> _ExecutionOutcome:
     """Spawn one plan, run watchdog/parse flow, and return raw execution state."""
     # Exact-target review isolation (#5285): when tool_config requests
@@ -2139,10 +2147,10 @@ def _execute_invocation_once(
 
         if agent_name == "agy" and entrypoint == "dispatch" and tool_config and tool_config.get("review_attempt_boundary"):
             from lu_machinery.dispatcher.providers.agy import invocation_log_path
-            from lu_machinery.dispatcher.store import name_bound_provider_log
+            from lu_machinery.dispatcher.store import update_bound_provider
 
             if (provider_log := invocation_log_path(plan.cmd)) is not None:
-                name_bound_provider_log(task_id, tool_config.get("run_nonce"), provider_log)
+                update_bound_provider(task_id, tool_config.get("run_nonce"), log=provider_log)
 
         liveness_paths = tuple(adapter.liveness_signal_paths(plan))
         if plan.output_file is not None and plan.output_file not in liveness_paths:
@@ -2178,6 +2186,8 @@ def _execute_invocation_once(
         returncode: int | None = None
         while True:
             save_transcript()
+            if report_output is not None:
+                report_output(watchdog_state.last_output_at)
             if output_limit is not None:
                 new_stdout_lines = watchdog_state.stdout_lines[observed_output_stdout_lines:]
                 observed_output_stdout_lines = len(watchdog_state.stdout_lines)
@@ -2280,6 +2290,8 @@ def _execute_invocation_once(
         for thread in watchdog_threads:
             if "stdout" in thread.name or "stderr" in thread.name:
                 thread.join(timeout=5.0)
+        if report_output is not None and not deadline_fired:
+            report_output(watchdog_state.last_output_at)
 
         if mcp_observer is not None:
             observed_stdout_lines = mcp_observer.observe_lines(

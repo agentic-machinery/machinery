@@ -2649,6 +2649,13 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 status, error = "failed", f"read_only_scratch_unavailable: {exc}"
                 start_refusal = StartRefusal.SETUP
                 return
+        def persist_output(at: str) -> None:
+            record["last_output_at"] = at
+            store.replace(record, path, require_existing=True)
+
+        report_output = store.output_reporter(persist_output)
+        last_output_at: str | None = None
+
         while True:
             correcting = pending_correction is not None
             if pending_conversation:
@@ -2732,6 +2739,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                     # A running author's commits are reviewable only once its record attests the model (#12014).
                     nonlocal resolved_model
                     checkpoint()
+                    report_output(last_output_at)
                     if observe_model is None or source is None:
                         return
                     resolved_model = observe_model()
@@ -2741,15 +2749,20 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                         store.replace(record, path, require_existing=True)
 
                 def record_output(at: str) -> None:
-                    record["last_output_at"] = at
+                    nonlocal last_output_at
+                    last_output_at = at
 
-                lingered = communicate(
-                    child, invocation, stdout_path, launch_hard, silence_timeout, initial_response_timeout,
-                    activity_observer(spec, invocation), stdout_offset,
-                    terminal_observer(stdout_path) if terminal_observer else None, watch,
-                    on_output=record_output,
-                    initial_last_output_at=record.get("last_output_at"),
-                )
+                try:
+                    lingered = communicate(
+                        child, invocation, stdout_path, launch_hard, silence_timeout, initial_response_timeout,
+                        activity_observer(spec, invocation), stdout_offset,
+                        terminal_observer(stdout_path) if terminal_observer else None, watch,
+                        on_output=record_output,
+                        initial_last_output_at=record.get("last_output_at"),
+                    )
+                finally:
+                    if last_output_at is not None:
+                        record["last_output_at"] = last_output_at
             if lingered:
                 _end_lingering(child, spec)
             record["provider_exited_at"] = store.now()
