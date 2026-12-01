@@ -3203,14 +3203,16 @@ def test_unbound_ukrainian_source_claims_refused_before_publication(
     assert (tasks / "review-one.result").read_bytes() == raw
 
 
-# Captured Sources output as the server writes it: indented or ASCII-escaped JSON, Markdown, wrapped lines.
+# Captured Sources output as the server writes it: indented JSON, prose with a JSON payload, wrapped Markdown.
 _VESUM_JSON = {"word": "щодня", "matches": [{"lemma": "щодня", "pos": "adv", "tags": "adv"}]}
 _FORMATTED_OUTPUTS = {
     "indented-json": json.dumps(_VESUM_JSON, indent=2, ensure_ascii=False),
-    "ascii-json": json.dumps(_VESUM_JSON),
+    "prose-and-json": "Batch inspection: 1 words\n- **щодня** — ok\n\nRaw payload:\n"
+    + json.dumps(_VESUM_JSON, indent=2, ensure_ascii=False),
     "line-break": "VESUM: щодня — прислівник,\n  тег adv, незмінювана форма",
     "emphasis": "- **VESUM**: щодня — *прислівник*, тег __adv__",
     "emphasis-line-break": "- **VESUM**: *щодня — прислівник\n  часу*",
+    "number": json.dumps({"word": "щодня", "best_confidence": 0.8}, indent=2),
     "escaped-quotes": json.dumps({"word": "щодня", "note": '"pos": "noun"'}, indent=2, ensure_ascii=False),
     "string-spacing": json.dumps({"word": "щодня", "v": "1. 0"}, indent=2),
     "literal-markers": "ESUM: (*dьnь), (*sъ dьnь)",
@@ -3252,19 +3254,19 @@ def _record_formatted_excerpt(monkeypatch, tmp_path, output, excerpt):
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
 @pytest.mark.parametrize("shape,excerpt", [
-    ("indented-json", '"lemma":"щодня","pos":"adv","tags":"adv"'),
-    ("ascii-json", '"lemma": "щодня", "pos": "adv", "tags": "adv"'),
+    ("indented-json", '"lemma": "щодня", "pos": "adv", "tags": "adv"'),
+    ("prose-and-json", '"lemma": "щодня", "pos": "adv"'),
     ("line-break", "VESUM: щодня — прислівник, тег adv"),
     ("line-break", "VESUM:"),
-    ("emphasis", "VESUM: щодня — прислівник, тег adv"),
-    ("emphasis-line-break", "VESUM: щодня — прислівник часу"),
+    ("emphasis-line-break", "**VESUM**: *щодня — прислівник часу*"),
 ])
 def test_ukrainian_excerpt_copied_across_formatting_supports_approval(monkeypatch, tmp_path, shape, excerpt):
     """Defect class: a correct quote is refused on formatting (#1867).
 
-    The excerpt is copied from captured output, but that output is indented or ASCII-escaped JSON, wraps a line
-    or carries Markdown emphasis, also across a line break. An exact excerpt ending at punctuation still matches
-    as written. A free-text source claim, an evidence quote and a finding's ``expected`` all match.
+    The excerpt is copied as captured from output that breaks lines: indented JSON (spacing copied), prose
+    followed by an indented JSON payload, wrapped prose, and Markdown emphasis across a line break (marks
+    copied). Each line break and its indentation is written as one space. An exact excerpt ending at
+    punctuation still matches. A free-text source claim, an evidence quote and a finding's ``expected`` all match.
     """
     result, expected, comments, calls = _record_formatted_excerpt(
         monkeypatch, tmp_path, _FORMATTED_OUTPUTS[shape], excerpt)
@@ -3277,26 +3279,29 @@ def test_ukrainian_excerpt_copied_across_formatting_supports_approval(monkeypatc
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
 @pytest.mark.parametrize("shape,excerpt", [
-    ("indented-json", '"lemma":"щодня","pos":"adv","tags":"noun"'),
-    ("indented-json", '"lemma":"щоденно","pos":"adv","tags":"adv"'),
-    ("ascii-json", '"lemma": "щодня", "pos": "noun"'),
+    ("indented-json", '"lemma": "щодня", "pos": "adv", "tags": "noun"'),
+    ("indented-json", '"lemma": "щоденно", "pos": "adv"'),
+    ("indented-json", '"lemma":"щодня","pos":"adv","tags":"adv"'),
     ("line-break", "VESUM: щодня — іменник, тег adv"),
     ("line-break", "VESUM: що дня — прислівник"),
-    ("emphasis", "VESUM: щодня — прикметник, тег adv"),
-    ("emphasis", "VESUM: щодня — прислівник, тег adj"),
-    ("escaped-quotes", '"word":"щодня","pos":"noun"'),
-    ("escaped-quotes", '"pos":"noun"'),
-    ("string-spacing", '"v":"1.0"'),
+    ("emphasis", "**VESUM**: щодня — *прикметник*, тег __adv__"),
+    ("emphasis", "VESUM: щодня — прислівник, тег adv"),
+    ("escaped-quotes", '"pos": "noun"'),
+    ("string-spacing", '"v": "1.0"'),
     ("literal-markers", "ESUM: (dьnь), (sъ dьnь)"),
     ("detached-mark", "VESUM: за́мок"),
-    ("word-inside", "t**a**g"),
+    ("word-inside", "tag"),
+    ("number", '"best_confidence": 0'),
+    ("number", '"best_confidence": 0.80'),
+    ("number", "8"),
 ])
 def test_ukrainian_excerpt_altered_after_normalization_still_refused(monkeypatch, tmp_path, shape, excerpt):
     """Defect class: normalization that admits invented evidence (#1867).
 
-    Each excerpt differs from the captured output by a word, tag, split word, space or mark, not by formatting
-    alone: a field that is only text inside a JSON string, a literal ``*`` that is not emphasis, a combining
-    mark the output separates, or a cited term the output holds only inside a longer word.
+    Each excerpt differs from the captured output by more than a line break: a changed word, tag or lemma, a
+    split word, JSON spacing removed, emphasis marks dropped, a field that is only text inside a JSON string,
+    changed spacing inside a value, a literal ``*`` removed, a combining mark attached, a cited term the output
+    holds only inside a word, or a number that is only part of the captured number.
     """
     refused, expected, comments, calls = _record_formatted_excerpt(
         monkeypatch, tmp_path, _FORMATTED_OUTPUTS[shape], excerpt)

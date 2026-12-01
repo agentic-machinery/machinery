@@ -1453,110 +1453,39 @@ def _cited_fact_clauses(text: str, *, sources: bool) -> list[str]:
     ]
 
 
-_MARKDOWN_EMPHASIS = frozenset({"em_open", "em_close", "strong_open", "strong_close"})
-
-
-def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    if len({key for key, _ in pairs}) != len(pairs):
-        raise ValueError("duplicate JSON key")
-    return dict(pairs)
-
-
-def _json_value(text: str) -> tuple[bool, Any]:
-    """The one JSON value ``text`` holds, read with the bounded reader; a duplicate key makes it unreadable."""
-    try:
-        return True, json_depth.loads(text, max_depth=_JSON_MAX_DEPTH, object_pairs_hook=_unique_keys)
-    except (ValueError, RecursionError):
-        return False, None
-
-
-def _canonical_json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-
-def _markdown_text(text: str) -> str | None:
-    """``text`` read as CommonMark inline text without emphasis delimiters; None when it holds other markup.
-
-    The parser decides what is emphasis, so a literal ``*`` (``(*mati)``) and code spans stay as written.
-    """
-    from markdown_it import MarkdownIt
-
-    parts = []
-    for block in MarkdownIt("commonmark").parseInline(text):
-        for token in block.children or ():
-            if token.type in {"text", "text_special"}:
-                parts.append(token.content)
-            elif token.type == "code_inline":
-                parts.append(token.markup + token.content + token.markup)
-            elif token.type in {"softbreak", "hardbreak"}:
-                parts.append("\n")
-            elif token.type not in _MARKDOWN_EMPHASIS:
-                return None
-    return "".join(parts)
+# A raw line break with the spaces and tabs around it (a wrapped line, JSON indentation) counts as one space.
+_LINE_BREAK = re.compile(r"(?<![ \t])[ \t]*(?:\r\n|\r|\n)[ \t\r\n]*")
 
 
 class _ClaimMatcher:
-    """Whether captured output supports an excerpt (#1867). Normalized forms are kept for one validation only.
+    """Whether captured output supports an excerpt (#1867). Folded output is kept for one validation only.
 
-    An excerpt matches as written. Failing that, text output is compared as text: Markdown emphasis
-    delimiters are dropped and each whitespace run counts as one space. JSON output is compared as JSON: the
-    excerpt must be whole JSON tokens, or text inside one JSON string, and neither whitespace between tokens nor
-    string escaping counts. Words, numbers, marks, punctuation and the spaces between them still have to match.
-    A cited excerpt, as written or normalized, also needs no word character on either side of the match.
+    The excerpt must occur in the output as written, except that a raw line break and the indentation around it
+    count as one space on either side. A cited excerpt, as written or folded, needs no word character on either
+    side of the match. A number at either end of the excerpt must be a whole number in the output.
     """
 
     def __init__(self) -> None:
-        self._outputs: dict[str, tuple[str | None, str | None, str | None]] = {}
-        self._claims: dict[str, tuple[str, str | None, tuple[str, ...]]] = {}
+        self._folded: dict[str, str] = {}
 
-    def _output_forms(self, output: str) -> tuple[str | None, str | None, str | None]:
-        """(text layout, Markdown text, canonical JSON); JSON output has only the last."""
-        if output not in self._outputs:
-            parsed, value = _json_value(output)
-            if parsed and isinstance(value, (dict, list)):
-                self._outputs[output] = (None, None, _canonical_json(value))
-            else:
-                markdown = _markdown_text(output)
-                self._outputs[output] = (
-                    " ".join(output.split()), None if markdown is None else " ".join(markdown.split()), None,
-                )
-        return self._outputs[output]
-
-    def _claim_forms(self, claim: str) -> tuple[str, str | None, tuple[str, ...]]:
-        """(text layout, Markdown text, JSON forms): JSON tokens the excerpt spells, then its text in a string."""
-        if claim not in self._claims:
-            markdown = _markdown_text(claim)
-            tokens = []
-            for opening, closing in (("", ""), ("{", "}"), ("[", "]")):
-                parsed, value = _json_value(opening + claim + closing)
-                if parsed:
-                    canonical = _canonical_json(value)
-                    tokens.append(canonical[len(opening):len(canonical) - len(closing)])
-                    break
-            self._claims[claim] = (
-                " ".join(claim.split()),
-                None if markdown is None else " ".join(markdown.split()),
-                (*tokens, _canonical_json(claim)[1:-1]),
-            )
-        return self._claims[claim]
+    def _fold(self, text: str) -> str:
+        if text not in self._folded:
+            self._folded[text] = _LINE_BREAK.sub(" ", text)
+        return self._folded[text]
 
     def __call__(self, claim: str, output: str, *, always_bounded: bool = True) -> bool:
         cited = always_bounded or bool(_cited_fact().search(claim))
-        layout, markdown, canonical = self._output_forms(output)
-        claim_layout, claim_markdown, claim_json = self._claim_forms(claim)
-        pairs: list[tuple[str | None, str | None]] = [(claim, output)]
-        if canonical is not None:
-            pairs.extend((form, canonical) for form in claim_json)
-        else:
-            pairs.append((claim_layout, layout))
-            pairs.append((claim_markdown, markdown))
-        for needle, haystack in pairs:
-            if not needle or haystack is None:
+        for needle, haystack in ((claim, output), (_LINE_BREAK.sub(" ", claim), self._fold(output))):
+            if not needle.strip():
                 continue
-            if not (cited or _cited_fact().search(needle)):
-                if needle in haystack:
-                    return True
-            elif re.search(r"(?<!\w)" + re.escape(needle) + r"(?!\w)", haystack) is not None:
+            pattern = re.escape(needle)
+            if cited or _cited_fact().search(needle):
+                pattern = r"(?<!\w)" + pattern + r"(?!\w)"
+            if needle[0].isdigit():
+                pattern = r"(?<!\d)(?<!\d[.,])" + pattern
+            if needle[-1].isdigit():
+                pattern += r"(?![.,]?\d)"
+            if re.search(pattern, haystack) is not None:
                 return True
         return False
 

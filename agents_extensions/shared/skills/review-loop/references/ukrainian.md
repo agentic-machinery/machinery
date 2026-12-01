@@ -48,14 +48,15 @@ each id in the packet's coverage set. Each row has four string fields.
 - `finding` states the finding, or `none` when there is none. A semicolon-separated
   `finding` clause naming a source term such as CEFR, a dictionary, a rule, a tag, a paradigm
   or a Sources tool must be a literal excerpt of captured output. Put source excerpts in `sources`.
-- `sources` contains semicolon-separated excerpts, or `none`. Keep words, punctuation, quote marks
-  and backticks as captured. For an approval, each excerpt must be literal captured Sources output.
+- `sources` contains semicolon-separated excerpts, or `none`. Keep words, punctuation, quote marks,
+  Markdown emphasis marks and backticks as captured. For an approval, each excerpt must be literal
+  captured Sources output.
 
-The recorder first looks for an excerpt exactly as written. Failing that, it compares text output
-as text, with Markdown emphasis removed and each whitespace run (a line break or indentation)
-counted as one space. JSON output is compared as JSON. The excerpt must be whole JSON tokens, such as
-`"lemma":"щодня","pos":"adv"`, or text inside one JSON string. Spacing between tokens and string
-escaping do not count. A changed word, tag, number or mark, or a space added or removed, still fails.
+The recorder looks for an excerpt exactly as written. Its one allowance is that a line break in the
+output, together with the indentation around it, may be written as one space. Copy JSON with its
+spacing as captured, for example `"lemma": "щодня", "pos": "adv"` from indented output. A number at
+either end of an excerpt must be the whole number. A changed word, tag, number or mark, or a space
+added or removed, still fails.
 
 For a bound attempt, include an `evidence` array on the row. Every item `evidence` entry must
 have a receipt id (`receipt_id`) and a non-empty `quote`. The `quote` inside an item `evidence`
