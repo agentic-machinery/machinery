@@ -635,12 +635,13 @@ def regeneration_budget_terminal(
     )
 
 
-_LATEST_BUDGETED_ATTEMPT_SEQ = """
-    SELECT COALESCE(MAX(seq), 0) FROM attempts
-    WHERE level = :level AND slug = :slug AND lesson_n IS NULLIF(:lesson_n, :plan_n)
+_BUDGETED_ATTEMPT_WHERE = """
+    level = :level AND slug = :slug AND lesson_n IS NULLIF(:lesson_n, :plan_n)
       AND kind = CASE WHEN :lesson_n = :plan_n THEN 'plan' ELSE 'lesson' END
       AND role = 'first' AND seed_id IS NULL
 """
+
+_LATEST_BUDGETED_ATTEMPT_SEQ = f"SELECT COALESCE(MAX(seq), 0) FROM attempts WHERE {_BUDGETED_ATTEMPT_WHERE}"
 
 
 def record_review_failure_grant(
@@ -656,9 +657,11 @@ def record_review_failure_grant(
 ) -> int:
     """Grant a retry for a terminal target (0 is the plan) and return its current attempt sequence.
 
-    The next first-seat, non-seeded attempt for this target spends the grant regardless of its
-    verdict. An unspent grant prevents another grant. Pass the caller's parameters when they
-    differ from the configured defaults.
+    The next first-seat, non-seeded attempt for this target spends the grant. An accepted attempt
+    (``APPROVE`` or ``REVISE`` with no ``failure_reason``) keeps the stop cleared until a later
+    budgeted attempt fails or is rejected; a failed or rejected attempt reinstates the stop
+    immediately. An unspent grant or cleared stop prevents another grant. Pass the caller's
+    parameters when they differ from the configured defaults.
     """
     if not reason.strip() or not decided_by.strip():
         raise FindingsDbError("a review failure grant needs a reason and who decided it")
@@ -668,7 +671,9 @@ def record_review_failure_grant(
         params = load_parameters()
     with transaction(conn):
         if not review_failure_terminal(conn, level, slug, lesson_n, params):
-            raise FindingsDbError("review failure grants require the failure threshold and no unspent grant")
+            raise FindingsDbError(
+                "review failure grants require the failure threshold and no unspent grant or accepted retry"
+            )
         row = conn.execute(
             "INSERT INTO review_failure_grants (level, slug, lesson_n, after_attempt_seq, reason, decided_by, decided_at)"
             f" VALUES (:level, :slug, :lesson_n, ({_LATEST_BUDGETED_ATTEMPT_SEQ}), :reason, :decided_by, :decided_at)"
@@ -689,12 +694,23 @@ def record_review_failure_grant(
 def review_failure_terminal(
     conn: sqlite3.Connection, level: str, slug: str, lesson_n: int, params: dict[str, Any]
 ) -> bool:
-    """Read the failure count and unspent grant in one snapshot (0 is the plan)."""
+    """Read the failure count, grants and subsequent attempts in one snapshot (0 is the plan).
+
+    The target is terminal once ``review_failures`` reaches the threshold, unless a recorded grant
+    is still unspent or every budgeted attempt after that grant was accepted (``APPROVE`` or
+    ``REVISE`` with no ``failure_reason``). Any failed or rejected budgeted attempt after the
+    grant reinstates the stop without resetting ``review_failures``.
+    """
     row = conn.execute(
         "SELECT 1 FROM budgets WHERE level = :level AND slug = :slug AND lesson_n = :lesson_n"
         " AND review_failures >= :threshold AND NOT EXISTS ("
-        " SELECT 1 FROM review_failure_grants WHERE level = :level AND slug = :slug AND lesson_n = :lesson_n"
-        f" AND after_attempt_seq = ({_LATEST_BUDGETED_ATTEMPT_SEQ}))",
+        " SELECT 1 FROM review_failure_grants g"
+        " WHERE g.level = :level AND g.slug = :slug AND g.lesson_n = :lesson_n"
+        f" AND g.after_attempt_seq <= ({_LATEST_BUDGETED_ATTEMPT_SEQ})"
+        " AND NOT EXISTS ("
+        f" SELECT 1 FROM attempts WHERE {_BUDGETED_ATTEMPT_WHERE}"
+        " AND seq > g.after_attempt_seq"
+        " AND (verdict NOT IN ('APPROVE', 'REVISE') OR failure_reason IS NOT NULL)))",
         dict(
             level=level,
             slug=slug,
