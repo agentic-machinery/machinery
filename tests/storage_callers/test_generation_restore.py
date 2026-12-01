@@ -302,6 +302,43 @@ def test_restore_reattests_only_when_expected_digest_matches(
     assert updated["reattested_from_sha256"] == old_sha
 
 
+def test_live_restore_refuses_receiptless_generation_with_mismatched_name_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Defect class: live restore selects receiptless bytes that disagree with the generation name."""
+    selector, gen_dir = _make_store(tmp_path)
+    monkeypatch.setattr(generations, "live_store_path", lambda: selector)
+    selected = _add_generation(gen_dir, "20261130T010000Z", ["selected"])
+    _select(selector, selected)
+    candidate = _add_generation(gen_dir, "20261130T020000Z", ["candidate"], with_receipt=False)
+    digest = _sha256_bytes(candidate)
+    wrong_sha12 = ("a" if digest[0] != "a" else "b") + digest[1:12]
+    mismatched = candidate.rename(gen_dir / f"sources.20261130T020000Z-{wrong_sha12}.db")
+
+    for expected in ([], ["--expect-sha256", digest]):
+        assert cli.main(["restore-generation", "--store", str(selector), *expected, str(mismatched)]) == 3
+        assert capsys.readouterr().err == "restore-generation refused: restore_generation_name_hash_mismatch\n"
+        assert selector.resolve() == selected
+        assert not generations.receipt_path(mismatched).exists()
+
+
+def test_live_restore_selects_receiptless_generation_with_matching_name_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: live restore rejects a receiptless generation whose name matches its bytes."""
+    selector, gen_dir = _make_store(tmp_path)
+    monkeypatch.setattr(generations, "live_store_path", lambda: selector)
+    candidate = _add_generation(gen_dir, "20261130T020000Z", ["restored"], with_receipt=False)
+
+    assert cli.main(["restore-generation", "--store", str(selector), str(candidate)]) == 0
+    assert selector.resolve() == candidate
+    receipt = generations.read_receipt(candidate)
+    assert receipt is not None and receipt["state"] == "published"
+    assert receipt["sha256"] == _sha256_bytes(candidate)
+    with open_readonly(selector) as reader:
+        assert reader.execute("SELECT value FROM items").fetchall() == [("restored",)]
+
+
 def test_live_restore_of_wal_generation_requires_held_shm(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -312,7 +349,7 @@ def test_live_restore_of_wal_generation_requires_held_shm(
     monkeypatch.setenv(generations.WAL_CEILING_ENV, "0")
 
     g_del = _add_generation(live_gen_dir, "20261130T010000Z", ["del"], journal_mode="DELETE")
-    g_wal = _add_generation(live_gen_dir, "20261130T020000Z", ["wal-base"], journal_mode="WAL", previous=g_del.name)
+    g_wal = _add_generation(live_gen_dir, "20261130T020000Z", ["wal-base"], journal_mode="WAL", with_receipt=False)
     _select(live_selector, g_del)
 
     # 1. Live WAL restore with no -shm refuses.
@@ -371,6 +408,8 @@ def test_live_restore_of_wal_generation_requires_held_shm(
         pub = generations.publish_generation(g_wal, held, mode="restore")
     assert pub.generation == g_wal
     assert live_selector.resolve() == g_wal.resolve()
+    live_receipt = generations.read_receipt(g_wal)
+    assert live_receipt is not None and live_receipt["sha256"] == _sha256_bytes(g_wal)
 
     ro_dir = tmp_path / "ro-probe"
     ro_dir.mkdir()
