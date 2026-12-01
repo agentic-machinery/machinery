@@ -767,9 +767,10 @@ def _percentile(values: Sequence[float], percent: int) -> float | None:
     return ordered[max(0, -(-percent * len(ordered) // 100) - 1)]
 
 
-def stage_aggregate(read: _Read, *, since: str | None = None, hours: int | None = None,
+def stage_aggregate(read: _Read, *, since: str | None = None, hours: int | None = None, until: str | None = None,
                     settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
-    """Per-stage split over delivered tasks settled in a window (default ``settings.stage_window_hours``).
+    """Per-stage split over delivered tasks settled in a window (default ``settings.stage_window_hours``, ending at
+    ``until`` or now).
 
     The denominator is tasks: each task with a delivering run settled in the window counts once, by its latest
     delivering run's settlement time, with its delivering runs' splits summed. A task's split is known only when
@@ -780,7 +781,7 @@ def stage_aggregate(read: _Read, *, since: str | None = None, hours: int | None 
     """
     if since is None and hours is None:
         hours = settings.stage_window_hours
-    window = _window(since, hours, settings)
+    window = _window(since, hours, settings, until=until)
     settled = [event for event in read.in_window(window) if event["event_type"] == emit.SETTLEMENT_EVENT
                and event["status"] == "done"]
     legacy = sum(1 for event in settled if event.get("mode") != _REVIEW_MODE and (

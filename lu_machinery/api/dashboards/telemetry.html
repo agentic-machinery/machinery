@@ -231,6 +231,12 @@
     </form>
     <div id="deploy-content"><p class="muted">Window-wide check (not task-bound): enter a deploy timestamp or pick a preset to compare post-deploy failures against the equal-length pre-deploy baseline.</p></div>
   </section>
+
+  <section class="wide" id="process">
+    <h2>Process health: this week against last week <span class="age" id="process-age">On demand</span></h2>
+    <div class="btn-row"><button type="button" class="primary" id="process-load">Build weekly report</button></div>
+    <div id="process-content"><p class="muted">The weekly process report (#1880): flow metrics for the 7 days ending now against the 7 days before, each with its denominator and unknown share, and the top bottleneck. Building it reads the ledgers and takes a few seconds.</p></div>
+  </section>
 </main>
 <script src="/machinery.js"></script>
 <script>
@@ -244,6 +250,8 @@ const API_TRIGGERS = "/api/telemetry/v1/triggers";
 const API_TESTS = "/api/telemetry/v1/tests";
 const API_DEPLOY_CHECK = "/api/telemetry/v1/deploy-check";
 const API_CAPACITY = "/api/telemetry/v1/capacity";
+const API_PROCESS_REPORT = "/api/telemetry/v1/process-report";
+const PROCESS_TIMEOUT_MS = 60000;
 
 const VALID_HOURS = new Set([6, 24, 168, 336]);
 const DEFAULT_HOURS = 24;
@@ -286,6 +294,8 @@ const state = {
   testsTarget: null,
   deployDoc: null,
   deployError: null,
+  processDoc: null,
+  processError: null,
   lastRefreshAt: null,
 };
 
@@ -956,6 +966,59 @@ function renderDeployCheck(doc, err) {
     + newCodes;
 }
 
+function formatProcessValue(value, unit) {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "unknown";
+  if (unit === "rate") return `${(value * 100).toFixed(1)}%`;
+  if (unit === "seconds") return `${(value / 3600).toFixed(2)} h`;
+  return value.toFixed(2);
+}
+
+function formatProcessCounts(block) {
+  if (!block || block.denominator === null || block.denominator === undefined) return block?.reason || "unknown";
+  const share = block.unknown_share === null || block.unknown_share === undefined
+    ? "n/a" : `${(block.unknown_share * 100).toFixed(0)}%`;
+  const held = block.retained_share === undefined || block.retained_share === null || block.retained_share === 1
+    ? "" : ` · log holds ${(block.retained_share * 100).toFixed(0)}%`;
+  return `n=${block.denominator} · known ${block.known} · unknown ${share}${held}`;
+}
+
+function renderProcessReport(doc, err) {
+  if (err) {
+    return `<div class="callout bad">${escapeHtml(describeApiError(err, "Process report"))}</div>`;
+  }
+  if (!doc || !doc.result) {
+    return '<p class="muted">The weekly process report (#1880): flow metrics for the 7 days ending now against the 7 days before, each with its denominator and unknown share, and the top bottleneck. Building it reads the ledgers and takes a few seconds.</p>';
+  }
+  const r = doc.result;
+  const metrics = Array.isArray(r.metrics) ? r.metrics : [];
+  const units = Object.fromEntries(metrics.map(metric => [metric.id, metric.unit]));
+  const b = r.bottleneck || {};
+  const bottleneck = b.metric
+    ? `<div class="callout warn">Top bottleneck: <b>${escapeHtml(b.title)}</b> ${escapeHtml(formatProcessValue(b.last_week, units[b.metric]))} → ${escapeHtml(formatProcessValue(b.this_week, units[b.metric]))} (adverse change ${escapeHtml(Number(b.adverse_score).toFixed(2))}${b.partial ? ", partial week" : ""})</div>`
+    : `<div class="callout">Top bottleneck: none (${escapeHtml(b.reason || "unknown")})</div>`;
+  const tone = {worse: "bad", better: "ok", same: "info", unknown: "warn"};
+  const rows = metrics.map(metric => {
+    const change = metric.change || {};
+    const moved = change.adverse_score === null || change.adverse_score === undefined
+      ? change.state : `${change.state} (${Number(change.adverse_score).toFixed(2)})`;
+    return [
+      `<td title="${escapeHtml(metric.definition)}">${escapeHtml(metric.title)}</td>`,
+      text(formatProcessValue(metric.this_week?.value, metric.unit), "num"),
+      text(formatProcessValue(metric.last_week?.value, metric.unit), "num"),
+      `<td><span class="badge ${tone[change.state] || "warn"}">${escapeHtml(moved || "unknown")}${change.partial ? " · partial" : ""}</span></td>`,
+      text(formatProcessCounts(metric.this_week)),
+      text(formatProcessCounts(metric.last_week)),
+    ];
+  });
+  return renderLogCompletenessNote(doc)
+    + bottleneck
+    + `<div class="meta-strip"><span>This week ${escapeHtml(utc(r.weeks?.this_week?.since))} → ${escapeHtml(utc(r.weeks?.this_week?.until))}</span>`
+    + `<span>Event log holds data from ${escapeHtml(utc(r.event_log_retained_since))}</span>`
+    + `<span>Scope: ${escapeHtml(doc.caller_scope)}</span></div>`
+    + table(["Metric", "This week", "Last week", "Change", "This week items", "Last week items"], rows, true)
+    + `<p class="muted">Unknown is never zero or success. Gaps (no recorded source): ${escapeHtml(Object.keys(r.gaps || {}).join(", ") || "none")}. Hover a metric for its definition.</p>`;
+}
+
 function renderChips() {
   const chips = [];
   const scope = state.tasksDoc?.caller_scope || state.errorsDoc?.caller_scope || state.traceDoc?.caller_scope || null;
@@ -992,6 +1055,7 @@ let windowController = null;
 let traceController = null;
 let testsController = null;
 let deployController = null;
+let processController = null;
 
 function enqueueTelemetry(taskFn) {
   const next = requestChain.then(taskFn, taskFn);
@@ -1103,6 +1167,9 @@ function paintAll() {
 
   const deployEl = document.getElementById("deploy-content");
   if (deployEl) deployEl.innerHTML = renderDeployCheck(state.deployDoc, state.deployError);
+
+  const processEl = document.getElementById("process-content");
+  if (processEl) processEl.innerHTML = renderProcessReport(state.processDoc, state.processError);
 
   const chipsEl = document.getElementById("chips");
   if (chipsEl) chipsEl.innerHTML = renderChips();
@@ -1333,6 +1400,26 @@ function navigateTo(hours, taskId) {
   else if (!windowChanged) loadSelectedTask(taskId);
 }
 
+async function loadProcessReport() {
+  if (processController) processController.abort();
+  processController = new AbortController();
+  const {signal} = processController;
+  const ageEl = document.getElementById("process-age");
+  if (ageEl) ageEl.textContent = "Building…";
+  try {
+    state.processDoc = await fetchTelemetry(API_PROCESS_REPORT, signal, PROCESS_TIMEOUT_MS);
+    if (signal.aborted) return;
+    state.processError = null;
+    if (ageEl) ageEl.textContent = `Built ${clockUtc()}`;
+  } catch (err) {
+    if (err?.name === "AbortError" || signal.aborted) return;
+    state.processDoc = null;
+    state.processError = err;
+    if (ageEl) ageEl.textContent = "Build failed";
+  }
+  paintAll();
+}
+
 function bindTelemetryPage() {
   if (typeof document !== "object" || !document) return;
   initChrome();
@@ -1391,6 +1478,12 @@ function bindTelemetryPage() {
   };
   if (searchEl) searchEl.addEventListener("input", repaintTasks);
   if (filterEl) filterEl.addEventListener("change", repaintTasks);
+
+  const processBtn = document.getElementById("process-load");
+  if (processBtn && !processBtn.dataset.bound) {
+    processBtn.dataset.bound = "1";
+    processBtn.addEventListener("click", () => loadProcessReport());
+  }
 
   const deployForm = document.getElementById("deploy-form");
   if (deployForm && !deployForm.dataset.bound) {

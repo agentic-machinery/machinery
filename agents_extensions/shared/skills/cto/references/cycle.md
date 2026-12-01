@@ -205,3 +205,22 @@ never fine.
       to the operator, including the lane's missed deadlines.
    Record each demand and each report in the deliverable's tracker item. A blocker the
    lane can fix itself is not a wait: order the fix.
+
+## Sunday retro
+
+Every Sunday the retro turns the weekly process report into owned process changes (operator order C-9100).
+
+1. **Data pack.** Read the report that the Sunday timer delivered to `claude-cto`. If it did not arrive, run
+   `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.process_report --scope all` and log the missed
+   delivery as a monitoring task. Read each metric with its denominator and unknown share
+   (`docs/runbooks/agent-telemetry.md` § Weekly process report). A non-zero unknown
+   share or a partial week is a data gap to name, never evidence of a good week. Start from the top bottleneck.
+2. **Last week's changes.** For each change the previous retro agreed, state whether it landed (its PR merged,
+   from `gh`) and how the metric it named moved in this report. A change that landed but did not move its metric
+   is reopened or dropped, with the reason recorded. A change that has not landed gets a blocker line in step 9.
+3. **Agree changes.** Agree a few changes. Each one targets one metric and names a target value. The same day,
+   file each change as an issue with an owner, a milestone, the metric, the target and the check date (next
+   Sunday's report). Link each issue to its stream epic (core P4). Record it with `lu-driver-state add --lane cto`;
+   its done condition is the metric's movement in a later report.
+4. **Gaps.** A metric listed under `gaps`, or one with a large unknown share, gets an owned monitoring issue like
+   any other change.

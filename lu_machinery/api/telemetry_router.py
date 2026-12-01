@@ -31,6 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection
 from lu_machinery.telemetry import emit as telemetry_emit
+from lu_machinery.telemetry import process_report
 from lu_machinery.telemetry import query as telemetry_query
 
 from .monitor_context import MonitorContext, get_ctx, resolve_context
@@ -371,6 +372,14 @@ async def telemetry_v1_capacity(request: Request, task_id: str | None = Query(No
     """Recorded admission constraints versus unknown, for one task or a window."""
     return await _answer(request, ctx, lambda read: telemetry_query.capacity(read, task_id=task_id, since=since,
                                                                        hours=hours))
+
+
+@router.get("/v1/process-report")
+async def telemetry_v1_process_report(request: Request, until: str | None = Query(None),
+                                      ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """The weekly process report (#1880): flow metrics this week against last week, with denominators, unknown
+    shares and the top bottleneck. Model-stats metrics are answered only for the trusted local caller."""
+    return await _answer(request, ctx, lambda read: process_report.build(read, until=until))
 
 
 # --- /api/telemetry/v1/tasks & host-configured observability links (TEL-UI-1128) ------------------------------------
