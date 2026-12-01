@@ -407,6 +407,41 @@ def test_stale_nonce_or_moved_head_gets_no_review_reply(tmp_path, monkeypatch):
     assert ("result" in record, record["result_unavailable"]) == (False, "head_moved")
 
 
+def _bound_attempt_of(tmp_path, monkeypatch, reply: bytes) -> None:
+    """A running worker and its done bound review attempt, admitted with no branch, PR or pinned head (#1812)."""
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
+    monkeypatch.delenv(worker.write_boundary.BROKER_ENV, raising=False)
+    (tmp_path / "tasks").mkdir()
+    common = dict(schema_version=2, repository_id="org/repo")
+    for task_id, record in {
+        "worker": dict(status="running", run_nonce="p1", worktree_branch="codex/worker"),
+        "stranger": dict(status="running", run_nonce="s1", worktree_branch="codex/worker"),
+        "worker-plan-a1": dict(status="done", run_nonce="r1", parent_task_id="worker", mode="read-only",
+                               review_attempt=dict(review_id="plan-a1", attempt_id="a1", manifest_sha256="0" * 64),
+                               result_sha256=hashlib.sha256(reply).hexdigest()),
+    }.items():
+        (tmp_path / "tasks" / f"{task_id}.json").write_text(json.dumps(dict(common, task_id=task_id, **record)))
+    (tmp_path / "tasks/worker-plan-a1.result").write_bytes(reply)
+
+
+def test_running_parent_reads_its_bound_attempt_reply(tmp_path, monkeypatch):
+    """Defect class: a bound attempt's own running parent refused its sealed reply (not_a_done_review, #1812)."""
+    reply = b'{"verdict": "APPROVE"}\r\n'
+    _bound_attempt_of(tmp_path, monkeypatch, reply)
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "worker")
+    record, code = worker.wait("worker-plan-a1", "r1", reply=True)
+    assert (code, record.get("result_unavailable")) == (0, None)
+    assert hashlib.sha256(record["result"].encode()).hexdigest() == record["result_sha256"]
+
+
+def test_non_parent_gets_no_bound_attempt_reply(tmp_path, monkeypatch):
+    """Control (#1812): a running task in the same repository that did not dispatch the attempt is refused."""
+    _bound_attempt_of(tmp_path, monkeypatch, b'{"verdict": "APPROVE"}\n')
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "stranger")
+    record, _code = worker.wait("worker-plan-a1", "r1", reply=True)
+    assert ("result" in record, record["result_unavailable"]) == (False, "caller_not_parent")
+
+
 def test_unborn_head_with_revision_named_path_gets_no_review_reply(tmp_path, monkeypatch):
     """Defect: an unborn HEAD with a path named HEAD^{commit} is reported as a moved head."""
     tree = _review_of_takeover(tmp_path, monkeypatch)
