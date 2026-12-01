@@ -9,6 +9,91 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.90"></a>
+## [0.1.90] - 2026-12-01
+
+### Added
+
+- Export aggregate GoatCounter metrics ([#1722](https://github.com/agentic-machinery/machinery/pull/1722))
+- Add release-pause worker hand-off and takeover resume (#1707) ([#1731](https://github.com/agentic-machinery/machinery/pull/1731))
+- Record verdict effort, finding outcomes, and 30d first-pass report ([#1730](https://github.com/agentic-machinery/machinery/pull/1730))
+- Add schema v2 product policy for Opus Ukrainian review seat ([#1740](https://github.com/agentic-machinery/machinery/pull/1740))
+- Show one ranked Top blockers list first on /projects ([#1759](https://github.com/agentic-machinery/machinery/pull/1759))
+- Show decisions and actions waiting on the owner (#1753) ([#1763](https://github.com/agentic-machinery/machinery/pull/1763))
+- Lead Fleet, Comms and Overview with what needs action (#1751) ([#1760](https://github.com/agentic-machinery/machinery/pull/1760))
+- Enforce release-pause admission gate and resume start-head proof (#1707) ([#1765](https://github.com/agentic-machinery/machinery/pull/1765))
+- Refuse PRs that link no issue unless labelled no-issue; read code elements with one HTML5 tokenizer (#1742) ([#1768](https://github.com/agentic-machinery/machinery/pull/1768))
+- Split delivered runs into queue, review, CI and authoring spans (#1752) ([#1766](https://github.com/agentic-machinery/machinery/pull/1766))
+- Include work tickets in task traces ([#1774](https://github.com/agentic-machinery/machinery/pull/1774))
+- Emitters record PR, delegation, refusal and CI binding fields (#1780 unit B) ([#1781](https://github.com/agentic-machinery/machinery/pull/1781))
+- Grant one retry after a review-failure stop ([#1816](https://github.com/agentic-machinery/machinery/pull/1816))
+- One pool view with AGY sub-quota, target pace, resets and per-account in-flight (#1754) ([#1824](https://github.com/agentic-machinery/machinery/pull/1824))
+- Record the AGY Claude/GPT sub-pool, weekly and five-hour (#1754) ([#1826](https://github.com/agentic-machinery/machinery/pull/1826))
+
+### Changed
+
+- Preserve verdicts through review format correction ([#1741](https://github.com/agentic-machinery/machinery/pull/1741))
+- Tell agents when to use telemetry, orient, journal and first-pass report ([#1749](https://github.com/agentic-machinery/machinery/pull/1749))
+- Bump the npm group with 3 updates ([#1783](https://github.com/agentic-machinery/machinery/pull/1783))
+- State which CI runs get by_head_sha binding (#1784) ([#1788](https://github.com/agentic-machinery/machinery/pull/1788))
+- Add four practices from recorded CTO mistakes ([#1803](https://github.com/agentic-machinery/machinery/pull/1803))
+- Port Sources store alias, unselected, URI and pre-bootstrap refusal cases ([#1840](https://github.com/agentic-machinery/machinery/pull/1840))
+- Treat unreaped zombies as dead in process-group timeout test (#1842) ([#1843](https://github.com/agentic-machinery/machinery/pull/1843))
+- Treat an unreaped zombie as dead in the ACP cancel test (#1846) ([#1849](https://github.com/agentic-machinery/machinery/pull/1849))
+- Match Sources generation docstrings to staged DELETE contract ([#1848](https://github.com/agentic-machinery/machinery/pull/1848))
+- Tick the card's AC boxes before landing in full-send (#1850) ([#1851](https://github.com/agentic-machinery/machinery/pull/1851))
+- Match Sources generations rule to DELETE, rebaseline, and restore ([#1837](https://github.com/agentic-machinery/machinery/pull/1837))
+- Make a crashed xdist worker say how it ended (#1841) ([#1852](https://github.com/agentic-machinery/machinery/pull/1852))
+- Name the live storage commands in package docs ([#1858](https://github.com/agentic-machinery/machinery/pull/1858))
+- Read a task's prior orders before answering it (#1856) ([#1857](https://github.com/agentic-machinery/machinery/pull/1857))
+- Show evidence before done in CTO cycle step 7 (#1856) ([#1862](https://github.com/agentic-machinery/machinery/pull/1862))
+
+### Fixed
+
+- Fail when tracked tests lack a manifest entry ([#1728](https://github.com/agentic-machinery/machinery/pull/1728))
+- End silent review attempts at their silence timeout and record why ([#1733](https://github.com/agentic-machinery/machinery/pull/1733))
+- Run the product tests a release changes before the tag ([#1736](https://github.com/agentic-machinery/machinery/pull/1736))
+- Describe stdout-only silence in help and test names (#1727) ([#1737](https://github.com/agentic-machinery/machinery/pull/1737))
+- Admit the post-approval repair round after reviewer rotation ([#1739](https://github.com/agentic-machinery/machinery/pull/1739))
+- Stop reporting settled unbound records and unfetched heads as errors ([#1744](https://github.com/agentic-machinery/machinery/pull/1744))
+- Keep Cursor and prepaid readings fresh for the pass window ([#1747](https://github.com/agentic-machinery/machinery/pull/1747))
+- Settle a receipted orchestrator turn done while its children run ([#1762](https://github.com/agentic-machinery/machinery/pull/1762))
+- Skip dispatcher sidecar JSON files in review-admission task scans ([#1770](https://github.com/agentic-machinery/machinery/pull/1770))
+- Separate API verify_run timeout cap from slow-route reporting ([#1769](https://github.com/agentic-machinery/machinery/pull/1769))
+- Verify held bytes and receipts before selector switch (M1, #1735) ([#1771](https://github.com/agentic-machinery/machinery/pull/1771))
+- Require evidence for blocking findings ([#1773](https://github.com/agentic-machinery/machinery/pull/1773))
+- File carried finding tickets after merge ([#1777](https://github.com/agentic-machinery/machinery/pull/1777))
+- Allow registered product dispatch worktrees ([#1779](https://github.com/agentic-machinery/machinery/pull/1779))
+- Forward declared effort and retain Cursor correction context ([#1776](https://github.com/agentic-machinery/machinery/pull/1776))
+- Classify outcomes and join work histories ([#1782](https://github.com/agentic-machinery/machinery/pull/1782))
+- Author tasks carry the PR they opened (#1786) ([#1787](https://github.com/agentic-machinery/machinery/pull/1787))
+- Skip vanished local tips of settled tasks ([#1790](https://github.com/agentic-machinery/machinery/pull/1790))
+- Let commands under the slot launcher start their own sandbox ([#1792](https://github.com/agentic-machinery/machinery/pull/1792))
+- Show known counts and the right labels on the Projects page (#1793) ([#1794](https://github.com/agentic-machinery/machinery/pull/1794))
+- Take product-test slots with the candidate's launcher ([#1796](https://github.com/agentic-machinery/machinery/pull/1796))
+- Show known counts on the Milestones page and Overview card (#1797) ([#1799](https://github.com/agentic-machinery/machinery/pull/1799))
+- Put Top blockers and Ready now above milestone cards (#1802) ([#1805](https://github.com/agentic-machinery/machinery/pull/1805))
+- Exclude seats with fresh exhausted allowance ([#1804](https://github.com/agentic-machinery/machinery/pull/1804))
+- Verify generation names on receiptless live restore ([#1808](https://github.com/agentic-machinery/machinery/pull/1808))
+- Refuse --force-admission override on release pause (#1767) ([#1809](https://github.com/agentic-machinery/machinery/pull/1809))
+- Refuse at preflight when a canary provider has no allowance ([#1807](https://github.com/agentic-machinery/machinery/pull/1807))
+- Return a bound review attempt's sealed reply to its running parent (#1812) ([#1815](https://github.com/agentic-machinery/machinery/pull/1815))
+- Validate launch roots without the hook-entry interpreter rule ([#1817](https://github.com/agentic-machinery/machinery/pull/1817))
+- Publish complete daily error digests ([#1821](https://github.com/agentic-machinery/machinery/pull/1821))
+- Report a ref naming a missing object as broken (#1819) ([#1820](https://github.com/agentic-machinery/machinery/pull/1820))
+- Resolve pytest roots on registered product interpreters ([#1823](https://github.com/agentic-machinery/machinery/pull/1823))
+- Seal Sources generations before a durable switch ([#1825](https://github.com/agentic-machinery/machinery/pull/1825))
+- Bump cross-spawn to 7.1.2 for critical advisory GHSA-ghv9-86vm-4v8m (#1827) ([#1828](https://github.com/agentic-machinery/machinery/pull/1828))
+- Stage Sources writes privately and add gated rebaseline ([#1830](https://github.com/agentic-machinery/machinery/pull/1830))
+- Slow-request warnings mean real slowness (#1829) ([#1831](https://github.com/agentic-machinery/machinery/pull/1831))
+- Reclaim only the claiming recipient's expired leases (#1832) ([#1833](https://github.com/agentic-machinery/machinery/pull/1833))
+- Run recorder recipes with the installed interpreter ([#1836](https://github.com/agentic-machinery/machinery/pull/1836))
+- Verify the Sources store selection (#1838) ([#1839](https://github.com/agentic-machinery/machinery/pull/1839))
+- Stop erroring on removed Git evidence ([#1845](https://github.com/agentic-machinery/machinery/pull/1845))
+- Refresh public main before each cut push ([#1854](https://github.com/agentic-machinery/machinery/pull/1854))
+- Accept host-wide temporary holder records ([#1860](https://github.com/agentic-machinery/machinery/pull/1860))
+- Fetch history for listed product tests ([#1863](https://github.com/agentic-machinery/machinery/pull/1863))
+
 <a id="v0.1.89"></a>
 ## [0.1.89] - 2026-12-01 [YANKED]
 
@@ -2100,7 +2185,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.89...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.90...HEAD
+[0.1.90]: https://github.com/agentic-machinery/machinery/compare/v0.1.88...v0.1.90
 [0.1.89]: https://github.com/agentic-machinery/machinery/compare/v0.1.88...v0.1.89
 [0.1.88]: https://github.com/agentic-machinery/machinery/compare/v0.1.87...v0.1.88
 [0.1.87]: https://github.com/agentic-machinery/machinery/compare/v0.1.86...v0.1.87
