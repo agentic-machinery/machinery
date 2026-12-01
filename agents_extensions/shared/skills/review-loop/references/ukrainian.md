@@ -59,12 +59,13 @@ its indentation may therefore be written as one space. Copy JSON with its spacin
 example `"lemma": "щодня", "pos": "adv"` from indented output.
 
 Two edge rules apply to the excerpt. First, a `sources` clause, a source-naming clause, and a `quote`
-or `expected` that names a source term cannot have a letter, digit or underscore beside it in the
-output: `tag` does not match inside `stage`. Second, an excerpt that starts or ends with a digit cannot
-have another digit beside that digit, directly or across one point or comma: `0` and `8` do not
-match inside `0.8`. Signs and exponents are not checked, so copy a number with them. Any other
-change, such as a different word, tag, number or mark, or a space added or removed away from a line
-break, fails.
+or `expected` that names a source term cannot have a Unicode alphanumeric character or underscore
+beside it in the output: `tag` does not match inside `stage`. Second, when the excerpt starts or ends
+with a digit character (Python `str.isdigit()`, which includes superscript digits), the output cannot
+have a decimal digit next to that end, directly or across one point or comma: `0` and `8` do not
+match inside `0.8`. The recorder parses neither signs nor exponents and applies only these adjacency
+rules. Any other change inside the excerpt, such as a different word, tag, number or mark, or a space
+added or removed away from a line break, fails.
 
 For a bound attempt, include an `evidence` array on the row. Every item `evidence` entry must
 have a receipt id (`receipt_id`) and a non-empty `quote`. The `quote` inside an item `evidence`
