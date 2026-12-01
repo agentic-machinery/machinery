@@ -1,13 +1,19 @@
-"""M1 defect-class tests: a receipt or restore never attests bytes it did not verify."""
+"""Exercise generation publication, recovery and restore with scratch stores."""
 
 from __future__ import annotations
 
+import contextlib
+import errno
+import fcntl
 import hashlib
 import json
 import os
+import select
 import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
 from collections import namedtuple
 from datetime import UTC, datetime
 from pathlib import Path
@@ -230,17 +236,13 @@ def test_restore_refuses_receipt_mismatch_without_expected_digest(
     _create_wal_sidecars(g_broken, held=True)
     _select(selector, g_broken)
 
-    candidate = selector.parent / "stage.db"
-    _make_sqlite_file(candidate, ["next"], journal_mode="WAL")
-    with generations.writer_lock(selector) as held, pytest.raises(generations.GenerationError) as pub_exc:
-        generations.publish_generation(candidate, held, mode="publish")
+    with pytest.raises(generations.GenerationError) as pub_exc, generations.writer_lock(selector):
+        pytest.fail("an ordinary writer acquired a lock with a mismatched staged selected receipt")
     assert pub_exc.value.reason == "selected_receipt_mismatch"
     assert generations.read_receipt(g_broken)["state"] == "staged"  # type: ignore[index]
 
     # Explicit verified restore to g1 succeeds under the lock even when g_broken is selected with bad staged receipt.
-    with generations.writer_lock(selector) as held:
-        pub = generations.publish_generation(g1, held, mode="restore")
-    assert pub.generation == g1
+    assert cli.main(["restore-generation", "--store", str(selector), str(g1)]) == 0
     assert selector.resolve() == g1.resolve()
 
 
@@ -504,7 +506,7 @@ def test_publish_hashes_only_after_hold(tmp_path: Path, monkeypatch: pytest.Monk
 def test_failure_at_replace_leaves_both_receipts_published_and_selector_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Defect class: receipt written as staged before os.replace leaves staged receipt on switch failure."""
+    """Defect class: a pre-switch error leaves a staged receipt or destroys the retry candidate."""
     selector, gen_dir = _make_store(tmp_path)
     monkeypatch.setattr(generations, "live_store_path", lambda: selector)
     monkeypatch.setenv(generations.FREE_DISK_FLOOR_ENV, "0")
@@ -512,43 +514,350 @@ def test_failure_at_replace_leaves_both_receipts_published_and_selector_unchange
 
     g0 = _add_generation(gen_dir, "20261130T010000Z", ["g0"], journal_mode="WAL")
     _select(selector, g0)
+    g_target = _add_generation(gen_dir, "20261130T020000Z", ["restore-target"])
+    target_receipt_before = generations.receipt_path(g_target).read_bytes()
+    initial_retained = set(gen_dir.iterdir())
 
     candidate = selector.parent / "candidate.db"
     _make_sqlite_file(candidate, ["g0", "g1"], journal_mode="WAL")
     stamp = datetime(2026, 11, 30, 12, 5, 0, tzinfo=UTC)
-    expected_new = gen_dir / generations.generation_name(_sha256_bytes(candidate), stamp)
-
     real_replace = os.replace
 
     def fail_selector_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
         if Path(dst) == selector:
+            target = selector.parent / os.readlink(src)
+            for path in (g0, target):
+                receipt = generations.read_receipt(path)
+                assert receipt is not None and receipt["state"] == "published"
+                assert receipt["sha256"] == _sha256_bytes(path)
+            if target != g_target:
+                assert not candidate.exists()
             raise OSError("injected selector replace failure")
         real_replace(src, dst)
 
-    monkeypatch.setattr(generations.os, "replace", fail_selector_replace)
-    with (
-        generations.writer_lock(selector) as held,
-        pytest.raises(OSError, match="injected selector replace failure"),
-    ):
-        generations.publish_generation(candidate, held, mode="publish", now=stamp)
+    def fail_receipt_write(generation, payload):
+        assert generation != g0
+        assert not candidate.exists()
+        raise OSError(errno.ENOSPC, "injected receipt write failure")
 
-    assert selector.resolve() == g0.resolve()
-    g0_receipt = generations.read_receipt(g0)
-    new_receipt = generations.read_receipt(expected_new)
-    assert g0_receipt is not None and g0_receipt["state"] == "published"
-    assert new_receipt is not None and new_receipt["state"] == "published"
-    assert new_receipt["sha256"] == _sha256_bytes(expected_new)
+    for module, attribute, fault in (
+        (generations.os, "replace", fail_selector_replace),
+        (generations, "_write_receipt", fail_receipt_write),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(module, attribute, fault)
+            with (
+                generations.writer_lock(selector) as held,
+                pytest.raises(generations.GenerationError, match="publish_failed_retryable"),
+            ):
+                generations.publish_generation(candidate, held, mode="publish", now=stamp)
+        assert selector.resolve() == g0
+        assert set(gen_dir.iterdir()) == initial_retained
+        with contextlib.closing(open_readonly(candidate)) as connection:
+            assert connection.execute("SELECT value FROM items ORDER BY rowid").fetchall() == [("g0",), ("g1",)]
 
     # Same invariant for restore when selector os.replace fails: both receipts remain published, selector unchanged.
-    g_target = _add_generation(gen_dir, "20261130T020000Z", ["restore-target"], journal_mode="DELETE")
-    target_receipt_before = generations.receipt_path(g_target).read_bytes()
-    with (
-        generations.writer_lock(selector) as held,
-        pytest.raises(OSError, match="injected selector replace failure"),
-    ):
-        generations.publish_generation(g_target, held, mode="restore")
+    with monkeypatch.context() as patch:
+        patch.setattr(generations.os, "replace", fail_selector_replace)
+        with (
+            generations.writer_lock(selector) as held,
+            pytest.raises(generations.GenerationError, match="publish_failed_retryable"),
+        ):
+            generations.publish_generation(g_target, held, mode="restore")
 
-    assert selector.resolve() == g0.resolve()
+    assert selector.resolve() == g0
     assert generations.read_receipt(g0)["state"] == "published"  # type: ignore[index]
     assert generations.read_receipt(g_target)["state"] == "published"  # type: ignore[index]
     assert generations.receipt_path(g_target).read_bytes() == target_receipt_before
+    with generations.writer_lock(selector) as held:
+        retry = generations.publish_generation(candidate, held, mode="publish", now=stamp)
+    assert selector.resolve() == retry.generation
+    assert retry.sha256 == _sha256_bytes(retry.generation)
+
+
+@pytest.fixture
+def publish_store(tmp_path, monkeypatch):
+    selector, directory = _make_store(tmp_path)
+    monkeypatch.setattr(generations, "live_store_path", lambda: selector)
+    monkeypatch.setenv(generations.FREE_DISK_FLOOR_ENV, "0")
+    monkeypatch.setenv(generations.WAL_CEILING_ENV, "0")
+    previous = _add_generation(directory, "20261130T010000Z", ["previous"])
+    _select(selector, previous)
+    return selector, directory, previous
+
+
+def test_seal_refuses_writable_fd_held_by_other_process(publish_store):
+    """Defect class: a published inode can still be written through another process's fd."""
+    selector, directory, previous = publish_store
+    candidate = selector.parent / "candidate.db"
+    _make_sqlite_file(candidate, ["candidate"])
+    script = (
+        "import os, sys; fd = os.open(sys.argv[1], os.O_RDWR); "
+        "print('ready', flush=True); sys.stdin.read(); os.close(fd)"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", script, str(candidate)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert child.stdout is not None
+        assert select.select([child.stdout], [], [], 10)[0], "child did not open candidate"
+        assert child.stdout.readline() == b"ready\n"
+        with generations.writer_lock(selector) as held, pytest.raises(generations.GenerationError) as refusal:
+            generations.publish_generation(candidate, held)
+        assert refusal.value.reason == "stage_writable_handle_open"
+        assert selector.resolve() == previous
+        assert list(directory.glob("*.db")) == [previous]
+    finally:
+        child.kill()
+        child.communicate(timeout=10)
+
+
+def test_seal_refuses_change_between_seal_and_lease(publish_store, monkeypatch):
+    """Defect class: journal, integrity or file identity changes after the writable SQLite check."""
+    selector, directory, previous = publish_store
+    real_fchmod = os.fchmod
+    real_fcntl = fcntl.fcntl
+    candidate = selector.parent / "candidate.db"
+    for damage, reason in (
+        ("mtime", "stage_changed_after_seal"),
+        ("inode", "stage_changed_after_seal"),
+        ("header", "stage_not_delete"),
+        ("integrity", "stage_integrity_check_failed"),
+        ("sidecar", "stage_sidecars_present"),
+    ):
+        _make_sqlite_file(candidate, ["candidate"])
+
+        def inject(fd, command, argument=0, *, damage=damage):
+            if command == fcntl.F_SETLEASE and argument == fcntl.F_RDLCK:
+                info = candidate.stat()
+                if damage == "mtime":
+                    os.utime(candidate, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000))
+                elif damage == "inode":
+                    moved = candidate.with_suffix(".moved")
+                    candidate.rename(moved)
+                    shutil.copy2(moved, candidate)
+                    moved.unlink()
+                elif damage == "sidecar":
+                    Path(f"{candidate}-journal").touch()
+            return real_fcntl(fd, command, argument)
+
+        def damage_before_hold(fd, mode, *, damage=damage):
+            if damage in {"header", "integrity"}:
+                info = candidate.stat()
+                with candidate.open("r+b") as stream:
+                    stream.seek(18 if damage == "header" else 100)
+                    stream.write(b"\x02\x02" if damage == "header" else b"\0")
+                os.utime(candidate, ns=(info.st_atime_ns, info.st_mtime_ns))
+            real_fchmod(fd, mode)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(fcntl, "fcntl", inject)
+            patch.setattr(os, "fchmod", damage_before_hold)
+            with generations.writer_lock(selector) as held, pytest.raises(generations.GenerationError) as refusal:
+                generations.publish_generation(candidate, held)
+        assert refusal.value.reason == reason
+        assert selector.resolve() == previous
+        assert list(directory.glob("*.db")) == [previous]
+        candidate.unlink()
+
+
+def test_seal_refuses_busy_checkpoint(publish_store):
+    """Defect class: an active WAL snapshot prevents a complete truncate checkpoint."""
+    selector, directory, previous = publish_store
+    candidate = selector.parent / "candidate.db"
+    _make_sqlite_file(candidate, ["before"], journal_mode="WAL")
+    with (
+        contextlib.closing(open_readonly(candidate)) as reader,
+        contextlib.closing(sqlite3.connect(candidate)) as writer,
+    ):
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT value FROM items").fetchall() == [("before",)]
+        writer.execute("INSERT INTO items VALUES ('after')")
+        writer.commit()
+        with generations.writer_lock(selector) as held, pytest.raises(generations.GenerationError) as refusal:
+            generations.publish_generation(candidate, held)
+        assert refusal.value.reason == "stage_checkpoint_busy"
+        assert reader.execute("SELECT value FROM items").fetchall() == [("before",)]
+        assert selector.resolve() == previous
+        assert list(directory.glob("*.db")) == [previous]
+
+
+def test_sealed_generation_has_delete_header_and_no_sidecars(publish_store):
+    """Defect class: a new held generation still depends on SQLite companion files."""
+    selector, _directory, previous = publish_store
+    candidate = selector.parent / "candidate.db"
+    _make_sqlite_file(candidate, ["candidate"])
+    with generations.writer_lock(selector) as held:
+        publication = generations.publish_generation(candidate, held)
+    assert selector.resolve() == publication.generation
+    assert publication.generation.read_bytes()[18:20] == b"\x01\x01"
+    assert stat.S_IMODE(publication.generation.stat().st_mode) == 0o444
+    assert publication.previous == previous
+    assert not list(publication.generation.parent.glob(f"{publication.generation.name}-*"))
+    assert not candidate.exists()
+    receipt = generations.read_receipt(publication.generation)
+    assert receipt is not None and receipt["state"] == "published"
+    assert receipt["sha256"] == _sha256_bytes(publication.generation)
+
+
+def test_direct_publisher_wal_candidate_published_as_delete(publish_store):
+    """Defect class: the direct publisher rejects or loses committed pages that are still in WAL."""
+    selector, _directory, _previous = publish_store
+    candidate = selector.parent / "candidate.db"
+    _make_sqlite_file(candidate, ["checkpointed"], journal_mode="WAL")
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import os, sqlite3, sys; db = sqlite3.connect(sys.argv[1]); "
+                "db.execute(\"INSERT INTO items VALUES ('only in WAL')\"); db.commit(); os._exit(0)"
+            ),
+            str(candidate),
+        ],
+        check=True,
+        timeout=10,
+    )
+    assert Path(f"{candidate}-wal").stat().st_size > 0
+    with generations.writer_lock(selector) as held:
+        publication = generations.publish_generation(candidate, held)
+    with contextlib.closing(open_readonly(selector)) as connection:
+        assert connection.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        assert connection.execute("SELECT value FROM items ORDER BY rowid").fetchall() == [
+            ("checkpointed",),
+            ("only in WAL",),
+        ]
+    assert publication.sha256 == _sha256_bytes(publication.generation)
+    assert not list(candidate.parent.glob(f"{candidate.name}-*"))
+    assert not list(publication.generation.parent.glob(f"{publication.generation.name}-*"))
+
+
+def test_dir_fsync_failure_after_replace_reports_not_durable_exit_4(publish_store, monkeypatch, capsys):
+    """Defect class: a selector moved on disk but the CLI cannot confirm its directory entry is durable."""
+    selector, directory, previous = publish_store
+    target = _add_generation(directory, "20261130T020000Z", ["restore"])
+    receipts = {path: generations.receipt_path(path).read_bytes() for path in (previous, target)}
+    real_fsync_path = generations._fsync_path
+
+    def fail_after_switch(path, *, directory=False):
+        if directory and path == selector.parent and selector.resolve() == target:
+            raise OSError(errno.EIO, "injected selector directory fsync failure")
+        real_fsync_path(path, directory=directory)
+
+    monkeypatch.setattr(generations, "_fsync_path", fail_after_switch)
+    assert cli.main(["restore-generation", "--store", str(selector), str(target)]) == 4
+    report = capsys.readouterr()
+    assert "selector_switch_not_durable" in report.err
+    assert report.out == ""
+    assert selector.resolve() == target
+    assert {path: generations.receipt_path(path).read_bytes() for path in (previous, target)} == receipts
+
+    candidate = selector.parent / "candidate.db"
+    for failure, expected in (
+        (OSError(errno.EIO, "injected fsync failure"), generations.SelectorSwitchNotDurable),
+        (KeyboardInterrupt(), KeyboardInterrupt),
+    ):
+        prior = selector.resolve()
+        prior_receipt = generations.receipt_path(prior).read_bytes()
+        _make_sqlite_file(candidate, [type(failure).__name__])
+
+        def fail_after_publish(path, *, directory=False, prior=prior, failure=failure):
+            if directory and path == selector.parent and selector.resolve() != prior:
+                raise failure
+            real_fsync_path(path, directory=directory)
+
+        monkeypatch.setattr(generations, "_fsync_path", fail_after_publish)
+        with generations.writer_lock(selector) as held, pytest.raises(expected):
+            generations.publish_generation(candidate, held)
+        selected = selector.resolve()
+        assert selected != prior
+        result = generations.read_receipt(selected)
+        assert result is not None and result["state"] == "published" and result["sha256"] == _sha256_bytes(selected)
+        assert generations.receipt_path(prior).read_bytes() == prior_receipt
+        assert not candidate.exists()
+
+
+def test_recovery_removes_stage_link_and_receipt_temporaries_keeps_orphans(publish_store, caplog):
+    """Defect class: crash cleanup leaves transient names or removes an unselected generation."""
+    selector, directory, previous = publish_store
+    orphan = _add_generation(directory, "20261130T020000Z", ["orphan"], with_receipt=False)
+    staged_orphan = _add_generation(directory, "20261130T030000Z", ["staged orphan"], receipt_state="staged")
+    stage = selector.parent / ".sources-staging.0123456789abcdef.db"
+    selector_temp = selector.with_name(".sources.db.0123456789ab.link")
+    receipt_temp = directory / f".{previous.name}.receipt.json.01234567.tmp"
+    sidecar = Path(f"{stage}-wal")
+    for path in (stage, sidecar, receipt_temp):
+        path.write_bytes(b"interrupted")
+    selector_temp.symlink_to(orphan.relative_to(selector.parent))
+    with generations.writer_lock(selector):
+        assert all(not os.path.lexists(path) for path in (stage, sidecar, receipt_temp, selector_temp))
+        assert selector.resolve() == previous
+        assert orphan.is_file() and generations.read_receipt(orphan) is None
+        receipt = generations.read_receipt(staged_orphan)
+        assert receipt is not None and receipt["state"] == "staged"
+    for path in (orphan, staged_orphan):
+        assert any("orphan_generation" in msg and path.name in msg for msg in caplog.messages)
+
+
+def test_recovery_refuses_on_fsync_failure(publish_store, monkeypatch):
+    """Defect class: lock acquisition admits another writer after a directory durability failure."""
+    selector, directory, previous = publish_store
+    stage = selector.parent / ".sources-staging.0123456789abcdef.db"
+    stage.write_bytes(b"interrupted")
+    real_fsync_path = generations._fsync_path
+    for fail_path in (selector.parent, directory):
+
+        def fail_fsync(path, *, directory=False, fail_path=fail_path):
+            if directory and path == fail_path:
+                raise OSError(errno.EIO, "injected recovery fsync failure")
+            real_fsync_path(path, directory=directory)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(generations, "_fsync_path", fail_fsync)
+            with pytest.raises(generations.GenerationError) as refusal, generations.writer_lock(selector):
+                pytest.fail("unhealthy filesystem admitted a writer")
+        assert refusal.value.reason == "store_fs_unhealthy"
+        assert stage.is_file()
+        assert selector.resolve() == previous
+    with generations.writer_lock(selector):
+        assert not stage.exists()
+
+
+def test_legacy_staged_selected_receipt_verified_then_published(publish_store):
+    """Defect class: recovery yields the lock while the selected generation has a staged receipt."""
+    selector, _directory, previous = publish_store
+    _write_published_receipt(previous, state="staged")
+    original = generations.read_receipt(previous)
+    with generations.writer_lock(selector):
+        assert original is not None
+        assert generations.read_receipt(previous) == {**original, "state": "published"}
+        assert selector.resolve() == previous
+
+
+def test_pinned_reader_second_connection_after_switch_keeps_generation(publish_store):
+    """Defect class: an open reader and a later connection to its pin see different generations."""
+    selector, _directory, _previous = publish_store
+    with generations.writer_lock(selector) as held:
+        first_stage = selector.parent / "first.db"
+        _make_sqlite_file(first_stage, ["pinned"])
+        first = generations.publish_generation(first_stage, held)
+    with generations.one_generation(), contextlib.ExitStack() as readers:
+        pin = generations.reader_pin()
+        assert pin is not None
+        pin.generation = selector.resolve()
+        original = readers.enter_context(contextlib.closing(open_readonly(pin.generation)))
+        assert original.execute("SELECT value FROM items").fetchall() == [("pinned",)]
+
+        with generations.writer_lock(selector) as held:
+            second_stage = selector.parent / "second.db"
+            _make_sqlite_file(second_stage, ["current"])
+            second = generations.publish_generation(second_stage, held)
+        assert selector.resolve() == second.generation
+        pinned = readers.enter_context(contextlib.closing(open_readonly(pin.generation)))
+        current = readers.enter_context(contextlib.closing(open_readonly(selector)))
+        assert pinned.execute("SELECT value FROM items").fetchall() == [("pinned",)]
+        assert original.execute("SELECT value FROM items").fetchall() == [("pinned",)]
+        assert current.execute("SELECT value FROM items").fetchall() == [("current",)]
+        assert not list(first.generation.parent.glob(f"{first.generation.name}-*"))

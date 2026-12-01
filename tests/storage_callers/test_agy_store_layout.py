@@ -1,6 +1,7 @@
 """Exercise AGY's real launch boundary with fixture stores and no provider calls."""
 
 import contextlib
+import hashlib
 import json
 import os
 import sqlite3
@@ -107,7 +108,7 @@ def test_disagreeing_primary_anchors_refuse_before_scratch_or_provider(tmp_path,
     assert not (tmp_path / "scratch-anchor").exists()
 
 
-@pytest.mark.parametrize("mode", ["legacy", "no_sidecars", "reader", "lifted_writer"])
+@pytest.mark.parametrize("mode", ["legacy", "no_sidecars", "reader", "lifted_writer", "delete_no_sidecars"])
 def test_real_launch_reads_only_the_selected_store_and_existing_sidecars(tmp_path, mode, monkeypatch, configured_roots):  # noqa: F811
     _bind_agy_test_host(monkeypatch, build_host_layout(tmp_path / "host"), configured_roots.product)
     worktree, _head = _linked_worktree(tmp_path)
@@ -123,14 +124,38 @@ def test_real_launch_reads_only_the_selected_store_and_existing_sidecars(tmp_pat
             selected = directory / "sources.20261031T010000Z-0123456789ab.db"
             selector.rename(selected)
             selector.symlink_to(selected.relative_to(selector.parent))
-            connection = sqlite3.connect(selected)
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("INSERT INTO proof VALUES ('selected')")
-            connection.commit()
-            connection.close()
+            if mode == "delete_no_sidecars":
+                # Defect class: a newly sealed generation cannot be read in AGY's read-only store view.
+                hold_database(selected)
+                monkeypatch.setenv(generations.FREE_DISK_FLOOR_ENV, "0")
+                monkeypatch.setenv(generations.WAL_CEILING_ENV, "0")
+                candidate = selector.with_name("candidate.db")
+                with contextlib.closing(sqlite3.connect(candidate)) as connection:
+                    connection.execute("CREATE TABLE proof(value TEXT)")
+                    connection.execute("INSERT INTO proof VALUES ('selected')")
+                    connection.commit()
+                with generations.writer_lock(selector) as held:
+                    selected = generations.publish_generation(candidate, held).generation
+                assert not agy_sandbox._store_sidecars(selected)
+            else:
+                with contextlib.closing(sqlite3.connect(selected)) as connection:
+                    connection.execute("PRAGMA journal_mode=WAL")
+                    connection.execute("INSERT INTO proof VALUES ('selected')")
+                    connection.commit()
             hidden = directory / "sources.20261031T000000Z-abcdef012345.db"
             hidden.write_bytes(b"hidden history")
-            selected.with_name(selected.name + ".receipt.json").write_text("hidden receipt")
+            if mode != "delete_no_sidecars":
+                generations.receipt_path(selected).write_text(
+                    json.dumps(
+                        {
+                            "schema": generations.RECEIPT_SCHEMA,
+                            "generation": selected.name,
+                            "state": "published",
+                            "size_bytes": selected.stat().st_size,
+                            "sha256": hashlib.sha256(selected.read_bytes()).hexdigest(),
+                        }
+                    )
+                )
             if mode == "reader":
                 reader = stack.enter_context(contextlib.closing(open_readonly(selected)))
                 assert reader.execute("SELECT value FROM proof").fetchall() == [("selected",)]
@@ -147,10 +172,14 @@ def test_real_launch_reads_only_the_selected_store_and_existing_sidecars(tmp_pat
         assert (run.returncode, receipt["status"]) == (0, "ran"), (receipt.get("reason"), run.stderr)
         assert receipt["canary"]["passed"] is True
         probes = receipt["canary"]["probes"]
-        source_read = next(probe["outcome"] for probe in probes if probe["op"] == "store_read" and probe["store"] == "sources")
+        source_read = next(
+            probe["outcome"] for probe in probes if probe["op"] == "store_read" and probe["store"] == "sources"
+        )
         if mode == "no_sidecars":
-            assert source_read in [{"status": "read", "store": "sources", "reason": None},
-                                   {"status": "refused", "store": "sources", "reason": "wal_sidecars_unavailable"}]
+            assert source_read in [
+                {"status": "read", "store": "sources", "reason": None},
+                {"status": "refused", "store": "sources", "reason": "wal_sidecars_unavailable"},
+            ]
         else:
             assert source_read == {"status": "read", "store": "sources", "reason": None}
         outcomes = {(p["op"], p["path"]): p["outcome"] for p in probes}

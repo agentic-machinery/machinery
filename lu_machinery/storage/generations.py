@@ -32,6 +32,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -52,6 +53,7 @@ from lu_machinery.lib.readonly_sqlite import (
     STORE_WRITER_LOCK_NAME,
     SQLiteConnection,
     inherited_store_writer,
+    open_readonly,
     register_store_writer,
     unregister_store_writer,
     writable_store_refusal,
@@ -78,6 +80,7 @@ __all__ = [
     "Layout",
     "Publication",
     "SelectorState",
+    "SelectorSwitchNotDurable",
     "StoreKind",
     "StoreRef",
     "inspect_selector",
@@ -106,6 +109,7 @@ ENV_WRITER_SELECTOR = ENV_STORE_WRITER_SELECTOR
 _WRITE_BITS = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
 _SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
 _MAX_RECEIPT_BYTES = 1024 * 1024
+_LOG = logging.getLogger(__name__)
 
 PublishMode = Literal["publish", "bootstrap", "restore"]
 
@@ -116,6 +120,13 @@ class GenerationError(RuntimeError):
     def __init__(self, reason: str, detail: str = "") -> None:
         self.reason = reason
         super().__init__(f"{reason}: {detail}" if detail else reason)
+
+
+class SelectorSwitchNotDurable(GenerationError):
+    """The selector moved, but its directory fsync failed."""
+
+    def __init__(self) -> None:
+        super().__init__("selector_switch_not_durable")
 
 
 def generation_name(sha256_hex: str, published_at: datetime) -> str:
@@ -214,13 +225,16 @@ def writer_lock(
     *,
     lift: bool = False,
     allow_missing: bool = False,
+    allow_selected_receipt_mismatch: bool = False,
 ) -> Iterator[HeldWriter]:
     """Hold the store-wide writer lock; resolve the selector only after it is held.
 
     The lock is never waited for: a busy lock is the refusal ``writer_lock_busy``.
     ``lift`` makes a held (read-only) generation writable for this holder and
     holds it again on release. Connections passed to ``HeldWriter.track`` are
-    closed before the lock is released.
+    closed before the lock is released. An owner recovers interrupted publications
+    before yielding. A verified restore can bypass a mismatched legacy selected
+    receipt so it can select a verified target under the same lock.
     """
     selector = Path(os.path.abspath(selector))
     if selector.name != SELECTOR_NAME:
@@ -242,6 +256,8 @@ def writer_lock(
         state = inspect_selector(selector)
         if state.layout == "invalid" or (state.layout == "missing" and not allow_missing):
             raise GenerationError(state.reason)
+        if inherited is None:
+            _recover_publication(selector, state, allow_selected_receipt_mismatch=allow_selected_receipt_mismatch)
         generation = state.generation
         held = HeldWriter(
             selector,
@@ -432,8 +448,8 @@ def _fsync_path(path: Path, *, directory: bool = False) -> None:
         os.close(fd)
 
 
-def _hash_held(path: Path) -> tuple[str, int]:
-    """Hash a held regular file without following symlinks; refuse if writable or mutated mid-read."""
+@contextlib.contextmanager
+def _open_candidate(path: Path) -> Iterator[int]:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:
@@ -443,32 +459,36 @@ def _hash_held(path: Path) -> tuple[str, int]:
             raise GenerationError("candidate_not_regular_file") from None
         raise
     try:
-        before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode):
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise GenerationError("candidate_not_regular_file")
-        if before.st_mode & _WRITE_BITS:
-            raise GenerationError("candidate_not_held")
-        digest = hashlib.sha256()
-        total = 0
-        while chunk := os.read(fd, 1 << 20):
-            digest.update(chunk)
-            total += len(chunk)
-        after = os.fstat(fd)
-        if (
-            total != before.st_size
-            or after.st_dev != before.st_dev
-            or after.st_ino != before.st_ino
-            or after.st_size != before.st_size
-            or after.st_mtime_ns != before.st_mtime_ns
-        ):
-            raise GenerationError("candidate_changed_during_hash")
-        return digest.hexdigest(), before.st_size
+        yield fd
     finally:
         os.close(fd)
 
 
-def _sha256(path: Path) -> str:
-    return _hash_held(path)[0]
+def _file_stamp(info: os.stat_result) -> tuple[int, int, int, int]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _hash_held_fd(fd: int) -> tuple[str, int]:
+    before = os.fstat(fd)
+    if before.st_mode & _WRITE_BITS:
+        raise GenerationError("candidate_not_held")
+    digest = hashlib.sha256()
+    total = 0
+    while chunk := os.read(fd, 1 << 20):
+        digest.update(chunk)
+        total += len(chunk)
+    after = os.fstat(fd)
+    if total != before.st_size or _file_stamp(after) != _file_stamp(before) or after.st_ctime_ns != before.st_ctime_ns:
+        raise GenerationError("candidate_changed_during_hash")
+    return digest.hexdigest(), before.st_size
+
+
+def _hash_held(path: Path) -> tuple[str, int]:
+    """Hash a held regular file without following symlinks; refuse if writable or mutated mid-read."""
+    with _open_candidate(path) as fd:
+        return _hash_held_fd(fd)
 
 
 def receipt_path(generation: Path) -> Path:
@@ -540,21 +560,11 @@ def _ensure_generations_dir(selector: Path) -> Path:
 
 def _header_journal_mode(path: Path) -> str | None:
     """Bytes 18-19 of the SQLite header: 2,2 is WAL; 1,1 is rollback/DELETE."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    except FileNotFoundError:
-        raise GenerationError("candidate_missing") from None
-    except OSError as error:
-        if error.errno == errno.ELOOP:
-            raise GenerationError("candidate_not_regular_file") from None
-        raise
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise GenerationError("candidate_not_regular_file")
-        header = os.read(fd, 20)
-    finally:
-        os.close(fd)
+    with _open_candidate(path) as fd:
+        return _sqlite_header_mode(os.pread(fd, 20, 0))
+
+
+def _sqlite_header_mode(header: bytes) -> str | None:
     if len(header) < 20 or header[:16] != b"SQLite format 3\x00":
         return None
     if header[18] == 2 and header[19] == 2:
@@ -618,15 +628,6 @@ def _validate_restore_read_state(candidate: Path, *, live: bool) -> Literal["wal
     return "wal"
 
 
-def _validate_publish_sidecars(candidate: Path, *, mode: Literal["publish", "bootstrap"]) -> None:
-    companions = _inspect_companions(candidate, sidecar_error="candidate_sidecar_not_regular_file")
-    if "-journal" in companions:
-        raise GenerationError("candidate_has_journal")
-    wal = companions.get("-wal")
-    if wal is not None and wal.st_size > 0:
-        raise GenerationError("legacy_wal_not_empty" if mode == "bootstrap" else "candidate_has_wal")
-
-
 def _normalize_expected_sha256(expect_sha256: str | None, *, mode: PublishMode) -> str | None:
     if expect_sha256 is None:
         return None
@@ -657,7 +658,7 @@ def _receipt_matches(
 
 
 def _verify_selected_legacy_receipt(previous: Path) -> None:
-    """Verify and promote a legacy ``staged`` selected receipt; refuse mismatch on ordinary publish."""
+    """Verify and promote a legacy staged receipt for the selected generation."""
     try:
         receipt = read_receipt(previous)
     except GenerationError:
@@ -673,17 +674,57 @@ def _verify_selected_legacy_receipt(previous: Path) -> None:
         raise GenerationError("selected_receipt_mismatch") from None
     if not _receipt_matches(receipt, previous.name, prev_digest, prev_size, state="staged"):
         raise GenerationError("selected_receipt_mismatch")
-    _write_receipt(
-        previous,
-        {
-            **receipt,
-            "schema": RECEIPT_SCHEMA,
-            "generation": previous.name,
-            "sha256": prev_digest,
-            "size_bytes": prev_size,
-            "state": "published",
-        },
-    )
+    _write_receipt(previous, {**receipt, "state": "published"})
+
+
+def _recover_publication(selector: Path, state: SelectorState, *, allow_selected_receipt_mismatch: bool) -> None:
+    data = selector.parent
+    directory = data / GENERATIONS_DIRNAME
+    try:
+        _fsync_path(data, directory=True)
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            info = None
+        if info is not None:
+            if not stat.S_ISDIR(info.st_mode):
+                raise GenerationError("generations_dir_not_real_directory")
+            _fsync_path(directory, directory=True)
+
+        cleanup: list[tuple[Path, tuple[str, ...]]] = [(data, (".sources-staging.*", f".{selector.name}.*.link"))]
+        if info is not None:
+            cleanup.append((directory, (f".*{RECEIPT_SUFFIX}.*.tmp",)))
+        for parent, patterns in cleanup:
+            removed = False
+            for path in parent.iterdir():
+                if not any(path.match(pattern) for pattern in patterns):
+                    continue
+                size = path.lstat().st_size
+                path.unlink()
+                removed = True
+                _LOG.warning("publication_recovery_removed %r (%d bytes)", path.name, size)
+            if removed:
+                _fsync_path(parent, directory=True)
+
+        if state.layout == "selector" and state.generation is not None:
+            try:
+                _verify_selected_legacy_receipt(state.generation)
+            except GenerationError as error:
+                if error.reason != "selected_receipt_mismatch" or not allow_selected_receipt_mismatch:
+                    raise
+        if info is not None:
+            for path in directory.iterdir():
+                if path == state.generation or not is_generation_name(path.name):
+                    continue
+                try:
+                    receipt = read_receipt(path)
+                except GenerationError as error:
+                    _LOG.warning("orphan_generation %s (%s)", path.name, error.reason)
+                    continue
+                if receipt is None or receipt.get("state") == "staged":
+                    _LOG.warning("orphan_generation %s", path.name)
+    except OSError as error:
+        raise GenerationError("store_fs_unhealthy", error.strerror or "") from error
 
 
 def _ensure_restore_receipt(
@@ -792,66 +833,102 @@ def _ensure_restore_receipt(
     )
 
 
-def _ensure_published_receipt(
-    generation: Path,
-    *,
-    digest: str,
-    size_bytes: int,
-    previous: Path | None,
-    mode: Literal["publish", "bootstrap"],
-    stamp: datetime,
-) -> None:
-    """Write a final ``published`` receipt before the selector moves; never trust a stale digest."""
+def _check_quick_integrity(connection: sqlite3.Connection) -> None:
     try:
-        existing = read_receipt(generation)
-    except GenerationError as error:
-        if error.reason == "receipt_not_regular_file":
-            raise
-        raise GenerationError("generation_receipt_mismatch", "existing receipt is malformed") from None
-
-    if existing is not None:
-        if _receipt_matches(existing, generation.name, digest, size_bytes, state="published"):
-            return
-        if _receipt_matches(existing, generation.name, digest, size_bytes, state="staged"):
-            _write_receipt(
-                generation,
-                {
-                    **existing,
-                    "schema": RECEIPT_SCHEMA,
-                    "generation": generation.name,
-                    "sha256": digest,
-                    "size_bytes": size_bytes,
-                    "state": "published",
-                },
-            )
-            return
-        raise GenerationError("generation_receipt_mismatch")
-
-    _write_receipt(
-        generation,
-        {
-            "schema": RECEIPT_SCHEMA,
-            "generation": generation.name,
-            "previous": None if previous is None or mode == "bootstrap" else previous.name,
-            "sha256": digest,
-            "size_bytes": size_bytes,
-            "published_at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "mode": mode,
-            "state": "published",
-        },
-    )
+        result = connection.execute("PRAGMA quick_check").fetchall()
+    except sqlite3.Error as error:
+        raise GenerationError("stage_integrity_check_failed") from error
+    if result != [("ok",)]:
+        raise GenerationError("stage_integrity_check_failed")
 
 
-def _declare_wal(candidate: Path) -> None:
-    """Generations stay in WAL; the last connection's close leaves no sidecars behind."""
-    connection = sqlite3.connect(candidate.resolve().as_uri() + "?mode=rw", uri=True, isolation_level=None)
+def _require_bound_seal(candidate: Path, fd: int, sealed: os.stat_result) -> None:
     try:
-        mode = str(connection.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower()
-        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        current = candidate.lstat()
+    except FileNotFoundError:
+        raise GenerationError("stage_changed_after_seal") from None
+    for info in (current, os.fstat(fd)):
+        if _file_stamp(info) != _file_stamp(sealed) or info.st_ctime_ns != sealed.st_ctime_ns:
+            raise GenerationError("stage_changed_after_seal")
+
+
+def _prove_stage_quiescent(fd: int, sealed: os.stat_result) -> None:
+    setlease = getattr(fcntl, "F_SETLEASE", None)
+    if setlease is None:
+        raise GenerationError("stage_quiescence_unprovable")
+    try:
+        fcntl.fcntl(fd, setlease, fcntl.F_RDLCK)
+    except OSError as error:
+        reason = "stage_writable_handle_open" if error.errno == errno.EAGAIN else "stage_quiescence_unprovable"
+        raise GenerationError(reason) from error
+    try:
+        current = os.fstat(fd)
+        if _file_stamp(current) != _file_stamp(sealed) or current.st_ctime_ns != sealed.st_ctime_ns:
+            raise GenerationError("stage_changed_after_seal")
     finally:
-        connection.close()
-    if mode != "wal":
-        raise GenerationError("candidate_not_wal", f"journal_mode={mode}")
+        # The lease checks existing descriptors. Mode 0444 prevents new
+        # writable opens by cooperating, unprivileged processes after release.
+        fcntl.fcntl(fd, setlease, fcntl.F_UNLCK)
+
+
+def _require_no_stage_sidecars(candidate: Path) -> None:
+    if _inspect_companions(candidate, sidecar_error="candidate_sidecar_not_regular_file"):
+        raise GenerationError("stage_sidecars_present")
+
+
+def _seal_candidate(candidate: Path, fd: int, initial: os.stat_result) -> os.stat_result:
+    """Checkpoint and validate a private SQLite file, then prove its held inode is quiescent."""
+    if initial.st_nlink != 1:
+        raise GenerationError("candidate_is_store_file", "candidate must have a single private link")
+    _require_bound_seal(candidate, fd, initial)
+    journal = _sqlite_header_mode(os.pread(fd, 20, 0))
+    if journal not in ("wal", "delete"):
+        raise GenerationError("candidate_not_sqlite")
+    companions = _inspect_companions(candidate, sidecar_error="candidate_sidecar_not_regular_file")
+    if "-journal" in companions:
+        raise GenerationError("candidate_has_journal")
+    if journal == "delete" and companions:
+        raise GenerationError("stage_sidecars_present")
+    if not initial.st_mode & stat.S_IWUSR:
+        os.fchmod(fd, stat.S_IMODE(initial.st_mode) | stat.S_IWUSR)
+    try:
+        with contextlib.closing(
+            sqlite3.connect(candidate.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)
+        ) as connection:
+            # Initialize the pager so a WAL carried in from a closed writer is seen.
+            connection.execute("PRAGMA schema_version").fetchone()
+            busy, log, checkpointed = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if busy or log != checkpointed:
+                raise GenerationError("stage_checkpoint_busy")
+            if connection.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                raise GenerationError("stage_not_delete")
+            _check_quick_integrity(connection)
+    except sqlite3.Error as error:
+        raise GenerationError("stage_seal_failed", str(error)) from error
+
+    _require_no_stage_sidecars(candidate)
+    after_seal = os.fstat(fd)
+    _require_bound_seal(candidate, fd, after_seal)
+    os.fchmod(fd, 0o444)
+    held = os.fstat(fd)
+    if _file_stamp(held) != _file_stamp(after_seal):
+        raise GenerationError("stage_changed_after_seal")
+    _prove_stage_quiescent(fd, held)
+
+    # Recheck the sealed bytes. SQLite's writable connection has closed and
+    # another descriptor could have changed the file before the lease succeeded.
+    _require_bound_seal(candidate, fd, held)
+    if _sqlite_header_mode(os.pread(fd, 20, 0)) != "delete":
+        raise GenerationError("stage_not_delete")
+    _require_no_stage_sidecars(candidate)
+    try:
+        with contextlib.closing(open_readonly(candidate, timeout=0)) as connection:
+            _check_quick_integrity(connection)
+    except sqlite3.Error as error:
+        raise GenerationError("stage_integrity_check_failed") from error
+    _require_no_stage_sidecars(candidate)
+    _require_bound_seal(candidate, fd, held)
+    return held
 
 
 def _switch_selector(selector: Path, name: str) -> None:
@@ -859,11 +936,14 @@ def _switch_selector(selector: Path, name: str) -> None:
     os.symlink(f"{GENERATIONS_DIRNAME}/{name}", temporary)
     try:
         os.replace(temporary, selector)
-    except BaseException:
-        with contextlib.suppress(FileNotFoundError):
+    except OSError:
+        with contextlib.suppress(OSError):
             temporary.unlink()
         raise
-    _fsync_path(selector.parent, directory=True)
+    try:
+        _fsync_path(selector.parent, directory=True)
+    except OSError as error:
+        raise SelectorSwitchNotDurable() from error
 
 
 @dataclass(frozen=True)
@@ -887,7 +967,7 @@ def publish_generation(
     ``publish``: ``candidate`` is a complete, closed SQLite file on the store's
     filesystem, built from the current generation while ``held`` was held. It is
     held read-only before hashing, linked into the generation directory under a
-    new name, and the staging name is removed after the selector moves.
+    new name, and the staging name is removed before the selector moves.
     ``bootstrap``: the selector is still the legacy regular file, which becomes
     the first generation (maintenance window only). ``restore``: ``candidate`` is
     an existing generation file, restored under its own name after verifying its
@@ -910,114 +990,132 @@ def publish_generation(
         raise GenerationError("writer_lock_not_held")
     if held.lifted:
         raise GenerationError("publisher_lifted_generation")
-    state = inspect_selector(selector)
-    if state.layout == "invalid":
-        raise GenerationError(state.reason)
-    allowed = {"publish": ("selector",), "bootstrap": ("legacy_file",), "restore": ("selector", "missing")}[mode]
-    if state.layout not in allowed:
-        raise GenerationError("selector_is_regular_file" if state.layout == "legacy_file" else state.reason)
-    previous = state.generation
-    if previous is not None:
-        if previous != held.generation or fingerprint(previous) != held.fingerprint:
-            raise GenerationError("current_generation_changed")
-        if not is_held(previous):
-            raise GenerationError("current_generation_writable")
-        if mode == "publish" and state.layout == "selector":
-            _verify_selected_legacy_receipt(previous)
-
-    candidate = Path(os.path.abspath(candidate))
+    linked: Path | None = None
+    stage_unlinked = False
     try:
-        info = candidate.lstat()
-    except FileNotFoundError:
-        raise GenerationError("candidate_missing") from None
-    if not stat.S_ISREG(info.st_mode):
-        raise GenerationError("candidate_not_regular_file")
-    if info.st_dev != held.data_dir.stat().st_dev:
-        raise GenerationError("candidate_on_other_filesystem")
-    directory = _ensure_generations_dir(selector)
-    stamp = (now or datetime.now(UTC)).astimezone(UTC)
+        state = inspect_selector(selector)
+        if state.layout == "invalid":
+            raise GenerationError(state.reason)
+        allowed = {"publish": ("selector",), "bootstrap": ("legacy_file",), "restore": ("selector", "missing")}[mode]
+        if state.layout not in allowed:
+            raise GenerationError("selector_is_regular_file" if state.layout == "legacy_file" else state.reason)
+        previous = state.generation
+        if previous is not None:
+            if previous != held.generation or fingerprint(previous) != held.fingerprint:
+                raise GenerationError("current_generation_changed")
+            if not is_held(previous):
+                raise GenerationError("current_generation_writable")
+            if mode == "publish" and state.layout == "selector":
+                _verify_selected_legacy_receipt(previous)
 
-    if mode == "restore":
-        if candidate.parent != directory or not is_generation_name(candidate.name):
-            raise GenerationError("restore_candidate_not_generation")
-        require_restore_space(held.data_dir)
-        live = _is_live_restore_target(selector, state.layout)
-        journal = _validate_restore_read_state(candidate, live=live)
-        generation = candidate
-        hold_database(generation)
-        digest, size_bytes = _hash_held(generation)
-        if _validate_restore_read_state(generation, live=live) != journal:
-            raise GenerationError("candidate_changed_during_hash")
-        _fsync_path(generation)
-        _fsync_path(directory, directory=True)
-        _ensure_restore_receipt(
-            generation,
-            digest=digest,
-            size_bytes=size_bytes,
-            previous=previous,
-            stamp=stamp,
-            expected_sha256=expected_sha256,
-            live=live,
-        )
-        _switch_selector(selector, generation.name)
-    else:
-        if mode == "bootstrap":
-            if candidate != selector:
-                raise GenerationError("bootstrap_candidate_not_selector")
-            _validate_publish_sidecars(candidate, mode="bootstrap")
-            if _header_journal_mode(candidate) != "wal":
-                raise GenerationError("candidate_not_wal")
-        else:
-            if candidate.parent == directory or candidate == selector:
-                raise GenerationError("candidate_is_store_file")
-            _validate_publish_sidecars(candidate, mode="publish")
-            journal_mode = _header_journal_mode(candidate)
-            if journal_mode not in ("wal", "delete"):
-                raise GenerationError("candidate_not_sqlite")
-            if journal_mode != "wal":
-                # A retry finds the candidate already in WAL and held read-only.
-                _declare_wal(candidate)
-            _validate_publish_sidecars(candidate, mode="publish")
-            if _header_journal_mode(candidate) != "wal":
-                raise GenerationError("candidate_not_wal")
-        require_free_space(held.data_dir, candidate.lstat().st_size)
-        hold_database(candidate)
-        digest, size_bytes = _hash_held(candidate)
-        _validate_publish_sidecars(candidate, mode=mode)
-        if _header_journal_mode(candidate) != "wal":
-            raise GenerationError("candidate_not_wal")
-        require_free_space(held.data_dir, size_bytes)
-        generation = directory / generation_name(digest, stamp)
+        candidate = Path(os.path.abspath(candidate))
         try:
-            os.link(candidate, generation)
-        except FileExistsError:
-            # A retry after a failure past this point finds its own staged link.
-            if not os.path.samefile(candidate, generation):
-                raise GenerationError("generation_name_taken") from None
-        _fsync_path(generation)
-        _fsync_path(directory, directory=True)
-        _ensure_published_receipt(
-            generation,
-            digest=digest,
-            size_bytes=size_bytes,
-            previous=previous,
-            mode=mode,
-            stamp=stamp,
-        )
-        _switch_selector(selector, generation.name)
-        if mode == "publish":
-            candidate.unlink()
-            _fsync_path(candidate.parent, directory=True)
+            info = candidate.lstat()
+        except FileNotFoundError:
+            raise GenerationError("candidate_missing") from None
+        if not stat.S_ISREG(info.st_mode):
+            raise GenerationError("candidate_not_regular_file")
+        if info.st_dev != held.data_dir.stat().st_dev:
+            raise GenerationError("candidate_on_other_filesystem")
+        stamp = (now or datetime.now(UTC)).astimezone(UTC)
+
+        directory = _ensure_generations_dir(selector)
+        if mode == "restore":
+            if candidate.parent != directory or not is_generation_name(candidate.name):
+                raise GenerationError("restore_candidate_not_generation")
+            require_restore_space(held.data_dir)
+            live = _is_live_restore_target(selector, state.layout)
+            journal = _validate_restore_read_state(candidate, live=live)
+            generation = candidate
+            hold_database(generation)
+            digest, size_bytes = _hash_held(generation)
+            if _validate_restore_read_state(generation, live=live) != journal:
+                raise GenerationError("candidate_changed_during_hash")
+            _fsync_path(generation)
+            _fsync_path(directory, directory=True)
+            _ensure_restore_receipt(
+                generation,
+                digest=digest,
+                size_bytes=size_bytes,
+                previous=previous,
+                stamp=stamp,
+                expected_sha256=expected_sha256,
+                live=live,
+            )
         else:
-            # New openers resolve the link and use the generation's sidecar names;
-            # the legacy names are empty (checked above) and no longer reachable.
-            for suffix in ("-wal", "-shm"):
-                with contextlib.suppress(FileNotFoundError):
-                    Path(f"{selector}{suffix}").unlink()
-            _fsync_path(selector.parent, directory=True)
+            if mode == "bootstrap":
+                if candidate != selector:
+                    raise GenerationError("bootstrap_candidate_not_selector")
+                if _header_journal_mode(candidate) != "wal":
+                    raise GenerationError("candidate_not_wal")
+                if _inspect_companions(candidate, sidecar_error="candidate_sidecar_not_regular_file"):
+                    raise GenerationError("store_in_use", "bootstrap requires a checkpointed file without sidecars")
+            elif candidate.parent.resolve() == directory.resolve() or candidate == selector:
+                raise GenerationError("candidate_is_store_file")
+
+            with _open_candidate(candidate) as fd:
+                sealed = _seal_candidate(candidate, fd, info) if mode == "publish" else info
+                digest, size_bytes = _hash_held_fd(fd)
+                require_free_space(held.data_dir, size_bytes)
+                generation = directory / generation_name(digest, stamp)
+                if os.path.lexists(receipt_path(generation)):
+                    raise GenerationError("generation_name_taken")
+                _require_no_stage_sidecars(candidate)
+                _require_bound_seal(candidate, fd, sealed)
+                try:
+                    os.link(candidate, generation, follow_symlinks=False)
+                except FileExistsError:
+                    raise GenerationError("generation_name_taken") from None
+                linked = generation
+                if _file_stamp(generation.lstat()) != _file_stamp(sealed):
+                    raise GenerationError("stage_changed_after_seal")
+                _require_no_stage_sidecars(generation)
+                os.fsync(fd)
+            _fsync_path(directory, directory=True)
+            if mode == "publish":
+                if _file_stamp(candidate.lstat()) != _file_stamp(sealed):
+                    raise GenerationError("stage_changed_after_seal")
+                candidate.unlink()
+                stage_unlinked = True
+                _fsync_path(candidate.parent, directory=True)
+            _write_receipt(
+                generation,
+                {
+                    "schema": RECEIPT_SCHEMA,
+                    "generation": generation.name,
+                    "previous": None if previous is None or mode == "bootstrap" else previous.name,
+                    "sha256": digest,
+                    "size_bytes": size_bytes,
+                    "published_at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "mode": mode,
+                    "state": "published",
+                },
+            )
+
+        generation_fingerprint = fingerprint(generation)
+        _switch_selector(selector, generation.name)
+    except SelectorSwitchNotDurable:
+        # Either selector may survive a crash. Both generations must stay intact.
+        raise
+    except (GenerationError, OSError) as error:
+        if linked is not None:
+            try:
+                # The generation may now be the only link to the sealed bytes.
+                # Restore the original name durably before considering that link disposable.
+                if stage_unlinked:
+                    os.link(linked, candidate, follow_symlinks=False)
+                    _fsync_path(candidate.parent, directory=True)
+                receipt_path(linked).unlink(missing_ok=True)
+                linked.unlink()
+                _fsync_path(linked.parent, directory=True)
+            except OSError as rollback_error:
+                raise GenerationError("publish_rollback_failed", linked.name) from rollback_error
+        if isinstance(error, OSError):
+            raise GenerationError("publish_failed_retryable", error.strerror or "") from error
+        raise
 
     held.generation = generation
-    held.fingerprint = fingerprint(generation)
+    held.fingerprint = generation_fingerprint
     held.layout = "selector"
     return Publication(generation, None if mode == "bootstrap" else previous, digest, mode)
 
