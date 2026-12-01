@@ -108,7 +108,7 @@ def test_disagreeing_primary_anchors_refuse_before_scratch_or_provider(tmp_path,
     assert not (tmp_path / "scratch-anchor").exists()
 
 
-@pytest.mark.parametrize("mode", ["legacy", "no_sidecars", "reader", "lifted_writer", "delete_no_sidecars"])
+@pytest.mark.parametrize("mode", ["legacy", "no_sidecars", "reader", "staged_writer", "delete_no_sidecars"])
 def test_real_launch_reads_only_the_selected_store_and_existing_sidecars(tmp_path, mode, monkeypatch, configured_roots):  # noqa: F811
     _bind_agy_test_host(monkeypatch, build_host_layout(tmp_path / "host"), configured_roots.product)
     worktree, _head = _linked_worktree(tmp_path)
@@ -124,10 +124,11 @@ def test_real_launch_reads_only_the_selected_store_and_existing_sidecars(tmp_pat
             selected = directory / "sources.20261031T010000Z-0123456789ab.db"
             selector.rename(selected)
             selector.symlink_to(selected.relative_to(selector.parent))
-            if mode == "delete_no_sidecars":
+            if mode in {"delete_no_sidecars", "staged_writer"}:
                 # Defect class: a newly sealed generation cannot be read in AGY's read-only store view.
                 hold_database(selected)
                 monkeypatch.setenv(generations.FREE_DISK_FLOOR_ENV, "0")
+                monkeypatch.setenv(generations.STAGE_GROWTH_ENV, "0")
                 monkeypatch.setenv(generations.WAL_CEILING_ENV, "0")
                 candidate = selector.with_name("candidate.db")
                 with contextlib.closing(sqlite3.connect(candidate)) as connection:
@@ -144,7 +145,7 @@ def test_real_launch_reads_only_the_selected_store_and_existing_sidecars(tmp_pat
                     connection.commit()
             hidden = directory / "sources.20261031T000000Z-abcdef012345.db"
             hidden.write_bytes(b"hidden history")
-            if mode != "delete_no_sidecars":
+            if mode not in {"delete_no_sidecars", "staged_writer"}:
                 generations.receipt_path(selected).write_text(
                     json.dumps(
                         {
@@ -159,10 +160,9 @@ def test_real_launch_reads_only_the_selected_store_and_existing_sidecars(tmp_pat
             if mode == "reader":
                 reader = stack.enter_context(contextlib.closing(open_readonly(selected)))
                 assert reader.execute("SELECT value FROM proof").fetchall() == [("selected",)]
-            elif mode == "lifted_writer":
-                hold_database(selected)
-                stack.enter_context(generations.store_writer(selector))
-                writer = stack.enter_context(contextlib.closing(sqlite3.connect(selected)))
+            elif mode == "staged_writer":
+                stage = stack.enter_context(generations.store_writer(selector))
+                writer = stack.enter_context(contextlib.closing(sqlite3.connect(stage)))
                 writer.execute("INSERT INTO proof VALUES ('host writer')")
                 writer.commit()
         before = set(agy_sandbox._store_sidecars(selected))
