@@ -1027,6 +1027,7 @@ def test_admission_during_pause(
         eval_decision = adm.evaluate("workspace-write", tasks_dir)
         assert eval_decision.admitted is False
         assert eval_decision.release_pause_refused is True
+        assert dispatch_host_admission.allows(eval_decision, "attempt override during pause") is False
         return
 
     if start_path == "review_dispatch":
@@ -1065,6 +1066,7 @@ def test_admission_during_pause(
         eval_decision = adm.evaluate("read-only", tasks_dir)
         assert eval_decision.admitted is False
         assert eval_decision.release_pause_refused is True
+        assert dispatch_host_admission.allows(eval_decision, "attempt override during pause") is False
         return
 
     if start_path == "orchestrator_child":
@@ -1135,3 +1137,53 @@ def test_admission_during_pause(
     after_close = adm.evaluate("workspace-write", tasks_dir)
     assert after_close.release_pause_refused is False
     assert after_close.admitted is True
+
+
+def test_force_admission_refused_during_release_pause_in_host_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured_roots: Any, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: --force-admission overrides release_pause_refused in host_admission, emitting a warning or hold."""
+    del configured_roots
+    tasks_dir, fleet_root = _setup_plane(tmp_path, monkeypatch)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks_dir))
+    monkeypatch.setenv("LU_TEST_DISPATCH_HEALTHY_HOST", "1")
+    monkeypatch.setattr(dispatch_host_admission, "tasks_dir", lambda: tasks_dir)
+
+    prior = {m: dispatch_host_admission.evaluate(m, sweep=False, disk_guard=False) for m in ("workspace-write", "read-only")}
+    rp.send_pause(confirm_owner_go="OWNER-GO-1130", pause_id="rp-force-01", tasks_dir=tasks_dir, fleet_root=fleet_root, environ=CTO_ENV)
+    monkeypatch.setattr(dispatch_store, "_write", lambda *_a, **_kw: pytest.fail("must not publish a transient hold"))
+
+    for mode in ("workspace-write", "read-only"):
+        decision = dispatch_host_admission.evaluate(mode, sweep=False, disk_guard=False)
+        assert decision.admitted is False and decision.release_pause_refused is True
+        assert dispatch_host_admission.allows(decision, "attempt override during pause") is False
+        with pytest.raises(dispatch_host_admission.Refused) as rep_err:
+            dispatch_host_admission.report(decision, force_reason="attempt override during pause")
+        assert rep_err.value.code == 3
+        assert "release_pause_active" in str(rep_err.value)
+        assert "--force-admission cannot override a release pause." in str(rep_err.value)
+        assert rep_err.value.admission_record is not None
+        assert rep_err.value.admission_record["forced"] is False
+        assert rep_err.value.admission_record["release_pause_refused"] is True
+        assert capsys.readouterr().err == ""
+
+        with (
+            pytest.raises(dispatch_host_admission.Refused) as res_err,
+            dispatch_host_admission.reserve(
+                f"race-{mode}", mode, prior[mode], agent="claude",
+                disk_guard=lambda: False, force_reason="attempt override during pause",
+            ),
+        ):
+            pytest.fail("reserve must refuse when a release pause opens before the lock")
+        assert res_err.value.code == 3
+        assert "--force-admission cannot override a release pause." in str(res_err.value)
+        assert capsys.readouterr().err == ""
+        assert not (tasks_dir / f"race-{mode}.json").exists()
+
+    (tasks_dir / "release-pauses" / "rp-force-01" / "pause.json").write_text("{", encoding="utf-8")
+    unreadable = dispatch_host_admission.evaluate("workspace-write", sweep=False, disk_guard=False)
+    assert unreadable.admitted is False and unreadable.release_pause_refused is True
+    assert dispatch_host_admission.allows(unreadable, "attempt override") is False
+    with pytest.raises(dispatch_host_admission.Refused, match=r"--force-admission cannot override a release pause\."):
+        dispatch_host_admission.report(unreadable, force_reason="attempt override")
+    assert capsys.readouterr().err == ""
