@@ -791,6 +791,16 @@ def _layout(tmp_path, kind):
         os.mkfifo(tmp_path / "pipe")
         (bin_dir / "cursor-agent").symlink_to(tmp_path / "pipe")
         return bin_dir, tmp_path / "pipe", ""
+    if kind in {"bad-interpreter", "exec-format", "directory"}:  # not runnable or not a file: never an OSError escape
+        target = home / kind / "cursor-agent"
+        if kind == "directory":
+            target.mkdir(parents=True)
+        else:
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b"#!/nonexistent/interpreter\n" if kind == "bad-interpreter" else b"\x7fELF-not-a-binary")
+            target.chmod(0o755)
+        (bin_dir / "cursor-agent").symlink_to(target)
+        return bin_dir, target, ""
     if kind == "repointed-while-read":  # an update moves the alias while --version runs
         other = _cursor_cli(home / "other", UNIFIED_BANNER, "agent-host") / "agent-host"
         directory = home / ".local/share/cursor-agent/versions" / LEGACY_BANNER
@@ -839,6 +849,9 @@ def _layout(tmp_path, kind):
     ("two-lines", "cursor_cli_build_unknown"),
     ("empty", "cursor_cli_build_unknown"),
     ("fifo", "cursor_cli_build_unknown"),
+    ("bad-interpreter", "cursor_cli_build_unknown"),
+    ("exec-format", "cursor_cli_build_unknown"),
+    ("directory", "cursor_cli_build_unknown"),
     ("repointed-while-read", "cursor_cli_build_ambiguous"),
 ])
 def test_cursor_cli_build_tells_the_legacy_and_unified_builds_apart(tmp_path, kind, expected):

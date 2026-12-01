@@ -1,15 +1,12 @@
 """Cursor print-mode execution and assistant stream extraction."""
 
-import contextlib
 import hashlib
 import json
 import logging
 import os
 import re
 import shutil
-import signal
 import stat
-import subprocess
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -49,45 +46,40 @@ class CliBuildError(ValueError):
 
 
 def _version_banner(executable: str, env: Mapping[str, str]) -> str:
-    """The one line ``executable --version`` prints, in a minimal environment and its own process group."""
-    child_env = {name: env[name] for name in ("PATH", "HOME") if env.get(name)}
-    child_env.update(LANG="C.UTF-8", NO_COLOR="1")
-    # A fixed argv (the resolved executable and --version), no shell.
-    with subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-        [executable, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        env=child_env, start_new_session=True,
-    ) as process:
-        try:
-            stdout, _ = process.communicate(timeout=_VERSION_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            # Unreaped, the leader still names its group: no other process can hold that group id.
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-            raise CliBuildError("cursor_cli_build_unknown", "--version did not finish") from None
-    if process.returncode != 0:
-        raise CliBuildError("cursor_cli_build_unknown", f"--version exited with status {process.returncode}")
-    lines = stdout[:_MAX_BANNER + 1].decode("utf-8", errors="replace").strip().splitlines()
-    if len(stdout) > _MAX_BANNER or len(lines) != 1:
+    """The one line ``executable --version`` prints: the fleet's bounded CLI runner (minimal environment, own process
+    group, output and time limits), so no spawn, read or wait failure escapes as anything but a typed refusal."""
+    from lu_machinery.cli_health.check import _run_bounded_command
+
+    result, reason = _run_bounded_command(
+        (executable, "--version"), env={name: env[name] for name in ("PATH", "HOME") if env.get(name)},
+        timeout=_VERSION_TIMEOUT, combine_stderr=False)
+    if result is None:
+        raise CliBuildError("cursor_cli_build_unknown", f"--version did not run ({reason})")
+    if result.returncode != 0:
+        raise CliBuildError("cursor_cli_build_unknown", f"--version exited with status {result.returncode}")
+    lines = result.text.strip().splitlines()
+    if len(result.text) > _MAX_BANNER or len(lines) != 1:
         raise CliBuildError("cursor_cli_build_unknown", "--version did not print exactly one line")
     return lines[0].strip()
 
 
 def entry_point_digest(executable: str) -> tuple[str, str]:
-    """The entry point ``executable`` resolves to and that regular file's SHA-256."""
+    """The entry point ``executable`` resolves to and that regular file's SHA-256; any failure is a typed refusal."""
     entry = os.path.realpath(executable)
+    fd = -1
     try:
         # Non-blocking, so a FIFO or device there cannot hang the open; only a regular file is read.
         fd = os.open(entry, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise CliBuildError("cursor_cli_build_unknown", "the entry point is not a regular file")
+        handle, fd = os.fdopen(fd, "rb"), -1  # the file object owns the descriptor from here
+        with handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
     except OSError as exc:
         raise CliBuildError("cursor_cli_build_unknown", f"the entry point is unreadable ({type(exc).__name__})") from None
-    with os.fdopen(fd, "rb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise CliBuildError("cursor_cli_build_unknown", "the entry point is not a regular file")
-        try:
-            digest = hashlib.file_digest(handle, "sha256").hexdigest()
-        except OSError as exc:
-            raise CliBuildError("cursor_cli_build_unknown", f"the entry point is unreadable ({type(exc).__name__})") from None
+    finally:
+        if fd >= 0:
+            os.close(fd)
     return entry, digest
 
 
