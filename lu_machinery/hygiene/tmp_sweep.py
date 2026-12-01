@@ -471,8 +471,14 @@ def _absorb_task_file(root: Path, name: str, build: _TaskBuild) -> None:
         return
     path = root / name
     _drop_stem(build, stem)
-    # A name that is no longer in the directory is absent, as a fresh scan would show.
-    if not path.is_symlink() and not path.exists():
+    # Path.exists() treats EACCES as absence. Only a confirmed disappearance drops the name.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        build.records[stem] = {"status": None, "finished_at": None, "record_sha256": None}
+        build.failed.add(stem)
         return
     # Even an unreadable/malformed newer run shadows an older parent ID.
     build.records[stem] = {"status": None, "finished_at": None, "record_sha256": None}
