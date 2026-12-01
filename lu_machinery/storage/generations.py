@@ -88,6 +88,7 @@ from lu_machinery.storage.topology import (
     GENERATIONS_DIRNAME,
     SELECTOR_NAME,
     STAGING_NAME_PREFIX,
+    STORE_FILES,
     Layout,
     SelectorState,
     StoreKind,
@@ -1540,6 +1541,30 @@ def rebaseline_generation(
             _discard_stage(stage)
 
 
+def _is_store_database(candidate: Path, info: os.stat_result) -> bool:
+    """True when ``candidate`` is any store's database, so publishing it would take it from that store.
+
+    That is a Sources file under any name (a generation, stage or hard link that
+    may be one), a file named like a store (``sources.db``, ``vesum.db``,
+    ``lexdata.db``), or the file a store's environment override names.
+    """
+    if corpus_database_name(candidate) is not None:
+        return True
+    if candidate.name in {filename for filename, _key in STORE_FILES.values()}:
+        return True
+    for _filename, key in STORE_FILES.values():
+        configured = os.environ.get(key, "")
+        if not configured:
+            continue
+        try:
+            store = os.stat(os.path.expanduser(configured))
+        except (OSError, ValueError):
+            continue
+        if (store.st_dev, store.st_ino) == (info.st_dev, info.st_ino):
+            return True
+    return False
+
+
 def publish_generation(
     candidate: Path,
     held: HeldWriter,
@@ -1552,8 +1577,7 @@ def publish_generation(
 
     ``publish``: ``candidate`` is a complete, closed SQLite file on the store's
     filesystem, built from the current generation while ``held`` was held, and
-    never a database of this or another store (a generation, stage,
-    ``sources.db`` or ``vesum.db``, or a hard link that may be one:
+    never a database of this or another store (``_is_store_database``:
     ``candidate_is_store_file``, refused before it is opened). It is sealed to ``DELETE`` mode and ``0444`` with an ``F_SETLEASE`` quiescence
     check (``_seal_candidate``), hashed, checked for post-growth headroom,
     linked into the generation directory under a new name, and unlinked from its
@@ -1646,13 +1670,7 @@ def publish_generation(
                 raise GenerationError("candidate_not_wal")
             if _inspect_companions(candidate, sidecar_error="candidate_sidecar_not_regular_file"):
                 raise GenerationError("store_in_use", "bootstrap requires a checkpointed file without sidecars")
-        elif (
-            candidate.parent.resolve() == directory.resolve()
-            or candidate == selector
-            or corpus_database_name(candidate) is not None
-        ):
-            # Any store's database (a generation, stage, sources.db or vesum.db),
-            # or a hard link that may be one.
+        elif candidate.parent.resolve() == directory.resolve() or candidate == selector or _is_store_database(candidate, info):
             raise GenerationError("candidate_is_store_file")
 
         with _open_candidate(candidate) as fd:

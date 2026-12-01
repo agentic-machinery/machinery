@@ -1803,7 +1803,7 @@ def _store_tree(data_dir: Path) -> dict[str, object]:
     return state
 
 
-def test_publisher_refuses_another_stores_generation_as_candidate(publish_store, tmp_path):
+def test_publisher_refuses_another_stores_generation_as_candidate(publish_store, tmp_path, monkeypatch):
     """Defect class: a foreign store's generation accepted by the publisher (#1735).
 
     The direct publisher checked the candidate against its own store only. On
@@ -1811,7 +1811,8 @@ def test_publisher_refuses_another_stores_generation_as_candidate(publish_store,
     sealed (made writable and converted to DELETE) in place, linked into this
     store and unlinked from the other one, leaving its selector dangling. Every
     database of another store (selected or unselected generation, stage, a
-    pre-bootstrap sources.db, vesum.db) and a hard link to one must be refused
+    pre-bootstrap sources.db, vesum.db, lexdata.db, or a store configured
+    through its override under any name) and a hard link to one must be refused
     before it is opened, leaving every store's bytes, names, modes, selectors
     and receipts unchanged.
     """
@@ -1832,11 +1833,26 @@ def test_publisher_refuses_another_stores_generation_as_candidate(publish_store,
     _make_sqlite_file(pre_bootstrap, ["pre-bootstrap"], journal_mode="WAL")
     vesum = tmp_path / "preboot" / "data" / "vesum.db"
     _make_sqlite_file(vesum, ["vesum"])
-    stores = (selector.parent, foreign_selector.parent, pre_bootstrap.parent)
+    lexdata = tmp_path / "preboot" / "data" / "lexdata.db"
+    _make_sqlite_file(lexdata, ["lexdata"])
+    # Stores configured through their overrides may use any file name.
+    configured = tmp_path / "configured"
+    configured.mkdir()
+    overrides = []
+    for key, name in (
+        (topology.ENV_SOURCES_DB, "configured-sources.db"),
+        (topology.ENV_VESUM_DB, "configured-vesum.db"),
+        (topology.ENV_LEXDATA_DB, "configured-lexdata.db"),
+    ):
+        _make_sqlite_file(configured / name, [name], journal_mode="WAL")
+        monkeypatch.setenv(key, str(configured / name))
+        overrides.append(configured / name)
+    stores = (selector.parent, foreign_selector.parent, pre_bootstrap.parent, configured)
 
     with generations.writer_lock(selector) as held:
         before = {data_dir: _store_tree(data_dir) for data_dir in stores}
-        for candidate in (foreign_selected, foreign_old, foreign_stage, alias, pre_bootstrap, vesum):
+        candidates = (foreign_selected, foreign_old, foreign_stage, alias, pre_bootstrap, vesum, lexdata, *overrides)
+        for candidate in candidates:
             with pytest.raises(generations.GenerationError) as refused:
                 generations.publish_generation(candidate, held)
             assert refused.value.reason == "candidate_is_store_file", candidate
