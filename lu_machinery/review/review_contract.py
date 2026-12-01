@@ -1474,7 +1474,9 @@ def _claim_text(text: str) -> str:
     still have to match, so a quote copied from indented JSON or across a line break matches its output and an
     altered word, tag, number or mark does not.
     """
-    text = _JSON_ESCAPE.sub(lambda escape: json.loads('"' + escape.group(0) + '"'), text)
+    text = _JSON_ESCAPE.sub(
+        lambda escape: json_depth.loads('"' + escape.group(0) + '"', max_depth=_JSON_MAX_DEPTH), text,
+    )
     text = _EMPHASIS.sub(lambda span: span.group(2) if span.group(2) is not None else span.group(4), text)
     return re.sub(r" ?([^\w ]) ?", r"\1", " ".join(text.split()))
 
