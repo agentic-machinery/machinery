@@ -294,7 +294,8 @@ the live canary (it prints the canary's plan and verifies/reports the configured
 release PR milestones). It is an optional
 diagnostic for the build and acceptance steps, never a readiness check and
 never a step before every cut: it can go on to build after the preflight
-would have refused the live cut. Cut as soon as readiness is established
+would have refused the live cut on the release state, though never past the
+canary allowance check. Cut as soon as readiness is established
 (see Release when ready). Each repository's optional `release_milestone` key in
 `lu_machinery/config/fleet_repos.yaml` sets the milestone attached to its
 release PRs (the adopt PR in the product repository and the post-release PR in
@@ -322,6 +323,14 @@ does these steps in order:
      candidate and in the product `main` checkout used for adoption and test
      collection. The product checkout must include `uv.lock`. These checks
      also apply to dry runs that proceed to a build.
+   - No provider the review-contract canary needs (step 9) reads a fresh 0%
+     allowance. The check reads the routing budget the reviewer resolver
+     reads, then reads each canary route's plan with the dispatcher's headroom
+     rule: only a fresh probe whose window has not reset counts. It refuses a
+     cut and a dry run alike, naming the route, model, lane and reset time,
+     before CI-receipt reads, uv checks and any build. A Monitor that does not
+     answer, a stale or unknown reading, or an AGY route on a Claude model
+     refuses nothing: the canary itself still decides.
 2. **Release notes**, generated as described under Changelog.
 3. **Build** once from `git archive "$SHA"`, outside any checkout: export the
    locked `build` dependency group from `pyproject.toml`/`uv.lock` at `$SHA`
@@ -516,7 +525,8 @@ does these steps in order:
      the sealed candidate's gate and catalog, must succeed. The Codex route
      runs on Codex account a (`--codex-account sub`) and the Claude route on
      subscription account b; an account without allowance fails its route,
-     which blocks the release. The Codex unit unsets `CODEX_HOME` and the
+     which blocks the release. The preflight refuses first when the routing
+     budget already reads a route's allowance as a fresh 0% (step 1). The Codex unit unsets `CODEX_HOME` and the
      Codex and OpenAI key variables, so a value set in the user manager cannot
      move it off account a's login. The installed gate
      originally matched the keeper's runtime when canaries gated PR admission.

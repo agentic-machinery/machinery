@@ -842,6 +842,48 @@ def test_only_a_bump_since_a_full_release_still_skips(tmp_path, monkeypatch):
     assert titles == ["chore(release): record 0.1.22 and start 0.1.23 (#630)"]
 
 
+def _cursor_budget(*, stale: bool) -> dict:
+    """A routing budget whose cursor plan reads 0% left until 06:49Z, as on 2026-12-01; ``stale`` marks the probe old."""
+    probe = {"stale": stale, "freshness": "stale" if stale else "fresh", "weekly_used_pct": 100.0,
+             "weekly_resets_at": "2999-12-01T06:49:08Z"}
+    return {"agents": {"cursor": {"status": "near_cap", "remaining_pct": 0.0, "resets_at": "2999-12-01T06:49:08Z",
+                                  "codexbar": probe}},
+            "diagnostics": {"stale": False}}
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_a_canary_provider_at_a_fresh_zero_allowance_refuses_at_preflight(tmp_path, monkeypatch, dry_run):
+    """Defect class: a cut whose canary provider has no allowance builds and publishes, then withdraws the version."""
+    from lu_machinery.fleet import credit_lane
+
+    cut = _released_history(tmp_path, monkeypatch, [
+        ("seed versions", "0.1.21", "v0.1.21"),
+        ("fix(release): refuse a canary without allowance (#1806)", "0.1.22", None),
+    ], releases={"v0.1.21": False})
+    cut.dry_run = dry_run
+    monkeypatch.setattr(credit_lane, "read_routing_budget", lambda **_k: _cursor_budget(stale=False))
+    for step in ("build", "publish", "verify_ci_receipt", "prepare_uv"):
+        monkeypatch.setattr(cut, step, lambda *_a, _s=step: pytest.fail(f"{_s} ran without canary allowance"))
+    with pytest.raises(CutError, match=r"no allowance left on cursor \(grok-4\.7-high, cursor\) resets 2999-12-01T06:49:08Z"):
+        release_cut.execute(cut)
+    assert cut.step == "preflight"
+    assert sorted(path.name for path in cut.work.iterdir()) == ["cut.log", "machinery"]
+
+
+def test_a_stale_zero_allowance_reading_does_not_refuse_the_cut(tmp_path, monkeypatch):
+    """Defect class: an old or unknown usage reading blocks a cut that the canary itself could still pass."""
+    from lu_machinery.fleet import credit_lane
+
+    cut = _released_history(tmp_path, monkeypatch, [
+        ("seed versions", "0.1.21", "v0.1.21"),
+        ("fix(release): refuse a canary without allowance (#1806)", "0.1.22", None),
+    ], releases={"v0.1.21": False})
+    monkeypatch.setattr(credit_lane, "read_routing_budget", lambda **_k: _cursor_budget(stale=True))
+    decision, _, _ = cut.preflight()
+    assert decision.action == "cut"
+    assert (cut.work / "product" / "pyproject.toml").is_file()
+
+
 def test_consumer_collection_names_the_candidate_interpreter(monkeypatch, tmp_path):
     """Defect class: collection inherits the caller's LEARN_UKRAINIAN_PYTHON; unset, 43 product modules fail to import."""
     monkeypatch.delenv("LEARN_UKRAINIAN_PYTHON", raising=False)
