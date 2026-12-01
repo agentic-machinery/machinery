@@ -32,16 +32,18 @@ def journal(tmp_path, monkeypatch):
         'case "$*" in\n'
         '  *--lines=+1*) cat "$DIGEST_FIXTURE/head";;\n'
         '  *--lines=1*) cat "$DIGEST_FIXTURE/tail";;\n'
-        '  *--since=*) cat "$DIGEST_FIXTURE/day"; exit "${DIGEST_FIXTURE_EXIT:-0}";;\n'
+        '  *--since=*) cat "$DIGEST_FIXTURE/day"; cp "$DIGEST_FIXTURE/next-tail" "$DIGEST_FIXTURE/tail"; '
+        'exit "${DIGEST_FIXTURE_EXIT:-0}";;\n'
         '  *) cat "$DIGEST_FIXTURE/coverage";;\n'
         'esac\n'
     )
     executable.chmod(0o700)
 
-    def prepare(rows=(), *, coverage=(), head=_START - 1, tail=_END + 3 * 86_400_000_000):
+    def prepare(rows=(), *, coverage=(), head=_START - 1, tail=_END + 3 * 86_400_000_000, next_tail=None):
         for name, data in (
             ("head", [{"__REALTIME_TIMESTAMP": str(head)}]),
             ("tail", [{"__REALTIME_TIMESTAMP": str(tail)}]),
+            ("next-tail", [{"__REALTIME_TIMESTAMP": str(tail if next_tail is None else next_tail)}]),
             ("day", rows),
             ("coverage", coverage),
         ):
@@ -129,7 +131,7 @@ def test_partial_window_fails_closed(journal, monkeypatch, capsys):
     assert "journal: partial (head_after_window_start)" in capsys.readouterr().err
     assert not directory.exists()
 
-    journal([_entry(PRIORITY="4")], tail=_END - 1)
+    journal([_entry(PRIORITY="4")], tail=_END - 1, next_tail=_END)
     assert _run(directory) == 1
     assert "journal: partial (tail_before_window_end)" in capsys.readouterr().err
     assert not directory.exists()
@@ -453,3 +455,21 @@ def test_host_notices_are_separate_from_application_errors(journal, destinations
     assert "worker failed" in application and "worker failed" not in host
     for message in ("kernel notice", "system warning", "daemon warning"):
         assert message in host and message not in application
+
+
+def test_published_rows_preserve_boundaries_between_scanned_fields(journal, destinations, monkeypatch):
+    """Severity adjacency and whitespace folding can make a stored kind fail egress."""
+    monkeypatch.setenv("ERROR_DIGEST_MAX_NEW", "1")
+    directory = journal([
+        _entry("", PRIORITY="3", _TRANSPORT="syslog", SYSLOG_IDENTIFIER="ssh", MESSAGE="client failed"),
+        _entry(PRIORITY="4", MESSAGE="a\0ssh\0fixture-alias"),
+        _entry("", PRIORITY="4", SYSLOG_IDENTIFIER="a\0ssh\0fixture-alias suffix", MESSAGE="group warning"),
+    ])
+    result = _publish(directory)
+    assert result.returncode == 0, result.stderr
+    proposal, = destinations("fleet").values()
+    for body in (proposal, _journal_body(_journal_parts(destinations("journal"), _DAY))):
+        assert "ident:ssh [error] - client failed" in body
+        assert "[warning] - <withheld:opsec:ssh-alias>" in body
+        assert "<withheld:opsec:ssh-alias> [warning] - group warning" in body
+        assert "fixture-alias" not in body

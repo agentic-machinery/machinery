@@ -280,6 +280,8 @@ class Digest:
         first, stop = _micros(start), _micros(end)
         if _journal_edge(deadline, head=True) > first:
             raise PartialJournalError("journal: partial (head_after_window_start)")
+        if _journal_edge(deadline, head=False) < stop:
+            raise PartialJournalError("journal: partial (tail_before_window_end)")
 
         tagged = set()
         for row in _journal_rows(
@@ -706,20 +708,23 @@ def _post_journal(
         )
 
 
-def _cell(value: str) -> str:
-    return " ".join(value.replace("\0", " ").split()).replace("|", r"\|")
+def _cell(value: str, *, protect: bool = False) -> str:
+    value = " ".join(value.replace("\0", " ").split()).replace("|", r"\|")
+    return _safe_text(value)[0] if protect else value
 
 
 def _rank(kinds: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(kinds, key=lambda kind: (-kind["count"], kind["sig"]))
 
 
-def _kind_line(kind: dict[str, Any], *, show_source: bool = False) -> str:
+def _kind_line(kind: dict[str, Any], *, show_source: bool = False, protect: bool = False) -> str:
     group = kind["group"]
     if show_source or not group:
         group = [kind["source"], *group]
-    group = " / ".join(group)
-    return f'- {kind["sig"]} ({kind["count"]}): {_cell(group)} {_cell(kind["severity"])} - {_cell(kind["template"])}'
+    group = _cell(" / ".join(group), protect=protect)
+    template = _cell(kind["template"], protect=protect)
+    severity = f'[{kind["severity"]}]' if protect else kind["severity"]
+    return f'- {kind["sig"]} ({kind["count"]}): {group} {severity} - {template}'
 
 
 def _window_line(day: date) -> str:
@@ -751,15 +756,15 @@ def _journal_summary(report: dict, new_count: int | None, banner: str) -> tuple[
     if report["tasks"]["status"] == "unavailable":
         summary.append("Task counts unavailable.")
     lines = ["Application and dispatcher kinds" if current_format else "Unclassified kinds"]
-    lines.extend(_kind_line(kind, show_source=True) for kind in _rank(app_kinds))
+    lines.extend(_kind_line(kind, show_source=True, protect=True) for kind in _rank(app_kinds))
     lines.extend(("", f'Host notices ({sum(kind["count"] for kind in host_kinds)} occurrences)'))
-    lines.extend(_kind_line(kind, show_source=True) for kind in _rank(host_kinds))
+    lines.extend(_kind_line(kind, show_source=True, protect=True) for kind in _rank(host_kinds))
     lines.extend(("", "| Unit or worker | Errors | Warnings | Unparsed | Coverage |", "| --- | ---: | ---: | ---: | --- |"))
     rows = [(unit["family"], unit) for unit in units if not unit.get("host")]
     rows.extend((f'{worker["agent"]} / {worker["model"]}', worker) for worker in report["tasks"].get("workers", []))
     for label, row in rows:
         columns = [str(row.get(severity, "-")) for severity in _SEVERITIES]
-        lines.append(f'| {_cell(label)} | {" | ".join(columns)} | {row.get("coverage", "-")} |')
+        lines.append(f'| {_cell(label, protect=True)} | {" | ".join(columns)} | {row.get("coverage", "-")} |')
     return headline, "\n".join(summary), "\n".join(lines)
 
 
@@ -864,23 +869,35 @@ def _collect_for_publish(
 
 
 def _prepare_proposal(day: date, kinds: list[dict[str, Any]], max_new: int) -> tuple[str, dict[str, Any]]:
-    lines = [f"Error digest {day}. Suggested issues for {len(kinds)} new kinds."]
+    heading = f"Error digest {day}. Suggested issues for {len(kinds)} new kinds."
+    groups: dict[str, list[int]] = {}
     if len(kinds) > max_new:
-        groups: dict[str, list[int]] = {}
         for kind in kinds:
             group = " / ".join(kind["group"]) or kind["source"]
             counts = groups.setdefault(group, [0, 0])
             counts[0] += 1
             counts[1] += kind["count"]
-        lines = [f"Error digest {day}. Normaliser miss: {len(kinds)} new kinds. Top {_TOP_KINDS} suggested issues.", ""]
-        lines.extend(
-            f"- {_cell(group)}: {distinct} new kinds, {occurrences} occurrences"
-            for group, (distinct, occurrences) in sorted(groups.items())
-        )
+        heading = f"Error digest {day}. Normaliser miss: {len(kinds)} new kinds. Top {_TOP_KINDS} suggested issues."
         kinds = _listed_kinds(kinds, max_new)
-        lines.append("")
-    lines.extend(_kind_line(kind) for kind in kinds)
-    return _safe_output("\n".join(lines)), _kind_rows(kinds)
+
+    def render(*, protect: bool) -> str:
+        lines = [heading]
+        if groups:
+            lines.append("")
+            lines.extend(
+                f"- {_cell(group, protect=protect)}: {distinct} new kinds, {occurrences} occurrences"
+                for group, (distinct, occurrences) in sorted(groups.items())
+            )
+            lines.append("")
+        lines.extend(_kind_line(kind, protect=protect) for kind in kinds)
+        return _safe_output("\n".join(lines))
+
+    try:
+        body = render(protect=False)
+    except DigestError:
+        # A previously sendable proposal must keep its exact body and retry key.
+        body = render(protect=True)
+    return body, _kind_rows(kinds)
 
 
 def _listed_kinds(kinds: list[dict[str, Any]], max_new: int) -> list[dict[str, Any]]:
