@@ -30,7 +30,7 @@ from lu_machinery.dispatcher import store
 from lu_machinery.dispatcher.pool_selector import provider_error_events
 from lu_machinery.secret_redactor import iter_url_matches, redact_text
 
-_UNIT_FIELDS = "_SYSTEMD_USER_UNIT,_SYSTEMD_UNIT,_COMM,_UID,USER_UNIT,SYSLOG_IDENTIFIER"
+_UNIT_FIELDS = "_SYSTEMD_USER_UNIT,_SYSTEMD_UNIT,_COMM,_UID,_PID,USER_UNIT,SYSLOG_IDENTIFIER"
 _DAY_FIELDS = f"PRIORITY,_TRANSPORT,{_UNIT_FIELDS},MESSAGE,MESSAGE_ID"
 # SD_MESSAGE_UNIT_FAILURE_RESULT, emitted when a unit enters the failed state.
 # SD_MESSAGE_UNIT_FAILED describes a failed start job and can accompany this record.
@@ -213,11 +213,17 @@ def _realtime(row: dict) -> int:
     return int(value)
 
 
-def _journal_head(deadline: float) -> int:
-    oldest = list(_journal_rows(deadline, "--lines=+1", "--output-fields=PRIORITY"))
-    if len(oldest) != 1:
-        raise DigestError("journal: unavailable (no_readable_head)")
-    return _realtime(oldest[0])
+def _journal_edge(deadline: float, *, head: bool) -> int:
+    rows = list(_journal_rows(deadline, "--lines=+1" if head else "--lines=1", "--output-fields=PRIORITY"))
+    if len(rows) != 1:
+        edge = "head" if head else "tail"
+        raise DigestError(f"journal: unavailable (no_readable_{edge})")
+    return _realtime(rows[0])
+
+
+def _window(day: date) -> tuple[datetime, datetime]:
+    start = datetime.combine(day, datetime.min.time(), UTC)
+    return start, start + timedelta(days=1)
 
 
 def _journal_time(value: datetime) -> str:
@@ -255,7 +261,7 @@ class Digest:
         self.task_ids = {_text(record, "task_id") for record in records} - {""}
         self.agent_names = {_text(record, "agent") for record in records} - {""}
         self.kinds: Counter[tuple[str, tuple[str, ...], str, str]] = Counter()
-        self.journal: dict[tuple[str, bool], Counter[str]] = {}
+        self.journal: dict[tuple[str, bool, bool], Counter[str]] = {}
         self.workers: dict[tuple[str, str], Counter[str]] = {}
         self.withheld = 0
 
@@ -272,8 +278,10 @@ class Digest:
 
     def collect_journal(self, start: datetime, end: datetime, deadline: float) -> int:
         first, stop = _micros(start), _micros(end)
-        if _journal_head(deadline) > first:
+        if _journal_edge(deadline, head=True) > first:
             raise PartialJournalError("journal: partial (head_after_window_start)")
+        if _journal_edge(deadline, head=False) < stop:
+            raise PartialJournalError("journal: partial (tail_before_window_end)")
 
         tagged = set()
         for row in _journal_rows(
@@ -312,6 +320,10 @@ class Digest:
                 and row.get("_UID") == uid
             )
             unit = (_text(row, "USER_UNIT") if unit_failed else "") or emitter
+            # A login scope can contain application processes without a user unit.
+            host = row.get("_TRANSPORT") in ("kernel", "audit", "driver") or (
+                not emitter and (row.get("_PID") == "1" or _text(row, "_SYSTEMD_UNIT").endswith(".service"))
+            )
             if unit:
                 if unit not in unit_families:
                     unit_families[unit] = _unit_family(unit)
@@ -322,7 +334,7 @@ class Digest:
                 if identifier not in identifiers:
                     identifiers[identifier] = _safe_text("ident:" + identifier)[0]
                 family = identifiers[identifier]
-            key = (family, bool(unit))
+            key = (family, bool(unit), host)
             counts = self.journal.setdefault(key, Counter())
             if unit_failed:
                 severity = "error"
@@ -334,10 +346,12 @@ class Digest:
                 continue
             counts[severity] += 1
             message = "unit-failed" if unit_failed else (_text(row, "MESSAGE") or "<unparsed-message>")
-            self.add("journal", (family,), severity, message, literal=unit_failed)
+            self.add("host" if host else "journal", (family,), severity, message, literal=unit_failed)
 
-        if _journal_head(deadline) > first:
+        if _journal_edge(deadline, head=True) > first:
             raise PartialJournalError("journal: partial (head_moved_into_window)")
+        if _journal_edge(deadline, head=False) < stop:
+            raise PartialJournalError("journal: partial (tail_before_window_end)")
         self.unproven = {family for family, units in units_seen.items() if units - tagged}
         return entries
 
@@ -381,8 +395,10 @@ class Digest:
                               sig=signature(source, family, severity, template)))
             totals[severity] += count
         units = []
-        for (family, is_unit), counts in sorted(self.journal.items()):
+        for (family, is_unit, host), counts in sorted(self.journal.items()):
             item: dict[str, Any] = {"family": family}
+            if host:
+                item["host"] = True
             unproven = is_unit and family in self.unproven
             if is_unit:
                 item["coverage"] = "severity unproven" if unproven else "tagged"
@@ -409,8 +425,7 @@ class Digest:
 
 
 def build_report(day: date, *, deadline: float | None = None) -> dict[str, Any]:
-    start = datetime(day.year, day.month, day.day, tzinfo=UTC)
-    end = start + timedelta(days=1)
+    start, end = _window(day)
     task_store_error = None
     try:
         records = store.list_tasks(strict=True)
@@ -424,7 +439,8 @@ def build_report(day: date, *, deadline: float | None = None) -> dict[str, Any]:
         deadline = time.monotonic() + _JOURNAL_TIMEOUT_S
     journal_entries = digest.collect_journal(start, end, deadline)
     tasks_settled = None if task_store_error else digest.collect_tasks(records, start, end)
-    return digest.report(day, journal_entries, tasks_settled)
+    return {**digest.report(day, journal_entries, tasks_settled),
+            "window": {"start": start.isoformat(), "end_exclusive": end.isoformat()}}
 
 
 def _report_path(directory: Path, day: date) -> Path:
@@ -661,62 +677,95 @@ def _send(command: list[str], target: str, deadline: float, **kwargs: Any) -> No
         raise DigestError(f"{target}: unavailable (write_refused)") from None
 
 
-def _post_journal(cli: str, day: date, headline: str, body: str, sender: str, deadline: float) -> None:
-    _send(
-        [cli, "journal", "add", "--project", "fleet", "--type", "note",
-         "--headline", _safe_output(headline)[:_JOURNAL_HEADLINE_LIMIT],
-         "--body", _safe_output(body)[:_JOURNAL_BODY_LIMIT],
-         "--source-key", f"error-digest:{day}"],
-        "journal write", deadline, env=dict(os.environ, LU_INBOX_WORKER=sender), stdin=subprocess.DEVNULL,
-    )
+def _post_journal(
+    cli: str, day: date, headline: str, summary: str, sender: str, deadline: float, *, details: str = "",
+) -> None:
+    # Fleet status can change on retry. Only the immutable report determines
+    # the boundaries and source keys of the detail entries.
+    headline, summary, details = map(_safe_output, (headline, summary, details))
+    source_key = f"error-digest:{day}"
+    if details:
+        source_key += f":{hashlib.sha256(details.encode()).hexdigest()}"
+    parts = [summary]
+    offset = 0
+    while offset < len(details):
+        end = offset + _JOURNAL_BODY_LIMIT
+        if end < len(details):
+            split = details.rfind("\n", offset, end) + 1
+            end = split if split > offset else end
+        parts.append(details[offset:end])
+        offset = end
+    # Journal listing is newest first. Write part 1 last so its appearance also
+    # confirms that every continuation was accepted, including after a retry.
+    for index in range(len(parts), 0, -1):
+        suffix = f"part:{index}" if details else "partial"
+        label = f" [{index}/{len(parts)}]" if len(parts) > 1 else ""
+        _send(
+            [cli, "journal", "add", "--project", "fleet", "--type", "note",
+             "--headline", headline[:_JOURNAL_HEADLINE_LIMIT - len(label)] + label,
+             f"--body={parts[index - 1]}", "--source-key", f"{source_key}:{suffix}"],
+            "journal write", deadline, env=dict(os.environ, LU_INBOX_WORKER=sender), stdin=subprocess.DEVNULL,
+        )
 
 
-def _cell(value: str) -> str:
-    return " ".join(value.replace("\0", " ").split()).replace("|", r"\|")
+def _cell(value: str, *, protect: bool = False) -> str:
+    value = " ".join(value.replace("\0", " ").split()).replace("|", r"\|")
+    return _safe_text(value)[0] if protect else value
 
 
 def _rank(kinds: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(kinds, key=lambda kind: (-kind["count"], kind["sig"]))
 
 
-def _kind_line(kind: dict[str, Any]) -> str:
-    group = " / ".join(kind["group"]) or kind["source"]
-    return f'- {kind["sig"]} ({kind["count"]}): {_cell(group)} {_cell(kind["severity"])} - {_cell(kind["template"])}'
+def _kind_line(kind: dict[str, Any], *, show_source: bool = False, protect: bool = False) -> str:
+    group = kind["group"]
+    if show_source or not group:
+        group = [kind["source"], *group]
+    group = _cell(" / ".join(group), protect=protect)
+    template = _cell(kind["template"], protect=protect)
+    severity = f'[{kind["severity"]}]' if protect else kind["severity"]
+    return f'- {kind["sig"]} ({kind["count"]}): {group} {severity} - {template}'
 
 
-def _journal_summary(report: dict, new_count: int | None, banner: str) -> tuple[str, str]:
+def _window_line(day: date) -> str:
+    start, end = _window(day)
+    return f"UTC window: {start.isoformat()} through {end.isoformat()} (end exclusive)."
+
+
+def _journal_summary(report: dict, new_count: int | None, banner: str) -> tuple[str, str, str]:
     day = report["day"]
     units = report["journal"]["units"]
     unproven = sum(unit.get("coverage") == "severity unproven" for unit in units)
-    totals = report["totals"]
     kinds = report["kinds"]
+    host_kinds = [kind for kind in kinds if kind["source"] == "host"]
+    app_kinds = [kind for kind in kinds if kind["source"] != "host"]
+    totals = Counter(report["totals"])
+    for kind in host_kinds:
+        totals[kind["severity"]] -= kind["count"]
     new = f"{new_count} new" if new_count is not None else "new kind count unknown"
     headline = (
         f'Error digest {day}: {totals["error"]} errors, {totals["warning"]} warnings, '
         f'{len(kinds)} kinds ({new}); {unproven} units unproven'
     )
-    lines = [f"Full table: error-digest-{day}.json", f'Withheld by OPSEC scan: {report["withheld"]}.']
+    current_format = "window" in report
+    summary = [_window_line(date.fromisoformat(day)), f'Withheld by OPSEC scan: {report["withheld"]}.']
+    if not current_format:
+        summary.append("Saved before host classification and journal tail verification.")
     if banner:
-        lines.insert(0, banner)
+        summary.append(banner)
     if report["tasks"]["status"] == "unavailable":
-        lines.append("Task counts unavailable.")
-    lines.extend(("", "Top kinds"))
-    for kind in _rank(kinds)[:_TOP_KINDS]:
-        line = _kind_line(kind)
-        # Reserve space for the counts table even when templates are long.
-        if len("\n".join([*lines, line])) > _JOURNAL_BODY_LIMIT * 3 // 4:
-            break
-        lines.append(line)
+        summary.append("Task counts unavailable.")
+    lines = ["Application and dispatcher kinds" if current_format else "Unclassified kinds"]
+    lines.extend(_kind_line(kind, show_source=True, protect=True) for kind in _rank(app_kinds))
+    lines.extend(("", f'Host notices ({sum(kind["count"] for kind in host_kinds)} occurrences)'))
+    lines.extend(_kind_line(kind, show_source=True, protect=True) for kind in _rank(host_kinds))
     lines.extend(("", "| Unit or worker | Errors | Warnings | Unparsed | Coverage |", "| --- | ---: | ---: | ---: | --- |"))
-    rows = [(unit["family"], unit) for unit in units]
+    rows = [(unit["family"], unit) for unit in units if not unit.get("host")]
     rows.extend((f'{worker["agent"]} / {worker["model"]}', worker) for worker in report["tasks"].get("workers", []))
     for label, row in rows:
         columns = [str(row.get(severity, "-")) for severity in _SEVERITIES]
-        line = f'| {_cell(label)} | {" | ".join(columns)} | {row.get("coverage", "-")} |'
-        if len("\n".join([*lines, line])) > _JOURNAL_BODY_LIMIT:
-            break
-        lines.append(line)
-    return headline, "\n".join(lines)
+        lines.append(f'| {_cell(label, protect=True)} | {" | ".join(columns)} | {row.get("coverage", "-")} |')
+    return headline, "\n".join(summary), "\n".join(lines)
 
 
 def _read_report(payload: bytes, day: date) -> dict:
@@ -757,7 +806,7 @@ def _backfill_start(day: date, saved: set[date], deadline: float) -> date:
     if previous == day - timedelta(days=1):
         return previous
     try:
-        start = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=_journal_head(deadline))
+        start = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=_journal_edge(deadline, head=True))
         first_full_day = start.date() + timedelta(days=int(start.time() != datetime.min.time()))
     except OverflowError:
         raise DigestError("journal: unavailable (invalid_realtime_timestamp)") from None
@@ -784,11 +833,16 @@ def _collect_for_publish(
             report = _read_report(persisted_payload(current, directory, deadline=report_deadline), current)
         except PartialJournalError as exc:
             if current in due:
-                _post_journal(cli, current, f"Error digest {current}: journal partial", str(exc), sender, deadline)
+                _post_journal(cli, current, f"Error digest {current}: journal partial",
+                              f"{_window_line(current)}\n{exc}", sender, deadline)
             raise
         report_day = current.isoformat()
         new_sigs = set()
         for kind in report["kinds"]:
+            if kind["source"] == "host":
+                # The Fleet ledger predates the display split. Keep its original kind identity.
+                sig = signature("journal", "/".join(kind["group"]), kind["severity"], kind["template"])
+                kind = {**kind, "source": "journal", "sig": sig}
             sig = kind["sig"]
             if known := ledger.get(sig):
                 # A Fleet success can precede a failed journal write. The
@@ -804,8 +858,8 @@ def _collect_for_publish(
         count = None if ledger_error else len(new_sigs)
         if current in due and current != day:
             banner = "\n".join(filter(None, (ledger_error, _pending_note(state))))
-            headline, body = _journal_summary(report, count, banner)
-            _post_journal(cli, current, headline, body, sender, deadline)
+            headline, summary, details = _journal_summary(report, count, banner)
+            _post_journal(cli, current, headline, summary, sender, deadline, details=details)
     # The target is the last day in the collection. Its note includes the
     # outcome of this invocation's Fleet attempt.
     # A capped proposal leaves kinds unrecorded; the saved reports collect them
@@ -815,23 +869,36 @@ def _collect_for_publish(
 
 
 def _prepare_proposal(day: date, kinds: list[dict[str, Any]], max_new: int) -> tuple[str, dict[str, Any]]:
-    lines = [f"Error digest {day}. Suggested issues for {len(kinds)} new kinds."]
+    heading = f"Error digest {day}. Suggested issues for {len(kinds)} new kinds."
+    groups: dict[str, list[int]] = {}
     if len(kinds) > max_new:
-        groups: dict[str, list[int]] = {}
         for kind in kinds:
             group = " / ".join(kind["group"]) or kind["source"]
             counts = groups.setdefault(group, [0, 0])
             counts[0] += 1
             counts[1] += kind["count"]
-        lines = [f"Error digest {day}. Normaliser miss: {len(kinds)} new kinds. Top {_TOP_KINDS} suggested issues.", ""]
-        lines.extend(
-            f"- {_cell(group)}: {distinct} new kinds, {occurrences} occurrences"
-            for group, (distinct, occurrences) in sorted(groups.items())
-        )
+        heading = f"Error digest {day}. Normaliser miss: {len(kinds)} new kinds. Top {_TOP_KINDS} suggested issues."
         kinds = _listed_kinds(kinds, max_new)
-        lines.append("")
-    lines.extend(_kind_line(kind) for kind in kinds)
-    return _safe_output("\n".join(lines)), _kind_rows(kinds)
+
+    def render(*, protect: bool) -> str:
+        lines = [heading]
+        if groups:
+            before_counts, after_counts = (" (", ")") if protect else (": ", "")
+            lines.append("")
+            for group, (distinct, occurrences) in sorted(groups.items()):
+                label = _cell(group, protect=protect)
+                counts = f"{distinct} new kinds, {occurrences} occurrences"
+                lines.append(f"- {label}{before_counts}{counts}{after_counts}")
+            lines.append("")
+        lines.extend(_kind_line(kind, protect=protect) for kind in kinds)
+        return _safe_output("\n".join(lines))
+
+    try:
+        body = render(protect=False)
+    except DigestError:
+        # A previously sendable proposal must keep its exact body and retry key.
+        body = render(protect=True)
+    return body, _kind_rows(kinds)
 
 
 def _listed_kinds(kinds: list[dict[str, Any]], max_new: int) -> list[dict[str, Any]]:
@@ -901,13 +968,17 @@ def _publish_run(day: date, directory: Path, sender: str, *, backfill: bool, max
             if not _valid_attempt(attempt):
                 failure = DigestError("publish state: refused (invalid_attempt)")
             else:
-                _prepare_proposal(day, attempt["kinds"], max_new)  # an egress refusal stores no attempt
-                state["attempt"] = attempt
-                _write_state(state_path, _json_bytes(state), replace=True)
-                failure = _deliver(state, state_path, ledger, ledger_path, deadline)
-        banner = "\n".join(filter(None, (ledger_error, _pending_note(state))))
-        headline, journal_body = _journal_summary(report, count, banner)
-        _post_journal(cli, day, headline, journal_body, sender, deadline)
+                try:
+                    _prepare_proposal(day, attempt["kinds"], max_new)
+                except DigestError as exc:
+                    failure = exc
+                else:
+                    state["attempt"] = attempt
+                    _write_state(state_path, _json_bytes(state), replace=True)
+                    failure = _deliver(state, state_path, ledger, ledger_path, deadline)
+        banner = "\n".join(filter(None, (str(failure) if failure else "", _pending_note(state))))
+        headline, summary, details = _journal_summary(report, count, banner)
+        _post_journal(cli, day, headline, summary, sender, deadline, details=details)
         if failure:
             raise failure
     finally:
