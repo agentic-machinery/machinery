@@ -3,7 +3,7 @@
 Public entry points:
 
 - ``resolve_topology`` / ``resolve_bulk_root`` — deterministic bulk-root choice
-- ``python -m scripts.storage status`` — read-only status report
+- ``python -m lu_machinery.storage status`` — read-only status report
 - ``hold_database`` / ``lift_database`` — db and companion permission changes
 - ``get_companion_paths`` / ``inspect_database_permissions`` — permission inspection
 
