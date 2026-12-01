@@ -506,7 +506,7 @@ def test_publish_hashes_only_after_hold(tmp_path: Path, monkeypatch: pytest.Monk
 def test_failure_at_replace_leaves_both_receipts_published_and_selector_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Defect class: receipt written as staged before os.replace leaves staged receipt on switch failure."""
+    """Defect class: a pre-switch error leaves a staged receipt or destroys the retry candidate."""
     selector, gen_dir = _make_store(tmp_path)
     monkeypatch.setattr(generations, "live_store_path", lambda: selector)
     monkeypatch.setenv(generations.FREE_DISK_FLOOR_ENV, "0")
@@ -514,6 +514,9 @@ def test_failure_at_replace_leaves_both_receipts_published_and_selector_unchange
 
     g0 = _add_generation(gen_dir, "20261130T010000Z", ["g0"], journal_mode="WAL")
     _select(selector, g0)
+    g_target = _add_generation(gen_dir, "20261130T020000Z", ["restore-target"])
+    target_receipt_before = generations.receipt_path(g_target).read_bytes()
+    initial_retained = set(gen_dir.iterdir())
 
     candidate = selector.parent / "candidate.db"
     _make_sqlite_file(candidate, ["g0", "g1"], journal_mode="WAL")
@@ -527,33 +530,49 @@ def test_failure_at_replace_leaves_both_receipts_published_and_selector_unchange
                 receipt = generations.read_receipt(path)
                 assert receipt is not None and receipt["state"] == "published"
                 assert receipt["sha256"] == _sha256_bytes(path)
-            assert not candidate.exists()
+            if target != g_target:
+                assert not candidate.exists()
             raise OSError("injected selector replace failure")
         real_replace(src, dst)
 
-    monkeypatch.setattr(generations.os, "replace", fail_selector_replace)
-    with (
-        generations.writer_lock(selector) as held,
-        pytest.raises(generations.GenerationError, match="publish_failed_retryable"),
-    ):
-        generations.publish_generation(candidate, held, mode="publish", now=stamp)
+    def fail_receipt_write(generation, payload):
+        assert generation != g0
+        assert not candidate.exists()
+        raise OSError(errno.ENOSPC, "injected receipt write failure")
 
-    assert selector.resolve() == g0.resolve()
-    assert set(gen_dir.iterdir()) == {g0, generations.receipt_path(g0)}
+    for module, attribute, fault in (
+        (generations.os, "replace", fail_selector_replace),
+        (generations, "_write_receipt", fail_receipt_write),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(module, attribute, fault)
+            with (
+                generations.writer_lock(selector) as held,
+                pytest.raises(generations.GenerationError, match="publish_failed_retryable"),
+            ):
+                generations.publish_generation(candidate, held, mode="publish", now=stamp)
+        assert selector.resolve() == g0
+        assert set(gen_dir.iterdir()) == initial_retained
+        with contextlib.closing(open_readonly(candidate)) as connection:
+            assert connection.execute("SELECT value FROM items ORDER BY rowid").fetchall() == [("g0",), ("g1",)]
 
     # Same invariant for restore when selector os.replace fails: both receipts remain published, selector unchanged.
-    g_target = _add_generation(gen_dir, "20261130T020000Z", ["restore-target"], journal_mode="DELETE")
-    target_receipt_before = generations.receipt_path(g_target).read_bytes()
-    with (
-        generations.writer_lock(selector) as held,
-        pytest.raises(generations.GenerationError, match="publish_failed_retryable"),
-    ):
-        generations.publish_generation(g_target, held, mode="restore")
+    with monkeypatch.context() as patch:
+        patch.setattr(generations.os, "replace", fail_selector_replace)
+        with (
+            generations.writer_lock(selector) as held,
+            pytest.raises(generations.GenerationError, match="publish_failed_retryable"),
+        ):
+            generations.publish_generation(g_target, held, mode="restore")
 
-    assert selector.resolve() == g0.resolve()
+    assert selector.resolve() == g0
     assert generations.read_receipt(g0)["state"] == "published"  # type: ignore[index]
     assert generations.read_receipt(g_target)["state"] == "published"  # type: ignore[index]
     assert generations.receipt_path(g_target).read_bytes() == target_receipt_before
+    with generations.writer_lock(selector) as held:
+        retry = generations.publish_generation(candidate, held, mode="publish", now=stamp)
+    assert selector.resolve() == retry.generation
+    assert retry.sha256 == _sha256_bytes(retry.generation)
 
 
 @pytest.fixture

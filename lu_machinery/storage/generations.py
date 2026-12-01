@@ -991,6 +991,7 @@ def publish_generation(
     if held.lifted:
         raise GenerationError("publisher_lifted_generation")
     linked: Path | None = None
+    stage_unlinked = False
     try:
         state = inspect_selector(selector)
         if state.layout == "invalid":
@@ -1075,6 +1076,7 @@ def publish_generation(
                 if _file_stamp(candidate.lstat()) != _file_stamp(sealed):
                     raise GenerationError("stage_changed_after_seal")
                 candidate.unlink()
+                stage_unlinked = True
                 _fsync_path(candidate.parent, directory=True)
             _write_receipt(
                 generation,
@@ -1097,11 +1099,17 @@ def publish_generation(
         raise
     except (GenerationError, OSError) as error:
         if linked is not None:
-            for path in (linked, receipt_path(linked)):
-                with contextlib.suppress(OSError):
-                    path.unlink()
-            with contextlib.suppress(OSError):
+            try:
+                # The generation may now be the only link to the sealed bytes.
+                # Restore the original name durably before considering that link disposable.
+                if stage_unlinked:
+                    os.link(linked, candidate, follow_symlinks=False)
+                    _fsync_path(candidate.parent, directory=True)
+                receipt_path(linked).unlink(missing_ok=True)
+                linked.unlink()
                 _fsync_path(linked.parent, directory=True)
+            except OSError as rollback_error:
+                raise GenerationError("publish_rollback_failed", linked.name) from rollback_error
         if isinstance(error, OSError):
             raise GenerationError("publish_failed_retryable", error.strerror or "") from error
         raise
