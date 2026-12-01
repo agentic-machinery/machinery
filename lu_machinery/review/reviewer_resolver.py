@@ -51,7 +51,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.fleet import credit_lane
 from lu_machinery.fleet.claude_account_lane import ClaudeAccount, bind_snapshot, require_account
 from lu_machinery.review.app_bot_authorship import VERIFIED_APP_BOT
-from lu_machinery.review.capacity import ReviewCapacity, review_capacity, review_capacity_action
+from lu_machinery.review.capacity import ALLOWANCE_EXHAUSTED, ReviewCapacity, review_capacity, review_capacity_action
 from lu_machinery.review.mixed_review_sets import MIXED_REVIEW_SETS
 from lu_machinery.review.model_catalog import (
     REVIEW_SELECTION_PROFILES,
@@ -1538,7 +1538,9 @@ def _evaluate_candidate(
             health=health,
             capacity=capacity,
         )
-    if health == "unhealthy" or capacity.hard_reason:
+    claude_reserve = candidate.route == "claude" and health == "near_cap"
+    exhausted = capacity.hard_reason == ALLOWANCE_EXHAUSTED
+    if health == "unhealthy" or (capacity.hard_reason and not (claude_reserve and exhausted)):
         return CandidateResult(
             name=candidate.name,
             concrete_model=candidate.concrete_model,
@@ -1554,11 +1556,11 @@ def _evaluate_candidate(
             capacity=capacity,
         )
     credit: dict[str, object] | None = None
-    if candidate.route == "claude" and health == "near_cap" and inputs.pinned_candidate != candidate.name:
+    if claude_reserve and (exhausted or inputs.pinned_candidate != candidate.name):
         # A near-cap lane with a usable credit balance stays eligible for an
         # allowlisted model only (#9517); every other credit state keeps the cap.
         credit = _near_cap_credit(candidate, inputs.routing_snapshot)
-        reason = "quota bucket is near cap — automatic assignments are prohibited"
+        reason = capacity.hard_reason or "quota bucket is near cap — automatic assignments are prohibited"
         if credit is not None and credit["state"] != credit_lane.CREDIT_BALANCE_PRESENT:
             reason += f" ({credit['state']}: {credit['reason']})"
         elif credit is not None and not credit["model_allowed"]:
@@ -1582,6 +1584,8 @@ def _evaluate_candidate(
                 capacity=capacity,
                 credit=credit,
             )
+        if exhausted:
+            capacity = replace(capacity, hard_reason=None)
 
     suitability_rank = _suitability_rank(candidate, inputs)
     if suitability_rank is None:
