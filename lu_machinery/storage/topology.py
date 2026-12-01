@@ -1015,6 +1015,13 @@ def resolve_store_for_write(
     try:
         path = Path(prepared.location)
         primary = main_checkout_root(default_repository_root(repository_root).resolve()).resolve()
+        if store != "sources":
+            # Another store's target is never a Sources store file, under any name.
+            other_ref = store_kind(path)
+            if other_ref.kind == "alias":
+                return StoreRefusal(store, "store_alias")
+            if other_ref.kind != "other":
+                return StoreRefusal(store, "target_is_active_store")
         if store == "sources":
             from lu_machinery.lib.readonly_sqlite import (
                 inherited_store_writer,

@@ -76,6 +76,7 @@ from lu_machinery.lib.readonly_sqlite import (
     ENV_STORE_WRITER_STAGING_ID,
     STORE_WRITER_LOCK_NAME,
     SQLiteConnection,
+    corpus_database_name,
     inherited_store_writer,
     open_readonly,
     register_store_writer,
@@ -1551,9 +1552,9 @@ def publish_generation(
 
     ``publish``: ``candidate`` is a complete, closed SQLite file on the store's
     filesystem, built from the current generation while ``held`` was held, and
-    never a file of this or another store (a generation, stage, live file or a
-    hard link that may be one: ``candidate_is_store_file``, refused before it
-    is opened). It is sealed to ``DELETE`` mode and ``0444`` with an ``F_SETLEASE`` quiescence
+    never a database of this or another store (a generation, stage,
+    ``sources.db`` or ``vesum.db``, or a hard link that may be one:
+    ``candidate_is_store_file``, refused before it is opened). It is sealed to ``DELETE`` mode and ``0444`` with an ``F_SETLEASE`` quiescence
     check (``_seal_candidate``), hashed, checked for post-growth headroom,
     linked into the generation directory under a new name, and unlinked from its
     staging name before the selector moves.
@@ -1648,9 +1649,10 @@ def publish_generation(
         elif (
             candidate.parent.resolve() == directory.resolve()
             or candidate == selector
-            or store_kind(candidate).kind != "other"
+            or corpus_database_name(candidate) is not None
         ):
-            # Any store's generation, stage or live file, or a hard link that may be one.
+            # Any store's database (a generation, stage, sources.db or vesum.db),
+            # or a hard link that may be one.
             raise GenerationError("candidate_is_store_file")
 
         with _open_candidate(candidate) as fd:

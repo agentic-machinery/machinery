@@ -282,8 +282,8 @@ def test_hard_link_alias_of_published_generation_is_never_a_writable_target(stor
     in another store, must be refused by each write boundary before any
     writable open or permission change: the storage lift/hold verbs, the guard,
     ``store_writer`` and the typed write resolver in the order the dictionary
-    ingest uses them. Both stores keep their bytes, names, modes, selectors and
-    receipts.
+    ingest uses them, and the resolver of the other store id (vesum). Both
+    stores keep their bytes, names, modes, selectors and receipts.
     """
     from lu_machinery.storage import cli
 
@@ -332,6 +332,11 @@ def test_hard_link_alias_of_published_generation_is_never_a_writable_target(stor
         resolved = t.resolve_store_for_write("sources", stores, intent="update", target=target, env={})
         assert resolved == t.StoreRefusal(
             "sources", "store_alias" if ref.kind == "alias" else "generation_named_directly",
+        )
+        # Another store's resolver must not hand out a writable URI for the same inode either.
+        as_vesum = t.resolve_store_for_write("vesum", stores, intent="update", target=target, env={})
+        assert as_vesum == t.StoreRefusal(
+            "vesum", "store_alias" if ref.kind == "alias" else "target_is_active_store",
         )
 
     assert {data: _tree_state(data) for data in (primary, foreign)} == before

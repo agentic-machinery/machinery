@@ -1810,9 +1810,10 @@ def test_publisher_refuses_another_stores_generation_as_candidate(publish_store,
     the same filesystem another store's selected legacy WAL generation was
     sealed (made writable and converted to DELETE) in place, linked into this
     store and unlinked from the other one, leaving its selector dangling. Every
-    file of another store (selected or unselected generation, stage) and a hard
-    link to one must be refused before it is opened, leaving both stores' bytes,
-    names, modes, selectors and receipts unchanged.
+    database of another store (selected or unselected generation, stage, a
+    pre-bootstrap sources.db, vesum.db) and a hard link to one must be refused
+    before it is opened, leaving every store's bytes, names, modes, selectors
+    and receipts unchanged.
     """
     selector, _directory, _previous = publish_store
     foreign_selector, foreign_dir = _make_store(tmp_path, "foreign")
@@ -1825,11 +1826,17 @@ def test_publisher_refuses_another_stores_generation_as_candidate(publish_store,
     shutil.copyfile(foreign_old, foreign_stage)
     alias = tmp_path / "candidate.db"
     alias.hardlink_to(foreign_selected)
-    stores = (selector.parent, foreign_selector.parent)
+    # A store before its bootstrap is a regular sources.db; vesum.db is the other corpus store.
+    pre_bootstrap = tmp_path / "preboot" / "data" / SELECTOR_NAME
+    pre_bootstrap.parent.mkdir(parents=True)
+    _make_sqlite_file(pre_bootstrap, ["pre-bootstrap"], journal_mode="WAL")
+    vesum = tmp_path / "preboot" / "data" / "vesum.db"
+    _make_sqlite_file(vesum, ["vesum"])
+    stores = (selector.parent, foreign_selector.parent, pre_bootstrap.parent)
 
     with generations.writer_lock(selector) as held:
         before = {data_dir: _store_tree(data_dir) for data_dir in stores}
-        for candidate in (foreign_selected, foreign_old, foreign_stage, alias):
+        for candidate in (foreign_selected, foreign_old, foreign_stage, alias, pre_bootstrap, vesum):
             with pytest.raises(generations.GenerationError) as refused:
                 generations.publish_generation(candidate, held)
             assert refused.value.reason == "candidate_is_store_file", candidate
