@@ -37,11 +37,6 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
-  <section class="wide stacked" id="milestones">
-    <h2>At a glance <a class="more" href="/projects">Projects view →</a></h2>
-    <p id="milestones-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
-    <div id="milestones-content">Loading…</div>
-  </section>
   <section class="wide stacked" id="planning-sections">
     <div id="planning-top-blockers"><h2>Top blockers</h2><p class="muted">Loading…</p></div>
     <div id="planning-ready-now"><h2>Ready now</h2><p class="muted">Loading…</p></div>
@@ -53,6 +48,11 @@
       <summary id="unknown-milestone-blocked-summary">Blocked issues (milestone membership unknown)</summary>
       <div id="unknown-milestone-blocked-body"></div>
     </details>
+  </section>
+  <section class="wide stacked" id="milestones">
+    <h2>At a glance <a class="more" href="/projects">Projects view →</a></h2>
+    <p id="milestones-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="milestones-content">Loading…</div>
   </section>
 </main>
 <script src="/machinery.js"></script>
@@ -890,10 +890,10 @@ function renderMilestones(data, planning = null, now = Date.now(), planningReadi
   const fresh = data && typeof data === "object" && data.status !== "pending"
     ? milestoneFreshness(data, milestoneReading, now) : null;
   const {html, shownRefs, completeRepos} = renderMilestonesOverview(data, plan, now, milestoneReading, fresh);
-  return html
-    + renderTopBlockers(plan)
+  return renderTopBlockers(plan)
     + renderReadyNow(plan)
-    + renderOtherBlockedSections(plan, shownRefs, completeRepos);
+    + renderOtherBlockedSections(plan, shownRefs, completeRepos)
+    + html;
 }
 
 // One rule for every header count: any source gap ("partial", "incomplete", "stale") makes the

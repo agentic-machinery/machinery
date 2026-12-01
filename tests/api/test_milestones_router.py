@@ -384,8 +384,18 @@ const chips = renderMilestoneChips({{milestones: data, planning}}, now);
 assert.doesNotMatch(html, /<progress\\b/i, "progress bar must not be rendered");
 assert.doesNotMatch(html, /\\d+%/, "percentages must not be rendered");
 
+// Top-level order: Top blockers -> Ready now -> At-a-glance summary -> Milestone details.
+const topBlockersPos = html.indexOf('<h2 id="top-blockers">Top blockers</h2>');
+const readyNowPos = html.indexOf('<h2 id="ready-now">Ready now</h2>');
+const detailsPos = html.indexOf("<h2>Milestone details</h2>");
+const beforeDetails = html.slice(0, detailsPos);
+const summaryPos = beforeDetails.lastIndexOf("<table");
+assert.ok(topBlockersPos >= 0 && readyNowPos > topBlockersPos, "Top blockers precedes Ready now");
+assert.ok(summaryPos > readyNowPos, "Ready now precedes At-a-glance summary");
+assert.ok(detailsPos > summaryPos, "At-a-glance summary precedes Milestone details");
+
 // At-a-glance summary table leads with Blocked and Overdue counts after Milestone.
-const summary = html.split("<h2>Milestone details</h2>")[0];
+const summary = beforeDetails.slice(summaryPos);
 const headers = [...summary.matchAll(/<th scope="col"[^>]*>(.*?)<\\/th>/gs)].map(m => m[1]);
 assert.deepEqual(headers, ["Milestone", "Blocked", "Overdue", "Due", "Open", "Closed", "Repo"]);
 
@@ -451,6 +461,16 @@ assert.ok(chips.indexOf("blocked") < chips.indexOf("overdue"));
 assert.ok(chips.indexOf("overdue") < chips.indexOf("open"));
 """
     _run_milestones_node(body)
+    page = Path(milestones.__file__).with_name("dashboards").joinpath("milestones.html").read_text()
+    main = page.split('<main id="main" tabindex="-1">', 1)[1].split("</main>", 1)[0]
+    assert (
+        main.index('id="planning-sections"')
+        < main.index('id="planning-top-blockers"')
+        < main.index('id="planning-ready-now"')
+        < main.index('id="other-blocked"')
+        < main.index('id="unknown-milestone-blocked"')
+        < main.index('id="milestones"')
+    )
 
 
 def test_milestones_page_shows_unknown_or_withheld_never_zero():
@@ -514,7 +534,10 @@ const now = Date.parse({json.dumps(now_iso)});
 const data = {json.dumps(milestones_fixture)};
 
 function summaryCellsFor(html, rowMarker) {{
-  const summary = html.split("<h2>Milestone details</h2>")[0];
+  const beforeDetails = html.split("<h2>Milestone details</h2>")[0];
+  const tableStart = beforeDetails.lastIndexOf("<table");
+  assert.ok(tableStart >= 0, "summary table missing");
+  const summary = beforeDetails.slice(tableStart);
   const rows = [...summary.matchAll(/<tr>(.*?)<\\/tr>/gs)].map(m => m[1]);
   const row = rows.find(r => r.includes(rowMarker));
   assert.ok(row, "row missing for " + rowMarker);
