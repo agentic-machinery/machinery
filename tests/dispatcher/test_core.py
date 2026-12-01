@@ -607,28 +607,39 @@ def test_task_record_names_provider_log_for_every_mode(spec, configured_roots, m
         SimpleNamespace(pid=os.getpid(), stdin=Mock()), {}
     ))
     code = (
-        "import sys\n"
+        "import sys, time\n"
         "from pathlib import Path\n"
-        "print('provider stdout')\n"
-        "print('provider stderr', file=sys.stderr)\n"
+        "print('provider stderr', file=sys.stderr, flush=True)\n"
         "if '--log-file' in sys.argv:\n"
         "    log = Path(sys.argv[sys.argv.index('--log-file') + 1])\n"
         "    log.parent.mkdir(parents=True, exist_ok=True)\n"
         "    log.write_text('provider diagnostic')\n"
+        "print('provider stdout', flush=True)\n"
+        "while not Path(sys.argv[1]).exists():\n"
+        "    time.sleep(0.02)\n"
     )
 
     def build(task, env):
         argv = agy.build(task, env).argv if task.agent == "agy" else []
-        return Invocation([sys.executable, "-c", code, *argv], None, env, None)
+        release = tmp_path / f"{task.task_id}.release"
+        return Invocation([sys.executable, "-c", code, str(release), *argv], None, env, None)
 
     observed = []
+    communicate = worker.communicate
 
-    def observe_running(child, *_args, **_kwargs):
-        live = store.read(task_id)
-        child.wait(timeout=10)
-        paths = live["log_paths"]
-        contents = {name: Path(path).read_text() for name, path in paths.items() if path is not None}
-        observed.append((live["status"], paths, contents))
+    def observe_running(child, invocation, *args, **kwargs):
+        *wait_args, checkpoint = args
+
+        def watch():
+            checkpoint()
+            live = store.read(task_id)
+            if not observed and live["last_output_at"] is not None:
+                paths = live["log_paths"]
+                contents = {name: Path(path).read_text() for name, path in paths.items() if path is not None}
+                observed.append((live["status"], paths, contents))
+                (tmp_path / f"{task_id}.release").touch()
+
+        return communicate(child, invocation, *wait_args, watch, **kwargs)
 
     monkeypatch.setattr(worker.runtime_context, "build", build)
     monkeypatch.setattr(worker, "communicate", observe_running)
@@ -657,14 +668,34 @@ def test_task_record_names_provider_log_for_every_mode(spec, configured_roots, m
                 task_id=task.task_id, session_id=None, tool_config=config,
             )
 
-        def observe_bound(log):
-            live = store.read(task.task_id)
-            observed.append((live["status"], live["log_paths"], str(log)))
-            return True
-
         for _ in range(2):  # Each launched retry gets its own diagnostic file.
-            _watch_bound_agy(tmp_path, monkeypatch, stdout, stderr, SimpleNamespace(monotonic=lambda: 0),
-                             observe_bound, plan=make_plan(), task_id=task.task_id, run_nonce=record["run_nonce"])
+            stdout.write_text("")
+            tick = 0
+            first = None
+            clock = SimpleNamespace(monotonic=lambda: tick)
+
+            def observe_bound(log):
+                nonlocal tick, first
+                tick += 1
+                live = store.read(task.task_id)
+                if tick == 2:
+                    first = live["last_output_at"]
+                    assert isinstance(first, str)
+                if 2 < tick <= 6:
+                    assert live["last_output_at"] == first
+                if tick <= 5:
+                    with stdout.open("a") as stream:
+                        stream.write("provider stdout\n")
+                if tick == 7:
+                    assert live["last_output_at"] > first
+                    observed.append((live["status"], live["log_paths"], str(log)))
+                    return True
+                return False
+
+            with monkeypatch.context() as bounds:
+                bounds.setattr(store, "time", clock)
+                _watch_bound_agy(tmp_path, bounds, stdout, stderr, clock, observe_bound,
+                                 plan=make_plan(), task_id=task.task_id, run_nonce=record["run_nonce"])
         unlaunched = make_plan().liveness_paths[0]
         observed.append(("unlaunched", store.read(task.task_id)["log_paths"], str(unlaunched)))
         return review_attempt.Outcome("done", None, "done", None, {})
@@ -713,6 +744,8 @@ def test_task_record_names_provider_log_for_every_mode(spec, configured_roots, m
                 assert observed == [("running", expected, None)], task_id
                 last = None
             assert store.read(task_id)["log_paths"] == {**expected, "provider": last}
+            if agent == "agy":
+                assert isinstance(store.read(task_id)["last_output_at"], str)
         else:
             contents = {"stdout": "provider stdout\n", "stderr": "provider stderr\n"}
             if agent == "agy":
@@ -849,7 +882,8 @@ def _watch_bound_agy(tmp_path, monkeypatch, stdout, stderr, clock, advance, *,
                                wrap=lambda cmd, _env: (cmd, {}))
     adapter = SimpleNamespace(liveness_signal_paths=lambda plan: plan.liveness_paths,
                               parse_response=lambda **_kwargs: ParseResult(ok=False, response=""))
-    outcome = runner._execute_invocation_once(
+    execute = runner._execute_invocation_plan if run_nonce is not None else runner._execute_invocation_once
+    outcome = execute(
         agent_name="agy", adapter=adapter, plan=plan, prompt="Test prompt", mode="read-only", cwd=tmp_path,
         model="gemini-4-neon-high", task_id=task_id, session_id=None, entrypoint="dispatch",
         hard_timeout=11, stall_timeout=0, stdout_silence_timeout=3, initial_response_timeout=2,
@@ -1224,6 +1258,48 @@ def test_run_worker_only_stdout_resets_silence_timeout(sandbox, output):
         assert record["kill_reason"] == "stdout_silence_timeout"
         assert "stdout_silence_timeout" in record["stderr_excerpt"]
         assert record["last_output_at"] in record["stderr_excerpt"]
+
+
+def test_dispatch_status_publishes_last_output_only_when_provider_writes(sandbox):
+    """A task record's last output time can stall during output or advance during silence."""
+    stub = sandbox.repo / "lu_machinery/dispatcher/providers/codex.py"
+    gate = sandbox.repo / "output-gate"
+    injected = (
+        f"    gate = Path({str(gate)!r})\n"
+        "    for stage in ('first', 'second', 'finish'):\n"
+        "        print(stage, file=sys.stderr, flush=True)\n"
+        "        while gate.read_text() != stage:\n"
+        "            time.sleep(0.02)\n"
+        "        if stage != 'finish':\n"
+        "            print(stage, flush=True)\n"
+    )
+    stub.write_text(stub.read_text().replace(
+        '    model, prompt, final = sys.argv[1:]',
+        f"{injected}    model, prompt, final = sys.argv[1:]",
+    ))
+    gate.write_text("silent")
+    task, nonce = sandbox.dispatch("echo", "--hard-timeout", "40")
+    stderr = sandbox.tasks / "logs" / f"{task}.stderr.log"
+
+    def status():
+        result = json.loads(sandbox.cli("status", task, "--run-nonce", nonce).stdout)
+        assert result["status"] == "running"
+        return result["last_output_at"]
+
+    await_file(stderr, ready=lambda content: "first\n" in content)
+    assert status() is None
+    gate.write_text("first")
+    record_path = sandbox.tasks / f"{task}.json"
+    first = json.loads(await_file(record_path, ready=lambda data: bool(json.loads(data)["last_output_at"])))
+    assert status() == first["last_output_at"]
+    gate.write_text("second")
+    await_file(stderr, ready=lambda content: "finish\n" in content)
+    second = json.loads(await_file(
+        record_path, ready=lambda data: (json.loads(data)["last_output_at"] or "") > first["last_output_at"],
+    ))
+    assert status() == second["last_output_at"]
+    gate.write_text("finish")
+    assert sandbox.settle((task, nonce))["status"] == "done"
 
 
 # Ports of the legacy status-or-fail and child identity contracts in tests/test_delegate.py.

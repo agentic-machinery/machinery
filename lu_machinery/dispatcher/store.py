@@ -7,8 +7,10 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import unicodedata
 import uuid
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PureWindowsPath
@@ -40,6 +42,7 @@ from lu_machinery.orchestration.task_record_store import (
 
 # Deepest JSON this module reads (json_depth): dispatcher task records.
 _JSON_MAX_DEPTH = 128
+LAST_OUTPUT_WRITE_INTERVAL_S = 5.0
 
 ACTIVE = {"spawning", "running"}
 # The statuses a run settles with. Anything else (a damaged or unknown value) is never read as finished.
@@ -276,8 +279,27 @@ def name_stream_logs(record: dict, path: Path) -> tuple[Path, Path]:
     return stdout, stderr
 
 
-def name_bound_provider_log(task_id: str | None, run_nonce: object, log: Path) -> None:
-    """Record the runtime's diagnostic path for its own live bound dispatch."""
+def output_reporter(save: Callable[[str], None]) -> Callable[[str | None], None]:
+    """Publish the latest observed stdout time at most once per interval, without idle writes."""
+    latest = published = None
+    next_write = 0.0
+
+    def report(observed: str | None) -> None:
+        nonlocal latest, published, next_write
+        if observed is not None:
+            latest = observed
+        if latest is not None and latest != published and time.monotonic() >= next_write:
+            save(latest)
+            published = latest
+            next_write = time.monotonic() + LAST_OUTPUT_WRITE_INTERVAL_S
+
+    return report
+
+
+def update_bound_provider(
+    task_id: str | None, run_nonce: object, *, log: Path | None = None, last_output_at: str | None = None,
+) -> None:
+    """Record runtime observations for the supervisor's own live bound dispatch."""
     if not task_id or task_id != os.environ.get("LEARN_UKRAINIAN_DISPATCH_TASK_ID") or not isinstance(run_nonce, str):
         return
     path = record_path(task_id)
@@ -287,9 +309,12 @@ def name_bound_provider_log(task_id: str | None, run_nonce: object, log: Path) -
                 or record.get("pid") != os.getpid()
                 or record.get("status") != "running" or record.get("settling_at") or not record.get("review_attempt")):
             return
-        if not isinstance(record.get("log_paths"), dict):
-            name_stream_logs(record, path)
-        record["log_paths"]["provider"] = str(log.absolute())
+        if log is not None:
+            if not isinstance(record.get("log_paths"), dict):
+                name_stream_logs(record, path)
+            record["log_paths"]["provider"] = str(log.absolute())
+        if last_output_at is not None:
+            record["last_output_at"] = last_output_at
         _write_atomic(path, record, exclusive=False)
 
 
@@ -833,8 +858,11 @@ def begin_settlement(record: dict) -> None:
             record[HANDOFF_RECEIPT_KEY] = current[HANDOFF_RECEIPT_KEY]
         if CLIENT_CANCEL_NONCE_KEY in current:
             record[CLIENT_CANCEL_NONCE_KEY] = current[CLIENT_CANCEL_NONCE_KEY]
-        if current.get("review_attempt") and "log_paths" in current:
-            record["log_paths"] = current["log_paths"]
+        if current.get("review_attempt"):
+            if "log_paths" in current:
+                record["log_paths"] = current["log_paths"]
+            if record.get("last_output_at") is None:
+                record["last_output_at"] = current.get("last_output_at")
 
 
 CLIENT_CANCEL_NONCE_KEY = "client_cancel_nonce"
