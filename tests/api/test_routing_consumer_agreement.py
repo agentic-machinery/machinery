@@ -490,6 +490,42 @@ def test_acp_reset_reserve_defers_to_the_owner(case, monkeypatch, tmp_path, prov
     assert list(provider_calls) == [], "a routing consumer reached a provider"
 
 
+def test_codex_b_routing_facts_follow_the_published_pool_target(monkeypatch, tmp_path, provider_calls):
+    reset = (NOW + timedelta(hours=129.6)).isoformat()
+    target = NOW + timedelta(hours=84)
+    config = _configure_base(monkeypatch, tmp_path)
+    cache = tmp_path / "usage.json"
+    cache.write_text(json.dumps({"pools": {"Codex b": {
+        "read_at": FETCHED,
+        "usage": {"usage": {"secondary": {"usedPercent": 28.0, "resetsAt": reset, "windowMinutes": 10080}}},
+    }}}))
+    monkeypatch.setenv(subscriptions.CACHE_ENV, str(cache))
+    plan = tmp_path / "drain.json"
+    plan.write_text(json.dumps({"codex:b": {"deadline": target.isoformat(), "window_resets_at": reset}}))
+    monkeypatch.setenv(subscriptions.DRAIN_PLAN_ENV, str(plan))
+    monkeypatch.setattr(subscriptions.account_logins, "plan_facts", lambda _date: {"reason": None})
+    probe = _deficit(
+        lane="codex:b", weekly_used_pct=28.0, weekly_remaining_pct=72.0,
+        weekly_expected_pct=22.86, weekly_pace_delta_pct=5.14, weekly_resets_at=reset,
+    )
+    monkeypatch.setattr(subscriptions, "_monitor_reading", lambda _pool: None)
+    monkeypatch.setattr(state_router, "get_provider_usage_data", lambda lane: probe if lane == "codex:b" else None)
+
+    budget = state_router.compute_routing_budget(
+        NOW, budget_config_path=config, tasks_dir=tmp_path / "tasks", project_root=tmp_path,
+        curriculum_root=tmp_path, batch_state_dir=tmp_path,
+    )
+    pool = budget["pools"]["codex:b"]
+    account = budget["codex_accounts"]["codex:b"]
+    assert (pool["target_reason"], pool["target_verdict"], pool["spend_allowed"]) == ("plan", "behind", True)
+    assert account["pool_pace"]["target_verdict"] == pool["target_verdict"]
+    facts = account["routing_facts"]
+    assert (facts["status"], facts["pace_reason"], facts["raw_deficit"], facts["uncovered"]) == (
+        pool["status"], pool["pace_reason"], False, False,
+    )
+    assert not provider_calls
+
+
 def test_planned_pool_behind_its_target_is_not_demoted_or_skipped(monkeypatch, tmp_path, provider_calls):
     """The staged Claude drain stays spendable in routing, review health, capacity and metrics."""
     now = datetime(2026, 12, 1, 21, 21, tzinfo=UTC)

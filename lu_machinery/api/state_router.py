@@ -1946,9 +1946,9 @@ def _compute_dispatch_routing_budget(
     )
     missing_cost_records += b_missing
     rec_warnings = rec.get("warnings")
-    _apply_pool_pace(
-        {"codex:b": codex_accounts["codex:b"]}, pool_pace, rec_warnings if isinstance(rec_warnings, list) else warnings
-    )
+    codex_b = {"codex:b": codex_accounts["codex:b"]}
+    _apply_pool_pace(codex_b, pool_pace, rec_warnings if isinstance(rec_warnings, list) else warnings)
+    _attach_routing_facts(codex_b, current_time=current_time, snapshot_stale=is_stale, usage_dir=usage_dir)
 
     return {
         "generated_at": _isoformat_z(current_time),
@@ -2258,7 +2258,6 @@ def _codex_subscription_rows(
     if isinstance(runtime, dict) and runtime.get("headroom_blocked") and b_row.get("status") in {None, "cool", "warm", "unknown"}:
         b_row["status"] = "hot"
     _attach_credit_states({"codex:b": b_row}, current_time=current_time, snapshot_stale=is_stale, usage_dir=usage_dir)
-    _attach_routing_facts({"codex:b": b_row}, current_time=current_time, snapshot_stale=is_stale, usage_dir=usage_dir)
     b_row["reset_reserve"] = load_reset_reserve(now=current_time, codex_info=b_row, account="b-sub")
     return {"codex:a": a_row, "codex:b": b_row}, b_missing
 
