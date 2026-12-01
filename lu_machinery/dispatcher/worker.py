@@ -3156,16 +3156,20 @@ def _own_review_reply(record: dict, nonce: str | None) -> dict:
       or with accepted ownership of the PR whose branch and head were verified at review admission, or
     - when the review's parent task has settled (known terminal status), a running caller that holds the recorded
       accepted PR ownership for that review's PR and repository, on that PR's head branch at the reviewed head.
-    Both paths require ``--run-nonce``. Anyone else gets a typed reason, no reply. Opt-in, so plain ``wait``
+    Both paths require ``--run-nonce``. A bound review attempt (#1812) has no branch or PR: see
+    ``_bound_attempt_reply``. Anyone else gets a typed reason, no reply. Opt-in, so plain ``wait``
     output stays an exact copy of the record (task_record_store.is_identical_copy).
     """
     review_branch = _text(record.get("review_branch"))
-    if record.get("status") != "done" or not review_branch:
+    bound = not review_branch and _is_bound_attempt(record)
+    if record.get("status") != "done" or not (review_branch or bound):
         return {"result_unavailable": "not_a_done_review"}
     caller = _text(os.environ.get(ownership.TASK_ID_ENV))
     parent_id = _text(record.get("parent_task_id"))
     if not caller or not parent_id:
         return {"result_unavailable": "caller_not_parent"}
+    if bound:
+        return _bound_attempt_reply(record, caller, parent_id, nonce)
     if caller == parent_id:
         if nonce is None:
             return {"result_unavailable": "run_nonce_required"}
@@ -3232,6 +3236,51 @@ def _own_review_reply(record: dict, nonce: str | None) -> dict:
         return {"result": recorder._task(record["task_id"], store.tasks_dir())[1]}
     except (recorder.RecordError, OSError, ValueError) as exc:
         return {"result_unavailable": f"result_unreadable: {exc}"[:200]}
+
+
+def _is_bound_attempt(record: dict) -> bool:
+    """A v2 read-only record that carries the review and attempt ids its dispatch admitted (store.review_binding)."""
+    binding = record.get("review_attempt")
+    return (record.get("schema_version") == 2 and record.get("mode") == "read-only" and isinstance(binding, dict)
+            and all(_text(binding.get(key)) for key in ("review_id", "attempt_id")))
+
+
+def _bound_attempt_reply(record: dict, caller: str, parent_id: str, nonce: str | None) -> dict:
+    """A done bound attempt's sealed reply, for its running parent in the same repository only (#1812).
+
+    Admission refuses ``--branch`` and ``--pr`` on a bound attempt, so it has no branch or PR head to match; its
+    identity is its admitted review and attempt ids, whose manifest pins every input to the dispatch commit
+    (``review_attempt.admit``). There is no successor path. The reply is the exact result bytes, which must hash
+    to the record's ``result_sha256``: a missing digest refuses.
+    """
+    if caller != parent_id:
+        return {"result_unavailable": "caller_not_parent"}
+    if nonce is None:
+        return {"result_unavailable": "run_nonce_required"}
+    holder = _read_status_record(caller)
+    if holder is None:
+        return {"result_unavailable": "parent_record_unavailable"}
+    if holder["status"] not in store.ACTIVE:
+        return {"result_unavailable": "parent_not_running"}
+    repo_id = _record_repo_id(record)
+    if repo_id is None or not same_repository(_record_repo_id(holder), repo_id):
+        return {"result_unavailable": "review_not_of_parent_repository"}
+    expected = record.get("result_sha256")
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        return {"result_unavailable": "result_unreadable: no sealed result digest"}
+    from lu_machinery.orchestration.task_record_store import task_archive_lock
+    from lu_machinery.review import record_cf_verdict as recorder
+
+    root = store.tasks_dir()
+    try:
+        name = store.record_path(_text(record.get("task_id")) or "").name  # validates the id; ValueError otherwise
+        with task_archive_lock(root):  # the record and its reply move to archive/ together
+            raw = recorder._hot_or_archived(root, name).with_suffix(".result").read_bytes()
+        if hashlib.sha256(raw).hexdigest() != expected:
+            return {"result_unavailable": "result_unreadable: terminal_result_digest_mismatch"}
+        return {"result": raw.decode("utf-8")}
+    except (OSError, ValueError) as exc:
+        return {"result_unavailable": f"result_unreadable: {type(exc).__name__}"}
 
 
 def wait(task_id: str, nonce: str | None = None, timeout: float = 0, poll_interval: float = 1, *,
