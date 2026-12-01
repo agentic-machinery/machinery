@@ -186,7 +186,7 @@ def test_detached_worktree_commit_is_detected(host):
 
 
 def test_pushed_dispatch_without_pr_is_detected(host):
-    host.record(status="done", final_branch_head_commit=REMOTE)
+    host.record(status="done", worktree_disposition="removed", final_branch_head_commit=REMOTE)
     host.facts.remote_heads["codex/fix"] = REMOTE
     assert host.scan()["rows"][0]["kind"] == "no_open_pr"
 
@@ -377,6 +377,50 @@ def test_settled_task_with_deleted_branch_has_no_stalled_error(host):
     assert report["errors"] == []
     lines, _ = mod.journal_lines(report, mod._empty_journal(), NOW)
     assert lines == []
+
+
+@pytest.mark.parametrize(
+    ("status", "disposition", "expected"),
+    [("done", "removed", []), ("running", None, ["one"])],
+    ids=["settled-removed", "live-missing"],
+)
+def test_missing_git_evidence_respects_task_settlement(host, capsys, status, disposition, expected):
+    """Defect class: a settled task's removed Git evidence reported as an error."""
+    host.record(status=status, worktree_disposition=disposition)
+    if disposition == "removed":
+        # A later checkout at the old path is not evidence for the settled task.
+        (host.tmp_path / "missing" / ".git").mkdir(parents=True)
+    host.facts.remote_heads["codex/fix"] = REMOTE
+    host.unfetched.add(REMOTE)
+    host.monkeypatch.setattr(mod, "run", lambda *a, **k: host.scan())
+    checked_at = NOW
+    host.monkeypatch.setattr(
+        mod, "datetime", SimpleNamespace(now=lambda tz: checked_at, fromisoformat=datetime.fromisoformat)
+    )
+    args = ["stalled", "--tasks-dir", str(host.tasks), "--state-file", str(host.tmp_path / "state.json")]
+    tick_args = [*args, "--tick"]
+    unknown_lines = [f"<6>stalled-work: unknown: {task}: git evidence unavailable" for task in expected]
+
+    assert mod.main(tick_args) == 0
+    assert capsys.readouterr().out.splitlines() == unknown_lines
+    assert mod.main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["errors"] == report["rows"] == []
+    assert report["unknown_tasks"] == expected
+
+    checked_at += timedelta(hours=1)
+    assert mod.main(tick_args) == 0
+    assert capsys.readouterr().out == ""
+
+    if status == "running":
+        host.unfetched.clear()
+        checked_at += timedelta(hours=1)
+        assert mod.main(tick_args) == 0
+        assert capsys.readouterr().out == ""
+        host.unfetched.add(REMOTE)
+        checked_at += timedelta(hours=1)
+        assert mod.main(tick_args) == 0
+        assert capsys.readouterr().out.splitlines() == unknown_lines
 
 
 def test_settled_task_ref_naming_a_missing_object_is_a_broken_ref(host):

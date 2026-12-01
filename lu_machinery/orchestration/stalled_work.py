@@ -427,6 +427,7 @@ def scan(
     candidates, errors = load_records(tasks, now)
     lanes = owner_lanes()
     rows: list[dict[str, Any]] = []
+    unknown_tasks: set[str] = set()
     groups: dict[str, list[stale.Candidate]] = defaultdict(list)
     unbound: Counter[str] = Counter()
     for candidate in candidates:
@@ -503,13 +504,17 @@ def scan(
             sorted({sha for name, sha in remote_heads.items() if not name.startswith(MERGE_QUEUE_PREFIX)})
         )
         held: dict[str, bool] = {}
+        branches = facts.local_branches or {}
 
-        def ahead(tip, exclusions, *, local_tip=False, reachability=reachability, checkout=checkout, held=held):
+        def read_objects(shas: tuple[str, ...], *, checkout=checkout, held=held) -> None:
+            held.update(local_objects(checkout, tuple(dict.fromkeys(sha for sha in shas if sha not in held))))
+
+        def ahead(tip, exclusions, *, local_tip=False, reachability=reachability, checkout=checkout,
+                  held=held, read_objects=read_objects):
             # ls-remote can name a head this checkout has not fetched yet (a merge-queue
             # candidate, a push from another clone); rev-list refuses an unknown ^object.
             # A local tip's presence is always established: the caller tells a broken ref by it.
-            inputs = (*exclusions, tip) if local_tip else exclusions
-            held.update(local_objects(checkout, tuple(dict.fromkeys(sha for sha in inputs if sha not in held))))
+            read_objects((*exclusions, tip) if local_tip else exclusions)
             if tip in exclusions:
                 return ""
             key = (tip, exclusions)
@@ -528,22 +533,43 @@ def scan(
                 reachability[key] = commit
             return reachability[key]
 
+        for c in live:
+            branch = stale._normalize_branch(c.record.get("worktree_branch"))
+            tree = c.record.get("worktree_path")
+            if not branch and not tree:
+                continue  # Some live dispatches have no worktree at all.
+            if isinstance(tree, str) and (Path(tree) / ".git").exists():
+                continue
+            live_tips = tuple(sha for sha in (branches.get(branch), remote_heads.get(branch)) if sha) if branch else ()
+            try:
+                read_objects(live_tips)
+            except RuntimeError as exc:
+                errors.append(f"{c.task_id}: {exc}")
+                continue
+            if not any(held[sha] for sha in live_tips):
+                unknown_tasks.add(c.task_id)
+
         for c in terminal:
             branch = stale._normalize_branch(c.record.get("worktree_branch"))
             if not branch or c.record.get("review"):
                 continue
+            status = c.record.get("status")
+            settled = status != "needs_finalize"
+            removed = settled and c.record.get("worktree_disposition") == "removed"
+            tree = c.record.get("worktree_path")
+            worktree = Path(tree) if not removed and isinstance(tree, str) else None
+            if worktree is not None and not (worktree / ".git").exists():
+                worktree = None
             since = finished(c)
             try:
                 unpushed = None
-                if c.record.get("status") in UNPUSHED_STATUSES:
-                    branches = facts.local_branches or {}
-                    tree = c.record.get("worktree_path")
+                if status in UNPUSHED_STATUSES:
                     # Each tip with the refs that named it, so a missing object can be told from a gone ref.
                     tips: dict[str, list[tuple[Path, str]]] = defaultdict(list)
                     if branch in branches:
                         tips[branches[branch]].append((checkout, f"refs/heads/{branch}"))
-                    if isinstance(tree, str) and (Path(tree) / ".git").exists():
-                        tips[git_value(Path(tree), ["rev-parse", "--verify", "HEAD"])].append((Path(tree), "HEAD"))
+                    if worktree is not None:
+                        tips[git_value(worktree, ["rev-parse", "--verify", "HEAD"])].append((worktree, "HEAD"))
                     # A renamed branch can retain the recorded work after its
                     # original checkout and branch name disappear.
                     recorded = set(stale.recorded_work_commits(c.record))
@@ -574,6 +600,11 @@ def scan(
                     main = remote_heads.get("main")
                     if main is None:
                         raise RuntimeError("remote_main_unavailable")
+                    if settled and worktree is None:
+                        # ls-remote can still list a head after the task's local Git evidence is gone.
+                        read_objects((remote,))
+                        if not held[remote]:
+                            continue
                     if ahead(remote, (main,)):
                         pending_prs.append((c, remote, since))
             except RuntimeError as exc:
@@ -648,6 +679,7 @@ def scan(
     return {
         "rows": rows,
         "errors": errors,
+        "unknown_tasks": sorted(unknown_tasks),
         "terminal_records": terminal_count,
         "open_prs": open_count,
         "unbound_terminal_records": dict(sorted(unbound.items())),
@@ -755,7 +787,7 @@ def run(args, *, now: datetime) -> dict[str, Any]:
 
 
 def _empty_journal() -> dict[str, Any]:
-    return {"errors": [], "errors_at": None, "rows": None}
+    return {"errors": [], "errors_at": None, "rows": None, "unknown_tasks": []}
 
 
 def _parse_stamp(value: object) -> datetime | None:
@@ -775,7 +807,7 @@ def _parse_stamp(value: object) -> datetime | None:
 def _journal_from(value: object) -> dict[str, Any]:
     if value is None:
         return _empty_journal()
-    if type(value) is not dict or any(key not in {"errors", "errors_at", "rows"} for key in value):
+    if type(value) is not dict or any(key not in _empty_journal() for key in value):
         raise ValueError("cadence checkpoint malformed")
     errors = value.get("errors", [])
     if type(errors) is not list or any(type(item) is not str for item in errors) or errors != sorted(errors):
@@ -784,7 +816,11 @@ def _journal_from(value: object) -> dict[str, Any]:
     rows = value.get("rows")
     if rows is not None and type(rows) is not str:
         raise ValueError("cadence checkpoint malformed")
-    return {"errors": list(errors), "errors_at": value.get("errors_at"), "rows": rows}
+    unknown_tasks = value.get("unknown_tasks", [])
+    if (type(unknown_tasks) is not list or any(type(task) is not str for task in unknown_tasks)
+            or unknown_tasks != sorted(set(unknown_tasks))):
+        raise ValueError("cadence checkpoint malformed")
+    return {"errors": list(errors), "errors_at": value.get("errors_at"), "rows": rows, "unknown_tasks": unknown_tasks}
 
 
 def _load_checkpoint(path: Path) -> dict[str, Any]:
@@ -835,7 +871,7 @@ def _row_digest(report: Mapping[str, Any]) -> str:
 def journal_lines(
     report: Mapping[str, Any], journal: Mapping[str, Any], now: datetime
 ) -> tuple[list[str], dict[str, Any]]:
-    """Lines for one keeper tick: new or changed errors now, the same errors again after an hour.
+    """Lines for one tick: new errors and unknown tasks, plus an hourly summary of persistent errors.
 
     A cadence skip and an unchanged clean report print nothing. Exit status stays with the report.
     """
@@ -844,6 +880,7 @@ def journal_lines(
         "errors": errors,
         "errors_at": journal.get("errors_at"),
         "rows": journal.get("rows"),
+        "unknown_tasks": journal.get("unknown_tasks", []),
     }
     if report.get("skipped") == "cadence":
         return [], state
@@ -856,8 +893,13 @@ def journal_lines(
         current = ["stalled scan failed (ValueError)"]
     else:
         current = []
+    previous_unknown = set(_json_list(state["unknown_tasks"]))
+    unknown = set(_json_list(report.get("unknown_tasks")))
+    lines = [f"stalled-work: unknown: {_one_line(task)}: git evidence unavailable"
+             for task in sorted(unknown - previous_unknown)]
+    # An incomplete scan cannot establish that a previously unknown task has recovered.
+    state["unknown_tasks"] = sorted(unknown | previous_unknown if current else unknown)
     if current:
-        lines: list[str] = []
         if current != errors:
             previous, seen = Counter(errors), Counter(current)
             for text, count in sorted(seen.items()):
@@ -873,7 +915,7 @@ def journal_lines(
                 lines.append(f"stalled-work: summary: {len(current)} error(s): {'; '.join(current)}")
                 state["errors_at"] = now.isoformat()
         return lines, state
-    lines = [f"stalled-work: cleared: {text}" for text in errors]
+    lines.extend(f"stalled-work: cleared: {text}" for text in errors)
     state["errors"] = []
     state["errors_at"] = None
     digest = _row_digest(report)
@@ -926,11 +968,11 @@ def tick(args, *, now: datetime) -> dict[str, Any]:
 def _stdout_priority(line: str) -> int:
     """sd-daemon priority for one keeper line.
 
-    Cleared errors and row-count notes are info. Error lines, hourly summaries,
+    Cleared errors, unknown tasks, and row-count notes are info. Error lines, hourly summaries,
     and any unrecognised line are errors, so a new message cannot be stored at
     info and disappear from a priority count.
     """
-    if line.startswith(("stalled-work: cleared:", "stalled-work: rows=")):
+    if line.startswith(("stalled-work: cleared:", "stalled-work: rows=", "stalled-work: unknown:")):
         return 6
     return 3
 
@@ -943,10 +985,11 @@ def main(argv: list[str] | None = None) -> int:
   .venv/bin/python -m {_MODULE} stalled
   .venv/bin/python -m {_MODULE} stalled --route
   .venv/bin/python -m {_MODULE} stalled --tick
-Outputs: JSON on stdout. --tick prints nothing on a cadence skip or an unchanged clean report;
-it prints each new or changed error at once, repeats a summary once an hour, and still exits 1.
+Outputs: JSON on stdout. --tick prints each live task with missing Git evidence once per episode.
+It prints each new or changed error at once, repeats a summary once an hour, and still exits 1 on errors.
+It prints nothing on a cadence skip or an unchanged error-free report.
 --tick prefixes each line with its sd-daemon priority: <3> for an error or summary, <6> for a
-cleared line or row count. A continuation line is <7>, so one record is one journal entry.
+cleared line, an unknown task, or a row count. A continuation line is <7>, so one record is one journal entry.
 Git reads remote heads without fetching scan refs or changing task records or dispatch branches.
 Exit codes: 0 complete or cadence skip; 1 incomplete evidence; 2 invalid usage/config.
 Related: #11212; docs/runbooks/stalled-work.md; stale_task_records.py
