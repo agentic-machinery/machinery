@@ -383,15 +383,21 @@ def test_settled_task_ref_naming_a_missing_object_is_a_broken_ref(host):
     """Defect class: a corrupt ref that still names a missing object silenced as a deleted branch.
 
     Every source of a local tip (the task branch, a renamed branch holding recorded work, and a
-    surviving worktree's HEAD) is reported as broken, and an unreadable ref is an error.
+    surviving worktree's HEAD) is reported as broken, also when the missing object is a published
+    remote head and no earlier task in the scan read it; an unreadable ref is an error.
     """
     host.record(status="failed")
     host.unfetched.add(LOCAL)
     tree = host.tmp_path / "tree"
-    for source in ("branch", "renamed", "worktree"):
+    for source in ("branch", "published", "renamed", "worktree"):
         host.facts.local_branches.clear()
+        host.facts.remote_heads.pop("codex/fix", None)
         host.live_refs.clear()
-        if source == "worktree":
+        if source == "published":
+            host.facts.remote_heads["codex/fix"] = LOCAL
+            host.facts.local_branches["codex/fix"] = LOCAL
+            host.live_refs["refs/heads/codex/fix"] = LOCAL
+        elif source == "worktree":
             tree.mkdir()
             (tree / ".git").write_text("fixture")
             host.record(status="failed", worktree_path=str(tree))

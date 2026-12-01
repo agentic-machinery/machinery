@@ -505,14 +505,15 @@ def scan(
         held: dict[str, bool] = {}
 
         def ahead(tip, exclusions, *, local_tip=False, reachability=reachability, checkout=checkout, held=held):
+            # ls-remote can name a head this checkout has not fetched yet (a merge-queue
+            # candidate, a push from another clone); rev-list refuses an unknown ^object.
+            # A local tip's presence is always established: the caller tells a broken ref by it.
+            inputs = (*exclusions, tip) if local_tip else exclusions
+            held.update(local_objects(checkout, tuple(dict.fromkeys(sha for sha in inputs if sha not in held))))
             if tip in exclusions:
                 return ""
             key = (tip, exclusions)
             if key not in reachability:
-                # ls-remote can name a head this checkout has not fetched yet (a merge-queue
-                # candidate, a push from another clone); rev-list refuses an unknown ^object.
-                inputs = (*exclusions, tip) if local_tip else exclusions
-                held.update(local_objects(checkout, tuple(sha for sha in inputs if sha not in held)))
                 # A local ref snapshot can outlive a settled task's deleted branch or pruned tip.
                 if local_tip and not held[tip]:
                     return ""
