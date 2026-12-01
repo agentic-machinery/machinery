@@ -146,10 +146,13 @@ def evaluate(mode, *, sweep, thresholds=None, disk_guard=True, meter=None, budge
 
 
 def allows(decision, force_reason):
-    """Force may override host checks, except the disk, subscription meter, and fleet orchestrator cap."""
+    """Force may override host checks, except the disk, subscription meter, fleet orchestrator cap, and release pause."""
     return decision.exempt or decision.admitted or (
         force_reason is not None and not (
-            decision.disk_refused or decision.meter_refused or decision.orchestrator_cap_refused
+            decision.disk_refused
+            or decision.meter_refused
+            or decision.orchestrator_cap_refused
+            or decision.release_pause_refused
         )
     )
 
