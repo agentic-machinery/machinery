@@ -458,7 +458,13 @@ def test_read_only_mode_denies_edits_on_every_provider(sandbox, tmp_path, monkey
         with pytest.raises(ValueError, match="read_only_unenforceable: agy cannot run --mode read-only: bubblewrap"):
             providers.load(agent).build(spec, {})
         monkeypatch.setattr("lu_machinery.dispatcher.agy_sandbox.unavailable", lambda: None)
-    invocation = providers.load(agent).build(spec, {})
+    env = {}
+    if agent == "cursor":  # a stand-in reporting the legacy build: a Cursor launch identifies its build first
+        (tmp_path / "bin").mkdir()
+        (tmp_path / "bin/cursor-agent").write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 2026.12.01-2cce722\n")
+        (tmp_path / "bin/cursor-agent").chmod(0o755)
+        env = {"PATH": str(tmp_path / "bin")}
+    invocation = providers.load(agent).build(spec, env)
     argv = invocation.argv
     if agent == "agy":
         split = argv.index("--")

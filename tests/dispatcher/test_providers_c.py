@@ -787,6 +787,20 @@ def _layout(tmp_path, kind):
     if kind == "plain":  # a cursor-agent file of its own, as an older install or a stand-in has it
         _cursor_cli(bin_dir)
         return bin_dir, bin_dir / "cursor-agent", LEGACY_BANNER
+    if kind == "fifo":  # never opened blocking, never run
+        os.mkfifo(tmp_path / "pipe")
+        (bin_dir / "cursor-agent").symlink_to(tmp_path / "pipe")
+        return bin_dir, tmp_path / "pipe", ""
+    if kind == "repointed-while-read":  # an update moves the alias while --version runs
+        other = _cursor_cli(home / "other", UNIFIED_BANNER, "agent-host") / "agent-host"
+        directory = home / ".local/share/cursor-agent/versions" / LEGACY_BANNER
+        directory.mkdir(parents=True)
+        (directory / "cursor-agent").write_text(
+            f"#!/bin/sh\nln -sfn {shlex.quote(str(other))} {shlex.quote(str(bin_dir / 'cursor-agent'))}\n"
+            f"echo {LEGACY_BANNER}\n")
+        (directory / "cursor-agent").chmod(0o755)
+        (bin_dir / "cursor-agent").symlink_to(directory / "cursor-agent")
+        return bin_dir, directory / "cursor-agent", LEGACY_BANNER
     target = {
         "legacy": (home / ".local/share/cursor-agent/versions" / LEGACY_BANNER, "cursor-agent", LEGACY_BANNER),
         "unified": (home / ".grok/bin", "agent-host", UNIFIED_BANNER),
@@ -824,6 +838,8 @@ def _layout(tmp_path, kind):
     ("unified-unmarked", "cursor_cli_build_unknown"),
     ("two-lines", "cursor_cli_build_unknown"),
     ("empty", "cursor_cli_build_unknown"),
+    ("fifo", "cursor_cli_build_unknown"),
+    ("repointed-while-read", "cursor_cli_build_ambiguous"),
 ])
 def test_cursor_cli_build_tells_the_legacy_and_unified_builds_apart(tmp_path, kind, expected):
     """Defect class (#1777): a unified Grok Build 2.x binary behind the cursor-agent alias is treated as the legacy
@@ -831,7 +847,7 @@ def test_cursor_cli_build_tells_the_legacy_and_unified_builds_apart(tmp_path, ki
     import hashlib
 
     bin_dir, entry, banner = _layout(tmp_path, kind)
-    env = {"PATH": str(bin_dir), "HOME": str(tmp_path / "home")}
+    env = {"PATH": os.pathsep.join((str(bin_dir), "/usr/bin", "/bin")), "HOME": str(tmp_path / "home")}
     if isinstance(expected, str):
         with pytest.raises(cursor.CliBuildError, match=f"^{expected}: ") as refused:
             cursor.cli_build(str(bin_dir / "cursor-agent"), env)
@@ -855,6 +871,7 @@ def test_cursor_cli_build_refuses_a_version_command_that_fails(tmp_path):
     ("read-only", {"branch": "claude/x"}, True),
     ("read-only", {"pr": "12"}, True),
     ("read-only", {"branch": "claude/x", "pr": "12"}, True),
+    ("read-only", {"review_attempt": "/manifest.json", "review_id": "r1", "attempt_id": "a1"}, True),
     # A contract canary (a pinned head, no branch, no PR) and a write task may run and record the build.
     ("read-only", {"pinned_head": "a" * 40, "require_review_verdict": "True"}, False),
     ("workspace-write", {"branch": "claude/x"}, False),

@@ -400,6 +400,10 @@ def test_review_route_effort_reaches_provider_argv(tmp_path, monkeypatch):
 
     brief = tmp_path / "review.md"
     brief.write_text("Review this change.", encoding="utf-8")
+    # A cursor-agent stand-in reporting the legacy build: a Cursor launch identifies its build first (#1777).
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/cursor-agent").write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 2026.12.01-2cce722\n")
+    (tmp_path / "bin/cursor-agent").chmod(0o755)
     catalog = load_model_catalog()
     for seat_name, seat in catalog["seats"].items():
         for route_name, route in seat["routes"].items():
@@ -413,7 +417,7 @@ def test_review_route_effort_reaches_provider_argv(tmp_path, monkeypatch):
             model = dispatch[dispatch.index("--model") + 1]
             argv = providers.load(agent).build(
                 TaskSpec("review-effort", agent, model, effort, "read-only", tmp_path, brief, tmp_path / "reply"),
-                {},
+                {"PATH": str(tmp_path / "bin")} if agent == "cursor" else {},
             ).argv
             declared = route["effort"]
             if agent == "cursor":

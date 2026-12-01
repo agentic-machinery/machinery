@@ -53,19 +53,18 @@ def _version_banner(executable: str, env: Mapping[str, str]) -> str:
     child_env = {name: env[name] for name in ("PATH", "HOME") if env.get(name)}
     child_env.update(LANG="C.UTF-8", NO_COLOR="1")
     # A fixed argv (the resolved executable and --version), no shell.
-    process = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+    with subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
         [executable, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        env=child_env, start_new_session=True)
-    try:
-        stdout, _ = process.communicate(timeout=_VERSION_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        stdout = None
-    finally:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
-    if stdout is None:
-        raise CliBuildError("cursor_cli_build_unknown", "--version did not finish")
+        env=child_env, start_new_session=True,
+    ) as process:
+        try:
+            stdout, _ = process.communicate(timeout=_VERSION_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            # Unreaped, the leader still names its group: no other process can hold that group id.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            raise CliBuildError("cursor_cli_build_unknown", "--version did not finish") from None
     if process.returncode != 0:
         raise CliBuildError("cursor_cli_build_unknown", f"--version exited with status {process.returncode}")
     lines = stdout[:_MAX_BANNER + 1].decode("utf-8", errors="replace").strip().splitlines()
@@ -75,15 +74,20 @@ def _version_banner(executable: str, env: Mapping[str, str]) -> str:
 
 
 def entry_point_digest(executable: str) -> tuple[str, str]:
-    """The entry point ``executable`` resolves to and that file's SHA-256."""
+    """The entry point ``executable`` resolves to and that regular file's SHA-256."""
     entry = os.path.realpath(executable)
     try:
-        with open(entry, "rb") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                raise CliBuildError("cursor_cli_build_unknown", "the entry point is not a regular file")
-            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        # Non-blocking, so a FIFO or device there cannot hang the open; only a regular file is read.
+        fd = os.open(entry, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError as exc:
         raise CliBuildError("cursor_cli_build_unknown", f"the entry point is unreadable ({type(exc).__name__})") from None
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise CliBuildError("cursor_cli_build_unknown", "the entry point is not a regular file")
+        try:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        except OSError as exc:
+            raise CliBuildError("cursor_cli_build_unknown", f"the entry point is unreadable ({type(exc).__name__})") from None
     return entry, digest
 
 
@@ -96,6 +100,8 @@ def cli_build(executable: str, env: Mapping[str, str]) -> dict[str, str]:
     """
     entry, digest = entry_point_digest(executable)
     banner = _version_banner(executable, env)
+    if entry_point_digest(executable) != (entry, digest):
+        raise CliBuildError("cursor_cli_build_ambiguous", "the entry point changed while its version was read")
     path = Path(entry)
     unified = _UNIFIED_BANNER.fullmatch(banner)
     if _LEGACY_VERSION.fullmatch(banner):
@@ -115,12 +121,17 @@ def cli_build(executable: str, env: Mapping[str, str]) -> dict[str, str]:
     return {"channel": channel, "version": version, "banner": banner, "entry_point": entry, "sha256": digest}
 
 
-def formal_review(spec: TaskSpec) -> bool:
-    """Whether a run can become a review of record: a read-only run pinned to a review branch or a PR.
+# The dispatch options that make a read-only run a review the verdict recorder can publish: a review branch or PR,
+# or a bound review attempt (``store.review_binding``).
+_REVIEW_IDENTITY_OPTIONS = ("branch", "pr", "review_attempt", "review_id", "attempt_id")
 
-    A contract canary is pinned to a head with neither, so it may run on any recognised build and record it.
+
+def formal_review(spec: TaskSpec) -> bool:
+    """Whether a run can become a review of record: a read-only run pinned to a review branch, a PR or a bound
+    review attempt. A contract canary is pinned to a head with none of them, so it may run on any recognised build
+    and record it.
     """
-    return spec.mode == "read-only" and bool(spec.options.get("branch") or spec.options.get("pr"))
+    return spec.mode == "read-only" and any(spec.options.get(name) for name in _REVIEW_IDENTITY_OPTIONS)
 
 
 def admit_build(build: Mapping[str, str], *, formal: bool) -> None:

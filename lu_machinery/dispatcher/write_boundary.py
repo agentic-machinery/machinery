@@ -2161,11 +2161,12 @@ class _Boundary:
         from lu_machinery.dispatcher.providers.cursor import CliBuildError, entry_point_digest
 
         build = self.receipt["cli_build"]
+        current: tuple[str, str] | None
         try:
-            entry, digest = entry_point_digest(executable)
+            current = entry_point_digest(executable)
         except CliBuildError:
-            entry = digest = None
-        build["stable"] = (entry, digest) == (build["entry_point"], build["sha256"])
+            current = None
+        build["stable"] = current == (build["entry_point"], build["sha256"])
 
     def _cursor_permissions(self) -> bytes | None:
         """A read-only Cursor run's permission profile, else None.
