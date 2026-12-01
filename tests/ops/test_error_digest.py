@@ -187,11 +187,12 @@ from pathlib import Path
 args = sys.argv[1:]
 if args[:2] == ["journal", "add"]:
     assert args[2:6] == ["--project", "fleet", "--type", "note"]
-    assert args[6] == "--headline" and args[8] == "--body" and args[10] == "--source-key"
-    assert len(args) == 12 and len(args[9]) <= 2000
+    assert args[6] == "--headline" and args[8].startswith("--body=") and args[9] == "--source-key"
+    assert len(args) == 11 and len(args[8].removeprefix("--body=")) <= 2000
     assert os.environ["LU_INBOX_WORKER"] == "devops"
-    target, key, body = "journal", args[11], args[7] + "\\n" + args[9]
-    if os.environ.get("DIGEST_FAKE_JOURNAL_FAIL") in ("1", key):
+    target, key, body = "journal", args[10], args[7] + "\\n" + args[8].removeprefix("--body=")
+    fail = os.environ.get("DIGEST_FAKE_JOURNAL_FAIL")
+    if fail and (fail == "1" or key.endswith(fail)):
         sys.exit(1)
 else:
     assert args == [
@@ -247,10 +248,15 @@ def _proposal_days(proposals: dict[str, str]) -> list[str]:
     return days
 
 
-def _journal_body(notes, day):
-    parts = {int(key.rsplit(":", 1)[1]): note.split("\n", 1)[1]
-             for key, note in notes.items() if key.startswith(f"error-digest:{day}:part:")}
-    return parts[1] + "\n" + "".join(parts[index] for index in range(2, len(parts) + 1))
+def _journal_parts(notes, day):
+    return {int(key.rsplit(":", 1)[1]): note for key, note in notes.items()
+            if key.startswith(f"error-digest:{day}:") and ":part:" in key}
+
+
+def _journal_body(parts):
+    summary = parts[1].split("\n", 1)[1]
+    details = (parts[index].split("\n", 1)[1] for index in range(2, len(parts) + 1))
+    return summary + "\n" + "".join(details)
 
 
 def test_second_run_same_day_adds_no_entry_or_message(journal, destinations, monkeypatch):
@@ -265,13 +271,13 @@ def test_second_run_same_day_adds_no_entry_or_message(journal, destinations, mon
     first = _publish(directory)
     assert first.returncode == 0, first.stderr
     notes, proposals = destinations("journal"), destinations("fleet")
-    key = f"error-digest:{_DAY}:part:1"
-    assert list(notes) == [f"error-digest:{_DAY}:part:2", key] and _proposal_days(proposals) == [_DAY]
+    parts = _journal_parts(notes, _DAY)
+    assert list(parts) == [2, 1] and _proposal_days(proposals) == [_DAY]
     (fleet_key,) = proposals
-    assert notes[key].startswith(f"Error digest {_DAY}: 2 errors, 0 warnings, 1 kinds (1 new); 0 units unproven")
-    assert "UTC window: 2025-02-01T00:00:00+00:00 through 2025-02-02T00:00:00+00:00 (end exclusive)." in notes[key]
-    assert "worker failed" in _journal_body(notes, _DAY)
-    assert "| writer.service | 2 | 0 | 0 | tagged |" in _journal_body(notes, _DAY)
+    assert parts[1].startswith(f"Error digest {_DAY}: 2 errors, 0 warnings, 1 kinds (1 new); 0 units unproven")
+    assert "UTC window: 2025-02-01T00:00:00+00:00 through 2025-02-02T00:00:00+00:00 (end exclusive)." in parts[1]
+    assert "worker failed" in _journal_body(parts)
+    assert "| writer.service | 2 | 0 | 0 | tagged |" in _journal_body(parts)
     kind = digest.signature("journal", "writer.service", "error", "worker failed")
     assert f"{kind} (2): writer.service error - worker failed" in proposals[fleet_key]
     ledger = directory / "error-digest-kinds.v1.json"
@@ -293,14 +299,13 @@ def test_second_run_same_day_adds_no_entry_or_message(journal, destinations, mon
     assert failed.returncode == 1
     assert "journal write: unavailable (write_refused)" in failed.stderr
     assert destinations("journal") == notes
-    next_key = f"error-digest:{next_day}:part:1"
     proposals = destinations("fleet")
     assert _proposal_days(proposals) == [_DAY, next_day] and next(iter(proposals)) == fleet_key
 
     monkeypatch.delenv("DIGEST_FAKE_JOURNAL_FAIL")
     recovered = _publish(directory, next_day)
     assert recovered.returncode == 0, recovered.stderr
-    assert "1 warnings, 1 kinds (1 new)" in destinations("journal")[next_key]
+    assert "1 warnings, 1 kinds (1 new)" in _journal_parts(destinations("journal"), next_day)[1]
     assert destinations("fleet") == proposals
 
 
@@ -317,11 +322,10 @@ def test_failed_publish_leaves_ledger_unchanged(journal, destinations, monkeypat
     assert "Fleet publish: unavailable (write_refused)" in failed.stderr
     assert ledger.read_bytes() == previous
     assert destinations("fleet") == {}
-    key = f"error-digest:{_DAY}:part:1"
     state = directory / ".error-digest-publish.v2.json"
     attempt = json.loads(state.read_bytes())["attempt"]
     assert (attempt["day"], attempt["sender"]) == (_DAY, "devops")
-    assert f"Fleet proposal for {_DAY} (1 kinds) not confirmed" in destinations("journal")[key]
+    assert f"Fleet proposal for {_DAY} (1 kinds) not confirmed" in _journal_parts(destinations("journal"), _DAY)[1]
 
     # An ambiguous completion on a later run must still leave the kind ledger
     # unchanged. The pending proposal is resent under its own key, never a fresh one.
@@ -339,7 +343,6 @@ def test_failed_publish_leaves_ledger_unchanged(journal, destinations, monkeypat
     monkeypatch.delenv("DIGEST_FAKE_FLEET_FAIL")
     next_run = _publish(directory, next_day)
     assert next_run.returncode == 0, next_run.stderr
-    next_key = f"error-digest:{next_day}:part:1"
     proposals = destinations("fleet")
     assert _proposal_days(proposals) == [_DAY, next_day]
     assert proposals[fleet_key] == fleet[fleet_key]
@@ -350,9 +353,8 @@ def test_failed_publish_leaves_ledger_unchanged(journal, destinations, monkeypat
     rows = json.loads(ledger.read_bytes())
     assert {sig: row["proposal_day"] for sig, row in rows.items()} == {kind: _DAY, new_kind: next_day}
     assert json.loads(state.read_bytes()) == {"attempt": None}
-    assert sorted(destinations("journal")) == [
-        key, f"error-digest:{_DAY}:part:2", next_key, f"error-digest:{next_day}:part:2",
-    ]
+    notes = destinations("journal")
+    assert len(notes) == 4 and list(_journal_parts(notes, _DAY)) == list(_journal_parts(notes, next_day)) == [2, 1]
 
 
 def test_kinds_above_the_proposal_cap_are_never_dropped_or_reproposed(journal, destinations, monkeypatch):
@@ -407,28 +409,31 @@ def test_full_journal_table_survives_write_interruption(journal, destinations, m
     """A 2,000-character journal body can drop kinds or conceal missing continuations."""
     messages = [f"{letter} repeated failure " * 8 for letter in "abcdefghijklmnopqrstuvwxyz"]
     directory = journal([_entry(PRIORITY="3", MESSAGE=message) for message in messages])
-    first_key = f"error-digest:{_DAY}:part:1"
-    monkeypatch.setenv("DIGEST_FAKE_JOURNAL_FAIL", first_key)
+    monkeypatch.setenv("DIGEST_FAKE_JOURNAL_FAIL", ":part:1")
     monkeypatch.setenv("DIGEST_FAKE_FLEET_FAIL", "after_write")
     assert _publish(directory).returncode == 1
-    interruptions = destinations("journal")
-    assert interruptions and first_key not in interruptions
+    interruptions = _journal_parts(destinations("journal"), _DAY)
+    assert interruptions and 1 not in interruptions
     monkeypatch.delenv("DIGEST_FAKE_JOURNAL_FAIL")
     monkeypatch.delenv("DIGEST_FAKE_FLEET_FAIL")
 
     completed = _publish(directory)
     assert completed.returncode == 0, completed.stderr
-    notes = destinations("journal")
-    assert len(notes) > 1 and list(notes) == [
-        f"error-digest:{_DAY}:part:{part}" for part in range(len(notes), 0, -1)
-    ]
-    headline, summary = notes[first_key].split("\n", 1)
-    assert headline.endswith(f"[1/{len(notes)}]")
+    parts = _journal_parts(destinations("journal"), _DAY)
+    assert len(parts) > 2 and list(parts) == list(range(len(parts), 0, -1))
+    headline, summary = parts[1].split("\n", 1)
+    assert headline.endswith(f"[1/{len(parts)}]")
     assert "not confirmed" not in summary
-    body = _journal_body(notes, _DAY)
+    body = _journal_body(parts)
     assert sorted(line.rsplit(" - ", 1)[1] for line in body.splitlines() if line.startswith("- ")) == sorted(
         message.strip() for message in messages
     )
+    first_notes = destinations("journal")
+    journal([_entry(PRIORITY="3", MESSAGE="different report")])
+    assert _publish(directory.with_name("other-reports")).returncode == 0
+    second_notes = destinations("journal")
+    assert first_notes.items() <= second_notes.items()
+    assert len(second_notes.keys() - first_notes.keys()) == 2
 
 
 def test_host_notices_are_separate_from_application_errors(journal, destinations):
@@ -442,9 +447,9 @@ def test_host_notices_are_separate_from_application_errors(journal, destinations
     ], tail=_END)
     result = _publish(directory)
     assert result.returncode == 0, result.stderr
-    notes = destinations("journal")
-    assert notes[f"error-digest:{_DAY}:part:1"].startswith(f"Error digest {_DAY}: 1 errors, 0 warnings, 4 kinds")
-    application, host = _journal_body(notes, _DAY).split("Host notices (3 occurrences)")
+    parts = _journal_parts(destinations("journal"), _DAY)
+    assert parts[1].startswith(f"Error digest {_DAY}: 1 errors, 0 warnings, 4 kinds")
+    application, host = _journal_body(parts).split("Host notices (3 occurrences)")
     assert "worker failed" in application and "worker failed" not in host
     for message in ("kernel notice", "system warning", "daemon warning"):
         assert message in host and message not in application

@@ -681,6 +681,9 @@ def _post_journal(
     # Fleet status can change on retry. Only the immutable report determines
     # the boundaries and source keys of the detail entries.
     headline, summary, details = map(_safe_output, (headline, summary, details))
+    source_key = f"error-digest:{day}"
+    if details:
+        source_key += f":{hashlib.sha256(details.encode()).hexdigest()}"
     parts = [summary]
     offset = 0
     while offset < len(details):
@@ -698,7 +701,7 @@ def _post_journal(
         _send(
             [cli, "journal", "add", "--project", "fleet", "--type", "note",
              "--headline", headline[:_JOURNAL_HEADLINE_LIMIT - len(label)] + label,
-             "--body", parts[index - 1], "--source-key", f"error-digest:{day}:{suffix}"],
+             f"--body={parts[index - 1]}", "--source-key", f"{source_key}:{suffix}"],
             "journal write", deadline, env=dict(os.environ, LU_INBOX_WORKER=sender), stdin=subprocess.DEVNULL,
         )
 
