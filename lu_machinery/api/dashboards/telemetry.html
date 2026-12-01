@@ -252,6 +252,7 @@ const API_DEPLOY_CHECK = "/api/telemetry/v1/deploy-check";
 const API_CAPACITY = "/api/telemetry/v1/capacity";
 const API_PROCESS_REPORT = "/api/telemetry/v1/process-report";
 const PROCESS_TIMEOUT_MS = 60000;
+const PROCESS_SERIES_MS = 90 * 24 * 3600 * 1000;
 
 const VALID_HOURS = new Set([6, 24, 168, 336]);
 const DEFAULT_HOURS = 24;
@@ -974,7 +975,11 @@ function formatProcessValue(value, unit) {
 }
 
 function formatProcessCounts(block) {
-  if (!block || block.denominator === null || block.denominator === undefined) return block?.reason || "unknown";
+  if (!block || block.denominator === null || block.denominator === undefined) {
+    const unclassified = block?.detail?.legacy_unclassified_runs;
+    const reason = block?.reason || "unknown";
+    return Number.isFinite(unclassified) ? `${reason} · ${unclassified} unclassified runs` : reason;
+  }
   const share = block.unknown_share === null || block.unknown_share === undefined
     ? "n/a" : `${(block.unknown_share * 100).toFixed(0)}%`;
   const held = block.retained_share === undefined || block.retained_share === null || block.retained_share === 1
@@ -982,7 +987,7 @@ function formatProcessCounts(block) {
   return `n=${block.denominator} · known ${block.known} · unknown ${share}${held}`;
 }
 
-function renderProcessReport(doc, err) {
+function renderProcessReport(doc, err, observability = null) {
   if (err) {
     return `<div class="callout bad">${escapeHtml(describeApiError(err, "Process report"))}</div>`;
   }
@@ -994,29 +999,40 @@ function renderProcessReport(doc, err) {
   const units = Object.fromEntries(metrics.map(metric => [metric.id, metric.unit]));
   const b = r.bottleneck || {};
   const bottleneck = b.metric
-    ? `<div class="callout warn">Top bottleneck: <b>${escapeHtml(b.title)}</b> ${escapeHtml(formatProcessValue(b.last_week, units[b.metric]))} → ${escapeHtml(formatProcessValue(b.this_week, units[b.metric]))} (adverse change ${escapeHtml(Number(b.adverse_score).toFixed(2))}${b.partial ? ", partial week" : ""})</div>`
+    ? `<div class="callout warn">Top bottleneck: <b>${escapeHtml(b.title)}</b> ${escapeHtml(formatProcessValue(b.last_week, units[b.metric]))} → ${escapeHtml(formatProcessValue(b.this_week, units[b.metric]))} (adverse change ${escapeHtml(Number(b.adverse_score).toFixed(2))}${b.basis === "matched_retained_window" ? ", on matched retained windows" : ""})</div>`
     : `<div class="callout">Top bottleneck: none (${escapeHtml(b.reason || "unknown")})</div>`;
   const tone = {worse: "bad", better: "ok", same: "info", unknown: "warn"};
   const rows = metrics.map(metric => {
     const change = metric.change || {};
-    const moved = change.adverse_score === null || change.adverse_score === undefined
+    let moved = change.adverse_score === null || change.adverse_score === undefined
       ? change.state : `${change.state} (${Number(change.adverse_score).toFixed(2)})`;
+    if (change.basis === "matched_retained_window" && change.values) {
+      moved += ` · matched windows ${formatProcessValue(change.values.last_week, metric.unit)} → ${formatProcessValue(change.values.this_week, metric.unit)}`;
+    }
     return [
       `<td title="${escapeHtml(metric.definition)}">${escapeHtml(metric.title)}</td>`,
       text(formatProcessValue(metric.this_week?.value, metric.unit), "num"),
       text(formatProcessValue(metric.last_week?.value, metric.unit), "num"),
-      `<td><span class="badge ${tone[change.state] || "warn"}">${escapeHtml(moved || "unknown")}${change.partial ? " · partial" : ""}</span></td>`,
+      `<td><span class="badge ${tone[change.state] || "warn"}">${escapeHtml(moved || "unknown")}</span></td>`,
       text(formatProcessCounts(metric.this_week)),
       text(formatProcessCounts(metric.last_week)),
     ];
   });
+  const built = buildGrafanaLinks(observability);
+  const seriesUrl = built.baseUrl
+    ? buildGrafanaDashboardUrl(built.baseUrl, observability?.dashboards?.process, Date.now() - PROCESS_SERIES_MS, Date.now())
+    : null;
+  const series = seriesUrl
+    ? `<div class="links-row"><a href="${escapeHtml(seriesUrl)}" target="_blank" rel="noopener noreferrer">Grafana: Process metrics over time ↗</a></div>`
+    : '<p class="muted">Weekly series of these metrics (the <code>lu_process_*</code> gauges) open in Grafana for trusted local callers when <code>LU_GRAFANA_URL</code> is configured.</p>';
   return renderLogCompletenessNote(doc)
     + bottleneck
+    + series
     + `<div class="meta-strip"><span>This week ${escapeHtml(utc(r.weeks?.this_week?.since))} → ${escapeHtml(utc(r.weeks?.this_week?.until))}</span>`
     + `<span>Event log holds data from ${escapeHtml(utc(r.event_log_retained_since))}</span>`
     + `<span>Scope: ${escapeHtml(doc.caller_scope)}</span></div>`
     + table(["Metric", "This week", "Last week", "Change", "This week items", "Last week items"], rows, true)
-    + `<p class="muted">Unknown is never zero or success. Gaps (no recorded source): ${escapeHtml(Object.keys(r.gaps || {}).join(", ") || "none")}. Hover a metric for its definition.</p>`;
+    + `<p class="muted">Unknown is never zero or success. Gaps (no denominator or no recorded source): ${escapeHtml(Object.keys(r.gaps || {}).join(", ") || "none")}. Hover a metric for its definition.</p>`;
 }
 
 function renderChips() {
@@ -1169,7 +1185,9 @@ function paintAll() {
   if (deployEl) deployEl.innerHTML = renderDeployCheck(state.deployDoc, state.deployError);
 
   const processEl = document.getElementById("process-content");
-  if (processEl) processEl.innerHTML = renderProcessReport(state.processDoc, state.processError);
+  if (processEl) {
+    processEl.innerHTML = renderProcessReport(state.processDoc, state.processError, state.tasksDoc?.result?.observability ?? null);
+  }
 
   const chipsEl = document.getElementById("chips");
   if (chipsEl) chipsEl.innerHTML = renderChips();

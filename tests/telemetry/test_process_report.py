@@ -21,6 +21,7 @@ from tests.telemetry import heldout_fixtures as fixtures
 NOW = datetime(2026, 11, 29, 6, 0, 0, tzinfo=UTC)  # a Sunday morning, before the retro
 THIS_WEEK = NOW - timedelta(days=3)
 LAST_WEEK = NOW - timedelta(days=10)
+WEEK_AGO = timedelta(days=7)
 REPOS = fixtures.REPOS
 
 
@@ -29,7 +30,7 @@ def _gh(moment: datetime) -> str:
 
 
 def _delivered(events: list[tuple[datetime, dict[str, Any]]], pr: int, dispatched: datetime, merged: datetime, *,
-               stays: int = 1, timeline: bool = True, settled: bool = True) -> None:
+               stays: int = 1, timeline: bool = True, settled: bool = True, review_round: int = 1) -> None:
     """One merged PR of the public repository: its author's settlement (dispatched at ``dispatched``), one review
     round, and its landing with ``stays`` merge-queue stays."""
     head = f"{pr:040x}"
@@ -41,8 +42,8 @@ def _delivered(events: list[tuple[datetime, dict[str, Any]]], pr: int, dispatche
         events.append((settle_at, emit_mod.settlement_event(record, now=settle_at, repos=REPOS)))
     review_at = merged - timedelta(minutes=30)
     events.append((review_at, emit_mod.review_round_event(
-        {"task_id": f"review-{pr}", "run_nonce": "r1", "repo": "pub"}, pr=pr, reviewed_sha=head, review_round=1,
-        verdict="APPROVED", now=review_at, repos=REPOS)))
+        {"task_id": f"review-{pr}", "run_nonce": "r1", "repo": "pub"}, pr=pr, reviewed_sha=head,
+        review_round=review_round, verdict="APPROVED", now=review_at, repos=REPOS)))
     edges: list[dict[str, Any]] | None = None
     if timeline:
         edges = []
@@ -89,12 +90,19 @@ def batch_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         merged = LAST_WEEK + timedelta(hours=index)
         _delivered(events, 200 + index, merged - timedelta(hours=1), merged)
         merged = THIS_WEEK + timedelta(hours=index)
-        _delivered(events, 300 + index, merged - timedelta(hours=5), merged, stays=2 if index == 0 else 1)
+        # PR 305's earlier review rounds aged out of the log: only its round-3 event remains.
+        _delivered(events, 300 + index, merged - timedelta(hours=5), merged, stays=2 if index == 0 else 1,
+                   review_round=3 if index == 5 else 1)
     _delivered(events, 310, THIS_WEEK, THIS_WEEK + timedelta(hours=8), settled=False)
     _delivered(events, 311, THIS_WEEK, THIS_WEEK + timedelta(hours=9), settled=False, timeline=False)
     _ci(events, THIS_WEEK + timedelta(hours=10), 300, 9300, "failure")
     _ci(events, THIS_WEEK + timedelta(hours=11), 301, None, "success")
     _write(root, events)
+    # A settlement written before delivery was recorded (no delivery_prs member): the stage cohort is incomplete.
+    legacy = emit_mod.settlement_event({"task_id": "legacy-1", "run_nonce": "l1", "status": "done", "repo": "pub"},
+                                       now=THIS_WEEK, repos=REPOS)
+    legacy.pop("delivery_prs")
+    fixtures._append(root, legacy, THIS_WEEK + timedelta(hours=12))
     return root
 
 
@@ -138,7 +146,8 @@ def test_fixture_week_regression_is_the_top_bottleneck_with_every_denominator(ba
     assert _metric(document, "worker_done_rate")["change"]["state"] == "same"
     # Last week starts before the oldest retained day: its share is stated, and the change says it is partial.
     assert result["weeks"]["last_week"]["retained_share"] < 1 == result["weeks"]["this_week"]["retained_share"]
-    assert _metric(document, "lead_time_p50_s")["change"]["partial"] is True
+    assert _metric(document, "lead_time_p50_s")["change"]["basis"] == "matched_retained_window"
+    assert _metric(document, "merge_queue_ejections")["this_week"]["reason"] == "no_recorded_denominator"
     text = process_report.render_text(document)
     assert "Top bottleneck: Lead time, dispatch to merge (p50): 1.00 h -> 5.00 h" in text
 
@@ -151,16 +160,36 @@ def test_unknown_items_are_counted_as_unknown_never_as_success(batch_state: Path
     ci = _metric(document, "ci_failure_rate")["this_week"]
     assert (ci["denominator"], ci["known"], ci["value"]) == (2, 1, 1.0)  # the unbound attempt is no pass
     assert ci["detail"]["failed_by_kind"] == {"test_node": 0, "infrastructure": 0, "unknown": 1}  # no JUnit staged
-    ejections = _metric(document, "merge_queue_ejection_rate")["this_week"]
-    assert (ejections["denominator"], ejections["known"], ejections["detail"]["ejected"]) == (8, 7, 1)
-    assert ejections["value"] == round(1 / 7, 4)
+    reentry = _metric(document, "merge_queue_reentry_rate")["this_week"]
+    assert (reentry["denominator"], reentry["known"], reentry["detail"]["reentered"]) == (8, 7, 1)
+    assert reentry["value"] == round(1 / 7, 4)
+    rounds = _metric(document, "review_rounds_per_merged_pr")["this_week"]
+    assert rounds["value"] == 1.25 and rounds["detail"]["distribution"] == {"1": 7, "3": 1}  # round 3 counts 3
+    stage = _metric(document, "stage_data_complete_share")["this_week"]
+    assert (stage["value"], stage["denominator"], stage["reason"]) == (None, None, "denominator_incomplete")
+    assert stage["detail"]["legacy_unclassified_runs"] == 1
 
 
-def test_missing_sources_are_unknown_and_public_callers_never_read_the_ledgers(batch_state: Path) -> None:
-    """Defect class: a missing ledger reads as a week without tasks, or a public answer reads private ledgers."""
+def test_missing_sources_are_unknown_and_public_callers_never_read_the_ledgers(
+        batch_state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a missing ledger or event log reads as a week without tasks, or a public answer reads private
+    ledgers."""
+    from lu_machinery.review import first_pass_report
+
     missing = _report(batch_state, rows=lambda: ([], {"missing": 1}))
     worker = _metric(missing, "worker_done_rate")
     assert worker["this_week"]["reason"] == "model_stats_rows_missing" and worker["change"]["state"] == "unknown"
+    monkeypatch.setattr(first_pass_report, "build_first_pass_report", lambda *_a, **_kw: {
+        "overall": {"approved": 0, "prs": 0, "rate": None, "ci_95": None}, "by_task_family_and_risk": [],
+        "coverage": {"publications": {"missing": 1}, "unjoined_publications_in_window": 0}})
+    first = _metric(_report(batch_state, first_pass=None), "first_pass_approval_rate")["this_week"]
+    assert (first["denominator"], first["reason"]) == (None, "model_stats_publications_missing")
+    empty = tmp_path / "empty_state"
+    empty.mkdir()
+    no_log = _report(empty)
+    for metric in no_log["result"]["metrics"]:
+        if metric["source"] == process_report.TELEMETRY and metric["id"] not in process_report.GAPS:
+            assert metric["this_week"]["reason"] == "telemetry_log_missing", metric["id"]
 
     def refuse(*_args: object) -> Any:
         raise AssertionError("a public caller read the model-stats ledgers")
@@ -168,6 +197,28 @@ def test_missing_sources_are_unknown_and_public_callers_never_read_the_ledgers(b
     public = _report(batch_state, query.PUBLIC_CALLER, rows=refuse, first_pass=refuse)
     for metric_id in ("first_pass_approval_rate", "worker_done_rate"):
         assert _metric(public, metric_id)["this_week"]["reason"] == process_report.TRUSTED_ONLY
+
+
+def test_coverage_lost_to_retention_is_never_a_regression(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a week whose early part aged out of the log compared with a full week (unknown as success)."""
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    root = tmp_path / "batch_state"
+    root.mkdir()
+    events: list[tuple[datetime, dict[str, Any]]] = []
+    early_this_week = NOW - WEEK_AGO + timedelta(hours=6)  # inside this week, before the matched window starts
+    for index in range(5):
+        # Last week's early failures fell before the oldest retained day, so only its later passes remain.
+        _ci(events, LAST_WEEK + timedelta(hours=index), 400 + index, 9400 + index, "success")
+        _ci(events, early_this_week + timedelta(minutes=index), 410 + index, 9410 + index, "failure")
+        _ci(events, THIS_WEEK + timedelta(hours=index), 420 + index, 9420 + index, "success")
+    _write(root, events)
+    document = _report(root)
+    ci = _metric(document, "ci_failure_rate")
+    assert ci["this_week"]["value"] == 0.5 and ci["last_week"]["value"] == 0.0  # the observed weeks stay visible
+    assert ci["change"]["basis"] == "matched_retained_window"
+    assert ci["change"]["values"] == {"this_week": 0.0, "last_week": 0.0} and ci["change"]["state"] == "same"
+    assert document["result"]["bottleneck"]["metric"] is None
 
 
 def test_a_worse_metric_below_min_samples_is_never_the_bottleneck(batch_state: Path) -> None:

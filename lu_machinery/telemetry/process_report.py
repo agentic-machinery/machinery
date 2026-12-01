@@ -15,7 +15,8 @@ metric with the largest adverse relative change between the weeks, among metrics
 
 The telemetry log keeps whole UTC days for ``EventLogLimits.age_days`` (14): last week's start is older than that
 whenever the report runs after midnight, so each telemetry week states the share of its window the log still holds
-(``retained_share``) and a change measured on a partial week says so. The durable ledgers cover both weeks.
+(``retained_share``). A telemetry change is then measured on matched windows (the part of last week the log holds and
+the same span of this week), never on unequal coverage. The durable ledgers cover both weeks.
 Model-stats sources are read only for the trusted caller: they mix private repositories, so a public caller gets
 ``None`` with the reason ``trusted_scope_only`` for them.
 """
@@ -42,6 +43,11 @@ MODEL_STATS = "model_stats"
 TRUSTED_ONLY = "trusted_scope_only"
 WORKER_STATUSES = ("done", "no_deliverable", "failed", "timeout", "rate_limited", "cancelled", "crashed")
 _MICROSECOND = timedelta(microseconds=1)
+_Window = tuple[datetime, datetime]
+
+
+def _default_floors() -> dict[str, float]:
+    return {"rate": 0.05, "seconds": 300.0, "rounds": 1.0}
 
 
 @dataclass(frozen=True)
@@ -51,7 +57,7 @@ class ReportSettings:
     # Known items each week needs before a metric's change can name the top bottleneck.
     min_samples: int = 5
     # The smallest baseline a relative change divides by, per unit, so a change from a near-zero week is not infinite.
-    floors: Mapping[str, float] = field(default_factory=lambda: {"rate": 0.05, "seconds": 300.0, "rounds": 1.0})
+    floors: Mapping[str, float] = field(default_factory=_default_floors)
 
 
 DEFAULT_SETTINGS = ReportSettings()
@@ -70,11 +76,13 @@ class _Spec:
 
 SPECS = (
     _Spec("lead_time_p50_s", "Lead time, dispatch to merge (p50)", "seconds", "lower", TELEMETRY, True,
-          "Per PR merged in the week (pr.landed merged_at): merge time minus the earliest requested_at of any run of "
-          "a write task whose recorded delivery is that PR. Unknown: no such run in the retained log."),
+          "Per PR merged in the week (pr.landed merged_at): merge time minus the requested_at of the run that "
+          "recorded the PR as its delivery (the earliest such run). Earlier failed runs and predecessor tasks are not "
+          "included. Unknown: no delivering run in the retained log, or one without requested_at."),
     _Spec("review_rounds_per_merged_pr", "Review rounds per merged PR (mean)", "rounds", "lower", TELEMETRY, True,
-          "Per PR merged in the week: distinct reviewed heads in its review.round events. Unknown: no review event "
-          "for the PR in the retained log (an unreviewed PR and an unrecorded one look the same)."),
+          "Per PR merged in the week: the highest review_round in its review.round events (the recorder numbers "
+          "each distinct reviewed head, so earlier rounds that aged out still count). Unknown: no review event for "
+          "the PR in the retained log (an unreviewed PR and an unrecorded one look the same)."),
     _Spec("first_pass_approval_rate", "First-pass review approval", "rate", "higher", MODEL_STATS, True,
           "PRs whose first published review of record falls in the week, approved on that first verdict "
           "(lu_machinery.review.first_pass_report). Detail: by task family and risk tier."),
@@ -83,10 +91,13 @@ SPECS = (
           "Unknown: unbound, pending or unreadable attempts. Failures split by the attempt's staged JUnit: a failing "
           "test node, infrastructure (JUnit with no failing node) or unknown (no JUnit). Covers the repositories "
           "whose merge-queue keeper writes ci.result (detail: attempts by repository)."),
-    _Spec("merge_queue_ejection_rate", "Merged PRs ejected from the merge queue", "rate", "lower", TELEMETRY, True,
-          "PRs merged in the week (pr.landed) that left the merge queue at least once before merging (more than one "
-          "queue stay: an ejection or a dequeue). Unknown: the PR's queue timeline was not recorded. Detail: failed "
-          "merge-group attempts (merge_group.result is written only for failures, so it has no denominator)."),
+    _Spec("merge_queue_reentry_rate", "Merged PRs that re-entered the merge queue", "rate", "lower", TELEMETRY,
+          True, "PRs merged in the week (pr.landed) with more than one merge-queue stay: they left the queue and "
+          "were enqueued again (an ejection, or a deliberate dequeue such as CI recovery; the timeline records no "
+          "removal cause). Unknown: the PR's queue timeline was not recorded. Detail: failed merge-group attempts."),
+    _Spec("merge_queue_ejections", "Merge-queue ejections", "rate", "lower", TELEMETRY, False,
+          "Gap: merge_group.result is written only for failing runs, so ejections have no denominator. Their count "
+          "is in the re-entry metric's detail."),
     _Spec("rework_after_merge", "Rework after merge", "rate", "lower", TELEMETRY, False,
           "Gap: no event or ledger links a merged PR to later corrective work, so there is no denominator."),
     _Spec("stage_data_complete_share", "Tasks with complete stage data", "rate", "higher", TELEMETRY, False,
@@ -97,7 +108,7 @@ SPECS = (
           "Detail: done, no_deliverable, failed, timeout and the other terminal statuses; never-started tasks are "
           "counted apart. Unknown: a status label outside the terminal set."),
 )
-GAPS = {"rework_after_merge": "no_recorded_source"}
+GAPS = {"merge_queue_ejections": "no_recorded_denominator", "rework_after_merge": "no_recorded_source"}
 
 
 def _iso(value: datetime) -> str:
@@ -169,39 +180,35 @@ def _landings(events: Sequence[Mapping[str, Any]], window: tuple[datetime, datet
 
 def _lead_time(events: Sequence[Mapping[str, Any]], window: tuple[datetime, datetime],
                share: float) -> dict[str, Any]:
-    writers: dict[tuple[object, int], set[str]] = {}  # a settlement repo can be absent (null)
-    first_request: dict[str, datetime] = {}
+    # Each delivering run's own requested_at, from the settlement that names the PR: no earlier event is needed, so
+    # nothing that aged out of the log can shorten a lead time that still reads as known.
+    starts: dict[tuple[object, int], list[datetime | None]] = {}  # a settlement repo can be absent (null)
     for event in events:
-        if event["event_type"] != emit.SETTLEMENT_EVENT:
-            continue
-        requested = _ts(event.get("requested_at"))
-        if requested is not None and (event["task_id"] not in first_request
-                                      or requested < first_request[event["task_id"]]):
-            first_request[event["task_id"]] = requested
-        if event.get("mode") == query._REVIEW_MODE:
-            continue
-        for pr in event.get("delivery_prs") or ():
-            writers.setdefault((event.get("repo"), pr), set()).add(event["task_id"])
+        if event["event_type"] == emit.SETTLEMENT_EVENT and event.get("mode") != query._REVIEW_MODE:
+            for pr in event.get("delivery_prs") or ():
+                starts.setdefault((event.get("repo"), pr), []).append(_ts(event.get("requested_at")))
     landed = _landings(events, window)
     seconds = []
     for landing in landed:
-        starts = [first_request[task] for task in writers.get((landing["repo"], landing["pr"]), ())
-                  if task in first_request]
+        requested = starts.get((landing["repo"], landing["pr"]), [])
         merged = _ts(landing["merged_at"])
-        if starts and merged is not None and merged >= min(starts):
-            seconds.append((merged - min(starts)).total_seconds())
+        if requested and None not in requested and merged is not None:
+            first = min(moment for moment in requested if moment is not None)
+            if merged >= first:
+                seconds.append((merged - first).total_seconds())
     return _block(query._percentile(seconds, 50), len(landed), len(seconds),
                   detail={"p95_s": query._percentile(seconds, 95)}, retained_share=share)
 
 
 def _review_rounds(events: Sequence[Mapping[str, Any]], window: tuple[datetime, datetime],
                    share: float) -> dict[str, Any]:
-    heads: dict[tuple[str, int], set[str]] = {}
+    highest: dict[tuple[str, int], int] = {}
     for event in events:
         if event["event_type"] == emit.REVIEW_EVENT:
-            heads.setdefault((event["repo"], event["pr"]), set()).add(event["reviewed_sha"])
+            key = (event["repo"], event["pr"])
+            highest[key] = max(highest.get(key, 0), event["review_round"])
     landed = _landings(events, window)
-    rounds = [len(heads[key]) for landing in landed if (key := (landing["repo"], landing["pr"])) in heads]
+    rounds = [highest[key] for landing in landed if (key := (landing["repo"], landing["pr"])) in highest]
     return _block(sum(rounds) / len(rounds) if rounds else None, len(landed), len(rounds),
                   detail={"distribution": {str(count): number for count, number in sorted(Counter(rounds).items())}},
                   retained_share=share)
@@ -233,15 +240,15 @@ def _ci_failures(read: query._Read, window: tuple[datetime, datetime], share: fl
     return _block(_rate(len(failed), known), len(attempts), known, detail=detail, retained_share=share)
 
 
-def _ejections(events: Sequence[Mapping[str, Any]], window: tuple[datetime, datetime], share: float) -> dict[str, Any]:
+def _reentries(events: Sequence[Mapping[str, Any]], window: tuple[datetime, datetime], share: float) -> dict[str, Any]:
     landed = _landings(events, window)
     timelines = [landing["queue_stays"] for landing in landed
                  if landing["timeline_state"] == "recorded" and isinstance(landing.get("queue_stays"), list)]
-    ejected = sum(1 for stays in timelines if len(stays) > 1)
+    reentered = sum(1 for stays in timelines if len(stays) > 1)
     group_failures = sum(1 for event in events if event["event_type"] == emit.MERGE_GROUP_EVENT
                          and _in(_ts(event["ts"]), window) and query._outcome(event) == "failed")
-    return _block(_rate(ejected, len(timelines)), len(landed), len(timelines), retained_share=share,
-                  detail={"ejected": ejected, "failed_merge_group_attempts": group_failures})
+    return _block(_rate(reentered, len(timelines)), len(landed), len(timelines), retained_share=share,
+                  detail={"reentered": reentered, "failed_merge_group_attempts": group_failures})
 
 
 def _stage_complete(read: query._Read, window: tuple[datetime, datetime], share: float) -> dict[str, Any]:
@@ -249,11 +256,14 @@ def _stage_complete(read: query._Read, window: tuple[datetime, datetime], share:
     answer = query.stage_aggregate(read, since=window[0].isoformat(), until=(window[1] - _MICROSECOND).isoformat())
     result = answer["result"]
     delivered, complete = result["delivered_tasks"], result["complete_splits"]
-    return _block(_rate(complete, delivered), delivered, complete, retained_share=share, detail={
-        "legacy_unclassified_runs": result["legacy_unclassified_runs"],
-        "slowest_stage_counts": result["slowest_stage_counts"],
-        "stage_p50_s": {stage: block["p50_s"] for stage, block in result["stages"].items()},
-    })
+    detail = {"classified_tasks": delivered, "complete_splits": complete,
+              "legacy_unclassified_runs": result["legacy_unclassified_runs"],
+              "slowest_stage_counts": result["slowest_stage_counts"],
+              "stage_p50_s": {stage: block["p50_s"] for stage, block in result["stages"].items()}}
+    if not result["denominator_complete"]:
+        # Runs the reader cannot classify may be delivered tasks: the cohort's size is unknown, never the subset.
+        return _block(None, None, None, detail=detail, retained_share=share, reason="denominator_incomplete")
+    return _block(_rate(complete, delivered), delivered, complete, retained_share=share, detail=detail)
 
 
 # --- model-stats metrics -------------------------------------------------------------------------------------------
@@ -266,6 +276,8 @@ def _first_pass(batch_state: Path, until: datetime) -> dict[str, Any]:
         report = build_first_pass_report(batch_state, days=7, now=until)
     except OSError as exc:
         raise query.Unavailable("the model-stats ledgers are unreadable") from exc
+    if report["coverage"]["publications"].get("missing"):
+        return _withheld("model_stats_publications_missing")  # no ledger is unknown, never a week without reviews
     overall = report["overall"]
     cells = [{key: cell[key] for key in ("task_family", "risk_tier", "approved", "prs", "rate", "low_sample")}
              for cell in report["by_task_family_and_risk"]]
@@ -307,36 +319,47 @@ def _worker_outcomes(rows: Sequence[Mapping[str, Any]], counts: Mapping[str, int
 # --- comparison and bottleneck -------------------------------------------------------------------------------------
 
 
-def _change(spec: _Spec, this: Mapping[str, Any], last: Mapping[str, Any], settings: ReportSettings) -> dict[str, Any]:
-    now_value, then_value = this["value"], last["value"]
-    partial = any(block.get("retained_share") not in (None, 1.0) for block in (this, last))
+def _change(spec: _Spec, compared: Mapping[str, Mapping[str, Any]] | None, basis: str,
+            settings: ReportSettings) -> dict[str, Any]:
+    """The change between the compared blocks (the weekly blocks, or matched retained windows): ``values`` and
+    ``known`` are what the change and the bottleneck were measured on."""
+    if compared is None:
+        return {"state": "unknown", "basis": basis, "delta": None, "adverse_score": None, "values": None,
+                "known": None, "reason": "no_retained_overlap"}
+    values = {week: compared[week]["value"] for week in WEEKS}
+    change: dict[str, Any] = {"basis": basis, "values": values, "known": {week: compared[week]["known"] for week in WEEKS}}
+    now_value, then_value = values["this_week"], values["last_week"]
     if now_value is None or then_value is None:
-        return {"state": "unknown", "delta": None, "adverse_score": None, "partial": partial,
-                "reason": "value_unknown_in_a_week"}
+        return {"state": "unknown", **change, "delta": None, "adverse_score": None, "reason": "value_unknown_in_a_week"}
     delta = now_value - then_value
     adverse = delta if spec.better == "lower" else -delta
     score = adverse / max(abs(then_value), settings.floors[spec.unit])
     state = "worse" if adverse > 0 else "better" if adverse < 0 else "same"
-    return {"state": state, "delta": round(delta, 4), "adverse_score": round(score, 4), "partial": partial}
+    return {"state": state, **change, "delta": round(delta, 4), "adverse_score": round(score, 4)}
 
 
-def _bottleneck(metrics: Sequence[Mapping[str, Any]], settings: ReportSettings) -> dict[str, Any]:
-    candidates = []
+def _bottleneck(metrics: Sequence[Mapping[str, Any]], settings: ReportSettings, *, log_complete: bool) -> dict[str, Any]:
+    candidates, low, incomplete = [], [], []
     for metric in metrics:
         change = metric["change"]
         if not metric["ranked"] or change["state"] != "worse":
             continue
-        if min(metric[week]["known"] or 0 for week in WEEKS) < settings.min_samples:
-            continue
-        candidates.append(metric)
+        if metric["source"] == TELEMETRY and not log_complete:
+            incomplete.append(metric["id"])  # dropped events can fall in either week: no fair comparison
+        elif min(count or 0 for count in change["known"].values()) < settings.min_samples:
+            low.append(metric["id"])
+        else:
+            candidates.append(metric)
     if not candidates:
-        worse = [metric["id"] for metric in metrics if metric["ranked"] and metric["change"]["state"] == "worse"]
-        return {"metric": None, "reason": "too_few_known_items" if worse else "no_ranked_metric_worsened",
-                "worsened_below_min_samples": worse}
+        reason = ("too_few_known_items" if low else "event_log_incomplete" if incomplete
+                  else "no_ranked_metric_worsened")
+        return {"metric": None, "reason": reason, "worsened_below_min_samples": low,
+                "worsened_with_incomplete_log": incomplete}
     top = max(candidates, key=lambda metric: metric["change"]["adverse_score"])
-    return {"metric": top["id"], "title": top["title"], "this_week": top["this_week"]["value"],
-            "last_week": top["last_week"]["value"], "adverse_score": top["change"]["adverse_score"],
-            "partial": top["change"]["partial"], "reason": None}
+    change = top["change"]
+    return {"metric": top["id"], "title": top["title"], "this_week": change["values"]["this_week"],
+            "last_week": change["values"]["last_week"], "adverse_score": change["adverse_score"],
+            "basis": change["basis"], "reason": None}
 
 
 # --- assembly ------------------------------------------------------------------------------------------------------
@@ -362,40 +385,59 @@ def build(read: query._Read, *, until: str | None = None, junit: Path | None = N
     windows = {"this_week": (end - WEEK, end), "last_week": (end - 2 * WEEK, end - WEEK)}
     kept_from = retained_since(read, now)
     shares = {week: _retained_share(window, kept_from) for week, window in windows.items()}
+    # Equal spans the log holds in full: last week's retained part, and the same part of this week.
+    matched_from = max(windows["last_week"][0], kept_from)
+    matched = ({"this_week": (matched_from + WEEK, end), "last_week": (matched_from, end - WEEK)}
+               if matched_from < end - WEEK else None)
     trusted = read.caller is query.TRUSTED_CALLER
+    log_missing = not any(emit.events_root(read.batch_state).joinpath(scope).is_dir() for scope in read.caller.scopes)
     junit_dir = junit if junit is not None else query.junit_root(read.batch_state)
     read_first_pass = first_pass or (lambda moment: _first_pass(read.batch_state, moment))
     row_list, row_counts = (rows or (lambda: _model_stats_rows(read.batch_state)))() if trusted else ((), {})
-    builders: dict[str, Callable[[str], dict[str, Any]]] = {
-        "lead_time_p50_s": lambda week: _lead_time(read.events, windows[week], shares[week]),
-        "review_rounds_per_merged_pr": lambda week: _review_rounds(read.events, windows[week], shares[week]),
-        "first_pass_approval_rate": lambda week: (read_first_pass(windows[week][1]) if trusted
-                                                  else _withheld(TRUSTED_ONLY)),
-        "ci_failure_rate": lambda week: _ci_failures(read, windows[week], shares[week], junit_dir),
-        "merge_queue_ejection_rate": lambda week: _ejections(read.events, windows[week], shares[week]),
-        "rework_after_merge": lambda week: _withheld(GAPS["rework_after_merge"]),
-        "stage_data_complete_share": lambda week: _stage_complete(read, windows[week], shares[week]),
-        "worker_done_rate": lambda week: (_worker_outcomes(row_list, row_counts, windows[week]) if trusted
-                                          else _withheld(TRUSTED_ONLY)),
+    builders: dict[str, Callable[[_Window, float], dict[str, Any]]] = {
+        "lead_time_p50_s": lambda window, share: _lead_time(read.events, window, share),
+        "review_rounds_per_merged_pr": lambda window, share: _review_rounds(read.events, window, share),
+        "first_pass_approval_rate": lambda window, _share: (read_first_pass(window[1]) if trusted
+                                                            else _withheld(TRUSTED_ONLY)),
+        "ci_failure_rate": lambda window, share: _ci_failures(read, window, share, junit_dir),
+        "merge_queue_reentry_rate": lambda window, share: _reentries(read.events, window, share),
+        "stage_data_complete_share": lambda window, share: _stage_complete(read, window, share),
+        "worker_done_rate": lambda window, _share: (_worker_outcomes(row_list, row_counts, window) if trusted
+                                                    else _withheld(TRUSTED_ONLY)),
     }
     metrics = []
     for spec in SPECS:
-        blocks = {week: builders[spec.id](week) for week in WEEKS}
+        if spec.id in GAPS or (spec.source == TELEMETRY and log_missing):
+            reason = GAPS.get(spec.id, "telemetry_log_missing")  # no log is unknown, never an empty week
+            blocks = {week: _withheld(reason) for week in WEEKS}
+            change = _change(spec, blocks, "full_weeks", settings)
+        else:
+            blocks = {week: builders[spec.id](windows[week], shares[week]) for week in WEEKS}
+            if spec.source != TELEMETRY or all(shares[week] == 1.0 for week in WEEKS):
+                change = _change(spec, blocks, "full_weeks", settings)
+            else:
+                compared = (None if matched is None
+                            else {week: builders[spec.id](matched[week], 1.0) for week in WEEKS})
+                change = _change(spec, compared, "matched_retained_window", settings)
         metrics.append({"id": spec.id, "title": spec.title, "unit": spec.unit, "better": spec.better,
                         "source": spec.source, "ranked": spec.ranked, "definition": spec.definition,
-                        **blocks, "change": _change(spec, blocks["this_week"], blocks["last_week"], settings)})
-    result = {
+                        **blocks, "change": change})
+    result: dict[str, Any] = {
         "schema_version": REPORT_SCHEMA,
         "weeks": {week: {"since": _iso(start), "until": _iso(stop), "retained_share": shares[week]}
                   for week, (start, stop) in windows.items()},
         "event_log_retained_since": _iso(kept_from),
+        "matched_window": None if matched is None else {
+            week: {"since": _iso(start), "until": _iso(stop)} for week, (start, stop) in matched.items()},
         "min_samples": settings.min_samples,
-        "bottleneck": _bottleneck(metrics, settings),
+        "bottleneck": None,
         "gaps": dict(GAPS),
         "metrics": metrics,
     }
-    return read.envelope("process-report", result, window=(windows["last_week"][0], end),
-                         considered=len(read.events))
+    document = read.envelope("process-report", result, window=(windows["last_week"][0], end),
+                             considered=len(read.events))
+    result["bottleneck"] = _bottleneck(metrics, settings, log_complete=document["denominators"]["log_complete"])
+    return document
 
 
 # --- output --------------------------------------------------------------------------------------------------------
@@ -413,7 +455,9 @@ def _shown(value: float | None, unit: str) -> str:
 
 def _counts(block: Mapping[str, Any]) -> str:
     if block["denominator"] is None:
-        return block.get("reason") or "unknown"
+        reason = block.get("reason") or "unknown"
+        unclassified = block["detail"].get("legacy_unclassified_runs")
+        return reason if unclassified is None else f"{reason}: {unclassified} unclassified runs"
     share = "n/a" if block["unknown_share"] is None else f"{block['unknown_share'] * 100:.0f}%"
     coverage = "" if block.get("retained_share") in (None, 1.0) else f", log holds {block['retained_share'] * 100:.0f}%"
     return f"n={block['denominator']} known={block['known']} unknown={share}{coverage}"
@@ -426,9 +470,9 @@ def render_text(document: Mapping[str, Any]) -> str:
     bottleneck = report["bottleneck"]
     lines = [
         f"Weekly process report: this week {weeks['this_week']['since']} to {weeks['this_week']['until']}, "
-        f"last week from {weeks['last_week']['since']} (scope: {document['caller_scope']}).",
+        + f"last week from {weeks['last_week']['since']} (scope: {document['caller_scope']}).",
         f"Event log holds data from {report['event_log_retained_since']}; log complete: "
-        f"{document['denominators']['log_complete']}.",
+        + f"{document['denominators']['log_complete']}.",
     ]
     if bottleneck["metric"] is None:
         lines.append(f"Top bottleneck: none ({bottleneck['reason']}).")
@@ -436,14 +480,17 @@ def render_text(document: Mapping[str, Any]) -> str:
         unit = next(metric["unit"] for metric in report["metrics"] if metric["id"] == bottleneck["metric"])
         lines.append(f"Top bottleneck: {bottleneck['title']}: {_shown(bottleneck['last_week'], unit)} -> "
                      f"{_shown(bottleneck['this_week'], unit)} (adverse change {bottleneck['adverse_score']:+.2f}"
-                     f"{', partial week' if bottleneck['partial'] else ''}).")
+                     f"{', on matched retained windows' if bottleneck['basis'] != 'full_weeks' else ''}).")
     lines.append("")
     for metric in report["metrics"]:
         this, last, change = metric["this_week"], metric["last_week"], metric["change"]
         moved = change["state"] if change["delta"] is None else f"{change['state']} ({change['adverse_score']:+.2f})"
+        if change["basis"] != "full_weeks" and change["values"] is not None:
+            moved += (f" on matched retained windows: {_shown(change['values']['last_week'], metric['unit'])} -> "
+                      f"{_shown(change['values']['this_week'], metric['unit'])}")
         lines.append(f"- {metric['title']}: {_shown(this['value'], metric['unit'])} this week "
                      f"[{_counts(this)}]; {_shown(last['value'], metric['unit'])} last week [{_counts(last)}]; "
-                     f"{moved}{'; partial week' if change['partial'] else ''}.")
+                     f"{moved}.")
     details = {metric["id"]: metric for metric in report["metrics"]}
     ci = details["ci_failure_rate"]["this_week"]["detail"]
     if ci:
@@ -455,11 +502,14 @@ def render_text(document: Mapping[str, Any]) -> str:
     if first_pass:
         lines.append("First-pass approval this week by task family and risk tier:")
         lines += [f"  {cell['task_family']}/{cell['risk_tier']}: {cell['approved']}/{cell['prs']}"
-                  f"{' (low sample)' if cell['low_sample'] else ''}" for cell in first_pass["by_task_family_and_risk"]]
+                  + (" (low sample)" if cell["low_sample"] else "") for cell in first_pass["by_task_family_and_risk"]]
     stages = details["stage_data_complete_share"]["this_week"]["detail"]
     if stages:
-        lines.append(f"Stage p50 seconds this week (complete splits only): {stages['stage_p50_s']}.")
-    lines.append(f"Gaps (no recorded source): {', '.join(report['gaps'])}.")
+        lines.append(f"Stage data this week: {stages['complete_splits']} of {stages['classified_tasks']} classified "
+                     f"delivered tasks complete, {stages['legacy_unclassified_runs']} runs unclassified; p50 seconds "
+                     f"(complete splits only): {stages['stage_p50_s']}.")
+    lines.append("Gaps (no denominator or no recorded source): "
+                 + ", ".join(f"{name} ({reason})" for name, reason in report["gaps"].items()) + ".")
     return "\n".join(lines)
 
 
