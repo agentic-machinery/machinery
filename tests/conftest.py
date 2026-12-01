@@ -3176,6 +3176,14 @@ class _HostMemoryWatch:
         )
 
 
+def _signal_name(number: int) -> str:
+    """``SIGKILL`` for 9; the bare number for a signal the enum does not name, such as a real-time one."""
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return str(number)
+
+
 @pytest.hookimpl(optionalhook=True)
 def pytest_testnodedown(node: Any, error: object) -> None:
     """Say how a crashed xdist worker ended, which xdist reports only as "Not properly terminated" (#1841).
@@ -3196,14 +3204,20 @@ def pytest_testnodedown(node: Any, error: object) -> None:
         except subprocess.TimeoutExpired:
             status = "still running after 5 s"
         else:
-            status = f"signal {signal.Signals(-code).name}" if -code in signal.valid_signals() else f"exit status {code}"
+            status = f"signal {_signal_name(-code)}" if code < 0 else f"exit status {code}"
     kills = _kernel_oom_kills()
     delta = "unreadable" if kills is None or _KERNEL_OOM_KILLS_AT_IMPORT is None else kills - _KERNEL_OOM_KILLS_AT_IMPORT
     worker = getattr(getattr(node, "gateway", None), "id", "unknown")
-    node.config.get_terminal_writer().line(
+    line = (
         f"worker {worker} ended by {status}; kernel OOM kills on this host since the session started: {delta}; "
         f"{_host_memory_reading()}"
     )
+    # Without the terminal plugin (-p no:terminal) the line still reaches the log.
+    reporter = node.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is None:
+        print(line, file=sys.stderr)
+    else:
+        reporter.write_line(line)
 
 
 def pytest_configure(config: pytest.Config) -> None:
