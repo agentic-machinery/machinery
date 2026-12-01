@@ -812,47 +812,50 @@ def _status_from_weekly_used(
     return decision["status"]
 
 
-# The subscription pool each routing record reads (``subscriptions.POOL_IDS``). The ``claude`` lane is the
-# host's default account (a); account b has its own ``claude_accounts`` row and its own pool entry.
-_LANE_POOLS = {"claude": "claude:a", "codex": "codex:a", "codex:b": "codex:b", "grok": "grok", "cursor": "grok",
-               "gemini": "agy:gemini"}
+# The default Claude lane reads account a. Named-account routing binds its own pool.
+_LANE_POOLS = {"claude": "claude:a", "claude:a": "claude:a", "claude:b": "claude:b",
+               "codex": "codex:a", "codex:b": "codex:b", "grok": "grok", "cursor": "grok", "gemini": "agy:gemini"}
 _POOL_SEVERITY = {"cool": 0, "warm": 1, "hot": 2, "near_cap": 3}
 # Statuses a pool verdict may replace: a reading-derived meter state, never a login or availability state.
 _POOL_OVERRIDABLE = frozenset({None, "unknown", "pre_launch", "cool", "warm", "hot"})
 
 
 def _pool_pace(current_time: datetime) -> dict[str, Any]:
-    """Each pool's run-out-before-reset verdict, from the snapshot the machinery page shows.
-
-    ``source`` is the usage cache's status; only an ``ok`` cache may change a lane's status, so a host
-    without the cache keeps its live CodexBar statuses and every pool reads ``unknown``.
-    """
+    """Evaluate the same meter and plan inputs as the collector."""
+    plans = subscriptions.read_drain_plans()
     try:
         snapshot = subscriptions.subscriptions_snapshot(now=current_time)
     except Exception as exc:  # the page reader must never break routing
         logging.getLogger("state_router").warning("pool pace unreadable: %s", type(exc).__name__)
-        return {"source": "unreadable", "pools": subscriptions.pool_statuses({})}
-    return {"source": snapshot["sources"]["usage_cache"]["status"], "pools": subscriptions.pool_statuses(snapshot),
-            "subscriptions": snapshot}
+        return {"source": "unreadable", "pools": subscriptions.pool_statuses({}, plans=plans, now=current_time)}
+    return {"source": snapshot["sources"]["usage_cache"]["status"],
+            "pools": subscriptions.pool_statuses(snapshot, plans=plans, now=current_time),
+            "subscriptions": {**snapshot, "_drain_plans": plans}}
+
+
+def _attach_pool_pace(lane: str, record: dict[str, Any], pool_pace: Mapping[str, Any]) -> None:
+    pool = _LANE_POOLS.get(lane)
+    verdict = pool_pace["pools"].get(pool)
+    if isinstance(verdict, Mapping) and (
+        pool_pace.get("source") == "ok" or verdict.get("target_reason") == "plan"
+    ):
+        record["pool_pace"] = {"pool": pool, **verdict}
 
 
 def _apply_pool_pace(records: Mapping[str, Any], pool_pace: Mapping[str, Any], warnings: list[str]) -> None:
-    """Make each record's status at least as severe as its pool's pace verdict.
-
-    A pool that runs out before its reset is ``hot`` (``near_cap`` once out), whatever covers it: a
-    saved reset is the operator's to spend. A pool the reader cannot see makes a ``cool`` or ``warm``
-    record ``unknown``. A pool that lasts leaves the record's own status.
-    """
-    if pool_pace.get("source") != "ok":
-        return
+    """Apply the pool verdict and keep independent lane availability blocks."""
     for lane, record in records.items():
-        pool = _LANE_POOLS.get(lane)
-        verdict = pool_pace["pools"].get(pool) if pool else None
-        if not isinstance(record, dict) or not isinstance(verdict, Mapping):
+        if not isinstance(record, dict):
             continue
-        record["pool_pace"] = {"pool": pool, **verdict}
+        _attach_pool_pace(lane, record, pool_pace)
+        verdict = record.get("pool_pace")
+        if not isinstance(verdict, Mapping):
+            continue
+        pool = verdict["pool"]
         current, wanted = record.get("status"), verdict["status"]
-        if wanted == "unknown":
+        if credit_lane.active_pool_pace(record) and wanted == "cool":
+            new = credit_lane.pool_pace_status(record, current)
+        elif wanted == "unknown":
             new = "unknown" if current in {"cool", "warm"} else current
         elif wanted in {"hot", "near_cap"} and current in _POOL_OVERRIDABLE:
             new = wanted if _POOL_SEVERITY.get(str(current), -1) < _POOL_SEVERITY[wanted] else current
@@ -866,9 +869,10 @@ def _apply_pool_pace(records: Mapping[str, Any], pool_pace: Mapping[str, Any], w
             interactive["status"] = new
         if wanted == "unknown":
             warnings.append(f"lane {lane}: pool {pool} pace unknown ({verdict['pace_reason']}) — status unknown, not {current}")
-        else:
+        elif wanted in {"hot", "near_cap"}:
             when = f" at {verdict['runs_out_at']}" if verdict.get("runs_out_at") else ""
-            warnings.append(f"lane {lane}: pool {pool} runs out before its reset{when} — {new}, not {current}")
+            cutoff = "target" if verdict.get("pace_reason") == "runs_out_before_target" else "reset"
+            warnings.append(f"lane {lane}: pool {pool} runs out before its {cutoff}{when} — {new}, not {current}")
 
 
 def _pool_view(pool_pace: Mapping[str, Any], in_flight_by_pool: Mapping[str, int | None] | None) -> dict[str, Any]:
@@ -893,15 +897,12 @@ def _pool_view(pool_pace: Mapping[str, Any], in_flight_by_pool: Mapping[str, int
         row = panel_values.mapping(rows.get(account))
         weekly = panel_values.mapping(row.get("weekly"))
         session = panel_values.mapping(row.get("session"))
-        pace = panel_values.mapping(row.get("pace"))
-        paced = pace.get("status") == "ok"
+        fresh = panel_values.mapping(row.get("reading")).get("status") == "fresh"
         pools[pool] = {
             **(panel_values.mapping(verdicts.get(pool)) or {"status": "unknown", "pace_reason": "no_account_row"}),
-            "used_pct": weekly.get("used_pct") if weekly.get("status") == "ok" else None,
-            "target_used_pct": pace.get("expected_used_pct") if paced else None,
-            "headroom_pct": pace.get("headroom_pct") if paced else None,
+            "used_pct": weekly.get("used_pct") if fresh and weekly.get("status") == "ok" else None,
             "session": {
-                "used_pct": session.get("used_pct") if session.get("status") == "ok" else None,
+                "used_pct": session.get("used_pct") if fresh and session.get("status") == "ok" else None,
                 "resets_at": session.get("resets_at") if session.get("status") == "ok" else None,
             },
             "in_flight": None if in_flight_by_pool is None else in_flight_by_pool.get(pool, 0),
@@ -1156,7 +1157,6 @@ def _compute_dispatch_routing_budget(
     pool_flight = None if in_flight_by_agent is None else in_flight_by_pool
     unattributed_in_flight = None if pool_flight is None else pool_flight.get(_UNATTRIBUTED_POOL, 0)
     api_accounts = _build_api_accounts_payload(fresh=fresh_codexbar, health_records=health_records)
-
     # Empty config case: unknown statuses, suppressed rec (no confident pick from absent data)
     if not budgets:
         agents = {}
@@ -1250,11 +1250,13 @@ def _compute_dispatch_routing_budget(
                 in_flight=in_flight_by_agent,
             )
 
+        pool_pace = _pool_pace(current_time)
         return {
             "generated_at": _isoformat_z(current_time),
             "agents": agents,
             "reset_reserve": load_reset_reserve(now=current_time),
-            "pools": _pool_view(_pool_pace(current_time), pool_flight),
+            **({"subscriptions": pool_pace.get("subscriptions")} if include_subscriptions else {}),
+            "pools": _pool_view(pool_pace, pool_flight),
             "unattributed_in_flight": unattributed_in_flight,
             "api_accounts": api_accounts,
             "in_flight": in_flight_by_agent,
@@ -1675,9 +1677,11 @@ def _compute_dispatch_routing_budget(
             "generatedAt/data age >15min — advisory downgraded to stale, verify manually (never hard block)"
         )
 
+    pool_pace = _pool_pace(current_time)
     # Build warnings for any lane in deficit (authoritative or fallback)
     for lane in SUBSCRIPTION_LANES:
         if lane in agents:
+            _attach_pool_pace(lane, agents[lane], pool_pace)
             deficit = credit_lane.pace_deficit_state(
                 lane,
                 agents[lane],
@@ -1716,7 +1720,10 @@ def _compute_dispatch_routing_budget(
 
             if deficit["covered_by"]:
                 warnings.append(f"lane {lane}: {deficit['reason']} ({pace_sum})")
-            if is_in_deficit:
+            target = credit_lane.active_pool_pace(agents[lane])
+            if target and target["target_verdict"] == "overflow":
+                warnings.append(f"lane {lane}: pool {target['pool']} runs out before its target at {target['runs_out_at']}")
+            elif is_in_deficit:
                 # Deficit is a plan-period pace signal. Quote the short/primary
                 # window too — but only call it "5h" when that window is ≤5h.
                 # Cursor primary is Total (billing cycle), not a 5h window.
@@ -1759,6 +1766,8 @@ def _compute_dispatch_routing_budget(
                     "included Total/Auto still from CodexBar — prefer Auto/Composer, not API"
                 )
 
+    _apply_pool_pace(agents, pool_pace, warnings)
+
     # Legacy Claude Interactive warning
     if "claude" in agents:
         claude_burn_pct = agents["claude"]["interactive"]["burn_pct_7d"]
@@ -1775,10 +1784,6 @@ def _compute_dispatch_routing_budget(
         warnings.append(
             f"promo expires in {promo_days} days; +50% bonus capacity ends {promo_through.isoformat() if promo_through else ''}"
         )
-
-    # One source of truth with the machinery page: a pool that runs out before its reset is never cool.
-    pool_pace = _pool_pace(current_time)
-    _apply_pool_pace(agents, pool_pace, warnings)
 
     # Map health information to all subscription lanes in the agents dict
     for lane in SUBSCRIPTION_LANES:
@@ -2482,7 +2487,9 @@ def _age_pool_view(served: dict[str, Any], age_s: float) -> None:
         return
     try:
         aged = subscriptions.age_snapshot(snapshot, age_s)
-        verdicts = subscriptions.pool_statuses(aged)
+        generated_at = subscriptions._moment(snapshot.get("generated_at") or served.get("generated_at"))
+        now = generated_at + timedelta(seconds=age_s) if generated_at else None
+        verdicts = subscriptions.pool_statuses(aged, plans=snapshot.get("_drain_plans", {}), now=now)
     except Exception as exc:  # a malformed stored snapshot leaves no pool view, never an unaged one
         logging.getLogger("state_router").warning("pool view not aged: %s", type(exc).__name__)
         served["pools"] = _withdrawn_pools(pools)
@@ -2498,13 +2505,26 @@ def _age_pool_view(served: dict[str, Any], age_s: float) -> None:
             copy = panel_values.mapping(record).get("pool_pace")
             verdict = panel_values.mapping(verdicts.get(str(panel_values.mapping(copy).get("pool"))))
             if isinstance(copy, dict) and verdict:
-                aged_records[lane] = {**record, "pool_pace": {**copy, "stale": verdict.get("stale") is True}}
+                updated = {**record, "pool_pace": {"pool": copy["pool"], **verdict}}
+                if isinstance(record.get("interactive"), dict):
+                    updated["interactive"] = dict(record["interactive"])
+                _apply_pool_pace({lane: updated}, {
+                    "pools": verdicts, "source": panel_values.mapping(
+                        panel_values.mapping(snapshot.get("sources")).get("usage_cache")
+                    ).get("status"),
+                }, [])
+                aged_records[lane] = updated
         served[section] = aged_records
 
 
 def _withdrawn_pools(pools: Mapping[str, Any]) -> dict[str, Any]:
     """Every pool row as ``unknown`` and stale: a snapshot past the threshold authorizes no pool."""
-    return {pool: {**panel_values.mapping(row), "status": "unknown", "stale": True} for pool, row in pools.items()}
+    return {
+        pool: {**panel_values.mapping(row), "status": "unknown", "stale": True, "target_verdict": "unknown",
+               "spend_allowed": False, "used_pct": None, "required_burn_pct_per_hour": None,
+               "projected_left_at_target_pct": None, "burn_pct_per_hour": None}
+        for pool, row in pools.items()
+    }
 
 
 def _withdraw_routing_authorization(payload: dict[str, Any]) -> dict[str, Any]:
@@ -2669,7 +2689,8 @@ _ROUTING_NUMBERS = frozenset({
     "count", "cooldown_s", "leftover_pct", "pace_delta_pct", "available_count", "remaining_resets",
     "plan_remaining_pct", "near_cap_remaining_pct", "rate_limited_count", "rate_limit_window_s",
     "hours_to_natural_reset", "free_resets_available", "hold_hours", "account_remaining_usd", "runs_out_in_s",
-    "target_used_pct", "unattributed_in_flight",
+    "target_used_pct", "unattributed_in_flight", "required_burn_pct_per_hour", "projected_left_at_target_pct",
+    "burn_pct_per_hour",
 })
 _ROUTING_FLAGS = frozenset({
     "healthy", "eligible", "active", "promo_active", "stale", "will_last_to_reset", "deficit",
@@ -2677,12 +2698,13 @@ _ROUTING_FLAGS = frozenset({
     "fresh_codexbar_requested", "fresh_codexbar_blocking", "fleet_burn_available", "notebook_report_available",
     "uncovered", "available", "exhausted", "verified", "blocked", "observed", "forbidden",
     "allowlist_applies", "raw_deficit", "model_allowed", "snapshot_stale", "window_exhausted", "credit_relief",
-    "model_permission", "pace_visible", "is_free_tier", "local_only", "is_available",
+    "model_permission", "pace_visible", "is_free_tier", "local_only", "is_available", "conserve", "spend_allowed",
 })
 _ROUTING_TIMES = frozenset({
     "generated_at", "window_start", "starts_on", "resets_at", "weekly_resets_at", "fetched_at",
     "last_failure_at", "last_outcome_at", "last_rate_limited_at", "limit_reset", "observed_at", "updated",
     "confirmed_at", "expires_at", "natural_reset_at", "credit_fetched_at", "rate_limits_checked_at", "runs_out_at",
+    "target_at",
 })
 _ROUTING_CONTAINERS = frozenset({
     "agents", "api_accounts", "codex_accounts", "in_flight", "diagnostics", "recommendation",
@@ -2727,6 +2749,8 @@ _ROUTING_ENUMS = {
     "source": {"codexbar", "agent_runtime_jsonl", "notebook-report", "cursor_native", "provider", "computed"},
     "pool": set(subscriptions.POOL_IDS.values()),
     "pace_reason": subscriptions.POOL_PACE_REASONS,
+    "target_reason": set(subscriptions.POOL_TARGET_REASONS),
+    "target_verdict": set(subscriptions.POOL_TARGET_VERDICTS),
 }
 
 

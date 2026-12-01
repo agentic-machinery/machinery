@@ -699,6 +699,27 @@ def lane_credit_state(
     }
 
 
+def active_pool_pace(record: Mapping[str, Any]) -> Mapping[str, Any]:
+    """A fresh, classified override published by Monitor for this record's pool."""
+    pace = _sub_mapping(record, "pool_pace")
+    if pace.get("target_reason") != "plan" or pace.get("stale") is not False:
+        return {}
+    if pace.get("target_verdict") not in ("behind", "on_target", "overflow"):
+        return {}
+    return pace
+
+
+def pool_pace_status(record: Mapping[str, Any], status: str | None, *, snapshot_stale: bool = False) -> str | None:
+    """Apply target pace to an advisory status while preserving independent capacity blocks."""
+    plan = active_pool_pace(record) if not snapshot_stale else {}
+    if not plan or status not in {"cool", "warm", "hot"}:
+        return status
+    runtime = _sub_mapping(record, "runtime")
+    if runtime.get("headroom_blocked") or (status == "hot" and record.get("status_source") != "weekly_pace"):
+        return status
+    return "hot" if plan["target_verdict"] == "overflow" else "cool"
+
+
 def pace_deficit_state(
     lane: str,
     info: dict[str, Any] | None,
@@ -728,11 +749,20 @@ def pace_deficit_state(
     from lu_machinery.api.subscription_usage import pace_expected_pct, pace_is_deficit, pace_is_visible
 
     record = info if isinstance(info, dict) else {}
+    status = record.get("status") or (record.get("interactive") or {}).get("status")
+    if not snapshot_stale and (target := active_pool_pace(record)):
+        overflow = target["target_verdict"] == "overflow"
+        return {
+            "raw_deficit": overflow,
+            "uncovered": overflow,
+            "covered_by": [],
+            "status": pool_pace_status(record, status),
+            "reason": target["pace_reason"],
+        }
     if pace is None:
         pace = record.get("codexbar") or record.get("pace") or record
     current = (now or datetime.now(UTC)).astimezone(UTC)
     raw = pace_is_deficit(pace, now=current)
-    status = record.get("status") or (record.get("interactive") or {}).get("status")
     result: dict[str, Any] = {
         "raw_deficit": raw,
         "uncovered": raw,
@@ -1059,6 +1089,23 @@ def pace_forecast(
         return unavailable("stale forecast: capacity marked unknown_stale")
     if record.get("freshness") == "unavailable" or native.get("freshness") == "unavailable":
         return unavailable("missing forecast: usage probe unavailable")
+
+    if target := active_pool_pace(record):
+        target_at = _reset_time(target.get("target_at"))
+        projected = _number(target.get("projected_left_at_target_pct"))
+        if target_at is None or target_at <= current or projected is None:
+            return unavailable("target forecast expired or incomplete")
+        return {
+            "available": True,
+            "reason": "",
+            "source": "pool_target",
+            "remaining_pct": plan_remaining_pct(record),
+            "hours_to_reset": None,
+            "burn_pct_per_hour": target.get("burn_pct_per_hour"),
+            "projected_surplus_pct": projected,
+            "projected_surplus_per_hour": projected / ((target_at - current).total_seconds() / 3600.0),
+            "will_last_to_reset": None,
+        }
 
     raw_fc = record.get("forecast")
     fc: Mapping[str, Any] | None = raw_fc if isinstance(raw_fc, Mapping) else None

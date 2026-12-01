@@ -1523,6 +1523,7 @@ def compute_usage_pace(
         "delta_pct": delta,
         "expected_pct": expected,
         "actual_pct": actual,
+        "burn_pct_per_hour": actual * 3600.0 / elapsed if elapsed > 0 else None,
         "eta_seconds": eta_seconds,
         "will_last_to_reset": will_last_to_reset,
         "speed_multiplier": speed_multiplier,

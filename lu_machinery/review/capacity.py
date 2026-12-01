@@ -62,12 +62,19 @@ def review_capacity(
         threshold = policy.near_cap_remaining_pct
         max_age_s = credit_lane.probe_max_age_s(policy)
     freshness, reason = credit_lane.observation_freshness(record, diagnostics, max_age_s)
-    pace = record.get("codexbar") or record.get("pace") or record
-    delta = pace.get("weekly_pace_delta_pct") if isinstance(pace, Mapping) else None
+    target = credit_lane.active_pool_pace(record)
+    if target:
+        headroom = target.get("headroom_pct")
+        delta = -headroom if (
+            target["target_verdict"] == "overflow" and isinstance(headroom, (int, float)) and not isinstance(headroom, bool)
+        ) else None
+    else:
+        pace = record.get("codexbar") or record.get("pace") or record
+        delta = pace.get("weekly_pace_delta_pct") if isinstance(pace, Mapping) else None
     pressure = (
         max(0.0, delta) if isinstance(delta, (int, float)) and not isinstance(delta, bool) and isfinite(delta) else 0.0
     )
-    if str(record.get("status") or "").strip().lower() == "hot":
+    if credit_lane.pool_pace_status(record, str(record.get("status") or "").strip().lower()) == "hot":
         pressure = max(pressure, 1.0)
     runtime = record.get("runtime")
     scheduler = record.get("scheduler")

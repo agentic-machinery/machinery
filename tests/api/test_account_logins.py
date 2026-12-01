@@ -484,18 +484,30 @@ def _pool_pace_at_fixture_time():
     return state_router._pool_pace(_fixture_now())
 
 
-def test_routing_status_of_a_pool_running_out_before_reset_is_never_cool(usage_files):
+def test_routing_status_of_a_pool_running_out_before_reset_is_never_cool(usage_files, monkeypatch):
     """Defect class: routing calls a pool "cool" while the page shows it running out before its reset
     (Codex b at a 25-point deficit), so neither dispatch nor the alert metric sees the short pool."""
     from lu_machinery.api import state_router, subscriptions
 
     cache = json.loads(usage_files.cache.read_text())
     cache["pools"]["Codex b"] = json.loads(json.dumps(cache["pools"]["Claude b"]))  # the same deficit pace
+    fresh_at = "2030-01-01T11:59:00Z"
+    cache["pools"]["Codex b"]["read_at"] = fresh_at
     usage_files.cache.write_text(json.dumps(cache))
+    read_monitor = subscriptions._monitor_reading
+
+    def monitor_reading(pool):
+        record = read_monitor(pool)
+        if pool == "claude:b":
+            assert record is not None
+            return {**record, "freshness": "fresh", "fetched_at": fresh_at}
+        return record
+
+    monkeypatch.setattr(subscriptions, "_monitor_reading", monitor_reading)
     pool_pace = _pool_pace_at_fixture_time()
     assert pool_pace["source"] == "ok"
     assert pool_pace["pools"]["codex:b"]["status"] == "hot"
-    assert pool_pace["pools"]["codex:b"]["runs_out_at"] == "2030-01-01T13:30:00Z"
+    assert pool_pace["pools"]["codex:b"]["runs_out_at"] == "2030-01-01T13:59:00Z"
 
     warnings: list[str] = []
     rows = {"codex:b": {"status": "cool"}, "claude": {"status": "cool", "interactive": {"status": "cool"}}}
