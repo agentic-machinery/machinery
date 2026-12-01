@@ -44,12 +44,13 @@ import secrets
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -149,6 +150,98 @@ class ScratchPolicy:
                 raise ValueError("scratch thresholds must be finite and positive")
 
 
+class _PathNode:
+    """One component of a lexical path index. ``end`` marks a reference that stops here."""
+
+    __slots__ = ("end", "kids", "pids")
+
+    def __init__(self) -> None:
+        self.kids: dict[str, _PathNode] = {}
+        self.pids: list[int] = []
+        self.end = False
+
+
+class _RefIndex:
+    """Lexical answer to :func:`task_referenced`, built once per reference set.
+
+    A reference matches when it is the path, lies under it, or is its immediate
+    parent. Component tuples are the raw ``Path.parts`` (``..`` stays), and the
+    anchor selects the tree, so ``/`` and ``//`` do not share a prefix.
+    """
+
+    def __init__(self, references: frozenset[Path] | set[Path]) -> None:
+        self._roots: dict[str, _PathNode] = {}
+        for ref in references:
+            node = self._roots.setdefault(ref.anchor, _PathNode())
+            for part in ref.parts:
+                node = node.kids.setdefault(part, _PathNode())
+            node.end = True
+
+    def _node(self, path: Path) -> _PathNode | None:
+        node = self._roots.get(path.anchor)
+        if node is None:
+            return None
+        for part in path.parts:
+            node = node.kids.get(part)
+            if node is None:
+                return None
+        return node
+
+    def covers(self, path: Path) -> bool:
+        """True when some reference is ``path``, under it, or exactly its parent."""
+        if path.anchor in self._roots and self._node(path) is not None:
+            # An empty ``Path.parts`` (``.``) matches every reference of that anchor.
+            return True
+        parent = self._node(path.parent)
+        return parent is not None and parent.end
+
+
+class _PidIndex:
+    """Process references keyed so each temp entry asks only its own subtree."""
+
+    def __init__(self, references: list[tuple[int, Path]]) -> None:
+        self._roots: dict[str, _PathNode] = {}
+        for pid, ref in references:
+            node = self._roots.setdefault(ref.anchor, _PathNode())
+            for part in ref.parts:
+                node = node.kids.setdefault(part, _PathNode())
+            node.pids.append(pid)
+
+    def pids_under(self, path: Path) -> list[int]:
+        """Sorted pids whose reference is ``path`` or under it, using raw ``Path.parts``."""
+        node = self._roots.get(path.anchor)
+        if node is None:
+            return []
+        for part in path.parts:
+            node = node.kids.get(part)
+            if node is None:
+                return []
+        found: list[int] = []
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            if current.pids:
+                found.extend(current.pids)
+            stack.extend(current.kids.values())
+        if not found:
+            return []
+        return sorted(set(found))
+
+
+# One index per reference list object. Apply rechecks reuse a cached snapshot's list.
+_PID_INDEX_IDS: dict[int, tuple[list[tuple[int, Path]], _PidIndex]] = {}
+
+
+def _pid_index_for(references: list[tuple[int, Path]]) -> _PidIndex:
+    slot = _PID_INDEX_IDS.get(id(references))
+    if slot is not None and slot[0] is references:
+        return slot[1]
+    index = _PidIndex(references)
+    _PID_INDEX_IDS.clear()
+    _PID_INDEX_IDS[id(references)] = (references, index)
+    return index
+
+
 @dataclass(frozen=True)
 class TaskInventory:
     """Current task records, paths named by unsettled tasks, and whether every record was read.
@@ -161,6 +254,10 @@ class TaskInventory:
     records: dict[str, dict[str, Any]]
     references: frozenset[Path]
     complete: bool
+    ref_index: _RefIndex = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "ref_index", _RefIndex(self.references))
 
 
 def _absolute_paths(value: Any) -> Iterator[str]:
@@ -176,17 +273,24 @@ def _absolute_paths(value: Any) -> Iterator[str]:
             yield item
 
 
-def _reference_forms(value: str) -> set[Path]:
+def _reference_forms(value: str, cache: dict[str, set[Path]] | None = None) -> set[Path]:
     """The lexical and resolved forms of a recorded path, so ``/tmp`` aliases still match.
 
     The resolved form comes from the spelling itself: like the kernel, it
     follows a symlink before a later ``..`` (``alias/../x`` leaves the alias
     target), which folding ``..`` first would misread as a different path.
+    ``cache`` reuses forms for a repeated spelling inside one inventory load.
     """
+    if cache is not None:
+        cached = cache.get(value)
+        if cached is not None:
+            return cached
     forms = {Path(os.path.normpath(value))}
     # A looping alias keeps only its lexical form.
     with contextlib.suppress(OSError, RuntimeError):
         forms.add(Path(value).resolve())
+    if cache is not None:
+        cache[value] = forms
     return forms
 
 
@@ -231,6 +335,285 @@ def _carries_task_identity(path: Path, raw: bytes) -> bool:
         return True
 
 
+# inotify(7) flags. A directory watch reports these for the files in it.
+_IN_CLOEXEC = 0x80000
+_IN_NONBLOCK = 0x800
+# IN_ATTRIB is omitted: reading a record updates its atime and would invalidate the
+# inventory the read just built. A content change is IN_MODIFY or IN_CLOSE_WRITE.
+_IN_WATCH = (
+    0x00000002  # IN_MODIFY
+    | 0x00000008  # IN_CLOSE_WRITE
+    | 0x00000040  # IN_MOVED_FROM
+    | 0x00000080  # IN_MOVED_TO
+    | 0x00000100  # IN_CREATE
+    | 0x00000200  # IN_DELETE
+    | 0x00000400  # IN_DELETE_SELF
+    | 0x00000800  # IN_MOVE_SELF
+    | 0x00004000  # IN_Q_OVERFLOW
+)
+
+
+_IN_LOST = 0x00004000 | 0x00000400 | 0x00000800 | 0x00002000 | 0x00008000  # overflow, delete/move self, unmount, ignored
+_EVENT = struct.Struct("iIII")
+
+
+class _StoreWatch:
+    """Non-blocking inotify watch on one task directory."""
+
+    def __init__(self, root: Path) -> None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.inotify_init1.argtypes = (ctypes.c_int,)
+        libc.inotify_init1.restype = ctypes.c_int
+        libc.inotify_add_watch.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
+        libc.inotify_add_watch.restype = ctypes.c_int
+        fd = libc.inotify_init1(_IN_CLOEXEC | _IN_NONBLOCK)
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1")
+        watched = libc.inotify_add_watch(fd, os.fsencode(os.path.realpath(root)), _IN_WATCH)
+        if watched < 0:
+            error = ctypes.get_errno()
+            os.close(fd)
+            raise OSError(error, "inotify_add_watch")
+        self._fd = fd
+
+    def poll(self) -> set[str] | None:
+        """Names with a pending event, empty when quiet, ``None`` when events were lost."""
+        names: set[str] = set()
+        lost = False
+        while True:
+            try:
+                chunk = os.read(self._fd, 65536)
+            except BlockingIOError:
+                return None if lost else names
+            if not chunk:
+                return None
+            offset = 0
+            while offset + _EVENT.size <= len(chunk):
+                _wd, mask, _cookie, length = _EVENT.unpack_from(chunk, offset)
+                offset += _EVENT.size
+                raw = chunk[offset : offset + length]
+                offset += length
+                if mask & _IN_LOST:
+                    lost = True
+                    continue
+                if length:
+                    names.add(os.fsdecode(raw.split(b"\0", 1)[0]))
+
+    def close(self) -> None:
+        os.close(self._fd)
+
+
+class _TaskBuild:
+    """One store scan. Receipt documents are not kept; only their path spellings are."""
+
+    __slots__ = ("complete_scan", "contrib", "failed", "forms", "receipt_owner", "receipt_refs", "records")
+
+    def __init__(self) -> None:
+        self.records: dict[str, dict[str, Any]] = {}
+        self.contrib: dict[str, set[Path]] = {}
+        # Receipt file -> owner. Path sets are kept only while that owner is unsettled.
+        self.receipt_owner: dict[str, str] = {}
+        self.receipt_refs: dict[str, set[Path]] = {}
+        self.failed: set[str] = set()
+        self.forms: dict[str, set[Path]] = {}
+        self.complete_scan = True
+
+
+class _TaskCache:
+    __slots__ = ("build", "inventory", "root", "watch")
+
+    def __init__(self, root: Path, build: _TaskBuild, inventory: TaskInventory, watch: _StoreWatch) -> None:
+        self.root = root
+        self.build = build
+        self.inventory = inventory
+        self.watch = watch
+
+
+# A few stores at a time. Older watches are closed so a test run cannot leak fds.
+_TASK_CACHE: dict[str, _TaskCache] = {}
+_TASK_CACHE_LIMIT = 4
+
+
+def _remember_tasks(key: str, cached: _TaskCache) -> None:
+    _TASK_CACHE[key] = cached
+    while len(_TASK_CACHE) > _TASK_CACHE_LIMIT:
+        old_key, old = next(iter(_TASK_CACHE.items()))
+        if old_key == key:
+            return
+        old.watch.close()
+        del _TASK_CACHE[old_key]
+
+
+def _forget_tasks(key: str) -> None:
+    old = _TASK_CACHE.pop(key, None)
+    if old is not None:
+        old.watch.close()
+
+
+def _release_heap() -> None:
+    """Return malloc arenas after a large parse. Live objects stay; RSS does not."""
+    try:
+        libc = ctypes.CDLL(None)
+        trim = getattr(libc, "malloc_trim", None)
+        if trim is None:
+            return
+        trim.argtypes = (ctypes.c_size_t,)
+        trim.restype = ctypes.c_int
+        trim(0)
+    except (OSError, AttributeError):
+        return
+
+
+def _drop_stem(build: _TaskBuild, stem: str) -> None:
+    build.records.pop(stem, None)
+    build.contrib.pop(stem, None)
+    build.receipt_owner.pop(stem, None)
+    build.receipt_refs.pop(stem, None)
+    build.failed.discard(stem)
+
+
+def _absorb_task_file(root: Path, name: str, build: _TaskBuild) -> None:
+    """Fold one directory entry into ``build``, matching a full scan of that file."""
+    if not name.endswith(".json"):
+        return
+    stem = name.removesuffix(".json")
+    if _SUPERSEDED_RECORD_RE.search(name):
+        _drop_stem(build, stem)
+        return
+    path = root / name
+    _drop_stem(build, stem)
+    # A name that is no longer in the directory is absent, as a fresh scan would show.
+    if not path.is_symlink() and not path.exists():
+        return
+    # Even an unreadable/malformed newer run shadows an older parent ID.
+    build.records[stem] = {"status": None, "finished_at": None, "record_sha256": None}
+    try:
+        if path.is_symlink():
+            raise ValueError("symlinked task record")
+        raw = path.read_bytes()
+        # The shared reader validates every file first, so record-shaped damage under
+        # a receipt name (unknown schema, misnamed v2 record) still fails closed, and a
+        # record-shaped file under a receipt name meets the identity check below.
+        data = parse_task_record(path, raw)
+        if data is None:
+            if _is_dispatcher_sidecar(path):
+                payload = json_depth.loads(raw, max_depth=512)
+                owner = payload.get("task_id") if isinstance(payload, dict) else None
+                if isinstance(owner, str) and owner and owner != stem:
+                    build.receipt_owner[stem] = owner
+                    # A settled owner's receipt names nothing this sweep can protect.
+                    # Keeping those strings was the multi-hundred-megabyte peak.
+                    record = build.records.get(task_record_path(root, owner).stem)
+                    if record is None or record["status"] not in REAPABLE_STATES:
+                        refs: set[Path] = set()
+                        for value in _absolute_paths(payload):
+                            refs.update(_reference_forms(value, build.forms))
+                        if refs:
+                            build.receipt_refs[stem] = refs
+                    return
+            if _carries_task_identity(path, raw):
+                raise ValueError("task claim without a record shape")
+            return  # Evidence JSON: claims nothing and hides no record.
+        if "task_id" in data and data["task_id"] != stem:
+            raise ValueError("not a current task record")
+    except (OSError, ValueError, RecursionError):
+        build.failed.add(stem)
+        return
+    build.records[stem] = {
+        "status": data.get("status"),
+        "finished_at": data.get("finished_at"),
+        "record_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    if data.get("status") not in REAPABLE_STATES:
+        refs: set[Path] = set()
+        for value in _absolute_paths(data):
+            refs.update(_reference_forms(value, build.forms))
+        if refs:
+            build.contrib[stem] = refs
+
+
+def _load_build(root: Path) -> _TaskBuild:
+    build = _TaskBuild()
+    try:
+        with os.scandir(root) as entries:
+            names = sorted(entry.name for entry in entries if entry.name.endswith(".json"))
+    except OSError:
+        build.complete_scan = False
+        return build
+    for name in names:
+        _absorb_task_file(root, name, build)
+    for stem, owner in list(build.receipt_owner.items()):
+        record = build.records.get(task_record_path(root, owner).stem)
+        if record is not None and record["status"] in REAPABLE_STATES:
+            build.receipt_refs.pop(stem, None)
+    build.forms.clear()
+    return build
+
+
+def _replace_build(build: _TaskBuild, fresh: _TaskBuild) -> None:
+    build.complete_scan = fresh.complete_scan
+    build.contrib = fresh.contrib
+    build.failed = fresh.failed
+    build.forms = fresh.forms
+    build.receipt_owner = fresh.receipt_owner
+    build.receipt_refs = fresh.receipt_refs
+    build.records = fresh.records
+
+
+def _apply_names(root: Path, build: _TaskBuild, names: set[str]) -> None:
+    for name in names:
+        _absorb_task_file(root, name, build)
+
+
+def _catch_up(root: Path, build: _TaskBuild, watch: _StoreWatch) -> bool:
+    """Apply queued file names until the watch is quiet. False when events were lost."""
+    reloads = 0
+    for _ in range(8):
+        events = watch.poll()
+        if events is None:
+            reloads += 1
+            if reloads > 2:
+                return False
+            _replace_build(build, _load_build(root))
+            continue
+        if not events:
+            return True
+        _apply_names(root, build, events)
+    return False
+
+
+def _inventory_from_build(root: Path, build: _TaskBuild) -> TaskInventory:
+    if not build.complete_scan:
+        return TaskInventory({}, frozenset(), False)
+    references: set[Path] = set()
+    for paths in build.contrib.values():
+        references.update(paths)
+    for stem, owner in list(build.receipt_owner.items()):
+        record = build.records.get(task_record_path(root, owner).stem)
+        if record is not None and record["status"] in REAPABLE_STATES:
+            continue
+        refs = build.receipt_refs.get(stem)
+        if refs is None:
+            _absorb_task_file(root, f"{stem}.json", build)
+            refs = build.receipt_refs.get(stem, set())
+        references.update(refs)
+    build.forms.clear()
+    return TaskInventory(build.records, frozenset(references), not build.failed)
+
+
+def _refresh_tasks(cached: _TaskCache) -> TaskInventory | None:
+    events = cached.watch.poll()
+    if events is None:
+        return None
+    if not events:
+        return cached.inventory
+    _apply_names(cached.root, cached.build, events)
+    if not _catch_up(cached.root, cached.build, cached.watch):
+        return None
+    cached.inventory = _inventory_from_build(cached.root, cached.build)
+    return cached.inventory
+
+
 def load_tasks(root: Path) -> TaskInventory:
     """Read current task records and every absolute path an unsettled record names.
 
@@ -251,79 +634,120 @@ def load_tasks(root: Path) -> TaskInventory:
     record name, unknown schema, wrong identity), receipt names included, and
     any other task claim whose ``task_id`` is not its file name still make the
     inventory incomplete.
+
+    A later call in this process re-reads only the files the directory watch
+    names. A lost event queue, or a watch that cannot be opened, reads the
+    whole store. The parsed receipt documents are not kept.
     """
-    records: dict[str, dict[str, Any]] = {}
-    references: set[Path] = set()
-    receipts: list[tuple[str, Any]] = []
-    try:
-        with os.scandir(root) as entries:
-            names = sorted(entry.name for entry in entries if entry.name.endswith(".json"))
-    except OSError:
-        return TaskInventory({}, frozenset(), False)
-    complete = True
-    for name in names:
-        if _SUPERSEDED_RECORD_RE.search(name):
-            continue
-        stem = name.removesuffix(".json")
-        path = root / name
-        # Even an unreadable/malformed newer run shadows an older parent ID.
-        records[stem] = {"status": None, "finished_at": None, "record_sha256": None}
+    key = os.fspath(root)
+    cached = _TASK_CACHE.get(key)
+    if cached is not None:
         try:
-            if path.is_symlink():
-                raise ValueError("symlinked task record")
-            raw = path.read_bytes()
-            # The shared reader validates every file first, so record-shaped damage under
-            # a receipt name (unknown schema, misnamed v2 record) still fails closed, and a
-            # record-shaped file under a receipt name meets the identity check below.
-            data = parse_task_record(path, raw)
-            if data is None:
-                owner = _receipt_owner(path, stem, raw)
-                if owner is not None:
-                    receipts.append((owner, json_depth.loads(raw, max_depth=512)))
-                    continue
-                if _carries_task_identity(path, raw):
-                    raise ValueError("task claim without a record shape")
-                continue  # Evidence JSON: claims nothing and hides no record.
-            if "task_id" in data and data["task_id"] != stem:
-                raise ValueError("not a current task record")
-        except (OSError, ValueError, RecursionError):
-            complete = False
-            continue
-        records[stem] = {
-            "status": data.get("status"),
-            "finished_at": data.get("finished_at"),
-            "record_sha256": hashlib.sha256(raw).hexdigest(),
-        }
-        if data.get("status") not in REAPABLE_STATES:
-            for value in _absolute_paths(data):
-                references.update(_reference_forms(value))
-    for owner, receipt in receipts:
-        record = records.get(task_record_path(root, owner).stem)
-        if record is None or record["status"] not in REAPABLE_STATES:
-            for value in _absolute_paths(receipt):
-                references.update(_reference_forms(value))
-    return TaskInventory(records, frozenset(references), complete)
+            inventory = _refresh_tasks(cached)
+        except OSError:
+            inventory = None
+        if inventory is not None:
+            return inventory
+        _forget_tasks(key)
+    watch: _StoreWatch | None
+    try:
+        watch = _StoreWatch(root)
+    except OSError:
+        watch = None
+    build = _load_build(root)
+    if watch is not None:
+        try:
+            caught = _catch_up(root, build, watch)
+        except OSError:
+            caught = False
+        if caught and build.complete_scan:
+            inventory = _inventory_from_build(root, build)
+            _remember_tasks(key, _TaskCache(root, build, inventory, watch))
+            _release_heap()
+            return inventory
+        watch.close()
+    _release_heap()
+    return _inventory_from_build(root, build)
 
 
 def task_referenced(path: Path, references: frozenset[Path]) -> bool:
     """Protect equality, lexical descendants and the immediate parent without resolving."""
-    parts = path.parts
-    parent = path.parent
-    # Component prefixes avoid constructing and traversing ancestor paths.
-    return any(
-        (ref.anchor == path.anchor and ref.parts[:len(parts)] == parts) or ref == parent
-        for ref in references
-    )
+    return _RefIndex(references).covers(path)
 
 
 def task_attribution(name: str, records: dict[str, dict[str, Any]]) -> list[str]:
-    """Use complete task IDs with a suffix boundary, never issue/prefix guesses."""
-    matches = [key for key in records if name == key or any(name.startswith(key + sep) for sep in ("-", ".", "_"))]
-    # A specific run takes precedence over its earlier, shorter task ID.
-    return sorted(matches, key=lambda key: (-len(key), key))[:1]
+    """Use complete task IDs with a suffix boundary, never issue/prefix guesses.
+
+    The longest matching id wins. Boundary prefixes of one name differ in length,
+    so the old lexicographic tie-break never fires; an exact name match is that longest id.
+    """
+    if name in records:
+        return [name]
+    best: str | None = None
+    best_len = -1
+    for index, char in enumerate(name):
+        if char not in "-._":
+            continue
+        prefix = name[:index]
+        if prefix in records and index > best_len:
+            best = prefix
+            best_len = index
+    return [best] if best is not None else []
 
 
-def process_snapshot(proc_root: Path = Path("/proc")) -> tuple[list[tuple[int, Path]], bool]:
+_REAL_PROC = Path("/proc")
+# Digest shared by one liveness check so the process scan and the holder probe hash /proc once.
+_SHARED_DIGEST: list[bytes | None] = [None]
+# digest -> snapshot, and digest+scope -> holder probe. Replaced when the digest changes.
+_PROC_CACHE: dict[str, tuple[Any, ...]] = {}
+
+
+def _real_proc_digest() -> bytes:
+    """Identity of every process cwd, fd target and maps size, excluding this process's maps.
+
+    This process's maps grow as it allocates, which must not look like a new holder.
+    Fd targets are included so a replaced descriptor is a new digest. Maps contribute
+    their size: a same-size rewrite of a maps file is not distinguished.
+    """
+    hasher = hashlib.blake2b(digest_size=16)
+    self_pid = str(os.getpid())
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return b"\0"
+    for pid in sorted(names):
+        if not pid.isdigit():
+            continue
+        base = "/proc/" + pid
+        hasher.update(pid.encode())
+        hasher.update(b"\0")
+        try:
+            hasher.update(os.fsencode(os.readlink(base + "/cwd")))
+        except OSError:
+            hasher.update(b"?")
+        hasher.update(b"\0")
+        try:
+            fds = sorted(os.listdir(base + "/fd"))
+        except OSError:
+            fds = []
+            hasher.update(b"?")
+        for name in fds:
+            hasher.update(name.encode())
+            try:
+                hasher.update(os.fsencode(os.readlink(base + "/fd/" + name)))
+            except OSError:
+                hasher.update(b"?")
+            hasher.update(b"\0")
+        if pid != self_pid:
+            try:
+                hasher.update(str(os.stat(base + "/maps").st_size).encode())
+            except OSError:
+                hasher.update(b"?")
+        hasher.update(b"\n")
+    return hasher.digest()
+
+
+def process_snapshot(proc_root: Path = _REAL_PROC) -> tuple[list[tuple[int, Path]], bool]:
     """Collect cwd, open-FD and mapped-file references for ALL users; unreadable live processes are unknown.
 
     A file mapped into memory stays reachable after its descriptor closes, so
@@ -333,7 +757,23 @@ def process_snapshot(proc_root: Path = Path("/proc")) -> tuple[list[tuple[int, P
     are emitted in reports. A live process the kernel will not let us inspect
     (another user's, or a same-user non-dumpable one) could hold anything, so
     any such process makes the snapshot incomplete.
+
+    Repeated reads of the live ``/proc`` reuse the previous snapshot while cwd,
+    fd targets and maps sizes are unchanged. A supplied proc root is never cached.
     """
+    digest: bytes | None = None
+    if proc_root == _REAL_PROC:
+        digest = _SHARED_DIGEST[0] if _SHARED_DIGEST[0] is not None else _real_proc_digest()
+        cached = _PROC_CACHE.get("snap")
+        if cached is not None and cached[0] == digest:
+            return cached[1], cached[2]
+    references, complete = _process_snapshot_body(proc_root)
+    if digest is not None:
+        _PROC_CACHE["snap"] = (digest, references, complete)
+    return references, complete
+
+
+def _process_snapshot_body(proc_root: Path) -> tuple[list[tuple[int, Path]], bool]:
     references: list[tuple[int, Path]] = []
     complete = True
     try:
@@ -462,6 +902,16 @@ def holder_probe(location: Path) -> HolderProbe:
         argv = []
     if not argv:
         return HolderProbe("failed", "invalid_command")
+    digest = _SHARED_DIGEST[0] if _SHARED_DIGEST[0] is not None else _real_proc_digest()
+    cached = _PROC_CACHE.get("probe")
+    if cached is not None and cached[0] == digest and cached[1] == command:
+        return cached[2]
+    probe = _run_holder_probe(argv)
+    _PROC_CACHE["probe"] = (digest, command, probe)
+    return probe
+
+
+def _run_holder_probe(argv: list[str]) -> HolderProbe:
     try:
         # The unit's own configured command as a fixed argv, never a shell; its output is only parsed.
         # Whoever sets this environment already controls the sweep's interpreter, so it adds no trust.
@@ -484,22 +934,72 @@ def holder_probe(location: Path) -> HolderProbe:
     return HolderProbe("complete", references=references, records=result.stdout.count(b"\0"))
 
 
+_PROCESS_SNAPSHOT_IMPL = process_snapshot
+_HOLDER_PROBE_IMPL = holder_probe
+
+
 def liveness_snapshot(location: Path) -> tuple[list[tuple[int, Path]], bool, HolderProbe]:
     """The sweep's own process snapshot, merged with a complete holder probe for ``location``.
 
     A complete probe adds every path it printed as held (so each printed path
     and its ancestors count as in use) and makes the snapshot complete. Any
     other probe outcome leaves the own snapshot exactly as it was.
+
+    One /proc digest covers both reads. A test that replaces ``process_snapshot``
+    does not pay for it, and does not reuse a probe cached for another command.
     """
-    references, complete = process_snapshot()
-    probe = holder_probe(location)
+    share = process_snapshot is _PROCESS_SNAPSHOT_IMPL or (
+        holder_probe is _HOLDER_PROBE_IMPL and os.environ.get(HOLDER_PROBE_ENV) is not None
+    )
+    if share:
+        _SHARED_DIGEST[0] = _real_proc_digest()
+    try:
+        references, complete = process_snapshot()
+        probe = holder_probe(location)
+    finally:
+        _SHARED_DIGEST[0] = None
     if probe.outcome == "complete":
         return [*references, *probe.references], True, probe
     return references, complete, probe
 
 
+_WORKTREE_CACHE: dict[str, tuple[tuple[int, ...], set[Path]]] = {}
+
+
+def _git_list_stamp(repo_root: Path) -> tuple[int, ...] | None:
+    """Change times that move when a worktree is added. ``None`` when ``.git`` is absent.
+
+    A later worktree updates ``.git/worktrees`` and not ``.git`` itself, so both are watched.
+    """
+    stamps: list[int] = []
+    for path in (repo_root / ".git", repo_root / ".git" / "worktrees"):
+        try:
+            stamps.append(path.stat().st_mtime_ns)
+        except OSError:
+            continue
+    return tuple(stamps) if stamps else None
+
+
 def registered_worktrees(repo_root: Path) -> set[Path] | None:
-    """Query the current repository; a failed Git probe is never clear."""
+    """Query the current repository; a failed Git probe is never clear.
+
+    A successful list is reused while the git directory's change times are
+    unchanged. A failure is not cached.
+    """
+    stamp = _git_list_stamp(repo_root)
+    key = os.fspath(repo_root)
+    if stamp is not None:
+        cached = _WORKTREE_CACHE.get(key)
+        if cached is not None and cached[0] == stamp:
+            return set(cached[1])
+    found = _registered_worktrees(repo_root)
+    if found is not None and stamp is not None:
+        _WORKTREE_CACHE[key] = (stamp, found)
+        return set(found)
+    return found
+
+
+def _registered_worktrees(repo_root: Path) -> set[Path] | None:
     try:
         result = subprocess.run(
             ["git", "worktree", "list", "--porcelain", "-z"],
@@ -663,9 +1163,7 @@ def classify_path(
     if matches:
         row["task"] = matches[0]
         row["task_record"] = records[matches[0]]
-    row["live_pids"] = sorted({
-        pid for pid, ref in references if ref.anchor == resolved.anchor and ref.parts[:len(parts)] == parts
-    })
+    row["live_pids"] = _pid_index_for(references).pids_under(resolved)
     # Conservatively protect ancestors and descendants of registrations.
     if worktrees is None:
         reason = "git_registration_unknown"
@@ -680,7 +1178,7 @@ def classify_path(
         reason = tree_reason
     elif row["live_pids"]:
         reason = "live_process"
-    elif task_referenced(resolved, tasks.references):
+    elif tasks.ref_index.covers(resolved):
         reason = "task_reference"
     elif not process_complete:
         reason = "liveness_unknown"
@@ -1101,7 +1599,7 @@ def quarantined_problem(
         if problem:
             return problem
     if attribution_changed(row, inventory.records) or any(
-        task_referenced(path, inventory.references) for path in (origin, quarantined)
+        inventory.ref_index.covers(path) for path in (origin, quarantined)
     ):
         return "quarantine_task_reference"
     references, complete, _probe = liveness_snapshot(quarantined)
@@ -1201,7 +1699,7 @@ def purge_problem(entry: Entry, task_root: Path) -> str | None:
     inventory = load_tasks(task_root)
     if not inventory.complete:
         return "purge_task_inventory_unknown"
-    if any(task_referenced(path, inventory.references) for path in (entry.original, location)):
+    if any(inventory.ref_index.covers(path) for path in (entry.original, location)):
         return "purge_task_reference"
     if entry.intent.get("expiry"):
         _, problem = scratch_expiry(location, origin=entry.original, now=time.time(), expected=entry.intent["expiry"])
