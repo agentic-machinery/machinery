@@ -49,6 +49,8 @@ def test_instruction_free_dispatch_delivers_trusted_core(tmp_path, monkeypatch, 
     binary.write_text(f"#!{sys.executable}\n" + r'''
 import json, pathlib, sys, tomllib
 args = sys.argv[1:]
+if args == ["--version"]:  # the legacy build a Cursor launch identifies first
+    sys.exit(print("2026.12.01-2cce722"))
 layers = [sys.stdin.buffer.read().decode()]
 for i, arg in enumerate(args[:-1]):
     if arg in {"--prompt-file", "--append-system-prompt-file"}:
@@ -139,6 +141,8 @@ def sources_mcp_config(mode="read-only"):
 
 
 STUB = """import json, os, pathlib, sys
+if sys.argv[1:] == ["--version"]:  # the legacy build a Cursor launch identifies first
+    sys.exit(print("2026.12.01-2cce722"))
 # Codex rejects mcp_servers.sources with no url and no command. An empty CODEX_HOME
 # config.toml is that case; the workspace-write argv has to carry the transport.
 if os.environ.get("STUB_CODEX_EMPTY_CONFIG") == "1":
@@ -175,6 +179,11 @@ def test_private_repo_workers_can_load_shared_skills_and_task_records(tmp_path, 
 
     primary, private = tmp_path / "control plane", tmp_path / "private checkout"
     private.mkdir()
+    if provider == "cursor":  # a stand-in that reports the legacy build: a Cursor launch identifies it first
+        (tmp_path / "bin").mkdir()
+        (tmp_path / "bin/cursor-agent").write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 2026.12.01-2cce722\n")
+        (tmp_path / "bin/cursor-agent").chmod(0o755)
+        monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ.get('PATH', os.defpath)}")
     shared = primary / "agents_extensions/shared"
     for name in ("takeover", "full-send", "review-loop"):
         skill = shared / "skills" / name / "SKILL.md"

@@ -15,6 +15,14 @@ from lu_machinery.lib import rules_core
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 
+def _cursor_agent(directory):
+    """A cursor-agent stand-in that reports the legacy build for --version (the launch identifies its build)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "cursor-agent").write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 2026.12.01-2cce722\n")
+    (directory / "cursor-agent").chmod(0o755)
+    return str(directory)
+
+
 
 
 
@@ -51,7 +59,7 @@ def test_correction_launch_prepares_core_after_selecting_final_prompt(tmp_path):
     """Defect class: a fresh correction launch overwrites its already-prepared rules context."""
     spec = spec_at(tmp_path, "cursor")
     correction = b"Keep the same verdict.\nPrevious reply: valid finding.\r\n"
-    invocation = runtime_context.build(spec, {}, launch_prompt=correction)
+    invocation = runtime_context.build(spec, {"PATH": _cursor_agent(tmp_path / "bin")}, launch_prompt=correction)
     assert invocation.stdin.startswith(rules_core.core_block().encode())
     assert invocation.stdin.endswith(correction)
     assert b"Original brief" not in invocation.stdin
@@ -130,6 +138,7 @@ def test_dispatch_uses_preflight_content_seat_despite_sanitized_child_environmen
     addendum.write_text("Content-seat trusted addendum\n")
     monkeypatch.setenv("LU_PRODUCT_ROOT", str(tmp_path))
     monkeypatch.setenv("LU_RULES_SEAT", "content")
+    monkeypatch.setenv("PATH", _cursor_agent(tmp_path / "bin") + os.pathsep + os.environ.get("PATH", os.defpath))
     assert rules_core.require_core() == "content"
     env = child_env(spec)
     assert "LU_RULES_SEAT" not in env

@@ -12,6 +12,7 @@ import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1322,3 +1323,82 @@ def test_agy_sandbox_rejects_non_ascii_configured_slug_origin_and_gh_host(tmp_pa
 
     refusal, named = agy_sandbox._gh_parse(["pr", "view", "1"], {"GH_HOST": "github.com\u00a0"})
     assert refusal is not None and named == []
+
+
+def _cursor_agent(directory: Path, banner: str, name: str = "cursor-agent") -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / name).write_text(f"#!/bin/sh\n[ \"$1\" = --version ] && printf '%s\\n' {shlex.quote(banner)}\n")
+    (directory / name).chmod(0o755)
+    return directory / name
+
+
+@pytest.mark.parametrize(("formal", "banner", "name", "refusal"), [
+    (True, "2026.12.01-2cce722", "cursor-agent", None),
+    (True, "grok 2.0.6 (945b2101f8a1, public 1.0.97) [unified]", "agent-host", "cursor_cli_build_unqualified"),
+    (False, "grok 2.0.6 (945b2101f8a1, public 1.0.97) [unified]", "agent-host", None),
+    (False, "grok 2.0.6 (945b2101f8a1, public 1.0.97) [unified]", "cursor-agent", "cursor_cli_build_ambiguous"),
+    (False, "Cursor Agent", "cursor-agent", "cursor_cli_build_unknown"),
+])
+def test_the_boundary_starts_only_a_recognised_cursor_build_and_reviews_only_on_legacy(tmp_path, formal, banner, name,
+                                                                                         refusal):
+    """Defect class (#1777): the executable the boundary starts is a unified Grok Build 2.x binary behind the
+    cursor-agent alias, and a run that can become a review of record runs on it unrecorded, or an unknown or
+    ambiguous build runs at all."""
+    from lu_machinery.dispatcher.types import Invocation, TaskSpec
+
+    alias = tmp_path / "bin/cursor-agent"
+    alias.parent.mkdir()
+    alias.symlink_to(_cursor_agent(tmp_path / "install", banner, name))
+    options = {"branch": "claude/x", "pr": "7"} if formal else {"pinned_head": "a" * 40}
+    spec = TaskSpec("wb-test", "cursor", "grok-4.7-high", "high", "read-only", tmp_path, tmp_path / "prompt",
+                    tmp_path / "final", options=options)
+    argv = write_boundary.launcher(spec, Invocation([str(alias)], None, {"PATH": str(alias.parent)}, None),
+                                   tmp_path / "wb-test.json")
+    flag = argv[argv.index("--cursor-build") + 1]
+    assert flag == ("legacy" if formal else "any") and argv.index("--cursor-build") < argv.index("--")
+    boundary = SimpleNamespace(args=SimpleNamespace(provider_env={"PATH": str(alias.parent)}, cursor_build=flag),
+                               receipt={})
+    if refusal is None:
+        started = write_boundary._Boundary._cursor_build(boundary, str(alias))
+        entry = str((tmp_path / "install" / name).resolve())
+        assert boundary.receipt["cli_build"]["entry_point"] == entry
+        # A legacy build starts from the entry point it was identified as, so a repointed alias cannot start
+        # another build after the check (#1777 F2); a unified build keeps the alias's name and never reviews.
+        assert started == (entry if banner.startswith("2026.") else str(alias))
+        return
+    with pytest.raises(write_boundary.Refused, match=f"^{refusal}: "):
+        write_boundary._Boundary._cursor_build(boundary, str(alias))
+    # The receipt still names a recognised build it refused.
+    assert ("cli_build" in boundary.receipt) == (refusal == "cursor_cli_build_unqualified")
+
+
+@pytest.mark.parametrize(("build", "refused"), [
+    ({"channel": "legacy", "sha256": "a" * 64, "stable": True}, False),
+    ({"channel": "legacy", "sha256": "a" * 64, "stable": False}, True),
+    ({"channel": "legacy", "sha256": "a" * 64}, True),
+    ("legacy", True),
+])
+def test_a_cursor_run_whose_build_changed_while_it_ran_cannot_settle(tmp_path, build, refused):
+    """Defect class (#1777): an update moves or rewrites the cursor-agent entry point between the boundary's
+    identification and the provider's exit, and the task record names a build that did not run."""
+    alias = tmp_path / "bin/cursor-agent"
+    entry = _cursor_agent(tmp_path / "v1", "2026.12.01-2cce722")
+    alias.parent.mkdir()
+    alias.symlink_to(entry)
+    receipt = {"cli_build": {"entry_point": str(entry.resolve()),
+                             "sha256": hashlib.sha256(entry.read_bytes()).hexdigest()}}
+    boundary = SimpleNamespace(receipt=receipt)
+    write_boundary._Boundary._cursor_build_stable(boundary, str(alias))
+    assert receipt["cli_build"]["stable"] is True
+    alias.unlink()
+    alias.symlink_to(_cursor_agent(tmp_path / "v2", "2026.12.02-3ddf833"))
+    write_boundary._Boundary._cursor_build_stable(boundary, str(alias))
+    assert receipt["cli_build"]["stable"] is False
+    task = tmp_path / "wb-test.json"
+    write_boundary.receipt_file(task).write_text(json.dumps({
+        "schema": write_boundary.SCHEMA, "task_id": "wb-test", "mode": "read-only", "status": "ran",
+        "canary": {"passed": True}, "import": {"status": "unchanged"}, "cli_build": build}))
+    summary, refusal = write_boundary.verify(task, "wb-test", "read-only")
+    assert summary["cli_build"] == build
+    assert refusal == ("write_boundary_unproven: the cursor-agent build changed while the run set up or ran"
+                       if refused else None)

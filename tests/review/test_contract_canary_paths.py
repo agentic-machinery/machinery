@@ -53,6 +53,10 @@ MODELS = {
 }
 
 
+CURSOR_BUILD = {"channel": "legacy", "version": "2026.12.01-2cce722", "banner": "2026.12.01-2cce722",
+                "sha256": "a" * 64}
+
+
 def _git(repo: Path, *args: str) -> str:
     return subprocess.run(
         ["git", *args], cwd=repo, check=True, capture_output=True, text=True, env=sanitized_git_env(), timeout=10
@@ -113,7 +117,9 @@ def task(route: str, head: str, **changes: object) -> dict:
     # The providers that attest the model from their own stream, as the live records show.
     if route == "cursor":
         record.update(resolved_model="Grok 4.7 256K High", resolved_model_known=True,
-                      resolved_model_source="cursor-stream-json")
+                      resolved_model_source="cursor-stream-json", write_boundary={"status": "ran", "cli_build": dict(
+                          CURSOR_BUILD, entry_point="/home/u/.local/share/cursor-agent/versions/2026.12.01-2cce722/"
+                          "cursor-agent", stable=True)})
     elif route == "agy":
         record.update(resolved_model=MODELS["agy"], resolved_model_known=True, resolved_model_source="agy-stream-json")
     record.update(changes)
@@ -172,6 +178,25 @@ def test_record_refuses_a_route_whose_attested_model_is_not_formal(repo, route: 
     canary.build_receipt(task(route, head), RECEIPT, head=head)  # the attested formal model passes
     with pytest.raises(canary.CanaryError, match="did not attest a formal reviewer"):
         canary.build_receipt(task(route, head, **changes), RECEIPT, head=head)
+
+
+@pytest.mark.usefixtures('configured_roots', 'tasks')
+@pytest.mark.parametrize("build", [
+    None, {}, {"stable": True}, {**CURSOR_BUILD, "stable": False}, {**CURSOR_BUILD, "sha256": ""},
+    {**CURSOR_BUILD, "stable": "true"},
+])
+def test_a_cursor_receipt_names_the_cli_build_that_ran(repo, build) -> None:
+    """Defect class (#1777): a Cursor canary receipt cannot say which cursor-agent build ran, so a legacy pass
+    stands in for a unified run at the same head, or a build that changed mid-run, or the reverse."""
+    _, head = repo
+    receipt = canary.build_receipt(task("cursor", head), RECEIPT, head=head)
+    assert receipt["cli_build"] == CURSOR_BUILD  # channel, version, banner and bytes; never the host path
+    unified = {**CURSOR_BUILD, "channel": "unified", "version": "2.0.6",
+               "banner": "grok 2.0.6 (945b2101f8a1, public 1.0.97) [unified]", "stable": True}
+    assert canary.build_receipt(task("cursor", head, write_boundary={"cli_build": unified}), RECEIPT,
+                                head=head)["cli_build"]["channel"] == "unified"
+    with pytest.raises(canary.CanaryError, match="did not record the cursor-agent build"):
+        canary.build_receipt(task("cursor", head, write_boundary={"cli_build": build}), RECEIPT, head=head)
 
 
 @pytest.mark.usefixtures('configured_roots', 'tasks')
