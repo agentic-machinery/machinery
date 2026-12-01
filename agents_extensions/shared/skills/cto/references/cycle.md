@@ -33,6 +33,7 @@ never fine.
    Those claims never return launcher supervisory requests (the authority
    filter in `lu_machinery/fleet_comms/authority.py:1603-1626` and `:2330-2332`); hand the
    `claude-epics` drain back once another epics lane driver holds the lease again. Claim and read each delivery, then dispatch if the delivery permits it, then apply and ack the outcome even if no work launches.
+   Ack only a delivery whose full body this session has read, one delivery at a time; never ack a claim list as a whole.
    Before answering a worker's decision request, list the orders already sent to that task with
    `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms fleet exchange --recipient <task-id> --since <dispatch time>`
    (the bare task id, not its `claude/<task-id>` sender label, and the dispatch time from its task
