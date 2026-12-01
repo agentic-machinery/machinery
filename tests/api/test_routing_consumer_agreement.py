@@ -361,6 +361,7 @@ def provider_calls(monkeypatch: pytest.MonkeyPatch) -> ProviderCalls:
     monkeypatch.setattr(urllib.request, "urlopen", capture("urllib.request.urlopen"))
     monkeypatch.setattr(state_router, "refresh_provider_usage_data", capture("refresh_provider_usage_data"))
     monkeypatch.setattr(state_router, "refresh_api_account_data", capture("refresh_api_account_data"))
+    monkeypatch.setattr(state_router, "get_cursor_lane_usage", lambda: None)
     monkeypatch.setattr(credit_lane, "datetime", _FrozenDatetime)
     return calls
 
