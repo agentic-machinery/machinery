@@ -3203,6 +3203,115 @@ def test_unbound_ukrainian_source_claims_refused_before_publication(
     assert (tasks / "review-one.result").read_bytes() == raw
 
 
+# Captured Sources output as the server writes it: indented JSON, prose with a JSON payload, wrapped Markdown.
+_VESUM_JSON = {"word": "щодня", "matches": [{"lemma": "щодня", "pos": "adv", "tags": "adv"}]}
+_FORMATTED_OUTPUTS = {
+    "indented-json": json.dumps(_VESUM_JSON, indent=2, ensure_ascii=False),
+    "prose-and-json": "Batch inspection: 1 words\n- **щодня** — ok\n\nRaw payload:\n"
+    + json.dumps(_VESUM_JSON, indent=2, ensure_ascii=False),
+    "line-break": "VESUM: щодня — прислівник,\n  тег adv, незмінювана форма",
+    "emphasis": "- **VESUM**: щодня — *прислівник*, тег __adv__",
+    "emphasis-line-break": "- **VESUM**: *щодня — прислівник\n  часу*",
+    "number": json.dumps({"word": "щодня", "best_confidence": 0.8}, indent=2),
+    "escaped-quotes": json.dumps({"word": "щодня", "note": '"pos": "noun"'}, indent=2, ensure_ascii=False),
+    "string-spacing": json.dumps({"word": "щодня", "v": "1. 0"}, indent=2),
+    "literal-markers": "ESUM: (*dьnь), (*sъ dьnь)",
+    "detached-mark": "VESUM: за ́мок",
+    "word-inside": "VESUM: stage",
+}
+
+
+def _record_formatted_excerpt(monkeypatch, tmp_path, output, excerpt):
+    """Record an APPROVE citing ``excerpt`` from ``output`` in a row's sources and evidence and a finding's expected."""
+    from lu_machinery.review.review_contract import (
+        build_item_packet,
+        captured_sources_events,
+        render_item_packet,
+        validate_ukrainian_reply_claims,
+    )
+
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    packet = build_item_packet([{"id": "a", "text": "щодня"}])
+    prompt = tmp_path / "brief.md"
+    prompt.write_text(render_item_packet(packet))
+    captured_source_trace(tasks, tool="verify_words", arguments={"words": ["щодня"]}, output=output)
+    row = {"id": "a", "verdict": "APPROVE", "finding": "none", "sources": excerpt,
+           "evidence": [{"receipt_id": "step-4", "quote": excerpt}]}
+    reply = "VERDICT: APPROVE\n```ukrainian-item-judgments\n" + json.dumps({
+        "schema": "ukrainian-item-judgments.v1", "items": [row]}) + "\n```\n"
+    write_task(tasks, reply=reply, review_profile="ukrainian", sources_mcp_call_count=1,
+               prompt_file=str(prompt), prompt_sha256=hashlib.sha256(prompt.read_bytes()).hexdigest())
+    events = captured_sources_events((tasks / "logs" / "review-one.stdout.log").read_text())
+    finding = {"findings": [{"id": "F1", "expected": excerpt, "evidence": {"receipt_id": "step-4"}}]}
+    _, expected = validate_ukrainian_reply_claims(
+        "VERDICT: APPROVE\n```json\n" + json.dumps(finding) + "\n```\n", tool_events=events)
+    try:
+        result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    except recorder.RecordError as exc:
+        return exc, expected, comments, calls
+    return result, expected, comments, calls
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
+@pytest.mark.parametrize("shape,excerpt", [
+    ("indented-json", '"lemma": "щодня", "pos": "adv", "tags": "adv"'),
+    ("prose-and-json", '"lemma": "щодня", "pos": "adv"'),
+    ("line-break", "VESUM: щодня — прислівник, тег adv"),
+    ("line-break", "VESUM:"),
+    ("emphasis-line-break", "**VESUM**: *щодня — прислівник часу*"),
+])
+def test_ukrainian_excerpt_copied_across_formatting_supports_approval(monkeypatch, tmp_path, shape, excerpt):
+    """Defect class: a correct quote is refused on formatting (#1867).
+
+    The excerpt is copied as captured from output that breaks lines: indented JSON (spacing copied), prose
+    followed by an indented JSON payload, wrapped prose, and Markdown emphasis across a line break (marks
+    copied). Each line break and its indentation is written as one space. An exact excerpt ending at
+    punctuation still matches. A free-text source claim, an evidence quote and a finding's ``expected`` all match.
+    """
+    result, expected, comments, calls = _record_formatted_excerpt(
+        monkeypatch, tmp_path, _FORMATTED_OUTPUTS[shape], excerpt)
+    assert not isinstance(result, Exception), result
+    assert result["verdict"] == "APPROVED"
+    assert sweep.parse_marker(comments[0]["body"])["coverage"] == ["a"]
+    assert calls == {"posts": 1, "statuses": 1}
+    assert expected.claims_unsupported == 0 and expected.dropped_claims == ()
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
+@pytest.mark.parametrize("shape,excerpt", [
+    ("indented-json", '"lemma": "щодня", "pos": "adv", "tags": "noun"'),
+    ("indented-json", '"lemma": "щоденно", "pos": "adv"'),
+    ("indented-json", '"lemma":"щодня","pos":"adv","tags":"adv"'),
+    ("line-break", "VESUM: щодня — іменник, тег adv"),
+    ("line-break", "VESUM: що дня — прислівник"),
+    ("emphasis", "**VESUM**: щодня — *прикметник*, тег __adv__"),
+    ("emphasis", "VESUM: щодня — прислівник, тег adv"),
+    ("escaped-quotes", '"pos": "noun"'),
+    ("string-spacing", '"v": "1.0"'),
+    ("literal-markers", "ESUM: (dьnь), (sъ dьnь)"),
+    ("detached-mark", "VESUM: за́мок"),
+    ("word-inside", "tag"),
+    ("number", '"best_confidence": 0'),
+    ("number", '"best_confidence": 0.80'),
+    ("number", "8"),
+])
+def test_ukrainian_excerpt_altered_after_normalization_still_refused(monkeypatch, tmp_path, shape, excerpt):
+    """Defect class: normalization that admits invented evidence (#1867).
+
+    Each excerpt differs from the captured output by more than a line break: a changed word, tag or lemma, a
+    split word, JSON spacing removed, emphasis marks dropped, a field that is only text inside a JSON string,
+    changed spacing inside a value, a literal ``*`` removed, a combining mark attached, a cited term the output
+    holds only inside a word, or a number that is only part of the captured number.
+    """
+    refused, expected, comments, calls = _record_formatted_excerpt(
+        monkeypatch, tmp_path, _FORMATTED_OUTPUTS[shape], excerpt)
+    assert isinstance(refused, recorder.RecordError) and "UKRAINIAN_CLAIMS_UNSUPPORTED" in str(refused)
+    reasons = {entry["reason"] for entry in json.loads(str(refused).split(": ", 1)[1])}
+    assert reasons == {"quote_not_in_result", "claim_not_in_captured_output"}
+    assert comments == [] and calls == {"posts": 0, "statuses": 0}
+    assert [entry["reason"] for entry in expected.dropped_claims] == ["quote_not_in_result"]
+
+
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
 @pytest.mark.usefixtures("agent_runtime_roots")
 @pytest.mark.parametrize("shape", [
