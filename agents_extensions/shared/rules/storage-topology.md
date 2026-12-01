@@ -84,7 +84,8 @@ to SQLite `DELETE` journal mode with no `-wal`/`-shm`/`-journal` sidecars, held
 hashing, and paired with a sibling `<generation>.receipt.json`
 (`sources-generation.receipt.v1`, `state: "published"`, `sha256`, `size_bytes`)
 written before the selector is replaced atomically (`os.replace`) and the data
-directory is fsynced (exit 4 / `SelectorSwitchNotDurable` if that fsync fails).
+directory is fsynced (exit 4 / `SelectorSwitchNotDurable` if that fsync fails,
+keeping the already-replaced selector and new generation).
 Published generations are immutable at rest: `storage hold` and `storage lift`
 refuse the store, its generations, and its stages with
 `selected_generation_immutable`. Legacy `WAL` generations (from `bootstrap` or
@@ -107,8 +108,10 @@ rebaselined to `DELETE`. Rules:
    tracked connections close, journal-mode changes are refused
    (`stage_journal_mode_changed`), the stage is sealed to `DELETE` and checked
    for post-growth headroom, and a new generation is published (byte-identical
-   no-op writes skip publication); any exception, non-zero exit, or timeout
-   (exit 124) discards the stage. Writable opens of the selector, any
+   no-op writes skip publication); a writer exception, pre-switch publish error,
+   non-zero writer exit, or timeout (exit 124) discards the stage and leaves the
+   selector unchanged, whereas `SelectorSwitchNotDurable` (CLI exit 4) keeps the
+   already-replaced selector and new generation. Writable opens of the selector, any
    generation, or the pre-bootstrap file are refused
    (`selected_generation_immutable`), as is naming a generation or stage
    directly to `store_writer`.
