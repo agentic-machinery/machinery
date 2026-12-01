@@ -595,7 +595,7 @@ POOL_IDS = {
 POOL_STATUSES = ("cool", "hot", "near_cap", "unknown")
 POOL_PACE_REASONS = frozenset({
     "lasts_to_reset", "on_pace", "too_early_in_window", "runs_out_before_reset", "ran_out_before_reset",
-    "weekly_used_up",
+    "weekly_used_up", "session_used_up",
     "no_reading", "read_time_in_future", NO_MONITOR_READING, PROVIDER_ERROR, "unreadable_reading",
     "usage_cache_missing", "usage_cache_not_configured", "usage_cache_unreadable", "usage_cache_invalid",
     "no_weekly_window", "not_reported", "no_pace", "last_to_reset_unknown", "no_account_row",
@@ -641,6 +641,26 @@ def _routing_deficit(pace: Mapping[str, Any]) -> bool | None:
     })
 
 
+def _window_used_pct(window: Mapping[str, Any]) -> float | None:
+    """A window's used percent in 0..100, else None.
+
+    ``used_pct`` is rounded for display. The cap uses the percent the window
+    accepted, and falls back to the display value for a row that has none.
+    """
+    used = _number(window.get("used_pct_exact"))
+    if used is None or not 0.0 <= used <= 100.0:
+        used = _number(window.get("used_pct"))
+    return used if used is not None and 0.0 <= used <= 100.0 else None
+
+
+def _window_used_up(window: Mapping[str, Any]) -> bool:
+    """A readable window at the cap whose reset has not passed (a passed reset describes the old window)."""
+    if window.get("status") != "ok" or window.get("reset_passed") is not False:
+        return False
+    used = _window_used_pct(window)
+    return used is not None and used >= _EXHAUSTED_USED_PCT
+
+
 def pool_status(row: Mapping[str, Any]) -> dict[str, Any]:
     """One account row's pace verdict, from the same pace the page shows.
 
@@ -652,33 +672,39 @@ def pool_status(row: Mapping[str, Any]) -> dict[str, Any]:
     run out. A cap reading that lasts to reset is not ``near_cap``. ``cool``:
     the pace lasts, the reading is on pace, or the window is too young for a
     pace. ``unknown``: no reading, no weekly window, or no pace verdict;
-    never ``cool``. A stale reading keeps its verdict and says so.
+    never ``cool``. A stale reading keeps its verdict and says so. A used-up
+    five-hour (session) window is ``near_cap`` (``session_used_up``) until that
+    window resets, whatever the weekly pace says: the provider refuses work then
+    (AGY answers 429 for its Claude/GPT quota), and ``resets_at`` is the session reset.
     """
     reading, weekly, pace = row.get("reading") or {}, row.get("weekly") or {}, row.get("pace") or {}
+    session = _dict(row.get("session"))
 
     def verdict(status: str, reason: str | None) -> dict[str, Any]:
         out = {"status": status, "pace_reason": reason, "stale": reading.get("status") == "stale",
                "resets_at": weekly.get("resets_at"), "runs_out_at": None, "runs_out_in_s": None}
-        if status in {"hot", "near_cap"} and pace.get("status") == "ok":
+        if reason == "session_used_up":
+            out["resets_at"] = session.get("resets_at")
+        elif status in {"hot", "near_cap"} and pace.get("status") == "ok":
             out.update(runs_out_at=pace.get("runs_out_at"), runs_out_in_s=pace.get("runs_out_in_s"))
         return out
 
     if reading.get("status") not in {"fresh", "stale"}:
         return verdict("unknown", reading.get("reason") or "no_reading")
+    session_out = _window_used_up(session)
     if weekly.get("status") != "ok":
-        return verdict("unknown", weekly.get("reason") or "no_weekly_window")
-    # used_pct is rounded for display. The cap uses the percent the window
-    # accepted, and falls back to the display value for a row that has none.
-    used = _number(weekly.get("used_pct_exact"))
-    if used is None or not 0.0 <= used <= 100.0:
-        used = _number(weekly.get("used_pct"))
-    if used is None or not 0.0 <= used <= 100.0:
-        return verdict("unknown", "unreadable_reading")
+        return verdict("near_cap", "session_used_up") if session_out else verdict(
+            "unknown", weekly.get("reason") or "no_weekly_window")
+    used = _window_used_pct(weekly)
+    if used is None:
+        return verdict("near_cap", "session_used_up") if session_out else verdict("unknown", "unreadable_reading")
     if pace.get("status") == "ok" and not _pace_row_readable(pace):
-        return verdict("unknown", "unreadable_reading")
+        return verdict("near_cap", "session_used_up") if session_out else verdict("unknown", "unreadable_reading")
     # Missing pace is not evidence the remainder lasts, so the cap stays near_cap.
     if used >= _EXHAUSTED_USED_PCT and pace.get("lasts_to_reset") is not True:
         return verdict("near_cap", "weekly_used_up")
+    if session_out:
+        return verdict("near_cap", "session_used_up")
     if pace.get("status") != "ok":
         if pace.get("reason") == "too_early_in_window":
             return verdict("cool", "too_early_in_window")

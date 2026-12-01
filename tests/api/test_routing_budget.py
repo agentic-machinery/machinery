@@ -413,6 +413,79 @@ def test_in_flight_uses_index_without_rereading_terminal_records(tmp_path: Path,
     assert state_router._in_flight_by_agent(tmp_path / "missing") is None
 
 
+def test_per_account_in_flight_is_never_reported_as_the_lane_aggregate(tmp_path: Path) -> None:
+    """Defect class: per-account in-flight reported as an aggregate.
+
+    The lane map sums both Claude accounts under ``claude`` (the lane routing reads as
+    pool claude:a) and keeps AGY's two quotas under one seat. The pool view must count
+    each task on the account and quota it draws, and never put an unrecorded account
+    on the default one.
+    """
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    records = [
+        {"agent": "claude", "claude_account": "b"},
+        {"agent": "claude", "claude_account": "b"},
+        {"agent": "claude", "claude_account": "a"},
+        {"agent": "claude"},
+        {"agent": "codex", "codex_account": "b-sub"},
+        {"agent": "codex", "codex_account": "sub"},
+        {"agent": "codex", "codex_account": "api"},
+        {"agent": "agy", "model": "claude-sonnet-5-5"},
+        {"agent": "agy", "model": "gemini-4-neon-high"},
+    ]
+    for index, record in enumerate(records):
+        (tasks / f"t{index}.json").write_text(
+            json.dumps({"task_id": f"t{index}", "status": "spawning", **record}), encoding="utf-8"
+        )
+    by_pool: dict[str, int] = {}
+    lanes = state_router._in_flight_by_agent(tasks, by_pool=by_pool)
+    assert lanes is not None and lanes["claude"] == 4 and lanes["codex"] == 2 and lanes["codex:b"] == 1
+    assert by_pool == {
+        "claude:a": 1, "claude:b": 2, "unattributed": 1, "codex:a": 1, "codex:b": 1,
+        "agy:claude_gpt": 1, "agy:gemini": 1,
+    }
+    pools = state_router._public_routing_budget({"pools": state_router._pool_view({"pools": {}}, by_pool)})["pools"]
+    assert {pool: row["in_flight"] for pool, row in pools.items()} == {
+        "claude:a": 1, "claude:b": 2, "codex:a": 1, "codex:b": 1, "agy:gemini": 1, "agy:claude_gpt": 1, "grok": 0,
+    }
+
+
+def test_used_up_agy_claude_gpt_session_window_shows_the_sub_pool_exhausted(monkeypatch) -> None:
+    """Defect class: a used-up sub-quota window shown as available.
+
+    AGY answers 429 for Claude/GPT models while that quota's five-hour window is used
+    up, even when its weekly pace lasts. The pool view routing publishes must show that
+    sub-pool exhausted until the session reset, and the Gemini quota stays its own pool.
+    """
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+
+    def window(used: float, resets_at: str) -> dict[str, object]:
+        return {"status": "ok", "used_pct": used, "used_pct_exact": used, "left_pct": 100 - used,
+                "resets_at": resets_at, "reset_passed": False, "window_minutes": 300}
+
+    pace = {"status": "ok", "headroom_pct": 5.0, "expected_used_pct": 25.0, "lasts_to_reset": True,
+            "state": "on_pace", "runs_out_at": None, "runs_out_in_s": None}
+    rows = [
+        {"account": "AGY Gemini", "reading": {"status": "fresh"}, "pace": pace,
+         "weekly": window(20.0, "2026-12-03T07:00:00Z"), "session": window(10.0, "2026-11-30T14:00:00Z")},
+        {"account": "AGY Claude/GPT", "reading": {"status": "fresh"}, "pace": pace,
+         "weekly": window(20.0, "2026-12-03T07:00:00Z"), "session": window(100.0, "2026-11-30T16:30:00Z")},
+    ]
+    snapshot = {"sources": {"usage_cache": {"status": "ok"}}, "providers": [{"provider": "agy", "accounts": rows}]}
+    monkeypatch.setattr(state_router.subscriptions, "subscriptions_snapshot", lambda now=None: snapshot)
+
+    pools = state_router._public_routing_budget(
+        {"pools": state_router._pool_view(state_router._pool_pace(now), {})}
+    )["pools"]
+    assert pools["agy:claude_gpt"]["status"] == "near_cap"
+    assert pools["agy:claude_gpt"]["pace_reason"] == "session_used_up"
+    assert pools["agy:claude_gpt"]["resets_at"] == "2026-11-30T16:30:00Z"
+    assert (pools["agy:claude_gpt"]["used_pct"], pools["agy:claude_gpt"]["target_used_pct"]) == (20.0, 25.0)
+    assert pools["agy:claude_gpt"]["session"]["used_pct"] == 100.0
+    assert (pools["agy:gemini"]["status"], pools["agy:gemini"]["pace_reason"]) == ("cool", "lasts_to_reset")
+
+
 def test_prepaid_thresholds_currency_and_account_cap(monkeypatch, tmp_path):
     path = tmp_path / "budgets.yaml"
     path.write_text("deepseek:\n  near_cap_usd: 10\n  warm_usd: 40\nopenrouter:\n  near_cap_usd: 10\n  warm_usd: 40\n")

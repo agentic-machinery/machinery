@@ -309,12 +309,15 @@ def _snapshot_is_stale(
 
 def _in_flight_by_agent(
     tasks_dir: Path | None = None, *, task_generation: list[str] | None = None,
+    by_pool: dict[str, int] | None = None,
 ) -> dict[str, int] | None:
     """Count active delegate tasks, optionally scoped to a MonitorContext tasks dir.
     When *tasks_dir* is set, preserve the same PID-liveness semantics as
     ``delegate_api.active_delegate_tasks`` (dead ``running`` PIDs → zombie, not in-flight).
     None when active work cannot be observed (missing tasks dir, read failure):
     unknown load, never published as measured zeros (#9740 F5).
+    *by_pool*, when given, receives the same tasks counted by subscription pool
+    (:func:`_in_flight_pool_key`); it stays empty when the result is None.
     """
     in_flight = {agent: 0 for agent in (*AGENT_NAMES, "deepseek")}
     try:
@@ -338,6 +341,10 @@ def _in_flight_by_agent(
         if agent:
             key = _in_flight_agent_key(agent, task, tasks_dir)
             in_flight[key] = in_flight.get(key, 0) + 1
+            if by_pool is not None:
+                pool = _in_flight_pool_key(agent, task, tasks_dir)
+                if pool is not None:
+                    by_pool[pool] = by_pool.get(pool, 0) + 1
     return in_flight
 
 
@@ -860,6 +867,44 @@ def _apply_pool_pace(records: Mapping[str, Any], pool_pace: Mapping[str, Any], w
             warnings.append(f"lane {lane}: pool {pool} runs out before its reset{when} — {new}, not {current}")
 
 
+def _pool_view(pool_pace: Mapping[str, Any], in_flight_by_pool: Mapping[str, int] | None) -> dict[str, Any]:
+    """Every subscription pool's verdict, actual use against target pace, resets and in-flight count.
+
+    One row per ``subscriptions.POOL_IDS`` pool, AGY's Claude/GPT quota included as its own
+    pool. The verdict is :func:`subscriptions.pool_statuses`, the same one the Prometheus
+    exporter and the machinery page show. ``used_pct`` is the weekly window's actual use and
+    ``target_used_pct`` the share an even burn would have used by now; ``session`` is the
+    five-hour window. ``in_flight`` counts active tasks on that account (None when active
+    work is not observable); tasks with no recorded account are ``unattributed_in_flight``.
+    """
+    snapshot = panel_values.mapping(pool_pace.get("subscriptions"))
+    rows = {
+        row.get("account"): row
+        for provider in snapshot.get("providers") or [] if isinstance(provider, dict)
+        for row in provider.get("accounts") or [] if isinstance(row, dict)
+    }
+    verdicts = panel_values.mapping(pool_pace.get("pools"))
+    pools: dict[str, Any] = {}
+    for account, pool in subscriptions.POOL_IDS.items():
+        row = panel_values.mapping(rows.get(account))
+        weekly = panel_values.mapping(row.get("weekly"))
+        session = panel_values.mapping(row.get("session"))
+        pace = panel_values.mapping(row.get("pace"))
+        paced = pace.get("status") == "ok"
+        pools[pool] = {
+            **(panel_values.mapping(verdicts.get(pool)) or {"status": "unknown", "pace_reason": "no_account_row"}),
+            "used_pct": weekly.get("used_pct") if weekly.get("status") == "ok" else None,
+            "target_used_pct": pace.get("expected_used_pct") if paced else None,
+            "headroom_pct": pace.get("headroom_pct") if paced else None,
+            "session": {
+                "used_pct": session.get("used_pct") if session.get("status") == "ok" else None,
+                "resets_at": session.get("resets_at") if session.get("status") == "ok" else None,
+            },
+            "in_flight": None if in_flight_by_pool is None else in_flight_by_pool.get(pool, 0),
+        }
+    return pools
+
+
 def _overlay_notebook_lane_usage(
     agents: dict[str, Any],
     *,
@@ -1100,7 +1145,12 @@ def _compute_dispatch_routing_budget(
         logging.getLogger("state_router").debug("Failed to compute lane health: %s", exc)
         health_records = LaneHealthScan(observed=False, error=f"lane health scan failed: {type(exc).__name__}")
 
-    in_flight_by_agent = _in_flight_by_agent(resolved_tasks_dir, task_generation=task_generation)
+    in_flight_by_pool: dict[str, int] = {}
+    in_flight_by_agent = _in_flight_by_agent(
+        resolved_tasks_dir, task_generation=task_generation, by_pool=in_flight_by_pool
+    )
+    pool_flight = None if in_flight_by_agent is None else in_flight_by_pool
+    unattributed_in_flight = None if pool_flight is None else pool_flight.get(_UNATTRIBUTED_POOL, 0)
     api_accounts = _build_api_accounts_payload(fresh=fresh_codexbar, health_records=health_records)
 
     # Empty config case: unknown statuses, suppressed rec (no confident pick from absent data)
@@ -1200,6 +1250,8 @@ def _compute_dispatch_routing_budget(
             "generated_at": _isoformat_z(current_time),
             "agents": agents,
             "reset_reserve": load_reset_reserve(now=current_time),
+            "pools": _pool_view(_pool_pace(current_time), pool_flight),
+            "unattributed_in_flight": unattributed_in_flight,
             "api_accounts": api_accounts,
             "in_flight": in_flight_by_agent,
             "recommendation": rec,
@@ -1895,6 +1947,8 @@ def _compute_dispatch_routing_budget(
         "codex_accounts": codex_accounts,
         "reset_reserve": reset_reserve,
         **({"subscriptions": pool_pace.get("subscriptions")} if include_subscriptions else {}),
+        "pools": _pool_view(pool_pace, pool_flight),
+        "unattributed_in_flight": unattributed_in_flight,
         "api_accounts": api_accounts,
         "in_flight": in_flight_by_agent,
         "recommendation": rec,
@@ -1998,6 +2052,47 @@ def _in_flight_agent_key(agent: str, task: dict[str, Any], tasks_dir: Path | Non
     if agent == "codex" and _task_codex_account(task, tasks_dir) == "b-sub":
         return "codex:b"
     return agent
+
+
+# The pool key of an active task whose subscription account was not recorded.
+_UNATTRIBUTED_POOL = "unattributed"
+# Codex account labels (``codex_accounts``, aliases included) and their pool; an omitted
+# label is the default subscription (a). API-key labels draw no subscription pool.
+_CODEX_ACCOUNT_POOLS: dict[str | None, str | None] = {
+    None: "codex:a", "sub": "codex:a", "a-sub": "codex:a", "b-sub": "codex:b", "b": "codex:b", "codex:b": "codex:b",
+    "api": None, "a-api": None, "b-api": None,
+}
+
+
+def _in_flight_pool_key(agent: str, task: dict[str, Any], tasks_dir: Path | None) -> str | None:
+    """The subscription pool (``subscriptions.POOL_IDS``) one active task draws, else None.
+
+    The lane counts above keep one key per seat, so ``claude`` sums both Claude
+    accounts and ``codex`` is account a only. A Claude task counts on the account it
+    recorded; a task with no recorded subscription account is ``unattributed``, never
+    counted on the default account. An AGY task draws the Claude/GPT quota for a
+    ``claude-``/``gpt-`` model and the Gemini quota otherwise, the same split admission
+    meters (``dispatch_admission``). API-key and non-subscription seats have no pool.
+    An unknown Codex label is ``unattributed`` too.
+    """
+    if agent == "claude":
+        account = task.get("claude_account")
+        if account in {"a", "b"}:
+            return f"claude:{account}"
+        return None if isinstance(account, str) and account else _UNATTRIBUTED_POOL
+    if agent == "codex":
+        raw = task.get("codex_account")
+        if raw is None and tasks_dir is not None and isinstance(task.get("task_id"), str):
+            raw = _task_file_codex_account(tasks_dir, task["task_id"])
+        if raw is not None and not isinstance(raw, str):
+            return _UNATTRIBUTED_POOL
+        return _CODEX_ACCOUNT_POOLS.get(raw, _UNATTRIBUTED_POOL)
+    if agent in {"agy", "gemini"}:
+        model = task.get("model")
+        return "agy:claude_gpt" if isinstance(model, str) and model.startswith(("claude-", "gpt-")) else "agy:gemini"
+    if agent in {"grok", "cursor"}:
+        return "grok"
+    return None
 
 
 def _task_codex_account(task: dict[str, Any], tasks_dir: Path | None) -> str:
@@ -2527,6 +2622,7 @@ _ROUTING_NUMBERS = frozenset({
     "count", "cooldown_s", "leftover_pct", "pace_delta_pct", "available_count", "remaining_resets",
     "plan_remaining_pct", "near_cap_remaining_pct", "rate_limited_count", "rate_limit_window_s",
     "hours_to_natural_reset", "free_resets_available", "hold_hours", "account_remaining_usd", "runs_out_in_s",
+    "target_used_pct", "unattributed_in_flight",
 })
 _ROUTING_FLAGS = frozenset({
     "healthy", "eligible", "active", "promo_active", "stale", "will_last_to_reset", "deficit",
@@ -2547,6 +2643,7 @@ _ROUTING_CONTAINERS = frozenset({
     "primary", "secondary", "tertiary", "weekly", "five_hour", "session5h", "auto", "api", "total", "session",
     "claude_accounts", "a", "b", "claude:a", "claude:b", "codex:a", "codex:b", "fleet_burn", "counts", "5m", "1h", "24h", "7d",
     "credit", "routing", "pace_deficit", "pool_pace", "reset_reserve", "evidence", "reset_advice", "reset_credits", "claude_usage", "claude_gpt_windows", "fable_weekly",
+    "pools", *subscriptions.POOL_IDS.values(),
 })
 _CREDIT_STATES = {
     credit_lane.NOT_CONFIGURED, credit_lane.POLICY_ERROR, credit_lane.PLAN_UNKNOWN, credit_lane.PLAN_HEALTHY,

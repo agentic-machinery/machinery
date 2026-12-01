@@ -272,6 +272,9 @@ _ROUTING_BUDGET_TOP_LEVEL_KEYS = frozenset(
         "preferred_claude_account",
         # Per-account Codex view (#12696). ``agents.codex`` stays account a.
         "codex_accounts",
+        # One pool view (#1754): per-pool verdict, pace, resets and per-account in-flight.
+        "pools",
+        "unattributed_in_flight",
     }
 )
 _ROUTING_BUDGET_RECOMMENDATION_KEYS = frozenset(
