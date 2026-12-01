@@ -19,7 +19,6 @@ from pathlib import Path
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import (
-    configure_native_hook_roots,
     configured_interpreter,
     machinery_path,
     main_checkout_root,
@@ -30,6 +29,7 @@ from lu_machinery.host_context import (
     SandboxStateContext,
     hook_environment,
     hook_interpreter,
+    invocation_checkout,
     load_hook_context,
     load_host_context,
 )
@@ -396,11 +396,7 @@ def primary_guard_registration() -> dict:
 
 
 def require_dispatch_guards(worktree: Path, home: Path) -> None:
-    """Provision and verify both guards before a dispatched workspace-write AGY run."""
-    try:
-        configure_native_hook_roots(worktree)
-    except (OSError, ValueError):
-        raise AgyHookConfigError("hook_context_unavailable") from None
+    """Provision and verify both guards in a dispatch worktree whose roots are already projected."""
     try:
         install_worktree_guard(worktree)
         result = check_hook_config(hook_locations(worktree, home))
@@ -493,6 +489,24 @@ def provision_workspace_guard(cwd: Path) -> None:
         os.close(directory_fd)
 
 
+def project_launch_roots(cwd: Path) -> None:
+    """Validate the binding and the invocation checkout, then project the roots the provider inherits.
+
+    A launch step, not a hook entry: it runs in whichever bound interpreter hosts the runtime,
+    including a dispatch supervisor on a product interpreter that runs a bound review attempt in
+    process. The hook-entry loader admits only the machinery interpreter, so it refused that
+    supervisor (#1814). The full binding check validates every bound repository and interpreter.
+    """
+    try:
+        context = load_host_context()
+        invocation_checkout(cwd)
+    except (OSError, ValueError):
+        raise AgyHookConfigError("hook_context_unavailable") from None
+    if isinstance(context, SandboxStateContext):  # load_host_context refuses this for the full role
+        raise AgyHookConfigError("hook_context_unavailable")
+    os.environ.update(hook_environment(context))
+
+
 def require_hook_config(cwd: Path, home: Path, agy_home: Path | None = None, *, install: bool = False) -> None:
     """Refuse before provider subprocesses; provision missing dispatch registrations.
 
@@ -501,10 +515,7 @@ def require_hook_config(cwd: Path, home: Path, agy_home: Path | None = None, *, 
     Validate the host binding and the invocation checkout before provisioning.
     The provider and its hooks inherit the validated product and state roots.
     """
-    try:
-        configure_native_hook_roots(cwd)
-    except (OSError, ValueError):
-        raise AgyHookConfigError("hook_context_unavailable") from None
+    project_launch_roots(cwd)
     try:
         if install and main_checkout_root(cwd) != cwd:
             require_dispatch_guards(cwd, agy_home or home)

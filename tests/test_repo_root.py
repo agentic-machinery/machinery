@@ -529,6 +529,35 @@ def test_a_configured_product_cannot_hide_a_bad_invocation_git(bound_hooks, tmp_
     hooks.require_hook_config(good, home)
 
 
+def test_agy_launch_gate_admits_a_supervisor_on_the_product_interpreter(bound_hooks, tmp_path, monkeypatch):
+    """Defect class: the AGY launch gate applying the hook-entry interpreter rule to a non-hook process.
+
+    A dispatch supervisor on the product interpreter runs a bound full-access review attempt in
+    process. Its AGY launch validated roots with the hook-entry loader, which admits only the
+    machinery interpreter, and refused every such attempt with hook_context_unavailable (#1814).
+    """
+    from lu_machinery.agent_runtime import agy_hook_config as hooks
+    from tests.host_context.conftest import git
+
+    product = Path(bound_hooks.data["repos"]["public"])
+    git(product, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--allow-empty", "-qm", "base")
+    review = product / ".worktrees" / "dispatch" / "agy" / "review"
+    git(product, "worktree", "add", "-q", "--detach", str(review))
+    scoped = tmp_path / "scoped-home"
+    (scoped / ".gemini" / "config").mkdir(parents=True)
+    (scoped / ".gemini" / "config" / "hooks.json").write_text(
+        json.dumps({hooks.GUARD_NAME: hooks.guard_registration()}), encoding="utf-8"
+    )
+    supervisor = tmp_path / "product-venv" / "bin" / "python"
+    supervisor.parent.mkdir(parents=True)
+    supervisor.symlink_to(bound_hooks.python)
+    monkeypatch.setattr(sys, "executable", str(supervisor))
+
+    hooks.require_hook_config(review, tmp_path, scoped, install=True)
+    assert os.environ["LU_PRODUCT_ROOT"] == str(product)
+    assert os.environ["LU_PYTHON"] == str(bound_hooks.python)
+
+
 def test_native_hook_roots_admit_a_dedicated_non_git_state_root_beside_the_git_anchor(bound_hooks, tmp_path, monkeypatch):
     """The hook admits detached state and refuses an asserted state path that disagrees."""
     primary = Path(bound_hooks.data["repos"]["machinery"])
