@@ -933,6 +933,11 @@ class Cut:
     def git(self, repo: Path, *args: str, **kwargs) -> str:
         return self.run(["git", "-C", repo, *args], **kwargs).stdout.strip()
 
+    def fetch_public_main(self, repo: Path, remote: str) -> None:
+        # The pre-push scan needs the public head's objects to exclude already-public history.
+        self.git(repo, "fetch", "--quiet", "--no-tags", "--", remote,
+                 "+refs/heads/main:refs/remotes/origin/main", timeout=300)
+
     def committer(self) -> tuple[str, ...]:
         if not self.git_identity:
             raise CutError("no git user.name and user.email in the registered machinery checkout")
@@ -1291,6 +1296,7 @@ class Cut:
         clone = self.work / "machinery"
         self.git(clone, *self.committer(), "tag", "-a", tag, self.head, "-m", f"lu-machinery {self.version}")
         self.notes = notes
+        self.fetch_public_main(clone, self.machinery_remote)
         self.tag_pushed = True
         self.run(["git", "-C", clone, "push", self.machinery_remote, f"refs/tags/{tag}"], timeout=300)
         notes_file = self.work / "notes-prerelease.md"
@@ -1424,6 +1430,7 @@ class Cut:
         self.git(product, "add", "--", *files)
         self.git(product, *self.committer(), "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m",
                  f"{title}\n\nX-Agent: {self.x_agent}\n{verified}")
+        self.fetch_public_main(product, self.product_remote)
         self.run(["git", "-C", product, "push", self.product_remote, f"HEAD:refs/heads/{branch}"], timeout=300)
         body = self.work / "adopt-body.md"
         body.write_text(adopt_text, encoding="utf-8")
@@ -2044,8 +2051,7 @@ class Cut:
         )
         # Check duplicates before the branch is created or committed: an open conflict leaves no residue.
         post_text = self._with_release_supersedes(self.machinery_repo, title, post_text)
-        self.run(["git", "-C", clone, "fetch", "--quiet", self.machinery_remote,
-                  "+refs/heads/main:refs/remotes/origin/main"], timeout=300)
+        self.fetch_public_main(clone, self.machinery_remote)
         self.git(clone, "switch", "--quiet", "-c", branch, "refs/remotes/origin/main")
         changelog = clone / "CHANGELOG.md"
         changelog.write_text(record_changelog(changelog.read_text(encoding="utf-8"), version=self.version,
@@ -2073,6 +2079,7 @@ class Cut:
                 "--body-file", str(body.absolute()), "--base", "main", "--head", branch]
         if self.machinery_milestone is not None:
             argv.extend(["--milestone", _validate_release_milestone(self.machinery_milestone, repo_label=self.machinery_repo)])
+        self.fetch_public_main(clone, self.machinery_remote)
         try:
             self.run(["git", "-C", clone, "push", self.machinery_remote, f"HEAD:refs/heads/{branch}"], timeout=300)
         except (CutError, subprocess.SubprocessError, OSError) as exc:

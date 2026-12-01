@@ -451,12 +451,17 @@ def test_created_commit_message_declares_x_agent_and_x_verified(tmp_path, monkey
     )
     # The host pre-push scan refuses a fixture that is not the public repository. The commit is what this test reads.
     original_run = cut.run
+    last_command = []
 
     def run(argv, **kwargs):
+        nonlocal last_command
         if "push" in [str(part) for part in argv]:
+            assert last_command[:4] == [*argv[:3], "fetch"]
+            assert last_command[-2:] == [argv[4], "+refs/heads/main:refs/remotes/origin/main"]
             assert kwargs.get("env") is None
             assert cut.env()["GH_TOKEN"] == "fixture-gh"
             return subprocess.CompletedProcess([], 0, "", "")
+        last_command = argv
         return original_run(argv, **kwargs)
 
     cut.run = run
@@ -557,6 +562,8 @@ def test_adopt_pr_commits_candidate_snapshot(tmp_path, monkeypatch):
     )
     _git(product, "add", ".")
     _git(product, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "product snapshot at old pin")
+    remote = tmp_path / "product.git"
+    _git(tmp_path, "clone", "--bare", str(product), str(remote))
 
     published = tmp_path / "published"
     published.mkdir()
@@ -566,7 +573,7 @@ def test_adopt_pr_commits_candidate_snapshot(tmp_path, monkeypatch):
     lock.write_text("lu-machinery==0.1.23\n", encoding="utf-8")
     host_python = Path(sys.executable)
     cut = Cut(
-        work=tmp_path, dry_run=False, machinery_remote="", product_remote="", machinery_repo=REPO,
+        work=tmp_path, dry_run=False, machinery_remote="", product_remote=str(remote), machinery_repo=REPO,
         product_repo="example/product", host_python=host_python, primary=tmp_path,
         alert=False, x_agent="claude/claude-cto", version="0.1.23", built="0.1.23",
         git_identity=("-c", "user.name=Release Cut", "-c", "user.email=release-cut@example.invalid"),
@@ -616,6 +623,46 @@ def test_adopt_pr_commits_candidate_snapshot(tmp_path, monkeypatch):
     assert cut.git(product, "diff-tree", "--no-commit-id", "--name-only", "-r", pushed[0]).splitlines() == [
         "pyproject.toml", "snapshot.json", "uv.lock",
     ]
+
+
+def test_release_tag_push_refreshes_public_main_without_retargeting_tag(tmp_path, monkeypatch):
+    """Defect class: release tag push scans already-public history because main moved during the cut."""
+    seed = tmp_path / "seed"
+    _init_repo(seed)
+    work = tmp_path / "work"
+    work.mkdir()
+    remote = tmp_path / "machinery.git"
+    clone = work / "machinery"
+    _bare_checkout(seed, remote, clone)
+    cut = Cut(
+        work=work, dry_run=False, machinery_remote=str(remote), product_remote=str(remote),
+        machinery_repo="example/machinery", product_repo="example/product", host_python=Path(sys.executable),
+        primary=seed, alert=False, x_agent="codex/fixture", version="0.1.22",
+        git_identity=("-c", "user.name=Release Cut", "-c", "user.email=release-cut@example.invalid"),
+    )
+    cut.head = cut.git(clone, "rev-parse", "HEAD")
+    _git(seed, "commit", "--allow-empty", "-m", "main advanced during the cut")
+    _git(remote, "fetch", str(seed), "refs/heads/main:refs/heads/main")
+    public_head = cut.git(remote, "rev-parse", "refs/heads/main")
+    assert public_head != cut.head
+    assert cut.git(clone, "rev-parse", "refs/remotes/origin/main") == cut.head
+
+    run = cut.run
+
+    def run_until_tag_push(argv, **kwargs):
+        if argv[:4] == ["git", "-C", clone, "push"]:
+            tag_ref = argv[5]
+            assert tag_ref == "refs/tags/v0.1.22"
+            assert cut.git(clone, "rev-parse", "refs/remotes/origin/main") == public_head
+            assert cut.git(clone, "rev-parse", f"{tag_ref}^{{commit}}") == cut.head
+            # The pre-push scan can now exclude the public head from the tag's commit range.
+            assert cut.git(clone, "rev-list", tag_ref, f"^{public_head}") == ""
+            raise CutError("fixture stops at the checked tag push")
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(cut, "run", run_until_tag_push)
+    with pytest.raises(CutError, match="fixture stops at the checked tag push"):
+        cut.publish({}, "notes\n")
 
 
 def test_annotated_tag_uses_the_checkout_identity_when_the_host_has_none(tmp_path, monkeypatch):
@@ -1085,6 +1132,9 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
 
     def preflight(cut):
         _init_repo(product)
+        remote = tmp_path / "product.git"
+        _git(tmp_path, "clone", "--bare", str(product), str(remote))
+        cut.product_remote = str(remote)
         (product / "tests").mkdir()
         (product / hook_test).write_text("def test_hook(): pass\n")
         pin = work / "src/.github/workflows/product-consumer.pin"
