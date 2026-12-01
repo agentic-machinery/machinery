@@ -848,7 +848,9 @@ def _build_parser() -> argparse.ArgumentParser:
             f"For a live checkout review, use {DISPATCH_ENTRY} dispatch --agent <agent>\n"
             "  --model <model> --mode read-only --cwd <dispatch-worktree> --prompt-file <brief>.\n"
             f"Wait with {DISPATCH_ENTRY} wait <task-id>. Publish eligible completed PR reviews\n"
-            f"  with .venv/bin/python -m {MACHINERY_PACKAGE}.review.record_cf_verdict after its qualification checks.\n\n"
+            f'  with "$LU_PYTHON" -I -m {MACHINERY_PACKAGE}.review.record_cf_verdict after its qualification checks.\n'
+            "Set LU_PYTHON to the installed machinery interpreter's absolute path.\n"
+            "The -I flag keeps the worktree off Python's import path.\n\n"
             "Outputs: dispatch task record, prompt and worktree; --dry-run writes a preview.\n"
             "Exit codes: 0 success, 2 for a retired local path or unavailable PR head; other non-zero dispatch failure.\n"
             f"Related: {DISPATCH_ENTRY}, {MACHINERY_PACKAGE}.review.record_cf_verdict.\n\n"

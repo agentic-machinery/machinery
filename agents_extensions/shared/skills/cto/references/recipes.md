@@ -73,8 +73,8 @@ Name the commands the review route can run. See the [review brief's route table]
 Read attestation from the task JSON's top-level `resolved_model_known`, `resolved_model`
 and `resolved_model_source`; never grep nested status output for these fields.
 
-Review tools take the GitHub name: `closeout_cli resolve-reviewer` and `record_cf_verdict
-budget-check` take `--repository <owner>/<name>`, and recording a verdict reads it from the
+The reviewer resolver and the recorder's `budget-check` subcommand take
+`--repository <owner>/<name>`. Recording a verdict reads the GitHub name from the
 review task (`--task-id`); `--repo` is a fleet repository key (the dispatcher, `closeout_cli
 target`). A brief that said "review-loop with `--repo <key>`" made `resolve-reviewer` fail
 closed with `author task provenance conflicts with commit trailer`.

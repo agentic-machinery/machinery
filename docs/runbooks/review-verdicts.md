@@ -2,6 +2,9 @@
 
 Every review verdict published by `lu_machinery/review/record_cf_verdict.py` records reviewer effort alongside reviewer identity and binds per-finding outcomes so reviewer routing can be evaluated on data (`#1704`).
 
+Set `LU_PYTHON` to the absolute path of the installed machinery interpreter. Use `-I`
+for recorder commands to keep the worktree off Python's import path.
+
 ## Verdict header and publication ledger
 
 - **Readable header:** `Reviewer effort: <effort>` appears directly beneath `Reviewer model: <model>`, where `<effort>` is the canonical catalog effort level (`low`, `medium`, `high`, `xhigh`, `max`, `minimal`, `thinking`, `thinking-<level>`) or `unknown` when unattested/absent (`model_stats_rows.comparison_effort(model_stats_rows.effective_effort(task))`).
@@ -13,7 +16,13 @@ Every review verdict published by `lu_machinery/review/record_cf_verdict.py` rec
 
 Per-finding outcomes live in the single append-only ledger `batch_state/model-stats/finding-outcomes.jsonl` (`review-finding-outcome.v1`):
 
-1. **Author labels (`kind="label"`):** Recorded with `record_cf_verdict finding-outcome --task-id <id> --pr <N> --finding <F> --label <label> [--evidence <line>]`.
+1. **Author labels (`kind="label"`):** Record with the command below.
+
+   ```bash
+   "$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict finding-outcome \
+     --task-id <id> --pr <N> --finding <F> --label <label> [--evidence <line>]
+   ```
+
    - `fixed` → `confirmed`
    - `wrong`, `invented`, `no_live_trigger` → `refuted`
    - `out_of_scope`, `duplicate` → `dismissed`
@@ -23,7 +32,7 @@ Per-finding outcomes live in the single append-only ledger `batch_state/model-st
 ### Read back a verdict
 
 ```bash
-"$LU_PYTHON" -m lu_machinery.review.record_cf_verdict show-verdict --task-id <review-task-id> [--pr <N>]
+"$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict show-verdict --task-id <review-task-id> [--pr <N>]
 ```
 
 Read-only; returns JSON containing verdict metadata, `effort`, `effort_source` (`verdict_marker` or `task_record`), `second_review`, and per-finding `outcome` (`confirmed`, `refuted`, `dismissed`, `contested`, or `pending`) with provenance (`author_label`, `contested_label`, `later_approval_diff`, or `none`).

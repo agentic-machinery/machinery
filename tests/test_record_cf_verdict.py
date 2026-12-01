@@ -317,7 +317,7 @@ def test_head_and_branch_mismatch_refused(monkeypatch, low_review, tmp_path):
     assert result["verdict"] == "APPROVED" and statuses[-1]["state"] == "pending"
     assert sweep.lookup_verdict(comments, task["worktree_base_sha"], "fleet", second_review=True,
                                 learner_content=True).state == "needs-seat"
-    assert "-m lu_machinery.review.record_cf_verdict" in recorder.RECORDER_COMMAND
+    assert recorder.RECORDER_COMMAND == '"$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict'
     # The shared store override wins even when Git's primary belongs to machinery.
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
     monkeypatch.setattr(recorder, "_repo_root", lambda: tmp_path / "other-primary")
