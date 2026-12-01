@@ -842,6 +842,7 @@ def test_cut_checks_both_uv_requirements_before_build(tmp_path, monkeypatch, mac
         decision, _, _ = cut.preflight()
         assert decision.action == "cut"
         assert (cut.work / "product" / "pyproject.toml").is_file()
+        assert cut.git(cut.work / "product", "rev-parse", "--is-shallow-repository") == "true"
 
         product_seed = Path(cut.product_remote)
         _git(product_seed, "rm", "uv.lock")
@@ -1109,6 +1110,57 @@ def test_product_test_step_takes_host_slots_with_the_candidate_launcher(monkeypa
 
     assert cut.affected_product_tests(candidate, product, work / "candidate.whl").endswith("passed with the candidate")
     assert leases == [[str(candidate), "-I", "-m", "lu_machinery.common.test_slots", "run", "--slots", "2", "--"]]
+
+
+def test_selected_history_tests_can_read_ancestors_of_the_shallow_product_clone(tmp_path, monkeypatch):
+    """Defect class: history-dependent tests run on a shallow release checkout."""
+    cut = _released_history(tmp_path, monkeypatch, [
+        ("seed versions", "0.1.21", "v0.1.21"),
+        ("fix(storage): update classification", "0.1.22", None),
+    ], releases={"v0.1.21": False})
+    remote = Path(cut.product_remote)
+    ancestor = cut.git(remote, "rev-parse", "HEAD")
+    history_test = "tests/test_storage_classification_table.py"
+    ordinary_test = "tests/test_slots_user.py"
+    (remote / "tests").mkdir()
+    (remote / history_test).write_text("from lu_machinery.storage import build_classification_table\n")
+    (remote / ordinary_test).write_text("from lu_machinery.common import test_slots\n")
+    manifest = remote / "scripts/ci/history-tests.txt"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(f"# History tests\n\n{history_test}  # reads an ancestor\n", encoding="utf-8")
+    _git(remote, "add", ".")
+    _git(remote, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "Add product tests")
+    cut.preflight()
+    product = cut.work / "product"
+    cloned_head = cut.git(product, "rev-parse", "HEAD")
+    with pytest.raises(CutError, match="exited 128"):
+        cut.git(product, "rev-parse", "--verify", f"{ancestor}^{{commit}}")
+    _git(remote, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "--allow-empty", "-m", "Advance main")
+
+    monkeypatch.setattr(cut, "_consumer_interpreter", lambda interpreter, *_args, **_kwargs: interpreter)
+    test_runs = []
+
+    def run_tests(argv, *, cwd, **_kwargs):
+        junit = cut.work / "product-affected.xml"
+        (selected,) = argv[argv.index(f"--junitxml={junit}") + 1:]
+        assert cut.git(cwd, "rev-parse", "HEAD") == cloned_head
+        assert cut.git(cwd, "rev-parse", "origin/main") == cloned_head
+        if selected == history_test:
+            assert cut.git(cwd, "rev-parse", "--verify", f"{ancestor}^{{commit}}") == ancestor
+            assert cut.git(cwd, "rev-parse", "--is-shallow-repository") == "false"
+        else:
+            assert cut.git(cwd, "rev-parse", "--is-shallow-repository") == "true"
+        test_runs.append(selected)
+        junit.write_text(f'<testsuite><testcase name="test_ok" file="{selected}"/></testsuite>', encoding="utf-8")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(cut, "_sandboxed", run_tests)
+    for changed in ("lu_machinery/common/test_slots.py", "lu_machinery/storage/build_classification_table.py"):
+        monkeypatch.setattr(cut, "release_targets", lambda _wheel, changed=changed: ({changed}, {changed: b""}))
+        assert cut.affected_product_tests(cut.host_python, product, cut.work / "candidate.whl") == (
+            "1 file(s), 1 case(s) passed with the candidate"
+        )
+    assert test_runs == [ordinary_test, history_test]
 
 
 def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
