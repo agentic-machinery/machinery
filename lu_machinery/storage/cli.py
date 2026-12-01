@@ -11,8 +11,11 @@ When NOT to use: do not use this to copy, delete, or evict corpus files.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import math
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -124,12 +127,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     write = sub.add_parser(
         "write",
-        help="Run one writer command under the Sources store writer lock.",
+        help="Run one writer command against a private staged copy under the Sources store writer lock.",
         description=(
-            "Take the store writer lock (refused if busy), make the selected generation\n"
-            "writable, run COMMAND with the locked descriptor inherited, then hold the\n"
-            "generation again and release the lock. The command opens data/sources.db\n"
-            "as before; the selector cannot move while it runs."
+            "Take the store writer lock (refused if busy), copy the verified DELETE\n"
+            "generation to a private stage, run COMMAND in its own session with the\n"
+            "locked descriptor and stage bound in the environment, then kill and reap\n"
+            "the process group. Exit 0 seals and publishes a new generation (skipping\n"
+            "no-op writes); non-zero or timeout discards the stage."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -139,8 +143,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=WRITER_TIMEOUT_SECONDS,
         help=(
-            "Seconds the writer may run before it is killed and the lock released "
-            f"(default: {WRITER_TIMEOUT_SECONDS:.0f}). SQLite rolls back an interrupted transaction."
+            "Seconds the writer may run before its process group is killed and the stage discarded "
+            f"(default: {WRITER_TIMEOUT_SECONDS:.0f})."
         ),
     )
     write.add_argument("writer", nargs=argparse.REMAINDER, help="-- followed by the writer command and its arguments.")
@@ -161,6 +165,46 @@ def build_parser() -> argparse.ArgumentParser:
         "--maintenance-window",
         action="store_true",
         help="Confirm that all Sources readers and writers are stopped and a backup was taken.",
+    )
+
+    rebaseline = sub.add_parser(
+        "rebaseline",
+        help="Convert a verified WAL or drifted source into a new DELETE generation (maintenance window only).",
+        description=(
+            "Maintenance window only: verifies the source digest against --expect-sha256,\n"
+            "copies and seals a private stage to DELETE, runs PRAGMA integrity_check,\n"
+            "runs --gate-command with LU_SOURCES_CANDIDATE pointing at the held stage,\n"
+            "and publishes only when the gate exits 0."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    rebaseline.add_argument("--store", type=Path, default=None, help=store_help)
+    rebaseline.add_argument(
+        "--maintenance-window",
+        action="store_true",
+        help="Confirm that all Sources writers are frozen and a verified backup exists.",
+    )
+    rebaseline.add_argument(
+        "--expect-sha256",
+        required=True,
+        help="Expected 64-hex SHA-256 digest of the source file.",
+    )
+    rebaseline.add_argument(
+        "--source",
+        type=Path,
+        default=None,
+        help="Explicit source SQLite file to convert (default: the currently selected generation).",
+    )
+    rebaseline.add_argument(
+        "--gate-command",
+        required=True,
+        help="Gate command run with LU_SOURCES_CANDIDATE pointing at the held stage; must exit 0 to publish.",
+    )
+    rebaseline.add_argument(
+        "--gate-timeout",
+        type=float,
+        default=WRITER_TIMEOUT_SECONDS,
+        help=f"Seconds the gate command may run before it is killed (default: {WRITER_TIMEOUT_SECONDS:.0f}).",
     )
 
     restore = sub.add_parser(
@@ -201,16 +245,19 @@ def _selector(argument: Path | None) -> Path:
 
 
 def _change_permissions(command: str, db_path: Path) -> list[Path]:
-    """Hold or lift a plain database, or the Sources store's selected generation under the lock."""
+    """Hold or lift a plain database; refuse the Sources store, its generations and stages."""
     operation = hold_database if command == "hold" else lift_database
     ref = generations.store_kind(db_path)
     if ref.kind == "other":
         return operation(db_path)
-    if ref.selector is None:
-        raise generations.GenerationError("generation_named_directly", "name the selector data/sources.db")
-    with generations.writer_lock(ref.selector) as held:
-        assert held.generation is not None
-        return operation(held.generation)
+    raise generations.GenerationError("selected_generation_immutable")
+
+
+class _AbortWriteSession(Exception):
+    """Internal control flow to discard the stage and return the child's exit code."""
+
+    def __init__(self, returncode: int) -> None:
+        self.returncode = returncode
 
 
 def _run_writer(selector: Path, command: list[str], timeout: float) -> int:
@@ -218,25 +265,76 @@ def _run_writer(selector: Path, command: list[str], timeout: float) -> int:
         command = command[1:]
     if not command:
         raise generations.GenerationError("writer_command_missing")
-    with generations.writer_lock(selector, lift=True) as held:
-        if held.generation is None:
-            raise generations.GenerationError("selector_missing")
-        env = {
-            **os.environ,
-            generations.ENV_WRITER_FD: str(held.fd),
-            generations.ENV_WRITER_SELECTOR: str(held.selector),
-        }
-        try:
-            return subprocess.run(command, env=env, pass_fds=(held.fd,), check=False, timeout=timeout).returncode
-        except subprocess.TimeoutExpired:
-            print(f"write: writer killed after {timeout:g} s; the lock is released", file=sys.stderr)
-            return 124
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise generations.GenerationError("invalid_timeout")
+    try:
+        with generations._stage_session(selector) as held:
+            assert held.stage is not None and held.stage_id is not None
+            env = {
+                **os.environ,
+                generations.ENV_WRITER_FD: str(held.fd),
+                generations.ENV_WRITER_SELECTOR: str(held.selector),
+                generations.ENV_WRITER_STAGING: str(held.stage),
+                generations.ENV_WRITER_STAGING_ID: f"{held.stage_id[0]}:{held.stage_id[1]}",
+            }
+            try:
+                # Operator-supplied writer argv (no shell), isolated in its own session and killed via killpg on exit/timeout.
+                proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                    command,
+                    env=env,
+                    pass_fds=(held.fd,),
+                    start_new_session=True,
+                )
+            except OSError as error:
+                raise generations.GenerationError("writer_launch_failed", error.strerror or "") from error
+            timed_out = False
+            returncode = 0
+            try:
+                returncode = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                returncode = 124
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                if proc.poll() is None:
+                    proc.wait()
+            if timed_out:
+                print(f"write: writer killed after {timeout:g} s; the stage is discarded", file=sys.stderr)
+                raise _AbortWriteSession(124)
+            if returncode != 0:
+                raise _AbortWriteSession(returncode)
+    except _AbortWriteSession as aborted:
+        return aborted.returncode
+    return 0
 
 
 def _bootstrap(selector: Path) -> generations.Publication:
     with generations.writer_lock(selector) as held:
         generations.checkpoint_legacy_store(held)
         return generations.publish_generation(held.selector, held, mode="bootstrap")
+
+
+def _rebaseline(
+    selector: Path,
+    *,
+    expect_sha256: str,
+    gate_command: str,
+    source: Path | None = None,
+    gate_timeout: float = WRITER_TIMEOUT_SECONDS,
+) -> generations.Publication:
+    with generations.writer_lock(
+        selector,
+        allow_missing=source is not None,
+        allow_selected_receipt_mismatch=True,
+    ) as held:
+        return generations.rebaseline_generation(
+            held,
+            expect_sha256=expect_sha256,
+            gate_command=gate_command,
+            source=source,
+            gate_timeout=gate_timeout,
+        )
 
 
 def _format_human(payload: dict) -> str:
@@ -286,7 +384,7 @@ def _format_human(payload: dict) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command in {"generations", "write", "bootstrap", "restore-generation"}:
+    if args.command in {"generations", "write", "bootstrap", "restore-generation", "rebaseline"}:
         selector = _selector(args.store)
         try:
             if args.command == "write":
@@ -295,6 +393,18 @@ def main(argv: list[str] | None = None) -> int:
                 if not args.maintenance_window:
                     parser.error("bootstrap requires --maintenance-window (see docs/runbooks/storage-topology.md)")
                 publication = _bootstrap(selector)
+                print(f"selector now selects {publication.generation.name}")
+                return 0
+            if args.command == "rebaseline":
+                if not args.maintenance_window:
+                    parser.error("rebaseline requires --maintenance-window (see docs/runbooks/storage-topology.md)")
+                publication = _rebaseline(
+                    selector,
+                    expect_sha256=args.expect_sha256,
+                    gate_command=args.gate_command,
+                    source=args.source,
+                    gate_timeout=args.gate_timeout,
+                )
                 print(f"selector now selects {publication.generation.name}")
                 return 0
             if args.command == "restore-generation":

@@ -18,6 +18,7 @@ import stat
 import threading
 from collections.abc import Callable, Iterable
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Protocol, Self
@@ -232,6 +233,8 @@ _CORPUS_DATABASE_NAMES = frozenset({"sources.db", "vesum.db"})
 # Published Sources generations (scripts/storage/generations.py) live under
 # this directory with names that are not sources.db.
 _GENERATIONS_DIRNAME = "sources-generations"
+# Private staging copies live beside the selector with a random 16-hex token.
+_STAGING_NAME_RE = re.compile(r"\.sources-staging\.[0-9a-f]{16}\.db")
 
 
 def _checkout_relative(relative: str) -> str:
@@ -286,18 +289,18 @@ def corpus_database_name(database: str | os.PathLike[str] | bytes) -> str | None
 
     The file the path resolves to decides first, so a link or a symlinked
     parent directory cannot rename a corpus database. A file in a
-    ``sources-generations`` directory is a Sources generation and returns
-    ``sources.db``. The literal name still counts when the path cannot be
-    resolved.
+    ``sources-generations`` directory or a ``.sources-staging.<16 hex>.db``
+    stage returns ``sources.db``. The literal name still counts when the path
+    cannot be resolved.
     """
     path = Path(_filesystem_path(database))
     with suppress(OSError, RuntimeError, ValueError):
         resolved = path.resolve()
-        if resolved.parent.name == _GENERATIONS_DIRNAME:
+        if resolved.parent.name == _GENERATIONS_DIRNAME or _STAGING_NAME_RE.fullmatch(resolved.name):
             return "sources.db"
         if resolved.name in _CORPUS_DATABASE_NAMES:
             return resolved.name
-    if path.parent.name == _GENERATIONS_DIRNAME:
+    if path.parent.name == _GENERATIONS_DIRNAME or _STAGING_NAME_RE.fullmatch(path.name):
         return "sources.db"
     if path.name in _CORPUS_DATABASE_NAMES:
         return path.name
@@ -523,23 +526,62 @@ def _stack_refusal(factory: str | None) -> str | None:
 
 # --- Sources store writer lock bookkeeping -------------------------------------
 # scripts/storage/generations.py takes the store-wide writer lock and registers
-# the selector here, so this guard can require the lock without importing it.
+# the selector and bound staging file here, so this guard can require them
+# without importing generations.
 STORE_WRITER_LOCK_NAME = ".sources-writer.lock"
 # Only the canonical selector carries the lock; another link in the same
 # directory never authorizes a write.
 STORE_SELECTOR_NAME = "sources.db"
 # A process started by ``python -m scripts.storage write`` inherits the
-# parent's locked descriptor and the selector it locked.
+# parent's locked descriptor, selector and bound stage path/inode.
 ENV_STORE_WRITER_FD = "LU_SOURCES_WRITER_FD"
 ENV_STORE_WRITER_SELECTOR = "LU_SOURCES_WRITER_SELECTOR"
-_store_writers: dict[str, Path] = {}
+ENV_STORE_WRITER_STAGING = "LU_SOURCES_STAGING"
+ENV_STORE_WRITER_STAGING_ID = "LU_SOURCES_STAGING_ID"
+
+
+@dataclass(frozen=True)
+class RegisteredStoreWriter:
+    """In-process holder of the Sources writer lock and its bound stage."""
+
+    selector: Path
+    stage: Path | None = None
+    stage_id: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class InheritedStoreWriter:
+    """Lock descriptor, selector and stage inherited from ``storage write``."""
+
+    fd: int
+    selector: Path
+    stage: Path
+    stage_id: tuple[int, int]
+
+
+_store_writers: dict[str, RegisteredStoreWriter] = {}
 _store_writers_lock = threading.Lock()
 
 
-def register_store_writer(selector: Path) -> None:
+def register_store_writer(
+    selector: Path,
+    *,
+    stage: Path | None = None,
+    stage_id: tuple[int, int] | None = None,
+) -> None:
     """Record that this process holds the writer lock of ``selector``'s store."""
     with _store_writers_lock:
-        _store_writers[os.path.realpath(selector.parent)] = selector
+        _store_writers[os.path.realpath(selector.parent)] = RegisteredStoreWriter(
+            selector=selector,
+            stage=stage,
+            stage_id=stage_id,
+        )
+
+
+def registered_store_writer(lock_dir: Path) -> RegisteredStoreWriter | None:
+    """Return the active in-process lock registration for ``lock_dir``, if any."""
+    with _store_writers_lock:
+        return _store_writers.get(os.path.realpath(lock_dir))
 
 
 def unregister_store_writer(selector: Path) -> None:
@@ -547,26 +589,52 @@ def unregister_store_writer(selector: Path) -> None:
         _store_writers.pop(os.path.realpath(selector.parent), None)
 
 
-def inherited_store_writer(lock_dir: Path) -> tuple[int, Path] | None:
-    """The descriptor and selector a ``scripts.storage write`` parent passed down for this store."""
+def _parse_stage_id(raw: str) -> tuple[int, int] | None:
+    dev_str, sep, ino_str = raw.partition(":")
+    if not sep or ":" in ino_str:
+        return None
+    try:
+        dev = int(dev_str)
+        ino = int(ino_str)
+    except ValueError:
+        return None
+    if dev < 0 or ino < 0 or f"{dev}:{ino}" != raw:
+        return None
+    return (dev, ino)
+
+
+def inherited_store_writer(lock_dir: Path) -> InheritedStoreWriter | None:
+    """The descriptor, selector and bound stage a ``scripts.storage write`` parent passed down."""
     raw_fd = os.environ.get(ENV_STORE_WRITER_FD)
     raw_selector = os.environ.get(ENV_STORE_WRITER_SELECTOR)
-    if raw_fd is None or raw_selector is None:
+    raw_stage = os.environ.get(ENV_STORE_WRITER_STAGING)
+    raw_stage_id = os.environ.get(ENV_STORE_WRITER_STAGING_ID)
+    if raw_fd is None or raw_selector is None or raw_stage is None or raw_stage_id is None:
         return None
     selector = Path(raw_selector)
+    stage = Path(raw_stage)
+    stage_id = _parse_stage_id(raw_stage_id)
+    real_lock_dir = os.path.realpath(lock_dir)
     if (
-        not selector.is_absolute()
+        stage_id is None
+        or not selector.is_absolute()
         or selector.name != STORE_SELECTOR_NAME
-        or os.path.realpath(selector.parent) != os.path.realpath(lock_dir)
+        or os.path.realpath(selector.parent) != real_lock_dir
+        or not stage.is_absolute()
+        or _STAGING_NAME_RE.fullmatch(stage.name) is None
+        or os.path.realpath(stage.parent) != real_lock_dir
     ):
         return None
     try:
         fd = int(raw_fd)
         held = os.fstat(fd)
         expected = (lock_dir / STORE_WRITER_LOCK_NAME).lstat()
+        stage_info = stage.lstat()
     except (ValueError, OSError):
         return None
     if (held.st_dev, held.st_ino) != (expected.st_dev, expected.st_ino):
+        return None
+    if not stat.S_ISREG(stage_info.st_mode) or (stage_info.st_dev, stage_info.st_ino) != stage_id:
         return None
     try:
         # The parent's open file description already holds LOCK_EX; taking it
@@ -574,39 +642,47 @@ def inherited_store_writer(lock_dir: Path) -> tuple[int, Path] | None:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return None
-    return fd, selector
+    return InheritedStoreWriter(fd=fd, selector=selector, stage=stage, stage_id=stage_id)
 
 
 def writable_store_refusal(database: str | os.PathLike[str]) -> str | None:
     """``None`` when ``database`` may be opened writable here, else a path-free reason.
 
     Paths that are not the Sources store are always allowed by this check. The
-    store needs this process to hold its writer lock (or to have inherited it),
-    and the path must resolve to the generation the selector selects now.
+    selected generation and selector are always immutable. A stage file may be
+    opened only by the process holding (or inheriting) the store writer lock
+    with that exact stage path and ``(st_dev, st_ino)``.
     """
-    from lu_machinery.storage.topology import inspect_selector, store_kind
+    from lu_machinery.storage.topology import store_kind
 
     ref = store_kind(database)
     if ref.kind == "other":
         return None
     if ref.lock_dir is None:
         return "store_unavailable"
-    with _store_writers_lock:
-        selector = _store_writers.get(os.path.realpath(ref.lock_dir))
-    if selector is None:
+    if ref.kind in ("selector", "generation", "legacy_live"):
+        return "selected_generation_immutable"
+    registered = registered_store_writer(ref.lock_dir)
+    if registered is not None:
+        stage, stage_id = registered.stage, registered.stage_id
+    else:
         inherited = inherited_store_writer(ref.lock_dir)
         if inherited is None:
             return "writer_lock_not_held"
-        selector = inherited[1]
-    state = inspect_selector(selector)
-    if state.generation is None:
-        return state.reason
+        stage, stage_id = inherited.stage, inherited.stage_id
+    if stage is None or stage_id is None:
+        return "not_staging_target"
     try:
-        target = Path(os.fspath(database)).resolve()
+        target_path = Path(os.path.abspath(os.fspath(database)))
+        info = target_path.lstat()
     except (OSError, RuntimeError, ValueError):
-        return "store_unavailable"
-    if target != state.generation.resolve():
-        return "not_selected_generation"
+        return "not_staging_target"
+    if not stat.S_ISREG(info.st_mode):
+        return "not_staging_target"
+    if (info.st_dev, info.st_ino) != stage_id:
+        return "not_staging_target"
+    if Path(os.path.realpath(target_path)) != Path(os.path.realpath(stage)):
+        return "not_staging_target"
     return None
 
 
