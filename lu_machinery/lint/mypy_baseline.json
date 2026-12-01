@@ -6990,22 +6990,12 @@
     {
       "path": "lu_machinery/review/review_contract.py",
       "code": "arg-type",
-      "message": "Argument 1 to \"_claim_matches\" has incompatible type \"Any | None\"; expected \"str\""
-    },
-    {
-      "path": "lu_machinery/review/review_contract.py",
-      "code": "arg-type",
       "message": "Argument 1 to \"extend\" of \"list\" has incompatible type \"tuple[tuple[str, str], tuple[str, str], tuple[str, str]]\"; expected \"Iterable[tuple[str]]\""
     },
     {
       "path": "lu_machinery/review/review_contract.py",
       "code": "arg-type",
       "message": "Argument 1 to \"get\" of \"dict\" has incompatible type \"Any | None\"; expected \"str\""
-    },
-    {
-      "path": "lu_machinery/review/review_contract.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"search\" of \"Pattern\" has incompatible type \"Any | None\"; expected \"str\""
     },
     {
       "path": "lu_machinery/review/review_contract.py",

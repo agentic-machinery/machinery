@@ -3210,6 +3210,12 @@ _FORMATTED_OUTPUTS = {
     "ascii-json": json.dumps(_VESUM_JSON),
     "line-break": "VESUM: щодня — прислівник,\n  тег adv, незмінювана форма",
     "emphasis": "- **VESUM**: щодня — *прислівник*, тег __adv__",
+    "emphasis-line-break": "- **VESUM**: *щодня — прислівник\n  часу*",
+    "escaped-quotes": json.dumps({"word": "щодня", "note": '"pos": "noun"'}, indent=2, ensure_ascii=False),
+    "string-spacing": json.dumps({"word": "щодня", "v": "1. 0"}, indent=2),
+    "literal-markers": "ESUM: (*dьnь), (*sъ dьnь)",
+    "detached-mark": "VESUM: за ́мок",
+    "word-inside": "VESUM: stage",
 }
 
 
@@ -3249,13 +3255,16 @@ def _record_formatted_excerpt(monkeypatch, tmp_path, output, excerpt):
     ("indented-json", '"lemma":"щодня","pos":"adv","tags":"adv"'),
     ("ascii-json", '"lemma": "щодня", "pos": "adv", "tags": "adv"'),
     ("line-break", "VESUM: щодня — прислівник, тег adv"),
+    ("line-break", "VESUM:"),
     ("emphasis", "VESUM: щодня — прислівник, тег adv"),
+    ("emphasis-line-break", "VESUM: щодня — прислівник часу"),
 ])
 def test_ukrainian_excerpt_copied_across_formatting_supports_approval(monkeypatch, tmp_path, shape, excerpt):
     """Defect class: a correct quote is refused on formatting (#1867).
 
     The excerpt is copied from captured output, but that output is indented or ASCII-escaped JSON, wraps a line
-    or carries Markdown emphasis. A free-text source claim, an evidence quote and a finding's ``expected`` match.
+    or carries Markdown emphasis, also across a line break. An exact excerpt ending at punctuation still matches
+    as written. A free-text source claim, an evidence quote and a finding's ``expected`` all match.
     """
     result, expected, comments, calls = _record_formatted_excerpt(
         monkeypatch, tmp_path, _FORMATTED_OUTPUTS[shape], excerpt)
@@ -3275,11 +3284,19 @@ def test_ukrainian_excerpt_copied_across_formatting_supports_approval(monkeypatc
     ("line-break", "VESUM: що дня — прислівник"),
     ("emphasis", "VESUM: щодня — прикметник, тег adv"),
     ("emphasis", "VESUM: щодня — прислівник, тег adj"),
+    ("escaped-quotes", '"word":"щодня","pos":"noun"'),
+    ("escaped-quotes", '"pos":"noun"'),
+    ("string-spacing", '"v":"1.0"'),
+    ("literal-markers", "ESUM: (dьnь), (sъ dьnь)"),
+    ("detached-mark", "VESUM: за́мок"),
+    ("word-inside", "t**a**g"),
 ])
 def test_ukrainian_excerpt_altered_after_normalization_still_refused(monkeypatch, tmp_path, shape, excerpt):
     """Defect class: normalization that admits invented evidence (#1867).
 
-    Each excerpt differs from the captured output by a word, tag or split word, not by formatting alone.
+    Each excerpt differs from the captured output by a word, tag, split word, space or mark, not by formatting
+    alone: a field that is only text inside a JSON string, a literal ``*`` that is not emphasis, a combining
+    mark the output separates, or a cited term the output holds only inside a longer word.
     """
     refused, expected, comments, calls = _record_formatted_excerpt(
         monkeypatch, tmp_path, _FORMATTED_OUTPUTS[shape], excerpt)

@@ -51,10 +51,11 @@ each id in the packet's coverage set. Each row has four string fields.
 - `sources` contains semicolon-separated excerpts, or `none`. Keep words, punctuation, quote marks
   and backticks as captured. For an approval, each excerpt must be literal captured Sources output.
 
-The recorder compares an excerpt with captured output after the same normalization on both sides.
-It decodes JSON string escapes, drops Markdown emphasis marks (`*`, `_`) and ignores whitespace layout:
-line breaks, indentation and spaces beside punctuation. An excerpt copied from indented JSON output or
-across a line break therefore matches. A changed word, tag, number or mark still fails.
+The recorder first looks for an excerpt exactly as written. Failing that, it compares text output
+as text, with Markdown emphasis removed and each whitespace run (a line break or indentation)
+counted as one space. JSON output is compared as JSON. The excerpt must be whole JSON tokens, such as
+`"lemma":"щодня","pos":"adv"`, or text inside one JSON string. Spacing between tokens and string
+escaping do not count. A changed word, tag, number or mark, or a space added or removed, still fails.
 
 For a bound attempt, include an `evidence` array on the row. Every item `evidence` entry must
 have a receipt id (`receipt_id`) and a non-empty `quote`. The `quote` inside an item `evidence`
