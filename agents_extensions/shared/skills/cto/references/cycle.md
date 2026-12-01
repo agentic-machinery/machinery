@@ -33,6 +33,14 @@ never fine.
    Those claims never return launcher supervisory requests (the authority
    filter in `lu_machinery/fleet_comms/authority.py:1603-1626` and `:2330-2332`); hand the
    `claude-epics` drain back once another epics lane driver holds the lease again. Claim and read each delivery, then dispatch if the delivery permits it, then apply and ack the outcome even if no work launches.
+   Ack only a delivery whose full body this session has read, one delivery at a time; never ack a claim list as a whole.
+   Before answering a worker's decision request, list the orders already sent to that task with
+   `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms fleet exchange --recipient <task-id> --since <dispatch time>`
+   (the bare task id, not its `claude/<task-id>` sender label, and the dispatch time from its task
+   record, so a predecessor session's orders are included). The listing is read-only and body-free (sender, time,
+   state, digest); an empty list or a non-zero exit never shows that no order was sent. When it lists a `claude-cto`
+   message whose text this session does not hold, the worker is the only reader of that text: the reply asks the worker
+   to quote that order (named by its `created_at`), and the decision waits until the quote is read.
    `claude-cto` is the durable CTO
    recipient: claim it with your session identity as `--worker-id`, and a worker escalation
    waits there at most one cycle. Any backlog still queued at a `claude-cto-<id>` name is a
