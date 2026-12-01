@@ -474,7 +474,7 @@ def _record_failures(conn: sqlite3.Connection, lesson_n: int, *attempt_ids: str)
 
 
 def test_grant_allows_one_more_plan_attempt_even_if_it_succeeds(tmp_path: Path) -> None:
-    """An accepted retry with no failure-count increment cannot leave the grant reusable."""
+    """An accepted plan retry clears the stop while keeping failures and refusing reuse on a later failure."""
     path = tmp_path / "a1.sqlite"
     conn = db.connect(path)
     try:
@@ -500,7 +500,9 @@ def test_grant_allows_one_more_plan_attempt_even_if_it_succeeds(tmp_path: Path) 
         with db.transaction(reopened):
             assert not db.review_failure_terminal(reopened, "a1", "m", 0, _FAILURE_PARAMS)
             db.insert_attempt(reopened, attempt_row(attempt_id="A4", kind="plan", lesson_n=None, verdict="APPROVE"))
-        assert db.review_failure_terminal(reopened, "a1", "m", 0, _FAILURE_PARAMS)
+        assert not db.review_failure_terminal(reopened, "a1", "m", 0, _FAILURE_PARAMS)
+        with pytest.raises(db.FindingsDbError, match="accepted retry"):
+            db.record_review_failure_grant(reopened, "a1", "m", 0, "not terminal", "operator")
         assert db.module_budgets(reopened, "a1", "m")[0]["review_failures"] == 3
         assert [tuple(row) for row in reopened.execute("SELECT attempt_id, verdict FROM attempts ORDER BY seq")] == [
             ("A1", "FAILED"),
@@ -510,6 +512,9 @@ def test_grant_allows_one_more_plan_attempt_even_if_it_succeeds(tmp_path: Path) 
         ]
         grant = reopened.execute("SELECT after_attempt_seq, reason, decided_by FROM review_failure_grants").fetchone()
         assert tuple(grant) == (3, "route-only failures", "operator")
+        _record_failures(reopened, 0, "A5")
+        assert db.review_failure_terminal(reopened, "a1", "m", 0, _FAILURE_PARAMS)
+        assert db.module_budgets(reopened, "a1", "m")[0]["review_failures"] == 4
     finally:
         reopened.close()
 
@@ -525,6 +530,58 @@ def test_failure_after_granted_retry_is_terminal_again(conn: sqlite3.Connection)
     assert db.review_failure_terminal(conn, "a1", "m", 2, _FAILURE_PARAMS)
     assert db.module_budgets(conn, "a1", "m")[2]["review_failures"] == 4
     assert len(db.module_attempts(conn, "a1", "m", verdicts=("FAILED",))) == 4
+
+    with db.transaction(conn):
+        db.insert_attempt(conn, attempt_row(attempt_id="A5", verdict="APPROVE"))
+    assert db.review_failure_terminal(conn, "a1", "m", 2, _FAILURE_PARAMS)
+
+    assert db.record_review_failure_grant(conn, "a1", "m", 2, "second retry", "operator") == 5
+    assert not db.review_failure_terminal(conn, "a1", "m", 2, _FAILURE_PARAMS)
+    with db.transaction(conn):
+        db.insert_attempt(conn, attempt_row(attempt_id="A6", verdict="APPROVE", failure_reason="timeout"))
+    assert db.review_failure_terminal(conn, "a1", "m", 2, _FAILURE_PARAMS)
+
+
+@pytest.mark.parametrize(
+    ("lesson_n", "accepted_verdict"),
+    [(db.PLAN_LESSON_N, "APPROVE"), (db.PLAN_LESSON_N, "REVISE"), (2, "APPROVE"), (2, "REVISE")],
+    ids=["plan-approve", "plan-revise", "lesson-approve", "lesson-revise"],
+)
+def test_accepted_attempt_after_retry_grant_clears_review_failure_stop(
+    tmp_path: Path, lesson_n: int, accepted_verdict: str
+) -> None:
+    """Defect class: an accepted attempt after a spent grant still reported terminal (#1866)."""
+    kind, attempt_n = ("plan", None) if lesson_n == db.PLAN_LESSON_N else ("lesson", lesson_n)
+    conn = db.connect(tmp_path / "a1.sqlite")
+    try:
+        _record_failures(conn, lesson_n, "A1", "A2", "A3")
+        assert db.review_failure_terminal(conn, "a1", "m", lesson_n, _FAILURE_PARAMS)
+
+        assert db.record_review_failure_grant(conn, "a1", "m", lesson_n, "one more attempt", "operator") == 3
+        assert not db.review_failure_terminal(conn, "a1", "m", lesson_n, _FAILURE_PARAMS)
+
+        with db.transaction(conn):
+            db.insert_attempt(
+                conn,
+                attempt_row(
+                    attempt_id="A4", kind=kind, lesson_n=attempt_n, verdict=accepted_verdict, failure_reason=None
+                ),
+            )
+        assert not db.review_failure_terminal(conn, "a1", "m", lesson_n, _FAILURE_PARAMS)
+        assert db.module_budgets(conn, "a1", "m")[lesson_n]["review_failures"] == 3
+
+        _record_failures(conn, lesson_n, "A5")
+        assert db.review_failure_terminal(conn, "a1", "m", lesson_n, _FAILURE_PARAMS)
+        assert db.module_budgets(conn, "a1", "m")[lesson_n]["review_failures"] == 4
+        assert [tuple(row) for row in conn.execute("SELECT attempt_id, verdict FROM attempts ORDER BY seq")] == [
+            ("A1", "FAILED"),
+            ("A2", "FAILED"),
+            ("A3", "FAILED"),
+            ("A4", accepted_verdict),
+            ("A5", "FAILED"),
+        ]
+    finally:
+        conn.close()
 
 
 def test_a_grant_only_applies_to_its_target_and_budgeted_attempts(conn: sqlite3.Connection) -> None:
