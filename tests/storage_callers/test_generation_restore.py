@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -28,6 +29,7 @@ from lu_machinery.lib.readonly_sqlite import open_readonly
 from lu_machinery.storage import cli, generations, topology
 from lu_machinery.storage.topology import GENERATIONS_DIRNAME, SELECTOR_NAME
 from lu_machinery.storage.wal_permissions import hold_database, lift_database
+from tests.wait_helpers import wait_until
 
 _DiskUsage = namedtuple("_DiskUsage", ["total", "used", "free"])
 _REAL_LIVE_STORE_PATH = topology.live_store_path
@@ -993,6 +995,28 @@ def test_escaped_setsid_descendant_with_writable_fd_blocks_publish(publish_store
                 os.kill(grandchild_pid, signal.SIGKILL)
 
 
+def _process_dead(pid: int) -> bool:
+    """Return True when ``pid`` is absent or a zombie/dead task awaiting reaping."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    if not Path("/proc/self/stat").exists():
+        return False
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except PermissionError:
+        return False
+    if len(fields) != 2:
+        return False
+    tokens = fields[1].split()
+    return bool(tokens) and tokens[0] in {b"Z", b"X"}
+
+
 def test_timeout_kills_process_group(publish_store, capsys):
     """Defect class: storage write --timeout leaves process-group descendants alive or publishes partial writes."""
     selector, directory, previous = publish_store
@@ -1068,11 +1092,11 @@ def test_timeout_kills_process_group(publish_store, capsys):
                 assert chunk, "expected PID line before EOF"
                 data += chunk
             pids.append(int(data.decode().strip()))
-            # SIGKILL closes the remote socket fd; EOF confirms process death without sleeping.
+            # SIGKILL closes the remote socket fd; EOF confirms exit started,
+            # and _process_dead treats an unreaped zombie (state Z/X) as dead.
             assert conn.recv(1) == b""
         for pid in pids:
-            with pytest.raises(ProcessLookupError):
-                os.kill(pid, 0)
+            wait_until(functools.partial(_process_dead, pid), timeout=5.0, message=f"process {pid} to exit")
     finally:
         for conn in peers:
             conn.close()
