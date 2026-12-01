@@ -186,6 +186,12 @@ def _require_loopback(url: str) -> tuple[str, int, str]:
     return host, port, path
 
 
+# Marks every request as our own probe. The Monitor API still records its slow
+# requests but logs them at INFO with source=verify (``lu_machinery.api.resilience``
+# PROBE_HEADER/PROBE_VERIFY), so a sweep is not a production warning.
+PROBE_HEADERS = {"X-LU-Probe": "verify"}
+
+
 def _exchange(
     url: str,
     *,
@@ -204,7 +210,7 @@ def _exchange(
     started = time.monotonic()
     connection = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
-        connection.request(method, path, body=body, headers=headers or {})
+        connection.request(method, path, body=body, headers={**(headers or {}), **PROBE_HEADERS})
         response = connection.getresponse()
         status = response.status
         payload = response.read(read_limit + 1) if read_limit else b""

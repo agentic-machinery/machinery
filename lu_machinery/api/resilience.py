@@ -9,7 +9,9 @@ import os
 import sqlite3
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
@@ -28,6 +30,12 @@ DEFAULT_MAX_CONCURRENCY = 16
 DEFAULT_SLOW_REQUEST_MS = 500.0
 DEFAULT_SLOW_SQL_MS = 500.0
 _MAX_EVENTS = 50
+# Our own route sweeps (``lu_machinery.ops.verify_run``) send this header with
+# this exact value. Their slow requests are still recorded for /api/health, but
+# logged at INFO: a sweep calls every route cold, so its slowness is not a
+# production warning. Any other value is ordinary traffic.
+PROBE_HEADER = "X-LU-Probe"
+PROBE_VERIFY = "verify"
 
 
 def _env_float(name: str, default: float) -> float:
@@ -106,7 +114,7 @@ def _now_z() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
-def _record_timeout(path: str, method: str, elapsed_ms: float) -> None:
+def _record_timeout(path: str, method: str, elapsed_ms: float, source: str) -> None:
     global _timeout_count
     with _stats_lock:
         _timeout_count += 1
@@ -118,28 +126,86 @@ def _record_timeout(path: str, method: str, elapsed_ms: float) -> None:
                 "status": 504,
                 "duration_ms": round(elapsed_ms, 2),
                 "event": "timeout",
+                "source": source,
             }
         )
 
 
-def _record_slow_request(path: str, method: str, status: int, elapsed_ms: float) -> None:
+def _record_slow_request(
+    path: str, method: str, status: int, elapsed_ms: float, waited_ms: float, source: str
+) -> None:
     event = {
         "ts": _now_z(),
         "method": method,
         "path": path,
         "status": status,
         "duration_ms": round(elapsed_ms, 2),
+        "planned_wait_ms": round(waited_ms, 2),
         "event": "slow_request",
+        "source": source,
     }
     with _stats_lock:
         _slow_requests.append(event)
-    logger.warning(
-        "slow_api_request method=%s path=%s status=%s duration_ms=%.2f",
+    logger.log(
+        logging.INFO if source == PROBE_VERIFY else logging.WARNING,
+        "slow_api_request method=%s path=%s status=%s duration_ms=%.2f planned_wait_ms=%.2f source=%s",
         method,
         path,
         status,
         elapsed_ms,
+        waited_ms,
+        source,
     )
+
+
+def _request_source(request: Request) -> str:
+    """``verify`` for our own route sweeps, ``live`` for everything else."""
+    return PROBE_VERIFY if request.headers.get(PROBE_HEADER) == PROBE_VERIFY else "live"
+
+
+# The planned waits of the current request, as (start, end) perf_counter pairs.
+# The middleware sets a fresh list per request. asyncio.to_thread and the
+# threadpool that runs sync endpoints copy the context, so a wait on a worker
+# thread appends to the same list.
+_planned_waits: ContextVar[list[tuple[float, float]] | None] = ContextVar("planned_waits", default=None)
+_planned_waits_lock = Lock()
+
+
+@contextmanager
+def planned_wait() -> Iterator[None]:
+    """Mark a deliberate, bounded freshness wait inside the current request.
+
+    The slow-request threshold measures the request's time outside such waits:
+    a read that finds its snapshot dormant waits for the refresh on purpose,
+    and that wait is not slowness. Outside a request this does nothing.
+    """
+    waits = _planned_waits.get()
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        if waits is not None:
+            ended = time.perf_counter()
+            with _planned_waits_lock:
+                waits.append((started, ended))
+
+
+def _planned_wait_ms(waits: list[tuple[float, float]], start: float, end: float) -> float:
+    """Wall time inside ``[start, end]`` covered by at least one planned wait.
+
+    Concurrent waits of one request overlap; their union is counted once, so a
+    request can never subtract more than the time it actually spent waiting.
+    """
+    with _planned_waits_lock:
+        spans = sorted((max(a, start), min(b, end)) for a, b in waits)
+    covered = 0.0
+    cursor = start
+    for a, b in spans:
+        a = max(a, cursor)
+        if b > a:
+            covered += b - a
+            cursor = b
+    return covered * 1000
 
 
 def _record_slow_sql(query: str, elapsed_ms: float, caller: str) -> None:
@@ -239,6 +305,9 @@ async def resilience_middleware(request: Request, call_next):
             },
         )
 
+    source = _request_source(request)
+    waits: list[tuple[float, float]] = []
+    token = _planned_waits.set(waits)
     start = time.perf_counter()
     deadline = asyncio.timeout(request_timeout_s())
     try:
@@ -248,7 +317,7 @@ async def resilience_middleware(request: Request, call_next):
         if not deadline.expired():
             raise  # the handler's own TimeoutError (socket.timeout too) is a 500, not a 504
         elapsed_ms = (time.perf_counter() - start) * 1000
-        _record_timeout(route_template(request.scope), request.method, elapsed_ms)
+        _record_timeout(route_template(request.scope), request.method, elapsed_ms, source)
         return JSONResponse(
             status_code=504,
             content={
@@ -257,16 +326,21 @@ async def resilience_middleware(request: Request, call_next):
             },
         )
     finally:
+        _planned_waits.reset(token)
         _limiter.release()
 
-    elapsed_ms = (time.perf_counter() - start) * 1000
+    end = time.perf_counter()
+    elapsed_ms = (end - start) * 1000
     response.headers["X-Request-Duration-Ms"] = f"{elapsed_ms:.2f}"
-    if elapsed_ms >= slow_request_ms():
+    waited_ms = _planned_wait_ms(waits, start, end)
+    if elapsed_ms - waited_ms >= slow_request_ms():
         _record_slow_request(
             route_template(request.scope),
             request.method,
             response.status_code,
             elapsed_ms,
+            waited_ms,
+            source,
         )
     return response
 
