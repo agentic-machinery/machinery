@@ -686,14 +686,19 @@ def test_annotated_tag_uses_the_checkout_identity_when_the_host_has_none(tmp_pat
     assert list(refused_work.iterdir()) == []
 
 
-def _released_history(tmp_path, monkeypatch, commits, releases, *, machinery_uv="==0.13.9", product_uv="==0.13.9"):
+def _released_history(tmp_path, monkeypatch, commits, releases, *, machinery_uv="==0.13.9", product_uv="==0.13.9",
+                      files=None):
     """A machinery remote whose first-parent history is ``commits`` ((title, version, tag)), and a dry-run Cut on it.
 
     GitHub is faked: ``releases`` maps a tag to its release's isPrerelease, and HEAD's CI Gate push run succeeded.
+    ``files`` maps further repository paths to their text in every commit.
     """
     seed = tmp_path / "seed"
     _init_repo(seed)
     (seed / "CHANGELOG.md").write_text(CHANGELOG, encoding="utf-8")
+    for name, text in (files or {}).items():
+        (seed / name).parent.mkdir(parents=True, exist_ok=True)
+        (seed / name).write_text(text, encoding="utf-8")
     for title, version, tag in commits:
         (seed / "pyproject.toml").write_text(
             f'[project]\nname = "lu-machinery"\nversion = "{version}"\n\n[tool.uv]\nrequired-version = "{machinery_uv}"\n',
@@ -842,43 +847,44 @@ def test_only_a_bump_since_a_full_release_still_skips(tmp_path, monkeypatch):
     assert titles == ["chore(release): record 0.1.22 and start 0.1.23 (#630)"]
 
 
-def _cursor_budget(*, stale: bool) -> dict:
-    """A routing budget whose cursor plan reads 0% left until 06:49Z, as on 2026-12-01; ``stale`` marks the probe old."""
-    probe = {"stale": stale, "freshness": "stale" if stale else "fresh", "weekly_used_pct": 100.0,
-             "weekly_resets_at": "2999-12-01T06:49:08Z"}
-    return {"agents": {"cursor": {"status": "near_cap", "remaining_pct": 0.0, "resets_at": "2999-12-01T06:49:08Z",
-                                  "codexbar": probe}},
-            "diagnostics": {"stale": False}}
+def _cursor_budget(*, stale: bool = False, resets_at: str = "2999-12-01T06:49:08Z") -> dict:
+    """A routing budget whose cursor plan reads 0% left, as on 2026-12-01; ``stale`` marks the probe old."""
+    window = {"used_pct": 100.0, "remaining_pct": 0.0, "resets_at": resets_at}
+    probe = {"stale": stale, "freshness": "stale" if stale else "fresh", "provider_windows": {"total": window}}
+    return {"agents": {"cursor": {"status": "near_cap", "codexbar": probe}}, "diagnostics": {"stale": False}}
+
+
+def _canary_candidate(tmp_path, monkeypatch, budget):
+    """A dry-run cut whose candidate's canary needs cursor, reading ``budget`` as the routing budget."""
+    from lu_machinery.fleet import credit_lane
+
+    plan = '_RUN_MODELS = {\n    "cursor": ("grok-4.7-high",),\n}\n'
+    cut = _released_history(tmp_path, monkeypatch, [
+        ("seed versions", "0.1.21", "v0.1.21"),
+        ("fix(release): refuse a canary without allowance (#1806)", "0.1.22", None),
+    ], releases={"v0.1.21": False}, files={"lu_machinery/review/contract_canary.py": plan})
+    monkeypatch.setattr(credit_lane, "read_routing_budget", lambda **_k: budget)
+    return cut
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
 def test_a_canary_provider_at_a_fresh_zero_allowance_refuses_at_preflight(tmp_path, monkeypatch, dry_run):
     """Defect class: a cut whose canary provider has no allowance builds and publishes, then withdraws the version."""
-    from lu_machinery.fleet import credit_lane
-
-    cut = _released_history(tmp_path, monkeypatch, [
-        ("seed versions", "0.1.21", "v0.1.21"),
-        ("fix(release): refuse a canary without allowance (#1806)", "0.1.22", None),
-    ], releases={"v0.1.21": False})
+    cut = _canary_candidate(tmp_path, monkeypatch, _cursor_budget())
     cut.dry_run = dry_run
-    monkeypatch.setattr(credit_lane, "read_routing_budget", lambda **_k: _cursor_budget(stale=False))
     for step in ("build", "publish", "verify_ci_receipt", "prepare_uv"):
         monkeypatch.setattr(cut, step, lambda *_a, _s=step: pytest.fail(f"{_s} ran without canary allowance"))
-    with pytest.raises(CutError, match=r"no allowance left on cursor \(grok-4\.7-high, cursor\) resets 2999-12-01T06:49:08Z"):
+    with pytest.raises(CutError, match=r"no allowance left on cursor \(grok-4\.7-high\) total window, resets 2999-12-01T06:49\+00:00"):
         release_cut.execute(cut)
     assert cut.step == "preflight"
     assert sorted(path.name for path in cut.work.iterdir()) == ["cut.log", "machinery"]
 
 
-def test_a_stale_zero_allowance_reading_does_not_refuse_the_cut(tmp_path, monkeypatch):
-    """Defect class: an old or unknown usage reading blocks a cut that the canary itself could still pass."""
-    from lu_machinery.fleet import credit_lane
-
-    cut = _released_history(tmp_path, monkeypatch, [
-        ("seed versions", "0.1.21", "v0.1.21"),
-        ("fix(release): refuse a canary without allowance (#1806)", "0.1.22", None),
-    ], releases={"v0.1.21": False})
-    monkeypatch.setattr(credit_lane, "read_routing_budget", lambda **_k: _cursor_budget(stale=True))
+@pytest.mark.parametrize("budget", [_cursor_budget(stale=True), _cursor_budget(resets_at="2000-01-01T00:00:00Z")],
+                         ids=["stale probe", "window already reset"])
+def test_a_stale_zero_allowance_reading_does_not_refuse_the_cut(tmp_path, monkeypatch, budget):
+    """Defect class: an old or already-reset usage reading blocks a cut that the canary itself could still pass."""
+    cut = _canary_candidate(tmp_path, monkeypatch, budget)
     decision, _, _ = cut.preflight()
     assert decision.action == "cut"
     assert (cut.work / "product" / "pyproject.toml").is_file()

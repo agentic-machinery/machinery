@@ -323,14 +323,23 @@ does these steps in order:
      candidate and in the product `main` checkout used for adoption and test
      collection. The product checkout must include `uv.lock`. These checks
      also apply to dry runs that proceed to a build.
-   - No provider the review-contract canary needs (step 9) reads a fresh 0%
-     allowance. The check reads the routing budget the reviewer resolver
-     reads, then reads each canary route's plan with the dispatcher's headroom
-     rule: only a fresh probe whose window has not reset counts. It refuses a
-     cut and a dry run alike, naming the route, model, lane and reset time,
-     before CI-receipt reads, uv checks and any build. A Monitor that does not
-     answer, a stale or unknown reading, or an AGY route on a Claude model
-     refuses nothing: the canary itself still decides.
+   - No usage window that the review-contract canary (step 9) needs reads a
+     fresh 0% left. The route plan (route, model and account) comes from
+     `_RUN_MODELS` in `$SHA`'s own `lu_machinery/review/contract_canary.py`,
+     read as a literal without running candidate code. The check reads the
+     routing budget the reviewer resolver reads. Each route's windows come
+     from a fresh probe only: the Claude route's account row (weekly and
+     five-hour), the Codex account's windows, the Gemini windows for AGY, and
+     Cursor's provider windows except the Auto pool. Each window is judged
+     with its own reset, so a window whose reset has passed counts as
+     unknown. The check refuses a cut and a dry run alike, before CI-receipt
+     reads, uv checks and any build, naming the route, model, window and
+     reset time. Some readings refuse nothing, and the canary itself still
+     decides:
+     - a Monitor that does not answer;
+     - an unreadable plan;
+     - a stale or unknown reading;
+     - an AGY route on a Claude model.
 2. **Release notes**, generated as described under Changelog.
 3. **Build** once from `git archive "$SHA"`, outside any checkout: export the
    locked `build` dependency group from `pyproject.toml`/`uv.lock` at `$SHA`

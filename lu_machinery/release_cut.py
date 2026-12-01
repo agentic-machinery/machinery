@@ -670,64 +670,100 @@ def _running_publisher_base() -> tuple[list[str | Path], Path | None]:
     return [python, "-P", "-s", "-m", "lu_machinery.publish"], package_root
 
 
-def canary_allowance_refusal(snapshot: Mapping[str, object] | None, *, now: dt.datetime) -> str | None:
-    """Why the contract canary cannot pass now, or None: a route's provider reads a fresh 0% allowance.
+def canary_plan(source: str) -> dict[str, tuple[str, dict[str, str]]] | None:
+    """The candidate canary's ``{route: (model, {flag: value})}`` from its ``contract_canary.py`` text, or None.
 
-    ``snapshot`` is the routing budget the reviewer resolver reads. Each canary route's plan is read with
-    the dispatcher's headroom rule: only a fresh probe whose window has not reset counts. A missing,
-    stale or unknown reading refuses nothing; the canary itself still decides.
+    The plan is read as the literal the candidate's ``_RUN_MODELS`` assigns, without running candidate code.
+    Any other shape is None: the check then refuses nothing and the canary itself decides.
+    """
+    import ast
+
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return None
+    values = [node.value for node in tree.body if isinstance(node, ast.Assign) and len(node.targets) == 1
+              and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "_RUN_MODELS"]
+    if len(values) != 1:
+        return None
+    try:
+        literal = ast.literal_eval(values[0])
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return None
+    if not isinstance(literal, dict) or not literal:
+        return None
+    plan: dict[str, tuple[str, dict[str, str]]] = {}
+    for route, spec in literal.items():
+        if (not isinstance(route, str) or not isinstance(spec, tuple) or not spec or len(spec) % 2 != 1
+                or not all(isinstance(part, str) for part in spec)):
+            return None
+        plan[route] = (spec[0], dict(zip(spec[1::2], spec[2::2], strict=True)))
+    return plan
+
+
+def canary_allowance_refusal(snapshot: Mapping[str, object] | None,
+                             plan: Mapping[str, tuple[str, Mapping[str, str]]] | None, *, now: dt.datetime) -> str | None:
+    """Why the contract canary cannot pass now, or None: a usage window of a route it needs reads 0% left.
+
+    ``snapshot`` is the routing budget the reviewer resolver reads; ``plan`` is the candidate's
+    :func:`canary_plan`. Only a fresh probe counts, and each window is judged with its own reset: a
+    window whose reset has passed counts as unknown. A missing, stale or unknown reading refuses
+    nothing; the canary itself still decides.
     """
     from lu_machinery.agent_runtime import model_pause
     from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_ACCOUNT_KEY
     from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused, resolve_codex_account_label
     from lu_machinery.fleet import claude_account_lane
-    from lu_machinery.review.contract_canary import _RUN_MODELS
 
-    if not isinstance(snapshot, Mapping):
+    if not isinstance(snapshot, Mapping) or not plan:
         return None
     diagnostics = snapshot.get("diagnostics")
     if not isinstance(diagnostics, Mapping) or diagnostics.get("stale") is not False:
         return None
-    routes = {route: (model, dict(zip(options[::2], options[1::2], strict=True)))
-              for route, (model, *options) in _RUN_MODELS.items()}
-    claude_label = routes.get("claude", ("", {}))[1].get("--claude-account")
+    claude_label = plan["claude"][1].get("--claude-account") if "claude" in plan else None
     account = (claude_account_lane.account_from_record({CLAUDE_ACCOUNT_KEY: claude_label}, agent="claude")
                if claude_label else claude_account_lane.no_claude_account())
     try:
         view = claude_account_lane.bind_snapshot(snapshot, account=account)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # a malformed reading is unknown
         return None
+
+    def mapping(value: object, key: str) -> Mapping[str, object]:
+        found = value.get(key) if isinstance(value, Mapping) else None
+        return found if isinstance(found, Mapping) else {}
+
     exhausted = []
-    for route, (model, options) in sorted(routes.items()):
-        if route == "codex":
-            try:
-                lane = {"sub": "codex:a", "b-sub": "codex:b"}.get(resolve_codex_account_label(options.get("--codex-account")))
-            except CodexAccountRefused:
-                lane = None
-        elif route == "agy":
-            lane = None if model.startswith("claude-") else "gemini"  # AGY Claude models draw other windows
+    for route, (model, options) in sorted(plan.items()):
+        windows: dict[str, object] = {}
+        if route == "claude":
+            # The account's own meter (#10630); a row that is not a fresh reading is unknown.
+            row = mapping(view.get("claude_accounts"), f"claude:{account.label}") if account.resolved else {}
+            if row.get("status") == "ok" and row.get("stale") is False:
+                windows = {name: {"remaining_pct": block.get("left_pct"), "resets_at": block.get("resets_at")}
+                           for name in ("weekly", "session5h") if (block := mapping(row, name))}
         else:
-            lane = route
-        if lane is None or (route == "claude" and not account.resolved):
-            continue
-        try:
-            used = model_pause._used_pct_from_view(view, lane, account, now)
-        except (TypeError, ValueError):
-            continue
-        if used is None or used < 100:
-            continue
-        if lane == "claude":
-            rows = view.get("claude_accounts")
-            row = rows.get(f"claude:{account.label}") if isinstance(rows, Mapping) else None
-            weekly = row.get("weekly") if isinstance(row, Mapping) else None
-            reset = weekly.get("resets_at") if isinstance(weekly, Mapping) else None
-        else:
-            records = view.get("codex_accounts" if route == "codex" else "agents")
-            record = records.get(lane) if isinstance(records, Mapping) else None
-            probe = record.get("codexbar") if isinstance(record, Mapping) else None
-            reset = (record.get("resets_at") if isinstance(record, Mapping) else None) or (
-                probe.get("weekly_resets_at") if isinstance(probe, Mapping) else None)
-        exhausted.append(f"{route} ({model}, {lane}) resets {reset if isinstance(reset, str) and reset else 'at an unknown time'}")
+            if route == "codex":
+                try:
+                    label = resolve_codex_account_label(options.get("--codex-account"))
+                except CodexAccountRefused:
+                    continue
+                record = mapping(view.get("codex_accounts"), {"sub": "codex:a", "b-sub": "codex:b"}.get(label, ""))
+            elif route == "agy" and model.startswith("claude-"):
+                continue  # an AGY Claude model draws other windows
+            else:
+                record = mapping(view.get("agents"), "gemini" if route == "agy" else route)
+            probe = mapping(record, "codexbar")
+            if record.get("status") != "unknown" and probe.get("stale") is False and probe.get("freshness") == "fresh":
+                # Cursor's Auto pool does not fund a named model.
+                windows = {**mapping(probe, "windows"),
+                           **{name: block for name, block in mapping(probe, "provider_windows").items() if name != "auto"}}
+        for name, window in sorted(windows.items()):
+            used = model_pause._window_used_pct(window)
+            reset = model_pause._reset_instant(window.get("resets_at") if isinstance(window, Mapping) else None)
+            if used is None or used < 100 or (reset is not None and reset <= now):
+                continue
+            exhausted.append(f"{route} ({model}) {name} window, resets "
+                             + (reset.isoformat(timespec="minutes") if reset else "at an unknown time"))
     if not exhausted:
         return None
     return ("contract canary cannot pass: no allowance left on " + "; ".join(exhausted)
@@ -1100,11 +1136,15 @@ class Cut:
             # A dry run and a cut refuse alike, before any build or publish.
             from lu_machinery.fleet import credit_lane
 
+            # The candidate's own route plan, as its canary will run it.
+            plan = canary_plan(self.git(clone, "show", f"{self.head}:lu_machinery/review/contract_canary.py", check=False))
             snapshot = credit_lane.read_routing_budget()
-            if refused := canary_allowance_refusal(snapshot, now=dt.datetime.now(dt.UTC)):
+            if refused := canary_allowance_refusal(snapshot, plan, now=dt.datetime.now(dt.UTC)):
                 raise CutError(refused)
-            self.say("contract canary allowance: " + ("no route reads a fresh 0%" if snapshot else
-                                                      "routing budget unread; the canary decides"))
+            self.say("contract canary allowance: " + ("candidate route plan unreadable" if plan is None else
+                                                      "routing budget unread" if snapshot is None else
+                                                      "no window it needs reads a fresh 0%")
+                     + ("" if plan and snapshot else "; the canary decides"))
         if decision.action == "cut":
             self.verify_ci_receipt(clone, run_rows)
         if proceeds:
