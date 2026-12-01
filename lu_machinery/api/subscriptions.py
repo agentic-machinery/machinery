@@ -43,11 +43,12 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from prometheus_client.core import GaugeMetricFamily
 
@@ -67,6 +68,7 @@ from .subscription_usage import (
 
 STALE_AFTER_S = 900
 CACHE_ENV = "LU_USAGE_CACHE_FILE"
+DRAIN_PLAN_ENV = "CTO_CODEX_DRAIN_FILE"
 _CACHE_MAX_BYTES = 1 << 20
 _WEEKLY_MINUTES = 10080
 _SESSION_MINUTES = 300
@@ -593,14 +595,110 @@ POOL_IDS = {
     "AGY Gemini": "agy:gemini", "AGY Claude/GPT": "agy:claude_gpt", "Grok+Cursor": "grok",
 }
 POOL_STATUSES = ("cool", "hot", "near_cap", "unknown")
+POOL_TARGET_REASONS = ("reset", "plan", "plan_stale", "plan_invalid")
+POOL_TARGET_VERDICTS = ("behind", "on_target", "overflow", "exhausted", "unknown")
 POOL_PACE_REASONS = frozenset({
     "lasts_to_reset", "on_pace", "too_early_in_window", "runs_out_before_reset", "ran_out_before_reset",
     "weekly_used_up", "session_used_up",
     "no_reading", "read_time_in_future", NO_MONITOR_READING, PROVIDER_ERROR, "unreadable_reading",
     "usage_cache_missing", "usage_cache_not_configured", "usage_cache_unreadable", "usage_cache_invalid",
-    "no_weekly_window", "not_reported", "no_pace", "last_to_reset_unknown", "no_account_row",
+    "no_weekly_window", "not_reported", "no_pace", "last_to_reset_unknown", "no_account_row", "stale_reading",
+    "runs_out_before_target", "behind_target", "on_target",
 })
 _EXHAUSTED_USED_PCT = 99.0  # the routing near-cap line (``credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT``)
+_EARLY_RUNOUT_TOLERANCE_S = 3600
+_MIN_PROJECTED_UNSPENT_PCT = 5.0
+_LEGACY_DRAIN_KEYS = {account: POOL_IDS[account] for account in ("Codex a", "Codex b")}
+_DRAIN_PLAN_FIELDS = {"after", "deadline", "window_resets_at", "conserve"}
+
+
+class DrainPlan(TypedDict):
+    window_resets_at: str
+    deadline: str | None
+    after: str | None
+    conserve: bool
+
+
+def _unique_plan_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate drain plan key")
+        result[key] = value
+    return result
+
+
+def _parse_drain_plan(raw: Any) -> DrainPlan | None:
+    if not isinstance(raw, dict) or raw.keys() - _DRAIN_PLAN_FIELDS:
+        return None
+    conserve = raw.get("conserve", False)
+    if not isinstance(conserve, bool):
+        return None
+    # The file uses timezone-aware ISO timestamps, including the observed reset
+    # binding. An old unbound Codex entry is visible as invalid until migrated.
+    reset = _moment(raw["window_resets_at"]) if isinstance(raw.get("window_resets_at"), str) else None
+    deadline = _moment(raw["deadline"]) if isinstance(raw.get("deadline"), str) else None
+    after = _moment(raw["after"]) if isinstance(raw.get("after"), str) else None
+    if reset is None or (deadline is None and ("deadline" in raw or not conserve)):
+        return None
+    if (raw.get("after") is not None and after is None) or (after is not None and after >= (deadline or reset)):
+        return None
+    if deadline is not None and deadline >= reset:
+        return None
+    return DrainPlan(
+        window_resets_at=reset.isoformat(), deadline=deadline.isoformat() if deadline else None,
+        after=after.isoformat() if after else None, conserve=conserve,
+    )
+
+
+def read_drain_plans() -> dict[str, DrainPlan | None]:
+    """Read the optional drain file once. A present null value marks an invalid pool plan."""
+    setting = os.environ.get(DRAIN_PLAN_ENV)
+    if not setting:
+        return {}
+    try:
+        fd = os.open(setting, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read(_CACHE_MAX_BYTES + 1) if stat.S_ISREG(os.fstat(handle.fileno()).st_mode) else b""
+        document = (json_depth.loads(data, max_depth=3, object_pairs_hook=_unique_plan_keys)
+                    if len(data) <= _CACHE_MAX_BYTES else None)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError):
+        document = None
+    valid_pools = POOL_IDS.values()
+    if not isinstance(document, dict) or any(
+        _LEGACY_DRAIN_KEYS.get(key, key) not in valid_pools for key in document
+    ):
+        return dict.fromkeys(valid_pools)
+    entries: dict[str, Any] = document
+    plans: dict[str, DrainPlan | None] = {}
+    for key, raw in entries.items():
+        pool = _LEGACY_DRAIN_KEYS.get(key, key)
+        plans[pool] = None if pool in plans else _parse_drain_plan(raw)
+    return plans
+
+
+def _pool_target(
+    pool: str | None,
+    reset: datetime | None,
+    plans: Mapping[str, DrainPlan | None],
+    now: datetime,
+) -> tuple[datetime | None, str, bool]:
+    if pool is None or pool not in plans:
+        return reset, "reset", False
+    plan = plans[pool]
+    if plan is None:
+        return reset, "plan_invalid", False
+    if _moment(plan["window_resets_at"]) != reset:
+        return reset, "plan_stale", False
+    target = _moment(plan["deadline"]) or reset
+    if target is None or target <= now:
+        return reset, "plan_invalid", False
+    after = _moment(plan["after"])
+    if after is not None and now < after:
+        return reset, "reset", False
+    return target, "plan", plan["conserve"]
 
 
 def _percent_in_range(value: Any, *, low: float = 0.0, high: float = 100.0) -> bool:
@@ -661,8 +759,8 @@ def _window_used_up(window: Mapping[str, Any]) -> bool:
     return used is not None and used >= _EXHAUSTED_USED_PCT
 
 
-def pool_status(row: Mapping[str, Any]) -> dict[str, Any]:
-    """One account row's pace verdict, from the same pace the page shows.
+def _reset_pool_status(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
+    """Read measured capacity and the existing reset-relative pace verdict.
 
     ``hot`` only when :func:`pace_is_deficit` says the pace is outside the
     on-pace band and empties before reset, and that run-out is still ahead.
@@ -672,7 +770,7 @@ def pool_status(row: Mapping[str, Any]) -> dict[str, Any]:
     run out. A cap reading that lasts to reset is not ``near_cap``. ``cool``:
     the pace lasts, the reading is on pace, or the window is too young for a
     pace. ``unknown``: no reading, no weekly window, or no pace verdict;
-    never ``cool``. A stale reading keeps its verdict and says so. A used-up
+    never ``cool``. A used-up
     five-hour (session) window is ``near_cap`` (``session_used_up``) until that
     window resets, whatever the weekly pace says: the provider refuses work then
     (AGY answers 429 for its Claude/GPT quota), and ``resets_at`` is the session reset.
@@ -687,9 +785,13 @@ def pool_status(row: Mapping[str, Any]) -> dict[str, Any]:
             out["resets_at"] = session.get("resets_at")
         elif status in {"hot", "near_cap"} and pace.get("status") == "ok":
             out.update(runs_out_at=pace.get("runs_out_at"), runs_out_in_s=pace.get("runs_out_in_s"))
+            if (runout := _moment(out["runs_out_at"])) is not None and _moment(reading.get("read_at")) is not None:
+                out["runs_out_in_s"] = int((runout - now).total_seconds())
         return out
 
-    if reading.get("status") not in {"fresh", "stale"}:
+    if reading.get("status") == "stale":
+        return verdict("unknown", "stale_reading")
+    if reading.get("status") != "fresh":
         return verdict("unknown", reading.get("reason") or "no_reading")
     session_out = _window_used_up(session)
     if weekly.get("status") != "ok":
@@ -698,13 +800,13 @@ def pool_status(row: Mapping[str, Any]) -> dict[str, Any]:
     used = _window_used_pct(weekly)
     if used is None:
         return verdict("near_cap", "session_used_up") if session_out else verdict("unknown", "unreadable_reading")
-    if pace.get("status") == "ok" and not _pace_row_readable(pace):
-        return verdict("near_cap", "session_used_up") if session_out else verdict("unknown", "unreadable_reading")
     # Missing pace is not evidence the remainder lasts, so the cap stays near_cap.
-    if used >= _EXHAUSTED_USED_PCT and pace.get("lasts_to_reset") is not True:
+    if used == 100 or (used >= _EXHAUSTED_USED_PCT and pace.get("lasts_to_reset") is not True):
         return verdict("near_cap", "weekly_used_up")
     if session_out:
         return verdict("near_cap", "session_used_up")
+    if pace.get("status") == "ok" and not _pace_row_readable(pace):
+        return verdict("unknown", "unreadable_reading")
     if pace.get("status") != "ok":
         if pace.get("reason") == "too_early_in_window":
             return verdict("cool", "too_early_in_window")
@@ -719,6 +821,9 @@ def pool_status(row: Mapping[str, Any]) -> dict[str, Any]:
         deficit = _routing_deficit(pace)
         if deficit is True:
             seconds = pace.get("runs_out_in_s")
+            runout = _moment(pace.get("runs_out_at"))
+            if runout is not None and _moment((row.get("reading") or {}).get("read_at")) is not None:
+                seconds = int((runout - now).total_seconds())
             if isinstance(seconds, int) and not isinstance(seconds, bool) and seconds <= 0:
                 return verdict("near_cap", "ran_out_before_reset")
             return verdict("hot", "runs_out_before_reset")
@@ -727,12 +832,95 @@ def pool_status(row: Mapping[str, Any]) -> dict[str, Any]:
     return verdict("unknown", "last_to_reset_unknown")
 
 
-def pool_statuses(snapshot: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    """Every pool's :func:`pool_status`, keyed by pool id; a pool missing from the snapshot is ``unknown``."""
+def pool_status(
+    row: Mapping[str, Any],
+    *,
+    pool: str | None = None,
+    plans: Mapping[str, DrainPlan | None] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Compute one effective usage target and routing verdict for an account."""
+    now = now or datetime.now(UTC)
+    reading, weekly, pace = _dict(row.get("reading")), _dict(row.get("weekly")), _dict(row.get("pace"))
+    reset = _moment(weekly.get("resets_at"))
+    target, target_reason, conserve = _pool_target(pool, reset, plans or {}, now)
+    result = _reset_pool_status(row, now)
+    used = _window_used_pct(weekly)
+    read_at = _moment(reading.get("read_at"))
+    result.update(
+        weekly_resets_at=weekly.get("resets_at"), target_at=target.isoformat().replace("+00:00", "Z") if target else None,
+        target_reason=target_reason, target_verdict="unknown", conserve=conserve, spend_allowed=False,
+        required_burn_pct_per_hour=None, projected_left_at_target_pct=None, burn_pct_per_hour=None,
+        target_used_pct=None, headroom_pct=None,
+    )
+    if not row:
+        result["pace_reason"] = "no_account_row"
+    if reading.get("status") == "fresh" and pace.get("status") == "ok" and target_reason != "plan":
+        result.update(target_used_pct=pace.get("expected_used_pct"), headroom_pct=pace.get("headroom_pct"))
+    if result["status"] == "near_cap":
+        result["target_verdict"] = "exhausted"
+        return result
+    if result["status"] == "unknown" or reset is None or target is None or target <= now or used is None:
+        return result
+
+    left = 100.0 - used
+    seconds_left = (target - now).total_seconds()
+    result["required_burn_pct_per_hour"] = left * 3600.0 / seconds_left
+    may_spend = left > 100.0 - _EXHAUSTED_USED_PCT and not conserve
+    result["spend_allowed"] = may_spend and target_reason == "reset"
+    if result["status"] == "hot" and target_reason != "plan":
+        result.update(target_verdict="overflow", spend_allowed=False)
+    if read_at is None or read_at >= target or pace.get("status") != "ok":
+        return result
+
+    window_minutes = weekly.get("window_minutes")
+    sampled = compute_usage_pace(used, reset.isoformat(), window_minutes=window_minutes, now=read_at)
+    if sampled is None or not pace_is_visible(sampled):
+        return result
+    burn = _number(sampled["burn_pct_per_hour"])
+    if burn is None:
+        return result
+    runout_at = _moment(pace.get("runs_out_at"))
+    if runout_at is not None and runout_at > read_at:
+        burn = left * 3600.0 / (runout_at - read_at).total_seconds()
+    elif burn > 0:
+        runout_at = _after(read_at, left * 3600.0 / burn)
+    projected_left = max(0.0, left - burn * (target - read_at).total_seconds() / 3600.0)
+    result.update(projected_left_at_target_pct=projected_left, burn_pct_per_hour=burn)
+
+    if target_reason == "plan":
+        reset_window_s = (window_minutes or _WEEKLY_MINUTES) * 60.0
+        elapsed_s = reset_window_s - (reset - read_at).total_seconds()
+        target_window_s = reset_window_s - (reset - target).total_seconds()
+        if target_window_s > 0:
+            expected = min(100.0, 100.0 * elapsed_s / target_window_s)
+            result.update(target_used_pct=round(expected, 1), headroom_pct=round(expected - used, 1))
+        if runout_at is not None and (target - runout_at).total_seconds() > _EARLY_RUNOUT_TOLERANCE_S:
+            result.update(status="hot", pace_reason="runs_out_before_target", target_verdict="overflow",
+                          spend_allowed=False, runs_out_at=_iso(runout_at),
+                          runs_out_in_s=int((runout_at - now).total_seconds()))
+            return result
+        result.update(status="cool", spend_allowed=may_spend, runs_out_at=None, runs_out_in_s=None)
+
+    if result["target_verdict"] != "overflow":
+        behind = projected_left > _MIN_PROJECTED_UNSPENT_PCT
+        result["target_verdict"] = "behind" if behind else "on_target"
+        if target_reason == "plan":
+            result["pace_reason"] = "behind_target" if behind else "on_target"
+    return result
+
+
+def pool_statuses(
+    snapshot: Mapping[str, Any],
+    *,
+    plans: Mapping[str, DrainPlan | None] | None = None,
+    now: datetime | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Evaluate every pool against the same meter snapshot, plan file and clock."""
+    now = now or _moment(snapshot.get("generated_at")) or datetime.now(UTC)
+    plans = read_drain_plans() if plans is None else plans
     rows = {row.get("account"): row for provider in snapshot.get("providers") or [] for row in provider.get("accounts") or []}
-    return {pool: pool_status(rows[account]) if isinstance(rows.get(account), Mapping)
-            else {"status": "unknown", "pace_reason": "no_account_row", "stale": False, "resets_at": None,
-                  "runs_out_at": None, "runs_out_in_s": None}
+    return {pool: pool_status(_dict(rows.get(account)), pool=pool, plans=plans, now=now)
             for account, pool in POOL_IDS.items()}
 
 
@@ -740,11 +928,8 @@ class PoolPaceCollector:
     """Prometheus collector: each pool's :func:`pool_status`, read from the snapshot at scrape time.
 
     ``monitor_subscription_pool_status{pool,status}`` is 1 for the pool's current status and 0 for the
-    others, so an alert matches ``status=~"hot|near_cap"`` (a pace deficit empties the pool before
-    reset, or the pool is at the cap and will not last) or ``status="unknown"`` (not visible).
-    ``monitor_subscription_pool_runs_out_seconds{pool}`` is the time to the projected run-out, for
-    pools that run out before their reset. A reader failure reports every pool ``unknown``; the
-    series never disappear.
+    others. ``monitor_subscription_pool_target_verdict{pool,verdict}`` is one-hot as well. A
+    reader failure reports every pool unknown. Numeric metrics appear only when measured.
     """
 
     def __init__(self, snapshot: Callable[[], Mapping[str, Any]] | None = None) -> None:
@@ -758,21 +943,49 @@ class PoolPaceCollector:
             pools = pool_statuses(self._snapshot())
         except Exception:
             pools = pool_statuses({})
-        status = GaugeMetricFamily("monitor_subscription_pool_status",
-                                   "1 for the subscription pool's pace status (cool, hot = pace deficit empties "
-                                   "before reset, near_cap = at the cap or already out and will not last, "
-                                   "unknown = not visible), 0 for the others.",
-                                   labels=("pool", "status"))
-        runs_out = GaugeMetricFamily("monitor_subscription_pool_runs_out_seconds",
-                                     "Seconds to the projected run-out of a pool that runs out before its reset.",
-                                     labels=("pool",))
+        prefix = "monitor_subscription_pool_"
+        status = GaugeMetricFamily(prefix + "status", "1 for the pool's routing status.", labels=("pool", "status"))
+        target_verdict = GaugeMetricFamily(prefix + "target_verdict", "1 for the pool's target verdict.",
+                                           labels=("pool", "verdict"))
+        target_reason = GaugeMetricFamily(prefix + "target_reason", "1 for the pool's effective target reason.",
+                                          labels=("pool", "reason"))
+        target_at = GaugeMetricFamily(prefix + "target_timestamp_seconds", "Effective usage target, in Unix seconds.",
+                                      labels=("pool",))
+        spend = GaugeMetricFamily(prefix + "spend_allowed", "1 when the target permits a spend prompt.",
+                                  labels=("pool",))
+        numbers = {
+            "runs_out_in_s": GaugeMetricFamily(
+                prefix + "runs_out_seconds", "Seconds to an early projected run-out or measured exhaustion.",
+                labels=("pool",),
+            ),
+            "required_burn_pct_per_hour": GaugeMetricFamily(
+                prefix + "required_burn_pct_per_hour", "Percentage points per hour required to reach the target.",
+                labels=("pool",),
+            ),
+            "projected_left_at_target_pct": GaugeMetricFamily(
+                prefix + "projected_left_at_target_pct", "Percentage points projected unspent at the target.",
+                labels=("pool",),
+            ),
+        }
         for pool, verdict in pools.items():
             for name in POOL_STATUSES:
                 status.add_metric((pool, name), 1.0 if verdict["status"] == name else 0.0)
-            if verdict["status"] in {"hot", "near_cap"} and isinstance(verdict.get("runs_out_in_s"), int):
-                runs_out.add_metric((pool,), float(verdict["runs_out_in_s"]))
+            for name in POOL_TARGET_VERDICTS:
+                target_verdict.add_metric((pool, name), float(verdict["target_verdict"] == name))
+            for name in POOL_TARGET_REASONS:
+                target_reason.add_metric((pool, name), float(verdict["target_reason"] == name))
+            if (target := _moment(verdict["target_at"])) is not None:
+                target_at.add_metric((pool,), target.timestamp())
+            spend.add_metric((pool,), float(verdict["spend_allowed"]))
+            for key, gauge in numbers.items():
+                if (value := _number(verdict.get(key))) is not None:
+                    gauge.add_metric((pool,), value)
         yield status
-        yield runs_out
+        yield target_verdict
+        yield target_reason
+        yield target_at
+        yield spend
+        yield from numbers.values()
 
 
 # --- console ------------------------------------------------------------------------------------------

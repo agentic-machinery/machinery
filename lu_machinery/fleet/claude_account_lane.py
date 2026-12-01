@@ -571,7 +571,9 @@ def route_facts(lane_row: Any) -> dict[str, Any]:
     return route
 
 
-def lane_view(row: Any, lane_row: Any) -> tuple[dict[str, Any], str | None]:
+def lane_view(
+    row: Any, lane_row: Any, *, pool_pace: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any], str | None]:
     """The ``claude`` lane record for one ``claude_accounts`` row, and why its meter is unknown.
 
     An ``ok`` or ``stale`` row with known weekly and session ``left_pct`` takes the
@@ -586,6 +588,7 @@ def lane_view(row: Any, lane_row: Any) -> tuple[dict[str, Any], str | None]:
     """
     from lu_machinery.api.state_router import _status_from_weekly_used
     from lu_machinery.api.subscription_usage import _normalize_provider_data, _window_from_used_pct
+    from lu_machinery.fleet import credit_lane
 
     route = route_facts(lane_row)
     meter: Mapping[str, Any] = row if isinstance(row, Mapping) else {}
@@ -620,9 +623,21 @@ def lane_view(row: Any, lane_row: Any) -> tuple[dict[str, Any], str | None]:
     status = _status_from_weekly_used(
         used, native, lane="claude", info={**native, "codexbar": native}, snapshot_stale=stale
     )
+    pace_record: dict[str, Any] = {"status_source": "weekly_pace"}
+    if (
+        not stale and pool_pace and pool_pace.get("stale") is False
+        and (reset := credit_lane.utc_datetime(weekly.get("resets_at"))) is not None
+        and reset == credit_lane.utc_datetime(pool_pace.get("weekly_resets_at"))
+        and pool_pace.get("used_pct") == round(used, 1)
+    ):
+        pace_record["pool_pace"] = dict(pool_pace)
+        if pool_pace.get("status") == "near_cap":
+            status = "near_cap"
+        else:
+            status = credit_lane.pool_pace_status(pace_record, status) or status
     return {
         "status": status,
-        "status_source": "weekly_pace",
+        **pace_record,
         "interactive": {"status": status, "burn_pct_7d": used},
         "burn_pct_7d": used,
         "remaining_pct": 100.0 - used,
@@ -725,7 +740,12 @@ def select_account(payload: Mapping[str, Any], *, account: ClaudeAccount) -> tup
         lane_row = agents.get(CLAUDE_LANE)
         row_key = f"claude:{account.label}"
         rows = payload.get("claude_accounts")
-        view, unknown = lane_view(rows.get(row_key) if isinstance(rows, Mapping) else None, lane_row)
+        pools = payload.get("pools")
+        pace = pools.get(row_key) if isinstance(pools, Mapping) else None
+        view, unknown = lane_view(
+            rows.get(row_key) if isinstance(rows, Mapping) else None, lane_row,
+            pool_pace={"pool": row_key, **pace} if isinstance(pace, Mapping) else None,
+        )
         evidence = {
             "label": account.label,
             "meter": f"claude_accounts.{row_key}",

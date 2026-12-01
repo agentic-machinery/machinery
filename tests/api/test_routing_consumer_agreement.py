@@ -69,15 +69,19 @@ import json
 import subprocess
 import urllib.request
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from lu_machinery.api import state_router
-from lu_machinery.fleet import credit_lane, reset_reserve
+from lu_machinery.api import state_router, subscriptions
+from lu_machinery.api.monitor_context import fixture_context
+from lu_machinery.fleet import capacity_pick, claude_account_lane, credit_lane, reset_reserve
 from lu_machinery.fleet.reset_reserve import RESERVE_RELATIVE_PATH, SCHEMA_VERSION
+from lu_machinery.review import capacity, reviewer_resolver
 from tests.api.test_routing_budget import _configure_base
 
 NOW = datetime(2026, 10, 5, 12, 0, tzinfo=UTC)
@@ -484,3 +488,103 @@ def test_acp_reset_reserve_defers_to_the_owner(case, monkeypatch, tmp_path, prov
     covered = case.name != "reset_before_runout"
     assert (budget["recommendation"]["primary_agent_for_code"] == "codex") is covered
     assert list(provider_calls) == [], "a routing consumer reached a provider"
+
+
+def test_planned_pool_behind_its_target_is_not_demoted_or_skipped(monkeypatch, tmp_path, provider_calls):
+    """The staged Claude drain stays spendable in routing, review health, capacity and metrics."""
+    now = datetime(2026, 12, 1, 21, 21, tzinfo=UTC)
+    target = now + timedelta(hours=84)
+    config = _configure_base(monkeypatch, tmp_path)
+    cache = tmp_path / "usage.json"
+    cache.write_text('{"pools": {}}')
+    monkeypatch.setenv(subscriptions.CACHE_ENV, str(cache))
+    monkeypatch.setattr(subscriptions.account_logins, "plan_facts", lambda _date: {"reason": None})
+
+    readings = {}
+    accounts = {}
+    plans = {}
+    for label, used, hours_to_reset in (("a", 28.0, 129.6), ("b", 17.0, 144.6)):
+        pool = f"claude:{label}"
+        reset = (now + timedelta(hours=hours_to_reset)).isoformat()
+        readings[pool] = {
+            "fetched_at": now.isoformat(), "freshness": "fresh",
+            "windows": {"weekly": {"used_pct": used, "resets_at": reset, "window_minutes": 10080}},
+        }
+        accounts[pool] = {
+            "status": "ok", "stale": False, "age_s": 0.0, "weekly": {"left_pct": 100 - used, "resets_at": reset},
+            "session5h": {"left_pct": 100.0, "resets_at": (now + timedelta(hours=4)).isoformat()},
+        }
+        plans[pool] = {"deadline": target.isoformat(), "window_resets_at": reset}
+    path = tmp_path / "drain.json"
+    path.write_text(json.dumps(plans))
+    monkeypatch.setenv(subscriptions.DRAIN_PLAN_ENV, str(path))
+    monkeypatch.setattr(subscriptions, "_monitor_reading", readings.get)
+    monkeypatch.setattr(state_router, "claude_account_routing_fields", lambda: {"claude_accounts": accounts})
+
+    async def account_fields():
+        return {"claude_accounts": accounts}
+
+    monkeypatch.setattr(state_router, "revalidated_routing_budget_fields", account_fields)
+    a = {
+        **readings["claude:a"], "weekly_used_pct": 28.0, "weekly_remaining_pct": 72.0,
+        "weekly_resets_at": plans["claude:a"]["window_resets_at"], "primary_used_pct": 0.0,
+        "weekly_pace_delta_pct": 5.14, "weekly_expected_pct": 22.86, "will_last_to_reset": False,
+        "age_s": 0.0, "stale": False,
+    }
+    monkeypatch.setattr(state_router, "get_provider_usage_data", lambda lane: a if lane == "claude" else None)
+
+    raw = state_router.compute_routing_budget(
+        now, budget_config_path=config, tasks_dir=tmp_path / "tasks", project_root=tmp_path,
+        curriculum_root=tmp_path, batch_state_dir=tmp_path,
+    )
+    assert not any("consider --agent codex" in line or "lane claude is in deficit" in line
+                   for line in raw["recommendation"]["warnings"])
+
+    class FixtureClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.replace(tzinfo=None) if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr(state_router, "datetime", FixtureClock)
+    monkeypatch.setattr(state_router, "machinery_path", lambda _path: config)
+    app = FastAPI()
+    app.state.ctx = fixture_context(tmp_path)
+    app.include_router(state_router.router, prefix="/api/state")
+    response = TestClient(app).get("/api/state/routing-budget")
+    assert response.status_code == 200
+    budget = response.json()
+    snapshot = subscriptions.subscriptions_snapshot(now=now)
+    samples = {
+        (sample.name, tuple(sorted(sample.labels.items()))): sample.value
+        for family in subscriptions.PoolPaceCollector(lambda: snapshot).collect()
+        for sample in family.samples
+    }
+    for label, left, projected in (("a", 72.0, 10.75), ("b", 83.0, 21.97)):
+        pool = f"claude:{label}"
+        row = budget["pools"][pool]
+        assert row["target_at"] == "2026-12-05T09:21:00Z"
+        assert (row["status"], row["target_reason"], row["target_verdict"], row["spend_allowed"]) == (
+            "cool", "plan", "behind", True,
+        )
+        assert row["required_burn_pct_per_hour"] == pytest.approx(left / 84)
+        assert row["projected_left_at_target_pct"] == pytest.approx(projected, abs=0.01)
+        assert samples[("monitor_subscription_pool_target_timestamp_seconds", (("pool", pool),))] == target.timestamp()
+        assert samples[("monitor_subscription_pool_target_verdict", (("pool", pool), ("verdict", "behind")))] == 1
+        assert samples[("monitor_subscription_pool_target_reason", (("pool", pool), ("reason", "plan")))] == 1
+        assert samples[("monitor_subscription_pool_required_burn_pct_per_hour", (("pool", pool),))] == pytest.approx(left / 84)
+        assert ("monitor_subscription_pool_runs_out_seconds", (("pool", pool),)) not in samples
+
+        account = claude_account_lane.ClaudeAccount(label, "explicit")
+        bound = claude_account_lane.bind_snapshot(budget, account=account)
+        lane = bound["agents"]["claude"]
+        assert lane["pool_pace"]["pool"] == pool
+        assert (lane["status"], lane["pool_pace"]["target_verdict"]) == ("cool", "behind")
+        assert reviewer_resolver.normalize_routing_snapshot(bound)["claude"] == "healthy"
+        seat = capacity.review_capacity(lane, bound["diagnostics"])
+        assert seat.pressure == 0 and not seat.near_cap and seat.hard_reason is None
+        rows = capacity_pick.build_lane_rows(dict(bound), lanes=("claude",), now=now)
+        claude = next(item for item in rows if item["lane"] == "claude")
+        assert not claude["avoid"]
+        assert claude["pace_forecast"]["source"] == "pool_target"
+        assert capacity_pick.build_pick_order(rows, now=now)[0]["lane"] == "claude"
+    assert not provider_calls

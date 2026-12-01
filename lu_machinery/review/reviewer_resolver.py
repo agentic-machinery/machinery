@@ -696,6 +696,8 @@ def normalize_routing_snapshot(snapshot: Mapping[str, object] | None) -> dict[st
             # A transaction-local scheduler snapshot may carry only pressure
             # counters. Health remains fail-open when it is genuinely absent.
             continue
+        if isinstance(status, str):
+            status = credit_lane.pool_pace_status(raw, status)
         normalized_status = _normalize_health_status(status, label=f"agents.{route}")
         if normalized_status is not None:
             normalized[str(route)] = normalized_status
@@ -1327,9 +1329,12 @@ def _evaluate_candidate(
         diagnostics if isinstance(diagnostics, Mapping) else None,
         codex_subscription=candidate.route == "codex",
     )
-    usage_status = str(record.get("status") or "").strip().lower()
+    usage_status = credit_lane.pool_pace_status(record, str(record.get("status") or "").strip().lower())
+    target = credit_lane.active_pool_pace(record)
     if health not in {"unhealthy", "degraded_telemetry"}:
-        if candidate.route == "claude" and capacity.near_cap:
+        if (candidate.route == "claude" and capacity.near_cap) or (
+            target.get("target_verdict") == "overflow" and usage_status == "hot"
+        ):
             health = "near_cap"
         elif usage_status in {"cool", "warm", "hot", "near_cap"}:
             observed_health = credit_lane.health_fact(record)[0]

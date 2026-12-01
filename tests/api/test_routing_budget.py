@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import copy
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from lu_machinery.api import state_router
+from lu_machinery.api import state_router, subscriptions
 from lu_machinery.fleet import capacity_pick, credit_lane
 from lu_machinery.telemetry import cost_report
 from tests.helpers import current_sol
@@ -484,6 +484,90 @@ def test_used_up_agy_claude_gpt_session_window_shows_the_sub_pool_exhausted(monk
     assert (pools["agy:claude_gpt"]["used_pct"], pools["agy:claude_gpt"]["target_used_pct"]) == (20.0, 25.0)
     assert pools["agy:claude_gpt"]["session"]["used_pct"] == 100.0
     assert (pools["agy:gemini"]["status"], pools["agy:gemini"]["pace_reason"]) == ("cool", "lasts_to_reset")
+
+
+@pytest.mark.parametrize(
+    ("case", "target_reason", "status", "target_verdict", "spend_allowed"),
+    [
+        ("no_plan", "reset", "hot", "overflow", False),
+        ("future", "reset", "hot", "overflow", False),
+        ("overdue", "plan_invalid", "hot", "overflow", False),
+        ("malformed", "plan_invalid", "hot", "overflow", False),
+        ("conflict", "plan_invalid", "hot", "overflow", False),
+        ("legacy_unbound", "plan_invalid", "hot", "overflow", False),
+        ("bad_file", "plan_invalid", "hot", "overflow", False),
+        ("rollover", "plan_stale", "cool", "behind", False),
+        ("stale", "plan", "unknown", "unknown", False),
+        ("missing", "plan_stale", "unknown", "unknown", False),
+        ("conserve", "plan", "cool", "behind", False),
+        ("close_eta", "plan", "cool", "on_target", True),
+        ("burning_early", "plan", "hot", "overflow", False),
+        ("weekly_used_up", "plan", "near_cap", "exhausted", False),
+        ("session_used_up", "plan", "near_cap", "exhausted", False),
+        ("ran_out_before_reset", "plan", "near_cap", "exhausted", False),
+    ],
+)
+def test_plan_keeps_early_exhaustion_and_unknown_meters_visible(
+    monkeypatch, tmp_path, case, target_reason, status, target_verdict, spend_allowed,
+):
+    """Defect class: an invalid or active drain hides early exhaustion or near-cap evidence."""
+    now = datetime(2026, 12, 1, 21, 21, tzinfo=UTC)
+    reset = now + timedelta(hours=100)
+    observed_reset = reset + timedelta(hours=10) if case == "rollover" else reset
+    deadline_hours = {"overdue": 0, "burning_early": 84, "close_eta": 69}.get(case, 40)
+    deadline = now + timedelta(hours=deadline_hours)
+    used = {"weekly_used_up": 100.0, "rollover": 20.0}.get(case, 50.0)
+    reading = {
+        "freshness": "stale_last_good" if case == "stale" else "fresh",
+        "fetched_at": now.isoformat(),
+        "windows": {"weekly": {"used_pct": used, "resets_at": observed_reset.isoformat(), "window_minutes": 10080}},
+    }
+    if case == "session_used_up":
+        reading["windows"]["session"] = {
+            "used_pct": 100.0, "resets_at": (now + timedelta(hours=2)).isoformat(), "window_minutes": 300,
+        }
+    row = subscriptions._monitor_account(None if case == "missing" else reading, now, provider="agy")
+    if case == "ran_out_before_reset":
+        row["pace"].update(runs_out_in_s=0, runs_out_at=now.isoformat())
+    if case == "weekly_used_up":
+        row["pace"]["lasts_to_reset"] = True
+    pool, account = ("codex:b", "Codex b") if case in {"conflict", "legacy_unbound"} else ("agy:claude_gpt", "AGY Claude/GPT")
+    entry = {"deadline": deadline.isoformat(), "window_resets_at": reset.isoformat()}
+    if case == "future":
+        entry["after"] = (now + timedelta(hours=1)).isoformat()
+    if case == "conserve":
+        entry["conserve"] = True
+    if case == "malformed":
+        entry["deadline"] = "2026-12-03T00:00:00"
+    document = {pool: entry}
+    if case == "conflict":
+        document["Codex b"] = dict(entry)
+    if case == "legacy_unbound":
+        document = {"Codex b": {"deadline": deadline.isoformat()}}
+    if case != "no_plan":
+        path = tmp_path / "drain.json"
+        path.write_text('{"codex:b": {}, "codex:b": {}}' if case == "bad_file" else json.dumps(document))
+        monkeypatch.setenv(subscriptions.DRAIN_PLAN_ENV, str(path))
+
+    snapshot = {"generated_at": now.isoformat(), "providers": [{"accounts": [{"account": account, **row}]}]}
+    verdict = subscriptions.pool_statuses(snapshot)[pool]
+    assert (verdict["target_reason"], verdict["status"], verdict["target_verdict"], verdict["spend_allowed"]) == (
+        target_reason, status, target_verdict, spend_allowed,
+    )
+    if case in {"burning_early", "weekly_used_up", "session_used_up", "ran_out_before_reset"}:
+        expected = "runs_out_before_target" if case == "burning_early" else case
+        assert verdict["pace_reason"] == expected
+    if case in {"stale", "missing"}:
+        assert verdict["required_burn_pct_per_hour"] is None
+        assert verdict["projected_left_at_target_pct"] is None
+    if case == "conserve":
+        assert verdict["conserve"] is True
+    families = {family.name: family.samples for family in subscriptions.PoolPaceCollector(lambda: snapshot).collect()}
+    runout = {s.labels["pool"]: s.value for s in families["monitor_subscription_pool_runs_out_seconds"]}
+    if case in {"close_eta", "conserve", "stale", "missing"}:
+        assert pool not in runout
+    if case in {"burning_early", "weekly_used_up", "ran_out_before_reset"}:
+        assert runout[pool] == {"burning_early": 68 * 3600, "weekly_used_up": 0, "ran_out_before_reset": 0}[case]
 
 
 def test_prepaid_thresholds_currency_and_account_cap(monkeypatch, tmp_path):
