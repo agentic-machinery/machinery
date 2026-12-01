@@ -56,7 +56,15 @@ def conn(tmp_path: Path):
 
 def test_the_database_has_the_contracts_tables_and_a_schema_version(conn: sqlite3.Connection) -> None:
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    assert {"attempts", "findings", "budgets", "settle_items", "agreement", "schema_version"} <= tables
+    assert {
+        "attempts",
+        "findings",
+        "budgets",
+        "settle_items",
+        "agreement",
+        "schema_version",
+        "review_failure_grants",
+    } <= tables
     assert [row[0] for row in conn.execute("SELECT version FROM schema_version")] == [db.SCHEMA_VERSION]
     columns = {row[1] for row in conn.execute("PRAGMA table_info(attempts)")}
     assert {"rejection_codes_json", "task_id", "reviewer_family", "validated_at"} <= columns
@@ -303,7 +311,7 @@ def test_close_superseded_items_closes_only_older_open_items_of_that_target(conn
     assert by_id[other_module]["outcome"] is None and by_id[decided]["outcome"] == "refuted"
 
 
-# --- schema migration to v4 (folding budget_decisions in after the #8774 merge) -----------------------
+# --- schema migrations -----------------------------------------------------------------------------
 
 
 _BUDGET_PARAMS = {"max_revise_rounds": 100, "regeneration_factor": 100}
@@ -319,6 +327,11 @@ def _build_legacy_db(path: Path, *, version: int, include_budget_decisions: bool
         if include_measurement:
             for statement in db._statements(db._TABLES_V3):
                 raw.execute(statement)
+        if version == 5:
+            raw.execute(
+                "ALTER TABLE attempts ADD COLUMN access TEXT NOT NULL DEFAULT 'isolated'"
+                " CHECK (access IN ('full', 'isolated'))"
+            )
         raw.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
         row = attempt_row()
         raw.execute(
@@ -357,7 +370,7 @@ def _build_legacy_db(path: Path, *, version: int, include_budget_decisions: bool
     ],
     ids=["v2-pre-8774", "v2-post-8774", "v3-pre-merge"],
 )
-def test_every_earlier_state_reaches_v5_with_budget_decisions_and_rows_intact(
+def test_every_earlier_state_reaches_v6_with_budget_decisions_and_rows_intact(
     tmp_path: Path, include_budget_decisions: bool, include_measurement: bool
 ) -> None:
     path = tmp_path / "a1.sqlite"
@@ -369,7 +382,7 @@ def test_every_earlier_state_reaches_v5_with_budget_decisions_and_rows_intact(
     )
     conn = db.connect(path)
     try:
-        assert [row[0] for row in conn.execute("SELECT version FROM schema_version")] == [5]
+        assert [row[0] for row in conn.execute("SELECT version FROM schema_version")] == [6]
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert set(db._TABLE_NAMES) <= tables
 
@@ -409,6 +422,119 @@ def test_v4_migration_adds_isolated_access_without_changing_attempts(tmp_path):
         [attempt] = migrated.execute("SELECT * FROM attempts").fetchall()
         assert attempt["access"] == "isolated"
         assert {key: attempt[key] for key in row} == row
-        assert migrated.execute("SELECT version FROM schema_version").fetchone()[0] == 5
+        assert migrated.execute("SELECT version FROM schema_version").fetchone()[0] == 6
     finally:
         migrated.close()
+
+
+def test_v5_migration_keeps_all_existing_rows(tmp_path: Path) -> None:
+    """The additive migration cannot lose any existing review, budget or measurement row."""
+    path = tmp_path / "v5.sqlite"
+    _build_legacy_db(path, version=5, include_budget_decisions=True, include_measurement=True)
+    legacy = sqlite3.connect(path, isolation_level=None)
+    try:
+        db.insert_attempt(legacy, attempt_row(attempt_id="A2", access="full"))
+        db.insert_finding(legacy, "R1", "A1", FINDING, layer="pack", seed_id=None)
+        open_item(legacy)
+        db.insert_agreement(
+            legacy, level="a1", slug="m", lesson_n=2, attempt_a="A1", attempt_b="A2", agreed=True, disagreed=[]
+        )
+        measure = dict(review_id="R1", attempt_id="A1", mapping=[], adjudicator_model="m", adjudicator_family="f")
+        db.insert_seed_result(legacy, seed_id="seed-1", planted_found=True, planted_blocking=False, **measure)
+        db.insert_clean_result(legacy, clean_id="clean-1", false_findings=0, falsely_blocked=False, **measure)
+        before = {
+            table: legacy.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+            for (table,) in legacy.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'schema_version'"
+            )
+        }
+        assert all(before.values())
+    finally:
+        legacy.close()
+
+    migrated = db.connect(path)
+    try:
+        assert migrated.execute("SELECT version FROM schema_version").fetchone()[0] == 6
+        assert migrated.execute("SELECT * FROM review_failure_grants").fetchall() == []
+        for table, rows in before.items():
+            assert [tuple(row) for row in migrated.execute(f"SELECT * FROM {table} ORDER BY rowid")] == rows
+    finally:
+        migrated.close()
+
+
+_FAILURE_PARAMS = {"review_failures_terminal_at": 3}
+
+
+def _record_failures(conn: sqlite3.Connection, lesson_n: int, *attempt_ids: str) -> None:
+    kind, attempt_n = ("plan", None) if lesson_n == db.PLAN_LESSON_N else ("lesson", lesson_n)
+    with db.transaction(conn):
+        for attempt_id in attempt_ids:
+            db.insert_attempt(conn, attempt_row(attempt_id=attempt_id, kind=kind, lesson_n=attempt_n, verdict="FAILED"))
+            db.bump_budget(conn, "a1", "m", lesson_n, "review_failures")
+
+
+def test_grant_allows_one_more_plan_attempt_even_if_it_succeeds(tmp_path: Path) -> None:
+    """An accepted retry with no failure-count increment cannot leave the grant reusable."""
+    path = tmp_path / "a1.sqlite"
+    conn = db.connect(path)
+    try:
+        assert not db.review_failure_terminal(conn, "a1", "m", 0, _FAILURE_PARAMS)
+        with pytest.raises(db.FindingsDbError, match="require the failure threshold"):
+            db.record_review_failure_grant(conn, "a1", "m", 0, "route-only failures", "operator")
+        _record_failures(conn, 0, "A1", "A2", "A3")
+        assert db.review_failure_terminal(conn, "a1", "m", 0, _FAILURE_PARAMS)
+        with pytest.raises(db.FindingsDbError, match="require the failure threshold"):
+            db.record_review_failure_grant(
+                conn, "a1", "m", 0, "route-only failures", "operator", params={"review_failures_terminal_at": 4}
+            )
+        with pytest.raises(db.FindingsDbError, match="who decided it"):
+            db.record_review_failure_grant(conn, "a1", "m", 0, "route-only failures", " ")
+        db.record_review_failure_grant(conn, "a1", "m", 0, "route-only failures", "operator")
+        with pytest.raises(db.FindingsDbError, match="unspent"):
+            db.record_review_failure_grant(conn, "a1", "m", 0, "another approval", "operator")
+    finally:
+        conn.close()
+
+    reopened = db.connect(path)
+    try:
+        with db.transaction(reopened):
+            assert not db.review_failure_terminal(reopened, "a1", "m", 0, _FAILURE_PARAMS)
+            db.insert_attempt(reopened, attempt_row(attempt_id="A4", kind="plan", lesson_n=None, verdict="APPROVE"))
+        assert db.review_failure_terminal(reopened, "a1", "m", 0, _FAILURE_PARAMS)
+        assert db.module_budgets(reopened, "a1", "m")[0]["review_failures"] == 3
+        assert [tuple(row) for row in reopened.execute("SELECT attempt_id, verdict FROM attempts ORDER BY seq")] == [
+            ("A1", "FAILED"),
+            ("A2", "FAILED"),
+            ("A3", "FAILED"),
+            ("A4", "APPROVE"),
+        ]
+        grant = reopened.execute("SELECT after_attempt_seq, reason, decided_by FROM review_failure_grants").fetchone()
+        assert tuple(grant) == (3, "route-only failures", "operator")
+    finally:
+        reopened.close()
+
+
+def test_failure_after_granted_retry_is_terminal_again(conn: sqlite3.Connection) -> None:
+    """A failed retry must restore the stop without clearing the accumulated failures."""
+    _record_failures(conn, 2, "A1", "A2", "A3")
+    assert db.review_failure_terminal(conn, "a1", "m", 2, _FAILURE_PARAMS)
+    db.record_review_failure_grant(conn, "a1", "m", 2, "route-only failures", "operator")
+    assert not db.review_failure_terminal(conn, "a1", "m", 2, _FAILURE_PARAMS)
+
+    _record_failures(conn, 2, "A4")
+    assert db.review_failure_terminal(conn, "a1", "m", 2, _FAILURE_PARAMS)
+    assert db.module_budgets(conn, "a1", "m")[2]["review_failures"] == 4
+    assert len(db.module_attempts(conn, "a1", "m", verdicts=("FAILED",))) == 4
+
+
+def test_a_grant_only_applies_to_its_target_and_budgeted_attempts(conn: sqlite3.Connection) -> None:
+    """A different lesson must neither borrow a grant nor consume it with its own attempt."""
+    _record_failures(conn, 2, "A1", "A2", "A3")
+    _record_failures(conn, 3, "B1", "B2", "B3")
+    db.record_review_failure_grant(conn, "a1", "m", 2, "route-only failures", "operator")
+    assert db.review_failure_terminal(conn, "a1", "m", 3, _FAILURE_PARAMS)
+
+    _record_failures(conn, 3, "B4")
+    db.insert_attempt(conn, attempt_row(attempt_id="S1", role="second"))
+    db.insert_attempt(conn, attempt_row(attempt_id="S2", seed_id="seed-1"))
+    assert not db.review_failure_terminal(conn, "a1", "m", 2, _FAILURE_PARAMS)

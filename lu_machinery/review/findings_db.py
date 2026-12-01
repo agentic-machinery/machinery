@@ -1,14 +1,14 @@
 """The review findings database (#8430 r4, R2b-A): one SQLite file per level.
 
 ``batch_state/review-findings/<level>.sqlite``, tables ``attempts``, ``findings``,
-``budgets``, ``budget_decisions``, ``settle_items``, ``agreement``, the measurement tables
+``budgets``, ``budget_decisions``, ``review_failure_grants``, ``settle_items``, ``agreement``, the measurement tables
 ``seed_results``, ``clean_results`` and ``seed_identities`` (R3), and ``schema_version``, created with
 ``CREATE TABLE IF NOT EXISTS``. The record is lossless: an attempt keeps the
 validator's rejection codes and the dispatch's task id, a finding keeps every
 receipt it cites and the whole finding as the reviewer returned it.
 
 ``schema_version`` is checked on every open. A file at ``SCHEMA_VERSION`` opens as is. A file at
-a version listed in ``MIGRATIONS`` (2, 3 or 4) is upgraded, in one transaction, step by step to
+a version listed in ``MIGRATIONS`` is upgraded, in one transaction, step by step to
 ``SCHEMA_VERSION``; each step only adds tables or columns, so every existing
 row is kept. A file at any other version, or with tables and no version, is refused, never guessed at.
 
@@ -18,6 +18,7 @@ measurement tables without ``budget_decisions``; 4 folds ``budget_decisions`` in
 state, so a version-2 database (with or without it) and a version-3 database (without it) all
 reach the same version-4 shape. Version 5 adds ``attempts.access``; existing attempts
 retain ``isolated``, and new full-access attempts record ``full`` from the task record.
+Version 6 adds ``review_failure_grants`` for one more budgeted review attempt per decision.
 
 Unrelated to ``scripts/review/findings.py`` (the closeout code-review ledger).
 
@@ -52,7 +53,7 @@ from lu_machinery import state_paths
 from lu_machinery.common.repo_root import machinery_path, state_root
 
 PARAMETERS_PATH = machinery_path("config/review_parameters.yaml")
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 DB_DIRECTORY = state_paths.REVIEW_FINDINGS_PARTS
 LEVEL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}\Z")
 
@@ -79,6 +80,19 @@ CREATE TABLE IF NOT EXISTS budget_decisions (
     decided_by TEXT NOT NULL,
     decided_at TEXT NOT NULL
 );
+"""
+
+_TABLE_REVIEW_FAILURE_GRANTS = """
+CREATE TABLE review_failure_grants (
+    level TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    lesson_n INTEGER NOT NULL,
+    after_attempt_seq INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    decided_by TEXT NOT NULL,
+    decided_at TEXT NOT NULL,
+    PRIMARY KEY (level, slug, lesson_n, after_attempt_seq)
+)
 """
 
 _TABLES = (
@@ -214,6 +228,7 @@ _TABLE_NAMES = (
     "findings",
     "budgets",
     "budget_decisions",
+    "review_failure_grants",
     "settle_items",
     "agreement",
     "seed_results",
@@ -300,11 +315,19 @@ def _migrate_4_to_5(conn: sqlite3.Connection, tables: set[str]) -> None:
     )
 
 
+def _migrate_5_to_6(conn: sqlite3.Connection, tables: set[str]) -> None:
+    """Add the grant ledger without rewriting the existing budget decisions."""
+    if "review_failure_grants" in tables:
+        raise VersionMismatch("a pre-v6 database already has review_failure_grants; refusing to guess what it holds")
+    conn.execute(_TABLE_REVIEW_FAILURE_GRANTS)
+
+
 # from schema_version -> the function that upgrades a file at that version to the next one
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection, set[str]], None]] = {
     2: _migrate_2_to_3,
     3: _migrate_3_to_4,
     4: _migrate_4_to_5,
+    5: _migrate_5_to_6,
 }
 
 
@@ -322,6 +345,7 @@ def _ensure_schema(conn: sqlite3.Connection, path: Path) -> None:
             for statement in (*_statements(_TABLES), *_statements(_TABLES_V3)):
                 conn.execute(statement)
             _migrate_4_to_5(conn, tables)
+            _migrate_5_to_6(conn, tables)
             conn.execute("INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,))
             return
         versions = [row[0] for row in conn.execute("SELECT version FROM schema_version")]
@@ -609,6 +633,77 @@ def regeneration_budget_terminal(
     return spent >= params["regeneration_factor"] * lesson_count and not _decided_at_count(
         conn, level, slug, 0, "regenerations", spent
     )
+
+
+_LATEST_BUDGETED_ATTEMPT_SEQ = """
+    SELECT COALESCE(MAX(seq), 0) FROM attempts
+    WHERE level = :level AND slug = :slug AND lesson_n IS NULLIF(:lesson_n, :plan_n)
+      AND kind = CASE WHEN :lesson_n = :plan_n THEN 'plan' ELSE 'lesson' END
+      AND role = 'first' AND seed_id IS NULL
+"""
+
+
+def record_review_failure_grant(
+    conn: sqlite3.Connection,
+    level: str,
+    slug: str,
+    lesson_n: int,
+    reason: str,
+    decided_by: str,
+    *,
+    params: dict[str, Any] | None = None,
+    decided_at: str | None = None,
+) -> int:
+    """Grant a retry for a terminal target (0 is the plan) and return its current attempt sequence.
+
+    The next first-seat, non-seeded attempt for this target spends the grant regardless of its
+    verdict. An unspent grant prevents another grant. Pass the caller's parameters when they
+    differ from the configured defaults.
+    """
+    if not reason.strip() or not decided_by.strip():
+        raise FindingsDbError("a review failure grant needs a reason and who decided it")
+    if type(lesson_n) is not int or lesson_n < PLAN_LESSON_N:
+        raise FindingsDbError("a review failure grant needs a positive lesson number or 0 for the plan")
+    if params is None:
+        params = load_parameters()
+    with transaction(conn):
+        if not review_failure_terminal(conn, level, slug, lesson_n, params):
+            raise FindingsDbError("review failure grants require the failure threshold and no unspent grant")
+        row = conn.execute(
+            "INSERT INTO review_failure_grants (level, slug, lesson_n, after_attempt_seq, reason, decided_by, decided_at)"
+            f" VALUES (:level, :slug, :lesson_n, ({_LATEST_BUDGETED_ATTEMPT_SEQ}), :reason, :decided_by, :decided_at)"
+            " RETURNING after_attempt_seq",
+            dict(
+                level=level,
+                slug=slug,
+                lesson_n=lesson_n,
+                plan_n=PLAN_LESSON_N,
+                reason=reason,
+                decided_by=decided_by,
+                decided_at=decided_at or now_iso(),
+            ),
+        ).fetchone()
+        return int(row[0])
+
+
+def review_failure_terminal(
+    conn: sqlite3.Connection, level: str, slug: str, lesson_n: int, params: dict[str, Any]
+) -> bool:
+    """Read the failure count and unspent grant in one snapshot (0 is the plan)."""
+    row = conn.execute(
+        "SELECT 1 FROM budgets WHERE level = :level AND slug = :slug AND lesson_n = :lesson_n"
+        " AND review_failures >= :threshold AND NOT EXISTS ("
+        " SELECT 1 FROM review_failure_grants WHERE level = :level AND slug = :slug AND lesson_n = :lesson_n"
+        f" AND after_attempt_seq = ({_LATEST_BUDGETED_ATTEMPT_SEQ}))",
+        dict(
+            level=level,
+            slug=slug,
+            lesson_n=lesson_n,
+            plan_n=PLAN_LESSON_N,
+            threshold=params["review_failures_terminal_at"],
+        ),
+    ).fetchone()
+    return row is not None
 
 
 # --- settle items -----------------------------------------------------------------------
