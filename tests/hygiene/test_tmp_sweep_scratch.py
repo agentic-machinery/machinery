@@ -211,9 +211,11 @@ def test_superseded_task_run_claims_nothing(scratch):
 
 
 @pytest.mark.parametrize(
-    "state", ["missing_root", "unreadable_root", "malformed", "mismatched", "unreadable", "symlink"]
+    "state",
+    ["missing_root", "unreadable_root", "unsearchable_root", "malformed", "mismatched", "unreadable", "symlink"],
 )
 def test_unknown_task_inventory_preserves(scratch, tmp_path, state):
+    """Defect classes: an unreadable inventory read as complete; a stat permission error read as a missing record."""
     directory, regular = scratch.tree(), scratch.file()
     task_root = scratch.tasks
     record = scratch.tasks / "impl-other.json"
@@ -221,6 +223,10 @@ def test_unknown_task_inventory_preserves(scratch, tmp_path, state):
         task_root = tmp_path / "absent-tasks"
     elif state == "unreadable_root":
         os.chmod(task_root, 0)
+    elif state == "unsearchable_root":
+        # Listable without search permission: every name is listed and every stat fails.
+        record.write_text(json.dumps({"task_id": "impl-other", "status": "done"}))
+        os.chmod(task_root, 0o600)
     elif state == "malformed":
         record.write_text("{truncated")
     elif state == "mismatched":
@@ -234,6 +240,8 @@ def test_unknown_task_inventory_preserves(scratch, tmp_path, state):
     try:
         if state.startswith("unreadable") and os.access(task_root if state == "unreadable_root" else record, os.R_OK):
             pytest.skip("this user reads files regardless of mode bits (privileged runner)")
+        if state == "unsearchable_root" and os.access(task_root, os.X_OK):
+            pytest.skip("this user searches directories regardless of mode bits (privileged runner)")
         report = sweep.sweep(
             temp_root=scratch.root,
             task_root=task_root,

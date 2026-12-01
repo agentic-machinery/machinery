@@ -344,8 +344,19 @@ _IN_LOST = 0x00004000 | 0x00000400 | 0x00000800 | 0x00002000 | 0x00008000  # ove
 _EVENT = struct.Struct("iIII")
 
 
+def _directory_identity(root: Path) -> tuple[int, int]:
+    """The directory ``root`` names now, following a symlink as a read through it does."""
+    info = os.stat(root)
+    return info.st_dev, info.st_ino
+
+
 class _StoreWatch:
-    """Non-blocking inotify watch on one task directory."""
+    """Non-blocking inotify watch on one task directory.
+
+    ``identity`` is the directory the watch is on. A retargeted symlink or a mount
+    over the root raises no event, so a reuse first checks that the root still
+    names this directory.
+    """
 
     def __init__(self, root: Path) -> None:
         libc = ctypes.CDLL(None, use_errno=True)
@@ -353,15 +364,23 @@ class _StoreWatch:
         libc.inotify_init1.restype = ctypes.c_int
         libc.inotify_add_watch.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
         libc.inotify_add_watch.restype = ctypes.c_int
-        fd = libc.inotify_init1(_IN_CLOEXEC | _IN_NONBLOCK)
-        if fd < 0:
-            raise OSError(ctypes.get_errno(), "inotify_init1")
-        watched = libc.inotify_add_watch(fd, os.fsencode(os.path.realpath(root)), _IN_WATCH)
-        if watched < 0:
-            error = ctypes.get_errno()
-            os.close(fd)
-            raise OSError(error, "inotify_add_watch")
+        directory = os.open(root, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            info = os.fstat(directory)
+            fd = libc.inotify_init1(_IN_CLOEXEC | _IN_NONBLOCK)
+            if fd < 0:
+                raise OSError(ctypes.get_errno(), "inotify_init1")
+            # The descriptor's own link names the opened directory, so the watch and
+            # ``identity`` cannot name two different directories.
+            watched = libc.inotify_add_watch(fd, os.fsencode(f"/proc/self/fd/{directory}"), _IN_WATCH)
+            if watched < 0:
+                error = ctypes.get_errno()
+                os.close(fd)
+                raise OSError(error, "inotify_add_watch")
+        finally:
+            os.close(directory)
         self._fd = fd
+        self.identity = (info.st_dev, info.st_ino)
 
     def poll(self) -> set[str] | None:
         """Names with a pending event, empty when quiet, ``None`` when events were lost."""
@@ -596,17 +615,20 @@ def _inventory_from_build(root: Path, build: _TaskBuild) -> TaskInventory:
 
 
 def _refresh_tasks(cached: _TaskCache) -> TaskInventory | None:
+    """The cached inventory brought up to date, or ``None`` when only a full read can answer."""
     events = cached.watch.poll()
     if events is None:
         return None
-    if not events:
-        cached.inventory = _inventory_from_build(cached.root, cached.build)
-        return cached.inventory
-    _apply_names(cached.root, cached.build, events)
-    if not _catch_up(cached.root, cached.build, cached.watch):
+    if events:
+        _apply_names(cached.root, cached.build, events)
+        if not _catch_up(cached.root, cached.build, cached.watch):
+            return None
+    inventory = _inventory_from_build(cached.root, cached.build)
+    # Checked after the reads: a root that names another directory now was read through it.
+    if _directory_identity(cached.root) != cached.watch.identity:
         return None
-    cached.inventory = _inventory_from_build(cached.root, cached.build)
-    return cached.inventory
+    cached.inventory = inventory
+    return inventory
 
 
 def load_tasks(root: Path) -> TaskInventory:
@@ -633,8 +655,8 @@ def load_tasks(root: Path) -> TaskInventory:
     A later call in this process re-reads only the files the directory watch
     names, then resolves every stored spelling again. A symlink target is not
     a property of the record. A lost event queue, a nameless directory event,
-    or a watch that cannot be opened, reads the whole store. The parsed
-    receipt documents are not kept.
+    a root that no longer names the watched directory, or a watch that cannot
+    be opened, reads the whole store. The parsed receipt documents are not kept.
     """
     key = os.fspath(root)
     cached = _TASK_CACHE.get(key)
@@ -659,7 +681,14 @@ def load_tasks(root: Path) -> TaskInventory:
             caught = False
         if caught and build.complete_scan:
             inventory = _inventory_from_build(root, build)
-            _remember_tasks(key, _TaskCache(root, build, inventory, watch))
+            try:
+                watched = _directory_identity(root) == watch.identity
+            except OSError:
+                watched = False
+            if watched:
+                _remember_tasks(key, _TaskCache(root, build, inventory, watch))
+            else:
+                watch.close()
             _release_heap()
             return inventory
         watch.close()

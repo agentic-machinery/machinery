@@ -535,6 +535,27 @@ def test_task_loader_rejects_malformed_or_mismatched_records(tmp_path):
     assert sweep.load_tasks(tmp_path / "absent").complete is False
 
 
+def test_task_loader_rereads_a_root_that_names_another_directory(tmp_path):
+    """Defect class: a cached task inventory served after its root names another directory."""
+    stores = {}
+    for name in ("first", "second"):
+        store = tmp_path / name
+        store.mkdir()
+        record = {"task_id": f"{name}-1", "status": "running", "cwd": f"/tmp/{name}-held"}
+        (store / f"{name}-1.json").write_text(json.dumps(record))
+        stores[name] = store
+    root = tmp_path / "tasks"
+    root.symlink_to(stores["first"])
+    assert Path("/tmp/first-held") in sweep.load_tasks(root).references
+    # Retargeting the symlink raises no event in either store.
+    (tmp_path / "tasks.next").symlink_to(stores["second"])
+    os.rename(tmp_path / "tasks.next", root)
+    inventory = sweep.load_tasks(root)
+    assert inventory.complete is True and set(inventory.records) == {"second-1"}
+    assert Path("/tmp/second-held") in inventory.references
+    assert Path("/tmp/first-held") not in inventory.references
+
+
 def test_process_snapshot_cwd_fd_zombie_and_unknown(tmp_path):
     proc = tmp_path / "proc"
     proc.mkdir()
