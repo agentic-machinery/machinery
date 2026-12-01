@@ -75,24 +75,86 @@ The resolver creates no files or connections and grants no write access.
 
 ### Sources store generations
 
-`data/sources.db` becomes a selector: a relative symlink to exactly
+`data/sources.db` is a selector: a relative symlink to exactly
 `sources-generations/sources.<utc>-<sha12>.db` inside the real directory
 `data/sources-generations/` (before the one-time bootstrap it is still a regular
-file). Generation names are never reused; generations stay WAL and are held
-`0444` at rest. Rules:
+file). Generation names are never reused. New published generations are sealed
+to SQLite `DELETE` journal mode with no `-wal`/`-shm`/`-journal` sidecars, held
+`0444` at rest, proven quiescent via a Linux read lease (`F_SETLEASE`) before
+hashing, and paired with a sibling `<generation>.receipt.json`
+(`sources-generation.receipt.v1`, `state: "published"`, `sha256`, `size_bytes`)
+written before the selector is replaced atomically (`os.replace`) and the data
+directory is fsynced (exit 4 / `SelectorSwitchNotDurable` if that fsync fails).
+Published generations are immutable at rest: `storage hold` and `storage lift`
+refuse the store, its generations, and its stages with
+`selected_generation_immutable`. Legacy `WAL` generations (from `bootstrap` or
+backup) remain readable and restorable under the sidecar checks below, but
+ordinary staged writes refuse them (`selected_generation_legacy_wal`) until
+rebaselined to `DELETE`. Rules:
 
-1. **Write only under the store writer lock** (`data/.sources-writer.lock`). In
-   Python use `store_writer` from `lu_machinery.storage.generations`; run any other writer
-   as `.venv/bin/python -m lu_machinery.storage write -- <command>`. A writable open
-   of the store without the lock, or of a generation the selector does not
-   select, is refused.
-2. **Change the selection only through `publish_generation`**, holding the lock
-   from reading the current generation to the switch. Never rename, copy or
-   link over `data/sources.db` or a generation by hand.
-3. **Never delete a generation from automation.** Pruning is an explicit
-   operator command (not yet available).
-4. The bootstrap is an operator maintenance-window step; follow the runbook's
-   "Sources store generations" section exactly.
+1. **Write only through a staged session under the store writer lock**
+   (`data/.sources-writer.lock`, non-blocking; busy refuses `writer_lock_busy`).
+   In Python use `store_writer` from `lu_machinery.storage.generations`; run any
+   other writer via `.venv/bin/python -m lu_machinery.storage write -- <command>`.
+   Both verify a held `DELETE` selected generation with no sidecars and a valid
+   `published` receipt, preallocate and copy it to an exclusive private stage
+   (`.sources-staging.<16 hex>.db`) after checking disk headroom
+   (`source + free-disk floor + stage growth`), and admit writable opens only on
+   that holder's bound stage `(st_dev, st_ino)` (an inherited child receives the
+   parent's stage and never publishes). On normal exit (`storage write` runs the
+   child in its own session with the lock fd, selector, and stage in the
+   environment and kills/reaps its process group on exit or `--timeout`),
+   tracked connections close, journal-mode changes are refused
+   (`stage_journal_mode_changed`), the stage is sealed to `DELETE` and checked
+   for post-growth headroom, and a new generation is published (byte-identical
+   no-op writes skip publication); any exception, non-zero exit, or timeout
+   (exit 124) discards the stage. Writable opens of the selector, any
+   generation, or the pre-bootstrap file are refused
+   (`selected_generation_immutable`), as is naming a generation or stage
+   directly to `store_writer`.
+2. **Change the selection only under the writer lock through the generation
+   publishers** — staged `store_writer` / `storage write`, `publish_generation`
+   (`publish`, `bootstrap`, `restore`), or `rebaseline_generation` (`storage
+   rebaseline`) — verifying the selected generation is unchanged and held. Owner
+   lock acquisition recovers interrupted transient staging, link, and temp
+   receipt files, verifies and promotes a matching legacy `staged` receipt on
+   the selected generation, and logs unselected orphans without deleting them.
+   Never rename, copy, or link over `data/sources.db` or a generation by hand.
+3. **Rebaseline a legacy `WAL` or receipt-drifted source in a maintenance
+   window** with `.venv/bin/python -m lu_machinery.storage rebaseline
+   --maintenance-window --expect-sha256 <sha256> --gate-command <cmd> [--source
+   <file>]` (`rebaseline_generation`; default source is the currently selected
+   generation, or `--source` including with no selector yet). Under the writer
+   lock, it refuses `-journal` or non-empty `-wal`, verifies the source digest
+   against `--expect-sha256` during the stage copy, seals the stage to `DELETE`,
+   runs full `PRAGMA integrity_check`, runs `--gate-command` with
+   `LU_SOURCES_CANDIDATE` pointing at the held stage (without writer-lock env
+   vars), re-verifies stage immutability and quiescence after the gate, and
+   publishes only on gate exit 0 (recording `previous_receipt_verified: false`
+   and `source_sha256`).
+4. **Restore an existing generation under its own name** in
+   `data/sources-generations/` with `.venv/bin/python -m lu_machinery.storage
+   restore-generation [--expect-sha256 <sha256>] <generation>`
+   (`publish_generation(..., mode="restore")`), with an existing selector or no
+   selector yet, checking the restore metadata margin. Under the writer lock, it
+   validates SQLite read state (refusing `-journal`, non-empty `-wal`, any
+   sidecars on `DELETE`, and live `WAL` restores without held `-shm` and held
+   empty `-wal`, which must convert via `rebaseline --source`), holds the file
+   `0444`, keeps a matching `published` receipt byte-identical, promotes a
+   matching legacy `staged` receipt, refuses a mismatched or malformed receipt
+   unless `--expect-sha256` matches the held digest (re-attesting with
+   `reattested_from_sha256`), and on a receiptless live restore verifies the
+   filename's 12-hex digest suffix before writing a `published` receipt.
+5. **Inspect read-only; never delete a generation from automation.** Use
+   `.venv/bin/python -m lu_machinery.storage generations [--json]` to inspect the
+   selector and retained generations. Pruning is an explicit operator command
+   (not yet available).
+6. **Bootstrap** (`.venv/bin/python -m lu_machinery.storage bootstrap
+   --maintenance-window`) is a one-time operator maintenance-window step that
+   requires a held pre-bootstrap regular `WAL` file, folds its WAL (refusing
+   active connections or remaining sidecars), and links it into
+   `data/sources-generations/` as the first (legacy `WAL`) generation; follow
+   the runbook's "Sources store generations" section.
 
 ### Derived lexical store (`lexdata`)
 
@@ -176,7 +238,9 @@ threads; bindings are location validation, not OS capabilities.
 
 Sources create with active role returns `active_sources_create_forbidden`;
 VESUM returns `active_vesum_create_forbidden`. Sources replacement returns
-`sources_replace_forbidden`; selection changes only through `publish_generation`.
+`sources_replace_forbidden`; selection changes only through the Sources
+generation publishers (`store_writer` / `storage write`, `publish_generation`, or
+`rebaseline_generation`).
 `lexdata` returns `unsupported_write_store` before target or environment access.
 Bootstrap and publication require their existing operator maintenance authority.
 
