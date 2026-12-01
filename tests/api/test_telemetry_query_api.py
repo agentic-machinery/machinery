@@ -246,7 +246,7 @@ def test_telemetry_tasks_endpoint_caller_scoping_and_private_isolation(
         assert all(row["visibility"] == "public" for row in pub_body["result"]["tasks"])
         obs = pub_body["result"]["observability"]
         assert obs["grafana_state"] == "trusted_caller_required" and obs["grafana_url"] is None
-        assert obs["dashboards"] == {"telemetry": None, "model_stats": None}
+        assert obs["dashboards"] == {"telemetry": None, "model_stats": None, "process": None}
         assert obs["loki"]["datasource_uid"] is None
 
     # Private-only settlement fixture: adding a private settlement must not change any public /tasks answer.
@@ -445,7 +445,7 @@ def test_telemetry_grafana_url_settings_validation_fails_closed(monkeypatch: pyt
     monkeypatch.setenv(telemetry_router.GRAFANA_LOKI_SELECTOR_ENV, '{job="a\\"b"}')
     cfg = telemetry_router.observability_links_config(telemetry_query.TRUSTED_CALLER)
     assert cfg["grafana_state"] == "configured"
-    assert cfg["dashboards"] == {"telemetry": None, "model_stats": "good-uid_1"}
+    assert cfg["dashboards"] == {"telemetry": None, "model_stats": "good-uid_1", "process": "lu-process"}
     assert cfg["loki"] == {"datasource_uid": None, "selector": None}
     assert telemetry_router._validate_loki_selector('{job="monitor", env=~"prod|stage"}') == '{job="monitor", env=~"prod|stage"}'
     assert telemetry_router._validate_loki_selector("{}") is None
@@ -455,7 +455,7 @@ def test_telemetry_grafana_url_settings_validation_fails_closed(monkeypatch: pyt
     pub_cfg = telemetry_router.observability_links_config(telemetry_query.PUBLIC_CALLER)
     assert pub_cfg["grafana_state"] == "trusted_caller_required"
     assert pub_cfg["grafana_url"] is None
-    assert pub_cfg["dashboards"] == {"telemetry": None, "model_stats": None}
+    assert pub_cfg["dashboards"] == {"telemetry": None, "model_stats": None, "process": None}
     assert pub_cfg["loki"]["datasource_uid"] is None
 
 

@@ -205,3 +205,25 @@ never fine.
       to the operator, including the lane's missed deadlines.
    Record each demand and each report in the deliverable's tracker item. A blocker the
    lane can fix itself is not a wait: order the fix.
+
+## Sunday retro
+
+Every Sunday the retro turns the weekly process report into owned process changes (operator order C-9100).
+
+1. **Data pack.** Read the report that the Sunday timer delivered to `claude-cto`. If it did not arrive, run
+   `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.process_report --scope all` and log the missed
+   delivery as a monitoring task. Read each metric with its denominator and unknown share
+   (`docs/runbooks/agent-telemetry.md` § Weekly process report). A non-zero unknown
+   share or a partial week is a data gap to name, never evidence of a good week. Start from the top bottleneck.
+2. **Last week's changes.** For each change an earlier retro agreed, state whether it landed (its PR merged,
+   from `gh`). Then compare the metric's value in this report with the target and direction recorded on the issue.
+   The change is done when the metric reached its target in the recorded direction. A change that landed and moved
+   the metric the wrong way, or not at all, is reopened or dropped, with the reason recorded. When the comparison is
+   inconclusive (the metric is unknown, too few known items, or not yet comparable), the change stays open with the
+   next check date. A change that has not landed gets a blocker line in step 9.
+3. **Agree changes.** Agree a few changes. Each one targets one metric and records its direction and target
+   value. The same day, file each change as an issue with an owner, a milestone, the metric, the direction, the
+   target and the check date (next Sunday's report). Link each issue to its stream epic (core P4). Record it with
+   `lu-driver-state add --lane cto`; its done condition is the metric reaching the target in a later report.
+4. **Gaps.** A metric listed under `gaps`, or one with a large unknown share, gets an owned monitoring issue like
+   any other change.

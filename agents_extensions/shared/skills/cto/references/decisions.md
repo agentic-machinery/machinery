@@ -79,7 +79,9 @@ Define the user-visible outcome, denominator and proof before acting; verify end
 merged, deployed and certified are checked separately. Track outcome metrics: approved-to-
 merged time, PRs without a next action, unrelated CI red rate, backup last verified, disk
 headroom. When a result is missed, fix the rule, skill, tool or check that allowed it
-([learning](learning.md)).
+([learning](learning.md)). Each Sunday the [retro](cycle.md#sunday-retro) reviews the weekly process report's
+flow metrics against last week. It files each agreed change as an owned issue the same day and checks last week's
+changes against the metrics they named.
 
 ## Before posting
 

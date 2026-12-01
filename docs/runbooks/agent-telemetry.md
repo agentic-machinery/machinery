@@ -153,6 +153,45 @@ symlinked scope directory; the route answers `503 telemetry_unavailable`). Argum
 read, so malformed query arguments return 422 or exit 2. Requests that arrive during two active scans wait
 for a scan slot. The scan pool is separate from the Monitor request worker pool.
 
+## Weekly process report
+
+The Sunday retro's data pack (#1880):
+`"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.process_report --scope all` (`--json` for the document,
+`--prom-out <file>` for Prometheus gauges, `--until <ISO time>` within the last 7 days). The Monitor route is
+`GET /api/telemetry/v1/process-report`.
+
+- **Weeks.** This week is the 7 days ending at `until` (default now); last week is the 7 days before. Each metric
+  shows both weeks, the change, and per week its `denominator`, `known` items and `unknown_share`. `null` is
+  unknown, never zero, and an unknown item never counts as a success.
+- **Metrics.** Lead time from the delivering run's dispatch to merge (p50, with p95), review rounds per merged PR
+  (the recorder's round number), first-pass review approval (by task family and risk tier), PR CI failure rate
+  (failures split into failing test node, infrastructure, or unknown when no JUnit is staged), merged PRs that
+  re-entered the merge queue (an ejection or a deliberate dequeue; the timeline records no cause), the share of
+  delivered tasks with a complete stage split (unknown while the window holds runs the reader cannot classify), and
+  worker outcomes (done, no_deliverable, failed, timeout and the other terminal statuses). Each metric's
+  `definition` names its source and what counts as unknown. Merge-queue ejections (failure-only events, no
+  denominator) and rework after merge (no recorded source) are listed under `gaps`. A missing ledger or event log
+  is a withheld metric with a reason, never an empty week.
+- **Sources.** Telemetry metrics read the event log. First-pass approval and worker outcomes read the durable
+  model-stats ledgers, which mix private repositories, so only the trusted caller (`--scope all` or the local
+  Monitor caller) gets them. Everyone else gets `null` with `trusted_scope_only`.
+- **Partial weeks.** The log keeps 14 whole UTC days, so last week's start has aged out whenever the report runs
+  after midnight. Each telemetry week states `retained_share` (the part of its window the log still holds). The
+  change of a telemetry metric is then measured on `matched_window`: the part of last week the log holds and the
+  same span of this week (`change.basis` is `matched_retained_window`, with the compared `values` and `known`).
+- **Bottleneck.** The top bottleneck is the flow metric with the largest adverse change (`adverse_score`: the
+  change in the bad direction over last week's value, or over a per-unit floor when last week is near zero), among
+  metrics with at least `min_samples` known items in both compared windows. Data-quality and gap metrics are never
+  ranked, and telemetry metrics are not ranked while the event log reports dropped events. Bounds live in
+  `ReportSettings`.
+- **Weekly delivery.** A host timer runs the report on Sunday morning (UTC) before the retro, writes the gauges
+  with `--prom-out` for the host textfile collector, and sends the text to `claude-cto` through
+  `lu_machinery.fleet_comms channel publish cto -`, using an idempotency key that names the ISO week. The CTO
+  skill's Sunday retro step uses that report.
+
+Exit codes: 0 report written, 2 malformed arguments, 4 telemetry or a ledger unreadable, or `--prom-out` not
+written. The route answers 422 and 503 for the same cases.
+
 ## Bounds
 
 Reads go through `telemetry/reader.py`: retained window only (14 days, 64 MiB per scope, 4 KiB per record), no
@@ -169,11 +208,16 @@ The Monitor page at `/telemetry` (`lu_machinery/api/dashboards/telemetry.html`) 
 - Shows the selected task's timeline through admission, execution, review, CI, the merge group and the merge.
   The page also shows PR trigger coverage, admission constraints, exact-attempt CI test failures, errors and
   deploy regression checks.
+- **Process health** builds the [weekly process report](#weekly-process-report) when you ask for it. It shows each
+  core metric this week against last week, with item counts, unknown shares and the top bottleneck. For trusted
+  callers it links the Grafana process dashboard, which charts the weekly gauges as series.
 - Inherits the exact `/api/telemetry/v1` caller boundary: untrusted callers see confirmed-public tasks only, receive uniform `404 not_found` for private/unclassified/unknown task IDs, and never receive host Grafana URLs.
 - Rebuilds no charting library; links to Grafana dashboards and Loki Explore are enabled only for trusted local callers when configured through host environment settings (never hardcoded to `localhost:PORT`):
   - `LU_GRAFANA_URL`: base `https://`/`http://` URL or root-relative prefix (e.g. `/grafana`); unset or invalid fails closed.
   - `LU_GRAFANA_TELEMETRY_DASHBOARD`: Grafana dashboard UID (default `lu-telemetry`).
   - `LU_GRAFANA_MODEL_STATS_DASHBOARD`: Grafana model-stats dashboard UID (default `lu-model-stats`).
+  - `LU_GRAFANA_PROCESS_DASHBOARD`: Grafana dashboard UID charting the weekly `lu_process_*` gauges over time
+    (default `lu-process`), linked from **Process health**.
   - `LU_GRAFANA_LOKI_DATASOURCE`: Grafana Loki datasource UID (default `loki`).
   - `LU_GRAFANA_LOKI_SELECTOR`: LogQL stream selector (default `{job=~".+"}`).
 

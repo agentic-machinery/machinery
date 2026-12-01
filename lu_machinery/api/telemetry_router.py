@@ -31,6 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection
 from lu_machinery.telemetry import emit as telemetry_emit
+from lu_machinery.telemetry import process_report
 from lu_machinery.telemetry import query as telemetry_query
 
 from .monitor_context import MonitorContext, get_ctx, resolve_context
@@ -373,16 +374,26 @@ async def telemetry_v1_capacity(request: Request, task_id: str | None = Query(No
                                                                        hours=hours))
 
 
+@router.get("/v1/process-report")
+async def telemetry_v1_process_report(request: Request, until: str | None = Query(None),
+                                      ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """The weekly process report (#1880): flow metrics this week against last week, with denominators, unknown
+    shares and the top bottleneck. Model-stats metrics are answered only for the trusted local caller."""
+    return await _answer(request, ctx, lambda read: process_report.build(read, until=until))
+
+
 # --- /api/telemetry/v1/tasks & host-configured observability links (TEL-UI-1128) ------------------------------------
 
 GRAFANA_URL_ENV = "LU_GRAFANA_URL"
 GRAFANA_TELEMETRY_DASHBOARD_ENV = "LU_GRAFANA_TELEMETRY_DASHBOARD"
 GRAFANA_MODEL_STATS_DASHBOARD_ENV = "LU_GRAFANA_MODEL_STATS_DASHBOARD"
+GRAFANA_PROCESS_DASHBOARD_ENV = "LU_GRAFANA_PROCESS_DASHBOARD"
 GRAFANA_LOKI_DATASOURCE_ENV = "LU_GRAFANA_LOKI_DATASOURCE"
 GRAFANA_LOKI_SELECTOR_ENV = "LU_GRAFANA_LOKI_SELECTOR"
 
 DEFAULT_TELEMETRY_DASHBOARD = "lu-telemetry"
 DEFAULT_MODEL_STATS_DASHBOARD = "lu-model-stats"
+DEFAULT_PROCESS_DASHBOARD = "lu-process"
 DEFAULT_LOKI_DATASOURCE = "loki"
 DEFAULT_LOKI_SELECTOR = '{job=~".+"}'
 
@@ -621,7 +632,7 @@ def observability_links_config(caller: telemetry_query.Caller) -> dict[str, Any]
         return {
             "grafana_state": "trusted_caller_required",
             "grafana_url": None,
-            "dashboards": {"telemetry": None, "model_stats": None},
+            "dashboards": {"telemetry": None, "model_stats": None, "process": None},
             "loki": {"datasource_uid": None, "selector": DEFAULT_LOKI_SELECTOR},
         }
     grafana_state, grafana_url = _validate_grafana_url(os.environ.get(GRAFANA_URL_ENV))
@@ -631,6 +642,7 @@ def observability_links_config(caller: telemetry_query.Caller) -> dict[str, Any]
         "dashboards": {
             "telemetry": _validate_grafana_uid(os.environ.get(GRAFANA_TELEMETRY_DASHBOARD_ENV), DEFAULT_TELEMETRY_DASHBOARD),
             "model_stats": _validate_grafana_uid(os.environ.get(GRAFANA_MODEL_STATS_DASHBOARD_ENV), DEFAULT_MODEL_STATS_DASHBOARD),
+            "process": _validate_grafana_uid(os.environ.get(GRAFANA_PROCESS_DASHBOARD_ENV), DEFAULT_PROCESS_DASHBOARD),
         },
         "loki": {
             "datasource_uid": _validate_grafana_uid(os.environ.get(GRAFANA_LOKI_DATASOURCE_ENV), DEFAULT_LOKI_DATASOURCE),
