@@ -1,6 +1,8 @@
-"""Hourly, privacy-safe weekly-allowance history for the seven quota slots (#11144, #12696).
+"""Hourly, privacy-safe allowance history for the eight quota slots (#11144, #12696, #1754).
 
-``collect`` appends one allowlisted JSON line per slot from the Monitor's ``/api/state/routing-budget``.
+``collect`` appends one allowlisted JSON line per series (slot and window) from the Monitor's
+``/api/state/routing-budget``: every slot's weekly window, and the five-hour window of the AGY
+Claude/GPT quota, whose exhaustion AGY answers with 429 while the weekly window still has room.
 ``resets`` reports observed used-percent drops and reset-timestamp jumps with weekdays; it infers no schedule.
 """
 
@@ -25,16 +27,21 @@ from lu_machinery.common.safe_unit_install import InstallError, open_unit_dir
 # Deepest JSON this module reads (json_depth): the Monitor routing-budget response and its own sample lines.
 _JSON_MAX_DEPTH = 128
 
-WINDOW = "weekly"
-SLOTS = ("codex", "codex:a", "codex:b", "claude:a", "claude:b", "grok", "antigravity")
+SLOTS = ("codex", "codex:a", "codex:b", "claude:a", "claude:b", "grok", "antigravity", "agy:claude_gpt")
 SLOT_PROVIDER = {slot: slot.split(":")[0] for slot in SLOTS}
+# The recorded (slot, window) series, in write order.
+SERIES = (*((slot, "weekly") for slot in SLOTS), ("agy:claude_gpt", "five_hour"))
+# The AGY Claude/GPT row of the subscriptions snapshot (``subscriptions.POOL_IDS``) and the block each window reads.
+AGY_CLAUDE_GPT_ACCOUNT = "AGY Claude/GPT"
+SUBSCRIPTION_WINDOW_BLOCK = {"weekly": "weekly", "five_hour": "session"}
 STATUSES = ("known", "stale", "unknown")
 # Fixed codes only: exception text and payload values are never persisted or printed.
 REASONS = frozenset(
     {"source_unavailable", "row_missing", "value_invalid", "source_stale", "not_fresh", "source_time_invalid"}
 )
 FRESH_LABELS = frozenset({"ok", "fresh", "live", "current"})
-ROUTING_BUDGET_PATH = "/api/state/routing-budget"
+# The subscriptions snapshot the pools view is built from is served only on request; the slot reads its read time.
+ROUTING_BUDGET_PATH = "/api/state/routing-budget?include_subscriptions=true"
 # The Monitor's own bound when a snapshot publishes no usable ``diagnostics.stale_threshold_s``
 # (``scripts.api.state_router.ROUTING_BUDGET_MAX_AGE_S``; a test keeps the two equal).
 ROUTING_BUDGET_MAX_AGE_S = 900.0
@@ -94,7 +101,9 @@ def _node(container: Any, *keys: str) -> dict[str, Any] | None:
     return container if isinstance(container, dict) else None
 
 
-def _fields(status: str, reason: str | None = None, source: Any = None, used: float | None = None, resets: Any = None):
+def _fields(
+    status: str, reason: str | None = None, source: Any = None, used: float | None = None, resets: Any = None
+) -> dict[str, Any]:
     return {
         "source_observed_at": _utc(source),
         "used_percent": used,
@@ -105,6 +114,24 @@ def _fields(status: str, reason: str | None = None, source: Any = None, used: fl
 
 
 RECORD_FIELDS = frozenset(_fields("unknown")) | {"provider", "slot", "window", "observed_at"}
+
+
+def _series_label(slot: str, window: str) -> str:
+    """A series' report name: the slot for its weekly window, ``slot/window`` otherwise."""
+    return slot if window == "weekly" else f"{slot}/{window}"
+
+
+def _subscription_account(payload: dict[str, Any], account: str) -> dict[str, Any] | None:
+    """The first account row named ``account`` in the served subscriptions snapshot, else None."""
+    providers = (_node(payload, "subscriptions") or {}).get("providers")
+    for provider in providers if isinstance(providers, list) else []:
+        accounts = provider.get("accounts") if isinstance(provider, dict) else None
+        rows: list[Any] = accounts if isinstance(accounts, list) else []
+        for row in rows:
+            if isinstance(row, dict) and row.get("account") == account:
+                found: dict[str, Any] = row
+                return found
+    return None
 
 
 def _snapshot_bounds(payload: dict[str, Any]) -> tuple[float, bool]:
@@ -124,25 +151,42 @@ def _snapshot_bounds(payload: dict[str, Any]) -> tuple[float, bool]:
     return threshold, raw_age is not None and (age is None or age > threshold)
 
 
-def _slot_fields(slot: str, payload: dict[str, Any], observed: dt.datetime) -> dict[str, Any]:
-    """One slot's fields. Anything not proven fresh and valid stays null.
+def _slot_fields(slot: str, window: str, payload: dict[str, Any], observed: dt.datetime) -> dict[str, Any]:
+    """One series' fields. Anything not proven fresh and valid stays null.
 
     ``known`` needs a fresh label, an explicit ``stale: false``, a source time that is valid, not
     after ``observed`` and no older than the snapshot's age bound, and a valid value.
     Agent rows also need the snapshot itself within that threshold; the per-account Claude and
     Codex rows keep their own evidence, so a stored snapshot's age does not apply to them.
+
+    ``agy:claude_gpt`` reads the subscriptions snapshot's AGY Claude/GPT account row, the reading
+    the routing-budget ``pools`` view is built from: the reading's ``read_at`` and its
+    ``fresh``/``stale`` status, and the window's own used percent and reset. The served copy is
+    aged with its snapshot, so that row keeps its own evidence too. A window that is not ``ok``
+    has no value.
     """
     threshold, snapshot_expired = _snapshot_bounds(payload)
-    if slot.startswith("claude:") or slot.startswith("codex:"):
+    if slot == "agy:claude_gpt":
+        row = _subscription_account(payload, AGY_CLAUDE_GPT_ACCOUNT)
+        if row is None:
+            return _fields("unknown", "row_missing")
+        reading = _node(row, "reading") or {}
+        block = _node(row, SUBSCRIPTION_WINDOW_BLOCK[window]) or {}
+        used = _pct(block.get("used_pct")) if block.get("status") == "ok" else None
+        source, resets = reading.get("read_at"), block.get("resets_at")
+        label = reading.get("status")
+        stale_flag = {"fresh": False, "stale": True}.get(label) if isinstance(label, str) else None
+        snapshot_expired = False
+    elif slot.startswith("claude:") or slot.startswith("codex:"):
         family = slot.split(":", 1)[0]
         row = _node(payload, f"{family}_accounts", slot)
         if row is None:
             return _fields("unknown", "row_missing")
         if family == "claude":
-            window = _node(row, "weekly") or {}
-            left = _pct(window.get("left_pct"))
+            weekly = _node(row, "weekly") or {}
+            left = _pct(weekly.get("left_pct"))
             used = None if left is None else 100.0 - left
-            source, resets = row.get("updated"), window.get("resets_at")
+            source, resets = row.get("updated"), weekly.get("resets_at")
             label, stale_flag = row.get("status"), row.get("stale")
         else:
             # Same rule as the Claude account rows: this account's own probe, not ``agents.codex``.
@@ -175,7 +219,7 @@ def _slot_fields(slot: str, payload: dict[str, Any], observed: dt.datetime) -> d
 
 
 def collect(base: str, timeout: float, now: dt.datetime | None = None) -> list[dict[str, Any]]:
-    """One bounded fetch, one row per slot. An unreachable Monitor yields one explicit unknown per slot.
+    """One bounded fetch, one row per series. An unreachable Monitor yields one explicit unknown per series.
 
     The observation time is taken after the response arrives (or is ``now``), so a source sample
     refreshed while the request was in flight is never later than it.
@@ -188,12 +232,12 @@ def collect(base: str, timeout: float, now: dt.datetime | None = None) -> list[d
     moment = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
     observed = _utc(moment.isoformat())
     rows = []
-    for slot, provider in SLOT_PROVIDER.items():
+    for slot, window in SERIES:
         if isinstance(payload, dict):
-            fields = _slot_fields(slot, payload, moment)
+            fields = _slot_fields(slot, window, payload, moment)
         else:
             fields = _fields("unknown", "source_unavailable")
-        rows.append({"provider": provider, "slot": slot, "window": WINDOW, "observed_at": observed, **fields})
+        rows.append({"provider": SLOT_PROVIDER[slot], "slot": slot, "window": window, "observed_at": observed, **fields})
     return rows
 
 
@@ -246,7 +290,9 @@ def _validate(row: Any) -> dict[str, Any] | None:
     if not isinstance(row, dict) or set(row) != RECORD_FIELDS:
         return None
     status, reason, used = row["status"], row["reason"], row["used_percent"]
-    if SLOT_PROVIDER.get(row["slot"]) != row["provider"] or row["window"] != WINDOW or status not in STATUSES:
+    if SLOT_PROVIDER.get(row["slot"]) != row["provider"] or status not in STATUSES:
+        return None
+    if not isinstance(row["window"], str) or (row["slot"], row["window"]) not in SERIES:
         return None
     if reason is not None and reason not in REASONS:
         return None
@@ -287,6 +333,7 @@ def _event(kind: str, prev: dict[str, Any], cur: dict[str, Any]) -> dict[str, An
     event = {
         "kind": kind,
         "slot": cur["slot"],
+        "window": cur["window"],
         "previous_observed_at": prev["observed_at"],
         "observed_at": cur["observed_at"],
         "observed_weekday": _weekday(cur["observed_at"]),
@@ -304,28 +351,30 @@ def _event(kind: str, prev: dict[str, Any], cur: dict[str, Any]) -> dict[str, An
 
 
 def analyze(samples: list[dict[str, Any]], malformed: int) -> dict[str, Any]:
-    """Events between consecutive known observations of one slot, in observed-time order.
+    """Events between consecutive known observations of one series, in observed-time order.
 
-    Duplicates (same slot, source time, values) count once. Out-of-order lines are sorted into place.
+    A series is one slot's window; ``slots`` counts each under :func:`_series_label`.
+    Duplicates (same series, source time, values) count once. Out-of-order lines are sorted into place.
     Unknown and stale samples are counted but never compared.
     """
-    counts = {slot: collections.Counter() for slot in SLOT_PROVIDER}
+    counts = {_series_label(*series): collections.Counter() for series in SERIES}
     out_of_order, latest = 0, ""
     for sample in samples:
         out_of_order += sample["observed_at"] < latest
         latest = max(latest, sample["observed_at"])
-        counts[sample["slot"]][sample["status"]] += 1
+        counts[_series_label(sample["slot"], sample["window"])][sample["status"]] += 1
     events, seen, previous, duplicates = [], set(), {}, 0
     for sample in sorted(samples, key=lambda item: item["observed_at"]):
         if sample["status"] != "known":
             continue
-        key = (sample["slot"], sample["source_observed_at"], sample["used_percent"], sample["resets_at"])
+        series = (sample["slot"], sample["window"])
+        key = (*series, sample["source_observed_at"], sample["used_percent"], sample["resets_at"])
         if key in seen:
             duplicates += 1
             continue
         seen.add(key)
-        prev = previous.get(sample["slot"])
-        previous[sample["slot"]] = sample
+        prev = previous.get(series)
+        previous[series] = sample
         if prev is None:
             continue
         if sample["used_percent"] < prev["used_percent"]:
@@ -359,7 +408,7 @@ def _render(report: dict[str, Any]) -> str:
             detail = f"reset {event['previous_resets_at']} ({event['previous_resets_weekday']})"
             detail += f" -> {event['resets_at']} ({event['resets_weekday']})"
         lines.append(
-            f"  {event['kind']} {event['slot']} between {event['previous_observed_at']} and "
+            f"  {event['kind']} {_series_label(event['slot'], event['window'])} between {event['previous_observed_at']} and "
             f"{event['observed_at']} (observed {event['observed_weekday']}): {detail}; {event['uncertainty']}"
         )
     return "\n".join(lines)
@@ -370,7 +419,7 @@ def main(argv: list[str] | None = None) -> int:
     entry = f"-m {__spec__.name}" if __spec__ is not None else os.fspath(__file__)
     parser = argparse.ArgumentParser(prog=f"python {entry}", description=__doc__.split("\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    collect_cmd = commands.add_parser("collect", help="append one sanitized row per slot (hourly timer)")
+    collect_cmd = commands.add_parser("collect", help="append one sanitized row per series (hourly timer)")
     collect_cmd.add_argument("--timeout", type=float, default=10.0, help="Monitor request timeout in seconds")
     resets_cmd = commands.add_parser("resets", help="report observed used-percent drops and reset jumps")
     resets_cmd.add_argument("--json", action="store_true", help="print JSON instead of text")

@@ -1,4 +1,4 @@
-"""Quota history collector and reader: seven-slot projection, privacy allowlist, and observed-change reports (#11144, #12696)."""
+"""Quota history collector and reader: eight-slot projection, privacy allowlist, and observed-change reports (#11144, #12696)."""
 
 from __future__ import annotations
 
@@ -77,16 +77,24 @@ def _payload() -> dict[str, Any]:
 
 
 def _by_slot(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    return {row["slot"]: row for row in rows}
+    """Each slot's weekly row; the five-hour series is read by its own (slot, window)."""
+    return {row["slot"]: row for row in rows if row["window"] == "weekly"}
 
 
-def _sample(slot: str, observed: str, used: float | None = None, resets: str | None = None, source: str | None = None):
+def _sample(
+    slot: str,
+    observed: str,
+    used: float | None = None,
+    resets: str | None = None,
+    source: str | None = None,
+    window: str = "weekly",
+):
     """A stored record as collect would write it; a sample without ``used`` is an explicit unknown."""
     if used is None:
         fields = qh._fields("unknown", "source_unavailable", source, None, resets)
     else:
         fields = qh._fields("known", None, source or observed, used, resets)
-    return {"provider": qh.SLOT_PROVIDER[slot], "slot": slot, "window": "weekly", "observed_at": observed, **fields}
+    return {"provider": qh.SLOT_PROVIDER[slot], "slot": slot, "window": window, "observed_at": observed, **fields}
 
 
 def _write(path: Path, records: list[dict[str, Any]]) -> Path:
@@ -104,7 +112,18 @@ def _direct_localhost(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_five_slots_map_to_observed_fields_and_nested_identity_is_dropped() -> None:
     rows = _by_slot(_collect_from_payload(_payload()))
-    assert list(rows) == ["codex", "codex:a", "codex:b", "claude:a", "claude:b", "grok", "antigravity"]
+    assert list(rows) == [
+        "codex",
+        "codex:a",
+        "codex:b",
+        "claude:a",
+        "claude:b",
+        "grok",
+        "antigravity",
+        "agy:claude_gpt",
+    ]
+    # Nor does it carry the subscriptions snapshot, so the AGY Claude/GPT slot is an explicit unknown.
+    assert _status(rows["agy:claude_gpt"]) == ("unknown", "row_missing")
     # The legacy payload has no ``codex_accounts`` map, so the new slots stay explicit unknowns.
     assert (rows["codex:a"]["status"], rows["codex:a"]["reason"]) == ("unknown", "row_missing")
     assert (rows["codex:b"]["status"], rows["codex:b"]["reason"]) == ("unknown", "row_missing")
@@ -161,6 +180,38 @@ def test_quota_history_records_both_codex_accounts() -> None:
     assert SENTINELS[1] not in stored and SENTINELS[2] not in stored
 
 
+def test_exhausted_agy_claude_gpt_window_is_recorded_known_and_never_compared_across_windows() -> None:
+    """Defect class: the AGY Claude/GPT sub-pool had no history, so a used-up five-hour window (AGY's 429) went
+    unrecorded; and weekly and five-hour samples of one slot compared as one series would invent resets."""
+    payload = _payload()
+    payload["subscriptions"] = {
+        "providers": [
+            {
+                "provider": "agy",
+                "accounts": [
+                    {"account": "AGY Gemini", "reading": {"status": "fresh", "read_at": "2026-10-20T07:58:00Z"}},
+                    {
+                        "account": "AGY Claude/GPT",
+                        "reading": {"status": "fresh", "read_at": "2026-10-20T07:58:00Z", "age_s": 120},
+                        "weekly": {"status": "ok", "used_pct": 41.0, "resets_at": "2026-10-24T06:00:00Z"},
+                        "session": {"status": "ok", "used_pct": 100.0, "resets_at": "2026-10-20T11:30:00Z"},
+                    },
+                ],
+            }
+        ]
+    }
+    rows = _collect_from_payload(payload)
+    series = {(row["slot"], row["window"]): row for row in rows}
+    weekly, five_hour = series[("agy:claude_gpt", "weekly")], series[("agy:claude_gpt", "five_hour")]
+    assert (weekly["provider"], _status(weekly), weekly["used_percent"]) == ("agy", ("known", None), 41.0)
+    assert (_status(five_hour), five_hour["used_percent"]) == (("known", None), 100.0)
+    assert (
+        five_hour["resets_at"] == "2026-10-20T11:30:00Z" and five_hour["source_observed_at"] == "2026-10-20T07:58:00Z"
+    )
+    report = qh.analyze([qh._validate(row) for row in rows], 0)
+    assert report["events"] == [] and report["slots"]["agy:claude_gpt/five_hour"]["known"] == 1
+
+
 def _collect_from_payload(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Run the projection on an in-memory payload by serving it from a local fixture."""
     with _MonitorFixture(payload) as base:
@@ -196,7 +247,7 @@ def test_missing_rows_and_non_fresh_labels_are_explicit_unknowns() -> None:
 
 def test_unreachable_monitor_yields_five_unknowns_and_a_non_object_payload_does_too() -> None:
     unreachable = qh.collect("http://127.0.0.1:9", 1, now=NOW)
-    assert [row["reason"] for row in unreachable] == ["source_unavailable"] * len(qh.SLOT_PROVIDER)
+    assert [row["reason"] for row in unreachable] == ["source_unavailable"] * len(qh.SERIES)
     assert all(row["status"] == "unknown" and row["used_percent"] is None for row in unreachable)
     with _MonitorFixture([1, 2, 3]) as base:
         assert {row["reason"] for row in qh.collect(base, 5, now=NOW)} == {"source_unavailable"}
@@ -234,7 +285,7 @@ def test_append_is_append_only_private_and_one_write_per_collection(tmp_path: Pa
     qh.append(store, rows)
     qh.append(store, rows)
     lines = store.read_text(encoding="utf-8").splitlines()
-    width = len(qh.SLOT_PROVIDER)
+    width = len(qh.SERIES)
     assert len(lines) == width * 2 and lines[:width] == lines[width:]  # second collection appended, unchanged
     assert stat.S_IMODE(store.stat().st_mode) == 0o600
     assert stat.S_IMODE(store.parent.stat().st_mode) == 0o700
@@ -464,6 +515,7 @@ def test_expired_snapshot_marks_agent_rows_stale_but_keeps_live_account_rows() -
         "claude:b": "known",
         "grok": "stale",
         "antigravity": "stale",
+        "agy:claude_gpt": "unknown",
     }
     assert _status(rows["codex"]) == ("stale", "source_stale") and rows["codex"]["used_percent"] is None
     assert rows["claude:a"]["used_percent"] == 30.0
@@ -590,7 +642,7 @@ def test_one_hostile_scalar_never_aborts_the_other_four_slots(field: str, value:
 def test_an_unparseable_monitor_document_is_five_explicit_unknowns(raw: bytes) -> None:
     with _MonitorFixture(None, raw=raw) as base:
         rows = qh.collect(base, 5, now=NOW)
-    assert [_status(row) for row in rows] == [("unknown", "source_unavailable")] * len(qh.SLOT_PROVIDER)
+    assert [_status(row) for row in rows] == [("unknown", "source_unavailable")] * len(qh.SERIES)
 
 
 def test_a_malformed_http_response_is_five_explicit_unknowns() -> None:
@@ -607,7 +659,7 @@ def test_a_malformed_http_response_is_five_explicit_unknowns() -> None:
         finally:
             server.shutdown()
             thread.join()
-    assert [_status(row) for row in rows] == [("unknown", "source_unavailable")] * len(qh.SLOT_PROVIDER)
+    assert [_status(row) for row in rows] == [("unknown", "source_unavailable")] * len(qh.SERIES)
 
 
 def test_reader_counts_hostile_and_unproven_records_as_malformed_and_keeps_valid_history(
@@ -637,7 +689,7 @@ def test_reader_counts_hostile_and_unproven_records_as_malformed_and_keeps_valid
 
 # --- The history path: private, regular, reached without a symlink, never modified when refused (F1) ---
 
-ROWS = [_sample(slot, "2026-10-20T08:00:00Z") for slot in qh.SLOT_PROVIDER]
+ROWS = [_sample(slot, "2026-10-20T08:00:00Z", window=window) for slot, window in qh.SERIES]
 
 
 def _private_dir(path: Path) -> Path:
@@ -738,7 +790,7 @@ def test_concurrent_appending_processes_each_land_whole_records(tmp_path: Path) 
     ]
     assert [worker.wait(timeout=60) for worker in workers] == [0] * 6
     samples, malformed = qh.load(store)
-    assert len(samples) == 6 * 20 * len(qh.SLOT_PROVIDER) and malformed == 0
+    assert len(samples) == 6 * 20 * len(qh.SERIES) and malformed == 0
     assert stat.S_IMODE(store.stat().st_mode) == 0o600 and stat.S_IMODE(store.parent.stat().st_mode) == 0o700
 
 
