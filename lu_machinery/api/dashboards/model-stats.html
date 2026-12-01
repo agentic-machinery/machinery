@@ -1450,7 +1450,7 @@ function poolsAnswer() {
     if (fresh.length) parts.push(`Lowest fresh live pool: ${esc(fresh[0].name)} with ${num(fresh[0].remaining, 1)}% left`);
     else if (stale.length) parts.push(`No live pool reading is fresh; the last known lowest was ${esc(stale[0].name)} at ${num(stale[0].remaining, 1)}%`);
     else parts.push("The live meter reported no remaining allowance");
-    const short = poolLive.rows.filter((r) => r.fresh && RUNS_OUT.has(r.pace)).map((r) => esc(r.name));
+    const short = poolLive.rows.filter((r) => RUNS_OUT.has(r.pace)).map((r) => esc(r.name));
     if (short.length) parts.push(`at the current pace ${andList(short)} ${short.length === 1 ? "runs" : "run"} out before reset`);
   }
   if (poolPlan === "unavailable") parts.push("the account forecast is unavailable");
@@ -1637,7 +1637,8 @@ async function loadPools(allowance, generation) {
     poolLive = {rows: Object.entries(agents).filter(([, info]) => info && typeof info === "object").map(([name, info]) => ({
       name, remaining: typeof info.remaining_pct === "number" && Number.isFinite(info.remaining_pct) ? info.remaining_pct : null,
       fresh: !responseStale && info.freshness === "fresh" && !info.stale,
-      pace: info.pool_pace && typeof info.pool_pace === "object" ? info.pool_pace.pace_reason : null,
+      // The Pace cell's own rule (formatPace): a stale response or a stale pace reading has no current verdict.
+      pace: info.pool_pace && typeof info.pool_pace === "object" && !responseStale && !info.pool_pace.stale ? info.pool_pace.pace_reason : null,
     }))};
     poolsAnswer();
     const staleNote = responseStale ? '<p class="note warn">Quota snapshot is past its freshness bound; readings below are stale.</p>' : "";
