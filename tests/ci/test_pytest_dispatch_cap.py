@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -15,11 +16,32 @@ from lu_machinery.ci.pytest_dispatch_cap import (
     DISPATCH_TASK_ENV,
     FULL_SUITE_BUSY,
     LOCK_ENV,
+    PRODUCT_UNRESOLVED,
     is_full_suite,
+    repository_root,
 )
 from tests.helpers.product_tree import configured_roots as configured_roots
+from tests.host_context.conftest import build_host_layout
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.parametrize("registered", [True, False], ids=["registered-product", "unregistered"])
+def test_repository_root_checks_the_running_interpreter(tmp_path: Path, registered: bool) -> None:
+    """Defect classes: refusing a bound product interpreter or admitting an unregistered interpreter."""
+    host = build_host_layout(tmp_path)
+    if registered:
+        host.data["products"]["public"]["python"] = sys.executable
+        host.write()
+    product = Path(host.data["repos"]["public"])
+    with patch.dict(os.environ, host.env, clear=True):
+        if registered:
+            assert repository_root(product) == product
+            assert "LU_PRODUCT_ROOT" not in os.environ
+        else:
+            with pytest.raises(pytest.UsageError) as refused:
+                repository_root(product)
+            assert str(refused.value) == PRODUCT_UNRESOLVED
 
 
 @pytest.mark.parametrize("paths", [[], ["."], ["tests"], [str(_REPO_ROOT / "tests")]])

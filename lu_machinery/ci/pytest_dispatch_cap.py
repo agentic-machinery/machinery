@@ -51,9 +51,10 @@ from types import ModuleType
 
 import pytest
 
-from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, native_hook_roots, product_root
+from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root
 from lu_machinery.common.test_thread_caps import THREAD_CAPS
 from lu_machinery.common.test_thread_caps import apply as apply_thread_caps
+from lu_machinery.host_context import hook_environment, load_hook_context
 
 DISPATCH_TASK_ENV = "LEARN_UKRAINIAN_DISPATCH_TASK_ID"
 LOCK_ENV = "LU_PYTEST_FULL_SUITE_LOCK"
@@ -118,16 +119,17 @@ def _resolved(path: Path) -> Path:
 def repository_root(invocation_dir: Path) -> Path:
     """Product checkout whose ``tests`` tree this plugin bounds.
 
-    A configured ``LU_PRODUCT_ROOT`` names it. Without one, the product comes from
-    pytest's ``invocation_dir`` by the shared hook-root rule, read-only and without an
-    interpreter; the environment is not changed. ``pytest --rootdir`` is not the suite
-    boundary, and the installed package does not walk ancestors from its own file.
+    A configured ``LU_PRODUCT_ROOT`` names it. Without one, the launcher context
+    validates pytest's ``invocation_dir`` and running interpreter and supplies the
+    registered product root without changing the environment. ``pytest --rootdir``
+    does not set the suite boundary.
     An unresolvable product raises ``pytest.UsageError``, so the cap is never waived.
     """
     try:
         if os.environ.get(PRODUCT_ROOT_ENV):
             return product_root()
-        return native_hook_roots(invocation_dir)[0]
+        context, _ = load_hook_context(invocation_dir, launcher=True)
+        return Path(hook_environment(context)[PRODUCT_ROOT_ENV])
     except (OSError, ValueError):
         raise pytest.UsageError(PRODUCT_UNRESOLVED) from None
 
