@@ -31,7 +31,7 @@
   }
   section { overflow-x: visible; }
   @media (min-width: 641px) {
-    section[id] { scroll-margin-top: var(--sticky-offset, 96px); }
+    section[id], h2.part { scroll-margin-top: var(--sticky-offset, 96px); }
   }
   @media (max-width: 640px) {
     header { position: static; }
@@ -165,7 +165,7 @@
     <p class="answer" id="jobs-answer">Loading…</p>
     <p class="note">Compare merged share within each job class and check the range and hours per merge. A star marks the highest positive share among models with at least 10 tasks in that class, including ties.</p>
     <div id="jobs-body">Loading…</div></section>
-  <section id="frontier-section"><h3>Which models get first-round approval for the least time? <span class="meta" id="chart-meta"></span></h3>
+  <section id="frontier-section"><h3><span id="frontier-title">Which models get first-round approval for the least time?</span> <span class="meta" id="chart-meta"></span></h3>
     <p class="answer" id="frontier-answer">Loading…</p>
     <p class="note">Each point compares first-round approval with recorded hours per merged task (or merged share when filtered to one job class). Look toward the upper left for higher approval or merged share at lower cost or time, and use the vertical ranges to judge uncertainty.</p>
     <div class="controls">
@@ -245,9 +245,9 @@
     <p class="note">Compare recorded reviewer effort levels by readable results, first-round approval, runtime and usage linked to merges. Look for more readable results and lower time or allowance cost on similar work with enough observations.</p>
     <label>Reviewer model <select id="level-model"></select></label>
     <div id="levels">Loading…</div></section>
-  <section class="wide" id="accuracy-section"><h3>How often do a reviewer's blocking findings lead to a fix? <span class="meta" id="accuracy-meta"></span></h3>
+  <section class="wide" id="accuracy-section"><h3>How often does a reviewer's blocking finding change the code, and how often do authors judge it real? <span class="meta" id="accuracy-meta"></span></h3>
     <p class="answer" id="accuracy-answer">Loading…</p>
-    <p class="note">Each blocking (P0–P1) finding counts as fixed when the author changed its file before the same reviewer approved, and as dismissed when that reviewer approved with the file unchanged. Higher precision means more of a reviewer's blocking findings led to a change; check the settled count and range before comparing reviewers. Only verdicts the recorder published count: a blocking reply with no recorded publication is of unknown publication and is left out. The author labels follow the table.</p>
+    <p class="note">Each blocking (P0–P1) finding counts as fixed when the author changed its file before the same reviewer approved, and as dismissed when that reviewer approved with the file unchanged. Higher precision means the cited files changed for more of a reviewer's blocking findings, which shows a change, not that the finding was right (a merge from main can change a file too); the author labels below judge whether a finding was real. Check the settled count and range before comparing reviewers. Only verdicts the recorder published count: a blocking reply with no recorded publication is of unknown publication and is left out. The author labels follow the table.</p>
     <div id="accuracy">Loading…</div></section>
   <section class="wide" id="matrix-section"><h3>How often does each reviewer approve each author's PRs first time? <span class="meta" id="matrix-meta"></span></h3>
     <p class="answer" id="matrix-answer">Loading…</p>
@@ -585,27 +585,37 @@ function marker(name, x, y, hollow = false) {
 function modelKey(row) {
   return `${esc(row.model)}${effortNote(row)}`;
 }
-// Direct labels beside points instead of a legend: each label sits right of its point (left near the edge),
-// and a label that would overlap one already placed moves down, with a thin leader line back to its point.
-function placeLabels(labels, right, color = () => "var(--fg)") {
+// Direct labels beside points instead of a legend: each label sits right of its point (left near the edge).
+// A label that would overlap one already placed moves down; labels past the plot's lower edge move back up.
+// A thin leader line joins a moved label to its point. `fits` is false when the labels cannot all fit
+// between minY and maxY, so the caller keeps a key.
+function placeLabels(labels, right, {color = () => "var(--fg)", minY = 12, maxY = Infinity} = {}) {
   const placed = [];
-  let markup = "";
   for (const label of [...labels].sort((a, b) => a.y - b.y || a.x - b.x)) {
     const width = label.text.length * 6.2;
     const end = label.x + 12 + width > right;
     const x0 = end ? label.x - 12 - width : label.x + 12, x1 = x0 + width;
-    let y = label.y + 4;
+    let y = Math.max(minY, label.y + 4);
     for (let guard = 0; guard < placed.length + 1; guard += 1) {
       const hit = placed.find((p) => x0 < p.x1 && p.x0 < x1 && Math.abs(y - p.y) < 12);
       if (!hit) break;
       y = hit.y + 12;
     }
-    placed.push({x0, x1, y});
+    placed.push({label, end, x0, x1, y});
+  }
+  const settled = [];
+  for (const p of [...placed].sort((a, b) => b.y - a.y)) {
+    const below = settled.filter((q) => p.x0 < q.x1 && q.x0 < p.x1).map((q) => q.y - 12);
+    p.y = Math.min(p.y, maxY, ...below);
+    settled.push(p);
+  }
+  const fits = placed.every((p) => p.y >= minY && p.y <= maxY);
+  const markup = placed.map(({label, end, x0, x1, y}) => {
     const leader = Math.abs(y - label.y - 4) > 6
       ? `<line x1="${label.x}" y1="${label.y}" x2="${end ? x1 + 2 : x0 - 2}" y2="${y - 4}" stroke="var(--muted)" stroke-width="1"/>` : "";
-    markup += `${leader}<text class="label" x="${end ? x1 : x0}" y="${y}" text-anchor="${end ? "end" : "start"}" fill="${color(label)}">${esc(label.text)}</text>`;
-  }
-  return markup;
+    return `${leader}<text class="label" x="${end ? x1 : x0}" y="${y}" text-anchor="${end ? "end" : "start"}" style="fill:${color(label)}">${esc(label.text)}</text>`;
+  }).join("");
+  return {markup, fits};
 }
 function svgChart(width, height, label, body) {
   return `<svg class="chart" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="${label}">${body}</svg>`;
@@ -659,7 +669,8 @@ function scatter(points, id, yLabel, xLabel, connect = false, yMetric = "approva
       : `<circle cx="${x}" cy="${y}" r="4" stroke="var(--series-0)" fill="${first.low_sample ? "var(--card)" : "var(--series-0)"}" stroke-width="2"/>`;
     return `<g${coincident ? ' class="shared-point"' : ""}><title>${group.map((p) => esc(`${p.model} ${effortsOf(p)}`)).join(", ")}</title>${ring}${dot}</g>`;
   }).join("");
-  const labels = placeLabels(groups.map((group) => ({x: sx(group[0].x), y: sy(group[0].y), text: group.map((p) => p.model).join(", ")})), right);
+  const labels = placeLabels(groups.map((group) => ({x: sx(group[0].x), y: sy(group[0].y), text: group.map((p) => p.model).join(", ")})),
+    right, {minY: top, maxY: bottom}).markup;
   const shared = groups.filter((group) => group.length > 1).map((group) =>
     `<li>At ${num(group[0].x, 3)} on the horizontal axis and ${num(group[0].y * 100, 1)}% ${esc(yMetric)}, ${group.map((p) => esc(p.model)).join(", ")} share a position.</li>`).join("");
   return svgChart(W, H, `${yLabel} against ${xLabel}`,
@@ -772,8 +783,8 @@ function jobsAnswer(data) {
   if (filter) {
     const ran = jobsList.filter((job) => job.models.some((m) => m.model === filter));
     const tops = ran.filter((job) => jobPick(job).winners.some((m) => m.model === filter)).map((job) => esc(job.class));
-    if (!ran.length) return `${esc(filter)} ran no write task with a job class in this window.`;
-    return `${esc(filter)} has the top merged share in ${num(tops.length)} of the ${num(ran.length)} job classes it ran${tops.length ? ` (${andList(tops)})` : ""}.`;
+    if (!ran.length) return `${esc(filter)} ran no write task in a ranked job class (one with ${lowBelow()} or more tasks across models) in this window; the full write table lists all its tasks.`;
+    return `${esc(filter)} has the top merged share in ${num(tops.length)} of the ${num(ran.length)} ranked job classes it ran${tops.length ? ` (${andList(tops)})` : ""}.`;
   }
   const picks = [], open = [];
   for (const job of jobsList) {
@@ -782,7 +793,8 @@ function jobsAnswer(data) {
     else open.push(esc(job.class));
   }
   const rest = open.length ? `${picks.length ? "; " : ""}${andList(open)} ${open.length > 1 ? "have" : "has"} no pick yet` : "";
-  return `${picks.length ? `Top merged share with ${lowBelow()} or more tasks: ${picks.join("; ")}` : ""}${rest}.`;
+  const small = data.charts?.jobs_low_n ? `; ${plural(data.charts.jobs_low_n, "smaller class", "smaller classes")} with under ${lowBelow()} tasks ${data.charts.jobs_low_n === 1 ? "is" : "are"} not ranked` : "";
+  return `${picks.length ? `Top merged share with ${lowBelow()} or more tasks: ${picks.join("; ")}` : ""}${rest}${small}.`;
 }
 function jobs(data) {
   const charts = data.charts || {};
@@ -873,7 +885,7 @@ function jobs(data) {
 function statusColor(key) { return `--status-color:var(${STATUS[key][1]})`; }
 function failures(items) {
   const shown = (items || []).filter((item) => keepModel(item.model));
-  if (!shown.length) return '<p class="muted">No write tasks with known effort in this window.</p>';
+  if (!shown.length) return `<p class="muted">${picked() ? "This model is not among the eight busiest write models the chart draws; the full write table lists its tasks." : "No write tasks with known effort in this window."}</p>`;
   const keys = Object.keys(STATUS).filter((key) => shown.some((item) => item.status[key]));
   const max = Math.max(...shown.map((item) => item.tasks));
   const bars = shown.map((item) => {
@@ -886,14 +898,15 @@ function failures(items) {
   const legend = keys.map((key) => `<span><i class="swatch status-fill" data-status="${key}" style="${statusColor(key)}"></i>${STATUS[key][0]}</span>`).join("");
   const rows = shown.map((item) => `<tr><td>${named(item)}</td>${cell(item.tasks)}`
     + keys.map((key) => cell(item.status[key] || 0)).join("") + "</tr>");
-  return `<div class="status-bars">${bars}<p class="note">Bar length: write tasks (count); the longest bar is ${num(max)} tasks. Colour shows how each task ended:</p><div class="legend">${legend}</div></div>`
+  return `<div class="status-bars">${bars}<p class="note">The chart draws the eight busiest write models; the answer above and the full write table count every model. Bar length: write tasks (count); the longest bar is ${num(max)} tasks. Colour shows how each task ended:</p><div class="legend">${legend}</div></div>`
     + values("Task counts by status", ["Model", "Tasks", ...keys.map((key) => STATUS[key][0])], rows);
 }
-function failuresAnswer(items) {
-  const shown = (items || []).filter((item) => keepModel(item.model));
+function failuresAnswer(writes) {
+  // Counted over every write model (the chart above draws only the API's eight busiest).
+  const shown = writes.filter((item) => keepModel(item.model));
   const total = shown.reduce((sum, item) => sum + item.tasks, 0);
-  if (!total) return "No write task with known effort settled in this selection.";
-  const counts = Object.keys(STATUS).map((key) => [key, shown.reduce((sum, item) => sum + (item.status[key] || 0), 0)]);
+  if (!total) return "No write task settled in this selection.";
+  const counts = Object.keys(STATUS).map((key) => [key, shown.reduce((sum, item) => sum + (item.status?.[key] || 0), 0)]);
   const done = counts.find(([key]) => key === "done")[1];
   const [otherKey, other] = counts.filter(([key, count]) => key !== "done" && count > 0).sort((a, b) => b[1] - a[1])[0] || [];
   return `${pc(done / total)} of ${plural(total, "write task")} ended done${otherKey ? `; the most common other ending was ${STATUS[otherKey][0].toLowerCase()} (${num(other)})` : ""}.`;
@@ -914,11 +927,17 @@ function trendsAnswer(shown, weeks, partial, low, share, metric) {
     const before = new Map(at(previous).map((p) => [p.model, share(p)]));
     const changes = at(latest).filter((p) => before.has(p.model)).map((p) => ({model: p.model, change: share(p) - before.get(p.model)}));
     if (changes.length) {
+      // Name a rise only for a positive change and a fall only for a negative one.
       const {top, bottom} = extremes(changes, (c) => c.change);
-      const points = (c) => `${c.change >= 0 ? "+" : "−"}${num(Math.abs(c.change) * 100)} points`;
+      const points = (c) => `${num(Math.abs(c.change) * 100)} points`;
       const from = `From ${esc(previous.slice(5))} to ${esc(latest.slice(5))}`;
-      if (changes.length === 1 || top === bottom) return `${from}, ${esc(top.model)}'s ${metric} moved ${points(top)}.`;
-      return `${from}, ${esc(top.model)}'s ${metric} moved most up (${points(top)}) and ${esc(bottom.model)}'s most down (${points(bottom)}).`;
+      const moves = [
+        ...(top.change > 0 ? [`${esc(top.model)}'s ${metric} rose most (up ${points(top)})`] : []),
+        ...(bottom.change < 0 ? [`${esc(bottom.model)}'s ${metric} fell most (down ${points(bottom)})`] : []),
+      ];
+      if (!moves.length) return `${from}, the ${metric} of ${changes.length === 1 ? esc(top.model) : `all ${num(changes.length)} compared models`} did not change.`;
+      const none = top.change <= 0 ? "; no model rose" : bottom.change >= 0 ? "; no model fell" : "";
+      return `${from}, ${moves.join(" and ")}${none}.`;
     }
   }
   // A short window holds only partial weeks: then the latest week with enough tasks answers, marked partial.
@@ -983,12 +1002,19 @@ function trends(items, window) {
     + cell(p.tasks ? `${num(p.landed / p.tasks * 100)}% <span class="muted">(${num(p.tasks)} tasks)</span>${p.tasks < lowBelow() ? LOW : ""}` : "—")
     + cell(num(p.first_approved)) + cell(num(p.prs))
     + cell(p.prs ? `${num(p.first_approved / p.prs * 100)}% <span class="muted">(${num(p.prs)} PRs)</span>${p.prs < lowBelow() ? LOW : ""}` : "—") + "</tr>");
+  const named = placeLabels(ends, W - 4, {color: (label) => seriesColor(label.text), minY: top, maxY: bottom});
+  // Keep a key when the end labels cannot all fit or two series end on the same spot.
+  const coincident = ends.some((a, i) => ends.some((b, j) => j > i && Math.abs(a.x - b.x) < 4 && Math.abs(a.y - b.y) < 4));
+  const key = !named.fits || coincident ? `<div class="legend">${names.map((name, i) => `<span><svg class="symbol" width="24" height="14" aria-hidden="true">`
+    + `<path d="M0 7 H24" stroke="${seriesColor(name)}" stroke-width="2" stroke-dasharray="${SERIES_DASHES[i]}"/>`
+    + `${marker(name, 12, 7)}</svg>${esc(name)}</span>`).join("")}</div>` : "";
   return {answer: trendsAnswer(shown, weeks, partial, low, share, metric),
     html: svgChart(W, H, isApproval ? "Weekly first-round PR approval" : "Weekly merged share",
-      percentTicks(sy, left, right) + labels.join("") + series + placeLabels(ends, W - 4, (label) => seriesColor(label.text))
+      percentTicks(sy, left, right) + labels.join("") + series + named.markup
       + `<text class="axis-title" x="${left}" y="14">↑ ${yTitle}</text>`
       + `<text class="axis-title" x="${(left + right) / 2}" y="${H - 5}" text-anchor="middle">UTC week (ISO week number)</text>`)
-    + '<p class="note">Each line is named at its last point. An asterisk means the window covers only part of that week. Hollow points have a low sample, and gaps mean no comparable result.</p>'
+    + key + `<p class="note">Each line is named at its last point${key ? "; the key below the chart matches colours and dashes where labels share a spot" : ""}. An asterisk means`
+    + ' the window covers only part of that week. Hollow points have a low sample, and gaps mean no comparable result.</p>'
     + (eligible.length > names.length ? `<p class="note">${eligible.length - names.length} more eligible models are in the ${isApproval ? "reviewed PRs" : "write"} table.</p>` : "")
     + values("Weekly counts and sample sizes", ["Model", "UTC week", "Merged", "Writes", "Merged %", "Approved first round", "PRs", "Approval %"], rows, [0, 1])};
 }
@@ -1034,14 +1060,24 @@ function neon(data) {
 function neonAnswer(data) {
   const arms = data.charts?.neon?.arms;
   if (!Array.isArray(arms) || arms.length < 2 || arms.some((arm) => !arm || typeof arm !== "object")) return "Not enough data yet for a Neon effort comparison.";
+  // Writes and reviews qualify on their own counts, as the table does.
   const [medium, high] = arms;
-  const counts = (arm) => `${esc(arm.effort)} has ${num(arm.review_results)} readable reviews and ${num(arm.write_tasks)} write tasks`;
+  const parts = [];
+  if (enough(medium.write_tasks) && enough(high.write_tasks)) {
+    parts.push(`medium merged ${pc(medium.write_landed / medium.write_tasks)} of ${plural(medium.write_tasks, "write task")} and high ${pc(high.write_landed / high.write_tasks)} of ${num(high.write_tasks)}`);
+  }
   if (enough(medium.review_results) && enough(high.review_results) && medium.approval !== null && high.approval !== null) {
     const overlap = medium.approval_ci && high.approval_ci
-      ? (ciOverlap(medium.approval_ci, high.approval_ci) ? ", and their ranges overlap, so the difference is not settled" : ", and their ranges do not overlap") : "";
-    return `Medium approved ${pc(medium.approval)} of reviews and high ${pc(high.approval)}${overlap}.`;
+      ? (ciOverlap(medium.approval_ci, high.approval_ci) ? ", and their ranges overlap, so that difference is not settled" : ", and their ranges do not overlap") : "";
+    parts.push(`medium approved ${pc(medium.approval)} of reviews and high ${pc(high.approval)}${overlap}`);
   }
-  return `Not enough data to compare: ${counts(medium)}, ${counts(high)}; each needs ${lowBelow()}.`;
+  if (parts.length) {
+    const missing = parts.length < 2 ? `; ${parts[0].includes("write") ? "readable reviews" : "write tasks"} are under ${lowBelow()} at one or both levels` : "";
+    const text = `${parts.join("; ")}${missing}.`;
+    return text.charAt(0).toUpperCase() + text.slice(1);
+  }
+  const counts = (arm) => `${esc(arm.effort)} has ${num(arm.review_results)} readable reviews and ${num(arm.write_tasks)} write tasks`;
+  return `Not enough data to compare: ${counts(medium)}, ${counts(high)}; a comparison needs ${lowBelow()} of one kind at both levels.`;
 }
 function strictness(items) {
   const shown = (items || []).filter((p) => p.approve !== null && p.p0_p2 !== null && keepModel(p.model));
@@ -1060,6 +1096,7 @@ function strictnessAnswer(items) {
   const {top, bottom} = extremes(shown, (p) => p.approve);
   const said = (p) => `${pc(p.approve)} of ${num(p.approve_n)} verdicts, ${num(p.p0_p2, 2)} serious findings per review`;
   if (shown.length === 1) return `Only ${esc(top.model)} has enough verdicts: it approves ${said(top)}.`;
+  if (top.approve === bottom.approve) return `All ${num(shown.length)} reviewers with enough verdicts approve equally often (${pc(top.approve)}); ${esc(top.model)} raises ${num(top.p0_p2, 2)} and ${esc(bottom.model)} ${num(bottom.p0_p2, 2)} serious findings per review.`;
   return `${esc(top.model)} approves most often (${said(top)}) and ${esc(bottom.model)} least often (${said(bottom)}).`;
 }
 function accuracy(data) {
@@ -1084,12 +1121,22 @@ function accuracy(data) {
   return findingsTable + authorLabels(data) + recallText;
 }
 function accuracyAnswer(data) {
-  const items = (data.reviewer_accuracy?.findings || []).filter((r) => keepModel(r.model) && r.precision && r.precision.value !== null && enough(r.precision.n));
-  if (!items.length) return `No reviewer has ${lowBelow()} settled blocking findings in this selection yet, so precision is not comparable.`;
-  const {top, bottom} = extremes(items, (r) => r.precision.value);
-  const said = (r) => `${pc(r.precision.value)} of ${num(r.precision.n)} settled`;
-  if (items.length === 1) return `Only ${esc(top.model)} has ${lowBelow()} or more settled blocking findings: ${said(top)} led to a fix.`;
-  return `Among reviewers with ${lowBelow()} or more settled blocking findings, ${esc(top.model)}'s led to a fix most often (${said(top)}) and ${esc(bottom.model)}'s least often (${said(bottom)}).`;
+  const block = data.reviewer_accuracy || {};
+  const changed = (block.findings || []).filter((r) => keepModel(r.model) && r.precision && r.precision.value !== null && enough(r.precision.n));
+  const labelled = (block.labels || []).filter((r) => keepModel(r.model) && r.real_precision && r.real_precision.value !== null && enough(r.real_precision.n));
+  // One clause per measure: a range across reviewers, one value when all agree, or the only qualifying reviewer.
+  const clause = (rows, value, n, noun, lead, tail = "") => {
+    const {top, bottom} = extremes(rows, value);
+    if (rows.length === 1) return `${lead} ${pc(value(top))} of ${esc(top.model)}'s ${num(n(top))} ${noun}${tail} (the only reviewer with ${lowBelow()} or more)`;
+    if (value(top) === value(bottom)) return `${lead} ${pc(value(top))} of the ${noun} of each of ${num(rows.length)} reviewers${tail}`;
+    return `${lead} ${pc(value(bottom))} (${esc(bottom.model)}) to ${pc(value(top))} (${esc(top.model)}) of ${noun}${tail}`;
+  };
+  const parts = [];
+  if (changed.length) parts.push(clause(changed, (r) => r.precision.value, (r) => r.precision.n, "settled blocking findings", "the cited file changed before approval for"));
+  if (labelled.length) parts.push(clause(labelled, (r) => r.real_precision.value, (r) => r.real_precision.n, "labelled findings", "authors judged", " real"));
+  if (!parts.length) return `No reviewer has ${lowBelow()} settled or labelled blocking findings in this selection yet, so accuracy is not comparable.`;
+  const text = `${parts.join("; ")}.`;
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 function authorLabels(data) {
   const items = (data.reviewer_accuracy?.labels || []).filter((r) => keepModel(r.model));
@@ -1200,6 +1247,7 @@ function boxesAnswer(items) {
   if (!shown.length) return `No model has ${lowBelow()} or more timed write tasks in this selection.`;
   const {top, bottom} = extremes(shown, (item) => -item.median);
   if (shown.length === 1) return `Only ${esc(top.model)} has enough timed writes: half finished within ${mins(top.median)} minutes.`;
+  if (top.median === bottom.median) return `Half of the write tasks finished within ${mins(top.median)} minutes for all ${num(shown.length)} models with enough timed writes.`;
   return `Half of the write tasks finished within ${mins(top.median)} minutes with ${esc(top.model)}, the fastest, and within ${mins(bottom.median)} minutes with ${esc(bottom.model)}, the slowest.`;
 }
 function ukrainianAnswer(items) {
@@ -1321,6 +1369,10 @@ function renderCharts() {
   const {data} = current, charts = data.charts || {};
   const frontier = pareto(data), weekly = trends(charts.trends, data.window);
   setAnswer("frontier-answer", frontier.answer);
+  const cls = $("pareto-class")?.value || "all", axis = $("pareto-x")?.value || "hours";
+  $("frontier-title").textContent = cls !== "all" ? `Which models merge the most ${cls} work for the least time?`
+    : axis === "speed" ? "Which models get first-round approval with the fastest writes?"
+      : "Which models get first-round approval for the least time?";
   setAnswer("trends-answer", weekly.answer);
   setAnswer("strictness-answer", strictnessAnswer(charts.reviewers));
   setAnswer("boxes-answer", boxesAnswer(charts.durations));
@@ -1367,10 +1419,11 @@ function riskAnswer(authors, size) {
 }
 function allowanceAnswer(rows) {
   const priced = rows.filter((a) => a.pct_points_per_landed && a.pct_points_per_landed.value !== null && enough(a.pct_points_per_landed.n));
-  if (!priced.length) return `No pool and model pair has ${lowBelow()} merged tasks with allowance readings in this selection.`;
+  if (!priced.length) return `No pool, model and effort row has ${lowBelow()} merged tasks with allowance readings in this selection.`;
   const {top, bottom} = extremes(priced, (a) => -a.pct_points_per_landed.value);
-  const said = (a) => `${esc(a.model)} on ${esc(a.pool)}, ${num(a.pct_points_per_landed.value, 2)} points`;
-  if (priced.length === 1) return `Only one pool and model pair has ${lowBelow()} merged tasks with readings: ${said(top)} per merged task.`;
+  const said = (a) => `${esc(a.model)} at ${esc(a.effort)} effort on ${esc(a.pool)}, ${num(a.pct_points_per_landed.value, 2)} points`;
+  if (priced.length === 1) return `Only one pool, model and effort row has ${lowBelow()} merged tasks with readings: ${said(top)} per merged task.`;
+  if (top.pct_points_per_landed.value === bottom.pct_points_per_landed.value) return `All ${num(priced.length)} pool, model and effort rows with ${lowBelow()} or more merged tasks cost ${num(top.pct_points_per_landed.value, 2)} points per merged task.`;
   return `A merged task cost least with ${said(top)}, and most with ${said(bottom)} of pool allowance.`;
 }
 function aboutAnswer(data) {
@@ -1386,22 +1439,33 @@ function aboutAnswer(data) {
 }
 // The pool answer joins two reads that arrive on their own: the live meter and the account forecast.
 let poolLive = null, poolPlan = null;
+const RUNS_OUT = new Set(["runs_out_before_reset", "ran_out_before_reset", "weekly_used_up", "session_used_up"]);
 function poolsAnswer() {
   const parts = [];
   if (poolLive?.error) parts.push(`The live meter is unavailable (${esc(poolLive.error)})`);
   else if (poolLive) {
-    const known = poolLive.rows.filter((r) => r.remaining !== null).sort((a, b) => a.remaining - b.remaining);
-    if (known.length) parts.push(`Lowest live pool: ${esc(known[0].name)} with ${num(known[0].remaining, 1)}% left${poolLive.stale ? " (stale reading)" : ""}`);
+    // Only fresh lane readings rank, the same freshness test the live table colours by.
+    const fresh = poolLive.rows.filter((r) => r.fresh && r.remaining !== null).sort((a, b) => a.remaining - b.remaining);
+    const stale = poolLive.rows.filter((r) => !r.fresh && r.remaining !== null).sort((a, b) => a.remaining - b.remaining);
+    if (fresh.length) parts.push(`Lowest fresh live pool: ${esc(fresh[0].name)} with ${num(fresh[0].remaining, 1)}% left`);
+    else if (stale.length) parts.push(`No live pool reading is fresh; the last known lowest was ${esc(stale[0].name)} at ${num(stale[0].remaining, 1)}%`);
     else parts.push("The live meter reported no remaining allowance");
+    const short = poolLive.rows.filter((r) => r.fresh && RUNS_OUT.has(r.pace)).map((r) => esc(r.name));
+    if (short.length) parts.push(`at the current pace ${andList(short)} ${short.length === 1 ? "runs" : "run"} out before reset`);
   }
   if (poolPlan === "unavailable") parts.push("the account forecast is unavailable");
   else if (Array.isArray(poolPlan) && poolPlan.length) {
     const known = poolPlan.filter((r) => typeof r.remaining_pct === "number" && Number.isFinite(r.remaining_pct)).sort((a, b) => a.remaining_pct - b.remaining_pct);
-    if (known.length) parts.push(`lowest account: ${esc(known[0].pool)} with ${num(known[0].remaining_pct, 1)}% left until ${esc(String(known[0].reset_at || "an unknown reset").slice(0, 16).replace("T", " "))}${known[0].reset_at ? " UTC" : ""}`);
-    const unused = poolPlan.filter((r) => typeof r.unused_pct === "number" && r.unused_pct > 0);
-    const forecast = poolPlan.filter((r) => typeof r.unused_pct === "number");
+    const resetText = (r) => r.reset_at ? `resets ${esc(String(r.reset_at).slice(0, 16).replace("T", " "))} UTC` : "reset unknown";
+    if (known.length) parts.push(`lowest account balance: ${esc(known[0].pool)} at ${num(known[0].remaining_pct, 1)}% (${resetText(known[0])})`);
+    // The forecast floors unused allowance at zero, so a burn above the rate that lasts to reset means an early run-out.
+    const rate = (v) => typeof v === "number" && Number.isFinite(v);
+    const early = poolPlan.filter((r) => rate(r.burn_pct_per_hour) && rate(r.sustainable_pct_per_hour) && r.burn_pct_per_hour > r.sustainable_pct_per_hour);
+    const unused = poolPlan.filter((r) => rate(r.unused_pct) && r.unused_pct > 0);
+    const unknown = poolPlan.filter((r) => !rate(r.burn_pct_per_hour));
+    if (early.length) parts.push(`at measured burn ${andList(early.map((r) => esc(r.pool)))} would run out before reset`);
     if (unused.length) parts.push(`${andList(unused.map((r) => `${esc(r.pool)} (${num(r.unused_pct, 1)}%)`))} would leave allowance unused at reset`);
-    else if (forecast.length) parts.push(`no forecast account would leave allowance unused at reset`);
+    if (unknown.length) parts.push(`no burn is measured yet for ${plural(unknown.length, "account")}, so ${unknown.length === 1 ? "its" : "their"} forecast is unknown`);
   }
   const text = parts.length ? `${parts.join("; ")}.` : "Loading…";
   const sentence = text.charAt(0).toUpperCase() + text.slice(1);
@@ -1411,7 +1475,7 @@ function poolsAnswer() {
 function renderGlance(data) {
   const charts = data.charts || {};
   setAnswer("glance-choose", `${recommendAnswer(charts.recommendation)} ${jobsAnswer(data)}`);
-  setAnswer("glance-work", `${failuresAnswer(charts.failures)} ${tokensAnswer(data.token_use)}`);
+  setAnswer("glance-work", `${failuresAnswer((data.models || []).filter((m) => m.role === "write"))} ${tokensAnswer(data.token_use)}`);
   setAnswer("glance-review", `${matrixAnswer(data, "all")} ${accuracyAnswer(data)}`);
 }
 
@@ -1450,7 +1514,7 @@ function render() {
   $("jobs-body").innerHTML = jobs(data);
   setAnswer("jobs-answer", jobsAnswer(data));
   $("failures").innerHTML = failures(charts.failures);
-  setAnswer("failures-answer", failuresAnswer(charts.failures));
+  setAnswer("failures-answer", failuresAnswer(data.models.filter((m) => m.role === "write")));
   $("neon").innerHTML = neon(data);
   setAnswer("neon-answer", neonAnswer(data));
   $("ukrainian").innerHTML = ukrainian(charts.ukrainian);
@@ -1570,8 +1634,11 @@ async function loadPools(allowance, generation) {
         + `<td>${esc(resets ? String(resets).slice(0, 16).replace("T", " ") : "—")}</td>`
         + `<td class="${tone}">${statusText}</td>${cell(landed.get(name) || 0)}</tr>`;
     }).filter(Boolean);
-    poolLive = {stale: responseStale, rows: Object.entries(agents).filter(([, info]) => info && typeof info === "object")
-      .map(([name, info]) => ({name, remaining: typeof info.remaining_pct === "number" && Number.isFinite(info.remaining_pct) ? info.remaining_pct : null}))};
+    poolLive = {rows: Object.entries(agents).filter(([, info]) => info && typeof info === "object").map(([name, info]) => ({
+      name, remaining: typeof info.remaining_pct === "number" && Number.isFinite(info.remaining_pct) ? info.remaining_pct : null,
+      fresh: !responseStale && info.freshness === "fresh" && !info.stale,
+      pace: info.pool_pace && typeof info.pool_pace === "object" ? info.pool_pace.pace_reason : null,
+    }))};
     poolsAnswer();
     const staleNote = responseStale ? '<p class="note warn">Quota snapshot is past its freshness bound; readings below are stale.</p>' : "";
     node.innerHTML = rows.length ? staleNote + table(["Pool", "Remaining", "Pace", "Resets (UTC)", "Status", "Merged tasks with a reading"], rows, [0, 2, 3, 4])

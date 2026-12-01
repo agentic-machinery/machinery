@@ -102,8 +102,10 @@ def test_model_value_sections_ask_a_question_answer_it_and_explain_the_figures()
         assert f'setAnswer("{answer}"' in html, answer
     # Every other section has a question title and a one-sentence answer the script computes from the data.
     for section_id, body in sections.items():
-        title = re.match(r"\s*<h3>(.*?)(?:<span|</h3>)", body, re.DOTALL)
-        assert title and title.group(1).strip().endswith("?"), section_id
+        title = re.match(r"\s*<h3>(.*?)</h3>", body, re.DOTALL)
+        assert title, section_id
+        question = re.sub(r"<[^>]+>", "", re.sub(r'<span class="meta"[^>]*></span>', "", title.group(1))).strip()
+        assert question.endswith("?"), section_id
         answer = re.search(r'<p class="answer" id="([^"]+)"', body)
         assert answer, section_id
         assert f'setAnswer("{answer.group(1)}"' in html, section_id
@@ -126,7 +128,7 @@ def test_model_value_sections_ask_a_question_answer_it_and_explain_the_figures()
         "review-section": ("includes settled reviews", "fewer unreadable or unfinished results"),
         "levels-section": ("readable results, first-round approval", "lower time or allowance cost"),
         "author-section": ("reviewed PRs for the shown authors", "higher first-round approval and fewer rounds"),
-        "accuracy-section": ("counts as fixed when the author changed its file", "check the settled count"),
+        "accuracy-section": ("counts as fixed when the author changed its file", "not that the finding was right", "Check the settled count"),
         "risk-section": ("risk tier of each PR's first published review", "Compare authors within one tier"),
         "rework-section": ("later fix or revert named within seven days", "not proof of a defect"),
         "delivery-section": ("cause recorded at dispatch settlement",),
