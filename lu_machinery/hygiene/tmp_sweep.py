@@ -23,9 +23,9 @@ scan cannot read root's or non-dumpable processes, so it is never complete on
 a normal host. When ``LU_TMP_SWEEP_HOLDER_PROBE`` names a command (the unit
 sets ``sudo -n /usr/local/libexec/lu-tmp-holders``), every liveness check
 also runs it. Exit 0 with well-formed records makes the check complete and
-counts each printed path, with its ancestors, as in use. Any other result
-leaves the check as it was; it covers only locations below the helper's
-areas. Deletion itself always runs unprivileged.
+counts paths in its covered areas, with their ancestors, as in use. Any
+other result leaves the check as it was. Deletion itself always runs
+unprivileged.
 """
 
 from __future__ import annotations
@@ -370,11 +370,11 @@ def process_snapshot(proc_root: Path = Path("/proc")) -> tuple[list[tuple[int, P
 
 
 # The privileged holder probe (TMPSWEEP-PRIVILEGE-1116): a root-owned helper that reads every
-# process and prints the in-use paths below the areas it covers. Deletion stays unprivileged.
+# process and prints in-use paths. Deletion stays unprivileged.
 HOLDER_PROBE_ENV = "LU_TMP_SWEEP_HOLDER_PROBE"
 # The helper stops itself after 60 seconds; the margin lets it report that itself.
 HOLDER_PROBE_TIMEOUT_S = 90.0
-# The helper reports only paths below these areas, so it proves nothing about any other location.
+# Keep the sweep's coverage within the areas supported by both helper versions.
 HOLDER_PROBE_AREAS = (Path("/tmp"), Path("/var/tmp"), Path("/dev/shm"))
 HOLDER_KINDS = frozenset({b"cwd", b"root", b"exe", b"fd", b"map"})
 
@@ -412,8 +412,9 @@ def _holder_records(stdout: bytes) -> tuple[tuple[int, Path], ...] | None:
 
     A record splits on its first two tabs only, since a path may hold tabs and
     newlines. The pid is a positive decimal, the kind a known one and the path
-    an absolute, normalized path inside a covered area. A path the kernel shows
-    as deleted is held both as printed and without the marker.
+    absolute and normalized. The helper can also report paths outside the
+    sweep's coverage. Validate those records before discarding them. A path
+    the kernel shows as deleted is held both as printed and without the marker.
     """
     if not stdout:
         return ()
@@ -432,11 +433,11 @@ def _holder_records(stdout: bytes) -> tuple[tuple[int, Path], ...] | None:
         except ValueError:  # beyond the interpreter's integer-string digit limit
             return None
         text = os.fsdecode(raw)
-        if pid <= 0 or not text.startswith("/") or os.path.normpath(text) != text:
+        if pid <= 0 or not text.startswith("/") or text.startswith("//") or os.path.normpath(text) != text:
             return None
         path = Path(text)
         if not any(path == area or area in path.parents for area in HOLDER_PROBE_AREAS):
-            return None
+            continue
         references.append((pid, path))
         if text.endswith(" (deleted)"):
             references.append((pid, Path(text.removesuffix(" (deleted)"))))

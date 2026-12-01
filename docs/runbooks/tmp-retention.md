@@ -47,9 +47,9 @@ seccomp setting forces `NoNewPrivileges=yes`, and sudo then refuses to run.
 The holder-probe assignment is one quoted line,
 `Environment="LU_TMP_SWEEP_HOLDER_PROBE=sudo -n /usr/local/libexec/lu-tmp-holders"`,
 because systemd splits an unquoted `Environment=` value at spaces. This
-package's sweep still reads `/proc` as the invoking user; the line keeps
-that assignment across a reinstall. The process probe stays incomplete
-until one that can read every process exists, as described below.
+package's sweep reads `/proc` as the invoking user and also runs the
+configured helper. See [Process coverage](#process-coverage) for the
+summary fields that distinguish an unavailable helper from a complete scan.
 `PrivateNetwork=` is not set: a user manager accepts it without isolating
 anything. `IPAddressDeny=any` is set, and a user manager does not enforce it
 either.
@@ -65,6 +65,25 @@ journalctl --user -u learn-ukrainian-tmp-sweep.service -n 50
 The installer refuses a symlinked unit file, and a symlink in any directory
 from the home directory down to the unit directory; the error names the
 component.
+
+## Persistent temp ownership
+
+The settled-task pass inventories direct children of the persistent temp
+root. The managed `lu/` subtree has separate owners.
+
+| Entry class | Cleanup owner |
+| --- | --- |
+| Dispatch task scratch | The dispatch supervisor owns settlement cleanup. The settled-task pass quarantines attributed residue once its checks pass and purges it after the quarantine window. |
+| Registered worktree or other tree with Git metadata | Worktree closeout and scheduled worktree cleanup own registered worktrees. Unregistered Git trees belong to their creators. |
+| `.lu-tmp-sweep-quarantine-*` | The sweep's ledger owns reconciliation, restore and scheduled purge. Other quarantine or recovery staging needs an identified owner. |
+| `systemd-private-*` | systemd owns service-private temp directories. Its tmpfiles rules cover orphaned private paths. |
+| Reserved harness and session names, including `claude-*`, `codex-*`, `tmux-*` and `ssh-*` | The runtime or session owner handles its own files. The settled-task pass keeps reserved names. |
+| Unattributed directories, loose files, symlinks and other unclassified entries | No machinery retention job owns these entries in the persistent temp root. The host's systemd-tmpfiles policy applies where configured. Keep anything with an unidentified owner. |
+| `lu/pytest-runs/runs` and `lu/pytest-runs/task-scratch` | Pytest removes each managed invocation when it exits. The hourly pytest retention pass handles inactive managed directories. Legacy folders outside the two namespaces have no dedicated reaper. |
+| `lu/pre-push-gate-<uid>` | The former hook removed its own pytest base temp. The hook no longer runs pytest. No dedicated reaper owns these legacy directories. |
+| `lu/task-scratch` | Invocation owners remove their own scratch. Scheduled worktree cleanup runs task-scratch recovery for proven orphans. |
+| `lu/test-slots-<uid>` | The slot governor owns the pool. It reaps inert tickets when admitting a waiter. |
+| Other `lu/` scratch and loose files | The producer owns its scratch. No general machinery sweep descends into `lu/`. Legacy residue with no identified producer has no dedicated reaper. |
 
 ## The temp-scratch rule
 
@@ -307,6 +326,13 @@ hold a tree needlessly, never release one.
 A socket bound without listening (datagram) is not in the listener set; in
 `tmp_sweep` it is still kept as `special_file`.
 
+The Unix socket table covers the caller's network namespace. A pathname
+socket can be bound in another namespace, and the holder helper reports
+filesystem paths rather than socket descriptors. A process blocked opening
+a FIFO has no descriptor for that FIFO yet. The temp sweep keeps both
+types when a process scan cannot establish that they are unused. The CTO
+owns follow-up work on reclaiming scratch containing either type.
+
 ### Process coverage
 
 The legacy `lu_machinery.orchestration.tmp_leak_sweep` entry point uses the same
@@ -326,23 +352,18 @@ any entry. Any refusal therefore makes the probe incomplete, and every
 candidate in those classes is kept as `liveness_unknown`. Zombies and processes that exit during the scan hold
 nothing.
 
-Consequence: an unprivileged user cannot read root's processes on a normal
-Linux host. The probe is then never complete, so the timer reports what it
-would remove and removes nothing. Reclaiming space needs a liveness probe
-that can read every process. Such a probe is a new privileged design, and it
-needs operator or advisor approval before anyone builds it.
+The installed timer configures the read-only holder helper through
+`LU_TMP_SWEEP_HOLDER_PROBE`. A successful helper run augments the sweep's
+process view for `/tmp`, `/var/tmp` and `/dev/shm`. The output is a stream
+of NUL-terminated PID, kind and path records. The sweep validates the whole
+stream and uses the paths inside those areas. Newer helpers also emit valid
+paths elsewhere, including process roots and executables.
 
-No single read capability makes the probe complete (#9887, measured with
-transient units running as the agent user under `NoNewPrivileges=yes`).
-`/proc/<pid>/fd` is a mode-0500 directory owned by the target process, so
-listing it takes `CAP_DAC_READ_SEARCH`. Resolving `cwd`, the descriptor links
-and `maps` is a ptrace read-access check, so it takes `CAP_SYS_PTRACE`. With
-either capability alone the probe stays incomplete; it is complete only with
-both. `CAP_SYS_PTRACE` also permits attaching to and modifying other
-processes through ptrace, subject to namespace and Yama/LSM restrictions, so
-it is not a read-only privilege. Because the issue's stop rule allows one
-narrow read privilege at most, no system unit ships. The sweep keeps running
-as the user unit until the operator decides.
+An interactive dry run needs the same helper binding to reproduce the timer's
+coverage. Without it, `holder_probe.outcome` is `unset`. Check
+`process_probe_complete` and `holder_probe.reason` in the summary. A failed
+helper run, malformed records or a location outside the helper's coverage
+leaves the sweep dependent on the invoking user's process view.
 
 ### Task coverage
 

@@ -707,8 +707,8 @@ def _fake_holder_probe(tmp_path, monkeypatch, *, output=b"", status=0, sleep=0.0
 @pytest.mark.parametrize(
     "scenario,decision,probe",
     [
-        ("holders", "preserve", {"outcome": "complete", "reason": None, "records": 2}),
-        ("no_holders", "quarantined", {"outcome": "complete", "reason": None, "records": 0}),
+        ("holders", "preserve", {"outcome": "complete", "reason": None, "records": 18}),
+        ("no_holders", "quarantined", {"outcome": "complete", "reason": None, "records": 16}),
         ("exit_2", "preserve", {"outcome": "failed", "reason": "exit_status_2", "records": 0}),
         ("timeout", "preserve", {"outcome": "failed", "reason": "timeout", "records": 0}),
         ("malformed", "preserve", {"outcome": "failed", "reason": "malformed_output", "records": 0}),
@@ -722,9 +722,18 @@ def test_holder_probe_completes_liveness_only_on_a_clean_run(inventory, tmp_path
     # The host's own scan: some process could not be read.
     monkeypatch.setattr(sweep, "process_snapshot", lambda: ([], False))
     held = f"{path}/a\tb\nc".encode()  # a path splits on the first two tabs only
+    # The installed helper emits all five kinds, including paths outside the sweep areas.
+    host_records = (
+        b"1\troot\t/\0"
+        b"1\tcwd\t/opt/example/checkout\0"
+        b"1\texe\t/usr/bin/example\0"
+        b"1\tfd\t/opt/example/output\0"
+        + b"".join(f"1\tmap\t/usr/lib/libexample{i}.so\0".encode() for i in range(12))
+    )
     outputs = {
-        "holders": b"4242\tfd\t" + held + b"\0" + b"7\tcwd\t/tmp\0",
-        "malformed": b"4242\tfd\t" + held,  # no record terminator
+        "holders": b"4242\tfd\t" + held + b"\0" + b"7\tcwd\t/tmp\0" + host_records,
+        "no_holders": host_records,
+        "malformed": b"4242\tfd\t" + held + b"\0" + b"0\troot\t/\0",
     }
     if scenario != "unset":
         _fake_holder_probe(
@@ -756,7 +765,7 @@ def test_holder_probe_completes_liveness_only_on_a_clean_run(inventory, tmp_path
         b"9" * 5000 + b"\tfd\t/tmp/x\0",
         b"4242\tfd\ttmp/x\0",
         b"4242\tfd\t/tmp/../etc\0",
-        b"4242\tfd\t/home/x\0",
+        b"4242\tfd\t//tmp/x\0",
         b"4242\tfd\t/tmp/x\0\0",
     ],
 )
