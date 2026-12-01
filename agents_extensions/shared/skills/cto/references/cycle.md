@@ -26,7 +26,11 @@ never fine.
 1. **Inbox.** Drain the three driver recipients and, while no epics lane driver other than this
    CTO session holds the epics stream lease, `claude-epics` the same fenced way as `claude-cto`
    ([startup](startup.md#4-identity-and-inbox)) at cycle start, after workers settle and
-   before handoff. Those claims never return launcher supervisory requests (the authority
+   before handoff. Whenever the seat waits, keep an inbox wake armed as well as the
+   worker-settle wakes: a watcher on the `claude-cto` pending count
+   (`"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms deliveries pending --recipient claude-cto`)
+   that fires when the count rises above zero, so a worker's question never waits for a settle.
+   Those claims never return launcher supervisory requests (the authority
    filter in `lu_machinery/fleet_comms/authority.py:1603-1626` and `:2330-2332`); hand the
    `claude-epics` drain back once another epics lane driver holds the lease again. Claim and read each delivery, then dispatch if the delivery permits it, then apply and ack the outcome even if no work launches.
    `claude-cto` is the durable CTO
