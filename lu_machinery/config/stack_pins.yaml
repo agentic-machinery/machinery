@@ -69,7 +69,7 @@ pins:
       version_argv: ["grok", "--version"]
       channels:
         - name: legacy
-          version_pattern: 'grok ([0-9]+\.[0-9]+\.[0-9]+) \([0-9a-f]{7,40}\)(?: \[(?:stable|alpha)\])?'
+          version_pattern: 'grok (1\.[0-9]+\.[0-9]+) \([0-9a-f]{7,40}\)(?: \[(?:stable|alpha)\])?'
           latest:
             kind: npm
             package: "@xai-official/grok"

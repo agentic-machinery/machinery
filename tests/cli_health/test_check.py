@@ -315,13 +315,16 @@ def test_default_channels_tell_every_known_banner_apart() -> None:
     selected = {
         (cli, banner): [c.name for c in specs[cli].channels if re.fullmatch(c.version_pattern, banner)]
         for cli in ("cursor-agent", "grok")
-        for banner in (LEGACY_CURSOR, UNIFIED, LEGACY_GROK, "grok 1.0.97 (945b2101f8a1)")
+        for banner in (LEGACY_CURSOR, UNIFIED, LEGACY_GROK, "grok 1.0.97 (945b2101f8a1)",
+                       "grok 2.0.6 (945b2101f8a1) [stable]")
     }
     assert selected == {
         ("cursor-agent", LEGACY_CURSOR): ["legacy"], ("cursor-agent", UNIFIED): ["unified"],
         ("cursor-agent", LEGACY_GROK): [], ("cursor-agent", "grok 1.0.97 (945b2101f8a1)"): [],
         ("grok", LEGACY_CURSOR): [], ("grok", UNIFIED): ["unified"],
         ("grok", LEGACY_GROK): ["legacy"], ("grok", "grok 1.0.97 (945b2101f8a1)"): ["legacy"],
+        # A 2.x banner without the unified marker is no known build, never the legacy 1.x family (#1777 F6).
+        ("cursor-agent", "grok 2.0.6 (945b2101f8a1) [stable]"): [], ("grok", "grok 2.0.6 (945b2101f8a1) [stable]"): [],
     }
     assert {c.name: c.latest.target for c in specs["cursor-agent"].channels} == {
         "legacy": "https://cursor.com/install", "unified": "https://x.ai/cli/unified/latest"}

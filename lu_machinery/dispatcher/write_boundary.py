@@ -1560,7 +1560,7 @@ class _Boundary:
         if not command or not Path(command[0]).is_absolute():
             raise Refused("the provider executable is not an absolute path")
         if self.args.cursor_build is not None:
-            self._cursor_build(command[0])
+            command = [self._cursor_build(command[0]), *command[1:]]
         git_dir =Path(_git(self.worktree, "rev-parse", "--absolute-git-dir").strip()).resolve(strict=True)
         common = Path(_git(self.worktree, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
                       ).resolve(strict=True)
@@ -2137,13 +2137,17 @@ class _Boundary:
         self.receipt["sources_mcp"] = {"provider": "cursor", "config_sha256": hashlib.sha256(config).hexdigest()}
         return home / _CURSOR_MCP_HOME
 
-    def _cursor_build(self, executable: str) -> None:
-        """Identify the ``cursor-agent`` build this run starts, record it, and refuse one the run may not use.
+    def _cursor_build(self, executable: str) -> str:
+        """Identify the ``cursor-agent`` build this run starts, record it, refuse one the run may not use, and return
+        the executable to start.
 
         ``--cursor-build legacy`` (a run that can become a review of record) admits only the legacy build;
-        ``any`` admits each recognised build. An unknown or ambiguous build is refused either way.
+        ``any`` admits each recognised build. An unknown or ambiguous build is refused either way. A legacy build
+        starts from its identified entry point, never the alias, so a repointed alias cannot start another build;
+        the launcher's name and directory are the alias's. A unified build keeps the alias's name, which it may
+        read; it never reviews, and the exit check still binds it.
         """
-        from lu_machinery.dispatcher.providers.cursor import CliBuildError, admit_build, cli_build
+        from lu_machinery.dispatcher.providers.cursor import LEGACY, CliBuildError, admit_build, cli_build
 
         try:
             build = cli_build(executable, self.args.provider_env)
@@ -2151,6 +2155,7 @@ class _Boundary:
             admit_build(build, formal=self.args.cursor_build == "legacy")
         except CliBuildError as exc:
             raise Refused(str(exc)) from None
+        return build["entry_point"] if build["channel"] == LEGACY else executable
 
     def _cursor_build_stable(self, executable: str) -> None:
         """Whether the executable still resolves to the recorded entry point and bytes once the provider has exited.

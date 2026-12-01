@@ -63,24 +63,60 @@ def _version_banner(executable: str, env: Mapping[str, str]) -> str:
     return lines[0].strip()
 
 
-def entry_point_digest(executable: str) -> tuple[str, str]:
-    """The entry point ``executable`` resolves to and that regular file's SHA-256; any failure is a typed refusal."""
-    entry = os.path.realpath(executable)
-    fd = -1
+_MAX_BUILD_FILES = 20_000
+
+
+def _file_digest(path: str) -> str:
+    """One regular file's SHA-256, never following a link and never blocking on a FIFO or device."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
-        # Non-blocking, so a FIFO or device there cannot hang the open; only a regular file is read.
-        fd = os.open(entry, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise CliBuildError("cursor_cli_build_unknown", "the entry point is not a regular file")
+            raise CliBuildError("cursor_cli_build_unknown", "the build holds a file that is not a regular file")
         handle, fd = os.fdopen(fd, "rb"), -1  # the file object owns the descriptor from here
         with handle:
-            digest = hashlib.file_digest(handle, "sha256").hexdigest()
-    except OSError as exc:
-        raise CliBuildError("cursor_cli_build_unknown", f"the entry point is unreadable ({type(exc).__name__})") from None
+            return hashlib.file_digest(handle, "sha256").hexdigest()
     finally:
         if fd >= 0:
             os.close(fd)
-    return entry, digest
+
+
+def _tree_digest(root: Path) -> str:
+    """The SHA-256 of a whole build directory: each regular file's relative path and digest, in sorted order.
+
+    The legacy launcher is a shell script that runs the ``node`` and JavaScript beside it, so only the whole
+    ``versions/<version>`` directory names the build that runs. A link or special file in it is refused.
+    """
+    def refuse(exc: OSError) -> None:
+        raise exc
+
+    rows: list[str] = []
+    for directory, subdirectories, files in os.walk(root, onerror=refuse):
+        for name in subdirectories:
+            if os.path.islink(os.path.join(directory, name)):
+                raise CliBuildError("cursor_cli_build_unknown", "the build directory holds a link")
+        for name in files:
+            path = os.path.join(directory, name)
+            rows.append(f"{os.path.relpath(path, root)}\0{_file_digest(path)}")
+            if len(rows) > _MAX_BUILD_FILES:
+                raise CliBuildError("cursor_cli_build_unknown", "the build directory holds too many files")
+    return hashlib.sha256("\n".join(sorted(rows)).encode("utf-8", errors="surrogateescape")).hexdigest()
+
+
+def entry_point_digest(executable: str) -> tuple[str, str]:
+    """The entry point ``executable`` resolves to and the SHA-256 of the build it runs; any failure is a refusal.
+
+    A legacy entry point in its ``versions/<version>`` directory is that whole directory; any other is its own file.
+    """
+    entry = os.path.realpath(executable)
+    path = Path(entry)
+    try:
+        if path.name == CLI and path.parent.parent.name == "versions":
+            # The launcher file itself must be a regular file; the tree digest then covers it and its payload.
+            _file_digest(entry)
+            return entry, _tree_digest(path.parent)
+        return entry, _file_digest(entry)
+    except OSError as exc:
+        raise CliBuildError("cursor_cli_build_unknown", f"the entry point is unreadable ({type(exc).__name__})") from None
 
 
 def cli_build(executable: str, env: Mapping[str, str]) -> dict[str, str]:

@@ -869,8 +869,16 @@ def test_cursor_cli_build_tells_the_legacy_and_unified_builds_apart(tmp_path, ki
     build = cursor.cli_build(str(bin_dir / "cursor-agent"), env)
     assert (build["channel"], build["version"]) == expected
     assert build["entry_point"] == str(entry.resolve())
-    assert build["sha256"] == hashlib.sha256(entry.read_bytes()).hexdigest()
     assert build["banner"] == banner
+    if entry.parent.parent.name != "versions":
+        assert build["sha256"] == hashlib.sha256(entry.read_bytes()).hexdigest()
+        return
+    # A legacy launcher runs the node and JavaScript beside it: the build digest binds that payload too (#1777 F5).
+    (entry.parent / "index.js").write_text("payload\n")
+    assert cursor.cli_build(str(bin_dir / "cursor-agent"), env)["sha256"] != build["sha256"]
+    (entry.parent / "payload-link").symlink_to(entry.parent / "index.js")
+    with pytest.raises(cursor.CliBuildError, match="^cursor_cli_build_unknown: "):
+        cursor.cli_build(str(bin_dir / "cursor-agent"), env)
 
 
 def test_cursor_cli_build_refuses_a_version_command_that_fails(tmp_path):

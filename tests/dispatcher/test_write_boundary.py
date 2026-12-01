@@ -1359,8 +1359,12 @@ def test_the_boundary_starts_only_a_recognised_cursor_build_and_reviews_only_on_
     boundary = SimpleNamespace(args=SimpleNamespace(provider_env={"PATH": str(alias.parent)}, cursor_build=flag),
                                receipt={})
     if refusal is None:
-        write_boundary._Boundary._cursor_build(boundary, str(alias))
-        assert boundary.receipt["cli_build"]["entry_point"] == str((tmp_path / "install" / name).resolve())
+        started = write_boundary._Boundary._cursor_build(boundary, str(alias))
+        entry = str((tmp_path / "install" / name).resolve())
+        assert boundary.receipt["cli_build"]["entry_point"] == entry
+        # A legacy build starts from the entry point it was identified as, so a repointed alias cannot start
+        # another build after the check (#1777 F2); a unified build keeps the alias's name and never reviews.
+        assert started == (entry if banner.startswith("2026.") else str(alias))
         return
     with pytest.raises(write_boundary.Refused, match=f"^{refusal}: "):
         write_boundary._Boundary._cursor_build(boundary, str(alias))
