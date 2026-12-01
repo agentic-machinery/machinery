@@ -1705,6 +1705,9 @@ def checkpoint_legacy_store(held: HeldWriter) -> None:
     """
     if held.layout != "legacy_file" or held.generation is None:
         raise GenerationError("bootstrap_requires_legacy_file")
+    if held.generation.lstat().st_nlink != 1:
+        # Lifting or checkpointing would change every other name of the file, which may be a generation.
+        raise GenerationError("store_alias", "the pre-bootstrap file has other names")
     was_held = is_held(held.generation)
     if was_held:
         lift_database(held.generation)

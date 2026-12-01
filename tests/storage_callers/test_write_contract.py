@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import sqlite3
+import stat
 from pathlib import Path
 
 import pytest
@@ -280,7 +281,7 @@ def test_hard_link_alias_of_published_generation_is_never_a_writable_target(stor
     A hard link is another name of the generation, so a name check misses it.
     Every alias, of a selected or unselected generation in the primary store or
     in another store, must be refused by each write boundary before any
-    writable open or permission change: the storage lift/hold verbs, the guard,
+    writable open or permission change: the storage lift/hold/bootstrap verbs, the guard,
     ``store_writer`` and the typed write resolver in the order the dictionary
     ingest uses them, and the resolver of the other store id (vesum). Both
     stores keep their bytes, names, modes, selectors and receipts.
@@ -338,5 +339,13 @@ def test_hard_link_alias_of_published_generation_is_never_a_writable_target(stor
         assert as_vesum == t.StoreRefusal(
             "vesum", "store_alias" if ref.kind == "alias" else "target_is_active_store",
         )
+
+    # A store before its bootstrap whose regular sources.db is another name of a generation.
+    preboot = tmp_path / "preboot" / "data"
+    preboot.mkdir(parents=True)
+    (preboot / "sources.db").hardlink_to(foreign_selected)
+    assert cli.main(["bootstrap", "--store", str(preboot / "sources.db"), "--maintenance-window"]) == 3
+    assert "bootstrap refused: store_alias" in capsys.readouterr().err
+    assert stat.S_IMODE(foreign_selected.lstat().st_mode) == 0o444
 
     assert {data: _tree_state(data) for data in (primary, foreign)} == before
