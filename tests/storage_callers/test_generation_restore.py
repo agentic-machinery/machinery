@@ -576,22 +576,23 @@ def test_seal_refuses_writable_fd_held_by_other_process(publish_store):
         "import os, sys; fd = os.open(sys.argv[1], os.O_RDWR); "
         "print('ready', flush=True); sys.stdin.read(); os.close(fd)"
     )
-    with subprocess.Popen(
+    child = subprocess.Popen(
         [sys.executable, "-c", script, str(candidate)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-    ) as child:
+    )
+    try:
         assert child.stdout is not None
-        try:
-            assert select.select([child.stdout], [], [], 10)[0], "child did not open candidate"
-            assert child.stdout.readline() == b"ready\n"
-            with generations.writer_lock(selector) as held, pytest.raises(generations.GenerationError) as refusal:
-                generations.publish_generation(candidate, held)
-            assert refusal.value.reason == "stage_writable_handle_open"
-            assert selector.resolve() == previous
-            assert list(directory.glob("*.db")) == [previous]
-        finally:
-            child.communicate(timeout=10)
+        assert select.select([child.stdout], [], [], 10)[0], "child did not open candidate"
+        assert child.stdout.readline() == b"ready\n"
+        with generations.writer_lock(selector) as held, pytest.raises(generations.GenerationError) as refusal:
+            generations.publish_generation(candidate, held)
+        assert refusal.value.reason == "stage_writable_handle_open"
+        assert selector.resolve() == previous
+        assert list(directory.glob("*.db")) == [previous]
+    finally:
+        child.kill()
+        child.communicate(timeout=10)
 
 
 def test_seal_refuses_change_between_seal_and_lease(publish_store, monkeypatch):
