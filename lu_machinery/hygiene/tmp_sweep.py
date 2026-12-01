@@ -480,8 +480,13 @@ def _drop_stem(build: _TaskBuild, stem: str) -> None:
     build.failed.discard(stem)
 
 
-def _absorb_task_file(root: Path, name: str, build: _TaskBuild) -> None:
-    """Fold one directory entry into ``build``, matching a full scan of that file."""
+def _absorb_task_file(root: Path, name: str, build: _TaskBuild, *, listed: bool) -> None:
+    """Fold one directory entry into ``build``, matching a full scan of that file.
+
+    ``listed`` is True for a name a listing or the build itself supplied. A listed
+    name that is gone by the read is unknown, as in a full scan: only a watch event
+    on the watched directory proves that a record was removed.
+    """
     if not name.endswith(".json"):
         return
     stem = name.removesuffix(".json")
@@ -494,6 +499,10 @@ def _absorb_task_file(root: Path, name: str, build: _TaskBuild) -> None:
     try:
         path.lstat()
     except FileNotFoundError:
+        if not listed:
+            return
+        build.records[stem] = {"status": None, "finished_at": None, "record_sha256": None}
+        build.failed.add(stem)
         return
     except OSError:
         build.records[stem] = {"status": None, "finished_at": None, "record_sha256": None}
@@ -551,7 +560,7 @@ def _load_build(root: Path) -> _TaskBuild:
         build.complete_scan = False
         return build
     for name in names:
-        _absorb_task_file(root, name, build)
+        _absorb_task_file(root, name, build, listed=True)
     for stem, owner in list(build.receipt_owner.items()):
         record = build.records.get(task_record_path(root, owner).stem)
         if record is not None and record["status"] in REAPABLE_STATES:
@@ -570,7 +579,7 @@ def _replace_build(build: _TaskBuild, fresh: _TaskBuild) -> None:
 
 def _apply_names(root: Path, build: _TaskBuild, names: set[str]) -> None:
     for name in names:
-        _absorb_task_file(root, name, build)
+        _absorb_task_file(root, name, build, listed=False)
 
 
 def _catch_up(root: Path, build: _TaskBuild, watch: _StoreWatch) -> bool:
@@ -605,7 +614,7 @@ def _inventory_from_build(root: Path, build: _TaskBuild) -> TaskInventory:
             continue
         found = build.receipt_refs.get(stem)
         if found is None:
-            _absorb_task_file(root, f"{stem}.json", build)
+            _absorb_task_file(root, f"{stem}.json", build, listed=True)
             found = build.receipt_refs.get(stem, set())
         for value in found:
             references.update(_reference_forms(value, forms))
@@ -674,26 +683,28 @@ def load_tasks(root: Path) -> TaskInventory:
     except OSError:
         watch = None
     build = _load_build(root)
-    if watch is not None:
-        try:
-            caught = _catch_up(root, build, watch)
-        except OSError:
-            caught = False
-        if caught and build.complete_scan:
-            inventory = _inventory_from_build(root, build)
-            try:
-                watched = _directory_identity(root) == watch.identity
-            except OSError:
-                watched = False
-            if watched:
-                _remember_tasks(key, _TaskCache(root, build, inventory, watch))
-            else:
-                watch.close()
-            _release_heap()
-            return inventory
+    if watch is None:
+        _release_heap()
+        return _inventory_from_build(root, build)
+    try:
+        caught = _catch_up(root, build, watch)
+    except OSError:
+        caught = False
+    inventory = _inventory_from_build(root, build)
+    # Checked after every read. A root that no longer names the watched directory
+    # was read through two directories, so neither the reads nor the watch vouch for it.
+    try:
+        watched = _directory_identity(root) == watch.identity
+    except OSError:
+        watched = False
+    if not watched:
+        inventory = TaskInventory({}, frozenset(), False)
+    if watched and caught and build.complete_scan:
+        _remember_tasks(key, _TaskCache(root, build, inventory, watch))
+    else:
         watch.close()
     _release_heap()
-    return _inventory_from_build(root, build)
+    return inventory
 
 
 def task_referenced(path: Path, references: frozenset[Path]) -> bool:

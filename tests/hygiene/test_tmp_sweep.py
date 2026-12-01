@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -554,6 +556,48 @@ def test_task_loader_rereads_a_root_that_names_another_directory(tmp_path):
     assert inventory.complete is True and set(inventory.records) == {"second-1"}
     assert Path("/tmp/second-held") in inventory.references
     assert Path("/tmp/first-held") not in inventory.references
+
+
+@pytest.mark.parametrize("watch", [True, False])
+@pytest.mark.parametrize("move", ["retarget", "unlink"])
+def test_task_loader_fails_closed_when_the_root_moves_mid_scan(tmp_path, monkeypatch, move, watch):
+    """Defect class: a cold task load read through two directories reported as complete."""
+    old, new = tmp_path / "old", tmp_path / "new"
+    for store, name in ((old, "old-1"), (new, "new-1")):
+        store.mkdir()
+        record = {"task_id": name, "status": "running", "cwd": f"/tmp/{name}-held"}
+        (store / f"{name}.json").write_text(json.dumps(record))
+    root = tmp_path / "tasks"
+    root.symlink_to(old)
+    if not watch:
+
+        def no_watch(_root):
+            raise OSError(errno.EMFILE, "no inotify instance")
+
+        monkeypatch.setattr(sweep, "_StoreWatch", no_watch)
+    real_scandir = os.scandir
+
+    @contextlib.contextmanager
+    def list_then_move(path):
+        with real_scandir(path) as entries:
+            listed = list(entries)
+        if Path(path) == root and root.resolve() == old.resolve():
+            # Neither change raises an event on the listed directory.
+            if move == "retarget":
+                (tmp_path / "tasks.next").symlink_to(new)
+                os.rename(tmp_path / "tasks.next", root)
+            else:
+                root.unlink()
+        yield iter(listed)
+
+    monkeypatch.setattr(sweep.os, "scandir", list_then_move)
+    assert sweep.load_tasks(root).complete is False
+    monkeypatch.setattr(sweep.os, "scandir", real_scandir)
+    again = sweep.load_tasks(root)
+    if move == "retarget":
+        assert again.complete is True and set(again.records) == {"new-1"}
+    else:
+        assert again.complete is False
 
 
 def test_process_snapshot_cwd_fd_zombie_and_unknown(tmp_path):
