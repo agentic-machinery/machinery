@@ -5,8 +5,8 @@ covered by an HTTP route contract. Each must answer within the bounded API
 budget (default ``DEFAULT_API_BUDGET_S``) with no 5xx and valid OpenAPI shape;
 passing routes at or above ``DEFAULT_SLOW_THRESHOLD_S`` are reported as latency
 data in ``slow`` rather than failing the gate. ``sources`` checks the Sources
-server the host unit actually runs (loopback ``/health``, then one
-``verify_word``). ``host`` requires every unit named by ``Requires=`` in the
+server over loopback (``/health`` and one ``verify_word``) and verifies the
+active store selection. ``host`` requires every unit named by ``Requires=`` in the
 packaged ``lu_machinery/packaging/systemd/learn-ukrainian-loopback.target``
 to report ``active``.
 
@@ -35,6 +35,7 @@ from urllib.parse import urlsplit
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.storage import generations
 
 _MACHINERY = Path(os.path.abspath(__file__)).parents[1].name
 AREAS = ("api", "sources", "host")
@@ -50,8 +51,7 @@ DEFAULT_BUDGET_S = 1.0
 DEFAULT_API_BUDGET_S = 10.0
 DEFAULT_SLOW_THRESHOLD_S = 1.0
 # A cold verify_word on the live server takes several seconds. DEFAULT_BUDGET_S
-# is for Sources /health, DEFAULT_API_BUDGET_S is for Monitor GETs, and the
-# tool call has its own ceiling.
+# is for Sources /health and store selection. The tool call has its own ceiling.
 TOOL_TIMEOUT_S = 20.0
 JSON_LIMIT = 2_000_000
 TOOL_LIMIT = 65_536
@@ -413,10 +413,23 @@ def _verify_word_ok(payload: bytes) -> bool:
     return isinstance(text, str) and "matches in VESUM" in text
 
 
+def _check_sources_selection(budget: float) -> dict[str, Any]:
+    started = time.monotonic()
+    detail = ""
+    try:
+        generations.verify_selection()
+    except generations.GenerationError as exc:
+        detail = exc.reason
+    elapsed = time.monotonic() - started
+    if not detail and elapsed >= budget:
+        detail = f"slower than {budget:g}s"
+    return _check("store_selection", ok=not detail, status=None, elapsed=elapsed, detail=detail)
+
+
 def run_sources(
     base_url: str, word: str, *, budget: float = DEFAULT_BUDGET_S
 ) -> dict[str, Any]:
-    """Probe the running Sources server. A new stdio process would hide a down unit."""
+    """Probe the running Sources server and verify its store selection."""
     budget = _validate_budget(budget)
     health_url = base_url.rstrip("/") + "/health"
     status, payload, elapsed, detail = _exchange(
@@ -429,7 +442,10 @@ def run_sources(
     ok, detail = _judge(status, elapsed, detail, budget=budget)
     if ok and not _health_ok(status, payload):
         ok, detail = False, "health not ok"
-    checks = [_check("/health", ok=ok, status=status, elapsed=elapsed, detail=detail)]
+    checks = [
+        _check("/health", ok=ok, status=status, elapsed=elapsed, detail=detail),
+        _check_sources_selection(budget),
+    ]
     if status is None:
         checks.append(
             _check(
@@ -683,7 +699,8 @@ def _parser() -> argparse.ArgumentParser:
             "  Page and route contracts: lu_machinery/api/route_contracts.py "
             "(all_page_contracts, all_route_contracts).\n"
             "  Pinned units: Requires= in lu_machinery/packaging/systemd/learn-ukrainian-loopback.target.\n"
-            "  Sources: the learn-ukrainian-sources unit's loopback /health and /mcp verify_word."
+            "  Sources: loopback /health, /mcp verify_word, and read-only store selection.\n"
+            "  LU_SOURCES_DB selects an explicit path. LU_PRODUCT_ROOT binds the default product checkout."
         ),
     )
 
@@ -718,8 +735,8 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=None,
         help=(
-            "Seconds each API GET and the Sources /health check must finish within "
-            f"(defaults: {DEFAULT_API_BUDGET_S:g}s for api, {DEFAULT_BUDGET_S:g}s for sources /health; "
+            "Seconds each API GET, Sources /health, and store selection check must finish within "
+            f"(defaults: {DEFAULT_API_BUDGET_S:g}s for api, {DEFAULT_BUDGET_S:g}s for sources; "
             f"passing api routes at or above {DEFAULT_SLOW_THRESHOLD_S:g}s are reported in slow). "
             f"The verify_word call allows {TOOL_TIMEOUT_S:g}s."
         ),

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import sqlite3
 import subprocess
 import threading
 import zipfile
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -13,6 +17,7 @@ import pytest
 
 from lu_machinery.api.route_contracts import RouteContract
 from lu_machinery.ops import verify_run
+from lu_machinery.storage import topology
 from tests.helpers.wheel import install_release, release_wheel
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -234,6 +239,122 @@ def test_a_5xx_route_fails_and_a_fast_200_does_not(monkeypatch, tmp_path) -> Non
     assert checks["/broken"]["ok"] is False
     assert checks["/broken"]["status"] == 500
     assert checks["/ok"]["ok"] is True
+
+
+@pytest.mark.parametrize(
+    ("state", "reason"),
+    [
+        ("valid", ""),
+        ("missing", "selector_missing"),
+        ("regular_file", "regular_file"),
+        ("directory", "selector_not_file_or_link"),
+        ("foreign", "selector_target_outside_generations"),
+        ("linked_generation_directory", "generations_dir_not_real_directory"),
+        ("dangling", "selected_generation_missing"),
+        ("linked_generation", "selected_generation_not_regular_file"),
+        ("writable", "current_generation_writable"),
+        ("legacy_wal", "selected_generation_legacy_wal"),
+        ("invalid_header", "candidate_not_sqlite"),
+        ("sidecar", "selected_sidecars_present"),
+        ("sidecar_directory", "selected_sidecar_not_regular_file"),
+        ("missing_receipt", "selected_receipt_mismatch"),
+        ("wrong_receipt_size", "selected_receipt_mismatch"),
+        ("unreadable", "selection_unknown"),
+    ],
+)
+def test_sources_smoke_passes_only_with_a_valid_selection(
+    state, reason, monkeypatch, tmp_path, capsys, request
+) -> None:
+    """Defect class: smoke passes while the Sources selection is broken."""
+    primary = tmp_path / "product"
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    (worktree / ".git").write_text(f"gitdir: {primary / '.git/worktrees/probe'}\n")
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(worktree))
+    monkeypatch.delenv("LU_SOURCES_DB", raising=False)
+    topology.live_store_path.cache_clear()
+    request.addfinalizer(topology.live_store_path.cache_clear)
+
+    data = primary / "data"
+    directory = data / "sources-generations"
+    directory.mkdir(parents=True)
+    candidate = tmp_path / "candidate.db"
+    with closing(sqlite3.connect(candidate)) as conn:
+        mode = "wal" if state == "legacy_wal" else "delete"
+        assert conn.execute(f"PRAGMA journal_mode={mode}").fetchone() == (mode,)
+        conn.execute("CREATE TABLE sample (value TEXT)")
+    if state == "invalid_header":
+        candidate.write_bytes(b"not sqlite")
+    digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+    name = f"sources.20261201T000000Z-{digest[:12]}.db"
+    generation = directory / name
+    selector = data / "sources.db"
+    if state == "linked_generation_directory":
+        directory.rmdir()
+        directory.symlink_to(tmp_path, target_is_directory=True)
+    if state == "regular_file":
+        candidate.rename(selector)
+    elif state == "directory":
+        selector.mkdir()
+    elif state == "foreign":
+        selector.symlink_to(candidate)
+    elif state != "missing":
+        selector.symlink_to(f"sources-generations/{name}")
+
+    if state == "linked_generation":
+        generation.symlink_to(candidate)
+    elif state not in {"missing", "regular_file", "directory", "foreign", "linked_generation_directory", "dangling"}:
+        candidate.rename(generation)
+        size = generation.stat().st_size
+        generation.chmod(0o644 if state == "writable" else 0o444)
+        if state != "missing_receipt":
+            generation.with_name(f"{name}.receipt.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "sources-generation.receipt.v1",
+                        "generation": name,
+                        "sha256": digest,
+                        "size_bytes": size + (state == "wrong_receipt_size"),
+                        "state": "published",
+                    }
+                )
+            )
+        if state in {"sidecar", "sidecar_directory"}:
+            sidecar = generation.with_name(f"{name}-journal")
+            if state == "sidecar_directory":
+                sidecar.mkdir(mode=0o555)
+            else:
+                sidecar.touch(mode=0o444)
+    if state == "unreadable":
+        open_file = os.open
+
+        def refuse_generation_open(path, *args, **kwargs):
+            if path == generation:
+                raise PermissionError("test generation is unreadable")
+            return open_file(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", refuse_generation_open)
+
+    def healthy_exchange(url, **_kwargs):
+        body = (
+            b'{"status": "ok"}'
+            if url.endswith("/health")
+            else b'{"result":{"content":[{"text":"matches in VESUM"}]}}'
+        )
+        return 200, body, 0.01, ""
+
+    monkeypatch.setattr(verify_run, "_exchange", healthy_exchange)
+    code = verify_run.main(["--area", "sources"])
+    receipt = json.loads(capsys.readouterr().out)
+    area = receipt["areas"][0]
+    checks = {item["target"]: item for item in area["checks"]}
+    assert checks["/health"]["ok"] is True
+    assert checks["verify_word"]["ok"] is True
+    assert code == (1 if reason else 0)
+    assert receipt["ok"] is (not reason)
+    assert area["failed"] == (["store_selection"] if reason else [])
+    assert checks["store_selection"]["detail"] == reason
+    assert checks["store_selection"]["elapsed_s"] < area["budget_s"]
 
 
 def test_installed_wheel_ships_loopback_target_inside_the_package(tmp_path: Path) -> None:
