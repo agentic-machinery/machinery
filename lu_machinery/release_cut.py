@@ -51,6 +51,7 @@ from lu_machinery.common.repo_root import (
     MACHINERY_ENV_VARS,
     PRIMARY_ROOT_ENV,
     PRODUCT_ROOT_ENV,
+    product_tree_path,
 )
 
 # The post-release PR's title. A range holding only these PRs is unchanged.
@@ -1668,7 +1669,7 @@ class Cut:
         Tests reached only through a conftest or a second import edge are left to the adopt PR's product CI.
         A failing or erroring node stops the cut with its node id.
         """
-        from lu_machinery.ci import components, pr_affected_tests
+        from lu_machinery.ci import components, pr_affected_tests, split_tests
         from lu_machinery.ci.junit_results import SUMMARY_ROW_CAP, parse_junit
 
         self.step = "product tests the release changes"
@@ -1692,6 +1693,19 @@ class Cut:
                  f"({len(readers - set(direct))}) {len(targets)} changed wheel file(s) since v{self.baseline}")
         if not selected:
             return f"no product test imports or reads the {len(targets)} changed wheel file(s)"
+        history_list = product_tree_path(*split_tests.DEFAULT_HISTORY.parts, root=product).resolve()
+        if not history_list.is_relative_to(product.resolve()):
+            raise CutError("product CI history list must stay within the product checkout")
+        try:
+            history_tests = split_tests.read_list(history_list)
+        except FileNotFoundError:
+            # A product without a history manifest declares no history-dependent tests.
+            history_tests = []
+        if not set(selected).isdisjoint(history_tests):
+            self.say("selected product tests need Git history; unshallowing the product checkout")
+            # Fetch main's history without moving the checkout or its origin/main snapshot.
+            self.git(product, "fetch", "--quiet", "--unshallow", "--no-tags", "--refmap=", "--",
+                     "origin", "refs/heads/main", timeout=900)
         python = self._consumer_interpreter(python, product, overlay=product / ".venv")
         junit = self.work / "product-affected.xml"
         marker = f"({pr_affected_tests.ADMISSION_MARKER}) and not repo_wide"
