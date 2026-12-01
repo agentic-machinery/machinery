@@ -694,6 +694,7 @@ def _ensure_restore_receipt(
     previous: Path | None,
     stamp: datetime,
     expected_sha256: str | None,
+    live: bool,
 ) -> None:
     """Keep a verified published receipt byte-identical; re-attest only when expected_sha256 matches."""
     malformed = False
@@ -773,6 +774,8 @@ def _ensure_restore_receipt(
     # Absent receipt (for example a fresh restic scratch restore).
     if expected_sha256 is not None and expected_sha256 != digest:
         raise GenerationError("restore_expected_digest_mismatch")
+    if live and not generation.name.endswith(f"-{digest[:12]}.db"):
+        raise GenerationError("restore_generation_name_hash_mismatch")
     prev_name = None if previous is None or previous == generation else previous.name
     _write_receipt(
         generation,
@@ -890,7 +893,8 @@ def publish_generation(
     an existing generation file, restored under its own name after verifying its
     SQLite read state and receipt (preserving a verified ``published`` receipt
     byte-identical, and re-attesting a mismatch only when ``expect_sha256``
-    matches the held file's digest).
+    matches the held file's digest). A live restore without a receipt verifies
+    the digest prefix in the generation name before creating the receipt.
 
     Order: refuse on a changed or writable current generation and on low disk;
     hold read-only before hashing; fsync the generation and its directory; write
@@ -953,6 +957,7 @@ def publish_generation(
             previous=previous,
             stamp=stamp,
             expected_sha256=expected_sha256,
+            live=live,
         )
         _switch_selector(selector, generation.name)
     else:
