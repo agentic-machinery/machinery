@@ -1158,6 +1158,7 @@ function formatPace(pace, responseStale = false) {
   if (pace.pace_reason === "weekly_used_up") {
     return {text: "weekly used up", tone: "warn"};
   }
+  if (pace.pace_reason === "session_used_up") return {text: "5-hour window used up", tone: "warn"};
   if (pace.pace_reason === "lasts_to_reset") return {text: "lasts to reset", tone: "good"};
   if (pace.pace_reason === "on_pace") return {text: "on pace", tone: "good"};
   return {text: "—", tone: ""};

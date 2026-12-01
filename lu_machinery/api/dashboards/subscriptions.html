@@ -199,10 +199,80 @@ function cursorUsage(budget) {
   return table(["Cursor window", "Remaining"], rows, true);
 }
 
+// Routing's pool view (routing-budget ``pools``): one row per pool the catalog routes to,
+// AGY's Claude/GPT quota as its own pool, with the same verdict the alerts read.
+const POOL_LABELS = {"claude:a": "Claude a", "claude:b": "Claude b", "codex:a": "Codex a", "codex:b": "Codex b",
+  "agy:gemini": "AGY Gemini", "agy:claude_gpt": "AGY Claude/GPT", grok: "Grok+Cursor"};
+const POOL_VERDICTS = {
+  weekly_used_up: "EXHAUSTED · weekly window used up",
+  session_used_up: "EXHAUSTED · 5-hour window used up",
+  ran_out_before_reset: "EXHAUSTED · ran out before reset",
+  runs_out_before_reset: "runs out before reset",
+  lasts_to_reset: "lasts to reset",
+  on_pace: "on pace",
+  too_early_in_window: "too early in the window for a pace",
+};
+
+function poolVerdictCell(pool) {
+  const reason = POOL_VERDICTS[pool.pace_reason] || String(pool.pace_reason || "no reason given").replaceAll("_", " ");
+  if (pool.status === "near_cap") return text(reason, "bad");
+  if (pool.status === "hot") {
+    const when = pool.runs_out_at ? ` ${utc(pool.runs_out_at)} (${relative(pool.runs_out_at)})` : "";
+    return text(`${reason}${when}`, "warn");
+  }
+  if (pool.status === "cool") return text(reason, "ok");
+  return text(`unknown · ${reason}`, "muted");
+}
+
+function poolPaceCell(pool) {
+  if (!validPct(pool.used_pct)) return text("unknown", "muted");
+  if (!validPct(pool.target_used_pct)) return text(`${pct(pool.used_pct)} used · target unknown`, "muted");
+  return text(`${pct(pool.used_pct)} used · target ${pct(pool.target_used_pct)}`,
+    pool.used_pct > pool.target_used_pct ? "warn" : "");
+}
+
+function poolResetCell(pool) {
+  if (!reportedReset(pool.resets_at)) return text("reset not reported", "muted");
+  const which = pool.pace_reason === "session_used_up" ? "5-hour " : "";
+  return text(`${which}${utc(pool.resets_at)} (${relative(pool.resets_at)})`);
+}
+
+function poolSessionCell(session) {
+  if (!validPct(session?.used_pct)) return text("not reported", "muted");
+  const reset = reportedReset(session.resets_at) ? ` · resets ${relative(session.resets_at)}` : "";
+  return text(`${pct(session.used_pct)} used${reset}`, session.used_pct >= 99 ? "bad" : "");
+}
+
+const POOL_HEADERS = ["Pool", "Verdict", "Weekly: actual vs target", "Back at", "5-hour", "In flight"];
+
+function burnPlan(budget) {
+  const pools = budget?.pools;
+  if (!pools || typeof pools !== "object") return unknown("pool view: the routing budget did not answer");
+  // A stale reading or a stale routing snapshot hides its figures, as the account table below does.
+  const snapshotStale = budget.diagnostics?.stale === true;
+  const hidden = text("hidden (stale reading)", "muted");
+  const rows = Object.entries(POOL_LABELS).map(([id, label]) => {
+    const pool = pools[id] || {status: "unknown", pace_reason: "no_account_row"};
+    const flight = snapshotStale ? hidden
+      : text(typeof pool.in_flight === "number" ? String(pool.in_flight) : "unknown", typeof pool.in_flight === "number" ? "" : "muted");
+    if (snapshotStale || pool.stale === true) {
+      return [text(label), text("stale reading · verdict withheld", "warn"), hidden, hidden, hidden, flight];
+    }
+    return [text(label), poolVerdictCell(pool), poolPaceCell(pool), poolResetCell(pool), poolSessionCell(pool.session), flight];
+  });
+  const unattributed = budget.unattributed_in_flight;
+  const note = !snapshotStale && typeof unattributed === "number" && unattributed > 0
+    ? `<p class="muted">${unattributed} running task(s) recorded no subscription account and are not counted on any pool.</p>` : "";
+  return "<h3>Burn plan: each pool's verdict, actual use against target pace, and when it is back</h3>"
+    + table(POOL_HEADERS, rows, true) + note
+    + '<p class="muted">Target is the share of the weekly window an even burn would have used by now. '
+    + "In flight counts running tasks on that account; AGY tasks count on Claude/GPT for claude- and gpt- models.</p>";
+}
+
 function renderUsage(subs, budget, logins) {
   const api = budget ? table(["API account", "Balance / spend", "Reading", ""], apiRows(budget), true)
     : unknown("API account balances: the routing budget did not answer");
-  if (!subs) return unknown("subscription account snapshot unavailable") + cursorUsage(budget) + api;
+  if (!subs) return burnPlan(budget) + unknown("subscription account snapshot unavailable") + cursorUsage(budget) + api;
   const {groups, hidden} = subscriptionRows(subs, logins);
   const facts = subs.sources?.plan_facts;
   const notes = [];
@@ -223,7 +293,7 @@ function renderUsage(subs, budget, logins) {
     : '<p class="muted">None.</p>';
   const models = subs.catalog_models;
   const catalog = Array.isArray(models) ? escapeHtml(models.join(", ") || "No current models.") : "Catalog unavailable.";
-  return subsTable + cursorUsage(budget) + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("") + api
+  return burnPlan(budget) + subsTable + cursorUsage(budget) + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("") + api
     + `<p class="muted"><strong>Current catalog models.</strong> ${catalog}</p>`;
 }
 
