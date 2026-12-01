@@ -1,17 +1,15 @@
-"""The findings database migration (versions 2 to 5, via 3 and 4) and the typed review parameters (#8430 R3-A)."""
+"""The findings database migrations and the typed review parameters (#8430 R3-A)."""
 
 from __future__ import annotations
 
 import hashlib
 import sqlite3
 from pathlib import Path
+
 import pytest
 import yaml
+
 from lu_machinery.review import findings_db as db
-
-
-
-
 
 OLD_TABLES = ("attempts", "findings", "budgets", "settle_items", "agreement")
 NEW_TABLES = ("seed_results", "clean_results", "seed_identities")
@@ -108,15 +106,17 @@ def versions(path: Path) -> list[int]:
         conn.close()
 
 
-def test_the_schema_version_is_five_and_a_fresh_database_has_every_table(tmp_path: Path) -> None:
-    assert db.SCHEMA_VERSION == 5
+def test_the_schema_version_is_six_and_a_fresh_database_has_every_table(tmp_path: Path) -> None:
+    assert db.SCHEMA_VERSION == 6
     conn = db.connect(tmp_path / "fresh.sqlite")
     conn.close()
-    assert {*OLD_TABLES, *NEW_TABLES, "budget_decisions", "schema_version"} <= table_names(tmp_path / "fresh.sqlite")
-    assert versions(tmp_path / "fresh.sqlite") == [5]
+    assert {*OLD_TABLES, *NEW_TABLES, "budget_decisions", "review_failure_grants", "schema_version"} <= table_names(
+        tmp_path / "fresh.sqlite"
+    )
+    assert versions(tmp_path / "fresh.sqlite") == [6]
 
 
-def test_a_populated_version_two_database_upgrades_to_five_and_keeps_every_row(tmp_path: Path) -> None:
+def test_a_populated_version_two_database_upgrades_to_six_and_keeps_every_row(tmp_path: Path) -> None:
     path = tmp_path / "a1.sqlite"
     make_v2(path)
     before = dump(path)
@@ -127,7 +127,7 @@ def test_a_populated_version_two_database_upgrades_to_five_and_keeps_every_row(t
     conn = db.connect(path)
     conn.close()
 
-    assert versions(path) == [5]
+    assert versions(path) == [6]
     assert set(NEW_TABLES) <= table_names(path)
     assert "budget_decisions" in table_names(path)
     assert dump(path) == before, "every existing row is byte-for-byte what it was"
@@ -175,7 +175,7 @@ def test_opening_an_upgraded_database_again_changes_nothing(tmp_path: Path) -> N
     db.connect(path).close()
     first = dump(path, (*OLD_TABLES, *NEW_TABLES, "budget_decisions"))
     db.connect(path).close()
-    assert dump(path, (*OLD_TABLES, *NEW_TABLES, "budget_decisions")) == first and versions(path) == [5]
+    assert dump(path, (*OLD_TABLES, *NEW_TABLES, "budget_decisions")) == first and versions(path) == [6]
 
 
 def test_a_failing_migration_leaves_the_version_two_database_as_it_was(
@@ -192,7 +192,7 @@ def test_a_failing_migration_leaves_the_version_two_database_as_it_was(
     assert dump(path) == before
 
 
-@pytest.mark.parametrize("version", [0, 1, 6, 99])
+@pytest.mark.parametrize("version", [0, 1, 7, 99])
 def test_a_database_of_an_unknown_version_is_still_refused_and_left_untouched(tmp_path: Path, version: int) -> None:
     path = tmp_path / "a1.sqlite"
     make_v2(path)
