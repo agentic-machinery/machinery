@@ -162,6 +162,8 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
    Send follow-ups to the CTO through Fleet Comms
    (`"$PY" -I -m lu_machinery.fleet_comms channel publish … --recipient claude-cto`; the CTO's one durable recipient, never a `claude-cto-<id>` name).
 8. **Drain the inbox, then land** at the approved head, once step 7 holds for the kind you read.
+   Before you land, tick each acceptance-criterion box on the card your PR body closes, with
+   its evidence, because the merge closes the card (`publish issue-edit --body-file`).
 
    - Merge queue: the merge-queue keeper may already have queued the PR, so check
      `data.repository.pullRequest.isInMergeQueue` (and `mergeQueueEntry`) from step 7's
