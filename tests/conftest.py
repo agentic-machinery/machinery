@@ -73,6 +73,7 @@ _strip_credential_shaped_env()
 
 import ast
 import contextlib
+import faulthandler
 import functools
 import importlib.machinery
 import ipaddress
@@ -80,6 +81,7 @@ import itertools
 import json
 import linecache
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -3055,7 +3057,176 @@ def pytest_configure_node(node: Any) -> None:
     node.workerinput[_XDIST_REDACTION_SECRETS_KEY] = dict(_IMPORT_STRIPPED_SECRETS)
 
 
+@pytest.hookimpl(tryfirst=True, optionalhook=True)
+def pytest_timeout_set_timer(item: pytest.Item, settings: Any) -> bool | None:
+    """Report a thread-method timeout in an xdist worker where the run's log shows it (#1841).
+
+    pytest-timeout's thread method writes its report to the terminal writer and
+    then calls ``os._exit``. In an xdist worker that writer is the worker's
+    stdout, which execnet points at ``/dev/null``, so the controller only sees
+    the worker die ("node down: Not properly terminated") and never learns the
+    test timed out or where it was stuck. This timer reports the node id and
+    every thread's stack on the worker's stderr, which reaches the controller's
+    log, then ends the worker as pytest-timeout does. Only frames are written,
+    never captured output, so nothing bypasses the report redaction above.
+    pytest-timeout's own cancel hook calls ``item.cancel_timeout``.
+    """
+    if settings.method != "thread" or not hasattr(item.config, "workerinput"):
+        return None
+    timer = threading.Timer(settings.timeout, _report_worker_timeout, (item, settings.timeout))
+    timer.name = f"worker timeout {item.nodeid}"
+
+    def cancel() -> None:
+        timer.cancel()
+        timer.join()
+
+    item.cancel_timeout = cancel  # type: ignore[attr-defined]
+    timer.start()
+    return True
+
+
+def _report_worker_timeout(item: pytest.Item, timeout: float) -> None:
+    try:
+        capture = item.config.pluginmanager.getplugin("capturemanager")
+        if capture is not None:
+            capture.suspend_global_capture(item)  # gives the worker back its own stderr
+        worker = item.config.workerinput["workerid"]  # type: ignore[attr-defined]
+        sys.stderr.write(f"\n+++ Timeout: {item.nodeid} ran over {timeout:g}s in xdist worker {worker} +++\n")
+        sys.stderr.flush()
+        faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+        sys.stderr.flush()
+    finally:
+        os._exit(1)
+
+
+def _kernel_oom_kills() -> int | None:
+    """The host's kernel OOM-kill count (``oom_kill`` in ``/proc/vmstat``); None where it cannot be read."""
+    try:
+        for line in Path("/proc/vmstat").read_text(encoding="ascii").splitlines():
+            name, _, value = line.partition(" ")
+            if name == "oom_kill":
+                return int(value)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+_KERNEL_OOM_KILLS_AT_IMPORT = _kernel_oom_kills()
+_HOST_MEMORY_WATCH_STARTED = False
+
+
+def _meminfo_mib() -> dict[str, int]:
+    """MemAvailable, SwapTotal and SwapFree from ``/proc/meminfo`` in MiB; whatever cannot be read is absent."""
+    fields: dict[str, int] = {}
+    with contextlib.suppress(OSError, ValueError):
+        for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
+            name, _, rest = line.partition(":")
+            if name in {"MemAvailable", "SwapTotal", "SwapFree"}:
+                fields[name] = int(rest.split()[0]) >> 10
+    return fields
+
+
+def _host_memory_reading() -> str:
+    """MemAvailable, swap in use and memory pressure, as one log line; "unreadable" for each part that is not."""
+    fields = _meminfo_mib()
+    available = f"{fields['MemAvailable']} MiB" if "MemAvailable" in fields else "unreadable"
+    swap = f"{fields['SwapTotal'] - fields['SwapFree']} MiB" if {"SwapTotal", "SwapFree"} <= fields.keys() else "unreadable"
+    try:
+        pressure = "; ".join(Path("/proc/pressure/memory").read_text(encoding="ascii").split("\n")).strip("; ")
+    except OSError:
+        pressure = "unreadable"
+    return f"MemAvailable {available}, swap used {swap}, memory pressure {pressure}"
+
+
+class _HostMemoryWatch:
+    """The session's lowest MemAvailable and its kernel OOM kills, as one summary line (#1841).
+
+    Registered in the controller only. A crash that follows memory exhaustion
+    leaves no other trace in a hosted runner's job log.
+    """
+
+    INTERVAL_S = 5.0
+
+    def __init__(self) -> None:
+        self.lowest: int | None = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._sample, name="host memory watch", daemon=True)
+
+    def _sample(self) -> None:
+        while True:
+            available = _meminfo_mib().get("MemAvailable")
+            if available is not None and (self.lowest is None or available < self.lowest):
+                self.lowest = available
+            if self._stop.wait(self.INTERVAL_S):
+                return
+
+    def pytest_sessionstart(self, session: pytest.Session) -> None:
+        self._thread.start()
+
+    def pytest_terminal_summary(self, terminalreporter: pytest.TerminalReporter) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join()
+        kills = _kernel_oom_kills()
+        delta = "unreadable" if kills is None or _KERNEL_OOM_KILLS_AT_IMPORT is None else kills - _KERNEL_OOM_KILLS_AT_IMPORT
+        lowest = "unreadable" if self.lowest is None else f"{self.lowest} MiB"
+        terminalreporter.write_line(
+            f"host memory: lowest MemAvailable {lowest} (sampled every {self.INTERVAL_S:g} s); "
+            f"kernel OOM kills during the session: {delta}"
+        )
+
+
+def _signal_name(number: int) -> str:
+    """``SIGKILL`` for 9; the bare number for a signal the enum does not name, such as a real-time one."""
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return str(number)
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node: Any, error: object) -> None:
+    """Say how a crashed xdist worker ended, which xdist reports only as "Not properly terminated" (#1841).
+
+    A signal (SIGKILL from the kernel OOM killer or another process) and an
+    exit status (1 from a reported timeout) need different fixes. The kernel
+    OOM-kill count since this controller started, and the host's memory reading
+    at that moment, tell an out-of-memory kill from the rest.
+    """
+    if not error:
+        return
+    popen = getattr(getattr(getattr(node, "gateway", None), "_io", None), "popen", None)
+    if popen is None:
+        status = "unknown"
+    else:
+        try:
+            code = popen.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            status = "still running after 5 s"
+        else:
+            status = f"signal {_signal_name(-code)}" if code < 0 else f"exit status {code}"
+    kills = _kernel_oom_kills()
+    delta = "unreadable" if kills is None or _KERNEL_OOM_KILLS_AT_IMPORT is None else kills - _KERNEL_OOM_KILLS_AT_IMPORT
+    worker = getattr(getattr(node, "gateway", None), "id", "unknown")
+    line = (
+        f"worker {worker} ended by {status}; kernel OOM kills on this host since the session started: {delta}; "
+        f"{_host_memory_reading()}"
+    )
+    # Without the terminal plugin (-p no:terminal) the line still reaches the log.
+    reporter = node.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is None:
+        print(line, file=sys.stderr)
+    else:
+        reporter.write_line(line)
+
+
 def pytest_configure(config: pytest.Config) -> None:
+    global _HOST_MEMORY_WATCH_STARTED
+    # The controller of the outermost session only: a nested in-process
+    # session's output belongs to the test that started it.
+    if not hasattr(config, "workerinput") and not _HOST_MEMORY_WATCH_STARTED:
+        _HOST_MEMORY_WATCH_STARTED = True
+        config.pluginmanager.register(_HostMemoryWatch(), "lu-host-memory-watch")
     # A session fixture alone starts after collection: test-module imports can
     # also open stores. Set the default before importing any test module.
     fleet_root = tempfile.TemporaryDirectory(prefix="fleet-comms-")
