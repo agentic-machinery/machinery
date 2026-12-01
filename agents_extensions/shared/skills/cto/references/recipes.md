@@ -186,6 +186,7 @@ passes sets `--hard-timeout 14400`, because the dispatcher default is 7200 secon
 Use exact owned file paths; never claim a shared subtree for an optional edit.
 Before dispatch, check every owned path in the brief and the `--owned-path` flags with `git ls-files --error-unmatch <path>`, or mark it in the brief as a new file the worker creates.
 Before dispatching an open issue, run `git log "$BASE_SHA" --oneline --grep='#<N>'` on the SHA pinned above and read the issue's linked PRs; if fixes already landed, verify the acceptance criteria on main and close or narrow the issue instead of dispatching.
+A write brief names the open issue card its PR closes unless the change is Trivial tier: the publisher refuses a non-Trivial PR without an open linked issue (`PR_ISSUE_LINK_REQUIRED`).
 A brief's MAIN-PROBE line (its evidence for a claimed defect) quotes the output of the authoritative check for that defect, run on current main or the live host, for example `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.agent_deploy --check --project-root <affected root>` (plus `--workspace` for the CTO workspace) for config drift, the merged-PR search for a stale card, or the live endpoint for a runtime claim.
 A symptom message or an issue's line numbers alone are not evidence.
 Before briefing a fix for a refusal or a fail-closed check, confirm that the state after the fix is allowed by policy (attested model and variant, operator keep-list, honest provenance); a census or residual that names such a blocker stops the dispatch, and the item is recorded as blocked instead.
@@ -213,8 +214,10 @@ to an approach and before declaring done. Claude Code has no call-cap setting, s
 only limit (`model-assignment.md`, Claude headless advisor).
 Briefs state expected eligible PR lines and files; require a one-line size justification
 above the `workflow.md` small-batch threshold, including data files.
-A brief or acceptance criterion never orders a worker to regenerate or deploy gitignored copies
-(for example `npm run agents:deploy`) inside its worktree. Before writing an acceptance criterion
+A brief or acceptance criterion never makes regenerated or deployed gitignored copies
+(for example from `npm run agents:deploy`) a deliverable. A worker that edits `agents_extensions`
+sources still redeploys in its worktree when the pre-push gate reports deploy drift, because the
+gate requires it, and never commits or deletes the deployed copies. Before writing an acceptance criterion
 about generated files, check `.gitignore` and whether those files belong in the PR: a worker that
 deployed agent copies in its worktree hit the pre-push refusal of untracked inputs, deleted the
 copies, broke its own hooks and could not finish.
