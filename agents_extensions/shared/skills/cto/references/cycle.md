@@ -167,7 +167,12 @@ never fine.
    Record goals under their program's `operator_order` with `--parent <id>`; record
    blockers as items too. Attach references with `link`, progress with `note`, and proof
    with `evidence`. Use `status <id> done --reason <reason>` only after evidence supports
-   the done condition. Cite item IDs in each cycle report so unfinished work stays visible.
+   the done condition, for example
+   `lu-driver-state evidence <id> --claim 'PR #<N> merged' --command 'gh pr view <N> --json state -q .state' --excerpt 'MERGED'`
+   and then `lu-driver-state status <id> done --reason 'PR #<N> merged'`.
+   Check each command's exit code and run `status` only after `evidence` exits 0: a non-zero
+   exit (a refused transition exits 2 and prints `SQLSTATE P0001`) means the status did not change.
+   Cite item IDs in each cycle report so unfinished work stays visible.
 8. **Decide.** Rank PRs by leverage, audit drift, look ahead, choose by the binding
    constraint ([decisions](decisions.md#tactical-layer-per-cycle)); log any mistake found
    in the ledger ([learning](learning.md)).
