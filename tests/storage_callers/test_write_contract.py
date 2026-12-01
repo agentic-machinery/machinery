@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import sqlite3
+import stat
 from pathlib import Path
 
 import pytest
@@ -259,3 +260,92 @@ def test_in_tree_product_writer_requires_product_declaration(tmp_path, monkeypat
     with pytest.raises(readonly_sqlite.CorpusDatabaseWriteRefused, match=r"vesum\.db"):
         module.ingest(database)
     assert not (tmp_path / "data").exists()
+
+
+def _tree_state(data: Path) -> dict[str, object]:
+    """Names, link texts, modes and bytes of every file under a store's data directory."""
+    state: dict[str, object] = {}
+    for path in sorted(data.rglob("*")):
+        info = path.lstat()
+        key = str(path.relative_to(data))
+        if path.is_symlink():
+            state[key] = ("link", str(path.readlink()))
+        elif path.is_file():
+            state[key] = ("file", oct(info.st_mode & 0o7777), hashlib.sha256(path.read_bytes()).hexdigest())
+    return state
+
+
+def test_hard_link_alias_of_published_generation_is_never_a_writable_target(stores, tmp_path, monkeypatch, capsys):
+    """Defect class: a same-inode alias of a published generation accepted as a writable target (#1735).
+
+    A hard link is another name of the generation, so a name check misses it.
+    Every alias, of a selected or unselected generation in the primary store or
+    in another store, must be refused by each write boundary before any
+    writable open or permission change: the storage lift/hold/bootstrap verbs, the guard,
+    ``store_writer`` and the typed write resolver in the order the dictionary
+    ingest uses them, and the resolver of the other store id (vesum). Both
+    stores keep their bytes, names, modes, selectors and receipts.
+    """
+    from lu_machinery.storage import cli
+
+    monkeypatch.delenv(t.ENV_SOURCES_DB, raising=False)
+    primary = stores / "data"
+    primary_selected = (primary / "sources.db").resolve()
+    primary_old = _make_delete_generation(primary / t.GENERATIONS_DIRNAME, "20261030T000000Z", "old")
+    foreign = tmp_path / "foreign" / "data"
+    foreign_old = _make_delete_generation(foreign / t.GENERATIONS_DIRNAME, "20261030T000000Z", "foreign old")
+    foreign_selected = _make_delete_generation(foreign / t.GENERATIONS_DIRNAME, "20261031T000000Z", "foreign")
+    (foreign / "sources.db").symlink_to(foreign_selected.relative_to(foreign))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    expected: list[tuple[Path, t.StoreRef]] = []
+    for index, generation in enumerate((primary_selected, primary_old, foreign_selected, foreign_old)):
+        data = generation.parent.parent
+        beside = data / f"alias-{index}.db"
+        expected.append((beside, t.StoreRef("generation", None, data)))
+        for name in (f"alias-{index}.db", "vesum.db", "sources.db"):
+            directory = elsewhere / str(index)
+            directory.mkdir(exist_ok=True)
+            known = data == primary
+            expected.append((directory / name, t.StoreRef("generation", None, data) if known else t.StoreRef("alias")))
+        for alias, _ in expected[-4:]:
+            alias.hardlink_to(generation)
+    before = {data: _tree_state(data) for data in (primary, foreign)}
+    monkeypatch.setattr(readonly_sqlite, "_stack_refusal", lambda _factory: None)
+
+    for alias, ref in expected:
+        assert t.store_kind(alias) == ref, alias
+        assert readonly_sqlite.corpus_database_name(alias) == "sources.db"
+        reason = readonly_sqlite.writable_store_refusal(alias)
+        assert reason == ("store_alias" if ref.kind == "alias" else "selected_generation_immutable")
+        with pytest.raises(readonly_sqlite.CorpusDatabaseWriteRefused, match=reason):
+            readonly_sqlite.refuse_writable_corpus_database(str(alias))
+        for command in ("lift", "hold"):
+            assert cli.main([command, str(alias)]) == 3
+            assert f"{command} refused: {reason}" in capsys.readouterr().err
+        target = t.ExplicitStoreWriteTarget(alias, "active")
+        prepared = t._prepare_store_write_target("sources", stores, intent="update", target=target, env={})
+        assert isinstance(prepared, t.ExplicitStoreWriteTarget)
+        with pytest.raises(g.GenerationError) as refused, g.store_writer(prepared.location):
+            pytest.fail("store_writer yielded a hard-link alias of a published generation")
+        assert refused.value.reason == ("store_alias" if ref.kind == "alias" else "generation_named_directly")
+        resolved = t.resolve_store_for_write("sources", stores, intent="update", target=target, env={})
+        assert resolved == t.StoreRefusal(
+            "sources", "store_alias" if ref.kind == "alias" else "generation_named_directly",
+        )
+        # Another store's resolver must not hand out a writable URI for the same inode either.
+        as_vesum = t.resolve_store_for_write("vesum", stores, intent="update", target=target, env={})
+        assert as_vesum == t.StoreRefusal(
+            "vesum", "store_alias" if ref.kind == "alias" else "target_is_active_store",
+        )
+
+    # A store before its bootstrap whose regular sources.db is another name of a generation.
+    preboot = tmp_path / "preboot" / "data"
+    preboot.mkdir(parents=True)
+    (preboot / "sources.db").hardlink_to(foreign_selected)
+    assert cli.main(["bootstrap", "--store", str(preboot / "sources.db"), "--maintenance-window"]) == 3
+    assert "bootstrap refused: store_alias" in capsys.readouterr().err
+    assert stat.S_IMODE(foreign_selected.lstat().st_mode) == 0o444
+
+    assert {data: _tree_state(data) for data in (primary, foreign)} == before

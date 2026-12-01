@@ -28,8 +28,9 @@ never publishes. ``publish_generation`` (``publish``, ``bootstrap``,
 and refuse if the current generation changed or is writable.
 ``lu_machinery.lib.readonly_sqlite`` refuses any writable open of the selector,
 any generation, or the pre-bootstrap live file
-(``selected_generation_immutable``), permitting writable opens only on the lock
-holder's bound stage.
+(``selected_generation_immutable``), under any name, permitting writable opens
+only on the lock holder's bound stage. A hard link that may be another name of
+a store file (``store_kind`` ``alias``) is refused as ``store_alias``.
 
 Store operations work against a selector path (``data/sources.db``) or a
 ``HeldWriter`` bound to one. The selector checks and ``live_store_path`` live in
@@ -75,6 +76,7 @@ from lu_machinery.lib.readonly_sqlite import (
     ENV_STORE_WRITER_STAGING_ID,
     STORE_WRITER_LOCK_NAME,
     SQLiteConnection,
+    corpus_database_name,
     inherited_store_writer,
     open_readonly,
     register_store_writer,
@@ -86,6 +88,7 @@ from lu_machinery.storage.topology import (
     GENERATIONS_DIRNAME,
     SELECTOR_NAME,
     STAGING_NAME_PREFIX,
+    STORE_FILES,
     Layout,
     SelectorState,
     StoreKind,
@@ -543,13 +546,16 @@ def store_writer(path: str | os.PathLike[str]) -> Iterator[Path]:
     exception discards the stage; ``SelectorSwitchNotDurable`` keeps the
     replaced selector and new generation. An inherited child receives the
     parent's stage and never publishes. Naming a generation, stage, or
-    pre-bootstrap regular file is refused. Any other path (a fixture or
-    external build) is yielded unchanged with no lock.
+    pre-bootstrap regular file is refused, under any name: a hard link that
+    may be another name of a store file is ``store_alias``. Any other path (a
+    fixture or external build) is yielded unchanged with no lock.
     """
     ref = store_kind(path)
     if ref.kind == "other":
         yield Path(path)
         return
+    if ref.kind == "alias":
+        raise GenerationError("store_alias", "a hard-linked file may be another name of a published generation")
     if ref.kind == "stage":
         raise GenerationError("stage_named_directly", "open the selector data/sources.db instead")
     if ref.kind == "generation" or ref.selector is None or ref.lock_dir is None:
@@ -1535,6 +1541,30 @@ def rebaseline_generation(
             _discard_stage(stage)
 
 
+def _is_store_database(candidate: Path, info: os.stat_result) -> bool:
+    """True when ``candidate`` is any store's database, so publishing it would take it from that store.
+
+    That is a Sources file under any name (a generation, stage or hard link that
+    may be one), a file named like a store (``sources.db``, ``vesum.db``,
+    ``lexdata.db``), or the file a store's environment override names.
+    """
+    if corpus_database_name(candidate) is not None:
+        return True
+    if candidate.name in {filename for filename, _key in STORE_FILES.values()}:
+        return True
+    for _filename, key in STORE_FILES.values():
+        configured = os.environ.get(key, "")
+        if not configured:
+            continue
+        try:
+            store = os.stat(os.path.expanduser(configured))
+        except (OSError, ValueError):
+            continue
+        if (store.st_dev, store.st_ino) == (info.st_dev, info.st_ino):
+            return True
+    return False
+
+
 def publish_generation(
     candidate: Path,
     held: HeldWriter,
@@ -1546,8 +1576,9 @@ def publish_generation(
     """Make ``candidate`` the selected generation, or refuse with ``GenerationError``.
 
     ``publish``: ``candidate`` is a complete, closed SQLite file on the store's
-    filesystem, built from the current generation while ``held`` was held. It is
-    sealed to ``DELETE`` mode and ``0444`` with an ``F_SETLEASE`` quiescence
+    filesystem, built from the current generation while ``held`` was held, and
+    never a database of this or another store (``_is_store_database``:
+    ``candidate_is_store_file``, refused before it is opened). It is sealed to ``DELETE`` mode and ``0444`` with an ``F_SETLEASE`` quiescence
     check (``_seal_candidate``), hashed, checked for post-growth headroom,
     linked into the generation directory under a new name, and unlinked from its
     staging name before the selector moves.
@@ -1639,7 +1670,7 @@ def publish_generation(
                 raise GenerationError("candidate_not_wal")
             if _inspect_companions(candidate, sidecar_error="candidate_sidecar_not_regular_file"):
                 raise GenerationError("store_in_use", "bootstrap requires a checkpointed file without sidecars")
-        elif candidate.parent.resolve() == directory.resolve() or candidate == selector:
+        elif candidate.parent.resolve() == directory.resolve() or candidate == selector or _is_store_database(candidate, info):
             raise GenerationError("candidate_is_store_file")
 
         with _open_candidate(candidate) as fd:
@@ -1674,6 +1705,9 @@ def checkpoint_legacy_store(held: HeldWriter) -> None:
     """
     if held.layout != "legacy_file" or held.generation is None:
         raise GenerationError("bootstrap_requires_legacy_file")
+    if held.generation.lstat().st_nlink != 1:
+        # Lifting or checkpointing would change every other name of the file, which may be a generation.
+        raise GenerationError("store_alias", "the pre-bootstrap file has other names")
     was_held = is_held(held.generation)
     if was_held:
         lift_database(held.generation)
