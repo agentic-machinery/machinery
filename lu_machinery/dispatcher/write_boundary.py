@@ -363,6 +363,10 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None) -> 
         argv += ["--codex-auth", str(Path(invocation.env.get("CODEX_HOME") or home / ".codex") / "auth.json")]
     if spec.mode == "read-only" and not savant and spec.agent in _SOURCES_MCP_ROUTES:
         argv += ["--sources-mcp", spec.agent]
+    if spec.agent == "cursor":
+        from lu_machinery.dispatcher.providers.cursor import formal_review
+
+        argv += ["--cursor-build", "legacy" if formal_review(spec) else "any"]
     if spec.options.get("pr"):
         # The task record's PR, frozen here: a private repository's github-read is that PR and its checks (#565).
         argv += ["--pr", str(spec.options["pr"])]
@@ -418,6 +422,8 @@ def verify(task_file: Path, task_id: str, mode: str = "read-only") -> tuple[dict
     canary = receipt.get("canary")
     # Only the launcher's Boolean true proves containment; any other value, however truthy, does not.
     summary["canary_passed"] = isinstance(canary, dict) and canary.get("passed") is True
+    if "cli_build" in receipt:  # the cursor-agent build a Cursor run started, or was refused for
+        summary["cli_build"] = receipt["cli_build"]
     if receipt.get("schema") != SCHEMA or receipt.get("task_id") != task_id:
         return summary, "write_boundary_unproven: the receipt names another run"
     if receipt.get("mode") != mode:
@@ -442,6 +448,10 @@ def verify(task_file: Path, task_id: str, mode: str = "read-only") -> tuple[dict
                              "upstream; the boundary cut the connection")
     if isinstance(receipt.get("snapshot"), dict):
         summary["snapshot"] = receipt["snapshot"]
+    if "cli_build" in summary:
+        build = summary["cli_build"]
+        if not isinstance(build, dict) or build.get("stable") is not True:
+            return summary, "write_boundary_unproven: the cursor-agent build changed while the run set up or ran"
     return summary, None
 
 
@@ -1549,7 +1559,9 @@ class _Boundary:
         command = self.args.command[1:] if self.args.command[:1] == ["--"] else self.args.command
         if not command or not Path(command[0]).is_absolute():
             raise Refused("the provider executable is not an absolute path")
-        git_dir = Path(_git(self.worktree, "rev-parse", "--absolute-git-dir").strip()).resolve(strict=True)
+        if self.args.cursor_build is not None:
+            self._cursor_build(command[0])
+        git_dir =Path(_git(self.worktree, "rev-parse", "--absolute-git-dir").strip()).resolve(strict=True)
         common = Path(_git(self.worktree, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
                       ).resolve(strict=True)
         repository = common.parent
@@ -1928,6 +1940,8 @@ class _Boundary:
         self.receipt["status"] = "ran"
         returncode = process.wait()
         self.receipt["returncode"] = returncode
+        if self.args.cursor_build is not None:
+            self._cursor_build_stable(command[0])
         if self.args.codex_auth is not None and returncode != 0:
             from lu_machinery.dispatcher.providers.codex import task_home_policy
 
@@ -2122,6 +2136,36 @@ class _Boundary:
         _write_private(boundary / _SOURCES_MCP, config, 0o600)
         self.receipt["sources_mcp"] = {"provider": "cursor", "config_sha256": hashlib.sha256(config).hexdigest()}
         return home / _CURSOR_MCP_HOME
+
+    def _cursor_build(self, executable: str) -> None:
+        """Identify the ``cursor-agent`` build this run starts, record it, and refuse one the run may not use.
+
+        ``--cursor-build legacy`` (a run that can become a review of record) admits only the legacy build;
+        ``any`` admits each recognised build. An unknown or ambiguous build is refused either way.
+        """
+        from lu_machinery.dispatcher.providers.cursor import CliBuildError, admit_build, cli_build
+
+        try:
+            build = cli_build(executable, self.args.provider_env)
+            self.receipt["cli_build"] = build
+            admit_build(build, formal=self.args.cursor_build == "legacy")
+        except CliBuildError as exc:
+            raise Refused(str(exc)) from None
+
+    def _cursor_build_stable(self, executable: str) -> None:
+        """Whether the executable still resolves to the recorded entry point and bytes once the provider has exited.
+
+        The provider is started by the same path, so an update that moved or rewrote the entry point while this run
+        set up or ran leaves ``stable`` false, and ``verify`` refuses the run: its receipt cannot name the build.
+        """
+        from lu_machinery.dispatcher.providers.cursor import CliBuildError, entry_point_digest
+
+        build = self.receipt["cli_build"]
+        try:
+            entry, digest = entry_point_digest(executable)
+        except CliBuildError:
+            entry = digest = None
+        build["stable"] = (entry, digest) == (build["entry_point"], build["sha256"])
 
     def _cursor_permissions(self) -> bytes | None:
         """A read-only Cursor run's permission profile, else None.
@@ -2614,6 +2658,9 @@ def main(argv: list[str]) -> int:
                         "CODEX_HOME that holds only the Sources server")
     parser.add_argument("--sources-mcp", choices=_SOURCES_MCP_ROUTES,
                         help="Sources projection used by the read-only provider (default: none)")
+    parser.add_argument("--cursor-build", choices=("any", "legacy"),
+                        help="Identify and record the cursor-agent build the provider is; legacy also refuses every "
+                        "other build, for a run that can become a review of record (default: no check)")
     parser.add_argument("--upload-ceiling", type=_positive_bytes,
                         help="At most this many bytes sent upstream by the whole run, e.g. 16777216 (default: none)")
     parser.add_argument("--no-github-relays", action="store_true",

@@ -78,7 +78,8 @@ def _boundary_args(spec: TaskSpec, command: list[str], task_file: Path) -> list[
     argv = write_boundary.launcher(spec, Invocation(command, None, env, None), task_file)
     args, index = [], 5  # past the interpreter, -I, -c, the bootstrap and the package root
     while index < len(argv):
-        if argv[index] == "--host-env" and index < argv.index("--"):
+        # The provider here is a shell stand-in, not a cursor-agent build; the build check has its own tests.
+        if argv[index] in {"--host-env", "--cursor-build"} and index < argv.index("--"):
             index += 2
             continue
         args.append(argv[index])

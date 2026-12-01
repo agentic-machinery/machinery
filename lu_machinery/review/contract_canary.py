@@ -211,7 +211,7 @@ def _settled_receipt(record: Mapping[str, Any], result: str, *, head: str) -> di
         raise CanaryError(f"route {route} did not attest a formal reviewer as the model that ran")
     if record.get("result_sha256") != hashlib.sha256(result.encode()).hexdigest():
         raise CanaryError("result does not match the task record")
-    return {
+    receipt = {
         "schema": SCHEMA,
         "eligible_as_review": False,
         "head": head,
@@ -221,6 +221,23 @@ def _settled_receipt(record: Mapping[str, Any], result: str, *, head: str) -> di
         "result_sha256": record["result_sha256"],
         "dispatcher_head": code["head"],
     }
+    if route == "cursor":
+        receipt["cli_build"] = _cursor_build(record)
+    return receipt
+
+
+_CLI_BUILD_FIELDS = ("channel", "version", "banner", "sha256")
+
+
+def _cursor_build(record: Mapping[str, Any]) -> dict[str, str]:
+    """The cursor-agent build that ran the task, as its write boundary identified it before the start and found
+    unchanged after the exit (machinery-infra #1777): a Cursor receipt always says which build ran."""
+    boundary = record.get("write_boundary")
+    build = boundary.get("cli_build") if isinstance(boundary, Mapping) else None
+    if not isinstance(build, Mapping) or build.get("stable") is not True or not all(
+            isinstance(build.get(field), str) and build[field] for field in _CLI_BUILD_FIELDS):
+        raise CanaryError("task did not record the cursor-agent build that ran")
+    return {field: build[field] for field in _CLI_BUILD_FIELDS}
 
 
 def build_receipt(record: Mapping[str, Any], result: str, *, head: str) -> dict:

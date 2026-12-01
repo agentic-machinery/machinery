@@ -1,10 +1,15 @@
 """Cursor print-mode execution and assistant stream extraction."""
 
+import contextlib
 import hashlib
 import json
 import logging
 import os
+import re
 import shutil
+import signal
+import stat
+import subprocess
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -20,6 +25,109 @@ from lu_machinery.dispatcher.types import Invocation, ParsedResult, TaskSpec
 
 MODEL_SOURCE = "cursor-stream-json"
 _LOG = logging.getLogger(__name__)
+
+CLI = "cursor-agent"
+# The two builds ``cursor-agent`` can name (machinery-infra #1777). The legacy Cursor CLI prints its date-and-commit
+# version, which also names its ``versions/<version>/cursor-agent`` entry point. The unified Grok Build CLI (2.x)
+# prints ``grok X.Y.Z (<commit>[, public A.B.C]) [unified]`` from its ``agent-host`` entry point
+# (https://docs.grok.com/build/whats-new#faq; the bracket marker is an observed banner, 2026-12-01).
+LEGACY, UNIFIED = "legacy", "unified"
+_LEGACY_VERSION = re.compile(r"[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{7,40}")
+_UNIFIED_BANNER = re.compile(
+    r"grok (2\.[0-9]{1,4}\.[0-9]{1,4}) \([0-9a-f]{7,40}(?:, public [0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})?\) \[unified\]")
+_UNIFIED_ENTRY = re.compile(r"agent-host(?:-(2\.[0-9]{1,4}\.[0-9]{1,4}))?")
+_VERSION_TIMEOUT = 30
+_MAX_BANNER = 4096
+
+
+class CliBuildError(ValueError):
+    """A ``cursor-agent`` build that may not run this task; ``code`` is the typed refusal."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(f"{code}: {detail}")
+        self.code = code
+
+
+def _version_banner(executable: str, env: Mapping[str, str]) -> str:
+    """The one line ``executable --version`` prints, in a minimal environment and its own process group."""
+    child_env = {name: env[name] for name in ("PATH", "HOME") if env.get(name)}
+    child_env.update(LANG="C.UTF-8", NO_COLOR="1")
+    # A fixed argv (the resolved executable and --version), no shell.
+    process = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        [executable, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env=child_env, start_new_session=True)
+    try:
+        stdout, _ = process.communicate(timeout=_VERSION_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        stdout = None
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+    if stdout is None:
+        raise CliBuildError("cursor_cli_build_unknown", "--version did not finish")
+    if process.returncode != 0:
+        raise CliBuildError("cursor_cli_build_unknown", f"--version exited with status {process.returncode}")
+    lines = stdout[:_MAX_BANNER + 1].decode("utf-8", errors="replace").strip().splitlines()
+    if len(stdout) > _MAX_BANNER or len(lines) != 1:
+        raise CliBuildError("cursor_cli_build_unknown", "--version did not print exactly one line")
+    return lines[0].strip()
+
+
+def entry_point_digest(executable: str) -> tuple[str, str]:
+    """The entry point ``executable`` resolves to and that file's SHA-256."""
+    entry = os.path.realpath(executable)
+    try:
+        with open(entry, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise CliBuildError("cursor_cli_build_unknown", "the entry point is not a regular file")
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    except OSError as exc:
+        raise CliBuildError("cursor_cli_build_unknown", f"the entry point is unreadable ({type(exc).__name__})") from None
+    return entry, digest
+
+
+def cli_build(executable: str, env: Mapping[str, str]) -> dict[str, str]:
+    """Which ``cursor-agent`` build ``executable`` is, from its version banner and entry point, or a refusal.
+
+    The banner and the entry point must name the same build. A legacy banner whose entry point is ``agent-host``,
+    a unified banner from any other entry point, a versioned entry point that names another version, and a banner
+    neither build prints are refused (``cursor_cli_build_ambiguous``, ``cursor_cli_build_unknown``).
+    """
+    entry, digest = entry_point_digest(executable)
+    banner = _version_banner(executable, env)
+    path = Path(entry)
+    unified = _UNIFIED_BANNER.fullmatch(banner)
+    if _LEGACY_VERSION.fullmatch(banner):
+        channel, version = LEGACY, banner
+        versions_dir = path.parent.parent.name == "versions"
+        if path.name != CLI or (versions_dir and path.parent.name != version):
+            raise CliBuildError("cursor_cli_build_ambiguous",
+                                f"legacy version {version} from an entry point named {path.name!r} in {path.parent.name!r}")
+    elif unified is not None:
+        channel, version = UNIFIED, unified.group(1)
+        named = _UNIFIED_ENTRY.fullmatch(path.name)
+        if named is None or named.group(1) not in (None, version):
+            raise CliBuildError("cursor_cli_build_ambiguous",
+                                f"unified version {version} from an entry point named {path.name!r}")
+    else:
+        raise CliBuildError("cursor_cli_build_unknown", "the version banner names neither the legacy nor the unified build")
+    return {"channel": channel, "version": version, "banner": banner, "entry_point": entry, "sha256": digest}
+
+
+def formal_review(spec: TaskSpec) -> bool:
+    """Whether a run can become a review of record: a read-only run pinned to a review branch or a PR.
+
+    A contract canary is pinned to a head with neither, so it may run on any recognised build and record it.
+    """
+    return spec.mode == "read-only" and bool(spec.options.get("branch") or spec.options.get("pr"))
+
+
+def admit_build(build: Mapping[str, str], *, formal: bool) -> None:
+    """Refuse a formal review on a build no qualification admits: only the legacy build reviews (phase 1 of #1777)."""
+    if formal and build.get("channel") != LEGACY:
+        raise CliBuildError("cursor_cli_build_unqualified",
+                            f"{build.get('channel')} build {build.get('version')} is not qualified for formal review")
 
 
 def _init_model(event: object) -> str | None:
@@ -167,7 +275,7 @@ def _workspace_config_dir(spec: TaskSpec, env: Mapping[str, str], *, require_ser
 
 
 def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
-    argv = ["cursor-agent", "-p", "--model", spec.model, "--output-format", "stream-json", "--trust"]
+    argv = [CLI, "-p", "--model", spec.model, "--output-format", "stream-json", "--trust"]
     argv += ["--workspace", str(spec.worktree)]
     child_env = env.copy()
     if spec.mode == "read-only":
@@ -190,6 +298,13 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         argv += ["--approve-mcps", "--sandbox", "disabled", "--force"]
     else:
         raise ValueError(f"cursor: unsupported mode {spec.mode!r}")
+    if spec.options.get("dry_run") != "True":
+        # Before the provider starts: an unrecognised build never runs, and only the legacy build reviews. The
+        # write boundary identifies again the executable it starts and records that build in its receipt.
+        found = shutil.which(CLI, path=child_env.get("PATH", os.defpath))
+        if found is None:
+            raise CliBuildError("cursor_cli_build_unknown", f"{CLI} is not on PATH")
+        admit_build(cli_build(found, child_env), formal=formal_review(spec))
     return Invocation(argv, spec.prompt_file.read_bytes(), child_env, None)
 
 

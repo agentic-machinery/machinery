@@ -128,12 +128,24 @@ class AuthSource:
 
 
 @dataclass(frozen=True)
+class Channel:
+    """One build a CLI name can run: its version banner, matched whole, and that build's own release source."""
+
+    name: str
+    version_pattern: str
+    latest: LatestSource
+
+
+@dataclass(frozen=True)
 class CliSpec:
     cli: str
     version_argv: tuple[str, ...]
     latest: LatestSource
     auth: AuthSource
     env_passthrough: tuple[str, ...] = ()
+    # With channels, the installed banner selects exactly one channel, whose ``latest`` applies (machinery-infra
+    # #1777: the cursor-agent and grok aliases can name the legacy build or the unified Grok Build 2.x).
+    channels: tuple[Channel, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -147,9 +159,10 @@ class CliHealthResult:
     version_reason: str
     latest_reason: str
     auth_reason: str
+    channel: str | None = None  # the selected channel of a CLI with channels; "unknown" when none is
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        row: dict[str, Any] = {
             "cli": self.cli,
             "installed": self.installed,
             "latest": self.latest,
@@ -160,6 +173,9 @@ class CliHealthResult:
             "latest_reason": self.latest_reason,
             "auth_reason": self.auth_reason,
         }
+        if self.channel is not None:
+            row["channel"] = self.channel
+        return row
 
 
 @dataclass(frozen=True)
@@ -338,16 +354,43 @@ def _validate_env_passthrough(raw: object, *, cli: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(names))
 
 
+def _parse_channels(raw: object, cli: str) -> tuple[Channel, ...]:
+    if not isinstance(raw, list) or not raw:
+        raise CliHealthConfigError(f"cli {cli!r} channels must be a non-empty list")
+    channels: list[Channel] = []
+    for row in raw:
+        if not isinstance(row, Mapping):
+            raise CliHealthConfigError(f"cli {cli!r} each channel must be a mapping")
+        name = row.get("name")
+        if not isinstance(name, str) or not _CLI_NAME_RE.fullmatch(name) or name == "unknown":
+            raise CliHealthConfigError(f"cli {cli!r} has a channel with a missing or invalid name")
+        if any(channel.name == name for channel in channels):
+            raise CliHealthConfigError(f"cli {cli!r} has a duplicate channel {name!r}")
+        pattern = _validate_regex(row.get("version_pattern"), label=f"cli {cli!r} channel {name!r} version_pattern")
+        if re.compile(pattern).groups != 1:
+            raise CliHealthConfigError(f"cli {cli!r} channel {name!r} version_pattern needs exactly one group")
+        channels.append(Channel(name=name, version_pattern=pattern, latest=_parse_latest(row.get("latest"), cli)))
+    return tuple(channels)
+
+
 def _parse_cli_entry(entry: Mapping[str, Any], *, fallback_name: str | None = None) -> CliSpec:
     raw_name = entry.get("cli", fallback_name)
     if not isinstance(raw_name, str) or not _CLI_NAME_RE.fullmatch(raw_name.strip()):
         raise CliHealthConfigError("cli name is missing or invalid")
     cli = raw_name.strip()
     version_argv = _validate_argv(entry.get("version_argv"), label=f"cli {cli!r} version_argv")
-    latest = _parse_latest(entry.get("latest"), cli)
+    channels: tuple[Channel, ...] = ()
+    if "channels" in entry:
+        if "latest" in entry:
+            raise CliHealthConfigError(f"cli {cli!r} takes either latest or channels, not both")
+        channels = _parse_channels(entry["channels"], cli)
+        latest = LatestSource(kind="none")
+    else:
+        latest = _parse_latest(entry.get("latest"), cli)
     auth = _parse_auth(entry.get("auth"), cli)
     env_passthrough = _validate_env_passthrough(entry.get("env_passthrough"), cli=cli)
-    return CliSpec(cli=cli, version_argv=version_argv, latest=latest, auth=auth, env_passthrough=env_passthrough)
+    return CliSpec(cli=cli, version_argv=version_argv, latest=latest, auth=auth, env_passthrough=env_passthrough,
+                   channels=channels)
 
 
 def default_config_path() -> Path:
@@ -619,7 +662,7 @@ def _probe_installed(
     *,
     env: Mapping[str, str] | None,
     timeout: float,
-) -> tuple[str, str]:
+) -> tuple[str, str, Channel | None]:
     result, reason = _run_bounded_command(
         spec.version_argv,
         env=env,
@@ -628,13 +671,23 @@ def _probe_installed(
         combine_stderr=True,
     )
     if result is None:
-        return ("absent" if reason == "not_found" else "unknown"), reason
+        return ("absent" if reason == "not_found" else "unknown"), reason, None
     if result.returncode != 0:
-        return "unknown", "command_failed"
+        return "unknown", "command_failed", None
+    if spec.channels:
+        # The whole banner names one build; none or several matching channels is an unknown build, never a version.
+        banner = _ANSI_ESCAPE_RE.sub("", result.text).strip()
+        matches = [(channel, match) for channel in spec.channels
+                   if (match := re.fullmatch(channel.version_pattern, banner)) is not None]
+        if len(matches) != 1:
+            return "unknown", ("unknown_build" if not matches else "ambiguous_build"), None
+        channel, match = matches[0]
+        version = _normalize_version(match.group(1) or "")
+        return (version, "ok", channel) if version != "unknown" else ("unknown", "parse_failed", channel)
     version = extract_version(result.text)
     if version == "unknown":
-        return "unknown", "parse_failed"
-    return version, "ok"
+        return "unknown", "parse_failed", None
+    return version, "ok", None
 
 
 def _probe_latest(
@@ -643,8 +696,9 @@ def _probe_latest(
     env: Mapping[str, str] | None,
     timeout: float,
     opener: Callable[..., Any],
+    source: LatestSource | None = None,
 ) -> tuple[str, str]:
-    src = spec.latest
+    src = spec.latest if source is None else source
     if src.kind == "none":
         return "unknown", "no_upstream"
     if src.kind == "command":
@@ -873,10 +927,16 @@ def check_cli(
 ) -> CliHealthResult:
     """Check one fleet CLI's installed version, latest version, and sign-in state."""
     bounded_timeout = _validate_timeout(timeout)
-    installed, version_reason = _probe_installed(spec, env=env, timeout=bounded_timeout)
-    latest, latest_reason = _probe_latest(spec, env=env, timeout=bounded_timeout, opener=opener)
+    installed, version_reason, channel = _probe_installed(spec, env=env, timeout=bounded_timeout)
+    if spec.channels and channel is None:
+        # No build identified, so no release source applies: never compare against another build's releases.
+        latest, latest_reason = "unknown", "unknown_build"
+    else:
+        latest, latest_reason = _probe_latest(spec, env=env, timeout=bounded_timeout, opener=opener,
+                                              source=None if channel is None else channel.latest)
     signed_in, auth_reason = _probe_auth(spec, env=env, timeout=bounded_timeout)
-    behind = compare_behind(installed, latest, allow_newer_installed=spec.latest.kind != "command")
+    source = spec.latest if channel is None else channel.latest
+    behind = compare_behind(installed, latest, allow_newer_installed=source.kind != "command")
     if behind == "unknown" and version_reason == "ok" and latest_reason == "ok":
         latest_reason = "stale_source"
     auth_ok = spec.auth.kind == "none" or signed_in in (0, 1)
@@ -901,6 +961,7 @@ def check_cli(
         version_reason=version_reason,
         latest_reason=latest_reason,
         auth_reason=auth_reason,
+        channel=(channel.name if channel is not None else "unknown") if spec.channels else None,
     )
 
 

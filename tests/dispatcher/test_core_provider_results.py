@@ -53,9 +53,17 @@ def test_dispatch_returns_before_blocked_child_and_client_timeout_does_not_cance
     assert Path(record["prompt_file"]).stat().st_mode & 0o777 == 0o600
 
 
+# The legacy build a Cursor launch identifies (``cursor-agent --version``) before the provider starts.
+_LEGACY_VERSION = 'if sys.argv[1:] == ["--version"]:\n    sys.exit(print("2026.12.01-2cce722"))\n'
+
+
+@pytest.mark.parametrize("models", [
+    [],
+    # Mismatched fixtures (#1777): another variant, or two models in one stream, never attest the formal pin.
+    ["Grok 4.7 256K Medium"], ["Grok 4.7 256K High", "Grok 4.7 500K High"],
+])
 @pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
-def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandbox, monkeypatch, mode):
-    models = []
+def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandbox, monkeypatch, mode, models):
     from lu_machinery.review import record_cf_verdict as recorder
 
     binary_dir = sandbox.repo.parent / "bin"
@@ -64,7 +72,7 @@ def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandb
     events = [{"type": "system", "subtype": "init", "model": model} for model in models]
     events.append({"type": "result", "subtype": "success", "result": "VERDICT: APPROVE"})
     stdout = "\n".join(json.dumps(event) for event in events)
-    executable.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.read()\nprint({stdout!r})\n")
+    executable.write_text(f"#!{sys.executable}\nimport sys\n{_LEGACY_VERSION}sys.stdin.read()\nprint({stdout!r})\n")
     executable.chmod(0o755)
     sandbox.env["PATH"] = str(binary_dir) + os.pathsep + os.defpath
     sandbox.env["CURSOR_API_KEY"] = "stub-process-key"
@@ -89,7 +97,7 @@ def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandb
     known = len(models) == 1
     assert record["schema_version"] == 2
     assert record["model"] == "grok-4.7-high"
-    assert record["resolved_model"] == ("Grok 4.7 256K High" if known else "unknown")
+    assert record["resolved_model"] == (models[0] if known else "unknown")
     assert record["resolved_model_known"] is known
     assert record["resolved_model_source"] == ("cursor-stream-json" if known else "pending")
     if mode == "read-only":
@@ -98,7 +106,7 @@ def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandb
             raise recorder.RecordError("synthetic stop before forge")
 
         monkeypatch.setattr(recorder, "_pr", stop_before_forge)
-        reason = "synthetic stop before forge" if known else "Cursor reviewer model unknown"
+        reason = "^reviewer model unknown$" if known else "^Cursor reviewer model unknown$"
         with pytest.raises(recorder.RecordError, match=reason):
             recorder.record(record["task_id"], task_root=sandbox.tasks, lock_root=sandbox.tasks / "locks")
 
@@ -113,7 +121,8 @@ def test_review_dispatch_resolves_a_running_cursor_author_only_from_its_stream_a
     result = {"type": "result", "subtype": "success", "result": "done"}
     executable = binary_dir / "cursor-agent"
     executable.write_text(
-        f"#!{sys.executable}\nimport pathlib, sys, time\nsys.stdin.read()\nprint({json.dumps(first)!r}, flush=True)\n"
+        f"#!{sys.executable}\nimport pathlib, sys, time\n{_LEGACY_VERSION}sys.stdin.read()\n"
+        f"print({json.dumps(first)!r}, flush=True)\n"
         f"while not pathlib.Path({str(release)!r}).exists():\n    time.sleep(0.02)\nprint({json.dumps(result)!r})\n"
     )
     executable.chmod(0o755)
