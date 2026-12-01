@@ -215,13 +215,12 @@ const POOL_VERDICTS = {
 
 function poolVerdictCell(pool) {
   const reason = POOL_VERDICTS[pool.pace_reason] || String(pool.pace_reason || "no reason given").replaceAll("_", " ");
-  const stale = pool.stale ? " (stale reading)" : "";
-  if (pool.status === "near_cap") return text(`${reason}${stale}`, "bad");
+  if (pool.status === "near_cap") return text(reason, "bad");
   if (pool.status === "hot") {
     const when = pool.runs_out_at ? ` ${utc(pool.runs_out_at)} (${relative(pool.runs_out_at)})` : "";
-    return text(`${reason}${when}${stale}`, "warn");
+    return text(`${reason}${when}`, "warn");
   }
-  if (pool.status === "cool") return text(`${reason}${stale}`, "ok");
+  if (pool.status === "cool") return text(reason, "ok");
   return text(`unknown · ${reason}`, "muted");
 }
 
@@ -249,11 +248,17 @@ const POOL_HEADERS = ["Pool", "Verdict", "Weekly: actual vs target", "Back at", 
 function burnPlan(budget) {
   const pools = budget?.pools;
   if (!pools || typeof pools !== "object") return unknown("pool view: the routing budget did not answer");
+  // A stale reading or a stale routing snapshot hides its figures, as the account table below does.
+  const snapshotStale = budget.diagnostics?.stale === true;
+  const hidden = text("hidden (stale reading)", "muted");
   const rows = Object.entries(POOL_LABELS).map(([id, label]) => {
     const pool = pools[id] || {status: "unknown", pace_reason: "no_account_row"};
-    return [text(label), poolVerdictCell(pool), poolPaceCell(pool), poolResetCell(pool),
-      poolSessionCell(pool.session), text(typeof pool.in_flight === "number" ? String(pool.in_flight) : "unknown",
-        typeof pool.in_flight === "number" ? "" : "muted")];
+    const flight = snapshotStale ? hidden
+      : text(typeof pool.in_flight === "number" ? String(pool.in_flight) : "unknown", typeof pool.in_flight === "number" ? "" : "muted");
+    if (snapshotStale || pool.stale === true) {
+      return [text(label), text("stale reading · verdict withheld", "warn"), hidden, hidden, hidden, flight];
+    }
+    return [text(label), poolVerdictCell(pool), poolPaceCell(pool), poolResetCell(pool), poolSessionCell(pool.session), flight];
   });
   const unattributed = budget.unattributed_in_flight;
   const note = typeof unattributed === "number" && unattributed > 0

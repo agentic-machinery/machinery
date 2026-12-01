@@ -29,6 +29,10 @@ from fastapi.responses import JSONResponse
 from lu_machinery import state_paths
 from lu_machinery.agent_identity import normalize_seat, seat_read_aliases
 from lu_machinery.agent_runtime.acp_health import probe_acp_health
+from lu_machinery.agent_runtime.attempt_boundary import (
+    CLAUDE_API_KEY_ACCOUNT_LABELS,
+    CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS,
+)
 from lu_machinery.agent_runtime.usage import summarize_fleet_burn, summarize_lane_runtime
 from lu_machinery.common.repo_root import machinery_path, product_root, state_root
 from lu_machinery.common.task_store_paths import read_cached_task_record
@@ -867,7 +871,7 @@ def _apply_pool_pace(records: Mapping[str, Any], pool_pace: Mapping[str, Any], w
             warnings.append(f"lane {lane}: pool {pool} runs out before its reset{when} — {new}, not {current}")
 
 
-def _pool_view(pool_pace: Mapping[str, Any], in_flight_by_pool: Mapping[str, int] | None) -> dict[str, Any]:
+def _pool_view(pool_pace: Mapping[str, Any], in_flight_by_pool: Mapping[str, int | None] | None) -> dict[str, Any]:
     """Every subscription pool's verdict, actual use against target pace, resets and in-flight count.
 
     One row per ``subscriptions.POOL_IDS`` pool, AGY's Claude/GPT quota included as its own
@@ -2077,9 +2081,11 @@ def _in_flight_pool_key(agent: str, task: dict[str, Any], tasks_dir: Path | None
     """
     if agent == "claude":
         account = task.get("claude_account")
-        if account in {"a", "b"}:
+        if not isinstance(account, str):
+            return _UNATTRIBUTED_POOL
+        if account in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS:
             return f"claude:{account}"
-        return None if isinstance(account, str) and account else _UNATTRIBUTED_POOL
+        return None if account in CLAUDE_API_KEY_ACCOUNT_LABELS else _UNATTRIBUTED_POOL
     if agent == "codex":
         raw = task.get("codex_account")
         if raw is None and tasks_dir is not None and isinstance(task.get("task_id"), str):
@@ -2457,9 +2463,48 @@ def _aged_routing_budget(
         diagnostics["data_age_s"] = round(reported_age, 1)
         diagnostics["stale"] = bool(diagnostics.get("stale")) or reported_age > threshold
         served["diagnostics"] = diagnostics
+    _age_pool_view(served, age_s)
     if reported_age <= threshold:
         return served
     return _withdraw_routing_authorization(served)
+
+
+def _age_pool_view(served: dict[str, Any], age_s: float) -> None:
+    """Re-derive the stored pool view from the stored snapshot aged by ``age_s``.
+
+    A reading that crosses the stale bound while the snapshot is served becomes a stale
+    pool row, as the aged ``subscriptions`` copy in the same response says; each routing
+    record's ``pool_pace`` copy takes the same ``stale`` flag. In-flight counts are the
+    snapshot's own observation and are kept.
+    """
+    snapshot, pools = served.get("subscriptions"), served.get("pools")
+    if not isinstance(snapshot, dict) or not isinstance(pools, dict) or age_s <= 0:
+        return
+    try:
+        aged = subscriptions.age_snapshot(snapshot, age_s)
+        verdicts = subscriptions.pool_statuses(aged)
+    except Exception as exc:  # a malformed stored snapshot leaves no pool view, never an unaged one
+        logging.getLogger("state_router").warning("pool view not aged: %s", type(exc).__name__)
+        served["pools"] = _withdrawn_pools(pools)
+        return
+    flight = {pool: panel_values.mapping(row).get("in_flight") for pool, row in pools.items()}
+    served["pools"] = _pool_view({"pools": verdicts, "subscriptions": aged}, flight)
+    for section in ("agents", "codex_accounts"):
+        records = served.get(section)
+        if not isinstance(records, dict):
+            continue
+        aged_records = dict(records)
+        for lane, record in records.items():
+            copy = panel_values.mapping(record).get("pool_pace")
+            verdict = panel_values.mapping(verdicts.get(str(panel_values.mapping(copy).get("pool"))))
+            if isinstance(copy, dict) and verdict:
+                aged_records[lane] = {**record, "pool_pace": {**copy, "stale": verdict.get("stale") is True}}
+        served[section] = aged_records
+
+
+def _withdrawn_pools(pools: Mapping[str, Any]) -> dict[str, Any]:
+    """Every pool row as ``unknown`` and stale: a snapshot past the threshold authorizes no pool."""
+    return {pool: {**panel_values.mapping(row), "status": "unknown", "stale": True} for pool, row in pools.items()}
 
 
 def _withdraw_routing_authorization(payload: dict[str, Any]) -> dict[str, Any]:
@@ -2496,6 +2541,8 @@ def _withdraw_routing_authorization(payload: dict[str, Any]) -> dict[str, Any]:
         payload["agents"] = rewritten
     if isinstance(payload.get("ranked_by_headroom"), list):
         payload["ranked_by_headroom"] = []
+    if isinstance(payload.get("pools"), dict):
+        payload["pools"] = _withdrawn_pools(payload["pools"])
     if payload.get("preferred_claude_account") is not None:
         payload["preferred_claude_account"] = None
     return payload
