@@ -670,6 +670,111 @@ def _running_publisher_base() -> tuple[list[str | Path], Path | None]:
     return [python, "-P", "-s", "-m", "lu_machinery.publish"], package_root
 
 
+def canary_plan(source: str) -> dict[str, tuple[str, dict[str, str]]] | None:
+    """The candidate canary's ``{route: (model, {flag: value})}`` from its ``contract_canary.py`` text, or None.
+
+    The plan is read as the literal the candidate's ``_RUN_MODELS`` assigns, without running candidate code.
+    Any other shape is None: the check then refuses nothing and the canary itself decides.
+    """
+    import ast
+
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return None
+    values = [node.value for node in tree.body if isinstance(node, ast.Assign) and len(node.targets) == 1
+              and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "_RUN_MODELS"]
+    if len(values) != 1:
+        return None
+    try:
+        literal = ast.literal_eval(values[0])
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return None
+    if not isinstance(literal, dict) or not literal:
+        return None
+    plan: dict[str, tuple[str, dict[str, str]]] = {}
+    for route, spec in literal.items():
+        if (not isinstance(route, str) or not isinstance(spec, tuple) or not spec or len(spec) % 2 != 1
+                or not all(isinstance(part, str) for part in spec)):
+            return None
+        plan[route] = (spec[0], dict(zip(spec[1::2], spec[2::2], strict=True)))
+    return plan
+
+
+def canary_allowance_refusal(snapshot: Mapping[str, object] | None,
+                             plan: Mapping[str, tuple[str, Mapping[str, str]]] | None, *, now: dt.datetime) -> str | None:
+    """Why the contract canary cannot pass now, or None: a usage window of a route it needs reads 0% left.
+
+    ``snapshot`` is the routing budget the reviewer resolver reads; ``plan`` is the candidate's
+    :func:`canary_plan`. Only a fresh probe counts, and each window is judged with its own reset: a
+    window whose reset has passed counts as unknown. A missing, stale or unknown reading refuses
+    nothing; the canary itself still decides.
+    """
+    from lu_machinery.agent_runtime import model_pause
+    from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_ACCOUNT_KEY
+    from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused, resolve_codex_account_label
+    from lu_machinery.fleet import claude_account_lane
+
+    if not isinstance(snapshot, Mapping) or not plan:
+        return None
+    diagnostics = snapshot.get("diagnostics")
+    if not isinstance(diagnostics, Mapping) or diagnostics.get("stale") is not False:
+        return None
+    claude_label = plan["claude"][1].get("--claude-account") if "claude" in plan else None
+    account = (claude_account_lane.account_from_record({CLAUDE_ACCOUNT_KEY: claude_label}, agent="claude")
+               if claude_label else claude_account_lane.no_claude_account())
+    try:
+        view = claude_account_lane.bind_snapshot(snapshot, account=account)
+    except (TypeError, ValueError, OverflowError):  # a malformed reading is unknown
+        return None
+
+    def mapping(value: object, key: str) -> Mapping[str, object]:
+        found = value.get(key) if isinstance(value, Mapping) else None
+        return found if isinstance(found, Mapping) else {}
+
+    exhausted = []
+    for route, (model, options) in sorted(plan.items()):
+        windows: dict[str, object] = {}
+        if route == "claude":
+            # The account's own meter (#10630); a row that is not a fresh reading is unknown.
+            row = mapping(view.get("claude_accounts"), f"claude:{account.label}") if account.resolved else {}
+            if row.get("status") == "ok" and row.get("stale") is False:
+                windows = {name: {"remaining_pct": block.get("left_pct"), "resets_at": block.get("resets_at")}
+                           for name in ("weekly", "session5h") if (block := mapping(row, name))}
+        else:
+            if route == "codex":
+                try:
+                    label = resolve_codex_account_label(options.get("--codex-account"))
+                except CodexAccountRefused:
+                    continue
+                record = mapping(view.get("codex_accounts"), {"sub": "codex:a", "b-sub": "codex:b"}.get(label, ""))
+            elif route == "agy" and model.startswith("claude-"):
+                continue  # an AGY Claude model draws other windows
+            else:
+                record = mapping(view.get("agents"), "gemini" if route == "agy" else route)
+            probe = mapping(record, "codexbar")
+            # The probe's own freshness decides; a route status the pace overlay set to unknown does not.
+            if probe.get("stale") is False and probe.get("freshness") == "fresh":
+                if route != "cursor":
+                    windows = dict(mapping(probe, "windows"))
+                elif model.startswith("grok-"):
+                    # Grok draws the Cursor Models pool ("auto") within the included total. Other Models ("api",
+                    # also windows.tertiary) and the Grok Bot meter do not refuse it (claude-cto ruling, #1807).
+                    provider = mapping(probe, "provider_windows")
+                    windows = {name: provider[name] for name in ("total", "auto") if name in provider}
+        for name, window in sorted(windows.items()):
+            used = model_pause._window_used_pct(window)
+            reset = model_pause._reset_instant(window.get("resets_at") if isinstance(window, Mapping) else None)
+            if used is None or used < 100 or (reset is not None and reset <= now):
+                continue
+            exhausted.append(f"{route} ({model}) {name} window, resets "
+                             + (reset.isoformat(timespec="minutes") if reset else "at an unknown time"))
+    if not exhausted:
+        return None
+    return ("contract canary cannot pass: no allowance left on " + "; ".join(exhausted)
+            + "; cut after the reset (nothing built or published)")
+
+
 @dataclass
 class Cut:
     """One run's state: the work directory, its log and what has been published."""
@@ -1031,9 +1136,25 @@ class Cut:
         decision = preflight(head=self.head, last_tag=last_tag, last_tag_commit=tag_commit, baseline=baseline,
                              titles=titles, versions=versions, tags=tags, runs=run_rows, changelog=changelog)
         self.version = decision.version
+        proceeds = decision.action == "cut" or (self.dry_run and decision.action == "refuse")
+        if proceeds:
+            # A dry run and a cut refuse alike, before any build or publish.
+            from lu_machinery.fleet import credit_lane
+
+            # The candidate's own route plan, as its canary will run it.
+            plan = canary_plan(self.git(clone, "show", f"{self.head}:lu_machinery/review/contract_canary.py", check=False))
+            snapshot = credit_lane.read_routing_budget(timeout=30.0)  # a cut can wait; an unread budget refuses nothing
+            if refused := canary_allowance_refusal(snapshot, plan, now=dt.datetime.now(dt.UTC)):
+                raise CutError(refused)
+            diagnostics = snapshot.get("diagnostics") if isinstance(snapshot, Mapping) else None
+            unknown = ("candidate route plan unreadable" if not plan else "routing budget unread" if snapshot is None
+                       else None if isinstance(diagnostics, Mapping) and diagnostics.get("stale") is False
+                       else "routing budget stale")
+            self.say("contract canary allowance: "
+                     + (f"{unknown}; the canary decides" if unknown else "no window it needs reads a fresh 0%"))
         if decision.action == "cut":
             self.verify_ci_receipt(clone, run_rows)
-        if decision.action == "cut" or (self.dry_run and decision.action == "refuse"):
+        if proceeds:
             self.prepare_uv(manifests["pyproject.toml"])
         return decision, titles, versions["pyproject.toml"]
 

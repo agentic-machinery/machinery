@@ -294,7 +294,8 @@ the live canary (it prints the canary's plan and verifies/reports the configured
 release PR milestones). It is an optional
 diagnostic for the build and acceptance steps, never a readiness check and
 never a step before every cut: it can go on to build after the preflight
-would have refused the live cut. Cut as soon as readiness is established
+would have refused the live cut on the release state, though never past the
+canary allowance check. Cut as soon as readiness is established
 (see Release when ready). Each repository's optional `release_milestone` key in
 `lu_machinery/config/fleet_repos.yaml` sets the milestone attached to its
 release PRs (the adopt PR in the product repository and the post-release PR in
@@ -322,6 +323,28 @@ does these steps in order:
      candidate and in the product `main` checkout used for adoption and test
      collection. The product checkout must include `uv.lock`. These checks
      also apply to dry runs that proceed to a build.
+   - No usage window that the review-contract canary (step 9) needs reads a
+     fresh 0% left. The route plan (route, model and account) comes from
+     `_RUN_MODELS` in `$SHA`'s own `lu_machinery/review/contract_canary.py`,
+     read as a literal without running candidate code. The check reads the
+     routing budget the reviewer resolver reads. Each route's windows come
+     from a fresh probe only, whatever pace status the route shows:
+     - the Claude route's account row (weekly and five-hour);
+     - the Codex account's windows;
+     - the Gemini windows for AGY;
+     - for a Grok model on Cursor, the `total` and `auto` (Cursor Models)
+       provider windows. The Other Models pool and the Grok Bot meter do not
+       refuse.
+
+     Each window is judged with its own reset, so a window whose reset has
+     passed counts as unknown. The check refuses a cut and a dry run alike, before CI-receipt
+     reads, uv checks and any build, naming the route, model, window and
+     reset time. Some readings refuse nothing, and the canary itself still
+     decides:
+     - a Monitor that does not answer;
+     - an unreadable plan;
+     - a stale or unknown reading;
+     - an AGY route on a Claude model.
 2. **Release notes**, generated as described under Changelog.
 3. **Build** once from `git archive "$SHA"`, outside any checkout: export the
    locked `build` dependency group from `pyproject.toml`/`uv.lock` at `$SHA`
@@ -516,7 +539,8 @@ does these steps in order:
      the sealed candidate's gate and catalog, must succeed. The Codex route
      runs on Codex account a (`--codex-account sub`) and the Claude route on
      subscription account b; an account without allowance fails its route,
-     which blocks the release. The Codex unit unsets `CODEX_HOME` and the
+     which blocks the release. The preflight refuses first when the routing
+     budget already reads a route's allowance as a fresh 0% (step 1). The Codex unit unsets `CODEX_HOME` and the
      Codex and OpenAI key variables, so a value set in the user manager cannot
      move it off account a's login. The installed gate
      originally matched the keeper's runtime when canaries gated PR admission.
