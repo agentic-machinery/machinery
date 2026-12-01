@@ -52,11 +52,19 @@ each id in the packet's coverage set. Each row has four string fields.
   Markdown emphasis marks and backticks as captured. For an approval, each excerpt must be literal
   captured Sources output.
 
-The recorder looks for an excerpt exactly as written. Its one allowance is that a line break in the
-output, together with the indentation around it, may be written as one space. Copy JSON with its
-spacing as captured, for example `"lemma": "щодня", "pos": "adv"` from indented output. A number at
-either end of an excerpt must be the whole number. A changed word, tag, number or mark, or a space
-added or removed, still fails.
+The recorder trims each semicolon-separated clause; an evidence `quote` or `expected` text is used
+whole. The excerpt must then occur in the captured output as written, with one allowance. On both
+sides, a line break with the spaces and tabs around it counts as one space. A captured line break and
+its indentation may therefore be written as one space. Copy JSON with its spacing as captured, for
+example `"lemma": "щодня", "pos": "adv"` from indented output.
+
+Two edge rules apply to the excerpt. First, a `sources` clause, a source-naming clause, and a `quote`
+or `expected` that names a source term cannot have a letter, digit or underscore beside it in the
+output: `tag` does not match inside `stage`. Second, an excerpt that starts or ends with a digit cannot
+have another digit beside that digit, directly or across one point or comma: `0` and `8` do not
+match inside `0.8`. Signs and exponents are not checked, so copy a number with them. Any other
+change, such as a different word, tag, number or mark, or a space added or removed away from a line
+break, fails.
 
 For a bound attempt, include an `evidence` array on the row. Every item `evidence` entry must
 have a receipt id (`receipt_id`) and a non-empty `quote`. The `quote` inside an item `evidence`
