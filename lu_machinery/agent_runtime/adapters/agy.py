@@ -3408,6 +3408,13 @@ def _is_relative_to(path: Path, root: Path) -> bool:
     return True
 
 
+# AGY saves a normal-sized tool step with a two-line "Created At:" / "Completed At:" header
+# (68 bytes with fixed-width timestamps); a large one is saved without it. The transcript
+# reader drops the header, so the export drops exactly that one pair and nothing else:
+# citation offsets computed on either text are then the same.
+_SAVED_STEP_HEADER_RE = re.compile(r"\ACreated At: [^\n]*\nCompleted At: [^\n]*(?:\n|\Z)")
+
+
 def export_saved_step_outputs(app_data: Path) -> list[dict[str, Any]]:
     """Read each saved step body with the existing inliner, before the scratch is removed.
 
@@ -3469,7 +3476,7 @@ def export_saved_step_outputs(app_data: Path) -> list[dict[str, Any]]:
                 if body.missing_reason:
                     item["output_missing"] = body.missing_reason
                 else:
-                    item["output"] = body.text
+                    item["output"] = _SAVED_STEP_HEADER_RE.sub("", body.text, count=1)
                 saved.append(item)
                 seen.add(key)
     return saved
