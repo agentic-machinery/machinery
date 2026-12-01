@@ -1340,7 +1340,12 @@ def _run_rebaseline_gate(gate_argv: Sequence[str], stage: Path, *, timeout: floa
     }
     env[ENV_REBASELINE_CANDIDATE] = str(stage)
     try:
-        proc = subprocess.Popen(list(gate_argv), env=env, start_new_session=True)
+        # Operator-supplied gate argv (no shell) with scrubbed writer env, isolated session, and bounded timeout.
+        proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            list(gate_argv),
+            env=env,
+            start_new_session=True,
+        )
     except OSError as error:
         raise GenerationError("rebaseline_gate_failed", error.strerror or "") from error
     timed_out = False

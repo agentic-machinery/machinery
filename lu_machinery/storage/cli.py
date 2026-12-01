@@ -278,7 +278,8 @@ def _run_writer(selector: Path, command: list[str], timeout: float) -> int:
                 generations.ENV_WRITER_STAGING_ID: f"{held.stage_id[0]}:{held.stage_id[1]}",
             }
             try:
-                proc = subprocess.Popen(
+                # Operator-supplied writer argv (no shell), isolated in its own session and killed via killpg on exit/timeout.
+                proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                     command,
                     env=env,
                     pass_fds=(held.fd,),
