@@ -48,8 +48,13 @@ each id in the packet's coverage set. Each row has four string fields.
 - `finding` states the finding, or `none` when there is none. A semicolon-separated
   `finding` clause naming a source term such as CEFR, a dictionary, a rule, a tag, a paradigm
   or a Sources tool must be a literal excerpt of captured output. Put source excerpts in `sources`.
-- `sources` contains semicolon-separated excerpts, or `none`. Keep punctuation, quote marks
+- `sources` contains semicolon-separated excerpts, or `none`. Keep words, punctuation, quote marks
   and backticks as captured. For an approval, each excerpt must be literal captured Sources output.
+
+The recorder compares an excerpt with captured output after the same normalization on both sides.
+It decodes JSON string escapes, drops Markdown emphasis marks (`*`, `_`) and ignores whitespace layout:
+line breaks, indentation and spaces beside punctuation. An excerpt copied from indented JSON output or
+across a line break therefore matches. A changed word, tag, number or mark still fails.
 
 For a bound attempt, include an `evidence` array on the row. Every item `evidence` entry must
 have a receipt id (`receipt_id`) and a non-empty `quote`. The `quote` inside an item `evidence`
@@ -75,7 +80,7 @@ Put literal captured Sources excerpts, separated by semicolons, in the `sources`
 Use `none` for that string when the reply makes no source claim. Keep source excerpts in
 `sources` and retain their punctuation. Any semicolon-separated clause in `summary`
 that names a source term such as CEFR, a dictionary, a rule, a tag, a paradigm or
-a Sources tool must also occur literally in captured output.
+a Sources tool must also occur literally in captured output, compared as for item-packet excerpts above.
 A bound attempt can cite the captured receipt in an `evidence` array. Each entry contains
 `receipt_id` and a literal `quote` from that receipt's output.
 The verdict line and this object are the entire reply.

@@ -1453,8 +1453,41 @@ def _cited_fact_clauses(text: str, *, sources: bool) -> list[str]:
     ]
 
 
-def _claim_matches(claim: str, output: str) -> bool:
-    return re.search(r"(?<!\w)" + re.escape(claim) + r"(?!\w)", output) is not None
+# One JSON string escape (RFC 8259 section 7): a surrogate pair, another ``\uXXXX`` or a one-character escape.
+_JSON_ESCAPE = re.compile(
+    r"\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\[\"\\/bfnrt]"
+)
+# One Markdown emphasis span on one line: a ``*`` run anywhere, or a ``_`` run outside a word, that opens
+# before and closes after non-space text. The span text holds no delimiter of its kind, so each opener scans
+# only to the next delimiter or line end; an unpaired ``*`` (a reconstructed form such as ``*mati``) stays.
+_EMPHASIS = re.compile(
+    r"(\*{1,3})(?=[^\s*])([^\n*]*?[^\s*])\1|(?<!\w)(_{1,3})(?=[^\s_])([^\n_]*?[^\s_])\3(?!\w)"
+)
+
+
+@lru_cache(maxsize=256)
+def _claim_text(text: str) -> str:
+    """The text a claim match compares, the same for an excerpt and for captured output (#1867).
+
+    JSON string escapes are decoded, Markdown emphasis delimiters are dropped and whitespace layout is ignored:
+    every run is one space and none is kept beside punctuation. Words, punctuation, quote marks and backticks
+    still have to match, so a quote copied from indented JSON or across a line break matches its output and an
+    altered word, tag, number or mark does not.
+    """
+    text = _JSON_ESCAPE.sub(lambda escape: json.loads('"' + escape.group(0) + '"'), text)
+    text = _EMPHASIS.sub(lambda span: span.group(2) if span.group(2) is not None else span.group(4), text)
+    return re.sub(r" ?([^\w ]) ?", r"\1", " ".join(text.split()))
+
+
+def _claim_matches(claim: str, output: str, *, bounded: bool = True) -> bool:
+    """Whether captured output contains the claim; a bounded match also needs no word character either side."""
+    needle = _claim_text(claim)
+    if not needle:
+        return False
+    haystack = _claim_text(output)
+    if not bounded:
+        return needle in haystack
+    return re.search(r"(?<!\w)" + re.escape(needle) + r"(?!\w)", haystack) is not None
 
 
 def _captured_output(value: Any) -> str | None:
@@ -1592,8 +1625,8 @@ def validate_item_claims(
     """Validate item claims against the attempt receipt ledger, dropping unsupported references.
 
     A claim must cite an existing receipt in this attempt's ledger (matching review_id,
-    attempt_id, manifest_sha256) and provide a non-empty quote that is a literal substring
-    of that receipt's stored result. Unsupported and foreign-attempt citations are dropped,
+    attempt_id, manifest_sha256) and provide a non-empty quote that occurs in that receipt's
+    stored result once both are normalized (``_claim_text``). Unsupported and foreign-attempt citations are dropped,
     recorded with reasons for audit, and counted.
     """
     from lu_machinery.review.product_hooks import attempt_hooks
@@ -1776,7 +1809,7 @@ def validate_item_claims(
         stored_result = rec.get("result")
         if not isinstance(stored_result, str) or not stored_result.strip():
             return False, "uncaptured_output"
-        if has_quote and (quote not in stored_result or (_cited_fact().search(quote) and not _claim_matches(quote, stored_result))):
+        if has_quote and not _claim_matches(quote, stored_result, bounded=bool(_cited_fact().search(quote))):
             return False, "quote_not_in_result"
         return True, None
 
@@ -1916,8 +1949,8 @@ def validate_item_claims(
                             rec = indexed.get(rid)
                             if isinstance(rec, dict) and isinstance(rec.get("result"), str):
                                 stored_results.append(rec["result"])
-                        if not any(expected in res and (not _cited_fact().search(expected) or _claim_matches(expected, res))
-                                   for res in stored_results):
+                        bounded = bool(_cited_fact().search(expected))
+                        if not any(_claim_matches(expected, res, bounded=bounded) for res in stored_results):
                             reason = "quote_not_in_result"
                         else:
                             ok = True
