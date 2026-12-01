@@ -10,6 +10,8 @@ import json
 import os
 import select
 import shutil
+import signal
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -20,12 +22,14 @@ from pathlib import Path
 
 import pytest
 
+from lu_machinery.lib import readonly_sqlite
 from lu_machinery.lib.readonly_sqlite import open_readonly
-from lu_machinery.storage import cli, generations
+from lu_machinery.storage import cli, generations, topology
 from lu_machinery.storage.topology import GENERATIONS_DIRNAME, SELECTOR_NAME
 from lu_machinery.storage.wal_permissions import hold_database, lift_database
 
 _DiskUsage = namedtuple("_DiskUsage", ["total", "used", "free"])
+_REAL_LIVE_STORE_PATH = topology.live_store_path
 
 
 def _sha256_bytes(path: Path) -> str:
@@ -579,7 +583,9 @@ def test_failure_at_replace_leaves_both_receipts_published_and_selector_unchange
 def publish_store(tmp_path, monkeypatch):
     selector, directory = _make_store(tmp_path)
     monkeypatch.setattr(generations, "live_store_path", lambda: selector)
+    monkeypatch.setattr(topology, "live_store_path", lambda: selector)
     monkeypatch.setenv(generations.FREE_DISK_FLOOR_ENV, "0")
+    monkeypatch.setenv("LU_SOURCES_STAGE_GROWTH_BYTES", "0")
     monkeypatch.setenv(generations.WAL_CEILING_ENV, "0")
     previous = _add_generation(directory, "20261130T010000Z", ["previous"])
     _select(selector, previous)
@@ -861,3 +867,738 @@ def test_pinned_reader_second_connection_after_switch_keeps_generation(publish_s
         assert original.execute("SELECT value FROM items").fetchall() == [("pinned",)]
         assert current.execute("SELECT value FROM items").fetchall() == [("current",)]
         assert not list(first.generation.parent.glob(f"{first.generation.name}-*"))
+
+
+def test_store_writer_committed_row_then_exception_keeps_old_hash_and_selector(publish_store):
+    """Defect class: a committed write inside store_writer mutates the published generation on exception."""
+    selector, directory, previous = publish_store
+    before_hash = _sha256_bytes(previous)
+    with pytest.raises(RuntimeError, match="abort after commit"), generations.store_writer(selector) as stage:
+        assert stage != previous and stage != selector
+        with contextlib.closing(sqlite3.connect(stage)) as conn:
+            conn.execute("INSERT INTO items VALUES ('committed-then-aborted')")
+            conn.commit()
+        raise RuntimeError("abort after commit")
+    assert selector.resolve() == previous
+    assert _sha256_bytes(previous) == before_hash
+    assert stat.S_IMODE(previous.lstat().st_mode) == 0o444
+    assert list(directory.glob("*.db")) == [previous]
+    assert not list(selector.parent.glob(".sources-staging.*"))
+    with contextlib.closing(open_readonly(selector)) as reader:
+        assert reader.execute("SELECT value FROM items").fetchall() == [("previous",)]
+
+
+def test_child_nonzero_after_commit_discards_stage(publish_store):
+    """Defect class: storage write publishes committed stage rows when the child exits non-zero."""
+    selector, directory, previous = publish_store
+    before_hash = _sha256_bytes(previous)
+    child_code = (
+        "import sqlite3, sys\n"
+        "from pathlib import Path\n"
+        "from lu_machinery.storage import generations\n"
+        "sel = Path(sys.argv[1])\n"
+        "with generations.store_writer(sel) as stage:\n"
+        "    c = sqlite3.connect(stage)\n"
+        "    c.execute(\"INSERT INTO items VALUES ('child-aborted')\")\n"
+        "    c.commit()\n"
+        "    c.close()\n"
+        "sys.exit(7)\n"
+    )
+    rc = cli.main(["write", "--store", str(selector), "--", sys.executable, "-c", child_code, str(selector)])
+    assert rc == 7
+    assert selector.resolve() == previous
+    assert _sha256_bytes(previous) == before_hash
+    assert list(directory.glob("*.db")) == [previous]
+    assert not list(selector.parent.glob(".sources-staging.*"))
+    with contextlib.closing(open_readonly(selector)) as reader:
+        assert reader.execute("SELECT value FROM items").fetchall() == [("previous",)]
+
+
+def test_escaped_setsid_descendant_with_writable_fd_blocks_publish(publish_store, capsys):
+    """Defect class: an escaped setsid descendant holding a writable stage fd still allows publish."""
+    selector, directory, previous = publish_store
+    before_hash = _sha256_bytes(previous)
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    grandchild_pid: int | None = None
+    peer: socket.socket | None = None
+    try:
+        grandchild_code = (
+            "import os, socket, sys\n"
+            "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+            "sock = socket.create_connection(('127.0.0.1', int(sys.argv[2])), timeout=10)\n"
+            "sock.sendall(f'{os.getpid()}\\n'.encode())\n"
+            "print('ready', flush=True)\n"
+            "sock.recv(1)\n"
+            "os.close(fd)\n"
+        )
+        parent_code = (
+            "import select, sqlite3, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "from lu_machinery.storage import generations\n"
+            "sel = Path(sys.argv[1])\n"
+            "port = sys.argv[2]\n"
+            "gc_code = sys.argv[3]\n"
+            "with generations.store_writer(sel) as stage:\n"
+            "    c = sqlite3.connect(stage)\n"
+            "    c.execute(\"INSERT INTO items VALUES ('escaped')\")\n"
+            "    c.commit()\n"
+            "    c.close()\n"
+            "    gc = subprocess.Popen(\n"
+            "        [sys.executable, '-c', gc_code, str(stage), port],\n"
+            "        start_new_session=True,\n"
+            "        stdout=subprocess.PIPE,\n"
+            "        stdin=subprocess.DEVNULL,\n"
+            "        close_fds=True,\n"
+            "    )\n"
+            "    assert gc.stdout is not None and select.select([gc.stdout], [], [], 10)[0]\n"
+            "    assert gc.stdout.readline() == b'ready\\n'\n"
+            "    gc.stdout.close()\n"
+        )
+        rc = cli.main(
+            [
+                "write",
+                "--store",
+                str(selector),
+                "--",
+                sys.executable,
+                "-c",
+                parent_code,
+                str(selector),
+                str(port),
+                grandchild_code,
+            ]
+        )
+        err = capsys.readouterr().err
+        assert rc == 3
+        assert "stage_writable_handle_open" in err
+        assert selector.resolve() == previous
+        assert _sha256_bytes(previous) == before_hash
+        assert list(directory.glob("*.db")) == [previous]
+        assert not list(selector.parent.glob(".sources-staging.*"))
+
+        server.settimeout(5.0)
+        peer, _ = server.accept()
+        peer.settimeout(5.0)
+        grandchild_pid = int(peer.recv(64).decode().strip())
+    finally:
+        if peer is not None:
+            peer.close()
+        server.close()
+        if grandchild_pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(grandchild_pid, signal.SIGKILL)
+
+
+def test_timeout_kills_process_group(publish_store, capsys):
+    """Defect class: storage write --timeout leaves process-group descendants alive or publishes partial writes."""
+    selector, directory, previous = publish_store
+    before_hash = _sha256_bytes(previous)
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(2)
+    port = server.getsockname()[1]
+    pids: list[int] = []
+    peers: list[socket.socket] = []
+    try:
+        grandchild_code = (
+            "import os, socket, sys\n"
+            "sock = socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=10)\n"
+            "sock.sendall(f'{os.getpid()}\\n'.encode())\n"
+            "print('gc-ready', flush=True)\n"
+            "sock.recv(1)\n"
+        )
+        parent_code = (
+            "import os, select, socket, sqlite3, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "from lu_machinery.storage import generations\n"
+            "sel = Path(sys.argv[1])\n"
+            "port = sys.argv[2]\n"
+            "gc_code = sys.argv[3]\n"
+            "with generations.store_writer(sel) as stage:\n"
+            "    c = sqlite3.connect(stage)\n"
+            "    c.execute(\"INSERT INTO items VALUES ('timed-out')\")\n"
+            "    c.commit()\n"
+            "    c.close()\n"
+            "    gc = subprocess.Popen(\n"
+            "        [sys.executable, '-c', gc_code, port],\n"
+            "        stdout=subprocess.PIPE,\n"
+            "        stdin=subprocess.DEVNULL,\n"
+            "    )\n"
+            "    assert gc.stdout is not None and select.select([gc.stdout], [], [], 10)[0]\n"
+            "    assert gc.stdout.readline() == b'gc-ready\\n'\n"
+            "    sock = socket.create_connection(('127.0.0.1', int(port)), timeout=10)\n"
+            "    sock.sendall(f'{os.getpid()}\\n'.encode())\n"
+            "    sock.recv(1)\n"
+        )
+        rc = cli.main(
+            [
+                "write",
+                "--store",
+                str(selector),
+                "--timeout",
+                "1.0",
+                "--",
+                sys.executable,
+                "-c",
+                parent_code,
+                str(selector),
+                str(port),
+                grandchild_code,
+            ]
+        )
+        assert rc == 124
+        assert "stage is discarded" in capsys.readouterr().err
+        assert selector.resolve() == previous
+        assert _sha256_bytes(previous) == before_hash
+        assert list(directory.glob("*.db")) == [previous]
+        assert not list(selector.parent.glob(".sources-staging.*"))
+
+        server.settimeout(5.0)
+        for _ in range(2):
+            conn, _ = server.accept()
+            peers.append(conn)
+            conn.settimeout(5.0)
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = conn.recv(64)
+                assert chunk, "expected PID line before EOF"
+                data += chunk
+            pids.append(int(data.decode().strip()))
+            # SIGKILL closes the remote socket fd; EOF confirms process death without sleeping.
+            assert conn.recv(1) == b""
+        for pid in pids:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+    finally:
+        for conn in peers:
+            conn.close()
+        server.close()
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+
+def test_inherited_child_writes_stage_never_publishes(publish_store, tmp_path):
+    """Defect class: an inherited child publishes prematurely or writes directly to the selected generation."""
+    selector, _directory, previous = publish_store
+    before_hash = _sha256_bytes(previous)
+    marker = tmp_path / "child-report.txt"
+    child_code = (
+        "import os, sqlite3, sys\n"
+        "from pathlib import Path\n"
+        "from lu_machinery.lib.readonly_sqlite import open_readonly\n"
+        "from lu_machinery.storage import generations\n"
+        "sel = Path(sys.argv[1])\n"
+        "prev = Path(sys.argv[2])\n"
+        "report = Path(sys.argv[3])\n"
+        "expected_stage = Path(os.environ['LU_SOURCES_STAGING']).resolve()\n"
+        "with generations.store_writer(sel) as stage:\n"
+        "    assert stage.resolve() == expected_stage and stage.resolve() != prev.resolve()\n"
+        "    c = sqlite3.connect(stage)\n"
+        "    c.execute(\"INSERT INTO items VALUES ('from-child')\")\n"
+        "    c.commit()\n"
+        "    c.close()\n"
+        "assert sel.resolve() == prev.resolve(), 'child published instead of parent'\n"
+        "with open_readonly(prev) as reader:\n"
+        "    assert reader.execute('SELECT value FROM items').fetchall() == [('previous',)]\n"
+        "report.write_text('child-wrote-stage-only')\n"
+    )
+    rc = cli.main(
+        [
+            "write",
+            "--store",
+            str(selector),
+            "--",
+            sys.executable,
+            "-c",
+            child_code,
+            str(selector),
+            str(previous),
+            str(marker),
+        ]
+    )
+    assert rc == 0
+    assert marker.read_text() == "child-wrote-stage-only"
+    published = selector.resolve()
+    assert published != previous
+    assert _sha256_bytes(previous) == before_hash
+    assert not list(selector.parent.glob(".sources-staging.*"))
+    with contextlib.closing(open_readonly(selector)) as reader:
+        assert reader.execute("SELECT value FROM items ORDER BY rowid").fetchall() == [
+            ("previous",),
+            ("from-child",),
+        ]
+
+
+def test_stage_classified_tracked_and_guarded(publish_store, tmp_path, monkeypatch):
+    """Defect class: stages escape classification, connection tracking, data-dir resolution, or lock guards."""
+    selector, _directory, previous = publish_store
+    stage = selector.parent / ".sources-staging.0123456789abcdef.db"
+    stage.write_bytes(b"placeholder")
+
+    # 1. Classification, corpus name, data dir, and guard without a lock.
+    ref = topology.store_kind(stage)
+    assert ref == topology.StoreRef("stage", selector, selector.parent)
+    assert readonly_sqlite.corpus_database_name(stage) == "sources.db"
+    assert topology.store_data_dir(stage) == selector.parent.resolve()
+    assert readonly_sqlite.writable_store_refusal(stage) == "writer_lock_not_held"
+    with pytest.raises(readonly_sqlite.CorpusDatabaseWriteRefused):
+        readonly_sqlite.refuse_writable_corpus_database(stage)
+
+    # 2. Classifying a non-store path never opens the live store header (P1 residual).
+    live_root = tmp_path / "live-header-check"
+    (live_root / ".git").mkdir(parents=True)
+    (live_root / "data").mkdir()
+    live_db = live_root / "data" / "sources.db"
+    live_db.write_bytes(b"not-a-header-read")
+    live_db.chmod(0o000)
+    real_open = Path.open
+
+    def forbid_live_open(self: Path, *args: object, **kwargs: object):
+        if self.resolve() == live_db.resolve():
+            pytest.fail("store_kind opened the live store header")
+        return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setenv("LU_PRODUCT_ROOT", str(live_root))
+            patch.setattr(topology, "live_store_path", _REAL_LIVE_STORE_PATH.__wrapped__)
+            patch.setattr(Path, "open", forbid_live_open)
+            unrelated = tmp_path / "unrelated.db"
+            unrelated.write_bytes(b"x")
+            assert topology.store_kind(unrelated) == topology.StoreRef("other")
+    finally:
+        live_db.chmod(0o644)
+
+    # 3. Direct stage naming is refused by store_writer; wrong stage refused under lock; tracked connections close before seal.
+    with pytest.raises(generations.GenerationError) as direct_err, generations.store_writer(stage):
+        pytest.fail("store_writer accepted a stage directly")
+    assert direct_err.value.reason == "stage_named_directly"
+
+    with generations.writer_lock(selector):
+        # Owner acquisition recovers any stray stage left outside a session.
+        assert not stage.exists()
+        stage.write_bytes(b"placeholder")
+        try:
+            assert readonly_sqlite.writable_store_refusal(stage) == "not_staging_target"
+        finally:
+            stage.unlink()
+
+    tracked_conn: sqlite3.Connection | None = None
+    with generations.store_writer(selector) as active_stage:
+        assert readonly_sqlite.writable_store_refusal(active_stage) is None
+        other_stage = selector.parent / ".sources-staging.fedcba9876543210.db"
+        other_stage.write_bytes(b"other")
+        try:
+            assert readonly_sqlite.writable_store_refusal(other_stage) == "not_staging_target"
+        finally:
+            other_stage.unlink()
+        tracked_conn = sqlite3.connect(active_stage)
+        generations.track_connection(active_stage, tracked_conn)
+        tracked_conn.execute("INSERT INTO items VALUES ('tracked-open')")
+        tracked_conn.commit()
+        # Deliberately leave tracked_conn open; store_writer must close it before sealing/lease.
+    assert tracked_conn is not None
+    with pytest.raises(sqlite3.ProgrammingError):
+        tracked_conn.execute("SELECT 1")
+    assert selector.resolve() != previous
+    with contextlib.closing(open_readonly(selector)) as reader:
+        assert reader.execute("SELECT value FROM items ORDER BY rowid").fetchall() == [
+            ("previous",),
+            ("tracked-open",),
+        ]
+
+
+def test_selector_request_resolves_to_stage_during_session(tmp_path, monkeypatch):
+    """Defect class: resolve_store_for_write returns the selector/generation instead of the active stage."""
+    root = tmp_path / "repo"
+    (root / ".git").mkdir(parents=True)
+    data = root / "data"
+    gen_dir = data / GENERATIONS_DIRNAME
+    gen_dir.mkdir(parents=True)
+    selector = data / SELECTOR_NAME
+    previous = _add_generation(gen_dir, "20261130T010000Z", ["seed"])
+    _select(selector, previous)
+    before_hash = _sha256_bytes(previous)
+    monkeypatch.setattr(topology, "_store_locality", lambda _path: "local")
+    monkeypatch.setattr(topology, "live_store_path", lambda: selector)
+    monkeypatch.setattr(generations, "live_store_path", lambda: selector)
+    monkeypatch.setenv(generations.FREE_DISK_FLOOR_ENV, "0")
+    monkeypatch.setenv("LU_SOURCES_STAGE_GROWTH_BYTES", "0")
+
+    request = topology._prepare_store_write_target("sources", root, intent="update", env={})
+    assert isinstance(request, topology.ExplicitStoreWriteTarget)
+    assert topology.resolve_store_for_write("sources", root, intent="update", target=request) == topology.StoreRefusal(
+        "sources", "writer_lock_not_held"
+    )
+    with generations.store_writer(selector) as stage:
+        binding = topology.resolve_store_for_write("sources", root, intent="update", target=request)
+        assert isinstance(binding, topology.WriteStoreBinding)
+        assert binding.path == stage.resolve()
+        assert binding.sqlite_uri == stage.resolve().as_uri() + "?mode=rw"
+        with contextlib.closing(sqlite3.connect(binding.sqlite_uri, uri=True)) as conn:
+            conn.execute("INSERT INTO items VALUES ('via-binding')")
+            conn.commit()
+    assert topology.resolve_store_for_write("sources", root, intent="update", target=request) == topology.StoreRefusal(
+        "sources", "writer_lock_not_held"
+    )
+    assert selector.resolve() != previous
+    assert _sha256_bytes(previous) == before_hash
+    with contextlib.closing(open_readonly(selector)) as reader:
+        assert reader.execute("SELECT value FROM items ORDER BY rowid").fetchall() == [
+            ("seed",),
+            ("via-binding",),
+        ]
+
+
+def test_raw_rw_open_of_selected_refused(publish_store, monkeypatch):
+    """Defect class: a writer opens the selected generation or selector read-write directly."""
+    selector, _directory, previous = publish_store
+    before_hash = _sha256_bytes(previous)
+    monkeypatch.setattr(readonly_sqlite, "_stack_refusal", lambda _factory: None)
+
+    for target in (selector, previous):
+        assert readonly_sqlite.writable_store_refusal(target) == "selected_generation_immutable"
+        with pytest.raises(readonly_sqlite.CorpusDatabaseWriteRefused, match="selected_generation_immutable"):
+            readonly_sqlite.refuse_writable_corpus_database(target)
+
+    with generations.store_writer(selector):
+        for target in (selector, previous):
+            assert readonly_sqlite.writable_store_refusal(target) == "selected_generation_immutable"
+            with pytest.raises(readonly_sqlite.CorpusDatabaseWriteRefused, match="selected_generation_immutable"):
+                readonly_sqlite.refuse_writable_corpus_database(target)
+        if os.geteuid() != 0:
+            with pytest.raises(PermissionError):
+                os.open(previous, os.O_RDWR)
+            with pytest.raises(sqlite3.OperationalError):
+                conn = sqlite3.connect(previous.as_uri() + "?mode=rw", uri=True)
+                try:
+                    conn.execute("INSERT INTO items VALUES ('illegal')")
+                finally:
+                    conn.close()
+    assert _sha256_bytes(previous) == before_hash
+
+
+def test_storage_lift_store_refused(publish_store, capsys):
+    """Defect class: storage lift/hold or writer_lock(lift=True) makes a published generation or stage writable."""
+    selector, _directory, previous = publish_store
+    stage = selector.parent / ".sources-staging.0123456789abcdef.db"
+    stage.write_bytes(b"stage")
+    for command in ("lift", "hold"):
+        for target in (selector, previous, stage):
+            rc = cli.main([command, str(target)])
+            assert rc == 3
+            assert "selected_generation_immutable" in capsys.readouterr().err
+    assert stat.S_IMODE(previous.lstat().st_mode) == 0o444
+    with pytest.raises(TypeError):
+        generations.writer_lock(selector, lift=True)  # type: ignore[call-arg]
+    stage.unlink()
+
+
+def test_noop_session_publishes_nothing(publish_store):
+    """Defect class: a no-op write session publishes a duplicate generation or skips staging."""
+    selector, directory, previous = publish_store
+    before_hash = _sha256_bytes(previous)
+
+    with generations.store_writer(selector) as stage, contextlib.closing(sqlite3.connect(stage)) as conn:
+        assert stage != previous and stage != selector
+        assert topology.store_kind(stage).kind == "stage"
+        assert conn.execute("SELECT value FROM items").fetchall() == [("previous",)]
+        conn.execute("CREATE TABLE IF NOT EXISTS items (value TEXT)")
+        conn.commit()
+    assert selector.resolve() == previous
+    assert list(directory.glob("*.db")) == [previous]
+    assert _sha256_bytes(previous) == before_hash
+    assert not list(selector.parent.glob(".sources-staging.*"))
+
+    rc = cli.main(["write", "--store", str(selector), "--", sys.executable, "-c", "pass"])
+    assert rc == 0
+    assert selector.resolve() == previous
+    assert list(directory.glob("*.db")) == [previous]
+    assert not list(selector.parent.glob(".sources-staging.*"))
+
+
+def test_session_refuses_journal_mode_change(publish_store):
+    """Defect class: a session writer switches the DELETE stage to WAL and publishes journal-mode drift."""
+    selector, directory, previous = publish_store
+    before_hash = _sha256_bytes(previous)
+    with (
+        pytest.raises(generations.GenerationError) as refusal,
+        generations.store_writer(selector) as stage,
+        contextlib.closing(sqlite3.connect(stage)) as conn,
+    ):
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    assert refusal.value.reason == "stage_journal_mode_changed"
+    assert selector.resolve() == previous
+    assert _sha256_bytes(previous) == before_hash
+    assert list(directory.glob("*.db")) == [previous]
+    assert not list(selector.parent.glob(".sources-staging.*"))
+
+
+def test_same_size_content_drift_refused(publish_store):
+    """Defect class: same-size content drift on the selected generation passes size checks and gets staged."""
+    selector, directory, previous = publish_store
+    receipt = generations.read_receipt(previous)
+    assert receipt is not None
+    raw = bytearray(previous.read_bytes())
+    idx = raw.index(b"previous")
+    raw[idx : idx + len(b"previous")] = b"PREVIOUS"
+    lift_database(previous)
+    previous.write_bytes(bytes(raw))
+    hold_database(previous)
+    assert previous.stat().st_size == receipt["size_bytes"]
+    assert _sha256_bytes(previous) != receipt["sha256"]
+
+    with pytest.raises(generations.GenerationError) as refusal, generations.store_writer(selector):
+        pytest.fail("drifted generation was admitted into a write session")
+    assert refusal.value.reason == "selected_receipt_mismatch"
+    assert selector.resolve() == previous
+    assert list(directory.glob("*.db")) == [previous]
+    assert not list(selector.parent.glob(".sources-staging.*"))
+
+
+def test_copy_preallocation_enospc_refuses_before_data(publish_store, monkeypatch):
+    """Defect class: stage copy writes partial blocks before posix_fallocate reserves space or leaks the stage."""
+    selector, directory, previous = publish_store
+    writes_seen: list[int] = []
+    real_write = os.write
+
+    def spy_write(fd: int, data: bytes | memoryview) -> int:
+        writes_seen.append(len(data))
+        return real_write(fd, data)
+
+    def fail_fallocate(_fd: int, _offset: int, _length: int) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(generations.os, "posix_fallocate", fail_fallocate)
+    monkeypatch.setattr(generations.os, "write", spy_write)
+    with pytest.raises(generations.GenerationError) as refusal, generations.store_writer(selector):
+        pytest.fail("stage session entered after posix_fallocate ENOSPC")
+    assert refusal.value.reason == "stage_copy_failed"
+    assert writes_seen == []
+    assert selector.resolve() == previous
+    assert list(directory.glob("*.db")) == [previous]
+    assert not list(selector.parent.glob(".sources-staging.*"))
+
+
+def test_headroom_after_growth_refuses_and_frees_stage(publish_store, monkeypatch):
+    """Defect class: post-growth free space below the floor still publishes or fails without freeing stage blocks."""
+    selector, directory, previous = publish_store
+    before_hash = _sha256_bytes(previous)
+    floor = 10 * 1024**2
+    growth = 2 * 1024**2
+    monkeypatch.setenv(generations.FREE_DISK_FLOOR_ENV, str(floor))
+    monkeypatch.setenv(generations.STAGE_GROWTH_ENV, str(growth))
+    free_bytes = [50 * 1024**2]
+    monkeypatch.setattr(
+        generations.shutil,
+        "disk_usage",
+        lambda _path: _DiskUsage(100 * 1024**2, 100 * 1024**2 - free_bytes[0], free_bytes[0]),
+    )
+    with pytest.raises(generations.GenerationError) as refusal, generations.store_writer(selector) as stage:
+        with contextlib.closing(sqlite3.connect(stage)) as conn:
+            conn.execute("INSERT INTO items VALUES ('grew')")
+            conn.commit()
+        # Free space drops below floor after stage growth, before seal/publish.
+        free_bytes[0] = 5 * 1024**2
+    assert refusal.value.reason == "insufficient_headroom_after_growth"
+    assert selector.resolve() == previous
+    assert _sha256_bytes(previous) == before_hash
+    assert list(directory.glob("*.db")) == [previous]
+    assert not list(selector.parent.glob(".sources-staging.*"))
+
+
+def test_sqlite_full_discards(publish_store):
+    """Defect class: SQLITE_FULL during a staged write publishes partial rows or leaves a stage behind."""
+    selector, directory, previous = publish_store
+    before_hash = _sha256_bytes(previous)
+    with (
+        pytest.raises(sqlite3.OperationalError, match="database or disk is full"),
+        generations.store_writer(selector) as stage,
+    ):
+        conn = sqlite3.connect(stage)
+        try:
+            conn.execute("INSERT INTO items VALUES ('before-full')")
+            conn.commit()
+            pages = conn.execute("PRAGMA page_count").fetchone()[0]
+            conn.execute(f"PRAGMA max_page_count = {pages}")
+            conn.execute("INSERT INTO items VALUES (?)", ("x" * 65536,))
+            conn.commit()
+        finally:
+            conn.close()
+    assert selector.resolve() == previous
+    assert _sha256_bytes(previous) == before_hash
+    assert list(directory.glob("*.db")) == [previous]
+    assert not list(selector.parent.glob(".sources-staging.*"))
+    with contextlib.closing(open_readonly(selector)) as reader:
+        assert reader.execute("SELECT value FROM items").fetchall() == [("previous",)]
+
+
+def test_rebaseline_requires_expected_digest_and_gate_exit_zero(tmp_path, monkeypatch, capsys):
+    """Defect class: rebaseline publishes without matching expect_sha256, on gate failure, or without provenance."""
+    selector, directory = _make_store(tmp_path)
+    monkeypatch.setattr(generations, "live_store_path", lambda: selector)
+    monkeypatch.setattr(topology, "live_store_path", lambda: selector)
+    monkeypatch.setenv(generations.FREE_DISK_FLOOR_ENV, "0")
+    monkeypatch.setenv("LU_SOURCES_STAGE_GROWTH_BYTES", "0")
+
+    # Seed a legacy WAL generation with a stale receipt (mirrors G0 before activation).
+    g0 = _add_generation(directory, "20261130T010000Z", ["g0-row"], journal_mode="WAL")
+    _write_published_receipt(g0, sha256="0" * 64, size_bytes=123, state="published")
+    _select(selector, g0)
+    d0 = _sha256_bytes(g0)
+
+    # Ordinary write sessions refuse legacy WAL.
+    with pytest.raises(generations.GenerationError) as wal_refusal, generations.store_writer(selector):
+        pytest.fail("ordinary session admitted legacy WAL")
+    assert wal_refusal.value.reason == "selected_generation_legacy_wal"
+
+    # Missing --maintenance-window fails argparse (exit 2).
+    gate_ok = tmp_path / "gate_ok.py"
+    gate_log = tmp_path / "gate.log"
+    gate_ok.write_text(
+        "import os, stat\n"
+        "from pathlib import Path\n"
+        "from lu_machinery.lib.readonly_sqlite import open_readonly\n"
+        "cand = Path(os.environ['LU_SOURCES_CANDIDATE'])\n"
+        "assert stat.S_IMODE(cand.lstat().st_mode) == 0o444\n"
+        "assert cand.read_bytes()[18:20] == b'\\x01\\x01'\n"
+        "assert not any(Path(f'{cand}{s}').exists() for s in ('-wal', '-shm', '-journal'))\n"
+        "ro = cand.parent / '.gate-ro-probe'\n"
+        "ro.mkdir(exist_ok=True)\n"
+        "link = ro / cand.name\n"
+        "os.link(cand, link)\n"
+        "ro.chmod(0o555)\n"
+        "try:\n"
+        "    with open_readonly(link) as conn:\n"
+        "        assert conn.execute('SELECT value FROM items').fetchall() == [('g0-row',)]\n"
+        "finally:\n"
+        "    ro.chmod(0o755)\n"
+        "    link.unlink()\n"
+        "    ro.rmdir()\n"
+        f"Path({str(gate_log)!r}).write_text('ran')\n",
+        encoding="utf-8",
+    )
+    gate_cmd = f"{sys.executable} {gate_ok}"
+    with pytest.raises(SystemExit) as missing_flag:
+        cli.main(["rebaseline", "--store", str(selector), "--expect-sha256", d0, "--gate-command", gate_cmd])
+    assert missing_flag.value.code == 2
+    capsys.readouterr()
+
+    # Wrong --expect-sha256 refuses before running the gate.
+    wrong_d0 = ("a" if d0[0] != "a" else "b") + d0[1:]
+    rc_wrong = cli.main(
+        [
+            "rebaseline",
+            "--maintenance-window",
+            "--store",
+            str(selector),
+            "--expect-sha256",
+            wrong_d0,
+            "--gate-command",
+            gate_cmd,
+        ]
+    )
+    assert rc_wrong == 3
+    assert "rebaseline_expected_digest_mismatch" in capsys.readouterr().err
+    assert not gate_log.exists()
+    assert selector.resolve() == g0
+    assert not list(selector.parent.glob(".sources-staging.*"))
+
+    # Non-zero gate exit discards stage and leaves selector on G0.
+    gate_fail = tmp_path / "gate_fail.py"
+    gate_fail.write_text("import os, sys; assert os.environ['LU_SOURCES_CANDIDATE']; sys.exit(5)\n", encoding="utf-8")
+    rc_fail = cli.main(
+        [
+            "rebaseline",
+            "--maintenance-window",
+            "--store",
+            str(selector),
+            "--expect-sha256",
+            d0,
+            "--gate-command",
+            f"{sys.executable} {gate_fail}",
+        ]
+    )
+    assert rc_fail == 3
+    assert "rebaseline_gate_failed" in capsys.readouterr().err
+    assert selector.resolve() == g0
+    assert list(directory.glob("*.db")) == [g0]
+    assert not list(selector.parent.glob(".sources-staging.*"))
+
+    # Matching digest + exit-0 gate (including 0555 hardlink read) publishes DELETE G1 with provenance.
+    rc_ok = cli.main(
+        [
+            "rebaseline",
+            "--maintenance-window",
+            "--store",
+            str(selector),
+            "--expect-sha256",
+            d0,
+            "--gate-command",
+            gate_cmd,
+        ]
+    )
+    assert rc_ok == 0
+    assert gate_log.read_text() == "ran"
+    g1 = selector.resolve()
+    assert g1 != g0
+    assert g1.read_bytes()[18:20] == b"\x01\x01"
+    assert stat.S_IMODE(g1.lstat().st_mode) == 0o444
+    assert not list(g1.parent.glob(f"{g1.name}-*"))
+    assert not list(selector.parent.glob(".sources-staging.*"))
+    receipt = generations.read_receipt(g1)
+    assert receipt is not None
+    assert receipt["state"] == "published"
+    assert receipt["mode"] == "rebaseline"
+    assert receipt["previous"] == g0.name
+    assert receipt["previous_receipt_verified"] is False
+    assert receipt["source_sha256"] == d0
+    assert receipt["sha256"] == _sha256_bytes(g1)
+    assert receipt["size_bytes"] == g1.stat().st_size
+
+    # Ordinary store_writer now succeeds on the rebaselined DELETE generation.
+    with generations.store_writer(selector) as stage, contextlib.closing(sqlite3.connect(stage)) as conn:
+        conn.execute("INSERT INTO items VALUES ('after-rebaseline')")
+        conn.commit()
+    g2 = selector.resolve()
+    assert g2 != g1
+    with contextlib.closing(open_readonly(selector)) as reader:
+        assert reader.execute("SELECT value FROM items ORDER BY rowid").fetchall() == [
+            ("g0-row",),
+            ("after-rebaseline",),
+        ]
+
+    # Explicit --source converts an external/sidecarless WAL file cleanly too.
+    ext_wal = tmp_path / "external-wal.db"
+    _make_sqlite_file(ext_wal, ["ext-row"], journal_mode="WAL")
+    ext_sha = _sha256_bytes(ext_wal)
+    gate_ext = tmp_path / "gate_ext.py"
+    gate_ext.write_text(
+        "import os; from lu_machinery.lib.readonly_sqlite import open_readonly; "
+        "conn = open_readonly(os.environ['LU_SOURCES_CANDIDATE']); "
+        "assert conn.execute('SELECT value FROM items').fetchall() == [('ext-row',)]; conn.close()\n",
+        encoding="utf-8",
+    )
+    rc_ext = cli.main(
+        [
+            "rebaseline",
+            "--maintenance-window",
+            "--store",
+            str(selector),
+            "--source",
+            str(ext_wal),
+            "--expect-sha256",
+            ext_sha,
+            "--gate-command",
+            f"{sys.executable} {gate_ext}",
+        ]
+    )
+    assert rc_ext == 0
+    g3 = selector.resolve()
+    assert g3 != g2 and g3.read_bytes()[18:20] == b"\x01\x01"
+    receipt3 = generations.read_receipt(g3)
+    assert receipt3 is not None and receipt3["source_sha256"] == ext_sha and receipt3["previous_receipt_verified"] is False

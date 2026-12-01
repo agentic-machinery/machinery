@@ -579,14 +579,20 @@ def store_locality(path: Path) -> Literal["local", "network", "unknown"]:
 
 GENERATIONS_DIRNAME = "sources-generations"
 SELECTOR_NAME = "sources.db"
+STAGING_NAME_PREFIX = ".sources-staging."
 _GENERATION_NAME = re.compile(r"sources\.\d{8}T\d{6}Z-[0-9a-f]{12}\.db")
+_STAGE_NAME = re.compile(r"\.sources-staging\.[0-9a-f]{16}\.db")
 
-StoreKind = Literal["selector", "generation", "legacy_live", "other"]
+StoreKind = Literal["selector", "generation", "stage", "legacy_live", "other"]
 Layout = Literal["selector", "legacy_file", "missing"]
 
 
 def is_generation_name(name: str) -> bool:
     return bool(_GENERATION_NAME.fullmatch(name))
+
+
+def is_stage_name(name: str) -> bool:
+    return bool(_STAGE_NAME.fullmatch(name))
 
 
 @dataclass(frozen=True)
@@ -630,7 +636,7 @@ def inspect_selector(selector: Path) -> SelectorState:
 @functools.cache
 def live_store_path() -> Path:
     """The primary checkout's store path (selector, or the regular file before the bootstrap)."""
-    return resolve_active_sources_db(main_checkout_root(product_root()), env={}).path
+    return main_checkout_root(product_root()) / "data" / SELECTOR_NAME
 
 
 @dataclass(frozen=True)
@@ -647,9 +653,11 @@ def store_kind(path: str | os.PathLike[str]) -> StoreRef:
 
     A selector is a link named ``sources.db`` whose text starts with the
     generation directory. A generation is any path that resolves into a
-    generation directory (a differently named link to one included). Before the
-    bootstrap the store is the primary checkout's regular ``data/sources.db``.
-    Every other path (fixtures, staged copies, temporary builds) is ``other``.
+    generation directory (a differently named link to one included). A stage is
+    a ``.sources-staging.<16 hex>.db`` file whose sibling ``sources.db`` is a
+    selector. Before the bootstrap the store is the primary checkout's regular
+    ``data/sources.db``. Every other path (fixtures, temporary builds) is
+    ``other``.
     """
     raw = Path(os.path.abspath(os.fspath(path)))
     try:
@@ -662,6 +670,10 @@ def store_kind(path: str | os.PathLike[str]) -> StoreRef:
         return StoreRef("other")
     if resolved.parent.name == GENERATIONS_DIRNAME and is_generation_name(resolved.name):
         return StoreRef("generation", None, resolved.parent.parent)
+    if is_stage_name(resolved.name):
+        sibling = raw.parent / SELECTOR_NAME if is_stage_name(raw.name) and not raw.is_symlink() else resolved.parent / SELECTOR_NAME
+        if _names_selector(sibling):
+            return StoreRef("stage", sibling, sibling.parent)
     try:
         live = live_store_path()
         if resolved == live.resolve() and live.is_file() and not live.is_symlink():
@@ -829,9 +841,21 @@ def _validate_write_candidate(
                         for generation in generations:
                             if is_generation_name(generation.name) and path.samefile(generation):
                                 return refuse("target_is_active_store")
+                    try:
+                        siblings = tuple(live.parent.iterdir())
+                    except FileNotFoundError:
+                        siblings = ()
+                    for entry in siblings:
+                        if is_stage_name(entry.name) and path.samefile(entry):
+                            return refuse("target_is_active_store")
                 if live.exists() and _store_locality(live.resolve()) != "local":
                     return refuse("locality_" + _store_locality(live.resolve()))
-        if GENERATIONS_DIRNAME in resolved.parts or GENERATIONS_DIRNAME in path.resolve().parts:
+        if (
+            GENERATIONS_DIRNAME in resolved.parts
+            or GENERATIONS_DIRNAME in path.resolve().parts
+            or is_stage_name(resolved.name)
+            or is_stage_name(path.resolve().name)
+        ):
             return refuse("target_is_active_store")
     if path.is_symlink() and not path.exists():
         return refuse("store_missing")
@@ -938,9 +962,8 @@ def resolve_store_for_write(
         primary = main_checkout_root(default_repository_root(repository_root).resolve()).resolve()
         if store == "sources":
             from lu_machinery.lib.readonly_sqlite import (
-                _store_writers,
-                _store_writers_lock,
                 inherited_store_writer,
+                registered_store_writer,
                 writable_store_refusal,
             )
 
@@ -953,23 +976,33 @@ def resolve_store_for_write(
                 return StoreRefusal(store, "store_unavailable")
             if ref.kind == "generation":
                 return StoreRefusal(store, "generation_named_directly")
-            if requires_lock or ref.kind in {"selector", "legacy_live"}:
+            if requires_lock or ref.kind in {"selector", "legacy_live", "stage"}:
                 if ref.lock_dir is None:
                     return StoreRefusal(store, "writer_lock_not_held")
-                with _store_writers_lock:
-                    selector = _store_writers.get(os.path.realpath(ref.lock_dir))
-                if selector is None:
+                registered = registered_store_writer(ref.lock_dir)
+                if registered is not None:
+                    selector = registered.selector
+                    stage = registered.stage
+                else:
                     inherited = inherited_store_writer(ref.lock_dir)
-                    selector = None if inherited is None else inherited[1]
-                if selector is None:
-                    return StoreRefusal(store, "writer_lock_not_held")
-                if Path(os.path.abspath(selector)) != Path(os.path.abspath(path)):
-                    return StoreRefusal(store, "not_selected_generation")
-                state = inspect_selector(path)
-                if state.layout not in {"selector", "legacy_file"}:
-                    return StoreRefusal(store, state.reason)
-                if reason := writable_store_refusal(path):
-                    return StoreRefusal(store, reason)
+                    if inherited is None:
+                        return StoreRefusal(store, "writer_lock_not_held")
+                    selector = inherited.selector
+                    stage = inherited.stage
+                if ref.kind == "stage":
+                    if reason := writable_store_refusal(path):
+                        return StoreRefusal(store, reason)
+                else:
+                    if Path(os.path.abspath(selector)) != Path(os.path.abspath(path)):
+                        return StoreRefusal(store, "not_selected_generation")
+                    state = inspect_selector(path)
+                    if state.layout not in {"selector", "legacy_file"}:
+                        return StoreRefusal(store, state.reason)
+                    if stage is None:
+                        return StoreRefusal(store, "selected_generation_immutable")
+                    if reason := writable_store_refusal(stage):
+                        return StoreRefusal(store, reason)
+                    path = stage
         checked = _validate_write_candidate(store, path, primary, prepared.role, intent, operation,
                                             dict(prepared.environment), final=True)
         if isinstance(checked, StoreRefusal):

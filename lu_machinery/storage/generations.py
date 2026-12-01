@@ -33,14 +33,18 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import secrets
+import shlex
 import shutil
+import signal
 import sqlite3
 import stat
+import subprocess
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -50,6 +54,8 @@ from lu_machinery.common import json_depth
 from lu_machinery.lib.readonly_sqlite import (
     ENV_STORE_WRITER_FD,
     ENV_STORE_WRITER_SELECTOR,
+    ENV_STORE_WRITER_STAGING,
+    ENV_STORE_WRITER_STAGING_ID,
     STORE_WRITER_LOCK_NAME,
     SQLiteConnection,
     inherited_store_writer,
@@ -61,20 +67,28 @@ from lu_machinery.lib.readonly_sqlite import (
 from lu_machinery.storage.topology import (
     GENERATIONS_DIRNAME,
     SELECTOR_NAME,
+    STAGING_NAME_PREFIX,
     Layout,
     SelectorState,
     StoreKind,
     StoreRef,
     inspect_selector,
     is_generation_name,
+    is_stage_name,
     live_store_path,
     store_kind,
 )
 from lu_machinery.storage.wal_permissions import get_companion_paths, hold_database, lift_database
 
 __all__ = [
+    "ENV_WRITER_FD",
+    "ENV_WRITER_SELECTOR",
+    "ENV_WRITER_STAGING",
+    "ENV_WRITER_STAGING_ID",
     "GENERATIONS_DIRNAME",
     "SELECTOR_NAME",
+    "STAGE_GROWTH_BYTES",
+    "STAGE_GROWTH_ENV",
     "GenerationError",
     "HeldWriter",
     "Layout",
@@ -85,10 +99,15 @@ __all__ = [
     "StoreRef",
     "inspect_selector",
     "is_generation_name",
+    "is_stage_name",
     "live_store_path",
     "one_generation",
     "publish_generation",
     "reader_pin",
+    "rebaseline_generation",
+    "require_copy_space",
+    "require_headroom_after_growth",
+    "stage_growth_bytes",
     "store_kind",
     "store_writer",
     "writable_open_refusal",
@@ -102,16 +121,19 @@ WRITER_LOCK_NAME = STORE_WRITER_LOCK_NAME
 RECEIPT_SUFFIX = ".receipt.json"
 RECEIPT_SCHEMA = "sources-generation.receipt.v1"
 # A process started by ``python -m scripts.storage write`` inherits the
-# parent's locked descriptor and the selector it locked.
+# parent's locked descriptor, selector and bound stage path/inode.
 ENV_WRITER_FD = ENV_STORE_WRITER_FD
 ENV_WRITER_SELECTOR = ENV_STORE_WRITER_SELECTOR
+ENV_WRITER_STAGING = ENV_STORE_WRITER_STAGING
+ENV_WRITER_STAGING_ID = ENV_STORE_WRITER_STAGING_ID
+ENV_REBASELINE_CANDIDATE = "LU_SOURCES_CANDIDATE"
 
 _WRITE_BITS = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
 _SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
 _MAX_RECEIPT_BYTES = 1024 * 1024
 _LOG = logging.getLogger(__name__)
 
-PublishMode = Literal["publish", "bootstrap", "restore"]
+PublishMode = Literal["publish", "bootstrap", "restore", "rebaseline"]
 
 
 class GenerationError(RuntimeError):
@@ -164,7 +186,8 @@ class HeldWriter:
     layout: Layout
     generation: Path | None
     fingerprint: tuple[Any, ...] | None
-    lifted: bool = False
+    stage: Path | None = None
+    stage_id: tuple[int, int] | None = None
     inherited: bool = False
     _fd: int = -1
     _connections: list[SQLiteConnection] = field(default_factory=list)
@@ -180,8 +203,37 @@ class HeldWriter:
         return self._fd
 
     def track(self, connection: SQLiteConnection) -> None:
-        """Close ``connection`` when the lock is released, if its owner has not."""
+        """Close ``connection`` before sealing or when the lock is released."""
         self._connections.append(connection)
+
+    def close_tracked_connections(self) -> None:
+        """Close every tracked connection and clear the list."""
+        connections = list(self._connections)
+        self._connections.clear()
+        errors: list[Exception] = []
+        for connection in connections:
+            try:
+                connection.close()
+            except sqlite3.Error as error:
+                errors.append(error)
+        if errors:
+            raise ExceptionGroup("writer lock release", errors)
+
+    def bind_stage(self, stage: Path, stage_id: tuple[int, int]) -> None:
+        """Bind an active staging copy to this lock holder."""
+        with _held_lock:
+            self.stage = stage
+            self.stage_id = stage_id
+            if not self._released:
+                register_store_writer(self.selector, stage=stage, stage_id=stage_id)
+
+    def clear_stage(self) -> None:
+        """Unbind any active staging copy from this lock holder."""
+        with _held_lock:
+            self.stage = None
+            self.stage_id = None
+            if not self._released:
+                register_store_writer(self.selector, stage=None, stage_id=None)
 
 
 _held: dict[Path, HeldWriter] = {}
@@ -212,29 +264,36 @@ def _current(directory: Path) -> HeldWriter | None:
     inherited = inherited_store_writer(directory)
     if inherited is None:
         return None
-    fd, selector = inherited
-    state = inspect_selector(selector)
+    state = inspect_selector(inherited.selector)
     if state.layout not in ("selector", "legacy_file"):
         return None
-    return HeldWriter(selector, state.layout, state.generation, None, inherited=True, _fd=fd)  # type: ignore[arg-type]
+    return HeldWriter(
+        inherited.selector,
+        state.layout,  # type: ignore[arg-type]
+        state.generation,
+        None,
+        stage=inherited.stage,
+        stage_id=inherited.stage_id,
+        inherited=True,
+        _fd=inherited.fd,
+    )
 
 
 @contextlib.contextmanager
 def writer_lock(
     selector: Path,
     *,
-    lift: bool = False,
     allow_missing: bool = False,
     allow_selected_receipt_mismatch: bool = False,
 ) -> Iterator[HeldWriter]:
     """Hold the store-wide writer lock; resolve the selector only after it is held.
 
     The lock is never waited for: a busy lock is the refusal ``writer_lock_busy``.
-    ``lift`` makes a held (read-only) generation writable for this holder and
-    holds it again on release. Connections passed to ``HeldWriter.track`` are
-    closed before the lock is released. An owner recovers interrupted publications
-    before yielding. A verified restore can bypass a mismatched legacy selected
-    receipt so it can select a verified target under the same lock.
+    The selected generation is never lifted in place. Connections passed to
+    ``HeldWriter.track`` are closed before sealing or on release. An owner
+    recovers interrupted publications before yielding. A verified restore or
+    rebaseline can bypass a mismatched legacy selected receipt so it can select
+    a verified target under the same lock.
     """
     selector = Path(os.path.abspath(selector))
     if selector.name != SELECTOR_NAME:
@@ -246,7 +305,7 @@ def writer_lock(
         if key in _held:
             raise GenerationError("writer_lock_busy", "already held by this process")
     inherited = inherited_store_writer(directory)
-    fd = inherited[0] if inherited is not None else _open_lock(directory)
+    fd = inherited.fd if inherited is not None else _open_lock(directory)
     try:
         if inherited is None:
             try:
@@ -264,15 +323,14 @@ def writer_lock(
             state.layout,  # type: ignore[arg-type]
             generation,
             None if generation is None else fingerprint(generation),
+            stage=None if inherited is None else inherited.stage,
+            stage_id=None if inherited is None else inherited.stage_id,
             inherited=inherited is not None,
             _fd=fd,
         )
-        if lift and generation is not None and inherited is None and is_held(generation):
-            lift_database(generation)
-            held.lifted = True
         with _held_lock:
             _held[key] = held
-            register_store_writer(selector)
+            register_store_writer(selector, stage=held.stage, stage_id=held.stage_id)
         try:
             yield held
         finally:
@@ -280,48 +338,189 @@ def writer_lock(
                 _held.pop(key, None)
                 unregister_store_writer(selector)
             held._released = True
-            errors: list[Exception] = []
-            for connection in held._connections:
-                try:
-                    connection.close()
-                except sqlite3.Error as error:
-                    errors.append(error)
-            if held.lifted and held.generation is not None:
-                try:
-                    hold_database(held.generation, strict=False)
-                except OSError as error:
-                    errors.append(error)
-            if errors:
-                raise ExceptionGroup("writer lock release", errors)
+            held.close_tracked_connections()
     finally:
         if inherited is None:
             os.close(fd)
 
 
+def _discard_stage(stage: Path) -> None:
+    """Remove a private staging file and any SQLite sidecars on a best-effort basis."""
+    removed = False
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        target = Path(f"{stage}{suffix}")
+        try:
+            target.unlink()
+            removed = True
+        except FileNotFoundError:
+            continue
+    if removed:
+        with contextlib.suppress(OSError):
+            _fsync_path(stage.parent, directory=True)
+
+
+def _verify_selected_for_session(selected: Path) -> tuple[str, int]:
+    """Require a held DELETE selected generation with no sidecars and a valid published receipt."""
+    if not is_held(selected):
+        raise GenerationError("current_generation_writable")
+    journal = _header_journal_mode(selected)
+    if journal == "wal":
+        raise GenerationError("selected_generation_legacy_wal")
+    if journal != "delete":
+        raise GenerationError("candidate_not_sqlite")
+    if _inspect_companions(selected, sidecar_error="selected_sidecar_not_regular_file"):
+        raise GenerationError("selected_sidecars_present")
+    try:
+        receipt = read_receipt(selected)
+    except GenerationError:
+        raise GenerationError("selected_receipt_mismatch") from None
+    if (
+        receipt is None
+        or receipt.get("schema") != RECEIPT_SCHEMA
+        or receipt.get("generation") != selected.name
+        or receipt.get("state") != "published"
+        or not isinstance(receipt.get("sha256"), str)
+        or _SHA256_RE.fullmatch(receipt["sha256"]) is None
+        or type(receipt.get("size_bytes")) is not int
+        or receipt["size_bytes"] < 0
+    ):
+        raise GenerationError("selected_receipt_mismatch")
+    return receipt["sha256"].lower(), receipt["size_bytes"]
+
+
+def _create_stage_copy(
+    source: Path,
+    data_dir: Path,
+    *,
+    expected_sha256: str,
+    expected_size: int | None,
+    mismatch_reason: str,
+) -> tuple[Path, tuple[int, int], bytes]:
+    """Preallocate and copy ``source`` to an exclusive stage while verifying its SHA-256."""
+    with _open_candidate(source) as src_fd:
+        src_stat = os.fstat(src_fd)
+        src_size = src_stat.st_size
+        if expected_size is not None and src_size != expected_size:
+            raise GenerationError(mismatch_reason)
+        require_copy_space(data_dir, src_size)
+        stage = data_dir / f"{STAGING_NAME_PREFIX}{secrets.token_hex(8)}.db"
+        try:
+            try:
+                with stage.open("xb") as dst:
+                    dst_fd = dst.fileno()
+                    if src_size > 0:
+                        os.posix_fallocate(dst_fd, 0, src_size)
+                    digest = hashlib.sha256()
+                    copied = 0
+                    header = bytearray()
+                    while chunk := os.read(src_fd, 1 << 20):
+                        if len(header) < 20:
+                            header.extend(chunk[: 20 - len(header)])
+                        digest.update(chunk)
+                        view = memoryview(chunk)
+                        while view:
+                            written = os.write(dst_fd, view)
+                            if written <= 0:
+                                raise OSError(errno.EIO, "short write during stage copy")
+                            view = view[written:]
+                        copied += len(chunk)
+                    stage_stat = os.fstat(dst_fd)
+            except OSError as error:
+                raise GenerationError("stage_copy_failed", error.strerror or "") from error
+            after_src = os.fstat(src_fd)
+            if (
+                copied != src_size
+                or _file_stamp(after_src) != _file_stamp(src_stat)
+                or after_src.st_ctime_ns != src_stat.st_ctime_ns
+            ):
+                raise GenerationError(mismatch_reason, "source changed during copy")
+            if digest.hexdigest() != expected_sha256:
+                raise GenerationError(mismatch_reason)
+            if len(header) < 20 or header[:16] != b"SQLite format 3\x00":
+                raise GenerationError("candidate_not_sqlite")
+            return stage, (stage_stat.st_dev, stage_stat.st_ino), bytes(header[18:20])
+        except BaseException:
+            _discard_stage(stage)
+            raise
+
+
+@contextlib.contextmanager
+def _stage_session(selector: Path) -> Iterator[HeldWriter]:
+    """Run one staged write session: copy, yield stage, close connections, seal and publish."""
+    with writer_lock(selector) as held:
+        if held.layout == "legacy_file":
+            raise GenerationError("selector_is_regular_file")
+        if held.generation is None:
+            raise GenerationError("selector_missing")
+        expected_sha256, expected_size = _verify_selected_for_session(held.generation)
+        stage, stage_id, initial_header_mode_bytes = _create_stage_copy(
+            held.generation,
+            held.data_dir,
+            expected_sha256=expected_sha256,
+            expected_size=expected_size,
+            mismatch_reason="selected_receipt_mismatch",
+        )
+        held.bind_stage(stage, stage_id)
+        committed = False
+        try:
+            yield held
+        except BaseException:
+            held.clear_stage()
+            try:
+                held.close_tracked_connections()
+            except Exception as close_error:
+                _LOG.warning("stage_session_close_failed: %s", close_error)
+            _discard_stage(stage)
+            raise
+        try:
+            held.close_tracked_connections()
+            held.clear_stage()
+            publication = _publish_session_stage(
+                stage,
+                held,
+                stage_id=stage_id,
+                initial_header_mode_bytes=initial_header_mode_bytes,
+                verified_input_sha256=expected_sha256,
+            )
+            committed = publication is not None
+        except SelectorSwitchNotDurable:
+            committed = True
+            raise
+        finally:
+            held.clear_stage()
+            if not committed:
+                _discard_stage(stage)
+
+
 @contextlib.contextmanager
 def store_writer(path: str | os.PathLike[str]) -> Iterator[Path]:
-    """Yield the file a writer may open for ``path``, under the writer lock when it is the store.
+    """Yield the file a writer may open for ``path``, staging writes when it is the store.
 
-    The store (selector or pre-bootstrap live file) is resolved after the lock
-    is held, and its held generation is lifted for the duration. Any other path
-    (a fixture, a staged copy) is yielded unchanged with no lock. Naming a
-    generation file directly is refused: a writer must go through the selector.
+    When ``path`` names the Sources selector, this acquires the writer lock,
+    copies the verified DELETE generation to an exclusive private stage, yields
+    that stage, and on normal exit closes tracked connections, seals, checks
+    for no-op and headroom, and publishes a new generation. Any exception
+    discards the stage. An inherited child receives the parent's stage and never
+    publishes. Naming a generation or stage directly is refused. Any other path
+    (a fixture or external build) is yielded unchanged with no lock.
     """
     ref = store_kind(path)
     if ref.kind == "other":
         yield Path(path)
         return
+    if ref.kind == "stage":
+        raise GenerationError("stage_named_directly", "open the selector data/sources.db instead")
     if ref.kind == "generation" or ref.selector is None or ref.lock_dir is None:
         raise GenerationError("generation_named_directly", "open the selector data/sources.db instead")
     current = _current(ref.lock_dir)
     if current is not None and current.inherited:
-        if current.generation is None:
-            raise GenerationError("selector_missing")
-        yield current.generation
+        if current.stage is None:
+            raise GenerationError("stage_missing")
+        yield current.stage
         return
-    with writer_lock(ref.selector, lift=True) as held:
-        assert held.generation is not None
-        yield held.generation
+    with _stage_session(ref.selector) as held:
+        assert held.stage is not None
+        yield held.stage
 
 
 def track_connection(path: str | os.PathLike[str], connection: SQLiteConnection) -> None:
@@ -394,6 +593,11 @@ FREE_DISK_FLOOR_ENV = "LU_EVIDENCE_FREE_DISK_FLOOR_BYTES"
 RESTORE_MARGIN_BYTES = 1024**2
 RESTORE_MARGIN_ENV = "LU_SOURCES_RESTORE_MARGIN_BYTES"
 
+# Copy admission requires room for the copy, the free-disk floor, and stage
+# growth headroom (default 4 GiB, matching the former WAL ceiling).
+STAGE_GROWTH_BYTES = 4 * 1024**3
+STAGE_GROWTH_ENV = "LU_SOURCES_STAGE_GROWTH_BYTES"
+
 
 def _limit(env_name: str, default: int) -> int:
     raw = os.environ.get(env_name)
@@ -420,6 +624,11 @@ def restore_margin_bytes() -> int:
     return _limit(RESTORE_MARGIN_ENV, RESTORE_MARGIN_BYTES)
 
 
+def stage_growth_bytes() -> int:
+    """Current growth headroom required before copying a stage."""
+    return _limit(STAGE_GROWTH_ENV, STAGE_GROWTH_BYTES)
+
+
 def required_free_bytes(generation_bytes: int) -> int:
     """A generation, plus the evidence readers' free-disk floor, plus room for a full WAL."""
     return generation_bytes + free_disk_floor_bytes() + wal_ceiling_bytes()
@@ -430,6 +639,22 @@ def require_free_space(directory: Path, generation_bytes: int) -> None:
     free = shutil.disk_usage(directory).free
     if free < needed:
         raise GenerationError("insufficient_free_space", f"{free} bytes free, {needed} required")
+
+
+def require_copy_space(directory: Path, source_bytes: int) -> None:
+    """Require source size + free-disk floor + stage growth headroom before copying."""
+    needed = source_bytes + free_disk_floor_bytes() + stage_growth_bytes()
+    free = shutil.disk_usage(directory).free
+    if free < needed:
+        raise GenerationError("insufficient_free_space", f"{free} bytes free, {needed} required")
+
+
+def require_headroom_after_growth(directory: Path) -> None:
+    """Require at least the free-disk floor after the stage has already been written."""
+    needed = free_disk_floor_bytes()
+    free = shutil.disk_usage(directory).free
+    if free < needed:
+        raise GenerationError("insufficient_headroom_after_growth", f"{free} bytes free, {needed} required")
 
 
 def require_restore_space(directory: Path) -> None:
@@ -954,6 +1179,315 @@ class Publication:
     mode: PublishMode
 
 
+def _assert_owns_lock(held: HeldWriter) -> None:
+    with _held_lock:
+        owns = _held.get(_key(held.data_dir)) is held
+    if not owns or held._released or held.inherited:
+        raise GenerationError("writer_lock_not_held")
+
+
+def _commit_sealed_candidate(
+    candidate: Path,
+    fd: int,
+    sealed: os.stat_result,
+    *,
+    digest: str,
+    size_bytes: int,
+    held: HeldWriter,
+    directory: Path,
+    previous: Path | None,
+    stamp: datetime,
+    mode: Literal["publish", "bootstrap", "rebaseline"],
+    preserve_candidate_on_failure: bool,
+    extra_receipt_fields: dict[str, Any] | None = None,
+) -> Publication:
+    """Link an already-sealed, hashed candidate into generations, write its final receipt and switch."""
+    selector = held.selector
+    linked: Path | None = None
+    stage_unlinked = False
+    try:
+        if mode == "bootstrap":
+            require_free_space(held.data_dir, size_bytes)
+        else:
+            require_headroom_after_growth(held.data_dir)
+        generation = directory / generation_name(digest, stamp)
+        if os.path.lexists(receipt_path(generation)):
+            raise GenerationError("generation_name_taken")
+        _require_no_stage_sidecars(candidate)
+        _require_bound_seal(candidate, fd, sealed)
+        try:
+            os.link(candidate, generation, follow_symlinks=False)
+        except FileExistsError:
+            raise GenerationError("generation_name_taken") from None
+        linked = generation
+        if _file_stamp(generation.lstat()) != _file_stamp(sealed):
+            raise GenerationError("stage_changed_after_seal")
+        _require_no_stage_sidecars(generation)
+        os.fsync(fd)
+        _fsync_path(directory, directory=True)
+        if mode in ("publish", "rebaseline"):
+            if _file_stamp(candidate.lstat()) != _file_stamp(sealed):
+                raise GenerationError("stage_changed_after_seal")
+            candidate.unlink()
+            stage_unlinked = True
+            _fsync_path(candidate.parent, directory=True)
+        payload: dict[str, Any] = {
+            "schema": RECEIPT_SCHEMA,
+            "generation": generation.name,
+            "previous": None if previous is None or mode == "bootstrap" else previous.name,
+            "sha256": digest,
+            "size_bytes": size_bytes,
+            "published_at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "mode": mode,
+            "state": "published",
+        }
+        if extra_receipt_fields:
+            payload.update(extra_receipt_fields)
+        _write_receipt(generation, payload)
+        generation_fingerprint = fingerprint(generation)
+        _switch_selector(selector, generation.name)
+    except SelectorSwitchNotDurable:
+        # Either selector may survive a crash. Both generations must stay intact.
+        raise
+    except (GenerationError, OSError) as error:
+        if linked is not None:
+            try:
+                if preserve_candidate_on_failure and stage_unlinked:
+                    # The generation may now be the only link to the sealed bytes.
+                    # Restore the original name durably before considering that link disposable.
+                    os.link(linked, candidate, follow_symlinks=False)
+                    _fsync_path(candidate.parent, directory=True)
+                receipt_path(linked).unlink(missing_ok=True)
+                linked.unlink()
+                _fsync_path(linked.parent, directory=True)
+            except OSError as rollback_error:
+                raise GenerationError("publish_rollback_failed", linked.name) from rollback_error
+        if isinstance(error, OSError):
+            raise GenerationError("publish_failed_retryable", error.strerror or "") from error
+        raise
+
+    held.generation = generation
+    held.fingerprint = generation_fingerprint
+    held.layout = "selector"
+    return Publication(generation, None if mode == "bootstrap" else previous, digest, mode)
+
+
+def _publish_session_stage(
+    stage: Path,
+    held: HeldWriter,
+    *,
+    stage_id: tuple[int, int],
+    initial_header_mode_bytes: bytes,
+    verified_input_sha256: str,
+    now: datetime | None = None,
+) -> Publication | None:
+    """Seal and publish a session's private stage, or return ``None`` on a byte-identical no-op."""
+    _assert_owns_lock(held)
+    selector = held.selector
+    state = inspect_selector(selector)
+    if state.layout != "selector" or state.generation is None:
+        raise GenerationError(state.reason)
+    previous = state.generation
+    if previous != held.generation or fingerprint(previous) != held.fingerprint:
+        raise GenerationError("current_generation_changed")
+    if not is_held(previous):
+        raise GenerationError("current_generation_writable")
+    stamp = (now or datetime.now(UTC)).astimezone(UTC)
+    directory = _ensure_generations_dir(selector)
+    with _open_candidate(stage) as fd:
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) != stage_id:
+            raise GenerationError("stage_changed_after_seal")
+        header = os.pread(fd, 20, 0)
+        if len(header) < 20 or header[:16] != b"SQLite format 3\x00":
+            raise GenerationError("candidate_not_sqlite")
+        if header[18:20] != initial_header_mode_bytes:
+            raise GenerationError("stage_journal_mode_changed")
+        sealed = _seal_candidate(stage, fd, info)
+        digest, size_bytes = _hash_held_fd(fd)
+        if digest == verified_input_sha256:
+            return None
+        return _commit_sealed_candidate(
+            stage,
+            fd,
+            sealed,
+            digest=digest,
+            size_bytes=size_bytes,
+            held=held,
+            directory=directory,
+            previous=previous,
+            stamp=stamp,
+            mode="publish",
+            preserve_candidate_on_failure=False,
+        )
+
+
+def _check_full_integrity(path: Path) -> None:
+    try:
+        with contextlib.closing(open_readonly(path, timeout=0)) as connection:
+            result = connection.execute("PRAGMA integrity_check").fetchall()
+    except sqlite3.Error as error:
+        raise GenerationError("stage_integrity_check_failed") from error
+    if result != [("ok",)]:
+        raise GenerationError("stage_integrity_check_failed")
+
+
+def _run_rebaseline_gate(gate_argv: Sequence[str], stage: Path, *, timeout: float) -> None:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {ENV_WRITER_FD, ENV_WRITER_SELECTOR, ENV_WRITER_STAGING, ENV_WRITER_STAGING_ID}
+    }
+    env[ENV_REBASELINE_CANDIDATE] = str(stage)
+    try:
+        proc = subprocess.Popen(list(gate_argv), env=env, start_new_session=True)
+    except OSError as error:
+        raise GenerationError("rebaseline_gate_failed", error.strerror or "") from error
+    timed_out = False
+    returncode = 0
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        if proc.poll() is None:
+            proc.wait()
+    if timed_out:
+        raise GenerationError("rebaseline_gate_timed_out")
+    if returncode != 0:
+        raise GenerationError("rebaseline_gate_failed", f"exit {returncode}")
+
+
+def rebaseline_generation(
+    held: HeldWriter,
+    *,
+    expect_sha256: str,
+    gate_command: str | Sequence[str],
+    source: Path | None = None,
+    now: datetime | None = None,
+    gate_timeout: float = 24 * 60 * 60,
+) -> Publication:
+    """Convert a verified source (or selected generation) into a new DELETE generation.
+
+    Steps under ``held``:
+    1. Verify the source file's SHA-256 against ``expect_sha256`` during the
+       preallocated stage copy (refusing non-empty WAL or rollback journal).
+    2. Seal the stage to DELETE, prove quiescence via read lease, and run a full
+       ``PRAGMA integrity_check``.
+    3. Run ``gate_command`` with ``LU_SOURCES_CANDIDATE`` set to the held stage.
+    4. On gate exit 0, re-verify the held stage and publish with
+       ``previous_receipt_verified: false`` and ``source_sha256``.
+    """
+    _assert_owns_lock(held)
+    if not isinstance(expect_sha256, str) or _SHA256_RE.fullmatch(expect_sha256) is None:
+        raise GenerationError("invalid_expected_sha256")
+    expected_sha256 = expect_sha256.lower()
+    if isinstance(gate_command, str):
+        try:
+            gate_argv = shlex.split(gate_command)
+        except ValueError as error:
+            raise GenerationError("rebaseline_gate_command_invalid", str(error)) from None
+    else:
+        gate_argv = list(gate_command)
+    if not gate_argv:
+        raise GenerationError("rebaseline_gate_command_missing")
+    if not math.isfinite(gate_timeout) or gate_timeout <= 0:
+        raise GenerationError("invalid_timeout")
+
+    selector = held.selector
+    state = inspect_selector(selector)
+    if state.layout == "invalid":
+        raise GenerationError(state.reason)
+    allowed = ("selector", "missing") if source is not None else ("selector",)
+    if state.layout not in allowed:
+        raise GenerationError("selector_is_regular_file" if state.layout == "legacy_file" else state.reason)
+    previous = state.generation
+    if previous is not None:
+        if previous != held.generation or fingerprint(previous) != held.fingerprint:
+            raise GenerationError("current_generation_changed")
+        if not is_held(previous):
+            raise GenerationError("current_generation_writable")
+
+    source_path = Path(os.path.abspath(source)) if source is not None else previous
+    assert source_path is not None
+    companions = _inspect_companions(source_path, sidecar_error="rebaseline_sidecar_not_regular_file")
+    if "-journal" in companions:
+        raise GenerationError("rebaseline_journal_present")
+    wal = companions.get("-wal")
+    if wal is not None and wal.st_size > 0:
+        raise GenerationError("rebaseline_wal_not_empty", f"{wal.st_size} bytes")
+
+    stage, stage_id, _initial_mode = _create_stage_copy(
+        source_path,
+        held.data_dir,
+        expected_sha256=expected_sha256,
+        expected_size=None,
+        mismatch_reason="rebaseline_expected_digest_mismatch",
+    )
+    stamp = (now or datetime.now(UTC)).astimezone(UTC)
+    directory = _ensure_generations_dir(selector)
+    committed = False
+    try:
+        with _open_candidate(stage) as fd:
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != stage_id:
+                raise GenerationError("stage_changed_after_seal")
+            sealed = _seal_candidate(stage, fd, info)
+            _check_full_integrity(stage)
+            _require_no_stage_sidecars(stage)
+            _require_bound_seal(stage, fd, sealed)
+            _run_rebaseline_gate(gate_argv, stage, timeout=gate_timeout)
+            # The gate may create and remove a temporary hardlink (e.g. inside a 0555 dir),
+            # which updates st_ctime_ns while keeping st_nlink == 1, mode 0444 and the exact
+            # (dev, ino, size, mtime_ns). Re-prove quiescence and header/sidecar state after.
+            after_fd = os.fstat(fd)
+            try:
+                after_path = stage.lstat()
+            except FileNotFoundError:
+                raise GenerationError("stage_changed_after_seal") from None
+            if (
+                not stat.S_ISREG(after_path.st_mode)
+                or stat.S_IMODE(after_fd.st_mode) != 0o444
+                or stat.S_IMODE(after_path.st_mode) != 0o444
+                or after_fd.st_nlink != 1
+                or _file_stamp(after_fd) != _file_stamp(sealed)
+                or _file_stamp(after_path) != _file_stamp(sealed)
+            ):
+                raise GenerationError("stage_changed_after_seal")
+            _prove_stage_quiescent(fd, after_fd)
+            if _sqlite_header_mode(os.pread(fd, 20, 0)) != "delete":
+                raise GenerationError("stage_not_delete")
+            _require_no_stage_sidecars(stage)
+            digest, size_bytes = _hash_held_fd(fd)
+            publication = _commit_sealed_candidate(
+                stage,
+                fd,
+                after_fd,
+                digest=digest,
+                size_bytes=size_bytes,
+                held=held,
+                directory=directory,
+                previous=previous,
+                stamp=stamp,
+                mode="rebaseline",
+                preserve_candidate_on_failure=False,
+                extra_receipt_fields={
+                    "previous_receipt_verified": False,
+                    "source_sha256": expected_sha256,
+                },
+            )
+            committed = True
+            return publication
+    except SelectorSwitchNotDurable:
+        committed = True
+        raise
+    finally:
+        if not committed:
+            _discard_stage(stage)
+
+
 def publish_generation(
     candidate: Path,
     held: HeldWriter,
@@ -982,16 +1516,11 @@ def publish_generation(
     replace the selector with a temporary link through ``os.replace`` and fsync
     the data directory (the commit point).
     """
+    if mode == "rebaseline":
+        raise GenerationError("use_rebaseline_generation")
     expected_sha256 = _normalize_expected_sha256(expect_sha256, mode=mode)
     selector = held.selector
-    with _held_lock:
-        owns = _held.get(_key(held.data_dir)) is held
-    if not owns or held._released or held.inherited:
-        raise GenerationError("writer_lock_not_held")
-    if held.lifted:
-        raise GenerationError("publisher_lifted_generation")
-    linked: Path | None = None
-    stage_unlinked = False
+    _assert_owns_lock(held)
     try:
         state = inspect_selector(selector)
         if state.layout == "invalid":
@@ -1042,82 +1571,44 @@ def publish_generation(
                 expected_sha256=expected_sha256,
                 live=live,
             )
-        else:
-            if mode == "bootstrap":
-                if candidate != selector:
-                    raise GenerationError("bootstrap_candidate_not_selector")
-                if _header_journal_mode(candidate) != "wal":
-                    raise GenerationError("candidate_not_wal")
-                if _inspect_companions(candidate, sidecar_error="candidate_sidecar_not_regular_file"):
-                    raise GenerationError("store_in_use", "bootstrap requires a checkpointed file without sidecars")
-            elif candidate.parent.resolve() == directory.resolve() or candidate == selector:
-                raise GenerationError("candidate_is_store_file")
+            generation_fingerprint = fingerprint(generation)
+            _switch_selector(selector, generation.name)
+            held.generation = generation
+            held.fingerprint = generation_fingerprint
+            held.layout = "selector"
+            return Publication(generation, previous, digest, mode)
 
-            with _open_candidate(candidate) as fd:
-                sealed = _seal_candidate(candidate, fd, info) if mode == "publish" else info
-                digest, size_bytes = _hash_held_fd(fd)
-                require_free_space(held.data_dir, size_bytes)
-                generation = directory / generation_name(digest, stamp)
-                if os.path.lexists(receipt_path(generation)):
-                    raise GenerationError("generation_name_taken")
-                _require_no_stage_sidecars(candidate)
-                _require_bound_seal(candidate, fd, sealed)
-                try:
-                    os.link(candidate, generation, follow_symlinks=False)
-                except FileExistsError:
-                    raise GenerationError("generation_name_taken") from None
-                linked = generation
-                if _file_stamp(generation.lstat()) != _file_stamp(sealed):
-                    raise GenerationError("stage_changed_after_seal")
-                _require_no_stage_sidecars(generation)
-                os.fsync(fd)
-            _fsync_path(directory, directory=True)
-            if mode == "publish":
-                if _file_stamp(candidate.lstat()) != _file_stamp(sealed):
-                    raise GenerationError("stage_changed_after_seal")
-                candidate.unlink()
-                stage_unlinked = True
-                _fsync_path(candidate.parent, directory=True)
-            _write_receipt(
-                generation,
-                {
-                    "schema": RECEIPT_SCHEMA,
-                    "generation": generation.name,
-                    "previous": None if previous is None or mode == "bootstrap" else previous.name,
-                    "sha256": digest,
-                    "size_bytes": size_bytes,
-                    "published_at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "mode": mode,
-                    "state": "published",
-                },
+        if mode == "bootstrap":
+            if candidate != selector:
+                raise GenerationError("bootstrap_candidate_not_selector")
+            if _header_journal_mode(candidate) != "wal":
+                raise GenerationError("candidate_not_wal")
+            if _inspect_companions(candidate, sidecar_error="candidate_sidecar_not_regular_file"):
+                raise GenerationError("store_in_use", "bootstrap requires a checkpointed file without sidecars")
+        elif candidate.parent.resolve() == directory.resolve() or candidate == selector:
+            raise GenerationError("candidate_is_store_file")
+
+        with _open_candidate(candidate) as fd:
+            sealed = _seal_candidate(candidate, fd, info) if mode == "publish" else info
+            digest, size_bytes = _hash_held_fd(fd)
+            return _commit_sealed_candidate(
+                candidate,
+                fd,
+                sealed,
+                digest=digest,
+                size_bytes=size_bytes,
+                held=held,
+                directory=directory,
+                previous=previous,
+                stamp=stamp,
+                mode=mode,
+                preserve_candidate_on_failure=True,
             )
-
-        generation_fingerprint = fingerprint(generation)
-        _switch_selector(selector, generation.name)
     except SelectorSwitchNotDurable:
         # Either selector may survive a crash. Both generations must stay intact.
         raise
-    except (GenerationError, OSError) as error:
-        if linked is not None:
-            try:
-                # The generation may now be the only link to the sealed bytes.
-                # Restore the original name durably before considering that link disposable.
-                if stage_unlinked:
-                    os.link(linked, candidate, follow_symlinks=False)
-                    _fsync_path(candidate.parent, directory=True)
-                receipt_path(linked).unlink(missing_ok=True)
-                linked.unlink()
-                _fsync_path(linked.parent, directory=True)
-            except OSError as rollback_error:
-                raise GenerationError("publish_rollback_failed", linked.name) from rollback_error
-        if isinstance(error, OSError):
-            raise GenerationError("publish_failed_retryable", error.strerror or "") from error
-        raise
-
-    held.generation = generation
-    held.fingerprint = generation_fingerprint
-    held.layout = "selector"
-    return Publication(generation, None if mode == "bootstrap" else previous, digest, mode)
+    except OSError as error:
+        raise GenerationError("publish_failed_retryable", error.strerror or "") from error
 
 
 def checkpoint_legacy_store(held: HeldWriter) -> None:
@@ -1127,7 +1618,7 @@ def checkpoint_legacy_store(held: HeldWriter) -> None:
     in WAL mode closes. A sidecar still present after this connection closes
     therefore means another process still has the store open, idle or not.
     """
-    if held.layout != "legacy_file" or held.generation is None or held.lifted:
+    if held.layout != "legacy_file" or held.generation is None:
         raise GenerationError("bootstrap_requires_legacy_file")
     was_held = is_held(held.generation)
     if was_held:

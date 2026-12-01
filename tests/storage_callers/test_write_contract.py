@@ -1,24 +1,68 @@
 """Writer boundary rejects unsafe locations before any caller can mutate them."""
 
+import hashlib
 import importlib.util
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
 
 from lu_machinery.lib import readonly_sqlite
+from lu_machinery.storage import generations as g
 from lu_machinery.storage import topology as t
+from lu_machinery.storage.wal_permissions import hold_database
+
+
+def _make_delete_generation(directory: Path, stamp: str, value: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    tmp = directory.parent / f".seed-{stamp}.db"
+    conn = sqlite3.connect(tmp)
+    try:
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        conn.execute("CREATE TABLE items (value TEXT)")
+        conn.execute("INSERT INTO items VALUES (?)", (value,))
+        conn.commit()
+    finally:
+        conn.close()
+    digest = hashlib.sha256(tmp.read_bytes()).hexdigest()
+    gen = directory / f"sources.{stamp}-{digest[:12]}.db"
+    tmp.rename(gen)
+    hold_database(gen)
+    g.receipt_path(gen).write_text(
+        json.dumps(
+            {
+                "schema": g.RECEIPT_SCHEMA,
+                "generation": gen.name,
+                "previous": None,
+                "sha256": digest,
+                "size_bytes": gen.stat().st_size,
+                "published_at": "2026-11-30T00:00:00Z",
+                "mode": "publish",
+                "state": "published",
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return gen
 
 
 @pytest.fixture
 def stores(tmp_path, monkeypatch):
     root = tmp_path / "primary"
     (root / ".git" / "worktrees" / "worker").mkdir(parents=True)
-    (root / "data").mkdir()
-    for name in ("sources", "vesum"):
-        (root / "data" / f"{name}.db").touch()
+    data = root / "data"
+    data.mkdir()
+    (data / "vesum.db").touch()
+    gen = _make_delete_generation(data / t.GENERATIONS_DIRNAME, "20261031T000000Z", "seed")
+    (data / "sources.db").symlink_to(gen.relative_to(data))
     monkeypatch.setattr(t, "_store_locality", lambda path: "local")
-    monkeypatch.setattr(t, "live_store_path", lambda: root / "data" / "sources.db")
+    monkeypatch.setattr(t, "live_store_path", lambda: data / "sources.db")
+    monkeypatch.setenv(g.FREE_DISK_FLOOR_ENV, "0")
+    monkeypatch.setenv(g.STAGE_GROWTH_ENV, "0")
     return root
 
 
@@ -85,7 +129,7 @@ def test_output_hardlink_to_historical_sources_generation_is_refused(stores, tmp
     data = stores / "data" if configured == "primary" else tmp_path / "configured"
     data.mkdir(exist_ok=True)
     directory = data / t.GENERATIONS_DIRNAME
-    directory.mkdir()
+    directory.mkdir(exist_ok=True)
     selected = directory / "sources.20261031T010000Z-111111111111.db"
     selected.write_bytes(b"selected fixture")
     historical = directory / "sources.20261031T000000Z-222222222222.db"
@@ -112,7 +156,7 @@ def test_output_hardlink_to_historical_sources_generation_is_refused(stores, tmp
 
 def test_write_alias_refused_when_primary_selector_resolves_outside_generations_dir(stores, tmp_path):
     directory = stores / "data" / t.GENERATIONS_DIRNAME
-    directory.mkdir()
+    directory.mkdir(exist_ok=True)
     historical = directory / "sources.20261031T000000Z-222222222222.db"
     historical.write_bytes(b"historical fixture")
     selected = tmp_path / "sources.20261031T010000Z-111111111111.db"
