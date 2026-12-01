@@ -285,6 +285,32 @@ def test_resolve_reviewer_cli_selects_single_reviewer_outside_union_for_cursor_a
     assert payload["quorum"] == []
 
 
+def test_resolve_reviewer_cli_excludes_fresh_zero_allowance_on_non_claude_lane(tmp_path):
+    """A fresh zero allowance on AGY must exclude the seat before reviewer ranking."""
+    path = tmp_path / "routing.json"
+    path.write_text(json.dumps({
+        "diagnostics": {"stale": False},
+        "agents": {
+            "agy": {"remaining_pct": 0, "freshness": "fresh", "age_s": 30},
+            "cursor": {"remaining_pct": 80, "freshness": "fresh", "age_s": 30},
+        },
+        "codex_accounts": {"codex:a": {"eligible": False}, "codex:b": {"eligible": False}},
+    }), encoding="utf-8")
+    proc = _run_cli(
+        tmp_path / "state.json", "resolve-reviewer",
+        "--author-model", "claude-sonnet-5-5",
+        "--review-profile", "code", "--risk", "medium", "--owned-path", "ordinary.py",
+        "--routing-snapshot-file", str(path),
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    neon = next(row for row in payload["trace"] if row["name"] == "gemini-4-neon-high")
+    assert neon["status"] == "excluded"
+    assert neon["reason"] == neon["capacity"]["hard_reason"] == "Review allowance exhausted (0% remaining)"
+    assert payload["selected"]["name"] == "grok-4.7-cursor-fallback"
+
+
 @pytest.mark.parametrize("risk", ["medium", "high"])
 def test_resolve_reviewer_cli_excludes_grok_for_grok_adapter_path(tmp_path, risk):
     state_file = tmp_path / "state.json"

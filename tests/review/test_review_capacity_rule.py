@@ -83,7 +83,12 @@ def test_model_health_alias_cannot_hide_canonical_seat_exhaustion():
 def test_tightest_allowance_at_or_below_reserve_excludes(weekly, short):
     result = resolve_reviewer(inputs(snapshot(remaining=weekly, short=short)))
     assert result.selected is None
-    assert any(item.health == "near_cap" and "near cap" in item.reason for item in result.trace)
+    opus = next(item for item in result.trace if item.name == "claude-opus-5-5")
+    assert opus.health == "near_cap"
+    if min(weekly, short) == 0:
+        assert opus.reason == opus.capacity.hard_reason == "Review allowance exhausted (0% remaining)"
+    else:
+        assert "near cap" in opus.reason
 
 
 def test_policy_threshold_is_used(monkeypatch):
@@ -123,6 +128,20 @@ def test_stale_or_missing_allowance_is_advisory_and_recorded(data):
     assert capacity.freshness in {credit_lane.STALE, credit_lane.UNKNOWN}
     assert capacity.fallback_reason
     assert not capacity.near_cap
+
+
+def test_stale_zero_allowance_does_not_exclude_cursor_reviewer():
+    """A stale routing snapshot cannot turn a zero allowance into a hard exclusion."""
+    data = snapshot(stale=True, status="unhealthy")
+    data["agents"]["cursor"] = {"remaining_pct": 0.0, "freshness": "fresh", "age_s": 30}
+    request = replace(inputs(data), language_lane=False)
+
+    selected = resolve_reviewer(request).selected
+
+    assert selected.name == "grok-4.7-cursor-fallback"
+    assert selected.capacity.remaining_pct == 0
+    assert selected.capacity.freshness == credit_lane.STALE
+    assert selected.capacity.hard_reason is None
 
 
 def test_pace_pressure_does_not_rank_reviewers():
@@ -499,6 +518,6 @@ def test_resolve_reviewer_fails_closed_on_an_unreadable_default_account(tmp_path
     assert opus["status"] == "excluded" and "claude account unresolved" in opus["reason"]
 
 
-from tests.helpers.product_tree import configured_roots  # noqa: E402, F401
+from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("configured_roots")

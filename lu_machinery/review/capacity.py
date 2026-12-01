@@ -8,6 +8,8 @@ from math import isfinite
 
 from lu_machinery.fleet import credit_lane
 
+ALLOWANCE_EXHAUSTED = "Review allowance exhausted (0% remaining)"
+
 
 @dataclass(frozen=True)
 class ReviewCapacity:
@@ -19,12 +21,13 @@ class ReviewCapacity:
     hard_reason: str | None
 
 
-def _codex_exhaustion_reason(
-    record: Mapping[str, object], remaining: float | None, max_age_s: float,
+def _allowance_exhaustion_reason(
+    record: Mapping[str, object], remaining: float | None, max_age_s: float, *,
+    codex_subscription: bool,
 ) -> str | None:
-    """Read a Codex subscription's allowance from a fresh budget snapshot."""
+    """Check measured allowance in a fresh budget snapshot."""
     scheduler = record.get("scheduler")
-    if isinstance(scheduler, Mapping) and scheduler.get("quota_stale", False) is False:
+    if codex_subscription and isinstance(scheduler, Mapping) and scheduler.get("quota_stale", False) is False:
         quota = scheduler.get("quota_remaining_pct")
         if type(quota) in (int, float) and quota == 0:
             return "Codex subscription allowance exhausted (0% scheduler quota remaining)"
@@ -34,10 +37,10 @@ def _codex_exhaustion_reason(
     if has_probe and credit_lane.probe_freshness(record, max_age_s)[0] != credit_lane.FRESH:
         return None
     if record.get("status_source") == "ledger_burn":
-        # The ledger's dollar cap is a different meter from the subscription.
+        # The ledger's dollar cap is a different meter from plan allowance.
         remaining = credit_lane.plan_remaining_pct({**record, "remaining_pct": None})
     if remaining is not None and remaining <= 0:
-        return "Codex subscription allowance exhausted (0% remaining)"
+        return "Codex subscription allowance exhausted (0% remaining)" if codex_subscription else ALLOWANCE_EXHAUSTED
     return None
 
 
@@ -47,7 +50,7 @@ def review_capacity(
     *,
     codex_subscription: bool = False,
 ) -> ReviewCapacity:
-    """Read capacity, with a hard allowance check for an account-bound Codex seat."""
+    """Read capacity and identify freshly exhausted plan allowance."""
     remaining = credit_lane.plan_remaining_pct(record)
     try:
         policy = credit_lane.load_policy()
@@ -77,8 +80,10 @@ def review_capacity(
         hard_reason = "runtime headroom blocked"
     elif isinstance(scheduler, Mapping) and scheduler.get("capacity_exhausted"):
         hard_reason = "credential bucket has no unreserved concurrency slot"
-    elif codex_subscription and freshness == credit_lane.FRESH:
-        hard_reason = _codex_exhaustion_reason(record, remaining, max_age_s)
+    elif freshness == credit_lane.FRESH:
+        hard_reason = _allowance_exhaustion_reason(
+            record, remaining, max_age_s, codex_subscription=codex_subscription,
+        )
     return ReviewCapacity(
         remaining_pct=remaining,
         freshness=freshness if remaining is not None else credit_lane.UNKNOWN,
@@ -94,7 +99,7 @@ def review_capacity(
 def review_capacity_action(
     lane: str, record: Mapping[str, object], diagnostics: Mapping[str, object] | None, model: str | None
 ) -> tuple[bool, str]:
-    """Ignore usage for reviews except the existing Claude account protection."""
+    """Apply review capacity gates and the Claude credit exception."""
     capacity = review_capacity(record, diagnostics)
     health, _ = credit_lane.health_fact(record)
     if health == credit_lane.UNHEALTHY or str(record.get("status") or "").strip().lower() == "unhealthy":
@@ -107,12 +112,13 @@ def review_capacity_action(
         or (isinstance(scheduler, Mapping) and scheduler.get("circuit_open"))
     ):
         return True, "route circuit is open"
-    if capacity.hard_reason:
-        return True, capacity.hard_reason
-    if lane == "claude" and capacity.near_cap:
+    if lane == "claude" and capacity.near_cap and capacity.hard_reason in (None, ALLOWANCE_EXHAUSTED):
         relief = credit_lane.published_credit_relief(
             lane, record.get("credit"), model, record=dict(record), snapshot_stale=False
         )
-        if relief is None or relief["state"] != credit_lane.CREDIT_BALANCE_PRESENT or not relief["model_allowed"]:
-            return True, f"near_cap ({capacity.remaining_pct:g}% remaining)"
+        if relief is not None and relief["state"] == credit_lane.CREDIT_BALANCE_PRESENT and relief["model_allowed"]:
+            return False, ""
+        return True, capacity.hard_reason or f"near_cap ({capacity.remaining_pct:g}% remaining)"
+    if capacity.hard_reason:
+        return True, capacity.hard_reason
     return False, ""
