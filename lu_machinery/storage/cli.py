@@ -245,11 +245,14 @@ def _selector(argument: Path | None) -> Path:
 
 
 def _change_permissions(command: str, db_path: Path) -> list[Path]:
-    """Hold or lift a plain database; refuse the Sources store, its generations and stages."""
+    """Hold or lift a plain database; refuse the Sources store, its generations and stages under any name."""
     operation = hold_database if command == "hold" else lift_database
     ref = generations.store_kind(db_path)
     if ref.kind == "other":
         return operation(db_path)
+    if ref.kind == "alias":
+        # A mode change reaches every name of the file, including any generation it may be.
+        raise generations.GenerationError("store_alias")
     raise generations.GenerationError("selected_generation_immutable")
 
 

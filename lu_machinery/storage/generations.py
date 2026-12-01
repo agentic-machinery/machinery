@@ -28,8 +28,9 @@ never publishes. ``publish_generation`` (``publish``, ``bootstrap``,
 and refuse if the current generation changed or is writable.
 ``lu_machinery.lib.readonly_sqlite`` refuses any writable open of the selector,
 any generation, or the pre-bootstrap live file
-(``selected_generation_immutable``), permitting writable opens only on the lock
-holder's bound stage.
+(``selected_generation_immutable``), under any name, permitting writable opens
+only on the lock holder's bound stage. A hard link that may be another name of
+a store file (``store_kind`` ``alias``) is refused as ``store_alias``.
 
 Store operations work against a selector path (``data/sources.db``) or a
 ``HeldWriter`` bound to one. The selector checks and ``live_store_path`` live in
@@ -543,13 +544,16 @@ def store_writer(path: str | os.PathLike[str]) -> Iterator[Path]:
     exception discards the stage; ``SelectorSwitchNotDurable`` keeps the
     replaced selector and new generation. An inherited child receives the
     parent's stage and never publishes. Naming a generation, stage, or
-    pre-bootstrap regular file is refused. Any other path (a fixture or
-    external build) is yielded unchanged with no lock.
+    pre-bootstrap regular file is refused, under any name: a hard link that
+    may be another name of a store file is ``store_alias``. Any other path (a
+    fixture or external build) is yielded unchanged with no lock.
     """
     ref = store_kind(path)
     if ref.kind == "other":
         yield Path(path)
         return
+    if ref.kind == "alias":
+        raise GenerationError("store_alias", "a hard-linked file may be another name of a published generation")
     if ref.kind == "stage":
         raise GenerationError("stage_named_directly", "open the selector data/sources.db instead")
     if ref.kind == "generation" or ref.selector is None or ref.lock_dir is None:
@@ -1546,8 +1550,10 @@ def publish_generation(
     """Make ``candidate`` the selected generation, or refuse with ``GenerationError``.
 
     ``publish``: ``candidate`` is a complete, closed SQLite file on the store's
-    filesystem, built from the current generation while ``held`` was held. It is
-    sealed to ``DELETE`` mode and ``0444`` with an ``F_SETLEASE`` quiescence
+    filesystem, built from the current generation while ``held`` was held, and
+    never a file of this or another store (a generation, stage, live file or a
+    hard link that may be one: ``candidate_is_store_file``, refused before it
+    is opened). It is sealed to ``DELETE`` mode and ``0444`` with an ``F_SETLEASE`` quiescence
     check (``_seal_candidate``), hashed, checked for post-growth headroom,
     linked into the generation directory under a new name, and unlinked from its
     staging name before the selector moves.
@@ -1639,7 +1645,12 @@ def publish_generation(
                 raise GenerationError("candidate_not_wal")
             if _inspect_companions(candidate, sidecar_error="candidate_sidecar_not_regular_file"):
                 raise GenerationError("store_in_use", "bootstrap requires a checkpointed file without sidecars")
-        elif candidate.parent.resolve() == directory.resolve() or candidate == selector:
+        elif (
+            candidate.parent.resolve() == directory.resolve()
+            or candidate == selector
+            or store_kind(candidate).kind != "other"
+        ):
+            # Any store's generation, stage or live file, or a hard link that may be one.
             raise GenerationError("candidate_is_store_file")
 
         with _open_candidate(candidate) as fd:

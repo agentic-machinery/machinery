@@ -583,7 +583,7 @@ STAGING_NAME_PREFIX = ".sources-staging."
 _GENERATION_NAME = re.compile(r"sources\.\d{8}T\d{6}Z-[0-9a-f]{12}\.db")
 _STAGE_NAME = re.compile(r"\.sources-staging\.[0-9a-f]{16}\.db")
 
-StoreKind = Literal["selector", "generation", "stage", "legacy_live", "other"]
+StoreKind = Literal["selector", "generation", "stage", "legacy_live", "alias", "other"]
 Layout = Literal["selector", "legacy_file", "missing"]
 
 
@@ -656,8 +656,15 @@ def store_kind(path: str | os.PathLike[str]) -> StoreRef:
     generation directory (a differently named link to one included). A stage is
     a ``.sources-staging.<16 hex>.db`` file whose sibling ``sources.db`` is a
     selector. Before the bootstrap the store is the primary checkout's regular
-    ``data/sources.db``. Every other path (fixtures, temporary builds) is
-    ``other``.
+    ``data/sources.db``.
+
+    A hard link is another name of the same file, which no name check can see.
+    A regular file with more than one link takes the kind of the store file
+    that shares its inode in a known store (the path's own directory, the
+    primary checkout's store, or the ``LU_SOURCES_DB`` one). Another store's
+    files cannot be enumerated from the alias, so an unmatched multiply linked
+    file is ``alias``: no write boundary accepts it. Every other path
+    (fixtures, temporary builds) is ``other``.
     """
     raw = Path(os.path.abspath(os.fspath(path)))
     try:
@@ -674,13 +681,61 @@ def store_kind(path: str | os.PathLike[str]) -> StoreRef:
         sibling = raw.parent / SELECTOR_NAME if is_stage_name(raw.name) and not raw.is_symlink() else resolved.parent / SELECTOR_NAME
         if _names_selector(sibling):
             return StoreRef("stage", sibling, sibling.parent)
+    live: Path | None = None
     try:
         live = live_store_path()
         if resolved == live.resolve() and live.is_file() and not live.is_symlink():
             return StoreRef("legacy_live", live, live.parent)
     except (OSError, RuntimeError, ValueError):
-        return StoreRef("other")
-    return StoreRef("other")
+        live = None
+    try:
+        return _linked_store_ref(raw, resolved, live) or StoreRef("other")
+    except (OSError, RuntimeError, ValueError):
+        # A multiply linked file whose link count or peers cannot be read is not admitted.
+        return StoreRef("alias")
+
+
+def _linked_store_ref(raw: Path, resolved: Path, live: Path | None) -> StoreRef | None:
+    """For a multiply linked regular file, the store file sharing its inode, else ``alias``.
+
+    ``None`` for a missing path, a non-regular file or a file with one link.
+    """
+    try:
+        info = resolved.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink < 2:
+        return None
+    identity = (info.st_dev, info.st_ino)
+
+    def same(entry: os.DirEntry[str]) -> bool:
+        if entry.inode() != info.st_ino:
+            return False
+        peer = entry.stat(follow_symlinks=False)
+        return stat.S_ISREG(peer.st_mode) and (peer.st_dev, peer.st_ino) == identity
+
+    if live is not None and os.path.lexists(live):
+        peer = live.lstat()
+        if stat.S_ISREG(peer.st_mode) and (peer.st_dev, peer.st_ino) == identity:
+            return StoreRef("legacy_live", live, live.parent)
+    data_dirs = [raw.parent, resolved.parent]
+    if live is not None:
+        data_dirs.append(live.parent)
+    configured = os.environ.get(ENV_SOURCES_DB, "")
+    if os.path.isabs(configured):
+        data_dirs.append(Path(configured).parent)
+    for data_dir in dict.fromkeys(data_dirs):
+        generations = data_dir / GENERATIONS_DIRNAME
+        if generations.is_dir():
+            with os.scandir(generations) as entries:
+                if any(is_generation_name(entry.name) and same(entry) for entry in entries):
+                    return StoreRef("generation", None, data_dir)
+        selector = data_dir / SELECTOR_NAME
+        if _names_selector(selector):
+            with os.scandir(data_dir) as entries:
+                if any(is_stage_name(entry.name) and same(entry) for entry in entries):
+                    return StoreRef("stage", selector, data_dir)
+    return StoreRef("alias")
 
 
 def store_data_dir(path: str | os.PathLike[str]) -> Path:
@@ -976,6 +1031,8 @@ def resolve_store_for_write(
                 return StoreRefusal(store, "store_unavailable")
             if ref.kind == "generation":
                 return StoreRefusal(store, "generation_named_directly")
+            if ref.kind == "alias":
+                return StoreRefusal(store, "store_alias")
             if requires_lock or ref.kind in {"selector", "legacy_live", "stage"}:
                 if ref.lock_dir is None:
                     return StoreRefusal(store, "writer_lock_not_held")

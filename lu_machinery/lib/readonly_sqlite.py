@@ -290,14 +290,25 @@ def corpus_database_name(database: str | os.PathLike[str] | bytes) -> str | None
     The file the path resolves to decides first, so a link or a symlinked
     parent directory cannot rename a corpus database. A file in a
     ``sources-generations`` directory or a ``.sources-staging.<16 hex>.db``
-    stage returns ``sources.db``. The literal name still counts when the path
-    cannot be resolved.
+    stage returns ``sources.db``, and so does a hard link the Sources store
+    classifier does not call ``other`` (another name of a store file, or one it
+    cannot rule out). The literal name still counts when the path cannot be
+    resolved.
     """
     path = Path(_filesystem_path(database))
     with suppress(OSError, RuntimeError, ValueError):
         resolved = path.resolve()
         if resolved.parent.name == _GENERATIONS_DIRNAME or _STAGING_NAME_RE.fullmatch(resolved.name):
             return "sources.db"
+        # Before the name: a hard link named vesum.db can still be a Sources generation.
+        links = 1
+        with suppress(FileNotFoundError, NotADirectoryError):
+            links = resolved.stat().st_nlink
+        if links > 1:
+            from lu_machinery.storage.topology import store_kind
+
+            if store_kind(path).kind != "other":
+                return "sources.db"
         if resolved.name in _CORPUS_DATABASE_NAMES:
             return resolved.name
     if path.parent.name == _GENERATIONS_DIRNAME or _STAGING_NAME_RE.fullmatch(path.name):
@@ -650,7 +661,9 @@ def writable_store_refusal(database: str | os.PathLike[str]) -> str | None:
 
     Paths that are not the Sources store are always allowed by this check. The
     selector, any generation, and the pre-bootstrap live file are always refused
-    (``selected_generation_immutable``). A stage file may be opened only by the
+    (``selected_generation_immutable``), under any name: a hard link that may be
+    another name of a store file is refused as ``store_alias`` when its peer is
+    not in a known store. A stage file may be opened only by the
     process holding (or inheriting) the store writer lock with that exact stage
     path and ``(st_dev, st_ino)``.
     """
@@ -659,6 +672,8 @@ def writable_store_refusal(database: str | os.PathLike[str]) -> str | None:
     ref = store_kind(database)
     if ref.kind == "other":
         return None
+    if ref.kind == "alias":
+        return "store_alias"
     if ref.lock_dir is None:
         return "store_unavailable"
     if ref.kind in ("selector", "generation", "legacy_live"):

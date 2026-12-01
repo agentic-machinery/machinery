@@ -1789,3 +1789,49 @@ def test_rebaseline_requires_expected_digest_and_gate_exit_zero(tmp_path, monkey
     assert g3 != g2 and g3.read_bytes()[18:20] == b"\x01\x01"
     receipt3 = generations.read_receipt(g3)
     assert receipt3 is not None and receipt3["source_sha256"] == ext_sha and receipt3["previous_receipt_verified"] is False
+
+
+def _store_tree(data_dir: Path) -> dict[str, object]:
+    """Names, link texts, modes and bytes of every file under a store's data directory."""
+    state: dict[str, object] = {}
+    for path in sorted(data_dir.rglob("*")):
+        key = str(path.relative_to(data_dir))
+        if path.is_symlink():
+            state[key] = ("link", str(path.readlink()))
+        elif path.is_file():
+            state[key] = ("file", oct(stat.S_IMODE(path.lstat().st_mode)), _sha256_bytes(path))
+    return state
+
+
+def test_publisher_refuses_another_stores_generation_as_candidate(publish_store, tmp_path):
+    """Defect class: a foreign store's generation accepted by the publisher (#1735).
+
+    The direct publisher checked the candidate against its own store only. On
+    the same filesystem another store's selected legacy WAL generation was
+    sealed (made writable and converted to DELETE) in place, linked into this
+    store and unlinked from the other one, leaving its selector dangling. Every
+    file of another store (selected or unselected generation, stage) and a hard
+    link to one must be refused before it is opened, leaving both stores' bytes,
+    names, modes, selectors and receipts unchanged.
+    """
+    selector, _directory, _previous = publish_store
+    foreign_selector, foreign_dir = _make_store(tmp_path, "foreign")
+    foreign_old = _add_generation(foreign_dir, "20261130T010000Z", ["foreign old"])
+    foreign_selected = _add_generation(
+        foreign_dir, "20261130T020000Z", ["foreign"], journal_mode="WAL", previous=foreign_old.name,
+    )
+    _select(foreign_selector, foreign_selected)
+    foreign_stage = foreign_selector.parent / ".sources-staging.0123456789abcdef.db"
+    shutil.copyfile(foreign_old, foreign_stage)
+    alias = tmp_path / "candidate.db"
+    alias.hardlink_to(foreign_selected)
+    stores = (selector.parent, foreign_selector.parent)
+
+    with generations.writer_lock(selector) as held:
+        before = {data_dir: _store_tree(data_dir) for data_dir in stores}
+        for candidate in (foreign_selected, foreign_old, foreign_stage, alias):
+            with pytest.raises(generations.GenerationError) as refused:
+                generations.publish_generation(candidate, held)
+            assert refused.value.reason == "candidate_is_store_file", candidate
+            assert {data_dir: _store_tree(data_dir) for data_dir in stores} == before
+    assert alias.samefile(foreign_selected)
