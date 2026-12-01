@@ -1585,6 +1585,11 @@ class AuthorityService:
     ) -> AuthorityDeliveryLease | None:
         """Claim one recipient delivery; a stale worker cannot later acknowledge it.
 
+        The claim's reclaim pass requeues or dead-letters expired leases of
+        this recipient only, under this caller's ``max_attempts``: another
+        recipient's delivery keeps the budget its own consumer claims with
+        (#1832).
+
         A Kimi recipient is refused before any write: Kimi is not a bridge
         recipient. A stored delivery of a request pinned to a Kimi model
         (legacy) is passed over unwritten (``_stored_kimi_delivery``).
@@ -1599,7 +1604,9 @@ class AuthorityService:
         now_value = self._now_string(now)
         lease_until = _iso(_parse_iso(now_value, field="now") + timedelta(seconds=lease_seconds))
         with self._write_transaction():
-            self._reclaim_expired_deliveries_tx(now_value, max_attempts=max_attempts)
+            self._reclaim_expired_deliveries_tx(
+                now_value, stale_leases=(recipient_name, max_attempts),
+            )
             if resume_owned:
                 held = self._conn.execute(
                     f"""SELECT d.* FROM authority_deliveries d JOIN comms_messages m USING (message_id)
@@ -1887,15 +1894,23 @@ class AuthorityService:
     def reclaim_expired_deliveries(
         self,
         *,
+        recipient: str | None = None,
         max_attempts: int = 3,
         now: str | None = None,
     ) -> int:
-        """Recover abandoned delivery leases without dropping pending work."""
+        """Recover abandoned delivery leases without dropping pending work.
+
+        Deadline and settled-recipient expiry cover every recipient. Expired
+        leases are requeued or dead-lettered under ``max_attempts`` only for
+        the named ``recipient``; without one they are left to their own
+        recipient's consumer, whose attempt budget applies (#1832).
+        """
         if max_attempts <= 0:
             raise AuthorityServiceError("max_attempts_must_be_positive")
+        stale_leases = None if recipient is None else (_nonempty(recipient, field="recipient"), max_attempts)
         now_value = self._now_string(now)
         with self._write_transaction():
-            return self._reclaim_expired_deliveries_tx(now_value, max_attempts=max_attempts)
+            return self._reclaim_expired_deliveries_tx(now_value, stale_leases=stale_leases)
 
     def count_undelivered(self, *, older_than_days: int = 7, now: str | None = None) -> int:
         """Queued or running deliveries older than the cutoff. Reads only."""
@@ -1928,7 +1943,7 @@ class AuthorityService:
                     (now_value, str(row["delivery_id"])),
                 )
             expired = self._reclaim_expired_deliveries_tx(
-                now_value, max_attempts=3, cleanup_ids=frozenset(cleanup_ids),
+                now_value, stale_leases=None, cleanup_ids=frozenset(cleanup_ids),
             )
         return expired
 
@@ -2631,7 +2646,11 @@ class AuthorityService:
         return reclaimed
 
     def _reclaim_expired_deliveries_tx(
-        self, now: str, *, max_attempts: int, cleanup_ids: frozenset[str] | None = None,
+        self,
+        now: str,
+        *,
+        stale_leases: tuple[str, int] | None,
+        cleanup_ids: frozenset[str] | None = None,
     ) -> int:
         """Expire or requeue abandoned deliveries; a stored Kimi delivery (legacy) is left as it is.
 
@@ -2646,6 +2665,12 @@ class AuthorityService:
         which no drain will read (#594), as ``recipient_settled`` with a per-row
         notice, and ends that task's subscriptions. A stored Kimi delivery is
         left as it is here too.
+
+        ``stale_leases`` is ``(recipient, max_attempts)``: only that
+        recipient's expired leases are requeued, or dead-lettered as
+        ``attempts_exhausted`` once ``max_attempts`` is reached. ``None``
+        leaves every expired lease for its own recipient's consumer, so a
+        sweep never applies a budget it does not own (#1832).
         """
         reclaimed = 0
         cleanup_expired: list[str] = []
@@ -2708,13 +2733,16 @@ class AuthorityService:
                 )
                 reclaimed += 1
             self._end_unreadable_subscriptions_tx(roster, settled_only=True)
+        if stale_leases is None:
+            return reclaimed
+        lease_recipient, max_attempts = stale_leases
         stale = self._conn.execute(
             """SELECT d.delivery_id, d.fence_token, d.attempt_count, d.recipient, d.message_id, m.kind
                FROM authority_deliveries d JOIN comms_messages m USING (message_id)
-               WHERE d.state = 'running' AND d.lease_expires_at IS NOT NULL
+               WHERE d.recipient = ? AND d.state = 'running' AND d.lease_expires_at IS NOT NULL
                  AND d.lease_expires_at <= ?
                  AND (d.deadline_at IS NULL OR d.deadline_at > ?)""",
-            (now, now),
+            (lease_recipient, now, now),
         ).fetchall()
         for row in stale:
             if row["kind"] == _SUPERVISORY_REQUEST_KIND and not _SUPERVISORY_RECIPIENT_RE.fullmatch(row["recipient"]):

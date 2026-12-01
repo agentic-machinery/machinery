@@ -474,6 +474,7 @@ def test_delivery_attempt_exhaustion_moves_to_dead_letter(tmp_path: Path) -> Non
         )
         assert first is not None and first.delivery.delivery_id == delivery_id
         assert service.reclaim_expired_deliveries(
+            recipient="codex",
             max_attempts=2,
             now="2036-06-01T00:00:02Z",
         ) == 1
@@ -486,6 +487,7 @@ def test_delivery_attempt_exhaustion_moves_to_dead_letter(tmp_path: Path) -> Non
         )
         assert second is not None and second.delivery.attempt_count == 2
         assert service.reclaim_expired_deliveries(
+            recipient="codex",
             max_attempts=2,
             now="2036-06-01T00:00:05Z",
         ) == 1
@@ -622,7 +624,7 @@ def test_crash_reclaim_fences_stale_job_and_delivery_workers(tmp_path: Path) -> 
 
     # Reopening a new service models a worker process that died after claim.
     with AuthorityService(root=root) as recovered:
-        assert recovered.reclaim_expired_deliveries(now="2036-01-01T00:00:02Z") == 1
+        assert recovered.reclaim_expired_deliveries(recipient="codex", now="2036-01-01T00:00:02Z") == 1
         assert recovered.reclaim_expired_jobs(now="2036-01-01T00:00:02Z") == 1
         redelivery = recovered.claim_next_delivery(
             "codex", "worker-b", now="2036-01-01T00:00:03Z"
