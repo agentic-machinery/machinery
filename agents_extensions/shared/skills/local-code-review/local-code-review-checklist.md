@@ -4,9 +4,10 @@
 > resolves the exact target, runs a non-mutating review, resolves a
 > cross-family reviewer, and requires separate behavior proof for
 > user-visible changes. For the exact-head review comment, use
-> `"$PY" -m lu_machinery.review.record_cf_verdict` after the toolful review settles.
-> Resolve `PY` with the [review-loop setup](../review-loop/SKILL.md#review-loop)
-> so the bound runtime's recorder applies regardless of branch age.
+> `"$PY" -I -m lu_machinery.review.record_cf_verdict` after the toolful review settles.
+> Resolve `PY` with the [review-loop setup](../review-loop/SKILL.md#review-loop).
+> The `-I` flag keeps the worktree off Python's import path so the command loads
+> the installed recorder.
 
 All state for one review lives in a single JSON file so every step below
 can be a separate CLI call. Pick a path once per review and reuse it:

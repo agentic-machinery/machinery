@@ -53,9 +53,8 @@ fi
 PY="$LU_PYTHON"
 ```
 
-Invoke the recorder with that interpreter below. This applies the bound runtime's
-recorder even when the caller's branch predates a recorder fix. The target checkout's
-interpreter does not provide these modules.
+Use `"$PY"` with `-I` for every recorder command. Isolated mode keeps the worktree
+off Python's import path so the command loads the installed recorder.
 
 ## Steps
 
@@ -182,7 +181,7 @@ hand off, push, open or update the draft PR, and settle per
    these labels and every recorded verdict, so an unlabelled finding or unrecorded verdict leaves it incomplete.
 
    ```bash
-   "$PY" -m lu_machinery.review.record_cf_verdict finding-outcome --task-id "$REVIEW_TASK" --pr "$PR" \
+   "$PY" -I -m lu_machinery.review.record_cf_verdict finding-outcome --task-id "$REVIEW_TASK" --pr "$PR" \
      --finding F2 --label wrong --evidence '<one line that shows it>'
    ```
 6. **Next round or stop.** The budget is three charged rounds per lineage, and nobody adds
@@ -195,7 +194,7 @@ hand off, push, open or update the draft PR, and settle per
    applies the clean-merge exemption and the lineage's one repair-verification round:
 
    ```bash
-   "$PY" -m lu_machinery.review.record_cf_verdict budget-check --repository "$REPOSITORY" --pr "$PR"
+   "$PY" -I -m lu_machinery.review.record_cf_verdict budget-check --repository "$REPOSITORY" --pr "$PR"
    ```
 
    Exit 0 admits the round; carry any `repair_round` receipt (its approved and candidate heads,
@@ -216,7 +215,7 @@ hand off, push, open or update the draft PR, and settle per
    ([policy](references/policy.md#recording-the-verdict)).
 
    ```bash
-   "$PY" -m lu_machinery.review.record_cf_verdict --task-id "$REVIEW_TASK" --pr "$PR"
+   "$PY" -I -m lu_machinery.review.record_cf_verdict --task-id "$REVIEW_TASK" --pr "$PR"
    ```
 
    Exit 0 means recorded with a JSON receipt; exit 1 means refused, so nothing is recorded.

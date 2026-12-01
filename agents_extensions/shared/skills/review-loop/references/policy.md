@@ -123,16 +123,16 @@ rise, tighten the tier for that path; otherwise loosen with evidence.
 
 ## Recording the verdict
 
-The recorder implements the rounds above. Resolve `PRIMARY_REPO` and `PY` as in the
-[review-loop setup](../SKILL.md#review-loop) and use the primary recorder.
+Resolve `PY` with the [review-loop setup](../SKILL.md#review-loop). Use `-I` to
+keep the worktree off Python's import path and load the installed recorder.
 
 - **The verdict of record** is the reviewer's reply at the exact pushed head, recorded on the
-  PR with `record_cf_verdict.py --task-id <task> --pr <N>`. The live resolver picks the
+  PR with `"$PY" -I -m lu_machinery.review.record_cf_verdict --task-id "$REVIEW_TASK" --pr "$PR"`. The live resolver picks the
   reviewer; a moved head voids the verdict. For a branch authored by both Anthropic and OpenAI
   (#10712) the resolver returns one seat per family, both must APPROVE the same head, and the
   pair counts as one round.
-- **Ask before each round:** `record_cf_verdict.py budget-check --repository <owner/name>
-  --pr <N>` admits or refuses it and writes nothing. The dispatcher and the recorder refuse a
+- **Ask before each round:** The recorder's `budget-check` subcommand admits or refuses it
+  and writes nothing. Use the command in [review-loop step 6](../SKILL.md#steps). The dispatcher and the recorder refuse a
   round past the budget. A head that only merges the base cleanly costs no round, and one CI
   fix or conflict resolution after approval gets one repair round, whose APPROVE carries
   `REPAIR_VERIFIED: <delta_sha256>`. A repository with its own budget declares `review_rounds`
@@ -163,6 +163,6 @@ The recorder implements the rounds above. Resolve `PRIMARY_REPO` and `PY` as in 
   failure instead of a verdict, which charges no round once per lineage:
 
   ```bash
-  "$PY" -m lu_machinery.review.record_cf_verdict capability-failure --task-id "$REVIEW_TASK" --pr "$PR" \
+  "$PY" -I -m lu_machinery.review.record_cf_verdict capability-failure --task-id "$REVIEW_TASK" --pr "$PR" \
     --capability <sources-mcp|test-execution|shell|browser|checkout-data|ci-logs> --authority claude-cto
   ```

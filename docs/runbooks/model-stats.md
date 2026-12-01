@@ -382,11 +382,14 @@ or not its row names a PR.
 History: verdicts published before the ledger existed are imported once, after the release installs, by the same
 module from the PRs' `cf-verdict` comments. It keeps only the markers the recorder itself would trust (the
 current identity, an owner, member or collaborator association, never edited, well-formed author fields) and
-adds what the ledger lacks:
+adds what the ledger lacks.
+
+Set `LU_PYTHON` to the absolute path of the installed machinery interpreter. Use `-I` to keep the worktree
+off Python's import path for each recorder command below.
 
 ```
-.venv/bin/python -m lu_machinery.review.record_cf_verdict import-publications --dry-run
-.venv/bin/python -m lu_machinery.review.record_cf_verdict import-publications --days 30
+"$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict import-publications --dry-run
+"$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict import-publications --days 30
 ```
 
 It reads each PR of the review rows that finished in the last `--days` days once. A review dispatched by branch
@@ -420,7 +423,7 @@ On 2026-11-19 over 30 days (backfilled copy): GPT-6.1 Sol 0.949 (237 settled fin
 
 **Outcome labels** (`reviewer_accuracy.labels`). After it records a `CHANGES_REQUESTED` verdict,
 the author labels each P0-P2 finding of that review (every finding that can block it) with
-`record_cf_verdict finding-outcome --task-id <review> --pr <N> --finding <id> --label <label> [--evidence '<line>']`:
+`"$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict finding-outcome --task-id <review> --pr <N> --finding <id> --label <label> [--evidence '<line>']`:
 `fixed` (a real error, changed), `wrong` (the code was already correct), `invented` (it cites a file, line,
 symbol or behaviour that does not exist), `no_live_trigger` (the cited code exists, but a guard, caller or
 configuration keeps its trigger from occurring on the real system; the evidence names it), `out_of_scope` or

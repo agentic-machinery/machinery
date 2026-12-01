@@ -4090,7 +4090,7 @@ def show_verdict_main(argv: list[str]) -> int:
         description="Read back a recorded review verdict's reviewer effort and per-finding outcomes from local ledgers.\n"
         "Read-only; works on both new and legacy verdicts without calling GitHub.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"Examples:\n  {RECORDER_COMMAND} show-verdict --task-id review-unit --pr 42\n"
+        epilog=f"{RECORDER_EXAMPLES}  {RECORDER_COMMAND} show-verdict --task-id review-unit --pr 42\n"
         "Outputs: JSON object on stdout with verdict metadata, effort, effort_source, and per-finding outcomes.\n"
         "Exit codes: 0: read succeeded; 1: refused; 2: primary bootstrap refused.",
     )
@@ -4117,7 +4117,7 @@ def finding_outcome_main(argv: list[str]) -> int:
         + "".join(f"  {name}: {meaning}\n" for name, meaning in FINDING_OUTCOME_LABELS.items())
         + "The ledger keeps the label and the evidence's SHA-256, never the evidence text.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=f"Examples:\n  {RECORDER_COMMAND} finding-outcome --task-id review-unit --pr 1 --finding F1 --label fixed\n"
+        epilog=f"{RECORDER_EXAMPLES}  {RECORDER_COMMAND} finding-outcome --task-id review-unit --pr 1 --finding F1 --label fixed\n"
         f"  {RECORDER_COMMAND} finding-outcome --task-id review-unit --pr 1 --finding F2 --label wrong "
         "--evidence 'tests/x.py::test_y covers the None case'\n"
         "Outputs: JSON receipt on stdout, status 'recorded' or 'already recorded'.\n"
@@ -4895,9 +4895,11 @@ def dispatch_budget_check(
     return budget_check(repository, number, task_root=task_root, head=head)
 
 
-RECORDER_COMMAND = '"$PRIMARY_REPO/.venv/bin/python" -m lu_machinery.review.record_cf_verdict'
+RECORDER_COMMAND = '"$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict'
 RECORDER_EXAMPLES = (
-    'Examples:\n  PRIMARY_REPO="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")"\n'
+    "Set LU_PYTHON to the installed machinery interpreter's absolute path.\n"
+    "The -I flag keeps the worktree off Python's import path.\n"
+    "Examples:\n"
 )
 
 

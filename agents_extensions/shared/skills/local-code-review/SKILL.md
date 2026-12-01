@@ -21,7 +21,7 @@ semantics, scope freezing, non-mutating checks, cross-family reviewer
 resolution, finding adjudication, and separate behavior proof. A clean
 working tree never substitutes for reviewing a requested commit or PR.
 
-For the review of record, use `"$PY" -m lu_machinery.review.record_cf_verdict` after the
+For the review of record, use `"$PY" -I -m lu_machinery.review.record_cf_verdict` after the
 toolful review settles. It posts a PR comment bound to the exact head, with
 model/family/harness provenance. GitHub rejects an API approval review when the
 shared bot identity also authored the PR (`gh pr review --approve` uses that API).
@@ -29,16 +29,17 @@ Post the verdict as a PR comment bound to the reviewed head SHA, not as an
 approval review. The comment must still come from an independent cross-family
 reviewer (any qualified non-author reviewer at the review policy's Low tier); a shared posting identity does not establish independence. See
 `workflow.md` § Merge policy.
-Resolve `PY` with the [review-loop setup](../review-loop/SKILL.md#review-loop)
-so the bound runtime's recorder applies on older branches too.
+Resolve `PY` with the [review-loop setup](../review-loop/SKILL.md#review-loop).
+The `-I` flag keeps the worktree off Python's import path so the command loads
+the installed recorder.
 
 Red-team exception (`workflow.md` § Merge policy), for code review only:
 only when no eligible outside-family reviewer exists, resolve with
 `closeout_cli resolve-reviewer --review-mode red_team`, dispatch a
 separate review task with `dispatch.py dispatch --review-mode red_team
---prompt-file <file>` whose prompt text names a red team, then publish
-with `record_cf_verdict.py --review-mode red_team --red-team-prompt
-<file>`. The author's task stays refused, and so does every canonical
+--prompt-file <file>` whose prompt text names a red team, then add
+`--review-mode red_team --red-team-prompt <file>` to the recorder command above.
+The author's task stays refused, and so does every canonical
 concrete model that authored a commit on the branch, on any harness; a
 review is refused with a typed error only when no validated author model
 exists; unknown historical authors stay recorded as UNKNOWN, and

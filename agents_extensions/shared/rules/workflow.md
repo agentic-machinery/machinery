@@ -191,7 +191,7 @@ with `review-loop` for review rounds and the budget.
 1. Independent exact-head review **APPROVE** on the tip you intend to land, at the tier the
    [review policy](../skills/review-loop/references/policy.md#2-risk-tier-is-set-by-the-change)
    sets: cross-family, except any qualified non-author reviewer at Low tier.
-2. Open the PR if it is not already open, then run `"$PY" -m lu_machinery.review.record_cf_verdict` to bind the completed
+2. Open the PR if it is not already open, then run `"$PY" -I -m lu_machinery.review.record_cf_verdict` to bind the completed
    review, reviewed head, and author qualification in a **PR comment bound to the head SHA**,
    with reviewer model/family/harness provenance. Resolve `PY` with the
    [review-loop setup](../skills/review-loop/SKILL.md#review-loop) so the bound runtime's
