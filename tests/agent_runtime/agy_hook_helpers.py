@@ -22,7 +22,7 @@ def registration_host(tmp_path_factory):
 def bind_registration_runtime(registration_host, monkeypatch):
     """Use the validated runtime while retaining each adapter test's own product inputs."""
     monkeypatch.setattr(agy_hook_config, "hook_interpreter", lambda: registration_host.runtime.python)
-    monkeypatch.setattr(agy_hook_config, "configure_native_hook_roots", invocation_checkout)
+    monkeypatch.setattr(agy_hook_config, "project_launch_roots", invocation_checkout)
 
 
 def register_agy_hooks(cwd: Path, *, home: Path | None = None) -> None:

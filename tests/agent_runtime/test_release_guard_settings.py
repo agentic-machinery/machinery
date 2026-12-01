@@ -37,7 +37,7 @@ def valid_hook_context(host_layout, monkeypatch):
         if result.returncode:
             raise ValueError(result.stderr)
 
-    monkeypatch.setattr(config, "configure_native_hook_roots", validate)
+    monkeypatch.setattr(config, "project_launch_roots", validate)
 
 
 def test_product_tree_cannot_supply_fleet_guard_executables(tmp_path, monkeypatch):
