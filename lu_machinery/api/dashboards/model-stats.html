@@ -42,7 +42,17 @@
     .filters { margin-left: 0; }
   }
   h2 { display: block; }
-  h2 .meta { font-weight: normal; font-size: 12px; color: var(--muted); margin-left: 8px; }
+  h2.part { grid-column: 1 / -1; margin: 14px 0 -4px; font-size: 18px; }
+  section > h3:first-child { margin: 0 0 4px; font-size: 15px; color: var(--fg); }
+  h3 .meta { font-weight: normal; font-size: 12px; color: var(--muted); margin-left: 8px; }
+  h4 { margin: 12px 0 4px; font-size: 13px; color: var(--muted); font-weight: 600; }
+  .answer { margin: 2px 0 6px; font-size: 14px; font-weight: 600; }
+  .answers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 8px; margin: 8px 0; }
+  .answers div { background: var(--soft); border-radius: 6px; padding: 8px 10px; }
+  .answers dt { font-size: 13px; font-weight: 600; }
+  .answers dd { margin: 4px 0 0; font-size: 14px; }
+  svg .label { font-size: 11px; paint-order: stroke; stroke: var(--card); stroke-width: 3px; stroke-linejoin: round; }
+  svg .axis-title { fill: var(--muted); }
   .table-scroll { overflow-x: auto; }
   .table-scroll:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
   .scroll-hint { margin: 4px 0; }
@@ -105,8 +115,8 @@
 <header>
   <div class="header-top">
     <div class="title">
-      <h1>Model value</h1>
-      <p class="purpose">Which model gives the best value for which job, from our own dispatch records. Routing stays a CTO decision.</p>
+      <h1>Model statistics</h1>
+      <p class="purpose">Which model to use for which job, what each pool has left, where work and tokens go, and how strict and accurate reviewers are, from our own dispatch records. Routing stays a CTO decision.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -125,116 +135,147 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
-  <section class="wide" aria-label="Window summary">
+  <section class="wide" id="summary" aria-labelledby="summary-title">
+    <h2 id="summary-title">At a glance</h2>
     <p class="note" id="age">Loading…</p>
-    <div id="coverage"></div>
-    <div class="banner" id="recommend">Loading…</div>
-    <p class="note" id="waste-note" hidden>Delivery alerts show models that landed under 15% of at least 10 write tasks. Use the interval and job class to judge how much weight to give the alert.</p>
+    <dl class="answers">
+      <div><dt><a href="#part-choose">Which model should do which job?</a></dt><dd id="glance-choose">Loading…</dd></div>
+      <div><dt><a href="#part-pools">What does each pool have left?</a></dt><dd id="glance-pools">Loading…</dd></div>
+      <div><dt><a href="#part-work">Where do the work and the tokens go?</a></dt><dd id="glance-work">Loading…</dd></div>
+      <div><dt><a href="#part-review">How strict and accurate are reviewers?</a></dt><dd id="glance-review">Loading…</dd></div>
+    </dl>
+    <p class="note" id="waste-note" hidden>Delivery alerts show models that merged under 15% of at least 10 write tasks. Use the range and job class to judge how much weight to give the alert.</p>
     <div class="alerts" id="waste"></div>
-    <nav class="jump-links" aria-label="Jump to section">
-      <a href="#jobs">Best picks</a>
-      <a href="#frontier-section">Value frontier</a>
-      <a href="#trends-section">Week by week</a>
-      <a href="#neon-section">Neon effort</a>
-      <a href="#accuracy-section">Reviewer accuracy</a>
-      <a href="#token-use">Token use and waste</a>
-      <a href="#pools-section">Pool pace</a>
+    <nav class="jump-links" aria-label="Jump to part">
+      <a href="#part-choose">Choosing a model</a>
+      <a href="#part-pools">Pools</a>
+      <a href="#part-work">Work and tokens</a>
+      <a href="#part-review">Reviewers</a>
+      <a href="#part-tables">Full tables</a>
+      <a href="#about">About the data</a>
       <span class="muted">· Related live pages:</span>
       <a href="/fleet">Dispatches</a>
       <a href="/pull-requests">Pull requests</a>
       <a href="/subscriptions">Subscriptions</a>
     </nav>
-    <details><summary>Terms used on this page</summary>
-      <p class="note">Landed means merged to main. Landed share divides those merges by all write tasks, including failed attempts. Low sample means fewer than 10 observations in the relevant denominator.</p>
-      <p class="note">An interval is the 95% Wilson interval for a share. Wide intervals signal uncertainty, and overlapping intervals alone cannot settle a comparison.</p>
-      <p class="note">A first-round approval means the first reviewer approved the PR. P0–P2 are findings from the highest priority through P2. A dash means the records lack a value for that metric.</p>
-      <p class="note">Per-task and per-PR links are omitted because the page feed carries no task ids or private repository identifiers.</p>
-    </details></section>
-  <section class="wide" id="token-use" aria-label="Token use and waste">
-    <h2>Token use and waste <span class="meta" id="tokens-window"></span></h2>
+  </section>
+
+  <h2 class="part" id="part-choose">Which model should do which job?</h2>
+  <section class="wide" id="jobs"><h3>Which model merges the most work in each job class? <span class="meta" id="jobs-meta"></span></h3>
+    <p class="answer" id="jobs-answer">Loading…</p>
+    <p class="note">Compare merged share within each job class and check the range and hours per merge. A star marks the highest positive share among models with at least 10 tasks in that class, including ties.</p>
+    <div id="jobs-body">Loading…</div></section>
+  <section id="frontier-section"><h3>Which models get first-round approval for the least time? <span class="meta" id="chart-meta"></span></h3>
+    <p class="answer" id="frontier-answer">Loading…</p>
+    <p class="note">Each point compares first-round approval with recorded hours per merged task (or merged share when filtered to one job class). Look toward the upper left for higher approval or merged share at lower cost or time, and use the vertical ranges to judge uncertainty.</p>
+    <div class="controls">
+      <label>Job class <select id="pareto-class"><option value="all">All classes (PR approval)</option></select></label>
+      <label id="pareto-x-wrap">Horizontal axis <select id="pareto-x">
+        <option value="hours">Hours per merge (cost)</option>
+        <option value="speed">Median write minutes (speed)</option>
+      </select></label>
+    </div>
+    <div id="chart">Loading…</div>
+    <div class="note" id="recommend">Loading…</div></section>
+  <section id="trends-section"><h3>Is each model getting better or worse week by week?</h3>
+    <p class="answer" id="trends-answer">Loading…</p>
+    <p class="note">Higher points mean a larger share of that UTC week's write tasks merged (or reviewed PRs approved first round), among the busiest models with at least 10 tasks in the window. Use full weeks with enough tasks to compare changes over time.</p>
+    <div class="controls">
+      <label>Measure <select id="trends-metric">
+        <option value="landed">Merged share (write tasks)</option>
+        <option value="approval">First-round approval (PRs)</option>
+      </select></label>
+    </div>
+    <div id="trends">Loading…</div></section>
+  <section id="durations-section"><h3>How long does a write task take with each model?</h3>
+    <p class="answer" id="boxes-answer">Loading…</p>
+    <p class="note">The box spans the middle half of timed writes, the line inside marks the median, and the whisker ends at the time that 90% finished within. Shorter times are better for comparable work that merges.</p>
+    <div id="boxes">Loading…</div></section>
+  <section id="ukrainian-section"><h3>Which models merge Ukrainian-language work?</h3>
+    <p class="answer" id="ukrainian-answer">Loading…</p>
+    <p class="note">These Ukrainian task classes report merged writes and how often reviewers approved. Prefer a higher merged share on comparable writes with enough tasks, and use review approval to understand reviewer behavior.</p>
+    <div id="ukrainian">Loading…</div></section>
+  <section class="wide" id="rework-section"><h3>How often does a merged PR need a fix within a week?</h3>
+    <p class="answer" id="rework-answer">Loading…</p>
+    <p class="note">Share of each author model's merges that a later fix or revert named within seven days in the same repository. The selected window applies to the end of those seven days. Merges need a full week of local history to count. A named fix is a sign of rework, not proof of a defect.</p>
+    <div id="rework">Loading…</div></section>
+
+  <h2 class="part" id="part-pools">What does each pool have left?</h2>
+  <section class="wide" id="pools-section"><h3>How much allowance is left in each pool, and will it last until reset?</h3>
+    <p class="answer" id="pools-answer" role="status">Loading…</p>
+    <h4>Live meter by harness</h4>
+    <p class="note">Remaining allowance, reset time and pace to reset, read now. Cool means more headroom, while hot and near cap flag pressure on the pool. <a href="/subscriptions">Full per-account pacing on Subscriptions</a>.</p>
+    <div id="pools">Loading…</div>
+    <h4>Forecast by account</h4>
+    <p class="note">Projected unused allowance assumes the measured burn continues until reset. Additional workers are estimated from write-task allowance readings over seven days. Top blockers, ready-now cards, and blocked issues moved to <a href="/milestones">Milestones</a>.</p>
+    <p class="note" id="planning-coverage" role="status">Loading capacity forecast…</p>
+    <div id="planning-pools"></div>
+  </section>
+
+  <h2 class="part" id="part-work">Where do the work and the tokens go?</h2>
+  <section class="wide" id="token-use"><h3>Where do the tokens go, and how many are wasted? <span class="meta" id="tokens-window"></span></h3>
+    <p class="answer" id="tokens-answer">Loading…</p>
     <div id="tokens-body">Loading…</div>
     <details><summary>How providers report tokens</summary>
       <p class="note">Codex fresh input is input minus cache reads. Claude, Cursor and OpenCode add cache writes to fresh input. AGY reports fresh input directly. Cached input counts cache reads. Add the separate thinking or reasoning counter to output for AGY, Cursor and OpenCode. Codex and Claude output already include it.</p>
       <p class="note">Rates divide recorded tokens for work that settled in the window by PRs observed merging in the same window. Rates need readable local origin/main history for every registered repository. Cache hit is cached input divided by fresh plus cached input. Token volume does not measure price.</p>
     </details>
   </section>
-  <section class="wide" id="jobs"><h2>Best model per job <span class="meta" id="jobs-meta"></span></h2>
-    <p class="note">Compare landed share within each job class and check the interval and hours per merge. A star marks the highest positive share among models with at least 10 tasks in that class, including ties.</p>
-    <div id="jobs-body">Loading…</div></section>
-  <section id="frontier-section"><h2>Value frontier <span class="meta" id="chart-meta"></span></h2>
-    <p class="note">Each marker compares first-round approval with recorded hours per landed task (or landed share when filtered to one job class). Look toward the upper left for higher approval or landed share at lower cost or time, and use the vertical intervals to judge uncertainty.</p>
-    <div class="controls">
-      <label>Job class <select id="pareto-class"><option value="all">All classes (PR approval)</option></select></label>
-      <label id="pareto-x-wrap">Horizontal axis <select id="pareto-x">
-        <option value="hours">Hours per merge (cost)</option>
-        <option value="speed">Median write min (speed)</option>
-      </select></label>
-    </div>
-    <div id="chart">Loading…</div></section>
-  <section id="trends-section"><h2>Week by week</h2>
-    <p class="note">Higher points mean a larger share of that UTC week's write tasks landed (or reviewed PRs approved first round), among the busiest models with at least 10 tasks in the window. Use full weeks with enough tasks to compare changes over time.</p>
-    <div class="controls">
-      <label>Metric <select id="trends-metric">
-        <option value="landed">Landed share (writes)</option>
-        <option value="approval">First-round approval (PRs)</option>
-      </select></label>
-    </div>
-    <div id="trends">Loading…</div></section>
-  <section><h2>Where the work went</h2>
-    <p class="note">Bar length shows how many write tasks settled for each model, and the segments show how they ended. A larger Done share means fewer runs ended in other states, and Write tasks shows the share that merged.</p>
+  <section id="failures-section"><h3>How do each model's write tasks end?</h3>
+    <p class="answer" id="failures-answer">Loading…</p>
+    <p class="note">Bar length shows how many write tasks settled for each model, and the coloured segments show how they ended. A larger Done share means fewer runs ended in other states; the full write table shows the share that merged.</p>
     <div id="failures">Loading…</div></section>
-  <section><h2>Time to finish</h2>
-    <p class="note">The box spans the middle half of timed writes, the line inside marks the median, and the whisker ends at the time that 90% finished within. Shorter times are better for comparable work that lands.</p>
-    <div id="boxes">Loading…</div></section>
-  <section><h2>Reviewer strictness <span class="meta" id="review-meta"></span></h2>
-    <p class="note">Higher points approve more often, and points farther right report more P0–P2 findings per review with a findings count. Compare similar assignments and read the intervals before calling a reviewer strict or lenient.</p>
-    <div id="strictness">Loading…</div></section>
-  <section class="wide" id="planning-section"><h2>Capacity forecast</h2>
-    <p class="note">Projected unused allowance assumes the measured burn continues until reset. Additional workers are estimated from write-task allowance readings over seven days. Top blockers, ready-now cards, and blocked issues moved to <a href="/milestones">Milestones</a>.</p>
-    <p class="note" id="planning-coverage" role="status">Loading capacity forecast…</p>
-    <div id="planning-pools"></div>
-  </section>
-  <section id="pools-section"><h2>Pool allowance</h2>
-    <p class="note">The live meter shows remaining allowance and reset time, plus pace to reset. Cool means more headroom, while hot and near cap flag pressure on the pool. <a href="/subscriptions">Full per-account pacing on Subscriptions</a>.</p>
-    <div id="pools">Loading…</div>
-    <h3>Allowance spent</h3>
-    <p class="note">These tasks had pool readings, and resets or overlaps can leave their usage unknown. Lower points per landed task are better for comparable work.</p>
-    <div id="allowance">Loading…</div></section>
-  <section class="wide" id="neon-section"><h2>Neon medium against high</h2>
-    <p class="note">Compare Neon medium and high on write landings, reviewer approvals and typical runtime. Use the counts and approval intervals before favoring a setting, and compare approvals only for similar review work.</p>
-    <div id="neon">Loading…</div></section>
-  <section class="wide" id="accuracy-section"><h2>Reviewer accuracy <span class="meta" id="accuracy-meta"></span></h2>
-    <p class="note">Each blocking (P0–P1) finding counts as fixed when the author changed its file before the same reviewer approved, and as dismissed when that reviewer approved with the file unchanged. Higher precision means more of a reviewer's blocking findings led to a change; check the settled count and interval before comparing reviewers. Only verdicts the recorder published count: a blocking reply with no recorded publication is of unknown publication and is left out. The author labels follow the table.</p>
-    <div id="accuracy">Loading…</div></section>
-  <section class="wide"><h2>Compare reviewer levels</h2>
-    <p class="note">Compare recorded reviewer effort levels by readable results, first-round approval, runtime and usage linked to landings. Look for more readable results and lower time or allowance cost on similar work with enough observations.</p>
-    <label>Reviewer model <select id="level-model"></select></label>
-    <div id="levels">Loading…</div></section>
-  <section><h2>Ukrainian tasks</h2>
-    <p class="note">These Ukrainian task classes report merged writes and how often reviewers approved. Prefer a higher landed share on comparable writes with enough tasks, and use review approval to understand reviewer behavior.</p>
-    <div id="ukrainian">Loading…</div></section>
-  <section><h2>Never started</h2>
+  <section id="delivery-section"><h3>Why did write tasks end with nothing to deliver?</h3>
+    <p class="answer" id="delivery-answer">Loading…</p>
+    <p class="note">Counts use the cause recorded at dispatch settlement. Missing causes count under No commits or unknown.</p>
+    <div id="delivery-causes">Loading…</div></section>
+  <section id="never-section"><h3>Why did some dispatches never start?</h3>
+    <p class="answer" id="never-answer">Loading…</p>
     <p class="note">These counts group dispatches refused before execution by cause and role. Fewer refusals generally mean fewer dispatches lost before work starts.</p>
     <div id="never-started">Loading…</div></section>
-  <section class="wide"><h2>Author or reviewer? <span class="meta" id="matrix-meta"></span></h2>
+
+  <h2 class="part" id="part-review">How strict and accurate are reviewers?</h2>
+  <section id="strictness-section"><h3>Which reviewers approve most, and how many serious findings do they raise?</h3>
+    <p class="answer" id="strictness-answer">Loading…</p>
+    <p class="note">Higher points approve more often, and points farther right report more serious (P0–P2) findings per review that has a findings count. Compare similar assignments and read the ranges before calling a reviewer strict or lenient.</p>
+    <div id="strictness">Loading…</div></section>
+
+  <section id="levels-section"><h3>Does a higher reviewer effort level give better reviews?</h3>
+    <p class="answer" id="levels-answer">Loading…</p>
+    <p class="note">Compare recorded reviewer effort levels by readable results, first-round approval, runtime and usage linked to merges. Look for more readable results and lower time or allowance cost on similar work with enough observations.</p>
+    <label>Reviewer model <select id="level-model"></select></label>
+    <div id="levels">Loading…</div></section>
+  <section class="wide" id="accuracy-section"><h3>How often do a reviewer's blocking findings lead to a fix? <span class="meta" id="accuracy-meta"></span></h3>
+    <p class="answer" id="accuracy-answer">Loading…</p>
+    <p class="note">Each blocking (P0–P1) finding counts as fixed when the author changed its file before the same reviewer approved, and as dismissed when that reviewer approved with the file unchanged. Higher precision means more of a reviewer's blocking findings led to a change; check the settled count and range before comparing reviewers. Only verdicts the recorder published count: a blocking reply with no recorded publication is of unknown publication and is left out. The author labels follow the table.</p>
+    <div id="accuracy">Loading…</div></section>
+  <section class="wide" id="matrix-section"><h3>How often does each reviewer approve each author's PRs first time? <span class="meta" id="matrix-meta"></span></h3>
+    <p class="answer" id="matrix-answer">Loading…</p>
     <p class="note">Each cell shows the share of an author's PRs that the named reviewer approved first time. Read down one reviewer column in a single class for higher first-round approval, and check the count before comparing.</p>
     <label>Review class <select id="matrix-class"><option value="all">all classes</option></select></label>
     <div id="matrix">Loading…</div></section>
-  <section class="wide"><h2>Write tasks <span class="meta" id="write-meta"></span></h2>
-    <p class="note">The count above includes settled writes with known effort. The unknown effort rows show the excluded tasks. Compare similar work for a higher landed share and fewer hours per merge.</p>
+  <section class="wide" id="neon-section"><h3>Does Gemini Neon do as well at medium effort as at high?</h3>
+    <p class="answer" id="neon-answer">Loading…</p>
+    <p class="note">Compare Neon medium and high on write merges, reviewer approvals and typical runtime. Use the counts and approval ranges before favoring a setting, and compare approvals only for similar review work.</p>
+    <div id="neon">Loading…</div></section>
+
+  <h2 class="part" id="part-tables">Full tables</h2>
+  <section class="wide" id="write-section"><h3>What happened to every write task, by model and effort? <span class="meta" id="write-meta"></span></h3>
+    <p class="answer" id="write-answer">Loading…</p>
+    <p class="note">The count above includes settled writes with known effort. The unknown effort rows show the excluded tasks. Compare similar work for a higher merged share and fewer hours per merge.</p>
     <div id="write">Loading…</div></section>
-  <section class="wide"><h2>No deliverable by cause</h2>
-    <p class="note">Counts use the cause recorded at dispatch settlement. Missing causes count under No commits or unknown.</p>
-    <div id="delivery-causes">Loading…</div></section>
-  <section class="wide"><h2>Reviews <span class="meta" id="reviews-meta"></span></h2>
+  <section class="wide" id="review-section"><h3>What happened to every review task, by model and effort? <span class="meta" id="reviews-meta"></span></h3>
+    <p class="answer" id="review-answer">Loading…</p>
     <p class="note">The count above includes settled reviews and other read-only tasks with known effort. PR comparisons list reviewer effort and include PRs with known effort across the counted reviews. Evidence absent counts tasks with neither review metadata nor a readable verdict. Look for fewer unreadable or unfinished results.</p>
     <div id="review">Loading…</div>
     <div id="unparsed-samples"></div></section>
-  <section class="wide"><h2>Reviewed PRs <span class="meta" id="author-meta"></span></h2>
+  <section class="wide" id="author-section"><h3>How did each author model's PRs fare in review? <span class="meta" id="author-meta"></span></h3>
+    <p class="answer" id="author-answer">Loading…</p>
     <p class="note">The count above covers reviewed PRs for the shown authors, and higher first-round approval and fewer rounds are better for similar PRs. After a blocked first round, the percentages show approval on a new head, approval on the same head, or no approval in the window.</p>
     <div id="author">Loading…</div></section>
-  <section class="wide"><h2>Authors by risk tier <span class="meta" id="risk-meta"></span></h2>
-    <p class="note">Author figures use the risk tier of each PR's first published review. Compare authors within one tier and diff size band. Size is additions plus deletions at merge. PRs without a measurable landed diff have unknown size.</p>
+  <section class="wide" id="risk-section"><h3>How do authors compare within each risk tier and diff size? <span class="meta" id="risk-meta"></span></h3>
+    <p class="answer" id="risk-answer">Loading…</p>
+    <p class="note">Author figures use the risk tier of each PR's first published review. Compare authors within one tier and diff size band. Size is additions plus deletions at merge. PRs without a measurable merged diff have unknown size.</p>
     <label>Diff size <select id="risk-size">
       <option value="all">All sizes</option>
       <option value="small">0–100 lines</option>
@@ -243,10 +284,21 @@
       <option value="unknown">Unknown</option>
     </select></label>
     <div id="risk">Loading…</div></section>
-  <section class="wide"><h2>Post-merge rework proxy</h2>
-    <p class="note">Share of attributed merges named by a later fix or revert within seven days in the same repository. The selected window applies to the end of those seven days. Merges need a full week of local history to count.</p>
-    <div id="rework">Loading…</div></section>
-  <section class="wide"><details><summary>What the records can tell you</summary><div id="limits" class="note"></div></details>
+  <section class="wide" id="allowance-section"><h3>How much pool allowance does a merged task cost?</h3>
+    <p class="answer" id="allowance-answer">Loading…</p>
+    <p class="note">These tasks had pool readings before and after, and resets or overlaps can leave their usage unknown. Lower points per merged task are better for comparable work.</p>
+    <div id="allowance">Loading…</div></section>
+
+  <section class="wide" id="about"><h3>How complete are the records behind these figures?</h3>
+    <p class="answer" id="about-answer">Loading…</p>
+    <div id="coverage"></div>
+    <details><summary>Terms used on this page</summary>
+      <p class="note">Merged (landed in the records) means merged to main. Merged share divides those merges by all write tasks, including failed attempts. Low sample means fewer than 10 observations in the relevant denominator.</p>
+      <p class="note">A range is the 95% Wilson interval for a share. Wide ranges signal uncertainty, and overlapping ranges alone cannot settle a comparison.</p>
+      <p class="note">A first-round approval means the first reviewer approved the PR. Serious findings are P0–P2, the three highest priorities; blocking findings are P0–P1. A dash means the records lack a value for that metric.</p>
+      <p class="note">Per-task and per-PR links are omitted because the page feed carries no task ids or private repository identifiers.</p>
+    </details>
+    <details><summary>What the records can tell you</summary><div id="limits" class="note"></div></details>
     <p class="note" id="idle"></p></section>
 </main>
 <script src="/machinery.js"></script>
@@ -266,6 +318,17 @@ const cell = (v, tone = "") => `<td class="num ${tone}">${v}</td>`;
 const share = (value, sample) => value === null || value === undefined ? "—" : `${num(value * 100)}%${sample < lowBelow() ? LOW : ""}`;
 const withSample = (text, sample) => sample ? `${text} (${sample})${sample < lowBelow() ? LOW : ""}` : "—";
 const ciText = (ci) => ci ? `${num(ci[0] * 100)}–${num(ci[1] * 100)}%` : "—";
+// Answer sentences: plain words computed from the figures the section shows.
+const pc = (v) => `${num(v * 100)}%`;
+const enough = (n) => typeof n === "number" && n >= lowBelow();
+const plural = (n, one, many = `${one}s`) => `${num(n)} ${n === 1 ? one : many}`;
+const andList = (items) => items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
+const compact = (v) => Number.isFinite(v) ? Number(v).toLocaleString("en", {notation: "compact", maximumFractionDigits: 1}) : "an unknown number of";
+function extremes(items, value) {
+  const sorted = [...items].sort((a, b) => value(b) - value(a) || String(a.model).localeCompare(String(b.model)));
+  return {top: sorted[0], bottom: sorted.at(-1), count: sorted.length};
+}
+function setAnswer(id, text) { $(id).innerHTML = text; }
 const STATUS = {
   done: ["Done", "--series-0"], no_deliverable: ["No deliverable", "--warn"],
   failed: ["Failed", "--bad"], timeout: ["Timed out", "--bad"], crashed: ["Crashed", "--bad"],
@@ -286,7 +349,7 @@ function updateTableScroll() {
     if (scrolls) {
       box.tabIndex = 0;
       box.setAttribute("role", "region");
-      box.setAttribute("aria-label", box.closest("section").querySelector("h2").textContent);
+      box.setAttribute("aria-label", box.closest("section").querySelector("h3").textContent);
     } else {
       box.removeAttribute("tabindex");
       box.removeAttribute("role");
@@ -338,6 +401,16 @@ function renderTokenUse(data, label) {
     + '</div><div>' + (cache.length ? values("Cache hit ratio by model", ["Model", "Cache hit", "Runs with usage"], cache)
       : '<p class="muted">Cache hit ratio by model is unknown.</p>') + '</div></div>';
 }
+function tokensAnswer(data) {
+  if (!data || !Number.isFinite(data.tokens)) return "Token use is unknown for this window.";
+  const [topKind, top] = Object.entries(data.by_work || {}).filter(([, group]) => Number.isFinite(group?.tokens))
+    .sort(([, a], [, b]) => b.tokens - a.tokens)[0] || [];
+  const largest = top && data.tokens ? `; ${(TOKEN_WORK[topKind] || topKind).toLowerCase()} used the most (${tokenPercent(top.tokens / data.tokens)})` : "";
+  const waste = data.waste?.failed_or_empty;
+  const wasted = Number.isFinite(waste?.share) ? `, and failed or empty runs used ${tokenPercent(waste.share)}` : "";
+  const perPr = Number.isFinite(data.per_merged_pr) ? `, ${compact(data.per_merged_pr)} per merged PR` : "";
+  return `Across all models, runs recorded ${compact(data.tokens)} tokens${perPr}${largest}${wasted}.`;
+}
 const IDENTITY = {alias: "harness alias, version not observed", harness_choice: "Cursor Auto: the harness chose the model",
   unreported: "the harness reported no model", not_in_catalog: "spelling outside the model catalog",
   joint: "PR reviewed for two author models"};
@@ -360,7 +433,7 @@ function hoursOf(r) {
   const observed = r.wall_hours_observed;
   if (!observed) return rate(r.wall_hours_per_landed, 2);
   if (observed.value === null) return observed.untimed_tasks ? `— <span class="low">${observed.untimed_tasks} untimed</span>` : "—";
-  return `${num(observed.value, 2)}${observed.untimed_tasks ? ` <span class="low" title="recorded hours only">excl. ${observed.untimed_tasks}</span>` : ""}`;
+  return `${num(observed.value, 2)}${observed.untimed_tasks ? ` <span class="low" title="recorded hours only">${observed.untimed_tasks} untimed left out</span>` : ""}`;
 }
 const timedOf = (r) => r.wall_seconds.n === r.tasks ? "" : ` <span class="low" title="tasks with a recorded duration">of ${r.wall_seconds.n}</span>`;
 function writeRow(r, kind) {
@@ -395,7 +468,7 @@ function reviewRow(r, kind) {
     + `${cell(rate(r.blocking_per_review))}${cell(withSample(rate(r.p0_p2_per_review), r.p0_p2_per_review.n))}`
     + `${cell(mins(r.wall_seconds.median) + timedOf(r))}${cell(mins(r.wall_seconds.p90))}</tr>`;
 }
-function neverStarted(models) {
+function neverStartedCauses(models) {
   const causes = new Map();
   for (const model of models.filter((m) => keepModel(m.model))) {
     for (const [cause, count] of Object.entries(model.never_started_reasons || {})) {
@@ -404,6 +477,16 @@ function neverStarted(models) {
       causes.set(cause, totals);
     }
   }
+  return causes;
+}
+function neverStartedAnswer(models) {
+  const causes = [...neverStartedCauses(models)].map(([cause, c]) => [cause, c.write + c.review]).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const total = causes.reduce((sum, [, count]) => sum + count, 0);
+  if (!total) return "No dispatch was refused before it started in this selection.";
+  return `${plural(total, "dispatch", "dispatches")} ${total === 1 ? "was" : "were"} refused before ${total === 1 ? "it" : "they"} started; the most common cause was ${esc(causes[0][0].replaceAll("_", " "))} (${num(causes[0][1])}).`;
+}
+function neverStarted(models) {
+  const causes = neverStartedCauses(models);
   const rows = [...causes].sort(([a], [b]) => a.localeCompare(b)).map(([cause, counts]) =>
     `<tr><td>${esc(cause.replaceAll("_", " "))}</td>${cell(counts.write, counts.write ? "warn" : "")}${cell(counts.review, counts.review ? "warn" : "")}</tr>`);
   return rows.length ? table(["Cause", "Write tasks", "Reviews"], rows) : "<p>No recorded pre-start refusals.</p>";
@@ -447,17 +530,21 @@ function pickerModels(data) {
 }
 
 function recommend(rec) {
-  const sample = `Ranking requires at least ${lowBelow()} landed tasks and ${lowBelow()} reviewed PRs per catalog model.`;
+  const sample = `Ranking requires at least ${lowBelow()} merged tasks and ${lowBelow()} reviewed PRs per catalog model.`;
   if (!rec || !rec.model) return `<strong class="warn">Best value needs more data</strong><p>${sample}</p>`;
   return `<strong>Best value in this window <span class="good">${esc(rec.model)}</span></strong>${effortNote(rec)}`
     + `<p><b class="good">${num(rec.score, 2)}</b> first-round approvals per recorded hour, from ${num(rec.approvals)} approvals in ${num(rec.recorded_hours, 2)} hours.</p>`
-    + `<p>${num(rec.approval * 100)}% approved first time across ${num(rec.approval_n)} reviewed PRs (interval ${ciText(rec.approval_ci)}). The model spent ${num(rec.hours, 2)} recorded hours per merge across ${num(rec.landed)} landed tasks.</p>`
+    + `<p>${num(rec.approval * 100)}% approved first time across ${num(rec.approval_n)} reviewed PRs (range ${ciText(rec.approval_ci)}). The model spent ${num(rec.hours, 2)} recorded hours per merge across ${num(rec.landed)} merged tasks.</p>`
     + `<p class="note">Higher scores mean more approvals for the same recorded time. ${sample} <a href="#jobs">Compare within each job class</a>.</p>`;
+}
+function recommendAnswer(rec) {
+  if (!rec || !rec.model) return "Best value across all models needs more data in this window.";
+  return `Across all models, ${esc(rec.model)} gives the most first-round approvals per recorded hour (${num(rec.score, 2)}).`;
 }
 function wasteList(items) {
   const shown = (items || []).filter((item) => keepModel(item.model));
   if (!shown.length) return "";
-  return shown.map((item) => `<span class="alert">${esc(item.model)}${effortNote(item)}: landed ${item.landed}/${item.tasks} `
+  return shown.map((item) => `<span class="alert">${esc(item.model)}${effortNote(item)}: merged ${item.landed} of ${item.tasks} write tasks `
     + `(${num(item.rate * 100)}%, ${ciText(item.ci)})</span>`).join("");
 }
 const PALETTE_SIZE = 8;
@@ -494,8 +581,31 @@ function marker(name, x, y, hollow = false) {
   if (shape === 3) return `<path d="M ${x} ${y - 5} l 5 5 -5 5 -5 -5 Z" ${attrs}/>`;
   return `<circle cx="${x}" cy="${y}" r="4" ${attrs}/>`;
 }
-function modelKey(row, hollow) {
-  return `<svg class="symbol" width="14" height="14" aria-hidden="true">${marker(row.model, 7, 7, hollow)}</svg>${esc(row.model)}${effortNote(row)}`;
+// Tables name the model in words; colour identifies nothing in a table.
+function modelKey(row) {
+  return `${esc(row.model)}${effortNote(row)}`;
+}
+// Direct labels beside points instead of a legend: each label sits right of its point (left near the edge),
+// and a label that would overlap one already placed moves down, with a thin leader line back to its point.
+function placeLabels(labels, right, color = () => "var(--fg)") {
+  const placed = [];
+  let markup = "";
+  for (const label of [...labels].sort((a, b) => a.y - b.y || a.x - b.x)) {
+    const width = label.text.length * 6.2;
+    const end = label.x + 12 + width > right;
+    const x0 = end ? label.x - 12 - width : label.x + 12, x1 = x0 + width;
+    let y = label.y + 4;
+    for (let guard = 0; guard < placed.length + 1; guard += 1) {
+      const hit = placed.find((p) => x0 < p.x1 && p.x0 < x1 && Math.abs(y - p.y) < 12);
+      if (!hit) break;
+      y = hit.y + 12;
+    }
+    placed.push({x0, x1, y});
+    const leader = Math.abs(y - label.y - 4) > 6
+      ? `<line x1="${label.x}" y1="${label.y}" x2="${end ? x1 + 2 : x0 - 2}" y2="${y - 4}" stroke="var(--muted)" stroke-width="1"/>` : "";
+    markup += `${leader}<text class="label" x="${end ? x1 : x0}" y="${y}" text-anchor="${end ? "end" : "start"}" fill="${color(label)}">${esc(label.text)}</text>`;
+  }
+  return markup;
 }
 function svgChart(width, height, label, body) {
   return `<svg class="chart" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="${label}">${body}</svg>`;
@@ -520,7 +630,7 @@ function percentTicks(sy, left, right) {
     + `<text x="${left - 6}" y="${sy(share) + 4}" text-anchor="end">${share * 100}%</text>`).join("");
 }
 function scatter(points, id, yLabel, xLabel, connect = false, yMetric = "approval") {
-  const W = chartWidth(id), H = 270, left = 43, right = W - 26, top = 29, bottom = H - 43;
+  const W = chartWidth(id), H = 290, left = 43, right = W - 26, top = 29, bottom = H - 43;
   const scale = niceScale(Math.max(...points.map((p) => p.x)), W);
   const sx = (value) => left + value / scale.max * (right - left);
   const sy = (share) => bottom - share * (bottom - top);
@@ -535,7 +645,7 @@ function scatter(points, id, yLabel, xLabel, connect = false, yMetric = "approva
   const groups = [...positions.values()];
   const intervals = points.filter((p) => p.ci).map((p) => {
     const x = sx(p.x);
-    return `<line x1="${x}" x2="${x}" y1="${sy(p.ci[0])}" y2="${sy(p.ci[1])}" stroke="${seriesColor(p.model)}" stroke-width="2"/>`;
+    return `<line x1="${x}" x2="${x}" y1="${sy(p.ci[0])}" y2="${sy(p.ci[1])}" stroke="var(--series-0)" stroke-opacity="0.5" stroke-width="2"/>`;
   }).join("");
   const dots = groups.map((group) => {
     const [first] = group;
@@ -546,17 +656,16 @@ function scatter(points, id, yLabel, xLabel, connect = false, yMetric = "approva
     const dot = coincident
       ? `<circle cx="${x}" cy="${y}" r="6" fill="var(--card)" stroke="var(--fg)" stroke-width="2"/>`
         + `<path d="M${x - 3} ${y}h6 M${x} ${y - 3}v6" stroke="var(--fg)" stroke-width="2"/>`
-      : marker(first.model, x, y, first.low_sample);
+      : `<circle cx="${x}" cy="${y}" r="4" stroke="var(--series-0)" fill="${first.low_sample ? "var(--card)" : "var(--series-0)"}" stroke-width="2"/>`;
     return `<g${coincident ? ' class="shared-point"' : ""}><title>${group.map((p) => esc(`${p.model} ${effortsOf(p)}`)).join(", ")}</title>${ring}${dot}</g>`;
   }).join("");
-  const legend = points.map((p) => `<span>${modelKey(p, p.low_sample)}</span>`).join("");
+  const labels = placeLabels(groups.map((group) => ({x: sx(group[0].x), y: sy(group[0].y), text: group.map((p) => p.model).join(", ")})), right);
   const shared = groups.filter((group) => group.length > 1).map((group) =>
     `<li>At ${num(group[0].x, 3)} on the horizontal axis and ${num(group[0].y * 100, 1)}% ${esc(yMetric)}, ${group.map((p) => esc(p.model)).join(", ")} share a position.</li>`).join("");
   return svgChart(W, H, `${yLabel} against ${xLabel}`,
-    percentTicks(sy, left, right) + verticalTicks(scale, sx, top, bottom) + line + intervals + dots
-    + `<text x="${left}" y="14">${yLabel} ↑</text>`
-    + `<text x="${(left + right) / 2}" y="${H - 5}" text-anchor="middle">${xLabel}</text>`)
-    + `<div class="legend">${legend}</div>`
+    percentTicks(sy, left, right) + verticalTicks(scale, sx, top, bottom) + line + intervals + dots + labels
+    + `<text class="axis-title" x="${left}" y="14">↑ ${yLabel}</text>`
+    + `<text class="axis-title" x="${(left + right) / 2}" y="${H - 5}" text-anchor="middle">${xLabel}</text>`)
     + (shared ? `<p class="note">A plus marks models at the same position.</p><ul class="note">${shared}</ul>` : "");
 }
 function paretoClasses(data) {
@@ -576,12 +685,19 @@ function displayHours(item) {
   if (exact > 0 && exact < 0.005) return "&lt;0.01";
   return num(item.hours !== undefined && item.hours !== null ? item.hours : exact, 2);
 }
+// The frontier answer names the models no eligible model beats on both axes at once.
+function frontierAnswer(shown, better, notEnough) {
+  const frontier = shown.filter((p) => p.frontier).map((p) => esc(p.model));
+  if (frontier.length) return `${andList(frontier)} ${frontier.length > 1 ? "give" : "gives"} the best trade-off: no model with enough data has ${better}.`;
+  return shown.some((p) => !p.low_sample) ? "None of the models shown is on the window's frontier." : notEnough;
+}
 function pareto(data) {
   const charts = data.charts || {};
   const cls = $("pareto-class")?.value || "all";
   const axis = $("pareto-x")?.value || "hours";
   const xWrap = $("pareto-x-wrap");
   if (xWrap) xWrap.hidden = cls !== "all";
+  const ring = '<p class="note">Hollow points have a low sample. A green ring marks a frontier model, which no eligible model beats on both axes together; the dashed green line joins frontier models.';
   if (cls !== "all") {
     const job = (charts.jobs || []).find((entry) => entry.class === cls);
     const jobModels = job?.models || [];
@@ -591,62 +707,82 @@ function pareto(data) {
     });
     const shown = allTimed.filter((m) => keepModel(m.model));
     if (!shown.length) {
-      return `<p class="muted">Not enough data in ${esc(cls)}: no model in the current selection has positive recorded hours per merge.</p>`;
+      const text = `Not enough data in ${esc(cls)}: no model in the current selection has positive recorded hours per merge.`;
+      return {html: "", answer: text};
     }
     const frontier = shown.filter((m) => m.frontier);
-    const frontierNames = frontier.map((m) => esc(m.model)).join(", ");
-    const shownHasEligible = shown.some((m) => !m.low_sample);
-    const frontierNote = frontier.length > 1 ? `The dashed line connects the frontier models in ${esc(cls)} (${frontierNames}).`
-      : frontier.length === 1 ? `${frontierNames} alone is on the frontier for ${esc(cls)} among the models shown.`
-        : shownHasEligible ? `None of the models shown is on the window's frontier for ${esc(cls)}.`
-          : `Not enough data for a frontier in ${esc(cls)} (needs at least ${lowBelow()} tasks and a timed merge per model).`;
-    const rows = shown.map((m) => `<tr><td>${modelKey(m, m.low_sample)}${m.low_sample ? LOW : ""}</td>`
+    const rows = shown.map((m) => `<tr><td>${modelKey(m)}${m.low_sample ? LOW : ""}</td>`
       + cell(displayHours(m)) + cell(share(m.rate, m.tasks)) + cell(ciText(m.ci))
       + cell(num(m.tasks)) + cell(num(m.landed)) + `<td>${m.frontier ? '<strong class="good">Frontier</strong>' : "—"}</td></tr>`);
-    return scatter(shown.map((m) => ({...m, x: exactHours(m), y: m.rate, ci: m.ci})),
-      "chart", `Landed share (${esc(cls)})`, "Recorded hours per merge →", frontier.length > 1, "landed share")
-      + `<p class="note">Hollow markers have fewer than ${lowBelow()} tasks in ${esc(cls)}. ${frontierNote} First-round PR approval is not split by write job class because review rows record profile/risk.</p>`
-      + values(`Landed share and cost values in ${esc(cls)}`, ["Model", "Hours per merge", "Landed %", "Interval", "Tasks", "Landed", "Ranking"], rows, [0, 6]);
+    return {answer: frontierAnswer(shown, `a higher merged share in ${esc(cls)} at fewer recorded hours per merge`,
+        `Not enough data for a frontier in ${esc(cls)} (needs at least ${lowBelow()} tasks and a timed merge per model).`),
+      html: scatter(shown.map((m) => ({...m, x: exactHours(m), y: m.rate, ci: m.ci})),
+        "chart", `Merged share in ${esc(cls)} (% of write tasks)`, "Recorded hours per merge (hours) →", frontier.length > 1, "merged share")
+      + `${ring} Hollow means fewer than ${lowBelow()} tasks in ${esc(cls)}. First-round PR approval is not split by write job class because review rows record profile and risk.</p>`
+      + values(`Merged share and cost values in ${esc(cls)}`, ["Model", "Hours per merge", "Merged %", "Range", "Tasks", "Merged", "Ranking"], rows, [0, 6])};
   }
   if (axis === "speed") {
     const rawSpeed = Array.isArray(charts.speed_quality) ? charts.speed_quality : [];
     const allSpeed = rawSpeed.filter((p) => typeof p.median_seconds === "number" && Number.isFinite(p.median_seconds) && p.median_seconds >= 0);
     const shown = allSpeed.filter((p) => keepModel(p.model));
     if (!shown.length) {
-      return '<p class="muted">Not enough data: no model in the current selection has both timed write durations and a reviewed PR in this window.</p>';
+      return {html: "", answer: "Not enough data: no model in the current selection has both timed write durations and a reviewed PR in this window."};
     }
     const frontier = shown.filter((p) => p.frontier);
-    const frontierNames = frontier.map((p) => esc(p.model)).join(", ");
-    const shownHasEligible = shown.some((p) => !p.low_sample);
-    const frontierNote = frontier.length > 1 ? `The dashed line connects the speed/approval frontier models (${frontierNames}).`
-      : frontier.length === 1 ? `${frontierNames} alone is on the speed/approval frontier among the models shown.`
-        : shownHasEligible ? "None of the models shown is on the window's speed/approval frontier."
-          : `Not enough data for a speed/approval frontier (needs at least ${lowBelow()} timed writes and ${lowBelow()} reviewed PRs per model).`;
-    const rows = shown.map((p) => `<tr><td>${modelKey(p, p.low_sample)}${p.low_sample ? LOW : ""}</td>`
+    const rows = shown.map((p) => `<tr><td>${modelKey(p)}${p.low_sample ? LOW : ""}</td>`
       + cell(mins(p.median_seconds)) + cell(num(p.timed_n)) + cell(share(p.approval, p.prs)) + cell(ciText(p.approval_ci))
       + cell(num(p.prs)) + `<td>${p.frontier ? '<strong class="good">Frontier</strong>' : "—"}</td></tr>`);
-    return scatter(shown.map((p) => ({...p, x: p.median_seconds / 60, y: p.approval, ci: p.approval_ci})),
-      "chart", "First-round approval", "Median write minutes →", frontier.length > 1, "first-round approval")
-      + `<p class="note">Hollow markers have fewer than ${lowBelow()} timed writes or reviewed PRs. ${frontierNote} Includes every write model with timed runs and reviewed PRs, even when hours per merge is unavailable; no composite speed/quality score is computed.</p>`
-      + values("Approval and speed values by model", ["Model", "Median min", "Timed writes", "Approval", "Interval", "Reviewed PRs", "Ranking"], rows, [0, 6]);
+    return {answer: frontierAnswer(shown, "higher first-round approval at a shorter median write time",
+        `Not enough data for a speed and approval frontier (needs at least ${lowBelow()} timed writes and ${lowBelow()} reviewed PRs per model).`),
+      html: scatter(shown.map((p) => ({...p, x: p.median_seconds / 60, y: p.approval, ci: p.approval_ci})),
+        "chart", "First-round approval (% of reviewed PRs)", "Median write time (minutes) →", frontier.length > 1, "first-round approval")
+      + `${ring} Includes every write model with timed runs and reviewed PRs, even when hours per merge is unavailable; no composite speed and quality score is computed.</p>`
+      + values("Approval and speed values by model", ["Model", "Median min", "Timed writes", "Approval", "Range", "Reviewed PRs", "Ranking"], rows, [0, 6])};
   }
   const points = charts.pareto || [];
   const shown = points.filter((p) => exactHours(p) !== null && keepModel(p.model));
-  if (!shown.length) return '<p class="muted">Not enough data: no model in the current selection has usable recorded hours per merge and a reviewed PR in this window.</p>';
+  if (!shown.length) return {html: "", answer: "Not enough data: no model in the current selection has usable recorded hours per merge and a reviewed PR in this window."};
   const frontier = shown.filter((p) => p.frontier);
-  const frontierNames = frontier.map((p) => esc(p.model)).join(", ");
-  const shownHasEligible = shown.some((p) => !p.low_sample);
-  const frontierNote = frontier.length > 1 ? `The dashed line connects the frontier models (${frontierNames}).`
-    : frontier.length === 1 ? `${frontierNames} alone is on the window's frontier among the models shown.`
-      : shownHasEligible ? "None of the models shown is on the window's frontier."
-        : `Not enough data for a frontier in this window (needs at least ${lowBelow()} landed tasks and ${lowBelow()} reviewed PRs per model).`;
-  const rows = shown.map((p) => `<tr><td>${modelKey(p, p.low_sample)}${p.low_sample ? LOW : ""}</td>`
+  const rows = shown.map((p) => `<tr><td>${modelKey(p)}${p.low_sample ? LOW : ""}</td>`
     + cell(displayHours(p)) + cell(share(p.approval, p.prs)) + cell(ciText(p.approval_ci))
     + cell(num(p.prs)) + cell(num(p.landed)) + `<td>${p.frontier ? '<strong class="good">Frontier</strong>' : "—"}</td></tr>`);
-  return scatter(shown.map((p) => ({...p, x: exactHours(p), y: p.approval, ci: p.approval_ci})),
-    "chart", "First-round approval", "Recorded hours per merge →", frontier.length > 1, "first-round approval")
-    + `<p class="note">Hollow markers have a low sample. A green ring marks a frontier model, which no eligible model beats on cost and approval together. ${frontierNote}</p>`
-    + values("Approval and cost values by model", ["Model", "Hours per merge", "Approval", "Interval", "Reviewed PRs", "Landed", "Ranking"], rows, [0, 6]);
+  return {answer: frontierAnswer(shown, "higher first-round approval at fewer recorded hours per merge",
+      `Not enough data for a frontier in this window (needs at least ${lowBelow()} merged tasks and ${lowBelow()} reviewed PRs per model).`),
+    html: scatter(shown.map((p) => ({...p, x: exactHours(p), y: p.approval, ci: p.approval_ci})),
+      "chart", "First-round approval (% of reviewed PRs)", "Recorded hours per merge (hours) →", frontier.length > 1, "first-round approval")
+    + `${ring}</p>`
+    + values("Approval and cost values by model", ["Model", "Hours per merge", "Approval", "Range", "Reviewed PRs", "Merged", "Ranking"], rows, [0, 6])};
+}
+const landedShare = (model) => model.landed / model.tasks;
+// One job class's pick: the highest positive merged share among models with enough tasks, ties included.
+function jobPick(job) {
+  const ranked = [...job.models].sort((a, b) =>
+    landedShare(b) - landedShare(a) || b.tasks - a.tasks || a.model.localeCompare(b.model));
+  const qualified = ranked.filter((m) => m.tasks >= lowBelow());
+  const eligible = qualified.filter((m) => m.landed > 0);
+  const best = eligible[0] || null;
+  const winners = best ? eligible.filter((m) => landedShare(m) === landedShare(best)) : [];
+  const runnerUp = best ? qualified.find((m) => landedShare(m) < landedShare(best)) : null;
+  return {ranked, qualified, best, winners, runnerUp};
+}
+function jobsAnswer(data) {
+  const jobsList = data.charts?.jobs || [];
+  if (!jobsList.length) return "Not enough data yet for a job class in this window.";
+  const filter = picked();
+  if (filter) {
+    const ran = jobsList.filter((job) => job.models.some((m) => m.model === filter));
+    const tops = ran.filter((job) => jobPick(job).winners.some((m) => m.model === filter)).map((job) => esc(job.class));
+    if (!ran.length) return `${esc(filter)} ran no write task with a job class in this window.`;
+    return `${esc(filter)} has the top merged share in ${num(tops.length)} of the ${num(ran.length)} job classes it ran${tops.length ? ` (${andList(tops)})` : ""}.`;
+  }
+  const picks = [], open = [];
+  for (const job of jobsList) {
+    const {winners} = jobPick(job);
+    if (winners.length) picks.push(`${esc(job.class)}: ${andList(winners.map((m) => esc(m.model)))} (${pc(landedShare(winners[0]))} merged)`);
+    else open.push(esc(job.class));
+  }
+  const rest = open.length ? `${picks.length ? "; " : ""}${andList(open)} ${open.length > 1 ? "have" : "has"} no pick yet` : "";
+  return `${picks.length ? `Top merged share with ${lowBelow()} or more tasks: ${picks.join("; ")}` : ""}${rest}.`;
 }
 function jobs(data) {
   const charts = data.charts || {};
@@ -655,26 +791,19 @@ function jobs(data) {
   const detailRows = [];
   let detailCount = 0;
   for (const job of charts.jobs || []) {
-    const landedShare = (model) => model.landed / model.tasks;
-    const ranked = [...job.models].sort((a, b) =>
-      landedShare(b) - landedShare(a) || b.tasks - a.tasks || a.model.localeCompare(b.model));
+    const {ranked, qualified, best, winners, runnerUp} = jobPick(job);
     const models = ranked.filter((m) => keepModel(m.model));
     if (!models.length) continue;
-    const qualified = ranked.filter((m) => m.tasks >= lowBelow());
-    const eligible = qualified.filter((m) => m.landed > 0);
-    const best = eligible[0] || null;
-    const winners = best ? eligible.filter((m) => landedShare(m) === landedShare(best)) : [];
-    const runnerUp = best ? qualified.find((m) => landedShare(m) < landedShare(best)) : null;
     const maxN = Math.max(...ranked.map((m) => m.tasks), 0);
     const totalLanded = ranked.reduce((sum, m) => sum + (m.landed || 0), 0);
     const hasQualifiedSample = ranked.some((m) => m.tasks >= lowBelow());
     if (!filter) {
       if (!best) {
         const reason = totalLanded === 0
-          ? `<span class="warn">No landed tasks</span> <span class="muted">(0 of ${num(job.tasks)})</span>`
+          ? `<span class="warn">No merged tasks</span> <span class="muted">(0 of ${num(job.tasks)})</span>`
           : hasQualifiedSample
-            ? `<span class="warn">No eligible pick</span> <span class="muted">(${num(totalLanded)} landed only in n &lt; ${lowBelow()})</span>`
-            : `<span class="warn">Not enough data</span> <span class="muted">(max n = ${num(maxN)}, needs ${lowBelow()})</span>`;
+            ? `<span class="warn">No eligible pick</span> <span class="muted">(${num(totalLanded)} merged, all by models with under ${lowBelow()} tasks)</span>`
+            : `<span class="warn">Not enough data</span> <span class="muted">(most tasks for one model: ${num(maxN)}, needs ${lowBelow()})</span>`;
         matrixRows.push(`<tr><td><b>${esc(job.class)}</b></td>${cell(num(job.tasks))}`
           + `<td>${reason}</td>`
           + `${cell("—")}${cell("—")}<td>—</td></tr>`);
@@ -692,14 +821,14 @@ function jobs(data) {
         let overlap = "";
         if (overlapping.length) {
           overlap = winners.length === 1
-            ? ' <span class="low">CI overlaps</span>'
+            ? ' <span class="low">ranges overlap</span>'
             : overlapping.length === winners.length
-              ? ' <span class="low">CI overlaps all tied picks</span>'
-              : ` <span class="low">CI overlaps ${overlapping.map((w) => esc(w.model)).join(", ")}</span>`;
+              ? ' <span class="low">ranges overlap all tied picks</span>'
+              : ` <span class="low">ranges overlap ${overlapping.map((w) => esc(w.model)).join(", ")}</span>`;
         }
         const runnerText = runnerUp
           ? `${named(runnerUp)} · ${num(runnerUp.rate * 100)}% <span class="muted">(${num(runnerUp.landed)}/${num(runnerUp.tasks)}, ${ciText(runnerUp.ci)})</span>${overlap}`
-          : '<span class="muted">None with n ≥ ' + lowBelow() + "</span>";
+          : '<span class="muted">None with ' + lowBelow() + " or more tasks</span>";
         matrixRows.push(`<tr class="best"><td><b>${esc(job.class)}</b></td>${cell(num(job.tasks))}`
           + `<td>${pickNames}</td>`
           + `${cell(pickShare, "good")}${cell(pickHours)}<td>${runnerText}</td></tr>`);
@@ -713,9 +842,9 @@ function jobs(data) {
           return `${named(w)} (${num(w.rate * 100)}%, ${num(w.landed)}/${num(w.tasks)}, ${ciText(w.ci)}${hrs !== "—" ? `, ${hrs} h/merge` : ""})`;
         }).join("; ")
         : totalLanded === 0
-          ? '<span class="warn">No landed tasks</span>'
+          ? '<span class="warn">No merged tasks</span>'
           : hasQualifiedSample
-            ? `<span class="warn">No eligible pick</span> <span class="muted">(landings only in n &lt; ${lowBelow()})</span>`
+            ? `<span class="warn">No eligible pick</span> <span class="muted">(merges only by models with under ${lowBelow()} tasks)</span>`
             : '<span class="warn">Not enough data</span>';
       matrixRows.push(`<tr class="${winner ? "best" : ""}"><td><b>${esc(job.class)}</b></td>`
         + `<td>${named(m)}${winner ? ' <strong class="good">★ Best</strong>' : ""}</td>`
@@ -735,11 +864,11 @@ function jobs(data) {
   $("jobs-meta").textContent = `${charts.jobs_low_n || 0} classes across all models are below the ${lowBelow()}-task cutoff`;
   if (!matrixRows.length) return '<p class="muted">Not enough data yet for a job class in this selection.</p>';
   const summaryTable = !filter
-    ? table(["Job class", "Tasks", "Best eligible pick", "Landed % (95% CI)", "Hours / merge", "Runner-up"], matrixRows, [0, 2, 5])
-    : table(["Job class", "Model", "Tasks", "Landed % (95% CI)", "Hours / merge", "Window best"], matrixRows, [0, 1, 5]);
+    ? table(["Job class", "Tasks", "Best eligible pick", "Merged % (range)", "Hours per merge", "Runner-up"], matrixRows, [0, 2, 5])
+    : table(["Job class", "Model", "Tasks", "Merged % (range)", "Hours per merge", "Window best"], matrixRows, [0, 1, 5]);
   return summaryTable
     + values(`All models by job class (${num(detailCount)} rows)`,
-      ["Model", "Tasks", "Landed", "Landed %", "Interval", "Hours per merge"], detailRows);
+      ["Model", "Tasks", "Merged", "Merged %", "Range", "Hours per merge"], detailRows);
 }
 function statusColor(key) { return `--status-color:var(${STATUS[key][1]})`; }
 function failures(items) {
@@ -757,8 +886,17 @@ function failures(items) {
   const legend = keys.map((key) => `<span><i class="swatch status-fill" data-status="${key}" style="${statusColor(key)}"></i>${STATUS[key][0]}</span>`).join("");
   const rows = shown.map((item) => `<tr><td>${named(item)}</td>${cell(item.tasks)}`
     + keys.map((key) => cell(item.status[key] || 0)).join("") + "</tr>");
-  return `<div class="status-bars">${bars}<div class="legend">${legend}</div></div>`
+  return `<div class="status-bars">${bars}<p class="note">Bar length: write tasks (count); the longest bar is ${num(max)} tasks. Colour shows how each task ended:</p><div class="legend">${legend}</div></div>`
     + values("Task counts by status", ["Model", "Tasks", ...keys.map((key) => STATUS[key][0])], rows);
+}
+function failuresAnswer(items) {
+  const shown = (items || []).filter((item) => keepModel(item.model));
+  const total = shown.reduce((sum, item) => sum + item.tasks, 0);
+  if (!total) return "No write task with known effort settled in this selection.";
+  const counts = Object.keys(STATUS).map((key) => [key, shown.reduce((sum, item) => sum + (item.status[key] || 0), 0)]);
+  const done = counts.find(([key]) => key === "done")[1];
+  const [otherKey, other] = counts.filter(([key, count]) => key !== "done" && count > 0).sort((a, b) => b[1] - a[1])[0] || [];
+  return `${pc(done / total)} of ${plural(total, "write task")} ended done${otherKey ? `; the most common other ending was ${STATUS[otherKey][0].toLowerCase()} (${num(other)})` : ""}.`;
 }
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 function isoWeekStart(week) {
@@ -766,38 +904,70 @@ function isoWeekStart(week) {
   const monday = jan4.getTime() - ((jan4.getUTCDay() + 6) % 7) * 86400000;
   return monday + (Number(week.slice(6)) - 1) * WEEK_MS;
 }
+// The trend answer compares the last two full weeks for models with enough tasks in both;
+// without such a pair it names the highest and lowest share in the latest full week.
+function trendsAnswer(shown, weeks, partial, low, share, metric) {
+  const full = weeks.filter((week) => !partial(week));
+  const at = (week) => shown.filter((p) => p.week === week && !low(p));
+  const [previous, latest] = full.slice(-2);
+  if (latest && previous && isoWeekStart(latest) - isoWeekStart(previous) === WEEK_MS) {
+    const before = new Map(at(previous).map((p) => [p.model, share(p)]));
+    const changes = at(latest).filter((p) => before.has(p.model)).map((p) => ({model: p.model, change: share(p) - before.get(p.model)}));
+    if (changes.length) {
+      const {top, bottom} = extremes(changes, (c) => c.change);
+      const points = (c) => `${c.change >= 0 ? "+" : "−"}${num(Math.abs(c.change) * 100)} points`;
+      const from = `From ${esc(previous.slice(5))} to ${esc(latest.slice(5))}`;
+      if (changes.length === 1 || top === bottom) return `${from}, ${esc(top.model)}'s ${metric} moved ${points(top)}.`;
+      return `${from}, ${esc(top.model)}'s ${metric} moved most up (${points(top)}) and ${esc(bottom.model)}'s most down (${points(bottom)}).`;
+    }
+  }
+  // A short window holds only partial weeks: then the latest week with enough tasks answers, marked partial.
+  for (const week of [...(full.length ? full : weeks)].reverse()) {
+    const points = at(week);
+    if (!points.length) continue;
+    const {top, bottom} = extremes(points, share);
+    const when = `${esc(week.slice(5))}${partial(week) ? " (a partial week; no full week is in the window)" : ""}`;
+    if (points.length === 1) return `In ${when}, only ${esc(top.model)} had enough tasks: ${pc(share(top))} ${metric}.`;
+    return `In ${when}, ${esc(top.model)} had the highest ${metric} (${pc(share(top))}) and ${esc(bottom.model)} the lowest (${pc(share(bottom))}); there is no earlier full week to compare.`;
+  }
+  return `No week has ${lowBelow()} or more tasks for a model yet, so there is no trend to read.`;
+}
 function trends(items, window) {
   const all = items || [];
   const isApproval = ($("trends-metric")?.value || "landed") === "approval";
   const countKey = isApproval ? "prs" : "tasks";
   const numKey = isApproval ? "first_approved" : "landed";
+  const metric = isApproval ? "first-round approval" : "merged share";
   const keep = isApproval ? keepAuthor : keepModel;
   const eligible = weeklyNames(all, countKey).filter(keep);
   const names = eligible.slice(0, 6);
   const shown = all.filter((p) => names.includes(p.model) && (p[countKey] || 0) > 0);
   if (!shown.length) {
-    return `<p class="muted">Not enough data yet for weekly ${isApproval ? "approval" : "landing"} comparisons. A model needs ${lowBelow()} ${isApproval ? "reviewed PRs" : "write tasks"} in the window.</p>`;
+    return {html: "", answer: `Not enough data yet for weekly ${isApproval ? "approval" : "merge"} comparisons. A model needs ${lowBelow()} ${isApproval ? "reviewed PRs" : "write tasks"} in the window.`};
   }
   const weeks = [...new Set(shown.map((p) => p.week))].sort();
   const times = new Map(weeks.map((week) => [week, isoWeekStart(week)]));
   const since = Date.parse(window.since), until = Date.parse(window.until);
   const partial = (week) => times.get(week) < since || times.get(week) + WEEK_MS > until;
   const first = times.get(weeks[0]), last = times.get(weeks.at(-1));
-  const W = chartWidth("trends"), H = 235, left = 43, right = W - 26, top = 15, bottom = H - 31;
+  const W = chartWidth("trends"), H = 270, left = 43, right = W - 130, top = 29, bottom = H - 43;
   const sx = (time) => left + (last === first ? 0.5 : (time - first) / (last - first)) * (right - left);
   const sy = (value) => bottom - value * (bottom - top);
   const low = (p) => (p[countKey] || 0) < lowBelow();
-  const px = (p) => sx(times.get(p.week)), py = (p) => sy(p[numKey] / p[countKey]);
+  const share = (p) => p[numKey] / p[countKey];
+  const px = (p) => sx(times.get(p.week)), py = (p) => sy(share(p));
   const labels = [];
   let previousX = -Infinity;
   for (const week of weeks) {
     const x = sx(times.get(week));
     if (x - previousX < 49) continue;
-    labels.push(`<text x="${x}" y="${bottom + 23}" text-anchor="middle">${esc(week.slice(5))}${partial(week) ? "*" : ""}</text>`);
+    labels.push(`<text x="${x}" y="${bottom + 17}" text-anchor="middle">${esc(week.slice(5))}${partial(week) ? "*" : ""}</text>`);
     previousX = x;
   }
+  const ends = [];
   const series = names.map((name, index) => {
     const points = shown.filter((p) => p.model === name).sort((a, b) => times.get(a.week) - times.get(b.week));
+    if (points.length) ends.push({x: px(points.at(-1)), y: py(points.at(-1)), text: name});
     const lines = weeks.length <= 2 ? "" : points.slice(1).map((p, i) => {
       const prev = points[i];
       if (times.get(p.week) - times.get(prev.week) !== WEEK_MS || partial(p.week) || partial(prev.week) || low(p) || low(prev)) return "";
@@ -806,20 +976,21 @@ function trends(items, window) {
     }).join("");
     return lines + points.map((p) => `<g><title>${esc(name)} ${esc(p.week)} ${esc(effortsOf(p))}</title>${marker(name, px(p), py(p), low(p))}</g>`).join("");
   }).join("");
-  const legend = names.map((name, i) => `<span><svg class="symbol" width="24" height="14" aria-hidden="true">`
-    + `<path d="M0 7 H24" stroke="${seriesColor(name)}" stroke-width="2" stroke-dasharray="${SERIES_DASHES[i]}"/>`
-    + `${marker(name, 12, 7)}</svg>${esc(name)}</span>`).join("");
+  const yTitle = isApproval ? "First-round approval (% of reviewed PRs)" : "Merged share (% of write tasks)";
   const rows = shown.sort((a, b) => b.week.localeCompare(a.week) || a.model.localeCompare(b.model)).map((p) =>
-    `<tr><td>${modelKey(p, low(p))}</td><td>${esc(p.week)}${partial(p.week) ? " (partial)" : ""}</td>`
+    `<tr><td>${modelKey(p)}</td><td>${esc(p.week)}${partial(p.week) ? " (partial)" : ""}</td>`
     + cell(num(p.landed)) + cell(num(p.tasks))
-    + cell(p.tasks ? `${num(p.landed / p.tasks * 100)}% <span class="muted">(n=${num(p.tasks)})</span>${p.tasks < lowBelow() ? LOW : ""}` : "—")
+    + cell(p.tasks ? `${num(p.landed / p.tasks * 100)}% <span class="muted">(${num(p.tasks)} tasks)</span>${p.tasks < lowBelow() ? LOW : ""}` : "—")
     + cell(num(p.first_approved)) + cell(num(p.prs))
-    + cell(p.prs ? `${num(p.first_approved / p.prs * 100)}% <span class="muted">(n=${num(p.prs)})</span>${p.prs < lowBelow() ? LOW : ""}` : "—") + "</tr>");
-  return svgChart(W, H, isApproval ? "Weekly first-round PR approval" : "Weekly landed share", percentTicks(sy, left, right) + labels.join("") + series)
-    + `<div class="legend">${legend}</div>`
-    + '<p class="note">An asterisk means the window covers only part of that week. Hollow points have a low sample, and gaps mean no comparable result.</p>'
+    + cell(p.prs ? `${num(p.first_approved / p.prs * 100)}% <span class="muted">(${num(p.prs)} PRs)</span>${p.prs < lowBelow() ? LOW : ""}` : "—") + "</tr>");
+  return {answer: trendsAnswer(shown, weeks, partial, low, share, metric),
+    html: svgChart(W, H, isApproval ? "Weekly first-round PR approval" : "Weekly merged share",
+      percentTicks(sy, left, right) + labels.join("") + series + placeLabels(ends, W - 4, (label) => seriesColor(label.text))
+      + `<text class="axis-title" x="${left}" y="14">↑ ${yTitle}</text>`
+      + `<text class="axis-title" x="${(left + right) / 2}" y="${H - 5}" text-anchor="middle">UTC week (ISO week number)</text>`)
+    + '<p class="note">Each line is named at its last point. An asterisk means the window covers only part of that week. Hollow points have a low sample, and gaps mean no comparable result.</p>'
     + (eligible.length > names.length ? `<p class="note">${eligible.length - names.length} more eligible models are in the ${isApproval ? "reviewed PRs" : "write"} table.</p>` : "")
-    + values("Weekly counts and sample sizes", ["Model", "UTC week", "Landed", "Writes", "Landed %", "1st-round", "PRs", "Approval %"], rows, [0, 1]);
+    + values("Weekly counts and sample sizes", ["Model", "UTC week", "Merged", "Writes", "Merged %", "Approved first round", "PRs", "Approval %"], rows, [0, 1])};
 }
 function neon(data) {
   const block = data.charts?.neon;
@@ -850,7 +1021,7 @@ function neon(data) {
   if (medium && high && medium.review_results >= lowBelow() && high.review_results >= lowBelow()
       && medium.approval_ci && high.approval_ci) {
     overlapNote = ciOverlap(medium.approval_ci, high.approval_ci)
-      ? " Their 95% approval intervals overlap." : " Their 95% approval intervals do not overlap.";
+      ? " Their approval ranges overlap." : " Their approval ranges do not overlap.";
   }
   const sample = block.enough
     ? `Compare each measure only when both levels have enough observations for that measure.${overlapNote}`
@@ -858,7 +1029,19 @@ function neon(data) {
   const hydrogen = data.charts.hydrogen;
   const context = hydrogen ? `<p class="note">Hydrogen landed ${num(hydrogen.landed)} of ${num(hydrogen.tasks)} write tasks with known effort. Tasks by effort ${hydrogen.efforts.map((e) => `${esc(e.effort)} ${num(e.tasks)}`).join(", ")}.${hydrogen.tasks < lowBelow() ? LOW : ""}</p>` : "";
   return `<p class="note${block.enough ? "" : " warn"}">${sample}</p>`
-    + table(["Effort", "Writes (landed/total)", "Reviews (parsed/total)", "Approval (95% CI)", "Blocking / rev", "P0–P2 / rev", "Review med / p90 min", "Write med min"], rows) + context;
+    + table(["Effort", "Write tasks (merged / total)", "Reviews (readable / total)", "Approval (range)", "Blocking findings per review", "Serious findings per review", "Review minutes (median / 90th percentile)", "Write minutes (median)"], rows) + context;
+}
+function neonAnswer(data) {
+  const arms = data.charts?.neon?.arms;
+  if (!Array.isArray(arms) || arms.length < 2 || arms.some((arm) => !arm || typeof arm !== "object")) return "Not enough data yet for a Neon effort comparison.";
+  const [medium, high] = arms;
+  const counts = (arm) => `${esc(arm.effort)} has ${num(arm.review_results)} readable reviews and ${num(arm.write_tasks)} write tasks`;
+  if (enough(medium.review_results) && enough(high.review_results) && medium.approval !== null && high.approval !== null) {
+    const overlap = medium.approval_ci && high.approval_ci
+      ? (ciOverlap(medium.approval_ci, high.approval_ci) ? ", and their ranges overlap, so the difference is not settled" : ", and their ranges do not overlap") : "";
+    return `Medium approved ${pc(medium.approval)} of reviews and high ${pc(high.approval)}${overlap}.`;
+  }
+  return `Not enough data to compare: ${counts(medium)}, ${counts(high)}; each needs ${lowBelow()}.`;
 }
 function strictness(items) {
   const shown = (items || []).filter((p) => p.approve !== null && p.p0_p2 !== null && keepModel(p.model));
@@ -867,9 +1050,17 @@ function strictness(items) {
     + cell(share(p.approve, p.approve_n)) + cell(ciText(p.approve_ci)) + cell(p.approve_n)
     + cell(num(p.p0_p2, 3)) + cell(p.findings_n) + "</tr>");
   return scatter(shown.map((p) => ({...p, x: p.p0_p2, y: p.approve, ci: p.approve_ci})),
-    "strictness", "Reviewer approval", "P0–P2 findings per review →", false, "reviewer approval")
-    + '<p class="note">Hollow markers have low samples. The records count reviewer findings and verdicts. Reviewer accuracy below estimates which blocking findings were real.</p>'
-    + values("Approval and findings values by reviewer", ["Reviewer", "Approval", "Interval", "Verdicts", "P0–P2 per review", "Reviews with counts"], rows);
+    "strictness", "Approval (% of verdicts)", "Serious (P0–P2) findings per review (count) →", false, "reviewer approval")
+    + '<p class="note">Hollow points have low samples; the vertical line through a point is its approval range. The records count reviewer findings and verdicts. Reviewer accuracy below estimates which blocking findings were real.</p>'
+    + values("Approval and findings values by reviewer", ["Reviewer", "Approval", "Range", "Verdicts", "Serious findings per review", "Reviews with counts"], rows);
+}
+function strictnessAnswer(items) {
+  const shown = (items || []).filter((p) => p.approve !== null && p.p0_p2 !== null && keepModel(p.model) && !p.low_sample);
+  if (!shown.length) return `No reviewer has ${lowBelow()} or more verdicts with findings counts in this selection.`;
+  const {top, bottom} = extremes(shown, (p) => p.approve);
+  const said = (p) => `${pc(p.approve)} of ${num(p.approve_n)} verdicts, ${num(p.p0_p2, 2)} serious findings per review`;
+  if (shown.length === 1) return `Only ${esc(top.model)} has enough verdicts: it approves ${said(top)}.`;
+  return `${esc(top.model)} approves most often (${said(top)}) and ${esc(bottom.model)} least often (${said(bottom)}).`;
 }
 function accuracy(data) {
   const block = data.reviewer_accuracy || {}, recall = block.planted_defect_recall || {};
@@ -883,7 +1074,7 @@ function accuracy(data) {
   const headText = later
     ? `<p class="note">Changed files were read for ${num(read)} of ${num(later)} blocking reviews the same reviewer later approved; the findings of the rest count as unknown.</p>` : "";
   const findingsTable = items.length
-    ? table(["Reviewer", "Blocking reviews", "Blocking replies of unknown publication", "Reviews without finding counts or paths", "Counted P0–P1 findings", "Fixed", "Dismissed", "Open", "Unknown", "Precision", "Interval", "Settled"],
+    ? table(["Reviewer", "Blocking reviews", "Blocking replies of unknown publication", "Reviews without finding counts or paths", "Counted blocking (P0–P1) findings", "Fixed", "Dismissed", "Open", "Unknown", "Precision", "Range", "Settled"],
         grouped(items, (r) => [`<tr><td>${named(r)}</td>${cell(r.blocking_reviews)}`
           + `${cell(r.reviews_unknown_publication, r.reviews_unknown_publication ? "warn" : "")}`
           + `${cell(r.reviews_without_paths, r.reviews_without_paths ? "warn" : "")}${cell(r.blocking_findings)}${cell(r.fixed)}`
@@ -892,11 +1083,19 @@ function accuracy(data) {
     : '<p class="muted">No blocking review of record in this selection.</p>';
   return findingsTable + authorLabels(data) + recallText;
 }
+function accuracyAnswer(data) {
+  const items = (data.reviewer_accuracy?.findings || []).filter((r) => keepModel(r.model) && r.precision && r.precision.value !== null && enough(r.precision.n));
+  if (!items.length) return `No reviewer has ${lowBelow()} settled blocking findings in this selection yet, so precision is not comparable.`;
+  const {top, bottom} = extremes(items, (r) => r.precision.value);
+  const said = (r) => `${pc(r.precision.value)} of ${num(r.precision.n)} settled`;
+  if (items.length === 1) return `Only ${esc(top.model)} has ${lowBelow()} or more settled blocking findings: ${said(top)} led to a fix.`;
+  return `Among reviewers with ${lowBelow()} or more settled blocking findings, ${esc(top.model)}'s led to a fix most often (${said(top)}) and ${esc(bottom.model)}'s least often (${said(bottom)}).`;
+}
 function authorLabels(data) {
   const items = (data.reviewer_accuracy?.labels || []).filter((r) => keepModel(r.model));
   const note = '<p class="note">The author labels each blocking finding: fixed (a real error), wrong (the code was already correct), invented (it cites code or behaviour that does not exist), no live trigger (the code exists, but a named guard, caller or configuration keeps the trigger from occurring on the real system), out of scope or duplicate. A label the next review contested counts as contested. Real precision is fixed over fixed, wrong, invented and no live trigger.</p>';
-  return '<h3>Author labels</h3>' + note + (items.length
-    ? table(["Reviewer", "Fixed (real)", "Wrong", "Invented", "No live trigger", "Out of scope", "Duplicate", "Contested", "Real precision", "Interval", "Precision sample"],
+  return '<h4>Author labels</h4>' + note + (items.length
+    ? table(["Reviewer", "Fixed (real)", "Wrong", "Invented", "No live trigger", "Out of scope", "Duplicate", "Contested", "Real precision", "Range", "Precision sample"],
         grouped(items, (r) => { const l = r.labels || {}; return [`<tr><td>${named(r)}</td>${cell(num(l.fixed || 0))}`
           + `${cell(num(l.wrong || 0))}${cell(num(l.invented || 0), l.invented ? "warn" : "")}`
           + `${cell(num(l.no_live_trigger || 0))}${cell(num(l.out_of_scope || 0))}`
@@ -923,8 +1122,8 @@ function risks(authors, size) {
     .map((a) => `${named(a)}: ${num(a.prs_without_review_of_record)}`);
   const note = without.length
     ? `<p class="note"><strong class="warn">Reviewed PRs with no published first review in this selection, left out:</strong> ${without.join(", ")}</p>` : "";
-  return (rows.length ? table(["Author model", "Risk tier", "PRs", "Rounds / PR", "Approved first round", "Approved eventually",
-    "Blocking / PR", "P0–P2 / PR"], rows, [0, 1])
+  return (rows.length ? table(["Author model", "Risk tier", "PRs", "Review rounds per PR", "Approved first round", "Approved eventually",
+    "Blocking findings per PR", "Serious findings per PR"], rows, [0, 1])
     : '<p class="muted">No PR with a published review in this selection.</p>') + note;
 }
 function deliveryCauses(writes) {
@@ -935,11 +1134,27 @@ function deliveryCauses(writes) {
   return rows.length ? table(["Model", "No deliverable", "Outside owned paths", "Scope-breaker stop",
     "No commits or unknown", "Deadline", "Other recorded cause"], rows) : '<p class="muted">No delivery causes in this selection.</p>';
 }
+function deliveryAnswer(writes) {
+  const causes = ["outside_owned_paths", "scope_breaker_stop", "no_commits_or_unknown", "deadline", "other"];
+  const shown = writes.filter((m) => keepModel(m.model) && m.status.no_deliverable && m.no_deliverable_causes);
+  const total = shown.reduce((sum, m) => sum + m.status.no_deliverable, 0);
+  if (!total) return "No write task ended with nothing to deliver in this selection.";
+  const [cause, count] = causes.map((c) => [c, shown.reduce((sum, m) => sum + (m.no_deliverable_causes[c] || 0), 0)]).sort((a, b) => b[1] - a[1])[0];
+  return `${plural(total, "write task")} ended with nothing to deliver; the most common recorded cause was ${cause.replaceAll("_", " ")} (${num(count)}).`;
+}
 function reworkRate(data) {
   const rows = (data.post_merge_rework_proxy || []).filter((a) => keepAuthor(a.model)).map((a) =>
     `<tr><td>${named(a)}</td>${cell(nOf(a.rate))}${cell(num(a.reworked))}${cell(pct(a.rate))}</tr>`);
   return rows.length ? table(["Author model", "Merges observed for 7 days", "Named by a fix or revert", "Rework share"], rows)
     : '<p class="muted">No attributed merge with seven days of follow-up in this selection.</p>';
+}
+function reworkAnswer(data) {
+  const rows = (data.post_merge_rework_proxy || []).filter((a) => keepAuthor(a.model) && a.rate && a.rate.value !== null && enough(a.rate.n));
+  if (!rows.length) return `No author model has ${lowBelow()} merges with seven days of follow-up in this selection.`;
+  const {top, bottom} = extremes(rows, (a) => a.rate.value);
+  const said = (a) => `${pc(a.rate.value)} of ${num(a.rate.n)} merges`;
+  if (rows.length === 1) return `Only ${esc(top.model)} has enough merges: a later fix or revert named ${said(top)}.`;
+  return `A later fix or revert named between ${said(bottom)} (${esc(bottom.model)}) and ${said(top)} (${esc(top.model)}).`;
 }
 function boxes(items) {
   const timed = (items || []).filter((item) => item.p90 !== null && keepModel(item.model));
@@ -950,7 +1165,7 @@ function boxes(items) {
   const sx = (value) => left + value / scale.max * (right - left);
   const bars = shown.map((item) => {
     const p25 = sx(item.p25 / 60), p75 = sx(item.p75 / 60), mid = sx(item.median / 60), p90 = sx(item.p90 / 60);
-    const color = item.low_sample ? "var(--muted)" : seriesColor(item.model);
+    const color = item.low_sample ? "var(--muted)" : "var(--series-0)";
     const box = p75 - p25 < 2
       ? `<circle cx="${mid}" cy="10" r="4" fill="var(--card)" stroke="${color}" stroke-width="2"/>`
       : `<rect x="${p25}" y="4" width="${p75 - p25}" height="12" fill="${color}" fill-opacity="0.25" stroke="${color}" stroke-width="2"/>`
@@ -960,14 +1175,14 @@ function boxes(items) {
       + `<line x1="${p90}" x2="${p90}" y1="7" y2="13" stroke="${color}" stroke-width="2"/>` + box;
     const landedCi = item.landed_ci ? `, ${ciText(item.landed_ci)}` : "";
     const landedNote = item.tasks
-      ? ` · ${share(item.landed_rate, item.tasks)} landed (${num(item.tasks)}${landedCi})`
+      ? ` · ${share(item.landed_rate, item.tasks)} merged of ${num(item.tasks)}${landedCi ? ` (range ${ciText(item.landed_ci)})` : ""}`
       : "";
     return `<div class="duration-row" style="width:${W}px">${named(item)}`
       + `<span>${mins(item.median)} min median${landedNote}${item.low_sample ? LOW : ""}</span></div>`
       + `<svg class="chart" width="${W}" height="20" viewBox="0 0 ${W} 20" aria-hidden="true">${bar}</svg>`;
   }).join("");
   const axis = svgChart(W, 43, "Write task duration in minutes", verticalTicks(scale, sx, 0, 5)
-    + `<text x="${(left + right) / 2}" y="37" text-anchor="middle">Minutes →</text>`);
+    + `<text class="axis-title" x="${(left + right) / 2}" y="37" text-anchor="middle">Minutes per write task →</text>`);
   const rows = shown.map((item) => `<tr><td>${named(item)}</td>${cell(nOf(item))}`
     + [item.p25, item.median, item.p75, item.p90].map((v) => cell(mins(v))).join("")
     + cell(item.tasks ? share(item.landed_rate, item.tasks) : "—")
@@ -976,12 +1191,36 @@ function boxes(items) {
   return bars + axis
     + '<p class="note">A circle marks a box too narrow to see at this scale. Low-sample rows appear in grey.</p>'
     + (timed.length > shown.length ? '<p class="note">Shows the 12 busiest timed models, ordered by median. See Write tasks for the rest.</p>' : "")
-    + values("Duration and delivery values by model", ["Model", "Timed tasks", "25th percentile (min)", "Median (min)", "75th percentile (min)", "90th percentile (min)", "Landed %", "Interval", "Writes"], rows);
+    + values("Duration and delivery values by model", ["Model", "Timed tasks", "25th percentile (min)", "Median (min)", "75th percentile (min)", "90th percentile (min)", "Merged %", "Range", "Writes"], rows);
+}
+function boxesAnswer(items) {
+  // The same twelve busiest timed models the chart draws.
+  const shown = (items || []).filter((item) => item.p90 !== null && keepModel(item.model)).slice(0, 12)
+    .filter((item) => item.median !== null && !item.low_sample);
+  if (!shown.length) return `No model has ${lowBelow()} or more timed write tasks in this selection.`;
+  const {top, bottom} = extremes(shown, (item) => -item.median);
+  if (shown.length === 1) return `Only ${esc(top.model)} has enough timed writes: half finished within ${mins(top.median)} minutes.`;
+  return `Half of the write tasks finished within ${mins(top.median)} minutes with ${esc(top.model)}, the fastest, and within ${mins(bottom.median)} minutes with ${esc(bottom.model)}, the slowest.`;
+}
+function ukrainianAnswer(items) {
+  const shown = (items || []).filter((item) => keepModel(item.model));
+  if (!shown.length) return "No Ukrainian task class settled in this window.";
+  const writes = shown.filter((item) => item.role === "write" && item.rate !== null && enough(item.tasks));
+  const total = shown.filter((item) => item.role === "write").reduce((sum, item) => sum + item.tasks, 0);
+  const reviews = shown.filter((item) => item.role === "review" && item.approve !== null && enough(item.approve_n));
+  const writeText = writes.length
+    ? (({top}) => `${esc(top.model)} merged the highest share of Ukrainian ${esc(top.class)} writes (${pc(top.rate)} of ${num(top.tasks)})`)(extremes(writes, (item) => item.rate))
+    : `No model has ${lowBelow()} or more Ukrainian write tasks in one class (${plural(total, "Ukrainian write task")} in all)`;
+  if (!reviews.length) return `${writeText}.`;
+  const {top, bottom} = extremes(reviews, (item) => item.approve);
+  const said = (item) => `${esc(item.model)}, ${pc(item.approve)} of ${num(item.approve_n)} ${esc(item.class)} reviews`;
+  if (reviews.length === 1) return `${writeText}; as a reviewer, ${esc(top.model)} approved ${pc(top.approve)} of ${num(top.approve_n)} ${esc(top.class)} reviews.`;
+  return `${writeText}; reviewer approval ranged from ${said(bottom)}, to ${said(top)}.`;
 }
 function ukrainian(items) {
   const shown = (items || []).filter((item) => keepModel(item.model));
   if (!shown.length) return '<p class="muted">No Ukrainian class in this window.</p>';
-  return table(["Model", "Role", "Class", "Tasks", "Landed %", "Approval"], shown.map((item) =>
+  return table(["Model", "Role", "Class", "Tasks", "Merged %", "Approval"], shown.map((item) =>
     `<tr><td>${named(item)}</td><td>${esc(item.role)}</td><td>${esc(item.class)}</td>${cell(nOf({n: item.tasks, low_sample: item.low_sample}))}`
     + `${cell(share(item.rate, item.tasks), item.landed ? "good" : "")}${cell(share(item.approve, item.approve_n || 0))}</tr>`), [0, 1, 2]);
 }
@@ -1014,6 +1253,23 @@ function matrix(data, cls) {
   rows.push(`<tr class="total"><td>All authors</td>${reviewers.map(([, t]) => cell(text(t))).join("")}${cell(text(all))}</tr>`);
   return table(["Author / first reviewer", ...reviewers.map(([r]) => r), "All reviewers"], rows);
 }
+function matrixAnswer(data, cls) {
+  const cells = (data.first_round_matrix || []).filter((c) => c.class === cls && (keepAuthor(c.author) || keepModel(c.reviewer)));
+  const where = cls === "all" ? "" : ` in ${esc(cls)}`;
+  if (!cells.length) return `No parsed review of record${where} in this window.`;
+  const totals = new Map();
+  let ok = 0, n = 0;
+  for (const c of cells) {
+    const t = totals.get(c.reviewer) || {model: c.reviewer, ok: 0, n: 0};
+    t.ok += c.approved; t.n += c.first_round_approved.n; ok += c.approved; n += c.first_round_approved.n;
+    totals.set(c.reviewer, t);
+  }
+  const overall = `Reviewers approved ${pc(ok / n)} of ${num(n)} PRs first time${where}`;
+  const reviewers = [...totals.values()].filter((t) => enough(t.n));
+  if (reviewers.length < 2) return `${overall}.`;
+  const {top, bottom} = extremes(reviewers, (t) => t.ok / t.n);
+  return `${overall}, from ${pc(bottom.ok / bottom.n)} (${esc(bottom.model)}) to ${pc(top.ok / top.n)} (${esc(top.model)}) among reviewers with ${lowBelow()} or more PRs.`;
+}
 function matrixClasses(data) {
   const select = $("matrix-class"), chosen = select.value;
   const sizes = new Map();
@@ -1022,10 +1278,18 @@ function matrixClasses(data) {
     .map(([c, n]) => `<option value="${esc(c)}">${esc(c)} (${n} PRs)</option>`).join("");
   select.value = sizes.has(chosen) ? chosen : "all";
 }
+function levelsAnswer(selected) {
+  const levels = selected.levels.filter((r) => r.first_round_approved && r.first_round_approved.value !== null && enough(r.first_round_approved.n));
+  const said = (r) => `${esc(r.effort)} ${pc(r.first_round_approved.value)} of ${num(r.first_round_approved.n)} PRs`;
+  if (!levels.length) return `${esc(selected.model)} has no effort level with ${lowBelow()} or more first-round results yet.`;
+  if (levels.length === 1) return `${esc(selected.model)} has enough first-round results at one level only (${said(levels[0])} approved first time), so there is nothing to compare yet.`;
+  return `First-round approval for ${esc(selected.model)} by effort level: ${andList(levels.map(said))}.`;
+}
 function renderLevels() {
   const data = current && current.data;
   const selected = data && (data.review_levels || []).find((entry) => entry.model === $("level-model").value);
-  if (!selected) { $("levels").textContent = "No review tasks in this window."; return; }
+  if (!selected) { $("levels").textContent = ""; setAnswer("levels-answer", "No review tasks in this window."); return; }
+  setAnswer("levels-answer", levelsAnswer(selected));
   const rows = selected.levels.map((r) => {
     const approval = r.first_round_approved;
     const quota = (r.allowance_per_landed || []).map((a) => `${esc(a.pool)} ${withSample(rate(a), a.n)}`).join("<br>") || "—";
@@ -1033,7 +1297,7 @@ function renderLevels() {
       + `${cell(`${num(r.results)} / ${num(r.tasks)}`, r.results < r.tasks ? "warn" : "")}${cell(withSample(pct(approval), approval.n))}`
       + `${cell(mins(r.median_seconds))}${cell(withSample(rate(r.wall_minutes_per_landed, 1), r.wall_minutes_per_landed.n))}${cell(quota)}</tr>`;
   });
-  $("levels").innerHTML = table(["Effort", "Results / tasks", "First-round approval", "Median min", "Min per landed", "Quota points per landed"], rows);
+  $("levels").innerHTML = table(["Effort", "Readable results / tasks", "First-round approval", "Median minutes", "Minutes per merged task", "Allowance points per merged task"], rows);
   updateTableScroll();
 }
 function renderCoverage(data) {
@@ -1055,13 +1319,100 @@ function renderCoverage(data) {
 }
 function renderCharts() {
   const {data} = current, charts = data.charts || {};
-  for (const [id, markup] of [["chart", pareto(data)], ["trends", trends(charts.trends, data.window)],
+  const frontier = pareto(data), weekly = trends(charts.trends, data.window);
+  setAnswer("frontier-answer", frontier.answer);
+  setAnswer("trends-answer", weekly.answer);
+  setAnswer("strictness-answer", strictnessAnswer(charts.reviewers));
+  setAnswer("boxes-answer", boxesAnswer(charts.durations));
+  for (const [id, markup] of [["chart", frontier.html], ["trends", weekly.html],
     ["strictness", strictness(charts.reviewers)], ["boxes", boxes(charts.durations)]]) {
     const chart = $(id), expanded = chart.querySelector("details[open]");
     chart.innerHTML = markup;
     const details = chart.querySelector("details");
     if (expanded && details) details.open = true;
   }
+}
+// Answers for the full tables and the data notes.
+function writeAnswer(writes) {
+  const shown = writes.filter((m) => keepModel(m.model));
+  const tasks = shown.reduce((sum, m) => sum + m.tasks, 0), landed = shown.reduce((sum, m) => sum + (m.landed || 0), 0);
+  return tasks ? `${plural(tasks, "write task")} settled with a known model, and ${num(landed)} merged (${pc(landed / tasks)}).`
+    : "No write task settled in this selection.";
+}
+function reviewAnswer(reviews) {
+  const shown = reviews.filter((m) => keepModel(m.model));
+  const tasks = shown.reduce((sum, m) => sum + m.tasks, 0);
+  const unreadable = shown.reduce((sum, m) => sum + (m.verdicts?.unparsed || 0), 0);
+  const unfinished = shown.reduce((sum, m) => sum + m.tasks - (m.status?.done || 0), 0);
+  return tasks ? `${plural(tasks, "review task")} settled; ${num(unfinished)} did not finish and ${num(unreadable)} returned no readable verdict.`
+    : "No review task settled in this selection.";
+}
+function authorAnswer(authors) {
+  const rows = authors.filter((a) => a.first_round_approved && a.first_round_approved.value !== null && enough(a.prs));
+  if (!rows.length) return `No author model has ${lowBelow()} or more reviewed PRs in this selection.`;
+  const {top, bottom} = extremes(rows, (a) => a.first_round_approved.value);
+  const said = (a) => `${pc(a.first_round_approved.value)} of ${num(a.prs)}`;
+  if (rows.length === 1) return `Only ${esc(top.model)} has enough reviewed PRs: ${said(top)} were approved first time.`;
+  return `First-round approval of author PRs ranged from ${said(bottom)} (${esc(bottom.model)}) to ${said(top)} (${esc(top.model)}).`;
+}
+function riskAnswer(authors, size) {
+  const tiers = new Map();
+  for (const a of authors) for (const tier of a.by_risk || []) {
+    const r = size === "all" ? tier : tier.by_size?.find((band) => band.size === size);
+    if (r) tiers.set(tier.risk, (tiers.get(tier.risk) || 0) + r.prs);
+  }
+  const total = [...tiers.values()].reduce((sum, count) => sum + count, 0);
+  if (!total) return "No PR with a published first review in this selection.";
+  return `${plural(total, "PR")} had a published first review: ${[...tiers].sort((a, b) => b[1] - a[1]).map(([risk, count]) => `${num(count)} ${esc(risk)}`).join(", ")}.`;
+}
+function allowanceAnswer(rows) {
+  const priced = rows.filter((a) => a.pct_points_per_landed && a.pct_points_per_landed.value !== null && enough(a.pct_points_per_landed.n));
+  if (!priced.length) return `No pool and model pair has ${lowBelow()} merged tasks with allowance readings in this selection.`;
+  const {top, bottom} = extremes(priced, (a) => -a.pct_points_per_landed.value);
+  const said = (a) => `${esc(a.model)} on ${esc(a.pool)}, ${num(a.pct_points_per_landed.value, 2)} points`;
+  if (priced.length === 1) return `Only one pool and model pair has ${lowBelow()} merged tasks with readings: ${said(top)} per merged task.`;
+  return `A merged task cost least with ${said(top)}, and most with ${said(bottom)} of pool allowance.`;
+}
+function aboutAnswer(data) {
+  const repositories = data.coverage?.landing?.repositories;
+  const total = repositories ? Object.values(repositories).reduce((sum, count) => sum + count, 0) : 0;
+  const read = repositories?.read || 0;
+  const merges = !total ? "No repository was checked for merges, so merge counts are unknown"
+    : read < total ? `Merges were checked in ${num(read)} of ${num(total)} repositories, so some merges may be missing`
+      : `Merges were checked in all ${num(total)} repositories`;
+  const tokens = data.token_use && Number.isFinite(data.token_use.tasks)
+    ? `, and token use was recorded for ${num(data.token_use.reported_tasks)} of ${num(data.token_use.tasks)} runs` : "";
+  return `${merges}${tokens}.`;
+}
+// The pool answer joins two reads that arrive on their own: the live meter and the account forecast.
+let poolLive = null, poolPlan = null;
+function poolsAnswer() {
+  const parts = [];
+  if (poolLive?.error) parts.push(`The live meter is unavailable (${esc(poolLive.error)})`);
+  else if (poolLive) {
+    const known = poolLive.rows.filter((r) => r.remaining !== null).sort((a, b) => a.remaining - b.remaining);
+    if (known.length) parts.push(`Lowest live pool: ${esc(known[0].name)} with ${num(known[0].remaining, 1)}% left${poolLive.stale ? " (stale reading)" : ""}`);
+    else parts.push("The live meter reported no remaining allowance");
+  }
+  if (poolPlan === "unavailable") parts.push("the account forecast is unavailable");
+  else if (Array.isArray(poolPlan) && poolPlan.length) {
+    const known = poolPlan.filter((r) => typeof r.remaining_pct === "number" && Number.isFinite(r.remaining_pct)).sort((a, b) => a.remaining_pct - b.remaining_pct);
+    if (known.length) parts.push(`lowest account: ${esc(known[0].pool)} with ${num(known[0].remaining_pct, 1)}% left until ${esc(String(known[0].reset_at || "an unknown reset").slice(0, 16).replace("T", " "))}${known[0].reset_at ? " UTC" : ""}`);
+    const unused = poolPlan.filter((r) => typeof r.unused_pct === "number" && r.unused_pct > 0);
+    const forecast = poolPlan.filter((r) => typeof r.unused_pct === "number");
+    if (unused.length) parts.push(`${andList(unused.map((r) => `${esc(r.pool)} (${num(r.unused_pct, 1)}%)`))} would leave allowance unused at reset`);
+    else if (forecast.length) parts.push(`no forecast account would leave allowance unused at reset`);
+  }
+  const text = parts.length ? `${parts.join("; ")}.` : "Loading…";
+  const sentence = text.charAt(0).toUpperCase() + text.slice(1);
+  setAnswer("pools-answer", sentence);
+  setAnswer("glance-pools", sentence);
+}
+function renderGlance(data) {
+  const charts = data.charts || {};
+  setAnswer("glance-choose", `${recommendAnswer(charts.recommendation)} ${jobsAnswer(data)}`);
+  setAnswer("glance-work", `${failuresAnswer(charts.failures)} ${tokensAnswer(data.token_use)}`);
+  setAnswer("glance-review", `${matrixAnswer(data, "all")} ${accuracyAnswer(data)}`);
 }
 
 let current = null;
@@ -1089,54 +1440,71 @@ function render() {
   if (!current) return;
   const data = current.data, charts = data.charts || {}, label = current.label;
   renderTokenUse(data.token_use, label);
+  setAnswer("tokens-answer", tokensAnswer(data.token_use));
+  renderGlance(data);
   $("recommend").innerHTML = recommend(charts.recommendation);
   $("waste").innerHTML = wasteList(charts.waste);
   $("waste-note").hidden = !$("waste").childElementCount;
   $("chart-meta").textContent = label;
   renderCharts();
   $("jobs-body").innerHTML = jobs(data);
+  setAnswer("jobs-answer", jobsAnswer(data));
   $("failures").innerHTML = failures(charts.failures);
+  setAnswer("failures-answer", failuresAnswer(charts.failures));
   $("neon").innerHTML = neon(data);
+  setAnswer("neon-answer", neonAnswer(data));
   $("ukrainian").innerHTML = ukrainian(charts.ukrainian);
+  setAnswer("ukrainian-answer", ukrainianAnswer(charts.ukrainian));
   $("limits").innerHTML = ["precision", "recall", "difficulty", "wall_hours", "attribution", "quota", "links"].filter((key) => charts.limits?.[key])
     .map((key) => `<p>${esc(charts.limits[key])}</p>`).join("");
   const cls = $("matrix-class").value;
   $("matrix-meta").textContent = `${label}; ${cls === "all" ? "all review classes" : cls}`;
   $("matrix").innerHTML = matrix(data, cls);
+  setAnswer("matrix-answer", matrixAnswer(data, cls));
   const writes = data.models.filter((m) => m.role === "write"), reviews = data.models.filter((m) => m.role === "review");
   const total = (rows) => rows.filter((r) => keepModel(r.model)).reduce((s, r) => s + r.tasks, 0);
-  $("write-meta").textContent = `${label}; n = ${total(writes)} tasks`;
-  $("write").innerHTML = table(["Model / effort", "Tasks", "Done", "No deliverable", "Not done", "Landed", "Landed %",
-    "Wall h per landed", "Median min", "p90 min"], withClasses(data.models, "write", writeRow, 10));
+  $("write-meta").textContent = `${label} · ${num(total(writes))} tasks`;
+  $("write").innerHTML = table(["Model / effort", "Tasks", "Done", "No deliverable", "Not done", "Merged", "Merged %",
+    "Wall hours per merge", "Median minutes", "90th percentile minutes"], withClasses(data.models, "write", writeRow, 10));
+  setAnswer("write-answer", writeAnswer(writes));
   $("delivery-causes").innerHTML = deliveryCauses(writes);
-  $("reviews-meta").textContent = `${label}; n = ${total(reviews)} tasks`;
+  setAnswer("delivery-answer", deliveryAnswer(writes));
+  $("reviews-meta").textContent = `${label} · ${num(total(reviews))} tasks`;
   $("never-started").innerHTML = neverStarted(data.models);
+  setAnswer("never-answer", neverStartedAnswer(data.models));
   $("review").innerHTML = table(["Model / effort", "Tasks", "Not done", "Approve / changes / block", "Unreadable",
     "Evidence absent", "Missing result", "Too big", "Bad format", "Bad fields",
-    "Approve %", "Blocking per review", "P0–P2 per review", "Median min", "p90 min"], withClasses(data.models, "review", reviewRow, 15));
+    "Approve %", "Blocking findings per review", "Serious findings per review", "Median minutes", "90th percentile minutes"], withClasses(data.models, "review", reviewRow, 15));
+  setAnswer("review-answer", reviewAnswer(reviews));
   $("unparsed-samples").innerHTML = unparsedSamples(reviews);
   const after = (a, key) => a.after_blocked_first_round.blocked ? pct(a.after_blocked_first_round[key]) : "—";
   const authors = (data.authors || []).filter((a) => keepAuthor(a.model));
   $("author-meta").textContent = `${label} · ${num(authors.reduce((s, a) => s + a.prs, 0))} PRs`;
-  $("author").innerHTML = table(["Author model", "PRs", "Rounds / PR", "Approved eventually", "Approved first round",
-    "Blocked first round", "New head", "Same head", "No approval", "Blocking / PR", "P0–P2 / PR"],
+  $("author").innerHTML = table(["Author model", "PRs", "Review rounds per PR", "Approved eventually", "Approved first round",
+    "Blocked first round", "Then approved on a new head", "Then approved on the same head", "Then not approved", "Blocking findings per PR", "Serious findings per PR"],
     grouped(authors, (a) => [`<tr><td>${named(a)}</td>${cell(nOf({n: a.prs, low_sample: a.low_sample}))}${cell(rate(a.rounds_per_pr))}`
       + `${cell(pct(a.approved_eventually))}${cell(pct(a.first_round_approved), a.first_round_approved.value > 0 ? "good" : "")}`
       + `${cell(nOf({n: a.after_blocked_first_round.blocked, low_sample: a.after_blocked_first_round.blocked > 0 && a.after_blocked_first_round.blocked < lowBelow()}))}`
       + `${cell(after(a, "approved_on_new_head"))}${cell(after(a, "approved_on_same_head"))}${cell(after(a, "not_approved"))}`
       + `${cell(rate(a.blocking_per_pr))}${cell(rate(a.p0_p2_per_pr))}</tr>`], 11));
   const authorRisks = (data.author_risks || []).filter((a) => keepAuthor(a.model));
+  setAnswer("author-answer", authorAnswer(authors));
   $("risk").innerHTML = risks(authorRisks, $("risk-size").value);
+  setAnswer("risk-answer", riskAnswer(authorRisks, $("risk-size").value));
   $("rework").innerHTML = reworkRate(data);
+  setAnswer("rework-answer", reworkAnswer(data));
   $("accuracy-meta").textContent = label;
   $("accuracy").innerHTML = accuracy(data);
+  setAnswer("accuracy-answer", accuracyAnswer(data));
   const allowance = (data.allowance || []).filter((a) => keepModel(a.model));
   $("allowance").innerHTML = allowance.length ? values(`Allowance spent by pool and model (${num(allowance.length)} rows)`,
-    ["Pool", "Model", "Effort", "Tasks with readings", "Landed",
-      "Points spent", "Points per landed", "Overlapping tasks", "Reset crossed"], allowance.map((a) =>
+    ["Pool", "Model", "Effort", "Tasks with readings", "Merged",
+      "Points spent", "Points per merged task", "Overlapping tasks", "Reset crossed"], allowance.map((a) =>
       `<tr><td>${esc(a.pool)}</td><td>${esc(a.model)}</td><td>${esc(a.effort)}</td>${cell(nOf({n: a.tasks, low_sample: a.tasks < lowBelow()}))}${cell(a.landed)}`
       + `${cell(num(a.pct_points_spent, 1))}${cell(rate(a.pct_points_per_landed))}${cell(a.overlapped_tasks, a.overlapped_tasks ? "warn" : "")}${cell(a.reset_crossed, a.reset_crossed ? "warn" : "")}</tr>`), [0, 1, 2])
     : '<p class="muted">No write task in this window has both readings.</p>';
+  setAnswer("allowance-answer", allowanceAnswer(allowance));
+  setAnswer("about-answer", aboutAnswer(data));
   $("idle").textContent = data.idle_catalog_models == null
     ? "The model catalog could not be read."
     : data.idle_catalog_models.length
@@ -1202,12 +1570,17 @@ async function loadPools(allowance, generation) {
         + `<td>${esc(resets ? String(resets).slice(0, 16).replace("T", " ") : "—")}</td>`
         + `<td class="${tone}">${statusText}</td>${cell(landed.get(name) || 0)}</tr>`;
     }).filter(Boolean);
+    poolLive = {stale: responseStale, rows: Object.entries(agents).filter(([, info]) => info && typeof info === "object")
+      .map(([name, info]) => ({name, remaining: typeof info.remaining_pct === "number" && Number.isFinite(info.remaining_pct) ? info.remaining_pct : null}))};
+    poolsAnswer();
     const staleNote = responseStale ? '<p class="note warn">Quota snapshot is past its freshness bound; readings below are stale.</p>' : "";
-    node.innerHTML = rows.length ? staleNote + table(["Pool", "Remaining", "Pace", "Resets (UTC)", "Status", "Landed tasks with a reading"], rows, [0, 2, 3, 4])
-      + '<p class="note">The landed count is for this window and uses the exact pool name recorded for each task. A task reading can use a different name from the live meter.</p>'
+    node.innerHTML = rows.length ? staleNote + table(["Pool", "Remaining", "Pace", "Resets (UTC)", "Status", "Merged tasks with a reading"], rows, [0, 2, 3, 4])
+      + '<p class="note">The merged count is for this window and uses the exact pool name recorded for each task. A task reading can use a different name from the live meter.</p>'
       : '<p class="muted">The quota snapshot named no pool.</p>';
   } catch (err) {
     if (generation !== loadGeneration) return;
+    poolLive = {error: err.message};
+    poolsAnswer();
     node.innerHTML = `<p class="muted">Quota snapshot unavailable (${esc(err.message)}).</p>`;
   }
   updateTableScroll();
@@ -1217,12 +1590,13 @@ function renderPlanning(data) {
   const pct = value => typeof value === "number" && Number.isFinite(value) ? `${num(value, 1)}%` : "Unknown";
   const pace = value => typeof value === "number" && Number.isFinite(value) ? `${num(value, 2)}%/h` : "Unknown";
   $("planning-coverage").textContent = pools.length ? "" : "Capacity forecast is loading.";
+  if (pools.length) { poolPlan = pools; poolsAnswer(); }
   if (pools.length) {
     $("planning-pools").innerHTML = table(
-      ["Pool", "Remaining", "Reset (UTC)", "Burn", "Burn needed", "Unused at reset",
+      ["Account", "Remaining", "Reset (UTC)", "Burn rate", "Burn rate that lasts to reset", "Unused at reset",
         "Additional workers", "Measured writes"],
       pools.map(row =>
-        `<tr><td>${esc(row.pool)}</td>${cell(pct(row.remaining_pct))}<td>${esc(row.reset_at || "Unknown")}</td>` +
+        `<tr><td>${esc(row.pool)}</td>${cell(pct(row.remaining_pct))}<td>${esc(row.reset_at ? String(row.reset_at).slice(0, 16).replace("T", " ") : "Unknown")}</td>` +
         `${cell(pace(row.burn_pct_per_hour))}${cell(pace(row.sustainable_pct_per_hour))}` +
         `${cell(pct(row.unused_pct))}${cell(row.workers_needed ?? "Unknown")}${cell(row.worker_samples ?? "Unknown")}</tr>`),
       [0, 2],
@@ -1240,6 +1614,8 @@ async function loadPlanning() {
     renderPlanning(data);
   } catch {
     $("planning-coverage").textContent = "Capacity forecast is unavailable.";
+    poolPlan = "unavailable";
+    poolsAnswer();
     $("planning-pools").replaceChildren();
   }
   setTimeout(loadPlanning, 30000);

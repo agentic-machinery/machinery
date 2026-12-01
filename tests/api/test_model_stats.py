@@ -87,36 +87,54 @@ def test_planning_and_model_stats_reject_non_ascii_repository_spellings(monkeypa
     assert rows.repository_keys(invalid_catalog) == {}
 
 
-def test_model_value_sections_explain_how_to_read_the_figures():
-    """A dashboard section can keep showing numbers after losing the nearby reading guidance."""
+def test_model_value_sections_ask_a_question_answer_it_and_explain_the_figures():
+    """A dashboard section can show numbers with no question, no computed answer, or no nearby reading guidance."""
     html = machinery_path("api/dashboards/model-stats.html").read_text()
-    sections = re.findall(r"<section\b[^>]*>.*?</section>", html, re.DOTALL)
+    sections = dict(re.findall(r'<section\b[^>]*\bid="([^"]+)"[^>]*>(.*?)</section>', html, re.DOTALL))
+    assert len(sections) == html.count("<section"), "every section has an id"
+    # The top answers the four questions people ask, each filled by the page script.
+    summary = sections.pop("summary")
+    for question, answer in (("Which model should do which job?", "glance-choose"),
+                             ("What does each pool have left?", "glance-pools"),
+                             ("Where do the work and the tokens go?", "glance-work"),
+                             ("How strict and accurate are reviewers?", "glance-review")):
+        assert question in summary and f'id="{answer}"' in summary, question
+        assert f'setAnswer("{answer}"' in html, answer
+    # Every other section has a question title and a one-sentence answer the script computes from the data.
+    for section_id, body in sections.items():
+        title = re.match(r"\s*<h3>(.*?)(?:<span|</h3>)", body, re.DOTALL)
+        assert title and title.group(1).strip().endswith("?"), section_id
+        answer = re.search(r'<p class="answer" id="([^"]+)"', body)
+        assert answer, section_id
+        assert f'setAnswer("{answer.group(1)}"' in html, section_id
     explanations = {
-        "Window summary": ("Landed share divides those merges by all write tasks", "Low sample means"),
-        "Token use and waste": ("Codex fresh input is input minus cache reads", "Cache hit is cached input divided by fresh plus cached input"),
-        "Value frontier": ("first-round approval with recorded hours per landed task", "Look toward the upper left"),
-        "Best model per job": ("Compare landed share within each job class", "A star marks the highest positive share"),
-        "Where the work went": ("how many write tasks settled", "A larger Done share"),
-        "Week by week": ("Higher points mean a larger share of that UTC week's write tasks landed", "Use full weeks with enough tasks"),
-        "Neon medium against high": ("write landings, reviewer approvals and typical runtime", "Use the counts"),
-        "Reviewer strictness": ("points farther right report more P0–P2 findings", "Compare similar assignments"),
-        "Time to finish": ("box spans the middle half of timed writes", "Shorter times are better"),
-        "Ukrainian tasks": ("report merged writes and how often reviewers approved", "Prefer a higher landed share"),
-        "Pool allowance": ("remaining allowance and reset time", "Cool means more headroom", "Lower points per landed task"),
-        "Author or reviewer?": ("approved first time", "Read down one reviewer column"),
-        "Write tasks": ("includes settled writes", "higher landed share"),
-        "Never started": ("refused before execution by cause and role", "Fewer refusals"),
-        "Reviews": ("includes settled reviews", "fewer unreadable or unfinished results"),
-        "Compare reviewer levels": ("readable results, first-round approval", "lower time or allowance cost"),
-        "Reviewed PRs": ("reviewed PRs for the shown authors", "higher first-round approval and fewer rounds"),
-        "Reviewer accuracy": ("counts as fixed when the author changed its file", "check the settled count"),
-        "Authors by risk tier": ("risk tier of each PR's first published review", "Compare authors within one tier"),
+        "about": ("Merged share divides those merges by all write tasks", "Low sample means"),
+        "token-use": ("Codex fresh input is input minus cache reads", "Cache hit is cached input divided by fresh plus cached input"),
+        "frontier-section": ("first-round approval with recorded hours per merged task", "Look toward the upper left"),
+        "jobs": ("Compare merged share within each job class", "A star marks the highest positive share"),
+        "failures-section": ("how many write tasks settled", "A larger Done share"),
+        "trends-section": ("Higher points mean a larger share of that UTC week's write tasks merged", "Use full weeks with enough tasks"),
+        "neon-section": ("write merges, reviewer approvals and typical runtime", "Use the counts"),
+        "strictness-section": ("points farther right report more serious (P0–P2) findings", "Compare similar assignments"),
+        "durations-section": ("box spans the middle half of timed writes", "Shorter times are better"),
+        "ukrainian-section": ("report merged writes and how often reviewers approved", "Prefer a higher merged share"),
+        "pools-section": ("Remaining allowance, reset time and pace", "Cool means more headroom", "Projected unused allowance"),
+        "allowance-section": ("Lower points per merged task",),
+        "matrix-section": ("approved first time", "Read down one reviewer column"),
+        "write-section": ("includes settled writes", "higher merged share"),
+        "never-section": ("refused before execution by cause and role", "Fewer refusals"),
+        "review-section": ("includes settled reviews", "fewer unreadable or unfinished results"),
+        "levels-section": ("readable results, first-round approval", "lower time or allowance cost"),
+        "author-section": ("reviewed PRs for the shown authors", "higher first-round approval and fewer rounds"),
+        "accuracy-section": ("counts as fixed when the author changed its file", "check the settled count"),
+        "risk-section": ("risk tier of each PR's first published review", "Compare authors within one tier"),
+        "rework-section": ("later fix or revert named within seven days", "not proof of a defect"),
+        "delivery-section": ("cause recorded at dispatch settlement",),
     }
-    for section, phrases in explanations.items():
-        rendered = next(fragment for fragment in sections if f"<h2>{section}" in fragment
-                        or f'aria-label="{section}"' in fragment)
+    assert set(explanations) == set(sections)
+    for section_id, phrases in explanations.items():
         for phrase in phrases:
-            assert phrase in rendered, (section, phrase)
+            assert phrase in sections[section_id], (section_id, phrase)
 
 
 def _record(tasks: Path, task_id: str, **fields) -> dict:
