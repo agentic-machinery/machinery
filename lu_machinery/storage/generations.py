@@ -1,24 +1,40 @@
 """Immutable-name generations behind the ``data/sources.db`` selector.
 
-Layout: each published Sources store is one file under the real directory
-``data/sources-generations/`` named ``sources.<utc>-<sha12>.db``; a name is
-never reused. ``data/sources.db`` is a relative symlink, the selector, whose
-text is exactly ``sources-generations/<name>``. SQLite resolves the link when it
-opens the database and names the ``-wal``/``-shm`` sidecars after the
-generation, so an opener that read the selector before a switch keeps a whole
-old generation and can never pair it with another generation's sidecars.
+Layout: each generation is a read-only (``0444``) SQLite file under the real
+directory ``data/sources-generations/``, named ``sources.<utc>-<sha12>.db``
+(never reused), with a sibling ``<name>.receipt.json`` receipt. New
+publications (``store_writer``, ``publish_generation(mode="publish")``,
+``rebaseline_generation``) are sealed in ``DELETE`` journal mode with no
+sidecars; legacy ``WAL`` generations from ``bootstrap`` remain readable and
+restorable. ``data/sources.db`` is a relative symlink, the selector, whose text
+is exactly ``sources-generations/<name>``. Openers follow the selector once at
+open time and keep the generation they opened across later switches.
 
-Writers: one store-wide writer lock, ``data/.sources-writer.lock``, which is
-never a generation file. A writer takes the lock, then resolves the selector,
-and closes its connections before it releases the lock (``store_writer``).
-The publisher holds the same lock from the moment it fingerprints the current
-generation until the selector is switched, and refuses when the current
-generation changed under it (``publish_generation``). A writable open of the
-store without the lock is refused by ``scripts.lib.readonly_sqlite``.
+Writers: one non-blocking store-wide writer lock, ``data/.sources-writer.lock``
+(``writer_lock``; busy raises ``writer_lock_busy``). For the Sources selector,
+``store_writer`` acquires the lock, verifies the selected ``DELETE`` generation
+and its ``published`` receipt, copies it to an exclusive private stage
+(``.sources-staging.<16 hex>.db``) beside the selector, yields that stage, and
+on normal exit closes tracked connections, seals to ``DELETE`` and ``0444`` with
+an ``F_SETLEASE`` quiescence check, skips publication on a byte-identical no-op,
+and otherwise checks post-growth headroom, links the stage into
+``data/sources-generations/``, unlinks the stage, writes the ``published``
+receipt, and atomically replaces the selector. Pre-switch exceptions discard the
+stage and leave the selector unchanged; ``SelectorSwitchNotDurable`` keeps the
+already-replaced selector and new generation. An inherited child
+(``python -m lu_machinery.storage write``) receives the parent's bound stage and
+never publishes. ``publish_generation`` (``publish``, ``bootstrap``,
+``restore``) and ``rebaseline_generation`` require the same ``HeldWriter`` lock
+and refuse if the current generation changed or is writable.
+``lu_machinery.lib.readonly_sqlite`` refuses any writable open of the selector,
+any generation, or the pre-bootstrap live file
+(``selected_generation_immutable``), permitting writable opens only on the lock
+holder's bound stage.
 
-Every function takes the selector path (``data/sources.db``) it works on. The
-selector checks and ``live_store_path`` live in ``scripts.storage.topology`` (the
-resolver); the lock bookkeeping the write guard reads lives in ``scripts.lib.readonly_sqlite``.
+Store operations work against a selector path (``data/sources.db``) or a
+``HeldWriter`` bound to one. The selector checks and ``live_store_path`` live in
+``lu_machinery.storage.topology``; the lock and stage bookkeeping the write
+guard reads lives in ``lu_machinery.lib.readonly_sqlite``.
 
 Retention: publication keeps every generation. Pruning is a separate,
 operator-run command and is not part of this module.
@@ -118,13 +134,13 @@ __all__ = [
     "writer_lock",
 ]
 
-# The write guard in scripts.lib.readonly_sqlite owns the check; this is its name here.
+# The write guard in lu_machinery.lib.readonly_sqlite owns the check; this is its name here.
 writable_open_refusal = writable_store_refusal
 
 WRITER_LOCK_NAME = STORE_WRITER_LOCK_NAME
 RECEIPT_SUFFIX = ".receipt.json"
 RECEIPT_SCHEMA = "sources-generation.receipt.v1"
-# A process started by ``python -m scripts.storage write`` inherits the
+# A process started by ``python -m lu_machinery.storage write`` inherits the
 # parent's locked descriptor, selector and bound stage path/inode.
 ENV_WRITER_FD = ENV_STORE_WRITER_FD
 ENV_WRITER_SELECTOR = ENV_STORE_WRITER_SELECTOR
@@ -203,7 +219,7 @@ class HeldWriter:
 
     @property
     def fd(self) -> int:
-        """The locked descriptor; ``scripts.storage write`` passes it to its child."""
+        """The locked descriptor; ``lu_machinery.storage write`` passes it to its child."""
         return self._fd
 
     def track(self, connection: SQLiteConnection) -> None:
@@ -523,10 +539,12 @@ def store_writer(path: str | os.PathLike[str]) -> Iterator[Path]:
     When ``path`` names the Sources selector, this acquires the writer lock,
     copies the verified DELETE generation to an exclusive private stage, yields
     that stage, and on normal exit closes tracked connections, seals, checks
-    for no-op and headroom, and publishes a new generation. Any exception
-    discards the stage. An inherited child receives the parent's stage and never
-    publishes. Naming a generation or stage directly is refused. Any other path
-    (a fixture or external build) is yielded unchanged with no lock.
+    for no-op and headroom, and publishes a new generation. Any pre-switch
+    exception discards the stage; ``SelectorSwitchNotDurable`` keeps the
+    replaced selector and new generation. An inherited child receives the
+    parent's stage and never publishes. Naming a generation, stage, or
+    pre-bootstrap regular file is refused. Any other path (a fixture or
+    external build) is yielded unchanged with no lock.
     """
     ref = store_kind(path)
     if ref.kind == "other":
@@ -548,7 +566,7 @@ def store_writer(path: str | os.PathLike[str]) -> Iterator[Path]:
 
 
 def track_connection(path: str | os.PathLike[str], connection: SQLiteConnection) -> None:
-    """Register a writable store connection so the lock's release closes it."""
+    """Register a writable store connection so sealing or lock release closes it."""
     ref = store_kind(path)
     if ref.kind == "other" or ref.lock_dir is None:
         return
@@ -1529,21 +1547,28 @@ def publish_generation(
 
     ``publish``: ``candidate`` is a complete, closed SQLite file on the store's
     filesystem, built from the current generation while ``held`` was held. It is
-    held read-only before hashing, linked into the generation directory under a
-    new name, and the staging name is removed before the selector moves.
-    ``bootstrap``: the selector is still the legacy regular file, which becomes
-    the first generation (maintenance window only). ``restore``: ``candidate`` is
-    an existing generation file, restored under its own name after verifying its
-    SQLite read state and receipt (preserving a verified ``published`` receipt
-    byte-identical, and re-attesting a mismatch only when ``expect_sha256``
-    matches the held file's digest). A live restore without a receipt verifies
-    the digest prefix in the generation name before creating the receipt.
+    sealed to ``DELETE`` mode and ``0444`` with an ``F_SETLEASE`` quiescence
+    check (``_seal_candidate``), hashed, checked for post-growth headroom,
+    linked into the generation directory under a new name, and unlinked from its
+    staging name before the selector moves.
+    ``bootstrap``: the selector is still the legacy regular ``WAL`` file
+    (already held read-only with no sidecars), which becomes the first
+    generation (maintenance window only, requiring ``require_free_space``).
+    ``restore``: ``candidate`` is an existing generation file, restored under
+    its own name after verifying its SQLite read state and receipt (preserving a
+    verified ``published`` receipt byte-identical, and re-attesting a mismatch
+    only when ``expect_sha256`` matches the held file's digest). A live restore
+    without a receipt verifies the digest prefix in the generation name before
+    creating the receipt. ``rebaseline`` is refused here (use
+    ``rebaseline_generation``).
 
-    Order: refuse on a changed or writable current generation and on low disk;
-    hold read-only before hashing; fsync the generation and its directory; write
-    or verify the final ``published`` receipt before replacing the selector;
-    replace the selector with a temporary link through ``os.replace`` and fsync
-    the data directory (the commit point).
+    Order: refuse on a changed or writable current generation; verify, hold
+    read-only (sealing ``publish`` candidates to ``DELETE``), hash, and check
+    disk headroom before linking or switching; fsync the generation and its
+    directory; write or verify the final ``published`` receipt before replacing
+    the selector; replace the selector with a temporary link through
+    ``os.replace`` and fsync the data directory (the commit point;
+    ``SelectorSwitchNotDurable`` keeps the switched selector).
     """
     if mode == "rebaseline":
         raise GenerationError("use_rebaseline_generation")
