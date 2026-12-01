@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from lu_machinery.common import json_depth
+from lu_machinery.common.repo_root import ProductRootError, product_root
 from lu_machinery.lib.readonly_sqlite import (
     ENV_STORE_WRITER_FD,
     ENV_STORE_WRITER_SELECTOR,
@@ -65,6 +66,7 @@ from lu_machinery.lib.readonly_sqlite import (
     writable_store_refusal,
 )
 from lu_machinery.storage.topology import (
+    ENV_SOURCES_DB,
     GENERATIONS_DIRNAME,
     SELECTOR_NAME,
     STAGING_NAME_PREFIX,
@@ -74,6 +76,7 @@ from lu_machinery.storage.topology import (
     StoreRef,
     inspect_selector,
     is_generation_name,
+    is_network_filesystem_path,
     is_stage_name,
     live_store_path,
     store_kind,
@@ -110,6 +113,7 @@ __all__ = [
     "stage_growth_bytes",
     "store_kind",
     "store_writer",
+    "verify_selection",
     "writable_open_refusal",
     "writer_lock",
 ]
@@ -359,7 +363,27 @@ def _discard_stage(stage: Path) -> None:
             _fsync_path(stage.parent, directory=True)
 
 
-def _verify_selected_for_session(selected: Path) -> tuple[str, int]:
+def verify_selection() -> None:
+    """Check the active selector and its receipt without SQLite opens, locks, or hashing."""
+    try:
+        override = os.environ.get(ENV_SOURCES_DB)
+        selector = Path(override).expanduser() if override else live_store_path()
+        if not selector.is_absolute():
+            # The Sources unit starts in the product checkout.
+            selector = product_root() / selector
+        state = inspect_selector(selector)
+        if state.layout != "selector" or state.generation is None:
+            raise GenerationError(state.reason)
+        if is_network_filesystem_path(state.generation):
+            raise GenerationError("selection_unknown")
+        _verify_selected_generation(state.generation)
+    except GenerationError:
+        raise
+    except (OSError, ProductRootError, RuntimeError, UnicodeError):
+        raise GenerationError("selection_unknown") from None
+
+
+def _verify_selected_generation(selected: Path) -> tuple[str, int]:
     """Require a held DELETE selected generation with no sidecars and a valid published receipt."""
     if not is_held(selected):
         raise GenerationError("current_generation_writable")
@@ -382,7 +406,7 @@ def _verify_selected_for_session(selected: Path) -> tuple[str, int]:
         or not isinstance(receipt.get("sha256"), str)
         or _SHA256_RE.fullmatch(receipt["sha256"]) is None
         or type(receipt.get("size_bytes")) is not int
-        or receipt["size_bytes"] < 0
+        or receipt["size_bytes"] != selected.lstat().st_size
     ):
         raise GenerationError("selected_receipt_mismatch")
     return receipt["sha256"].lower(), receipt["size_bytes"]
@@ -452,7 +476,7 @@ def _stage_session(selector: Path) -> Iterator[HeldWriter]:
             raise GenerationError("selector_is_regular_file")
         if held.generation is None:
             raise GenerationError("selector_missing")
-        expected_sha256, expected_size = _verify_selected_for_session(held.generation)
+        expected_sha256, expected_size = _verify_selected_generation(held.generation)
         stage, stage_id, initial_header_mode_bytes = _create_stage_copy(
             held.generation,
             held.data_dir,
