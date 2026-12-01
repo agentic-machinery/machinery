@@ -857,7 +857,7 @@ def _flatten_comment_pages(payload: Any) -> list[dict[str, Any]]:
 def load_pull_request_comments(
     repo_root: Path, repository: str, pr_number: int
 ) -> tuple[list[dict[str, Any]], str]:
-    """Live issue comments and the authenticated login. Callers cannot supply either."""
+    """Live issue comments with their HTML permalinks, and the authenticated login."""
     from lu_machinery.publish.github import Request, request_run
 
     def run(request: Any) -> Any:
@@ -881,7 +881,8 @@ def load_pull_request_comments(
     if not login:
         raise CloseoutStateError("ukrainian_behavior_proof_identity_unavailable")
     payload = run(Request("read-comments", repo=repository, number=pr_number, paginate=True, slurp=True))
-    return _flatten_comment_pages(payload), login
+    comments = _flatten_comment_pages(payload)
+    return [{**comment, "url": comment.get("html_url")} for comment in comments], login
 
 
 def _proof_author_attributions(
