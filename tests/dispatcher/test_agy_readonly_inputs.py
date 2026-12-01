@@ -511,6 +511,12 @@ def test_tool_results_survive_scratch_delete(tmp_path: Path) -> None:
     kept = app / "brain" / conversation / ".system_generated" / "steps" / "34" / "output.txt"
     kept.parent.mkdir(parents=True)
     kept.write_text("kept body", encoding="utf-8")
+    # AGY saves a normal-sized step with its two-line metadata header (68 bytes); a large one
+    # without it. The export drops exactly that header, so offsets match the transcript text.
+    header = "Created At: 2026-12-01T18:58:12Z\nCompleted At: 2026-12-01T18:58:20Z\n"
+    with_header = kept.parent.parent / "35" / "output.txt"
+    with_header.parent.mkdir()
+    with_header.write_text(header + "телефон — ok\n\nCreated At: kept", encoding="utf-8")
     (app / "brain" / conversation / ".system_generated" / "steps" / "44").mkdir()
     (app / "brain" / conversation / ".system_generated" / "steps" / "²").mkdir()
     final = tmp_path / "task.result"
@@ -528,6 +534,7 @@ def test_tool_results_survive_scratch_delete(tmp_path: Path) -> None:
     by_step = {item["step_index"]: item for item in payload["calls"]}
     assert payload["schema"] == "agy-tool-results.v1"
     assert by_step[34]["output"] == "kept body"
+    assert by_step[35]["output"] == "телефон — ok\n\nCreated At: kept"
     assert by_step[44]["output_missing"] == "file_removed"
 
     def event(step: int) -> dict:
