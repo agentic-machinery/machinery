@@ -36,8 +36,10 @@ never fine.
    Before answering a worker's decision request, list the orders already sent to that task with
    `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms fleet exchange --recipient <task-id> --since <dispatch time>`
    (the bare task id, not its `claude/<task-id>` sender label, and the dispatch time from its task
-   record, so a predecessor session's orders are included), and make the answer agree with them or name the one it replaces.
-   The listing is read-only and body-free (sender, time, state, digest); an empty list or a non-zero exit never shows that no order was sent.
+   record, so a predecessor session's orders are included). The listing is read-only and body-free (sender, time,
+   state, digest); an empty list or a non-zero exit never shows that no order was sent. When it lists a `claude-cto`
+   message whose text this session does not hold, the worker is the only reader of that text: the reply asks the worker
+   to quote that order (named by its `created_at`), and the decision waits until the quote is read.
    `claude-cto` is the durable CTO
    recipient: claim it with your session identity as `--worker-id`, and a worker escalation
    waits there at most one cycle. Any backlog still queued at a `claude-cto-<id>` name is a
