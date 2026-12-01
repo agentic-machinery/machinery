@@ -1453,8 +1453,41 @@ def _cited_fact_clauses(text: str, *, sources: bool) -> list[str]:
     ]
 
 
-def _claim_matches(claim: str, output: str) -> bool:
-    return re.search(r"(?<!\w)" + re.escape(claim) + r"(?!\w)", output) is not None
+# A raw line break with the spaces and tabs around it (a wrapped line, JSON indentation) counts as one space.
+_LINE_BREAK = re.compile(r"(?<![ \t])[ \t]*(?:\r\n|\r|\n)[ \t\r\n]*")
+
+
+class _ClaimMatcher:
+    """Whether captured output supports an excerpt (#1867). Folded output is kept for one validation only.
+
+    The excerpt must occur in the output as written, except that a raw line break and the indentation around it
+    count as one space on either side. A cited excerpt, as written or folded, needs no word character on either
+    side of the match. A number at either end of the excerpt must be a whole number in the output.
+    """
+
+    def __init__(self) -> None:
+        self._folded: dict[str, str] = {}
+
+    def _fold(self, text: str) -> str:
+        if text not in self._folded:
+            self._folded[text] = _LINE_BREAK.sub(" ", text)
+        return self._folded[text]
+
+    def __call__(self, claim: str, output: str, *, always_bounded: bool = True) -> bool:
+        cited = always_bounded or bool(_cited_fact().search(claim))
+        for needle, haystack in ((claim, output), (_LINE_BREAK.sub(" ", claim), self._fold(output))):
+            if not needle.strip():
+                continue
+            pattern = re.escape(needle)
+            if cited or _cited_fact().search(needle):
+                pattern = r"(?<!\w)" + pattern + r"(?!\w)"
+            if needle[0].isdigit():
+                pattern = r"(?<!\d)(?<!\d[.,])" + pattern
+            if needle[-1].isdigit():
+                pattern += r"(?![.,]?\d)"
+            if re.search(pattern, haystack) is not None:
+                return True
+        return False
 
 
 def _captured_output(value: Any) -> str | None:
@@ -1592,8 +1625,8 @@ def validate_item_claims(
     """Validate item claims against the attempt receipt ledger, dropping unsupported references.
 
     A claim must cite an existing receipt in this attempt's ledger (matching review_id,
-    attempt_id, manifest_sha256) and provide a non-empty quote that is a literal substring
-    of that receipt's stored result. Unsupported and foreign-attempt citations are dropped,
+    attempt_id, manifest_sha256) and provide a non-empty quote that occurs in that receipt's
+    stored result once both are normalized (``_claim_text``). Unsupported and foreign-attempt citations are dropped,
     recorded with reasons for audit, and counted.
     """
     from lu_machinery.review.product_hooks import attempt_hooks
@@ -1655,6 +1688,7 @@ def validate_item_claims(
         except Exception:
             pass
 
+    claim_matches = _ClaimMatcher()
     claims_total = 0
     claims_unsupported = 0
     unknown_items = 0
@@ -1726,7 +1760,7 @@ def validate_item_claims(
                     and isinstance(event.get("tool"), str)
                     and isinstance(event.get("arguments"), Mapping)
                     and event.get("status", "ok") == "ok"
-                    and _claim_matches(claim, event["result"])
+                    and claim_matches(claim, event["result"])
                 ]
                 if matches:
                     continue
@@ -1776,7 +1810,7 @@ def validate_item_claims(
         stored_result = rec.get("result")
         if not isinstance(stored_result, str) or not stored_result.strip():
             return False, "uncaptured_output"
-        if has_quote and (quote not in stored_result or (_cited_fact().search(quote) and not _claim_matches(quote, stored_result))):
+        if has_quote and not (isinstance(quote, str) and claim_matches(quote, stored_result, always_bounded=False)):
             return False, "quote_not_in_result"
         return True, None
 
@@ -1916,8 +1950,7 @@ def validate_item_claims(
                             rec = indexed.get(rid)
                             if isinstance(rec, dict) and isinstance(rec.get("result"), str):
                                 stored_results.append(rec["result"])
-                        if not any(expected in res and (not _cited_fact().search(expected) or _claim_matches(expected, res))
-                                   for res in stored_results):
+                        if not any(claim_matches(expected, res, always_bounded=False) for res in stored_results):
                             reason = "quote_not_in_result"
                         else:
                             ok = True
