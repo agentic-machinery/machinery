@@ -479,8 +479,14 @@ def test_grant_allows_one_more_plan_attempt_even_if_it_succeeds(tmp_path: Path) 
     conn = db.connect(path)
     try:
         assert not db.review_failure_terminal(conn, "a1", "m", 0, _FAILURE_PARAMS)
+        with pytest.raises(db.FindingsDbError, match="require the failure threshold"):
+            db.record_review_failure_grant(conn, "a1", "m", 0, "route-only failures", "operator")
         _record_failures(conn, 0, "A1", "A2", "A3")
         assert db.review_failure_terminal(conn, "a1", "m", 0, _FAILURE_PARAMS)
+        with pytest.raises(db.FindingsDbError, match="require the failure threshold"):
+            db.record_review_failure_grant(
+                conn, "a1", "m", 0, "route-only failures", "operator", params={"review_failures_terminal_at": 4}
+            )
         with pytest.raises(db.FindingsDbError, match="who decided it"):
             db.record_review_failure_grant(conn, "a1", "m", 0, "route-only failures", " ")
         db.record_review_failure_grant(conn, "a1", "m", 0, "route-only failures", "operator")

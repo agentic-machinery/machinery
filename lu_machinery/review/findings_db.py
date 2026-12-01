@@ -651,22 +651,28 @@ def record_review_failure_grant(
     reason: str,
     decided_by: str,
     *,
+    params: dict[str, Any] | None = None,
     decided_at: str | None = None,
 ) -> int:
-    """Record an approved retry for a target (0 is the plan) and return its current attempt sequence.
+    """Grant a retry for a terminal target (0 is the plan) and return its current attempt sequence.
 
     The next first-seat, non-seeded attempt for this target spends the grant regardless of its
-    verdict. A second grant at the same sequence is refused, so grants cannot be stacked.
+    verdict. An unspent grant prevents another grant. Pass the caller's parameters when they
+    differ from the configured defaults.
     """
     if not reason.strip() or not decided_by.strip():
         raise FindingsDbError("a review failure grant needs a reason and who decided it")
     if type(lesson_n) is not int or lesson_n < PLAN_LESSON_N:
         raise FindingsDbError("a review failure grant needs a positive lesson number or 0 for the plan")
+    if params is None:
+        params = load_parameters()
     with transaction(conn):
+        if not review_failure_terminal(conn, level, slug, lesson_n, params):
+            raise FindingsDbError("review failure grants require the failure threshold and no unspent grant")
         row = conn.execute(
             "INSERT INTO review_failure_grants (level, slug, lesson_n, after_attempt_seq, reason, decided_by, decided_at)"
             f" VALUES (:level, :slug, :lesson_n, ({_LATEST_BUDGETED_ATTEMPT_SEQ}), :reason, :decided_by, :decided_at)"
-            " ON CONFLICT (level, slug, lesson_n, after_attempt_seq) DO NOTHING RETURNING after_attempt_seq",
+            " RETURNING after_attempt_seq",
             dict(
                 level=level,
                 slug=slug,
@@ -677,8 +683,6 @@ def record_review_failure_grant(
                 decided_at=decided_at or now_iso(),
             ),
         ).fetchone()
-        if row is None:
-            raise FindingsDbError("an unspent review failure grant already exists for this target")
         return int(row[0])
 
 
