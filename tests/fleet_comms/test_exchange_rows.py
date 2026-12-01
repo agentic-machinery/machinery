@@ -278,7 +278,9 @@ def test_dead_lettered_delivery_reports_exhausted_attempts_and_dlq_metadata(
             "codex", "worker-dlq", lease_seconds=60, max_attempts=1, now="2026-11-28T01:01:00Z",
         )
         assert lease is not None
-        reclaimed = service.reclaim_expired_deliveries(max_attempts=1, now="2026-11-28T01:03:00Z")
+        reclaimed = service.reclaim_expired_deliveries(
+            recipient="codex", max_attempts=1, now="2026-11-28T01:03:00Z",
+        )
         assert reclaimed == 1
 
     delivery_id = lease.delivery.delivery_id

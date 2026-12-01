@@ -547,6 +547,34 @@ def test_unreadable_coordinator_reply_reports_typed_error_to_both_parties_once(p
         }
 
 
+def test_cross_recipient_reclaim_does_not_apply_another_callers_attempt_budget(plane):
+    """Defect class: a cross-recipient reclaim applies another caller's attempt budget (#1832)."""
+    with AuthorityService(root=plane) as service:
+        message = service.publish_message(
+            sender="claude-cto", body="long-budget delivery", recipients=("worker-task",),
+        )
+        delivery_id = message.delivery_ids[0]
+        for minute in (0, 10, 20):
+            lease = service.claim_next_delivery(
+                "worker-task", "seat-a", lease_seconds=60, max_attempts=20,
+                now=f"2000-01-01T00:{minute:02}:00Z",
+            )
+            assert lease is not None and lease.delivery.delivery_id == delivery_id
+            # The lease has expired; another recipient's consumer claims with the default budget.
+            assert service.claim_next_delivery(
+                "codex", "seat-b", now=f"2000-01-01T00:{minute + 5:02}:00Z",
+            ) is None
+            assert service.get_delivery(delivery_id).state != "dead_lettered"
+        assert service.reclaim_expired_deliveries(
+            recipient="worker-task", max_attempts=20, now="2000-01-01T00:30:00Z",
+        ) == 1
+        requeued = service.get_delivery(delivery_id)
+        assert (requeued.state, requeued.attempt_count) == ("queued", 3)
+        assert service.store.connection.execute(
+            "SELECT COUNT(*) FROM authority_dead_letters WHERE delivery_id = ?", (delivery_id,),
+        ).fetchone()[0] == 0
+
+
 def test_exhausted_unacknowledged_reply_notifies_once_without_recursive_alerts(plane, capsys):
     """An abandoned reply must produce one notice to both parties, even if notices are abandoned."""
     with AuthorityService(root=plane) as service:
@@ -558,8 +586,8 @@ def test_exhausted_unacknowledged_reply_notifies_once_without_recursive_alerts(p
                 "worker-task", "seat-1", now=f"2000-01-01T00:{minute:02}:00Z",
             )
             assert lease.delivery.delivery_id == message.delivery_ids[0]
-        assert service.reclaim_expired_deliveries(now="2000-01-01T00:15:00Z") == 1
-        assert service.reclaim_expired_deliveries(now="2000-01-01T00:15:00Z") == 0
+        assert service.reclaim_expired_deliveries(recipient="worker-task", now="2000-01-01T00:15:00Z") == 1
+        assert service.reclaim_expired_deliveries(recipient="worker-task", now="2000-01-01T00:15:00Z") == 0
         assert service.get_delivery(message.delivery_ids[0]).state == "dead_lettered"
         assert service.store.connection.execute(
             "SELECT COUNT(*) FROM comms_messages WHERE kind = 'delivery-error'",
