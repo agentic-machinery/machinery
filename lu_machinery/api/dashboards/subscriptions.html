@@ -261,7 +261,7 @@ function burnPlan(budget) {
     return [text(label), poolVerdictCell(pool), poolPaceCell(pool), poolResetCell(pool), poolSessionCell(pool.session), flight];
   });
   const unattributed = budget.unattributed_in_flight;
-  const note = typeof unattributed === "number" && unattributed > 0
+  const note = !snapshotStale && typeof unattributed === "number" && unattributed > 0
     ? `<p class="muted">${unattributed} running task(s) recorded no subscription account and are not counted on any pool.</p>` : "";
   return "<h3>Burn plan: each pool's verdict, actual use against target pace, and when it is back</h3>"
     + table(POOL_HEADERS, rows, true) + note
