@@ -28,7 +28,7 @@ never fine.
    ([startup](startup.md#4-identity-and-inbox)) at cycle start, after workers settle and
    before handoff. Whenever the seat waits, keep an inbox wake armed as well as the
    worker-settle wakes: a watcher on the `claude-cto` pending count
-   (`.venv/bin/python -I -m lu_machinery.fleet_comms deliveries pending --recipient claude-cto`)
+   (`"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms deliveries pending --recipient claude-cto`)
    that fires when the count rises above zero, so a worker's question never waits for a settle.
    Those claims never return launcher supervisory requests (the authority
    filter in `lu_machinery/fleet_comms/authority.py:1603-1626` and `:2330-2332`); hand the
