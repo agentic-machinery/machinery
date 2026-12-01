@@ -575,7 +575,7 @@ def store_locality(path: Path) -> Literal["local", "network", "unknown"]:
     return _store_locality(path)
 
 
-# --- Sources store selector (generations are published by scripts/storage/generations.py) ---
+# --- Sources store selector (generations are published by lu_machinery/storage/generations.py) ---
 
 GENERATIONS_DIRNAME = "sources-generations"
 SELECTOR_NAME = "sources.db"

@@ -1,4 +1,4 @@
-"""Entry point for ``python -m scripts.storage``."""
+"""Entry point for ``python -m lu_machinery.storage``."""
 
 from lu_machinery.storage.cli import main
 
