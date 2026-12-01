@@ -464,6 +464,7 @@ def test_published_rows_preserve_boundaries_between_scanned_fields(journal, dest
         _entry("", PRIORITY="3", _TRANSPORT="syslog", SYSLOG_IDENTIFIER="ssh", MESSAGE="client failed"),
         _entry(PRIORITY="4", MESSAGE="a\0ssh\0fixture-alias"),
         _entry("", PRIORITY="4", SYSLOG_IDENTIFIER="a\0ssh\0fixture-alias suffix", MESSAGE="group warning"),
+        _entry("", PRIORITY="4", SYSLOG_IDENTIFIER="fe80:", MESSAGE="prefix warning"),
     ])
     result = _publish(directory)
     assert result.returncode == 0, result.stderr
@@ -473,3 +474,16 @@ def test_published_rows_preserve_boundaries_between_scanned_fields(journal, dest
         assert "[warning] - <withheld:opsec:ssh-alias>" in body
         assert "<withheld:opsec:ssh-alias> [warning] - group warning" in body
         assert "fixture-alias" not in body
+    assert "ident:fe80: (1 new kinds, 1 occurrences)" in proposal
+
+    def refused_proposal(*args):
+        raise digest.DigestError("egress: refused (opsec_scan)")
+
+    next_day = "2025-02-02"
+    journal([_entry(PRIORITY="3", MESSAGE="new application failure", __REALTIME_TIMESTAMP=str(_END))])
+    monkeypatch.setattr(digest, "_prepare_proposal", refused_proposal)
+    assert digest.main(["--day", next_day, "--report-dir", str(directory), "--publish"]) == 1
+    parts = _journal_parts(destinations("journal"), next_day)
+    assert "egress: refused (opsec_scan)" in parts[1]
+    assert "new application failure" in _journal_body(parts)
+    assert list(destinations("fleet").values()) == [proposal]

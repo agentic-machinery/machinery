@@ -883,9 +883,11 @@ def _prepare_proposal(day: date, kinds: list[dict[str, Any]], max_new: int) -> t
     def render(*, protect: bool) -> str:
         lines = [heading]
         if groups:
+            before_counts, after_counts = (" (", ")") if protect else (": ", "")
             lines.append("")
             lines.extend(
-                f"- {_cell(group, protect=protect)}: {distinct} new kinds, {occurrences} occurrences"
+                f"- {_cell(group, protect=protect)}{before_counts}"
+                f"{distinct} new kinds, {occurrences} occurrences{after_counts}"
                 for group, (distinct, occurrences) in sorted(groups.items())
             )
             lines.append("")
@@ -967,11 +969,15 @@ def _publish_run(day: date, directory: Path, sender: str, *, backfill: bool, max
             if not _valid_attempt(attempt):
                 failure = DigestError("publish state: refused (invalid_attempt)")
             else:
-                _prepare_proposal(day, attempt["kinds"], max_new)  # an egress refusal stores no attempt
-                state["attempt"] = attempt
-                _write_state(state_path, _json_bytes(state), replace=True)
-                failure = _deliver(state, state_path, ledger, ledger_path, deadline)
-        banner = "\n".join(filter(None, (ledger_error, _pending_note(state))))
+                try:
+                    _prepare_proposal(day, attempt["kinds"], max_new)
+                except DigestError as exc:
+                    failure = exc
+                else:
+                    state["attempt"] = attempt
+                    _write_state(state_path, _json_bytes(state), replace=True)
+                    failure = _deliver(state, state_path, ledger, ledger_path, deadline)
+        banner = "\n".join(filter(None, (str(failure) if failure else "", _pending_note(state))))
         headline, summary, details = _journal_summary(report, count, banner)
         _post_journal(cli, day, headline, summary, sender, deadline, details=details)
         if failure:
