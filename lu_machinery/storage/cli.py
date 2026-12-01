@@ -65,6 +65,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  1 — permission change failed (see stderr for rollback failures)\n"
             "  2 — invalid arguments\n"
             "  3 — a Sources store operation was refused (reason on stderr)\n"
+            "  4 — the selector moved, but the switch could not be confirmed durable\n"
             "  write — the writer's own exit code once the lock was held; 124 if it timed out\n"
             "\n"
             "Related:\n"
@@ -191,7 +192,7 @@ def _restore_generation(
     *,
     expect_sha256: str | None = None,
 ) -> generations.Publication:
-    with generations.writer_lock(selector, allow_missing=True) as held:
+    with generations.writer_lock(selector, allow_missing=True, allow_selected_receipt_mismatch=True) as held:
         return generations.publish_generation(generation, held, mode="restore", expect_sha256=expect_sha256)
 
 
@@ -300,6 +301,9 @@ def main(argv: list[str] | None = None) -> int:
                 publication = _restore_generation(selector, args.generation, expect_sha256=args.expect_sha256)
                 print(f"selector now selects {publication.generation.name}")
                 return 0
+        except generations.SelectorSwitchNotDurable as error:
+            print(f"{args.command}: {error.reason}", file=sys.stderr)
+            return 4
         except generations.GenerationError as error:
             print(f"{args.command} refused: {error.reason}", file=sys.stderr)
             return 3
