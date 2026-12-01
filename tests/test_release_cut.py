@@ -847,11 +847,12 @@ def test_only_a_bump_since_a_full_release_still_skips(tmp_path, monkeypatch):
     assert titles == ["chore(release): record 0.1.22 and start 0.1.23 (#630)"]
 
 
-def _cursor_budget(*, stale: bool = False, resets_at: str = "2999-12-01T06:49:08Z") -> dict:
-    """A routing budget whose cursor plan reads 0% left, as on 2026-12-01; ``stale`` marks the probe old."""
+def _cursor_budget(*, stale: bool = False, resets_at: str = "2999-12-01T06:49:08Z", pool: str = "total",
+                   status: str = "near_cap") -> dict:
+    """A routing budget whose cursor ``pool`` reads 0% left, as on 2026-12-01; ``stale`` marks the probe old."""
     window = {"used_pct": 100.0, "remaining_pct": 0.0, "resets_at": resets_at}
-    probe = {"stale": stale, "freshness": "stale" if stale else "fresh", "provider_windows": {"total": window}}
-    return {"agents": {"cursor": {"status": "near_cap", "codexbar": probe}}, "diagnostics": {"stale": False}}
+    probe = {"stale": stale, "freshness": "stale" if stale else "fresh", "provider_windows": {pool: window}}
+    return {"agents": {"cursor": {"status": status, "codexbar": probe}}, "diagnostics": {"stale": False}}
 
 
 def _canary_candidate(tmp_path, monkeypatch, budget):
@@ -868,9 +869,10 @@ def _canary_candidate(tmp_path, monkeypatch, budget):
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
-def test_a_canary_provider_at_a_fresh_zero_allowance_refuses_at_preflight(tmp_path, monkeypatch, dry_run):
+@pytest.mark.parametrize("status", ["near_cap", "unknown"], ids=["pace near cap", "pace unknown"])
+def test_a_canary_provider_at_a_fresh_zero_allowance_refuses_at_preflight(tmp_path, monkeypatch, dry_run, status):
     """Defect class: a cut whose canary provider has no allowance builds and publishes, then withdraws the version."""
-    cut = _canary_candidate(tmp_path, monkeypatch, _cursor_budget())
+    cut = _canary_candidate(tmp_path, monkeypatch, _cursor_budget(status=status))
     cut.dry_run = dry_run
     for step in ("build", "publish", "verify_ci_receipt", "prepare_uv"):
         monkeypatch.setattr(cut, step, lambda *_a, _s=step: pytest.fail(f"{_s} ran without canary allowance"))
@@ -880,10 +882,11 @@ def test_a_canary_provider_at_a_fresh_zero_allowance_refuses_at_preflight(tmp_pa
     assert sorted(path.name for path in cut.work.iterdir()) == ["cut.log", "machinery"]
 
 
-@pytest.mark.parametrize("budget", [_cursor_budget(stale=True), _cursor_budget(resets_at="2000-01-01T00:00:00Z")],
-                         ids=["stale probe", "window already reset"])
+@pytest.mark.parametrize("budget", [_cursor_budget(stale=True), _cursor_budget(resets_at="2000-01-01T00:00:00Z"),
+                                    _cursor_budget(pool="api")],
+                         ids=["stale probe", "window already reset", "other models pool only"])
 def test_a_stale_zero_allowance_reading_does_not_refuse_the_cut(tmp_path, monkeypatch, budget):
-    """Defect class: an old or already-reset usage reading blocks a cut that the canary itself could still pass."""
+    """Defect class: an old, already-reset or unrelated usage reading blocks a cut that the canary could still pass."""
     cut = _canary_candidate(tmp_path, monkeypatch, budget)
     decision, _, _ = cut.preflight()
     assert decision.action == "cut"

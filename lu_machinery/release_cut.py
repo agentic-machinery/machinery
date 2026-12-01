@@ -753,10 +753,15 @@ def canary_allowance_refusal(snapshot: Mapping[str, object] | None,
             else:
                 record = mapping(view.get("agents"), "gemini" if route == "agy" else route)
             probe = mapping(record, "codexbar")
-            if record.get("status") != "unknown" and probe.get("stale") is False and probe.get("freshness") == "fresh":
-                # Cursor's Auto pool does not fund a named model.
-                windows = {**mapping(probe, "windows"),
-                           **{name: block for name, block in mapping(probe, "provider_windows").items() if name != "auto"}}
+            # The probe's own freshness decides; a route status the pace overlay set to unknown does not.
+            if probe.get("stale") is False and probe.get("freshness") == "fresh":
+                if route != "cursor":
+                    windows = dict(mapping(probe, "windows"))
+                elif model.startswith("grok-"):
+                    # Grok draws the Cursor Models pool ("auto") within the included total. Other Models ("api",
+                    # also windows.tertiary) and the Grok Bot meter do not refuse it (claude-cto ruling, #1807).
+                    provider = mapping(probe, "provider_windows")
+                    windows = {name: provider[name] for name in ("total", "auto") if name in provider}
         for name, window in sorted(windows.items()):
             used = model_pause._window_used_pct(window)
             reset = model_pause._reset_instant(window.get("resets_at") if isinstance(window, Mapping) else None)
@@ -1138,13 +1143,15 @@ class Cut:
 
             # The candidate's own route plan, as its canary will run it.
             plan = canary_plan(self.git(clone, "show", f"{self.head}:lu_machinery/review/contract_canary.py", check=False))
-            snapshot = credit_lane.read_routing_budget()
+            snapshot = credit_lane.read_routing_budget(timeout=30.0)  # a cut can wait; an unread budget refuses nothing
             if refused := canary_allowance_refusal(snapshot, plan, now=dt.datetime.now(dt.UTC)):
                 raise CutError(refused)
-            self.say("contract canary allowance: " + ("candidate route plan unreadable" if plan is None else
-                                                      "routing budget unread" if snapshot is None else
-                                                      "no window it needs reads a fresh 0%")
-                     + ("" if plan and snapshot else "; the canary decides"))
+            diagnostics = snapshot.get("diagnostics") if isinstance(snapshot, Mapping) else None
+            unknown = ("candidate route plan unreadable" if not plan else "routing budget unread" if snapshot is None
+                       else None if isinstance(diagnostics, Mapping) and diagnostics.get("stale") is False
+                       else "routing budget stale")
+            self.say("contract canary allowance: "
+                     + (f"{unknown}; the canary decides" if unknown else "no window it needs reads a fresh 0%"))
         if decision.action == "cut":
             self.verify_ci_receipt(clone, run_rows)
         if proceeds:

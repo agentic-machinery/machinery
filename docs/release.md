@@ -328,11 +328,16 @@ does these steps in order:
      `_RUN_MODELS` in `$SHA`'s own `lu_machinery/review/contract_canary.py`,
      read as a literal without running candidate code. The check reads the
      routing budget the reviewer resolver reads. Each route's windows come
-     from a fresh probe only: the Claude route's account row (weekly and
-     five-hour), the Codex account's windows, the Gemini windows for AGY, and
-     Cursor's provider windows except the Auto pool. Each window is judged
-     with its own reset, so a window whose reset has passed counts as
-     unknown. The check refuses a cut and a dry run alike, before CI-receipt
+     from a fresh probe only, whatever pace status the route shows:
+     - the Claude route's account row (weekly and five-hour);
+     - the Codex account's windows;
+     - the Gemini windows for AGY;
+     - for a Grok model on Cursor, the `total` and `auto` (Cursor Models)
+       provider windows. The Other Models pool and the Grok Bot meter do not
+       refuse.
+
+     Each window is judged with its own reset, so a window whose reset has
+     passed counts as unknown. The check refuses a cut and a dry run alike, before CI-receipt
      reads, uv checks and any build, naming the route, model, window and
      reset time. Some readings refuse nothing, and the canary itself still
      decides:
