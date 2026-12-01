@@ -1,19 +1,20 @@
 # Quota history
 
-An hourly, privacy-safe record of the weekly allowance for the seven quota slots, and a reader that reports
-where the observed used-percentage dropped or the reported reset timestamp moved, with the weekday.
+An hourly, privacy-safe record of the weekly allowance for the eight quota slots (and the AGY Claude/GPT
+five-hour window), and a reader that reports where the observed used-percentage dropped or the reported reset timestamp moved, with the weekday.
 
 Tracking: #11144 (stream #10844).
 
 ## What is recorded
 
-One JSON line per slot per run, always seven lines per run:
+One JSON line per series (slot and window) per run, always nine lines per run: each slot's weekly window,
+and the five-hour window of `agy:claude_gpt`:
 
 | Field | Meaning |
 | --- | --- |
-| `provider` | `codex`, `claude`, `grok` or `antigravity` |
-| `slot` | `codex`, `codex:a`, `codex:b`, `claude:a`, `claude:b`, `grok` or `antigravity` (configured slot label, not an identity) |
-| `window` | always `weekly` |
+| `provider` | `codex`, `claude`, `grok`, `antigravity` or `agy` |
+| `slot` | `codex`, `codex:a`, `codex:b`, `claude:a`, `claude:b`, `grok`, `antigravity` or `agy:claude_gpt` (configured slot label, not an identity) |
+| `window` | `weekly`; `agy:claude_gpt` also writes `five_hour` |
 | `observed_at` | UTC time the collector ran |
 | `source_observed_at` | UTC time the provider data was fetched, or null |
 | `used_percent` | 0–100 when `status` is `known`, otherwise null |
@@ -37,11 +38,16 @@ these hold; otherwise the row is an explicit `unknown` or `stale` and nothing is
   Claude account rows and the Codex account rows (`codex:a`, `codex:b`) keep their own evidence, so a stored snapshot's age does not apply to them. The legacy `codex` slot is account a and still reads `agents.codex`.
   Because `data_age_s` is the oldest agent sample, one long-stale agent lane marks every agent row stale
   until that lane refreshes.
+- `agy:claude_gpt` (AGY's Claude/GPT quota) reads the `AGY Claude/GPT` account row of the subscriptions snapshot
+  the routing-budget `pools` view is built from (the collector asks for `?include_subscriptions=true`): its
+  reading's `read_at` is the source time, a `fresh` reading is fresh and a `stale` one is `stale`. The `weekly`
+  series reads the `weekly` window and the `five_hour` series the `session` window, each with its own reset; a
+  window that is not `ok` is `value_invalid`. Like the account rows, it keeps its own evidence.
 - The value is a finite number between 0 and 100. Booleans and numbers too large for a float are
   `value_invalid`.
 
 A timestamp whose UTC value falls outside the years 1 to 9999 is invalid, never a crash. One hostile value
-affects only its own slot; an unparseable Monitor document gives seven `source_unavailable` rows.
+affects only its own slot; an unparseable Monitor document gives nine `source_unavailable` rows.
 
 ## Where it is stored
 
@@ -111,7 +117,7 @@ Verify the rendered units without installing: `systemd-analyze verify <rendered-
 
 ## Limits
 
-- A run during a Monitor outage writes seven explicit `unknown` rows with `source_unavailable`. This is
+- A run during a Monitor outage writes nine explicit `unknown` rows with `source_unavailable`. This is
   intentional: an outage is visible history, not a gap to fill.
 - The first `known` sample of a slot is only a baseline. It never produces an event.
 - The history is only as long as the timer has run. An empty or all-unknown history cannot establish
