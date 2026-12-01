@@ -380,11 +380,13 @@ class _StoreWatch:
                 offset += _EVENT.size
                 raw = chunk[offset : offset + length]
                 offset += length
-                if mask & _IN_LOST:
+                name = raw.split(b"\0", 1)[0] if length else b""
+                # A nameless event is on the directory itself. Its mode can make the
+                # store unreadable without naming a file, so the next read rescans.
+                if mask & _IN_LOST or not name:
                     lost = True
                     continue
-                if length:
-                    names.add(os.fsdecode(raw.split(b"\0", 1)[0]))
+                names.add(os.fsdecode(name))
 
     def close(self) -> None:
         os.close(self._fd)
@@ -393,16 +395,16 @@ class _StoreWatch:
 class _TaskBuild:
     """One store scan. Receipt documents are not kept; only their path spellings are."""
 
-    __slots__ = ("complete_scan", "contrib", "failed", "forms", "receipt_owner", "receipt_refs", "records")
+    __slots__ = ("complete_scan", "contrib", "failed", "receipt_owner", "receipt_refs", "records")
 
     def __init__(self) -> None:
         self.records: dict[str, dict[str, Any]] = {}
-        self.contrib: dict[str, set[Path]] = {}
-        # Receipt file -> owner. Path sets are kept only while that owner is unsettled.
+        # Path spellings, not resolved paths. A symlink target is not a property of the record.
+        self.contrib: dict[str, set[str]] = {}
+        # Receipt file -> owner. Spellings are kept only while that owner is unsettled.
         self.receipt_owner: dict[str, str] = {}
-        self.receipt_refs: dict[str, set[Path]] = {}
+        self.receipt_refs: dict[str, set[str]] = {}
         self.failed: set[str] = set()
-        self.forms: dict[str, set[Path]] = {}
         self.complete_scan = True
 
 
@@ -492,9 +494,7 @@ def _absorb_task_file(root: Path, name: str, build: _TaskBuild) -> None:
                     # Keeping those strings was the multi-hundred-megabyte peak.
                     record = build.records.get(task_record_path(root, owner).stem)
                     if record is None or record["status"] not in REAPABLE_STATES:
-                        receipt_paths: set[Path] = set()
-                        for value in _absolute_paths(payload):
-                            receipt_paths.update(_reference_forms(value, build.forms))
+                        receipt_paths = set(_absolute_paths(payload))
                         if receipt_paths:
                             build.receipt_refs[stem] = receipt_paths
                     return
@@ -512,9 +512,7 @@ def _absorb_task_file(root: Path, name: str, build: _TaskBuild) -> None:
         "record_sha256": hashlib.sha256(raw).hexdigest(),
     }
     if data.get("status") not in REAPABLE_STATES:
-        record_refs: set[Path] = set()
-        for value in _absolute_paths(data):
-            record_refs.update(_reference_forms(value, build.forms))
+        record_refs = set(_absolute_paths(data))
         if record_refs:
             build.contrib[stem] = record_refs
 
@@ -533,7 +531,6 @@ def _load_build(root: Path) -> _TaskBuild:
         record = build.records.get(task_record_path(root, owner).stem)
         if record is not None and record["status"] in REAPABLE_STATES:
             build.receipt_refs.pop(stem, None)
-    build.forms.clear()
     return build
 
 
@@ -541,7 +538,6 @@ def _replace_build(build: _TaskBuild, fresh: _TaskBuild) -> None:
     build.complete_scan = fresh.complete_scan
     build.contrib = fresh.contrib
     build.failed = fresh.failed
-    build.forms = fresh.forms
     build.receipt_owner = fresh.receipt_owner
     build.receipt_refs = fresh.receipt_refs
     build.records = fresh.records
@@ -572,19 +568,22 @@ def _catch_up(root: Path, build: _TaskBuild, watch: _StoreWatch) -> bool:
 def _inventory_from_build(root: Path, build: _TaskBuild) -> TaskInventory:
     if not build.complete_scan:
         return TaskInventory({}, frozenset(), False)
+    # Resolve on every publish. A symlink outside the store can move with no watch event.
     references: set[Path] = set()
-    for paths in build.contrib.values():
-        references.update(paths)
+    forms: dict[str, set[Path]] = {}
+    for spellings in build.contrib.values():
+        for value in spellings:
+            references.update(_reference_forms(value, forms))
     for stem, owner in list(build.receipt_owner.items()):
         record = build.records.get(task_record_path(root, owner).stem)
         if record is not None and record["status"] in REAPABLE_STATES:
             continue
-        refs = build.receipt_refs.get(stem)
-        if refs is None:
+        found = build.receipt_refs.get(stem)
+        if found is None:
             _absorb_task_file(root, f"{stem}.json", build)
-            refs = build.receipt_refs.get(stem, set())
-        references.update(refs)
-    build.forms.clear()
+            found = build.receipt_refs.get(stem, set())
+        for value in found:
+            references.update(_reference_forms(value, forms))
     # A later refresh mutates the build. Callers keep the records they were given.
     records = {key: dict(value) for key, value in build.records.items()}
     return TaskInventory(records, frozenset(references), not build.failed)
@@ -595,6 +594,7 @@ def _refresh_tasks(cached: _TaskCache) -> TaskInventory | None:
     if events is None:
         return None
     if not events:
+        cached.inventory = _inventory_from_build(cached.root, cached.build)
         return cached.inventory
     _apply_names(cached.root, cached.build, events)
     if not _catch_up(cached.root, cached.build, cached.watch):
@@ -625,8 +625,10 @@ def load_tasks(root: Path) -> TaskInventory:
     inventory incomplete.
 
     A later call in this process re-reads only the files the directory watch
-    names. A lost event queue, or a watch that cannot be opened, reads the
-    whole store. The parsed receipt documents are not kept.
+    names, then resolves every stored spelling again. A symlink target is not
+    a property of the record. A lost event queue, a nameless directory event,
+    or a watch that cannot be opened, reads the whole store. The parsed
+    receipt documents are not kept.
     """
     key = os.fspath(root)
     cached = _TASK_CACHE.get(key)
