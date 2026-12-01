@@ -230,7 +230,7 @@ def import_named_module(name: str) -> ModuleType:
 
 
 _CORPUS_DATABASE_NAMES = frozenset({"sources.db", "vesum.db"})
-# Published Sources generations (scripts/storage/generations.py) live under
+# Published Sources generations (lu_machinery/storage/generations.py) live under
 # this directory with names that are not sources.db.
 _GENERATIONS_DIRNAME = "sources-generations"
 # Private staging copies live beside the selector with a random 16-hex token.
@@ -257,7 +257,7 @@ _DECLARED_PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
 
 
 class CorpusDatabaseWriteRefused(PermissionError):
-    """A generic factory cannot open sources.db or vesum.db for writing."""
+    """Raised when a writable open of ``sources.db`` or ``vesum.db`` is refused."""
 
 
 class ProductWriterDeclarationRefused(CorpusDatabaseWriteRefused):
@@ -525,14 +525,14 @@ def _stack_refusal(factory: str | None) -> str | None:
 
 
 # --- Sources store writer lock bookkeeping -------------------------------------
-# scripts/storage/generations.py takes the store-wide writer lock and registers
+# lu_machinery/storage/generations.py takes the store-wide writer lock and registers
 # the selector and bound staging file here, so this guard can require them
 # without importing generations.
 STORE_WRITER_LOCK_NAME = ".sources-writer.lock"
 # Only the canonical selector carries the lock; another link in the same
 # directory never authorizes a write.
 STORE_SELECTOR_NAME = "sources.db"
-# A process started by ``python -m scripts.storage write`` inherits the
+# A process started by ``python -m lu_machinery.storage write`` inherits the
 # parent's locked descriptor, selector and bound stage path/inode.
 ENV_STORE_WRITER_FD = "LU_SOURCES_WRITER_FD"
 ENV_STORE_WRITER_SELECTOR = "LU_SOURCES_WRITER_SELECTOR"
@@ -569,7 +569,7 @@ def register_store_writer(
     stage: Path | None = None,
     stage_id: tuple[int, int] | None = None,
 ) -> None:
-    """Record that this process holds the writer lock of ``selector``'s store."""
+    """Record this process's writer lock and optional bound stage for ``selector``'s store."""
     with _store_writers_lock:
         _store_writers[os.path.realpath(selector.parent)] = RegisteredStoreWriter(
             selector=selector,
@@ -604,7 +604,7 @@ def _parse_stage_id(raw: str) -> tuple[int, int] | None:
 
 
 def inherited_store_writer(lock_dir: Path) -> InheritedStoreWriter | None:
-    """The descriptor, selector and bound stage a ``scripts.storage write`` parent passed down."""
+    """The descriptor, selector and bound stage a ``lu_machinery.storage write`` parent passed down."""
     raw_fd = os.environ.get(ENV_STORE_WRITER_FD)
     raw_selector = os.environ.get(ENV_STORE_WRITER_SELECTOR)
     raw_stage = os.environ.get(ENV_STORE_WRITER_STAGING)
@@ -649,9 +649,10 @@ def writable_store_refusal(database: str | os.PathLike[str]) -> str | None:
     """``None`` when ``database`` may be opened writable here, else a path-free reason.
 
     Paths that are not the Sources store are always allowed by this check. The
-    selected generation and selector are always immutable. A stage file may be
-    opened only by the process holding (or inheriting) the store writer lock
-    with that exact stage path and ``(st_dev, st_ino)``.
+    selector, any generation, and the pre-bootstrap live file are always refused
+    (``selected_generation_immutable``). A stage file may be opened only by the
+    process holding (or inheriting) the store writer lock with that exact stage
+    path and ``(st_dev, st_ino)``.
     """
     from lu_machinery.storage.topology import store_kind
 
@@ -703,9 +704,12 @@ def refuse_writable_corpus_database(
     checkout (see :func:`_stack_refusal`). An unbound product or an unusable
     product declaration raises :class:`ProductWriterDeclarationRefused` unless a
     machinery writer authorized the open. ``allow_declared_writers=False``
-    refuses every caller; the control-plane store uses that. The live Sources
-    store (its selector, a generation, or the pre-bootstrap file) also needs the
-    store writer lock, and only the generation the selector selects may be opened.
+    refuses every caller; the control-plane store uses that. For a Sources
+    store, ``writable_store_refusal`` always refuses writable opens of the
+    selector, any generation, or the pre-bootstrap live file
+    (``selected_generation_immutable``), and permits a writable open only on the
+    private stage bound to the held or inherited store writer lock by exact path
+    and ``(st_dev, st_ino)``.
     """
     name = corpus_database_name(database)
     if name is None:
