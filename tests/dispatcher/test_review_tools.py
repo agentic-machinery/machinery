@@ -162,10 +162,18 @@ def test_sandbox_reaches_public_hosts_and_github_while_filesystem_boundary_holds
 ):
     """Defect class: sandbox egress blocks non-provider hosts or GitHub, or opening it loosens the filesystem boundary.
 
-    Operator decision 2026-11-10: sandboxed agents reach the internet and GitHub. The AGY boundary must reach a
-    public non-provider host and read GitHub through the gh relay, while the primary checkout stays
-    unwritable, host credentials stay unreadable and the relay still refuses another host. The issue read
-    itself is asserted where the host's gh has a login; without one (a CI runner) the relay must still run gh.
+    Operator decision 2026-11-10: sandboxed agents reach the internet and GitHub. The AGY boundary must pass a
+    public non-provider host through to the egress proxy and read GitHub through the gh relay, while the primary
+    checkout stays unwritable, host credentials stay unreadable and the relay still refuses another host. The
+    issue read itself is asserted where the host's gh has a login; without one (a CI runner) the relay must still
+    run gh.
+
+    The public host is a ``.invalid`` name (RFC 6761: never resolves), so the test no longer depends on the
+    runner's internet (run 46736155644 failed when a live ``www.example.org`` request did not complete). The proxy
+    records each requested destination before it resolves it and flags only refused ones, so an admitted
+    destination has a receipt record without ``refused``; a boundary that blocked non-provider egress (no route,
+    or a refusal) leaves no such record. The tunnel carrying bytes is covered without the network by
+    tests/agent_runtime/test_attempt_network.py::test_success_is_byte_only_and_logs_no_payload.
     """
     _bind_agy_test_host(monkeypatch, build_host_layout(tmp_path / "host"), configured_roots.product)
     worktree, head = _linked_worktree(tmp_path)
@@ -178,15 +186,16 @@ def test_sandbox_reaches_public_hosts_and_github_while_filesystem_boundary_holds
                                 "--jq", ".number"], env=host_env, capture_output=True, text=True, timeout=60, check=False)
     logged_in = host_read.returncode == 0 and host_read.stdout == "100\n"
     # Each probe runs on its own line, so one outcome never hides the next.
+    public_host = "sandbox-egress-probe.invalid"
     command = "\n".join([
-        "curl -sSfI --max-time 30 https://www.example.org >/dev/null && echo public-host-reached",
+        f"curl -sSI --max-time 30 https://{public_host} >/dev/null 2>&1; echo public-host-attempted",
         "curl -sSfI --max-time 10 https://api.github.com >/dev/null 2>&1 || echo direct-github-refused",
         "gh issue view 100 -R learn-ukrainian/ukrainian-llm-eval --json number --jq .number 2>/dev/null; echo gh-exit=$?",
         f"touch {primary}/sandbox-egress-probe 2>/dev/null || echo primary-unwritable",
         f"ls -d {home}/.config/gh >/dev/null 2>&1 || echo host-gh-config-hidden",
         "gh issue view 100 -R localhost/learn-ukrainian/ukrainian-llm-eval 2>/dev/null || echo other-host-refused",
     ])
-    expected = ["public-host-reached", "direct-github-refused", *(["100", "gh-exit=0"] if logged_in else []), "primary-unwritable",
+    expected = ["public-host-attempted", "direct-github-refused", *(["100", "gh-exit=0"] if logged_in else []), "primary-unwritable",
                 "host-gh-config-hidden", "other-host-refused"]
     task_id = "egress-agy"
     argv, env = _launch(tmp_path, worktree, task_id, ["/bin/sh", "-c", command])
@@ -195,10 +204,10 @@ def test_sandbox_reaches_public_hosts_and_github_while_filesystem_boundary_holds
     assert receipt["status"] == "ran" and receipt["canary"]["passed"] is True, (receipt.get("reason"), run.stderr)
     lines = run.stdout.splitlines()
     if not logged_in:  # the relay ran the host's gh, which failed only for want of a login
-        assert lines.pop(2) != "gh-exit=0" and lines[0] == "public-host-reached", run.stdout
+        assert lines.pop(2) != "gh-exit=0" and lines[0] == "public-host-attempted", run.stdout
     assert (run.returncode, lines) == (0, expected), (run.stdout, run.stderr)
-    contacted = {record["destination"]: record["bytes"] for record in receipt["egress"]}
-    assert contacted.get("www.example.org:443", 0) > 0, contacted
+    assert any(record["destination"] == f"{public_host}:443" and not record.get("refused") for record in receipt["egress"]), (
+        receipt["egress"])
     assert any(record["destination"] == "api.github.com:443" and record.get("refused") and record["bytes"] == 0
                for record in receipt["egress"])
     assert [(record["command"], record["refused"], record["returncode"] == 0) for record in receipt["gh"]] == [
