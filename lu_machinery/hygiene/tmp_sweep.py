@@ -294,20 +294,6 @@ def _reference_forms(value: str, cache: dict[str, set[Path]] | None = None) -> s
     return forms
 
 
-def _receipt_owner(path: Path, stem: str, raw: bytes) -> str | None:
-    """The task a dispatch receipt under a receipt file name belongs to, or ``None``.
-
-    Called only for JSON the shared reader calls foreign: a receipt carries a
-    ``schema`` field and names its owner, another task, in ``task_id``.
-    Undecodable JSON raises.
-    """
-    if not _is_dispatcher_sidecar(path):
-        return None
-    data = json_depth.loads(raw, max_depth=512)
-    owner = data.get("task_id") if isinstance(data, dict) else None
-    return owner if isinstance(owner, str) and owner and owner != stem else None
-
-
 def _carries_task_identity(path: Path, raw: bytes) -> bool:
     """Whether JSON the shared reader calls foreign still identifies a task.
 
@@ -338,10 +324,11 @@ def _carries_task_identity(path: Path, raw: bytes) -> bool:
 # inotify(7) flags. A directory watch reports these for the files in it.
 _IN_CLOEXEC = 0x80000
 _IN_NONBLOCK = 0x800
-# IN_ATTRIB is omitted: reading a record updates its atime and would invalidate the
-# inventory the read just built. A content change is IN_MODIFY or IN_CLOSE_WRITE.
+# IN_ATTRIB catches a mode or owner change that makes a record unreadable.
+# A content read on this host does not emit it.
 _IN_WATCH = (
     0x00000002  # IN_MODIFY
+    | 0x00000004  # IN_ATTRIB
     | 0x00000008  # IN_CLOSE_WRITE
     | 0x00000040  # IN_MOVED_FROM
     | 0x00000080  # IN_MOVED_TO
@@ -505,11 +492,11 @@ def _absorb_task_file(root: Path, name: str, build: _TaskBuild) -> None:
                     # Keeping those strings was the multi-hundred-megabyte peak.
                     record = build.records.get(task_record_path(root, owner).stem)
                     if record is None or record["status"] not in REAPABLE_STATES:
-                        refs: set[Path] = set()
+                        receipt_paths: set[Path] = set()
                         for value in _absolute_paths(payload):
-                            refs.update(_reference_forms(value, build.forms))
-                        if refs:
-                            build.receipt_refs[stem] = refs
+                            receipt_paths.update(_reference_forms(value, build.forms))
+                        if receipt_paths:
+                            build.receipt_refs[stem] = receipt_paths
                     return
             if _carries_task_identity(path, raw):
                 raise ValueError("task claim without a record shape")
@@ -525,11 +512,11 @@ def _absorb_task_file(root: Path, name: str, build: _TaskBuild) -> None:
         "record_sha256": hashlib.sha256(raw).hexdigest(),
     }
     if data.get("status") not in REAPABLE_STATES:
-        refs: set[Path] = set()
+        record_refs: set[Path] = set()
         for value in _absolute_paths(data):
-            refs.update(_reference_forms(value, build.forms))
-        if refs:
-            build.contrib[stem] = refs
+            record_refs.update(_reference_forms(value, build.forms))
+        if record_refs:
+            build.contrib[stem] = record_refs
 
 
 def _load_build(root: Path) -> _TaskBuild:
@@ -598,7 +585,9 @@ def _inventory_from_build(root: Path, build: _TaskBuild) -> TaskInventory:
             refs = build.receipt_refs.get(stem, set())
         references.update(refs)
     build.forms.clear()
-    return TaskInventory(build.records, frozenset(references), not build.failed)
+    # A later refresh mutates the build. Callers keep the records they were given.
+    records = {key: dict(value) for key, value in build.records.items()}
+    return TaskInventory(records, frozenset(references), not build.failed)
 
 
 def _refresh_tasks(cached: _TaskCache) -> TaskInventory | None:
@@ -695,59 +684,7 @@ def task_attribution(name: str, records: dict[str, dict[str, Any]]) -> list[str]
     return [best] if best is not None else []
 
 
-_REAL_PROC = Path("/proc")
-# Digest shared by one liveness check so the process scan and the holder probe hash /proc once.
-_SHARED_DIGEST: list[bytes | None] = [None]
-# digest -> snapshot, and digest+scope -> holder probe. Replaced when the digest changes.
-_PROC_CACHE: dict[str, tuple[Any, ...]] = {}
-
-
-def _real_proc_digest() -> bytes:
-    """Identity of every process cwd, fd target and maps size, excluding this process's maps.
-
-    This process's maps grow as it allocates, which must not look like a new holder.
-    Fd targets are included so a replaced descriptor is a new digest. Maps contribute
-    their size: a same-size rewrite of a maps file is not distinguished.
-    """
-    hasher = hashlib.blake2b(digest_size=16)
-    self_pid = str(os.getpid())
-    try:
-        names = os.listdir("/proc")
-    except OSError:
-        return b"\0"
-    for pid in sorted(names):
-        if not pid.isdigit():
-            continue
-        base = "/proc/" + pid
-        hasher.update(pid.encode())
-        hasher.update(b"\0")
-        try:
-            hasher.update(os.fsencode(os.readlink(base + "/cwd")))
-        except OSError:
-            hasher.update(b"?")
-        hasher.update(b"\0")
-        try:
-            fds = sorted(os.listdir(base + "/fd"))
-        except OSError:
-            fds = []
-            hasher.update(b"?")
-        for name in fds:
-            hasher.update(name.encode())
-            try:
-                hasher.update(os.fsencode(os.readlink(base + "/fd/" + name)))
-            except OSError:
-                hasher.update(b"?")
-            hasher.update(b"\0")
-        if pid != self_pid:
-            try:
-                hasher.update(str(os.stat(base + "/maps").st_size).encode())
-            except OSError:
-                hasher.update(b"?")
-        hasher.update(b"\n")
-    return hasher.digest()
-
-
-def process_snapshot(proc_root: Path = _REAL_PROC) -> tuple[list[tuple[int, Path]], bool]:
+def process_snapshot(proc_root: Path = Path("/proc")) -> tuple[list[tuple[int, Path]], bool]:
     """Collect cwd, open-FD and mapped-file references for ALL users; unreadable live processes are unknown.
 
     A file mapped into memory stays reachable after its descriptor closes, so
@@ -757,23 +694,7 @@ def process_snapshot(proc_root: Path = _REAL_PROC) -> tuple[list[tuple[int, Path
     are emitted in reports. A live process the kernel will not let us inspect
     (another user's, or a same-user non-dumpable one) could hold anything, so
     any such process makes the snapshot incomplete.
-
-    Repeated reads of the live ``/proc`` reuse the previous snapshot while cwd,
-    fd targets and maps sizes are unchanged. A supplied proc root is never cached.
     """
-    digest: bytes | None = None
-    if proc_root == _REAL_PROC:
-        digest = _SHARED_DIGEST[0] if _SHARED_DIGEST[0] is not None else _real_proc_digest()
-        cached = _PROC_CACHE.get("snap")
-        if cached is not None and cached[0] == digest:
-            return cached[1], cached[2]
-    references, complete = _process_snapshot_body(proc_root)
-    if digest is not None:
-        _PROC_CACHE["snap"] = (digest, references, complete)
-    return references, complete
-
-
-def _process_snapshot_body(proc_root: Path) -> tuple[list[tuple[int, Path]], bool]:
     references: list[tuple[int, Path]] = []
     complete = True
     try:
@@ -902,16 +823,6 @@ def holder_probe(location: Path) -> HolderProbe:
         argv = []
     if not argv:
         return HolderProbe("failed", "invalid_command")
-    digest = _SHARED_DIGEST[0] if _SHARED_DIGEST[0] is not None else _real_proc_digest()
-    cached = _PROC_CACHE.get("probe")
-    if cached is not None and cached[0] == digest and cached[1] == command:
-        return cached[2]
-    probe = _run_holder_probe(argv)
-    _PROC_CACHE["probe"] = (digest, command, probe)
-    return probe
-
-
-def _run_holder_probe(argv: list[str]) -> HolderProbe:
     try:
         # The unit's own configured command as a fixed argv, never a shell; its output is only parsed.
         # Whoever sets this environment already controls the sweep's interpreter, so it adds no trust.
@@ -934,72 +845,22 @@ def _run_holder_probe(argv: list[str]) -> HolderProbe:
     return HolderProbe("complete", references=references, records=result.stdout.count(b"\0"))
 
 
-_PROCESS_SNAPSHOT_IMPL = process_snapshot
-_HOLDER_PROBE_IMPL = holder_probe
-
-
 def liveness_snapshot(location: Path) -> tuple[list[tuple[int, Path]], bool, HolderProbe]:
     """The sweep's own process snapshot, merged with a complete holder probe for ``location``.
 
     A complete probe adds every path it printed as held (so each printed path
     and its ancestors count as in use) and makes the snapshot complete. Any
     other probe outcome leaves the own snapshot exactly as it was.
-
-    One /proc digest covers both reads. A test that replaces ``process_snapshot``
-    does not pay for it, and does not reuse a probe cached for another command.
     """
-    share = process_snapshot is _PROCESS_SNAPSHOT_IMPL or (
-        holder_probe is _HOLDER_PROBE_IMPL and os.environ.get(HOLDER_PROBE_ENV) is not None
-    )
-    if share:
-        _SHARED_DIGEST[0] = _real_proc_digest()
-    try:
-        references, complete = process_snapshot()
-        probe = holder_probe(location)
-    finally:
-        _SHARED_DIGEST[0] = None
+    references, complete = process_snapshot()
+    probe = holder_probe(location)
     if probe.outcome == "complete":
         return [*references, *probe.references], True, probe
     return references, complete, probe
 
 
-_WORKTREE_CACHE: dict[str, tuple[tuple[int, ...], set[Path]]] = {}
-
-
-def _git_list_stamp(repo_root: Path) -> tuple[int, ...] | None:
-    """Change times that move when a worktree is added. ``None`` when ``.git`` is absent.
-
-    A later worktree updates ``.git/worktrees`` and not ``.git`` itself, so both are watched.
-    """
-    stamps: list[int] = []
-    for path in (repo_root / ".git", repo_root / ".git" / "worktrees"):
-        try:
-            stamps.append(path.stat().st_mtime_ns)
-        except OSError:
-            continue
-    return tuple(stamps) if stamps else None
-
-
 def registered_worktrees(repo_root: Path) -> set[Path] | None:
-    """Query the current repository; a failed Git probe is never clear.
-
-    A successful list is reused while the git directory's change times are
-    unchanged. A failure is not cached.
-    """
-    stamp = _git_list_stamp(repo_root)
-    key = os.fspath(repo_root)
-    if stamp is not None:
-        cached = _WORKTREE_CACHE.get(key)
-        if cached is not None and cached[0] == stamp:
-            return set(cached[1])
-    found = _registered_worktrees(repo_root)
-    if found is not None and stamp is not None:
-        _WORKTREE_CACHE[key] = (stamp, found)
-        return set(found)
-    return found
-
-
-def _registered_worktrees(repo_root: Path) -> set[Path] | None:
+    """Query the current repository; a failed Git probe is never clear."""
     try:
         result = subprocess.run(
             ["git", "worktree", "list", "--porcelain", "-z"],
