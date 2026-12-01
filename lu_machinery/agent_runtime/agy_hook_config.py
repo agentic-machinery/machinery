@@ -29,7 +29,6 @@ from lu_machinery.host_context import (
     SandboxStateContext,
     hook_environment,
     hook_interpreter,
-    invocation_checkout,
     load_hook_context,
     load_host_context,
 )
@@ -494,16 +493,13 @@ def project_launch_roots(cwd: Path) -> None:
 
     A launch step, not a hook entry: it runs in whichever bound interpreter hosts the runtime,
     including a dispatch supervisor on a product interpreter that runs a bound review attempt in
-    process. The hook-entry loader admits only the machinery interpreter, so it refused that
-    supervisor (#1814). The full binding check validates every bound repository and interpreter.
+    process (#1814). The hook-entry validation applies unchanged; only the interpreter rule admits
+    a registered product interpreter.
     """
     try:
-        context = load_host_context()
-        invocation_checkout(cwd)
+        context, _ = load_hook_context(cwd, launcher=True)
     except (OSError, ValueError):
         raise AgyHookConfigError("hook_context_unavailable") from None
-    if isinstance(context, SandboxStateContext):  # load_host_context refuses this for the full role
-        raise AgyHookConfigError("hook_context_unavailable")
     os.environ.update(hook_environment(context))
 
 

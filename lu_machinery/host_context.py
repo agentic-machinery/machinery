@@ -564,14 +564,22 @@ def invocation_checkout(directory: Path) -> tuple[Path, Path] | None:
 
 def load_hook_context(
     directory: Path, *, require_checkout: bool = False, outside_checkout: bool = False,
-    _install_hooks: bool = False,
+    launcher: bool = False, _install_hooks: bool = False,
 ) -> tuple[HostContext, tuple[Path, Path] | None]:
-    """Validate the binding and check invocation metadata without deriving authority from it."""
+    """Validate the binding and check invocation metadata without deriving authority from it.
+
+    A hook entry must run on the runtime interpreter. ``launcher`` is for a process that provisions
+    hooks before a provider starts, such as a dispatch supervisor on a product interpreter running a
+    bound review attempt (#1814): it may run on the runtime or a registered product interpreter.
+    """
     env = os.environ
     override = CONTEXT_ENV in env
     source = _path(env[CONTEXT_ENV], CONTEXT_ENV) if override else DEFAULT_PATH
     raw = _read(source, override=override)
-    context, registry = _load_binding(raw, env, running_python=Path(sys.executable))
+    running = Path(sys.executable)
+    context, registry = _load_binding(raw, env, running_python=None if launcher else running)
+    if launcher and running not in {context.runtime.python, *(p.python for p in context.products.values())}:
+        raise HostContextError("interpreter_binding_mismatch", "launcher must use a bound machinery or product interpreter")
     _check_state(context.state_root)
     _check_python(context.runtime.python, context.runtime.lu_machinery)
     checkout = invocation_checkout(directory)
