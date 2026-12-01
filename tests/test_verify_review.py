@@ -11,8 +11,6 @@ from pathlib import Path
 
 import pytest
 
-
-
 import lu_machinery.verify_review as verify_review_cli
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.orchestration import task_lifecycle
@@ -2470,9 +2468,10 @@ def test_ukrainian_seat_verdicts_bind_behavior_proof_receipt(tmp_path, case, cap
 
 
 def test_ukrainian_behavior_proof_cli_writes_receipt_from_pr_comments(tmp_path, monkeypatch):
-    """The closeout command writes the receipt from live PR comments, not a caller file."""
+    """A receipt built by the CLI from REST comments must pass the lifecycle ledger unchanged."""
     from lu_machinery.review.closeout_cli import main as closeout_main
     from tests.agent_runtime.test_review_closeout_cli import _freeze_kwargs, _git, _init_repo
+    from tests.orchestration.test_task_lifecycle import NOW, _body, _ledger, _observation
 
     repo = _init_repo(tmp_path)
     _git(repo, "remote", "add", "origin", "https://github.com/org/repo.git")
@@ -2516,12 +2515,22 @@ def test_ukrainian_behavior_proof_cli_writes_receipt_from_pr_comments(tmp_path, 
         ],
     )
 
-    def fake_comments(repo_root, repository, pr_number):
-        assert pr_number == 77
-        assert repository == "org/repo"
-        return comments, "fleet"
+    rest_comments = [
+        {**comment, "url": f"https://api.github.com/repos/org/repo/issues/comments/{index}", "html_url": comment["url"]}
+        for index, comment in enumerate(comments, start=1)
+    ]
 
-    monkeypatch.setattr("lu_machinery.review.closeout_cli.load_pull_request_comments", fake_comments)
+    def fake_github(request, **kwargs):
+        assert kwargs["cwd"] == repo
+        if request.verb == "read-identity":
+            payload = {"login": "fleet"}
+        else:
+            assert request.verb == "read-comments"
+            assert request.fields == {"repo": "org/repo", "number": 77, "paginate": True, "slurp": True}
+            payload = [rest_comments]
+        return subprocess.CompletedProcess(request.verb, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr("lu_machinery.publish.github.request_run", fake_github)
     monkeypatch.chdir(tmp_path)
     printed_out = StringIO()
     with redirect_stdout(printed_out):
@@ -2530,16 +2539,6 @@ def test_ukrainian_behavior_proof_cli_writes_receipt_from_pr_comments(tmp_path, 
     assert Path(printed["receipt_path"]).is_absolute()
     receipt_path = Path(printed["receipt_path"])
     assert receipt_path == (tmp_path / "state.ukrainian-behavior-proof-receipt.json").resolve()
-    task_lifecycle._validate_behavior_proof_reference_shape(
-        {
-            "behavior_proof_receipt": {
-                "receipt_path": printed["receipt_path"],
-                "receipt_sha256": printed["receipt_sha256"],
-                "input_sha256": "c" * 64,
-                "target_sha": head,
-            }
-        }
-    )
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     assert receipt["review_profile"] == "ukrainian"
     assert "reviewer" not in receipt and "reviewer_payload" not in receipt
@@ -2547,6 +2546,27 @@ def test_ukrainian_behavior_proof_cli_writes_receipt_from_pr_comments(tmp_path, 
     assert receipt["behavior_proof"]["source_blind"]["status"] == "pass"
     assert receipt["target"]["head_sha"] == head
     assert {seat["family"] for seat in receipt["ukrainian_seat_verdicts"]} == {"google", "openai"}
+
+    ledger = {**_ledger(behavior_proof=True), "author_family": "claude"}
+    for comment, family in zip(comments, ("google", "openai"), strict=True):
+        ledger, _ = task_lifecycle.add_evidence(
+            ledger, ac_id="AC-REVIEW", evidence_type="review", summary="Seat approved",
+            url=comment["url"], commit=head, recorded_at=NOW,
+            details={"author_family": "claude", "reviewer_family": family, "verdict": "pass"},
+        )
+    ledger, _ = task_lifecycle.add_evidence(
+        ledger, ac_id="AC-IMPL", evidence_type="behavior_proof", summary="CLI receipt",
+        url=None, commit=head, recorded_at=NOW,
+        details={"behavior_proof_receipt": {
+            **printed, "input_sha256": receipt["target"]["input_sha256"], "target_sha": head,
+        }},
+    )
+    observation = _observation(_body())
+    observation["github"]["pr"]["head_sha"] = head
+    observation["github"]["comments"] = comments
+    observation["github"]["authenticated_login"] = "fleet"
+    result = task_lifecycle.evaluate(ledger, observation)
+    assert "behavior_proof" in result["valid_evidence"].get("AC-IMPL", set()), result["hard_blockers"]
 
 
 def test_pr_merged_base_commits_without_trailers_attribute_only_own_commits(tmp_path):
@@ -2613,6 +2633,6 @@ def test_pr_merged_base_commits_without_trailers_attribute_only_own_commits(tmp_
         attribute(landed)
 
 
-from tests.helpers.product_tree import configured_roots  # noqa: E402, F401
+from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("configured_roots", "github_command_boundary")
