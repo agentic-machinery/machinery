@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 
+from lu_machinery.api.resilience import connect_sqlite
 from lu_machinery.lib import readonly_sqlite
 from lu_machinery.lib.readonly_sqlite import open_readonly
 from lu_machinery.storage import cli, generations, topology
@@ -1280,6 +1281,168 @@ def test_raw_rw_open_of_selected_refused(publish_store, monkeypatch):
                 finally:
                     conn.close()
     assert _sha256_bytes(previous) == before_hash
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "unselected_and_uris",
+        "generation_aliases",
+        "pre_bootstrap_live_file",
+    ],
+)
+def test_sources_store_aliases_unselected_and_pre_bootstrap_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Defect class: an alias or unselected generation of the Sources store opens writable."""
+    monkeypatch.setenv(generations.FREE_DISK_FLOOR_ENV, "0")
+    monkeypatch.setenv(generations.STAGE_GROWTH_ENV, "0")
+    monkeypatch.setenv(generations.WAL_CEILING_ENV, "0")
+
+    if case == "pre_bootstrap_live_file":
+        live = tmp_path / "preboot" / "data" / SELECTOR_NAME
+        live.parent.mkdir(parents=True)
+        _make_sqlite_file(live, ["legacy"])
+        before_hash = _sha256_bytes(live)
+        live_alias = tmp_path / "legacy-alias.db"
+        live_alias.symlink_to(live)
+        monkeypatch.setattr(topology, "live_store_path", lambda: live)
+        monkeypatch.setattr(generations, "live_store_path", lambda: live)
+
+        assert topology.store_kind(live) == topology.StoreRef("legacy_live", live, live.parent)
+        assert topology.store_kind(live_alias) == topology.StoreRef("legacy_live", live, live.parent)
+        assert readonly_sqlite.corpus_database_name(live) == SELECTOR_NAME
+        assert readonly_sqlite.corpus_database_name(live_alias) == SELECTOR_NAME
+
+        with pytest.raises(readonly_sqlite.CorpusDatabaseWriteRefused, match=r"corpus database sources\.db"):
+            readonly_sqlite.refuse_writable_corpus_database(live)
+        with contextlib.closing(connect_sqlite(live.as_uri() + "?mode=ro", uri=True)) as reader:
+            assert reader.execute("SELECT value FROM items").fetchall() == [("legacy",)]
+
+        monkeypatch.setattr(readonly_sqlite, "_stack_refusal", lambda _factory: None)
+        for target in (live, live_alias):
+            assert readonly_sqlite.writable_store_refusal(target) == "selected_generation_immutable"
+            for database, uri_flag in (
+                (str(target), False),
+                (target.as_uri(), False),
+                (target.as_uri(), True),
+                (target.as_uri() + "?mode=rw", True),
+            ):
+                with pytest.raises(readonly_sqlite.CorpusDatabaseWriteRefused, match="selected_generation_immutable"):
+                    connect_sqlite(database, uri=uri_flag)
+
+        with generations.writer_lock(live):
+            assert readonly_sqlite.writable_store_refusal(live) == "selected_generation_immutable"
+            with pytest.raises(readonly_sqlite.CorpusDatabaseWriteRefused, match="selected_generation_immutable"):
+                connect_sqlite(str(live))
+
+        with pytest.raises(generations.GenerationError) as legacy_err, generations.store_writer(live):
+            pytest.fail("store_writer accepted pre-bootstrap regular live file")
+        assert legacy_err.value.reason == "selector_is_regular_file"
+
+        unrelated = tmp_path / "fixture" / SELECTOR_NAME
+        unrelated.parent.mkdir()
+        assert topology.store_kind(unrelated) == topology.StoreRef("other")
+        assert readonly_sqlite.writable_store_refusal(unrelated) is None
+        with contextlib.closing(connect_sqlite(str(unrelated))) as conn:
+            conn.execute("CREATE TABLE synthetic (id INTEGER)")
+            conn.commit()
+        assert unrelated.is_file()
+        assert _sha256_bytes(live) == before_hash
+        return
+
+    selector, directory = _make_store(tmp_path)
+    monkeypatch.setattr(topology, "live_store_path", lambda: selector)
+    monkeypatch.setattr(generations, "live_store_path", lambda: selector)
+    old = _add_generation(directory, "20261130T010000Z", ["old"])
+    current = _add_generation(directory, "20261130T020000Z", ["current"], previous=old.name)
+    _select(selector, current)
+    old_hash = _sha256_bytes(old)
+    current_hash = _sha256_bytes(current)
+
+    if case == "unselected_and_uris":
+        with pytest.raises(readonly_sqlite.CorpusDatabaseWriteRefused, match=r"corpus database sources\.db"):
+            readonly_sqlite.refuse_writable_corpus_database(old)
+
+        for target, expected in ((current, "current"), (old, "old")):
+            with contextlib.closing(connect_sqlite(target.as_uri() + "?mode=ro", uri=True)) as reader:
+                assert reader.execute("SELECT value FROM items").fetchall() == [(expected,)]
+
+        monkeypatch.setattr(readonly_sqlite, "_stack_refusal", lambda _factory: None)
+        for target in (selector, old, current):
+            assert generations.writable_open_refusal(target) == "selected_generation_immutable"
+
+        writable_targets = (
+            (str(old), False),
+            (old.as_uri(), False),
+            (old.as_uri(), True),
+            (old.as_uri() + "?mode=rw", True),
+            (current.as_uri(), False),
+            (current.as_uri(), True),
+            (current.as_uri() + "?mode=rw", True),
+            (current.as_uri() + "?mode=ro", False),
+            (current.as_uri() + "?mode=ro&mode=rw", True),
+            (selector.as_uri(), False),
+            (selector.as_uri() + "?mode=rw", True),
+        )
+        for database, uri_flag in writable_targets:
+            with pytest.raises(readonly_sqlite.CorpusDatabaseWriteRefused, match="selected_generation_immutable"):
+                connect_sqlite(database, uri=uri_flag)
+
+        with generations.writer_lock(selector):
+            for target in (selector, current, old):
+                assert generations.writable_open_refusal(target) == "selected_generation_immutable"
+            with pytest.raises(readonly_sqlite.CorpusDatabaseWriteRefused, match="selected_generation_immutable"):
+                connect_sqlite(old.as_uri() + "?mode=rw", uri=True)
+
+        with generations.store_writer(selector):
+            assert generations.writable_open_refusal(old) == "selected_generation_immutable"
+            with pytest.raises(readonly_sqlite.CorpusDatabaseWriteRefused, match="selected_generation_immutable"):
+                connect_sqlite(str(old))
+
+        for gen in (old, current):
+            with pytest.raises(generations.GenerationError) as direct_err, generations.store_writer(gen):
+                pytest.fail(f"store_writer accepted generation {gen.name} directly")
+            assert direct_err.value.reason == "generation_named_directly"
+    else:
+        named_vesum = tmp_path / "vesum.db"
+        named_vesum.symlink_to(current)
+        other_alias = tmp_path / "alias.db"
+        other_alias.symlink_to(old)
+        linked_parent = tmp_path / "linked-generations"
+        linked_parent.symlink_to(directory)
+        aliases = (named_vesum, other_alias, linked_parent / current.name, linked_parent / old.name)
+
+        monkeypatch.setattr(readonly_sqlite, "_stack_refusal", lambda _factory: None)
+        for alias in aliases:
+            assert readonly_sqlite.corpus_database_name(alias) == SELECTOR_NAME
+            assert readonly_sqlite.corpus_database_name(alias.as_uri()) == SELECTOR_NAME
+            assert readonly_sqlite.corpus_database_name(alias.as_uri() + "?mode=rw") == SELECTOR_NAME
+            assert readonly_sqlite.writable_store_refusal(alias) == "selected_generation_immutable"
+            for database, uri_flag in (
+                (str(alias), False),
+                (alias.as_uri(), False),
+                (alias.as_uri(), True),
+                (alias.as_uri() + "?mode=rw", True),
+            ):
+                with pytest.raises(readonly_sqlite.CorpusDatabaseWriteRefused, match="selected_generation_immutable"):
+                    connect_sqlite(database, uri=uri_flag)
+            with pytest.raises(generations.GenerationError) as direct_err, generations.store_writer(alias):
+                pytest.fail(f"store_writer accepted generation alias {alias.name} directly")
+            assert direct_err.value.reason == "generation_named_directly"
+
+        with generations.store_writer(selector):
+            for alias in aliases:
+                assert readonly_sqlite.writable_store_refusal(alias) == "selected_generation_immutable"
+                with pytest.raises(readonly_sqlite.CorpusDatabaseWriteRefused, match="selected_generation_immutable"):
+                    connect_sqlite(str(alias))
+
+        outside = tmp_path / old.name
+        assert readonly_sqlite.corpus_database_name(outside) is None
+        assert readonly_sqlite.writable_store_refusal(outside) is None
+
+    assert _sha256_bytes(old) == old_hash
+    assert _sha256_bytes(current) == current_hash
 
 
 def test_storage_lift_store_refused(publish_store, capsys):
