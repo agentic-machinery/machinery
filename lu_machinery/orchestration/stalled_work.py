@@ -224,6 +224,19 @@ def local_objects(checkout: Path, shas: tuple[str, ...]) -> dict[str, bool]:
     return held
 
 
+def live_ref(cwd: Path, ref: str) -> str | None:
+    """The object id a full refname names now, or None when the ref is absent.
+
+    Unlike reachability reads, this does not peel to a commit, so a ref naming a missing object still answers.
+    """
+    result = stale._git(["--no-lazy-fetch", "rev-parse", "--verify", "--quiet", ref], cwd=cwd, timeout=30)
+    if result is not None and result.returncode == 1 and not result.stdout:
+        return None
+    if result is None or result.returncode:
+        raise RuntimeError("git evidence unavailable: rev-parse")
+    return result.stdout.strip()
+
+
 def related(candidate: stale.Candidate, pr: dict[str, Any]) -> bool:
     record = candidate.record
     return (
@@ -492,14 +505,15 @@ def scan(
         held: dict[str, bool] = {}
 
         def ahead(tip, exclusions, *, local_tip=False, reachability=reachability, checkout=checkout, held=held):
+            # ls-remote can name a head this checkout has not fetched yet (a merge-queue
+            # candidate, a push from another clone); rev-list refuses an unknown ^object.
+            # A local tip's presence is always established: the caller tells a broken ref by it.
+            inputs = (*exclusions, tip) if local_tip else exclusions
+            held.update(local_objects(checkout, tuple(dict.fromkeys(sha for sha in inputs if sha not in held))))
             if tip in exclusions:
                 return ""
             key = (tip, exclusions)
             if key not in reachability:
-                # ls-remote can name a head this checkout has not fetched yet (a merge-queue
-                # candidate, a push from another clone); rev-list refuses an unknown ^object.
-                inputs = (*exclusions, tip) if local_tip else exclusions
-                held.update(local_objects(checkout, tuple(sha for sha in inputs if sha not in held)))
                 # A local ref snapshot can outlive a settled task's deleted branch or pruned tip.
                 if local_tip and not held[tip]:
                     return ""
@@ -522,23 +536,32 @@ def scan(
             try:
                 unpushed = None
                 if c.record.get("status") in UNPUSHED_STATUSES:
-                    local = (facts.local_branches or {}).get(branch)
+                    branches = facts.local_branches or {}
                     tree = c.record.get("worktree_path")
-                    tips = [local] if local else []
+                    # Each tip with the refs that named it, so a missing object can be told from a gone ref.
+                    tips: dict[str, list[tuple[Path, str]]] = defaultdict(list)
+                    if branch in branches:
+                        tips[branches[branch]].append((checkout, f"refs/heads/{branch}"))
                     if isinstance(tree, str) and (Path(tree) / ".git").exists():
-                        tips.append(git_value(Path(tree), ["rev-parse", "--verify", "HEAD"]))
+                        tips[git_value(Path(tree), ["rev-parse", "--verify", "HEAD"])].append((Path(tree), "HEAD"))
                     # A renamed branch can retain the recorded work after its
                     # original checkout and branch name disappear.
-                    tips.extend(
-                        sha
-                        for sha in stale.recorded_work_commits(c.record)
-                        if sha in (facts.local_branches or {}).values()
-                    )
-                    for tip in dict.fromkeys(tips):
+                    recorded = set(stale.recorded_work_commits(c.record))
+                    for name, sha in branches.items():
+                        if sha in recorded:
+                            tips[sha].append((checkout, f"refs/heads/{name}"))
+                    broken = None
+                    for tip, refs in tips.items():
                         unpushed = ahead(tip, published_tips, local_tip=True)
                         if unpushed:
                             add(c, "unpushed", unpushed, since)
                             break
+                        # A ref that still names a missing object is repository damage, not a deleted branch.
+                        if held.get(tip) is False and broken is None and any(live_ref(*r) == tip for r in refs):
+                            broken = tip
+                    if not unpushed and broken:
+                        add(c, "broken_ref", broken, since)
+                        continue
                 if unpushed:
                     continue
                 remote = remote_heads.get(branch)

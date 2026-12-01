@@ -39,6 +39,8 @@ def host(tmp_path, monkeypatch):
     unfetched = set()
     # A replacement cat-file reply, to model malformed Git output.
     catfile_reply = []
+    # Full refname -> object id that rev-parse names now; absent refs are missing.
+    live_refs = {}
 
     def git(args, **kwargs):
         calls.append(args)
@@ -52,6 +54,11 @@ def host(tmp_path, monkeypatch):
                 f"{sha} missing\n" if sha in unfetched else f"{sha}\n" for sha in kwargs["stdin"].splitlines()
             )
             output = catfile_reply[0] if catfile_reply else output
+        elif args[0] == "rev-parse" and args[-1] != "HEAD":
+            # A live local ref read; a ref deleted since the inventory is absent (exit 1).
+            if args[-1] not in live_refs:
+                return subprocess.CompletedProcess(["git", *args], 1, "", "")
+            output = live_refs[args[-1]] + "\n"
         elif args[0] == "rev-parse":
             output = LOCAL
         elif args[2] in unfetched or any(line[1:] in unfetched for line in kwargs["stdin"].splitlines()):
@@ -370,6 +377,47 @@ def test_settled_task_with_deleted_branch_has_no_stalled_error(host):
     assert report["errors"] == []
     lines, _ = mod.journal_lines(report, mod._empty_journal(), NOW)
     assert lines == []
+
+
+def test_settled_task_ref_naming_a_missing_object_is_a_broken_ref(host):
+    """Defect class: a corrupt ref that still names a missing object silenced as a deleted branch.
+
+    Every source of a local tip (the task branch, a renamed branch holding recorded work, and a
+    surviving worktree's HEAD) is reported as broken, also when the missing object is a published
+    remote head and no earlier task in the scan read it; an unreadable ref is an error.
+    """
+    host.record(status="failed")
+    host.unfetched.add(LOCAL)
+    tree = host.tmp_path / "tree"
+    for source in ("branch", "published", "renamed", "worktree"):
+        host.facts.local_branches.clear()
+        host.facts.remote_heads.pop("codex/fix", None)
+        host.live_refs.clear()
+        if source == "published":
+            host.facts.remote_heads["codex/fix"] = LOCAL
+            host.facts.local_branches["codex/fix"] = LOCAL
+            host.live_refs["refs/heads/codex/fix"] = LOCAL
+        elif source == "worktree":
+            tree.mkdir()
+            (tree / ".git").write_text("fixture")
+            host.record(status="failed", worktree_path=str(tree))
+        else:
+            name = "codex/fix" if source == "branch" else "codex/renamed"
+            host.facts.local_branches[name] = LOCAL
+            host.live_refs[f"refs/heads/{name}"] = LOCAL
+        report = host.scan()
+        assert report["errors"] == [], source
+        assert [(row["kind"], row["commit"]) for row in report["rows"]] == [("broken_ref", LOCAL)], source
+
+    def unreadable_ref(args, **kwargs):
+        if args[1] == "rev-parse" and args[-1] != "HEAD":
+            return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: unreadable ref")
+        return host.git(args, **kwargs)
+
+    host.record(status="failed")
+    host.facts.local_branches["codex/fix"] = LOCAL
+    host.monkeypatch.setattr(mod.stale, "_git", unreadable_ref)
+    assert host.scan()["errors"] == ["one: git evidence unavailable: rev-parse"]
 
 
 def test_rejection_of_current_head_without_live_task_is_detected(host):
