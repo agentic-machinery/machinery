@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fcntl
+import functools
 import importlib
 import json
 import os
@@ -8,9 +9,9 @@ import queue
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -18,10 +19,10 @@ import pytest
 
 from lu_machinery.agent_runtime import acpx_pilot
 from lu_machinery.agent_runtime.adapters.acpx import validate_node_dependencies
-from lu_machinery.common.repo_root import machinery_path
-from tests.wait_helpers import wait_for_line
 from lu_machinery.agent_runtime.errors import AgentUnavailableError
 from lu_machinery.agent_runtime.result import Result
+from lu_machinery.common.repo_root import machinery_path
+from tests.wait_helpers import wait_for_line, wait_until
 
 PILOT_ENTRYPOINT = acpx_pilot.PILOT_ENTRYPOINT
 PilotResult = acpx_pilot.PilotResult
@@ -630,6 +631,33 @@ def test_agy_text_agent_is_source_blind_sandboxed_and_ephemeral(tmp_path):
     assert unrelated_secret == ""
 
 
+def _process_dead(pid: int) -> bool:
+    """Return True when ``pid`` is absent or a zombie/dead task awaiting reaping.
+
+    ``os.kill(pid, 0)`` succeeds for an unreaped zombie, so an immediate
+    ``ProcessLookupError`` assertion races the reaper. Copied from the #1843
+    helper; this file owns the copy because no shared test helper exists.
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    if not Path("/proc/self/stat").exists():
+        return False
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except PermissionError:
+        return False
+    if len(fields) != 2:
+        return False
+    tokens = fields[1].split()
+    return bool(tokens) and tokens[0] in {b"Z", b"X"}
+
+
 def test_cancel_force_kills_provider_process_group_before_cleanup(tmp_path):
     binary = tmp_path / "agy"
     capture = tmp_path / "cancel-capture.txt"
@@ -680,7 +708,12 @@ def test_cancel_force_kills_provider_process_group_before_cleanup(tmp_path):
         assert "error" in cancelled
         assert time.monotonic() - started < _CANCEL_ROUNDTRIP_S
         assert not Path(child_cwd).exists()
-        with pytest.raises(ProcessLookupError):
-            os.kill(child_pid, 0)
+        # The provider is force-killed before this line. An unreaped zombie
+        # still answers os.kill(pid, 0); wait until it is gone or state Z/X.
+        wait_until(
+            functools.partial(_process_dead, child_pid),
+            timeout=5.0,
+            message=f"provider process {child_pid} to exit",
+        )
     finally:
         server.close()
