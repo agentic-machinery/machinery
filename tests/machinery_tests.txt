@@ -297,6 +297,7 @@ tests/api/test_runtime_routing_window.py
 tests/api/test_runtime_source_provenance.py
 tests/api/test_session_router_path_safety.py
 tests/api/test_session_streams_api.py
+tests/api/test_slow_request_logging.py
 tests/api/test_state_roots.py
 tests/api/test_telemetry_query_api.py
 tests/api/test_test_slots_route.py

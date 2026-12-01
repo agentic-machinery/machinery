@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from fastapi import HTTPException, Response
 
 from .panel_values import snapshot_headers
+from .resilience import planned_wait
 
 if TYPE_CHECKING:
     from .monitor_context import MonitorContext
@@ -153,7 +154,7 @@ class PeriodicSnapshot[T]:
             on_loop = False
         if on_loop:
             return  # the writer needs this thread; answer from the last observation
-        with self._settled:
+        with self._settled, planned_wait():
             wait_s = DORMANT_READ_WAIT_S if self.dormant_wait_s is None else self.dormant_wait_s
             self._settled.wait_for(lambda: self._attempts != pending, timeout=wait_s)
 
@@ -513,7 +514,7 @@ async def cache_read_swr(  # noqa: UP047 — ruff pyflakes lacks PEP 695 type-pa
         stored = cache_get_stored(key)
         if stored is not None and stored[1] >= ttl + DEMAND_WINDOW_S:
             # This read starts or joins the refresh itself; nothing more to queue.
-            dormant = await asyncio.to_thread(cache_get_or_refresh, key, ttl, guarded, wait_s=SWR_DORMANT_READ_WAIT_S)
+            dormant = await asyncio.to_thread(_dormant_read, key, ttl, guarded)
             if dormant is not None:
                 return dormant[0], dormant[1], True  # type: ignore[return-value]
             stored = None
@@ -526,6 +527,12 @@ async def cache_read_swr(  # noqa: UP047 — ruff pyflakes lacks PEP 695 type-pa
     if stored[1] >= ttl:
         _queue_swr_refresh(key, ttl, guarded)
     return stored[0], stored[1], True  # type: ignore[return-value]
+
+
+def _dormant_read(key: str, ttl: float, compute: Callable[[], object]) -> tuple[object, float] | None:
+    """The dormant SWR read: a planned wait, so it does not count as a slow request."""
+    with planned_wait():
+        return cache_get_or_refresh(key, ttl, compute, wait_s=SWR_DORMANT_READ_WAIT_S)
 
 
 def reports_failure(value: object) -> bool:

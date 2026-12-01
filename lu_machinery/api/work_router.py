@@ -67,7 +67,8 @@ NEXT_TOP_BLOCKERS = 3
 # single-flight refresh runs, but never past this age (residual #3 / #6890).
 NEXT_MAX_STALE_S = 300.0
 # One projection build per cache key (#6984, revised by #12649).
-# NEXT_BUILD_TIMEOUT_S is how long a caller waits before it stops waiting.
+# NEXT_BUILD_TIMEOUT_S is how long the periodic refresh waits before it stops
+# waiting (/next never waits; /projection waits TIMEOUT_S).
 # The build thread keeps the single-flight slot until it returns, and a late
 # result is still cached. A collector that never returns holds the slot for
 # the life of that thread; past NEXT_MAX_STALE_S the lane can sit at 503 stale
@@ -282,28 +283,16 @@ def _store_build(key: str, filters: dict[str, Any]) -> dict[str, Any]:
         log.info("work projection build finish id=%s elapsed=%.1f", build_id, elapsed)
 
 
-async def _run_build_job(
-    key: str,
-    filters: dict[str, Any],
-    timeout_s: float | None = None,
-) -> dict[str, Any]:
-    """Run one build to completion. ``timeout_s`` does not cancel it.
+async def _run_build_job(key: str, filters: dict[str, Any]) -> dict[str, Any]:
+    """Run one build to completion; nothing cancels it.
 
-    The value is the caller-wait bound captured when the build was kicked.
-    It only decides whether a late finish is logged. The single-flight slot
-    stays until this coroutine returns, which is when the thread returns.
+    The single-flight slot stays until this coroutine returns, which is when
+    the thread returns. The build has no caller of its own: a startup warmup,
+    a timer tick or a request may have kicked it, and any of them may join it.
+    Only a waiting caller can say it stopped waiting, so the warning for that
+    lives with the caller (:func:`work_projection`, the periodic refresh).
     """
-    bound = NEXT_BUILD_TIMEOUT_S if timeout_s is None else timeout_s
-    started = asyncio.get_running_loop().time()
-    payload = await asyncio.to_thread(_store_build, key, filters)
-    elapsed = asyncio.get_running_loop().time() - started
-    if elapsed >= bound:
-        log.warning(
-            "work projection build outlived the %.1fs caller bound (%.1fs); result cached",
-            bound,
-            elapsed,
-        )
-    return payload
+    return await asyncio.to_thread(_store_build, key, filters)
 
 
 def _consume_build_failure(fut: concurrent.futures.Future[dict[str, Any]]) -> None:
@@ -386,7 +375,7 @@ def _ensure_in_flight(
     try:
         worker_loop = _ensure_worker_loop()
         cfut = asyncio.run_coroutine_threadsafe(
-            _run_build_job(key, filters, NEXT_BUILD_TIMEOUT_S),
+            _run_build_job(key, filters),
             worker_loop,
         )
     except Exception as exc:
@@ -682,6 +671,10 @@ async def work_projection(
     try:
         payload = await asyncio.wait_for(asyncio.shield(_follow_cfuture(handle)), timeout=TIMEOUT_S)
     except TimeoutError as exc:
+        log.warning(
+            "work projection request stopped waiting at the %.1fs caller bound; build continues and caches its result",
+            TIMEOUT_S,
+        )
         stale = cache_get_with_age(key, float("inf"))
         if stale is not None and isinstance(stale[0], dict):
             # Past the freshness bound, decision-bearing fields are unknown.
@@ -1033,7 +1026,7 @@ def work_capabilities() -> dict[str, Any]:
             "served_from": (
                 "warm projection cache only; 503 building + retry_after_s when cold; "
                 f"503 stale when cache_age_s ≥ {int(NEXT_MAX_STALE_S)}s; "
-                f"one background build at a time; callers stop waiting after {int(NEXT_BUILD_TIMEOUT_S)}s "
+                "never waits for a build; one background build at a time, "
                 "and that build still caches when it finishes; "
                 "503 registry_unavailable when the stream registry is unreadable"
             ),
