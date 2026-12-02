@@ -2675,11 +2675,11 @@ def _routing_budget_compute(
             include_subscriptions=True,
         )
         observed = _RoutingBudgetGeneration(generation[0] if generation else None, directory_token, started_at)
-        if (
-            observed.content_token is None
-            or observed.content_token != _tasks_content_token(tasks_dir)
-            or directory_token != delegate_api._dir_token(tasks_dir)
-        ):
+        # No all-file sweep here: the next warm read compares the scan's
+        # content token (``_needs_refresh``), so an in-place rewrite during
+        # this compute is caught there. Repeating that sweep after every
+        # compute cost one full task-store stat pass per refresh (#1965).
+        if observed.content_token is None or directory_token != delegate_api._dir_token(tasks_dir):
             observed.invalidated.set()
         return observed, value
 

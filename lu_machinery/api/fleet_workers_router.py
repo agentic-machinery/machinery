@@ -16,7 +16,9 @@ from lu_machinery.api.monitor_context import MonitorContext, get_ctx
 from lu_machinery.api.project_state_router import LocalDocumentSnapshot, get_cached_local_document
 from lu_machinery.api.state_helpers import SWR_DORMANT_READ_WAIT_S, PeriodicSnapshot
 
-WORKERS_SNAPSHOT_REFRESH_S = 2.0
+# Each refresh stats every hot task record; 2 s made this informational panel
+# a standing share of the Monitor's background CPU while it was open (#1965).
+WORKERS_SNAPSHOT_REFRESH_S = 5.0
 
 
 def _collect_snapshots(ctx: MonitorContext) -> dict[str | None, dict[str, Any]]:
