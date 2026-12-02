@@ -686,7 +686,7 @@ def test_claude_pool_below_the_cto_reserve_refuses_worker_spend(monkeypatch, tmp
     # A reading newer than Monitor's sample (claude:b now 14% left) holds before Monitor re-samples,
     # and a newer 40% reading on the held claude:a is spendable again. The five-hour window is not
     # the weekly floor.
-    newer = {"status": "cool", "remaining_pct": 14.0, "pool_pace": {"pool": "claude:b", **free}}
+    newer = {"status": "cool", "codexbar": {"weekly_remaining_pct": 14.0}, "pool_pace": {"pool": "claude:b", **free}}
     assert "CTO seat reserve" in (capacity.review_capacity(newer).hard_reason or "")
     refilled = {"status": "cool", "codexbar": {"weekly_remaining_pct": 40.0, "primary_remaining_pct": 10.0},
                 "pool_pace": {"pool": "claude:a", **held}}

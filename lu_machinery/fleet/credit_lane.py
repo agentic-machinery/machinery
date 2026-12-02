@@ -722,15 +722,10 @@ def reserve_held(remaining_pct: float | None, reserve_pct: float | None) -> bool
 
 
 def weekly_remaining_pct(record: Mapping[str, Any]) -> float | None:
-    """The weekly window's percent left, the window the CTO reserve is defined on, else None.
-
-    Not :func:`plan_remaining_pct`: that is the tightest window, and a five-hour session
-    window running low says nothing about the weekly share kept for the CTO seat.
-    """
-    for value in (_sub_mapping(record, "codexbar").get("weekly_remaining_pct"), record.get("remaining_pct")):
-        number = _number(value)
-        if number is not None and math.isfinite(number) and 0.0 <= number <= 100.0:
-            return number
+    """Return the weekly allowance for the CTO reserve, or None if it is unknown."""
+    number = _number(_sub_mapping(record, "codexbar").get("weekly_remaining_pct"))
+    if number is not None and 0.0 <= number <= 100.0:
+        return number
     return None
 
 
