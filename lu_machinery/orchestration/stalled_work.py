@@ -601,9 +601,10 @@ def scan(
                     if main is None:
                         raise RuntimeError("remote_main_unavailable")
                     if settled and worktree is None:
-                        # ls-remote can still list a head after the task's local Git evidence is gone.
-                        read_objects((remote,))
-                        if not held[remote]:
+                        # A settled task without a worktree needs both remote commits
+                        # locally to prove its branch is still ahead of main.
+                        read_objects((remote, main))
+                        if not (held[remote] and held[main]):
                             continue
                     if ahead(remote, (main,)):
                         pending_prs.append((c, remote, since))

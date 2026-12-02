@@ -67,7 +67,8 @@ def host(tmp_path, monkeypatch):
             output = ""
         else:
             assert args[3] == "--stdin"
-            assert f"^{BASE}\n" in kwargs["stdin"]
+            if BASE not in unfetched:
+                assert f"^{BASE}\n" in kwargs["stdin"]
             output = args[2]
         return subprocess.CompletedProcess(["git", *args], 0, output, "")
 
@@ -188,6 +189,13 @@ def test_detached_worktree_commit_is_detected(host):
 def test_pushed_dispatch_without_pr_is_detected(host):
     host.record(status="done", worktree_disposition="removed", final_branch_head_commit=REMOTE)
     host.facts.remote_heads["codex/fix"] = REMOTE
+    # The task has no local branch or worktree. The advertised main can move ahead of the checkout.
+    host.unfetched.add(BASE)
+    report = host.scan()
+    assert report["rows"] == report["errors"] == []
+    assert mod.journal_lines(report, mod._empty_journal(), NOW)[0] == []
+
+    host.unfetched.remove(BASE)
     assert host.scan()["rows"][0]["kind"] == "no_open_pr"
 
 
