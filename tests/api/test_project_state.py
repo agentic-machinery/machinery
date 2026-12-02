@@ -7,7 +7,7 @@ import os
 import re
 import subprocess
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -395,16 +395,36 @@ def test_never_fetched_checkout_serves_unknown_upstream_age(monkeypatch: pytest.
 
 
 def test_future_collected_at_cannot_be_admitted():
-    from lu_machinery.api.project_state_store import CollectedAtError, parse_collected_at
+    """Defect class: a collected_at past the stated future tolerance was stored.
+
+    A stamp inside the retired 60s window must be rejected. Anything past the
+    named allowance is rejected, and a stamp exactly at the allowance is kept.
+    """
+    from lu_machinery.api.project_state_store import (
+        COLLECTED_AT_FUTURE_TOLERANCE_S,
+        CollectedAtError,
+        parse_collected_at,
+    )
 
     now = datetime(2026, 1, 1, tzinfo=UTC)
-    assert parse_collected_at("2026-01-01T00:00:00Z", now=now) == now
+    within = now + timedelta(seconds=COLLECTED_AT_FUTURE_TOLERANCE_S)
+    assert parse_collected_at(within.strftime("%Y-%m-%dT%H:%M:%SZ"), now=now) == within
+    beyond = within + timedelta(seconds=1)
     with pytest.raises(CollectedAtError, match="in the future"):
-        parse_collected_at("2026-01-01T00:00:01Z", now=now)
+        parse_collected_at(beyond.strftime("%Y-%m-%dT%H:%M:%SZ"), now=now)
+    with pytest.raises(CollectedAtError, match="in the future"):
+        parse_collected_at("2026-01-01T00:01:00Z", now=now)
 
 
 def test_failed_git_status_cannot_publish_clean_primary(tmp_path, monkeypatch):
+    """Defect class: a failed primary git read was published as a healthy number.
+
+    ``git status`` failure must not yield dirty_count 0, and ``git worktree list``
+    failure must not yield worktrees.count 0. Both withhold the report.
+    """
     from lu_machinery.api import project_state_collect
+
+    real_git = project_state_collect._git
 
     def git(_root, command, *_args):
         if command == "status":
@@ -416,3 +436,34 @@ def test_failed_git_status_cannot_publish_clean_primary(tmp_path, monkeypatch):
     monkeypatch.setattr(project_state_collect, "_git", git)
     monkeypatch.setattr(project_state_collect, "origin_main_age_s", lambda _: None)
     assert project_state_collect.collect_primary_state(tmp_path) is None
+    assert (
+        project_state_collect.collect_local_document(
+            "host-worker", repo_root=tmp_path, service_state=lambda name: "stopped"
+        )
+        is None
+    )
+
+    repo = tmp_path / "primary"
+    repo.mkdir()
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    for command in (
+        ["init", "-q", "-b", "main"],
+        ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"],
+        ["update-ref", "refs/remotes/origin/main", "HEAD"],
+    ):
+        subprocess.run(["git", "-C", str(repo), *command], check=True, capture_output=True, env=env, timeout=30)
+    (repo / ".git" / "FETCH_HEAD").write_text("", encoding="utf-8")
+
+    def fail_worktree(cwd, *args):
+        if args[:1] == ("worktree",):
+            return None
+        return real_git(cwd, *args)
+
+    monkeypatch.setattr(project_state_collect, "_git", fail_worktree)
+    assert project_state_collect.collect_worktree_count(repo) is None
+    assert (
+        project_state_collect.collect_local_document(
+            "host-worker", repo_root=repo, service_state=lambda name: "stopped"
+        )
+        is None
+    )

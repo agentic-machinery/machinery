@@ -128,10 +128,14 @@ def collect_primary_state(repo_root: Path) -> dict[str, Any] | None:
     }
 
 
-def collect_worktree_count(repo_root: Path) -> int:
+def collect_worktree_count(repo_root: Path) -> int | None:
+    """Registered worktree count, or ``None`` when ``git worktree list`` failed.
+
+    An empty successful listing is zero. A failure is not a count.
+    """
     listing = _git(repo_root, "worktree", "list", "--porcelain")
-    if not listing:
-        return 0
+    if listing is None:
+        return None
     return sum(1 for line in listing.splitlines() if line.startswith("worktree "))
 
 
@@ -354,6 +358,9 @@ def collect_local_document(
     primary = collect_primary_state(primary_root)
     if primary is None:
         return None
+    worktree_count = collect_worktree_count(primary_root)
+    if worktree_count is None:
+        return None
 
     services = [
         collect_service_row(
@@ -367,7 +374,7 @@ def collect_local_document(
     document: dict[str, Any] = {
         "host_id": host_id,
         "primary": primary,
-        "worktrees": {"count": collect_worktree_count(primary_root)},
+        "worktrees": {"count": worktree_count},
         "services": services,
         "workers": collect_local_workers_for_reporter(),
         "collected_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
