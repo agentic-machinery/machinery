@@ -935,7 +935,7 @@ def _ci_failure_receipt(directory: Path) -> dict[str, Any] | None:
         receipt = json_depth.loads(raw, max_depth=1)
     except (OSError, ValueError):
         return None
-    if not isinstance(receipt, dict) or type(receipt.get("junit_complete")) is not bool:
+    if not isinstance(receipt, dict) or type(receipt.get("retry_pending")) is not bool:
         return None
     kind = receipt.get("kind")
     if not isinstance(kind, str) or not (kind in {"infrastructure", "unknown"} or kind.startswith("check: ")):

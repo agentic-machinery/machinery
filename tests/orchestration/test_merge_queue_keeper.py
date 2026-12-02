@@ -2396,9 +2396,10 @@ def test_head_owner_keeps_record_pr_and_head(ci_state: Path) -> None:
 
 def _failed_pr_attempt(
     state: Path, monkeypatch: pytest.MonkeyPatch, *, created_at: str, lint: bool = False, delayed: bool = False,
-) -> tuple[_CiGitHub, list[int]]:
+) -> tuple[_CiGitHub, list[int], list[int]]:
     run_id = 9001
     downloaded: list[int] = []
+    listed: list[int] = []
 
     class FailedCi(_CiGitHub):
         root = state
@@ -2416,6 +2417,7 @@ def _failed_pr_attempt(
 
         def json(self, request: Any) -> dict[str, Any]:
             assert request.verb == "read-run-artifacts" and request.fields["number"] == run_id
+            listed.append(run_id)
             return {"total_count": 1, "artifacts": [
                 {"id": 100, "name": "pr-invariants-proof", "expired": False, "size_in_bytes": 512,
                  "created_at": created_at, "workflow_run": {"id": run_id, "head_sha": _CI_HEAD}},
@@ -2436,7 +2438,7 @@ def _failed_pr_attempt(
     monkeypatch.setattr(keeper, "request_run", request_run)
     gh = FailedCi({run_id: [7]})
     gh.runs[run_id].update(run_attempt=2, conclusion="failure", event="pull_request")
-    return gh, downloaded
+    return gh, downloaded, listed
 
 
 def _pr_failure_report(state: Path) -> tuple[dict[str, Any], str]:
@@ -2452,7 +2454,7 @@ def test_pr_failure_report_counts_the_failed_node_after_a_proof_download_retry(
     ci_state: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Defect class: the keeper discards exact failed-test proof, or dedup prevents its retry."""
-    gh, downloaded = _failed_pr_attempt(ci_state, monkeypatch, created_at="2026-12-02T03:02:00Z", delayed=True)
+    gh, downloaded, listed = _failed_pr_attempt(ci_state, monkeypatch, created_at="2026-12-02T03:02:00Z", delayed=True)
     assert keeper._emit_ci_result(gh, 7, _CI_HEAD, [_ci_gate(9001)]) == "written"
     assert keeper._emit_ci_result(gh, 7, _CI_HEAD, [_ci_gate(9001)]) == "duplicate"
     kinds, text = _pr_failure_report(ci_state)
@@ -2460,28 +2462,33 @@ def test_pr_failure_report_counts_the_failed_node_after_a_proof_download_retry(
     assert "'test_node': 1" in text
     assert keeper._emit_ci_result(gh, 7, _CI_HEAD, [_ci_gate(9001)]) == "duplicate"
     assert downloaded == [100, 100]
+    assert listed == [9001, 9001]
 
 
 def test_pr_failure_report_refuses_another_attempts_proof(ci_state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: prior-attempt XML is credited to a failing rerun with no matching proof."""
     from lu_machinery.telemetry import query
 
-    gh, downloaded = _failed_pr_attempt(ci_state, monkeypatch, created_at="2026-12-02T02:02:00Z")
+    gh, downloaded, listed = _failed_pr_attempt(ci_state, monkeypatch, created_at="2026-12-02T02:02:00Z")
     assert keeper._emit_ci_result(gh, 7, _CI_HEAD, [_ci_gate(9001)]) == "written"
+    assert keeper._emit_ci_result(gh, 7, _CI_HEAD, [_ci_gate(9001)]) == "duplicate"
+    assert keeper._emit_ci_result(gh, 7, _CI_HEAD, [_ci_gate(9001)]) == "duplicate"
     kinds, _ = _pr_failure_report(ci_state)
     assert kinds == {"test_node": 0, "infrastructure": 0, "unknown": 1}
     directory = query.junit_root(ci_state) / "priv" / "9001" / "2"
     assert directory.is_dir() and not list(directory.glob("*.xml"))
     assert downloaded == []
+    assert listed == [9001, 9001]
 
 
 def test_pr_failure_report_names_the_lint_check_beside_clean_junit(
     ci_state: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Defect class: clean JUnit from a parallel job is mistaken for infrastructure evidence."""
-    gh, downloaded = _failed_pr_attempt(ci_state, monkeypatch, created_at="2026-12-02T03:02:00Z", lint=True)
+    gh, downloaded, listed = _failed_pr_attempt(ci_state, monkeypatch, created_at="2026-12-02T03:02:00Z", lint=True)
     assert keeper._emit_ci_result(gh, 7, _CI_HEAD, [_ci_gate(9001)]) == "written"
     kinds, text = _pr_failure_report(ci_state)
     assert kinds == {"test_node": 0, "infrastructure": 0, "unknown": 0, "check: Ruff": 1}
     assert "'check: Ruff': 1" in text
     assert downloaded == [100]
+    assert listed == [9001]

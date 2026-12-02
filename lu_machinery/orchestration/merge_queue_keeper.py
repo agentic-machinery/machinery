@@ -2645,14 +2645,14 @@ def _proof_artifact(
 
 
 def _write_attempt_file(path: Path, content: bytes) -> None:
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
+    with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
+        temporary = Path(scratch) / path.name
+        temporary.touch(mode=0o600)
+        with temporary.open("wb") as stream:
             stream.write(content)
             stream.flush()
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
+            os.fsync(stream.fileno())
+        temporary.replace(path)
 
 
 def _stage_proof_xml(gh: Any, artifact_id: int, path: Path, limit: int) -> None:
@@ -2665,14 +2665,15 @@ def _stage_proof_xml(gh: Any, artifact_id: int, path: Path, limit: int) -> None:
         with zipfile.ZipFile(stream) as archive:
             members = [member for member in archive.infolist() if member.filename == path.name]
             if len(members) != 1 or not 0 < members[0].file_size <= limit:
-                raise KeeperError("PR proof XML missing or oversized")
+                # The exact archive is available, so another read cannot supply its missing report.
+                return
             content = archive.read(members[0])
     _write_attempt_file(path, content)
 
 
 def _stage_pr_failure(gh: Any, batch_state: Path, repo: str, run: Mapping[str, Any],
                       jobs: list[dict[str, Any]] | None) -> None:
-    """Stage one exact observed failure. An incomplete artifact read is retryable on a deduped CI result."""
+    """Stage an exact observed failure, with one retry on a subsequent deduped observation."""
     from lu_machinery.telemetry import emit, query  # lazy-ok: telemetry stays off the keeper's import path
 
     try:
@@ -2681,15 +2682,21 @@ def _stage_pr_failure(gh: Any, batch_state: Path, repo: str, run: Mapping[str, A
         directory = query._attempt_directory(root, parts, create=True)
         if directory is None:
             return
+        receipt_path = directory / query.CI_FAILURE_FILE
         receipt = query._ci_failure_receipt(directory)
-        if receipt is not None and receipt["junit_complete"]:
+        if receipt is not None and not receipt["retry_pending"]:
             return
+        retrying = jobs is None
         if jobs is None:
+            # Spend the retry before a GitHub read can fail, including a duplicate with no receipt after a crash.
+            terminal = {"kind": receipt["kind"] if receipt else "unknown", "retry_pending": False}
+            _write_attempt_file(receipt_path, json.dumps(terminal, ensure_ascii=False).encode())
             jobs = gh.attempt_jobs(run["id"], run["run_attempt"])
             if not emit.attempt_jobs_bound(run, jobs, run["run_attempt"]):
                 return
             if receipt is None and _tested_commit(gh, run, jobs) is None:
                 return
+            receipt = terminal
         uploads = {job["name"]: window for job in jobs if _str_in(job.get("name"), _PR_PROOFS)
                    and (window := _proof_upload_window(job)) is not None}
         failed = [job for job in jobs if job.get("status") == "completed" and _str_in(job.get("conclusion"), query._FAILED_CI)
@@ -2705,9 +2712,9 @@ def _stage_pr_failure(gh: Any, batch_state: Path, repo: str, run: Mapping[str, A
                                  if job["name"] not in pending and job["conclusion"] != "startup_failure"})
                 if checks:
                     kind = "check: " + ", ".join(checks)
-            staged = {"kind": kind, "junit_complete": not pending}
+            staged = {"kind": kind, "retry_pending": bool(pending) and not retrying}
             if staged != receipt:
-                _write_attempt_file(directory / query.CI_FAILURE_FILE, json.dumps(staged, ensure_ascii=False).encode())
+                _write_attempt_file(receipt_path, json.dumps(staged, ensure_ascii=False).encode())
                 receipt = staged
 
         settings = query.DEFAULT_SETTINGS
