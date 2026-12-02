@@ -146,6 +146,8 @@ const PROBE_REASONS = {
   ok: null, fresh: null, NEED_KEY: "needs an API key", NEED_PROBE: "not probed yet",
   unknown: "probe result unknown", unavailable: "probe unavailable",
   unsupported: "balance probe is not supported", error: "probe failed", stale: "probe is stale",
+  binding_unavailable: "credit budget unavailable", invalid_credit_settings: "invalid credit settings",
+  grant_not_started: "credit grant has not started", incomplete_estimate: "incomplete task usage",
 };
 
 function probeReason(state) {
@@ -155,9 +157,27 @@ function probeReason(state) {
 }
 
 function apiRows(budget) {
-  const accounts = budget.api_accounts || {};
+  const accounts = {...budget.api_accounts};
+  if (budget.codex_api_credit) accounts["codex:api"] = budget.codex_api_credit;
   return Object.entries(accounts).map(([name, row]) => {
     const state = readingState(row.freshness, row.age_s, budget.diagnostics?.stale_threshold_s);
+    if (row.source === "dispatch_token_estimate") {
+      const usd = new Intl.NumberFormat("en-US", {style: "currency", currency: "USD", maximumFractionDigits: 6});
+      const amount = value => typeof value === "number" ? usd.format(value) : "unknown";
+      const figures = state === "fresh" ? [
+        `${amount(row.usage_daily_usd)} spent today (UTC)`,
+        `${amount(row.usage_usd)} spent since grant`,
+        `${amount(row.estimated_remaining_usd)} remaining`,
+      ] : [];
+      const values = [
+        ...figures, `${amount(row.reference_budget_usd)} reference budget`,
+        row.price_table_date ? `Estimate at ${row.price_table_date} prices` : "Estimate",
+        probeReason(row.balance_probe_state),
+      ].filter(Boolean).join(" · ");
+      return [text("Codex API"), text(values, state === "fresh" ? "" : "muted"),
+        freshnessCell(state, row.age_s),
+        text(state === "fresh" && row.status === "near_cap" ? "credit warning" : null, "warn")];
+    }
     const balance = typeof row.total_balance === "number" ? `${row.total_balance.toFixed(2)} ${row.currency || ""}`.trim() + " balance"
       : typeof row.limit_remaining_usd === "number" ? `$${row.limit_remaining_usd.toFixed(2)} left` : null;
     const spent = typeof row.usage_weekly_usd === "number" ? `$${row.usage_weekly_usd.toFixed(2)} this week` : null;

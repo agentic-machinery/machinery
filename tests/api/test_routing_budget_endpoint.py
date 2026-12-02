@@ -21,6 +21,7 @@ from lu_machinery.api import claude_account_usage, state_helpers, state_router
 from lu_machinery.api import subscription_usage as subscription_usage_mod
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.fleet import reset_reserve
+from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.telemetry.cost_report import CostRecord
 
 
@@ -262,6 +263,7 @@ _ROUTING_BUDGET_TOP_LEVEL_KEYS = frozenset(
         "agents",
         "reset_reserve",
         "api_accounts",
+        "codex_api_credit",
         "in_flight",
         "recommendation",
         "diagnostics",
@@ -1511,6 +1513,108 @@ def _routing_client(tmp_path: Path) -> TestClient:
     app.state.ctx = fixture_context(tmp_path)
     app.include_router(state_router.router, prefix="/api/state")
     return TestClient(app)
+
+
+def _codex_api_credit_fixture(monkeypatch, tmp_path: Path, grant: date) -> Path:
+    binding = tmp_path / "codex-accounts.json"
+    binding.write_text(json.dumps({
+        "schema_version": 1,
+        "accounts": {"api": {"codex_home": str(tmp_path / "codex"), "budget_usd": 10}},
+    }), encoding="utf-8")
+    binding.chmod(0o600)
+    monkeypatch.setenv("LU_CODEX_ACCOUNTS_FILE", str(binding))
+    monkeypatch.setenv("LU_CODEX_API_CREDIT_GRANTED_ON", grant.isoformat())
+    tasks = fixture_context(tmp_path).roots.batch_state_dir / "tasks"
+    tasks.mkdir(parents=True)
+    return tasks
+
+
+def _write_codex_api_run(tasks: Path, name: str, started: datetime, **overrides) -> None:
+    record = {
+        "schema_version": 2, "task_id": name, "run_nonce": f"fixture-{name}",
+        "agent": "codex", "codex_account": "api", "status": "done",
+        "model": "gpt-6.2-sol", "started_at": started.isoformat(),
+        "usage": {"input_tokens": 1_000_000, "cached_input_tokens": 200_000, "output_tokens": 100_000},
+        **overrides,
+    }
+    (tasks / f"{name}.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_codex_api_credit_withholds_remaining_for_unpriced_runs(monkeypatch, tmp_path):
+    """Omitted, misattributed or invalid task usage can falsely inflate the remaining credit."""
+    _configure(monkeypatch, tmp_path, [])
+    today = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    grant = today - timedelta(days=1)
+    tasks = _codex_api_credit_fixture(monkeypatch, tmp_path, grant.date())
+    monkeypatch.setenv("LU_CODEX_API_CREDIT_ALERT_FRACTION", "0.8")
+    archive = tasks / "archive"
+    archive.mkdir()
+    _write_codex_api_run(tasks, "subscription", today, codex_account="sub")
+    _write_codex_api_run(tasks, "other-api", today, codex_account="b-api")
+    _write_codex_api_run(archive, "before-grant", grant - timedelta(seconds=1))
+    _write_codex_api_run(archive, "previous-day", grant,
+                         usage={"input_tokens": 50_000, "cached_input_tokens": 0, "output_tokens": 0})
+    _write_codex_api_run(tasks, "preflight-refusal", today, status="failed", usage=None,
+                         never_started_reason="fixture_refusal")
+
+    with _routing_client(tmp_path) as client:
+        def reading() -> dict:
+            state_helpers.cache_invalidate()
+            response = client.get("/api/state/routing-budget")
+            assert response.status_code == 200
+            result = response.json()
+            assert "codex:api" not in result["api_accounts"]
+            assert "codex:api" not in {row["lane"] for row in result["ranked_by_headroom"]}
+            return result["codex_api_credit"]
+
+        before = reading()
+        assert (before["usage_daily_usd"], before["usage_usd"], before["estimated_remaining_usd"]) == (0, 0.1, 9.9)
+        _write_codex_api_run(tasks, "priced", today)
+        _write_codex_api_run(archive, "priced", today)
+        priced = reading()
+        assert priced["source"] == "dispatch_token_estimate"
+        assert priced["price_table_date"] == "2026-12-02"
+        assert priced["reference_budget_usd"] == 10
+        assert (priced["usage_daily_usd"], priced["usage_usd"], priced["estimated_remaining_usd"]) == (2.62, 2.72, 7.28)
+
+        _write_codex_api_run(tasks, "unknown-model", grant, model="unlisted-fixture-model")
+        _write_codex_api_run(tasks, "invalid-tokens", today,
+                             usage={"input_tokens": 1, "cached_input_tokens": 2, "output_tokens": 3})
+        _write_codex_api_run(tasks, "missing-usage", today, status="running", usage=None)
+        incomplete = reading()
+        assert incomplete["unpriced_runs"] == 3
+        assert incomplete["balance_probe_state"] == "incomplete_estimate"
+        assert incomplete["usage_daily_usd"] is incomplete["usage_usd"] is incomplete["estimated_remaining_usd"] is None
+
+
+def test_codex_api_credit_threshold_delivers_one_cto_warning(monkeypatch, tmp_path):
+    """A missing or repeatable threshold warning would leave the CTO unaware or wake the CTO repeatedly."""
+    now = datetime.now(UTC)
+    tasks = _codex_api_credit_fixture(monkeypatch, tmp_path, now.date())
+    monkeypatch.setenv("LU_CODEX_API_CREDIT_ALERT_FRACTION", "0.262")
+    monkeypatch.setattr(subscription_usage_mod, "tasks_dir", lambda: tasks, raising=False)
+    monkeypatch.setattr(subscription_usage_mod, "primary_root", lambda: tmp_path)
+    monkeypatch.setattr(subscription_usage_mod, "_run_all_refreshes", lambda: None)
+    monkeypatch.setattr(subscription_usage_mod._scheduler_stop, "wait", lambda *, timeout: True)
+
+    with AuthorityService(root=tmp_path / "fleet-comms") as service:
+        service.create_channel("cto")
+
+        def publish(body: str, key: str) -> None:
+            service.publish_message(sender="sre-timers", channel="cto", recipients=["claude-cto"],
+                                    body=body, idempotency_key=key)
+
+        monkeypatch.setattr(subscription_usage_mod, "fleet_comms_publisher", lambda _root: publish, raising=False)
+        subscription_usage_mod._periodic_loop(60, run_immediately=True)
+        assert service._conn.execute("SELECT recipient FROM authority_deliveries").fetchall() == []
+
+        _write_codex_api_run(tasks, "threshold", now)
+        subscription_usage_mod._periodic_loop(60, run_immediately=True)
+        _write_codex_api_run(tasks, "over-threshold", now)
+        subscription_usage_mod._periodic_loop(60, run_immediately=True)
+
+        deliveries = service._conn.execute("SELECT recipient FROM authority_deliveries").fetchall()
+        assert [row["recipient"] for row in deliveries] == ["claude-cto"]
 
 
 # Fails on origin/main: the payload has no ``claude_accounts`` key.

@@ -37,6 +37,7 @@ from lu_machinery.agent_runtime.usage import summarize_fleet_burn, summarize_lan
 from lu_machinery.common.repo_root import machinery_path, product_root, state_root
 from lu_machinery.common.task_store_paths import read_cached_task_record
 from lu_machinery.fleet import capacity_pick, credit_lane
+from lu_machinery.fleet.prepaid_status import CODEX_API_ESTIMATE_SOURCE, codex_api_credit_estimate
 from lu_machinery.fleet.reset_reserve import (
     codex_is_threatened,
     codex_reset_reserve_eligible,
@@ -1157,6 +1158,7 @@ def _compute_dispatch_routing_budget(
     pool_flight = None if in_flight_by_agent is None else in_flight_by_pool
     unattributed_in_flight = None if pool_flight is None else pool_flight.get(_UNATTRIBUTED_POOL, 0)
     api_accounts = _build_api_accounts_payload(fresh=fresh_codexbar, health_records=health_records)
+    codex_api_credit = codex_api_credit_estimate(resolved_tasks_dir, now=current_time)
     # Empty config case: unknown statuses, suppressed rec (no confident pick from absent data)
     if not budgets:
         agents = {}
@@ -1259,6 +1261,7 @@ def _compute_dispatch_routing_budget(
             "pools": _pool_view(pool_pace, pool_flight),
             "unattributed_in_flight": unattributed_in_flight,
             "api_accounts": api_accounts,
+            "codex_api_credit": codex_api_credit,
             "in_flight": in_flight_by_agent,
             "recommendation": rec,
             "diagnostics": {
@@ -1959,6 +1962,7 @@ def _compute_dispatch_routing_budget(
         "pools": _pool_view(pool_pace, pool_flight),
         "unattributed_in_flight": unattributed_in_flight,
         "api_accounts": api_accounts,
+        "codex_api_credit": codex_api_credit,
         "in_flight": in_flight_by_agent,
         "recommendation": rec,
         "diagnostics": {
@@ -2454,6 +2458,9 @@ def _aged_routing_budget(
     served = _with_live_codex_failures(
         {**payload, **(claude_account_routing_fields() if claude_fields is None else claude_fields)}
     )
+    codex_api = panel_values.mapping(served.get("codex_api_credit"))
+    if codex_api.get("age_s") is not None:
+        served["codex_api_credit"] = {**codex_api, "age_s": age_s}
     diagnostics = payload.get("diagnostics")
     threshold = ROUTING_BUDGET_MAX_AGE_S
     reported_age = age_s
@@ -2690,6 +2697,7 @@ _ROUTING_NUMBERS = frozenset({
     "hours_to_natural_reset", "free_resets_available", "hold_hours", "account_remaining_usd", "runs_out_in_s",
     "target_used_pct", "unattributed_in_flight", "required_burn_pct_per_hour", "projected_left_at_target_pct",
     "burn_pct_per_hour",
+    "reference_budget_usd", "estimated_remaining_usd", "unpriced_runs", "unreadable_records",
 })
 _ROUTING_FLAGS = frozenset({
     "healthy", "eligible", "active", "promo_active", "stale", "will_last_to_reset", "deficit",
@@ -2703,10 +2711,10 @@ _ROUTING_TIMES = frozenset({
     "generated_at", "window_start", "starts_on", "resets_at", "weekly_resets_at", "fetched_at",
     "last_failure_at", "last_outcome_at", "last_rate_limited_at", "limit_reset", "observed_at", "updated",
     "confirmed_at", "expires_at", "natural_reset_at", "credit_fetched_at", "rate_limits_checked_at", "runs_out_at",
-    "target_at",
+    "target_at", "price_table_date",
 })
 _ROUTING_CONTAINERS = frozenset({
-    "agents", "api_accounts", "codex_accounts", "in_flight", "diagnostics", "recommendation",
+    "agents", "api_accounts", "codex_accounts", "codex_api_credit", "in_flight", "diagnostics", "recommendation",
     "interactive", "agentic_pool", "health", "runtime", "codexbar", "windows", "provider_windows",
     "primary", "secondary", "tertiary", "weekly", "five_hour", "session5h", "auto", "api", "total", "session",
     "claude_accounts", "a", "b", "claude:a", "claude:b", "codex:a", "codex:b", "fleet_burn", "counts", "5m", "1h", "24h", "7d",
@@ -2725,7 +2733,10 @@ _ROUTING_ENUMS = {
     "failure_kind": _ROUTING_FAILURE_KINDS,
     "probe_state": {"healthy", "NEED_LOGIN", "NEED_KEY", "NEED_PROBE", "unknown", "unavailable", "error", "ok"},
     "login_state": {"authenticated", "NEED_LOGIN", "unknown", "unavailable"},
-    "balance_probe_state": {"ok", "NEED_KEY", "NEED_PROBE", "unknown", "unavailable", "unsupported", "error", "fresh", "stale"},
+    "balance_probe_state": {
+        "ok", "NEED_KEY", "NEED_PROBE", "unknown", "unavailable", "unsupported", "error", "fresh", "stale",
+        "binding_unavailable", "invalid_credit_settings", "grant_not_started", "incomplete_estimate",
+    },
     "currency": {"USD", "EUR", "credits"},
     "kind": {"prepaid_credits"},
     "type": {"subscription", "api"},
@@ -2745,7 +2756,10 @@ _ROUTING_ENUMS = {
     "probe_freshness": {"fresh", "stale", "unknown"},
     "observation_freshness": {"fresh", "stale", "unknown"},
     "status_source": {"ledger_burn", "weekly_pace", "cursor_auto", "notebook-report"},
-    "source": {"codexbar", "agent_runtime_jsonl", "notebook-report", "cursor_native", "provider", "computed"},
+    "source": {
+        "codexbar", "agent_runtime_jsonl", "notebook-report", "cursor_native", "provider", "computed",
+        CODEX_API_ESTIMATE_SOURCE,
+    },
     "pool": set(subscriptions.POOL_IDS.values()),
     "pace_reason": subscriptions.POOL_PACE_REASONS,
     "target_reason": set(subscriptions.POOL_TARGET_REASONS),
