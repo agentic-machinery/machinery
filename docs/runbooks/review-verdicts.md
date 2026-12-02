@@ -12,9 +12,20 @@ for recorder commands to keep the worktree off Python's import path.
 - **Backward compatibility:** Old verdict comments and legacy `publications.jsonl` lines without `effort` remain fully valid and readable.
 - **Publication ledger (`batch_state/model-stats/publications.jsonl`):** `review-publication.v1` stores the optional `effort` field extracted from the verdict marker for reviews of record. Binding second reviews and voided chunks stay out of `publications.jsonl` (so they never enter first-pass statistics) and record a separate local readback receipt in `batch_state/model-stats/verdict-receipts.jsonl` (`review-verdict-receipt.v1`).
 
-## Per-finding outcomes
+## Record outcomes for a blocking verdict
 
-Per-finding outcomes live in the single append-only ledger `batch_state/model-stats/finding-outcomes.jsonl` (`review-finding-outcome.v1`):
+After you record `CHANGES_REQUESTED` or `BLOCKED`, label each blocking finding before the
+next review round. Use the existing IDs from the sealed review. If the verdict has no blocking
+finding IDs, omit `--finding` and supply `--evidence` to label the verdict itself. An author
+label describes what happened. It does not clear a recorded rejection.
+
+The recorder saves the required IDs when it publishes a new blocking verdict. Both review
+admission and publication on a later head refuse with `REVIEW_OUTCOME_REQUIRED` until the
+author labels those IDs or labels a verdict with no IDs. Verdicts recorded before the
+requirement was introduced keep their earlier behavior.
+
+Outcome records live in the append-only `batch_state/model-stats/finding-outcomes.jsonl`
+ledger (`review-finding-outcome.v1`).
 
 1. **Author labels (`kind="label"`):** Record with the command below.
 
@@ -28,6 +39,10 @@ Per-finding outcomes live in the single append-only ledger `batch_state/model-st
    - `out_of_scope`, `duplicate` → `dismissed`
    - Any label contested by a later review (`CONTEST <id>: <reason>`, `kind="contest"`) → `contested`
 2. **Later-approval diff resolutions (`kind="resolution"`):** When `record_cf_verdict` publishes an `APPROVED` verdict on a new head, it compares each earlier blocking (`CHANGES_REQUESTED`) review's blocking findings (P0–P2 and security findings at any priority) against the local Git diff (`prev_head..approved_head`). A finding whose cited file changed resolves `confirmed`; one whose file remained unchanged resolves `refuted`. The first recorded resolution for a finding is retained across later approvals; these lines never conflict with or overwrite explicit author labels (`kind="label"`) and never enter `real_precision` in `/api/fleet/model-stats`.
+3. **Verdict requirements and labels.** A `verdict_requirement` row carries the blocking
+   finding IDs. A `verdict_label` row carries the author's outcome for a verdict with no
+   blocking IDs. It has no reviewer model or finding ID. The finding accuracy work in #1667
+   uses `kind="label"` for findings and `kind="contest"` for reviewer disputes.
 
 ### Read back a verdict
 
@@ -46,6 +61,13 @@ Read-only; returns JSON containing verdict metadata, `effort`, `effort_source` (
 ```
 
 Read-only over `batch_state/model-stats/` (`rows.jsonl`, `publications.jsonl`, `finding-outcomes.jsonl`); makes no GitHub calls. Reports overall first-pass approval, per-(task family, risk tier) approval rates with 95% Wilson confidence intervals, blocking-verdict outcome coverage, and ledger coverage (including unjoined publications and unknown-effort PRs).
+
+Use the `capture_required` section in JSON to measure coverage for blocking verdicts
+recorded under the new requirement. Its denominator includes both `CHANGES_REQUESTED`
+and `BLOCKED` verdicts published in the report window. A verdict counts as explained
+once every required finding has an author label or the verdict has its own label. The
+no-outcome share includes incomplete sets of labels and verdicts still waiting for the
+author's next round. It is unavailable when the denominator is zero.
 
 ## Model-stats feed access
 

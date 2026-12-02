@@ -171,15 +171,16 @@ hand off, push, open or update the draft PR, and settle per
    equal to the current pushed tip. Read the findings themselves, not only the verdict line.
    Give each finding a stable id and a disposition in the ledger ([policy](references/policy.md)).
    Fixes go to the authoring lane (the worker itself when it runs the loop); a driver does not
-   patch them in. Once a `CHANGES_REQUESTED` verdict is recorded (step 7), the author labels each
-   of its blocking findings before the next round: `fixed` (a real error, changed), `wrong` (the
+   patch them in. Once step 7 records a blocking verdict, run `finding-outcome` for each of its
+   blocking finding IDs before the next round. If the verdict has no blocking finding IDs, run
+   the same command once without `--finding` and give one line of evidence. Use `fixed` (the
+   blocker is resolved), `wrong` (the
    code was already correct), `invented` (it cites a file, line, symbol or behaviour that does
    not exist), `no_live_trigger` (the code exists, but a named guard, caller or configuration
    keeps its trigger from occurring on the real system), `out_of_scope` or `duplicate`. Every
-   label except `fixed` needs one line of evidence, which also goes in the delta brief. Model
-   stats counts the labels per reviewer, and the first-pass report
-   (`"$PY" -m lu_machinery.review.first_pass_report`, `docs/runbooks/review-verdicts.md`) reads
-   these labels and every recorded verdict, so an unlabelled finding or unrecorded verdict leaves it incomplete.
+   finding label except `fixed` needs one line of evidence. Include the evidence in the delta brief.
+   The [review-verdict runbook](../../../../docs/runbooks/review-verdicts.md) explains how the
+   first-pass report counts these outcomes.
 
    ```bash
    "$PY" -I -m lu_machinery.review.record_cf_verdict finding-outcome --task-id "$REVIEW_TASK" --pr "$PR" \
@@ -201,7 +202,9 @@ hand off, push, open or update the draft PR, and settle per
    Exit 0 admits the round; carry any `repair_round` receipt (its approved and candidate heads,
    class, failed runs or conflicted paths, and `delta_sha256`) into the delta brief, and ask the
    reviewer to APPROVE only with the line `REPAIR_VERIFIED: <delta_sha256>` once it has verified
-   that the complete delta is only that repair. Exit 1 is the stop below. A recorded rejection is cleared only at a new
+   that the complete delta is only that repair. If the recorder returns `REVIEW_OUTCOME_REQUIRED`,
+   record the missing outcomes and check admission again. Other exit 1 results follow the stop
+   rule below. A recorded rejection is cleared only at a new
    head ([policy](references/policy.md#recording-the-verdict)). The delta brief carries
    the ledger and the fix diff ([brief](references/brief.md#delta-rounds-round-2-and-later)).
    A BLOCKED with no findings that only a missing capability caused charges no round, once per
@@ -219,7 +222,8 @@ hand off, push, open or update the draft PR, and settle per
    "$PY" -I -m lu_machinery.review.record_cf_verdict --task-id "$REVIEW_TASK" --pr "$PR"
    ```
 
-   Exit 0 means recorded with a JSON receipt; exit 1 means refused, so nothing is recorded.
+   Exit 0 returns a JSON receipt. Check `publication_marker`. If it starts with `failed:`,
+   run the import command in that field before recording outcomes or starting the next round.
    If an accepted P0 or P1 finding lands on a PR that already has a recorded APPROVE, add the
    `hold` label at once: `"$PY" -m lu_machinery.publish pr-edit --number "$PR" --add-labels hold`.
    On an APPROVE carrying eligible non-security P3s or final-round non-security P2s,

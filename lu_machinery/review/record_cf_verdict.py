@@ -3652,12 +3652,9 @@ def _would_downgrade(reply: str) -> tuple[str, ...]:
 
 
 def _blocking_finding_ids(reply: str) -> frozenset[str] | None:
-    """The ids of the P0-P2 findings of a structured reply; None when the reply has no structured findings."""
-    structured = _structured_reply(reply)
-    if structured is None:
-        return None
-    return frozenset(finding.finding_id for finding in structured[1].findings
-                     if finding.priority in LABELLED_PRIORITIES)
+    """Return the existing IDs of the blocking findings in the sealed reply."""
+    findings = _blocking_findings(reply)
+    return None if findings is None else frozenset(finding_id for finding_id, _, _ in findings)
 
 
 def _contested_ids(reply: str) -> tuple[str, ...]:
@@ -3698,11 +3695,10 @@ def _normalized_started(record: Mapping[str, Any]) -> str | None:
 
 
 def record_finding_outcome(
-    task_id: str, *, pr_number: int, finding_id: str, label: str, evidence: str | None,
+    task_id: str, *, pr_number: int, finding_id: str | None, label: str, evidence: str | None,
     task_root: Path | None = None, now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Store the author's outcome label for one P0-P2 finding of a review whose CHANGES_REQUESTED verdict the ledger
-    holds on PR ``pr_number``. One label per finding: the same label again is a no-op, another one is refused."""
+    """Label one blocking finding, or label the blocking verdict if it has no blocking finding IDs."""
     from lu_machinery.api import model_stats_rows
     from lu_machinery.common.task_store_paths import tasks_dir
     from lu_machinery.review.findings import EVIDENCED_OUTCOME_LABELS, FINDING_OUTCOME_LABELS, outcome_disposition
@@ -3711,7 +3707,7 @@ def record_finding_outcome(
     if label not in FINDING_OUTCOME_LABELS:
         raise RecordError(f"unknown outcome label {label!r}; use one of: {', '.join(FINDING_OUTCOME_LABELS)}")
     evidence = evidence.strip() if evidence is not None else None
-    if label in EVIDENCED_OUTCOME_LABELS and not evidence:
+    if (finding_id is None or label in EVIDENCED_OUTCOME_LABELS) and not evidence:
         raise RecordError(f"label {label} needs --evidence: one line that shows it")
     if evidence and (len(evidence) > MAX_EVIDENCE_CHARS or any(ch in evidence for ch in "\n\r\x85  ")):
         raise RecordError(f"evidence must be one line of at most {MAX_EVIDENCE_CHARS} characters")
@@ -3721,10 +3717,12 @@ def record_finding_outcome(
         runs = _run_records(task_id, task_root)
         observed = now or datetime.now(UTC)
     blocking = _blocking_finding_ids(reply)
-    if blocking is None:
+    if finding_id is not None and blocking is None:
         raise RecordError("review reply has no structured findings: only code-review-findings.v1 findings take a label")
-    if finding_id not in blocking:
-        raise RecordError(f"finding {finding_id!r} is not a P0-P2 finding of review {task_id}")
+    if finding_id is not None and finding_id not in (blocking or ()):
+        raise RecordError(f"finding {finding_id!r} is not a blocking finding of review {task_id}")
+    if finding_id is None and blocking:
+        raise RecordError("pass --finding for each blocking finding of the published verdict")
     repository, reviewed = task.get("repository"), task.get("worktree_base_sha")
     if not isinstance(repository, str) or not isinstance(reviewed, str) or not SHA.fullmatch(reviewed):
         raise RecordError(f"review {task_id} names no repository and reviewed head")
@@ -3734,46 +3732,62 @@ def record_finding_outcome(
     started_at = model_stats_rows.timestamp(started) if started is not None else None
     if started is None or started_at is None:
         raise RecordError(f"review {task_id} has no valid start timestamp")
-    # A task id can be dispatched again (the older run stays under a stamped name), and the label ledger keys a finding
-    # by task id, not by run: label only a review whose id names one run, the one whose reply was read.
-    if runs != 1:
-        raise RecordError(f"review task id {task_id} names {runs} runs in the task store: a label binds one run")
     # Only the review's own publication: its repository, this PR, the head it reviewed, and posted at or after start.
     started_floor = started_at.replace(microsecond=0)
     try:
+        # A requirement captured by the recorder binds the sealed reply's run even after a
+        # task id is reused. Older publications lack this binding and still require one run.
+        if runs != 1:
+            requirements, _ = model_stats_rows.read_verdict_outcomes(task_root.parent)
+            run_key = (task_id, repository_identity(repository), pr_number, reviewed, started_at)
+            if run_key not in requirements:
+                raise RecordError(f"review task id {task_id} names {runs} runs in the task store: a label binds one run")
         published = [
             entry for entry in model_stats_rows.read_publications(task_root.parent)[0].get(task_id, [])
-            if entry["pr"] == pr_number and entry["head"] == reviewed and entry["verdict"] == "CHANGES_REQUESTED"
+            if entry["pr"] == pr_number and entry["head"] == reviewed and entry["verdict"] in REJECTED
             and same_repository(entry["repository"], repository)
             and (pub_at := model_stats_rows.timestamp(entry["published_at"])) is not None
             and pub_at >= started_floor
         ]
     except FleetRepoError as exc:
         raise RecordError(f"fleet repository registry unavailable: {exc}") from None
+    except OSError as exc:
+        raise RecordError(f"finding-outcome ledger unavailable: {type(exc).__name__}") from None
     if not published:
-        raise RecordError(f"no published CHANGES_REQUESTED verdict of review {task_id} on PR {pr_number} of "
+        raise RecordError(f"no published blocking verdict of review {task_id} on PR {pr_number} of "
                           f"{repository} at its reviewed head in the publication ledger; record the verdict first, "
                           f"or import it: {RECORDER_COMMAND} import-publications --repository {repository} "
                           f"--pr {pr_number}")
-    attested_model, _ = reviewer_identity(task)
-    reviewer_model = model_stats_rows.model_id(attested_model)
-    if reviewer_model == "unknown":
-        raise RecordError("reviewer model unknown")
     author = os.environ.get("LEARN_UKRAINIAN_DISPATCH_TASK_ID")
     try:
-        entry = model_stats_rows.finding_outcome(
-            kind="label", task_id=task_id, repository=published[0]["repository"], pr=pr_number,
-            finding_id=finding_id, head=reviewed, started_at=started, reviewer_model=reviewer_model, label=label,
-            evidence=evidence or None, recorded_by=author if model_stats_rows.valid_task_id(author) else None,
-            recorded_at=observed.isoformat())
+        fields: dict[str, Any] = dict(task_id=task_id, repository=published[0]["repository"], pr=pr_number,
+                                      head=reviewed, started_at=started, recorded_at=observed.isoformat())
+        recorded_by = author if model_stats_rows.valid_task_id(author) else None
+        reviewer_model = None
+        if finding_id is None:
+            entry = model_stats_rows.verdict_outcome(**fields, label=label, evidence=evidence, recorded_by=recorded_by)
+        else:
+            attested_model, _ = reviewer_identity(task)
+            reviewer_model = model_stats_rows.model_id(attested_model)
+            if reviewer_model == "unknown":
+                raise RecordError("reviewer model unknown")
+            entry = model_stats_rows.finding_outcome(
+                kind="label", **fields, finding_id=finding_id, reviewer_model=reviewer_model, label=label,
+                evidence=evidence or None, recorded_by=recorded_by,
+            )
         added = model_stats_rows.record_finding_outcomes(task_root.parent, [entry])
     except model_stats_rows.OutcomeConflict as exc:
-        raise RecordError(f"{exc}: a finding takes one label") from None
+        subject = "a verdict" if finding_id is None else "a finding"
+        raise RecordError(f"{exc}: {subject} takes one label") from None
     except (FleetRepoError, TimeoutError, OSError) as exc:
         raise RecordError(f"finding-outcome ledger unavailable: {type(exc).__name__}") from None
-    return {"task": task_id, "pr": pr_number, "finding": finding_id, "label": label,
-            "disposition": outcome_disposition(label),
-            "reviewer_model": reviewer_model, "status": "recorded" if added else "already recorded"}
+    result: dict[str, Any] = {
+        "task": task_id, "pr": pr_number, "label": label, "disposition": outcome_disposition(label),
+        "status": "recorded" if added else "already recorded",
+    }
+    if finding_id is not None:
+        result.update(finding=finding_id, reviewer_model=reviewer_model)
+    return result
 
 
 def _pr_verdict_entries(
@@ -3808,6 +3822,45 @@ def _pr_verdict_entries(
         else:
             entries.append((entry, marker["started"]))
     return entries, excluded, skipped
+
+
+def _require_prior_outcomes(
+    task_root: Path, *, repository: str, number: int, head: str,
+    comments: Sequence[Mapping[str, Any]], login: str,
+) -> None:
+    """Require author outcomes for earlier blocking verdicts tracked by the current recorder."""
+    from lu_machinery.api import model_stats_rows
+
+    publications, _, _ = _pr_verdict_entries(comments, login, repository=repository, number=number, selector=None)
+    earlier = [(entry, started) for entry, started in publications
+               if entry["verdict"] in REJECTED and entry["head"] != head]
+    if not earlier:
+        return
+    try:
+        requirements, verdict_labels = model_stats_rows.read_verdict_outcomes(task_root.parent)
+        tracked = {
+            key: requirements[key]
+            for entry, started in earlier
+            if (key := model_stats_rows.verdict_outcome_key(entry, started)) in requirements
+        }
+        if not tracked:
+            return
+        finding_labels, _, _ = model_stats_rows.read_finding_outcomes(task_root.parent)
+    except (FleetRepoError, OSError) as exc:
+        raise RecordError(f"REVIEW_OUTCOME_UNAVAILABLE: {type(exc).__name__}") from None
+    missing = []
+    for (task, repo, pr, reviewed, started), finding_ids in tracked.items():
+        if finding_ids:
+            remaining = [fid for fid in finding_ids if (task, repo, pr, fid, reviewed, started) not in finding_labels]
+            if remaining:
+                missing.append(f"{task} ({reviewed[:12]}): {', '.join(remaining)}")
+        elif (task, repo, pr, reviewed, started) not in verdict_labels:
+            missing.append(f"{task} ({reviewed[:12]}): verdict")
+    if missing:
+        raise RecordError(
+            "REVIEW_OUTCOME_REQUIRED: " + "; ".join(missing)
+            + f". Record the missing labels with {RECORDER_COMMAND} finding-outcome --task-id <id> --pr {number}."
+        )
 
 
 def _store_contests(task_root: Path, task_id: str, reply: str, *,
@@ -4230,8 +4283,8 @@ def finding_outcome_main(argv: list[str]) -> int:
 
     parser = argparse.ArgumentParser(
         prog=f"{RECORDER_COMMAND} finding-outcome",
-        description="Record what became of one blocking (P0-P2) finding of a published CHANGES_REQUESTED review.\n"
-        "The author records one label per finding before the next round; that round's reviewer may contest it\n"
+        description="Label a blocking finding of a published review, or label the verdict when it has no blocking findings.\n"
+        "The author records outcomes before the next round; that round's reviewer may contest a finding's label\n"
         "with a line 'CONTEST <finding-id>: <reason>' in its reply's overall.explanation. Labels:\n"
         + "".join(f"  {name}: {meaning}\n" for name, meaning in FINDING_OUTCOME_LABELS.items())
         + "The ledger keeps the label and the evidence's SHA-256, never the evidence text.",
@@ -4244,9 +4297,9 @@ def finding_outcome_main(argv: list[str]) -> int:
     )
     parser.add_argument("--task-id", required=True, help="Review task whose blocking verdict is published")
     parser.add_argument("--pr", type=int, required=True, help="PR number the verdict is published on")
-    parser.add_argument("--finding", required=True, help="Id of one P0-P2 finding of that review's reply")
-    parser.add_argument("--label", required=True, choices=tuple(FINDING_OUTCOME_LABELS), help="The finding's outcome")
-    parser.add_argument("--evidence", help="One line backing the label; required for every label but fixed")
+    parser.add_argument("--finding", help="Existing blocking finding ID. Omit only when the verdict has no blocking IDs")
+    parser.add_argument("--label", required=True, choices=tuple(FINDING_OUTCOME_LABELS), help="The outcome label")
+    parser.add_argument("--evidence", help="One line backing the label. Required for verdict labels and non-fixed labels")
     args = parser.parse_args(argv)
     try:
         result = record_finding_outcome(args.task_id, pr_number=args.pr, finding_id=args.finding, label=args.label,
@@ -4770,6 +4823,10 @@ def record(
                 verdict = "APPROVED"
         if publish_p3_approval and existing_verdict is not None and existing_verdict != verdict:
             raise RecordError("existing verdict marker was edited or conflicts with task")
+        if existing is None:
+            _require_prior_outcomes(
+                task_root, repository=repository, number=number, head=sha, comments=comments, login=login,
+            )
         residuals = _p3_finding_ids(reply) if verdict == "APPROVED" else ()
         comment_fields.update(verdict=verdict, residuals=residuals)
         comment = build_comment(**comment_fields)
@@ -4792,6 +4849,22 @@ def record(
             if _security_sensitive(task=task, reply=reply, pr=current):
                 comment = _withheld_comment(comment_fields, finding_count)
                 check_texts(destination, [comment], environment={})
+            if verdict in REJECTED and (chunk is None or not chunk.void):
+                from lu_machinery.api import model_stats_rows
+
+                # Save before posting so a crash after GitHub accepts the comment cannot
+                # leave a published blocker with no outcome requirement.
+                try:
+                    requirement = model_stats_rows.verdict_outcome(
+                        task_id=task_id, repository=repository, pr=number, head=sha, started_at=started,
+                        recorded_at=datetime.now(UTC).isoformat(),
+                        finding_ids=sorted(_blocking_finding_ids(reply) or ()),
+                    )
+                    model_stats_rows.record_finding_outcomes(
+                        task_root.parent, [requirement], wait_s=model_stats_rows.SETTLEMENT_LOCK_WAIT_S,
+                    )
+                except (FleetRepoError, OSError, TimeoutError, ValueError) as exc:
+                    raise RecordError(f"REVIEW_OUTCOME_UNAVAILABLE: {type(exc).__name__}") from None
             posted_comment = _post_verdict(github.active, number, comment, login)
             posted = True
             comments = [*comments, posted_comment]
@@ -4962,6 +5035,9 @@ def budget_check(
         fetch=False,
         charging=charging,
     )
+    _require_prior_outcomes(
+        task_root, repository=repository, number=number, head=sha, comments=comments, login=login,
+    )
     uncharged = charging().exemption
     exempt_key = (uncharged["task"], uncharged["started"]) if uncharged is not None else None
     # The uncharged capability failure's own verdict reviews no head (#12717).
@@ -5017,10 +5093,11 @@ def dispatch_budget_check(
     (``review_lineage.dispatched_rounds``). A dispatch that names only one of PR and branch has
     the other read from GitHub first, so runs recorded under either count; with no review run of
     the repository on record, no round has been spent and nothing more is read. A head that
-    already charged or reserved opens no round. When those heads reach the smallest applicable
-    cap, defer to :func:`budget_check` for the PR's actual tier and round exemptions.
+    already charged or reserved opens no round. Defer to :func:`budget_check` when a prior
+    head has an outcome requirement or charged heads reach the smallest applicable cap.
     A branch with no open PR uses the repository's standard budget.
     """
+    from lu_machinery.api import model_stats_rows
     from lu_machinery.review.review_lineage import (
         capability_candidates_only,
         dispatched_rounds,
@@ -5031,15 +5108,23 @@ def dispatch_budget_check(
 
     with task_archive_lock(task_root):
         records = review_records(task_root, repository=repository)
-        if not records:
-            # No review of the repository on record, so no round is spent: round 1 fits every budget the
-            # policy can declare (1 at least) and nothing here depends on it. The verdict still reads it first.
-            return None
-        if number is None and branch is not None:
+        if records and number is None and branch is not None:
             number = _open_pr_number(_review_github(repository).active, branch)
-        elif number is not None and branch is None:
+        elif records and number is not None and branch is None:
             branch = _pr(_review_github(repository).active, "", number)["headRefName"]
         runs = lineage_runs(task_root, repository=repository, number=number, branch=branch, records=records)
+    if number is not None:
+        try:
+            requirements, _ = model_stats_rows.read_verdict_outcomes(task_root.parent)
+            repo = repository_identity(repository)
+        except (FleetRepoError, OSError) as exc:
+            raise RecordError(f"REVIEW_OUTCOME_UNAVAILABLE: {type(exc).__name__}") from None
+        if any(repo_id == repo and pr == number and reviewed != head
+               for _, repo_id, pr, reviewed, _ in requirements):
+            return budget_check(repository, number, task_root=task_root, head=head)
+    if not records:
+        # With no recorded or reserved review rounds, the first round fits every declared budget.
+        return None
     # The full check must see a recovery even when the head is unchanged or the normal budget has room.
     if number is not None and provider_crash_recovery(runs, (), "") is not None:
         return budget_check(repository, number, task_root=task_root, head=head)
