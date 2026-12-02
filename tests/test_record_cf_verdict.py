@@ -1835,8 +1835,9 @@ def test_no_evidence_placeholders_never_qualify_would_downgrade(placeholder):
 
 
 def test_audit_fields_do_not_change_the_security_decision():
-    """Defect class: the shadow audit text (origin, trigger) of a schema-valid reply is read as a security verdict
-    declaration, so it refuses an approval or spoils a security sign-off (#1942)."""
+    """Defect class: the shadow audit text (origin, trigger) of a schema-valid reply, or its removal, changes the
+    security reading: a declaration there refuses an approval, spoils a sign-off or withholds the comment, or
+    normalizing the reply changes how main reads the text around it (#1942)."""
     payload = structured_review(1)
     payload["overall"].update(correctness="correct", explanation=f"{recorder.SECURITY_ATTESTATION}\nOne follow-up.")
     payload["findings"][0]["priority"] = "P3"
@@ -1845,12 +1846,25 @@ def test_audit_fields_do_not_change_the_security_decision():
         origin={"kind": "pre_existing", "outside_obligation": "The earlier security verdict: FAIL covered it."},
         trigger={**_TRIGGER, "consequence": "SECURITY_VERDICT: FAIL on the next head"},
     )
-    # Any layout of the same object: an indent on its first line only keeps the rest out of a code block.
-    layouts = (json.dumps, lambda value: "    " + json.dumps(value, indent=2), lambda value: "\t" + json.dumps(
-        value, indent=2), lambda value: "  \t" + json.dumps(value, indent=2))
-    for reply in (untagged, *(layout(payload) for layout in layouts)):
+    for reply in (untagged, json.dumps(payload)):
         signals = recorder._security_signals(reply)
         assert (signals.open, signals.declarations, recorder._signed_off(reply, signals)) == (False, 1, True)
+    untagged_payload = json.loads(untagged)
+
+    def reading(reply):
+        signals = recorder._security_signals(reply)
+        return (signals.open, signals.declarations, signals.security_findings, recorder._signed_off(reply, signals),
+                recorder._security_sensitive(task={}, reply=reply, pr={}))
+
+    # In every layout, including an indent on the first line only (main's prose scanner then also reads the object's
+    # tail), the tagged reply reads exactly as the same layout without audit fields, which is read as on main.
+    layouts = (json.dumps, lambda value: json.dumps(value, indent=2), lambda value: "    " + json.dumps(
+        value, indent=2), lambda value: "\t" + json.dumps(value, indent=2), lambda value: "  \t" + json.dumps(
+        value, indent=2), lambda value: f"```json\n{json.dumps(value, indent=2)}\n```",
+        lambda value: f"VERDICT: APPROVE\r\nSCORE: 9/10\r\n\r\n  ```json\r\n{json.dumps(value, indent=2)}\r\n  ```\r\n")
+    for layout in layouts:
+        assert recorder._audit_free_view(layout(untagged_payload)) == layout(untagged_payload)
+        assert reading(layout(payload)) == reading(layout(untagged_payload))
     # Audit text alone, in any representation the whole-reply search reads (plain or JSON-escaped), neither
     # withholds the comment nor changes the security decision.
     payload["overall"]["explanation"] = "One follow-up."

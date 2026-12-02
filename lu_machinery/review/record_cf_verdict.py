@@ -380,33 +380,70 @@ _UNDECIDABLE = _SecuritySignals(None, None, ())
 _AUDIT_FIELDS = ("origin", "trigger")
 
 
-def _audit_free_view(reply: str) -> str:
-    """The reply every security read reads (#1942): a schema-valid reply with its shadow audit fields removed.
+def _members(text: str, start: int, opener: str, closer: str) -> Iterator[tuple[Any, int, int]]:
+    """The members of the JSON object or array opening at ``text[start]``: key (None in an array), value start, end."""
+    position = _skip_json_whitespace(text, start + 1)
+    while text[position] != closer:
+        key = None
+        if opener == "{":
+            key, position = json_depth.raw_decode(text, position, max_depth=_JSON_MAX_DEPTH)
+            position = _skip_json_whitespace(text, _skip_json_whitespace(text, position) + 1)
+        _, end = json_depth.raw_decode(text, position, max_depth=_JSON_MAX_DEPTH)
+        yield key, position, end
+        position = _skip_json_whitespace(text, end)
+        if text[position] == ",":
+            position = _skip_json_whitespace(text, position + 1)
 
-    The fields (``_AUDIT_FIELDS``) are recorded for audit only, and main's schema refused them, so their text never
-    declares a security verdict. A schema-valid reply is one findings object, bare or in one whole fence, or the
-    review-loop envelope: its own lines around exactly one top-level fence holding that object. The view keeps every
-    byte outside the object as written and replaces the object with its canonical JSON without the audit fields, so
-    the prose, the decoded values and the whole-reply search all read the same text, and only the audit fields
-    leave it. Any other reply is read as it is.
+
+def _skip_json_whitespace(text: str, position: int) -> int:
+    while text[position] in " \t\r\n":
+        position += 1
+    return position
+
+
+def _audit_free_view(reply: str) -> str:
+    """The reply every security read reads (#1942): a schema-valid reply with its shadow audit text masked.
+
+    The audit fields (``_AUDIT_FIELDS``) are recorded for audit only, and main's schema refused them, so their text
+    never declares a security verdict. In the one findings object of a schema-valid reply (bare, in one whole fence,
+    or in the review-loop envelope's one fence), the characters of every audit string value except ``origin.kind``
+    (a fixed enum) become ``x``. Every other byte, line and layout is kept, so a reply without audit text reads exactly
+    as on main, and a reply with it reads as the same reply with neutral audit text. Any other reply is read as it is.
     """
     structured = _structured_reply(reply)
-    if structured is None:
+    if structured is None or not any(key in finding for finding in structured[0]["findings"] for key in _AUDIT_FIELDS):
         return reply
-    payload = structured[0]
-    canonical = json.dumps({**payload, "findings": [
-        {key: value for key, value in finding.items() if key not in _AUDIT_FIELDS} for finding in payload["findings"]
-    ]}, ensure_ascii=False)
-    if not reply.lstrip(" \t\r\n").startswith("VERDICT:"):
-        return canonical
-    from markdown_it import MarkdownIt
+    masked = list(reply)
+    try:
+        for key, value, _ in _members(reply, _findings_object_start(reply), "{", "}"):
+            if key != "findings":
+                continue
+            for _, finding, _ in _members(reply, value, "[", "]"):
+                for field, audit, _ in _members(reply, finding, "{", "}"):
+                    if field not in _AUDIT_FIELDS or reply[audit] != "{":
+                        continue
+                    for name, literal, end in _members(reply, audit, "{", "}"):
+                        if name != "kind" and reply[literal] == '"':
+                            masked[literal + 1:end - 1] = "x" * (end - literal - 2)
+    except (ValueError, IndexError, RecursionError):  # The object was already read whole, so this is unreachable.
+        return reply
+    return "".join(masked)
 
-    lines = _commonmark_lines(reply)
-    (fence,) = (token for token in MarkdownIt("commonmark").parse("\n".join(lines)) if token.type == "fence")
-    if fence.map is None:  # A parsed block always has its lines; without them, read the reply as written.
-        return reply
-    start, end = fence.map
-    return "\n".join((*lines[:start + 1], canonical, *lines[end - 1:]))
+
+def _findings_object_start(reply: str) -> int:
+    """Where the one findings object of a schema-valid reply opens: bare, or on the line after its one fence opens."""
+    start = len(reply) - len(reply.lstrip(" \t\r\n"))
+    if reply[start] != "{":
+        from markdown_it import MarkdownIt
+
+        (fence,) = (token for token in MarkdownIt("commonmark").parse(reply) if token.type == "fence")
+        if fence.map is None:
+            raise ValueError("a parsed fence has no line map")
+        lines = _commonmark_lines(reply, keepends=True)
+        start = _skip_json_whitespace(reply, sum(len(line) for line in lines[:fence.map[0] + 1]))
+    if reply[start] != "{":
+        raise ValueError("the findings object does not open where the reply's reader found it")
+    return start
 
 
 def _security_signals(reply: str) -> _SecuritySignals:
