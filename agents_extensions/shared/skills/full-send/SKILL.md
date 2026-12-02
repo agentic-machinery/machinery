@@ -134,8 +134,9 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
    When CI or a stage fails, ask telemetry before reading raw logs
    (`docs/runbooks/agent-telemetry.md`): `"$PY" -m lu_machinery.telemetry.query trace <task-id>`
    for the failed stage, `"$PY" -m lu_machinery.telemetry.query --scope all tests --repo <fleet key> --run-id <id>`
-   for the exact failing tests, and `"$PY" -m lu_machinery.telemetry.query triggers --repo <fleet key> --pr "$PR"`
-   for whether CI covered a reviewer's trigger. Telemetry comes first, never alone: when a
+   for the exact failing tests, and
+   `"$PY" -m lu_machinery.telemetry.query triggers --repo <fleet key> --pr "$PR"` to locate CI runs for the reviewed head (a claim that CI exercised a reviewer trigger needs that run's test evidence or logs).
+   Telemetry comes first, never alone: when a
    query does not answer for the task, stage, head or attempt in question (a non-zero exit, a stage missing from the timeline
    or in `unknown_stages`, `log_complete: false`, `missing_coverage`, `missing_junit`,
    `unbound_attempt`, a `null` or `unknown` value, or an empty list), read the task record,
