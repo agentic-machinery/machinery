@@ -1845,7 +1845,10 @@ def test_audit_fields_do_not_change_the_security_decision():
         origin={"kind": "pre_existing", "outside_obligation": "The earlier security verdict: FAIL covered it."},
         trigger={**_TRIGGER, "consequence": "SECURITY_VERDICT: FAIL on the next head"},
     )
-    for reply in (untagged, json.dumps(payload)):
+    # Any layout of the same object: an indent on its first line only keeps the rest out of a code block.
+    layouts = (json.dumps, lambda value: "    " + json.dumps(value, indent=2), lambda value: "\t" + json.dumps(
+        value, indent=2), lambda value: "  \t" + json.dumps(value, indent=2))
+    for reply in (untagged, *(layout(payload) for layout in layouts)):
         signals = recorder._security_signals(reply)
         assert (signals.open, signals.declarations, recorder._signed_off(reply, signals)) == (False, 1, True)
     # Audit text alone, in any representation the whole-reply search reads (plain or JSON-escaped), neither
@@ -1854,10 +1857,16 @@ def test_audit_fields_do_not_change_the_security_decision():
     del payload["findings"][0]["origin"], payload["findings"][0]["trigger"]
     plain = json.dumps(payload)
     payload["findings"][0]["trigger"] = {**_TRIGGER, "consequence": "SECURITY_VERDICT: FAIL on the next head"}
-    for reply in (plain, json.dumps(payload), json.dumps(payload, ensure_ascii=True).replace("S", "\\u0053")):
+    escaped = json.dumps(payload, ensure_ascii=True).replace("S", "\\u0053")
+    for reply in (plain, escaped, *(layout(payload) for layout in layouts)):
         signals = recorder._security_signals(reply)
         assert (signals.open, signals.declarations, signals.security_findings) == (False, 0, ())
         assert recorder._security_sensitive(task={}, reply=reply, pr={}) is False
+    # Text outside the audit fields is read as on main: a declaration quoted beside the envelope's object still
+    # withholds the comment.
+    quoted = f"VERDICT: APPROVE\nSCORE: 9/10\n\n> SECURITY_VERDICT: FAIL\n\n```json\n{json.dumps(payload, indent=2)}\n```\n"
+    assert recorder._structured_reply(quoted) is not None
+    assert recorder._security_sensitive(task={}, reply=quoted, pr={}) is True
 
 
 def test_codex_strict_findings_schema_accepts_null_audit_fields():

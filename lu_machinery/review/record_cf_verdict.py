@@ -353,9 +353,8 @@ class _SecuritySignals:
     visible prose (code fences and top-level JSON values removed) and every decoded string of each
     distinct JSON reading (``payload`` and the Markdown top-level values), so neither a JSON escape nor
     an indented code block hides a declaration or a finding. ``None`` for ``texts`` means the reply's
-    JSON cannot be decided. ``text`` is what a search of the whole reply reads: the reply itself, or for a
-    schema-valid reply its visible prose and its findings object without the shadow audit fields (#1942).
-    Every security read of a reply reads only these fields, so no representation of audit text reaches one.
+    JSON cannot be decided. ``text`` is what a search of the whole reply reads. All of them are read from one
+    text, ``_audit_free_view`` of the reply, so no representation of shadow audit text reaches a security read.
     """
 
     payload: Mapping[str, Any] | None
@@ -381,14 +380,35 @@ _UNDECIDABLE = _SecuritySignals(None, None, ())
 _AUDIT_FIELDS = ("origin", "trigger")
 
 
-def _without_audit_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """A schema-valid findings reply without each finding's shadow audit fields (``_AUDIT_FIELDS``, #1942)."""
-    return {**payload, "findings": [
+def _audit_free_view(reply: str) -> str:
+    """The reply every security read reads (#1942): a schema-valid reply with its shadow audit fields removed.
+
+    The fields (``_AUDIT_FIELDS``) are recorded for audit only, and main's schema refused them, so their text never
+    declares a security verdict. A schema-valid reply is one findings object, bare or in one whole fence, or the
+    review-loop envelope: its own lines around exactly one top-level fence holding that object. The view keeps every
+    byte outside the object as written and replaces the object with its canonical JSON without the audit fields, so
+    the prose, the decoded values and the whole-reply search all read the same text, and only the audit fields
+    leave it. Any other reply is read as it is.
+    """
+    structured = _structured_reply(reply)
+    if structured is None:
+        return reply
+    payload = structured[0]
+    canonical = json.dumps({**payload, "findings": [
         {key: value for key, value in finding.items() if key not in _AUDIT_FIELDS} for finding in payload["findings"]
-    ]}
+    ]}, ensure_ascii=False)
+    if not reply.lstrip(" \t\r\n").startswith("VERDICT:"):
+        return canonical
+    from markdown_it import MarkdownIt
+
+    lines = _commonmark_lines(reply)
+    (fence,) = (token for token in MarkdownIt("commonmark").parse("\n".join(lines)) if token.type == "fence")
+    start, end = fence.map
+    return "\n".join((*lines[:start + 1], canonical, *lines[end - 1:]))
 
 
 def _security_signals(reply: str) -> _SecuritySignals:
+    reply = _audit_free_view(reply)
     values: list[Any] = []
     try:
         payload: dict[str, Any] | None = parse_reviewer_json(reply)
@@ -411,15 +431,6 @@ def _security_signals(reply: str) -> _SecuritySignals:
         prose = _without_code_fences(_without_inline_json(reply), keep_unclosed=False)
     except (ValueError, RecursionError):
         return _UNDECIDABLE
-    text = reply
-    if payload is not None and _structured_reply(reply) is not None:
-        # The shadow audit fields of a schema-valid reply (#1942) are recorded for audit only, and main's schema
-        # refused them, so their text never declares a security verdict. Every security read (the decoded values,
-        # the prose and the whole-reply search) reads one audit-free projection. A schema-valid reply is its prose
-        # and that one findings object: the envelope admits one JSON value and no other fence.
-        audit_free = _without_audit_fields(payload)
-        values = [audit_free if value == payload else value for value in values]
-        text = "\n".join((prose, json.dumps(audit_free, ensure_ascii=False)))
     findings = tuple(dict.fromkeys(
         str(finding.get("id"))
         for value in values
@@ -428,7 +439,7 @@ def _security_signals(reply: str) -> _SecuritySignals:
         if isinstance(finding, Mapping) and finding.get("category") == SECURITY_CATEGORY
     ))
     return _SecuritySignals(
-        payload, (prose, *(string for value in values for string in _strings(value))), findings, text,
+        payload, (prose, *(string for value in values for string in _strings(value))), findings, reply,
     )
 
 
