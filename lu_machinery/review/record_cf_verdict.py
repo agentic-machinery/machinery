@@ -3732,13 +3732,16 @@ def record_finding_outcome(
     started_at = model_stats_rows.timestamp(started) if started is not None else None
     if started is None or started_at is None:
         raise RecordError(f"review {task_id} has no valid start timestamp")
-    # A task id can be dispatched again (the older run stays under a stamped name), and the label ledger keys a finding
-    # by task id, not by run: label only a review whose id names one run, the one whose reply was read.
-    if runs != 1:
-        raise RecordError(f"review task id {task_id} names {runs} runs in the task store: a label binds one run")
     # Only the review's own publication: its repository, this PR, the head it reviewed, and posted at or after start.
     started_floor = started_at.replace(microsecond=0)
     try:
+        # A requirement captured by the recorder binds the sealed reply's run even after a
+        # task id is reused. Older publications lack this binding and still require one run.
+        if runs != 1:
+            requirements, _ = model_stats_rows.read_verdict_outcomes(task_root.parent)
+            run_key = (task_id, repository_identity(repository), pr_number, reviewed, started_at)
+            if run_key not in requirements:
+                raise RecordError(f"review task id {task_id} names {runs} runs in the task store: a label binds one run")
         published = [
             entry for entry in model_stats_rows.read_publications(task_root.parent)[0].get(task_id, [])
             if entry["pr"] == pr_number and entry["head"] == reviewed and entry["verdict"] in REJECTED
@@ -3748,6 +3751,8 @@ def record_finding_outcome(
         ]
     except FleetRepoError as exc:
         raise RecordError(f"fleet repository registry unavailable: {exc}") from None
+    except OSError as exc:
+        raise RecordError(f"finding-outcome ledger unavailable: {type(exc).__name__}") from None
     if not published:
         raise RecordError(f"no published blocking verdict of review {task_id} on PR {pr_number} of "
                           f"{repository} at its reviewed head in the publication ledger; record the verdict first, "

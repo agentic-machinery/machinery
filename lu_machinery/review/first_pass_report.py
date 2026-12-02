@@ -433,12 +433,15 @@ def format_first_pass_report(
         f"[{_fmt_pct(outcomes['no_outcome_share'])}])"
     )
     tracked = outcomes["capture_required"]
+    tracked_line = (
+        f"Blocking verdicts recorded with required outcomes: {tracked['blocking_verdicts']} "
+        f"(no outcome: {tracked['verdicts_without_outcome']} [{_fmt_pct(tracked['no_outcome_share'])}])"
+    )
     lines = [
         f"First-pass review approval ({window['days']}d: {window['since'][:10]} to {window['until'][:10]} UTC)",
         overall_line,
         blocking_line,
-        f"Blocking verdicts recorded with required outcomes: {tracked['blocking_verdicts']} "
-        f"(no outcome: {tracked['verdicts_without_outcome']} [{_fmt_pct(tracked['no_outcome_share'])}])",
+        tracked_line,
         "",
         "By task family (review profile) and risk tier:",
         f"{'Task family':<14} {'Risk tier':<10} {'Approved':>8} {'PRs':>6} {'Rate':>7} {'95% CI':>16}  Note",

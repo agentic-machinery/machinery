@@ -1572,11 +1572,9 @@ def test_record_stores_a_contest_only_against_the_previous_blocking_round(monkey
     (tasks / "review-ten.20260923T121500Z.archived.result").write_bytes((tasks / "review-ten.result").read_bytes())
     assert publish("review-ten", _blocking_reply(["P1"]), "c" * 40, started_at=run2_start,
                    label_findings=False)["verdict"] == "CHANGES_REQUESTED"
-    # Seed the durable disposition for the archived-run fixture by its full run identity.
-    model_stats_rows.record_finding_outcomes(tmp_path, [model_stats_rows.finding_outcome(
-        kind="label", task_id="review-ten", repository="owner/repo", pr=42, finding_id="F1", head="c" * 40,
-        started_at=run2_start, reviewer_model=CURRENT_SOL, label="fixed", recorded_at="2026-09-23T14:00:00Z",
-    )])
+    assert recorder.record_finding_outcome(
+        "review-ten", pr_number=42, finding_id="F1", label="fixed", evidence=None, task_root=tasks,
+    )["status"] == "recorded"
     assert publish("review-eleven", _blocking_reply(["P1"], "CONTEST F1: run 2 finding still open"), "d" * 40)[
         "outcome_contests"] == "stored against review-ten: F1"
     labels, contests, _ = model_stats_rows.read_finding_outcomes(tmp_path)
