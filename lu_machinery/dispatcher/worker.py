@@ -247,9 +247,13 @@ def _clear_task_caches(record: dict) -> bool:
         residue = [f"scan: {type(exc).__name__}"]
     if not residue and not gone:
         return record.pop("task_cache_residue", None) is not None
-    if residue == record.get("task_cache_residue"):
+    try:
+        evidence = store.compact_file_rows(store.record_path(record["task_id"]), "task_cache_residue", residue)
+    except OSError as exc:
+        evidence = [f"receipt: {type(exc).__name__}"]
+    if evidence == record.get("task_cache_residue"):
         return False
-    record["task_cache_residue"] = residue
+    record["task_cache_residue"] = evidence
     return True
 
 
@@ -1232,6 +1236,18 @@ def _release_parent_stream_if_settled(child: dict) -> None:
         logging.getLogger(__name__).warning("parent stream release skipped: %s", type(exc).__name__)
 
 
+def _record_grants_used(record: dict, paths: list[str]) -> str | None:
+    rows = ownership.grants_used(record, paths)
+    try:
+        record["owned_path_grants_used"] = store.compact_file_rows(
+            store.record_path(record["task_id"]), "owned_path_grants_used", rows,
+        )
+    except OSError as exc:
+        record.pop("owned_path_grants_used", None)
+        return f"owned_path_grants_used_publication_failed: {type(exc).__name__}"
+    return None
+
+
 def _enforce_delivery(record: dict) -> None:
     if record["mode"] == "read-only":
         return
@@ -1265,7 +1281,8 @@ def _enforce_delivery(record: dict) -> None:
         cause = (_outside_cause(drafted, owned) if owned and drafted else "savant_draft_unowned_or_empty")
         if cause is None and (record.get("commits_ahead") != 0 or record.get("worktree_dirty_on_exit") is not False):
             cause = "savant_draft_worktree_changed_or_unknown"
-        record["owned_path_grants_used"] = ownership.grants_used(record, drafted)
+        evidence_failure = _record_grants_used(record, drafted)
+        cause = cause or evidence_failure
         if cause:
             record.update(status="no_deliverable", error=cause, no_deliverable_reason=cause)
         return
@@ -1317,7 +1334,8 @@ def _enforce_delivery(record: dict) -> None:
         record.pop("no_deliverable_reason", None)
     elif provider_failed and rescuable:
         return  # absent merged proof, a provider failure keeps its original status and error
-    record["owned_path_grants_used"] = ownership.grants_used(record, paths)
+    evidence_failure = _record_grants_used(record, paths)
+    cause = cause or evidence_failure
     if cause:
         record.update(status="no_deliverable", error=cause, no_deliverable_reason=cause)
 

@@ -10,8 +10,8 @@ import subprocess
 import time
 import unicodedata
 import uuid
-from collections.abc import Callable
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PureWindowsPath
 from stat import S_ISDIR, S_ISREG
@@ -19,6 +19,8 @@ from typing import Any
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.git_context import validate_plain_branch_name
+from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
+from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.dispatcher.types import ReviewAttempt, StartRefusal
 from lu_machinery.orchestration.task_record_store import (
@@ -43,6 +45,7 @@ from lu_machinery.orchestration.task_record_store import (
 # Deepest JSON this module reads (json_depth): dispatcher task records.
 _JSON_MAX_DEPTH = 128
 LAST_OUTPUT_WRITE_INTERVAL_S = 5.0
+INLINE_FILE_ROWS_BYTES = 4096
 
 ACTIVE = {"spawning", "running"}
 # The statuses a run settles with. Anything else (a damaged or unknown value) is never read as finished.
@@ -268,6 +271,77 @@ def record_path(task_id: str) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", task_id) or ".." in task_id:
         raise ValueError("task id must contain only letters, digits, underscores, hyphens and dots")
     return tasks_dir() / f"{task_id}.json"
+
+
+@contextmanager
+def _record_artifact_directory(path: Path, *, create: bool) -> Iterator[int]:
+    root = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        directory = path.with_suffix(".artifacts").name
+        if create:
+            with suppress(FileExistsError):
+                os.mkdir(directory, 0o700, dir_fd=root)
+            os.fsync(root)
+        try:
+            target = open_directory_component(root, directory)
+        except ComponentOpenError as exc:
+            raise OSError("unsafe task artifact directory") from exc
+        try:
+            if os.fstat(target).st_uid != os.geteuid():
+                raise OSError("task artifact directory has a different owner")
+            yield target
+        finally:
+            os.close(target)
+    finally:
+        os.close(root)
+
+
+def compact_file_rows[T](path: Path, field: str, rows: list[T]) -> list[T] | dict[str, Any]:
+    """Keep small lists inline. Publish larger lists beside the hot task store before returning a reference."""
+    data = (json.dumps(rows, indent=2, allow_nan=False) + "\n").encode()
+    if len(data) <= INLINE_FILE_ROWS_BYTES:
+        return rows
+    directory = path.with_suffix(".artifacts").name
+    sha256 = digest(data)
+    name = f"{field}-{sha256}.json"
+    temporary = f".{uuid.uuid4().hex}.tmp"
+    with _record_artifact_directory(path, create=True) as target:
+        fd = safe_open_below(target, temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, name, src_dir_fd=target, dst_dir_fd=target)
+            os.fsync(target)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=target)
+    return {"path": f"{directory}/{name}", "sha256": sha256, "count": len(rows)}
+
+
+def read_file_rows(path: Path, field: str, evidence: Any) -> list:
+    """Read inline rows or verify a reference within this task's hot artifact directory."""
+    if isinstance(evidence, list):
+        return evidence
+    if not isinstance(evidence, dict):
+        raise ValueError(f"{field} must contain rows or an artifact reference")
+    sha256, count = evidence.get("sha256"), evidence.get("count")
+    if not isinstance(sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", sha256) or type(count) is not int or count < 0:
+        raise ValueError(f"{field} has an invalid artifact digest or count")
+    name = f"{field}-{sha256}.json"
+    if evidence.get("path") != f"{path.with_suffix('.artifacts').name}/{name}":
+        raise ValueError(f"{field} names an artifact outside this task and field")
+    with _record_artifact_directory(path, create=False) as target:
+        fd = safe_open_below(target, name, os.O_RDONLY)
+        with os.fdopen(fd, "rb") as stream:
+            data = stream.read()
+    if digest(data) != sha256:
+        raise ValueError(f"{field} artifact digest mismatch")
+    rows = json_depth.loads(data, max_depth=_JSON_MAX_DEPTH)
+    if not isinstance(rows, list) or len(rows) != count:
+        raise ValueError(f"{field} artifact rows do not match its count")
+    return rows
 
 
 def name_stream_logs(record: dict, path: Path) -> tuple[Path, Path]:

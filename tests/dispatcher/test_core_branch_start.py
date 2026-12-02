@@ -2,6 +2,7 @@
 
 
 
+import hashlib
 import json
 import os
 import signal
@@ -1167,12 +1168,12 @@ def test_publication_check_accepts_head_contained_in_successor_branch(sandbox, m
 
 
 @pytest.mark.usefixtures('configured_roots')
-@pytest.mark.parametrize("unknown", [False, True])
+@pytest.mark.parametrize("file_count", [0, 1, 10_000])
 def test_settlement_ignores_setup_links_and_regenerable_caches_and_records_unknown_ignored_files(
-        sandbox, monkeypatch, unknown):
+        sandbox, monkeypatch, file_count):
     """Defect: a clean published write task kept its worktree for the links, caches and ignored output it held.
 
-    Ignored output follows the removal chokepoint's rule: inventoried in the task record, then removed.
+    Settlement preserves a complete inventory without growing the task record with file count.
     """
     record = sandbox.settle(sandbox.dispatch("unpushed", "--mode", "workspace-write"), expected=1)
     tree, branch = Path(record["worktree_path"]), record["worktree_branch"]
@@ -1185,8 +1186,6 @@ def test_settlement_ignores_setup_links_and_regenerable_caches_and_records_unkno
     run_git(tree, "push", str(sandbox.remote), f"HEAD:refs/heads/{branch}")
     ignored = [*git.DATABASE_LINKS, *git.NODE_LINKS, "scripts/__pycache__/", ".pytest_cache/", ".ruff_cache/",
                ".mypy_cache/", ".pytest_breadcrumbs/", ".githooks/__pycache__/"]
-    if unknown:
-        ignored.append("unknown-output/")
     (sandbox.repo / ".git/info/exclude").write_text("".join(f"/{name}\n" for name in ignored))
     for relative in (*git.DATABASE_LINKS, *git.NODE_LINKS):
         target = sandbox.repo / relative  # provision_links links each entry to the primary's own path
@@ -1201,11 +1200,31 @@ def test_settlement_ignores_setup_links_and_regenerable_caches_and_records_unkno
         if name.endswith("/"):
             (tree / name).mkdir(parents=True)
             (tree / name / "artifact").write_text("regenerated")
+    names = [f"unknown-output/artifact-{index:05}.txt" for index in range(file_count)]
+    if names:
+        with (sandbox.repo / ".git/info/exclude").open("a") as exclude:
+            exclude.write("/unknown-output/\n")
+        (tree / "unknown-output").mkdir()
+        for name in names:
+            (tree / name).write_bytes(b"evidence\n")
     in_process_repo(sandbox, monkeypatch)
     assert git.settle_worktree(record) == dict(worktree_disposition="removed", worktree_disposition_reason="clean")
     assert not tree.exists()
-    recorded = [entry["path"] for entry in record.get("preserved_artifacts", {}).get("paths", [])]
-    assert recorded == (["unknown-output/artifact"] if unknown else [])
+    path = sandbox.tasks / f"{record['task_id']}.json"
+    assert path.stat().st_size < 64 * 1024
+    receipt = json.loads(path.read_bytes()).get("preserved_artifacts", {})
+    assert record.get("preserved_artifacts", {}) == receipt
+    rows = receipt.get("paths", [])
+    if file_count == 10_000:
+        assert receipt["inventory_complete"] is True and receipt["count"] == file_count
+        assert rows["count"] == file_count
+        payload = (sandbox.tasks / rows["path"]).read_bytes()
+        assert hashlib.sha256(payload).hexdigest() == rows["sha256"]
+        rows = json.loads(payload)
+    sha256 = hashlib.sha256(b"evidence\n").hexdigest()
+    assert rows == [
+        {"path": name, "size": len(b"evidence\n"), "sha256": sha256, "class": "unknown_baseline"} for name in names
+    ]
 
 
 @pytest.mark.usefixtures('configured_roots')

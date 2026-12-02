@@ -17,9 +17,11 @@ from typing import Any
 
 from lu_machinery import state_paths
 from lu_machinery.common import json_depth
+from lu_machinery.dispatcher.store import read_file_rows
 from lu_machinery.fleet import ignored_task_output
 from lu_machinery.orchestration import task_lifecycle as tl
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, repository_slugs
+from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME, task_record_path
 from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
 from lu_machinery.review.repair_round import RepairRefused, required_workflows
 
@@ -270,13 +272,21 @@ def _recovered_local(
         preserved.get(k) != manifest.get(k)
         for k in (
             "location",
-            "paths",
             "content_sha256",
             "worktree_sha256",
             "task_id",
             "run_nonce",
         )
     ) or manifest.get("run_nonce") != task.get("run_nonce"):
+        raise ObservationRefusal("RECOVERY_BUNDLE_MISMATCH")
+    task_dir = _resolve_locator(repo_root, inputs["task"]["path"]).parent
+    if task_dir.name == ARCHIVE_DIR_NAME:
+        task_dir = task_dir.parent
+    try:
+        preserved_paths = read_file_rows(task_record_path(task_dir, task_id), "paths", preserved.get("paths"))
+    except (OSError, ValueError) as exc:
+        raise ObservationRefusal("RECOVERY_BUNDLE_MISMATCH") from exc
+    if preserved_paths != manifest.get("paths"):
         raise ObservationRefusal("RECOVERY_BUNDLE_MISMATCH")
     manifest_path = _resolve_locator(repo_root, inputs["manifest"]["path"])
     location = Path(manifest["location"])

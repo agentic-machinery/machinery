@@ -4,6 +4,7 @@
 
 import concurrent.futures
 import copy
+import hashlib
 import json
 import subprocess
 import sys
@@ -318,7 +319,8 @@ class TestSettlementClosesGrants:
 
 class TestHooksAndSettlementShareScope:
     @pytest.mark.usefixtures('configured_roots')
-    def test_paused_task_resumes_in_same_worktree_and_wait_reports_usage(self, sandbox):
+    @pytest.mark.parametrize("file_count", [1, 10_000])
+    def test_paused_task_resumes_in_same_worktree_and_wait_reports_usage(self, sandbox, file_count):
         """The same running task accepts a grant at both hook stages and settlement only."""
         sandbox.env.pop(ownership.TASK_ID_ENV, None)
         sandbox.env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -339,13 +341,16 @@ class TestHooksAndSettlementShareScope:
             return subprocess.run([sys.executable, "-m", "lu_machinery.dispatcher.ownership", "--worktree", str(tree), stage],
                                   cwd=tree, env=task_env, input=updates, capture_output=True, text=True, timeout=30)
 
-        (tree / "extra.txt").write_text("approved change\n")
-        run_git(tree, "add", "extra.txt")
+        (tree / "extra").mkdir()
+        names = [f"extra/{index:05}.txt" for index in range(file_count)]
+        for name in names:
+            (tree / name).write_text("approved change\n")
+        run_git(tree, "add", "extra")
         assert hook("staged").returncode == 1
-        args = ["grant-paths", task_id, "--run-nonce", nonce, "--owned-path", "extra.txt",
+        args = ["grant-paths", task_id, "--run-nonce", nonce, "--owned-path", "extra/",
                 "--reason", "Approved fixture change", "--approval-ref", "message-approval"]
         receipt = json.loads(sandbox.cli(*args).stdout)
-        assert receipt["effective_scope"] == ["original.txt", "extra.txt"]
+        assert receipt["effective_scope"] == ["original.txt", "extra"]
         assert json.loads(sandbox.cli(*args).stdout)["grant_id"] == receipt["grant_id"]
         assert hook("staged").returncode == 0
         (tree / "second.txt").write_text("unapproved change\n")
@@ -380,7 +385,14 @@ class TestHooksAndSettlementShareScope:
         result = sandbox.settle(task)
         assert result["task_id"] == task_id and result["run_nonce"] == nonce
         assert result["worktree_path"] == initial["worktree_path"] and result["provider_pgid"] == initial["provider_pgid"]
-        assert result["owned_path_grants_used"] == [{"path": "extra.txt", "grant_id": receipt["grant_id"]}]
+        assert path.stat().st_size < 64 * 1024
+        usage = result["owned_path_grants_used"]
+        if file_count == 10_000:
+            assert usage["count"] == file_count
+            payload = (sandbox.tasks / usage["path"]).read_bytes()
+            assert hashlib.sha256(payload).hexdigest() == usage["sha256"]
+            usage = json.loads(payload)
+        assert usage == [{"path": name, "grant_id": receipt["grant_id"]} for name in names]
         assert result["owned_path_grants"] == [receipt["grant"]]
         assert result["settling_at"]
 
