@@ -26,8 +26,10 @@ from lu_machinery.dispatcher.types import ReviewAttempt, StartRefusal
 from lu_machinery.orchestration.task_record_store import (
     ARCHIVE_DIR_NAME,
     NonFiniteRecordValue,
+    OversizedTaskRecord,
     TaskIdentityMismatch,
     archived_task_record_path,
+    bounded_record_json,
     is_identical_copy,
     iter_task_records,
     locate_task_record,  # noqa: F401 - re-exported: dispatcher.checks reads store.locate_task_record
@@ -69,6 +71,13 @@ class TaskRecordNonFinite(TaskRecordError, NonFiniteRecordValue):
 
     def __init__(self, refusal: NonFiniteRecordValue):
         NonFiniteRecordValue.__init__(self, refusal.field)
+
+
+class TaskRecordTooLarge(TaskRecordError, OversizedTaskRecord):
+    """The supervisor's typed refusal of an oversized record."""
+
+    def __init__(self, refusal: OversizedTaskRecord):
+        OversizedTaskRecord.__init__(self, refusal.field)
 
 
 def now() -> str:
@@ -509,9 +518,11 @@ def _write_atomic(path: Path, record: dict, exclusive: bool) -> None:
             record["admitted_at"] = admitted
         record.pop(_ADMISSION_HOLD, None)
     try:
-        text = record_json(record) + "\n"
+        text = bounded_record_json(record, trailing_newline=True)
     except NonFiniteRecordValue as exc:
         raise TaskRecordNonFinite(exc) from exc
+    except OversizedTaskRecord as exc:
+        raise TaskRecordTooLarge(exc) from exc
     # Stage beside the record so the atomic replacement stays on one filesystem.
     name = path.with_name(f".{path.stem}.{uuid.uuid4().hex}.tmp")
     try:
@@ -786,7 +797,8 @@ def publish_failed_record(record: dict, path: Path) -> None:
     A record proven absent (``_proven_absent``: no entry, below a reachable directory) is published again
     as ``TASK_RECORD_DAMAGED``, and so is one whose content is not a UTF-8 JSON object. A record the writer refuses for a
     non-finite number is published with that field cleared and its ``TASK_RECORD_NON_FINITE`` code as the
-    error. Any other read error (a dangling link, whose target may be another run's record, a non-regular
+    error. Oversized records similarly clear the largest field and publish its ``TASK_RECORD_TOO_LARGE`` code.
+    Any other read error (a dangling link, whose target may be another run's record, a non-regular
     entry, an access failure) leaves the record unable to prove it is this run's, and a lock or write error
     leaves the failure unpublished: each is a typed ``TASK_RECORD_IO_ERROR``. A worktree already reaped keeps
     its ``removed`` disposition.
@@ -808,11 +820,34 @@ def publish_failed_record(record: dict, path: Path) -> None:
             if (isinstance(current, dict) and isinstance(current.get("run_nonce"), str)
                     and current["run_nonce"] != record["run_nonce"]):
                 raise TaskRecordError("TASK_RECORD_REPLACED: run nonce mismatch")
+            error = clear_non_finite_fields(record)
+            try:
+                bounded_record_json(record, trailing_newline=True)
+            except OversizedTaskRecord as exc:
+                if exc.field in {"task_id", "run_nonce", "schema_version", "status"}:
+                    raise TaskRecordTooLarge(exc) from exc
+                record[exc.field] = None
+                error = error or exc.code
             record.update(status="cancelled" if record.get("status") == "cancelled" else "crashed",
-                          error=clear_non_finite_fields(record) or "TASK_RECORD_DAMAGED", finished_at=now())
+                          error=error or "TASK_RECORD_DAMAGED", finished_at=now())
             if record.get("worktree_disposition") != "removed":
                 record.update(worktree_disposition="retained", worktree_disposition_reason="task_record_damaged")
-            _write_atomic(path, record, exclusive=False)
+            while True:
+                try:
+                    _write_atomic(path, record, exclusive=False)
+                    break
+                except TaskRecordTooLarge as exc:
+                    # The supervisor uses these fields to identify the run and decide whether reaping is safe.
+                    if exc.field in {
+                        "task_id", "run_nonce", "schema_version", "status", "error", "finished_at",
+                        "worktree_disposition", "worktree_disposition_reason",
+                    }:
+                        raise
+                    if record.get(exc.field) is None:
+                        raise
+                    record[exc.field] = None
+                    error = error or exc.code
+                    record["error"] = error
     except OSError as exc:
         raise TaskRecordError(f"TASK_RECORD_IO_ERROR: {type(exc).__name__}") from exc
 
