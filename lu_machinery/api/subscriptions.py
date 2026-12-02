@@ -70,6 +70,7 @@ from .subscription_usage import (
 STALE_AFTER_S = 900
 CACHE_ENV = "LU_USAGE_CACHE_FILE"
 DRAIN_PLAN_ENV = "CTO_CODEX_DRAIN_FILE"
+DRAIN_RESET_TOLERANCE_ENV = "CTO_DRAIN_RESET_TOLERANCE_S"
 _CACHE_MAX_BYTES = 1 << 20
 _WEEKLY_MINUTES = 10080
 _SESSION_MINUTES = 300
@@ -709,10 +710,16 @@ def _pool_target(
     plan = plans[pool]
     if plan is None:
         return reset, "plan_invalid", False, None
-    # The CTO reserve fails closed: a stale binding (a new window, or a reset reported a second
-    # off) or an elapsed deadline keeps it, because only the floor itself ever refuses spend.
+    # Keep the CTO reserve even when the plan's binding or target is unusable.
     reserve = plan["cto_reserve_pct"]
-    if _moment(plan["window_resets_at"]) != reset:
+    try:
+        tolerance_s = int(os.environ.get(DRAIN_RESET_TOLERANCE_ENV, "300"))
+    except ValueError:
+        return reset, "plan_invalid", False, reserve
+    if not 0 <= tolerance_s < 3600:
+        return reset, "plan_invalid", False, reserve
+    plan_reset = _moment(plan["window_resets_at"])
+    if reset is None or plan_reset is None or abs((plan_reset - reset).total_seconds()) > tolerance_s:
         return reset, "plan_stale", False, reserve
     target = _moment(plan["deadline"]) or reset
     if target is None or target <= now:

@@ -354,6 +354,51 @@ def test_routing_budget_shape_lock(monkeypatch, tmp_path):
         assert row["codexbar"]["failure_kind"] == "unavailable"
 
 
+@pytest.mark.parametrize(("tolerance", "reason"), [(None, "plan"), ("3600", "plan_invalid")])
+def test_routing_budget_reports_drain_plan_reset_jitter(monkeypatch, tmp_path, tolerance, reason):
+    """Defect class: one-second provider jitter silently unbinds a drain plan."""
+    _configure(monkeypatch, tmp_path, [])
+    now = datetime.now(UTC).replace(microsecond=0)
+    reset = now + timedelta(days=3)
+    deadline = now + timedelta(days=1)
+    accounts = [
+        {"account": account, "reading": {"status": "fresh", "read_at": now.isoformat(), "age_s": 0},
+         "weekly": {"status": "ok", "used_pct": 40.0, "resets_at": reset.isoformat(), "window_minutes": 10080}}
+        for account in ("Claude a", "Claude b")
+    ]
+    snapshot = {
+        "generated_at": now.isoformat(),
+        "stale_after_s": 900,
+        "sources": {"usage_cache": {"status": "ok"}},
+        "providers": [{"accounts": accounts}],
+    }
+    monkeypatch.setattr(state_router.subscriptions, "subscriptions_snapshot", lambda **_kwargs: snapshot)
+    path = tmp_path / "drain.json"
+    path.write_text(json.dumps({
+        pool: {"window_resets_at": (reset + timedelta(seconds=offset)).isoformat(),
+               "deadline": deadline.isoformat(), "conserve": True, "cto_reserve_pct": 15}
+        for pool, offset in (("claude:a", 1), ("claude:b", -1))
+    }), encoding="utf-8")
+    monkeypatch.setenv(state_router.subscriptions.DRAIN_PLAN_ENV, str(path))
+    if tolerance is None:
+        monkeypatch.delenv("CTO_DRAIN_RESET_TOLERANCE_S", raising=False)
+    else:
+        monkeypatch.setenv("CTO_DRAIN_RESET_TOLERANCE_S", tolerance)
+
+    response = _routing_client(tmp_path).get("/api/state/routing-budget")
+
+    assert response.status_code == 200
+    pools = response.json()["pools"]
+    expected_target = (deadline if reason == "plan" else reset).isoformat().replace("+00:00", "Z")
+    for pool in ("claude:a", "claude:b"):
+        row = pools[pool]
+        assert row["target_reason"] == reason
+        assert row["target_at"] == expected_target
+        assert row["conserve"] is (reason == "plan")
+        assert row["spend_allowed"] is False
+        assert row["cto_reserve_pct"] == 15
+
+
 def test_refresh_due_snapshot_within_source_age_threshold_stays_fresh():
     """The refresh TTL must not mark a 127-second-old routing source stale."""
     snapshot = {

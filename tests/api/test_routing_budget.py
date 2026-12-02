@@ -663,12 +663,17 @@ def test_claude_pool_below_the_cto_reserve_refuses_worker_spend(monkeypatch, tmp
     for bad in (None, True, 0, 100, -1, "15", float("nan"), float("inf")):
         assert subscriptions._parse_drain_plan({"window_resets_at": reset, "cto_reserve_pct": bad}, "claude:a") is None
     assert credit_lane.reserve_held(100.0 - 84.8, 15.2)  # 15.200000000000003 left is at the floor
-    # A binding a second off the reported reset is stale, and the reserve still holds.
-    drift = subscriptions._parse_drain_plan({"window_resets_at": reset.replace(":00Z", ":01Z"), "cto_reserve_pct": 15},
-                                            "claude:a")
-    drifted = subscriptions.pool_statuses(snapshot, plans={"claude:a": drift}, now=now)["claude:a"]
-    assert (drifted["target_reason"], drifted["pace_reason"], drifted["spend_allowed"]) == (
-        "plan_stale", "cto_reserve", False)
+    monkeypatch.delenv("CTO_DRAIN_RESET_TOLERANCE_S", raising=False)
+    # Provider jitter keeps the plan bound. The reserve still holds outside the tolerance.
+    for offset, reason in ((1, "plan"), (-299, "plan"), (301, "plan_stale")):
+        shifted_reset = datetime.fromisoformat(reset) + timedelta(seconds=offset)
+        drift = subscriptions._parse_drain_plan(
+            {"window_resets_at": shifted_reset.isoformat(), "cto_reserve_pct": 15}, "claude:a",
+        )
+        drifted = subscriptions.pool_statuses(snapshot, plans={"claude:a": drift}, now=now)["claude:a"]
+        assert (drifted["target_reason"], drifted["pace_reason"], drifted["spend_allowed"]) == (
+            reason, "cto_reserve", False,
+        )
 
     warnings: list[str] = []
     agents = {"claude": {"status": "cool", "interactive": {"status": "cool"}}}

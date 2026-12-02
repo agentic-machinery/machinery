@@ -68,9 +68,11 @@ Practices used:
   Claude weeks have a fixed reset: burn each Claude account to zero by the middle of its week
   so the owner can apply a limit reset, whereas a Codex reset starts a new 7-day window
   (`ML-01F8-SKIPC8637`). Fill authorized targets with eligible reserve-pool work instead of
-  waiting for reset. When writing a pool drain plan, set `window_resets_at` to the Monitor
-  reading (`weekly_resets_at`) to the exact second; any mismatch marks the plan `plan_stale`
-  (`lu_machinery/api/subscriptions.py`).
+  waiting for reset. When writing a pool drain plan, use the Monitor's `weekly_resets_at`
+  for `window_resets_at`. A difference up to 300 seconds in either direction binds by default.
+  A larger difference marks the plan `plan_stale`. The Monitor setting
+  `CTO_DRAIN_RESET_TOLERANCE_S` accepts whole seconds from 0 to 3599. An invalid setting
+  marks configured plans `plan_invalid` and keeps any valid CTO reserve.
 - Before seating a review or issuing a review-routing order, read the `review-loop` seat table
   for the change's author families ([review policy](../../review-loop/references/policy.md),
   [Ukrainian seats](../../review-loop/references/ukrainian.md#seats)) and confirm that every
