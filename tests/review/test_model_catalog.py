@@ -1101,6 +1101,24 @@ def approved_review_effort_1667_baseline(baseline):
     return baseline
 
 
+def approved_need_login_1893_baseline(baseline):
+    """Apply #1893's need_login health alias to expected unsupported-status error text."""
+    before = (
+        "expected one of ['cool', 'degraded', 'degraded_telemetry', 'healthy', 'hot', "
+        "'near_cap', 'pre_launch', 'unavailable', 'unhealthy', 'unknown', 'warm']"
+    )
+    after = (
+        "expected one of ['cool', 'degraded', 'degraded_telemetry', 'healthy', 'hot', "
+        "'near_cap', 'need_login', 'pre_launch', 'unavailable', 'unhealthy', 'unknown', 'warm']"
+    )
+    baseline = deepcopy(baseline)
+    for receipt in baseline["reviewer"]:
+        reason = receipt["value"].get("fail_closed_reason")
+        if isinstance(reason, str) and before in reason:
+            receipt["value"]["fail_closed_reason"] = reason.replace(before, after, 1)
+    return baseline
+
+
 # The current fixture contains only the expanded catalog and the existing 1432
 # reviewer cases. It was computed with pure resolver calls, without launching workers.
 _V2_BASELINE_PATH = FIXTURE / "v2-baseline.json.gz"
@@ -1109,7 +1127,7 @@ _V2_BASELINE = json.loads(gzip.decompress(_V2_BASELINE_PATH.read_bytes()))
 # The Sol 6.2 recapture (2026-11-17) also carries the corrected hramatka Gemma text.
 # The NEON-SOLTIER-1120 recapture (2026-11-20) admits Neon on infra and critical/security review.
 # The 2026-11-28 recapture extends the four-peer rotation to critical and security review.
-CURRENT_BASELINE = approved_review_effort_1667_baseline(_V2_BASELINE["baseline"])
+CURRENT_BASELINE = approved_need_login_1893_baseline(approved_review_effort_1667_baseline(_V2_BASELINE["baseline"]))
 CURRENT_INPUTS = _V2_BASELINE["inputs"]
 CURRENT_CATALOG_REVIEW_DATE = "2026-11-23"
 
