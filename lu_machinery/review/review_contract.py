@@ -1510,8 +1510,55 @@ def _captured_output(value: Any) -> str | None:
     return None
 
 
-def captured_sources_events(trace: str) -> tuple[dict[str, Any], ...]:
-    """Sources results in this dispatch's trace, without summary or call-count fallbacks."""
+def _structured_source_texts(value: Any) -> Iterator[str]:
+    """Keep distinct JSON string values separate, with their original characters."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list)):
+        for child in value.values() if isinstance(value, dict) else value:
+            yield from _structured_source_texts(child)
+
+
+def _captured_relay_sources_events(trace: str) -> tuple[dict[str, Any], ...]:
+    """Decode a hash-verified trace produced outside the reviewer boundary."""
+    from lu_machinery.agent_runtime.tool_calls import tool_output_failed
+
+    captured = []
+    for index, line in enumerate(jsonl_lines(trace)):
+        if not line:
+            continue
+        try:
+            event = json_depth.loads(line, max_depth=_JSON_MAX_DEPTH)
+        except (ValueError, RecursionError):
+            raise ContractError("invalid retained Sources response") from None
+        if (
+            not isinstance(event, dict)
+            or not isinstance(event.get("tool"), str) or not event["tool"]
+            or not isinstance(event.get("arguments"), dict)
+            or not isinstance(event.get("result"), dict)
+            or not isinstance(event["result"].get("content"), list)
+        ):
+            raise ContractError("invalid retained Sources response")
+        result = event["result"]
+        texts: tuple[str, ...] = ()
+        if not tool_output_failed(result):
+            body = _captured_output(result)
+            structured = result.get("structuredContent")
+            texts = (body,) if body and body.strip() else ()
+            if isinstance(structured, dict):
+                texts += (json.dumps(structured, ensure_ascii=False),)
+                texts += tuple(text for text in _structured_source_texts(structured) if text.strip())
+        captured.append({
+            "receipt_id": f"relay-{index}", "tool": event["tool"], "arguments": event["arguments"], "result": texts,
+        })
+    return tuple(captured)
+
+
+def captured_sources_events(trace: str, *, trusted_relay: bool = False) -> tuple[dict[str, Any], ...]:
+    """Sources results from a verified relay trace or a historical provider stream."""
+    if trusted_relay:
+        return _captured_relay_sources_events(trace)
+
     from lu_machinery.agent_runtime.tool_calls import normalize_tool_calls, tool_call_failed
 
     events = []
@@ -1694,6 +1741,14 @@ def validate_item_claims(
     unknown_items = 0
     dropped: list[dict[str, Any]] = []
 
+    def result_texts(event: Mapping[str, Any]) -> tuple[str, ...]:
+        value = event.get("result")
+        if isinstance(value, str) and value.strip():
+            return (value,)
+        # Only the in-memory relay decoder emits a tuple. Historical and
+        # bound ledger records hold one text result.
+        return value if isinstance(value, tuple) else ()
+
     def text_claims(row: Mapping[str, Any], *, item: bool = False, finding: bool = False,
                     children_handled: bool = False) -> bool:
         nonlocal claims_total, claims_unsupported
@@ -1753,16 +1808,13 @@ def validate_item_claims(
             claim_field = ".".join(path)
             for claim in _cited_fact_clauses(text, sources=path[-1] == "sources"):
                 claims_total += 1
-                matches = [
-                    event for event in candidates
-                    if isinstance(event.get("result"), str)
-                    and event["result"].strip()
-                    and isinstance(event.get("tool"), str)
+                if any(
+                    isinstance(event.get("tool"), str)
                     and isinstance(event.get("arguments"), Mapping)
                     and event.get("status", "ok") == "ok"
-                    and claim_matches(claim, event["result"])
-                ]
-                if matches:
+                    and any(claim_matches(claim, text) for text in result_texts(event))
+                    for event in candidates
+                ):
                     continue
                 unsupported = True
                 claims_unsupported += 1
@@ -1773,7 +1825,7 @@ def validate_item_claims(
                     "captured_event_ids": [event.get("receipt_id") for event in candidates],
                     "uncaptured_event_ids": [
                         event.get("receipt_id") for event in indexed.values()
-                        if not isinstance(event.get("result"), str) or not event["result"].strip()
+                        if not result_texts(event)
                     ],
                 })
         return unsupported
@@ -1807,10 +1859,12 @@ def validate_item_claims(
         rec = indexed[receipt]
         if rec.get("status", "ok") != "ok":
             return False, "event_not_successful"
-        stored_result = rec.get("result")
-        if not isinstance(stored_result, str) or not stored_result.strip():
+        outputs = result_texts(rec)
+        if not outputs:
             return False, "uncaptured_output"
-        if has_quote and not (isinstance(quote, str) and claim_matches(quote, stored_result, always_bounded=False)):
+        if has_quote and not (
+            isinstance(quote, str) and any(claim_matches(quote, output, always_bounded=False) for output in outputs)
+        ):
             return False, "quote_not_in_result"
         return True, None
 
@@ -1945,12 +1999,10 @@ def validate_item_claims(
                     if not isinstance(expected, str) or not expected.strip():
                         reason = "empty_quote"
                     else:
-                        stored_results = []
-                        for rid in valid_receipt_ids:
-                            rec = indexed.get(rid)
-                            if isinstance(rec, dict) and isinstance(rec.get("result"), str):
-                                stored_results.append(rec["result"])
-                        if not any(claim_matches(expected, res, always_bounded=False) for res in stored_results):
+                        if not any(
+                            claim_matches(expected, output, always_bounded=False)
+                            for rid in valid_receipt_ids for output in result_texts(indexed[rid])
+                        ):
                             reason = "quote_not_in_result"
                         else:
                             ok = True

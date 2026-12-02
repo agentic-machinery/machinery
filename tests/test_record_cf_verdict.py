@@ -3519,6 +3519,57 @@ def test_ukrainian_excerpt_altered_after_normalization_still_refused(monkeypatch
     assert [entry["reason"] for entry in expected.dropped_claims] == ["quote_not_in_result"]
 
 
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
+@pytest.mark.parametrize("present", [
+    pytest.param(True, id="claude-sources-result-captured-shortened"),
+    pytest.param(False, id="quote-absent-from-full-result"),
+])
+def test_native_claude_review_uses_full_retained_sources_result(monkeypatch, tmp_path, present):
+    """The recorder checks the full Sources response when native Claude only displays a preview."""
+    from tests.helpers.codex_exec_stream import jsonl
+
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    task_id = "review-one"
+    nonce = "1" * 32
+    arguments = {"words": ["fixture"], "detail": "compact"}
+    real_quote = "fixture entry opens here"
+    structured_quote = "fixture line begins here"
+    excerpt = f"{real_quote}; {structured_quote}" if present else "fixture entry operates here"
+    preview = "Claude saved this result to a file. Preview: first entry"
+    log = tasks / "logs" / f"{task_id}.stdout.log"
+    log.parent.mkdir(exist_ok=True)
+    log.write_text(jsonl(
+        {"type": "assistant", "message": {"content": [{
+            "type": "tool_use", "id": "toolu_1", "name": "mcp__sources__query_ulif_records", "input": arguments,
+        }]}},
+        {"type": "user", "message": {"content": [{
+            "type": "tool_result", "tool_use_id": "toolu_1", "content": preview,
+        }]}, "tool_use_result": preview},
+    ))
+    # Claude's saved-file notice contains no source text. The relay holds
+    # the complete MCP result, including structured values across JSON escapes.
+    content = [{"type": "text", "text": "first entry\n" * 6_000 + real_quote}]
+    body = {"content": content, "structuredContent": {"entry": "last entry\n" + structured_quote}}
+    capture = jsonl({"tool": "query_ulif_records", "arguments": arguments, "result": body}).encode()
+    (log.parent / f"{task_id}.{nonce}.sources.jsonl").write_bytes(capture)
+    reply = "VERDICT: APPROVE\n```json\n" + json.dumps({"summary": "Looks sound.", "sources": excerpt}) + "\n```\n"
+    write_task(
+        tasks, reply=reply, review_profile="ukrainian", sources_mcp_call_count=1, run_nonce=nonce,
+        agent="claude", model="claude-opus-5-5", write_boundary={
+            "status": "ran", "canary_passed": True,
+            "sources": {"completed": 1, "capture_sha256": hashlib.sha256(capture).hexdigest()},
+        },
+    )
+    if present:
+        published = recorder.record(task_id, pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+        assert published["verdict"] == "APPROVED"
+        assert len(comments) == 1 and calls == {"posts": 1, "statuses": 1}
+    else:
+        with pytest.raises(recorder.RecordError, match="claim_not_in_captured_output"):
+            recorder.record(task_id, pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+        assert comments == [] and calls == {"posts": 0, "statuses": 0}
+
+
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
 @pytest.mark.usefixtures("agent_runtime_roots")
 @pytest.mark.parametrize("shape", [

@@ -1,4 +1,4 @@
-"""Expire stdout and stderr logs only when every run of their task ID is old and settled."""
+"""Expire task stream logs and Sources captures after every run of the task ID settles and ages out."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from lu_machinery.orchestration.task_record_store import (
 )
 
 DEFAULT_MIN_AGE_DAYS = 7
-_LOG_NAME = re.compile(r"(.+)\.(?:stdout|stderr)\.log")
+_LOG_NAME = re.compile(r"(.+)\.(?:(?:stdout|stderr)\.log|[a-f0-9]{32}\.sources\.jsonl)")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 # Bound descriptors and time spent holding the archive lock during large sweeps.
@@ -235,7 +235,7 @@ def sweep(task_root: Path, *, cutoff: float, apply: bool) -> SweepResult:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Expire old dispatch stdout and stderr logs after all runs settle.\n"
+        description="Expire old dispatch stream logs and Sources captures after all runs settle.\n"
         "Run without arguments to preview eligibility. Use --apply to unlink eligible logs.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Examples:\n"
