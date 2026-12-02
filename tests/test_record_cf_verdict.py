@@ -1820,6 +1820,20 @@ def test_would_downgrade_is_recorded_without_changing_blockers(monkeypatch, tmp_
         assert recorder._would_downgrade(json.dumps(payload)) == ()
 
 
+@pytest.mark.parametrize("placeholder", ["N/A", " n/a. ", "None", "NA", "Not applicable", "TBD", "—", "?"])
+def test_no_evidence_placeholders_never_qualify_would_downgrade(placeholder):
+    """Defect class: placeholder evidence (an N/A-style value in outside_obligation or a trigger field) qualifies a
+    finding as would_downgrade (#1942)."""
+    payload = structured_review(1)
+    payload["findings"][0].update(origin=_OUTSIDE, trigger=_TRIGGER)
+    assert recorder._would_downgrade(json.dumps(payload)) == ("F1",)
+    for origin, trigger in [({**_OUTSIDE, "outside_obligation": placeholder}, _TRIGGER)] + [
+        (_OUTSIDE, {**_TRIGGER, key: placeholder}) for key in _TRIGGER
+    ]:
+        payload["findings"][0].update(origin=origin, trigger=trigger)
+        assert recorder._would_downgrade(json.dumps(payload)) == ()
+
+
 def test_audit_fields_do_not_change_the_security_decision():
     """Defect class: the shadow audit text (origin, trigger) of a schema-valid reply is read as a security verdict
     declaration, so it refuses an approval or spoils a security sign-off (#1942)."""
@@ -1834,6 +1848,16 @@ def test_audit_fields_do_not_change_the_security_decision():
     for reply in (untagged, json.dumps(payload)):
         signals = recorder._security_signals(reply)
         assert (signals.open, signals.declarations, recorder._signed_off(reply, signals)) == (False, 1, True)
+    # Audit text alone, in any representation the whole-reply search reads (plain or JSON-escaped), neither
+    # withholds the comment nor changes the security decision.
+    payload["overall"]["explanation"] = "One follow-up."
+    del payload["findings"][0]["origin"], payload["findings"][0]["trigger"]
+    plain = json.dumps(payload)
+    payload["findings"][0]["trigger"] = {**_TRIGGER, "consequence": "SECURITY_VERDICT: FAIL on the next head"}
+    for reply in (plain, json.dumps(payload), json.dumps(payload, ensure_ascii=True).replace("S", "\\u0053")):
+        signals = recorder._security_signals(reply)
+        assert (signals.open, signals.declarations, signals.security_findings) == (False, 0, ())
+        assert recorder._security_sensitive(task={}, reply=reply, pr={}) is False
 
 
 def test_codex_strict_findings_schema_accepts_null_audit_fields():

@@ -353,12 +353,15 @@ class _SecuritySignals:
     visible prose (code fences and top-level JSON values removed) and every decoded string of each
     distinct JSON reading (``payload`` and the Markdown top-level values), so neither a JSON escape nor
     an indented code block hides a declaration or a finding. ``None`` for ``texts`` means the reply's
-    JSON cannot be decided.
+    JSON cannot be decided. ``text`` is what a search of the whole reply reads: the reply itself, or for a
+    schema-valid reply its visible prose and its findings object without the shadow audit fields (#1942).
+    Every security read of a reply reads only these fields, so no representation of audit text reaches one.
     """
 
     payload: Mapping[str, Any] | None
     texts: tuple[str, ...] | None
     security_findings: tuple[str, ...]
+    text: str = ""
 
     @property
     def open(self) -> bool:
@@ -408,11 +411,15 @@ def _security_signals(reply: str) -> _SecuritySignals:
         prose = _without_code_fences(_without_inline_json(reply), keep_unclosed=False)
     except (ValueError, RecursionError):
         return _UNDECIDABLE
+    text = reply
     if payload is not None and _structured_reply(reply) is not None:
         # The shadow audit fields of a schema-valid reply (#1942) are recorded for audit only, and main's schema
-        # refused them, so their text never declares a security verdict. Every other string is still read.
+        # refused them, so their text never declares a security verdict. Every security read (the decoded values,
+        # the prose and the whole-reply search) reads one audit-free projection. A schema-valid reply is its prose
+        # and that one findings object: the envelope admits one JSON value and no other fence.
         audit_free = _without_audit_fields(payload)
         values = [audit_free if value == payload else value for value in values]
+        text = "\n".join((prose, json.dumps(audit_free, ensure_ascii=False)))
     findings = tuple(dict.fromkeys(
         str(finding.get("id"))
         for value in values
@@ -420,7 +427,9 @@ def _security_signals(reply: str) -> _SecuritySignals:
         for finding in value["findings"]
         if isinstance(finding, Mapping) and finding.get("category") == SECURITY_CATEGORY
     ))
-    return _SecuritySignals(payload, (prose, *(text for value in values for text in _strings(value))), findings)
+    return _SecuritySignals(
+        payload, (prose, *(string for value in values for string in _strings(value))), findings, text,
+    )
 
 
 def _signed_off(reply: str, signals: _SecuritySignals) -> bool:
@@ -603,7 +612,7 @@ def _security_sensitive(*, task: Mapping[str, Any], reply: str, pr: Mapping[str,
         profile == "security"
         or signals.texts is None
         or bool(signals.security_findings)
-        or _SECURITY_VERDICT.search(reply) is not None
+        or _SECURITY_VERDICT.search(signals.text) is not None
         or signals.declarations > 0
         or _security_labeled(pr)
     )
@@ -3554,12 +3563,20 @@ def _structured_reply(reply: str) -> tuple[Mapping[str, Any], Any] | None:
     return (payload, evidence) if evidence is not None and isinstance(payload, Mapping) else None
 
 
+# Values that state no evidence, on top of the review contract's placeholders (``_is_placeholder``). This is a floor,
+# not a complete vocabulary: the C-9230 held-out audit decides completeness before any enforcement reads the record.
+_NO_EVIDENCE = frozenset({
+    "n/a", "na", "n.a", "none", "null", "nil", "nothing", "no", "unknown", "not known", "not applicable",
+    "not given", "not provided", "not available", "tbd", "todo", "?", "-", "--", "—", "–",
+})
+
+
 def _would_downgrade(reply: str) -> tuple[str, ...]:
     """Shadow record (#1942): the non-security P0-P2 findings review policy section 3 rule 3 would make follow-ups.
 
     A finding qualifies only when its origin is ``pre_existing`` with evidence that it lies outside the frozen
     obligation, and it names its trigger. A missing, null or placeholder value (the review contract's
-    ``_is_placeholder``) never qualifies a finding; a strict-schema provider such as Codex must send every key, so null
+    ``_is_placeholder`` or ``_NO_EVIDENCE``) never qualifies a finding; a strict-schema provider such as Codex must send every key, so null
     means not given. Which findings block is unchanged.
     """
     structured = _structured_reply(reply)
@@ -3567,7 +3584,10 @@ def _would_downgrade(reply: str) -> tuple[str, ...]:
         return ()
 
     def evidence(value: Any) -> bool:
-        return isinstance(value, str) and not _is_placeholder(value)
+        return (
+            isinstance(value, str) and not _is_placeholder(value)
+            and value.strip().rstrip(".").strip().casefold() not in _NO_EVIDENCE
+        )
 
     return tuple(
         finding["id"] for finding in structured[0]["findings"]
