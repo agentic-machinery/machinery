@@ -67,6 +67,13 @@ launcher_adapter_exec() {
   # shellcheck disable=SC2153 # LC_MODE is set by launcher_main.
   if [ "$LC_MODE" = driver ]; then
     export CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1
+    # Native 1M models auto-compact at 400K by default (code.claude.com/docs/en/model-config);
+    # driver and CTO seats keep the profile's full window and hand off near 750k
+    # (native_claude rollover_warning_percentages), not at 250-300k (#1901).
+    # Unset in launcher_adapter_preflight; a profile without a window leaves it unset.
+    if [ "${LEARN_UKRAINIAN_MAIN_CONTEXT_WINDOW_TOKENS:-0}" -gt 0 ] 2>/dev/null; then
+      export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$LEARN_UKRAINIAN_MAIN_CONTEXT_WINDOW_TOKENS"
+    fi
   fi
   local cmd=(claude)
   # Pin --model / --effort only when set: the driver defaults to Opus 5.5 at

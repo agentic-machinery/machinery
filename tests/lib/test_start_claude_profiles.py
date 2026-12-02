@@ -149,6 +149,7 @@ def test_claude_driver_disables_advisor_in_provider_environment(tmp_path: Path, 
     env = {
         "PATH": f"{bin_dir}:{launcher_toolchain_path()}",
         "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": inherited,
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "122",
     }
     result = run_launcher(
         "start-claude-driver.sh",
@@ -160,6 +161,8 @@ def test_claude_driver_disables_advisor_in_provider_environment(tmp_path: Path, 
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "advisor_disabled=1" in result.stdout
+    # Driver and CTO seats keep the profile's full 1M window, not the 400K default (#1901).
+    assert "compact=1000000\n" in result.stdout
     assert closed.is_file()
 
 
