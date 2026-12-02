@@ -184,7 +184,8 @@ def test_additional_task_prs_recover_split_branch_delivery(
     worker._reap_settled(world.record)
     assert calls == [78, 79]
     assert world.record["closeout"]["returncode"] == closeout_code
-    assert world.record["status"] == ("failed" if closeout_code else "done")
+    assert world.record["status"] == "done"  # a failed closeout keeps the merged delivery's status
+    assert worker._closeout_failed(world.record) is bool(closeout_code)  # and fails dispatch wait instead
     worker._reap_settled(world.record)
     assert calls == [78, 79]
 
@@ -1123,7 +1124,8 @@ def test_reap_uses_verified_merged_snapshot_only_for_same_head(sandbox, monkeypa
     monkeypatch.setattr(fleet_repos, "_CONFIG_PATH", registry)
     git.pin_settlement_registry()
     registry.unlink()
-    monkeypatch.setattr(git, "merged_delivery", lambda _: {"repo": "org/repo", "number": 7, "merge_sha": "a" * 40})
+    monkeypatch.setattr(git, "merged_delivery",
+                        lambda _: {"repo": "org/repo", "number": 7, "merge_sha": "a" * 40, "paths": []})
 
     def fetch_pr_info(repo_root, number, *, repo):
         assert (repo_root, number, repo) == (sandbox.repo, 7, "org/repo")
