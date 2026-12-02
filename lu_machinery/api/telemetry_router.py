@@ -18,11 +18,11 @@ import sqlite3
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -38,8 +38,35 @@ from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .project_state_router import BodyTooLargeError, read_json_body_bounded
 from .repository_authority import _release_identity
 from .runtime_router import local_body_read_access_refusal, local_body_read_refusal_response
+from .state_helpers import SWR_DORMANT_READ_WAIT_S, PeriodicSnapshot
 
-router = APIRouter(prefix="/api/telemetry", tags=["telemetry"])
+if TYPE_CHECKING:
+    from lu_machinery.review.first_pass_report import FirstPassInputs
+
+
+_PROCESS_REPORT_STATS_REFRESH_S = 300.0
+
+
+def process_report_stats_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[FirstPassInputs]:
+    snapshot: PeriodicSnapshot[FirstPassInputs] = ctx.runtime.get_or_create_derived(
+        "process-report-model-stats",
+        lambda: PeriodicSnapshot(lambda: process_report.read_model_stats(ctx.roots.batch_state_dir),
+                                 _PROCESS_REPORT_STATS_REFRESH_S, dormant_wait_s=SWR_DORMANT_READ_WAIT_S),
+    )
+    return snapshot
+
+
+@asynccontextmanager
+async def _telemetry_lifespan(app):
+    ctx = getattr(app.state, "ctx", None)
+    if ctx is None:
+        yield
+        return
+    async with process_report_stats_snapshot(ctx).lifespan():
+        yield
+
+
+router = APIRouter(prefix="/api/telemetry", tags=["telemetry"], lifespan=_telemetry_lifespan)
 logger = logging.getLogger(__name__)
 _WINDOWS = {
     "5m": timedelta(minutes=5),
@@ -379,7 +406,8 @@ async def telemetry_v1_process_report(request: Request, until: str | None = Quer
                                       ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """The weekly process report (#1880): flow metrics this week against last week, with denominators, unknown
     shares and the top bottleneck. Model-stats metrics are answered only for the trusted local caller."""
-    return await _answer(request, ctx, lambda read: process_report.build(read, until=until))
+    return await _answer(request, ctx, lambda read: process_report.build(
+        read, until=until, model_stats=lambda: process_report_stats_snapshot(ctx).read()[0]))
 
 
 # --- /api/telemetry/v1/tasks & host-configured observability links (TEL-UI-1128) ------------------------------------
