@@ -155,7 +155,7 @@ for a scan slot. The scan pool is separate from the Monitor request worker pool.
 
 ## Weekly process report
 
-The Sunday retro's data pack (#1880):
+The daily improvement loop's data pack (#1880, #1938):
 `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.process_report --scope all` (`--json` for the document,
 `--prom-out <file>` for Prometheus gauges, `--until <ISO time>` within the last 7 days). The Monitor route is
 `GET /api/telemetry/v1/process-report`.
@@ -184,13 +184,52 @@ The Sunday retro's data pack (#1880):
   metrics with at least `min_samples` known items in both compared windows. Data-quality and gap metrics are never
   ranked, and telemetry metrics are not ranked while the event log reports dropped events. Bounds live in
   `ReportSettings`.
-- **Weekly delivery.** A host timer runs the report on Sunday morning (UTC) before the retro, writes the gauges
-  with `--prom-out` for the host textfile collector, and sends the text to `claude-cto` through
-  `lu_machinery.fleet_comms channel publish cto -`, using an idempotency key that names the ISO week. The CTO
-  skill's Sunday retro step uses that report.
+- **Delivery.** A host timer delivers the rolling 7-day report to `claude-cto` through
+  `lu_machinery.fleet_comms channel publish cto -` and writes the gauges with `--prom-out` for
+  the host textfile collector. The CTO skill's daily learn step reads it each day and sends a
+  short weekly summary to the owner on Sunday.
 
 Exit codes: 0 report written, 2 malformed arguments, 4 telemetry or a ledger unreadable, or `--prom-out` not
 written. The route answers 422 and 503 for the same cases.
+
+### Improving from the report
+
+Anchor the loop on DORA's flow and stability metrics plus first-pass review approval, following the
+[DORA metrics guide](https://dora.dev/guides/dora-metrics) (improve the biggest constraint, keep
+metrics in tension, never turn a metric into a quota) and blameless source fixes (Google SRE book,
+ch. 15, *Postmortem Culture*):
+
+- **Metrics and counter-metric pairs:** Anchor on DORA's flow and stability axes using only
+  series with a recorded denominator: lead time (`lead_time_p50_s`) paired with PR CI failure
+  rate (`ci_failure_rate`); delivery throughput (the week's merged count—`lead_time_p50_s`
+  denominator, or `/7` for merges per day) paired with merge-queue re-entry
+  (`merge_queue_reentry_rate`); first-pass review approval (`first_pass_approval_rate`) paired
+  with review rounds (`review_rounds_per_merged_pr`); and worker done rate (`worker_done_rate`)
+  paired with `lead_time_p50_s` or `ci_failure_rate`. `rework_after_merge` and
+  `merge_queue_ejections` remain `gaps`, and recovery time (time-to-restore) is not yet a report
+  series, so none of those is a target or counter-metric until a recorded source and denominator
+  exist.
+- **Daily check:** Every day read the rolling 7-day process report and 24-hour errors/capacity,
+  check every open improvement item (`IMP-` in CTO driver state) against its baseline, target,
+  direction and counter-metric (reached: close with evidence; moving or inconclusive: keep with a
+  new check date; landed with no effect after two daily reads: revert, drop or replace), pick the
+  biggest constraint when under cap, and dispatch its fix the same day. Sunday is a short weekly
+  summary for the owner.
+- **Guardrails:** (1) at most 3 open improvement items; a new one waits until one closes; (2) each
+  item names one existing outcome metric, a target and a counter-metric—never improve telemetry
+  for its own sake (a data gap qualifies only when it blocks a decision on a real item), and
+  targets are CTO check values only, never quotas in worker or reviewer briefs; (3) improvement
+  work uses at most about one worker slot in five so product work (lessons, word cards, KubeDojo)
+  keeps priority; (4) a landed fix that has not moved its metric after two daily reads is reverted,
+  dropped or replaced, never stacked with another fix; (5) prefer removing or simplifying a step,
+  check or rule over adding one—any new gate, wrapper, ritual or report must state why a source
+  fix cannot solve it; (6) closed stays closed: open no follow-up on the same metric unless the
+  next week's report shows it slipping back.
+- **Commands:**
+  `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.process_report --scope all`,
+  `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.review.first_pass_report --days 30`,
+  `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.query --scope all errors --hours 24`,
+  `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.query --scope all capacity --hours 24`.
 
 ## Bounds
 

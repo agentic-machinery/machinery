@@ -206,24 +206,32 @@ never fine.
    Record each demand and each report in the deliverable's tracker item. A blocker the
    lane can fix itself is not a wait: order the fix.
 
-## Sunday retro
+## Daily learn
 
-Every Sunday the retro turns the weekly process report into owned process changes (operator order C-9100).
+Once a day, run the telemetry improvement method in
+`docs/runbooks/agent-telemetry.md` § Improving from the report (operator orders C-9100, C-9215),
+tracking `IMP-` items in driver state separate from mistakes
+([learning](learning.md#improvement-items)).
 
-1. **Data pack.** Read the report that the Sunday timer delivered to `claude-cto`. If it did not arrive, run
-   `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.process_report --scope all` and log the missed
-   delivery as a monitoring task. Read each metric with its denominator and unknown share
-   (`docs/runbooks/agent-telemetry.md` § Weekly process report). A non-zero unknown
-   share or a partial week is a data gap to name, never evidence of a good week. Start from the top bottleneck.
-2. **Last week's changes.** For each change an earlier retro agreed, state whether it landed (its PR merged,
-   from `gh`). Then compare the metric's value in this report with the target and direction recorded on the issue.
-   The change is done when the metric reached its target in the recorded direction. A change that landed and moved
-   the metric the wrong way, or not at all, is reopened or dropped, with the reason recorded. When the comparison is
-   inconclusive (the metric is unknown, too few known items, or not yet comparable), the change stays open with the
-   next check date. A change that has not landed gets a blocker line in step 9.
-3. **Agree changes.** Agree a few changes. Each one targets one metric and records its direction and target
-   value. The same day, file each change as an issue with an owner, a milestone, the metric, the direction, the
-   target and the check date (next Sunday's report). Link each issue to its stream epic (core P4). Record it with
-   `lu-driver-state add --lane cto`; its done condition is the metric reaching the target in a later report.
-4. **Gaps.** A metric listed under `gaps`, or one with a large unknown share, gets an owned monitoring issue like
-   any other change.
+1. **Read today's data.** Read the rolling 7-day process report delivered daily to `claude-cto`
+   (if it did not arrive, run
+   `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.process_report --scope all` and log
+   the missed delivery as a monitoring task), plus the 24-hour `errors` and `capacity` queries
+   from the runbook. Read each metric with its denominator and unknown share; a non-zero unknown
+   share or partial window is never evidence of a good week.
+2. **Check open `IMP-` items.** For each open item, confirm from `gh` whether its fix landed,
+   then check its metric and counter-metric against the rolling report: give an unlanded item a
+   blocker line in step 9; close one that reached its target with
+   `lu-driver-state evidence <id> --claim '<reading>' --command '<command>' --excerpt '<excerpt>'`
+   and `lu-driver-state status <id> done --reason '<why>'` (step 7); note the next check date
+   for one still moving or inconclusive; revert, drop or replace one with no effect after two
+   daily reads (never stack fixes).
+3. **Act the same day.** While below the runbook's three-item cap and slot budget, pick the
+   worst constraint (or a blocking data gap), open or update one `IMP-` item, file its owned
+   issue linked to its stream epic (core P4), and dispatch the fix the same day the analysis
+   lands. Keep targets in the `IMP-` item only, never as quotas in worker or reviewer briefs.
+
+### Sunday summary
+
+On Sunday, send the owner one short weekly summary from the rolling report and `IMP-` items:
+what closed, which metrics moved, what was reverted or dropped, and what stays open.
