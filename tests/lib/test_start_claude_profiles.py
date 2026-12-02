@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.lib.context_profiles import get_profile
 from lu_machinery.review.model_catalog import load_model_catalog
 from tests.helpers import current_sol
 from tests.helpers.product_tree import configured_roots as configured_roots
@@ -141,9 +142,9 @@ def test_claude_driver_disables_advisor_in_provider_environment(tmp_path: Path, 
     launcher, _, closed, _ = _core_driver_exit_fixture(tmp_path, provider_body="exit 0")
     # Keep the real entrypoint, core and native adapter; only the fixture's
     # scope, lease and continuity services are fake. No provider call is made.
-    shutil.copy2(machinery_path('launchers/claude.sh'), launcher.parent / "lu_machinery/launchers/claude.sh")
+    shutil.copy2(machinery_path("launchers/claude.sh"), launcher.parent / "lu_machinery/launchers/claude.sh")
     shutil.copy2(
-        machinery_path('config/context_profiles.yaml'), launcher.parent / "lu_machinery/config/context_profiles.yaml"
+        machinery_path("config/context_profiles.yaml"), launcher.parent / "lu_machinery/config/context_profiles.yaml"
     )
     bin_dir = _stub_claude(tmp_path)
     env = {
@@ -161,6 +162,32 @@ def test_claude_driver_disables_advisor_in_provider_environment(tmp_path: Path, 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "advisor_disabled=1" in result.stdout
     assert closed.is_file()
+
+
+def test_claude_driver_seat_auto_compacts_at_profile_window_not_default(tmp_path: Path) -> None:
+    """Defect class: a driver or CTO seat launched without the 1M auto-compact window (#1901).
+
+    Claude Code compacts native 1M models near 400K unless the window is set, so
+    the driver must export the native Claude profile's main window, replacing an
+    inherited value; an interactive session keeps Claude Code's own default.
+    """
+    window = str(get_profile("native_claude")["main_context_window_tokens"])
+    launcher, _, closed, _ = _core_driver_exit_fixture(tmp_path, provider_body="exit 0")
+    shutil.copy2(machinery_path("launchers/claude.sh"), launcher.parent / "lu_machinery/launchers/claude.sh")
+    shutil.copy2(
+        machinery_path("config/context_profiles.yaml"), launcher.parent / "lu_machinery/config/context_profiles.yaml"
+    )
+    bin_dir = _stub_claude(tmp_path)
+    env = {"PATH": f"{bin_dir}:{launcher_toolchain_path()}", "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "122"}
+
+    driver = run_launcher("start-claude-driver.sh", "--epic", "devops", env=env, dry_run=False, root=launcher.parent)
+    assert driver.returncode == 0, driver.stdout + driver.stderr
+    assert f"compact={window}\n" in driver.stdout
+    assert closed.is_file()
+
+    interactive = run_launcher("start-claude.sh", env=env, dry_run=False)
+    assert interactive.returncode == 0, interactive.stdout + interactive.stderr
+    assert "compact=unset\n" in interactive.stdout
 
 
 @pytest.mark.parametrize("inherited", ["", "0", "1"])
