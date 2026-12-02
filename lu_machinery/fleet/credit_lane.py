@@ -722,10 +722,15 @@ def reserve_held(remaining_pct: float | None, reserve_pct: float | None) -> bool
 
 
 def weekly_remaining_pct(record: Mapping[str, Any]) -> float | None:
-    """Return the weekly allowance for the CTO reserve, or None if it is unknown."""
-    number = _number(_sub_mapping(record, "codexbar").get("weekly_remaining_pct"))
-    if number is not None and 0.0 <= number <= 100.0:
-        return number
+    """Return the weekly allowance for the CTO reserve, or None if it is unknown.
+
+    Only weekly-window readings count: the native probe's, else the project-state report's
+    weekly window (``notebook_report``, which Monitor fills only when the probe has none).
+    """
+    for source in ("codexbar", "notebook_report"):
+        number = _number(_sub_mapping(record, source).get("weekly_remaining_pct"))
+        if number is not None and 0.0 <= number <= 100.0:
+            return number
     return None
 
 

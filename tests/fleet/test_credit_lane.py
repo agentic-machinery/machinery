@@ -1323,9 +1323,10 @@ def test_plan_remaining_reading_is_the_one_remaining_interpretation(record, expe
     [
         ({"remaining_pct": 90.0}, None, True),
         ({"remaining_pct": 10.0, "codexbar": {"weekly_remaining_pct": 40.0}}, 40.0, False),
+        ({"remaining_pct": 10.0, "notebook_report": {"weekly_remaining_pct": 40.0}}, 40.0, False),
         ({}, None, True),
     ],
-    ids=["degraded", "weekly", "missing"],
+    ids=["degraded", "weekly", "notebook-weekly", "missing"],
 )
 def test_cto_reserve_uses_only_weekly_reading(reading, expected_weekly, expected_held):
     """A non-weekly remaining_pct must never override Monitor's CTO reserve verdict."""

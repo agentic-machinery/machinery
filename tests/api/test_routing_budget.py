@@ -698,6 +698,14 @@ def test_claude_pool_below_the_cto_reserve_refuses_worker_spend(monkeypatch, tmp
     state_router._attach_pool_pace("claude", bare, {"source": "unreadable", "pools": {
         "claude:a": {**held, "target_reason": "reset"}}})
     assert credit_lane.cto_reserve_held(bare)
+    # A project-state report's weekly window (the native probe had none) is a weekly reading too:
+    # it holds the pool without Monitor's verdict and survives the public routing-budget projection.
+    notebook = {"status": "cool", "remaining_pct": 14.0, "codexbar": {"weekly_used_pct": None},
+                "notebook_report": {"source": "notebook-report", "weekly_remaining_pct": 14.0, "freshness": "fresh"}}
+    state_router._apply_pool_pace({"claude": notebook}, {"source": "ok", "pools": {"claude:a": free}}, [])
+    assert notebook["status"] == "near_cap"
+    public = state_router._public_routing_budget({"agents": {"claude": notebook}})["agents"]["claude"]
+    assert "CTO seat reserve" in (capacity.review_capacity(public).hard_reason or "")
 
     view = state_router._public_routing_budget({"pools": state_router._pool_view(pool_pace, {})})["pools"]
     assert view["claude:a"]["cto_reserve_pct"] == 15.0
