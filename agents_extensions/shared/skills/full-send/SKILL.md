@@ -93,7 +93,10 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
    fail the run. Enforce mode blocks it.
 3. **Prove it** ([delivery](references/delivery.md#proof)): reproduce, fix, the same check
    passes; behaviour proof for a user-visible surface. Add a test only with the CTO's approval
-   of that specific test.
+   of that specific test. Before requesting review, execute every changed command, recipe or lab
+   step on the pinned version, check each changed factual claim against its cited source, drive
+   each new error branch once, run `.github/workflows/semgrep_baseline.py` and
+   `lu_machinery/lint/mypy_ratchet.py` with Ruff, and record that evidence in the PR body.
 4. **Open or update the PR after pushing the head** ([pr-body](references/pr-body.md)).
    Push the branch and open a non-draft PR so CI runs on the exact head. PR CI runs
    Frontend and the affected tests (changed tests, tests that import or read changed files,

@@ -126,7 +126,8 @@ hand off, push, open or update the draft PR, and settle per
    ```
 
    The dispatcher applies the PR's budget to charged and reserved review heads
-   ([policy](references/policy.md#4-convergence)).
+   ([policy](references/policy.md#4-convergence)) and refuses dispatch when the head already
+   has a failed required check (pending checks are allowed).
    For a code or infra review, `--require-review-verdict` binds
    `lu_machinery/schemas/code-review-findings.v1.schema.json` on a provider that accepts a schema. The
    brief asks for that object ([brief](references/brief.md#reply-format)). A provider that
@@ -171,7 +172,7 @@ hand off, push, open or update the draft PR, and settle per
    Give each finding a stable id and a disposition in the ledger ([policy](references/policy.md)).
    Fixes go to the authoring lane (the worker itself when it runs the loop); a driver does not
    patch them in. Once a `CHANGES_REQUESTED` verdict is recorded (step 7), the author labels each
-   of its P0-P2 findings before the next round: `fixed` (a real error, changed), `wrong` (the
+   of its blocking findings before the next round: `fixed` (a real error, changed), `wrong` (the
    code was already correct), `invented` (it cites a file, line, symbol or behaviour that does
    not exist), `no_live_trigger` (the code exists, but a named guard, caller or configuration
    keeps its trigger from occurring on the real system), `out_of_scope` or `duplicate`. Every
