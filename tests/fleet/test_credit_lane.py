@@ -1319,6 +1319,23 @@ def test_plan_remaining_reading_is_the_one_remaining_interpretation(record, expe
 
 
 @pytest.mark.parametrize(
+    ("reading", "expected_weekly", "expected_held"),
+    [
+        ({"remaining_pct": 90.0}, None, True),
+        ({"remaining_pct": 10.0, "codexbar": {"weekly_remaining_pct": 40.0}}, 40.0, False),
+        ({"remaining_pct": 10.0, "notebook_report": {"weekly_remaining_pct": 40.0}}, 40.0, False),
+        ({}, None, True),
+    ],
+    ids=["degraded", "weekly", "notebook-weekly", "missing"],
+)
+def test_cto_reserve_uses_only_weekly_reading(reading, expected_weekly, expected_held):
+    """A non-weekly remaining_pct must never override Monitor's CTO reserve verdict."""
+    record = {**reading, "pool_pace": {"cto_reserve_pct": 15.0, "pace_reason": "cto_reserve"}}
+    assert credit_lane.weekly_remaining_pct(record) == expected_weekly
+    assert credit_lane.cto_reserve_held(record) is expected_held
+
+
+@pytest.mark.parametrize(
     ("record", "expected"),
     [
         ({"freshness": "fresh", "age_s": 10.0}, credit_lane.FRESH),

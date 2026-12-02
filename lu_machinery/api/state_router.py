@@ -2726,7 +2726,7 @@ _ROUTING_CONTAINERS = frozenset({
     "interactive", "agentic_pool", "health", "runtime", "codexbar", "windows", "provider_windows",
     "primary", "secondary", "tertiary", "weekly", "five_hour", "session5h", "auto", "api", "total", "session",
     "claude_accounts", "a", "b", "claude:a", "claude:b", "codex:a", "codex:b", "fleet_burn", "counts", "5m", "1h", "24h", "7d",
-    "credit", "routing", "pace_deficit", "pool_pace", "reset_reserve", "evidence", "reset_advice", "reset_credits", "claude_usage", "claude_gpt_windows", "fable_weekly",
+    "credit", "routing", "pace_deficit", "pool_pace", "notebook_report", "reset_reserve", "evidence", "reset_advice", "reset_credits", "claude_usage", "claude_gpt_windows", "fable_weekly",
     "pools", *subscriptions.POOL_IDS.values(),
 })
 _CREDIT_STATES = {
