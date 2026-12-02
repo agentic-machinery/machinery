@@ -315,6 +315,81 @@ def test_pause_from_non_cto_sender_is_obeyed(
     assert closed.value.code == "PAUSE_NOT_ACTIVE"
 
 
+_OLD_TASK_RECORD_BOUND = 2 * 1024 * 1024
+
+
+def _inventory_receipt(task_id: str, *, entries: int) -> dict[str, Any]:
+    """A record-only worktree inventory receipt shaped like the one that tripped #1919."""
+    return {
+        "schema": "worktree-preserved-artifacts.v1",
+        "mode": "record_only",
+        "task_id": task_id,
+        "count": entries,
+        "paths": [
+            {"path": f".venv/lib/site-packages/pkg/module_{index:06d}.py", "size": 1, "sha256": "0" * 64, "class": "unknown_baseline"}
+            for index in range(entries)
+        ],
+    }
+
+
+def test_oversized_terminal_record_does_not_block_send(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: terminal record size blocks the pause (a settled record's inventory receipt aborts send)."""
+    tasks_dir, fleet_root = _setup_plane(tmp_path, monkeypatch)
+    big = _write_task_record(tasks_dir, "w-settled", status="done", preserved_artifacts=_inventory_receipt("w-settled", entries=14000))
+    assert big.stat().st_size > _OLD_TASK_RECORD_BOUND
+
+    sent = rp.send_pause(
+        confirm_owner_go="OWNER-GO-1919", pause_id="rp-big-01", tasks_dir=tasks_dir, fleet_root=fleet_root, environ=CTO_ENV
+    )
+    assert sent["ok"] is True
+    assert sent["targets"] == []
+
+
+def test_record_with_unknown_status_still_fails_send_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: terminal record size blocks the pause, 'fixed' by skipping a record whose status was never read."""
+    tasks_dir, fleet_root = _setup_plane(tmp_path, monkeypatch)
+    _write_task_record(tasks_dir, "w-live")
+
+    def refused_send(pause_id: str) -> str:
+        with pytest.raises(rp.ReleasePauseError) as refused:
+            rp.send_pause(
+                confirm_owner_go="OWNER-GO-1919", pause_id=pause_id, tasks_dir=tasks_dir, fleet_root=fleet_root, environ=CTO_ENV
+            )
+        assert not (tasks_dir / rp.PAUSE_DIR_NAME / pause_id).exists()
+        return refused.value.code
+
+    # Past the task-record bound: the status is never read.
+    oversized = tasks_dir / "w-oversized.json"
+    with oversized.open("wb") as handle:
+        handle.truncate(rp._MAX_TASK_RECORD_BYTES + 1)  # sparse, so no bytes are written
+    assert refused_send("rp-unknown-01") == "TASK_STORE_UNREADABLE"
+    oversized.unlink()
+
+    # Cut short inside its inventory receipt: the status after it is never read.
+    cut = _write_task_record(tasks_dir, "w-cut", status="done", preserved_artifacts=_inventory_receipt("w-cut", entries=100))
+    cut.write_bytes(cut.read_bytes()[:4096])
+    assert refused_send("rp-unknown-02") == "TASK_STORE_UNREADABLE"
+
+
+def test_live_writer_beside_oversized_terminal_record_is_targeted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: terminal record size blocks the pause, so a live write worker beside it is never paused."""
+    tasks_dir, fleet_root = _setup_plane(tmp_path, monkeypatch)
+    _write_task_record(tasks_dir, "w-settled", status="done", preserved_artifacts=_inventory_receipt("w-settled", entries=14000))
+    _write_task_record(tasks_dir, "w-live")
+
+    sent = rp.send_pause(
+        confirm_owner_go="OWNER-GO-1919", pause_id="rp-big-02", tasks_dir=tasks_dir, fleet_root=fleet_root, environ=CTO_ENV
+    )
+    assert sent["targets"] == ["w-live"]
+    assert sent["sent"] == 1
+
+    # The target settles and its record grows past the old bound: status still reads it.
+    settled = _write_task_record(tasks_dir, "w-live", status="done", preserved_artifacts=_inventory_receipt("w-live", entries=14000))
+    assert settled.stat().st_size > _OLD_TASK_RECORD_BOUND
+    report = rp.pause_status(pause_id="rp-big-02", tasks_dir=tasks_dir)
+    assert report["tasks"][0]["task_status"] == "done"
+
+
 def test_resume_starts_takeover_for_task_that_did_not_hand_off(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

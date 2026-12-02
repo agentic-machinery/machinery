@@ -72,6 +72,11 @@ AUTHENTICATION_NOTE = (
 )
 
 _MAX_RECORD_BYTES = 2 * 1024 * 1024
+# Dispatcher task records are not ours to size: a settled record carries the worktree inventory
+# receipt, which ignored_task_output.MAX_RESIDUE_RECEIPT_BYTES caps at 10 MiB of compact JSON and
+# which the store writes indented (up to about 2x). Two such receipts stay below this bound, so only
+# a record no writer produces is refused, and a refused record still fails the scan closed.
+_MAX_TASK_RECORD_BYTES = 64 * 1024 * 1024
 _MAX_HANDOFF_BYTES = 2 * 1024 * 1024
 _JSON_MAX_DEPTH = 32
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -438,7 +443,7 @@ def _load_task_record_strict(tasks_dir: Path, task_id: str) -> tuple[dict[str, A
             raw = _read_bounded_bytes_below(
                 dir_fd,
                 filename,
-                max_bytes=_MAX_RECORD_BYTES,
+                max_bytes=_MAX_TASK_RECORD_BYTES,
                 not_found_code="TASK_RECORD_MISSING",
                 invalid_code="TASK_RECORD_UNSAFE",
             )
@@ -478,7 +483,7 @@ def _discover_live_write_tasks(tasks_dir: Path) -> dict[str, dict[str, Any]]:
                 raw = _read_bounded_bytes_below(
                     dir_fd,
                     path.name,
-                    max_bytes=_MAX_RECORD_BYTES,
+                    max_bytes=_MAX_TASK_RECORD_BYTES,
                     not_found_code="TASK_RECORD_VANISHED",
                     invalid_code="TASK_RECORD_UNSAFE",
                 )
