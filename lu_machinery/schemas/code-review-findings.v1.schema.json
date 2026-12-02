@@ -96,7 +96,7 @@
     },
     "origin": {
       "type": "object",
-      "description": "Review policy section 3 rule 3. kind: new; exposed or worsened (a pre-existing defect this change exposes or worsens); or pre_existing (neither). outside_obligation, for pre_existing only: the evidence that the defect lies outside the frozen acceptance criteria and scope. Recorded for audit (#1942); it does not change which findings block.",
+      "description": "Review policy section 3 rule 3. kind: new; exposed or worsened (a pre-existing defect this change exposes or worsens); or pre_existing (neither). outside_obligation, for pre_existing only: the evidence that the defect lies outside the frozen acceptance criteria and scope; null or omitted when there is none. Recorded for audit (#1942); it does not change which findings block.",
       "additionalProperties": false,
       "required": ["kind"],
       "properties": {
@@ -105,7 +105,14 @@
           "enum": ["new", "exposed", "worsened", "pre_existing"]
         },
         "outside_obligation": {
-          "$ref": "#/$defs/nonblank"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/nonblank"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -247,10 +254,26 @@
           "$ref": "#/$defs/sources"
         },
         "origin": {
-          "$ref": "#/$defs/origin"
+          "description": "Optional; null or omitted when not given.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/origin"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "trigger": {
-          "$ref": "#/$defs/trigger"
+          "description": "Optional; null or omitted when not given.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/trigger"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     }
