@@ -33,7 +33,7 @@ from .state_helpers import cache_get_stored, ctx_scoped_ttl_key, schedule_cache_
 SCHEMA_VERSION = "model-planning.v1"
 ISSUE_REFRESH_S = 300.0
 ISSUE_STALE_S = 420.0
-WORKER_STALE_S = 10.0  # The active snapshot targets a two-second refresh.
+WORKER_STALE_S = 10.0  # The active snapshot refreshes every five seconds.
 METER_REFRESH_S = 30.0
 METER_STALE_S = 1800.0  # Two cycles of the scorecard publisher.
 ISSUE_LIMIT = 2000  # The shared REST client's page ceiling.

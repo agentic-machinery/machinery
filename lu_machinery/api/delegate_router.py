@@ -42,7 +42,7 @@ from .state_helpers import SWR_DORMANT_READ_WAIT_S, PeriodicSnapshot, swr_route
 def active_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[str, Any]]:
     snapshot: PeriodicSnapshot[dict[str, Any]] = ctx.runtime.get_or_create_derived(
         "delegate-active-snapshot",
-        lambda: PeriodicSnapshot(lambda: _active_snapshot_tasks(ctx), DELEGATE_LIST_TTL_S),
+        lambda: PeriodicSnapshot(lambda: _active_snapshot_tasks(ctx), ACTIVE_SNAPSHOT_INTERVAL_S),
     )
     return snapshot
 
@@ -81,6 +81,11 @@ _SETTLED_TASK_STATUSES = TASK_STATUSES - ACTIVE_TASK_STATUSES
 # Short enough that a dead pid drops off the active list quickly, long enough
 # that a burst of dashboard polls shares one directory scan.
 DELEGATE_LIST_TTL_S = 2.0
+# Each active refresh stats every hot task record (18k on the host, 2026-12-02),
+# so a 2 s cadence alone held a third of the Monitor's background CPU (#1965).
+# Its strictest reader (planning's WORKER_STALE_S) accepts 10 s including the
+# collection time.
+ACTIVE_SNAPSHOT_INTERVAL_S = 5.0
 # The finished list scans the whole history, so it refreshes far less often.
 RECENT_SNAPSHOT_INTERVAL_S = 30.0
 RECENT_FINISHED_LIMIT = 20
