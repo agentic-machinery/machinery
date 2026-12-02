@@ -3520,27 +3520,40 @@ def test_ukrainian_excerpt_altered_after_normalization_still_refused(monkeypatch
 
 
 @pytest.mark.usefixtures("configured_roots", "agent_runtime_roots", "recorder_matcher")
-@pytest.mark.parametrize("present", [
-    pytest.param(True, id="claude-sources-result-captured-shortened"),
-    pytest.param(False, id="quote-absent-from-full-result"),
+@pytest.mark.parametrize("case", [
+    pytest.param("decoded-multiline", id="decoded-multiline-json-value"),
+    pytest.param("raw-json-fragment", id="copied-raw-json-fragment"),
+    pytest.param("absent", id="quote-absent-from-full-result"),
 ])
-def test_native_claude_review_uses_full_retained_sources_result(monkeypatch, tmp_path, present):
-    """The recorder checks the full Sources response when native Claude only displays a preview."""
+def test_native_claude_review_uses_full_retained_sources_result(monkeypatch, tmp_path, case):
+    """Defect class: a decoded multi-line value in a JSON-only Sources text block is refused (#1928).
+
+    The recorder checks the full retained Sources response when native Claude only displays a
+    preview: a decoded multi-line string value from a server-shaped JSON text block (with no
+    ``structuredContent``) and a copied raw JSON fragment both support approval, while an excerpt
+    absent from both raw and decoded forms is refused.
+    """
     from tests.helpers.codex_exec_stream import jsonl
 
     tasks, comments, calls = setup_record(monkeypatch, tmp_path)
     task_id = "review-one"
     nonce = "1" * 32
-    arguments = {"words": ["fixture"], "detail": "compact"}
-    real_quote = "fixture entry opens here"
-    structured_quote = "fixture line begins here"
-    absent_quotes = [
-        "fixture entry operates here",
-        "metadata_only",
-        'begins here", "metadata_only": "other visible',
-        "opens here unrelated next entry",
+    arguments = {"words": ["щодня"], "detail": "compact"}
+    decoded_quotes = [
+        "last entry\nfixture line begins here",
+        "last entry fixture line begins here",
+        "fixture line begins here",
     ]
-    excerpt = f"{real_quote}; {structured_quote}" if present else "; ".join(absent_quotes)
+    raw_json_fragment = '"lemma": "щодня", "pos": "adv"'
+    absent_quotes = [
+        "fixture line operates here",
+        "begins here unrelated next entry",
+    ]
+    excerpt = (
+        "; ".join(decoded_quotes) if case == "decoded-multiline"
+        else raw_json_fragment if case == "raw-json-fragment"
+        else "; ".join(absent_quotes)
+    )
     preview = "Claude saved this result to a file. Preview: first entry"
     log = tasks / "logs" / f"{task_id}.stdout.log"
     log.parent.mkdir(exist_ok=True)
@@ -3553,15 +3566,17 @@ def test_native_claude_review_uses_full_retained_sources_result(monkeypatch, tmp
         }]}, "tool_use_result": preview},
     ))
     # Claude's saved-file notice contains no source text. The relay holds
-    # the complete MCP result, including structured values across JSON escapes.
+    # the complete server-shaped MCP result: a JSON text block with no structuredContent.
+    payload = {
+        "word": "щодня",
+        "records": [{"padding": "first entry\n" * 6_000, "entry": "last entry\nfixture line begins here"}],
+        "matches": [{"lemma": "щодня", "pos": "adv", "tags": "adv"}],
+    }
     content = [
-        {"type": "text", "text": "first entry\n" * 6_000 + real_quote},
+        {"type": "text", "text": json.dumps(payload, indent=2, ensure_ascii=False)},
         {"type": "text", "text": "unrelated next entry"},
     ]
-    body = {
-        "content": content,
-        "structuredContent": {"entry": "last entry\n" + structured_quote, "metadata_only": "other visible text"},
-    }
+    body = {"content": content}
     capture = jsonl({"tool": "query_ulif_records", "arguments": arguments, "result": body}).encode()
     (log.parent / f"{task_id}.{nonce}.sources.jsonl").write_bytes(capture)
     reply = "VERDICT: APPROVE\n```json\n" + json.dumps({"summary": "Looks sound.", "sources": excerpt}) + "\n```\n"
@@ -3572,7 +3587,7 @@ def test_native_claude_review_uses_full_retained_sources_result(monkeypatch, tmp
             "sources": {"completed": 1, "capture_sha256": hashlib.sha256(capture).hexdigest()},
         },
     )
-    if present:
+    if case != "absent":
         published = recorder.record(task_id, pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
         assert published["verdict"] == "APPROVED"
         assert len(comments) == 1 and calls == {"posts": 1, "statuses": 1}

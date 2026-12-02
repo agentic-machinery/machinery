@@ -1519,6 +1519,20 @@ def _structured_source_texts(value: Any) -> Iterator[str]:
             yield from _structured_source_texts(child)
 
 
+def _json_text_block_values(text: str) -> Iterator[str]:
+    """Decoded non-empty string values from a JSON text block, kept separate."""
+    stripped = text.lstrip(" \t\n\r")
+    if not stripped or stripped[0] not in '{["':
+        return
+    try:
+        decoded = json_depth.loads(text, max_depth=_JSON_MAX_DEPTH)
+    except (ValueError, RecursionError):
+        return
+    for value in _structured_source_texts(decoded):
+        if value.strip():
+            yield value
+
+
 def _captured_relay_sources_events(trace: str) -> tuple[dict[str, Any], ...]:
     """Decode a hash-verified trace produced outside the reviewer boundary."""
     from lu_machinery.agent_runtime.tool_calls import tool_output_failed
@@ -1542,14 +1556,19 @@ def _captured_relay_sources_events(trace: str) -> tuple[dict[str, Any], ...]:
         result = event["result"]
         texts: tuple[str, ...] = ()
         if not tool_output_failed(result):
-            texts = tuple(
-                block["text"] for block in result["content"]
-                if isinstance(block, dict) and block.get("type") == "text"
-                and isinstance(block.get("text"), str) and block["text"].strip()
-            )
+            candidates: list[str] = []
+            for block in result["content"]:
+                if (
+                    isinstance(block, dict) and block.get("type") == "text"
+                    and isinstance(block.get("text"), str) and block["text"].strip()
+                ):
+                    text = block["text"]
+                    candidates.append(text)
+                    candidates.extend(_json_text_block_values(text))
             structured = result.get("structuredContent")
             if isinstance(structured, dict):
-                texts += tuple(text for text in _structured_source_texts(structured) if text.strip())
+                candidates.extend(text for text in _structured_source_texts(structured) if text.strip())
+            texts = tuple(dict.fromkeys(candidates))
         captured.append({
             "receipt_id": f"relay-{index}", "tool": event["tool"], "arguments": event["arguments"], "result": texts,
         })
