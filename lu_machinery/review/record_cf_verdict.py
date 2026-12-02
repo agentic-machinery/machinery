@@ -129,6 +129,7 @@ from lu_machinery.review.review_contract import (
     ItemChunk,
     _effective_verdict,
     _explanation_rejections,
+    _is_placeholder,
     attests_completion,
     canonical_receipt_payload,
     captured_sources_events,
@@ -374,6 +375,16 @@ class _SecuritySignals:
 _UNDECIDABLE = _SecuritySignals(None, None, ())
 
 
+_AUDIT_FIELDS = ("origin", "trigger")
+
+
+def _without_audit_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """A schema-valid findings reply without each finding's shadow audit fields (``_AUDIT_FIELDS``, #1942)."""
+    return {**payload, "findings": [
+        {key: value for key, value in finding.items() if key not in _AUDIT_FIELDS} for finding in payload["findings"]
+    ]}
+
+
 def _security_signals(reply: str) -> _SecuritySignals:
     values: list[Any] = []
     try:
@@ -397,6 +408,11 @@ def _security_signals(reply: str) -> _SecuritySignals:
         prose = _without_code_fences(_without_inline_json(reply), keep_unclosed=False)
     except (ValueError, RecursionError):
         return _UNDECIDABLE
+    if payload is not None and _structured_reply(reply) is not None:
+        # The shadow audit fields of a schema-valid reply (#1942) are recorded for audit only, and main's schema
+        # refused them, so their text never declares a security verdict. Every other string is still read.
+        audit_free = _without_audit_fields(payload)
+        values = [audit_free if value == payload else value for value in values]
     findings = tuple(dict.fromkeys(
         str(finding.get("id"))
         for value in values
@@ -3542,20 +3558,26 @@ def _would_downgrade(reply: str) -> tuple[str, ...]:
     """Shadow record (#1942): the non-security P0-P2 findings review policy section 3 rule 3 would make follow-ups.
 
     A finding qualifies only when its origin is ``pre_existing`` with evidence that it lies outside the frozen
-    obligation, and it names its trigger. A missing or null field never qualifies a finding (a strict-schema provider
-    such as Codex must send every key, so null means not given). Which findings block is unchanged.
+    obligation, and it names its trigger. A missing, null or placeholder value (the review contract's
+    ``_is_placeholder``) never qualifies a finding; a strict-schema provider such as Codex must send every key, so null
+    means not given. Which findings block is unchanged.
     """
     structured = _structured_reply(reply)
     if structured is None:
         return ()
+
+    def evidence(value: Any) -> bool:
+        return isinstance(value, str) and not _is_placeholder(value)
+
     return tuple(
         finding["id"] for finding in structured[0]["findings"]
         if finding["category"] != "security"
         and finding["priority"] in LABELLED_PRIORITIES
         and isinstance(origin := finding.get("origin"), Mapping)
         and origin["kind"] == "pre_existing"
-        and isinstance(origin.get("outside_obligation"), str)
-        and isinstance(finding.get("trigger"), Mapping)
+        and evidence(origin.get("outside_obligation"))
+        and isinstance(trigger := finding.get("trigger"), Mapping)
+        and all(evidence(trigger[key]) for key in ("actor", "entry_point", "producer", "consequence"))
     )
 
 
