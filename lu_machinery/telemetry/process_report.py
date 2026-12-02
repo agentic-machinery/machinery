@@ -1,6 +1,7 @@
-"""Weekly process report for the Sunday retro (#1880): flow metrics, week over week, and the worst regression.
+"""Daily rolling 7-day process report (#1880, #1938): flow metrics, week over week, and the worst regression.
 
-One command assembles the fleet's flow numbers from records it already keeps, so the retro reads data, not memory:
+One command assembles the daily improvement loop's rolling 7-day data pack from records the fleet already keeps, so
+the loop reads data, not memory:
 
 - the ``telemetry-event.v2`` log (``lu_machinery.telemetry.query``): lead time from dispatch to merge, review rounds
   per merged PR, PR CI failure rate (with failure causes), merge-queue ejections and the share of
@@ -490,7 +491,7 @@ def _counts(block: Mapping[str, Any]) -> str:
 
 
 def render_text(document: Mapping[str, Any]) -> str:
-    """A plain report for the retro: one line per metric, then the details the retro needs."""
+    """A plain rolling 7-day report for the daily improvement loop: one line per metric, then the details it needs."""
     report = document["result"]
     weeks = report["weeks"]
     bottleneck = report["bottleneck"]
@@ -570,8 +571,8 @@ def render_prometheus(document: Mapping[str, Any]) -> str:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=".venv/bin/python -m lu_machinery.telemetry.process_report",
-        description="Weekly process report for the Sunday retro (#1880): flow metrics this week against last week, "
-                    "each with its denominator and unknown share, and the top bottleneck.",
+        description="Rolling 7-day process report for the daily improvement loop (#1880, #1938): flow metrics this "
+                    "week against last week, each with its denominator and unknown share, and the top bottleneck.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
