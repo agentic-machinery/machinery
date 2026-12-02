@@ -63,8 +63,9 @@ def test_installed_dispatch_from_linked_product_worktree_stays_installed(tmp_pat
     _git(primary, "init", "-q", "-b", "main")
     _git(primary, "add", "-A")
     _git(primary, "commit", "-q", "-m", "product")
-    # The dry-run plans from origin/main, as in a product clone.
-    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
+    origin = tmp_path / "origin.git"
+    _git(primary, "clone", "--bare", "-q", ".", str(origin))
+    _git(primary, "remote", "add", "origin", str(origin))
     head = _git(primary, "rev-parse", "HEAD")
     linked = tmp_path / "product-linked"
     _git(primary, "worktree", "add", "-q", "-b", "feature", str(linked))
@@ -113,7 +114,8 @@ def test_installed_dispatch_from_linked_product_worktree_stays_installed(tmp_pat
         timeout=120,
     )
 
-    assert result.returncode == 0, result.stderr[-4000:]
+    errors = [line for line in result.stderr.splitlines() if line.startswith("dispatcher: ")]
+    assert result.returncode == 0, "\n".join(errors) or result.stderr[-4000:]
     plan = json.loads(result.stdout)
     # The linked worktree's product resolves to its primary checkout, at the planned start.
     assert Path(plan["worktree"]).parents[1] == primary / ".worktrees" / "dispatch"

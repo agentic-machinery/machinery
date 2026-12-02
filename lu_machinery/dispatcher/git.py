@@ -23,7 +23,7 @@ from urllib.parse import urlencode
 from lu_machinery.agent_deploy.plan import DESCRIPTOR as AGENT_DEPLOY_DESCRIPTOR
 from lu_machinery.agent_deploy.plan import STATE as AGENT_DEPLOY_STATE
 from lu_machinery.common import git_credentials, json_depth, profile
-from lu_machinery.common.git_context import sanitized_git_env
+from lu_machinery.common.git_context import origin_tracking_refspec, sanitized_git_env
 from lu_machinery.common.git_credentials import canonical_origins as canonical_origins
 from lu_machinery.common.git_credentials import verification_credentials
 from lu_machinery.common.repo_root import (
@@ -447,6 +447,21 @@ def worktree_plan(repo: Path, agent: str, task_id: str, base: str, cwd=None, wor
             raise ValueError("exact start must be a full object name")
         _verification_git(repo, "cat-file", "-e", f"{base}^{{commit}}")
         return path, branch, base
+    if not cwd and base in {"origin/main", "refs/remotes/origin/main"}:
+        # Fetch the explicit ref even in a clone with a narrow fetch mapping.
+        with worktree_lock(repo):
+            try:
+                remote = verification_origin(repo)
+                _verification_git(repo, "fetch", "--no-tags", "--no-prune", "--no-prune-tags", "--refmap=",
+                                  "--no-recurse-submodules", "--no-write-fetch-head", "--", "origin",
+                                  origin_tracking_refspec("main"), timeout=VERIFICATION_FETCH_TIMEOUT,
+                                  credential_remote=remote)
+            except (ValueError, VerificationFetchError) as exc:
+                raise ValueError(f"worktree_base_fetch_failed: origin/main: {exc}") from None
+            except subprocess.TimeoutExpired:
+                raise ValueError("worktree_base_fetch_failed: origin/main: git fetch timed out") from None
+            sha = _verification_git(repo, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+        return path, branch, sha
     sha = _git(path if cwd else repo, "rev-parse", "--verify", f"{('HEAD' if cwd else base)}^{{commit}}")
     return path, branch, sha
 
