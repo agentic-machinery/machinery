@@ -3534,7 +3534,13 @@ def test_native_claude_review_uses_full_retained_sources_result(monkeypatch, tmp
     arguments = {"words": ["fixture"], "detail": "compact"}
     real_quote = "fixture entry opens here"
     structured_quote = "fixture line begins here"
-    excerpt = f"{real_quote}; {structured_quote}" if present else "fixture entry operates here"
+    absent_quotes = [
+        "fixture entry operates here",
+        "metadata_only",
+        'begins here", "metadata_only": "other visible',
+        "opens here unrelated next entry",
+    ]
+    excerpt = f"{real_quote}; {structured_quote}" if present else "; ".join(absent_quotes)
     preview = "Claude saved this result to a file. Preview: first entry"
     log = tasks / "logs" / f"{task_id}.stdout.log"
     log.parent.mkdir(exist_ok=True)
@@ -3548,8 +3554,14 @@ def test_native_claude_review_uses_full_retained_sources_result(monkeypatch, tmp
     ))
     # Claude's saved-file notice contains no source text. The relay holds
     # the complete MCP result, including structured values across JSON escapes.
-    content = [{"type": "text", "text": "first entry\n" * 6_000 + real_quote}]
-    body = {"content": content, "structuredContent": {"entry": "last entry\n" + structured_quote}}
+    content = [
+        {"type": "text", "text": "first entry\n" * 6_000 + real_quote},
+        {"type": "text", "text": "unrelated next entry"},
+    ]
+    body = {
+        "content": content,
+        "structuredContent": {"entry": "last entry\n" + structured_quote, "metadata_only": "other visible text"},
+    }
     capture = jsonl({"tool": "query_ulif_records", "arguments": arguments, "result": body}).encode()
     (log.parent / f"{task_id}.{nonce}.sources.jsonl").write_bytes(capture)
     reply = "VERDICT: APPROVE\n```json\n" + json.dumps({"summary": "Looks sound.", "sources": excerpt}) + "\n```\n"
@@ -3565,8 +3577,10 @@ def test_native_claude_review_uses_full_retained_sources_result(monkeypatch, tmp
         assert published["verdict"] == "APPROVED"
         assert len(comments) == 1 and calls == {"posts": 1, "statuses": 1}
     else:
-        with pytest.raises(recorder.RecordError, match="claim_not_in_captured_output"):
+        with pytest.raises(recorder.RecordError, match="claim_not_in_captured_output") as refused:
             recorder.record(task_id, pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+        audit = json.loads(str(refused.value).split(": ", 1)[1])
+        assert [row["claim"]["sources"] for row in audit] == absent_quotes
         assert comments == [] and calls == {"posts": 0, "statuses": 0}
 
 

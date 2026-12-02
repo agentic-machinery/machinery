@@ -1542,11 +1542,13 @@ def _captured_relay_sources_events(trace: str) -> tuple[dict[str, Any], ...]:
         result = event["result"]
         texts: tuple[str, ...] = ()
         if not tool_output_failed(result):
-            body = _captured_output(result)
+            texts = tuple(
+                block["text"] for block in result["content"]
+                if isinstance(block, dict) and block.get("type") == "text"
+                and isinstance(block.get("text"), str) and block["text"].strip()
+            )
             structured = result.get("structuredContent")
-            texts = (body,) if body and body.strip() else ()
             if isinstance(structured, dict):
-                texts += (json.dumps(structured, ensure_ascii=False),)
                 texts += tuple(text for text in _structured_source_texts(structured) if text.strip())
         captured.append({
             "receipt_id": f"relay-{index}", "tool": event["tool"], "arguments": event["arguments"], "result": texts,
