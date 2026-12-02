@@ -678,7 +678,8 @@ def _savant_draft(record: dict) -> list[str] | None:
 
     The launcher staged the patch beside the task record after the sandbox exited (``write_boundary``); the run
     left the worktree untouched, so a normal worker applies the patch and lands it (docs/runbooks/savant.md).
-    A malformed path list reads as empty, never as its well-formed part.
+    A long list is a task artifact whose digest and count the record holds (#1927). A malformed path list, or an
+    artifact that fails its check, reads as empty, never as its well-formed part.
     """
     boundary = record.get("write_boundary")
     draft = boundary.get("import") if isinstance(boundary, dict) else None
@@ -686,6 +687,11 @@ def _savant_draft(record: dict) -> list[str] | None:
             or draft.get("status") != "drafted"):
         return None
     paths = draft.get("paths")
+    if isinstance(paths, dict):
+        try:
+            paths = store.read_file_rows(store.record_path(record["task_id"]), write_boundary.DRAFT_PATHS_FIELD, paths)
+        except (OSError, ValueError, RecursionError):
+            return []
     return paths if isinstance(paths, list) and all(isinstance(path, str) and path for path in paths) else []
 
 
