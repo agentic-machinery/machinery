@@ -285,6 +285,100 @@ def test_legacy_normalization_keeps_writer_policy_but_review_ignores_hot():
     assert next(item for item in result.trace if item.concrete_model == "claude-opus-5-5").status == "eligible"
 
 
+def test_need_login_lane_is_excluded_without_failing_snapshot_resolution():
+    """Defect class (#1893): a producer-emitted need_login status on one lane raises in
+    normalize_routing_snapshot and fails whole-snapshot reviewer resolution instead of
+    excluding only that lane."""
+    from lu_machinery.review.reviewer_resolver import normalize_routing_snapshot
+
+    # Every status the routing endpoint can place in agents.<route>.status has a defined disposition.
+    expected_dispositions = {
+        "cool": "healthy",
+        "pre_launch": "healthy",
+        "warm": "degraded",
+        "hot": "near_cap",
+        "near_cap": "near_cap",
+        "unknown": None,
+        "unavailable": None,
+        "need_login": "unhealthy",
+    }
+    for status, expected in expected_dispositions.items():
+        normalized = normalize_routing_snapshot({"agents": {"cursor": {"status": status}}})
+        if expected is None:
+            assert normalized == {}
+        else:
+            assert normalized == {"cursor": expected}
+
+    # Out-of-vocabulary statuses (including non-lane sub-object statuses) still fail closed.
+    for invalid in ("stale", "ok", "fresh", "not-a-health-status"):
+        with pytest.raises(ValueError, match="unsupported health status"):
+            normalize_routing_snapshot({"agents": {"cursor": {"status": invalid}}})
+
+    # Producer-shaped snapshot with Cursor NEED_LOGIN and healthy=True must still resolve other lanes.
+    data = {
+        "diagnostics": {"stale": False, "records_loaded": 5},
+        "agents": {
+            "claude": {"status": "cool", "health": {"healthy": True}},
+            "codex": {"status": "cool", "health": {"healthy": True}},
+            "agy": {"status": "cool", "health": {"healthy": True}},
+            "cursor": {
+                "status": "need_login",
+                "login_state": "NEED_LOGIN",
+                "probe_state": "NEED_LOGIN",
+                "health": {"healthy": True},
+            },
+        },
+    }
+    assert normalize_routing_snapshot(data)["cursor"] == "unhealthy"
+    assert normalize_routing_snapshot({"cursor": "need_login"}) == {"cursor": "unhealthy"}
+
+    result = resolve_reviewer(
+        ResolverInputs(
+            author_model="gemini-4-neon-high",
+            review_profile="infra",
+            domain="infra",
+            risk="high",
+            routing_snapshot=data,
+            claude_account=HOST_ACCOUNT,
+        ),
+        recent_review_counts={},
+    )
+    assert result.fail_closed_reason is None
+    assert result.selected is not None
+    assert result.selected.route != "cursor"
+    cursor_trace = next(item for item in result.trace if item.route == "cursor")
+    assert cursor_trace.status == "excluded"
+    assert cursor_trace.health == "unhealthy"
+    assert cursor_trace.reason == "NEED_LOGIN"
+
+    # Even a status-only need_login record (without login_state/probe_state) excludes only Cursor.
+    minimal = {
+        "diagnostics": {"stale": False, "records_loaded": 5},
+        "agents": {
+            "claude": {"status": "cool", "health": {"healthy": True}},
+            "codex": {"status": "cool", "health": {"healthy": True}},
+            "cursor": {"status": "need_login", "health": {"healthy": True}},
+        },
+    }
+    minimal_result = resolve_reviewer(
+        ResolverInputs(
+            author_model="gemini-4-neon-high",
+            review_profile="infra",
+            domain="infra",
+            risk="high",
+            routing_snapshot=minimal,
+            claude_account=HOST_ACCOUNT,
+        ),
+        recent_review_counts={},
+    )
+    assert minimal_result.fail_closed_reason is None
+    assert minimal_result.selected is not None
+    assert minimal_result.selected.route != "cursor"
+    minimal_cursor = next(item for item in minimal_result.trace if item.route == "cursor")
+    assert minimal_cursor.status == "excluded"
+    assert minimal_cursor.health == "unhealthy"
+
+
 @pytest.mark.parametrize(
     "record,reason",
     [

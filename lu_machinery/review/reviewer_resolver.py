@@ -639,6 +639,10 @@ _HEALTH_ALIASES: dict[str, str | None] = {
     # The endpoint uses unknown when budget evidence is absent. Preserve the
     # module's fail-open convention by treating it exactly like a missing key.
     "unknown": None,
+    # state_router sets agents.<route>.status="need_login" when a lane is
+    # unauthenticated (for example Cursor NEED_LOGIN). That lane cannot review,
+    # so treat it as unhealthy rather than failing whole-snapshot resolution.
+    "need_login": "unhealthy",
     "unhealthy": "unhealthy",
 }
 
