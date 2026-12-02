@@ -78,6 +78,7 @@ const {escapeHtml, safeHttpUrl, utc, relative, chip, createPanelRunner} = Machin
 
 const JOURNAL_URL = "/api/journal";
 const LAST_SEEN_KEY = "machinery-journal-last-seen-id";
+const CLEAR_FILTERS_BUTTON = '<button type="button" class="retry" data-clear-filters>Clear filters</button>';
 const TYPE_TONE = {
   decision: "info",
   landed: "ok",
@@ -357,8 +358,7 @@ function renderJournal(payload, lastSeenId = readLastSeenId()) {
   const pager = pagerItems.length ? `<p class="pager">${pagerItems.join(" ")}</p>` : "";
 
   if (payload.total === 0) {
-    return '<p class="muted">No journal entries match the current filters. '
-      + '<button type="button" class="retry" data-clear-filters>Clear filters</button></p>';
+    return `<p class="muted">No journal entries match the current filters. ${CLEAR_FILTERS_BUTTON}</p>`;
   }
   if (!entries.length) {
     return `<p class="muted">No entries on this page.</p>${pager}`;
@@ -412,7 +412,11 @@ async function fetchJournal() {
       if (controller) options.signal = controller.signal;
       const response = await fetch(targetUrl, options);
       if (targetUrl !== journalUrl()) continue;
-      if (!response.ok) throw new Error(`${targetUrl}: HTTP ${response.status}`);
+      if (!response.ok) {
+        const error = new Error(`${targetUrl}: HTTP ${response.status}`);
+        error.status = response.status;
+        throw error;
+      }
       const receivedAt = Date.now();
       const receivedMono = Machinery.snapshotClockStamp();
       const rawText = await response.text();
@@ -453,6 +457,9 @@ const PANELS = [
     urls: [journalUrl()],
     retryOnRefusal: true,
     render: payload => renderJournal(payload),
+    renderError: error => error?.status === 422
+      ? journalNotice("Journal unavailable: the source rejected the current filters.") + `<p>${CLEAR_FILTERS_BUTTON}</p>`
+      : null,
     onError: () => updateJournalControls(null),
   },
 ];
