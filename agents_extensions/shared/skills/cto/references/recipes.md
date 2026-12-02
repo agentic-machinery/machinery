@@ -72,6 +72,9 @@ keeper waits for the published verdict.
 Name the commands the review route can run. See the [review brief's route table](../../review-loop/references/brief.md#commands-a-read-only-reviewer-can-run).
 Read attestation from the task JSON's top-level `resolved_model_known`, `resolved_model`
 and `resolved_model_source`; never grep nested status output for these fields.
+Stage each input for a re-check or review from the artifacts the author's current receipt
+binds, and compare each file's sha256 with the hash that receipt records before dispatch;
+never copy from a previous check's staging directory, which can hold an older version.
 
 The reviewer resolver and the recorder's `budget-check` subcommand take
 `--repository <owner>/<name>`. Recording a verdict reads the GitHub name from the
