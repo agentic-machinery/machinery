@@ -69,16 +69,21 @@ component.
 ## Persistent temp ownership
 
 The settled-task pass inventories direct children of the persistent temp
-root. The managed `lu/` subtree has separate owners.
+root. The managed `lu/` subtree has separate owners. Use
+`systemd-tmpfiles --cat-config` to check the host's age-based rules. Those
+rules use filesystem ages and their own exclusions.
 
 | Entry class | Cleanup owner |
 | --- | --- |
 | Dispatch task scratch | The dispatch supervisor owns settlement cleanup. The settled-task pass quarantines attributed residue once its checks pass and purges it after the quarantine window. |
-| Registered worktree or other tree with Git metadata | Worktree closeout and scheduled worktree cleanup own registered worktrees. Unregistered Git trees belong to their creators. |
-| `.lu-tmp-sweep-quarantine-*` | The sweep's ledger owns reconciliation, restore and scheduled purge. Other quarantine or recovery staging needs an identified owner. |
+| Registered Git worktree | Worktree closeout and scheduled worktree cleanup. |
+| Unregistered Git tree or tree with hard-linked content | The producer owns cleanup. Check Git registrations before assigning a `git_metadata` entry. If the producer is unknown, the entry has no task-aware cleanup job. |
+| Tree containing sockets or FIFOs | The producer owns the endpoints and their cleanup. The settled-task sweep keeps these trees and can report `live_socket` or `special_file`. |
+| `.lu-tmp-sweep-quarantine-*` | The sweep's ledger owns reconciliation, restore and scheduled purge. |
+| Other quarantine or recovery staging | The recovery job or staging owner. An entry with unknown provenance has no task-aware cleanup job. |
 | `systemd-private-*` | systemd owns service-private temp directories. Its tmpfiles rules cover orphaned private paths. |
 | Reserved harness and session names, including `claude-*`, `codex-*`, `tmux-*` and `ssh-*` | The runtime or session owner handles its own files. The settled-task pass keeps reserved names. |
-| Unattributed directories, loose files, symlinks and other unclassified entries | No machinery retention job owns these entries in the persistent temp root. The host's systemd-tmpfiles policy applies where configured. Keep anything with an unidentified owner. |
+| Unattributed directories, loose files, symlinks and other unclassified entries | The producer owns cleanup. Only general host aging applies where configured when the producer is unknown. |
 | `lu/pytest-runs/runs` and `lu/pytest-runs/task-scratch` | Pytest removes each managed invocation when it exits. The hourly pytest retention pass handles inactive managed directories. Legacy folders outside the two namespaces have no dedicated reaper. |
 | `lu/pre-push-gate-<uid>` | The former hook removed its own pytest base temp. The hook no longer runs pytest. No dedicated reaper owns these legacy directories. |
 | `lu/task-scratch` | Invocation owners remove their own scratch. Scheduled worktree cleanup runs task-scratch recovery for proven orphans. |
@@ -112,7 +117,7 @@ except that one inside `.agent`, `.claude`, `batch_state` or `data` of a
 checkout (a directory that holds a `.git` directory, so a linked worktree does
 not count) is refused: pytest exits 4 before creating anything, because the
 nightly data backup refuses the absolute symlinks a base temp holds
-([data backup](data-backup.md)). The pre-push gate removes its own base temp.
+([data backup](data-backup.md)). The former pre-push pytest hook owned its base temp.
 Other managed scratch is untouched.
 
 **The sweep.** A killed session, or one kept on request, is reclaimed by the
@@ -364,6 +369,13 @@ coverage. Without it, `holder_probe.outcome` is `unset`. Check
 `process_probe_complete` and `holder_probe.reason` in the summary. A failed
 helper run, malformed records or a location outside the helper's coverage
 leaves the sweep dependent on the invoking user's process view.
+
+If `process_probe_complete` is `true` and `bytes_reclaimable` is zero, check
+`by_reason` and `bytes_by_reason` for the retention decisions. `unattributed`
+means the sweep found no matching task record. `git_metadata`,
+`hardlinked_content`, `live_socket` and `special_file` identify protections
+that still apply after a complete scan. Use the ownership table to route
+those entries. See [Persistent temp ownership](#persistent-temp-ownership).
 
 ### Task coverage
 
