@@ -1007,7 +1007,10 @@
         }
       } catch (error) {
         const refused = isRefusal(error);
-        if (content) content.innerHTML = refused ? panelUnavailable() : (typeof panel.renderError === "function" ? panel.renderError(error) : panelError(panel, error));
+        if (content) {
+          content.innerHTML = refused && !panel.retryOnRefusal ? panelUnavailable()
+            : (typeof panel.renderError === "function" ? panel.renderError(error) : null) ?? panelError(panel, error);
+        }
         const ageLine = panelAgeLine(null, !refused, panel.attemptedAt, panel.sourceLabels);
         panel.readings = null;
         if (age) {

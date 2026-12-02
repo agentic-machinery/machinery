@@ -908,6 +908,7 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
         const repos = [
           {
             name: 'machinery',
+            private: false,
             status: 'ok',
             open_total: 1,
             pull_requests: [{number: 42, url: 'https://github.com/learn-ukrainian/machinery/pull/42', ci: 'success', review: 'success', queue: queuedInResponse ? {position: 1, state: 'queued'} : null, task_reference: 't1'}],

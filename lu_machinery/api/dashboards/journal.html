@@ -32,37 +32,39 @@
 <main id="main" tabindex="-1">
   <section class="wide" id="journal">
     <h2>Project journal <span class="age" id="journal-age">Loading…</span></h2>
-    <form id="journal-filters" class="filters" method="get" action="/journal">
-      <label>Project
-        <select id="filter-project" name="project" autocomplete="off">
-          <option value="">All projects</option>
-        </select>
-      </label>
-      <label>Type
-        <select id="filter-type" name="type" autocomplete="off">
-          <option value="">All types</option>
-          <option value="decision">decision</option>
-          <option value="landed">landed</option>
-          <option value="applied">applied</option>
-          <option value="started">started</option>
-          <option value="stopped">stopped</option>
-          <option value="incident">incident</option>
-          <option value="escalation">escalation</option>
-          <option value="correction">correction</option>
-          <option value="note">note</option>
-        </select>
-      </label>
-      <label>Since
-        <select id="filter-since" name="since" autocomplete="off">
-          <option value="24h">Last 24 h</option>
-          <option value="7d" selected>Last 7 d</option>
-          <option value="30d">Last 30 d</option>
-          <option value="all">All</option>
-        </select>
-      </label>
-      <div class="journal-actions">
-        <button type="button" class="retry" data-clear-filters>Clear filters</button>
-        <button type="button" class="retry" id="mark-caught-up" hidden>Mark caught up</button>
+    <form id="journal-filters" method="get" action="/journal" hidden>
+      <div class="filters">
+        <label>Project
+          <select id="filter-project" name="project" autocomplete="off">
+            <option value="">All projects</option>
+          </select>
+        </label>
+        <label>Type
+          <select id="filter-type" name="type" autocomplete="off">
+            <option value="">All types</option>
+            <option value="decision">decision</option>
+            <option value="landed">landed</option>
+            <option value="applied">applied</option>
+            <option value="started">started</option>
+            <option value="stopped">stopped</option>
+            <option value="incident">incident</option>
+            <option value="escalation">escalation</option>
+            <option value="correction">correction</option>
+            <option value="note">note</option>
+          </select>
+        </label>
+        <label>Since
+          <select id="filter-since" name="since" autocomplete="off">
+            <option value="24h">Last 24 h</option>
+            <option value="7d" selected>Last 7 d</option>
+            <option value="30d">Last 30 d</option>
+            <option value="all">All</option>
+          </select>
+        </label>
+        <div class="journal-actions">
+          <button type="button" class="retry" data-clear-filters>Clear filters</button>
+          <button type="button" class="retry" id="mark-caught-up" hidden>Mark caught up</button>
+        </div>
       </div>
     </form>
     <p id="journal-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
@@ -76,6 +78,7 @@ const {escapeHtml, safeHttpUrl, utc, relative, chip, createPanelRunner} = Machin
 
 const JOURNAL_URL = "/api/journal";
 const LAST_SEEN_KEY = "machinery-journal-last-seen-id";
+const CLEAR_FILTERS_BUTTON = '<button type="button" class="retry" data-clear-filters>Clear filters</button>';
 const TYPE_TONE = {
   decision: "info",
   landed: "ok",
@@ -249,7 +252,15 @@ function updateCaughtUpButton(payload, lastSeenId = readLastSeenId()) {
   button.dataset.latestId = String(highest);
 }
 
+function updateJournalControls(payload, lastSeenId) {
+  const filters = document.getElementById("journal-filters");
+  if (filters) filters.hidden = !payload;
+  if (payload) syncFiltersFromPayload(payload);
+  updateCaughtUpButton(payload, lastSeenId);
+}
+
 function journalNotice(sentence) {
+  updateJournalControls(null);
   return `<p class="error">${escapeHtml(sentence)}</p>`
     + '<p><button type="button" class="retry" data-retry-panel="journal" aria-label="Retry Journal">Retry</button></p>';
 }
@@ -313,20 +324,21 @@ function renderEntry(entry, projectMap, isNew) {
 }
 
 function renderJournal(payload, lastSeenId = readLastSeenId()) {
-  syncFiltersFromPayload(payload);
-  updateCaughtUpButton(payload, lastSeenId);
-
-  if (!payload || typeof payload !== "object") {
-    return journalNotice("Journal unavailable.");
-  }
-  if (payload.availability !== "available") {
-    const message = UNAVAILABLE_MESSAGES[payload.availability] || "Journal unavailable.";
+  if (payload?.availability !== "available") {
+    const message = Object.hasOwn(UNAVAILABLE_MESSAGES, payload?.availability)
+      ? UNAVAILABLE_MESSAGES[payload.availability]
+      : "Journal unavailable: the Monitor did not report a reason.";
     return journalNotice(message);
   }
   const entries = payload.entries;
-  if (!Array.isArray(entries) || typeof payload.total !== "number" || !Number.isInteger(payload.total) || payload.total < 0) {
-    return journalNotice("Journal unavailable.");
+  if (!Array.isArray(entries) || !Number.isInteger(payload.total) || payload.total < entries.length
+    || entries.some(entry => !entry || typeof entry !== "object" || parsePositiveId(entry.id) === null
+      || typeof entry.headline !== "string" || typeof entry.occurred_at !== "string"
+      || typeof entry.project !== "string" || typeof entry.type !== "string"
+      || typeof entry.author_seat !== "string")) {
+    return journalNotice("Journal unavailable: the Monitor returned unreadable data.");
   }
+  updateJournalControls(payload, lastSeenId);
   const projectMap = new Map();
   if (Array.isArray(payload.projects)) {
     for (const item of payload.projects) {
@@ -346,9 +358,7 @@ function renderJournal(payload, lastSeenId = readLastSeenId()) {
   const pager = pagerItems.length ? `<p class="pager">${pagerItems.join(" ")}</p>` : "";
 
   if (payload.total === 0) {
-    if (entries.length !== 0) return journalNotice("Journal unavailable.");
-    return '<p class="muted">No journal entries match the current filters. '
-      + '<button type="button" class="retry" data-clear-filters>Clear filters</button></p>';
+    return `<p class="muted">No journal entries match the current filters. ${CLEAR_FILTERS_BUTTON}</p>`;
   }
   if (!entries.length) {
     return `<p class="muted">No entries on this page.</p>${pager}`;
@@ -358,12 +368,6 @@ function renderJournal(payload, lastSeenId = readLastSeenId()) {
   let sawNew = false;
   let dividerInserted = false;
   for (const entry of entries) {
-    if (!entry || typeof entry !== "object" || parsePositiveId(entry.id) === null
-      || typeof entry.headline !== "string" || typeof entry.occurred_at !== "string"
-      || typeof entry.project !== "string" || typeof entry.type !== "string"
-      || typeof entry.author_seat !== "string") {
-      return journalNotice("Journal unavailable.");
-    }
     const isNew = lastSeenId !== null && entry.id > lastSeenId;
     if (isNew) {
       sawNew = true;
@@ -408,7 +412,11 @@ async function fetchJournal() {
       if (controller) options.signal = controller.signal;
       const response = await fetch(targetUrl, options);
       if (targetUrl !== journalUrl()) continue;
-      if (!response.ok) throw new Error(`${targetUrl}: HTTP ${response.status}`);
+      if (!response.ok) {
+        const error = new Error(`${targetUrl}: HTTP ${response.status}`);
+        error.status = response.status;
+        throw error;
+      }
       const receivedAt = Date.now();
       const receivedMono = Machinery.snapshotClockStamp();
       const rawText = await response.text();
@@ -447,8 +455,12 @@ const PANELS = [
     id: "journal",
     label: "Journal",
     urls: [journalUrl()],
+    retryOnRefusal: true,
     render: payload => renderJournal(payload),
-    onError: () => updateCaughtUpButton(null),
+    renderError: error => error?.status === 422
+      ? journalNotice("Journal unavailable: the source rejected the current filters.") + `<p>${CLEAR_FILTERS_BUTTON}</p>`
+      : null,
+    onError: () => updateJournalControls(null),
   },
 ];
 
