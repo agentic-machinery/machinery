@@ -26,16 +26,27 @@ fi
 expected="$1"
 shift 2
 refuse() { printf 'JOB_SCOPE_REFUSED reason=%s\n' "$1" >&2; exit 6; }
+uid="$(command -p id -u 2>/dev/null)" || refuse uid-unreadable
+[[ "$uid" =~ ^(0|[1-9][0-9]*)$ ]] || refuse uid-unreadable
+pool_relative="/user.slice/user-${uid}.slice/user@${uid}.service/lu.slice"
 relative=""
-while IFS= read -r line; do
-  case "$line" in 0::*) relative="${line#0::}" ;; esac
+seen=0
+while IFS= read -r line || [[ -n "$line" ]]; do
+  case "$line" in
+    0::*)
+      seen=$((seen + 1))
+      relative="${line#0::}"
+      ;;
+  esac
 done < /proc/self/cgroup || refuse cgroup-unreadable
-case "$relative" in
-  /user.slice/user-*.slice/user@*.service/lu.slice/*) ;;
-  *) refuse outside-pool ;;
+[[ "$seen" -le 1 ]] || refuse cgroup-unreadable
+[[ "$relative" == "$pool_relative/"* ]] || refuse outside-pool
+descendant="${relative#"$pool_relative/"}"
+case "/$descendant/" in
+  *//*|*/./*|*/../*) refuse outside-pool ;;
 esac
 group="/sys/fs/cgroup$relative"
-pool="/sys/fs/cgroup${relative%%/lu.slice/*}/lu.slice"
+pool="/sys/fs/cgroup$pool_relative"
 maximum="$(cat "$group/memory.max" 2>/dev/null)" || refuse memory-limit-unreadable
 swap="$(cat "$group/memory.swap.max" 2>/dev/null)" || refuse swap-limit-unreadable
 [[ "$maximum" == "$expected" && "$swap" == 0 ]] || refuse limits-mismatch
