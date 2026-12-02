@@ -15,8 +15,12 @@ from tests.review.record_support import write_task as write_task
 import time
 from lu_machinery.orchestration import integration_sweep as sweep
 from lu_machinery.orchestration import merge_queue_keeper as keeper
-from lu_machinery.review.ukrainian_seats import attested_author_families
-from lu_machinery.review.ukrainian_seats import ukrainian_quorum
+from lu_machinery.review.ukrainian_seats import (
+    NO_INDEPENDENT_UKRAINIAN_SEAT,
+    attested_author_families,
+    ukrainian_quorum,
+    ukrainian_quorum_refusal,
+)
 from tests.review.record_support import SHA as SHA, setup_record as _setup_record
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.agent_runtime.product_roots import agent_runtime_roots as agent_runtime_roots
@@ -2625,6 +2629,209 @@ def test_a_blank_author_beside_an_attested_marker_still_needs_both_seats():
     combined = sweep.lookup_verdict([comment(bare, 1), comment(named, 2)], SHA, "fleet")
     assert combined.state == sweep.NEEDS_SEAT
     assert "google" in combined.ukrainian_seats
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher")
+@pytest.mark.usefixtures("agent_runtime_roots")
+def test_ukrainian_quorum_denominator_and_multifamily_pairs():
+    """Defect class: multi-family authorship makes the Ukrainian quorum unsatisfiable."""
+    # Single-family rules stay unchanged.
+    assert ukrainian_quorum({"openai"}, {"anthropic"}) == (("anthropic",), 0)
+    assert ukrainian_quorum({"openai"}, {"google"}) == (("google",), 0)
+    assert ukrainian_quorum({"openai"}, {"openai"}) == ((), 1)
+    assert ukrainian_quorum({"google"}, {"anthropic"}) == (("anthropic",), 0)
+    assert ukrainian_quorum({"google"}, {"openai"}) == (("openai",), 0)
+    assert ukrainian_quorum({"google"}, {"google"}) == ((), 1)
+    assert ukrainian_quorum({"anthropic"}, {"google"}) == (("google",), 1)
+    assert ukrainian_quorum({"anthropic"}, {"google", "openai"}) == (("google", "openai"), 0)
+    assert ukrainian_quorum({"xai"}, {"google", "openai"}) == (("google", "openai"), 0)
+    assert ukrainian_quorum({"xai"}, {"anthropic"}) == (("anthropic",), 1)
+
+    # All three two-family pairs require the single remaining eligible policy-roster family.
+    for pair, remaining_family in (
+        (frozenset({"openai", "google"}), "anthropic"),
+        (frozenset({"openai", "anthropic"}), "google"),
+        (frozenset({"google", "anthropic"}), "openai"),
+    ):
+        assert ukrainian_quorum_refusal(pair) is None
+        assert ukrainian_quorum(pair, {remaining_family}) == ((remaining_family,), 0)
+        assert ukrainian_quorum(pair, pair) == ((), 1)
+        assert ukrainian_quorum(pair, set()) == ((), 1)
+
+    # Do not widen two-family quorum to pairs with >=2 remaining seats or 3-family sets.
+    assert ukrainian_quorum({"openai", "xai"}, {"anthropic"}) == (("anthropic",), 1)
+    assert ukrainian_quorum({"openai", "xai"}, {"google", "anthropic"}) == (("google", "anthropic"), 0)
+    assert ukrainian_quorum({"openai", "google", "xai"}, {"anthropic"}) == (("anthropic",), 1)
+
+    # All-three authorship fails closed with a stated reason.
+    all_three = frozenset({"openai", "google", "anthropic"})
+    assert ukrainian_quorum_refusal(all_three) == NO_INDEPENDENT_UKRAINIAN_SEAT
+    assert ukrainian_quorum(all_three, all_three) == ((), 1)
+
+    # Missing/unresolved attribution is evaluated first and keeps the historical pair rule.
+    for unresolved in (
+        frozenset(),
+        frozenset({"unknown"}),
+        frozenset({"openai", "google", "unknown"}),
+        frozenset({"openai", "google", "ambiguous"}),
+        frozenset({"openai", "google", "unattested-harness"}),
+        frozenset({"openai", "google", "anthropic", "unknown"}),
+    ):
+        assert ukrainian_quorum_refusal(unresolved) is None
+        assert ukrainian_quorum(unresolved, {"anthropic"}) == ((), 2)
+    assert ukrainian_quorum(frozenset({"unknown"}), {"google", "openai"}) == (("google", "openai"), 0)
+
+    # Policy table in ukrainian.md matches AC-01.
+    policy_doc = (
+        Path(__file__).resolve().parents[1]
+        / "agents_extensions/shared/skills/review-loop/references/ukrainian.md"
+    ).read_text(encoding="utf-8")
+    normalized = " ".join(policy_doc.split())
+    assert "Missing or unresolved attribution (evaluated first)" in normalized
+    assert "Two-family authorship" in normalized
+    assert NO_INDEPENDENT_UKRAINIAN_SEAT in normalized
+    assert "never from live route health" in normalized
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher")
+@pytest.mark.usefixtures("agent_runtime_roots")
+@pytest.mark.parametrize(
+    ("author_models", "remaining_family", "remaining_model", "author_family", "author_model"),
+    [
+        (("gpt-6.2-sol", "gemini-4-neon-high"), "anthropic", "claude-opus-5-5", "openai", CURRENT_SOL),
+        (("gpt-6.2-sol", "claude-opus-5-5"), "google", "gemini-4-neon-high", "openai", CURRENT_SOL),
+        (("gemini-4-neon-high", "claude-opus-5-5"), "openai", CURRENT_SOL, "google", "gemini-4-neon-high"),
+    ],
+)
+def test_publisher_verdict_reader_multifamily_ukrainian_quorum(
+    monkeypatch, author_models, remaining_family, remaining_model, author_family, author_model
+):
+    """Defect class: multi-family authorship makes the Ukrainian quorum unsatisfiable."""
+    from lu_machinery.opsec import prepublish as gate
+    from tests.review.record_support import OTHER
+
+    stamp = "2026-09-23T13:00:00Z"
+
+    def make_comment(
+        *,
+        sha: str = SHA,
+        task_id: str = "review-seat",
+        started: str = "2026-09-23T12:00:00.000001+00:00",
+        model: str = remaining_model,
+        family: str = remaining_family,
+        authors: tuple[str, ...] = author_models,
+        denominator: tuple[str, ...] | None = None,
+        coverage: tuple[str, ...] | None = None,
+        number: int = 1,
+    ) -> dict:
+        body = recorder.build_comment(
+            sha=sha,
+            task_id=task_id,
+            started=started,
+            verdict="APPROVED",
+            model=model,
+            family=family,
+            reply="VERDICT: APPROVE",
+            review_profile="ukrainian",
+            sources_mcp_call_count=3,
+            author_models=authors,
+            denominator=denominator,
+            coverage=coverage,
+        )
+        return {
+            "id": number,
+            "body": body,
+            "user": {"login": "fleet"},
+            "author_association": "MEMBER",
+            "created_at": stamp,
+            "updated_at": stamp,
+        }
+
+    # Complete approval by the remaining eligible family (chunked full coverage) satisfies quorum.
+    chunked = [
+        make_comment(task_id="review-a", denominator=("card-a", "card-b"), coverage=("card-a",), number=1),
+        make_comment(
+            task_id="review-b",
+            started="2026-09-23T12:00:01.000001+00:00",
+            denominator=("card-a", "card-b"),
+            coverage=("card-b",),
+            number=2,
+        ),
+    ]
+    verdict = sweep.lookup_verdict(chunked, SHA, "fleet", learner_content=True, low_tier=False)
+    assert verdict.state == "APPROVED"
+    assert verdict.ukrainian_seats == (remaining_family,)
+    assert len(merge(monkeypatch, chunked)) == 1
+
+    # Author-family approval stays closed.
+    self_comment = [make_comment(model=author_model, family=author_family)]
+    assert sweep.lookup_verdict(self_comment, SHA, "fleet", learner_content=True, low_tier=False).state == sweep.NEEDS_SEAT
+    with pytest.raises(gate.PublishBlocked, match="Ukrainian review seat has not approved"):
+        merge(monkeypatch, self_comment)
+
+    # Incomplete coverage by the remaining eligible family stays closed.
+    partial = [make_comment(denominator=("card-a", "card-b"), coverage=("card-a",))]
+    assert sweep.lookup_verdict(partial, SHA, "fleet", learner_content=True, low_tier=False).state == sweep.NEEDS_COVERAGE
+    with pytest.raises(gate.PublishBlocked, match="needs-coverage"):
+        merge(monkeypatch, partial)
+
+    # Stale head stays closed.
+    stale = [make_comment(sha=OTHER)]
+    assert sweep.lookup_verdict(stale, SHA, "fleet", learner_content=True, low_tier=False).state == "CF-stale"
+    with pytest.raises(gate.PublishBlocked, match="CF-stale"):
+        merge(monkeypatch, stale)
+
+    # Unresolved attribution evaluated first: a blank-author marker alongside the pair stays closed.
+    unresolved = [
+        make_comment(task_id="review-ok", number=1),
+        make_comment(
+            task_id="review-blank",
+            started="2026-09-23T12:00:01.000001+00:00",
+            authors=(),
+            number=2,
+        ),
+    ]
+    assert sweep.lookup_verdict(unresolved, SHA, "fleet", learner_content=True, low_tier=False).state == sweep.NEEDS_SEAT
+    with pytest.raises(gate.PublishBlocked, match="Ukrainian review seat has not approved"):
+        merge(monkeypatch, unresolved)
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher")
+@pytest.mark.usefixtures("agent_runtime_roots")
+@pytest.mark.parametrize("with_denominator", [False, True])
+def test_publisher_verdict_reader_all_three_authors_fails_closed_with_reason(monkeypatch, with_denominator):
+    """Defect class: multi-family authorship makes the Ukrainian quorum unsatisfiable."""
+    from lu_machinery.opsec import prepublish as gate
+
+    stamp = "2026-09-23T13:00:00Z"
+    all_three_models = ("gpt-6.2-sol", "gemini-4-neon-high", "claude-opus-5-5")
+    body = recorder.build_comment(
+        sha=SHA,
+        task_id="review-all-three",
+        started="2026-09-23T12:00:00.000001+00:00",
+        verdict="APPROVED",
+        model="claude-opus-5-5",
+        family="anthropic",
+        reply="VERDICT: APPROVE",
+        review_profile="ukrainian",
+        sources_mcp_call_count=3,
+        author_models=all_three_models,
+        denominator=("card-a", "card-b") if with_denominator else None,
+        coverage=("card-a", "card-b") if with_denominator else None,
+    )
+    comments = [{
+        "id": 1,
+        "body": body,
+        "user": {"login": "fleet"},
+        "author_association": "MEMBER",
+        "created_at": stamp,
+        "updated_at": stamp,
+    }]
+    verdict = sweep.lookup_verdict(comments, SHA, "fleet", learner_content=True, low_tier=False)
+    assert verdict.state == "unknown"
+    assert verdict.reason == NO_INDEPENDENT_UKRAINIAN_SEAT
+    with pytest.raises(gate.PublishBlocked, match=NO_INDEPENDENT_UKRAINIAN_SEAT):
+        merge(monkeypatch, comments)
 
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')

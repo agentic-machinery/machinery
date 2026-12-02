@@ -12,11 +12,15 @@ learner contracts stated in the brief. The author identifies those contracts fro
 
 | Author families | Required approvals |
 | --- | --- |
+| Missing or unresolved attribution (evaluated first) | Gemini and Sol, with any attested author family excluded (historical pair rule) |
 | OpenAI alone | One from Gemini or native Opus 5.5 |
 | Google alone | One from Sol or native Opus 5.5 |
 | Anthropic alone | Gemini and Sol |
+| Two-family authorship (any pair of OpenAI, Google, Anthropic) | The one remaining eligible family (OpenAI+Google: native Opus 5.5; OpenAI+Anthropic: Gemini; Google+Anthropic: Sol), approving the entire exact head with Sources MCP evidence and full item coverage |
+| All three (OpenAI, Google, Anthropic) | Fails closed (`no-independent-ukrainian-seat`): no eligible independent Ukrainian review seat remains |
 | Other attested author families | Two independent eligible reviewer families |
-| Unattested authorship | Gemini and Sol, with any attested author family excluded |
+
+- Seat eligibility comes from the policy seat roster (`google`, `openai`, `anthropic`), never from live route health.
 
 - Every seat uses the Sources MCP and `verify-ukrainian`. Call `verify_words`,
   `query_cefr_level` and `check_russian_shadow`, plus the facet tools as applicable.

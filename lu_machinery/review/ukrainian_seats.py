@@ -1,7 +1,12 @@
 """The Ukrainian review seats. Every gate reads this module and no other copy.
 
 CLAUDE-UK-REVIEW-1129 adds native Opus to the independent Sources-backed seats.
-A single OpenAI or Google author needs one approval. Other heads need two.
+UKQUORUM-MULTIFAMILY-1202 (C-9148) adds two-family authorship quorum: missing or
+unresolved attribution keeps the historical Gemini+Sol pair rule and is evaluated
+first; single-family rules are unchanged; any two of the three eligible seat
+families need the one remaining eligible seat family; all-three authorship fails
+closed with ``NO_INDEPENDENT_UKRAINIAN_SEAT``. Eligibility comes strictly from
+``UKRAINIAN_SEAT_FAMILIES``, never from live health.
 """
 
 from __future__ import annotations
@@ -15,6 +20,7 @@ ANTHROPIC = "anthropic"
 OPUS = "claude-opus-5-5"
 UKRAINIAN_SEAT_FAMILIES = frozenset({GEMINI, SOL, ANTHROPIC})
 UKRAINIAN_SEAT_ROUTES = frozenset({("agy", GEMINI), ("codex", SOL), ("claude", ANTHROPIC)})
+NO_INDEPENDENT_UKRAINIAN_SEAT = "no-independent-ukrainian-seat"
 
 
 def eligible_ukrainian_seat(route: str, family: str, model: str) -> bool:
@@ -39,19 +45,55 @@ def eligible_ukrainian_marker(marker: Mapping[str, Any]) -> bool:
     )
 
 
+def _has_unresolved_attribution(authors: frozenset[str]) -> bool:
+    """Return True when authorship is missing, unresolved or contains non-concrete tokens.
+
+    The identity import stays inside this function. Catalog validation imports
+    this module, and the freshness check does not install the runtime package.
+    """
+    from lu_machinery.identity import _VALID_CONCRETE_FAMILIES, UNRESOLVED_AUTHOR_FAMILIES
+
+    return not authors or bool(authors & UNRESOLVED_AUTHOR_FAMILIES) or not (authors <= _VALID_CONCRETE_FAMILIES)
+
+
+def ukrainian_quorum_refusal(author_families: Iterable[str]) -> str | None:
+    """Return the stated fail-closed reason when all three eligible seat families authored the head.
+
+    Missing or unresolved attribution is evaluated first and stays on the
+    historical pair rule rather than this refusal.
+    """
+    authors = frozenset(author_families)
+    if _has_unresolved_attribution(authors):
+        return None
+    if not (UKRAINIAN_SEAT_FAMILIES - authors):
+        return NO_INDEPENDENT_UKRAINIAN_SEAT
+    return None
+
+
 def ukrainian_quorum(
     author_families: Iterable[str], approving_families: Iterable[str]
 ) -> tuple[tuple[str, ...], int]:
     """Return the contributing families and remaining approvals needed for this head."""
-    from lu_machinery.identity import UNKNOWN_AUTHOR_FAMILY
-
     authors = frozenset(author_families)
-    required = 1 if authors in (frozenset({SOL}), frozenset({GEMINI})) else 2
-    available = frozenset(approving_families) - authors
-    if not authors or UNKNOWN_AUTHOR_FAMILY in authors:
-        # Legacy unknown authorship requires the historical pair. It cannot
-        # establish the independence needed for an Opus substitution.
+    available = (frozenset(approving_families) & UKRAINIAN_SEAT_FAMILIES) - authors
+    if _has_unresolved_attribution(authors):
+        # Missing or unresolved attribution is evaluated first and requires the
+        # historical pair. It cannot establish the independence needed for an
+        # Opus substitution.
+        required = 2
         available &= {GEMINI, SOL}
+    else:
+        eligible = UKRAINIAN_SEAT_FAMILIES - authors
+        if not eligible:
+            # All three eligible seat families authored this head: no independent
+            # Ukrainian seat remains, so quorum fails closed.
+            return (), 1
+        if authors in (frozenset({SOL}), frozenset({GEMINI})) or (
+            len(authors) == 2 and len(eligible) == 1
+        ):
+            required = 1
+        else:
+            required = 2
     # Prefer the previously required seats when more families approved than needed.
     contributing = tuple(family for family in (GEMINI, SOL, ANTHROPIC) if family in available)[:required]
     return contributing, required - len(contributing)

@@ -2467,6 +2467,185 @@ def test_ukrainian_seat_verdicts_bind_behavior_proof_receipt(tmp_path, case, cap
         assert winner.task in {"seat-openai-0", "seat-openai-1"}
 
 
+@pytest.mark.parametrize(
+    ("case", "author_models", "author_harnesses", "seats", "expected_family", "expected_refusal"),
+    [
+        (
+            "pair_openai_google_opus_ok",
+            ["gpt-6.2-sol", "gemini-4-neon-high"],
+            ["codex", "agy"],
+            [("anthropic", "claude-opus-5-5", ("card-a",)), ("anthropic", "claude-opus-5-5", ("card-b",))],
+            "anthropic",
+            None,
+        ),
+        (
+            "pair_openai_anthropic_gemini_ok",
+            ["gpt-6.2-sol", "claude-opus-5-5"],
+            ["codex", "claude"],
+            [("google", "gemini-4-neon-high", ("card-a",)), ("google", "gemini-4-neon-high", ("card-b",))],
+            "google",
+            None,
+        ),
+        (
+            "pair_google_anthropic_sol_ok",
+            ["gemini-4-neon-high", "claude-opus-5-5"],
+            ["agy", "claude"],
+            [("openai", "gpt-6.2-sol", ("card-a",)), ("openai", "gpt-6.2-sol", ("card-b",))],
+            "openai",
+            None,
+        ),
+        (
+            "pair_author_family_approval_refused",
+            ["gpt-6.2-sol", "gemini-4-neon-high"],
+            ["codex", "agy"],
+            [("openai", "gpt-6.2-sol", ("card-a",)), ("openai", "gpt-6.2-sol", ("card-b",))],
+            None,
+            "needs-seat",
+        ),
+        (
+            "pair_incomplete_coverage_refused",
+            ["gpt-6.2-sol", "gemini-4-neon-high"],
+            ["codex", "agy"],
+            [("anthropic", "claude-opus-5-5", ("card-a",))],
+            None,
+            "needs-coverage",
+        ),
+        (
+            "pair_stale_head_refused",
+            ["gpt-6.2-sol", "gemini-4-neon-high"],
+            ["codex", "agy"],
+            [("anthropic", "claude-opus-5-5", ("card-a",)), ("anthropic", "claude-opus-5-5", ("card-b",))],
+            None,
+            "CF-stale",
+        ),
+        (
+            "all_three_authors_refused_with_reason",
+            ["gpt-6.2-sol", "gemini-4-neon-high", "claude-opus-5-5"],
+            ["codex", "agy", "claude"],
+            [("anthropic", "claude-opus-5-5", ("card-a",)), ("anthropic", "claude-opus-5-5", ("card-b",))],
+            None,
+            "no-independent-ukrainian-seat",
+        ),
+        (
+            "pair_with_unresolved_attribution_refused",
+            ["gpt-6.2-sol", "gemini-4-neon-high"],
+            ["codex", "agy"],
+            [("anthropic", "claude-opus-5-5", ())],
+            None,
+            "needs-seat",
+        ),
+    ],
+)
+def test_ukrainian_behavior_proof_reader_multifamily_quorum(
+    tmp_path, case, author_models, author_harnesses, seats, expected_family, expected_refusal
+):
+    """Defect class: multi-family authorship makes the Ukrainian quorum unsatisfiable."""
+    from lu_machinery.orchestration.integration_sweep import contributing_ukrainian_chunks
+    from lu_machinery.review.closeout_cli import main as closeout_main
+    from lu_machinery.review.record_cf_verdict import build_comment
+    from lu_machinery.review.review_contract import ContractError, build_ukrainian_behavior_receipt
+    from tests.agent_runtime.test_review_closeout_cli import _freeze_kwargs, _git, _init_repo
+
+    repo = _init_repo(tmp_path)
+    (repo / "feature.py").write_text("value = 1\n", encoding="utf-8")
+    _git(repo, "add", "feature.py")
+    _git(repo, "commit", "-q", "-m", "feature")
+    state_file = tmp_path / "state.json"
+
+    def run_closeout(*args: str) -> int:
+        return closeout_main(["--state-file", str(state_file), *args])
+
+    head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    assert run_closeout("target", "--mode", "commit", "--repo-root", str(repo), "--commit", head) == 0
+    assert run_closeout("freeze", "--review-profile", "ukrainian", *_freeze_kwargs("#1906")[1:]) == 0
+    common = (
+        "--status",
+        "pass",
+        "--command",
+        ".venv/bin/python -m lu_machinery.review.closeout_cli --help",
+        "--cwd",
+        str(repo),
+        "--exit-code",
+        "0",
+        "--observation",
+        "command completed and printed help",
+        "--evidence-ref",
+        "test:ukrainian-multifamily-proof",
+    )
+    assert run_closeout("behavior-proof", "record", "--surface", "source_aware", *common) == 0
+    assert run_closeout("behavior-proof", "record", "--surface", "source_blind", *common) == 0
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    proof = state["behavior_proof"]
+
+    comment_head = ("0" * 40 if head != "0" * 40 else "1" * 40) if case == "pair_stale_head_refused" else head
+    comments = _ukrainian_comments(comment_head, author_models=author_models, seats=seats)
+    if case == "pair_with_unresolved_attribution_refused":
+        bare_body = build_comment(
+            sha=head,
+            task_id="seat-anthropic-bare",
+            started="2026-07-16T09:00:01.000000Z",
+            verdict="APPROVED",
+            model="claude-opus-5-5",
+            family="anthropic",
+            reply="VERDICT: APPROVED\nanthropic seat",
+            review_profile="ukrainian",
+            sources_mcp_call_count=3,
+        )
+        comments.append(
+            {
+                "url": "https://github.com/org/repo/pull/77#issuecomment-bare",
+                "body": bare_body,
+                "user": {"login": "fleet"},
+                "author_association": "MEMBER",
+                "created_at": "2026-07-16T10:00:01Z",
+                "updated_at": "2026-07-16T10:00:01Z",
+            }
+        )
+
+    attributions = [
+        {"model": model, "harness": harness}
+        for model, harness in zip(author_models, author_harnesses, strict=True)
+    ]
+
+    if expected_refusal is not None:
+        provenance = contributing_ukrainian_chunks(comments, head, "fleet", learner_content=True)
+        assert provenance["refused"] == expected_refusal
+        with pytest.raises(ContractError, match=f"ukrainian_seat_quorum_refused:{expected_refusal}"):
+            build_ukrainian_behavior_receipt(
+                behavior_proof=proof,
+                frozen_intended_behavior=state["baseline"]["intended_behavior"],
+                comments=comments,
+                authenticated_login="fleet",
+                head_sha=head,
+                author_attributions=attributions,
+                target=state["baseline"]["target"],
+                input_sha256=proof["source_aware"]["clauses"][0]["target_input_sha256"],
+                issue_ref="#1906",
+                scope={"owner_boundary": "repo root"},
+                tests={"commands": ["pytest"], "passed": True},
+            )
+        return
+
+    receipt = build_ukrainian_behavior_receipt(
+        behavior_proof=proof,
+        frozen_intended_behavior=state["baseline"]["intended_behavior"],
+        comments=comments,
+        authenticated_login="fleet",
+        head_sha=head,
+        author_attributions=attributions,
+        target=state["baseline"]["target"],
+        input_sha256=proof["source_aware"]["clauses"][0]["target_input_sha256"],
+        issue_ref="#1906",
+        scope={"owner_boundary": "repo root"},
+        tests={"commands": ["pytest"], "passed": True},
+    )
+    assert receipt["review_profile"] == "ukrainian"
+    assert receipt["final_disposition"] == "clean"
+    assert [seat["family"] for seat in receipt["ukrainian_seat_verdicts"]] == [expected_family]
+    assert receipt["ukrainian_seat_verdicts"][0]["denominator"] == ["card-a", "card-b"]
+    assert len(receipt["ukrainian_seat_verdicts"][0]["chunks"]) == 2
+
+
 def test_ukrainian_behavior_proof_cli_writes_receipt_from_pr_comments(tmp_path, monkeypatch):
     """A receipt built by the CLI from REST comments must pass the lifecycle ledger unchanged."""
     from lu_machinery.review.closeout_cli import main as closeout_main

@@ -65,10 +65,12 @@ from lu_machinery.review.language_lane import is_ukrainian_review
 from lu_machinery.review.mixed_review_sets import MIXED_REVIEW_SETS
 from lu_machinery.review.model_catalog import VARIANT_SUFFIX
 from lu_machinery.review.ukrainian_seats import (
+    NO_INDEPENDENT_UKRAINIAN_SEAT,
     UKRAINIAN_SEAT_ROUTES,
     attested_author_families,
     eligible_ukrainian_marker,
     ukrainian_quorum,
+    ukrainian_quorum_refusal,
 )
 
 # This package's import name, from the unresolved file location: never from __package__, which a
@@ -138,6 +140,7 @@ UNKNOWN_REASONS = (
     MARKER_EDITED,
     REVIEWER_UNATTESTED,
     DENOMINATOR_MISMATCH,
+    NO_INDEPENDENT_UKRAINIAN_SEAT,
 )
 # Git's default abbreviation; a body citing this much of the current head names it.
 HEAD_MENTION_LENGTH = 7
@@ -659,9 +662,13 @@ def _coverage_decision(
     pool = approvals or active or candidates
     latest = max(item[0] for item in pool)
     winner = next(item for item in pool if item[0] == latest)
+    authors = attested_author_families(profiled)
+    quorum_refusal = ukrainian_quorum_refusal(authors) if (bool(profiled) or learner_content) else None
+    if quorum_refusal is not None:
+        return ("unknown", winner[2], (), quorum_refusal, winner[1][1], winner[0])
     if union != denominator:
         state = NEEDS_COVERAGE
-    elif (bool(profiled) or learner_content) and ukrainian_quorum(attested_author_families(profiled), seats)[1]:
+    elif (bool(profiled) or learner_content) and ukrainian_quorum(authors, seats)[1]:
         state = NEEDS_SEAT
     else:
         state = "APPROVED"
@@ -878,10 +885,15 @@ def lookup_verdict(
     profiled = [item[2] for item in approvals if is_ukrainian_review(item[2])]
     seats = () if standing else tuple(sorted(ukrainian_seat_families(profiled)))
     needs_seats = bool(profiled) or learner_content
-    if not standing and needs_seats and ukrainian_quorum(attested_author_families(profiled), seats)[1]:
-        # A Ukrainian head is approved only once every required seat has approved it. With no
-        # Ukrainian verdict the authors are unattested, so both seats are required (#12181).
-        state = NEEDS_SEAT
+    if not standing and needs_seats:
+        authors = attested_author_families(profiled)
+        quorum_refusal = ukrainian_quorum_refusal(authors)
+        if quorum_refusal is not None:
+            return unknown(quorum_refusal, winner[1][1], comments[winner[1][1]])
+        if ukrainian_quorum(authors, seats)[1]:
+            # A Ukrainian head is approved only once every required seat has approved it. With no
+            # Ukrainian verdict the authors are unattested, so both seats are required (#12181).
+            state = NEEDS_SEAT
     if not standing and not low_tier and _mixed_pair_pending(candidates):
         state = NEEDS_SEAT
     return Verdict(
@@ -924,7 +936,9 @@ def contributing_ukrainian_chunks(
 
     ``lookup_verdict`` stays the keeper's one-winner result. This reader admits
     candidates with that same function, then keeps each contributing comment.
-    A partial chunk does not complete a seat. One seat is enough only for an attested single OpenAI or Google author.
+    A partial chunk does not complete a seat. One seat is enough for an attested
+    single OpenAI or Google author, or for attested two-family authorship across
+    two eligible Ukrainian seat families (approved by the one remaining eligible family).
     """
     verdict = lookup_verdict(
         comments,
@@ -933,7 +947,7 @@ def contributing_ukrainian_chunks(
         learner_content=learner_content,
     )
     if verdict.state != "APPROVED":
-        return {"refused": verdict.state, "author_models": (), "author_families": (), "seats": ()}
+        return {"refused": verdict.reason or verdict.state, "author_models": (), "author_families": (), "seats": ()}
     if not isinstance(comments, Sequence) or isinstance(comments, (str, bytes)):
         return {"refused": COMMENTS_UNAVAILABLE, "author_models": (), "author_families": (), "seats": ()}
 
@@ -979,6 +993,9 @@ def contributing_ukrainian_chunks(
 
     if not families or not families.isdisjoint(UNRESOLVED_AUTHOR_FAMILIES | {UNKNOWN_AUTHOR_FAMILY}):
         return {"refused": "author-models-unresolved", "author_models": (), "author_families": (), "seats": ()}
+    quorum_refusal = ukrainian_quorum_refusal(families)
+    if quorum_refusal is not None:
+        return {"refused": quorum_refusal, "author_models": (), "author_families": (), "seats": ()}
     contributing, remaining = ukrainian_quorum(families, verdict.ukrainian_seats)
     if remaining:
         return {"refused": "seat-quorum", "author_models": (), "author_families": (), "seats": ()}
