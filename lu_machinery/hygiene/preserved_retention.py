@@ -21,8 +21,10 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.nofollow_walk import ComponentOpenError, open_directory_component
 from lu_machinery.common.repo_root import primary_root
 from lu_machinery.common.task_scratch import ContainmentError, _remove_invocation_dir, fd_mount_id
+from lu_machinery.dispatcher.store import read_file_rows
 from lu_machinery.fleet import ignored_task_output, pr_identity
 from lu_machinery.hygiene.batch_state_retention import default_batch_root
+from lu_machinery.orchestration.task_record_store import task_record_path
 from lu_machinery.orchestration.worktree_git import _TERMINAL_DISPATCH_STATUSES
 
 
@@ -105,11 +107,12 @@ def manifest_release_proven(task: dict, pin: dict, record: dict, batch: Path, ch
         return False
     if release.get("owner") != task["task_id"] or release.get("run_nonce") != nonce or release.get("retrieval_proof_sha256") != digest:
         return False
-    fields = ("schema", "task_id", "run_nonce", "location", "content_sha256", "paths", "retrieval_proof_sha256")
+    fields = ("schema", "task_id", "run_nonce", "location", "content_sha256", "retrieval_proof_sha256")
     if any(pin.get(key) != record.get(key) for key in fields):
         return False
     try:
-        return ignored_task_output.verify_retrieval(batch.parent, record) == digest
+        paths = read_file_rows(task_record_path(batch / "tasks", task["task_id"]), "paths", pin.get("paths"))
+        return paths == record.get("paths") and ignored_task_output.verify_retrieval(batch.parent, record) == digest
     except (OSError, ValueError, RuntimeError, KeyError, TypeError):
         return False
 

@@ -301,7 +301,9 @@ class CopyProofRun:
 
     def retain_receipts(self) -> None:
         """Publish earlier retrieval locators before the checkout can be removed."""
+        from lu_machinery.dispatcher.store import compact_file_rows, read_file_rows
         from lu_machinery.orchestration import worktree_artifacts as artifacts
+        from lu_machinery.orchestration.task_record_store import task_record_path
 
         for path, (original, receipts) in self.used_archives.items():
             with artifacts.task_state_lock(path):
@@ -311,11 +313,17 @@ class CopyProofRun:
                 ):
                     raise ValueError("copy proof task attribution changed")
                 metadata = current.get("preserved_artifacts") or {}
-                dependencies = metadata.setdefault("external_copies", [])
+                hot_path = task_record_path(self.tasks, current["task_id"])
+                dependencies = read_file_rows(hot_path, "external_copies", metadata.get("external_copies", []))
                 for receipt in receipts:
                     locator = {key: receipt[key] for key in ("location", "manifest_path", "content_sha256") if key in receipt}
                     if locator not in dependencies and metadata.get("location") != locator.get("location"):
                         dependencies.append(locator)
+                metadata["external_copies"] = (
+                    compact_file_rows(hot_path, "external_copies", dependencies)
+                    if current.get("schema_version") == 2
+                    else dependencies
+                )
                 current["preserved_artifacts"] = metadata
                 artifacts.reaper_lifecycle._atomic_write(path, current)
 
@@ -368,7 +376,9 @@ def _copy_leaf(root: Path, relative: Path):
 
 def _external_copy_matches(worktree: Path, relative: Path) -> bool:
     """Compare only a regular primary copy outside every repository worktree."""
+    from lu_machinery.dispatcher.store import read_file_rows
     from lu_machinery.fleet import ignored_task_output
+    from lu_machinery.orchestration.task_record_store import task_record_path
 
     run = _COPY_PROOF_RUN.get()
     if run is None:
@@ -390,6 +400,10 @@ def _external_copy_matches(worktree: Path, relative: Path) -> bool:
                 if record.get("keep_worktree") or receipt.get("retention_release"):
                     continue
                 previous = receipt.get("external_copies", [])
+                if isinstance(previous, dict):
+                    hot_path = task_record_path(run.tasks, record["task_id"])
+                    previous = read_file_rows(hot_path, "external_copies", previous)
+                    receipt["external_copies"] = previous
                 if not isinstance(previous, list):
                     continue
                 for saved in [receipt, *previous]:

@@ -1265,6 +1265,8 @@ def retrieval_receipt_problem(
     primary: Path,
     record: Mapping[str, Any],
     files: list[str],
+    *,
+    tasks_dir: Path,
 ) -> str | None:
     """Why the recorded receipt does not prove the current output is preserved (None when it does).
 
@@ -1303,7 +1305,10 @@ def retrieval_receipt_problem(
     if receipt.get("worktree_sha256") != hashlib.sha256(str(resolved).encode()).hexdigest():
         return "receipt belongs to another worktree"
     try:
-        digest = verify_retrieval(primary, receipt)
+        from lu_machinery.dispatcher.store import read_file_rows
+
+        paths = read_file_rows(task_record_path(tasks_dir, task_id), "paths", receipt.get("paths"))
+        digest = verify_retrieval(primary, dict(receipt, paths=paths))
     except (OSError, ValueError, RuntimeError, KeyError, TypeError):
         return "preserved copy does not verify"
     if digest != receipt.get("retrieval_proof_sha256"):
@@ -1349,7 +1354,7 @@ def unretrieved_reuse_refusal(
             if not files:
                 continue
             task_id = str(record.get("task_id"))
-            problem = retrieval_receipt_problem(worktree, primary, record, files)
+            problem = retrieval_receipt_problem(worktree, primary, record, files, tasks_dir=tasks_dir)
             if problem is None:
                 continue
             remedy = "retrieve them first and dispatch into a fresh worktree"
@@ -1578,6 +1583,23 @@ def _bound_residue_receipt(metadata: dict[str, Any]) -> bool:
             return False
         metadata[field] = metadata[field][:len(metadata[field]) // 2]
     return True
+
+
+def _task_residue_receipt(
+    tasks_dir: Path, record: Mapping[str, Any], metadata: dict[str, Any]
+) -> dict[str, Any]:
+    if record.get("schema_version") != 2:
+        if not _bound_residue_receipt(metadata):
+            raise ValueError("residue receipt metadata exceeds limit")
+        return metadata
+
+    from lu_machinery.dispatcher.store import compact_file_rows
+
+    path = task_record_path(tasks_dir, record["task_id"])
+    return {
+        **metadata,
+        **{field: compact_file_rows(path, field, metadata[field]) for field in ("paths", "absent_paths") if field in metadata},
+    }
 
 
 def unrecorded_data_tier_checkout(worktree: Path, primary: Path) -> bool:
@@ -1961,7 +1983,7 @@ def preserve_worktree_artifacts(
             if prior_release:
                 if metadata.get("mode") == "record_only" and prior_release.get("mode") != "record_only":
                     if (
-                        retrieval_receipt_problem(worktree, primary, current, files) is not None
+                        retrieval_receipt_problem(worktree, primary, current, files, tasks_dir=tasks_dir) is not None
                         or prior_release.get("owner") != identity
                         or prior_release.get("run_nonce") != record.get("run_nonce")
                         or prior_release.get("retrieval_proof_sha256") != prior_receipt.get("retrieval_proof_sha256")
@@ -1972,26 +1994,24 @@ def preserve_worktree_artifacts(
                 metadata["retention_release"] = prior_release
             if metadata["retention_disposition"] != "retained":
                 metadata["next_condition"] = "none"
-            # Recheck full discovery, regardless of receipt truncation, before removal.
+            # Recheck full discovery before publishing the receipt that permits removal.
             if files != output_files() or _byte_identity(_path_inventory(worktree, files)) != _byte_identity(paths):
                 raise ValueError("ignored output changed during preservation")
             for proof in list(absent):
                 _record_absence(worktree, proof["path"], absent)
-            # Bound only the published entries; full discovery was rechecked above.
-            if not _bound_residue_receipt(metadata):
-                raise ValueError("residue receipt metadata exceeds limit")
+            receipt = _task_residue_receipt(tasks_dir, current, metadata)
             # Store the full branch-holder receipt once, preserving any earlier locator.
             receipt_key = "branch_holder_archive" if extra_files is not None else "preserved_artifacts"
             if extra_files is not None and current.get("preserved_artifacts") == current.get("branch_holder_archive"):
                 current.pop("preserved_artifacts", None)
-            current[receipt_key] = metadata
+            current[receipt_key] = receipt
             current.pop("artifact_preservation_error", None)
             artifacts.reaper_lifecycle._atomic_write(record_path, current)
         if isinstance(task_record, dict) and _record_matches_worktree(task_record, worktree, repo_root=repo_root):
-            task_record[receipt_key] = metadata
+            task_record[receipt_key] = receipt
             task_record.pop("artifact_preservation_error", None)
         if metadata["retention_disposition"] == "retained":
-            return False, "artifact preservation failed: keep_worktree intent set; refusing worktree removal", metadata
+            return False, "artifact preservation failed: keep_worktree intent set; refusing worktree removal", receipt
         if copy_required:
             print(
                 f"Preserved {len(files)} files ({metadata['bytes']} bytes); retrieval SHA-256: {metadata.get('retrieval_proof_sha256')}",
@@ -2002,7 +2022,7 @@ def preserve_worktree_artifacts(
                 f"Recorded {len(files)} ignored files ({metadata['bytes']} bytes); copied 0 bytes",
                 file=sys.stderr,
             )
-        return True, "", metadata
+        return True, "", receipt
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
         # Never place filesystem exception paths in receipts.
         detail = str(exc).replace(str(worktree), "<worktree>").replace(str(primary), "<primary>")
@@ -2013,9 +2033,11 @@ def preserve_worktree_artifacts(
             metadata["next_condition"] = "owner repairs task receipt publication"
         if isinstance(task_record, dict) and _record_matches_worktree(task_record, worktree, repo_root=repo_root):
             task_record["artifact_preservation_error"] = reason
-        receipt = metadata if _bound_residue_receipt(metadata) else None
+        receipt = metadata if record_path is None and _bound_residue_receipt(metadata) else None
         if record_path is not None:
             updates: dict[str, Any] = {"artifact_preservation_error": reason}
+            with contextlib.suppress(OSError, ValueError):
+                receipt = _task_residue_receipt(tasks_dir, record, metadata)
             if receipt is not None:
                 updates["branch_holder_archive" if extra_files is not None else "preserved_artifacts"] = receipt
             with contextlib.suppress(OSError, ValueError):
