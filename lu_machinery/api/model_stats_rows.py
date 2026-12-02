@@ -21,7 +21,9 @@ names it.
 ``finding-outcomes.jsonl`` is the finding-outcome ledger, under the same lock with the same one writer: one line per
 author label of a blocking finding of a published review (``fixed``, ``wrong``, ``invented``, ``no_live_trigger``,
 ``out_of_scope``, ``duplicate``; the evidence line as its SHA-256 only) and one per later review that contested a
-label. A well-formed label line whose label this release does not know (a newer release wrote it) still holds its
+label. A verdict requirement lists the sealed blocking IDs, and a verdict label records the outcome when there
+are no such IDs. Those two kinds never enter finding precision. A well-formed label line whose label this release
+does not know (a newer release wrote it) still holds its
 finding: no other label is written for that finding, and the statistics count it in ``unknown_labels``, attributed
 to no reviewer. A label release 0.1.84 does not admit also stores a legacy occupying line that writer can see, so
 a rollback cannot append a second label; this release does not count that line as an outcome.
@@ -1336,6 +1338,8 @@ _OUTCOME_LABEL = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _GIT_HEAD_SHA = re.compile(r"[0-9a-f]{40}\Z")
 _OUTCOME_REVIEWER_MODEL = "reviewer_model"
 _OUTCOME_RUN_KEYS = frozenset({"head", "started_at"})
+_VERDICT_OUTCOME_FIELDS = frozenset({"schema", "kind", "task_id", "repository", "pr", "head", "started_at",
+                                     "recorded_at"})
 _OUTCOME_KEYS = {
     "label": frozenset({"schema", "kind", "task_id", "repository", "pr", "finding_id", "label", "evidence_sha256",
                         "recorded_by", "recorded_at"}),
@@ -1343,6 +1347,8 @@ _OUTCOME_KEYS = {
                           "recorded_at"}),
     "resolution": frozenset({"schema", "kind", "task_id", "repository", "pr", "finding_id", "head", "started_at",
                              "reviewer_model", "outcome", "resolved_by", "resolved_head", "recorded_at"}),
+    "verdict_requirement": _VERDICT_OUTCOME_FIELDS | {"finding_ids"},
+    "verdict_label": _VERDICT_OUTCOME_FIELDS | {"label", "evidence_sha256", "recorded_by"},
 }
 
 
@@ -1357,7 +1363,8 @@ def _outcome_ok(entry: object, *, require_run_binding: bool = False, any_label: 
     if not isinstance(kind, str) or kind not in _OUTCOME_KEYS:
         return False
     expected = _OUTCOME_KEYS[kind]
-    if kind == "resolution":
+    verdict_level = kind in {"verdict_requirement", "verdict_label"}
+    if kind == "resolution" or verdict_level:
         if entry.keys() != expected:
             return False
     else:
@@ -1378,12 +1385,21 @@ def _outcome_ok(entry: object, *, require_run_binding: bool = False, any_label: 
         reviewer = entry[_OUTCOME_REVIEWER_MODEL]
         if not isinstance(reviewer, str) or not reviewer or model_label(reviewer, "") != reviewer or reviewer == "unknown":
             return False
-    pr, repository, finding_id = entry["pr"], entry["repository"], entry["finding_id"]
+    pr, repository = entry["pr"], entry["repository"]
     if not (entry["schema"] == OUTCOME_SCHEMA and valid_task_id(entry["task_id"])
             and isinstance(repository, str) and REPOSITORY_SLUG.fullmatch(repository) is not None
-            and _count_value(pr) and pr > 0 and isinstance(finding_id, str) and _FINDING_ID.fullmatch(finding_id)
+            and _count_value(pr) and pr > 0
             and timestamp(entry["recorded_at"]) is not None):
         return False
+    if kind == "verdict_requirement":
+        ids = entry["finding_ids"]
+        return (isinstance(ids, list)
+                and all(isinstance(item, str) and _FINDING_ID.fullmatch(item) is not None for item in ids)
+                and ids == sorted(set(ids)))
+    if not verdict_level:
+        finding_id = entry["finding_id"]
+        if not isinstance(finding_id, str) or _FINDING_ID.fullmatch(finding_id) is None:
+            return False
     if kind == "contest":
         return valid_task_id(entry["contested_by"]) and entry["contested_by"] != entry["task_id"]
     if kind == "resolution":
@@ -1397,7 +1413,7 @@ def _outcome_ok(entry: object, *, require_run_binding: bool = False, any_label: 
     known = isinstance(label, str) and label in FINDING_OUTCOME_LABELS
     return ((known or (any_label and isinstance(label, str) and _OUTCOME_LABEL.fullmatch(label) is not None))
             and (evidence is None or (isinstance(evidence, str) and _SHA256.fullmatch(evidence) is not None))
-            and (evidence is not None or label not in EVIDENCED_OUTCOME_LABELS)
+            and (evidence is not None or (not verdict_level and label not in EVIDENCED_OUTCOME_LABELS))
             and (entry["recorded_by"] is None or valid_task_id(entry["recorded_by"])))
 
 
@@ -1432,6 +1448,22 @@ def finding_outcome(*, kind: str, task_id: str, repository: str, pr: int, findin
         entry["contested_by"] = contested_by
     if not _outcome_ok(entry, require_run_binding=True):
         raise ValueError("finding outcome field has the wrong shape")
+    return entry
+
+
+def verdict_outcome(*, task_id: str, repository: str, pr: int, head: str, started_at: str, recorded_at: str,
+                    finding_ids: list[str] | None = None, label: str | None = None, evidence: str | None = None,
+                    recorded_by: str | None = None) -> dict[str, Any]:
+    """Make a requirement row, or an author label for a verdict with no blocking findings."""
+    entry: dict[str, Any] = dict(schema=OUTCOME_SCHEMA, task_id=task_id, repository=repository, pr=pr, head=head,
+                                 started_at=started_at, recorded_at=recorded_at)
+    if finding_ids is not None and label is None and evidence is None and recorded_by is None:
+        entry.update(kind="verdict_requirement", finding_ids=finding_ids)
+    elif finding_ids is None and evidence:
+        entry.update(kind="verdict_label", label=label, evidence_sha256=hashlib.sha256(evidence.encode()).hexdigest(),
+                     recorded_by=recorded_by)
+    if not _outcome_ok(entry, require_run_binding=True):
+        raise ValueError("verdict outcome field has the wrong shape")
     return entry
 
 
@@ -1530,7 +1562,7 @@ def record_finding_outcomes(batch_state_dir: Path, entries: Iterable[Mapping[str
 
     def base_key(entry: Mapping[str, Any]) -> tuple[str, str, int | str, int, str, str]:
         return (entry["kind"], entry["task_id"], repository_identity(entry["repository"]), entry["pr"],
-                entry["finding_id"], entry.get("contested_by") or "")
+                entry.get("finding_id", ""), entry.get("contested_by") or "")
 
     def run_key(entry: Mapping[str, Any]) -> tuple[str, datetime] | None:
         return (entry["head"], cast(datetime, timestamp(entry["started_at"]))) if "head" in entry else None
@@ -1562,6 +1594,11 @@ def record_finding_outcomes(batch_state_dir: Path, entries: Iterable[Mapping[str
             if held is not None and snapshot["kind"] == "label" and held["label"] != snapshot["label"]:
                 raise OutcomeConflict(
                     f"finding {snapshot['finding_id']} of {snapshot['task_id']} is already labelled {held['label']}")
+            if held is not None and snapshot["kind"] == "verdict_label" and held["label"] != snapshot["label"]:
+                raise OutcomeConflict(f"verdict of {snapshot['task_id']} is already labelled {held['label']}")
+            if (held is not None and snapshot["kind"] == "verdict_requirement"
+                    and held["finding_ids"] != snapshot["finding_ids"]):
+                raise OutcomeConflict(f"blocking findings of {snapshot['task_id']} changed before publication")
             planned.setdefault(exact, snapshot)
         added = 0
         for snapshot, line in checked:
@@ -1577,6 +1614,28 @@ def record_finding_outcomes(batch_state_dir: Path, entries: Iterable[Mapping[str
 
 
 OutcomeFindingKey = tuple[str, int | str, int, str, str, datetime]
+OutcomeVerdictKey = tuple[str, int | str, int, str, datetime]
+
+
+def verdict_outcome_key(entry: Mapping[str, Any], started_at: str) -> OutcomeVerdictKey:
+    """Join a verified verdict or verdict-outcome row to its run."""
+    return (entry["task_id"], repository_identity(entry["repository"]), entry["pr"], entry["head"],
+            cast(datetime, timestamp(started_at)))
+
+
+def read_verdict_outcomes(batch_state_dir: Path) -> tuple[
+    dict[OutcomeVerdictKey, tuple[str, ...]], dict[OutcomeVerdictKey, tuple[str, datetime]],
+]:
+    requirements: dict[OutcomeVerdictKey, tuple[str, ...]] = {}
+    labels: dict[OutcomeVerdictKey, tuple[str, datetime]] = {}
+    for entry in _outcome_lines(batch_state_dir / ROWS_DIR / OUTCOMES_FILE, Counter()):
+        if entry["kind"] == "verdict_requirement":
+            key = verdict_outcome_key(entry, entry["started_at"])
+            requirements.setdefault(key, tuple(entry["finding_ids"]))
+        elif entry["kind"] == "verdict_label" and entry["label"] in FINDING_OUTCOME_LABELS:
+            key = verdict_outcome_key(entry, entry["started_at"])
+            labels.setdefault(key, (entry["label"], cast(datetime, timestamp(entry["recorded_at"]))))
+    return requirements, labels
 
 
 def read_finding_outcomes(batch_state_dir: Path) -> tuple[
@@ -1594,6 +1653,8 @@ def read_finding_outcomes(batch_state_dir: Path) -> tuple[
     unknown: set[OutcomeFindingKey] = set()
     contests: dict[OutcomeFindingKey, datetime] = {}
     for entry in _outcome_lines(batch_state_dir / ROWS_DIR / OUTCOMES_FILE, counts):
+        if entry["kind"] in {"verdict_requirement", "verdict_label"}:
+            continue
         repo_id = repository_identity(entry["repository"])
         moment = cast(datetime, timestamp(entry["recorded_at"]))
         if entry["kind"] == "label":

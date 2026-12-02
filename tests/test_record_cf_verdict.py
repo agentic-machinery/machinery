@@ -1223,6 +1223,99 @@ def _outcomes(tmp_path):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize("kind", ["structured", "prose", "blocked", "withheld_security"])
+def test_blocking_verdict_outcome_required_before_next_round_and_approval(kind, monkeypatch, tmp_path, capsys):
+    """Defect class: a blocking verdict reaches its next round or landing with no recorded outcome."""
+    from dataclasses import replace
+    from datetime import UTC, datetime, timedelta
+
+    from lu_machinery.api import model_stats_rows
+    from lu_machinery.common import task_store_paths
+    from lu_machinery.review import first_pass_report
+    from tests.review.record_support import REPOSITORY
+
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    original_json = recorder._run_json
+    original_facts = recorder.pr_review_facts
+    original_post = recorder._post_verdict
+    moving_head = SHA
+    next_head = "1" * 40
+    reply, verdict, labels = {
+        "structured": (_blocking_reply(["P1", "P2"]), "CHANGES_REQUESTED", ["F1", "F2"]),
+        "prose": ("VERDICT: CHANGES_REQUESTED\nThe requested behavior is missing.", "CHANGES_REQUESTED", [None]),
+        "blocked": ("VERDICT: BLOCKED\nThe necessary test evidence is unavailable.", "BLOCKED", [None]),
+        "withheld_security": (security_reply("correct", "P3"), "CHANGES_REQUESTED", ["F1"]),
+    }[kind]
+
+    def github_json(args, **kwargs):
+        response = original_json(args, **kwargs)
+        if isinstance(args, list) and args[:3] == ["gh", "pr", "view"]:
+            return {**response, "headRefOid": moving_head}
+        if isinstance(args, list) and args[:3] == ["gh", "pr", "list"]:
+            return [{**response[0], "headRefOid": moving_head}]
+        return response
+
+    published_at = (datetime.now(UTC) - timedelta(seconds=1)).replace(microsecond=0).isoformat()
+
+    def post_at_test_time(*args):
+        comment = original_post(*args)
+        comment.update(created_at=published_at, updated_at=published_at)
+        return comment
+
+    monkeypatch.setattr(recorder, "_run_json", github_json)
+    monkeypatch.setattr(recorder, "_post_verdict", post_at_test_time)
+    monkeypatch.setattr(recorder, "pr_review_facts",
+                        lambda *args, **kwargs: replace(original_facts(*args, **kwargs), head_sha=moving_head))
+    monkeypatch.setattr(task_store_paths, "tasks_dir", lambda: tasks)
+    lock_root = tmp_path / "locks"
+    write_task(tasks, reply=reply)
+    assert recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=lock_root)["verdict"] == verdict
+    if kind == "withheld_security":
+        assert "Withheld findings: 1\n" in comments[0]["body"]
+        assert _FINDING not in comments[0]["body"]
+
+    moving_head = next_head
+    write_task(tasks, task_id="review-two", reply=attested_approval(), worktree_base_sha=moving_head)
+    with pytest.raises(recorder.RecordError, match="REVIEW_OUTCOME_REQUIRED"):
+        recorder.budget_check(REPOSITORY, 42, task_root=tasks, head=moving_head)
+    with pytest.raises(recorder.RecordError, match="REVIEW_OUTCOME_REQUIRED"):
+        recorder.dispatch_budget_check(REPOSITORY, number=42, branch=None, head=moving_head, task_root=tasks)
+    with pytest.raises(recorder.RecordError, match="REVIEW_OUTCOME_REQUIRED"):
+        recorder.record("review-two", pr_number=42, task_root=tasks, lock_root=lock_root)
+    assert calls == {"posts": 1, "statuses": 1}
+
+    report_args = ["--batch-state-dir", str(tmp_path), "--days", "30", "--json"]
+    assert first_pass_report.main(report_args) == 0
+    before = json.loads(capsys.readouterr().out)["finding_outcomes"]["capture_required"]
+    assert (before["blocking_verdicts"], before["verdicts_without_outcome"], before["no_outcome_share"]) == (1, 1, 1.0)
+
+    for index, finding in enumerate(labels):
+        args = ["--task-id", "review-one", "--pr", "42",
+                "--label", "fixed", "--evidence", "The next head supplies the missing behavior and test evidence."]
+        if finding is not None:
+            args.extend(["--finding", finding])
+        assert recorder.finding_outcome_main(args) == 0
+        outcome = json.loads(capsys.readouterr().out)
+        assert outcome["status"] == "recorded"
+        if index + 1 < len(labels):
+            with pytest.raises(recorder.RecordError, match=r"REVIEW_OUTCOME_REQUIRED:.*F2"):
+                recorder.budget_check(REPOSITORY, 42, task_root=tasks, head=moving_head)
+            assert first_pass_report.main(report_args) == 0
+            assert json.loads(capsys.readouterr().out)["finding_outcomes"]["capture_required"] == before
+
+    assert recorder.budget_check(REPOSITORY, 42, task_root=tasks, head=moving_head)["admitted"]
+    assert recorder.record("review-two", pr_number=42, task_root=tasks, lock_root=lock_root)["verdict"] == "APPROVED"
+    assert len(comments) == 2
+    assert first_pass_report.main(report_args) == 0
+    after = json.loads(capsys.readouterr().out)["finding_outcomes"]["capture_required"]
+    print(f"{kind}: {json.dumps(before, sort_keys=True)} -> {json.dumps(after, sort_keys=True)}")
+    assert (after["blocking_verdicts"], after["verdicts_without_outcome"], after["no_outcome_share"]) == (1, 0, 0.0)
+    if labels == [None]:
+        assert after["verdict_labels_by_outcome"] == {"fixed": 1}
+        assert not model_stats_rows.read_finding_outcomes(tmp_path)[0]
+
+
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_finding_outcome_verb_refuses_unpublished_unknown_or_nonblocking_findings(monkeypatch, tmp_path, capsys):
@@ -1256,7 +1349,7 @@ def test_finding_outcome_verb_refuses_unpublished_unknown_or_nonblocking_finding
         return recorder.record_finding_outcome("review-one", pr_number=42, finding_id=finding, label=name,
                                                evidence=evidence, task_root=tasks)
 
-    with pytest.raises(recorder.RecordError, match="no published CHANGES_REQUESTED verdict of review review-one"):
+    with pytest.raises(recorder.RecordError, match="no published blocking verdict of review review-one"):
         label("F1", "fixed")
     assert recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")["verdict"] == (
         "CHANGES_REQUESTED")
@@ -1266,11 +1359,11 @@ def test_finding_outcome_verb_refuses_unpublished_unknown_or_nonblocking_finding
     model_stats_rows.record_publications(tmp_path, [model_stats_rows.publication(
         task_id="review-one", repository="owner/repo", pr=43, head="b" * 40, verdict="CHANGES_REQUESTED",
         published_at="2026-09-23T13:00:00Z")])
-    with pytest.raises(recorder.RecordError, match=r"no published CHANGES_REQUESTED verdict .* at its reviewed head"):
+    with pytest.raises(recorder.RecordError, match=r"no published blocking verdict .* at its reviewed head"):
         recorder.record_finding_outcome("review-one", pr_number=43, finding_id="F1", label="fixed", evidence=None,
                                         task_root=tasks)
     for finding in ("F2", "F9"):
-        with pytest.raises(recorder.RecordError, match="is not a P0-P2 finding of review review-one"):
+        with pytest.raises(recorder.RecordError, match="is not a blocking finding of review review-one"):
             label(finding, "fixed")
     with pytest.raises(recorder.RecordError, match="label wrong needs --evidence"):
         label("F1", "wrong", "  ")
@@ -1280,14 +1373,15 @@ def test_finding_outcome_verb_refuses_unpublished_unknown_or_nonblocking_finding
         label("F1", "wrong", "first line\nsecond line")
     with pytest.raises(recorder.RecordError, match="unknown outcome label"):
         label("F1", "dismissed", "a word outside the vocabulary")
-    assert _outcomes(tmp_path) == []
+    [requirement] = _outcomes(tmp_path)
+    assert requirement["kind"] == "verdict_requirement" and requirement["finding_ids"] == ["F1"]
     recorded = label("F1", "wrong", "scripts/example.py:1 already resets the state")
     assert recorded["status"] == "recorded" and recorded["reviewer_model"] == CURRENT_SOL
     assert label("F1", "wrong", "scripts/example.py:1 already resets the state")["status"] == "already recorded"
     assert label("F1", "wrong", "the reset runs on every call")["status"] == "already recorded"
     with pytest.raises(recorder.RecordError, match="already labelled wrong: a finding takes one label"):
         label("F1", "fixed")
-    [line] = _outcomes(tmp_path)
+    [_, line] = _outcomes(tmp_path)
     assert line == {
         "schema": "review-finding-outcome.v1", "kind": "label", "task_id": "review-one", "repository": "owner/repo",
         "pr": 42, "finding_id": "F1", "head": SHA, "started_at": "2026-09-23T12:00:00.000001+00:00",
@@ -1314,7 +1408,7 @@ def test_finding_outcome_verb_refuses_unpublished_unknown_or_nonblocking_finding
     model_stats_rows.record_publications(tmp_path, [model_stats_rows.publication(
         task_id="review-early", repository="owner/repo", pr=42, head=SHA, verdict="CHANGES_REQUESTED",
         published_at="2026-09-23T13:00:00Z")])
-    with pytest.raises(recorder.RecordError, match="no published CHANGES_REQUESTED verdict of review review-early"):
+    with pytest.raises(recorder.RecordError, match="no published blocking verdict of review review-early"):
         recorder.record_finding_outcome("review-early", pr_number=42, finding_id="F1", label="fixed", evidence=None,
                                         task_root=tasks)
     # The command line: exit 1 and a reason on refusal, exit 0 and a JSON receipt otherwise.
@@ -1323,7 +1417,7 @@ def test_finding_outcome_verb_refuses_unpublished_unknown_or_nonblocking_finding
     monkeypatch.setattr(task_store_paths, "tasks_dir", lambda *_args, **_kwargs: tasks)
     assert recorder.main(["finding-outcome", "--task-id", "review-one", "--pr", "42", "--finding", "F2",
                           "--label", "fixed"]) == 1
-    assert "finding outcome refused: finding 'F2' is not a P0-P2 finding" in capsys.readouterr().out
+    assert "finding outcome refused: finding 'F2' is not a blocking finding" in capsys.readouterr().out
     assert recorder.main(["finding-outcome", "--task-id", "review-one", "--pr", "42", "--finding", "F1",
                           "--label", "wrong", "--evidence", "scripts/example.py:1 already resets the state"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "already recorded"
@@ -1357,7 +1451,7 @@ def test_finding_outcome_verb_refuses_unpublished_unknown_or_nonblocking_finding
     write_task(tasks, reply=_blocking_reply(["P2", "P2"]), started_at="2026-09-23T14:00:00.000001+00:00")
     with pytest.raises(recorder.RecordError, match="review task id review-one names 2 runs in the task store"):
         label("F2", "fixed")
-    assert len(_outcomes(tmp_path)) == 4
+    assert len(_outcomes(tmp_path)) == 5
     assert set(censuses) == {
         "review-one", "review-grok", "review-early", "review-text", "review-overflow-0", "review-overflow-1",
     }
@@ -1374,6 +1468,7 @@ def test_record_stores_a_contest_only_against_the_previous_blocking_round(monkey
     the receipt."""
     import dataclasses
 
+    from lu_machinery.api import model_stats_rows
     from lu_machinery.review import capability_failure
 
     tasks, _comments, _calls = setup_record(monkeypatch, tmp_path)
@@ -1399,9 +1494,18 @@ def test_record_stores_a_contest_only_against_the_previous_blocking_round(monkey
         pr_head["sha"] = head
         return recorder.record(task_id, pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
 
-    def publish(task_id, reply, head, **updates):
+    def publish(task_id, reply, head, *, label_findings=True, **updates):
         write_task(tasks, task_id=task_id, reply=reply, worktree_base_sha=head, **updates)
-        return rerun(task_id, head)
+        receipt = rerun(task_id, head)
+        if label_findings and receipt["verdict"] == "CHANGES_REQUESTED":
+            for finding_id in sorted(recorder._blocking_finding_ids(reply) or ()):
+                assert recorder.record_finding_outcome(
+                    task_id, pr_number=42, finding_id=finding_id, label="fixed", evidence=None, task_root=tasks,
+                )["status"] == "recorded"
+        return receipt
+
+    def stored_contests():
+        return [line for line in _outcomes(tmp_path) if line["kind"] == "contest"]
 
     first = publish("review-one", _blocking_reply(["P1", "P2", "P3"]), "1" * 40)
     assert "outcome_contests" not in first
@@ -1415,12 +1519,12 @@ def test_record_stores_a_contest_only_against_the_previous_blocking_round(monkey
     ledger.write_text("".join(line + "\n" for line in ledger.read_text().splitlines() if '"review-two"' not in line))
     third = publish("review-three", _blocking_reply(["P1"], "CONTEST F1: still open\nCONTEST F2: still open"), "3" * 40)
     assert third["outcome_contests"] == "stored against review-two: F1; unmatched: F2"
-    assert [(line["task_id"], line["finding_id"], line["contested_by"]) for line in _outcomes(tmp_path)] == [
+    assert [(line["task_id"], line["finding_id"], line["contested_by"]) for line in stored_contests()] == [
         ("review-one", "F2", "review-two"), ("review-two", "F1", "review-three")]
     # A rerun stores nothing twice, and a rerun of round 2 after round 3 still binds round 1.
     assert rerun("review-three", "3" * 40)["outcome_contests"] == "stored against review-two: F1; unmatched: F2"
     assert rerun("review-two", "2" * 40)["outcome_contests"] == "stored against review-one: F2; unmatched: F3, F9"
-    assert len(_outcomes(tmp_path)) == 2
+    assert len(stored_contests()) == 2
     # A reply whose contested ids are all no P0-P2 finding of the previous round stores nothing and says so.
     assert publish("review-four", _blocking_reply(["P1"], "CONTEST F7: no such finding"), "4" * 40)[
         "outcome_contests"] == "not stored: unmatched: F7"
@@ -1430,7 +1534,7 @@ def test_record_stores_a_contest_only_against_the_previous_blocking_round(monkey
                started_at="2026-09-23T14:00:00.000001+00:00")
     assert publish("review-five", _blocking_reply(["P1"], "CONTEST F1: still open"), "5" * 40)[
         "outcome_contests"] == f"not stored: unresolved: the task record of review-four is not the run published at {'4' * 12}"
-    assert len(_outcomes(tmp_path)) == 2
+    assert len(stored_contests()) == 2
     # Two seats review round 6. The first publishes its rejection before the second records a contest: the sibling
     # is the same round, so the second seat's contest still binds round 5.
     publish("review-six-a", _blocking_reply(["P1"]), "6" * 40)
@@ -1447,29 +1551,34 @@ def test_record_stores_a_contest_only_against_the_previous_blocking_round(monkey
     # Round 9's task id is dispatched again for round 10 and contests round 9's F1: that is its own task, so it is
     # unresolved, never an older round.
     assert publish("review-nine", _blocking_reply(["P1"], "CONTEST F1: still open"), "a" * 40,
-                   started_at="2026-09-23T15:00:00.000001+00:00")["outcome_contests"] == (
+                   started_at="2026-09-23T12:45:00.000001+00:00")["outcome_contests"] == (
         f"not stored: unresolved: the previous round at {'9' * 12} has 0 blocking review(s) of another task; this task "
         "id blocked it too")
     assert [(line["task_id"], line["finding_id"], line["contested_by"], line["head"], line["started_at"])
-            for line in _outcomes(tmp_path)][2:] == [
+            for line in stored_contests()][2:] == [
         ("review-five", "F1", "review-six-b", "5" * 40, "2026-09-23T12:00:00.000001+00:00")]
     # PR1553-R1-F1: label F1 of review-ten run 1, then reuse task id review-ten on a newer head/start on the same PR
     # and contest F1 of run 2 from review-eleven. The contest carries run 2's head/start and never suppresses run 1's
     # label.
     run1_start = "2026-09-23T12:00:00.000001+00:00"
     run2_start = "2026-09-23T12:30:00.000001+00:00"
-    assert publish("review-ten", _blocking_reply(["P1"]), "b" * 40, started_at=run1_start)["verdict"] == "CHANGES_REQUESTED"
+    assert publish("review-ten", _blocking_reply(["P1"]), "b" * 40, started_at=run1_start,
+                   label_findings=False)["verdict"] == "CHANGES_REQUESTED"
     assert recorder.record_finding_outcome(
         "review-ten", pr_number=42, finding_id="F1", label="fixed", evidence=None, task_root=tasks)["status"] == "recorded"
     hot_ten = tasks / "review-ten.json"
     (tasks / "review-ten.20260923T121500Z.archived.json").write_text(
         json.dumps({**json.loads(hot_ten.read_text()), "schema_version": 2, "task_id": "review-ten"}))
     (tasks / "review-ten.20260923T121500Z.archived.result").write_bytes((tasks / "review-ten.result").read_bytes())
-    assert publish("review-ten", _blocking_reply(["P1"]), "c" * 40, started_at=run2_start)["verdict"] == "CHANGES_REQUESTED"
+    assert publish("review-ten", _blocking_reply(["P1"]), "c" * 40, started_at=run2_start,
+                   label_findings=False)["verdict"] == "CHANGES_REQUESTED"
+    # Seed the durable disposition for the archived-run fixture by its full run identity.
+    model_stats_rows.record_finding_outcomes(tmp_path, [model_stats_rows.finding_outcome(
+        kind="label", task_id="review-ten", repository="owner/repo", pr=42, finding_id="F1", head="c" * 40,
+        started_at=run2_start, reviewer_model=CURRENT_SOL, label="fixed", recorded_at="2026-09-23T14:00:00Z",
+    )])
     assert publish("review-eleven", _blocking_reply(["P1"], "CONTEST F1: run 2 finding still open"), "d" * 40)[
         "outcome_contests"] == "stored against review-ten: F1"
-    from lu_machinery.api import model_stats_rows
-
     labels, contests, _ = model_stats_rows.read_finding_outcomes(tmp_path)
     repo_id = model_stats_rows.repository_identity("owner/repo")
     run1_key = ("review-ten", repo_id, 42, "F1", "b" * 40, model_stats_rows.timestamp(run1_start))
@@ -4535,6 +4644,12 @@ def test_record_verdict_emits_effort_resolves_prior_findings_and_reads_back(monk
         agent="codex", model=CURRENT_SOL, effort="high",
         started_at="2026-09-23T12:00:00.000001+00:00",
     )
+    # Publish a pre-requirement marker to exercise the existing diff fallback for historical reviews.
+    recorder._post_verdict("owner/repo", 42, recorder.build_comment(
+        sha=head1, task_id="rev-r1", started="2026-09-23T12:00:00.000001+00:00",
+        verdict="CHANGES_REQUESTED", model=CURRENT_SOL, family="openai", reply=blocking_reply,
+        effort="high", withheld_findings=4,
+    ), "fleet")
     r1 = recorder.record("rev-r1", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert r1["verdict"] == "CHANGES_REQUESTED" and r1["effort"] == "high"
     assert "Reviewer effort: high\n" in comments[0]["body"]

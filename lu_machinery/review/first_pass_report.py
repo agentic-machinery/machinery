@@ -24,6 +24,7 @@ from typing import Any
 from lu_machinery.api import model_stats_rows as msr
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.orchestration.fleet_repos import FleetRepoError
+from lu_machinery.orchestration.integration_sweep import REJECTED
 from lu_machinery.review.findings import outcome_disposition
 
 REPORT_SCHEMA = "first-pass-report.v1"
@@ -46,6 +47,8 @@ class FirstPassInputs:
     outcome_counts: Counter[str]
     resolutions: dict[msr.OutcomeFindingKey, dict[str, Any]]
     resolution_counts: Counter[str]
+    outcome_requirements: dict[msr.OutcomeVerdictKey, tuple[str, ...]]
+    verdict_labels: dict[msr.OutcomeVerdictKey, tuple[str, datetime]]
 
 
 def read_first_pass_inputs(
@@ -59,11 +62,13 @@ def read_first_pass_inputs(
     try:
         labels, contests, outcome_counts = msr.read_finding_outcomes(batch_state_dir)
         resolutions, resolution_counts = msr.read_finding_resolutions(batch_state_dir)
+        outcome_requirements, verdict_labels = msr.read_verdict_outcomes(batch_state_dir)
     except FleetRepoError:
         labels, contests, outcome_counts = {}, {}, Counter({"registry_unreadable": 1})
         resolutions, resolution_counts = {}, Counter({"registry_unreadable": 1})
+        outcome_requirements, verdict_labels = {}, {}
     return FirstPassInputs(read_at, row_data, publications, pub_counts, repo_keys, labels, contests,
-                           outcome_counts, resolutions, resolution_counts)
+                           outcome_counts, resolutions, resolution_counts, outcome_requirements, verdict_labels)
 
 
 def _risk_sort_key(risk: str) -> tuple[int, str]:
@@ -178,7 +183,7 @@ def build_first_pass_report(
                 unique_pubs[pub_key] = (pub_at, entry)
 
     unjoined_in_window = 0
-    cr_pubs_in_window: list[dict[str, Any]] = []
+    blocked_pubs_in_window: list[tuple[datetime, dict[str, Any]]] = []
     by_pr: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
     for pub_at, pub in unique_pubs.values():
         repository = str(pub["repository"])
@@ -198,8 +203,8 @@ def build_first_pass_report(
             if effort == msr.UNKNOWN_EFFORT:
                 effort = msr.comparison_effort(pub.get("effort"))
             review_class = str(matched_row.get("class") or "code/unknown")
-        if since <= pub_at < until and pub.get("verdict") == "CHANGES_REQUESTED":
-            cr_pubs_in_window.append(pub)
+        if since <= pub_at < until and pub["verdict"] in REJECTED:
+            blocked_pubs_in_window.append((pub_at, pub))
         by_pr[(pr_group_repo, pr_num)].append({
             "published_at": pub_at,
             "started": _row_started(matched_row, pub_at),
@@ -248,20 +253,57 @@ def build_first_pass_report(
         wcell[0] += int(approved)
         wcell[1] += 1
 
-    # Finding-outcome coverage over blocking verdicts published in [since, until).
-    labelled_by_task_pr: set[tuple[str, int, str]] = {(k[0], k[2], k[4]) for k in labels}
-    resolved_by_task_pr: set[tuple[str, int, str]] = {(k[0], k[2], k[4]) for k in resolutions}
+    # Join through repository identity and the verdict's task, PR, and head. A report snapshot
+    # cannot count an outcome that was recorded after the snapshot.
+    labelled: dict[tuple[str, int | str, int, str], list[tuple[datetime, datetime]]] = defaultdict(list)
+    resolved: dict[tuple[str, int | str, int, str], list[tuple[datetime, datetime]]] = defaultdict(list)
+    required: dict[tuple[str, int | str, int, str], list[datetime]] = defaultdict(list)
+    verdict_labels = inputs.verdict_labels
+    for task, repo_id, pr, head, started in inputs.outcome_requirements:
+        required[task, repo_id, pr, head].append(started)
+    for (task, repo_id, pr, _, head, started), (_, _, recorded_at) in labels.items():
+        if recorded_at < until:
+            labelled[task, repo_id, pr, head].append((started, recorded_at))
+    for (task, repo_id, pr, _, head, started), resolution in resolutions.items():
+        if (recorded_at := resolution["recorded_at"]) < until:
+            resolved[task, repo_id, pr, head].append((started, recorded_at))
     verdicts_with_label = 0
     verdicts_with_resolution = 0
     verdicts_without_outcome = 0
-    seen_cr: set[tuple[str, int, str]] = set()
-    for entry in cr_pubs_in_window:
-        cr_key = (str(entry["task_id"]), int(entry["pr"]), str(entry["head"]))
-        if cr_key in seen_cr:
+    tracked_verdicts = 0
+    tracked_without_outcome = 0
+    verdict_label_counts: Counter[str] = Counter()
+    seen_blocking: set[tuple[str, int | str, int, str, str]] = set()
+    for published_at, entry in blocked_pubs_in_window:
+        key = msr.publication_key(entry)
+        if key in seen_blocking:
             continue
-        seen_cr.add(cr_key)
-        has_label = cr_key in labelled_by_task_pr
-        has_res = cr_key in resolved_by_task_pr
+        seen_blocking.add(key)
+        # GitHub truncates the publication timestamp to seconds.
+        run_start = max((candidate for candidate in required.get(key[:4], ())
+                         if candidate.replace(microsecond=0) <= published_at), default=None)
+        if run_start is None:
+            has_label = any(run.replace(microsecond=0) <= published_at <= recorded
+                            for run, recorded in labelled.get(key[:4], ()))
+            has_res = any(run.replace(microsecond=0) <= published_at <= recorded
+                          for run, recorded in resolved.get(key[:4], ()))
+        else:
+            tracked_verdicts += 1
+            tracked_key = (*key[:4], run_start)
+            finding_ids = inputs.outcome_requirements[tracked_key]
+            if finding_ids:
+                verdict_task, verdict_repo, verdict_pr, verdict_head, _ = key
+                found = (labels.get((verdict_task, verdict_repo, verdict_pr, fid, verdict_head, run_start))
+                         for fid in finding_ids)
+                has_label = all(item is not None and item[2] < until for item in found)
+            else:
+                label = verdict_labels.get(tracked_key)
+                has_label = label is not None and label[1] < until
+                if label is not None and has_label:
+                    verdict_label_counts[label[0]] += 1
+            # A diff changes a file, but cannot supply an author's disposition of its findings.
+            has_res = False
+            tracked_without_outcome += int(not has_label)
         if has_label:
             verdicts_with_label += 1
         elif has_res:
@@ -328,10 +370,17 @@ def build_first_pass_report(
         "by_task_family_and_risk": by_family_risk,
         "by_write_family_and_risk": by_write_family_risk,
         "finding_outcomes": {
-            "blocking_verdicts": len(seen_cr),
+            "blocking_verdicts": len(seen_blocking),
             "verdicts_with_author_label": verdicts_with_label,
             "verdicts_with_resolution_only": verdicts_with_resolution,
             "verdicts_without_outcome": verdicts_without_outcome,
+            "no_outcome_share": verdicts_without_outcome / len(seen_blocking) if seen_blocking else None,
+            "capture_required": {
+                "blocking_verdicts": tracked_verdicts,
+                "verdicts_without_outcome": tracked_without_outcome,
+                "no_outcome_share": tracked_without_outcome / tracked_verdicts if tracked_verdicts else None,
+                "verdict_labels_by_outcome": dict(sorted(verdict_label_counts.items())),
+            },
             "findings_by_disposition": {
                 name: dispositions[name] for name in ("confirmed", "refuted", "dismissed", "contested")
             },
@@ -380,12 +429,16 @@ def format_first_pass_report(
         f"Blocking verdicts in window: {outcomes['blocking_verdicts']} "
         f"(author-labelled: {outcomes['verdicts_with_author_label']}, "
         f"diff-resolved: {outcomes['verdicts_with_resolution_only']}, "
-        f"no outcome: {outcomes['verdicts_without_outcome']})"
+        f"no outcome: {outcomes['verdicts_without_outcome']} "
+        f"[{_fmt_pct(outcomes['no_outcome_share'])}])"
     )
+    tracked = outcomes["capture_required"]
     lines = [
         f"First-pass review approval ({window['days']}d: {window['since'][:10]} to {window['until'][:10]} UTC)",
         overall_line,
         blocking_line,
+        f"Blocking verdicts recorded with required outcomes: {tracked['blocking_verdicts']} "
+        f"(no outcome: {tracked['verdicts_without_outcome']} [{_fmt_pct(tracked['no_outcome_share'])}])",
         "",
         "By task family (review profile) and risk tier:",
         f"{'Task family':<14} {'Risk tier':<10} {'Approved':>8} {'PRs':>6} {'Rate':>7} {'95% CI':>16}  Note",
