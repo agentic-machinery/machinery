@@ -407,6 +407,7 @@ def test_review_admission_error_names_queried_repository(dispatch, monkeypatch, 
     assert capsys.readouterr().err == f"dispatcher: {detail}\n"
     [record] = store.list_tasks()
     assert (record["repo"], record["error"]) == ("review-target", f"review_setup_refusal: {detail}")
+    assert record["requested_at"] < record["finished_at"] and "admitted_at" not in record
 
 
 pytestmark = pytest.mark.usefixtures("configured_roots")

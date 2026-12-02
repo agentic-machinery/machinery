@@ -274,6 +274,7 @@ def _pr_keys(event: Mapping[str, Any]) -> set[tuple[str, int]]:
     refs = value if isinstance(value, list) else [value]
     keys = {(repo, ref) for ref in refs if type(ref) is int}
     keys.update((repo, number) for number in event.get("delivery_prs") or ())
+    keys.update((repo, number) for number in event.get("opened_prs") or ())
     keys.update((repo, receipt["pr"]) for receipt in event.get("receipts") or ())
     return keys
 
@@ -314,7 +315,8 @@ def _unknown_reason(event: Mapping[str, Any]) -> str | None:
 _ENTRY_FIELDS = ("status", "never_started_reason", "agent", "model", "repo", "pr", "ticket", "pinned_head", "reviewed_sha",
                  "review_round", "verdict", "pr_head_sha", "tested_sha", "run_id", "run_attempt", "ci_binding",
                  "conclusion", "failed_jobs", "attribution", "blamed_pr", "receipt_state", "trace_id", "span_id",
-                 "delivery_prs", "head_sha", "merged_at", "timeline_state", "ci_state", "binding", "binding_reason",
+                 "delivery_prs", "opened_prs", "pr_source", "review_author_span_id",
+                 "head_sha", "merged_at", "timeline_state", "ci_state", "binding", "binding_reason",
                  "requested_task_id", "settle_cause", *emit.STAGE_TIMES)
 # A run's stages: each lasts from one stage time to the next (emit.STAGE_TIMES order).
 RUN_STAGES = ("admission", "setup", "execution", "closeout")
@@ -627,32 +629,57 @@ def _span(stage: str, pr: int, head: str | None, number: int | None, start: date
             "seconds": seconds, "reason": reason}
 
 
-def _run_spans(events: Sequence[Mapping[str, Any]], run: Mapping[str, Any], runs_of_task: int,
+def _review_of_run(event: Mapping[str, Any], run: Mapping[str, Any]) -> bool | None:
+    if isinstance(span := event.get("review_author_span_id"), str):
+        return span == run.get("span_id")
+    if event.get("parent_task_id") == run["task_id"] and isinstance(nonce := event.get("parent_run_nonce"), str):
+        return nonce == run.get("run_nonce")
+    return None
+
+
+def _run_spans(events: Sequence[Mapping[str, Any]], run: Mapping[str, Any], prs: set[int], runs_of_task: int,
                execution: Interval | None) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """The raw spans of one delivered run's PRs and, per stage, why its total is unknown (absent: known)."""
-    repo, prs, task_id = run.get("repo"), set(run.get("delivery_prs") or ()), run["task_id"]
+    repo, task_id = run.get("repo"), run["task_id"]
     spans: list[dict[str, Any]] = []
     unknown: dict[str, str] = {}
     landings = {event["pr"]: event for event in events
                 if event["event_type"] == emit.LANDING_EVENT and event["repo"] == repo and event["pr"] in prs}
-    verdicts = {(event["task_id"], event["run_nonce"]): event for event in events
+    verdicts = {(event["task_id"], event["run_nonce"], event["pr"]): event for event in events
                 if event["event_type"] == emit.REVIEW_EVENT and event["repo"] == repo and event["pr"] in prs}
-    reviewers = {(event["task_id"], event["run_nonce"]): event for event in events
+    reviewers = {(event["task_id"], event["run_nonce"], event["pr"]): event for event in events
                  if event["event_type"] == emit.SETTLEMENT_EVENT and event.get("repo") == repo
                  and event.get("pr") in prs and event.get("mode") == _REVIEW_MODE and event["task_id"] != task_id}
+    other_authors = {pr for event in events if event["event_type"] == emit.SETTLEMENT_EVENT
+                     and event.get("repo") == repo and event.get("mode") == "workspace-write"
+                     and event["task_id"] != task_id
+                     for field in ("opened_prs", "delivery_prs") for pr in event.get(field) or ()}
+    heads: dict[int, set[str]] = {pr: set() for pr in prs}
     for key, review in sorted(reviewers.items(), key=lambda item: item[1]["ts"]):
-        parent, parent_nonce = review.get("parent_task_id"), review.get("parent_run_nonce")
-        if parent == task_id and parent_nonce is not None and parent_nonce != run["run_nonce"]:
-            continue  # this task's other run dispatched it
-        if parent in (None, task_id) and parent_nonce is None and runs_of_task > 1:
-            # No run named (a public event carries no parent ids): never guess which of the task's runs asked,
-            # and keep its span out of every run's spans.
+        verdict = verdicts.get(key)
+        start, end = _time(review.get("requested_at")), _time(review.get("finished_at"))
+        matches = _review_of_run(review, run)
+        verdict_matches = _review_of_run(verdict, run) if verdict is not None else None
+        if matches is not None and verdict_matches is not None and matches != verdict_matches:
             unknown["review"] = "review_run_unattributed"
             continue
-        verdict = verdicts.get(key)
+        matches = matches if matches is not None else verdict_matches
+        if matches is False:
+            continue
+        reversed_times = start is not None and end is not None and end < start
+        outside = execution is not None and not reversed_times and (
+            (start is not None and start >= execution[1]) or (end is not None and end <= execution[0])
+        )
+        if matches is None and outside:
+            continue
+        if verdict is not None and not outside:
+            heads[verdict["pr"]].add(verdict["reviewed_sha"])
+        if matches is None and (runs_of_task > 1 or review["pr"] in other_authors):
+            unknown["review"] = "review_run_unattributed"
+            continue
         spans.append(_span("review", review["pr"], review.get("pinned_head"),
-                           verdict["review_round"] if verdict else None, _time(review.get("requested_at")),
-                           _time(review.get("finished_at")), verdict["verdict"] if verdict else "no_verdict"))
+                           verdict["review_round"] if verdict else None, start, end,
+                           verdict["verdict"] if verdict else "no_verdict"))
     for key, verdict in verdicts.items():
         if key in reviewers or verdict["task_id"] == task_id:
             continue
@@ -660,15 +687,11 @@ def _run_spans(events: Sequence[Mapping[str, Any]], run: Mapping[str, Any], runs
         # review time unknown unless the evidence rules this run out: it names another run of this task, or it was
         # published (after the review ended) before this run began. Publication after the run says nothing about
         # when the review ran.
-        if verdict.get("parent_task_id") == task_id and verdict.get("parent_run_nonce") is not None:
-            if verdict["parent_run_nonce"] != run["run_nonce"]:
-                continue
-        elif execution is not None and _event_time(verdict) < execution[0]:
+        matches = _review_of_run(verdict, run)
+        if matches is False or (matches is None and execution is not None and _event_time(verdict) < execution[0]):
             continue
-        unknown.setdefault("review", "review_settlement_missing")
-    heads: dict[int, set[str]] = {pr: set() for pr in prs}
-    for verdict in verdicts.values():
         heads[verdict["pr"]].add(verdict["reviewed_sha"])
+        unknown.setdefault("review", "review_settlement_missing")
     for pr in sorted(prs):
         landing = landings.get(pr)
         if landing is None:
@@ -716,26 +739,46 @@ def _split(execution: Interval, spans: Sequence[Mapping[str, Any]],
     return seconds
 
 
-def run_split(events: Sequence[Mapping[str, Any]], run: Mapping[str, Any], runs_of_task: int) -> dict[str, Any]:
+def _opened_landings(events: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str], dict[int, datetime]]:
+    """Join unique verified opener receipts to GitHub landing receipts by repository and PR number."""
+    landed = {(event["repo"], event["pr"]): _parse_ts(event["merged_at"])
+              for event in events if event["event_type"] == emit.LANDING_EVENT}
+    openers: dict[tuple[str, int], list[tuple[str, str]]] = {}
+    for event in events:
+        if event["event_type"] == emit.SETTLEMENT_EVENT and event.get("mode") == "workspace-write":
+            for pr in event.get("opened_prs") or ():
+                key = (event.get("repo"), pr)
+                if key in landed:
+                    openers.setdefault(key, []).append((event["task_id"], event["run_nonce"]))
+    by_run: dict[tuple[str, str], dict[int, datetime]] = {}
+    for key, owners in openers.items():
+        if len(owners) == 1:
+            by_run.setdefault(owners[0], {})[key[1]] = landed[key]
+    return by_run
+
+
+def run_split(events: Sequence[Mapping[str, Any]], run: Mapping[str, Any], runs_of_task: int,
+              opened_landings: set[int]) -> dict[str, Any]:
     """One run's stage spans and additive split (``runs[]`` of ``trace``; ``split_state`` says why it may be
     incomplete: ``legacy`` (settled before delivery was recorded), ``no_delivery``, ``incomplete`` or
     ``complete``)."""
     start, end = _time(run.get("running_at")), _time(run.get("provider_exited_at"))
     execution = None if start is None or end is None or end < start else (start, end)
+    prs = set(run.get("delivery_prs") or ()) | opened_landings
     block: dict[str, Any] = {"run_nonce": run["run_nonce"], "settled_at": run["ts"],
                              "execution_s": None if execution is None else round(_length([execution]), 3),
-                             "delivery_prs": run.get("delivery_prs"), "spans": [],
+                             "delivery_prs": sorted(prs) if prs else run.get("delivery_prs"), "spans": [],
                              "stage_seconds": dict.fromkeys(SPAN_STAGES), "slowest_stage": None,
                              "reconciliation_delta_s": None, "unknown_reasons": {}}
-    if "delivery_prs" not in run:
+    if "delivery_prs" not in run and not prs:
         return {**block, "split_state": "legacy"}
     if "delivery_prs" in (run.get("invalid_fields") or ()):
         # A delivery the dispatcher recorded but the event could not carry: delivered, split unknown.
         return {**block, "split_state": "incomplete",
                 "unknown_reasons": dict.fromkeys(SPAN_STAGES, "delivery_prs_invalid")}
-    if not run.get("delivery_prs"):
+    if not prs:
         return {**block, "split_state": "no_delivery"}
-    spans, unknown = _run_spans(events, run, runs_of_task, execution)
+    spans, unknown = _run_spans(events, run, prs, runs_of_task, execution)
     if execution is None:
         unknown = {**dict.fromkeys(_SPAN_ORDER, "execution_unknown"), **unknown}
     block.update(spans=spans, unknown_reasons=dict(sorted(unknown.items())))
@@ -755,10 +798,17 @@ def _slowest(seconds: Mapping[str, float | None]) -> str:
     return max(SPAN_STAGES, key=lambda stage: seconds[stage] or 0.0)
 
 
-def _task_runs(events: Sequence[Mapping[str, Any]], task_id: str) -> list[dict[str, Any]]:
+def _task_runs(events: Sequence[Mapping[str, Any]], task_id: str, *,
+               opened_landings: Mapping[tuple[str, str], Mapping[int, datetime]] | None = None,
+               until: datetime | None = None) -> list[dict[str, Any]]:
+    if opened_landings is None:
+        opened_landings = _opened_landings(events)
     settled = [event for event in events if event["event_type"] == emit.SETTLEMENT_EVENT
                and _matches_task(event, task_id)]
-    return [run_split(events, run, len(settled)) for run in settled]
+    return [run_split(events, run, len(settled), {
+        pr for pr, merged_at in opened_landings.get((run["task_id"], run["run_nonce"]), {}).items()
+        if until is None or merged_at <= until
+    }) for run in settled if until is None or _event_time(run) <= until]
 
 
 def _percentile(values: Sequence[float], percent: int) -> float | None:
@@ -774,26 +824,48 @@ def stage_aggregate(read: _Read, *, since: str | None = None, hours: int | None 
     """Per-stage split over delivered tasks settled in a window (default ``settings.stage_window_hours``, ending at
     ``until`` or now).
 
-    The denominator is tasks: each task with a delivering run settled in the window counts once, by its latest
-    delivering run's settlement time, with its delivering runs' splits summed. A task's split is known only when
-    every one of its delivering runs is complete; p50 and p95 cover known tasks only. Runs settled before delivery
-    was recorded (``legacy``), or whose recorded delivery the event could not carry (``delivery_prs`` invalid),
-    cannot be classified: ``legacy_unclassified_runs`` counts them and ``denominator_complete`` is false while any
-    is in the window.
+    A task with a delivering run in the window counts once. A late landing enters the window once both
+    the opener settlement and the merge have occurred. Its split still uses the opener's own execution.
+    A task's split is known only when every delivering run is complete. p50 and p95 cover known tasks.
+    The GitHub-backed landing count includes unmatched landings, whose task eligibility is unknown.
     """
     if since is None and hours is None:
         hours = settings.stage_window_hours
     window = _window(since, hours, settings, until=until)
-    settled = [event for event in read.in_window(window) if event["event_type"] == emit.SETTLEMENT_EVENT
-               and event["status"] == "done"]
-    legacy = sum(1 for event in settled if event.get("mode") != _REVIEW_MODE and (
-        "delivery_prs" not in event or "delivery_prs" in (event.get("invalid_fields") or ())))
-    tasks = sorted({event["task_id"] for event in settled if event.get("delivery_prs")})
-    rows = []
-    for task_id in tasks:
+    since_time, until_time = window
+    events = read.events
+    opened_landings = _opened_landings(events)
+    tasks: set[str] = set()
+    linked: set[tuple[str, int]] = set()
+    settled = legacy = 0
+    for event in events:
+        if event["event_type"] != emit.SETTLEMENT_EVENT or (settled_at := _event_time(event)) > until_time:
+            continue
+        recorded = set(event.get("delivery_prs") or ())
+        opened = {pr: merged_at for pr, merged_at in opened_landings.get(
+            (event["task_id"], event["run_nonce"]), {}).items() if merged_at <= until_time}
+        linked.update((event["repo"], pr) for pr in recorded)
+        linked.update((event["repo"], pr) for pr in opened)
+        if since_time <= settled_at:
+            settled += 1
+            if event["status"] == "done" and event.get("mode") != _REVIEW_MODE and (
+                    ("delivery_prs" not in event and not opened)
+                    or "delivery_prs" in (event.get("invalid_fields") or ())):
+                legacy += 1
+            if recorded:
+                tasks.add(event["task_id"])
+        if any(since_time <= max(settled_at, merged_at) for pr, merged_at in opened.items() if pr not in recorded):
+            tasks.add(event["task_id"])
+    landings = [event for event in events if event["event_type"] == emit.LANDING_EVENT
+                and since_time <= _parse_ts(event["merged_at"]) <= until_time]
+    unmatched = [{"repo": event["repo"], "number": event["pr"], "merged_at": event["merged_at"]}
+                 for event in landings if (event["repo"], event["pr"]) not in linked]
+    rows: list[dict[str, Any]] = []
+    for task_id in sorted(tasks):
         # Every run whose delivery was recorded, carried or not: one that could not be carried keeps the task's split
         # unknown, wherever it falls in the task's history.
-        runs = [run for run in _task_runs(read.events, task_id) if run["split_state"] not in _UNDELIVERED]
+        runs = [run for run in _task_runs(events, task_id, opened_landings=opened_landings, until=until_time)
+                if run["split_state"] not in _UNDELIVERED]
         complete = all(run["split_state"] == "complete" for run in runs)
         totals = {stage: round(sum(run["stage_seconds"][stage] for run in runs), 3) if complete else None
                   for stage in SPAN_STAGES}
@@ -808,8 +880,10 @@ def stage_aggregate(read: _Read, *, since: str | None = None, hours: int | None 
               "stages": stages, "slowest_stage_counts": dict(sorted(Counter(
                   row["slowest_stage"] for row in rows if row["slowest_stage"]).items())),
               "legacy_unclassified_runs": legacy, "denominator_complete": legacy == 0,
+              "landed_prs": len(landings), "unmatched_landed_prs": len(unmatched),
+              "unmatched_landings": unmatched[-settings.max_items:],
               "tasks": rows[-settings.max_items:]}
-    return read.envelope("stage-aggregate", result, window=window, considered=len(settled))
+    return read.envelope("stage-aggregate", result, window=window, considered=settled)
 
 
 def errors(read: _Read, *, since: str | None = None, hours: int | None = None,

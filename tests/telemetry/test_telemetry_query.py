@@ -556,11 +556,12 @@ def _put(state: Path, event: dict) -> None:
 
 
 def _author(state: Path, *, nonce: str = "run-1", start: float = 0, end: float = 100, prs=(7,),
-            task_id: str = "author", repo: str = "priv") -> None:
+            task_id: str = "author", repo: str = "priv", **record_fields) -> None:
     _put(state, emit_mod.settlement_event({
         "task_id": task_id, "run_nonce": nonce, "status": "done", "repo": repo, "mode": "workspace-write",
         "running_at": _at(start), "provider_exited_at": _at(end),
-        "delivery_prs": [f"example-org/{repo}#{pr}" for pr in prs]}, now=_T0 + timedelta(minutes=end), repos=REPOS))
+        **({"delivery_prs": [f"example-org/{repo}#{pr}" for pr in prs]} if prs else {}),
+        **record_fields}, now=_T0 + timedelta(minutes=end), repos=REPOS))
 
 
 def _review(state: Path, task_id: str, *, start: float, end: float, head: str = _HEAD_A, pr: int = 7,
@@ -710,3 +711,91 @@ def test_stage_aggregate_counts_each_delivered_task_once(spans_state: Path) -> N
     read = query.open_read(spans_state, query.TRUSTED_CALLER, repos=REPOS)
     narrow = query.stage_aggregate(read, settings=query.QuerySettings(stage_window_hours=1))["result"]
     assert narrow["delivered_tasks"] == 0
+
+
+def test_late_landing_joins_the_opener_without_crediting_a_reused_branch(spans_state: Path) -> None:
+    """Defect class: terminal opener and successor landing fail to join, or a later run inherits the opener's PR."""
+    _author(spans_state, end=45, prs=(), opened_prs=["example-org/priv#7"])
+    _author(spans_state, nonce="run-2", start=45, end=50, prs=(), pr=7, opened_prs=[])
+    _author(spans_state, task_id="successor", start=50, end=100, prs=(7,))
+    _review(spans_state, "successor-review", start=55, end=60, parent="successor", parent_nonce="run-1")
+    _landing(spans_state, stays=((80, 90),), attempts=((_HEAD_A, 1, 1, 20, 30),))
+    _landing(spans_state, pr=8)
+    opener, reuse = _runs(spans_state)
+    assert opener["delivery_prs"] == [7] and opener["split_state"] == "complete"
+    assert opener["stage_seconds"] == {"queue": 0.0, "review": 0.0, "ci": 600.0, "authoring_other": 2100.0}
+    assert reuse["split_state"] == "no_delivery"
+    (successor,) = _runs(spans_state, "successor")
+    assert successor["stage_seconds"] == {"queue": 600.0, "review": 300.0, "ci": 0.0, "authoring_other": 2100.0}
+    result = query.stage_aggregate(query.open_read(spans_state, query.TRUSTED_CALLER, repos=REPOS),
+                                   since=_at(60))["result"]
+    assert result["delivered_tasks"] == result["complete_splits"] == 2
+    assert result["landed_prs"] == 2
+    assert result["denominator_complete"] is True
+    assert result["unmatched_landings"] == [{"repo": "priv", "number": 8, "merged_at": "2026-11-28T10:35:00+00:00"}]
+
+
+def test_public_review_joins_the_exact_author_run_without_parent_nonce(
+        spans_state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a public review with a redacted nonce ambiguously joins two runs sharing a PR."""
+    from lu_machinery.dispatcher import cli, ownership, store
+
+    first, second = emit_mod.mint_trace(), emit_mod.mint_trace()
+    _author(spans_state, nonce="run-1", start=0, end=50, repo="pub", **first)
+    _author(spans_state, nonce="run-2", start=60, end=100, repo="pub", **second)
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "author")
+    monkeypatch.setenv(emit_mod.TRACEPARENT_ENV, emit_mod.traceparent(second))
+    parent = {"task_id": "author", "status": "running", "run_nonce": "run-2", "repo": "pub",
+              "mode": "workspace-write", **second}
+    monkeypatch.setattr(store, "read", lambda *_a, **_kw: parent)
+    child_trace = emit_mod.mint_trace()
+    emit_mod.join_inbound_trace(child_trace, {emit_mod.TRACEPARENT_ENV: emit_mod.traceparent(second)})
+    linkage = cli._parent_linkage("review")
+    record = {"task_id": "review", "run_nonce": "review-n", "status": "done", "repo": "pub", "mode": "read-only",
+              "pr": 7, "pinned_head": _HEAD_A, "requested_at": _at(65), "finished_at": _at(70),
+              **child_trace, **linkage}
+    event = emit_mod.settlement_event(record, now=_T0 + timedelta(minutes=70), repos=REPOS)
+    assert event["parent_task_id"] is None and event["parent_run_nonce"] is None
+    assert event["trace_id"] is None and event["review_author_span_id"] == second["span_id"]
+    parent["data_class"] = "private-code"
+    private_link = {**record, **cli._parent_linkage("review")}
+    assert emit_mod.settlement_event(private_link, repos=REPOS)["review_author_span_id"] is None
+    parent.pop("data_class")
+    monkeypatch.setenv(emit_mod.TRACEPARENT_ENV, emit_mod.traceparent(first))
+    stale_link = {**record, "review_author_span": None, **cli._parent_linkage("review")}
+    assert emit_mod.settlement_event(stale_link, repos=REPOS)["review_author_span_id"] is None
+    _put(spans_state, event)
+    _put(spans_state, emit_mod.review_round_event(record, pr=7, reviewed_sha=_HEAD_A, review_round=1,
+                                                verdict="APPROVED", now=_T0 + timedelta(minutes=70), repos=REPOS))
+    _landing(spans_state, repo="pub")
+    first_run, second_run = query.trace(_public(spans_state), "author")["result"]["runs"]
+    assert first_run["stage_seconds"]["review"] == 0.0
+    assert not [span for span in first_run["spans"] if span["stage"] == "review"]
+    assert second_run["stage_seconds"]["review"] == 300.0
+    assert [span["round_or_attempt"] for span in second_run["spans"] if span["stage"] == "review"] == [1]
+
+
+def test_before_hold_refusal_keeps_request_time_and_untimed_review_stays_unknown(
+        spans_state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a pre-hold review refusal discards its request timestamp, leaving the span unknown."""
+    from lu_machinery.dispatcher import store
+    from lu_machinery.dispatcher.types import StartRefusal
+
+    (spans_state / "tasks").mkdir()
+    monkeypatch.setenv("LU_TASKS_DIR", str(spans_state / "tasks"))
+    monkeypatch.setattr(emit_mod, "disk_space", fixtures._ample_disk)
+    monkeypatch.setattr(store, "now", lambda: _at(20))
+    _author(spans_state, repo="pub")
+    _landing(spans_state, repo="pub")
+    metadata = {"repo": "pub", "mode": "read-only", "pr": 7, "pinned_head": _HEAD_A}
+    store.record_admission_refusal("timed", "claude", metadata, StartRefusal.REVIEW_SETUP,
+                                   trace={"requested_at": _at(10)})
+    (run,) = _runs(spans_state)
+    assert run["stage_seconds"]["review"] == 600.0 and run["split_state"] == "complete"
+    assert [(span["start"], span["end"]) for span in run["spans"] if span["stage"] == "review"] == [
+        (query._iso(query._parse_ts(_at(10))), query._iso(query._parse_ts(_at(20)))),
+    ]
+    store.record_admission_refusal("untimed", "claude", metadata, StartRefusal.REVIEW_SETUP)
+    (run,) = _runs(spans_state)
+    assert run["stage_seconds"]["review"] is None and run["unknown_reasons"]["review"] == "endpoint_missing"
+    assert [span["seconds"] for span in run["spans"] if span["stage"] == "review"] == [600.0, None]
