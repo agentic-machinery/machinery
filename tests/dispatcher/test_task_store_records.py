@@ -905,6 +905,36 @@ def test_task_record_write_refuses_non_finite_numbers_and_names_the_field(tmp_pa
     assert sorted(entry.name for entry in tmp_path.iterdir()) == ["worker.json", "worker.json.lock"]
 
 
+def test_oversized_terminal_record_publishes_bounded_failure(tmp_path, monkeypatch):
+    """An oversized settlement leaves the run without a readable terminal failure."""
+    monkeypatch.setenv("LU_TASK_RECORD_MAX_BYTES", "640")
+    target = tmp_path / "worker.json"
+    record = {"task_id": "worker", "run_nonce": "nonce", "status": "running"}
+    store.replace(record, target)
+    before = target.read_bytes()
+    monkeypatch.setenv("LU_TASK_RECORD_MAX_BYTES", str(len(before) - 1))
+    with pytest.raises(store.TaskRecordTooLarge):
+        store.replace(record, target)
+    assert target.read_bytes() == before
+
+    monkeypatch.setenv("LU_TASK_RECORD_MAX_BYTES", "640")
+    terminal = {**record, "status": "done", "usage": {"rows": ["é" * 100]}, "note": "a" * 300}
+    with pytest.raises(store.TaskRecordError) as refused:
+        store.replace(terminal, target, require_existing=True)
+    assert refused.value.code == 'TASK_RECORD_TOO_LARGE: ["usage"]'
+    assert target.read_bytes() == before
+
+    store.publish_failed_record(terminal, target)
+
+    published = json.loads(target.read_bytes())
+    assert published["status"] == "crashed"
+    assert published["error"] == 'TASK_RECORD_TOO_LARGE: ["usage"]'
+    assert published["usage"] is None
+    assert published["note"] == "a" * 300
+    assert published["run_nonce"] == "nonce"
+    assert len(target.read_bytes()) <= 640
+
+
 @pytest.mark.parametrize(
     ("flag", "value"),
     [("hard-timeout", "nan"), ("hard-timeout", "inf"), ("hard-timeout", "-inf"), ("hard-timeout", "1e400"),

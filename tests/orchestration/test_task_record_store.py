@@ -277,6 +277,24 @@ def test_legacy_record_write_refuses_non_finite_numbers_and_names_the_field(tmp_
     assert sorted(entry.name for entry in tmp_path.iterdir()) == ["worker.json"]
 
 
+def test_legacy_record_write_refuses_records_above_the_configured_byte_bound(tmp_path, monkeypatch):
+    """An unbounded legacy task record makes the store and every reader slow or fail."""
+    path = tmp_path / "worker.json"
+    record = {"task_id": "worker", "status": "running", "usage": {"rows": ["é" * 100]}, "note": "a" * 300}
+    expected = json.dumps(record, indent=2).encode("utf-8")
+    monkeypatch.setenv("LU_TASK_RECORD_MAX_BYTES", str(len(expected)))
+    store.write_state_unlocked(path, record)
+    assert path.read_bytes() == expected
+
+    monkeypatch.setenv("LU_TASK_RECORD_MAX_BYTES", str(len(expected) - 1))
+    with pytest.raises(ValueError) as refused:
+        store.write_state_unlocked(path, record)
+    assert isinstance(refused.value, store.OversizedTaskRecord)
+    assert refused.value.code == 'TASK_RECORD_TOO_LARGE: ["usage"]'
+    assert path.read_bytes() == expected
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["worker.json"]
+
+
 def test_foreign_filename_cannot_inject_log_lines(tmp_path, caplog):
     """Defect class: a foreign sidecar filename forges a second log entry."""
     store._REPORTED_FOREIGN.clear()

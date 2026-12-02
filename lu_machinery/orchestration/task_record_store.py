@@ -611,6 +611,15 @@ class NonFiniteRecordValue(ValueError):
         super().__init__(self.code)
 
 
+class OversizedTaskRecord(ValueError):
+    """A serialized task record exceeds the configured byte bound."""
+
+    def __init__(self, field: Any) -> None:
+        self.field = field
+        self.code = f"TASK_RECORD_TOO_LARGE: {json.dumps([field])}"
+        super().__init__(self.code)
+
+
 def _non_finite_field(value: Any, path: list[Any], open_ids: frozenset[int] = frozenset()) -> list[Any] | None:
     """The JSON path of the first NaN or infinity in ``value`` (a dict key included), in the encoder's order.
 
@@ -646,9 +655,25 @@ def record_json(record: dict[str, Any], **kwargs: Any) -> str:
         raise NonFiniteRecordValue(field) from exc
 
 
+def bounded_record_json(record: dict[str, Any], *, trailing_newline: bool = False, **kwargs: Any) -> str:
+    """Serialize a record for storage, counting the final newline when the writer adds one."""
+    limit = int(os.environ.get("LU_TASK_RECORD_MAX_BYTES", str(4 * 1024 * 1024)))
+    if limit <= 0:
+        raise ValueError("LU_TASK_RECORD_MAX_BYTES must be positive")
+    text = record_json(record, **kwargs)
+    if trailing_newline:
+        text += "\n"
+    if len(text.encode("utf-8")) > limit:
+        # A one-member object measures the field at the same indentation as in the full record.
+        field = max(record, key=lambda key: len(record_json({key: record[key]}, **kwargs).encode("utf-8")),
+                    default=None)
+        raise OversizedTaskRecord(field)
+    return text
+
+
 def write_state_unlocked(path: Path, state: dict[str, Any]) -> None:
     """Replace state while the caller holds its per-task lock."""
-    text = record_json(state, default=str)
+    text = bounded_record_json(state, default=str)
     tmp = path.with_suffix(f".json.tmp.{os.getpid()}")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
