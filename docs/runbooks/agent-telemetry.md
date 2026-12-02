@@ -199,11 +199,16 @@ Anchor the loop on DORA's flow and stability metrics plus first-pass review appr
 metrics in tension, never turn a metric into a quota) and blameless source fixes (Google SRE book,
 ch. 15, *Postmortem Culture*):
 
-- **Metrics and counter-metric pairs:** lead time for changes (`lead_time_p50_s`) paired with PR
-  CI failure rate (`ci_failure_rate`) or rework after merge; delivery throughput (merges per day)
-  paired with merge-queue re-entry (`merge_queue_reentry_rate`); change failure and rework paired
-  with lead time; recovery time paired with worker done rate (`worker_done_rate`); first-pass
-  review approval (`first_pass_approval_rate`) paired with rework after merge and review rounds.
+- **Metrics and counter-metric pairs:** Anchor on DORA's flow and stability axes using only
+  series with a recorded denominator: lead time (`lead_time_p50_s`) paired with PR CI failure
+  rate (`ci_failure_rate`); delivery throughput (the week's merged count—`lead_time_p50_s`
+  denominator, or `/7` for merges per day) paired with merge-queue re-entry
+  (`merge_queue_reentry_rate`); first-pass review approval (`first_pass_approval_rate`) paired
+  with review rounds (`review_rounds_per_merged_pr`); and worker done rate (`worker_done_rate`)
+  paired with `lead_time_p50_s` or `ci_failure_rate`. `rework_after_merge` and
+  `merge_queue_ejections` remain `gaps`, and recovery time (time-to-restore) is not yet a report
+  series, so none of those is a target or counter-metric until a recorded source and denominator
+  exist.
 - **Daily check:** Every day read the rolling 7-day process report and 24-hour errors/capacity,
   check every open improvement item (`IMP-` in CTO driver state) against its baseline, target,
   direction and counter-metric (reached: close with evidence; moving or inconclusive: keep with a

@@ -17,7 +17,8 @@ with an alias prefixed `ML-`, an owner and a done condition:
 - statement: date (`date -u`), what happened as fact, impact and root cause in the CTO's
   process. Ask why until you reach why the process allowed it ("I forgot" is not a cause);
 - done-when: the corrective change landed;
-- evidence: the PR or commit, recorded with `lu-driver-state evidence <id>`.
+- evidence: the PR or commit, recorded with
+  `lu-driver-state evidence <id> --claim '<claim>' --command '<command>' --excerpt '<excerpt>'`.
 
 Operator corrections are always entries, kept private in the tracker.
 
@@ -62,7 +63,8 @@ an `--owner`, a `--done-when` (the target reading) and a `--statement` carrying:
   and daily readings with `lu-driver-state note <id> <text>`).
 
 List open items with `lu-driver-state list --lane cto --kind goal` (filter `IMP-`). Close an
-item only after recording the qualifying report reading with `lu-driver-state evidence <id>`,
-then `status <id> done`. Drop an ineffective item with
+item only after recording the qualifying report reading with
+`lu-driver-state evidence <id> --claim '<reading>' --command '<command>' --excerpt '<excerpt>'`,
+then `lu-driver-state status <id> done --reason '<why>'`. Drop an ineffective item with
 `lu-driver-state status <id> dropped --reason 'operator order C-9215: <why>'` (dropping
 requires an operator reference in `--reason`).

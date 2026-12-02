@@ -221,9 +221,11 @@ tracking `IMP-` items in driver state separate from mistakes
    share or partial window is never evidence of a good week.
 2. **Check open `IMP-` items.** For each open item, confirm from `gh` whether its fix landed,
    then check its metric and counter-metric against the rolling report: give an unlanded item a
-   blocker line in step 9; close one that reached its target with `lu-driver-state evidence` and
-   `status <id> done`; note the next check date for one still moving or inconclusive; revert,
-   drop or replace one with no effect after two daily reads (never stack fixes).
+   blocker line in step 9; close one that reached its target with
+   `lu-driver-state evidence <id> --claim '<reading>' --command '<command>' --excerpt '<excerpt>'`
+   and `lu-driver-state status <id> done --reason '<why>'` (step 7); note the next check date
+   for one still moving or inconclusive; revert, drop or replace one with no effect after two
+   daily reads (never stack fixes).
 3. **Act the same day.** While below the runbook's three-item cap and slot budget, pick the
    worst constraint (or a blocking data gap), open or update one `IMP-` item, file its owned
    issue linked to its stream epic (core P4), and dispatch the fix the same day the analysis
