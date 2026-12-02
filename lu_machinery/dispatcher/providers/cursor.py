@@ -66,6 +66,9 @@ def _version_banner(executable: str, env: Mapping[str, str]) -> str:
 _MAX_BUILD_FILES = 20_000
 # Top-level directories cursor-agent writes live runtime state into inside ``versions/<version>`` (#1930).
 _RUNTIME_STATE_DIRS = frozenset({".running"})
+_SINGLE_TURN_FLAG = "--single-turn"
+_SINGLE_TURN_TOKENS = (b'"--single-turn"', b"'--single-turn'")
+_MAX_CLI_SCRIPT_BYTES = 32 * 1024 * 1024
 
 
 def _file_digest(path: str) -> str:
@@ -174,6 +177,42 @@ def admit_build(build: Mapping[str, str], *, formal: bool) -> None:
     if formal and build.get("channel") != LEGACY:
         raise CliBuildError("cursor_cli_build_unqualified",
                             f"{build.get('channel')} build {build.get('version')} is not qualified for formal review")
+
+
+def supports_single_turn(build: Mapping[str, str]) -> bool:
+    """Whether an identified legacy ``cursor-agent`` build registers ``--single-turn`` (#1933).
+
+    Legacy installs execute ``<versions>/<version>/index.js`` beside the launcher script. Reading that
+    regular file without following symlinks and under a byte cap verifies the hidden ``--single-turn``
+    option exists before ``build()`` passes it; any other layout, unreadable file, or build without the
+    option returns ``False`` so callers keep today's argv and strict attestation governs.
+    """
+    if build.get("channel") != LEGACY:
+        return False
+    entry_point = build.get("entry_point")
+    if not isinstance(entry_point, str) or not entry_point:
+        return False
+    entry = Path(entry_point)
+    if not entry.is_absolute() or entry.name != CLI or entry.parent.parent.name != "versions":
+        return False
+    script = entry.parent / "index.js"
+    fd = -1
+    try:
+        fd = os.open(os.fspath(script), os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_CLI_SCRIPT_BYTES:
+            return False
+        handle, fd = os.fdopen(fd, "rb"), -1
+        with handle:
+            payload = handle.read(_MAX_CLI_SCRIPT_BYTES + 1)
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(payload) > _MAX_CLI_SCRIPT_BYTES:
+        return False
+    return any(token in payload for token in _SINGLE_TURN_TOKENS)
 
 
 def _init_model(event: object) -> str | None:
@@ -350,7 +389,11 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         found = shutil.which(CLI, path=child_env.get("PATH", os.defpath))
         if found is None:
             raise CliBuildError("cursor_cli_build_unknown", f"{CLI} is not on PATH")
-        admit_build(cli_build(found, child_env), formal=formal_review(spec))
+        formal = formal_review(spec)
+        identified = cli_build(found, child_env)
+        admit_build(identified, formal=formal)
+        if formal and supports_single_turn(identified):
+            argv.append(_SINGLE_TURN_FLAG)
     return Invocation(argv, spec.prompt_file.read_bytes(), child_env, None)
 
 

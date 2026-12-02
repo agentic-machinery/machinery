@@ -282,8 +282,10 @@ def _inject_codex_developer_instructions(argv: list[str], core: str) -> list[str
 
 _CURSOR_REVIEW_REPLY = (
     b"Finish every tool call, including background checks, before sending a verdict. "
-    b"Run checks in the foreground when possible and wait for any pending tool results. "
-    b"If a delayed tool notification requires more verification, finish that work and resend the complete object.\n"
+    b"Run checks in the foreground and wait for any pending tool results. "
+    b"If any delayed tool or subagent notification arrives after your verdict, "
+    b"even when no more verification is needed and its result is already included, "
+    b"never write prose; finish any remaining work and resend only the complete bare JSON object.\n"
     b"Return exactly one code-review-findings.v1 JSON object as the final reply. "
     b"Put explanatory text inside the object. Omit code fences, introductory text, and follow-up prose.\n\n"
 )

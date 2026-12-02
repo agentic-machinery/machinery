@@ -972,3 +972,66 @@ def test_unified_build_is_refused_for_formal_review_before_start(tmp_path, monke
         assert exc.value.code == "cursor_cli_build_unqualified"
     with pytest.raises(provider.CliBuildError, match=r"^cursor_cli_build_unknown: cursor-agent is not on PATH"):
         provider.build(spec, {"PATH": str(tmp_path / "empty")})
+
+
+def test_cursor_formal_review_passes_single_turn_only_on_verified_legacy_builds(tmp_path, monkeypatch):
+    """Defect class: Cursor formal review runs post-turn background continuation that glues text onto the verdict."""
+    from lu_machinery.dispatcher.providers import cursor as provider
+
+    monkeypatch.setattr(provider, "_workspace_config_dir", lambda *args, **kwargs: None)
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("review\n", encoding="utf-8")
+
+    # Legacy build whose index.js registers --single-turn (matches cursor-agent 2026.11.30..2026.12.02).
+    bin_dir, entry, _ = _layout(tmp_path / "verified", "legacy")
+    index_js = entry.parent / "index.js"
+    index_js.write_text(
+        'program.addOption(new Option("--single-turn","Finish after the initial user turn").default(false));\n',
+        encoding="utf-8",
+    )
+    env = {"PATH": str(bin_dir), "HOME": str(tmp_path / "verified" / "home"), "LU_TASK_SCRATCH": str(tmp_path)}
+
+    for options in (
+        {"pr": "4024", "require_review_verdict": "True"},
+        {"branch": "claude/turn-kd-10-ckad44-opus"},
+        {"review_attempt": "/manifest.json", "review_id": "r1", "attempt_id": "a1"},
+    ):
+        spec = TaskSpec("cursor-formal", "cursor", "grok-4.7-high", None, "read-only", tmp_path, prompt,
+                        tmp_path / "final", options=options)
+        assert "--single-turn" in provider.build(spec, env).argv
+
+    # Non-formal runs (contract canary, plain read-only, write worker, dry-run) do not pass --single-turn.
+    for mode, options in (
+        ("read-only", {"pinned_head": "a" * 40, "require_review_verdict": "True"}),
+        ("read-only", {}),
+        ("workspace-write", {"branch": "claude/x"}),
+        ("read-only", {"pr": "4024", "dry_run": "True"}),
+    ):
+        spec = TaskSpec("cursor-nonformal", "cursor", "grok-4.7-high", None, mode, tmp_path, prompt,
+                        tmp_path / "final", options=options)
+        assert "--single-turn" not in provider.build(spec, env).argv
+
+    formal_spec = TaskSpec("cursor-formal", "cursor", "grok-4.7-high", None, "read-only", tmp_path, prompt,
+                           tmp_path / "final", options={"pr": "4024", "require_review_verdict": "True"})
+
+    # A legacy build whose index.js lacks --single-turn or is absent keeps today's argv without --single-turn.
+    index_js.write_text('program.addOption(new Option("--print","Print responses"));\n', encoding="utf-8")
+    assert "--single-turn" not in provider.build(formal_spec, env).argv
+    index_js.unlink()
+    assert "--single-turn" not in provider.build(formal_spec, env).argv
+
+    # A plain standalone cursor-agent (outside versions/<version>/) does not verify --single-turn.
+    plain_bin, _, _ = _layout(tmp_path / "plain", "plain")
+    plain_env = {"PATH": str(plain_bin), "HOME": str(tmp_path / "plain" / "home")}
+    assert "--single-turn" not in provider.build(formal_spec, plain_env).argv
+
+    # A symlinked index.js fails closed (never followed).
+    outside = tmp_path / "outside.js"
+    outside.write_text('new Option("--single-turn")', encoding="utf-8")
+    index_js.symlink_to(outside)
+    assert not provider.supports_single_turn(
+        {"channel": provider.LEGACY, "entry_point": str(entry.resolve())}
+    )
+    assert not provider.supports_single_turn(
+        {"channel": provider.UNIFIED, "entry_point": str(entry.resolve())}
+    )
