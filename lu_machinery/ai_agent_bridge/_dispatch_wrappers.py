@@ -390,8 +390,14 @@ Read that schema: overall requires correctness, explanation, confidence, and
 carries review_complete: JSON true when the review is finished (an approval
 without it is refused), false when it is not; each
 finding requires id, title, body, priority, confidence, category, location,
-verbatim, why_wrong, smallest_fix, sources. Do not add fields or wrap the object
-in another object. Retain every material and nonblocking finding, including
+verbatim, why_wrong, smallest_fix, sources. Where the schema bound to your
+reply defines them, give every P0-P2 finding its origin
+(kind new, exposed, worsened or pre_existing; for pre_existing, outside_obligation
+names the evidence that the defect lies outside the frozen obligation) and its
+trigger (actor, entry_point, producer, consequence; a source-backed race trace
+counts). Give null for origin, trigger or outside_obligation when you have no
+evidence for it; never a placeholder. These fields are recorded for audit and
+do not change which findings block. Do not add fields the bound schema lacks or wrap the object in another object. Retain every material and nonblocking finding, including
 nonblocking findings with an approving verdict; choose judgment and confidence
 independently.
 

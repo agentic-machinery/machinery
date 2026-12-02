@@ -90,6 +90,52 @@
       "type": "integer",
       "minimum": 1
     },
+    "nonblank": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "origin": {
+      "type": "object",
+      "description": "Review policy section 3 rule 3. kind: new; exposed or worsened (a pre-existing defect this change exposes or worsens); or pre_existing (neither). outside_obligation, for pre_existing only: the evidence that the defect lies outside the frozen acceptance criteria and scope; null or omitted when there is none. Recorded for audit (#1942); it does not change which findings block.",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["new", "exposed", "worsened", "pre_existing"]
+        },
+        "outside_obligation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/nonblank"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "trigger": {
+      "type": "object",
+      "description": "Review policy section 3 rule 1: who or what reaches the defect (actor) through which supported entry point in normal use, the supported producer of the input, and the material consequence. A source-backed trace of a race or interleaving counts; a deterministic reproduction is not required. Recorded for audit (#1942); it does not change which findings block.",
+      "additionalProperties": false,
+      "required": ["actor", "entry_point", "producer", "consequence"],
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/nonblank"
+        },
+        "entry_point": {
+          "$ref": "#/$defs/nonblank"
+        },
+        "producer": {
+          "$ref": "#/$defs/nonblank"
+        },
+        "consequence": {
+          "$ref": "#/$defs/nonblank"
+        }
+      }
+    },
     "overall": {
       "type": "object",
       "additionalProperties": false,
@@ -206,6 +252,28 @@
         },
         "sources": {
           "$ref": "#/$defs/sources"
+        },
+        "origin": {
+          "description": "Optional; null or omitted when not given.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/origin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "trigger": {
+          "description": "Optional; null or omitted when not given.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/trigger"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     }

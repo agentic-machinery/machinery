@@ -129,6 +129,7 @@ from lu_machinery.review.review_contract import (
     ItemChunk,
     _effective_verdict,
     _explanation_rejections,
+    _is_placeholder,
     attests_completion,
     canonical_receipt_payload,
     captured_sources_events,
@@ -352,12 +353,14 @@ class _SecuritySignals:
     visible prose (code fences and top-level JSON values removed) and every decoded string of each
     distinct JSON reading (``payload`` and the Markdown top-level values), so neither a JSON escape nor
     an indented code block hides a declaration or a finding. ``None`` for ``texts`` means the reply's
-    JSON cannot be decided.
+    JSON cannot be decided. ``text`` is what a search of the whole reply reads. All of them are read from one
+    text, ``_audit_free_view`` of the reply, so no representation of shadow audit text reaches a security read.
     """
 
     payload: Mapping[str, Any] | None
     texts: tuple[str, ...] | None
     security_findings: tuple[str, ...]
+    text: str = ""
 
     @property
     def open(self) -> bool:
@@ -374,7 +377,77 @@ class _SecuritySignals:
 _UNDECIDABLE = _SecuritySignals(None, None, ())
 
 
+_AUDIT_FIELDS = ("origin", "trigger")
+
+
+def _members(text: str, start: int, opener: str, closer: str) -> Iterator[tuple[Any, int, int]]:
+    """The members of the JSON object or array opening at ``text[start]``: key (None in an array), value start, end."""
+    position = _skip_json_whitespace(text, start + 1)
+    while text[position] != closer:
+        key = None
+        if opener == "{":
+            key, position = json_depth.raw_decode(text, position, max_depth=_JSON_MAX_DEPTH)
+            position = _skip_json_whitespace(text, _skip_json_whitespace(text, position) + 1)
+        _, end = json_depth.raw_decode(text, position, max_depth=_JSON_MAX_DEPTH)
+        yield key, position, end
+        position = _skip_json_whitespace(text, end)
+        if text[position] == ",":
+            position = _skip_json_whitespace(text, position + 1)
+
+
+def _skip_json_whitespace(text: str, position: int) -> int:
+    while text[position] in " \t\r\n":
+        position += 1
+    return position
+
+
+def _audit_free_view(reply: str) -> str:
+    """The reply every security read reads (#1942): a schema-valid reply with its shadow audit text masked.
+
+    The audit fields (``_AUDIT_FIELDS``) are recorded for audit only, and main's schema refused them, so their text
+    never declares a security verdict. In the one findings object of a schema-valid reply (bare, in one whole fence,
+    or in the review-loop envelope's one fence), the characters of every audit string value except ``origin.kind``
+    (a fixed enum) become ``x``. Every other byte, line and layout is kept, so a reply without audit text reads exactly
+    as on main, and a reply with it reads as the same reply with neutral audit text. Any other reply is read as it is.
+    """
+    structured = _structured_reply(reply)
+    if structured is None or not any(key in finding for finding in structured[0]["findings"] for key in _AUDIT_FIELDS):
+        return reply
+    masked = list(reply)
+    try:
+        for key, value, _ in _members(reply, _findings_object_start(reply), "{", "}"):
+            if key != "findings":
+                continue
+            for _, finding, _ in _members(reply, value, "[", "]"):
+                for field, audit, _ in _members(reply, finding, "{", "}"):
+                    if field not in _AUDIT_FIELDS or reply[audit] != "{":
+                        continue
+                    for name, literal, end in _members(reply, audit, "{", "}"):
+                        if name != "kind" and reply[literal] == '"':
+                            masked[literal + 1:end - 1] = "x" * (end - literal - 2)
+    except (ValueError, IndexError, RecursionError):  # The object was already read whole, so this is unreachable.
+        return reply
+    return "".join(masked)
+
+
+def _findings_object_start(reply: str) -> int:
+    """Where the one findings object of a schema-valid reply opens: bare, or on the line after its one fence opens."""
+    start = len(reply) - len(reply.lstrip(" \t\r\n"))
+    if reply[start] != "{":
+        from markdown_it import MarkdownIt
+
+        (fence,) = (token for token in MarkdownIt("commonmark").parse(reply) if token.type == "fence")
+        if fence.map is None:
+            raise ValueError("a parsed fence has no line map")
+        lines = _commonmark_lines(reply, keepends=True)
+        start = _skip_json_whitespace(reply, sum(len(line) for line in lines[:fence.map[0] + 1]))
+    if reply[start] != "{":
+        raise ValueError("the findings object does not open where the reply's reader found it")
+    return start
+
+
 def _security_signals(reply: str) -> _SecuritySignals:
+    reply = _audit_free_view(reply)
     values: list[Any] = []
     try:
         payload: dict[str, Any] | None = parse_reviewer_json(reply)
@@ -404,7 +477,9 @@ def _security_signals(reply: str) -> _SecuritySignals:
         for finding in value["findings"]
         if isinstance(finding, Mapping) and finding.get("category") == SECURITY_CATEGORY
     ))
-    return _SecuritySignals(payload, (prose, *(text for value in values for text in _strings(value))), findings)
+    return _SecuritySignals(
+        payload, (prose, *(string for value in values for string in _strings(value))), findings, reply,
+    )
 
 
 def _signed_off(reply: str, signals: _SecuritySignals) -> bool:
@@ -587,7 +662,7 @@ def _security_sensitive(*, task: Mapping[str, Any], reply: str, pr: Mapping[str,
         profile == "security"
         or signals.texts is None
         or bool(signals.security_findings)
-        or _SECURITY_VERDICT.search(reply) is not None
+        or _SECURITY_VERDICT.search(signals.text) is not None
         or signals.declarations > 0
         or _security_labeled(pr)
     )
@@ -3538,6 +3613,44 @@ def _structured_reply(reply: str) -> tuple[Mapping[str, Any], Any] | None:
     return (payload, evidence) if evidence is not None and isinstance(payload, Mapping) else None
 
 
+# Values that state no evidence, on top of the review contract's placeholders (``_is_placeholder``). This is a floor,
+# not a complete vocabulary: the C-9230 held-out audit decides completeness before any enforcement reads the record.
+_NO_EVIDENCE = frozenset({
+    "n/a", "na", "n.a", "none", "null", "nil", "nothing", "no", "unknown", "not known", "not applicable",
+    "not given", "not provided", "not available", "tbd", "todo", "?", "-", "--", "—", "–",
+})
+
+
+def _would_downgrade(reply: str) -> tuple[str, ...]:
+    """Shadow record (#1942): the non-security P0-P2 findings review policy section 3 rule 3 would make follow-ups.
+
+    A finding qualifies only when its origin is ``pre_existing`` with evidence that it lies outside the frozen
+    obligation, and it names its trigger. A missing, null or placeholder value (the review contract's
+    ``_is_placeholder`` or ``_NO_EVIDENCE``) never qualifies a finding; a strict-schema provider such as Codex must send every key, so null
+    means not given. Which findings block is unchanged.
+    """
+    structured = _structured_reply(reply)
+    if structured is None:
+        return ()
+
+    def evidence(value: Any) -> bool:
+        return (
+            isinstance(value, str) and not _is_placeholder(value)
+            and value.strip().rstrip(".").strip().casefold() not in _NO_EVIDENCE
+        )
+
+    return tuple(
+        finding["id"] for finding in structured[0]["findings"]
+        if finding["category"] != "security"
+        and finding["priority"] in LABELLED_PRIORITIES
+        and isinstance(origin := finding.get("origin"), Mapping)
+        and origin["kind"] == "pre_existing"
+        and evidence(origin.get("outside_obligation"))
+        and isinstance(trigger := finding.get("trigger"), Mapping)
+        and all(evidence(trigger[key]) for key in ("actor", "entry_point", "producer", "consequence"))
+    )
+
+
 def _blocking_finding_ids(reply: str) -> frozenset[str] | None:
     """The ids of the P0-P2 findings of a structured reply; None when the reply has no structured findings."""
     structured = _structured_reply(reply)
@@ -4064,6 +4177,11 @@ def read_verdict(
                     "label": None,
                     "contested": False,
                 })
+    if pub["verdict"] == "CHANGES_REQUESTED":
+        shadow = set(_would_downgrade(reply))
+        for entry in findings_out:
+            if entry["finding_id"] in shadow:
+                entry["would_downgrade"] = True
     result: dict[str, Any] = {
         "task": task_id,
         "repository": pub["repository"],
@@ -4765,6 +4883,8 @@ def record(
     }
     if residuals:
         result["residuals"] = list(residuals)
+    if verdict == "CHANGES_REQUESTED" and (would_downgrade := _would_downgrade(reply)):
+        result["would_downgrade"] = list(would_downgrade)
     if contests is not None:
         result["outcome_contests"] = contests
     if resolutions is not None:

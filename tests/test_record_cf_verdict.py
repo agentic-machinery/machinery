@@ -1774,6 +1774,134 @@ def test_pure_findings_object_with_a_blocking_entry_records_rejection(monkeypatc
     assert statuses[0]["state"] == "failure"
 
 
+_TRIGGER = {"actor": "An author", "entry_point": "The recorder CLI", "producer": "A review run",
+            "consequence": "A wrong verdict"}
+_OUTSIDE = {"kind": "pre_existing", "outside_obligation": "No frozen criterion covers the archive reader."}
+
+
+@pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
+@pytest.mark.parametrize(("tags", "would_downgrade"), [
+    pytest.param([{"origin": _OUTSIDE, "trigger": _TRIGGER}], ["F1"], id="outside_obligation_recorded_still_blocks"),
+    pytest.param([{"origin": {"kind": "pre_existing"}, "trigger": _TRIGGER}], None, id="no_obligation_evidence"),
+    pytest.param([{"origin": _OUTSIDE}], None, id="missing_or_blank_trigger"),
+    pytest.param(["security", {}], None, id="security_with_untagged_publishes"),
+])
+@pytest.mark.usefixtures("agent_runtime_roots")
+def test_would_downgrade_is_recorded_without_changing_blockers(monkeypatch, tmp_path, tags, would_downgrade):
+    """Defect class: a finding review policy section 3 rule 3 would make a follow-up is not recorded for audit, or
+    a finding's origin or trigger fields (missing, blank or pre_existing) change which findings block (#1942)."""
+    tasks, comments, _ = setup_record(monkeypatch, tmp_path)
+    payload = structured_review(len(tags))
+    for number, tag in enumerate(tags):
+        if tag == "security":
+            payload["findings"][number] = security_finding()
+        else:
+            payload["findings"][number].update(tag)
+    reply = json.dumps(payload)
+    write_task(tasks, reply=reply)
+    result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert result["verdict"] == sweep.lookup_verdict(comments, SHA, "fleet").state == "CHANGES_REQUESTED"
+    assert result.get("would_downgrade") == would_downgrade
+    # Every P2 finding still blocks, as on main: the fields are recorded for audit only.
+    assert recorder._blocking_findings(reply) == tuple(
+        (f"F{number}", "P2", "scripts/example.py") for number in range(1, len(tags) + 1)
+    )
+    if "origin" in tags[0] and "trigger" not in tags[0]:
+        payload["findings"][0]["trigger"] = {**_TRIGGER, "actor": " \t"}
+        assert recorder._would_downgrade(json.dumps(payload)) == ()
+        payload["findings"][0]["trigger"] = None
+        assert recorder._would_downgrade(json.dumps(payload)) == ()
+        payload["findings"][0].update(origin={**_OUTSIDE, "outside_obligation": None}, trigger=_TRIGGER)
+        assert recorder._would_downgrade(json.dumps(payload)) == ()
+        # A placeholder is not evidence (review_contract._is_placeholder).
+        payload["findings"][0].update(origin={**_OUTSIDE, "outside_obligation": "unknown"}, trigger=_TRIGGER)
+        assert recorder._would_downgrade(json.dumps(payload)) == ()
+        payload["findings"][0].update(origin=_OUTSIDE, trigger={**_TRIGGER, "producer": "unknown"})
+        assert recorder._would_downgrade(json.dumps(payload)) == ()
+
+
+@pytest.mark.parametrize("placeholder", ["N/A", " n/a. ", "None", "NA", "Not applicable", "TBD", "—", "?"])
+def test_no_evidence_placeholders_never_qualify_would_downgrade(placeholder):
+    """Defect class: placeholder evidence (an N/A-style value in outside_obligation or a trigger field) qualifies a
+    finding as would_downgrade (#1942)."""
+    payload = structured_review(1)
+    payload["findings"][0].update(origin=_OUTSIDE, trigger=_TRIGGER)
+    assert recorder._would_downgrade(json.dumps(payload)) == ("F1",)
+    for origin, trigger in [({**_OUTSIDE, "outside_obligation": placeholder}, _TRIGGER)] + [
+        (_OUTSIDE, {**_TRIGGER, key: placeholder}) for key in _TRIGGER
+    ]:
+        payload["findings"][0].update(origin=origin, trigger=trigger)
+        assert recorder._would_downgrade(json.dumps(payload)) == ()
+
+
+def test_audit_fields_do_not_change_the_security_decision():
+    """Defect class: the shadow audit text (origin, trigger) of a schema-valid reply, or its removal, changes the
+    security reading: a declaration there refuses an approval, spoils a sign-off or withholds the comment, or
+    normalizing the reply changes how main reads the text around it (#1942)."""
+    payload = structured_review(1)
+    payload["overall"].update(correctness="correct", explanation=f"{recorder.SECURITY_ATTESTATION}\nOne follow-up.")
+    payload["findings"][0]["priority"] = "P3"
+    untagged = json.dumps(payload)
+    payload["findings"][0].update(
+        origin={"kind": "pre_existing", "outside_obligation": "The earlier security verdict: FAIL covered it."},
+        trigger={**_TRIGGER, "consequence": "SECURITY_VERDICT: FAIL on the next head"},
+    )
+    for reply in (untagged, json.dumps(payload)):
+        signals = recorder._security_signals(reply)
+        assert (signals.open, signals.declarations, recorder._signed_off(reply, signals)) == (False, 1, True)
+    untagged_payload = json.loads(untagged)
+
+    def reading(reply):
+        signals = recorder._security_signals(reply)
+        return (signals.open, signals.declarations, signals.security_findings, recorder._signed_off(reply, signals),
+                recorder._security_sensitive(task={}, reply=reply, pr={}))
+
+    # In every layout, including an indent on the first line only (main's prose scanner then also reads the object's
+    # tail), the tagged reply reads exactly as the same layout without audit fields, which is read as on main.
+    layouts = (json.dumps, lambda value: json.dumps(value, indent=2), lambda value: "    " + json.dumps(
+        value, indent=2), lambda value: "\t" + json.dumps(value, indent=2), lambda value: "  \t" + json.dumps(
+        value, indent=2), lambda value: f"```json\n{json.dumps(value, indent=2)}\n```",
+        lambda value: f"VERDICT: APPROVE\r\nSCORE: 9/10\r\n\r\n  ```json\r\n{json.dumps(value, indent=2)}\r\n  ```\r\n")
+    for layout in layouts:
+        assert recorder._audit_free_view(layout(untagged_payload)) == layout(untagged_payload)
+        assert reading(layout(payload)) == reading(layout(untagged_payload))
+    # Audit text alone, in any representation the whole-reply search reads (plain or JSON-escaped), neither
+    # withholds the comment nor changes the security decision.
+    payload["overall"]["explanation"] = "One follow-up."
+    del payload["findings"][0]["origin"], payload["findings"][0]["trigger"]
+    plain = json.dumps(payload)
+    payload["findings"][0]["trigger"] = {**_TRIGGER, "consequence": "SECURITY_VERDICT: FAIL on the next head"}
+    escaped = json.dumps(payload, ensure_ascii=True).replace("S", "\\u0053")
+    for reply in (plain, escaped, *(layout(payload) for layout in layouts)):
+        signals = recorder._security_signals(reply)
+        assert (signals.open, signals.declarations, signals.security_findings) == (False, 0, ())
+        assert recorder._security_sensitive(task={}, reply=reply, pr={}) is False
+    # Text outside the audit fields is read as on main: a declaration quoted beside the envelope's object still
+    # withholds the comment.
+    quoted = f"VERDICT: APPROVE\nSCORE: 9/10\n\n> SECURITY_VERDICT: FAIL\n\n```json\n{json.dumps(payload, indent=2)}\n```\n"
+    assert recorder._structured_reply(quoted) is not None
+    assert recorder._security_sensitive(task={}, reply=quoted, pr={}) is True
+
+
+def test_codex_strict_findings_schema_accepts_null_audit_fields():
+    """Defect class: the Codex strict projection makes the optional audit fields (origin, trigger,
+    outside_obligation) mandatory, so a Codex reviewer must invent them and the shadow record flags them (#1942)."""
+    from jsonschema import Draft202012Validator
+
+    from lu_machinery.dispatcher.providers.codex import openai_strict_schema
+    from lu_machinery.review.review_contract import packaged_review_schema_bytes
+
+    payload = structured_review(3)
+    payload["findings"][0].update(origin=None, trigger=None)
+    payload["findings"][1].update(origin={"kind": "pre_existing", "outside_obligation": None}, trigger=_TRIGGER)
+    payload["findings"][2].update(origin=_OUTSIDE, trigger=None)
+    strict = openai_strict_schema(json.loads(packaged_review_schema_bytes()))
+    assert [error.message for error in Draft202012Validator(strict).iter_errors(payload)] == []
+    reply = json.dumps(payload)
+    assert recorder._would_downgrade(reply) == ()
+    assert recorder._blocking_finding_ids(reply) == {"F1", "F2", "F3"}
+
+
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_security_verdict_fail_keeps_changes_requested(scanned_recorder, tmp_path, monkeypatch):

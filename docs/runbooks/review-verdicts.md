@@ -35,7 +35,7 @@ Per-finding outcomes live in the single append-only ledger `batch_state/model-st
 "$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict show-verdict --task-id <review-task-id> [--pr <N>]
 ```
 
-Read-only; returns JSON containing verdict metadata, `effort`, `effort_source` (`verdict_marker` or `task_record`), `second_review`, and per-finding `outcome` (`confirmed`, `refuted`, `dismissed`, `contested`, or `pending`) with provenance (`author_label`, `contested_label`, `later_approval_diff`, or `none`).
+Read-only; returns JSON containing verdict metadata, `effort`, `effort_source` (`verdict_marker` or `task_record`), `second_review`, and per-finding `outcome` (`confirmed`, `refuted`, `dismissed`, `contested`, or `pending`) with provenance (`author_label`, `contested_label`, `later_approval_diff`, or `none`). On a `CHANGES_REQUESTED` verdict, a finding carries `would_downgrade: true` when it is a non-security P0–P2 finding whose `origin` is `pre_existing` with `outside_obligation` evidence and which names its `trigger`: review policy §3 rule 3 would make it a follow-up. This is a shadow record for audit (#1942); it does not change which findings block. `record` returns the same ids as `would_downgrade`.
 
 ## First-pass approval report
 
