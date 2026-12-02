@@ -6,6 +6,7 @@ unrecorded lead time, an unbound CI attempt, an unrecorded queue timeline or a m
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -239,7 +240,7 @@ def test_prometheus_output_omits_unknown_values_and_the_cli_answers(
     assert 'lu_process_bottleneck{metric="lead_time_p50_s"} 1' in prom
     out = tmp_path / "process.prom"
     monkeypatch.setattr(process_report, "_model_stats_rows", lambda _root: _stable_rows())
-    monkeypatch.setattr(process_report, "_first_pass", lambda _root, until: _stable_first_pass(until))
+    monkeypatch.setattr(process_report, "_first_pass", lambda _root, _inputs, until: _stable_first_pass(until))
     monkeypatch.setattr(query, "open_read", lambda root, caller: query._Read(
         root, caller, repos=REPOS, limits=None, today=NOW))
     assert process_report.main(["--scope", "all", "--batch-state", str(batch_state), "--prom-out", str(out)]) == 0
@@ -279,3 +280,66 @@ def test_monitor_route_serves_the_report_without_private_ledgers_to_public_calle
     assert body["caller_scope"] == "public" and body["query"] == "process-report"
     assert _metric(body, "first_pass_approval_rate")["this_week"]["reason"] == process_report.TRUSTED_ONLY
     assert client.get("/api/telemetry/v1/process-report?until=not-a-time").status_code == 422
+
+
+def test_monitor_route_reads_each_model_stats_input_once_for_both_weeks(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a Monitor GET scans ledgers whose cost grows with the telemetry window."""
+    from fastapi import FastAPI
+
+    from lu_machinery.api import model_stats_rows
+    from lu_machinery.api.monitor_context import fixture_context
+    from lu_machinery.api.telemetry_router import router
+
+    context = fixture_context(tmp_path)
+    monkeypatch.setattr(query, "_now", lambda: NOW)
+    reads: Counter[str] = Counter()
+    rows, counts = _stable_rows()
+    publications = {
+        task: [{"task_id": task, "repository": "example-org/pub", "pr": pr, "head": f"{pr:040x}",
+                "verdict": verdict, "published_at": at.isoformat()}]
+        for task, pr, verdict, at in (
+            ("review-last", 1, "CHANGES_REQUESTED", LAST_WEEK), ("review-this", 2, "APPROVED", THIS_WEEK),
+        )
+    }
+
+    def read_rows(root: Path) -> tuple[list[dict[str, Any]], Mapping[str, int]]:
+        assert root == context.roots.batch_state_dir
+        reads["rows"] += 1
+        return rows, counts
+
+    def read_publications(root: Path) -> tuple[dict[str, list[dict[str, Any]]], Counter[str]]:
+        assert root == context.roots.batch_state_dir
+        reads["publications"] += 1
+        return publications, Counter(tasks=2)
+
+    monkeypatch.setattr(model_stats_rows, "read_rows", read_rows)
+    monkeypatch.setattr(model_stats_rows, "read_publications", read_publications)
+    monkeypatch.setattr(model_stats_rows, "fleet_catalog", lambda: REPOS)
+    app = FastAPI()
+    app.state.ctx = context
+    app.include_router(router)
+    route = "/api/telemetry/v1/process-report"
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        response = client.get(route)
+        historical_end = (NOW - timedelta(hours=1)).isoformat()
+        historical = client.get(route, params={"until": historical_end})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["caller_scope"] == "trusted"
+    assert body["generated_at"] == NOW.isoformat()
+    assert historical.status_code == 200
+    assert historical.json()["window"]["until"] == historical_end
+    first_pass = _metric(body, "first_pass_approval_rate")
+    assert [(first_pass[week]["value"], first_pass[week]["denominator"]) for week in process_report.WEEKS] == [
+        (1.0, 1), (0.0, 1),
+    ]
+    worker = _metric(body, "worker_done_rate")
+    assert [(worker[week]["value"], worker[week]["denominator"]) for week in process_report.WEEKS] == [
+        (0.9, 10), (0.9, 10),
+    ]
+    assert reads == {"rows": 1, "publications": 1}
+    read_at = body["freshness"]["model_stats_read_at"]
+    assert datetime.fromisoformat(read_at).tzinfo is not None
+    assert historical.json()["freshness"]["model_stats_read_at"] == read_at

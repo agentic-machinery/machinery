@@ -30,10 +30,14 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from lu_machinery.telemetry import emit, query
+
+if TYPE_CHECKING:
+    from lu_machinery.review.first_pass_report import FirstPassInputs, Rows
 
 REPORT_SCHEMA = "process-report.v1"
 WEEK = timedelta(days=7)
@@ -276,13 +280,10 @@ def _stage_complete(read: query._Read, window: tuple[datetime, datetime], share:
 # --- model-stats metrics -------------------------------------------------------------------------------------------
 
 
-def _first_pass(batch_state: Path, until: datetime) -> dict[str, Any]:
+def _first_pass(batch_state: Path, inputs: FirstPassInputs, until: datetime) -> dict[str, Any]:
     from lu_machinery.review.first_pass_report import build_first_pass_report  # lazy-ok: trusted callers only
 
-    try:
-        report = build_first_pass_report(batch_state, days=7, now=until)
-    except OSError as exc:
-        raise query.Unavailable("the model-stats ledgers are unreadable") from exc
+    report = build_first_pass_report(batch_state, days=7, now=until, inputs=inputs)
     if report["coverage"]["publications"].get("missing"):
         return _withheld("model_stats_publications_missing")  # no ledger is unknown, never a week without reviews
     overall = report["overall"]
@@ -302,6 +303,16 @@ def _model_stats_rows(batch_state: Path) -> tuple[list[dict[str, Any]], Mapping[
         return read_rows(batch_state)
     except OSError as exc:
         raise query.Unavailable("the model-stats rows are unreadable") from exc
+
+
+def read_model_stats(batch_state: Path, *, rows: Callable[[], Rows] | None = None) -> FirstPassInputs:
+    """Refresh the shared private inputs for both weeks and both model-stats metrics."""
+    from lu_machinery.review.first_pass_report import read_first_pass_inputs  # lazy-ok: trusted callers only
+
+    try:
+        return read_first_pass_inputs(batch_state, rows=rows)
+    except OSError as exc:
+        raise query.Unavailable("the model-stats ledgers are unreadable") from exc
 
 
 def _worker_outcomes(rows: Sequence[Mapping[str, Any]], counts: Mapping[str, int],
@@ -382,11 +393,11 @@ def _until(value: str | None, now: datetime) -> datetime:
 
 
 def build(read: query._Read, *, until: str | None = None, junit: Path | None = None,
-          rows: Callable[[], tuple[Sequence[Mapping[str, Any]], Mapping[str, int]]] | None = None,
+          rows: Callable[[], Rows] | None = None,
           first_pass: Callable[[datetime], dict[str, Any]] | None = None,
+          model_stats: Callable[[], FirstPassInputs] | None = None,
           settings: ReportSettings = DEFAULT_SETTINGS) -> dict[str, Any]:
-    """The weekly report for ``read``'s caller. ``rows`` and ``first_pass`` default to the batch state's
-    model-stats ledgers and are used only for the trusted caller."""
+    """The weekly report for ``read``'s caller. A trusted caller may supply precomputed model-stats inputs."""
     now = query._now()
     end = _until(until, now)
     windows = {"this_week": (end - WEEK, end), "last_week": (end - 2 * WEEK, end - WEEK)}
@@ -399,12 +410,18 @@ def build(read: query._Read, *, until: str | None = None, junit: Path | None = N
     trusted = read.caller is query.TRUSTED_CALLER
     log_missing = not any(emit.events_root(read.batch_state).joinpath(scope).is_dir() for scope in read.caller.scopes)
     junit_dir = junit if junit is not None else query.junit_root(read.batch_state)
-    read_first_pass = first_pass or (lambda moment: _first_pass(read.batch_state, moment))
-    row_list, row_counts = (rows or (lambda: _model_stats_rows(read.batch_state)))() if trusted else ((), {})
+    read_rows = rows or (lambda: _model_stats_rows(read.batch_state))
+    inputs = None
+    if trusted and first_pass is None:
+        inputs = model_stats() if model_stats is not None else read_model_stats(read.batch_state, rows=read_rows)
+        row_list, row_counts = inputs.rows
+        first_pass = partial(_first_pass, read.batch_state, inputs)
+    else:
+        row_list, row_counts = read_rows() if trusted else ((), {})
     builders: dict[str, Callable[[_Window, float], dict[str, Any]]] = {
         "lead_time_p50_s": lambda window, share: _lead_time(read.events, window, share),
         "review_rounds_per_merged_pr": lambda window, share: _review_rounds(read.events, window, share),
-        "first_pass_approval_rate": lambda window, _share: (read_first_pass(window[1]) if trusted
+        "first_pass_approval_rate": lambda window, _share: (first_pass(window[1]) if trusted and first_pass is not None
                                                             else _withheld(TRUSTED_ONLY)),
         "ci_failure_rate": lambda window, share: _ci_failures(read, window, share, junit_dir),
         "merge_queue_reentry_rate": lambda window, share: _reentries(read.events, window, share),
@@ -443,6 +460,8 @@ def build(read: query._Read, *, until: str | None = None, junit: Path | None = N
     }
     document = read.envelope("process-report", result, window=(windows["last_week"][0], end),
                              considered=len(read.events))
+    if inputs is not None:
+        document["freshness"]["model_stats_read_at"] = _iso(inputs.read_at)
     result["bottleneck"] = _bottleneck(metrics, settings, log_complete=document["denominators"]["log_complete"])
     return document
 

@@ -15,7 +15,8 @@ import json
 import math
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,41 @@ from lu_machinery.review.findings import outcome_disposition
 REPORT_SCHEMA = "first-pass-report.v1"
 LOW_SAMPLE = 10
 _RISK_ORDER = ("critical", "high", "medium", "low", "unknown")
+Rows = tuple[Sequence[Mapping[str, Any]], Mapping[str, int]]
+
+
+@dataclass(frozen=True)
+class FirstPassInputs:
+    """One read of the ledgers, reusable for multiple report windows."""
+
+    read_at: datetime
+    rows: Rows
+    publications: dict[str, list[dict[str, Any]]]
+    publication_counts: Counter[str]
+    repo_keys: dict[str, str]
+    labels: dict[msr.OutcomeFindingKey, tuple[str, str, datetime]]
+    contests: dict[msr.OutcomeFindingKey, datetime]
+    outcome_counts: Counter[str]
+    resolutions: dict[msr.OutcomeFindingKey, dict[str, Any]]
+    resolution_counts: Counter[str]
+
+
+def read_first_pass_inputs(
+    batch_state_dir: Path, *, rows: Callable[[], Rows] | None = None,
+) -> FirstPassInputs:
+    read_at = datetime.now(UTC)
+    msr.refresh_readings()
+    row_data = rows() if rows is not None else msr.read_rows(batch_state_dir)
+    publications, pub_counts = msr.read_publications(batch_state_dir)
+    repo_keys = msr.repository_keys(msr.fleet_catalog())
+    try:
+        labels, contests, outcome_counts = msr.read_finding_outcomes(batch_state_dir)
+        resolutions, resolution_counts = msr.read_finding_resolutions(batch_state_dir)
+    except FleetRepoError:
+        labels, contests, outcome_counts = {}, {}, Counter({"registry_unreadable": 1})
+        resolutions, resolution_counts = {}, Counter({"registry_unreadable": 1})
+    return FirstPassInputs(read_at, row_data, publications, pub_counts, repo_keys, labels, contests,
+                           outcome_counts, resolutions, resolution_counts)
 
 
 def _risk_sort_key(risk: str) -> tuple[int, str]:
@@ -65,9 +101,9 @@ def _split_review_class(review_class: str) -> tuple[str, str]:
 
 def _match_row(
     pub: Mapping[str, Any],
-    review_rows_by_task: Mapping[str, dict[str, Any]],
+    review_rows_by_task: Mapping[str, Mapping[str, Any]],
     repo_key: str | None,
-) -> dict[str, Any] | None:
+) -> Mapping[str, Any] | None:
     if repo_key is None:
         return None
     raw = review_rows_by_task.get(str(pub["task_id"]))
@@ -93,27 +129,20 @@ def build_first_pass_report(
     *,
     days: int = 30,
     now: datetime | None = None,
+    inputs: FirstPassInputs | None = None,
 ) -> dict[str, Any]:
     """Compute first-pass approval by task family and risk tier over the last ``days`` days of published verdicts."""
     if type(days) is not int or days < 1:
         raise ValueError("--days must be a positive integer")
-    msr.refresh_readings()
     until = (now or datetime.now(UTC)).astimezone(UTC)
     since = until - timedelta(days=days)
 
-    raw_rows, row_counts = msr.read_rows(batch_state_dir)
-    publications, pub_counts = msr.read_publications(batch_state_dir)
-    catalog = msr.fleet_catalog()
-    repo_keys = msr.repository_keys(catalog)
-    try:
-        labels, contests, outcome_counts = msr.read_finding_outcomes(batch_state_dir)
-        resolutions, resolution_counts = msr.read_finding_resolutions(batch_state_dir)
-    except FleetRepoError:
-        labels, contests, outcome_counts = {}, {}, Counter({"registry_unreadable": 1})
-        resolutions, resolution_counts = {}, Counter({"registry_unreadable": 1})
+    inputs = inputs if inputs is not None else read_first_pass_inputs(batch_state_dir)
+    raw_rows, row_counts = inputs.rows
+    labels, contests, resolutions = inputs.labels, inputs.contests, inputs.resolutions
 
     write_families_by_pr: dict[tuple[str, int], set[str]] = defaultdict(set)
-    review_rows_by_task: dict[str, dict[str, Any]] = {}
+    review_rows_by_task: dict[str, Mapping[str, Any]] = {}
     for raw in raw_rows:
         role = raw.get("role")
         if role == "review":
@@ -132,7 +161,7 @@ def build_first_pass_report(
     # complete publication history before joining task metadata, so missing/superseded/retired task rows never
     # erase an earlier rejection and promote a later approval to first-pass.
     unique_pubs: dict[tuple[str, str, int, str, str], tuple[datetime, dict[str, Any]]] = {}
-    for entries in publications.values():
+    for entries in inputs.publications.values():
         for entry in entries:
             pub_at = msr.timestamp(entry.get("published_at"))
             if pub_at is None or pub_at >= until:
@@ -153,7 +182,7 @@ def build_first_pass_report(
     by_pr: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
     for pub_at, pub in unique_pubs.values():
         repository = str(pub["repository"])
-        repo_key = repo_keys.get(repository.lower()) if repository.isascii() else None
+        repo_key = inputs.repo_keys.get(repository.lower()) if repository.isascii() else None
         pr_group_repo = repo_key if repo_key is not None else repository.lower()
         pr_num = int(pub["pr"])
         matched_row = _match_row(pub, review_rows_by_task, repo_key)
@@ -309,9 +338,9 @@ def build_first_pass_report(
         },
         "coverage": {
             "rows": dict(sorted(row_counts.items())),
-            "publications": dict(sorted(pub_counts.items())),
-            "finding_outcomes": dict(sorted(outcome_counts.items())),
-            "finding_resolutions": dict(sorted(resolution_counts.items())),
+            "publications": dict(sorted(inputs.publication_counts.items())),
+            "finding_outcomes": dict(sorted(inputs.outcome_counts.items())),
+            "finding_resolutions": dict(sorted(inputs.resolution_counts.items())),
             "unjoined_publications_in_window": unjoined_in_window,
             "unknown_effort_prs": unknown_effort_prs,
         },
