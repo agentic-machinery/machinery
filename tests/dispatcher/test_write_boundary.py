@@ -1301,6 +1301,34 @@ def test_savant_write_draft_checks_only_the_new_paths_in_a_wide_directory(primar
     assert patch.exists() and [args[0] for args in listings] == ["ls-tree"], listings
 
 
+def test_savant_draft_of_10000_files_keeps_its_task_record_bounded(tmp_path, monkeypatch):
+    """Defect class (#1927): task record size grows with file count, here a draft's ``import.paths``."""
+    from lu_machinery.dispatcher import worker
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    paths = [f"docs/page-{index:05}.md" for index in range(10_000)]
+    task = tmp_path / "wb-test.json"
+    write_boundary.receipt_file(task).write_text(json.dumps({
+        "schema": write_boundary.SCHEMA, "task_id": "wb-test", "mode": "workspace-write", "status": "ran",
+        "canary": {"passed": True}, "upload_ceiling": {"limit": 65536, "reached": False},
+        "import": {"status": "drafted", "patch_sha256": "0" * 64, "paths": paths, "bytes": 1},
+    }))
+    boundary, refusal = write_boundary.verify(task, "wb-test", "workspace-write")
+    assert refusal is None
+    record = {"task_id": "wb-test", "agent": "opencode", "provider": write_boundary.SAVANT_PROVIDER,
+              "write_boundary": boundary}
+    task.write_text(json.dumps(record, indent=2))
+    assert task.stat().st_size < 64 * 1024
+    reference = boundary["import"]["paths"]
+    artifact = tmp_path / reference["path"]
+    assert reference["count"] == len(paths)
+    assert reference["sha256"] == hashlib.sha256(artifact.read_bytes()).hexdigest()
+    assert worker._savant_draft(json.loads(task.read_text())) == paths
+    # The reader checks the artifact's digest: changed bytes read as no draft, never as their own list.
+    artifact.write_text(json.dumps(["docs/other.md"]))
+    assert worker._savant_draft(record) == []
+
+
 def test_agy_sandbox_rejects_non_ascii_configured_slug_origin_and_gh_host(tmp_path, monkeypatch):
     """Defect class: non-ASCII configured_github_slug, NBSP-padded origin URL, or non-ASCII GH_HOST folds onto a real repo/host."""
     from lu_machinery.common import repo_root as repo_root_mod

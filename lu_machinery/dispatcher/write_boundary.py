@@ -185,6 +185,8 @@ MAX_VIEW_PATH_BYTES = 1024
 # A write run's draft changes, adds or deletes at most this many files: a bounded mechanical fix. The bound keeps
 # the draft's Git steps and the paths its receipt and task record carry small.
 MAX_DRAFT_PATHS = 256
+# The task-record field name of a draft's path list once ``verify`` moves a long one to a task artifact (#1927).
+DRAFT_PATHS_FIELD = "write_boundary_import_paths"
 # The recursive tree listing, excluded and skipped entries included, is read up to this size (about 16 times what
 # MAX_SNAPSHOT_FILES records of ordinary paths need), so the launcher's memory before the caps apply is bounded too.
 MAX_TREE_LISTING_BYTES = 16 * 1024 * 1024
@@ -432,13 +434,23 @@ def verify(task_file: Path, task_id: str, mode: str = "read-only") -> tuple[dict
     summary["canary_passed"] = isinstance(canary, dict) and canary.get("passed") is True
     if "cli_build" in receipt:  # the cursor-agent build a Cursor run started, or was refused for
         summary["cli_build"] = receipt["cli_build"]
+    imported = summary["import"]
+    if isinstance(imported, dict) and isinstance(imported.get("paths"), list):
+        # One row per drafted file: a long list goes, whole and hash-bound, to the task's artifacts (#1927);
+        # ``worker._savant_draft`` verifies it before use.
+        from lu_machinery.dispatcher import store
+
+        try:
+            imported["paths"] = store.compact_file_rows(task_file, DRAFT_PATHS_FIELD, imported["paths"])
+        except (OSError, ValueError) as exc:  # ValueError: a non-finite number, which no record may hold
+            del imported["paths"]
+            return summary, f"write_boundary_import_failed: the draft's path list was not recorded ({type(exc).__name__})"
     if receipt.get("schema") != SCHEMA or receipt.get("task_id") != task_id:
         return summary, "write_boundary_unproven: the receipt names another run"
     if receipt.get("mode") != mode:
         return summary, "write_boundary_unproven: the receipt names another mode"
     if receipt.get("status") != "ran" or not summary["canary_passed"]:
         return summary, f"write_boundary_refused: {receipt.get('reason') or receipt.get('status')}"
-    imported = receipt.get("import")
     if not isinstance(imported, dict):
         imported = {}
     # Only a write run (Savant's) can leave a draft patch; every other run changes nothing.
