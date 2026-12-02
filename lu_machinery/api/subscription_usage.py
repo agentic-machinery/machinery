@@ -37,8 +37,11 @@ from lu_machinery.agent_runtime.codex_accounts import (
 )
 from lu_machinery.api.state_helpers import cache_get_with_age, cache_invalidate, cache_set
 from lu_machinery.common import json_depth
-from lu_machinery.common.repo_root import primary_root, state_root
+from lu_machinery.common.repo_root import MachineryConfigError, primary_root, state_root
+from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.fleet.credit_lane import SUBSCRIPTION_NEAR_CAP_USED_PCT
+from lu_machinery.fleet.prepaid_status import codex_api_credit_estimate
+from lu_machinery.orchestration.backup_failure_alert import AlertError, fleet_comms_publisher
 
 # Public diagnostic marker. Provider messages belong only in server logs.
 PROVIDER_ERROR = "provider_error"
@@ -2342,10 +2345,29 @@ def _scheduler_is_running() -> bool:
     return thread is not None and thread.is_alive()
 
 
+def _check_codex_api_credit() -> None:
+    try:
+        reading = codex_api_credit_estimate(tasks_dir(), now=datetime.now(UTC))
+        if reading["status"] != "near_cap":
+            return
+        # Fleet Comms deduplicates this message across refreshes and restarts.
+        fleet_comms_publisher(primary_root())(
+            "Estimated Codex API-credit spend crossed its configured warning threshold. "
+            "See the Codex API account on the Monitor Subscriptions page.",
+            f"codex-api-credit-warning:{reading['starts_on']}",
+        )
+    except AlertError as exc:
+        logging.getLogger(__name__).warning("Codex API-credit warning delivery failed: %s", exc)
+    except MachineryConfigError:
+        logging.getLogger(__name__).warning("Codex API-credit warning skipped: Monitor roots unavailable")
+
+
 def _periodic_loop(interval_s: float, run_immediately: bool) -> None:
     if run_immediately:
+        _check_codex_api_credit()
         _run_all_refreshes()
     while not _scheduler_stop.wait(timeout=interval_s):
+        _check_codex_api_credit()
         _run_all_refreshes()
 
 
