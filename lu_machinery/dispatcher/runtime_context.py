@@ -14,6 +14,7 @@ from lu_machinery.dispatcher import providers
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from lu_machinery.lib import rules_core
 from lu_machinery.lint.lint_agent_skills import _frontmatter
+from lu_machinery.review.language_lane import is_ukrainian_review
 
 
 def shared_root() -> Path:
@@ -279,6 +280,15 @@ def _inject_codex_developer_instructions(argv: list[str], core: str) -> list[str
     return argv
 
 
+_CURSOR_REVIEW_REPLY = (
+    b"Finish every tool call, including background checks, before sending a verdict. "
+    b"Run checks in the foreground when possible and wait for any pending tool results. "
+    b"If a delayed tool notification requires more verification, finish that work and resend the complete object.\n"
+    b"Return exactly one code-review-findings.v1 JSON object as the final reply. "
+    b"Put explanatory text inside the object. Omit code fences, introductory text, and follow-up prose.\n\n"
+)
+
+
 def build(
     spec: TaskSpec, env: dict[str, str], *, launch_prompt: bytes | None = None, conversation: str | None = None,
 ) -> Invocation:
@@ -300,6 +310,13 @@ def build(
         invocation = continuation(invocation, conversation)
         launch_prompt = json_depth.loads(invocation.stdin or b"", max_depth=512)["message"]["content"][0]["text"].encode("utf-8")
     body = spec.prompt_file.read_bytes() if launch_prompt is None else launch_prompt
+    if (
+        spec.agent == "cursor"
+        and spec.mode == "read-only"
+        and spec.options.get("require_review_verdict") == "True"
+        and not is_ukrainian_review(spec.options)
+    ):
+        body = _CURSOR_REVIEW_REPLY + body
     if spec.agent in {"claude", "codex", "cursor", "agy"}:
         body = prompt(spec, body)
     argv = list(invocation.argv)

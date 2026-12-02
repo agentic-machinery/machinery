@@ -7,7 +7,9 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
+
 import pytest
+
 from lu_machinery.dispatcher import runtime_context
 from lu_machinery.dispatcher.providers import PROVIDERS, agy
 from lu_machinery.dispatcher.types import TaskSpec
@@ -65,6 +67,31 @@ def test_correction_launch_prepares_core_after_selecting_final_prompt(tmp_path):
     assert b"Original brief" not in invocation.stdin
     assert spec.prompt_file.read_bytes() == b"Original brief\r\n"
     assert "--force" in invocation.argv
+
+
+def test_cursor_structured_review_launch_requires_tools_to_finish_before_final_object(tmp_path):
+    """A Cursor review can lose its verdict when tool follow-up text arrives after it."""
+    spec = replace(
+        spec_at(tmp_path, "cursor"),
+        mode="read-only",
+        options={"require_review_verdict": "True", "review_profile": "code"},
+    )
+    env = {"PATH": _cursor_agent(tmp_path / "bin")}
+    brief = b"Original brief\r\n"
+    wait_for_tools = b"Finish every tool call, including background checks, before sending a verdict."
+    single_object = b"Return exactly one code-review-findings.v1 JSON object"
+    resend = b"If a delayed tool notification requires more verification"
+
+    invocation = runtime_context.build(spec, env)
+    assert invocation.stdin.endswith(brief)
+    for instruction in (wait_for_tools, single_object, resend):
+        assert instruction in invocation.stdin.removesuffix(brief)
+    assert spec.prompt_file.read_bytes() == brief
+
+    ukrainian = replace(spec, options={**spec.options, "review_profile": "ukrainian"})
+    read_only = replace(spec, options={})
+    for other in (ukrainian, read_only):
+        assert wait_for_tools not in runtime_context.build(other, env).stdin
 
 
 def test_continuation_keeps_conversation_and_refreshes_core_after_selection(tmp_path):
