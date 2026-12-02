@@ -38,7 +38,7 @@ Policy here; facts: `lu_machinery/config/model_catalog.yaml`; changes need `mode
 | Advice, new design | `claude-opus-5-5` · `gpt-6.2-sol` | — |
 | Hard or accountable code | `gpt-6.2-sol` · `claude-opus-5-5` · `gemini-4-neon-high` | — |
 | Bounded code, recon (see below) | `gpt-6-luna` | `gemini-4-hydrogen-medium` |
-| Security code (hooks, launchers, credentials, admission, sandbox) | Author with `claude-opus-5-5` · `gpt-6.2-sol` · `gemini-4-neon-high`. Resolve review at `--risk critical` | never written or reviewed on Sonnet |
+| Security code (hooks, launchers, credentials, admission, sandbox) | Author with `claude-opus-5-5` · `gpt-6.2-sol` · `gemini-4-neon-high` · `grok-4.7-high` (native Cursor with runtime attestation). Resolve review at `--risk critical` | never written or reviewed on Sonnet |
 | Mechanical lockfile/pointer/smoke | `claude-haiku-5-5` | `claude-sonnet-5-5` |
 | Classification/triage; read-only recon/search | `claude-haiku-5-5` (recon peer: Luna) | — |
 | Routine code, English prose | `claude-sonnet-5-5` | `gpt-6.2-sol` |
