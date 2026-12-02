@@ -403,6 +403,8 @@ def _audit_free_view(reply: str) -> str:
 
     lines = _commonmark_lines(reply)
     (fence,) = (token for token in MarkdownIt("commonmark").parse("\n".join(lines)) if token.type == "fence")
+    if fence.map is None:  # A parsed block always has its lines; without them, read the reply as written.
+        return reply
     start, end = fence.map
     return "\n".join((*lines[:start + 1], canonical, *lines[end - 1:]))
 
