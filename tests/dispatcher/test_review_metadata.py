@@ -93,7 +93,9 @@ def test_review_metadata_loss_round_trip_enforces_risk_and_subjects(dispatch, mo
     )
     load_pr = Mock(return_value=dict(headRefName="review/target", headRefOid="a" * 40))
     read_files = Mock(return_value=[])
+    read_checks = Mock(return_value=dict(headRefOid="a" * 40, statusCheckRollup=[]))
     monkeypatch.setattr(cf, "_pr", load_pr)
+    monkeypatch.setattr(cf, "_run_json", read_checks)
     monkeypatch.setattr(cf.GitHubAdapter, "pr_file_rows", read_files)
     record = dispatch("--repo", "machinery", "--risk", "high", "--review-profile", "code", "--review-mode", "cross_family",
                       "--review-author-model", "claude-opus-5-5", "--language-lane", "", "--pr", "42",
@@ -102,6 +104,9 @@ def test_review_metadata_loss_round_trip_enforces_risk_and_subjects(dispatch, mo
     assert record["schema_version"] == 2
     load_pr.assert_any_call(active, "", 42)
     assert all(call.args[0] == active for call in load_pr.call_args_list)
+    read_checks.assert_called_once_with(
+        ["gh", "pr", "view", "42", "--repo", active, "--json", "headRefOid,statusCheckRollup"]
+    )
     read_files.assert_called_once_with(active, 42)
     assert record["repository"] == baked
     assert record["fleet_repo_selector"]["selector_value"] == active
@@ -340,7 +345,7 @@ def test_fourth_default_tier_review_dispatch_is_refused_without_any_recorded_ver
     # GitHub knows the Medium-tier diff, with no recorded verdicts at the third or fourth head.
     current_head = "1" * 40
     monkeypatch.setattr(cf, "_run_json", lambda args, **_k: dict(headRefOid=current_head, headRefName="codex/fix",
-                                                                 state="OPEN"))
+                                                                 state="OPEN", statusCheckRollup=[]))
     monkeypatch.setattr(cf, "_review_repository_root", lambda *_a: Path("/nonexistent"))
     path = "lu_machinery/common/example.py"
     monkeypatch.setattr(cf, "pr_review_facts", lambda *_a, **_k: SimpleNamespace(changed_paths=(path,),
@@ -464,6 +469,7 @@ def test_mislabelled_review_dispatch_cannot_avoid_the_critical_floor(dispatch, m
     monkeypatch.setattr(cf, "_pr", lambda _repo, _branch, number: dict(
         headRefName="other/branch" if number == 43 else "review/target", headRefOid=head,
     ))
+    monkeypatch.setattr(cf, "_run_json", lambda *_a, **_k: dict(headRefOid=head, statusCheckRollup=[]))
     monkeypatch.setattr(cf.GitHubAdapter, "pr_file_rows", lambda *_a: [{"filename": path, "status": "added"}])
     branch = () if flags == ("--pr", "42") or "--cwd" in flags else ("--branch", "review/target")
     repository = ("--repo", "public") if "--pr" in flags else ()
@@ -506,3 +512,51 @@ def test_mixed_family_head_refuses_neon(dispatch, monkeypatch, tmp_path, capsys)
     assert "mixed-family review requires an Anthropic or OpenAI seat" in capsys.readouterr().err
     dispatch(*review, agent="agy", model="gemini-3.8-flash-high", expected=2, refusal="route_eligibility")
     assert "is retired in the model catalog" in capsys.readouterr().err
+
+
+def test_review_dispatch_refuses_failed_required_check_and_allows_pending(dispatch, monkeypatch, capsys):
+    """Defect class: review started on a head already failing a required check (#1943)."""
+    head = "a" * 40
+    review = (
+        "--mode", "read-only", "--repo", "public", "--branch", "review/target", "--pr", "42",
+        "--pinned-head", head, "--risk", "medium", "--review-profile", "code",
+        "--review-author-model", "claude-opus-5-5", "--review-mode", "cross_family", "--require-review-verdict",
+    )
+    monkeypatch.setattr(cf, "_pr", lambda *_a, **_k: dict(headRefName="review/target", headRefOid=head, state="OPEN"))
+
+    # Failed required check refuses before worker launch, even while other checks are pending.
+    monkeypatch.setattr(cf, "_run_json", lambda *_a, **_k: {
+        "headRefOid": head,
+        "statusCheckRollup": [
+            {"__typename": "CheckRun", "name": "SAST (Semgrep CE)", "workflowName": "CI Gate",
+             "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-12-02T14:00:00Z"},
+            {"__typename": "CheckRun", "name": "CI Gate", "workflowName": "CI Gate",
+             "status": "IN_PROGRESS", "conclusion": "", "startedAt": "2026-12-02T14:00:01Z"},
+        ],
+    })
+    dispatch(*review, expected=2, refusal="review_setup_refusal")
+    err = capsys.readouterr().err
+    assert "REVIEW_REQUIRED_CHECK_FAILED" in err and "SAST (Semgrep CE)" in err
+
+    # Unreadable check lookup and moved-head rollup fail closed.
+    monkeypatch.setattr(cf, "_run_json", Mock(side_effect=cf.RecordError("GitHub lookup unavailable")))
+    dispatch(*review, expected=2, refusal="review_setup_refusal")
+    assert "REVIEW_REQUIRED_CHECK_UNVERIFIABLE" in capsys.readouterr().err
+
+    monkeypatch.setattr(cf, "_run_json", lambda *_a, **_k: {"headRefOid": "b" * 40, "statusCheckRollup": []})
+    dispatch(*review, expected=2, refusal="review_setup_refusal")
+    assert "REVIEW_REQUIRED_CHECK_UNVERIFIABLE" in capsys.readouterr().err
+
+    # Pending checks (and an unrelated review status context) are allowed so review runs in parallel with CI.
+    monkeypatch.setattr(cf, "_run_json", lambda *_a, **_k: {
+        "headRefOid": head,
+        "statusCheckRollup": [
+            {"__typename": "CheckRun", "name": "SAST (Semgrep CE)", "workflowName": "CI Gate",
+             "status": "IN_PROGRESS", "conclusion": "", "startedAt": "2026-12-02T14:00:00Z"},
+            {"__typename": "CheckRun", "name": "CI Gate", "workflowName": "CI Gate",
+             "status": "QUEUED", "conclusion": "", "startedAt": "2026-12-02T14:00:01Z"},
+            {"__typename": "StatusContext", "context": "fleet/cross-family-review", "state": "FAILURE"},
+        ],
+    })
+    record = dispatch(*review)
+    assert (record["pr"], record["pinned_head"]) == (42, head)

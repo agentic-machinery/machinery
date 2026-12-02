@@ -701,6 +701,59 @@ def owned_path_overlap(owned_paths, task_id: str, repo_key: str) -> tuple[list[s
     return sorted(found), not_checked
 
 
+def check_review_required_checks(repository: str, number: int, head_sha: str) -> None:
+    """Refuse a PR review dispatch when the target head already has a failed required check (#1943).
+
+    Pending checks and a head whose checks have not yet reported are allowed so review can
+    start in parallel with CI. Unreadable, malformed, or head-mismatched check state fails closed.
+    """
+    from lu_machinery.fleet_comms.review_publication import DEFAULT_STATUS_CONTEXT
+    from lu_machinery.publish.merge_guard import bound_rollup_judgment
+    from lu_machinery.review.record_cf_verdict import RecordError, _run_json
+
+    try:
+        bound = _run_json([
+            "gh", "pr", "view", str(number), "--repo", repository,
+            "--json", "headRefOid,statusCheckRollup",
+        ])
+    except (RecordError, OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(
+            f"REVIEW_REQUIRED_CHECK_UNVERIFIABLE: could not read checks for {repository}#{number}: {exc}"
+        ) from None
+
+    if isinstance(bound, dict) and isinstance(bound.get("statusCheckRollup"), list):
+        rows = [
+            row for row in bound["statusCheckRollup"]
+            if not (
+                isinstance(row, dict)
+                and row.get("__typename") != "CheckRun"
+                and isinstance(row.get("context"), str)
+                and row["context"].strip() == DEFAULT_STATUS_CONTEXT
+            )
+        ]
+        bound = {**bound, "statusCheckRollup": rows}
+
+    def get_json(endpoint: str) -> object:
+        try:
+            return _run_json(["gh", "api", "--method", "GET", endpoint])
+        except (RecordError, OSError, subprocess.SubprocessError):
+            return None
+
+    judged = bound_rollup_judgment(bound, head_sha, repository, get_json)
+    if judged is None:
+        raise ValueError(
+            f"REVIEW_REQUIRED_CHECK_UNVERIFIABLE: check state for {repository}#{number} "
+            f"at {head_sha[:12]} is missing, malformed, or head moved"
+        )
+    failing, _pending, _count = judged
+    if failing:
+        names = ", ".join(sorted(set(failing)))
+        raise ValueError(
+            f"REVIEW_REQUIRED_CHECK_FAILED: {repository}#{number} head {head_sha[:12]} "
+            f"has failed required checks: {names}; fix the failure and push a new head before review"
+        )
+
+
 def check_review_budget(args, repository: dict, head_sha: str) -> None:
     """Refuse a review dispatch past its PR's review round budget, recorded verdicts or not (#12098)."""
     from lu_machinery.orchestration.integration_sweep import SweepError

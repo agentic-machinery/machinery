@@ -1072,6 +1072,8 @@ def _dispatch(args) -> int:
         ):
             # Keep the budget read and worker.start's attempt publication together across concurrent reviews.
             with record_refusal(args, agent, StartRefusal.REVIEW_SETUP):
+                if args.pr is not None:
+                    checks.check_review_required_checks(github, args.pr, sha)
                 stack.enter_context(git.worktree_lock(repo))
                 checks.check_review_budget(args, info, sha)
         launch = {"record": False, "started": False}  # worker.start marks each just before that step
