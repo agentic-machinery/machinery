@@ -44,3 +44,25 @@ known traps.
 
 The handoff scorecard counts new mistakes and repeats this session. A repeat is reported
 to the operator with its source fix.
+
+## Improvement items
+
+Telemetry-driven process improvements are separate from `ML-` mistakes. Follow the method and
+guardrails in `docs/runbooks/agent-telemetry.md` § Improving from the report and the daily
+cadence in [daily learn](cycle.md#daily-learn) (operator orders C-9100, C-9215).
+
+Record each item with `lu-driver-state add --lane cto --kind goal --alias IMP-<slug>`, naming
+an `--owner`, a `--done-when` (the target reading) and a `--statement` carrying:
+
+- **metric and baseline**: the existing DORA/outcome metric (or blocking data gap) and its
+  rolling 7-day reading with denominator and unknown share;
+- **target, direction and counter-metric**: the CTO check value, direction and paired
+  counter-metric (never put targets in worker or reviewer briefs);
+- **owner and check date**: the accountable owner and next daily check date (update check dates
+  and daily readings with `lu-driver-state note <id> <text>`).
+
+List open items with `lu-driver-state list --lane cto --kind goal` (filter `IMP-`). Close an
+item only after recording the qualifying report reading with `lu-driver-state evidence <id>`,
+then `status <id> done`. Drop an ineffective item with
+`lu-driver-state status <id> dropped --reason 'operator order C-9215: <why>'` (dropping
+requires an operator reference in `--reason`).

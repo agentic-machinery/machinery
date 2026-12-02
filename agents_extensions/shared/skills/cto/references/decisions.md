@@ -65,8 +65,16 @@ Practices used:
   Read each pool's CodexBar pace line, used minus expected. A pool is short only when
   it will not last to reset; reset credits cover a deficit. Use capacity before reset,
   restricting only when a pool runs out before reset. Use Claude account a, then b.
-  Fill authorized targets with eligible reserve-pool work instead of waiting for reset.
-- Before seating a review, confirm that seat and path can satisfy the landing gate.
+  Claude weeks have a fixed reset: burn each Claude account to zero by the middle of its week
+  so the owner can apply a limit reset, whereas a Codex reset starts a new 7-day window
+  (`ML-01F8-SKIPC8637`). Fill authorized targets with eligible reserve-pool work instead of
+  waiting for reset. When writing a pool drain plan, set `window_resets_at` to the Monitor
+  reading (`weekly_resets_at`) to the exact second; any mismatch marks the plan `plan_stale`
+  (`lu_machinery/api/subscriptions.py`).
+- Before seating a review or issuing a review-routing order, read the `review-loop` seat table
+  for the change's author families ([review policy](../../review-loop/references/policy.md),
+  [Ukrainian seats](../../review-loop/references/ukrainian.md#seats)) and confirm that every
+  required seat and path can satisfy the landing gate (`ML-608E-DUALSEAT`, C-9189).
 - When an external tool changed, read its changelog and run one canary first.
 - Audit drift: installed tooling against merged source; a gap is a deploy task or reviewed
   PR, never a silent overwrite.
@@ -79,9 +87,9 @@ Define the user-visible outcome, denominator and proof before acting; verify end
 merged, deployed and certified are checked separately. Track outcome metrics: approved-to-
 merged time, PRs without a next action, unrelated CI red rate, backup last verified, disk
 headroom. When a result is missed, fix the rule, skill, tool or check that allowed it
-([learning](learning.md)). Each Sunday the [retro](cycle.md#sunday-retro) reviews the weekly process report's
-flow metrics against last week. It files each agreed change as an owned issue the same day and checks last week's
-changes against the metrics they named.
+([learning](learning.md)). Each day [daily learn](cycle.md#daily-learn) checks open `IMP-`
+items against the rolling 7-day process report and turns the worst outcome metric into an owned
+same-day fix, with a short weekly summary for the owner on Sunday.
 
 ## Before posting
 
