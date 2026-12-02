@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Shrink clean read-only snapshot sidecars under batch_state, and report the rest.
+"""Shrink clean read-only snapshot sidecars and prune expired JUnit attempts under batch_state.
 
 Use this to turn old terminal ``tasks/*.snapshots/`` directories that recorded an
-explicit clean checkout into a ``digest.json``. Do not use it to delete manifests,
-atlas output, open-model data, or any other batch_state subtree: those are
-reported and left untouched. Dry-run is the default; pass ``--apply`` to write.
+explicit clean checkout into a ``digest.json`` and to remove expired regular
+``telemetry/junit/<repo>/<run_id>/<run_attempt>/`` directories older than the
+process report window. Do not use it to delete manifests, atlas output,
+open-model data, or any other batch_state subtree: those are reported and left
+untouched. Dry-run is the default; pass ``--apply`` to write.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -47,8 +50,14 @@ def _mp(relative: str) -> str:
 # A clean verdict already lives on the task record, so the full JSON has no
 # forensic value after a day. Seven days reclaimed nothing: the dirs are younger.
 DEFAULT_MIN_AGE_DAYS = 1.0
+# The weekly process report compares two 7-day weeks (14 days); 15 days keeps a
+# full day of margin beyond the report window before staged JUnit attempts expire.
+DEFAULT_JUNIT_MIN_AGE_DAYS = 15.0
 DEFAULT_ONE_OFF_MIN_BYTES = 100 * 1024 * 1024
 DEFAULT_LOCK_TIMEOUT_S = 5.0
+_JUNIT_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_POSITIVE_INT_RE = re.compile(r"[1-9][0-9]*\Z")
+_MAX_GITHUB_ID = 2**63 - 1
 _READ_ONLY_CHECKOUT_SNAPSHOT_SUFFIX = ".snapshots"
 _READ_ONLY_SNAPSHOT_DIGEST_NAME = "digest.json"
 _READ_ONLY_SNAPSHOT_RETENTION_DIGEST = "digest"
@@ -653,29 +662,494 @@ def _measure_candidate(
     return row, reclaimed
 
 
+def _validate_age_days(value: float, *, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a finite non-negative number")
+    return float(value)
+
+
+def _age_days_from_ns(mtime_ns: int, now: datetime) -> float | None:
+    try:
+        modified = datetime.fromtimestamp(mtime_ns / 1e9, UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return (now - modified).total_seconds() / 86400.0
+
+
+def _is_repo_key(name: str) -> bool:
+    return _component(name) and _JUNIT_REPO_RE.fullmatch(name) is not None
+
+
+def _is_positive_int(name: str) -> bool:
+    return _component(name) and len(name) <= 19 and _POSITIVE_INT_RE.fullmatch(name) is not None and int(name) <= _MAX_GITHUB_ID
+
+
+def _stat_entry(dir_fd: int, name: str) -> tuple[os.stat_result | None, str | None]:
+    """Lstat ``name`` in ``dir_fd``, distinguishing vanished from unreadable."""
+    if not _component(name):
+        return None, "unrecognized_name"
+    try:
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False), None
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return None, "unreadable"
+
+
+def _inspect_junit_attempt(
+    attempt_fd: int,
+    *,
+    junit_min_age_days: float,
+    now: datetime,
+) -> tuple[str, dict[str, Any]]:
+    """Classify one opened JUnit attempt directory without following symlinks."""
+    try:
+        dir_stat = os.fstat(attempt_fd)
+        names = sorted(os.listdir(attempt_fd))
+    except OSError:
+        return "kept", {"bytes": 0, "files": 0, "age_days": None, "reason": "unreadable"}
+
+    newest_mtime_ns = dir_stat.st_mtime_ns
+    total_bytes = 0
+    regular_count = 0
+    has_non_regular = False
+
+    for name in names:
+        if not _component(name):
+            has_non_regular = True
+            continue
+        try:
+            info = os.stat(name, dir_fd=attempt_fd, follow_symlinks=False)
+        except OSError:
+            return "kept", {
+                "bytes": _tree_bytes_at(attempt_fd),
+                "files": regular_count,
+                "age_days": None,
+                "reason": "unreadable",
+            }
+        if not stat.S_ISREG(info.st_mode):
+            has_non_regular = True
+            continue
+        total_bytes += info.st_size
+        regular_count += 1
+        if info.st_mtime_ns > newest_mtime_ns:
+            newest_mtime_ns = info.st_mtime_ns
+
+    if has_non_regular:
+        return "kept", {
+            "bytes": _tree_bytes_at(attempt_fd),
+            "files": regular_count,
+            "age_days": None,
+            "reason": "non_regular_entry",
+        }
+
+    age_days = _age_days_from_ns(newest_mtime_ns, now)
+    if age_days is None:
+        return "kept", {
+            "bytes": total_bytes,
+            "files": regular_count,
+            "age_days": None,
+            "reason": "mtime_unknown",
+        }
+    if age_days < junit_min_age_days:
+        return "kept", {
+            "bytes": total_bytes,
+            "files": regular_count,
+            "age_days": round(age_days, 3),
+            "reason": "within_retention_window",
+        }
+    return "candidate", {
+        "bytes": total_bytes,
+        "files": regular_count,
+        "age_days": round(age_days, 3),
+    }
+
+
+def _remove_junit_attempt(
+    run_fd: int,
+    attempt_name: str,
+    attempt_fd: int,
+    *,
+    junit_min_age_days: float,
+    now: datetime,
+) -> dict[str, Any]:
+    """Re-verify an expired regular attempt directory and remove its files and dir."""
+    try:
+        held_dir = os.fstat(attempt_fd)
+        current_dir = os.stat(attempt_name, dir_fd=run_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return {"action": "skipped", "skip_reason": "attempt_changed"}
+    except OSError as exc:
+        return {"action": "error", "error": errno.errorcode.get(exc.errno or 0, "OSError")}
+
+    if not stat.S_ISDIR(current_dir.st_mode) or (current_dir.st_dev, current_dir.st_ino) != (
+        held_dir.st_dev,
+        held_dir.st_ino,
+    ):
+        return {"action": "skipped", "skip_reason": "attempt_changed"}
+
+    dir_age = _age_days_from_ns(held_dir.st_mtime_ns, now)
+    if dir_age is None:
+        return {"action": "skipped", "skip_reason": "mtime_unknown"}
+    if dir_age < junit_min_age_days:
+        return {"action": "skipped", "skip_reason": "within_retention_window"}
+
+    try:
+        names = sorted(os.listdir(attempt_fd))
+    except OSError as exc:
+        return {"action": "error", "error": errno.errorcode.get(exc.errno or 0, "OSError")}
+
+    verified: list[tuple[str, int, int, int]] = []
+    for name in names:
+        if not _component(name):
+            return {"action": "skipped", "skip_reason": "non_regular_entry"}
+        try:
+            info = os.stat(name, dir_fd=attempt_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return {"action": "skipped", "skip_reason": "attempt_changed"}
+        except OSError as exc:
+            return {"action": "error", "error": errno.errorcode.get(exc.errno or 0, "OSError")}
+        if not stat.S_ISREG(info.st_mode):
+            return {"action": "skipped", "skip_reason": "non_regular_entry"}
+        entry_age = _age_days_from_ns(info.st_mtime_ns, now)
+        if entry_age is None:
+            return {"action": "skipped", "skip_reason": "mtime_unknown"}
+        if entry_age < junit_min_age_days:
+            return {"action": "skipped", "skip_reason": "within_retention_window"}
+        verified.append((name, info.st_dev, info.st_ino, info.st_size))
+
+    reclaimed_bytes = 0
+    for name, dev, ino, size in verified:
+        try:
+            info = os.stat(name, dir_fd=attempt_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return {"action": "skipped", "skip_reason": "attempt_changed"}
+        except OSError as exc:
+            return {"action": "error", "error": errno.errorcode.get(exc.errno or 0, "OSError")}
+        entry_age = _age_days_from_ns(info.st_mtime_ns, now)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or (info.st_dev, info.st_ino) != (dev, ino)
+            or entry_age is None
+            or entry_age < junit_min_age_days
+        ):
+            return {"action": "skipped", "skip_reason": "attempt_changed"}
+        try:
+            os.unlink(name, dir_fd=attempt_fd)
+        except OSError as exc:
+            return {"action": "error", "error": errno.errorcode.get(exc.errno or 0, "OSError")}
+        reclaimed_bytes += size
+
+    try:
+        current_dir = os.stat(attempt_name, dir_fd=run_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(current_dir.st_mode) or (current_dir.st_dev, current_dir.st_ino) != (
+            held_dir.st_dev,
+            held_dir.st_ino,
+        ):
+            return {"action": "skipped", "skip_reason": "attempt_changed"}
+        os.rmdir(attempt_name, dir_fd=run_fd)
+    except OSError as exc:
+        return {"action": "error", "error": errno.errorcode.get(exc.errno or 0, "OSError")}
+    return {"action": "removed", "reclaimed_bytes": reclaimed_bytes}
+
+
+def _rmdir_if_empty_same_inode(parent_fd: int, name: str, child_fd: int) -> bool:
+    """Remove ``name`` from ``parent_fd`` only if it is still ``child_fd`` and empty."""
+    try:
+        if os.listdir(child_fd):
+            return False
+        held = os.fstat(child_fd)
+        current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino):
+            return False
+        os.rmdir(name, dir_fd=parent_fd)
+        return True
+    except OSError:
+        return False
+
+
+def _kept_row(
+    path: str,
+    *,
+    nbytes: int,
+    reason: str,
+    files: int | None = None,
+    age_days: float | None = None,
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "path": path,
+        "bytes": nbytes,
+        "reclaimable_bytes": 0,
+        "action": "kept",
+        "reason": reason,
+    }
+    if files is not None:
+        row["files"] = files
+    if age_days is not None:
+        row["age_days"] = age_days
+    return row
+
+
+def _open_checked_dir(
+    parent_fd: int,
+    name: str,
+    rel_path: str,
+    kept: list[dict[str, Any]],
+) -> int | None:
+    """Open ``name`` inside ``parent_fd`` as a plain directory, recording non-dirs/errors in ``kept``."""
+    info, err = _stat_entry(parent_fd, name)
+    if err is not None:
+        kept.append(_kept_row(rel_path, nbytes=0, reason=err))
+        return None
+    if info is None:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        kept.append(
+            _kept_row(
+                rel_path,
+                nbytes=info.st_size if stat.S_ISREG(info.st_mode) else 0,
+                reason="not_directory",
+            )
+        )
+        return None
+    try:
+        return os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        kept.append(_kept_row(rel_path, nbytes=0, reason="unreadable"))
+        return None
+
+
+def _list_dir_or_keep(dir_fd: int, rel_path: str, kept: list[dict[str, Any]]) -> list[str] | None:
+    try:
+        return sorted(os.listdir(dir_fd))
+    except OSError:
+        kept.append(_kept_row(rel_path, nbytes=0, reason="unreadable"))
+        return None
+
+
+def _process_junit_attempt(
+    run_fd: int,
+    attempt_name: str,
+    attempt_rel: str,
+    *,
+    junit_min_age_days: float,
+    now: datetime,
+    apply: bool,
+    candidates: list[dict[str, Any]],
+    kept: list[dict[str, Any]],
+) -> tuple[int, bool]:
+    """Inspect and optionally remove one JUnit attempt directory. Return ``(reclaimed_bytes, removed)``."""
+    attempt_fd = _open_checked_dir(run_fd, attempt_name, attempt_rel, kept)
+    if attempt_fd is None:
+        return 0, False
+    try:
+        if not _is_positive_int(attempt_name):
+            kept.append(_kept_row(attempt_rel, nbytes=_tree_bytes_at(attempt_fd), reason="unrecognized_name"))
+            return 0, False
+        kind, meta = _inspect_junit_attempt(attempt_fd, junit_min_age_days=junit_min_age_days, now=now)
+        if kind == "kept":
+            kept.append(
+                _kept_row(
+                    attempt_rel,
+                    nbytes=meta["bytes"],
+                    reason=meta["reason"],
+                    files=meta["files"],
+                    age_days=meta["age_days"],
+                )
+            )
+            return 0, False
+        row: dict[str, Any] = {
+            "path": attempt_rel,
+            "bytes": meta["bytes"],
+            "reclaimable_bytes": meta["bytes"],
+            "files": meta["files"],
+            "age_days": meta["age_days"],
+            "action": "would_remove",
+        }
+        if not apply:
+            candidates.append(row)
+            return int(meta["bytes"]), False
+        outcome = _remove_junit_attempt(
+            run_fd,
+            attempt_name,
+            attempt_fd,
+            junit_min_age_days=junit_min_age_days,
+            now=now,
+        )
+        if outcome["action"] == "removed":
+            reclaimed = int(outcome["reclaimed_bytes"])
+            row["action"] = "removed"
+            row["bytes"] = reclaimed
+            row["reclaimable_bytes"] = reclaimed
+            candidates.append(row)
+            return reclaimed, True
+        if outcome["action"] == "skipped":
+            kept.append(
+                _kept_row(
+                    attempt_rel,
+                    nbytes=_tree_bytes_at(attempt_fd),
+                    reason=outcome["skip_reason"],
+                    files=meta["files"],
+                    age_days=meta["age_days"],
+                )
+            )
+            return 0, False
+        row["action"] = "error"
+        row["error"] = outcome["error"]
+        row["reclaimable_bytes"] = 0
+        candidates.append(row)
+        return 0, False
+    finally:
+        os.close(attempt_fd)
+
+
+def _sweep_junit_run(
+    repo_fd: int,
+    run_name: str,
+    run_rel: str,
+    *,
+    junit_min_age_days: float,
+    now: datetime,
+    apply: bool,
+    candidates: list[dict[str, Any]],
+    kept: list[dict[str, Any]],
+) -> tuple[int, bool]:
+    """Sweep one ``<run_id>`` directory. Return ``(reclaimable_bytes, run_dir_removed)``."""
+    run_fd = _open_checked_dir(repo_fd, run_name, run_rel, kept)
+    if run_fd is None:
+        return 0, False
+    try:
+        if not _is_positive_int(run_name):
+            kept.append(_kept_row(run_rel, nbytes=_tree_bytes_at(run_fd), reason="unrecognized_name"))
+            return 0, False
+        attempt_names = _list_dir_or_keep(run_fd, run_rel, kept)
+        if attempt_names is None:
+            return 0, False
+        reclaimable = 0
+        removed_any = False
+        for attempt_name in attempt_names:
+            bytes_here, removed = _process_junit_attempt(
+                run_fd,
+                attempt_name,
+                f"{run_rel}/{attempt_name}",
+                junit_min_age_days=junit_min_age_days,
+                now=now,
+                apply=apply,
+                candidates=candidates,
+                kept=kept,
+            )
+            reclaimable += bytes_here
+            removed_any = removed_any or removed
+        run_removed = bool(apply and removed_any and _rmdir_if_empty_same_inode(repo_fd, run_name, run_fd))
+        return reclaimable, run_removed
+    finally:
+        os.close(run_fd)
+
+
+def _sweep_junit_tree(
+    root_fd: int,
+    *,
+    junit_min_age_days: float,
+    now: datetime,
+    apply: bool,
+) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
+    """Measure and optionally prune expired regular ``telemetry/junit`` attempts."""
+    candidates: list[dict[str, Any]] = []
+    kept: list[dict[str, Any]] = []
+    reclaimable_bytes = 0
+    remaining_bytes = 0
+
+    def _finish() -> tuple[dict[str, Any], list[dict[str, Any]], int]:
+        summary = {
+            "min_age_days": junit_min_age_days,
+            "candidates": candidates,
+            "kept": kept,
+            "reclaimable_bytes": reclaimable_bytes,
+            "kept_bytes": sum(row["bytes"] for row in kept),
+            "bytes": remaining_bytes,
+        }
+        return summary, candidates, reclaimable_bytes
+
+    telemetry_fd = _open_checked_dir(root_fd, "telemetry", "telemetry", kept)
+    if telemetry_fd is None:
+        return _finish()
+    try:
+        junit_fd = _open_checked_dir(telemetry_fd, "junit", "telemetry/junit", kept)
+        if junit_fd is None:
+            return _finish()
+        try:
+            repo_names = _list_dir_or_keep(junit_fd, "telemetry/junit", kept)
+            if repo_names is None:
+                return _finish()
+            for repo_name in repo_names:
+                repo_rel = f"telemetry/junit/{repo_name}"
+                repo_fd = _open_checked_dir(junit_fd, repo_name, repo_rel, kept)
+                if repo_fd is None:
+                    continue
+                try:
+                    if not _is_repo_key(repo_name):
+                        kept.append(_kept_row(repo_rel, nbytes=_tree_bytes_at(repo_fd), reason="unrecognized_name"))
+                        continue
+                    run_names = _list_dir_or_keep(repo_fd, repo_rel, kept)
+                    if run_names is None:
+                        continue
+                    removed_any_run = False
+                    for run_name in run_names:
+                        bytes_here, run_removed = _sweep_junit_run(
+                            repo_fd,
+                            run_name,
+                            f"{repo_rel}/{run_name}",
+                            junit_min_age_days=junit_min_age_days,
+                            now=now,
+                            apply=apply,
+                            candidates=candidates,
+                            kept=kept,
+                        )
+                        reclaimable_bytes += bytes_here
+                        removed_any_run = removed_any_run or run_removed
+                    if apply and removed_any_run:
+                        _rmdir_if_empty_same_inode(junit_fd, repo_name, repo_fd)
+                finally:
+                    os.close(repo_fd)
+            remaining_bytes = _tree_bytes_at(junit_fd)
+        finally:
+            os.close(junit_fd)
+    finally:
+        os.close(telemetry_fd)
+
+    return _finish()
+
+
 def plan_retention(
     batch_state: Path,
     *,
     min_age_days: float = DEFAULT_MIN_AGE_DAYS,
+    junit_min_age_days: float = DEFAULT_JUNIT_MIN_AGE_DAYS,
     apply: bool = False,
     now: datetime | None = None,
     on_before_lock: Callable[[], None] | None = None,
     on_after_digest: Callable[[], None] | None = None,
     crash_after: str | None = None,
 ) -> dict[str, Any]:
-    """Measure every batch_state subtree. Rewrite only eligible snapshot sidecars.
+    """Measure every batch_state subtree. Rewrite only eligible sidecars and prune expired JUnit attempts.
 
     ``batch_state`` must be a directory named ``batch_state``. A symlink at any
-    level is ignored: every open, stat, write, and unlink below that directory
-    uses a descriptor opened with ``O_NOFOLLOW``. Non-terminal tasks and
-    snapshot dirs without an explicit clean verdict are left as they are.
+    level is ignored: every open, stat, write, unlink, and rmdir below that
+    directory uses a descriptor opened with ``O_NOFOLLOW``. Non-terminal tasks,
+    snapshot dirs without an explicit clean verdict, in-window JUnit attempts,
+    and JUnit attempt dirs holding non-regular entries are left as they are.
     """
+    validated_min_age = _validate_age_days(min_age_days, name="min_age_days")
+    validated_junit_age = _validate_age_days(junit_min_age_days, name="junit_min_age_days")
     root_fd = _open_root(batch_state)
     try:
         return _plan_open(
             batch_state,
             root_fd,
-            min_age_days=min_age_days,
+            min_age_days=validated_min_age,
+            junit_min_age_days=validated_junit_age,
             apply=apply,
             now=now or datetime.now(UTC),
             on_before_lock=on_before_lock,
@@ -691,6 +1165,7 @@ def _plan_open(
     root_fd: int,
     *,
     min_age_days: float,
+    junit_min_age_days: float,
     apply: bool,
     now: datetime,
     on_before_lock: Callable[[], None] | None,
@@ -755,6 +1230,16 @@ def _plan_open(
         finally:
             os.close(tasks_fd)
 
+    junit_summary, junit_candidates, junit_reclaimable = _sweep_junit_tree(
+        root_fd,
+        junit_min_age_days=junit_min_age_days,
+        now=now,
+        apply=apply,
+    )
+    selected.extend(junit_candidates)
+    if junit_reclaimable:
+        reclaimable_by_top["telemetry"] = reclaimable_by_top.get("telemetry", 0) + junit_reclaimable
+
     subtrees: list[dict[str, Any]] = []
     for name in _names(root_fd):
         info = _lstat_at(root_fd, name)
@@ -783,9 +1268,11 @@ def _plan_open(
         "mode": "apply" if apply else "dry-run",
         "batch_state": str(batch_state),
         "min_age_days": min_age_days,
+        "junit_min_age_days": junit_min_age_days,
         "allowlist": [
             "tasks/*.snapshots",
             "tasks/archive/*.snapshots",
+            "telemetry/junit/*/*/*",
         ],
         "subtrees": subtrees,
         "one_off_artifacts": _one_off_files_at(root_fd, now=now),
@@ -795,6 +1282,7 @@ def _plan_open(
             "reclaimable_bytes": sum(row["reclaimable_bytes"] for row in subtrees),
         },
         "selected": selected,
+        "junit": junit_summary,
         "temps_removed": temps_removed,
         "temps_would_remove": temps_would_remove,
     }
@@ -803,7 +1291,8 @@ def _plan_open(
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Report batch_state size and replace explicitly clean terminal snapshot sidecars with a digest.\n"
+            "Report batch_state size and replace explicitly clean terminal snapshot sidecars with a digest. "
+            "Prune expired telemetry/junit attempts.\n"
             "Use it from the scheduled hygiene run; do not use it to delete any other batch_state subtree."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -811,22 +1300,24 @@ def _parser() -> argparse.ArgumentParser:
             "Examples:\n"
             f"  .venv/bin/python {_mp('maintenance/batch_state_retention.py')}\n"
             f"  .venv/bin/python {_mp('maintenance/batch_state_retention.py')} \\\n"
-            "      --min-age-days 0 --apply\n"
+            "      --min-age-days 0 --junit-min-age-days 15 --apply\n"
             "\n"
             "Outputs:\n"
-            "  JSON on stdout: per-subtree bytes, reclaimable bytes, and selected snapshot dirs.\n"
+            "  JSON on stdout: per-subtree bytes, reclaimable bytes, selected candidates, and junit details.\n"
             "  one_off_artifacts lists regular files >=100 MiB with relative path, bytes and age_days;\n"
             "  these owner-disposition candidates are report-only and never deleted by that report.\n"
             "  With --apply, eligible tasks/*.snapshots and tasks/archive/*.snapshots dirs lose\n"
             "  read_only_checkout_{pre,post}.json and gain digest.json. The task record's\n"
             '  read_only_snapshot_retention field becomes "digest".\n'
+            "  Expired regular telemetry/junit/<repo>/<run_id>/<run_attempt> directories are removed\n"
+            "  with --apply; newer attempts and directories holding non-regular entries are kept and reported.\n"
             "\n"
             "Exit codes:\n"
             "  0  report written (dry-run or apply)\n"
-            "  2  the path is not a directory named batch_state, or no state root is configured\n"
+            "  2  invalid retention setting, path is not a directory named batch_state, or no state root\n"
             "\n"
             "Related:\n"
-            "  Legacy read-only snapshot sidecars (#7203, #8783)\n"
+            "  Legacy read-only snapshot sidecars (#7203, #8783); staged CI JUnit retention (#1951)\n"
             f"  {_mp('orchestration/stale_task_records.py')} archive (moves sidecars, does not shrink them)\n"
         ),
     )
@@ -852,9 +1343,19 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--junit-min-age-days",
+        type=float,
+        default=DEFAULT_JUNIT_MIN_AGE_DAYS,
+        help=(
+            "Only remove regular telemetry/junit attempt dirs whose newest file and directory mtime "
+            f"are at least this many days old. Default: {DEFAULT_JUNIT_MIN_AGE_DAYS:g} "
+            "(exceeds the 14-day two-week process report window). Example: 15"
+        ),
+    )
+    parser.add_argument(
         "--apply",
         action="store_true",
-        help="Rewrite eligible sidecars. Default is dry-run: report reclaimable bytes and change nothing.",
+        help="Rewrite eligible sidecars and remove expired regular telemetry/junit attempts. Default is dry-run.",
     )
     return parser
 
@@ -865,6 +1366,7 @@ def main(argv: list[str] | None = None) -> int:
         report = plan_retention(
             args.batch_state or state_paths.batch_state_dir(state_root()),
             min_age_days=args.min_age_days,
+            junit_min_age_days=args.junit_min_age_days,
             apply=args.apply,
         )
     except ValueError as exc:

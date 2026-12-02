@@ -559,7 +559,11 @@ def test_hygiene_cadence_dry_run_then_apply_keeps_the_allowlist(tmp_path: Path) 
     assert dry[0]["dry_run"]["mode"] == "dry-run"
     assert "apply" not in dry[0]
     assert _names(snapshot) == {"read_only_checkout_pre.json", "read_only_checkout_post.json"}
-    assert dry[0]["dry_run"]["allowlist"] == ["tasks/*.snapshots", "tasks/archive/*.snapshots"]
+    assert dry[0]["dry_run"]["allowlist"] == [
+        "tasks/*.snapshots",
+        "tasks/archive/*.snapshots",
+        "telemetry/junit/*/*/*",
+    ]
 
     applied = batch_state_retention_reports([tmp_path], apply=True)
     assert applied[0]["apply"]["selected"][0]["action"] == "digested"
@@ -879,3 +883,294 @@ def test_rewrite_preserves_the_record_mode(tmp_path: Path) -> None:
     assert report["selected"][0]["action"] == "digested"
     assert stat.S_IMODE(record.stat().st_mode) == 0o640
     assert stat.S_IMODE((snapshot / "digest.json").stat().st_mode) == 0o600
+
+
+def _age_tree(path: Path, *, age_days: float, now: datetime = NOW) -> None:
+    stamp = (now - timedelta(days=age_days)).timestamp()
+    for node in [*sorted(path.rglob("*"), reverse=True), path]:
+        os.utime(node, (stamp, stamp), follow_symlinks=False)
+
+
+def _write_junit_attempt(
+    junit_root: Path,
+    repo: str,
+    run_id: str,
+    attempt: str,
+    files: dict[str, bytes],
+    *,
+    age_days: float,
+    now: datetime = NOW,
+) -> Path:
+    attempt_dir = junit_root / repo / run_id / attempt
+    attempt_dir.mkdir(parents=True, exist_ok=True)
+    for name, content in files.items():
+        (attempt_dir / name).write_bytes(content)
+    _age_tree(attempt_dir, age_days=age_days, now=now)
+    return attempt_dir
+
+
+def test_junit_retention_prunes_only_expired_regular_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: staged CI test results grow without bound (#1951)."""
+    assert retention.DEFAULT_JUNIT_MIN_AGE_DAYS >= 15.0
+    root = _batch(tmp_path)
+    junit = root / "telemetry" / "junit"
+
+    expired_solo = _write_junit_attempt(
+        junit,
+        "pub",
+        "1001",
+        "1",
+        {
+            "pr-affected.xml": b"<testsuite><testcase name='a'/></testsuite>",
+            "pr-ci-failure.json": b'{"kind":"test_node","retry_pending":false}',
+        },
+        age_days=16,
+    )
+    expired_shared = _write_junit_attempt(
+        junit,
+        "pub",
+        "1002",
+        "1",
+        {"pr-invariants.xml": b"<testsuite><testcase name='b'/></testsuite>"},
+        age_days=20,
+    )
+    recent = _write_junit_attempt(
+        junit,
+        "pub",
+        "1002",
+        "2",
+        {"pr-invariants.xml": b"<testsuite><testcase name='c'/></testsuite>"},
+        age_days=3,
+    )
+    mixed_age = _write_junit_attempt(
+        junit,
+        "pub",
+        "1003",
+        "1",
+        {"pr-affected.xml": b"<testsuite/>"},
+        age_days=20,
+    )
+    recent_stamp = (NOW - timedelta(days=2)).timestamp()
+    os.utime(mixed_age / "pr-affected.xml", (recent_stamp, recent_stamp))
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "precious.xml"
+    outside_file.write_bytes(b"keep-outside")
+    outside_dir = outside / "linked-attempt"
+    outside_dir.mkdir()
+    (outside_dir / "keep.xml").write_bytes(b"keep-dir")
+
+    with_symlink = _write_junit_attempt(junit, "pub", "1004", "1", {"pr-affected.xml": b"reg"}, age_days=20)
+    (with_symlink / "link.xml").symlink_to(outside_file)
+    _age_tree(with_symlink, age_days=20)
+
+    with_subdir = _write_junit_attempt(junit, "pub", "1005", "1", {"pr-affected.xml": b"reg"}, age_days=20)
+    nested = with_subdir / "tmp-staging"
+    nested.mkdir()
+    (nested / "partial.xml").write_bytes(b"partial")
+    _age_tree(with_subdir, age_days=20)
+
+    with_fifo = _write_junit_attempt(junit, "pub", "1006", "1", {"pr-affected.xml": b"reg"}, age_days=20)
+    os.mkfifo(with_fifo / "pipe")
+    _age_tree(with_fifo, age_days=20)
+
+    linked_attempt_run = junit / "pub" / "1007"
+    linked_attempt_run.mkdir(parents=True)
+    (linked_attempt_run / "1").symlink_to(outside_dir, target_is_directory=True)
+
+    unrecognized_attempt = _write_junit_attempt(junit, "pub", "1008", "01", {"pr-affected.xml": b"bad"}, age_days=20)
+    unrecognized_run = _write_junit_attempt(junit, "pub", "notes", "1", {"pr-affected.xml": b"bad"}, age_days=20)
+
+    expected_reclaimable = sum(
+        p.stat().st_size for d in (expired_solo, expired_shared) for p in d.iterdir()
+    )
+    dry = plan_retention(root, apply=False, now=NOW)
+    assert dry["junit_min_age_days"] == retention.DEFAULT_JUNIT_MIN_AGE_DAYS
+    assert [row["path"] for row in dry["junit"]["candidates"]] == [
+        "telemetry/junit/pub/1001/1",
+        "telemetry/junit/pub/1002/1",
+    ]
+    assert all(row["action"] == "would_remove" for row in dry["junit"]["candidates"])
+    assert dry["junit"]["reclaimable_bytes"] == expected_reclaimable
+    by_top = {row["name"]: row for row in dry["subtrees"]}
+    assert by_top["telemetry"]["reclaimable_bytes"] == expected_reclaimable
+    assert dry["totals"]["reclaimable_bytes"] == expected_reclaimable
+    assert expired_solo.is_dir() and expired_shared.is_dir()
+
+    kept_by_path = {row["path"]: row for row in dry["junit"]["kept"]}
+    assert kept_by_path["telemetry/junit/pub/1002/2"]["reason"] == "within_retention_window"
+    assert kept_by_path["telemetry/junit/pub/1003/1"]["reason"] == "within_retention_window"
+    assert kept_by_path["telemetry/junit/pub/1004/1"]["reason"] == "non_regular_entry"
+    assert kept_by_path["telemetry/junit/pub/1005/1"]["reason"] == "non_regular_entry"
+    assert kept_by_path["telemetry/junit/pub/1006/1"]["reason"] == "non_regular_entry"
+    assert kept_by_path["telemetry/junit/pub/1007/1"]["reason"] == "not_directory"
+    assert kept_by_path["telemetry/junit/pub/1008/01"]["reason"] == "unrecognized_name"
+    assert kept_by_path["telemetry/junit/pub/notes"]["reason"] == "unrecognized_name"
+
+    applied = plan_retention(root, apply=True, now=NOW)
+    assert [row["path"] for row in applied["junit"]["candidates"]] == [
+        "telemetry/junit/pub/1001/1",
+        "telemetry/junit/pub/1002/1",
+    ]
+    assert all(row["action"] == "removed" for row in applied["junit"]["candidates"])
+    assert applied["junit"]["reclaimable_bytes"] == expected_reclaimable
+    assert not expired_solo.exists()
+    assert not (junit / "pub" / "1001").exists()
+    assert not expired_shared.exists()
+    assert (junit / "pub" / "1002").is_dir()
+    assert (recent / "pr-invariants.xml").is_file()
+    assert (mixed_age / "pr-affected.xml").is_file()
+    assert (with_symlink / "pr-affected.xml").read_bytes() == b"reg"
+    assert (with_symlink / "link.xml").is_symlink()
+    assert outside_file.read_bytes() == b"keep-outside"
+    assert (with_subdir / "pr-affected.xml").read_bytes() == b"reg"
+    assert (nested / "partial.xml").read_bytes() == b"partial"
+    assert (with_fifo / "pr-affected.xml").read_bytes() == b"reg"
+    assert stat.S_ISFIFO((with_fifo / "pipe").lstat().st_mode)
+    assert (linked_attempt_run / "1").is_symlink()
+    assert (outside_dir / "keep.xml").read_bytes() == b"keep-dir"
+    assert (unrecognized_attempt / "pr-affected.xml").is_file()
+    assert (unrecognized_run / "pr-affected.xml").is_file()
+    assert junit.is_dir()
+
+    # Invalid settings fail closed in API and CLI.
+    for bad in (-1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="junit_min_age_days"):
+            plan_retention(root, junit_min_age_days=bad, now=NOW)
+    assert retention.main(["--batch-state", str(root), "--junit-min-age-days", "-1"]) == 2
+
+    # Per-attempt OSError does not abort sibling pruning; racing fresh write skips removal.
+    err_attempt = _write_junit_attempt(junit, "pub", "2001", "1", {"bad.xml": b"err"}, age_days=20)
+    ok_attempt = _write_junit_attempt(junit, "pub", "2002", "1", {"ok.xml": b"ok"}, age_days=20)
+    race_attempt = _write_junit_attempt(junit, "pub", "2003", "1", {"race.xml": b"old"}, age_days=20)
+    real_unlink = os.unlink
+    real_remove = retention._remove_junit_attempt
+
+    def _raced_remove(run_fd, attempt_name, attempt_fd, *, junit_min_age_days, now):
+        if attempt_name == "1" and (race_attempt / "race.xml").exists():
+            cur = os.fstat(attempt_fd)
+            target = race_attempt.lstat()
+            if (cur.st_dev, cur.st_ino) == (target.st_dev, target.st_ino):
+                (race_attempt / "fresh.xml").write_bytes(b"new")
+        return real_remove(run_fd, attempt_name, attempt_fd, junit_min_age_days=junit_min_age_days, now=now)
+
+    def _failing_unlink(path, *, dir_fd=None):
+        if path == "bad.xml":
+            raise OSError(errno.EACCES, os.strerror(errno.EACCES))
+        if dir_fd is None:
+            return real_unlink(path)
+        return real_unlink(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(retention, "_remove_junit_attempt", _raced_remove)
+    monkeypatch.setattr(os, "unlink", _failing_unlink)
+    resilient = plan_retention(root, apply=True, now=NOW)
+    by_cand = {row["path"]: row for row in resilient["junit"]["candidates"]}
+    assert by_cand["telemetry/junit/pub/2001/1"]["action"] == "error"
+    assert by_cand["telemetry/junit/pub/2001/1"]["error"] == "EACCES"
+    assert by_cand["telemetry/junit/pub/2002/1"]["action"] == "removed"
+    assert (err_attempt / "bad.xml").is_file()
+    assert not ok_attempt.exists()
+    assert (race_attempt / "race.xml").read_bytes() == b"old"
+    assert (race_attempt / "fresh.xml").read_bytes() == b"new"
+    kept_after_race = {row["path"]: row for row in resilient["junit"]["kept"]}
+    assert kept_after_race["telemetry/junit/pub/2003/1"]["reason"] == "within_retention_window"
+    public = scheduled_worktree_cleanup.build_public_summary({"batch_state_retention": [{"dry_run": dry, "apply": resilient}]})
+    assert public["batch_state_retention"][0]["errors"] == {"EACCES": 1}
+
+
+def test_junit_retention_preserves_in_window_process_report_causes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: staged CI test results grow without bound (#1951); pruning must keep report-window causes."""
+    from lu_machinery.telemetry import emit as emit_mod
+    from lu_machinery.telemetry import process_report, query
+    from tests.telemetry import heldout_fixtures as fixtures
+
+    report_now = datetime(2026, 11, 29, 6, 0, 0, tzinfo=UTC)
+    this_week = report_now - timedelta(days=3)
+    last_week = report_now - timedelta(days=10)
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: fixtures.REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: report_now)
+    monkeypatch.setattr(query, "_now", lambda: report_now)
+
+    root = _batch(tmp_path)
+    junit = query.junit_root(root)
+    for at, pr, run_id in ((this_week, 301, 9301), (last_week, 302, 9302)):
+        head = f"{pr:040x}"
+        run, jobs = fixtures._run(run_id, 1, head, "failure")
+        event = emit_mod.ci_result_event(
+            repo="pub",
+            visibility="public",
+            pr=pr,
+            pr_head_sha=head,
+            runs=[run],
+            tested_sha=fixtures.SHA["tested"],
+            jobs=jobs,
+            jobs_attempt=1,
+            owners=[],
+            now=at,
+            repos=fixtures.REPOS,
+            run_names_pr=True,
+        )
+        fixtures._append(root, event, at)
+
+    _write_junit_attempt(
+        junit,
+        "pub",
+        "9301",
+        "1",
+        {
+            "pr-affected.xml": (
+                b'<testsuite><testcase classname="tests.test_sample" name="test_fail">'
+                b'<failure message="boom"/></testcase></testsuite>'
+            ),
+            query.CI_FAILURE_FILE: b'{"kind":"check: PR affected","retry_pending":false}',
+        },
+        age_days=3,
+        now=report_now,
+    )
+    _write_junit_attempt(
+        junit,
+        "pub",
+        "9302",
+        "1",
+        {query.CI_FAILURE_FILE: b'{"kind":"check: Ruff","retry_pending":false}'},
+        age_days=10,
+        now=report_now,
+    )
+    expired = _write_junit_attempt(
+        junit,
+        "pub",
+        "9300",
+        "1",
+        {"pr-affected.xml": b"<testsuite/>", query.CI_FAILURE_FILE: b'{"kind":"unknown","retry_pending":false}'},
+        age_days=20,
+        now=report_now,
+    )
+
+    dry = plan_retention(root, apply=False, now=report_now)
+    assert [row["path"] for row in dry["junit"]["candidates"]] == ["telemetry/junit/pub/9300/1"]
+    assert dry["junit"]["reclaimable_bytes"] > 0
+
+    applied = plan_retention(root, apply=True, now=report_now)
+    assert [row["path"] for row in applied["junit"]["candidates"]] == ["telemetry/junit/pub/9300/1"]
+    assert applied["junit"]["candidates"][0]["action"] == "removed"
+    assert not expired.exists()
+
+    read = query.open_read(root, query.TRUSTED_CALLER)
+    report = process_report.build(
+        read,
+        rows=lambda: ([], {}),
+        first_pass=lambda _: process_report._block(0, 0, 0),
+    )
+    metric = next(item for item in report["result"]["metrics"] if item["id"] == "ci_failure_rate")
+    assert metric["this_week"]["detail"]["failed_by_kind"] == {"test_node": 1, "infrastructure": 0, "unknown": 0}
+    assert metric["last_week"]["detail"]["failed_by_kind"] == {
+        "test_node": 0,
+        "infrastructure": 0,
+        "unknown": 0,
+        "check: Ruff": 1,
+    }
