@@ -9,6 +9,26 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.92"></a>
+## [0.1.92] - 2026-12-02
+
+### Added
+
+- Estimate Codex API credit spend ([#1900](https://github.com/agentic-machinery/machinery/pull/1900))
+
+### Changed
+
+- Register overflow root #1907 for the machinery epics stream ([#1909](https://github.com/agentic-machinery/machinery/pull/1909))
+- Register overflow root #13588 for the product epics stream ([#1913](https://github.com/agentic-machinery/machinery/pull/1913))
+
+### Fixed
+
+- Make Journal retryable and summarize private PRs ([#1899](https://github.com/agentic-machinery/machinery/pull/1899))
+- Claude driver and CTO seats auto-compact at the 1M profile window ([#1903](https://github.com/agentic-machinery/machinery/pull/1903))
+- Finish Cursor review checks before the verdict ([#1910](https://github.com/agentic-machinery/machinery/pull/1910))
+- Satisfy Ukrainian quorum for two-family authorship ([#1911](https://github.com/agentic-machinery/machinery/pull/1911))
+- Withhold a project-state report when worktree listing fails ([#1914](https://github.com/agentic-machinery/machinery/pull/1914))
+
 <a id="v0.1.91"></a>
 ## [0.1.91] - 2026-12-02
 
@@ -2213,7 +2233,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.91...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.92...HEAD
+[0.1.92]: https://github.com/agentic-machinery/machinery/compare/v0.1.91...v0.1.92
 [0.1.91]: https://github.com/agentic-machinery/machinery/compare/v0.1.90...v0.1.91
 [0.1.90]: https://github.com/agentic-machinery/machinery/compare/v0.1.88...v0.1.90
 [0.1.89]: https://github.com/agentic-machinery/machinery/compare/v0.1.88...v0.1.89
