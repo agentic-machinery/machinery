@@ -3523,9 +3523,12 @@ def _emit_review_round(task: Mapping[str, Any], task_root: Path, *, number: int,
 # A later review contests an author's outcome label with this line in its reply's ``overall.explanation``.
 _CONTEST_LINE = re.compile(r"^[ \t]*CONTEST[ \t]+([A-Za-z0-9][A-Za-z0-9._:-]{0,63})[ \t]*:[ \t]*\S", re.MULTILINE)
 MAX_EVIDENCE_CHARS = 500
-# The findings a CHANGES_REQUESTED review blocks with, and so the ones an author labels: every reachable P0-P2
-# finding is an in-scope blocker (review policy section 3); a P3-only reply is published as an approval.
+# The priorities a CHANGES_REQUESTED review can block with; a P3-only reply is published as an approval.
 LABELLED_PRIORITIES = frozenset({"P0", "P1", "P2"})
+# Review policy section 3 rule 3: a pre-existing defect the PR neither exposes nor worsens is an owned follow-up.
+BLOCKING_ORIGINS = frozenset({"new", "exposed", "worsened"})
+NO_POLICY_BLOCKER = "NO_POLICY_BLOCKER"
+FINDING_ORIGIN_MISSING = "FINDING_ORIGIN_MISSING"
 
 
 def _structured_reply(reply: str) -> tuple[Mapping[str, Any], Any] | None:
@@ -3538,13 +3541,69 @@ def _structured_reply(reply: str) -> tuple[Mapping[str, Any], Any] | None:
     return (payload, evidence) if evidence is not None and isinstance(payload, Mapping) else None
 
 
-def _blocking_finding_ids(reply: str) -> frozenset[str] | None:
-    """The ids of the P0-P2 findings of a structured reply; None when the reply has no structured findings."""
+def _gated(finding: Mapping[str, Any]) -> bool:
+    """A non-security P0-P2 finding: one that blocks only as review policy section 3 rules 1 and 3 allow."""
+    return finding["category"] != "security" and finding["priority"] in LABELLED_PRIORITIES
+
+
+def _finding_blocks(finding: Mapping[str, Any], *, tagged: bool) -> bool:
+    """Whether one schema-valid finding blocks.
+
+    A security finding blocks at any priority. A non-security P0-P2 finding blocks when it names an origin other
+    than ``pre_existing`` (rule 3) and its trigger (rule 1). ``tagged`` is False for a reply in which no finding
+    names an origin: a reply written before the fields existed keeps its priority-only reading. The recorder never
+    publishes such a rejection (``FINDING_ORIGIN_MISSING``), so the two readings agree on every recorded verdict.
+    """
+    if finding["category"] == "security":
+        return True
+    if not _gated(finding):
+        return False
+    return not tagged or (finding.get("origin") in BLOCKING_ORIGINS and "trigger" in finding)
+
+
+def _blocking_findings(reply: str) -> tuple[tuple[str, str, str], ...] | None:
+    """``(finding_id, priority, path)`` for every blocking finding of a structured reply, else None."""
     structured = _structured_reply(reply)
     if structured is None:
         return None
-    return frozenset(finding.finding_id for finding in structured[1].findings
-                     if finding.priority in LABELLED_PRIORITIES)
+    findings = structured[0]["findings"]
+    tagged = any("origin" in finding for finding in findings)
+    return tuple(
+        (finding["id"], finding["priority"], finding["location"]["path"])
+        for finding in findings
+        if _finding_blocks(finding, tagged=tagged)
+    )
+
+
+def _blocking_finding_ids(reply: str) -> frozenset[str] | None:
+    """The ids of the blocking findings of a structured reply; None when the reply has no structured findings."""
+    blocking = _blocking_findings(reply)
+    return None if blocking is None else frozenset(finding_id for finding_id, _, _ in blocking)
+
+
+def _policy_follow_ups(reply: str) -> tuple[str, ...]:
+    """The follow-up ids of a structured code rejection, after refusing one review policy section 3 forbids.
+
+    Refuses a rejection in which no non-security P0-P2 finding names an origin, and one that rests only on
+    findings that are pre-existing or name no trigger. A security finding blocks at any origin.
+    """
+    structured = _structured_reply(reply)
+    if structured is None:
+        return ()
+    findings = structured[0]["findings"]
+    gated = [finding for finding in findings if _gated(finding)]
+    if gated and not any("origin" in finding for finding in findings):
+        raise RecordError(
+            f"{FINDING_ORIGIN_MISSING}: tag each P0-P2 finding's origin and trigger (review policy section 3): "
+            + ", ".join(finding["id"] for finding in gated)
+        )
+    follow_ups = tuple(finding["id"] for finding in gated if not _finding_blocks(finding, tagged=True))
+    if follow_ups and not any(_finding_blocks(finding, tagged=True) for finding in findings):
+        raise RecordError(
+            f"{NO_POLICY_BLOCKER}: every P0-P2 finding is pre-existing or names no trigger, so review policy "
+            "section 3 makes it a follow-up, not a blocker: " + ", ".join(follow_ups)
+        )
+    return follow_ups
 
 
 def _contested_ids(reply: str) -> tuple[str, ...]:
@@ -3588,7 +3647,7 @@ def record_finding_outcome(
     task_id: str, *, pr_number: int, finding_id: str, label: str, evidence: str | None,
     task_root: Path | None = None, now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Store the author's outcome label for one P0-P2 finding of a review whose CHANGES_REQUESTED verdict the ledger
+    """Store the author's outcome label for one blocking finding of a review whose CHANGES_REQUESTED verdict the ledger
     holds on PR ``pr_number``. One label per finding: the same label again is a no-op, another one is refused."""
     from lu_machinery.api import model_stats_rows
     from lu_machinery.common.task_store_paths import tasks_dir
@@ -3611,7 +3670,7 @@ def record_finding_outcome(
     if blocking is None:
         raise RecordError("review reply has no structured findings: only code-review-findings.v1 findings take a label")
     if finding_id not in blocking:
-        raise RecordError(f"finding {finding_id!r} is not a P0-P2 finding of review {task_id}")
+        raise RecordError(f"finding {finding_id!r} is not a blocking finding of review {task_id}")
     repository, reviewed = task.get("repository"), task.get("worktree_base_sha")
     if not isinstance(repository, str) or not isinstance(reviewed, str) or not SHA.fullmatch(reviewed):
         raise RecordError(f"review {task_id} names no repository and reviewed head")
@@ -3707,7 +3766,7 @@ def _store_contests(task_root: Path, task_id: str, reply: str, *,
     exactly one CHANGES_REQUESTED review of another task, the target; otherwise the contest is unresolved. The
     binding never depends on which markers the local ledger holds, and a rerun binds the same round. The target's reply is read only from the run that publication names: a task id can be dispatched again,
     so a task record whose reviewed head or start differs from the marker's is another run, and nothing is stored.
-    An id that is no P0-P2 finding of that reply is reported unmatched and never stored; a reply that matches none
+    An id that is no blocking finding of that reply is reported unmatched and never stored; a reply that matches none
     stores nothing. None when the reply contests nothing; never raises."""
     from lu_machinery.api import model_stats_rows
 
@@ -3787,19 +3846,6 @@ def _diff_changed_paths(review_root: Path, blocked_head: str, approved_head: str
     return frozenset(part.decode("utf-8", "surrogateescape") for part in parts if part)
 
 
-def _blocking_findings(reply: str) -> tuple[tuple[str, str, str], ...] | None:
-    """``(finding_id, priority, path)`` for every blocking finding (P0-P2 or security at any priority) of a structured
-    reply, else None."""
-    structured = _structured_reply(reply)
-    if structured is None:
-        return None
-    return tuple(
-        (finding.finding_id, finding.priority, finding.path)
-        for finding in structured[1].findings
-        if finding.priority in LABELLED_PRIORITIES or finding.category == "security"
-    )
-
-
 def _store_resolutions(
     task_root: Path, task_id: str, *, review_root: Path, head: str, started: str,
     publications: Sequence[tuple[Mapping[str, Any], str]],
@@ -3808,7 +3854,7 @@ def _store_resolutions(
 
     Runs only when ``task_id`` records an ``APPROVED`` verdict on a new head ``head``. Each earlier trusted
     ``CHANGES_REQUESTED`` review of another task at an earlier head ``prev_head != head`` whose task record matches
-    its marker has its blocking findings (P0-P2 and security findings at any priority) compared against
+    its marker has its blocking findings (``_blocking_findings``) compared against
     ``git diff-tree prev_head head``: a finding whose cited file changed resolves ``confirmed``; one whose file
     stayed unchanged resolves ``refuted``. Never overwrites or conflicts with explicit author labels
     (``kind == 'label'``), reports only what the durable ledger actually retained (distinguishing newly stored from
@@ -4112,7 +4158,7 @@ def finding_outcome_main(argv: list[str]) -> int:
 
     parser = argparse.ArgumentParser(
         prog=f"{RECORDER_COMMAND} finding-outcome",
-        description="Record what became of one blocking (P0-P2) finding of a published CHANGES_REQUESTED review.\n"
+        description="Record what became of one blocking finding of a published CHANGES_REQUESTED review.\n"
         "The author records one label per finding before the next round; that round's reviewer may contest it\n"
         "with a line 'CONTEST <finding-id>: <reason>' in its reply's overall.explanation. Labels:\n"
         + "".join(f"  {name}: {meaning}\n" for name, meaning in FINDING_OUTCOME_LABELS.items())
@@ -4126,7 +4172,7 @@ def finding_outcome_main(argv: list[str]) -> int:
     )
     parser.add_argument("--task-id", required=True, help="Review task whose blocking verdict is published")
     parser.add_argument("--pr", type=int, required=True, help="PR number the verdict is published on")
-    parser.add_argument("--finding", required=True, help="Id of one P0-P2 finding of that review's reply")
+    parser.add_argument("--finding", required=True, help="Id of one blocking finding of that review's reply")
     parser.add_argument("--label", required=True, choices=tuple(FINDING_OUTCOME_LABELS), help="The finding's outcome")
     parser.add_argument("--evidence", help="One line backing the label; required for every label but fixed")
     args = parser.parse_args(argv)
@@ -4437,6 +4483,7 @@ def record(
     model, family, verdict, finding_count = review.model, review.family, review.verdict, review.finding_count
     ukrainian, sources_count, started = review.ukrainian, review.sources_count, review.started
     publish_p3_approval = verdict == "CHANGES_REQUESTED" and not ukrainian and completion_refusal is None
+    follow_ups = _policy_follow_ups(reply) if verdict == "CHANGES_REQUESTED" and not ukrainian else ()
     if verdict == "APPROVED" and completion_refusal is not None:
         raise RecordError(f"{COMPLETION_REFUSED}: {completion_refusal}")
     if ukrainian and verdict == "APPROVED":
@@ -4765,6 +4812,8 @@ def record(
     }
     if residuals:
         result["residuals"] = list(residuals)
+    if follow_ups:
+        result["follow_ups"] = list(follow_ups)
     if contests is not None:
         result["outcome_contests"] = contests
     if resolutions is not None:
