@@ -856,6 +856,13 @@ def _apply_pool_pace(records: Mapping[str, Any], pool_pace: Mapping[str, Any], w
             continue
         pool = verdict["pool"]
         current, wanted = record.get("status"), verdict["status"]
+        reserve_label = verdict.get("pace_reason") == "cto_reserve"
+        if verdict.get("cto_reserve_pct") is not None:
+            # The lane's own weekly reading decides the CTO reserve, not the pool sample's label.
+            held = credit_lane.cto_reserve_held(record)
+            wanted = "near_cap" if held else ("cool" if reserve_label else wanted)
+            # A used-up window is below any reserve too; it keeps its own warning.
+            reserve_label = held and (reserve_label or verdict.get("status") != "near_cap")
         if credit_lane.active_pool_pace(record) and wanted == "cool":
             new = credit_lane.pool_pace_status(record, current)
         elif wanted == "unknown":
@@ -872,7 +879,7 @@ def _apply_pool_pace(records: Mapping[str, Any], pool_pace: Mapping[str, Any], w
             interactive["status"] = new
         if wanted == "unknown":
             warnings.append(f"lane {lane}: pool {pool} pace unknown ({verdict['pace_reason']}) — status unknown, not {current}")
-        elif wanted == "near_cap" and verdict.get("pace_reason") == "cto_reserve":
+        elif wanted == "near_cap" and reserve_label:
             warnings.append(f"lane {lane}: pool {pool} is down to the CTO seat reserve "
                             f"({verdict['cto_reserve_pct']:g}% kept for the CTO seat) — {new} for workers, not {current}")
         elif wanted == "near_cap":

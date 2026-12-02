@@ -632,7 +632,8 @@ def test_claude_pool_below_the_cto_reserve_refuses_worker_spend(monkeypatch, tmp
     dispatch admission refuse workers; above it the same entry leaves spend allowed, and the
     reserve is refused on a non-Claude pool. Members of the class: a consumer reading newer than
     Monitor's pool sample, an exact decimal floor, an explicit null or out-of-range reserve, and a
-    reserve verdict served without the shared usage cache.
+    reserve verdict served without the shared usage cache. The consumer's own weekly reading
+    decides over the pool sample's label, and a low five-hour window is not the weekly floor.
     """
     from lu_machinery.orchestration import dispatch_admission as adm
     from lu_machinery.review import capacity
@@ -677,9 +678,16 @@ def test_claude_pool_below_the_cto_reserve_refuses_worker_spend(monkeypatch, tmp
     seat = capacity.review_capacity(agents["claude"])
     assert seat.hard_reason is not None and "CTO seat reserve" in seat.hard_reason
     assert capacity.review_capacity_action("claude", agents["claude"], None, "claude-opus-5-5")[0] is True
-    # A reading newer than Monitor's sample (claude:b now 14% left) holds before Monitor re-samples.
+    # A reading newer than Monitor's sample (claude:b now 14% left) holds before Monitor re-samples,
+    # and a newer 40% reading on the held claude:a is spendable again. The five-hour window is not
+    # the weekly floor.
     newer = {"status": "cool", "remaining_pct": 14.0, "pool_pace": {"pool": "claude:b", **free}}
     assert "CTO seat reserve" in (capacity.review_capacity(newer).hard_reason or "")
+    refilled = {"status": "cool", "codexbar": {"weekly_remaining_pct": 40.0, "primary_remaining_pct": 10.0},
+                "pool_pace": {"pool": "claude:a", **held}}
+    assert not credit_lane.cto_reserve_held(refilled) and capacity.review_capacity(refilled).hard_reason is None
+    state_router._apply_pool_pace({"claude": refilled}, {"source": "ok", "pools": pool_pace["pools"]}, [])
+    assert refilled["status"] == "cool"
     # Without the shared usage cache, a Claude reserve verdict still reaches the lane.
     bare: dict[str, object] = {"status": "cool"}
     state_router._attach_pool_pace("claude", bare, {"source": "unreadable", "pools": {
@@ -688,13 +696,15 @@ def test_claude_pool_below_the_cto_reserve_refuses_worker_spend(monkeypatch, tmp
 
     view = state_router._public_routing_budget({"pools": state_router._pool_view(pool_pace, {})})["pools"]
     assert view["claude:a"]["cto_reserve_pct"] == 15.0
-    for meter, left, defer in (("claude:a", 12.0, adm.MeterDefer.CTO_RESERVE), ("claude:b", 40.0, None),
-                               ("claude:b", 15.0, adm.MeterDefer.CTO_RESERVE)):
+    for meter, left, session, defer in (
+        ("claude:a", 12.0, 80.0, adm.MeterDefer.CTO_RESERVE), ("claude:a", 40.0, 80.0, None),
+        ("claude:b", 40.0, 10.0, None), ("claude:b", 15.0, 80.0, adm.MeterDefer.CTO_RESERVE),
+    ):
         budget = {
             "generated_at": now.isoformat(), "pools": view,
             "claude_accounts": {meter: {
                 "status": "ok", "stale": False, "age_s": 30.0, "updated": (now - timedelta(seconds=30)).isoformat(),
-                "weekly": {"left_pct": left}, "session5h": {"left_pct": 80.0},
+                "weekly": {"left_pct": left}, "session5h": {"left_pct": session},
             }},
         }
         assert adm._meter_defer(meter, budget, now) == ("fresh", defer)

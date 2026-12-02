@@ -639,7 +639,7 @@ def lane_view(
         # Monitor sampled another reading. Its pace verdict does not apply, but the CTO seat's
         # reserve is a plan setting: this account's own reading is compared with it.
         pace_record["pool_pace"] = {"pool": pool_pace.get("pool"), "cto_reserve_pct": pool_pace["cto_reserve_pct"]}
-    if credit_lane.reserve_held(100.0 - used, credit_lane._number(pace_record.get("pool_pace", {}).get("cto_reserve_pct"))):
+    if credit_lane.cto_reserve_held({"remaining_pct": 100.0 - used, "pool_pace": pace_record.get("pool_pace") or {}}):
         status = "near_cap"
     return {
         "status": status,

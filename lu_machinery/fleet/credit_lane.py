@@ -721,15 +721,31 @@ def reserve_held(remaining_pct: float | None, reserve_pct: float | None) -> bool
     return reserve_pct is not None and remaining_pct is not None and round(remaining_pct, 6) <= round(reserve_pct, 6)
 
 
+def weekly_remaining_pct(record: Mapping[str, Any]) -> float | None:
+    """The weekly window's percent left, the window the CTO reserve is defined on, else None.
+
+    Not :func:`plan_remaining_pct`: that is the tightest window, and a five-hour session
+    window running low says nothing about the weekly share kept for the CTO seat.
+    """
+    for value in (_sub_mapping(record, "codexbar").get("weekly_remaining_pct"), record.get("remaining_pct")):
+        number = _number(value)
+        if number is not None and math.isfinite(number) and 0.0 <= number <= 100.0:
+            return number
+    return None
+
+
 def cto_reserve_held(record: Mapping[str, Any]) -> bool:
     """This Claude pool is at the CTO seat's reserve: no worker or reviewer spend, credit or not.
 
-    The reserve is a plan setting; the record's own measured allowance is compared with it, so a
-    reading newer than Monitor's pool sample still holds. Monitor's own ``cto_reserve`` verdict
-    holds when the record has no readable allowance.
+    The reserve is a plan setting (``pool_pace.cto_reserve_pct``). The record's own weekly reading
+    decides, whether it is newer or older than Monitor's pool sample; Monitor's ``cto_reserve``
+    verdict decides only when the record has no weekly reading.
     """
     pace = _sub_mapping(record, "pool_pace")
-    return pace.get("pace_reason") == "cto_reserve" or reserve_held(plan_remaining_pct(record), _number(pace.get("cto_reserve_pct")))
+    reserve, weekly = _number(pace.get("cto_reserve_pct")), weekly_remaining_pct(record)
+    if reserve is not None and weekly is not None:
+        return reserve_held(weekly, reserve)
+    return pace.get("pace_reason") == "cto_reserve"
 
 
 def pool_pace_status(record: Mapping[str, Any], status: str | None, *, snapshot_stale: bool = False) -> str | None:
