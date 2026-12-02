@@ -62,12 +62,8 @@ def review_capacity(
         threshold = policy.near_cap_remaining_pct
         max_age_s = credit_lane.probe_max_age_s(policy)
     freshness, reason = credit_lane.observation_freshness(record, diagnostics, max_age_s)
-    target = credit_lane.active_pool_pace(record)
-    if target:
-        headroom = target.get("headroom_pct")
-        delta = -headroom if (
-            target["target_verdict"] == "overflow" and isinstance(headroom, (int, float)) and not isinstance(headroom, bool)
-        ) else None
+    if credit_lane.active_pool_pace(record):
+        delta = None  # the pool verdict has headroom: burning ahead of its target is no pressure
     else:
         pace = record.get("codexbar") or record.get("pace") or record
         delta = pace.get("weekly_pace_delta_pct") if isinstance(pace, Mapping) else None
@@ -81,6 +77,8 @@ def review_capacity(
     hard_reason = None
     if record.get("eligible") is False:
         hard_reason = "ineligible route"
+    elif credit_lane.cto_reserve_held(record):
+        hard_reason = "Claude pool at its CTO seat reserve: workers and reviewers may not spend it"
     elif record.get("login_state") == "NEED_LOGIN" or record.get("probe_state") == "NEED_LOGIN":
         hard_reason = "NEED_LOGIN"
     elif isinstance(runtime, Mapping) and runtime.get("headroom_blocked"):

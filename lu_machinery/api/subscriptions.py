@@ -594,12 +594,14 @@ POOL_IDS = {
     "Claude a": "claude:a", "Claude b": "claude:b", "Codex a": "codex:a", "Codex b": "codex:b",
     "AGY Gemini": "agy:gemini", "AGY Claude/GPT": "agy:claude_gpt", "Grok+Cursor": "grok",
 }
-POOL_STATUSES = ("cool", "hot", "near_cap", "unknown")
+# A pool with headroom is ``cool`` however fast it burns (owner order, machinery #1936): running out
+# before the reset is a pace fact in ``pace_reason`` and ``runs_out_at``, never a reason to hold spend.
+POOL_STATUSES = ("cool", "near_cap", "unknown")
 POOL_TARGET_REASONS = ("reset", "plan", "plan_stale", "plan_invalid")
-POOL_TARGET_VERDICTS = ("behind", "on_target", "overflow", "exhausted", "unknown")
+POOL_TARGET_VERDICTS = ("behind", "on_target", "exhausted", "unknown")
 POOL_PACE_REASONS = frozenset({
     "lasts_to_reset", "on_pace", "too_early_in_window", "runs_out_before_reset", "ran_out_before_reset",
-    "weekly_used_up", "session_used_up",
+    "weekly_used_up", "session_used_up", "cto_reserve",
     "no_reading", "read_time_in_future", NO_MONITOR_READING, PROVIDER_ERROR, "unreadable_reading",
     "usage_cache_missing", "usage_cache_not_configured", "usage_cache_unreadable", "usage_cache_invalid",
     "no_weekly_window", "not_reported", "no_pace", "last_to_reset_unknown", "no_account_row", "stale_reading",
@@ -609,7 +611,9 @@ _EXHAUSTED_USED_PCT = 99.0  # the routing near-cap line (``credit_lane.SUBSCRIPT
 _EARLY_RUNOUT_TOLERANCE_S = 3600
 _MIN_PROJECTED_UNSPENT_PCT = 5.0
 _LEGACY_DRAIN_KEYS = {account: POOL_IDS[account] for account in ("Codex a", "Codex b")}
-_DRAIN_PLAN_FIELDS = {"after", "deadline", "window_resets_at", "conserve"}
+_DRAIN_PLAN_FIELDS = {"after", "deadline", "window_resets_at", "conserve", "cto_reserve_pct"}
+# Only the Claude accounts carry the CTO seat, so only their entries may hold a reserve for it.
+_CTO_RESERVE_POOLS = frozenset({"claude:a", "claude:b"})
 
 
 class DrainPlan(TypedDict):
@@ -617,6 +621,7 @@ class DrainPlan(TypedDict):
     deadline: str | None
     after: str | None
     conserve: bool
+    cto_reserve_pct: float | None
 
 
 def _unique_plan_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -628,18 +633,29 @@ def _unique_plan_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _parse_drain_plan(raw: Any) -> DrainPlan | None:
+def _parse_drain_plan(raw: Any, pool: str) -> DrainPlan | None:
+    """One pool entry, or None when it is invalid.
+
+    ``cto_reserve_pct`` (Claude pools only) is the weekly percent left that worker spend may not
+    take: the CTO seat's share until the window resets. With it, ``deadline`` is optional.
+    """
     if not isinstance(raw, dict) or raw.keys() - _DRAIN_PLAN_FIELDS:
         return None
     conserve = raw.get("conserve", False)
     if not isinstance(conserve, bool):
+        return None
+    reserve = raw.get("cto_reserve_pct")
+    if reserve is not None and (
+        pool not in _CTO_RESERVE_POOLS or isinstance(reserve, bool) or not isinstance(reserve, (int, float))
+        or not 0.0 < reserve < 100.0
+    ):
         return None
     # The file uses timezone-aware ISO timestamps, including the observed reset
     # binding. An old unbound Codex entry is visible as invalid until migrated.
     reset = _moment(raw["window_resets_at"]) if isinstance(raw.get("window_resets_at"), str) else None
     deadline = _moment(raw["deadline"]) if isinstance(raw.get("deadline"), str) else None
     after = _moment(raw["after"]) if isinstance(raw.get("after"), str) else None
-    if reset is None or (deadline is None and ("deadline" in raw or not conserve)):
+    if reset is None or (deadline is None and ("deadline" in raw or not (conserve or reserve is not None))):
         return None
     if (raw.get("after") is not None and after is None) or (after is not None and after >= (deadline or reset)):
         return None
@@ -648,6 +664,7 @@ def _parse_drain_plan(raw: Any) -> DrainPlan | None:
     return DrainPlan(
         window_resets_at=reset.isoformat(), deadline=deadline.isoformat() if deadline else None,
         after=after.isoformat() if after else None, conserve=conserve,
+        cto_reserve_pct=None if reserve is None else float(reserve),
     )
 
 
@@ -675,7 +692,7 @@ def read_drain_plans() -> dict[str, DrainPlan | None]:
     plans: dict[str, DrainPlan | None] = {}
     for key, raw in entries.items():
         pool = _LEGACY_DRAIN_KEYS.get(key, key)
-        plans[pool] = None if pool in plans else _parse_drain_plan(raw)
+        plans[pool] = None if pool in plans else _parse_drain_plan(raw, pool)
     return plans
 
 
@@ -684,21 +701,23 @@ def _pool_target(
     reset: datetime | None,
     plans: Mapping[str, DrainPlan | None],
     now: datetime,
-) -> tuple[datetime | None, str, bool]:
+) -> tuple[datetime | None, str, bool, float | None]:
+    """The effective target, its reason, the conserve flag and the CTO reserve of a bound plan."""
     if pool is None or pool not in plans:
-        return reset, "reset", False
+        return reset, "reset", False, None
     plan = plans[pool]
     if plan is None:
-        return reset, "plan_invalid", False
+        return reset, "plan_invalid", False, None
     if _moment(plan["window_resets_at"]) != reset:
-        return reset, "plan_stale", False
+        return reset, "plan_stale", False, None
     target = _moment(plan["deadline"]) or reset
     if target is None or target <= now:
-        return reset, "plan_invalid", False
+        return reset, "plan_invalid", False, None
+    reserve = plan["cto_reserve_pct"]
     after = _moment(plan["after"])
     if after is not None and now < after:
-        return reset, "reset", False
-    return target, "plan", plan["conserve"]
+        return reset, "reset", False, reserve
+    return target, "plan", plan["conserve"], reserve
 
 
 def _percent_in_range(value: Any, *, low: float = 0.0, high: float = 100.0) -> bool:
@@ -762,10 +781,11 @@ def _window_used_up(window: Mapping[str, Any]) -> bool:
 def _reset_pool_status(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
     """Read measured capacity and the existing reset-relative pace verdict.
 
-    ``hot`` only when :func:`pace_is_deficit` says the pace is outside the
-    on-pace band and empties before reset, and that run-out is still ahead.
-    A cumulative rate that merely misses the reset stays ``cool`` while the
-    reading is on pace. ``near_cap``: the weekly window is at the cap and the
+    A pool with headroom is ``cool`` at any pace. When :func:`pace_is_deficit`
+    says the pace is outside the on-pace band and empties before reset, and
+    that run-out is still ahead, the reason is ``runs_out_before_reset`` and
+    ``runs_out_at`` carries the projected time: a fact for planning, not a
+    hold on spend. ``near_cap``: the weekly window is at the cap and the
     pace does not say the remainder lasts, or a confirmed deficit has already
     run out. A cap reading that lasts to reset is not ``near_cap``. ``cool``:
     the pace lasts, the reading is on pace, or the window is too young for a
@@ -783,7 +803,7 @@ def _reset_pool_status(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
                "resets_at": weekly.get("resets_at"), "runs_out_at": None, "runs_out_in_s": None}
         if reason == "session_used_up":
             out["resets_at"] = session.get("resets_at")
-        elif status in {"hot", "near_cap"} and pace.get("status") == "ok":
+        elif (status == "near_cap" or reason == "runs_out_before_reset") and pace.get("status") == "ok":
             out.update(runs_out_at=pace.get("runs_out_at"), runs_out_in_s=pace.get("runs_out_in_s"))
             if (runout := _moment(out["runs_out_at"])) is not None and _moment(reading.get("read_at")) is not None:
                 out["runs_out_in_s"] = int((runout - now).total_seconds())
@@ -826,7 +846,7 @@ def _reset_pool_status(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
                 seconds = int((runout - now).total_seconds())
             if isinstance(seconds, int) and not isinstance(seconds, bool) and seconds <= 0:
                 return verdict("near_cap", "ran_out_before_reset")
-            return verdict("hot", "runs_out_before_reset")
+            return verdict("cool", "runs_out_before_reset")
         if deficit is False:
             return verdict("cool", "on_pace")
     return verdict("unknown", "last_to_reset_unknown")
@@ -839,19 +859,27 @@ def pool_status(
     plans: Mapping[str, DrainPlan | None] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Compute one effective usage target and routing verdict for an account."""
+    """Compute one effective usage target and routing verdict for an account.
+
+    Only three things withhold worker spend from a pool with a fresh reading: the
+    window is used up (``exhausted``), the plan entry says ``conserve``, or a Claude
+    pool is at or below its ``cto_reserve_pct`` (``near_cap`` with reason
+    ``cto_reserve``: the rest belongs to the CTO seat until the reset). An invalid or
+    stale plan entry also withholds it until the plan file is fixed. Burning faster
+    than the reset or plan target never does (owner order, machinery #1936).
+    """
     now = now or datetime.now(UTC)
     reading, weekly, pace = _dict(row.get("reading")), _dict(row.get("weekly")), _dict(row.get("pace"))
     reset = _moment(weekly.get("resets_at"))
-    target, target_reason, conserve = _pool_target(pool, reset, plans or {}, now)
+    target, target_reason, conserve, reserve = _pool_target(pool, reset, plans or {}, now)
     result = _reset_pool_status(row, now)
     used = _window_used_pct(weekly)
     read_at = _moment(reading.get("read_at"))
     result.update(
         weekly_resets_at=weekly.get("resets_at"), target_at=target.isoformat().replace("+00:00", "Z") if target else None,
-        target_reason=target_reason, target_verdict="unknown", conserve=conserve, spend_allowed=False,
-        required_burn_pct_per_hour=None, projected_left_at_target_pct=None, burn_pct_per_hour=None,
-        target_used_pct=None, headroom_pct=None,
+        target_reason=target_reason, target_verdict="unknown", conserve=conserve, cto_reserve_pct=reserve,
+        spend_allowed=False, required_burn_pct_per_hour=None, projected_left_at_target_pct=None,
+        burn_pct_per_hour=None, target_used_pct=None, headroom_pct=None,
     )
     if not row:
         result["pace_reason"] = "no_account_row"
@@ -864,12 +892,15 @@ def pool_status(
         return result
 
     left = 100.0 - used
+    if reserve is not None and left <= reserve:
+        # The CTO seat's share: workers stop here; the launcher never reads this verdict.
+        result.update(status="near_cap", pace_reason="cto_reserve", target_verdict="exhausted",
+                      resets_at=weekly.get("resets_at"), runs_out_at=None, runs_out_in_s=None)
+        return result
     seconds_left = (target - now).total_seconds()
     result["required_burn_pct_per_hour"] = left * 3600.0 / seconds_left
     may_spend = left > 100.0 - _EXHAUSTED_USED_PCT and not conserve
-    result["spend_allowed"] = may_spend and target_reason == "reset"
-    if result["status"] == "hot" and target_reason != "plan":
-        result.update(target_verdict="overflow", spend_allowed=False)
+    result["spend_allowed"] = may_spend and target_reason in {"reset", "plan"}
     if read_at is None or read_at >= target or pace.get("status") != "ok":
         return result
 
@@ -888,6 +919,8 @@ def pool_status(
     projected_left = max(0.0, left - burn * (target - read_at).total_seconds() / 3600.0)
     result.update(projected_left_at_target_pct=projected_left, burn_pct_per_hour=burn)
 
+    behind = projected_left > _MIN_PROJECTED_UNSPENT_PCT
+    result["target_verdict"] = "behind" if behind else "on_target"
     if target_reason == "plan":
         reset_window_s = (window_minutes or _WEEKLY_MINUTES) * 60.0
         elapsed_s = reset_window_s - (reset - read_at).total_seconds()
@@ -896,17 +929,10 @@ def pool_status(
             expected = min(100.0, 100.0 * elapsed_s / target_window_s)
             result.update(target_used_pct=round(expected, 1), headroom_pct=round(expected - used, 1))
         if runout_at is not None and (target - runout_at).total_seconds() > _EARLY_RUNOUT_TOLERANCE_S:
-            result.update(status="hot", pace_reason="runs_out_before_target", target_verdict="overflow",
-                          spend_allowed=False, runs_out_at=_iso(runout_at),
+            result.update(pace_reason="runs_out_before_target", runs_out_at=_iso(runout_at),
                           runs_out_in_s=int((runout_at - now).total_seconds()))
-            return result
-        result.update(status="cool", spend_allowed=may_spend, runs_out_at=None, runs_out_in_s=None)
-
-    if result["target_verdict"] != "overflow":
-        behind = projected_left > _MIN_PROJECTED_UNSPENT_PCT
-        result["target_verdict"] = "behind" if behind else "on_target"
-        if target_reason == "plan":
-            result["pace_reason"] = "behind_target" if behind else "on_target"
+        else:
+            result.update(pace_reason="behind_target" if behind else "on_target", runs_out_at=None, runs_out_in_s=None)
     return result
 
 

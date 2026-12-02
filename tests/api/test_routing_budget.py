@@ -489,19 +489,19 @@ def test_used_up_agy_claude_gpt_session_window_shows_the_sub_pool_exhausted(monk
 @pytest.mark.parametrize(
     ("case", "target_reason", "status", "target_verdict", "spend_allowed"),
     [
-        ("no_plan", "reset", "hot", "overflow", False),
-        ("future", "reset", "hot", "overflow", False),
-        ("overdue", "plan_invalid", "hot", "overflow", False),
-        ("malformed", "plan_invalid", "hot", "overflow", False),
-        ("conflict", "plan_invalid", "hot", "overflow", False),
-        ("legacy_unbound", "plan_invalid", "hot", "overflow", False),
-        ("bad_file", "plan_invalid", "hot", "overflow", False),
+        ("no_plan", "reset", "cool", "on_target", True),
+        ("future", "reset", "cool", "on_target", True),
+        ("overdue", "plan_invalid", "cool", "on_target", False),
+        ("malformed", "plan_invalid", "cool", "on_target", False),
+        ("conflict", "plan_invalid", "cool", "on_target", False),
+        ("legacy_unbound", "plan_invalid", "cool", "on_target", False),
+        ("bad_file", "plan_invalid", "cool", "on_target", False),
         ("rollover", "plan_stale", "cool", "behind", False),
         ("stale", "plan", "unknown", "unknown", False),
         ("missing", "plan_stale", "unknown", "unknown", False),
         ("conserve", "plan", "cool", "behind", False),
         ("close_eta", "plan", "cool", "on_target", True),
-        ("burning_early", "plan", "hot", "overflow", False),
+        ("burning_early", "plan", "cool", "on_target", True),
         ("weekly_used_up", "plan", "near_cap", "exhausted", False),
         ("session_used_up", "plan", "near_cap", "exhausted", False),
         ("ran_out_before_reset", "plan", "near_cap", "exhausted", False),
@@ -510,7 +510,11 @@ def test_used_up_agy_claude_gpt_session_window_shows_the_sub_pool_exhausted(monk
 def test_plan_keeps_early_exhaustion_and_unknown_meters_visible(
     monkeypatch, tmp_path, case, target_reason, status, target_verdict, spend_allowed,
 ):
-    """Defect class: an invalid or active drain hides early exhaustion or near-cap evidence."""
+    """Defect class: an invalid or active drain hides early exhaustion or near-cap evidence.
+
+    A pool that burns faster than its reset or plan target keeps spend (owner order, #1936):
+    only a used-up window, conserve, or an invalid or stale plan entry withholds it.
+    """
     now = datetime(2026, 12, 1, 21, 21, tzinfo=UTC)
     reset = now + timedelta(hours=100)
     observed_reset = reset + timedelta(hours=10) if case == "rollover" else reset
@@ -568,6 +572,110 @@ def test_plan_keeps_early_exhaustion_and_unknown_meters_visible(
         assert pool not in runout
     if case in {"burning_early", "weekly_used_up", "ran_out_before_reset"}:
         assert runout[pool] == {"burning_early": 68 * 3600, "weekly_used_up": 0, "ran_out_before_reset": 0}[case]
+
+
+def _deficit_row(now: datetime, used: float, *, reset_hours: float = 72.0) -> dict[str, object]:
+    """A fresh account row whose pace empties the window 24 hours from now, well before its reset."""
+    reset = (now + timedelta(hours=reset_hours)).isoformat().replace("+00:00", "Z")
+    runout = now + timedelta(hours=24)
+    return {
+        "reading": {"status": "fresh", "read_at": now.isoformat().replace("+00:00", "Z")},
+        "weekly": {"status": "ok", "used_pct": used, "used_pct_exact": used, "left_pct": 100 - used,
+                   "resets_at": reset, "reset_passed": False, "window_minutes": 10080},
+        "pace": {"status": "ok", "state": "deficit", "headroom_pct": -20.0, "expected_used_pct": used - 20.0,
+                 "lasts_to_reset": False, "runs_out_at": runout.isoformat().replace("+00:00", "Z"),
+                 "runs_out_in_s": 24 * 3600},
+    }
+
+
+def test_hot_pool_with_headroom_is_never_refused_spend(monkeypatch) -> None:
+    """Defect class: a hot pool with headroom is refused spend.
+
+    Grok and AGY Gemini burn fast enough to run out a day into a three-day window. With 50
+    percent left, the pool verdict, the lane status that routing and admission read, review
+    health and review pressure must all keep the pool spendable (owner order, #1936).
+    """
+    from lu_machinery.review import capacity, reviewer_resolver
+
+    now = datetime(2026, 12, 2, 13, 21, tzinfo=UTC)
+    rows = [{"account": "Grok+Cursor", **_deficit_row(now, 50.0)}, {"account": "AGY Gemini", **_deficit_row(now, 50.0)}]
+    snapshot = {"sources": {"usage_cache": {"status": "ok"}}, "providers": [{"provider": "x", "accounts": rows}]}
+    monkeypatch.setattr(state_router.subscriptions, "subscriptions_snapshot", lambda now=None: snapshot)
+    monkeypatch.delenv(subscriptions.DRAIN_PLAN_ENV, raising=False)
+
+    pool_pace = state_router._pool_pace(now)
+    for pool in ("grok", "agy:gemini"):
+        verdict = pool_pace["pools"][pool]
+        assert (verdict["status"], verdict["pace_reason"], verdict["target_verdict"], verdict["spend_allowed"]) == (
+            "cool", "runs_out_before_reset", "on_target", True,
+        )
+        assert verdict["runs_out_at"] == "2026-12-03T13:21:00Z"  # still shown, as a fact
+
+    warnings: list[str] = []
+    agents = {lane: {"status": "hot", "status_source": "weekly_pace", "interactive": {"status": "hot"}}
+              for lane in ("grok", "gemini")}
+    state_router._apply_pool_pace(agents, pool_pace, warnings)
+    assert {lane: record["status"] for lane, record in agents.items()} == {"grok": "cool", "gemini": "cool"}
+    assert not warnings
+    assert reviewer_resolver.normalize_routing_snapshot({"agents": agents}) == {"grok": "healthy", "gemini": "healthy"}
+    seat = capacity.review_capacity(agents["grok"])
+    assert seat.pressure == 0 and seat.hard_reason is None
+    assert credit_lane.pace_deficit_state("grok", agents["grok"])["uncovered"] is False
+
+
+def test_claude_pool_below_the_cto_reserve_refuses_worker_spend(monkeypatch, tmp_path) -> None:
+    """Defect class: a Claude pool below the CTO reserve admits worker spend.
+
+    ``cto_reserve_pct`` in the plan file keeps that share of a Claude account for the CTO seat
+    until the reset. At or below it, the pool verdict, the lane status, review capacity and
+    dispatch admission refuse workers; above it the same entry leaves spend allowed, and the
+    reserve is refused on a non-Claude pool.
+    """
+    from lu_machinery.orchestration import dispatch_admission as adm
+    from lu_machinery.review import capacity
+
+    now = datetime(2026, 12, 2, 13, 34, tzinfo=UTC)
+    accounts = {"claude:a": ("Claude a", 88.0), "claude:b": ("Claude b", 60.0), "codex:a": ("Codex a", 60.0)}
+    rows = [{"account": account, **_deficit_row(now, used)} for account, used in accounts.values()]
+    plans = {pool: {"window_resets_at": row["weekly"]["resets_at"], "cto_reserve_pct": 15}
+             for pool, row in zip(accounts, rows, strict=True)}
+    path = tmp_path / "drain.json"
+    path.write_text(json.dumps(plans))
+    monkeypatch.setenv(subscriptions.DRAIN_PLAN_ENV, str(path))
+    snapshot = {"sources": {"usage_cache": {"status": "ok"}}, "providers": [{"provider": "x", "accounts": rows}]}
+    monkeypatch.setattr(state_router.subscriptions, "subscriptions_snapshot", lambda now=None: snapshot)
+
+    pool_pace = state_router._pool_pace(now)
+    held, free, codex = (pool_pace["pools"][pool] for pool in accounts)
+    assert (held["status"], held["pace_reason"], held["target_verdict"], held["spend_allowed"]) == (
+        "near_cap", "cto_reserve", "exhausted", False,
+    )
+    assert (held["target_reason"], held["cto_reserve_pct"]) == ("plan", 15.0)
+    assert (free["status"], free["target_verdict"], free["spend_allowed"], free["cto_reserve_pct"]) == (
+        "cool", "on_target", True, 15.0,
+    )
+    assert codex["target_reason"] == "plan_invalid" and codex["spend_allowed"] is False
+
+    warnings: list[str] = []
+    agents = {"claude": {"status": "cool", "interactive": {"status": "cool"}}}
+    state_router._apply_pool_pace(agents, pool_pace, warnings)
+    assert agents["claude"]["status"] == "near_cap"
+    assert any("CTO seat reserve" in warning for warning in warnings)
+    seat = capacity.review_capacity(agents["claude"])
+    assert seat.hard_reason is not None and "CTO seat reserve" in seat.hard_reason
+    assert capacity.review_capacity_action("claude", agents["claude"], None, "claude-opus-5-5")[0] is True
+
+    view = state_router._public_routing_budget({"pools": state_router._pool_view(pool_pace, {})})["pools"]
+    assert view["claude:a"]["cto_reserve_pct"] == 15.0
+    for meter, left, defer in (("claude:a", 12.0, adm.MeterDefer.CTO_RESERVE), ("claude:b", 40.0, None)):
+        budget = {
+            "generated_at": now.isoformat(), "pools": view,
+            "claude_accounts": {meter: {
+                "status": "ok", "stale": False, "age_s": 30.0, "updated": (now - timedelta(seconds=30)).isoformat(),
+                "weekly": {"left_pct": left}, "session5h": {"left_pct": 80.0},
+            }},
+        }
+        assert adm._meter_defer(meter, budget, now) == ("fresh", defer)
 
 
 def test_prepaid_thresholds_currency_and_account_cap(monkeypatch, tmp_path):

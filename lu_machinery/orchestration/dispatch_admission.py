@@ -297,6 +297,7 @@ class MeterDefer(StrEnum):
     RATE_LIMITED = "rate_limited"
     NEAR_CAP = "near_cap"
     EXHAUSTED = "exhausted"
+    CTO_RESERVE = "cto_reserve"
 
 
 @dataclass(frozen=True)
@@ -1613,6 +1614,9 @@ def _meter_defer(
     status = record.get("status")
     if status in ("exhausted", "pool_exhausted") or remaining == 0:
         return "fresh", MeterDefer.EXHAUSTED
+    if _mapping(_mapping(budget.get("pools")).get(meter)).get("pace_reason") == "cto_reserve":
+        # Monitor's pool verdict: what is left of this Claude account is the CTO seat's until its reset.
+        return "fresh", MeterDefer.CTO_RESERVE
     # The producer's near_cap label is advisory. Admission uses the measured allowance.
     if remaining < credit_lane.CODING_ADMISSION_MIN_REMAINING_PCT:
         return "fresh", MeterDefer.NEAR_CAP

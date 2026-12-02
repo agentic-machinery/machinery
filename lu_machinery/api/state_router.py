@@ -858,7 +858,7 @@ def _apply_pool_pace(records: Mapping[str, Any], pool_pace: Mapping[str, Any], w
             new = credit_lane.pool_pace_status(record, current)
         elif wanted == "unknown":
             new = "unknown" if current in {"cool", "warm"} else current
-        elif wanted in {"hot", "near_cap"} and current in _POOL_OVERRIDABLE:
+        elif wanted == "near_cap" and current in _POOL_OVERRIDABLE:
             new = wanted if _POOL_SEVERITY.get(str(current), -1) < _POOL_SEVERITY[wanted] else current
         else:
             new = current
@@ -870,10 +870,12 @@ def _apply_pool_pace(records: Mapping[str, Any], pool_pace: Mapping[str, Any], w
             interactive["status"] = new
         if wanted == "unknown":
             warnings.append(f"lane {lane}: pool {pool} pace unknown ({verdict['pace_reason']}) — status unknown, not {current}")
-        elif wanted in {"hot", "near_cap"}:
+        elif wanted == "near_cap" and verdict.get("pace_reason") == "cto_reserve":
+            warnings.append(f"lane {lane}: pool {pool} is down to the CTO seat reserve "
+                            f"({verdict['cto_reserve_pct']:g}% kept for the CTO seat) — {new} for workers, not {current}")
+        elif wanted == "near_cap":
             when = f" at {verdict['runs_out_at']}" if verdict.get("runs_out_at") else ""
-            cutoff = "target" if verdict.get("pace_reason") == "runs_out_before_target" else "reset"
-            warnings.append(f"lane {lane}: pool {pool} runs out before its {cutoff}{when} — {new}, not {current}")
+            warnings.append(f"lane {lane}: pool {pool} is used up before its reset{when} — {new}, not {current}")
 
 
 def _pool_view(pool_pace: Mapping[str, Any], in_flight_by_pool: Mapping[str, int | None] | None) -> dict[str, Any]:
@@ -1723,10 +1725,7 @@ def _compute_dispatch_routing_budget(
 
             if deficit["covered_by"]:
                 warnings.append(f"lane {lane}: {deficit['reason']} ({pace_sum})")
-            target = credit_lane.active_pool_pace(agents[lane])
-            if target and target["target_verdict"] == "overflow":
-                warnings.append(f"lane {lane}: pool {target['pool']} runs out before its target at {target['runs_out_at']}")
-            elif is_in_deficit:
+            if is_in_deficit:
                 # Deficit is a plan-period pace signal. Quote the short/primary
                 # window too — but only call it "5h" when that window is ≤5h.
                 # Cursor primary is Total (billing cycle), not a 5h window.
@@ -2696,7 +2695,7 @@ _ROUTING_NUMBERS = frozenset({
     "plan_remaining_pct", "near_cap_remaining_pct", "rate_limited_count", "rate_limit_window_s",
     "hours_to_natural_reset", "free_resets_available", "hold_hours", "account_remaining_usd", "runs_out_in_s",
     "target_used_pct", "unattributed_in_flight", "required_burn_pct_per_hour", "projected_left_at_target_pct",
-    "burn_pct_per_hour",
+    "burn_pct_per_hour", "cto_reserve_pct",
     "reference_budget_usd", "estimated_remaining_usd", "unpriced_runs", "unreadable_records",
 })
 _ROUTING_FLAGS = frozenset({
