@@ -90,6 +90,31 @@
       "type": "integer",
       "minimum": 1
     },
+    "origin": {
+      "type": "string",
+      "description": "Review policy section 3 rule 3: new, or a pre-existing defect the change exposes or worsens, or pre_existing (neither exposed nor worsened). A pre_existing finding is an owned follow-up, never a blocker; a security finding blocks at any origin.",
+      "enum": ["new", "exposed", "worsened", "pre_existing"]
+    },
+    "trigger": {
+      "type": "object",
+      "description": "Review policy section 3 rule 1: who or what reaches the defect through a supported entry point in normal use, the supported producer of the input, and the material consequence. A P0-P2 finding without an origin other than pre_existing and this trigger is a follow-up; a security finding blocks without either.",
+      "additionalProperties": false,
+      "required": ["actor", "entry_point", "producer", "consequence"],
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/nonempty"
+        },
+        "entry_point": {
+          "$ref": "#/$defs/nonempty"
+        },
+        "producer": {
+          "$ref": "#/$defs/nonempty"
+        },
+        "consequence": {
+          "$ref": "#/$defs/nonempty"
+        }
+      }
+    },
     "overall": {
       "type": "object",
       "additionalProperties": false,
@@ -206,6 +231,12 @@
         },
         "sources": {
           "$ref": "#/$defs/sources"
+        },
+        "origin": {
+          "$ref": "#/$defs/origin"
+        },
+        "trigger": {
+          "$ref": "#/$defs/trigger"
         }
       }
     }

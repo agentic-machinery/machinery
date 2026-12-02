@@ -27,6 +27,9 @@ from tests.agent_runtime.product_roots import agent_runtime_roots as agent_runti
 from tests.helpers import current_sol
 
 CURRENT_SOL = current_sol()
+# Review policy section 3: a non-security P0-P2 finding blocks only with a blocking origin and its trigger.
+TAGGED = {"origin": "new", "trigger": {"actor": "An author", "entry_point": "The recorder CLI",
+                                      "producer": "A review run", "consequence": "A wrong verdict"}}
 
 
 def attested_payload(explanation="No defect found at the reviewed head.", findings=(), *, attestation="SECURITY_VERDICT: PASS"):
@@ -1213,7 +1216,7 @@ def _blocking_reply(priorities, explanation="The change breaks a case."):
             "location": {"path": "scripts/example.py", "start_line": number, "end_line": number,
                          "claim_type": "present"},
             "verbatim": "value = shared_state", "why_wrong": "The state is not reset.",
-            "smallest_fix": "Rebuild the state for every call.", "sources": ["none"],
+            "smallest_fix": "Rebuild the state for every call.", "sources": ["none"], **TAGGED,
         } for number, priority in enumerate(priorities, start=1)],
     })
 
@@ -1270,7 +1273,7 @@ def test_finding_outcome_verb_refuses_unpublished_unknown_or_nonblocking_finding
         recorder.record_finding_outcome("review-one", pr_number=43, finding_id="F1", label="fixed", evidence=None,
                                         task_root=tasks)
     for finding in ("F2", "F9"):
-        with pytest.raises(recorder.RecordError, match="is not a P0-P2 finding of review review-one"):
+        with pytest.raises(recorder.RecordError, match="is not a blocking finding of review review-one"):
             label(finding, "fixed")
     with pytest.raises(recorder.RecordError, match="label wrong needs --evidence"):
         label("F1", "wrong", "  ")
@@ -1323,7 +1326,7 @@ def test_finding_outcome_verb_refuses_unpublished_unknown_or_nonblocking_finding
     monkeypatch.setattr(task_store_paths, "tasks_dir", lambda *_args, **_kwargs: tasks)
     assert recorder.main(["finding-outcome", "--task-id", "review-one", "--pr", "42", "--finding", "F2",
                           "--label", "fixed"]) == 1
-    assert "finding outcome refused: finding 'F2' is not a P0-P2 finding" in capsys.readouterr().out
+    assert "finding outcome refused: finding 'F2' is not a blocking finding" in capsys.readouterr().out
     assert recorder.main(["finding-outcome", "--task-id", "review-one", "--pr", "42", "--finding", "F1",
                           "--label", "wrong", "--evidence", "scripts/example.py:1 already resets the state"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "already recorded"
@@ -1680,7 +1683,7 @@ def structured_review(count):
             "location": {"path": "scripts/example.py", "start_line": number, "end_line": number,
                          "claim_type": "present"},
             "verbatim": "value = shared_state", "why_wrong": "The state is not reset.",
-            "smallest_fix": "Rebuild the state for every call.", "sources": ["none"],
+            "smallest_fix": "Rebuild the state for every call.", "sources": ["none"], **TAGGED,
         } for number in range(1, count + 1)],
     }
 
@@ -1772,6 +1775,40 @@ def test_pure_findings_object_with_a_blocking_entry_records_rejection(monkeypatc
     assert "Residuals:" not in body
     assert sweep.lookup_verdict(comments, SHA, "fleet").state == "CHANGES_REQUESTED"
     assert statuses[0]["state"] == "failure"
+
+
+PRE_EXISTING = {**TAGGED, "origin": "pre_existing"}
+
+
+@pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
+@pytest.mark.parametrize(("tags", "blocking", "follow_ups"), [
+    pytest.param([TAGGED, PRE_EXISTING], {"F1"}, ["F2"], id="pre_existing_p2_is_follow_up"),
+    pytest.param([TAGGED], {"F1"}, None, id="new_p2_with_trigger_blocks"),
+    pytest.param(["security"], {"F1"}, None, id="security_blocks_untagged_control"),
+    pytest.param([PRE_EXISTING, PRE_EXISTING], None, None, id="all_pre_existing_rejection_refused"),
+])
+@pytest.mark.usefixtures("agent_runtime_roots")
+def test_rejection_blocks_only_on_policy_blockers(monkeypatch, tmp_path, tags, blocking, follow_ups):
+    """Defect class: a non-blocking finding class (pre-existing or untriggered) blocks a PR (review policy section 3
+    rules 1 and 3); a security finding still blocks without an origin or trigger."""
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    payload = structured_review(len(tags))
+    for number, tag in enumerate(tags):
+        if tag == "security":
+            payload["findings"][number] = security_finding()
+        else:
+            payload["findings"][number].update(tag)
+    reply = json.dumps(payload)
+    write_task(tasks, reply=reply)
+    if blocking is None:
+        with pytest.raises(recorder.RecordError, match=r"NO_POLICY_BLOCKER: .* F1, F2$"):
+            recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+        assert comments == [] and calls["posts"] == 0
+        return
+    result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert result["verdict"] == sweep.lookup_verdict(comments, SHA, "fleet").state == "CHANGES_REQUESTED"
+    assert result.get("follow_ups") == follow_ups
+    assert recorder._blocking_finding_ids(reply) == blocking
 
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
@@ -4393,6 +4430,7 @@ def test_record_verdict_emits_effort_resolves_prior_findings_and_reads_back(monk
                 "confidence": 0.9, "category": cat,
                 "location": {"path": path, "start_line": 1, "end_line": 1, "claim_type": "present"},
                 "verbatim": "x = 1", "why_wrong": "Bad.", "smallest_fix": "Change.", "sources": ["none"],
+                **TAGGED,
             }
             for fid, prio, path, cat in (
                 ("F1", "P1", "a.py", "correctness"),

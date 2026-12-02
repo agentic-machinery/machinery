@@ -390,8 +390,11 @@ Read that schema: overall requires correctness, explanation, confidence, and
 carries review_complete: JSON true when the review is finished (an approval
 without it is refused), false when it is not; each
 finding requires id, title, body, priority, confidence, category, location,
-verbatim, why_wrong, smallest_fix, sources. Do not add fields or wrap the object
-in another object. Retain every material and nonblocking finding, including
+verbatim, why_wrong, smallest_fix, sources. Give every P0-P2 finding its origin
+(new, exposed, worsened or pre_existing) and its trigger (actor, entry_point,
+producer, consequence): a non-security finding that is pre_existing or has no
+trigger is a follow-up and never blocks. Do not add other fields or wrap the
+object in another object. Retain every material and nonblocking finding, including
 nonblocking findings with an approving verdict; choose judgment and confidence
 independently.
 
