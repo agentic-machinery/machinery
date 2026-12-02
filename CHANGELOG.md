@@ -9,6 +9,18 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.94"></a>
+## [0.1.94] - 2026-12-02
+
+### Fixed
+
+- Require exact user slice and proper lu.slice descendant (#1917) ([#1918](https://github.com/agentic-machinery/machinery/pull/1918))
+- A large terminal task record no longer blocks the pause ([#1920](https://github.com/agentic-machinery/machinery/pull/1920))
+- Bound per-file evidence in task records ([#1923](https://github.com/agentic-machinery/machinery/pull/1923))
+- Retain full native Claude Sources results ([#1924](https://github.com/agentic-machinery/machinery/pull/1924))
+- Fetch target main before creating a worktree ([#1926](https://github.com/agentic-machinery/machinery/pull/1926))
+- Ignore cursor-agent .running runtime state in build digest ([#1931](https://github.com/agentic-machinery/machinery/pull/1931))
+
 <a id="v0.1.93"></a>
 ## [0.1.93] - 2026-12-02 [YANKED]
 
@@ -2246,7 +2258,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.93...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.94...HEAD
+[0.1.94]: https://github.com/agentic-machinery/machinery/compare/v0.1.92...v0.1.94
 [0.1.93]: https://github.com/agentic-machinery/machinery/compare/v0.1.92...v0.1.93
 [0.1.92]: https://github.com/agentic-machinery/machinery/compare/v0.1.91...v0.1.92
 [0.1.91]: https://github.com/agentic-machinery/machinery/compare/v0.1.90...v0.1.91
