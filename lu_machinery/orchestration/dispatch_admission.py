@@ -1614,8 +1614,13 @@ def _meter_defer(
     status = record.get("status")
     if status in ("exhausted", "pool_exhausted") or remaining == 0:
         return "fresh", MeterDefer.EXHAUSTED
-    if _mapping(_mapping(budget.get("pools")).get(meter)).get("pace_reason") == "cto_reserve":
-        # Monitor's pool verdict: what is left of this Claude account is the CTO seat's until its reset.
+    pool = _mapping(_mapping(budget.get("pools")).get(meter))
+    reserve = pool.get("cto_reserve_pct")
+    if pool.get("pace_reason") == "cto_reserve" or (
+        isinstance(reserve, (int, float)) and not isinstance(reserve, bool) and credit_lane.reserve_held(remaining, reserve)
+    ):
+        # What is left of this Claude account is the CTO seat's until its reset. This meter's own
+        # reading decides, so a refresh newer than Monitor's pool sample still holds the reserve.
         return "fresh", MeterDefer.CTO_RESERVE
     # The producer's near_cap label is advisory. Admission uses the measured allowance.
     if remaining < credit_lane.CODING_ADMISSION_MIN_REMAINING_PCT:

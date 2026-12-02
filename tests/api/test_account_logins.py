@@ -553,10 +553,11 @@ def test_pool_running_out_before_reset_stays_spendable_and_shows_its_run_out(usa
     assert (early["status"], early["pace_reason"], early["runs_out_in_s"]) == ("cool", "runs_out_before_reset", 7200)
     lasts = subscriptions.pool_status(reading(99.0, -0.5, 99.5, True))
     assert (lasts["status"], lasts["pace_reason"]) == ("cool", "lasts_to_reset")
-    # The same edges the verdict uses: the cap that will not last, a deficit already out, the band
-    # boundary, and a boolean duration that is not a number of seconds.
+    # The same edges the verdict uses: the cap that will not last, a projected run-out already passed
+    # (measured headroom still decides), the band boundary, and a boolean duration that is not seconds.
     assert subscriptions.pool_status(reading(99.0, 8.0, 91.0, False))["status"] == "near_cap"
-    assert subscriptions.pool_status(reading(80.0, 8.0, 72.0, False, seconds=0))["pace_reason"] == "ran_out_before_reset"
+    elapsed = subscriptions.pool_status(reading(80.0, 8.0, 72.0, False, seconds=0))
+    assert (elapsed["status"], elapsed["pace_reason"], elapsed["spend_allowed"]) == ("cool", "runs_out_before_reset", True)
     assert subscriptions.pool_status(reading(42.0, 2.0, 40.0, False))["pace_reason"] == "on_pace"
     assert subscriptions.pool_status(reading(42.0, 2.01, 39.99, False))["pace_reason"] == "runs_out_before_reset"
     assert subscriptions.pool_status(reading(40.0, 8.0, 32.0, False, seconds=False))["pace_reason"] == (

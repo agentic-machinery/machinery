@@ -712,9 +712,24 @@ def active_pool_pace(record: Mapping[str, Any]) -> Mapping[str, Any]:
     return pace
 
 
+def reserve_held(remaining_pct: float | None, reserve_pct: float | None) -> bool:
+    """True when a measured percent left is at or below the CTO reserve.
+
+    Both sides are decimal percentages; rounding to 6 places keeps ``100 - 84.8``
+    (``15.200000000000003``) on the held side of a 15.2 reserve.
+    """
+    return reserve_pct is not None and remaining_pct is not None and round(remaining_pct, 6) <= round(reserve_pct, 6)
+
+
 def cto_reserve_held(record: Mapping[str, Any]) -> bool:
-    """Monitor says this Claude pool is at the CTO seat's reserve: no worker or reviewer spend, credit or not."""
-    return _sub_mapping(record, "pool_pace").get("pace_reason") == "cto_reserve"
+    """This Claude pool is at the CTO seat's reserve: no worker or reviewer spend, credit or not.
+
+    The reserve is a plan setting; the record's own measured allowance is compared with it, so a
+    reading newer than Monitor's pool sample still holds. Monitor's own ``cto_reserve`` verdict
+    holds when the record has no readable allowance.
+    """
+    pace = _sub_mapping(record, "pool_pace")
+    return pace.get("pace_reason") == "cto_reserve" or reserve_held(plan_remaining_pct(record), _number(pace.get("cto_reserve_pct")))
 
 
 def pool_pace_status(record: Mapping[str, Any], status: str | None, *, snapshot_stale: bool = False) -> str | None:

@@ -504,7 +504,7 @@ def test_used_up_agy_claude_gpt_session_window_shows_the_sub_pool_exhausted(monk
         ("burning_early", "plan", "cool", "on_target", True),
         ("weekly_used_up", "plan", "near_cap", "exhausted", False),
         ("session_used_up", "plan", "near_cap", "exhausted", False),
-        ("ran_out_before_reset", "plan", "near_cap", "exhausted", False),
+        ("ran_out_before_reset", "plan", "cool", "behind", True),
     ],
 )
 def test_plan_keeps_early_exhaustion_and_unknown_meters_visible(
@@ -559,7 +559,8 @@ def test_plan_keeps_early_exhaustion_and_unknown_meters_visible(
         target_reason, status, target_verdict, spend_allowed,
     )
     if case in {"burning_early", "weekly_used_up", "session_used_up", "ran_out_before_reset"}:
-        expected = "runs_out_before_target" if case == "burning_early" else case
+        # An elapsed provider run-out is a projection: the measured 50% decides, not "ran out".
+        expected = {"burning_early": "runs_out_before_target", "ran_out_before_reset": "behind_target"}.get(case, case)
         assert verdict["pace_reason"] == expected
     if case in {"stale", "missing"}:
         assert verdict["required_burn_pct_per_hour"] is None
@@ -568,10 +569,10 @@ def test_plan_keeps_early_exhaustion_and_unknown_meters_visible(
         assert verdict["conserve"] is True
     families = {family.name: family.samples for family in subscriptions.PoolPaceCollector(lambda: snapshot).collect()}
     runout = {s.labels["pool"]: s.value for s in families["monitor_subscription_pool_runs_out_seconds"]}
-    if case in {"close_eta", "conserve", "stale", "missing"}:
+    if case in {"close_eta", "conserve", "stale", "missing", "ran_out_before_reset"}:
         assert pool not in runout
-    if case in {"burning_early", "weekly_used_up", "ran_out_before_reset"}:
-        assert runout[pool] == {"burning_early": 68 * 3600, "weekly_used_up": 0, "ran_out_before_reset": 0}[case]
+    if case in {"burning_early", "weekly_used_up"}:
+        assert runout[pool] == {"burning_early": 68 * 3600, "weekly_used_up": 0}[case]
 
 
 def _deficit_row(now: datetime, used: float, *, reset_hours: float = 72.0) -> dict[str, object]:
@@ -629,7 +630,9 @@ def test_claude_pool_below_the_cto_reserve_refuses_worker_spend(monkeypatch, tmp
     ``cto_reserve_pct`` in the plan file keeps that share of a Claude account for the CTO seat
     until the reset. At or below it, the pool verdict, the lane status, review capacity and
     dispatch admission refuse workers; above it the same entry leaves spend allowed, and the
-    reserve is refused on a non-Claude pool.
+    reserve is refused on a non-Claude pool. Members of the class: a consumer reading newer than
+    Monitor's pool sample, an exact decimal floor, an explicit null or out-of-range reserve, and a
+    reserve verdict served without the shared usage cache.
     """
     from lu_machinery.orchestration import dispatch_admission as adm
     from lu_machinery.review import capacity
@@ -655,6 +658,16 @@ def test_claude_pool_below_the_cto_reserve_refuses_worker_spend(monkeypatch, tmp
         "cool", "on_target", True, 15.0,
     )
     assert codex["target_reason"] == "plan_invalid" and codex["spend_allowed"] is False
+    reset = rows[0]["weekly"]["resets_at"]
+    for bad in (None, True, 0, 100, -1, "15", float("nan"), float("inf")):
+        assert subscriptions._parse_drain_plan({"window_resets_at": reset, "cto_reserve_pct": bad}, "claude:a") is None
+    assert credit_lane.reserve_held(100.0 - 84.8, 15.2)  # 15.200000000000003 left is at the floor
+    # A binding a second off the reported reset is stale, and the reserve still holds.
+    drift = subscriptions._parse_drain_plan({"window_resets_at": reset.replace(":00Z", ":01Z"), "cto_reserve_pct": 15},
+                                            "claude:a")
+    drifted = subscriptions.pool_statuses(snapshot, plans={"claude:a": drift}, now=now)["claude:a"]
+    assert (drifted["target_reason"], drifted["pace_reason"], drifted["spend_allowed"]) == (
+        "plan_stale", "cto_reserve", False)
 
     warnings: list[str] = []
     agents = {"claude": {"status": "cool", "interactive": {"status": "cool"}}}
@@ -664,10 +677,19 @@ def test_claude_pool_below_the_cto_reserve_refuses_worker_spend(monkeypatch, tmp
     seat = capacity.review_capacity(agents["claude"])
     assert seat.hard_reason is not None and "CTO seat reserve" in seat.hard_reason
     assert capacity.review_capacity_action("claude", agents["claude"], None, "claude-opus-5-5")[0] is True
+    # A reading newer than Monitor's sample (claude:b now 14% left) holds before Monitor re-samples.
+    newer = {"status": "cool", "remaining_pct": 14.0, "pool_pace": {"pool": "claude:b", **free}}
+    assert "CTO seat reserve" in (capacity.review_capacity(newer).hard_reason or "")
+    # Without the shared usage cache, a Claude reserve verdict still reaches the lane.
+    bare: dict[str, object] = {"status": "cool"}
+    state_router._attach_pool_pace("claude", bare, {"source": "unreadable", "pools": {
+        "claude:a": {**held, "target_reason": "reset"}}})
+    assert credit_lane.cto_reserve_held(bare)
 
     view = state_router._public_routing_budget({"pools": state_router._pool_view(pool_pace, {})})["pools"]
     assert view["claude:a"]["cto_reserve_pct"] == 15.0
-    for meter, left, defer in (("claude:a", 12.0, adm.MeterDefer.CTO_RESERVE), ("claude:b", 40.0, None)):
+    for meter, left, defer in (("claude:a", 12.0, adm.MeterDefer.CTO_RESERVE), ("claude:b", 40.0, None),
+                               ("claude:b", 15.0, adm.MeterDefer.CTO_RESERVE)):
         budget = {
             "generated_at": now.isoformat(), "pools": view,
             "claude_accounts": {meter: {

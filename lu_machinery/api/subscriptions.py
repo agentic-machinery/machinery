@@ -53,6 +53,7 @@ from typing import Any, TypedDict
 from prometheus_client.core import GaugeMetricFamily
 
 from lu_machinery.common import json_depth
+from lu_machinery.fleet import credit_lane
 
 from . import account_logins
 from .subscription_usage import (
@@ -600,7 +601,7 @@ POOL_STATUSES = ("cool", "near_cap", "unknown")
 POOL_TARGET_REASONS = ("reset", "plan", "plan_stale", "plan_invalid")
 POOL_TARGET_VERDICTS = ("behind", "on_target", "exhausted", "unknown")
 POOL_PACE_REASONS = frozenset({
-    "lasts_to_reset", "on_pace", "too_early_in_window", "runs_out_before_reset", "ran_out_before_reset",
+    "lasts_to_reset", "on_pace", "too_early_in_window", "runs_out_before_reset",
     "weekly_used_up", "session_used_up", "cto_reserve",
     "no_reading", "read_time_in_future", NO_MONITOR_READING, PROVIDER_ERROR, "unreadable_reading",
     "usage_cache_missing", "usage_cache_not_configured", "usage_cache_unreadable", "usage_cache_invalid",
@@ -645,7 +646,7 @@ def _parse_drain_plan(raw: Any, pool: str) -> DrainPlan | None:
     if not isinstance(conserve, bool):
         return None
     reserve = raw.get("cto_reserve_pct")
-    if reserve is not None and (
+    if "cto_reserve_pct" in raw and (
         pool not in _CTO_RESERVE_POOLS or isinstance(reserve, bool) or not isinstance(reserve, (int, float))
         or not 0.0 < reserve < 100.0
     ):
@@ -708,12 +709,14 @@ def _pool_target(
     plan = plans[pool]
     if plan is None:
         return reset, "plan_invalid", False, None
+    # The CTO reserve fails closed: a stale binding (a new window, or a reset reported a second
+    # off) or an elapsed deadline keeps it, because only the floor itself ever refuses spend.
+    reserve = plan["cto_reserve_pct"]
     if _moment(plan["window_resets_at"]) != reset:
-        return reset, "plan_stale", False, None
+        return reset, "plan_stale", False, reserve
     target = _moment(plan["deadline"]) or reset
     if target is None or target <= now:
-        return reset, "plan_invalid", False, None
-    reserve = plan["cto_reserve_pct"]
+        return reset, "plan_invalid", False, reserve
     after = _moment(plan["after"])
     if after is not None and now < after:
         return reset, "reset", False, reserve
@@ -785,9 +788,9 @@ def _reset_pool_status(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
     says the pace is outside the on-pace band and empties before reset, and
     that run-out is still ahead, the reason is ``runs_out_before_reset`` and
     ``runs_out_at`` carries the projected time: a fact for planning, not a
-    hold on spend. ``near_cap``: the weekly window is at the cap and the
-    pace does not say the remainder lasts, or a confirmed deficit has already
-    run out. A cap reading that lasts to reset is not ``near_cap``. ``cool``:
+    hold on spend, even once that time has passed. ``near_cap``: the measured
+    weekly window is at the cap and the pace does not say the remainder lasts.
+    A cap reading that lasts to reset is not ``near_cap``. ``cool``:
     the pace lasts, the reading is on pace, or the window is too young for a
     pace. ``unknown``: no reading, no weekly window, or no pace verdict;
     never ``cool``. A used-up
@@ -840,12 +843,8 @@ def _reset_pool_status(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
     if pace.get("lasts_to_reset") is False:
         deficit = _routing_deficit(pace)
         if deficit is True:
-            seconds = pace.get("runs_out_in_s")
-            runout = _moment(pace.get("runs_out_at"))
-            if runout is not None and _moment((row.get("reading") or {}).get("read_at")) is not None:
-                seconds = int((runout - now).total_seconds())
-            if isinstance(seconds, int) and not isinstance(seconds, bool) and seconds <= 0:
-                return verdict("near_cap", "ran_out_before_reset")
+            # A projected run-out that has already passed is still only a projection: the measured
+            # window above decides exhaustion, and ``runs_out_in_s`` may be negative.
             return verdict("cool", "runs_out_before_reset")
         if deficit is False:
             return verdict("cool", "on_pace")
@@ -892,7 +891,7 @@ def pool_status(
         return result
 
     left = 100.0 - used
-    if reserve is not None and left <= reserve:
+    if credit_lane.reserve_held(left, reserve):
         # The CTO seat's share: workers stop here; the launcher never reads this verdict.
         result.update(status="near_cap", pace_reason="cto_reserve", target_verdict="exhausted",
                       resets_at=weekly.get("resets_at"), runs_out_at=None, runs_out_in_s=None)

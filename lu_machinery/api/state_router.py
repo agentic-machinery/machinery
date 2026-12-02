@@ -839,6 +839,8 @@ def _attach_pool_pace(lane: str, record: dict[str, Any], pool_pace: Mapping[str,
     verdict = pool_pace["pools"].get(pool)
     if isinstance(verdict, Mapping) and (
         pool_pace.get("source") == "ok" or verdict.get("target_reason") == "plan"
+        # A Claude reserve comes from Monitor's own account reading, not the shared usage cache.
+        or verdict.get("cto_reserve_pct") is not None
     ):
         record["pool_pace"] = {"pool": pool, **verdict}
 
