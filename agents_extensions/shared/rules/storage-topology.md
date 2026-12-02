@@ -162,18 +162,21 @@ rebaselined to `DELETE`. Rules:
    inode, so a name check cannot see it. `store_kind` gives a multiply linked
    regular file the kind of the store file sharing its inode in a known store
    (its own directory, the primary store, the `LU_SOURCES_DB` directory); with no
-   peer found, or unreadable link data, the kind is `alias`, and every boundary
-   below refuses it as `store_alias`. A link whose peer is a known generation gets
-   that generation's refusal instead: `generation_named_directly` (`store_writer`,
-   the Sources resolver), `selected_generation_immutable` (`storage lift`/`hold`,
-   the writable-open guard), `target_is_active_store` (the vesum and lexdata
-   resolvers). The boundaries: `store_writer`, `resolve_store_for_write`,
-   `storage lift`/`hold`, and the writable-open guard (`writable_store_refusal`;
-   `CorpusDatabaseWriteRefused` says `refusing writable open of the Sources
-   store: <reason>` for a declared writer, else `refusing writable open of corpus
-   database sources.db`). `storage bootstrap` separately refuses a pre-bootstrap
-   `sources.db` with more than one link as `store_alias`, whatever the peer. The
-   storage CLI prints `<command> refused: <reason>` and exits 3.
+   peer found, or unreadable link data, the kind is `alias`, which no write
+   boundary accepts. Reasons by boundary, for an `alias` and for a link of a known
+   generation: `store_writer` gives `store_alias` and `generation_named_directly`;
+   `storage lift`/`hold` and the writable-open guard (`writable_store_refusal`)
+   give `store_alias` and `selected_generation_immutable`; the guard raises
+   `CorpusDatabaseWriteRefused` (`refusing writable open of the Sources store:
+   <reason>` for a declared writer, else `refusing writable open of corpus
+   database sources.db`). `resolve_store_for_write` with the `active` role gives
+   `store_alias` for an alias and, for a link of a known generation,
+   `generation_named_directly` (Sources) or `target_is_active_store` (vesum); with
+   a `staging` or `shadow` role a target that is another name of an active store
+   file is refused earlier as `target_is_active_store`; lexdata has no write resolver
+   (`unsupported_write_store`). `storage bootstrap` separately refuses a
+   pre-bootstrap `sources.db` with more than one link as `store_alias`, whatever
+   the peer. The storage CLI prints `<command> refused: <reason>` and exits 3.
 8. **Another store's database is refused as a publish candidate.**
    `publish_generation(mode="publish")` raises `candidate_is_store_file` before
    opening a Sources file under any name, a file named `sources.db`, `vesum.db`
