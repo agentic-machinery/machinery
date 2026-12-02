@@ -213,6 +213,7 @@ def new_record(
         ("language_lane", "language_lane"), ("pr", "pr"),
         ("subject_seat", "review_subject_seats"), ("subject_family", "review_subject_families"),
         ("require_review_verdict", "require_review_verdict"),
+        ("review_author_span", "review_author_span"),
     ):
         if metadata.get(source) is not None and metadata[source] != []:
             record[target] = metadata[source]
@@ -627,6 +628,7 @@ def record_admission_refusal(
     refusal_id = uuid.uuid4().hex
     record: dict[str, Any] = {name: metadata.get(name) for name in (
         "model", "effort", "mode", "repo", "pr", "pinned_head", "research_task_family", "data_class",
+        "requested_at", "review_author_span",
     )}
     record.update(
         schema_version=2, task_id=refusal_id, requested_task_id=requested_task_id,
@@ -652,7 +654,7 @@ def record_admission_refusal(
                 return  # A caller cannot settle another run or a hold already handed to a supervisor.
             record["started_at"] = hold["started_at"]
             # Admitted, then refused during setup: a refusal under a new id keeps the hold's admission wait.
-            record.update(requested_at=hold.get("requested_at"), admitted_at=hold_admitted_at(hold))
+            record.update(requested_at=hold.get("requested_at", record["requested_at"]), admitted_at=hold_admitted_at(hold))
             elapsed = datetime.fromisoformat(when) - datetime.fromisoformat(hold["started_at"])
             record["duration_s"] = max(0, elapsed.total_seconds())
             if _worktree_may_exist(current.get("worktree_path")):

@@ -510,7 +510,7 @@ def _parent_linkage(task_id: str) -> dict:
     parent = os.environ.get(ownership.TASK_ID_ENV)
     if not parent or parent == task_id:
         return {}
-    fields: dict[str, str | None] = {"parent_task_id": parent}
+    fields: dict[str, object] = {"parent_task_id": parent}
     try:
         store.record_path(parent)
     except ValueError:
@@ -534,6 +534,16 @@ def _parent_linkage(task_id: str) -> dict:
         # Any running parent's current run is the dispatching run: name it, so a child (a review) joins that run
         # and never another run of the same task (#1752). A settled parent's record may name a later run: omitted.
         fields["parent_run_nonce"] = nonce
+        from lu_machinery.telemetry import emit
+
+        # A task id can be reused. Bind the link only when the caller's inherited trace identifies this run.
+        if (record.get("task_id") == parent and record.get("mode") == "workspace-write"
+                and (span := emit.trace_of(record)) is not None
+                and os.environ.get(emit.TRACEPARENT_ENV) == emit.traceparent(span)):
+            fields["review_author_span"] = {
+                "repo": record.get("repo"), "span_id": span["span_id"],
+                "public": emit.record_visibility(record) == emit.PUBLIC,
+            }
     return fields
 
 
@@ -574,7 +584,7 @@ def _dispatch(args) -> int:
     from lu_machinery.telemetry import emit
 
     trace = emit.mint_trace()
-    requested_at = store.now()  # the admission wait runs from here to the hold's admitted_at
+    args.requested_at = store.now()  # record_refusal passes the same timestamp through vars(args)
     record_refusal = functools.partial(admission.record_refusal, trace=trace)
     with record_refusal(args, ALIASES.get(args.agent, args.agent), StartRefusal.ELIGIBILITY):
         emit.join_inbound_trace(trace, os.environ)
@@ -714,7 +724,10 @@ def _dispatch(args) -> int:
         raise ValueError("task id already exists; choose a new task id")
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         linkage = _parent_linkage(task_id)
-        linkage.update(trace, requested_at=requested_at)  # the hold publishes its linkage, and the record copies it
+        author_span = linkage.pop("review_author_span", None)
+        if args.mode == "read-only" and args.pr is not None and author_span is not None:
+            args.review_author_span = author_span
+        linkage.update(trace, requested_at=args.requested_at)  # the hold publishes its linkage, the record copies it
         # A turn's child never borrows a tree, its turn's or any other: settlement judges the turn on its own. An
         # inherited turn id counts even when the turn's record is gone or lost its orchestrator key.
         parent = os.environ.get(ownership.TASK_ID_ENV) or ""
@@ -894,7 +907,7 @@ def _dispatch(args) -> int:
     prompt_path = _PromptPath(path.with_suffix(".prompt"))
     prompt_path.content = prompt
     options = {key: str(value) for key, value in vars(args).items()
-               if value is not None and key not in {"prompt", "input", "read_path"}}
+               if value is not None and key not in {"prompt", "input", "read_path", "requested_at", "review_author_span"}}
     turn_run_nonce = uuid.uuid4().hex if orchestrator is not None else None
     if orchestrator is not None and turn_run_nonce is not None:
         options["orchestrator_stream"] = orchestrator["stream"]

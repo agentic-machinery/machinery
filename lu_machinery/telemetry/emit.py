@@ -267,7 +267,7 @@ def _field_ok(name: str, value: object) -> bool:
         return isinstance(value, str) and bool(_SHA.match(value))
     if name == "trace_id":
         return _hex_id(value, TRACE_ID)
-    if name in {"span_id", "parent_span_id"}:
+    if name in {"span_id", "parent_span_id", "review_author_span_id"}:
         return _hex_id(value, SPAN_ID)
     if name == "review_round":
         return _int_in(value, 1, MAX_REVIEW_ROUND)
@@ -410,13 +410,14 @@ STAGE_TIMES = ("requested_at", "admitted_at", "running_at", "provider_exited_at"
 _SETTLEMENT_OPTIONAL = ("never_started_reason", "agent", "model", "effort", "mode", "repo", "duration_s", "pr", "ticket",
                         "pinned_head", "trace_id", "span_id", *STAGE_TIMES, "parent_task_id", "parent_run_nonce",
                         "delivery_prs", "opened_prs", "pr_source", "requested_task_id", "delegated_children",
-                        "settle_cause", "invalid_fields")
+                        "settle_cause", "review_author_span_id", "invalid_fields")
 # Required and optional members of each event type. A required member is present and never null; an optional
 # one may be absent or null.
 _SCHEMAS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     SETTLEMENT_EVENT: (("task_id", "run_nonce", "status"), _SETTLEMENT_OPTIONAL),
     REVIEW_EVENT: (("task_id", "run_nonce", "repo", "pr", "reviewed_sha", "review_round", "verdict"),
-                   ("parent_task_id", "parent_run_nonce", "trace_id", "span_id", "parent_span_id", "ticket")),
+                   ("parent_task_id", "parent_run_nonce", "trace_id", "span_id", "parent_span_id", "ticket",
+                    "review_author_span_id")),
     CI_EVENT: (("repo", "pr", "pr_head_sha", "ci_binding", "conclusion", "ownership"),
                ("tested_sha", "run_id", "run_attempt", "failed_jobs", "trace_id", "span_id", "span_links",
                 "head_sha", "ticket", "binding", "binding_reason")),
@@ -572,6 +573,9 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
             value = int(value)
         if name == "settle_cause":
             value = _settle_cause(record)
+        if name == "review_author_span_id":
+            value = (_review_author_span_id(record, event["visibility"])
+                     if event["pr_source"] == "dispatched" else None)
         if name == "delegated_children":
             value = (record.get("orphaned_child_tasks") or None) if "orchestrator" in record else None
             if value is not None and event["visibility"] == PUBLIC and not (
@@ -1083,6 +1087,15 @@ def _valid_or_none(name: str, value: object) -> object:
     return value if value is not None and _field_ok(name, value) else None
 
 
+def _review_author_span_id(record: Mapping[str, Any], visibility: str) -> object:
+    """Project the dispatcher's verified author span without publishing its task id, trace id or nonce."""
+    link = record.get("review_author_span")
+    if (record.get("mode") == "read-only" and isinstance(link, Mapping) and link.get("repo") is not None
+            and link["repo"] == record.get("repo") and (visibility != PUBLIC or link.get("public") is True)):
+        return _valid_or_none("review_author_span_id", link.get("span_id"))
+    return None
+
+
 def review_round_event(record: Mapping[str, Any], *, pr: int, reviewed_sha: str, review_round: int, verdict: str,
                        now: datetime | None = None, repos: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """The ``review.round`` event of one recorded verdict, bound to its review run and that run's trace.
@@ -1105,6 +1118,7 @@ def review_round_event(record: Mapping[str, Any], *, pr: int, reviewed_sha: str,
     trace = trace_of(record)
     event["span_id"] = trace["span_id"] if trace else None
     event["trace_id"] = trace["trace_id"] if trace and (private or not inherited_linkage(record)) else None
+    event["review_author_span_id"] = _review_author_span_id(record, visibility)
     return event
 
 

@@ -95,8 +95,15 @@ How to read the answers:
   filters, a CI Gate check that does not name the run fetched for it, or a run inside the PR's branch, repository
   and lifetime that names another PR, makes CI unknown; only a run outside those bounds is skipped as foreign.
   `split_state` is `legacy` for a run settled
-  before delivery was recorded and `no_delivery` for a run without a merged PR. Delivery is the merged PRs the
-  dispatcher verified at settlement (`delivery_prs`). `pr.landed` is written once per merged PR by
+  before delivery was recorded and `no_delivery` for a run without a merged PR. The split uses the merged PRs
+  the dispatcher verified at settlement and the PRs with a unique `opened_prs` receipt and a matching
+  `pr.landed` receipt in the same repository. The opener's execution bounds still apply when a successor or
+  keeper lands its PR. A dispatch target, ticket or shared branch alone gives a run no delivery credit.
+  Reviews dispatched by an active author run can carry `review_author_span_id`. The dispatcher matches the
+  inherited trace context to that run's record. In public events the link requires a confirmed public author
+  in the same repository. Public review events still redact the parent's nonce. A review dispatch refused before admission still
+  carries its recorded request time. When the request time is unavailable, the review span stays unknown.
+  `pr.landed` is written once per merged PR by
   `merge_closeout --apply`, from the PR's own timeline and the PR CI workflow's run attempts on its branch, so heads
   superseded between keeper passes are covered.
 - **errors.** `failures_by_stage` and `failures_by_code` count failures using recorded typed causes.
@@ -112,10 +119,15 @@ How to read the answers:
   `total_tasks` counts all matching tasks, `tasks_truncated` indicates the response has fewer rows than
   the total, and a null `next_offset` ends the listing. The time bound excludes later events, including
   new settlement writes for existing runs. Start a new listing if retention changes during paging.
-- **stage-aggregate**: delivered tasks settled in the window (default `QuerySettings.stage_window_hours`, 168).
-  Each task counts once, by its delivering runs. `complete_splits` counts tasks whose every delivering run split
+- **stage-aggregate**: delivered tasks in the window (default `QuerySettings.stage_window_hours`, 168).
+  Direct delivery counts at settlement. Delivery joined through an opener receipt counts once the opener
+  has settled and the PR has merged. Each task counts once, by its delivering runs. `complete_splits` counts
+  tasks whose every delivering run split
   completely; per stage, `known`/`unknown` counts and nearest-rank `p50_s`/`p95_s` over known tasks.
-  `denominator_complete` is false while the window holds `legacy` runs whose eligibility cannot be established.
+  `landed_prs` counts the retained GitHub-backed landing receipts by merge time. `unmatched_landed_prs`
+  counts receipts with no verified task delivery or unique opener, with details in the bounded
+  `unmatched_landings` list. `denominator_complete` is false while the window has unmatched landings or
+  legacy settlements whose eligibility cannot be established.
 - **triggers**: per reviewed head, `observed_trigger` (an exactly bound CI attempt, or a merge group blaming this
   PR, failed), `exact_pass`, or `missing_coverage` (no exact CI evidence at that head: missing, ambiguous, stale or
   pending). Missing coverage is never a pass. `candidate_only_failures` counts merge-group failures that named no PR.
