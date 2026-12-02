@@ -13,6 +13,12 @@ from lu_machinery.api.codexbar_usage import lane_is_under_weekly_pace
 
 REPORT_TTL_SECONDS = 15 * 60
 STALE_UPSTREAM_THRESHOLD_S = 3600
+# A collected_at ahead of the receiving clock wins freshest-lane selection and
+# then rejects every later honest report until wall clock passes it. The
+# collector stamps this field from the sender's clock, and a sender clock that
+# runs ahead is not evidence the snapshot is newer, so the allowance is zero.
+# The previous 60s window was that failure.
+COLLECTED_AT_FUTURE_TOLERANCE_S = 0
 PROJECT_STATE_SCHEMA = "monitor-project-state.v1"
 PROJECT_STATE_SCHEMA_V2 = "monitor-project-state.v2"
 _COLLECTED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
@@ -147,7 +153,7 @@ def parse_collected_at(
         raise CollectedAtError("invalid collected_at") from exc
     parsed = parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
     clock = now or datetime.now(UTC)
-    if parsed > clock:
+    if parsed > clock + timedelta(seconds=COLLECTED_AT_FUTURE_TOLERANCE_S):
         raise CollectedAtError("collected_at in the future")
     if parsed < clock - timedelta(seconds=ttl_seconds):
         raise CollectedAtError("collected_at older than ttl")
