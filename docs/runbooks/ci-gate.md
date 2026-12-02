@@ -165,7 +165,7 @@ see [`secret-scanning.md`](secret-scanning.md).
 From the machinery worktree, commit the candidate and run:
 
 ```bash
-bash scripts/ci/semgrep-check.sh origin/main
+bash .github/workflows/semgrep-check.sh origin/main
 ```
 
 Use the base SHA from the CI run when reproducing a specific run. The script

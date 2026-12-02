@@ -746,7 +746,7 @@ jobs:
             workflow_dispatch) base="" ;;
             *) echo "::error::Unsupported event ${EVENT_NAME}"; exit 1 ;;
           esac
-          bash scripts/ci/semgrep-check.sh "$base"
+          bash .github/workflows/semgrep-check.sh "$base"
 
   # Blocking vulnerability audit of the release inputs, as the source
   # repository's dependency-audit job does it (pip-audit, then npm audit at

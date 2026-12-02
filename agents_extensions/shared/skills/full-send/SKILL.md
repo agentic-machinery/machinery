@@ -97,7 +97,7 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
    step on the pinned version, check each changed factual claim against its cited source, drive
    each new error branch once, run `lu_machinery/lint/mypy_ratchet.py` with Ruff,
    and record that evidence in the PR body. In the machinery worktree, commit the
-   candidate and run `bash scripts/ci/semgrep-check.sh origin/main` before pushing.
+   candidate and run `bash .github/workflows/semgrep-check.sh origin/main` before pushing.
    Use the intended comparison base if it differs from `origin/main`.
 4. **Open or update the PR after pushing the head** ([pr-body](references/pr-body.md)).
    Push the branch and open a non-draft PR so CI runs on the exact head. PR CI runs
