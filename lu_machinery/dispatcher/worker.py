@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import psutil
@@ -1328,20 +1328,55 @@ def _enforce_delivery(record: dict) -> None:
     # Merged work leaves nothing on the task branch to inspect (it may be reset or deleted), so the
     # merged pull request is the evidence; it refuses an outside-owned path the same way.
     rescuable = cause is None or cause.split(":", 1)[0] in MERGE_RESCUABLE
+    merged = None
     if (provider_failed or cause) and rescuable and (
-            record.get("worktree_dirty_on_exit") is False or record.get("worktree_untracked_only_on_exit") is True) and (
-            merged := git.merged_delivery(record)):
-        paths = merged["paths"]
-        cause = _outside_cause(paths, owned) if owned else None
-        record["delivery_pr"] = f"{merged['repo']}#{merged['number']}"
-        record["delivery_merge_sha"] = merged["merge_sha"]
-        record["delivery_prs"] = [f"{pr['repo']}#{pr['number']}" for pr in merged.get("pull_requests", [merged])]
-        record.update(status="done", error=None)
-        record.pop("no_deliverable_reason", None)
-    elif provider_failed and rescuable:
+            record.get("worktree_dirty_on_exit") is False or record.get("worktree_untracked_only_on_exit") is True):
+        if merged := git.merged_delivery(record):
+            _record_delivery(record, merged)
+            paths = merged["paths"]
+            cause = _outside_cause(paths, owned) if owned else None
+            record.update(status="done", error=None)
+            record.pop("no_deliverable_reason", None)
+        elif record.get("merged_delivery_lookup") != "ambiguous_task_attribution":
+            # The pull request may merge after exit, or GitHub refused this read: a later pass that finds it
+            # merged answers this refusal (_answer_merged_refusal). An ambiguous attribution is a final refusal.
+            record["merged_delivery_recheck_until"] = (
+                datetime.now(UTC) + MERGED_DELIVERY_RECHECK_WINDOW).isoformat()
+    if provider_failed and rescuable and not merged:
         return  # absent merged proof, a provider failure keeps its original status and error
     evidence_failure = _record_grants_used(record, paths)
     cause = cause or evidence_failure
+    if cause:
+        record.update(status="no_deliverable", error=cause, no_deliverable_reason=cause)
+
+
+def _record_delivery(record: dict, merged: dict) -> None:
+    """Name the merged pull requests ``git.merged_delivery`` attributed to this task."""
+    record["delivery_pr"] = f"{merged['repo']}#{merged['number']}"
+    record["delivery_merge_sha"] = merged["merge_sha"]
+    record["delivery_prs"] = [f"{pr['repo']}#{pr['number']}" for pr in merged.get("pull_requests", [merged])]
+
+
+def _answer_merged_refusal(record: dict, merged: dict) -> None:
+    """Settle, from merged proof found after exit, the refusal ``_enforce_delivery`` left open for it.
+
+    Exit settlement marks (``merged_delivery_recheck_until``) only a refusal its own merged rescue would have
+    answered, so the same outside-owned-path check decides here: ``done``, or ``no_deliverable`` naming the
+    path. A record without the mark (any other refusal, or one settled before the mark existed) keeps its status,
+    and so does a run the client cancelled or timed out after that check.
+    """
+    if "merged_delivery_recheck_until" not in record or record.get("status") not in {"no_deliverable", "failed"}:
+        return
+    try:
+        owned = ownership.effective_scope(record)
+    except (ValueError, TypeError):
+        return  # exit settlement read this scope; a record that no longer yields one keeps its refusal
+    record.pop("merged_delivery_recheck_until")
+    record["merged_delivery_recheck"] = "answered"
+    cause = _outside_cause(merged["paths"], owned) if owned else None
+    record.update(status="done", error=None)
+    record.pop("no_deliverable_reason", None)
+    cause = cause or _record_grants_used(record, merged["paths"])
     if cause:
         record.update(status="no_deliverable", error=cause, no_deliverable_reason=cause)
 
@@ -1350,6 +1385,9 @@ def _enforce_delivery(record: dict) -> None:
 # held only untracked files (worktree_untracked_only_on_exit), which settlement's removal preserves.
 MERGE_RESCUABLE = frozenset({"owned_paths_verification_failed", "no_commits_or_unknown", "work_not_pushed_or_unknown",
                              "worktree_dirty_or_unknown"})
+# How long after exit a merged pull request may still answer a refusal settlement left open. A tree whose merged
+# lookup GitHub refused is kept that long for the hourly sweep's reap (_merged_proof_deferred), never for ever.
+MERGED_DELIVERY_RECHECK_WINDOW = timedelta(hours=24)
 
 
 def _cgroup(pid: int) -> str | None:
@@ -1975,10 +2013,49 @@ def _record_opened_prs(record: dict) -> None:
     record["opened_prs"] = [f"{repo}#{number}" for number in sorted(numbers)]
 
 
+def _close_out(record: dict, merged: dict) -> None:
+    """Run ``merge_closeout`` for each merged delivery once the worktree is removed; keep the first failed receipt."""
+    try:
+        root, _repository = git.resolve_repo(record.get("repo"))
+    except (OSError, ValueError) as exc:
+        record["closeout"] = {"pr": merged["number"], "returncode": None, "reason": type(exc).__name__}
+        return
+    receipts = [_run_merge_closeout({"pr": pr["number"], "repo": pr["repo"], "repo_root": str(root)})
+                for pr in merged.get("pull_requests", [merged])]
+    record["closeout"] = next((r for r in receipts if r.get("returncode") != 0), receipts[0])
+    if len(receipts) > 1:
+        record["closeouts"] = receipts
+
+
+def _merged_proof_deferred(record: dict) -> bool:
+    """Whether GitHub could not be asked for the merged proof a refusal awaits, before its deadline.
+
+    Only a lookup that failed (``merged_delivery_lookup: error:<type>``, such as a rate-limit hold) defers; an
+    answered ``no_match`` does not. An unreadable or past deadline ends the wait.
+    """
+    until = _text(record.get("merged_delivery_recheck_until"))
+    lookup = _text(record.get("merged_delivery_lookup")) or ""
+    if until is None or not lookup.startswith("error:") or _text(record.get("status")) not in {"no_deliverable", "failed"}:
+        return False
+    try:
+        deadline = datetime.fromisoformat(until)
+        return deadline.tzinfo is not None and datetime.now(UTC) < deadline
+    except ValueError:
+        return False
+
+
+def _closeout_failed(record: dict) -> bool:
+    """Whether the record holds a closeout receipt that is not a clean ``returncode: 0``."""
+    closeout = record.get("closeout")
+    return "closeout" in record and (not isinstance(closeout, dict) or closeout.get("returncode") != 0)
+
+
 def _reap_settled(record: dict, patience: float = 0, salvage: bool = False) -> None:
     """Settle services and the worktree, close out merged delivery, then remove scratch.
 
-    A failed closeout is visible to the waiting dispatching seat as a failed task, with the receipt retained.
+    Merged proof found here also answers the refusal exit settlement left open for it (_answer_merged_refusal).
+    The closeout receipt is housekeeping after the merge, never the delivery's status: a failed one is retained
+    and makes ``wait`` exit non-zero (_closeout_failed).
     """
     _stop_task_services(record)
     # An orchestrator turn publishes nothing: no merged delivery is its result, and no salvage commits or
@@ -1986,35 +2063,23 @@ def _reap_settled(record: dict, patience: float = 0, salvage: bool = False) -> N
     if "orchestrator" in record:
         salvage = False
     # Attribution needs the checkout's origin. Keep it even when removal is refused.
-    request = merged = None
+    merged = None
     if record.get("mode") == "workspace-write" and "closeout" not in record and "orchestrator" not in record:
         merged = git.merged_delivery(record)
     if merged:
-        deliveries = merged.get("pull_requests", [merged])
-        record["delivery_pr"] = f"{merged['repo']}#{merged['number']}"
-        record["delivery_merge_sha"] = merged["merge_sha"]
-        record["delivery_prs"] = [f"{pr['repo']}#{pr['number']}" for pr in deliveries]
+        _record_delivery(record, merged)
+        _answer_merged_refusal(record, merged)
     if record.get("mode") == "workspace-write" and "orchestrator" not in record and "opened_prs" not in record:
         _record_opened_prs(record)
+    # The merged lookup reads the tree's own origin, so a tree whose lookup GitHub refused stays for the sweep's reap.
     _reap_worktree(record, patience=patience, salvage=salvage,
-                   verified_merged_head=record.get("head_sha") if merged else None)
+                   verified_merged_head=record.get("head_sha") if merged else None,
+                   keep_reason="github_deferred" if not merged and _merged_proof_deferred(record) else None)
     if record.get("worktree_disposition") == "removed":
         if merged:
-            try:
-                root, _repository = git.resolve_repo(record.get("repo"))
-                request = [{"pr": pr["number"], "repo": pr["repo"], "repo_root": str(root)} for pr in deliveries]
-            except (OSError, ValueError) as exc:
-                record["closeout"] = {"pr": merged["number"], "returncode": None, "reason": type(exc).__name__}
-        if request and "closeout" not in record:
-            receipts = [_run_merge_closeout(pr) for pr in request]
-            record["closeout"] = next((r for r in receipts if r.get("returncode") != 0), receipts[0])
-            if len(receipts) > 1:
-                record["closeouts"] = receipts
-        closeout = record.get("closeout")
-        if "closeout" in record and (not isinstance(closeout, dict) or closeout.get("returncode") != 0):
-            closeout = closeout if isinstance(closeout, dict) else {}
-            record.update(status="failed", error=f"closeout_failed: PR {closeout.get('pr')} exit "
-                                                 f"{closeout.get('returncode')}")
+            _close_out(record, merged)
+        elif record.pop("merged_delivery_recheck_until", None) is not None:
+            record["merged_delivery_recheck"] = "unanswered"  # the tree is gone, and with it the lookup's origin
     if scratch.settleable(record):
         liveness_kept = _text(record.get("worktree_disposition_reason")) in LIVENESS_REASONS
         _settle_task_scratch(record, liveness_kept=liveness_kept)
@@ -2069,7 +2134,7 @@ def _liveness_kept(record: dict, stopped, deadline: float) -> str | None:
 
 
 def _reap_worktree(record: dict, patience: float = 0, salvage: bool = False, *,
-                   verified_merged_head: str | None = None) -> None:
+                   verified_merged_head: str | None = None, keep_reason: str | None = None) -> None:
     """Record the task worktree's disposition and remove the task's caches.
 
     The worktree goes only once the provider's whole process tree is proven gone; liveness that
@@ -2084,6 +2149,9 @@ def _reap_worktree(record: dict, patience: float = 0, salvage: bool = False, *,
     try:
         if (reason := _liveness_kept(record, stopped, deadline)) is not None:
             record.update(worktree_disposition="retained", worktree_disposition_reason=reason)
+            return
+        if keep_reason is not None:  # the caller still needs the tree: kept after the same liveness decision
+            record.update(worktree_disposition="retained", worktree_disposition_reason=keep_reason)
             return
 
         def borrowed() -> bool:
@@ -3065,6 +3133,8 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
                 try:
                     if cancel_requested:
+                        # A cancelled or timed-out run's status is not a delivery refusal merged proof answers.
+                        record.pop("merged_delivery_recheck_until", None)
                         if _check_scope_runtime_timeout():
                             record.pop("no_deliverable_reason", None)
                             record.update(status="timeout", error="scope RuntimeMaxSec exceeded",
@@ -3343,7 +3413,8 @@ def wait(task_id: str, nonce: str | None = None, timeout: float = 0, poll_interv
             if reply:
                 record.update({"result_unavailable": "inside_write_boundary"} if inside
                               else _own_review_reply(record, nonce))
-            return record, 0 if record["status"] == "done" else 1
+            # A failed closeout leaves cleanup to the driver (full-send step 10), so it fails the wait too.
+            return record, 0 if record["status"] == "done" and not _closeout_failed(record) else 1
         now_mono = time.monotonic()
         remaining = deadline - now_mono if deadline is not None else None
         if remaining is not None and remaining <= 0:

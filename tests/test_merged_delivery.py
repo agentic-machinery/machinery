@@ -624,3 +624,62 @@ def test_settlement_reads_reuse_etag_304_and_honour_landing_reserve(tmp_path, mo
     with pytest.raises(git.GitHubRefused):
         git._delivery_prs(record, "org/repo")
     assert len(calls) == before_refusal
+
+
+@pytest.mark.parametrize("at_exit", ["refused", "unmerged"])
+@pytest.mark.parametrize(("merged_path", "status", "error"), [
+    ("docs/owned.md", "done", None),
+    ("outside.txt", "no_deliverable", "outside_owned_paths: outside.txt"),
+], ids=["owned", "outside"])
+def test_refusal_settled_before_the_merge_is_answered_by_the_later_merge(
+        tmp_path, monkeypatch, at_exit, merged_path, status, error):
+    """Defect class: settlement status decided before the delivery PR merges is never revisited (#1953).
+
+    The task exits with its branch gone while GitHub refuses the merged lookup (its tree is kept for the sweep),
+    or before its PR merges (its tree is kept while the provider lingers). The hourly sweep's reap then finds the
+    PR merged: the record settles ``done`` with ``delivery_pr``, and an outside-owned path in that PR still
+    refuses. Cases approved by claude-cto in the cto-2b41-settle-opus brief.
+    """
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    record = dict(task_id="late-merge", agent="claude", run_nonce="f" * 32, schema_version=2, repo="machinery",
+                  mode="workspace-write", status="done", error=None, owned_paths=["docs/owned.md"],
+                  commits_ahead=1, push_state="unpushed", worktree_dirty_on_exit=False, head_sha="b" * 40,
+                  worktree_path=str(tree), task_cache_residue=[], opened_prs=[])
+    merged = {"repo": "org/repo", "number": 9, "merge_sha": "c" * 40, "paths": [merged_path]}
+    answers = iter([None, None, merged])  # exit settlement, its reap, then the sweep's reap
+
+    def merged_delivery(looked_up):
+        found = next(answers)
+        if found is None:
+            looked_up["merged_delivery_lookup"] = "error:GitHubRefused" if at_exit == "refused" else "no_match"
+        return found
+
+    removals = []
+
+    def reap_worktree(current, *, keep_reason=None, **_):
+        kept = keep_reason or (at_exit == "unmerged" and not removals and "provider_processes_alive")
+        removals.append(kept or "removed")
+        current.update(worktree_disposition="retained" if kept else "removed", worktree_disposition_reason=kept or "clean")
+
+    closeout = Mock(return_value={"pr": 9, "returncode": 0, "stdout": "", "stderr": ""})
+    monkeypatch.setattr(git, "merged_delivery", merged_delivery)
+    monkeypatch.setattr(git, "resolve_repo", lambda key: (tmp_path, {"github": "org/repo"}))
+    monkeypatch.setattr(worker, "_reap_worktree", reap_worktree)
+    monkeypatch.setattr(worker, "_run_merge_closeout", closeout)
+    monkeypatch.setattr(worker, "_stop_task_services", lambda _: None)
+    monkeypatch.setattr(worker.scratch, "settleable", lambda _: False)
+    worker._enforce_delivery(record)
+    worker._reap_settled(record)
+    assert (record["status"], record["no_deliverable_reason"]) == ("no_deliverable", "work_not_pushed_or_unknown")
+    assert record["worktree_disposition"] == "retained" and "delivery_pr" not in record
+    path = tmp_path / "late-merge.json"
+    path.write_text(json.dumps(record))
+    worker._settle_left(record, salvage=True)
+    record = json.loads(path.read_text())
+    assert (record["status"], record["error"], record.get("no_deliverable_reason")) == (status, error, error)
+    assert (record["delivery_pr"], record["delivery_merge_sha"]) == ("org/repo#9", "c" * 40)
+    assert removals == ["github_deferred" if at_exit == "refused" else "provider_processes_alive", "removed"]
+    assert record["merged_delivery_recheck"] == "answered" and "merged_delivery_recheck_until" not in record
+    closeout.assert_called_once_with({"pr": 9, "repo": "org/repo", "repo_root": str(tmp_path)})
