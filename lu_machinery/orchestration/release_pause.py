@@ -72,6 +72,10 @@ AUTHENTICATION_NOTE = (
 )
 
 _MAX_RECORD_BYTES = 2 * 1024 * 1024
+# Dispatcher task records carry no size bound here: their writers set none (a settled record holds
+# its inventory receipt and one grant-use row per delivered path), and dispatcher.store.read reads
+# them whole. A record whose status cannot be parsed still fails the scan closed.
+_TASK_RECORD_MAX_BYTES: int | None = None
 _MAX_HANDOFF_BYTES = 2 * 1024 * 1024
 _JSON_MAX_DEPTH = 32
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -244,7 +248,10 @@ def _open_dir_chain(anchor: Path, *components: str, create: bool = False) -> int
     return current_fd
 
 
-def _read_bounded_bytes_below(dir_fd: int, filename: str, *, max_bytes: int, not_found_code: str, invalid_code: str) -> bytes:
+def _read_bounded_bytes_below(
+    dir_fd: int, filename: str, *, max_bytes: int | None, not_found_code: str, invalid_code: str
+) -> bytes:
+    """Read a regular, owner-matching file below ``dir_fd``; ``max_bytes=None`` reads it whole."""
     try:
         fd = safe_open_below(dir_fd, filename, os.O_RDONLY)
     except FileNotFoundError:
@@ -254,8 +261,8 @@ def _read_bounded_bytes_below(dir_fd: int, filename: str, *, max_bytes: int, not
     except OSError as exc:
         raise ReleasePauseError(invalid_code, f"{filename} could not be opened ({type(exc).__name__})") from None
     with os.fdopen(fd, "rb") as handle:
-        raw = handle.read(max_bytes + 1)
-    if len(raw) > max_bytes:
+        raw = handle.read() if max_bytes is None else handle.read(max_bytes + 1)
+    if max_bytes is not None and len(raw) > max_bytes:
         raise ReleasePauseError(invalid_code, f"{filename} exceeds {max_bytes} bytes")
     return raw
 
@@ -422,7 +429,7 @@ def _read_bounded_text(path: Path, *, max_bytes: int = _MAX_RECORD_BYTES) -> str
 
 
 def _load_task_record_strict(tasks_dir: Path, task_id: str) -> tuple[dict[str, Any] | None, str | None]:
-    """Read ``task_id``'s hot or archived record with O_NOFOLLOW, UID check, and bounded size.
+    """Read ``task_id``'s hot or archived record with O_NOFOLLOW and a UID check, whatever its size.
 
     Returns ``(record, error_reason)``. ``(None, None)`` means proven absent.
     """
@@ -438,7 +445,7 @@ def _load_task_record_strict(tasks_dir: Path, task_id: str) -> tuple[dict[str, A
             raw = _read_bounded_bytes_below(
                 dir_fd,
                 filename,
-                max_bytes=_MAX_RECORD_BYTES,
+                max_bytes=_TASK_RECORD_MAX_BYTES,
                 not_found_code="TASK_RECORD_MISSING",
                 invalid_code="TASK_RECORD_UNSAFE",
             )
@@ -478,7 +485,7 @@ def _discover_live_write_tasks(tasks_dir: Path) -> dict[str, dict[str, Any]]:
                 raw = _read_bounded_bytes_below(
                     dir_fd,
                     path.name,
-                    max_bytes=_MAX_RECORD_BYTES,
+                    max_bytes=_TASK_RECORD_MAX_BYTES,
                     not_found_code="TASK_RECORD_VANISHED",
                     invalid_code="TASK_RECORD_UNSAFE",
                 )
@@ -486,7 +493,7 @@ def _discover_live_write_tasks(tasks_dir: Path) -> dict[str, dict[str, Any]]:
                 if exc.code == "TASK_RECORD_VANISHED":
                     continue
                 raise ReleasePauseError(
-                    "TASK_STORE_UNREADABLE", f"unsafe or oversized task record {path.name}: {exc.reason}"
+                    "TASK_STORE_UNREADABLE", f"unsafe task record {path.name}: {exc.reason}"
                 ) from None
             try:
                 record = parse_task_record(path, raw)
