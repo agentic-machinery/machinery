@@ -157,7 +157,8 @@ function probeReason(state) {
 }
 
 function apiRows(budget) {
-  const accounts = budget.api_accounts || {};
+  const accounts = {...budget.api_accounts};
+  if (budget.codex_api_credit) accounts["codex:api"] = budget.codex_api_credit;
   return Object.entries(accounts).map(([name, row]) => {
     const state = readingState(row.freshness, row.age_s, budget.diagnostics?.stale_threshold_s);
     if (row.source === "dispatch_token_estimate") {

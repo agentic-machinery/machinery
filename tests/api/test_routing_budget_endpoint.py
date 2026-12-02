@@ -263,6 +263,7 @@ _ROUTING_BUDGET_TOP_LEVEL_KEYS = frozenset(
         "agents",
         "reset_reserve",
         "api_accounts",
+        "codex_api_credit",
         "in_flight",
         "recommendation",
         "diagnostics",
@@ -1562,8 +1563,9 @@ def test_codex_api_credit_withholds_remaining_for_unpriced_runs(monkeypatch, tmp
             response = client.get("/api/state/routing-budget")
             assert response.status_code == 200
             result = response.json()
+            assert "codex:api" not in result["api_accounts"]
             assert "codex:api" not in {row["lane"] for row in result["ranked_by_headroom"]}
-            return result["api_accounts"]["codex:api"]
+            return result["codex_api_credit"]
 
         before = reading()
         assert (before["usage_daily_usd"], before["usage_usd"], before["estimated_remaining_usd"]) == (0, 0.1, 9.9)

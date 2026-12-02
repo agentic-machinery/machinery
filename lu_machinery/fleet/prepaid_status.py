@@ -24,7 +24,6 @@ from lu_machinery.orchestration.task_record_store import iter_task_records
 DEFAULT_NEAR_CAP_USD = 5.0
 DEFAULT_WARM_USD = 20.0
 
-CODEX_API_POOL = "codex:api"
 CODEX_API_PRICE_DATE = "2026-12-02"
 CODEX_API_ESTIMATE_SOURCE = "dispatch_token_estimate"
 # https://developers.openai.com/api/docs/pricing, standard short context.
