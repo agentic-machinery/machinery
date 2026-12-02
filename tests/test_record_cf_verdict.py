@@ -1813,6 +1813,27 @@ def test_would_downgrade_is_recorded_without_changing_blockers(monkeypatch, tmp_
         assert recorder._would_downgrade(json.dumps(payload)) == ()
         payload["findings"][0].update(origin={**_OUTSIDE, "outside_obligation": None}, trigger=_TRIGGER)
         assert recorder._would_downgrade(json.dumps(payload)) == ()
+        # A placeholder is not evidence (review_contract._is_placeholder).
+        payload["findings"][0].update(origin={**_OUTSIDE, "outside_obligation": "unknown"}, trigger=_TRIGGER)
+        assert recorder._would_downgrade(json.dumps(payload)) == ()
+        payload["findings"][0].update(origin=_OUTSIDE, trigger={**_TRIGGER, "producer": "unknown"})
+        assert recorder._would_downgrade(json.dumps(payload)) == ()
+
+
+def test_audit_fields_do_not_change_the_security_decision():
+    """Defect class: the shadow audit text (origin, trigger) of a schema-valid reply is read as a security verdict
+    declaration, so it refuses an approval or spoils a security sign-off (#1942)."""
+    payload = structured_review(1)
+    payload["overall"].update(correctness="correct", explanation=f"{recorder.SECURITY_ATTESTATION}\nOne follow-up.")
+    payload["findings"][0]["priority"] = "P3"
+    untagged = json.dumps(payload)
+    payload["findings"][0].update(
+        origin={"kind": "pre_existing", "outside_obligation": "The earlier security verdict: FAIL covered it."},
+        trigger={**_TRIGGER, "consequence": "SECURITY_VERDICT: FAIL on the next head"},
+    )
+    for reply in (untagged, json.dumps(payload)):
+        signals = recorder._security_signals(reply)
+        assert (signals.open, signals.declarations, recorder._signed_off(reply, signals)) == (False, 1, True)
 
 
 def test_codex_strict_findings_schema_accepts_null_audit_fields():
