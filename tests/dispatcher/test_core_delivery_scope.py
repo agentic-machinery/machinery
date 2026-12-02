@@ -300,8 +300,8 @@ def test_settlement_closes_only_merged_delivery_after_worktree_disposition(
         runner.assert_called_once_with(request)
         assert waited["delivery_merge_sha"] == "c" * 40
         assert waited["closeout"] == {"pr": 78, "returncode": closeout_code, "stdout": "closeout receipt", "stderr": ""}
-    assert waited["status"] == ("failed" if closeout_code else "done")
-    assert waited["error"] == ("closeout_failed: PR 78 exit 1" if closeout_code else None)
+    # Merged delivery stays done; a failed closeout receipt fails the wait instead (wait_result's exit, #1953).
+    assert (waited["status"], waited["error"]) == ("done", None)
 
 
 pytestmark = pytest.mark.usefixtures("configured_roots")

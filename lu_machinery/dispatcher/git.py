@@ -1430,7 +1430,8 @@ def merged_delivery(record: dict) -> dict | None:
     retargeted onto the default branch once that parent is gone), with a merge commit and a
     task-authored commit, an exact exit head on a recorded branch, or explicit task acceptance. All attributed
     candidates contribute paths, so an earlier valid split cannot hide a later ownership violation. Any lookup
-    failure is None, so the caller falls back to refusing on the local evidence. ``paths`` is
+    failure is None, so the caller falls back to refusing on the local evidence; the dispatcher asks again after
+    exit, until a bounded deadline, for a refusal that merged proof can answer. ``paths`` is
     every path touched by commits since the task's recorded start, read from the PR's final head.
     The walk catches reverted edits and excludes inherited paths. The task's own head must be
     covered by the merged proof or independently published. A published snapshot outside the

@@ -1439,7 +1439,7 @@ def test_cleanup_never_salvages_or_publishes_a_rejected_turn(monkeypatch):
         salvage=salvage, **kwargs))
     monkeypatch.setattr(git, "merged_delivery", lambda _record: pytest.fail("merged delivery consulted"))
     worker._reap_settled(_settled(status="no_deliverable", worktree_dirty_on_exit=True), salvage=True)
-    assert seen == {"salvage": False, "verified_merged_head": None}
+    assert seen == {"salvage": False, "verified_merged_head": None, "keep_reason": None}  # never kept for a recheck
     monkeypatch.setattr(git, "merged_delivery", lambda _record: None)
     plain = _settled(status="no_deliverable")
     plain.pop("orchestrator")
