@@ -888,6 +888,61 @@ def test_cursor_cli_build_refuses_a_version_command_that_fails(tmp_path):
         cursor.cli_build(str(bin_dir / "cursor-agent"), {"PATH": str(bin_dir)})
 
 
+def test_cursor_cli_build_ignores_version_dir_running_state(tmp_path):
+    """Defect class (#1930): runtime state under the version directory changes the build identity."""
+    bin_dir, entry, _ = _layout(tmp_path, "legacy")
+    version_dir = entry.parent
+    (version_dir / "index.js").write_text("shipped\n", encoding="utf-8")
+    env = {"PATH": os.pathsep.join((str(bin_dir), "/usr/bin", "/bin")), "HOME": str(tmp_path / "home")}
+    alias = str(bin_dir / "cursor-agent")
+
+    # Baseline digest before .running exists.
+    baseline = cursor.cli_build(alias, env)
+
+    # Simulate cursor-agent creating and updating .running/<pid> during --version (between the two digests).
+    entry.write_text(
+        f"#!/bin/sh\n"
+        f"mkdir -p {shlex.quote(str(version_dir / '.running'))}\n"
+        f"printf 'node|1\\n' > {shlex.quote(str(version_dir / '.running' / '424242'))}\n"
+        f"[ \"$1\" = --version ] && printf '%s\\n' {shlex.quote(LEGACY_BANNER)}\n",
+        encoding="utf-8",
+    )
+    entry.chmod(0o755)
+    after_launcher_update = cursor.cli_build(alias, env)
+    assert after_launcher_update["channel"] == "legacy"
+    assert after_launcher_update["version"] == LEGACY_BANNER
+    assert after_launcher_update["sha256"] != baseline["sha256"]
+
+    # Mutating and removing entries under .running between digests keeps the exact same build identity.
+    (version_dir / ".running" / "424242").write_text("node|updated\n", encoding="utf-8")
+    (version_dir / ".running" / "999999").write_text("node|2\n", encoding="utf-8")
+    assert cursor.entry_point_digest(alias) == (after_launcher_update["entry_point"], after_launcher_update["sha256"])
+    (version_dir / ".running" / "424242").unlink()
+    (version_dir / ".running" / "999999").unlink()
+    assert cursor.entry_point_digest(alias) == (after_launcher_update["entry_point"], after_launcher_update["sha256"])
+
+    # Shipped files (including nested .running directories) remain covered by the digest.
+    (version_dir / "index.js").write_text("shipped-v2\n", encoding="utf-8")
+    mutated_shipped = cursor.entry_point_digest(alias)
+    assert mutated_shipped[1] != after_launcher_update["sha256"]
+    nested = version_dir / "node_modules" / "pkg" / ".running"
+    nested.mkdir(parents=True)
+    (nested / "marker.js").write_text("nested\n", encoding="utf-8")
+    assert cursor.entry_point_digest(alias)[1] != mutated_shipped[1]
+
+    # A symlinked top-level .running (directory or file) is still refused fail-closed.
+    (version_dir / ".running").rmdir()
+    outside = tmp_path / "outside-running"
+    outside.mkdir()
+    (version_dir / ".running").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(cursor.CliBuildError, match=r"^cursor_cli_build_unknown: "):
+        cursor.entry_point_digest(alias)
+    (version_dir / ".running").unlink()
+    (version_dir / ".running").symlink_to(version_dir / "index.js")
+    with pytest.raises(cursor.CliBuildError, match=r"^cursor_cli_build_unknown: "):
+        cursor.entry_point_digest(alias)
+
+
 @pytest.mark.parametrize(("mode", "options", "refused"), [
     ("read-only", {"branch": "claude/x"}, True),
     ("read-only", {"pr": "12"}, True),

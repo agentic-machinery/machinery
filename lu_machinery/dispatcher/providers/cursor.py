@@ -64,6 +64,8 @@ def _version_banner(executable: str, env: Mapping[str, str]) -> str:
 
 
 _MAX_BUILD_FILES = 20_000
+# Top-level directories cursor-agent writes live runtime state into inside ``versions/<version>`` (#1930).
+_RUNTIME_STATE_DIRS = frozenset({".running"})
 
 
 def _file_digest(path: str) -> str:
@@ -84,19 +86,24 @@ def _tree_digest(root: Path) -> str:
     """The SHA-256 of a whole build directory: each regular file's relative path and digest, in sorted order.
 
     The legacy launcher is a shell script that runs the ``node`` and JavaScript beside it, so only the whole
-    ``versions/<version>`` directory names the build that runs. A link or special file in it is refused.
+    ``versions/<version>`` directory names the build that runs. Cursor's own top-level ``.running`` runtime-state
+    directory (live PID markers updated on every start and exit) is excluded; any link (including a symlinked
+    ``.running``) or special file in the build directory is refused.
     """
     def refuse(exc: OSError) -> None:
         raise exc
 
+    root_str = os.fspath(root)
     rows: list[str] = []
-    for directory, subdirectories, files in os.walk(root, onerror=refuse):
+    for directory, subdirectories, files in os.walk(root_str, onerror=refuse):
         for name in subdirectories:
             if os.path.islink(os.path.join(directory, name)):
                 raise CliBuildError("cursor_cli_build_unknown", "the build directory holds a link")
+        if directory == root_str:
+            subdirectories[:] = [name for name in subdirectories if name not in _RUNTIME_STATE_DIRS]
         for name in files:
             path = os.path.join(directory, name)
-            rows.append(f"{os.path.relpath(path, root)}\0{_file_digest(path)}")
+            rows.append(f"{os.path.relpath(path, root_str)}\0{_file_digest(path)}")
             if len(rows) > _MAX_BUILD_FILES:
                 raise CliBuildError("cursor_cli_build_unknown", "the build directory holds too many files")
     return hashlib.sha256("\n".join(sorted(rows)).encode("utf-8", errors="surrogateescape")).hexdigest()
