@@ -160,6 +160,24 @@ For an offline local TruffleHog scan of the work tree or the whole public histor
 (before a credential, identity, transport or hook change, or after a suspected leak),
 see [`secret-scanning.md`](secret-scanning.md).
 
+## Run the machinery Semgrep baseline check locally
+
+From the machinery worktree, commit the candidate and run:
+
+```bash
+bash scripts/ci/semgrep-check.sh origin/main
+```
+
+Use the base SHA from the CI run when reproducing a specific run. The script
+scans the worktree and uses the committed diff from the base to `HEAD` to judge
+scan errors. Run it from a clean worktree for a verdict comparable to CI.
+
+The command requires Bash, Git, jq, uv, and access to the locked Python packages
+and the public Semgrep rules repository. It installs the locked Semgrep group
+in a temporary virtual environment under `RUNNER_TEMP` or `TMPDIR` and removes
+the scratch directory on exit. An exit code of zero means the baseline check
+passed.
+
 ## Gate inventory
 
 Every gate of the previous `ci.yml` and where it lives now. Only the machinery
