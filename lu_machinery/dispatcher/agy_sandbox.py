@@ -76,6 +76,7 @@ from lu_machinery.common.scratch import ensure_scratch_root
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from typing import BinaryIO
 
     from lu_machinery.orchestration.fleet_repos import FleetRepo
 
@@ -612,7 +613,9 @@ class SourcesRelay:
     with content and no error.
     """
 
-    def __init__(self, endpoint: Path, readers: frozenset[str], env: dict[str, str]):
+    def __init__(
+        self, endpoint: Path, readers: frozenset[str], env: dict[str, str], *, capture: BinaryIO | None = None,
+    ):
         from lu_machinery.agent_runtime.sources_read_only import SERVER_RELATIVE_PATH
 
         try:
@@ -630,6 +633,9 @@ class SourcesRelay:
             raise Refused("sources_checkout_mismatch: bound product and trusted Sources checkout differ")
         self.server = [str(product.python), "-I", str(self.checkout / SERVER_RELATIVE_PATH)]
         self.readers, self.env = readers, env
+        self.capture = capture
+        self.capture_digest = hashlib.sha256()
+        self.capture_failed = False
         self.completed = self.failed = 0
         self.tools: dict[str, int] = {}
         self.refused: dict[str, int] = {}  # by method, or by tool for a refused call
@@ -652,9 +658,12 @@ class SourcesRelay:
 
     def evidence(self) -> dict:
         with self.lock:
-            return {"completed": self.completed, "failed": self.failed, "tools": dict(sorted(self.tools.items())),
-                    "refused": dict(sorted(self.refused.items())), "start_failures": list(self.start_failures),
-                    "start_failure_overflow_count": self.start_failure_overflow_count}
+            receipt = {"completed": self.completed, "failed": self.failed, "tools": dict(sorted(self.tools.items())),
+                       "refused": dict(sorted(self.refused.items())), "start_failures": list(self.start_failures),
+                       "start_failure_overflow_count": self.start_failure_overflow_count}
+            if self.capture is not None:
+                receipt["capture_sha256"] = None if self.capture_failed else self.capture_digest.hexdigest()
+            return receipt
 
     def _accept(self) -> None:
         while not self.stopped:
@@ -701,7 +710,7 @@ class SourcesRelay:
         stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
         stderr_thread.start()
         served = False
-        pending: dict[str, tuple[str, str | None]] = {}
+        pending: dict[str, tuple[str, str | None, object]] = {}
         pending_lock, send_lock = threading.Lock(), threading.Lock()
 
         def reply(message: dict) -> None:
@@ -767,7 +776,9 @@ class SourcesRelay:
         method = message.get("method")
         if method is None:
             return False  # the server sends no requests, so the client has nothing to answer
-        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        params = message.get("params")
+        if not isinstance(params, dict):
+            params = {}
         name = params.get("name") if method == "tools/call" else None
         request_id = message.get("id")
         allowed = method in _SOURCES_METHODS and (method != "tools/call" or name in self.readers)
@@ -776,7 +787,8 @@ class SourcesRelay:
             with pending_lock:
                 allowed = type(request_id) in (int, str) and key not in pending
                 if allowed:
-                    pending[key] = (method, name)
+                    arguments = params.get("arguments", {}) if self.capture is not None else None
+                    pending[key] = (method, name, arguments)
         elif allowed and method in ("tools/call", "tools/list"):
             allowed = False  # a call without an id could never be matched to its result
         if not allowed:
@@ -795,7 +807,7 @@ class SourcesRelay:
             entry = pending.pop(json.dumps(message.get("id")), None)
         if entry is None:
             return None  # no forwarded request holds this id
-        method, name = entry
+        method, name, arguments = entry
         result = message.get("result")
         if method == "tools/list" and isinstance(result, dict) and isinstance(result.get("tools"), list):
             result["tools"] = [tool for tool in result["tools"] if isinstance(tool, dict) and tool.get("name") in self.readers]
@@ -803,9 +815,22 @@ class SourcesRelay:
             completed = ("error" not in message and isinstance(result, dict) and result.get("isError") is not True
                          and isinstance(result.get("content"), list))
             with self.lock:
+                if self.capture is not None and self.stopped:
+                    return None
                 if completed:
                     self.completed += 1
                     self.tools[name] = self.tools.get(name, 0) + 1
+                    if self.capture is not None and not self.capture_failed:
+                        # The trusted MCP server's response still contains the body
+                        # here, even if the provider will show only a spill notice.
+                        try:
+                            line = (json.dumps({"tool": name, "arguments": arguments, "result": result}) + "\n").encode()
+                            if self.capture.write(line) != len(line):
+                                raise OSError("short Sources capture write")
+                        except (OSError, ValueError):
+                            self.capture_failed = True
+                        else:
+                            self.capture_digest.update(line)
                 else:
                     self.failed += 1
         return message

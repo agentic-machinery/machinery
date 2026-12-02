@@ -52,6 +52,7 @@ from lu_machinery.ci.deploy_paths import DeployPathsError
 from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import jsonl_lines
 from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.fleet.claude_account_lane import ClaudeAccount, account_from_record
 from lu_machinery.fleet_comms.review_publication import (
     DEFAULT_STATUS_CONTEXT,
@@ -4306,6 +4307,45 @@ def _item_chunk(
         raise RecordError(str(exc)) from None
 
 
+def _retained_claude_sources(
+    task: Mapping[str, Any], task_id: str, task_root: Path,
+) -> tuple[dict[str, Any], ...] | None:
+    """Read the launcher's private Sources artifact bound to this run's receipt."""
+    boundary = task.get("write_boundary")
+    if not isinstance(boundary, dict):
+        return None
+    sources = boundary.get("sources")
+    if not isinstance(sources, dict) or "capture_sha256" not in sources:
+        return None  # Older tasks have only the provider stream.
+    digest = sources["capture_sha256"]
+    if (
+        task.get("agent") != "claude" or boundary.get("status") != "ran"
+        or boundary.get("canary_passed") is not True
+        or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+    ):
+        raise RecordError("UKRAINIAN_CLAIMS_UNSUPPORTED: unverified retained Sources capture")
+    from lu_machinery.dispatcher.write_boundary import sources_capture_path
+
+    try:
+        relative = sources_capture_path(Path(), task_id, task.get("run_nonce"))
+        path = _hot_or_archived(task_root, relative.as_posix())
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = safe_open_below(directory, path.name, os.O_RDONLY)
+        finally:
+            os.close(directory)
+        with os.fdopen(fd, "rb") as capture:
+            data = capture.read()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise RecordError("UKRAINIAN_CLAIMS_UNSUPPORTED: retained Sources capture digest mismatch")
+        events = captured_sources_events(data.decode("utf-8"), trusted_relay=True)
+    except (OSError, ValueError, ContractError):
+        raise RecordError("UKRAINIAN_CLAIMS_UNSUPPORTED: invalid or unavailable retained Sources capture") from None
+    if len(events) != sources.get("completed"):
+        raise RecordError("UKRAINIAN_CLAIMS_UNSUPPORTED: incomplete retained Sources capture")
+    return events
+
+
 def _require_ukrainian_claim_support(
     task: Mapping[str, Any], reply: str, task_id: str, task_root: Path,
 ) -> None:
@@ -4314,7 +4354,7 @@ def _require_ukrainian_claim_support(
 
     binding = task.get("review_attempt")
     ledger_path = None
-    events = ()
+    events: tuple[dict[str, Any], ...] = ()
     if binding is not None:
         if task.get("claims_unsupported"):
             raise RecordError("UKRAINIAN_CLAIMS_UNSUPPORTED: " + json.dumps(
@@ -4327,11 +4367,15 @@ def _require_ukrainian_claim_support(
             raise RecordError("UKRAINIAN_CLAIMS_UNSUPPORTED: invalid review-attempt binding")
         ledger_path = store.receipts_root() / binding["review_id"] / f"{binding['attempt_id']}.jsonl"
     else:
-        path = _hot_or_archived(task_root, f"logs/{task_id}.stdout.log")
-        try:
-            events = captured_sources_events(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError):
-            events = ()
+        retained = _retained_claude_sources(task, task_id, task_root)
+        if retained is None:
+            path = _hot_or_archived(task_root, f"logs/{task_id}.stdout.log")
+            try:
+                events = captured_sources_events(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError):
+                events = ()
+        else:
+            events = retained
     try:
         _, checked = validate_ukrainian_reply_claims(
             reply, ledger_path=ledger_path, binding=binding, tool_events=events,

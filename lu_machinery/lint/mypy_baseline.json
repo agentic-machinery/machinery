@@ -2775,11 +2775,6 @@
     {
       "path": "lu_machinery/dispatcher/agy_sandbox.py",
       "code": "union-attr",
-      "message": "Item \"None\" of \"Any | None | dict[Any, Any]\" has no attribute \"get\""
-    },
-    {
-      "path": "lu_machinery/dispatcher/agy_sandbox.py",
-      "code": "union-attr",
       "message": "Item \"None\" of \"IO[bytes] | None\" has no attribute \"close\""
     },
     {
@@ -6891,11 +6886,6 @@
       "path": "lu_machinery/review/record_cf_verdict.py",
       "code": "assignment",
       "message": "Incompatible types in assignment (expression has type \"Verdict\", variable has type \"dict[str, Any]\")"
-    },
-    {
-      "path": "lu_machinery/review/record_cf_verdict.py",
-      "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"tuple[dict[str, Any], ...]\", variable has type \"tuple[()]\")"
     },
     {
       "path": "lu_machinery/review/record_cf_verdict.py",

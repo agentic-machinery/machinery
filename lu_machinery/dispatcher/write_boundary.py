@@ -35,7 +35,7 @@ import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from lu_machinery import host_context
 from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
@@ -45,6 +45,7 @@ from lu_machinery.common.repo_root import (
     main_checkout_root,
     project_interpreter,
 )
+from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.common.scratch import ensure_scratch_root
 from lu_machinery.dispatcher import agy_sandbox
 from lu_machinery.dispatcher.agy_sandbox import REFUSED, Refused, _now, _remove, _write_private, _write_receipt
@@ -279,6 +280,13 @@ def unavailable() -> str | None:
 
 def receipt_file(task_file: Path) -> Path:
     return task_file.with_suffix(RECEIPT_SUFFIX)
+
+
+def sources_capture_path(task_root: Path, task_id: str, run_nonce: object) -> Path:
+    """The host-only Sources trace for one native Claude review run."""
+    if not _TASK_ID.fullmatch(task_id) or not isinstance(run_nonce, str) or not re.fullmatch(r"[a-f0-9]{32}", run_nonce):
+        raise ValueError("invalid Sources capture identity")
+    return task_root / "logs" / f"{task_id}.{run_nonce}.sources.jsonl"
 
 
 class _Cancelled(Refused):
@@ -1532,6 +1540,7 @@ class _Boundary:
         self.egress: Any = None
         self.broker: _Broker | None = None
         self.relay: Any = None
+        self.sources_capture: BinaryIO | None = None
         self.gh: Any = None
         self.created = False
         self.created_interpreter = False
@@ -1858,8 +1867,18 @@ class _Boundary:
                 from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
 
                 readers, _writers = sources_tool_sets()
-                self.relay = agy_sandbox.SourcesRelay(boundary / "sources.sock", frozenset(readers), {
-                    name: os.environ[name] for name in ("PATH", "HOME", "LANG", "TMPDIR") if name in os.environ})
+                if sources_required and self.args.sources_mcp == "claude":
+                    path = sources_capture_path(Path(self.args.receipt).parent, self.args.task_id, record.get("run_nonce"))
+                    logs_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    try:
+                        fd = safe_open_below(logs_fd, path.name, os.O_WRONLY | os.O_CREAT)
+                    finally:
+                        os.close(logs_fd)
+                    self.sources_capture = os.fdopen(fd, "wb", buffering=0)
+                    self.sources_capture.truncate()
+                env = {name: os.environ[name] for name in ("PATH", "HOME", "LANG", "TMPDIR") if name in os.environ}
+                capture = {"capture": self.sources_capture} if self.sources_capture is not None else {}
+                self.relay = agy_sandbox.SourcesRelay(boundary / "sources.sock", frozenset(readers), env, **capture)
         except Exception as exc:
             self.receipt["sources"] = {"status": "unavailable", "reason": f"{type(exc).__name__}: {exc}"[:200]}
             if sources_required:
@@ -2544,6 +2563,11 @@ class _Boundary:
             with contextlib.suppress(Exception):
                 self.relay.cleanup()
             self.receipt["sources"] = self.relay.evidence()
+        if self.sources_capture is not None:
+            try:
+                self.sources_capture.close()
+            except OSError:
+                self.receipt.setdefault("sources", {})["capture_sha256"] = None
         if self.broker is not None:
             with contextlib.suppress(Exception):
                 self.broker.cleanup()
