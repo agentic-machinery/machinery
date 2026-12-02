@@ -903,7 +903,6 @@ def _installed_review_schema_fixture(tmp_path: Path):
     _git(primary, "config", "extensions.worktreeConfig", "true")
     _git(primary, "add", "-A")
     _git(primary, "commit", "-q", "-m", "product")
-    _git(primary, "update-ref", "refs/remotes/origin/main", "HEAD")
 
     product_worktree = tmp_path / "product-linked"
     _git(primary, "worktree", "add", "-q", "-b", "feature", str(product_worktree))
@@ -924,7 +923,6 @@ def _installed_review_schema_fixture(tmp_path: Path):
     _git(machinery_primary, "config", "extensions.worktreeConfig", "true")
     _git(machinery_primary, "add", "-A")
     _git(machinery_primary, "commit", "-q", "-m", "machinery")
-    _git(machinery_primary, "update-ref", "refs/remotes/origin/main", "HEAD")
 
     machinery_worktree = tmp_path / "machinery-worktree"
     _git(machinery_primary, "worktree", "add", "-q", "-b", "schema-bump", str(machinery_worktree))
@@ -1001,6 +999,8 @@ def _installed_review_schema_fixture(tmp_path: Path):
                 "--repo",
                 repo_key,
                 "--worktree",
+                "--base",
+                "main",
                 "--review-profile",
                 "code",
                 "--require-review-verdict",
