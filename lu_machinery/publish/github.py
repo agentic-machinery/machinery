@@ -665,6 +665,7 @@ def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment):
     from lu_machinery.fleet_comms.review_publication import DEFAULT_STATUS_CONTEXT
     from lu_machinery.orchestration.integration_sweep import (
         NEEDS_SEAT,
+        NO_INDEPENDENT_UKRAINIAN_SEAT,
         changes_learner_content,
         lookup_verdict,
         pr_file_paths,
@@ -715,6 +716,11 @@ def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment):
         raise gate.PublishBlocked(
             f"OPSEC: merge refused: review seats unverifiable ({type(exc).__name__})."
         ) from None
+    if verdict.reason == NO_INDEPENDENT_UKRAINIAN_SEAT:
+        raise gate.PublishBlocked(
+            "OPSEC: merge refused: all three eligible Ukrainian review seat families authored this head "
+            f"({NO_INDEPENDENT_UKRAINIAN_SEAT})."
+        )
     if state == NEEDS_SEAT:
         raise gate.PublishBlocked("OPSEC: merge refused: a Ukrainian review seat has not approved this head.")
     if tier == "trivial" and state in UNREVIEWED_STATES:
