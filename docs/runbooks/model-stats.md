@@ -422,12 +422,12 @@ On 2026-11-19 over 30 days (backfilled copy): GPT-6.1 Sol 0.949 (237 settled fin
 (91, 28 open), GPT-6.2 Sol 1.0 (3, 35 open, low sample), Grok 4.7 1.0 (7, low sample).
 
 **Outcome labels** (`reviewer_accuracy.labels`). After it records a `CHANGES_REQUESTED` verdict,
-the author labels each blocking finding of that review with
+the author labels each P0-P2 finding of that review (every finding that can block it) with
 `"$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict finding-outcome --task-id <review> --pr <N> --finding <id> --label <label> [--evidence '<line>']`:
 `fixed` (a real error, changed), `wrong` (the code was already correct), `invented` (it cites a file, line,
 symbol or behaviour that does not exist), `no_live_trigger` (the cited code exists, but a guard, caller or
 configuration keeps its trigger from occurring on the real system; the evidence names it), `out_of_scope` or
-`duplicate`. Every label except `fixed` needs one line of evidence. The verb refuses a finding that is not a blocking
+`duplicate`. Every label except `fixed` needs one line of evidence. The verb refuses a finding that is not a P0-P2
 finding of the review's structured reply, a review with no published `CHANGES_REQUESTED` verdict on that PR at its reviewed head at or after its start in the
 publication ledger, and a review task id that names more than one run record in the task store (a task id can be
 dispatched again; a label line names the task id, not the run). The reply, the run census and the label's time

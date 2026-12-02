@@ -90,28 +90,42 @@
       "type": "integer",
       "minimum": 1
     },
-    "origin": {
+    "nonblank": {
       "type": "string",
-      "description": "Review policy section 3 rule 3: new, or a pre-existing defect the change exposes or worsens, or pre_existing (neither exposed nor worsened). A pre_existing finding is an owned follow-up, never a blocker; a security finding blocks at any origin.",
-      "enum": ["new", "exposed", "worsened", "pre_existing"]
+      "pattern": "\\S"
+    },
+    "origin": {
+      "type": "object",
+      "description": "Review policy section 3 rule 3. kind: new; exposed or worsened (a pre-existing defect this change exposes or worsens); or pre_existing (neither). outside_obligation, for pre_existing only: the evidence that the defect lies outside the frozen acceptance criteria and scope. Recorded for audit (#1942); it does not change which findings block.",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["new", "exposed", "worsened", "pre_existing"]
+        },
+        "outside_obligation": {
+          "$ref": "#/$defs/nonblank"
+        }
+      }
     },
     "trigger": {
       "type": "object",
-      "description": "Review policy section 3 rule 1: who or what reaches the defect through a supported entry point in normal use, the supported producer of the input, and the material consequence. A P0-P2 finding without an origin other than pre_existing and this trigger is a follow-up; a security finding blocks without either.",
+      "description": "Review policy section 3 rule 1: who or what reaches the defect (actor) through which supported entry point in normal use, the supported producer of the input, and the material consequence. A source-backed trace of a race or interleaving counts; a deterministic reproduction is not required. Recorded for audit (#1942); it does not change which findings block.",
       "additionalProperties": false,
       "required": ["actor", "entry_point", "producer", "consequence"],
       "properties": {
         "actor": {
-          "$ref": "#/$defs/nonempty"
+          "$ref": "#/$defs/nonblank"
         },
         "entry_point": {
-          "$ref": "#/$defs/nonempty"
+          "$ref": "#/$defs/nonblank"
         },
         "producer": {
-          "$ref": "#/$defs/nonempty"
+          "$ref": "#/$defs/nonblank"
         },
         "consequence": {
-          "$ref": "#/$defs/nonempty"
+          "$ref": "#/$defs/nonblank"
         }
       }
     },

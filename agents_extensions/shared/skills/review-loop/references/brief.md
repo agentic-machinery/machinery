@@ -41,7 +41,7 @@ at the merge-base or installed release. The brief names its repository-relative
 path. Set `overall.correctness` to `correct` for approval, including a reply with
 only P3 follow-ups, `incorrect` for blocking findings, or `uncertain` for `BLOCKED`.
 Approval requires `overall.review_complete: true` as a JSON boolean.
-Each P0-P2 finding names its `origin` and `trigger`. Under [policy §3](policy.md#3-findings) rules 1 and 3, a non-security finding is a follow-up when it is `pre_existing`, or when it rests on malformed state only our own writers produce, values the upstream API never sends, a hostile environment no actor can influence, or wrong diagnostic text alone. The recorder treats a non-security finding that is `pre_existing` or has no `trigger` as a follow-up and refuses a rejection with no other blocker.
+Each P0-P2 finding names its `origin` and `trigger` where the bound schema has them. Under [policy §3](policy.md#3-findings), a location or hand-built value alone does not show reachability for malformed state only our own writers produce, values the upstream API never sends, or a hostile environment no actor can influence (rule 1), and a pre-existing defect outside the frozen obligation that the PR neither exposes nor worsens is an owned follow-up (rule 3). The recorder lists a `pre_existing` finding with `outside_obligation` evidence and a trigger as `would_downgrade` for audit; it does not change which findings block.
 
 For a critical review or an approval after a security finding, a qualified
 `critical_review` seat opens `overall.explanation` with `SECURITY_VERDICT: PASS`
