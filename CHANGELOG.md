@@ -9,6 +9,34 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.91"></a>
+## [0.1.91] - 2026-12-02
+
+### Added
+
+- Recognise Grok Build 2.x behind cursor-agent and refuse it for formal review (#1777 phase 1) ([#1868](https://github.com/agentic-machinery/machinery/pull/1868))
+- Use deadline-aware subscription pool targets ([#1882](https://github.com/agentic-machinery/machinery/pull/1882))
+- Weekly process report for the Sunday retro (#1880) ([#1885](https://github.com/agentic-machinery/machinery/pull/1885))
+- Lead the model statistics page with plain answers to its questions ([#1884](https://github.com/agentic-machinery/machinery/pull/1884))
+
+### Changed
+
+- State the hard-link alias and foreign-store publish refusals ([#1892](https://github.com/agentic-machinery/machinery/pull/1892))
+- Stage re-check and review inputs from the author's current receipt ([#1895](https://github.com/agentic-machinery/machinery/pull/1895))
+
+### Fixed
+
+- Clear review-failure stop after an accepted granted attempt ([#1869](https://github.com/agentic-machinery/machinery/pull/1869))
+- Saved-step export drops the metadata header the transcript strips ([#1873](https://github.com/agentic-machinery/machinery/pull/1873))
+- Match Ukrainian excerpts as written, folding only line breaks (#1867) ([#1874](https://github.com/agentic-machinery/machinery/pull/1874))
+- Persist live worker output timestamps ([#1879](https://github.com/agentic-machinery/machinery/pull/1879))
+- Reuse one task and process snapshot in the temp sweep (replaces #1875) ([#1883](https://github.com/agentic-machinery/machinery/pull/1883))
+- Refuse hard-link aliases and foreign store files at every Sources write and publish boundary ([#1877](https://github.com/agentic-machinery/machinery/pull/1877))
+- Write ledger-compatible comment URLs in receipts ([#1888](https://github.com/agentic-machinery/machinery/pull/1888))
+- Use the published pool target for Codex b facts ([#1889](https://github.com/agentic-machinery/machinery/pull/1889))
+- Require both commits for settled branch comparisons ([#1891](https://github.com/agentic-machinery/machinery/pull/1891))
+- Map need_login lane status to unhealthy in reviewer resolution ([#1896](https://github.com/agentic-machinery/machinery/pull/1896))
+
 <a id="v0.1.90"></a>
 ## [0.1.90] - 2026-12-01
 
@@ -2185,7 +2213,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.90...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.91...HEAD
+[0.1.91]: https://github.com/agentic-machinery/machinery/compare/v0.1.90...v0.1.91
 [0.1.90]: https://github.com/agentic-machinery/machinery/compare/v0.1.88...v0.1.90
 [0.1.89]: https://github.com/agentic-machinery/machinery/compare/v0.1.88...v0.1.89
 [0.1.88]: https://github.com/agentic-machinery/machinery/compare/v0.1.87...v0.1.88
