@@ -3,7 +3,7 @@
 One command assembles the fleet's flow numbers from records it already keeps, so the retro reads data, not memory:
 
 - the ``telemetry-event.v2`` log (``lu_machinery.telemetry.query``): lead time from dispatch to merge, review rounds
-  per merged PR, PR CI failure rate (failing test node versus infrastructure), merge-queue ejections and the share of
+  per merged PR, PR CI failure rate (with failure causes), merge-queue ejections and the share of
   delivered tasks with a complete stage split;
 - the durable model-stats ledgers: first-pass review approval (``lu_machinery.review.first_pass_report``) and worker
   outcomes (``model_stats_rows.read_rows``).
@@ -88,8 +88,8 @@ SPECS = (
           "(lu_machinery.review.first_pass_report). Detail: by task family and risk tier."),
     _Spec("ci_failure_rate", "PR CI failure rate", "rate", "lower", TELEMETRY, True,
           "Exactly bound PR CI attempts (ci.result) in the week that failed, over those that passed or failed. "
-          "Unknown: unbound, pending or unreadable attempts. Failures split by the attempt's staged JUnit: a failing "
-          "test node, infrastructure (JUnit with no failing node) or unknown (no JUnit). Covers the repositories "
+          "Unknown: unbound, pending or unreadable attempts. Failure causes use the attempt's staged JUnit and "
+          "job evidence: a failing test node, confirmed infrastructure, a named check or unknown. Covers the repositories "
           "whose merge-queue keeper writes ci.result (detail: attempts by repository)."),
     _Spec("merge_queue_reentry_rate", "Merged PRs that re-entered the merge queue", "rate", "lower", TELEMETRY,
           True, "PRs merged in the week (pr.landed) with more than one merge-queue stay: they left the queue and "
@@ -215,16 +215,22 @@ def _review_rounds(events: Sequence[Mapping[str, Any]], window: tuple[datetime, 
 
 
 def _failure_kind(read: query._Read, event: Mapping[str, Any], junit: Path) -> str:
-    """A failed exact PR CI attempt: ``test_node`` when its staged JUnit names a failing test, ``infrastructure``
-    when that JUnit has none, ``unknown`` when there is no readable JUnit for the attempt."""
+    """Prefer a failing test node, then use the exact attempt's recorded job evidence."""
     try:
         answer = query.tests(read, event["repo"], event["run_id"], run_attempt=event["run_attempt"], junit=junit)
     except (query.NotFound, query.QueryError, query.Unavailable, KeyError):
+        pass
+    else:
+        counts = answer["result"]["test_counts"]
+        if answer["result"]["evidence"] == "exact_attempt_junit" and counts["failed"] + counts["error"]:
+            return "test_node"
+    try:
+        repo = query._repo(event["repo"])
+        directory = query._attempt_directory(junit, (repo, str(event["run_id"]), str(event["run_attempt"])))
+    except (query.QueryError, query.Unavailable, KeyError):
         return "unknown"
-    counts = answer["result"]["test_counts"]
-    if answer["result"]["evidence"] != "exact_attempt_junit" or not isinstance(counts, Mapping):
-        return "unknown"
-    return "test_node" if counts["failed"] + counts["error"] else "infrastructure"
+    receipt = query._ci_failure_receipt(directory) if directory is not None else None
+    return receipt["kind"] if receipt is not None else "unknown"
 
 
 def _ci_failures(read: query._Read, window: tuple[datetime, datetime], share: float, junit: Path) -> dict[str, Any]:
@@ -233,9 +239,10 @@ def _ci_failures(read: query._Read, window: tuple[datetime, datetime], share: fl
     outcomes = [query._outcome(event) for event in attempts]
     failed = [event for event, outcome in zip(attempts, outcomes, strict=True) if outcome == "failed"]
     known = sum(1 for outcome in outcomes if outcome in {"ok", "failed"})
-    split = Counter(_failure_kind(read, event, junit) for event in failed)
+    split = Counter(dict.fromkeys(("test_node", "infrastructure", "unknown"), 0))
+    split.update(_failure_kind(read, event, junit) for event in failed)
     detail = {"failed": len(failed), "passed": known - len(failed), "pending": outcomes.count("pending"),
-              "failed_by_kind": {name: split[name] for name in ("test_node", "infrastructure", "unknown")},
+              "failed_by_kind": dict(split),
               "attempts_by_repo": dict(sorted(Counter(str(event["repo"]) for event in attempts).items()))}
     return _block(_rate(len(failed), known), len(attempts), known, detail=detail, retained_share=share)
 

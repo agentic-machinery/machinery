@@ -12,7 +12,9 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import unicodedata
+import zipfile
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -66,6 +68,7 @@ from lu_machinery.orchestration.integration_sweep import (
 from lu_machinery.publish import recovery
 from lu_machinery.publish.github import Request, request_run
 from lu_machinery.review.tiers import ReviewTier, classify_pr_files, review_satisfied
+from lu_machinery.secret_redactor import redact_text
 
 # This package's import name, from the unresolved file location: never from __package__, which a
 # short import spelling (orchestration.x with scripts/ on sys.path) shortens. Its dotted parts
@@ -2505,6 +2508,11 @@ def _emit_merge_group_result(gh: Any, run: Mapping[str, Any], number: int | None
 CI_GATE = "CI Gate"
 TESTED_COMMIT_KIND = "ci-tested-commit"
 _TESTED_COMMIT_KEYS = frozenset({"kind", "head_sha", "tested_sha", "run_id", "run_attempt"})
+_PR_PROOFS = {
+    "PR changed tests and guards": ("pr-affected-proof", "pr-affected.xml"),
+    "PR repository invariants": ("pr-invariants-proof", "pr-repo-wide.xml"),
+}
+_GITHUB_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 
 def _tested_commit(gh: Any, run: Mapping[str, Any], jobs: object) -> str | None:
@@ -2596,6 +2604,150 @@ def _run_names_pr(run: Mapping[str, Any], number: int) -> bool | None:
     return True if numbers == {number} else None
 
 
+def _proof_upload_window(job: Mapping[str, Any]) -> tuple[str, str] | None:
+    """GitHub's recorded interval for the successful upload in this attempt's job."""
+    steps = job.get("steps")
+    if not isinstance(steps, list):
+        return None
+    uploads = [step for step in steps if isinstance(step, dict) and step.get("conclusion") == "success"
+               and str(step.get("name", "")).startswith("Run actions/upload-artifact@")]
+    if len(uploads) != 1:
+        return None
+    job_start, job_end = job.get("started_at"), job.get("completed_at")
+    start, end = uploads[0].get("started_at"), uploads[0].get("completed_at")
+    if (isinstance(job_start, str) and isinstance(start, str) and isinstance(end, str) and isinstance(job_end, str)
+            and all(_GITHUB_STAMP.fullmatch(stamp) for stamp in (job_start, start, end, job_end))
+            and job_start < start <= end <= job_end):
+        return start, end
+    return None
+
+
+def _proof_artifact(
+    artifacts: Sequence[Mapping[str, Any]], run: Mapping[str, Any], name: str, window: tuple[str, str], limit: int,
+) -> int | None:
+    # GitHub lists artifacts by run, including archives from previous attempts. Both the run identity and this
+    # attempt's successful upload interval must match. A retained artifact from an earlier job predates it.
+    matches = []
+    for row in artifacts:
+        owner, created = row.get("workflow_run"), row.get("created_at")
+        if (row.get("name") == name and isinstance(owner, dict) and type(owner.get("id")) is int
+                and owner["id"] == run["id"] and owner.get("head_sha") == run["head_sha"]
+                and isinstance(created, str) and _GITHUB_STAMP.fullmatch(created) and window[0] <= created <= window[1]):
+            matches.append(row)
+    if len(matches) != 1:
+        return None
+    artifact = matches[0]
+    identifier, size = artifact.get("id"), artifact.get("size_in_bytes")
+    if (artifact.get("expired") is False and type(identifier) is int and 0 < identifier < 2**63
+            and type(size) is int and 0 < size <= limit):
+        return identifier
+    return None
+
+
+def _write_attempt_file(path: Path, content: bytes) -> None:
+    with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
+        temporary = Path(scratch) / path.name
+        temporary.touch(mode=0o600)
+        with temporary.open("wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+
+
+def _stage_proof_xml(gh: Any, artifact_id: int, path: Path, limit: int) -> None:
+    """Read one expected ZIP member without extracting any path or ancillary data."""
+    with tempfile.TemporaryFile(dir=path.parent) as stream:
+        result = request_run(Request("read-artifact-archive", repo=gh.repository, number=artifact_id),
+                             cwd=gh.root, stdout=stream, stderr=subprocess.PIPE, timeout=30, check=False)
+        if result.returncode or not 0 < stream.tell() <= limit:
+            raise KeeperError("PR proof archive unavailable")
+        with zipfile.ZipFile(stream) as archive:
+            members = [member for member in archive.infolist() if member.filename == path.name]
+            if len(members) != 1 or not 0 < members[0].file_size <= limit:
+                # The exact archive is available, so another read cannot supply its missing report.
+                return
+            content = archive.read(members[0])
+    _write_attempt_file(path, content)
+
+
+def _stage_pr_failure(gh: Any, batch_state: Path, repo: str, run: Mapping[str, Any],
+                      jobs: list[dict[str, Any]] | None) -> None:
+    """Stage an exact observed failure, with one retry on a subsequent deduped observation."""
+    from lu_machinery.telemetry import emit, query  # lazy-ok: telemetry stays off the keeper's import path
+
+    try:
+        root = query.junit_root(batch_state)
+        parts = (query._repo(repo), str(run["id"]), str(run["run_attempt"]))
+        directory = query._attempt_directory(root, parts, create=True)
+        if directory is None:
+            return
+        receipt_path = directory / query.CI_FAILURE_FILE
+        receipt = query._ci_failure_receipt(directory)
+        if receipt is not None and not receipt["retry_pending"]:
+            return
+        retrying = jobs is None
+        if jobs is None:
+            # Spend the retry before a GitHub read can fail, including a duplicate with no receipt after a crash.
+            terminal = {"kind": receipt["kind"] if receipt else "unknown", "retry_pending": False}
+            _write_attempt_file(receipt_path, json.dumps(terminal, ensure_ascii=False).encode())
+            jobs = gh.attempt_jobs(run["id"], run["run_attempt"])
+            if not emit.attempt_jobs_bound(run, jobs, run["run_attempt"]):
+                return
+            if receipt is None and _tested_commit(gh, run, jobs) is None:
+                return
+            receipt = terminal
+        uploads = {job["name"]: window for job in jobs if _str_in(job.get("name"), _PR_PROOFS)
+                   and (window := _proof_upload_window(job)) is not None}
+        failed = [job for job in jobs if job.get("status") == "completed" and _str_in(job.get("conclusion"), query._FAILED_CI)
+                  and isinstance(job.get("name"), str) and job["name"] not in AGGREGATE_JOBS]
+
+        def save(pending: Collection[str]) -> None:
+            nonlocal receipt
+            kind = "unknown"
+            if failed and all(job["conclusion"] == "startup_failure" for job in failed):
+                kind = "infrastructure"
+            else:
+                checks = sorted({display_text(redact_text(job["name"]) or "") for job in failed
+                                 if job["name"] not in pending and job["conclusion"] != "startup_failure"})
+                if checks:
+                    kind = "check: " + ", ".join(checks)
+            staged = {"kind": kind, "retry_pending": bool(pending) and not retrying}
+            if staged != receipt:
+                _write_attempt_file(receipt_path, json.dumps(staged, ensure_ascii=False).encode())
+                receipt = staged
+
+        settings = query.DEFAULT_SETTINGS
+        staged_files = {file.name for file in query._junit_files(root, parts, settings) or ()}
+        pending = {name for name in uploads if _PR_PROOFS[name][1] not in staged_files}
+        save(pending)
+        if not pending:
+            return
+        limit = settings.junit_max_file_bytes
+        space = emit.disk_space(batch_state)
+        if space.available < emit._reserve(space, emit.DEFAULT_LIMITS) + len(pending) * limit:
+            raise KeeperError("PR proof XML would consume the telemetry disk reserve")
+        listing = gh.json(Request("read-run-artifacts", repo=gh.repository, number=run["id"]))
+        rows = listing.get("artifacts") if isinstance(listing, dict) else None
+        if (not isinstance(rows, list) or type(listing.get("total_count")) is not int
+                or listing["total_count"] != len(rows) or not all(isinstance(row, dict) for row in rows)):
+            raise KeeperError("PR proof artifact list incomplete")
+        for name in sorted(pending):
+            artifact_name, filename = _PR_PROOFS[name]
+            artifact_id = _proof_artifact(rows, run, artifact_name, uploads[name], limit)
+            if artifact_id is None:
+                continue
+            try:
+                _stage_proof_xml(gh, artifact_id, directory / filename, limit)
+            except (OSError, ValueError, KeeperError, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
+                _logger.warning("PR proof XML was not staged: %s", type(exc).__name__)
+            else:
+                pending.remove(name)
+        save(pending)
+    except Exception as exc:  # evidence collection never changes the keeper's gate or the CI result write
+        _logger.warning("PR CI failure evidence was not staged: %s", type(exc).__name__)
+
+
 def _emit_ci_result(gh: Any, number: int, head: str, check_rows: Sequence[Mapping[str, Any]],
                     seen: dict[str, set[Any]] | None = None) -> str:
     """Write one ``ci.result`` telemetry event per completed CI Gate run attempt of this PR head (TRACETEL Slice 3b).
@@ -2605,7 +2757,8 @@ def _emit_ci_result(gh: Any, number: int, head: str, check_rows: Sequence[Mappin
     naming no such PR is skipped, never credited here, and one that cannot tell is written ``ambiguous``, never
     ``exact``. A CI Gate check that is no Actions run is one run-less ``ambiguous`` event. A run emits only once
     its CI Gate checks and the run itself have completed, at most once per ``(repository, PR, head, run,
-    attempt)`` (``emit.CI_RESULT_KEY``, checked in the event log before any further read). Never raises: each
+    attempt)`` (``emit.CI_RESULT_KEY``, checked in the event log). Failed attempts' evidence can be staged again
+    even when the event already exists. Never raises: each
     run's failure is one typed log line and changes nothing the keeper decides. ``seen`` caches the log's keys
     for one keeper pass; the write itself re-checks under the log's lock. Returns each run's result, in run order.
     """
@@ -2634,7 +2787,7 @@ def _emit_run_ci_result(gh: Any, number: int, head: str, slug: str, run_id: int 
                         gates: Sequence[Mapping[str, Any]], seen: dict[str, set[Any]] | None) -> str:
     """The ``ci.result`` write of one CI Gate run of ``head`` for PR ``number`` (see ``_emit_ci_result``)."""
     try:
-        from lu_machinery.telemetry import emit, reader  # lazy-ok: telemetry stays off the keeper's import path
+        from lu_machinery.telemetry import emit, query, reader  # lazy-ok: telemetry stays off the keeper's import path
 
         if any(row.get("status") != "completed" for row in gates):
             return "pending"
@@ -2653,6 +2806,10 @@ def _emit_run_ci_result(gh: Any, number: int, head: str, slug: str, run_id: int 
             names = _run_names_pr(run, number)
             if names is False:
                 return "skipped"  # another PR's run on this head
+        failed_run = (run if run is not None and names is True and run.get("event") == "pull_request"
+                      and type(run.get("id")) is int and run["id"] == run_id and run.get("head_sha") == head
+                      and emit._field_ok("run_attempt", run.get("run_attempt"))
+                      and _str_in(run.get("conclusion"), query._FAILED_CI) else None)
         runs: list[Mapping[str, Any]] = [run if run is not None else {}]  # no Actions run: ambiguous
         # The builder alone decides the identity: the same call without the attempt's evidence names the same key.
         probe = emit.event_key(emit.ci_result_event(repo=key, visibility=visibility, pr=number, pr_head_sha=head,
@@ -2663,11 +2820,13 @@ def _emit_run_ci_result(gh: Any, number: int, head: str, slug: str, run_id: int 
         if visibility not in cache:
             cache[visibility] = reader.event_keys(batch_state, visibility, emit.CI_EVENT, emit.CI_RESULT_KEY)
         if probe in cache[visibility]:
+            if failed_run is not None:
+                _stage_pr_failure(gh, batch_state, key, failed_run, None)
             return "duplicate"
         # Every read below that fails raises: a written event is final, so a transient failure writes nothing and
         # the next pass observes the attempt again. A run not provably this PR's reads no attempt evidence, so the
         # builder can only write it ambiguous.
-        jobs: object = None
+        jobs: list[dict[str, Any]] | None = None
         tested = None
         attempt = run.get("run_attempt") if run is not None else None
         if run is not None and names and type(run.get("id")) is int and type(attempt) is int and attempt > 0:
@@ -2680,6 +2839,8 @@ def _emit_run_ci_result(gh: Any, number: int, head: str, slug: str, run_id: int 
         result = emit.emit_v2(event, batch_state, unique_key=emit.CI_RESULT_KEY)
         if result in {"written", "duplicate"}:
             cache[visibility].add(probe)
+            if failed_run is not None and event.get("ci_binding") == "exact":
+                _stage_pr_failure(gh, batch_state, key, failed_run, jobs)
     except Exception as exc:  # telemetry never changes what the keeper decides
         result = f"error: {type(exc).__name__}"
     return str(result)

@@ -32,6 +32,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from lu_machinery.common import json_depth
+from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.telemetry import emit, reader
 
 QUERY_SCHEMA = "telemetry-query.v1"
@@ -896,19 +898,57 @@ def _test_id(node_id: str) -> str | None:
     return served if len(served) <= _MAX_TEST_ID else None
 
 
-def _junit_files(root: Path, parts: Sequence[str], settings: QuerySettings) -> list[Path] | None:
-    """Regular ``*.xml`` files directly in ``root/<parts>`` or None when it is absent. Every level is checked
-    top down with ``lstat``: a symlinked or non-directory level is never followed (Unavailable)."""
+def _attempt_directory(root: Path, parts: Sequence[str], *, create: bool = False) -> Path | None:
+    """Resolve the evidence directory one plain directory at a time."""
     directory = root
     try:
         for part in ("", *parts):
             directory = directory / part if part else directory
+            if create:
+                with suppress(FileExistsError):
+                    directory.mkdir(mode=0o700)
             try:
                 info = directory.lstat()
             except FileNotFoundError:
                 return None
             if not stat.S_ISDIR(info.st_mode):
                 raise Unavailable("a JUnit evidence level is not a plain directory")
+    except OSError as exc:
+        raise Unavailable("the attempt's evidence directory is unavailable") from exc
+    return directory
+
+
+CI_FAILURE_FILE = "pr-ci-failure.json"
+
+
+def _ci_failure_receipt(directory: Path) -> dict[str, Any] | None:
+    """The keeper's bounded diagnosis beside the exact attempt's JUnit."""
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with os.fdopen(safe_open_below(dir_fd, CI_FAILURE_FILE, os.O_RDONLY), "rb") as stream:
+                raw = stream.read(65537)
+        finally:
+            os.close(dir_fd)
+        if len(raw) > 65536:
+            return None
+        receipt = json_depth.loads(raw, max_depth=1)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(receipt, dict) or type(receipt.get("retry_pending")) is not bool:
+        return None
+    kind = receipt.get("kind")
+    if not isinstance(kind, str) or not (kind in {"infrastructure", "unknown"} or kind.startswith("check: ")):
+        return None
+    return receipt
+
+
+def _junit_files(root: Path, parts: Sequence[str], settings: QuerySettings) -> list[Path] | None:
+    """Regular ``*.xml`` files directly in ``root/<parts>`` or None when it is absent."""
+    directory = _attempt_directory(root, parts)
+    if directory is None:
+        return None
+    try:
         files = []
         with os.scandir(directory) as entries:
             for entry in sorted(entries, key=lambda item: item.name):

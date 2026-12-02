@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -2390,3 +2392,103 @@ def test_head_owner_keeps_record_pr_and_head(ci_state: Path) -> None:
     owned = _ci_events(ci_state)[-1]
     assert (owned["ownership"], owned["trace_id"], owned["span_id"]) == ("single", _CI_TRACE["trace_id"],
                                                                          _CI_TRACE["span_id"])
+
+
+def _failed_pr_attempt(
+    state: Path, monkeypatch: pytest.MonkeyPatch, *, created_at: str, lint: bool = False, delayed: bool = False,
+) -> tuple[_CiGitHub, list[int], list[int]]:
+    run_id = 9001
+    downloaded: list[int] = []
+    listed: list[int] = []
+
+    class FailedCi(_CiGitHub):
+        root = state
+
+        def attempt_jobs(self, run_id: int, attempt: int) -> list[dict[str, Any]]:
+            gate, = super().attempt_jobs(run_id, attempt)
+            return [
+                {**gate, "conclusion": "failure"},
+                {**gate, "id": 9002, "name": "PR repository invariants", "conclusion": "success" if lint else "failure",
+                 "started_at": "2026-12-02T03:00:00Z", "completed_at": "2026-12-02T03:02:01Z",
+                 "steps": [{"name": "Run actions/upload-artifact@pinned", "conclusion": "success",
+                            "started_at": "2026-12-02T03:02:00Z", "completed_at": "2026-12-02T03:02:01Z"}]},
+                {**gate, "id": 9003, "name": "Ruff", "conclusion": "failure" if lint else "success"},
+            ]
+
+        def json(self, request: Any) -> dict[str, Any]:
+            assert request.verb == "read-run-artifacts" and request.fields["number"] == run_id
+            listed.append(run_id)
+            return {"total_count": 1, "artifacts": [
+                {"id": 100, "name": "pr-invariants-proof", "expired": False, "size_in_bytes": 512,
+                 "created_at": created_at, "workflow_run": {"id": run_id, "head_sha": _CI_HEAD}},
+            ]}
+
+    def request_run(request: Any, **kwargs: Any) -> subprocess.CompletedProcess:
+        assert request.verb == "read-artifact-archive"
+        downloaded.append(request.fields["number"])
+        if delayed and len(downloaded) == 1:
+            return subprocess.CompletedProcess([], 1)
+        case = '<testcase classname="tests.test_sample" name="test_result">'
+        if not lint:
+            case += '<failure message="fixture failure"/>'
+        with zipfile.ZipFile(kwargs["stdout"], "w") as archive:
+            archive.writestr("pr-repo-wide.xml", f"<testsuite>{case}</testcase></testsuite>")
+        return subprocess.CompletedProcess([], 0)
+
+    monkeypatch.setattr(keeper, "request_run", request_run)
+    gh = FailedCi({run_id: [7]})
+    gh.runs[run_id].update(run_attempt=2, conclusion="failure", event="pull_request")
+    return gh, downloaded, listed
+
+
+def _pr_failure_report(state: Path) -> tuple[dict[str, Any], str]:
+    from lu_machinery.telemetry import process_report, query
+
+    read = query.open_read(state, query.TRUSTED_CALLER)
+    report = process_report.build(read, rows=lambda: ([], {}), first_pass=lambda _: process_report._block(0, 0, 0))
+    metric = next(metric for metric in report["result"]["metrics"] if metric["id"] == "ci_failure_rate")
+    return metric["this_week"]["detail"]["failed_by_kind"], process_report.render_text(report)
+
+
+def test_pr_failure_report_counts_the_failed_node_after_a_proof_download_retry(
+    ci_state: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: the keeper discards exact failed-test proof, or dedup prevents its retry."""
+    gh, downloaded, listed = _failed_pr_attempt(ci_state, monkeypatch, created_at="2026-12-02T03:02:00Z", delayed=True)
+    assert keeper._emit_ci_result(gh, 7, _CI_HEAD, [_ci_gate(9001)]) == "written"
+    assert keeper._emit_ci_result(gh, 7, _CI_HEAD, [_ci_gate(9001)]) == "duplicate"
+    kinds, text = _pr_failure_report(ci_state)
+    assert kinds == {"test_node": 1, "infrastructure": 0, "unknown": 0}
+    assert "'test_node': 1" in text
+    assert keeper._emit_ci_result(gh, 7, _CI_HEAD, [_ci_gate(9001)]) == "duplicate"
+    assert downloaded == [100, 100]
+    assert listed == [9001, 9001]
+
+
+def test_pr_failure_report_refuses_another_attempts_proof(ci_state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: prior-attempt XML is credited to a failing rerun with no matching proof."""
+    from lu_machinery.telemetry import query
+
+    gh, downloaded, listed = _failed_pr_attempt(ci_state, monkeypatch, created_at="2026-12-02T02:02:00Z")
+    assert keeper._emit_ci_result(gh, 7, _CI_HEAD, [_ci_gate(9001)]) == "written"
+    assert keeper._emit_ci_result(gh, 7, _CI_HEAD, [_ci_gate(9001)]) == "duplicate"
+    assert keeper._emit_ci_result(gh, 7, _CI_HEAD, [_ci_gate(9001)]) == "duplicate"
+    kinds, _ = _pr_failure_report(ci_state)
+    assert kinds == {"test_node": 0, "infrastructure": 0, "unknown": 1}
+    directory = query.junit_root(ci_state) / "priv" / "9001" / "2"
+    assert directory.is_dir() and not list(directory.glob("*.xml"))
+    assert downloaded == []
+    assert listed == [9001, 9001]
+
+
+def test_pr_failure_report_names_the_lint_check_beside_clean_junit(
+    ci_state: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: clean JUnit from a parallel job is mistaken for infrastructure evidence."""
+    gh, downloaded, listed = _failed_pr_attempt(ci_state, monkeypatch, created_at="2026-12-02T03:02:00Z", lint=True)
+    assert keeper._emit_ci_result(gh, 7, _CI_HEAD, [_ci_gate(9001)]) == "written"
+    kinds, text = _pr_failure_report(ci_state)
+    assert kinds == {"test_node": 0, "infrastructure": 0, "unknown": 0, "check: Ruff": 1}
+    assert "'check: Ruff': 1" in text
+    assert downloaded == [100]
+    assert listed == [9001]
