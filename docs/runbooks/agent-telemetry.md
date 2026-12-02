@@ -126,7 +126,7 @@ How to read the answers:
   completely; per stage, `known`/`unknown` counts and nearest-rank `p50_s`/`p95_s` over known tasks.
   `landed_prs` counts the retained GitHub-backed landing receipts by merge time. `unmatched_landed_prs`
   counts receipts with no verified task delivery or unique opener, with details in the bounded
-  `unmatched_landings` list. `denominator_complete` is false while the window has unmatched landings or
+  `unmatched_landings` list. The task denominator flag `denominator_complete` is false while the window has
   legacy settlements whose eligibility cannot be established.
 - **triggers**: per reviewed head, `observed_trigger` (an exactly bound CI attempt, or a merge group blaming this
   PR, failed), `exact_pass`, or `missing_coverage` (no exact CI evidence at that head: missing, ambiguous, stale or

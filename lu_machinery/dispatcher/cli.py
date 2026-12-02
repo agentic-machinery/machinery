@@ -584,10 +584,12 @@ def _dispatch(args) -> int:
     from lu_machinery.telemetry import emit
 
     trace = emit.mint_trace()
-    args.requested_at = store.now()  # record_refusal passes the same timestamp through vars(args)
-    record_refusal = functools.partial(admission.record_refusal, trace=trace)
+    # Keep runtime telemetry out of args, which is hashed by the advisory binding.
+    refusal_context: dict = {**trace, "requested_at": store.now()}
+    record_refusal = functools.partial(admission.record_refusal, trace=refusal_context)
     with record_refusal(args, ALIASES.get(args.agent, args.agent), StartRefusal.ELIGIBILITY):
         emit.join_inbound_trace(trace, os.environ)
+    refusal_context.update(trace)
     # An orchestrator turn runs as a workspace-write task whose record names its stream; every check
     # treats it as a write task, and its own rules key on that record field (DRIVERS-1122).
     orchestrator_requested = args.mode == "orchestrator"
@@ -726,8 +728,8 @@ def _dispatch(args) -> int:
         linkage = _parent_linkage(task_id)
         author_span = linkage.pop("review_author_span", None)
         if args.mode == "read-only" and args.pr is not None and author_span is not None:
-            args.review_author_span = author_span
-        linkage.update(trace, requested_at=args.requested_at)  # the hold publishes its linkage, the record copies it
+            refusal_context["review_author_span"] = author_span
+        linkage.update(refusal_context)  # the hold publishes its linkage, the record copies it
         # A turn's child never borrows a tree, its turn's or any other: settlement judges the turn on its own. An
         # inherited turn id counts even when the turn's record is gone or lost its orchestrator key.
         parent = os.environ.get(ownership.TASK_ID_ENV) or ""
@@ -907,7 +909,7 @@ def _dispatch(args) -> int:
     prompt_path = _PromptPath(path.with_suffix(".prompt"))
     prompt_path.content = prompt
     options = {key: str(value) for key, value in vars(args).items()
-               if value is not None and key not in {"prompt", "input", "read_path", "requested_at", "review_author_span"}}
+               if value is not None and key not in {"prompt", "input", "read_path"}}
     turn_run_nonce = uuid.uuid4().hex if orchestrator is not None else None
     if orchestrator is not None and turn_run_nonce is not None:
         options["orchestrator_stream"] = orchestrator["stream"]

@@ -731,6 +731,7 @@ def test_late_landing_joins_the_opener_without_crediting_a_reused_branch(spans_s
                                    since=_at(60))["result"]
     assert result["delivered_tasks"] == result["complete_splits"] == 2
     assert result["landed_prs"] == 2
+    assert result["denominator_complete"] is True
     assert result["unmatched_landings"] == [{"repo": "priv", "number": 8, "merged_at": "2026-11-28T10:35:00+00:00"}]
 
 
@@ -787,7 +788,8 @@ def test_before_hold_refusal_keeps_request_time_and_untimed_review_stays_unknown
     _author(spans_state, repo="pub")
     _landing(spans_state, repo="pub")
     metadata = {"repo": "pub", "mode": "read-only", "pr": 7, "pinned_head": _HEAD_A}
-    store.record_admission_refusal("timed", "claude", {**metadata, "requested_at": _at(10)}, StartRefusal.REVIEW_SETUP)
+    store.record_admission_refusal("timed", "claude", metadata, StartRefusal.REVIEW_SETUP,
+                                   trace={"requested_at": _at(10)})
     (run,) = _runs(spans_state)
     assert run["stage_seconds"]["review"] == 600.0 and run["split_state"] == "complete"
     assert [(span["start"], span["end"]) for span in run["spans"] if span["stage"] == "review"] == [

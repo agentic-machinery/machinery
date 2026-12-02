@@ -213,7 +213,6 @@ def new_record(
         ("language_lane", "language_lane"), ("pr", "pr"),
         ("subject_seat", "review_subject_seats"), ("subject_family", "review_subject_families"),
         ("require_review_verdict", "require_review_verdict"),
-        ("review_author_span", "review_author_span"),
     ):
         if metadata.get(source) is not None and metadata[source] != []:
             record[target] = metadata[source]
@@ -621,14 +620,13 @@ def record_admission_refusal(
 ) -> None:
     """Record the refusal without consuming the requested id or losing an attributed worktree.
 
-    Both paths carry the attempt's trace identity: the dispatch's own (``trace``), else its hold's, else a new one,
-    so no refusal record is untraceable (TRACETEL-1128 Slice 3).
+    Both paths carry the attempt's trace identity: the dispatch's own (``trace``), else its hold's, else a new one.
+    The dispatch context may also carry its observed request time and verified review-author link.
     """
     when = now()
     refusal_id = uuid.uuid4().hex
     record: dict[str, Any] = {name: metadata.get(name) for name in (
         "model", "effort", "mode", "repo", "pr", "pinned_head", "research_task_family", "data_class",
-        "requested_at", "review_author_span",
     )}
     record.update(
         schema_version=2, task_id=refusal_id, requested_task_id=requested_task_id,
@@ -639,6 +637,9 @@ def record_admission_refusal(
         review_author_model=metadata.get("review_author_model"),
     )
     record.update(_refusal_trace(trace, hold))
+    for name in ("requested_at", "review_author_span"):
+        if trace is not None and name in trace:
+            record[name] = trace[name]
     if admission is not None:
         record["admission"] = admission
     elif hold is not None and isinstance(hold.get("admission"), dict):
@@ -654,7 +655,8 @@ def record_admission_refusal(
                 return  # A caller cannot settle another run or a hold already handed to a supervisor.
             record["started_at"] = hold["started_at"]
             # Admitted, then refused during setup: a refusal under a new id keeps the hold's admission wait.
-            record.update(requested_at=hold.get("requested_at", record["requested_at"]), admitted_at=hold_admitted_at(hold))
+            record.update(requested_at=hold.get("requested_at") or record.get("requested_at"),
+                          admitted_at=hold_admitted_at(hold))
             elapsed = datetime.fromisoformat(when) - datetime.fromisoformat(hold["started_at"])
             record["duration_s"] = max(0, elapsed.total_seconds())
             if _worktree_may_exist(current.get("worktree_path")):

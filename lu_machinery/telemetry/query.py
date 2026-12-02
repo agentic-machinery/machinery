@@ -879,7 +879,7 @@ def stage_aggregate(read: _Read, *, since: str | None = None, hours: int | None 
     result = {"delivered_tasks": len(rows), "complete_splits": sum(1 for row in rows if row["complete"]),
               "stages": stages, "slowest_stage_counts": dict(sorted(Counter(
                   row["slowest_stage"] for row in rows if row["slowest_stage"]).items())),
-              "legacy_unclassified_runs": legacy, "denominator_complete": legacy == 0 and not unmatched,
+              "legacy_unclassified_runs": legacy, "denominator_complete": legacy == 0,
               "landed_prs": len(landings), "unmatched_landed_prs": len(unmatched),
               "unmatched_landings": unmatched[-settings.max_items:],
               "tasks": rows[-settings.max_items:]}
