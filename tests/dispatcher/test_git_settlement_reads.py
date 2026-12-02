@@ -345,6 +345,22 @@ def origin(tmp_path, monkeypatch):
     return bare, work
 
 
+def test_dispatch_worktree_starts_at_remote_main_when_tracking_ref_is_stale(origin, monkeypatch):
+    bare, work = origin
+    stale = _new_commit(work, "local main")
+    _publish(bare, work, stale, "main")
+    _run_git(work, "fetch", "origin")
+    current = _run_git(bare, "commit-tree", f"{stale}^{{tree}}", "-p", stale, "-m", "remote main advanced")
+    _run_git(bare, "update-ref", "refs/heads/main", current)
+    assert _run_git(work, "rev-parse", "refs/remotes/origin/main") == stale
+    monkeypatch.setenv("LU_STATE_ROOT", str(work))
+
+    path, branch, sha = git.worktree_plan(work, "codex", "fresh-main", "origin/main")
+    git.create_worktree(work, path, branch, sha, full_checkout=True)
+
+    assert (sha, _run_git(path, "rev-parse", "HEAD")) == (current, current)
+
+
 def test_settlement_credits_only_commits_no_start_branch_or_main_holds(origin):
     """Defect class: a task credited with commits it imported from main, merged from another unmerged branch, or
     inherited from a takeover predecessor (AC-08, AC-09, AC-11)."""
