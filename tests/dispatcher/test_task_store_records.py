@@ -932,6 +932,7 @@ def test_oversized_terminal_record_publishes_bounded_failure(tmp_path, monkeypat
     assert published["usage"] is None
     assert published["note"] == "a" * 300
     assert published["run_nonce"] == "nonce"
+    assert published["worktree_disposition_reason"] == "task_record_damaged"
     assert len(target.read_bytes()) <= 640
 
 

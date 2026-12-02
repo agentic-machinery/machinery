@@ -837,7 +837,11 @@ def publish_failed_record(record: dict, path: Path) -> None:
                     _write_atomic(path, record, exclusive=False)
                     break
                 except TaskRecordTooLarge as exc:
-                    if exc.field in {"task_id", "run_nonce", "schema_version", "status", "error"}:
+                    # The supervisor uses these fields to identify the run and decide whether reaping is safe.
+                    if exc.field in {
+                        "task_id", "run_nonce", "schema_version", "status", "error", "finished_at",
+                        "worktree_disposition", "worktree_disposition_reason",
+                    }:
                         raise
                     if record.get(exc.field) is None:
                         raise
