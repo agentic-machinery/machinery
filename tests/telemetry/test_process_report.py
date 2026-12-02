@@ -19,7 +19,7 @@ from lu_machinery.telemetry import emit as emit_mod
 from lu_machinery.telemetry import process_report, query
 from tests.telemetry import heldout_fixtures as fixtures
 
-NOW = datetime(2026, 11, 29, 6, 0, 0, tzinfo=UTC)  # a Sunday morning, before the retro
+NOW = datetime(2026, 11, 29, 6, 0, 0, tzinfo=UTC)  # fixed UTC morning for the daily rolling 7-day data pack
 THIS_WEEK = NOW - timedelta(days=3)
 LAST_WEEK = NOW - timedelta(days=10)
 WEEK_AGO = timedelta(days=7)
