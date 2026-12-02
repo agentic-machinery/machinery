@@ -635,6 +635,12 @@ def lane_view(
             status = "near_cap"
         else:
             status = credit_lane.pool_pace_status(pace_record, status) or status
+    elif pool_pace and pool_pace.get("cto_reserve_pct") is not None:
+        # Monitor sampled another reading. Its pace verdict does not apply, but the CTO seat's
+        # reserve is a plan setting: this account's own reading is compared with it.
+        pace_record["pool_pace"] = {"pool": pool_pace.get("pool"), "cto_reserve_pct": pool_pace["cto_reserve_pct"]}
+    if credit_lane.cto_reserve_held({"remaining_pct": 100.0 - used, "pool_pace": pace_record.get("pool_pace") or {}}):
+        status = "near_cap"
     return {
         "status": status,
         **pace_record,

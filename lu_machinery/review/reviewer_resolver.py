@@ -1334,11 +1334,8 @@ def _evaluate_candidate(
         codex_subscription=candidate.route == "codex",
     )
     usage_status = credit_lane.pool_pace_status(record, str(record.get("status") or "").strip().lower())
-    target = credit_lane.active_pool_pace(record)
     if health not in {"unhealthy", "degraded_telemetry"}:
-        if (candidate.route == "claude" and capacity.near_cap) or (
-            target.get("target_verdict") == "overflow" and usage_status == "hot"
-        ):
+        if candidate.route == "claude" and capacity.near_cap:
             health = "near_cap"
         elif usage_status in {"cool", "warm", "hot", "near_cap"}:
             observed_health = credit_lane.health_fact(record)[0]

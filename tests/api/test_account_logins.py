@@ -484,9 +484,12 @@ def _pool_pace_at_fixture_time():
     return state_router._pool_pace(_fixture_now())
 
 
-def test_routing_status_of_a_pool_running_out_before_reset_is_never_cool(usage_files, monkeypatch):
-    """Defect class: routing calls a pool "cool" while the page shows it running out before its reset
-    (Codex b at a 25-point deficit), so neither dispatch nor the alert metric sees the short pool."""
+def test_pool_running_out_before_reset_stays_spendable_and_shows_its_run_out(usage_files, monkeypatch):
+    """Defect class: a pool with headroom that runs out before its reset (Codex b at a 25-point deficit)
+    is held from spend as "hot", or its projected run-out disappears from routing and the metrics.
+
+    Owner order (machinery #1936): burning a pool early is fine. The routing status stays "cool";
+    the pace reason and the run-out time stay visible as facts."""
     from lu_machinery.api import state_router, subscriptions
 
     cache = json.loads(usage_files.cache.read_text())
@@ -506,24 +509,31 @@ def test_routing_status_of_a_pool_running_out_before_reset_is_never_cool(usage_f
     monkeypatch.setattr(subscriptions, "_monitor_reading", monitor_reading)
     pool_pace = _pool_pace_at_fixture_time()
     assert pool_pace["source"] == "ok"
-    assert pool_pace["pools"]["codex:b"]["status"] == "hot"
-    assert pool_pace["pools"]["codex:b"]["runs_out_at"] == "2030-01-01T13:59:00Z"
+    codex_b = pool_pace["pools"]["codex:b"]
+    assert (codex_b["status"], codex_b["pace_reason"], codex_b["spend_allowed"]) == (
+        "cool", "runs_out_before_reset", True)
+    assert codex_b["runs_out_at"] == "2030-01-01T13:59:00Z"
 
     warnings: list[str] = []
     rows = {"codex:b": {"status": "cool"}, "claude": {"status": "cool", "interactive": {"status": "cool"}}}
     state_router._apply_pool_pace(rows, pool_pace, warnings)
-    assert rows["codex:b"]["status"] == "hot"
+    assert rows["codex:b"]["status"] == "cool"
     assert rows["claude"]["status"] == "cool"  # Claude a lasts to its reset: its own status stands
-    assert any("codex:b runs out before its reset" in warning for warning in warnings)
+    assert not warnings
 
     collected = {(sample.labels["pool"], sample.labels["status"]): sample.value
                  for family in subscriptions.PoolPaceCollector(
                      lambda: subscriptions.subscriptions_snapshot(now=_fixture_now())).collect()
                  if family.name == "monitor_subscription_pool_status" for sample in family.samples}
-    assert collected[("codex:b", "hot")] == 1.0 and collected[("codex:b", "cool")] == 0.0
-    assert collected[("claude:b", "hot")] == 1.0
+    assert collected[("codex:b", "cool")] == 1.0 and collected[("claude:b", "cool")] == 1.0
+    assert not any(status == "hot" for _, status in collected)
+    runout = {sample.labels["pool"]: sample.value
+              for family in subscriptions.PoolPaceCollector(
+                  lambda: subscriptions.subscriptions_snapshot(now=_fixture_now())).collect()
+              if family.name == "monitor_subscription_pool_runs_out_seconds" for sample in family.samples}
+    assert runout["codex:b"] == 7140  # 13:59 from the fixture's 12:00 clock
 
-    # Defect class: an on-pace reading is hot because the cumulative rate misses reset, and a cap
+    # Defect class: an on-pace reading runs out because the cumulative rate misses reset, and a cap
     # reading is near_cap even when the remainder lasts. Fixed rows, not the cache clock.
     def reading(used: float, delta: float, expected: float, lasts: bool, *, seconds: int | bool | None = 3600):
         state = "on_pace" if abs(delta) <= 2 else "deficit" if delta > 0 else "reserve"
@@ -539,20 +549,22 @@ def test_routing_status_of_a_pool_running_out_before_reset_is_never_cool(usage_f
 
     on_pace = subscriptions.pool_status(reading(15.5, 1.2, 14.3, False))
     assert (on_pace["status"], on_pace["pace_reason"]) == ("cool", "on_pace")
-    hot = subscriptions.pool_status(reading(68.0, 8.0, 60.0, False, seconds=7200))
-    assert (hot["status"], hot["pace_reason"], hot["runs_out_in_s"]) == ("hot", "runs_out_before_reset", 7200)
+    early = subscriptions.pool_status(reading(68.0, 8.0, 60.0, False, seconds=7200))
+    assert (early["status"], early["pace_reason"], early["runs_out_in_s"]) == ("cool", "runs_out_before_reset", 7200)
     lasts = subscriptions.pool_status(reading(99.0, -0.5, 99.5, True))
     assert (lasts["status"], lasts["pace_reason"]) == ("cool", "lasts_to_reset")
-    # The same edges the verdict uses: the cap that will not last, a deficit already out, the band
-    # boundary, and a boolean duration that is not a number of seconds.
+    # The same edges the verdict uses: the cap that will not last, a projected run-out already passed
+    # (measured headroom still decides), the band boundary, and a boolean duration that is not seconds.
     assert subscriptions.pool_status(reading(99.0, 8.0, 91.0, False))["status"] == "near_cap"
-    assert subscriptions.pool_status(reading(80.0, 8.0, 72.0, False, seconds=0))["pace_reason"] == "ran_out_before_reset"
-    assert subscriptions.pool_status(reading(42.0, 2.0, 40.0, False))["status"] == "cool"
-    assert subscriptions.pool_status(reading(42.0, 2.01, 39.99, False))["status"] == "hot"
-    assert subscriptions.pool_status(reading(40.0, 8.0, 32.0, False, seconds=False))["status"] == "hot"
+    elapsed = subscriptions.pool_status(reading(80.0, 8.0, 72.0, False, seconds=0))
+    assert (elapsed["status"], elapsed["pace_reason"], elapsed["spend_allowed"]) == ("cool", "runs_out_before_reset", True)
+    assert subscriptions.pool_status(reading(42.0, 2.0, 40.0, False))["pace_reason"] == "on_pace"
+    assert subscriptions.pool_status(reading(42.0, 2.01, 39.99, False))["pace_reason"] == "runs_out_before_reset"
+    assert subscriptions.pool_status(reading(40.0, 8.0, 32.0, False, seconds=False))["pace_reason"] == (
+        "runs_out_before_reset")
 
     # The visibility floor sees the provider percentage, before display rounding can
-    # lift 0.96 to 1.0 and call an early window hot.
+    # lift 0.96 to 1.0 and call an early window running out.
     assert subscriptions._pace(8.0, 0.96, False, None, None, _fixture_now())["reason"] == "too_early_in_window"
     assert subscriptions._pace(0.4, 0.70, False, None, None, _fixture_now())["reason"] == "too_early_in_window"
     assert subscriptions._pace(8.0, 1.0, False, None, None, _fixture_now())["status"] == "ok"
@@ -572,7 +584,7 @@ def test_routing_status_of_a_pool_running_out_before_reset_is_never_cool(usage_f
     assert _pool_pace_at_fixture_time()["pools"]["codex:b"]["pace_reason"] == "too_early_in_window"
 
     # A provider pace that omits the expected percentage uses the reset's elapsed
-    # fraction: a mid-window deficit stays hot, and an early window stays too early.
+    # fraction: a mid-window deficit still runs out before reset, and an early window stays too early.
     omitted = report["pace"]["secondary"]
     omitted.pop("expectedUsedPercent", None)
     omitted.update(deltaPercent=10.0, willLastToReset=False, etaSeconds=7200)
@@ -580,14 +592,14 @@ def test_routing_status_of_a_pool_running_out_before_reset_is_never_cool(usage_f
     report["usage"]["secondary"]["resetsAt"] = "2030-01-05T00:00:00Z"
     usage_files.cache.write_text(json.dumps(cache))
     omitted_pool = _pool_pace_at_fixture_time()["pools"]["codex:b"]
-    assert (omitted_pool["status"], omitted_pool["pace_reason"]) == ("hot", "runs_out_before_reset")
+    assert (omitted_pool["status"], omitted_pool["pace_reason"]) == ("cool", "runs_out_before_reset")
     omitted["deltaPercent"] = 0.48
     report["usage"]["secondary"]["usedPercent"] = 1.0
     report["usage"]["secondary"]["resetsAt"] = "2030-01-08T11:08:00Z"
     usage_files.cache.write_text(json.dumps(cache))
     assert _pool_pace_at_fixture_time()["pools"]["codex:b"]["pace_reason"] == "too_early_in_window"
 
-    # A boolean, string, or out-of-range percentage is unknown before any hot or cool verdict.
+    # A boolean, string, or out-of-range percentage is unknown before any pace verdict.
     # An absent pace at the cap stays near_cap. A missing expected percentage is not malformed.
     malformed = reading(68.0, 8.0, 60.0, False)
     for bad_used in (True, "68", float("nan"), 101):
@@ -621,7 +633,7 @@ def test_routing_status_of_a_pool_running_out_before_reset_is_never_cool(usage_f
         assert subscriptions.pool_status(row)["status"] == "unknown"
     supplied["usage"]["pace"]["secondary"]["expectedUsedPercent"] = None
     filled = subscriptions._cache_account(supplied, _fixture_now(), provider="codex")
-    assert subscriptions.pool_status(filled)["status"] == "hot"
+    assert subscriptions.pool_status(filled)["pace_reason"] == "runs_out_before_reset"
     supplied["usage"]["pace"]["secondary"]["expectedUsedPercent"] = 0.96
     supplied["usage"]["pace"]["secondary"]["willLastToReset"] = True
     supplied["usage"]["usage"]["secondary"]["usedPercent"] = 99.0
@@ -647,7 +659,7 @@ def test_routing_status_of_a_pool_running_out_before_reset_is_never_cool(usage_f
     # Defect class: an omitted or null expected percentage is filled from the
     # whole-second display timestamp. A weekly reset at 10:19:12.500, read at
     # 12:00:00, is just under one percent elapsed. The display timestamp makes
-    # that 1.0, so a deficit of 8 with eta 7200 is hot. Epoch seconds and epoch
+    # that 1.0, so a deficit of 8 with eta 7200 runs out before reset. Epoch seconds and epoch
     # milliseconds truncate the same way. The display timestamp stays whole seconds.
     def fractional_pool(resets_at, *, expected_key: bool):
         pace_row = {"deltaPercent": 8, "willLastToReset": False, "etaSeconds": 7200}

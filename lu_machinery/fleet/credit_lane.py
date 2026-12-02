@@ -700,24 +700,63 @@ def lane_credit_state(
 
 
 def active_pool_pace(record: Mapping[str, Any]) -> Mapping[str, Any]:
-    """A fresh, classified override published by Monitor for this record's pool."""
+    """A fresh pool verdict published by Monitor for this record's pool, with headroom to spend.
+
+    It replaces the lane's own weekly-pace reading whatever the target (reset or plan):
+    the pool verdict is the one pace authority, and a pool with headroom is never held
+    because it burns faster than its reset (owner order, machinery #1936).
+    """
     pace = _sub_mapping(record, "pool_pace")
-    if pace.get("target_reason") != "plan" or pace.get("stale") is not False:
-        return {}
-    if pace.get("target_verdict") not in ("behind", "on_target", "overflow"):
+    if pace.get("stale") is not False or pace.get("target_verdict") not in ("behind", "on_target"):
         return {}
     return pace
 
 
+def reserve_held(remaining_pct: float | None, reserve_pct: float | None) -> bool:
+    """True when a measured percent left is at or below the CTO reserve.
+
+    Both sides are decimal percentages; rounding to 6 places keeps ``100 - 84.8``
+    (``15.200000000000003``) on the held side of a 15.2 reserve.
+    """
+    return reserve_pct is not None and remaining_pct is not None and round(remaining_pct, 6) <= round(reserve_pct, 6)
+
+
+def weekly_remaining_pct(record: Mapping[str, Any]) -> float | None:
+    """The weekly window's percent left, the window the CTO reserve is defined on, else None.
+
+    Not :func:`plan_remaining_pct`: that is the tightest window, and a five-hour session
+    window running low says nothing about the weekly share kept for the CTO seat.
+    """
+    for value in (_sub_mapping(record, "codexbar").get("weekly_remaining_pct"), record.get("remaining_pct")):
+        number = _number(value)
+        if number is not None and math.isfinite(number) and 0.0 <= number <= 100.0:
+            return number
+    return None
+
+
+def cto_reserve_held(record: Mapping[str, Any]) -> bool:
+    """This Claude pool is at the CTO seat's reserve: no worker or reviewer spend, credit or not.
+
+    The reserve is a plan setting (``pool_pace.cto_reserve_pct``). The record's own weekly reading
+    decides, whether it is newer or older than Monitor's pool sample; Monitor's ``cto_reserve``
+    verdict decides only when the record has no weekly reading.
+    """
+    pace = _sub_mapping(record, "pool_pace")
+    reserve, weekly = _number(pace.get("cto_reserve_pct")), weekly_remaining_pct(record)
+    if reserve is not None and weekly is not None:
+        return reserve_held(weekly, reserve)
+    return pace.get("pace_reason") == "cto_reserve"
+
+
 def pool_pace_status(record: Mapping[str, Any], status: str | None, *, snapshot_stale: bool = False) -> str | None:
-    """Apply target pace to an advisory status while preserving independent capacity blocks."""
+    """A pool with headroom reads ``cool`` at any pace; independent capacity blocks stay."""
     plan = active_pool_pace(record) if not snapshot_stale else {}
     if not plan or status not in {"cool", "warm", "hot"}:
         return status
     runtime = _sub_mapping(record, "runtime")
     if runtime.get("headroom_blocked") or (status == "hot" and record.get("status_source") != "weekly_pace"):
         return status
-    return "hot" if plan["target_verdict"] == "overflow" else "cool"
+    return "cool"
 
 
 def pace_deficit_state(
@@ -751,10 +790,9 @@ def pace_deficit_state(
     record = info if isinstance(info, dict) else {}
     status = record.get("status") or (record.get("interactive") or {}).get("status")
     if not snapshot_stale and (target := active_pool_pace(record)):
-        overflow = target["target_verdict"] == "overflow"
         return {
-            "raw_deficit": overflow,
-            "uncovered": overflow,
+            "raw_deficit": False,
+            "uncovered": False,
             "covered_by": [],
             "status": pool_pace_status(record, status),
             "reason": target["pace_reason"],
@@ -1770,6 +1808,9 @@ def _capacity_class(
         or window_exhausted
         or (remaining is not None and remaining <= _NEAR_CAP_REMAINING_PCT)
     )
+    if cto_reserve_held(record):
+        # The pool still has quota, but it is the CTO seat's: a credit balance draws the same quota first.
+        return CAPACITY_AVOID, "Claude pool at its CTO seat reserve"
     if at_near_cap:
         if credit_relief:
             return CAPACITY_VERIFIED, f"near cap; {credit_reason}"
