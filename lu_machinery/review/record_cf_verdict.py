@@ -3542,7 +3542,8 @@ def _would_downgrade(reply: str) -> tuple[str, ...]:
     """Shadow record (#1942): the non-security P0-P2 findings review policy section 3 rule 3 would make follow-ups.
 
     A finding qualifies only when its origin is ``pre_existing`` with evidence that it lies outside the frozen
-    obligation, and it names its trigger. A missing field never qualifies a finding. Which findings block is unchanged.
+    obligation, and it names its trigger. A missing or null field never qualifies a finding (a strict-schema provider
+    such as Codex must send every key, so null means not given). Which findings block is unchanged.
     """
     structured = _structured_reply(reply)
     if structured is None:
@@ -3551,9 +3552,10 @@ def _would_downgrade(reply: str) -> tuple[str, ...]:
         finding["id"] for finding in structured[0]["findings"]
         if finding["category"] != "security"
         and finding["priority"] in LABELLED_PRIORITIES
-        and finding.get("origin", {}).get("kind") == "pre_existing"
-        and "outside_obligation" in finding["origin"]
-        and "trigger" in finding
+        and isinstance(origin := finding.get("origin"), Mapping)
+        and origin["kind"] == "pre_existing"
+        and isinstance(origin.get("outside_obligation"), str)
+        and isinstance(finding.get("trigger"), Mapping)
     )
 
 

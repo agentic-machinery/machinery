@@ -1809,6 +1809,33 @@ def test_would_downgrade_is_recorded_without_changing_blockers(monkeypatch, tmp_
     if "origin" in tags[0] and "trigger" not in tags[0]:
         payload["findings"][0]["trigger"] = {**_TRIGGER, "actor": " \t"}
         assert recorder._would_downgrade(json.dumps(payload)) == ()
+        payload["findings"][0]["trigger"] = None
+        assert recorder._would_downgrade(json.dumps(payload)) == ()
+        payload["findings"][0].update(origin={**_OUTSIDE, "outside_obligation": None}, trigger=_TRIGGER)
+        assert recorder._would_downgrade(json.dumps(payload)) == ()
+
+
+def test_codex_strict_findings_schema_accepts_null_audit_fields():
+    """Defect class: the Codex strict projection makes the optional audit fields (origin, trigger,
+    outside_obligation) mandatory, so a Codex reviewer must invent them and the shadow record flags them (#1942)."""
+    from jsonschema import Draft202012Validator
+
+    from lu_machinery.dispatcher.providers.codex import openai_strict_schema
+    from lu_machinery.review.review_contract import packaged_review_schema_bytes
+
+    payload = structured_review(3)
+    payload["findings"][0].update(origin=None, trigger=None)
+    payload["findings"][1].update(origin={"kind": "pre_existing", "outside_obligation": None}, trigger=_TRIGGER)
+    payload["findings"][2].update(origin=_OUTSIDE, trigger=None)
+    strict = openai_strict_schema(json.loads(packaged_review_schema_bytes()))
+    assert [error.message for error in Draft202012Validator(strict).iter_errors(payload)] == []
+    reply = json.dumps(payload)
+    assert recorder._would_downgrade(reply) == ()
+    assert recorder._blocking_finding_ids(reply) == {"F1", "F2", "F3"}
+
+
+@pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
+@pytest.mark.usefixtures("agent_runtime_roots")
 def test_security_verdict_fail_keeps_changes_requested(scanned_recorder, tmp_path, monkeypatch):
     """SECURITY_VERDICT FAIL with only P3 findings stays CHANGES_REQUESTED and status failure."""
     tasks, comments, _, _, _ = scanned_recorder
