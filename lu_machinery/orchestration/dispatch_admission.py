@@ -1452,12 +1452,17 @@ def _meter_observation(meter: str, budget: Mapping[str, Any]) -> tuple[Mapping[s
     agents = _mapping(budget.get("agents"))
     if meter.startswith("claude:"):
         row = _mapping(_mapping(budget.get("claude_accounts")).get(meter))
+        weekly_left = _left_percent(_mapping(row.get("weekly")))
         record: Mapping[str, Any] = {
-            "remaining_pct": _left_percent(_mapping(row.get("weekly"))),
+            "remaining_pct": weekly_left,
             "freshness": "fresh" if row.get("status") == "ok" and row.get("stale") is False else "unavailable",
             "stale": row.get("stale") is True or row.get("status") == "stale",
             "age_s": row.get("age_s"),
-            "codexbar": {"primary_remaining_pct": _left_percent(_mapping(row.get("session5h")))},
+            # The CTO reserve is judged on the weekly reading alone (credit_lane.weekly_remaining_pct).
+            "codexbar": {
+                "weekly_remaining_pct": weekly_left,
+                "primary_remaining_pct": _left_percent(_mapping(row.get("session5h"))),
+            },
         }
         # The aggregate Claude runtime row has no account attribution.
         return record, (row,)

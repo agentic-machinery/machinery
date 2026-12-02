@@ -403,6 +403,33 @@ def test_meter_exhaustion_defers_and_unknown_usage_keeps_fixed_cap(tmp_path, pro
     assert host_admission._monitor_json(_raise(ConnectionRefusedError("refused"))) == (None, "unreachable")
 
 
+@pytest.mark.parametrize(
+    ("pace_reason", "weekly", "session", "expected"),
+    [
+        ("cto_reserve", 40.0, 10.0, None),
+        (None, 14.0, 90.0, adm.MeterDefer.CTO_RESERVE),
+    ],
+    ids=["refilled-weekly-low-session", "weekly-at-reserve-high-session"],
+)
+def test_admission_judges_cto_reserve_on_the_weekly_reading(pace_reason, weekly, session, expected):
+    """Defect class: admission judges the CTO reserve from a non-weekly reading.
+
+    The account's own weekly ``left_pct`` decides over Monitor's pool verdict; the five-hour
+    window is neither the reserve floor nor a reason to fall back to that verdict.
+    """
+    now = datetime(2026, 12, 2, 13, 34, tzinfo=UTC)
+    pool = {"pool": "claude:a", "cto_reserve_pct": 15.0, "pace_reason": pace_reason}
+    budget = {
+        "generated_at": now.isoformat(),
+        "pools": {"claude:a": pool},
+        "claude_accounts": {"claude:a": {
+            "status": "ok", "stale": False, "age_s": 30.0, "updated": (now - timedelta(seconds=30)).isoformat(),
+            "weekly": {"left_pct": weekly}, "session5h": {"left_pct": session},
+        }},
+    }
+    assert adm._meter_defer("claude:a", budget, now) == ("fresh", expected)
+
+
 def test_stale_lane_does_not_disable_another_meters_quota_deferral(tmp_path, probe):
     """Defect class: one lane's stale row or global diagnostics.stale disables another meter's quota deferral."""
     tasks = tmp_path / "tasks"
