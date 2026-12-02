@@ -80,7 +80,11 @@ def test_cursor_structured_review_launch_requires_tools_to_finish_before_final_o
     brief = b"Original brief\r\n"
     wait_for_tools = b"Finish every tool call, including background checks, before sending a verdict."
     single_object = b"Return exactly one code-review-findings.v1 JSON object"
-    resend = b"If a delayed tool notification requires more verification"
+    resend = (
+        b"If any delayed tool or subagent notification arrives after your verdict, "
+        b"even when no more verification is needed and its result is already included, "
+        b"never write prose; finish any remaining work and resend only the complete bare JSON object."
+    )
 
     invocation = runtime_context.build(spec, env)
     assert invocation.stdin.endswith(brief)
