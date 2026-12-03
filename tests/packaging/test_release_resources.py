@@ -23,6 +23,14 @@ REPO = Path(__file__).resolve().parents[2]
 SHARED = "agents_extensions/shared/"
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _private_umask():
+    """Own the umask: the loader refuses group-writable context files, so fixtures must not inherit 0002."""
+    previous = os.umask(0o022)
+    yield
+    os.umask(previous)
+
+
 def _run(command, *, cwd, env=None):
     return subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True, timeout=180)
 
