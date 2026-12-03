@@ -924,6 +924,64 @@ def setup_record(monkeypatch, tmp_path, **kwargs):
     return result
 
 
+@pytest.mark.parametrize(
+    ("status", "reply", "digest", "error", "admitted"),
+    [
+        ("failed", "VERDICT: REQUEST_CHANGES", None, "review_gate_error", False),
+        ("failed", '{"schema_version":"code-review-findings.v1","findings":[]}', None, "review_gate_error", False),
+        ("failed", "The budget check releases a head that should still count.", None, "review_missing_verdict_line", False),
+        ("failed", None, None, None, True),
+        ("running", None, None, None, False),
+        ("failed", None, "a" * 64, None, False),
+    ],
+    ids=["recognized", "unparsable-json", "unparsable-prose", "settled-no-reply", "active", "unverifiable"],
+)
+def test_budget_check_agrees_with_dispatcher_admission_for_each_attempt_state(
+    monkeypatch, tmp_path, capsys, status, reply, digest, error, admitted,
+):
+    """Defect class: budget-check admits a review round the dispatcher refuses."""
+    from types import SimpleNamespace
+
+    from lu_machinery.common import task_store_paths
+    from lu_machinery.dispatcher import checks
+    from tests.review.record_support import BRANCH, REPOSITORY, recorded_verdict
+
+    tasks, comments, _ = setup_record(monkeypatch, tmp_path)
+    monkeypatch.setattr(task_store_paths, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(checks.store, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(recorder, "_pr_files_and_tier", lambda *_: ([], "high"))
+    for index, head in enumerate(("1" * 40, "2" * 40), start=1):
+        task_id = f"round-{index}"
+        write_task(tasks, task_id=task_id, worktree_base_sha=head, pr=42)
+        comments.append(recorded_verdict(head, "APPROVED", task_id=task_id))
+
+    attempt = "round-3"
+    write_task(
+        tasks, task_id=attempt, worktree_base_sha="3" * 40, pr=42, status=status,
+        reply=reply or "", result_sha256=hashlib.sha256(reply.encode()).hexdigest() if reply else digest,
+        error=error, returncode=(0 if error else 1) if status == "failed" else None,
+        provider_terminal_failure=False, schema_version=2, require_review_verdict=True, review_profile="code",
+        finished_at=None if status == "running" else "2026-09-23T12:01:00+00:00",
+    )
+    if reply is None:
+        (tasks / f"{attempt}.result").unlink()
+
+    exit_code = recorder.budget_check_main(["--repository", REPOSITORY, "--pr", "42"])
+    result = json.loads(capsys.readouterr().out)
+    try:
+        checks.check_review_budget(SimpleNamespace(pr=42, branch=BRANCH), {"github": REPOSITORY}, SHA)
+    except ValueError as exc:
+        dispatch_refusal = str(exc)
+    else:
+        dispatch_refusal = None
+
+    assert (result["admitted"], dispatch_refusal is None) == (admitted, admitted), (result, dispatch_refusal)
+    assert exit_code == (0 if admitted else 1)
+    if not admitted:
+        assert result["refusal"].startswith("REVIEW_BUDGET_EXHAUSTED:")
+        assert dispatch_refusal == f"review dispatch refused: {result['refusal']}"
+
+
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
 @pytest.mark.parametrize(
     "risk,path,default_cap",
