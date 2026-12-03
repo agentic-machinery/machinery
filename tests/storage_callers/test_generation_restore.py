@@ -17,6 +17,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 from collections import namedtuple
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1858,3 +1859,242 @@ def test_publisher_refuses_another_stores_generation_as_candidate(publish_store,
             assert refused.value.reason == "candidate_is_store_file", candidate
             assert {data_dir: _store_tree(data_dir) for data_dir in stores} == before
     assert alias.samefile(foreign_selected)
+
+
+def _prune_store(publish_store) -> tuple[Path, Path, list[Path]]:
+    """Three published generations, the newest selected: the oldest is outside newest-2 and not displaced."""
+    selector, directory, g1 = publish_store
+    g2 = _add_generation(directory, "20261130T020000Z", ["g2"], previous=g1.name)
+    g3 = _add_generation(directory, "20261130T030000Z", ["g3"], previous=g2.name)
+    _select(selector, g3)
+    return selector, directory, [g1, g2, g3]
+
+
+def _keep_reasons(plan: dict) -> dict[str, list[str]]:
+    return {row["name"]: row["reasons"] for row in plan["keep"]}
+
+
+def test_prune_keeps_generation_open_in_another_process(publish_store):
+    """Defect class: a generation with an open reader is removed (the F_WRLCK lease reader check)."""
+    selector, _directory, (g1, g2, g3) = _prune_store(publish_store)
+    script = (
+        "import sqlite3, sys; c = sqlite3.connect(sys.argv[1], uri=True); "
+        "c.execute('SELECT count(*) FROM items').fetchone(); print('ready', flush=True); sys.stdin.read()"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", script, g1.as_uri() + "?mode=ro"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    )
+    try:
+        assert child.stdout is not None
+        assert select.select([child.stdout], [], [], 10)[0], "child did not open the generation"
+        assert child.stdout.readline() == b"ready\n"
+        plan = generations.plan_prune(selector)
+        assert _keep_reasons(plan)[g1.name] == ["open_reader"]
+        assert plan["remove"] == []
+    finally:
+        child.kill()
+        child.communicate(timeout=10)
+    plan = generations.plan_prune(selector)
+    assert [row["name"] for row in plan["remove"]] == [g1.name]
+    assert _keep_reasons(plan) == {g2.name: ["newest", "displaced"], g3.name: ["selected", "newest"]}
+
+    # A reader that opens after apply's leases are taken, before the unlink, breaks a lease and keeps the file.
+    opener = "import sys; f = open(sys.argv[1], 'rb'); f.read(16); print('opened', flush=True); sys.stdin.read()"
+    real_write_receipt = generations._write_receipt
+    late: list[subprocess.Popen] = []
+
+    def open_during_tombstone(generation, payload):
+        leased = []
+        for entry in Path("/proc/self/fd").iterdir():
+            with contextlib.suppress(OSError):
+                if os.readlink(entry) == str(g1):
+                    leased.append(int(entry.name))
+        assert leased, "apply holds no descriptor on the generation while tombstoning it"
+        late.append(
+            subprocess.Popen(
+                [sys.executable, "-c", opener, str(g1)], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            )
+        )
+        wait_until(
+            lambda: any(fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for fd in leased),
+            timeout=10,
+            message="the late reader's open to break the write lease",
+        )
+        real_write_receipt(generation, payload)
+
+    try:
+        with generations.writer_lock(selector) as held, pytest.MonkeyPatch.context() as patch:
+            patch.setattr(generations, "_write_receipt", open_during_tombstone)
+            result = generations.apply_prune(held, expect_plan=plan["plan_sha256"])
+        assert [(row["name"], row["result"]) for row in result["results"]] == [(g1.name, "kept_now_busy")]
+        assert g1.exists()
+        assert generations.read_receipt(g1)["state"] == "published"  # type: ignore[index]
+        assert late[0].stdout is not None and late[0].stdout.readline() == b"opened\n"
+        assert _keep_reasons(generations.plan_prune(selector))[g1.name] == ["open_reader"]
+    finally:
+        for child in late:
+            child.kill()
+            child.communicate(timeout=10)
+
+    # Once apply has taken the name away under its leases, no open by name reaches the file, however late.
+    real_rename = os.rename
+    after_rename: list[int] = []
+
+    def open_after_rename(src, dst):
+        real_rename(src, dst)
+        if Path(src) == g1:
+            probe = "import sys; open(sys.argv[1], 'rb')"
+            after_rename.append(
+                subprocess.run([sys.executable, "-c", probe, str(g1)], stderr=subprocess.DEVNULL, timeout=10).returncode
+            )
+
+    plan = generations.plan_prune(selector)
+    with generations.writer_lock(selector) as held, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(generations.os, "rename", open_after_rename)
+        result = generations.apply_prune(held, expect_plan=plan["plan_sha256"])
+    assert [(row["name"], row["result"]) for row in result["results"]] == [(g1.name, "removed")]
+    assert after_rename == [1]
+    assert not g1.exists() and not list(g1.parent.glob("*.pruning"))
+
+
+def test_prune_treats_lease_failure_as_unprovable_never_as_no_reader(publish_store, monkeypatch):
+    """Defect class: a lease failure (not the owner, no lease support, no SIGIO guard) is treated as no reader."""
+    selector, _directory, (g1, _g2, _g3) = _prune_store(publish_store)
+    real_fcntl = fcntl.fcntl
+
+    def refuse_lease(fd, command, *args):
+        if command == fcntl.F_SETLEASE:
+            raise OSError(errno.EACCES, "not the owner")
+        return real_fcntl(fd, command, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(generations.fcntl, "fcntl", refuse_lease)
+        plan = generations.plan_prune(selector)
+    assert _keep_reasons(plan)[g1.name] == ["lease_unprovable"]
+    assert plan["remove"] == []
+
+    with monkeypatch.context() as patch:
+        patch.delattr(generations.fcntl, "F_SETLEASE")
+        assert _keep_reasons(generations.plan_prune(selector))[g1.name] == ["lease_unprovable"]
+
+    # Off the main thread SIGIO cannot be ignored, so no lease is taken.
+    plans: list[dict] = []
+    worker = threading.Thread(target=lambda: plans.append(generations.plan_prune(selector)))
+    worker.start()
+    worker.join(timeout=30)
+    assert _keep_reasons(plans[0])[g1.name] == ["lease_unprovable"]
+
+
+def test_prune_keeps_pinned_generation(publish_store, capsys):
+    """Defect class: a pinned generation is removed."""
+    selector, directory, (g1, _g2, _g3) = _prune_store(publish_store)
+    store = ["--store", str(selector)]
+    assert cli.main(["pin", g1.name, "--reason", "named by a tracked baseline", *store]) == 0
+    pin = json.loads((directory / f"{g1.name}.pin.json").read_text(encoding="utf-8"))
+    assert pin["generation"] == g1.name and pin["reason"] == "named by a tracked baseline"
+    plan = generations.plan_prune(selector)
+    assert _keep_reasons(plan)[g1.name] == ["pinned"]
+    assert plan["remove"] == []
+    capsys.readouterr()
+    assert cli.main(["generations", "--json", *store]) == 0
+    rows = {row["name"]: row for row in json.loads(capsys.readouterr().out)["generations"]}
+    assert rows[g1.name]["pinned"] is True
+
+    missing = "sources.20261129T000000Z-000000000000.db"
+    assert cli.main(["pin", missing, "--reason", "x", *store]) == 3
+    assert "pin refused: generation_missing" in capsys.readouterr().err
+
+    assert cli.main(["unpin", g1.name, *store]) == 0
+    assert [row["name"] for row in generations.plan_prune(selector)["remove"]] == [g1.name]
+
+
+def test_prune_keeps_generation_displaced_by_last_switch(publish_store):
+    """Defect class: the generation displaced by the last selector switch is removed after restore then publish."""
+    selector, directory, g1 = publish_store
+    g2 = _add_generation(directory, "20261130T020000Z", ["g2"], previous=g1.name)
+    g3 = _add_generation(directory, "20261130T030000Z", ["g3"], previous=g2.name)
+    g4 = _add_generation(directory, "20261130T040000Z", ["g4"], previous=g3.name)
+    _select(selector, g4)
+    with generations.writer_lock(selector) as held:
+        generations.publish_generation(g2, held, mode="restore")
+    candidate = selector.parent / "candidate.db"
+    _make_sqlite_file(candidate, ["g2", "g5"])
+    with generations.writer_lock(selector) as held:
+        g5 = generations.publish_generation(
+            candidate, held, mode="publish", now=datetime(2026, 11, 30, 5, 0, 0, tzinfo=UTC)
+        ).generation
+    plan = generations.plan_prune(selector)
+    assert plan["last_switch"] == {"source": "record", "displaced": g2.name}
+    assert _keep_reasons(plan) == {
+        g2.name: ["displaced"],
+        g4.name: ["newest"],
+        g5.name: ["selected", "newest"],
+    }
+    assert [row["name"] for row in plan["remove"]] == [g1.name, g3.name]
+
+    # A restore leaves the receipt's previous unchanged, so only the switch record names what it displaced.
+    with generations.writer_lock(selector) as held:
+        generations.publish_generation(g1, held, mode="restore")
+        generations.publish_generation(g3, held, mode="restore")
+    plan = generations.plan_prune(selector)
+    assert plan["last_switch"] == {"source": "record", "displaced": g1.name}
+    assert _keep_reasons(plan)[g1.name] == ["displaced"]
+    assert [row["name"] for row in plan["remove"]] == [g2.name]
+
+    # A crash after the next switch is recorded but before the selector moves keeps the committed answer.
+    class _Crash(BaseException):
+        pass
+
+    def crash(*_args, **_kwargs):
+        raise _Crash
+
+    with pytest.raises(_Crash), generations.writer_lock(selector) as held, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(generations.os, "symlink", crash)
+        generations.publish_generation(g4, held, mode="restore")
+    assert selector.resolve() == g3.resolve()
+    plan = generations.plan_prune(selector)
+    assert plan["last_switch"] == {"source": "record", "displaced": g1.name}
+    assert _keep_reasons(plan)[g1.name] == ["displaced"]
+
+    # A selection the record cannot account for refuses the plan instead of guessing.
+    _select(selector, g2)
+    with pytest.raises(generations.GenerationError) as unresolved:
+        generations.plan_prune(selector)
+    assert unresolved.value.reason == "last_switch_unresolved"
+
+    # A restore onto a missing selector displaces nothing and is recorded, so prune is not refused forever.
+    selector.unlink()
+    with generations.writer_lock(selector, allow_missing=True) as held:
+        generations.publish_generation(g4, held, mode="restore")
+    assert generations.plan_prune(selector)["last_switch"] == {"source": "record", "displaced": None}
+
+
+def test_prune_apply_refuses_a_plan_that_no_longer_matches(publish_store, capsys):
+    """Defect class: --apply proceeds with a plan hash that no longer matches the re-derived plan."""
+    selector, directory, (g1, g2, g3) = _prune_store(publish_store)
+    store = ["--store", str(selector)]
+    capsys.readouterr()
+    assert cli.main(["prune", "--json", *store]) == 0
+    stale = json.loads(capsys.readouterr().out)
+    assert [row["name"] for row in stale["remove"]] == [g1.name]
+
+    g0 = _add_generation(directory, "20261130T005000Z", ["g0"])
+    assert cli.main(["prune", "--apply", "--expect-plan", stale["plan_sha256"], "--json", *store]) == 3
+    assert "prune refused: prune_plan_changed" in capsys.readouterr().err
+    assert cli.main(["prune", "--apply", "--json", *store]) == 3
+    assert "prune refused: expect_plan_required" in capsys.readouterr().err
+    assert g0.exists() and g1.exists()
+
+    assert cli.main(["prune", "--json", *store]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert [row["name"] for row in plan["remove"]] == [g0.name, g1.name]
+    assert cli.main(["prune", "--apply", "--expect-plan", plan["plan_sha256"], "--json", *store]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert [(row["name"], row["result"]) for row in result["results"]] == [(g0.name, "removed"), (g1.name, "removed")]
+    assert not g0.exists() and not g1.exists() and g2.exists() and g3.exists()
+    tombstone = generations.read_receipt(g1)
+    assert tombstone is not None and tombstone["state"] == "pruned"
+    assert tombstone["prune_plan_sha256"] == plan["plan_sha256"]
+    assert cli.main(["generations", "--json", *store]) == 0
+    rows = {row["name"]: row for row in json.loads(capsys.readouterr().out)["generations"]}
+    assert rows[g1.name]["present"] is False and rows[g1.name]["receipt_state"] == "pruned"

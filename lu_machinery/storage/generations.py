@@ -37,8 +37,23 @@ Store operations work against a selector path (``data/sources.db``) or a
 ``lu_machinery.storage.topology``; the lock and stage bookkeeping the write
 guard reads lives in ``lu_machinery.lib.readonly_sqlite``.
 
-Retention: publication keeps every generation. Pruning is a separate,
-operator-run command and is not part of this module.
+Retention: publication keeps every generation; no automation deletes one.
+Every selector switch first records the generation it displaces, and the last
+committed switch as ``prior``, in ``data/sources-generations/.last-switch.json``. ``plan_prune`` (read-only)
+splits the present generations into a keep set with stable reason codes
+(``selected``, ``newest``, ``displaced``, ``pinned``, ``open_reader``,
+``lease_unprovable``, ``receipt_unverified``, ``other_links``,
+``not_regular_file``, ``sidecar_not_regular_file``) and a remove set, and hashes
+the plan; an otherwise removable generation whose bytes do not hash to its
+receipt is kept as ``receipt_unverified``. ``apply_prune``, run only by an operator-authorized
+``storage prune --apply --expect-plan <hash>``, re-derives the plan under the
+writer lock, refuses ``prune_plan_changed`` if the hash differs, and for each planned generation
+re-hashes it, holds write leases on it and its sidecars, writes a ``pruned``
+tombstone receipt, renames it to ``.<name>.pruning`` while the leases hold,
+re-checks them and unlinks it. Owner lock recovery renames an interrupted
+``.<name>.pruning`` back to its name.
+``pin_generation``/``unpin_generation`` write and remove ``<name>.pin.json``
+under the same lock.
 """
 
 from __future__ import annotations
@@ -119,11 +134,14 @@ __all__ = [
     "SelectorSwitchNotDurable",
     "StoreKind",
     "StoreRef",
+    "apply_prune",
     "inspect_selector",
     "is_generation_name",
     "is_stage_name",
     "live_store_path",
     "one_generation",
+    "pin_generation",
+    "plan_prune",
     "publish_generation",
     "reader_pin",
     "rebaseline_generation",
@@ -132,6 +150,7 @@ __all__ = [
     "stage_growth_bytes",
     "store_kind",
     "store_writer",
+    "unpin_generation",
     "verify_selection",
     "writable_open_refusal",
     "writer_lock",
@@ -143,6 +162,16 @@ writable_open_refusal = writable_store_refusal
 WRITER_LOCK_NAME = STORE_WRITER_LOCK_NAME
 RECEIPT_SUFFIX = ".receipt.json"
 RECEIPT_SCHEMA = "sources-generation.receipt.v1"
+PIN_SUFFIX = ".pin.json"
+PIN_SCHEMA = "sources-generation.pin.v1"
+LAST_SWITCH_NAME = ".last-switch.json"
+# ``prune --apply`` renames a generation to ``.<name>.pruning`` just before unlinking it.
+QUARANTINE_SUFFIX = ".pruning"
+LAST_SWITCH_SCHEMA = "sources-generation.last-switch.v1"
+PRUNE_PLAN_SCHEMA = "sources-generation.prune-plan.v1"
+PRUNE_RESULT_SCHEMA = "sources-generation.prune-result.v1"
+# The selected generation plus the one before it: one on-disk rollback step.
+DEFAULT_KEEP_NEWEST = 2
 # A process started by ``python -m lu_machinery.storage write`` inherits the
 # parent's locked descriptor, selector and bound stage path/inode.
 ENV_WRITER_FD = ENV_STORE_WRITER_FD
@@ -769,21 +798,25 @@ def receipt_path(generation: Path) -> Path:
 
 
 def read_receipt(generation: Path) -> dict[str, Any] | None:
-    target = receipt_path(generation)
+    return _read_json_file(receipt_path(generation), kind="receipt")
+
+
+def _read_json_file(target: Path, *, kind: str) -> dict[str, Any] | None:
+    """Read a bounded JSON object without following a symlink; ``None`` when absent."""
     try:
         fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:
         return None
     except OSError as error:
         if error.errno == errno.ELOOP:
-            raise GenerationError("receipt_not_regular_file") from None
+            raise GenerationError(f"{kind}_not_regular_file") from None
         raise
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
-            raise GenerationError("receipt_not_regular_file")
+            raise GenerationError(f"{kind}_not_regular_file")
         if info.st_size > _MAX_RECEIPT_BYTES:
-            raise GenerationError("receipt_malformed")
+            raise GenerationError(f"{kind}_malformed")
         with os.fdopen(fd, "rb") as stream:
             fd = -1
             raw = stream.read(_MAX_RECEIPT_BYTES + 1)
@@ -791,19 +824,23 @@ def read_receipt(generation: Path) -> dict[str, Any] | None:
         if fd >= 0:
             os.close(fd)
     if len(raw) > _MAX_RECEIPT_BYTES:
-        raise GenerationError("receipt_malformed")
+        raise GenerationError(f"{kind}_malformed")
     try:
         text = raw.decode("utf-8")
         loaded = json_depth.loads(text, max_depth=512)
     except (UnicodeDecodeError, ValueError, RecursionError):
-        raise GenerationError("receipt_malformed") from None
+        raise GenerationError(f"{kind}_malformed") from None
     if not isinstance(loaded, dict):
-        raise GenerationError("receipt_malformed")
+        raise GenerationError(f"{kind}_malformed")
     return loaded
 
 
 def _write_receipt(generation: Path, payload: dict[str, Any]) -> None:
-    target = receipt_path(generation)
+    _write_json_atomic(receipt_path(generation), payload)
+
+
+def _write_json_atomic(target: Path, payload: dict[str, Any]) -> None:
+    """Write ``payload`` beside ``target`` under a dot temporary name, fsync, replace, fsync the directory."""
     temporary = target.with_name(f".{target.name}.{secrets.token_hex(4)}.tmp")
     try:
         with temporary.open("x", encoding="utf-8") as stream:
@@ -966,7 +1003,9 @@ def _recover_publication(selector: Path, state: SelectorState, *, allow_selected
 
         cleanup: list[tuple[Path, tuple[str, ...]]] = [(data, (".sources-staging.*", f".{selector.name}.*.link"))]
         if info is not None:
-            cleanup.append((directory, (f".*{RECEIPT_SUFFIX}.*.tmp",)))
+            cleanup.append(
+                (directory, (f".*{RECEIPT_SUFFIX}.*.tmp", f".*{PIN_SUFFIX}.*.tmp", f".{LAST_SWITCH_NAME}.*.tmp"))
+            )
         for parent, patterns in cleanup:
             removed = False
             for path in parent.iterdir():
@@ -978,6 +1017,23 @@ def _recover_publication(selector: Path, state: SelectorState, *, allow_selected
                 _LOG.warning("publication_recovery_removed %r (%d bytes)", path.name, size)
             if removed:
                 _fsync_path(parent, directory=True)
+
+        if info is not None:
+            # A prune interrupted between its rename and unlink: give the file its name back.
+            # Its tombstone receipt stays, so only another authorized prune removes it.
+            restored = False
+            for path in directory.iterdir():
+                original = path.name[1:].removesuffix(QUARANTINE_SUFFIX)
+                if not (path.name.startswith(".") and path.name.endswith(QUARANTINE_SUFFIX)):
+                    continue
+                if not is_generation_name(original) or os.path.lexists(directory / original):
+                    _LOG.warning("prune_quarantine_left %r", path.name)
+                    continue
+                os.rename(path, directory / original)
+                restored = True
+                _LOG.warning("prune_quarantine_restored %r", original)
+            if restored:
+                _fsync_path(directory, directory=True)
 
         if state.layout == "selector" and state.generation is not None:
             try:
@@ -1204,14 +1260,52 @@ def _seal_candidate(candidate: Path, fd: int, initial: os.stat_result) -> os.sta
     return held
 
 
-def _switch_selector(selector: Path, name: str) -> None:
+def _switch_selector(selector: Path, name: str, *, displaced: Path | None) -> None:
+    """Record the generation this switch displaces, then replace the selector.
+
+    ``prune`` keeps the recorded generation, so a restore followed by a publish
+    never loses the state either switch replaced. The record also carries
+    ``prior``, the last committed switch resolved against the current
+    selection, so a crash between the record and the replace leaves the
+    committed answer readable: ``_resolve_last_switch`` picks whichever of the
+    two the selector names. A failed replace restores the previous record.
+    """
+    directory = selector.parent / GENERATIONS_DIRNAME
+    record = directory / LAST_SWITCH_NAME
+    # Re-selecting the selected generation changes nothing; no selection (bootstrap,
+    # a missing selector) displaces nothing and is recorded with displaced null.
+    recording = displaced is None or displaced.name != name
+    old: dict[str, Any] | None = None
+    payload: dict[str, Any] | None = None
+    if recording:
+        committed: dict[str, Any] | None = None
+        with contextlib.suppress(GenerationError):
+            # A malformed or unresolvable record is replaced; prior then stays unknown (null).
+            old = _read_json_file(record, kind="last_switch")
+            if displaced is not None:
+                committed = _resolve_last_switch(directory, displaced)
+        payload = {
+            "schema": LAST_SWITCH_SCHEMA,
+            "selected": name,
+            "displaced": None if displaced is None else displaced.name,
+            "prior": None if committed is None or displaced is None else {"selected": displaced.name, **committed},
+            "switched_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
     temporary = selector.parent / f".{selector.name}.{secrets.token_hex(6)}.link"
-    os.symlink(f"{GENERATIONS_DIRNAME}/{name}", temporary)
     try:
+        if payload is not None:
+            _write_json_atomic(record, payload)
+        os.symlink(f"{GENERATIONS_DIRNAME}/{name}", temporary)
         os.replace(temporary, selector)
     except OSError:
         with contextlib.suppress(OSError):
             temporary.unlink()
+        if payload is not None:
+            with contextlib.suppress(OSError):
+                if old is None:
+                    record.unlink(missing_ok=True)
+                else:
+                    _write_json_atomic(record, old)
         raise
     try:
         _fsync_path(selector.parent, directory=True)
@@ -1293,7 +1387,7 @@ def _commit_sealed_candidate(
             payload.update(extra_receipt_fields)
         _write_receipt(generation, payload)
         generation_fingerprint = fingerprint(generation)
-        _switch_selector(selector, generation.name)
+        _switch_selector(selector, generation.name, displaced=None if mode == "bootstrap" else previous)
     except SelectorSwitchNotDurable:
         # Either selector may survive a crash. Both generations must stay intact.
         raise
@@ -1657,7 +1751,7 @@ def publish_generation(
                 live=live,
             )
             generation_fingerprint = fingerprint(generation)
-            _switch_selector(selector, generation.name)
+            _switch_selector(selector, generation.name, displaced=previous)
             held.generation = generation
             held.fingerprint = generation_fingerprint
             held.layout = "selector"
@@ -1733,25 +1827,512 @@ def generation_status(selector: Path) -> dict[str, Any]:
     directory = selector.parent / GENERATIONS_DIRNAME
     retained: list[dict[str, Any]] = []
     if directory.is_dir() and not directory.is_symlink():
-        for path in sorted(directory.iterdir()):
-            if is_generation_name(path.name):
-                try:
-                    receipt = read_receipt(path) or {}
-                except GenerationError as error:
-                    receipt = {"state": error.reason}
-                retained.append(
-                    {
-                        "name": path.name,
-                        "size_bytes": path.lstat().st_size,
-                        "selected": state.generation is not None and path == state.generation,
-                        "receipt_state": receipt.get("state"),
-                        "previous": receipt.get("previous"),
-                    }
-                )
+        present = {path.name for path in directory.iterdir() if is_generation_name(path.name)}
+        # A pruned generation leaves only its tombstone receipt.
+        tombstones = {
+            path.name.removesuffix(RECEIPT_SUFFIX)
+            for path in directory.iterdir()
+            if path.name.endswith(RECEIPT_SUFFIX) and is_generation_name(path.name.removesuffix(RECEIPT_SUFFIX))
+        }
+        for name in sorted(present | tombstones):
+            path = directory / name
+            try:
+                receipt = read_receipt(path) or {}
+            except GenerationError as error:
+                receipt = {"state": error.reason}
+            exists = name in present
+            retained.append(
+                {
+                    "name": name,
+                    "present": exists,
+                    "size_bytes": path.lstat().st_size if exists else receipt.get("size_bytes"),
+                    "selected": state.generation is not None and path == state.generation,
+                    "pinned": os.path.lexists(_pin_path(directory, name)),
+                    "receipt_state": receipt.get("state"),
+                    "previous": receipt.get("previous"),
+                }
+            )
     return {
         "layout": state.layout,
         "reason": state.reason,
         "selected": None if state.generation is None else state.generation.name,
         "held": None if state.generation is None else is_held(state.generation),
         "generations": retained,
+    }
+
+
+def _pin_path(directory: Path, name: str) -> Path:
+    return directory / f"{name}{PIN_SUFFIX}"
+
+
+def _require_generation_name(name: str) -> str:
+    if not isinstance(name, str) or not is_generation_name(name):
+        raise GenerationError("invalid_generation_name", "give the bare name sources.<utc>-<sha12>.db")
+    return name
+
+
+def _generations_directory(selector: Path) -> Path:
+    directory = selector.parent / GENERATIONS_DIRNAME
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        raise GenerationError("generations_dir_missing") from None
+    except OSError as error:
+        raise GenerationError("store_fs_unhealthy", error.strerror or "") from error
+    if not stat.S_ISDIR(info.st_mode):
+        raise GenerationError("generations_dir_not_real_directory")
+    return directory
+
+
+def pin_generation(held: HeldWriter, name: str, *, reason: str, now: datetime | None = None) -> Path:
+    """Write ``<name>.pin.json`` so ``prune`` keeps the generation; requires the held writer lock."""
+    _assert_owns_lock(held)
+    _require_generation_name(name)
+    if not isinstance(reason, str) or not reason.strip():
+        raise GenerationError("pin_reason_required")
+    directory = _generations_directory(held.selector)
+    try:
+        info = (directory / name).lstat()
+    except FileNotFoundError:
+        raise GenerationError("generation_missing") from None
+    except OSError as error:
+        raise GenerationError("store_fs_unhealthy", error.strerror or "") from error
+    if not stat.S_ISREG(info.st_mode):
+        raise GenerationError("generation_not_regular_file")
+    pin = _pin_path(directory, name)
+    stamp = (now or datetime.now(UTC)).astimezone(UTC)
+    try:
+        _write_json_atomic(
+            pin,
+            {
+                "schema": PIN_SCHEMA,
+                "generation": name,
+                "reason": reason.strip(),
+                "pinned_at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+        )
+    except OSError as error:
+        raise GenerationError("store_fs_unhealthy", error.strerror or "") from error
+    return pin
+
+
+def unpin_generation(held: HeldWriter, name: str) -> None:
+    """Remove ``<name>.pin.json``; requires the held writer lock."""
+    _assert_owns_lock(held)
+    _require_generation_name(name)
+    directory = _generations_directory(held.selector)
+    try:
+        _pin_path(directory, name).unlink()
+        _fsync_path(directory, directory=True)
+    except FileNotFoundError:
+        raise GenerationError("not_pinned") from None
+    except OSError as error:
+        raise GenerationError("store_fs_unhealthy", error.strerror or "") from error
+
+
+@contextlib.contextmanager
+def _lease_probes_allowed() -> Iterator[bool]:
+    """Ignore ``SIGIO`` while probing leases; off the main thread no probe is safe, so none is made.
+
+    A process that opens a file while this one holds a lease on it makes the
+    kernel send ``SIGIO`` here, whose default action ends the process.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield False
+        return
+    previous = signal.signal(signal.SIGIO, signal.SIG_IGN)
+    try:
+        yield True
+    finally:
+        if previous is not None:
+            # None: a handler installed outside Python, which Python cannot reinstall; SIGIO stays ignored.
+            signal.signal(signal.SIGIO, previous)
+
+
+@contextlib.contextmanager
+def _write_leases(paths: Sequence[Path]) -> Iterator[tuple[str, list[int]]]:
+    """Hold a write lease on every path, yielding ``("free", fds)``, or ``("busy"|"unprovable", [])``.
+
+    The kernel grants a write lease only when the lease taker's descriptor is
+    the file's only open file description, whoever (any UID or namespace) holds
+    another, so ``busy`` means some process has the file open. Any other
+    failure (not the owner, no lease support) is ``unprovable``. Leases end
+    when the descriptors close on exit. Callers ignore ``SIGIO``
+    (``_lease_probes_allowed``): an opener breaking a lease signals this process.
+    """
+    setlease = getattr(fcntl, "F_SETLEASE", None)
+    if setlease is None:
+        yield ("unprovable", [])
+        return
+    fds: list[int] = []
+    try:
+        state = "free"
+        for path in paths:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            except OSError:
+                state = "unprovable"
+                break
+            fds.append(fd)
+            try:
+                fcntl.fcntl(fd, setlease, fcntl.F_WRLCK)
+            except OSError as error:
+                state = "busy" if error.errno == errno.EAGAIN else "unprovable"
+                break
+        yield (state, fds if state == "free" else [])
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def _leases_intact(fds: Sequence[int]) -> bool:
+    """False once any held write lease is being broken by an opener (or was revoked)."""
+    getlease = getattr(fcntl, "F_GETLEASE", None)
+    if getlease is None:
+        return False
+    try:
+        return all(fcntl.fcntl(fd, getlease) == fcntl.F_WRLCK for fd in fds)
+    except OSError:
+        return False
+
+
+def _generation_lease(path: Path, companions: Sequence[Path], *, can_probe: bool) -> str:
+    """Momentary lease state of a generation and its existing sidecars."""
+    if not can_probe:
+        return "unprovable"
+    with _write_leases([path, *companions]) as (state, _fds):
+        return state
+
+
+def _companion_paths(path: Path) -> list[Path]:
+    """The generation's existing ``-wal``/``-shm``/``-journal`` paths, in a fixed order."""
+    return [Path(f"{path}{suffix}") for suffix in _inspect_companions(path, sidecar_error="sidecar_not_regular_file")]
+
+
+def _quarantine_path(generation: Path) -> Path:
+    return generation.with_name(f".{generation.name}{QUARANTINE_SUFFIX}")
+
+
+def _content_stamp(path: Path) -> tuple[str, tuple[int, ...]]:
+    """SHA-256 of the file through one descriptor, with the identity and times it had while hashed."""
+    with _open_candidate(path) as fd:
+        digest, _size = _hash_held_fd(fd)
+        info = os.fstat(fd)
+    return digest, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _verified_receipt(path: Path, info: os.stat_result) -> dict[str, Any] | None:
+    """The receipt when it names this file, is ``published`` or ``pruned`` and matches its size."""
+    try:
+        receipt = read_receipt(path)
+    except GenerationError:
+        return None
+    if (
+        receipt is None
+        or receipt.get("schema") != RECEIPT_SCHEMA
+        or receipt.get("generation") != path.name
+        or receipt.get("state") not in ("published", "pruned")
+        or not isinstance(receipt.get("sha256"), str)
+        or _SHA256_RE.fullmatch(receipt["sha256"]) is None
+        or type(receipt.get("size_bytes")) is not int
+        or receipt["size_bytes"] != info.st_size
+    ):
+        return None
+    return receipt
+
+
+def _valid_switch_answer(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and value.get("source") in ("record", "receipt")
+        and (value.get("displaced") is None or (isinstance(value["displaced"], str) and is_generation_name(value["displaced"])))
+    )
+
+
+def _resolve_last_switch(directory: Path, selected: Path) -> dict[str, Any] | None:
+    """The generation the last committed selector switch displaced, or ``None`` when it cannot be resolved.
+
+    ``record``: the switch record (or its ``prior``, when the newest switch never
+    committed) names the current selection. ``receipt``: no record exists
+    (every switch predates records); the selected receipt's ``previous`` is the
+    only recorded predecessor, exact for a publish, and the plan says so.
+    """
+    record = _read_json_file(directory / LAST_SWITCH_NAME, kind="last_switch")
+    if record is None:
+        try:
+            receipt = read_receipt(selected)
+        except GenerationError:
+            receipt = None
+        previous = None if receipt is None else receipt.get("previous")
+        if not isinstance(previous, str) or not is_generation_name(previous):
+            previous = None
+        return {"source": "receipt", "displaced": previous}
+    prior = record.get("prior")
+    if (
+        record.get("schema") != LAST_SWITCH_SCHEMA
+        or not isinstance(record.get("selected"), str)
+        or not (
+            record.get("displaced") is None
+            or (isinstance(record.get("displaced"), str) and is_generation_name(record["displaced"]))
+        )
+        or not (prior is None or (_valid_switch_answer(prior) and isinstance(prior.get("selected"), str)))
+    ):
+        raise GenerationError("last_switch_malformed")
+    if record["selected"] == selected.name:
+        return {"source": "record", "displaced": record["displaced"]}
+    if prior is not None and prior["selected"] == selected.name:
+        # The newest switch was recorded but never committed.
+        return {"source": prior["source"], "displaced": prior["displaced"]}
+    return None
+
+
+def _plan_sha256(selected: str, keep_newest: int, remove: list[dict[str, Any]]) -> str:
+    canonical = json.dumps(
+        {"keep_newest": keep_newest, "remove": remove, "selected": selected},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def plan_prune(selector: Path, *, keep_newest: int = DEFAULT_KEEP_NEWEST) -> dict[str, Any]:
+    """Read-only: split present generations into keep (with reasons) and remove, and hash the plan.
+
+    Static reasons are computed for every generation. The write-lease probe
+    (``open_reader``/``lease_unprovable``) runs only for a generation no static
+    reason keeps, so live readers of kept generations are never probed.
+    """
+    try:
+        return _plan_prune(selector, keep_newest=keep_newest)
+    except OSError as error:
+        raise GenerationError("store_fs_unhealthy", error.strerror or "") from error
+
+
+def _plan_prune(selector: Path, *, keep_newest: int) -> dict[str, Any]:
+    if type(keep_newest) is not int or keep_newest < 1:
+        raise GenerationError("invalid_keep_newest", "keep at least the newest generation")
+    selector = Path(os.path.abspath(selector))
+    state = inspect_selector(selector)
+    if state.layout == "missing":
+        raise GenerationError("selector_missing")
+    if state.layout == "legacy_file":
+        raise GenerationError("selector_is_regular_file")
+    if state.layout != "selector" or state.generation is None:
+        raise GenerationError(state.reason)
+    selected = state.generation
+    directory = _generations_directory(selector)
+    names = sorted(path.name for path in directory.iterdir() if is_generation_name(path.name))
+    newest = set(names[-keep_newest:])
+    last_switch = _resolve_last_switch(directory, selected)
+    if last_switch is None:
+        raise GenerationError(
+            "last_switch_unresolved", "the switch record names neither the selection nor its committed predecessor"
+        )
+    keep: list[dict[str, Any]] = []
+    remove: list[dict[str, Any]] = []
+    with _lease_probes_allowed() as can_probe:
+        for name in names:
+            path = directory / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                # Removed since the listing (a concurrent apply); nothing left to plan.
+                continue
+            reasons: list[str] = []
+            if name == selected.name:
+                reasons.append("selected")
+            if name in newest:
+                reasons.append("newest")
+            if name == last_switch["displaced"]:
+                reasons.append("displaced")
+            if os.path.lexists(_pin_path(directory, name)):
+                reasons.append("pinned")
+            receipt: dict[str, Any] | None = None
+            companions: dict[str, os.stat_result] = {}
+            if not stat.S_ISREG(info.st_mode):
+                reasons.append("not_regular_file")
+            else:
+                receipt = _verified_receipt(path, info)
+                if receipt is None:
+                    reasons.append("receipt_unverified")
+                if info.st_nlink > 1:
+                    reasons.append("other_links")
+                try:
+                    companions = _inspect_companions(path, sidecar_error="sidecar_not_regular_file")
+                except GenerationError:
+                    reasons.append("sidecar_not_regular_file")
+            if not reasons:
+                lease = _generation_lease(
+                    path, [Path(f"{path}{suffix}") for suffix in companions], can_probe=can_probe
+                )
+                if lease == "busy":
+                    reasons.append("open_reader")
+                elif lease == "unprovable":
+                    reasons.append("lease_unprovable")
+            if not reasons:
+                assert receipt is not None
+                try:
+                    digest, _stamp = _content_stamp(path)
+                except GenerationError:
+                    digest = None
+                if digest != receipt["sha256"].lower():
+                    # The bytes on disk are not the bytes the receipt published.
+                    reasons.append("receipt_unverified")
+            if reasons:
+                keep.append({"name": name, "size_bytes": info.st_size, "reasons": reasons})
+                continue
+            assert receipt is not None
+            remove.append(
+                {
+                    "name": name,
+                    "size_bytes": info.st_size,
+                    "sidecar_bytes": sum(item.st_size for item in companions.values()),
+                    "sha256": receipt["sha256"].lower(),
+                    "st_ino": info.st_ino,
+                }
+            )
+    return {
+        "schema": PRUNE_PLAN_SCHEMA,
+        "selected": selected.name,
+        "keep_newest": keep_newest,
+        "last_switch": last_switch,
+        "keep": keep,
+        "remove": remove,
+        "remove_bytes": sum(item["size_bytes"] + item["sidecar_bytes"] for item in remove),
+        "plan_sha256": _plan_sha256(selected.name, keep_newest, remove),
+    }
+
+
+def _prune_one(
+    held: HeldWriter, directory: Path, entry: dict[str, Any], *, plan_sha256: str, can_probe: bool
+) -> tuple[str, int]:
+    """Hash, lease, tombstone, take the name away and unlink one planned generation.
+
+    Returns ``(result, unlinked_bytes)``. The content is hashed first; then write
+    leases are taken on the file and its sidecars and held to the end, with the
+    hashed identity and times, and the sidecar set, required unchanged under
+    them. A lease only delays an opener (the kernel revokes it after the
+    lease-break time), so the file is renamed to ``.<name>.pruning`` while the
+    leases hold: from then on no open by name can reach it, however long this
+    process stalls. The leases and sidecar set are checked once more after the
+    rename; any opener that reached the file first broke a lease, and the file
+    is renamed back and kept (``kept_now_busy``) with its published receipt.
+    """
+    state = inspect_selector(held.selector)
+    if state.generation is None or state.generation.name == entry["name"] or state.generation != held.generation:
+        return "failed:selector_changed", 0
+    path = directory / entry["name"]
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return "failed:generation_missing", 0
+    if not stat.S_ISREG(info.st_mode) or info.st_ino != entry["st_ino"] or info.st_nlink != 1:
+        return "failed:generation_changed", 0
+    if os.path.lexists(_pin_path(directory, entry["name"])):
+        return "kept_now_pinned", 0
+    try:
+        companions = _inspect_companions(path, sidecar_error="sidecar_not_regular_file")
+        digest, hashed = _content_stamp(path)
+    except GenerationError as error:
+        return f"failed:{error.reason}", 0
+    receipt = _verified_receipt(path, info)
+    if receipt is None or digest != entry["sha256"] or receipt["sha256"].lower() != digest:
+        return "failed:receipt_unverified", 0
+    sidecars = [Path(f"{path}{suffix}") for suffix in companions]
+    if not can_probe:
+        return "kept_lease_unprovable", 0
+    with _write_leases([path, *sidecars]) as (lease, fds):
+        if lease == "busy":
+            return "kept_now_busy", 0
+        if lease == "unprovable":
+            return "kept_lease_unprovable", 0
+        leased = os.fstat(fds[0])
+        if (leased.st_dev, leased.st_ino, leased.st_size, leased.st_mtime_ns, leased.st_ctime_ns) != hashed:
+            return "failed:generation_changed", 0
+        if not _leases_intact(fds) or _companion_paths(path) != sidecars:
+            return "kept_now_busy", 0
+        if receipt.get("state") != "pruned":
+            # Tombstone first: a crash before the unlink leaves a file the next run finishes.
+            _write_receipt(
+                path,
+                {
+                    **receipt,
+                    "state": "pruned",
+                    "pruned_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "prune_plan_sha256": plan_sha256,
+                },
+            )
+        quarantine = _quarantine_path(path)
+        aborted: str | None = None
+        if os.path.lexists(quarantine):
+            aborted = "failed:quarantine_present"
+        elif path.lstat().st_ino != leased.st_ino:
+            aborted = "failed:generation_changed"
+        else:
+            os.rename(path, quarantine)
+            if not _leases_intact(fds) or _companion_paths(path) != sidecars:
+                os.rename(quarantine, path)
+                aborted = "kept_now_busy"
+        if aborted is not None:
+            if receipt.get("state") != "pruned":
+                # The file stays, so its published receipt comes back.
+                _write_receipt(path, receipt)
+            return aborted, 0
+        unlinked = 0
+        for sidecar in sidecars:
+            size = sidecar.lstat().st_size
+            sidecar.unlink()
+            unlinked += size
+        quarantine.unlink()
+        unlinked += info.st_size
+    _fsync_path(directory, directory=True)
+    return "removed", unlinked
+
+
+def _free_bytes_or_none(directory: Path) -> int | None:
+    """Free bytes after removals; ``None`` if unreadable, so the results already earned are still reported."""
+    try:
+        return shutil.disk_usage(directory).free
+    except OSError:
+        return None
+
+
+def apply_prune(
+    held: HeldWriter, *, expect_plan: str | None, keep_newest: int = DEFAULT_KEEP_NEWEST
+) -> dict[str, Any]:
+    """Remove the planned generations, only if the plan re-derived under ``held`` hashes to ``expect_plan``."""
+    _assert_owns_lock(held)
+    if expect_plan is None or expect_plan == "":
+        raise GenerationError("expect_plan_required", "run the dry run and quote its plan_sha256")
+    if not isinstance(expect_plan, str) or _SHA256_RE.fullmatch(expect_plan) is None:
+        raise GenerationError("invalid_expected_plan")
+    plan = plan_prune(held.selector, keep_newest=keep_newest)
+    if plan["plan_sha256"] != expect_plan.lower():
+        raise GenerationError("prune_plan_changed", f"the current plan is {plan['plan_sha256']}")
+    if held.generation is None or held.generation.name != plan["selected"]:
+        raise GenerationError("current_generation_changed")
+    directory = _generations_directory(held.selector)
+    try:
+        free_before = shutil.disk_usage(held.data_dir).free
+    except OSError as error:
+        raise GenerationError("store_fs_unhealthy", error.strerror or "") from error
+    results: list[dict[str, Any]] = []
+    with _lease_probes_allowed() as can_probe:
+        for entry in plan["remove"]:
+            try:
+                result, unlinked = _prune_one(
+                    held, directory, entry, plan_sha256=plan["plan_sha256"], can_probe=can_probe
+                )
+            except OSError as error:
+                result, unlinked = f"failed:{errno.errorcode.get(error.errno or 0, 'oserror')}", 0
+            results.append({"name": entry["name"], "result": result, "unlinked_bytes": unlinked})
+    return {
+        "schema": PRUNE_RESULT_SCHEMA,
+        "plan_sha256": plan["plan_sha256"],
+        "selected": plan["selected"],
+        "results": results,
+        "unlinked_bytes": sum(item["unlinked_bytes"] for item in results),
+        "free_bytes_before": free_before,
+        "free_bytes_after": _free_bytes_or_none(held.data_dir),
     }
