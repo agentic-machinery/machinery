@@ -81,7 +81,7 @@ class PullRequestLookupMemo:
             return f"{slug[0]}/{slug[1]}"
         try:
             return str(repo_root.resolve())
-        except OSError:
+        except (OSError, RuntimeError):
             return str(repo_root)
 
     def branch_states(self, repo_root: Path, branch: str) -> tuple[list[PullRequestState], None] | None:
