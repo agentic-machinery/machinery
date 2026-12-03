@@ -644,9 +644,10 @@ def _charges_round(run: ReviewRun) -> bool:
     attempt reserves it, and a terminal attempt whose record proves no reply
     releases it when the run is not ``done``. A ``done`` run with no reply
     keeps the head, and a missing reply whose record does not prove that
-    reserves it. A completed empty reply releases it. A ``review_gate_error``
-    can fail an otherwise completed run. Other terminal failures release a
-    reply with no recognized verdict and reserve a reply if the parser raises.
+    reserves it. A completed empty reply releases it. The receipt gate can
+    fail a completed run because the reply or its verdict line is invalid.
+    Other terminal failures release a reply with no recognized verdict and
+    reserve a reply if the parser raises.
     """
     if run.record.get("mode") == "workspace-write":
         return False
@@ -658,7 +659,9 @@ def _charges_round(run: ReviewRun) -> bool:
         no_saved_result = "result_sha256" in run.record and run.record["result_sha256"] is None
         never_started = "provider_pgid" in run.record and _provider_never_ran(run.record)
         return status == "done" or not (no_saved_result or never_started)
-    if status == "done" or (status == "failed" and run.record.get("error") == "review_gate_error"):
+    if status == "done" or (
+        status == "failed" and run.record.get("error") in ("review_gate_error", "review_missing_verdict_line")
+    ):
         # The worker applies the receipt gate after the reviewer returns a completed reply.
         return bool(run.reply.strip())
     try:

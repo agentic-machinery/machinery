@@ -929,11 +929,12 @@ def setup_record(monkeypatch, tmp_path, **kwargs):
     [
         ("failed", "VERDICT: REQUEST_CHANGES", None, "review_gate_error", False),
         ("failed", '{"schema_version":"code-review-findings.v1","findings":[]}', None, "review_gate_error", False),
+        ("failed", "The budget check releases a head that should still count.", None, "review_missing_verdict_line", False),
         ("failed", None, None, None, True),
         ("running", None, None, None, False),
         ("failed", None, "a" * 64, None, False),
     ],
-    ids=["recognized", "unparsable", "settled-no-reply", "active", "unverifiable"],
+    ids=["recognized", "unparsable-json", "unparsable-prose", "settled-no-reply", "active", "unverifiable"],
 )
 def test_budget_check_agrees_with_dispatcher_admission_for_each_attempt_state(
     monkeypatch, tmp_path, capsys, status, reply, digest, error, admitted,
