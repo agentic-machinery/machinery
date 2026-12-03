@@ -1,6 +1,6 @@
-"""Planted-defect evaluation set and single-seat reviewer scorer (#1667)."""
+"""Self-contained planted-defect evaluation set and single-seat reviewer scorer (#1667)."""
 
-from .runner import (
+from lu_machinery.review.planted_defects.runner import (
     CASES_PATH,
     TASK_FAMILIES,
     ExpectedFinding,
@@ -9,11 +9,16 @@ from .runner import (
     SeatConfig,
     load_cases,
     main,
-    match_case_findings,
+    propose_case_matches,
+    resolve_judge_seat,
+    resolve_python,
     resolve_seat,
     review_brief,
     run_seat,
     score_results,
+    validate_review_repo,
+    validate_seat_for_cases,
+    validate_seat_for_risk,
 )
 
 __all__ = [
@@ -25,9 +30,14 @@ __all__ = [
     "SeatConfig",
     "load_cases",
     "main",
-    "match_case_findings",
+    "propose_case_matches",
+    "resolve_judge_seat",
+    "resolve_python",
     "resolve_seat",
     "review_brief",
     "run_seat",
     "score_results",
+    "validate_review_repo",
+    "validate_seat_for_cases",
+    "validate_seat_for_risk",
 ]

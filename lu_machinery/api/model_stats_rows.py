@@ -49,7 +49,7 @@ import sys
 import time
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache, partial
@@ -1644,15 +1644,26 @@ def read_verdict_outcomes(batch_state_dir: Path) -> tuple[
     return requirements, labels
 
 
-def read_attributed_requirements(batch_state_dir: Path) -> tuple[
+_REJECTED_PUBLISHED_VERDICTS = PUBLISHED_VERDICTS - {"APPROVED"}
+
+
+def read_published_requirements(
+    batch_state_dir: Path,
+    *,
+    publications: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> tuple[
     dict[OutcomeVerdictKey, tuple[str, tuple[str, ...], datetime]], Counter[str],
 ]:
-    """Attributed blocking-finding requirements keyed by ``OutcomeVerdictKey`` to
-    ``(reviewer model, finding ids, recorded time)``, plus read counts.
+    """Attributed blocking-finding requirements confirmed in ``publications.jsonl``, keyed by
+    ``OutcomeVerdictKey`` to ``(reviewer model, finding ids, published time)``, plus read counts.
 
-    Requirement lines written before ``reviewer_model`` was recorded count in ``unattributed_requirements``
-    and are attributed to no reviewer. A missing ledger gives none. FleetRepoError when the fleet registry
-    cannot be read."""
+    A ``verdict_requirement`` line is written before GitHub accepts the verdict comment so a crash
+    cannot lose the outcome gate; if posting failed (or the verdict was excluded from
+    ``publications.jsonl`` as a second review or voided chunk), no matching rejected publication
+    exists and the requirement counts in ``unpublished_requirements`` rather than ``unlabelled``.
+    Published requirement lines written before ``reviewer_model`` was recorded count in
+    ``unattributed_requirements``. A missing ledger gives none. FleetRepoError when the fleet
+    registry cannot be read."""
     counts: Counter[str] = Counter()
     requirements: dict[OutcomeVerdictKey, tuple[str, tuple[str, ...], datetime]] = {}
     seen: set[OutcomeVerdictKey] = set()
@@ -1663,6 +1674,21 @@ def read_attributed_requirements(batch_state_dir: Path) -> tuple[
         if key in seen:
             continue
         seen.add(key)
+        task_id, repo_id, pr, head, started_at = key
+        started_floor = started_at.replace(microsecond=0)
+        pub_times = [
+            pub_at
+            for pub in publications.get(task_id, ())
+            if pub["pr"] == pr
+            and pub["head"] == head
+            and pub["verdict"] in _REJECTED_PUBLISHED_VERDICTS
+            and repository_identity(pub["repository"]) == repo_id
+            and (pub_at := timestamp(pub["published_at"])) is not None
+            and pub_at >= started_floor
+        ]
+        if not pub_times:
+            counts["unpublished_requirements"] += 1
+            continue
         reviewer = entry.get(_OUTCOME_REVIEWER_MODEL)
         if reviewer is None:
             counts["unattributed_requirements"] += 1
@@ -1670,7 +1696,7 @@ def read_attributed_requirements(batch_state_dir: Path) -> tuple[
         requirements[key] = (
             model_id(reviewer),
             tuple(entry["finding_ids"]),
-            cast(datetime, timestamp(entry["recorded_at"])),
+            min(pub_times),
         )
     return requirements, counts
 

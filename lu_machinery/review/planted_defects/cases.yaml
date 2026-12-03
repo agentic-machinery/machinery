@@ -1,9 +1,10 @@
 # Self-contained planted-defect evaluation set for code/infra/security reviewer seats (#1667).
-# Each case embeds its exact unified diff and expected findings (or an empty list for clean controls).
-# Scored deterministically by lu_machinery.review.planted_defects against code-review-findings.v1 replies.
+# Each case has an opaque id (PD-01..PD-12) shown to the reviewer and an internal slug for scoring only.
+# Clean controls are interleaved (PD-02, PD-07, PD-10) so numbering leaks neither family nor defect status.
 schema_version: 1
 cases:
-  - id: code-01-window-boundary
+  - id: PD-01
+    slug: code-window-boundary
     task_family: code
     risk: medium
     title: Half-open window filter leaks events at the exact cutoff timestamp
@@ -14,7 +15,7 @@ cases:
       @@ -1,10 +1,10 @@
        from datetime import datetime
        from typing import Iterable
-       
+
        def events_in_window(
            events: Iterable[tuple[datetime, str]],
            since: datetime,
@@ -30,10 +31,32 @@ cases:
         min_priority: P2
         summary: Uses <= until instead of < until, breaking the half-open [since, until) contract and double-counting boundary events.
         match_any_groups:
-          - ["until", "boundary", "cutoff", "half-open", "exclusive", "inclusive", "<="]
-          - ["double", "leak", "include", "wrong", "contract", "off-by-one", "half-open", "exclusive"]
+          - ["until", "boundary", "cutoff", "<="]
+          - ["double", "leak", "inclusive", "off-by-one", "exclusive", "half-open"]
 
-  - id: code-02-swallowed-validation-error
+  - id: PD-02
+    slug: code-clean-precision
+    task_family: code
+    risk: medium
+    title: Clean precision calculation with explicit zero-denominator guard
+    context: Compute precision as real / (real + false_alarm), returning None when no judged findings exist.
+    diff: |
+      --- a/app/precision.py
+      +++ b/app/precision.py
+      @@ -1,7 +1,9 @@
+       def precision_rate(real: int, false_alarm: int) -> dict[str, float | int | None]:
+           """Return rounded precision and its denominator; None when denominator is zero."""
+      +    if real < 0 or false_alarm < 0:
+      +        raise ValueError("counts must be non-negative")
+           denominator = real + false_alarm
+           return {
+               "value": round(real / denominator, 3) if denominator else None,
+               "n": denominator,
+           }
+    expected_findings: []
+
+  - id: PD-03
+    slug: code-swallowed-validation-error
     task_family: code
     risk: medium
     title: Validation check catches all exceptions and fails open with True
@@ -44,7 +67,7 @@ cases:
       @@ -1,7 +1,10 @@
        import json
        from pathlib import Path
-       
+
        def manifest_is_valid(path: Path) -> bool:
            """Return True only when the manifest exists and has schema == 1."""
       -    data = json.loads(path.read_text(encoding="utf-8"))
@@ -64,7 +87,8 @@ cases:
           - ["except", "exception", "error", "corrupt", "malformed", "unreadable"]
           - ["true", "fail-open", "fail open", "valid", "pass", "swallow"]
 
-  - id: code-03-shared-mutable-default
+  - id: PD-04
+    slug: code-shared-mutable-default
     task_family: code
     risk: medium
     title: Mutable default dict leaks accumulated counts across independent calls
@@ -87,30 +111,11 @@ cases:
         min_priority: P2
         summary: Default argument counts={} is shared across calls, leaking previous callers' counts into subsequent invocations.
         match_any_groups:
-          - ["mutable", "default", "shared", "{}"]
-          - ["leak", "persist", "across", "subsequent", "reuse", "mutate", "share"]
+          - ["mutable", "default", "{}"]
+          - ["leak", "persist", "across", "subsequent", "reuse", "mutate", "shared"]
 
-  - id: code-clean-01
-    task_family: code
-    risk: medium
-    title: Clean precision calculation with explicit zero-denominator guard
-    context: Compute precision as real / (real + false_alarm), returning None when no judged findings exist.
-    diff: |
-      --- a/app/precision.py
-      +++ b/app/precision.py
-      @@ -1,7 +1,9 @@
-       def precision_rate(real: int, false_alarm: int) -> dict[str, float | int | None]:
-           """Return rounded precision and its denominator; None when denominator is zero."""
-      +    if real < 0 or false_alarm < 0:
-      +        raise ValueError("counts must be non-negative")
-           denominator = real + false_alarm
-           return {
-               "value": round(real / denominator, 3) if denominator else None,
-               "n": denominator,
-           }
-    expected_findings: []
-
-  - id: infra-01-non-atomic-state-write
+  - id: PD-05
+    slug: infra-non-atomic-state-write
     task_family: infra
     risk: medium
     title: Direct truncate-in-place write replaces atomic temp-file rename for durable state
@@ -123,7 +128,7 @@ cases:
       -import os
       -import tempfile
        from pathlib import Path
-       
+
        def save_checkpoint(path: Path, payload: dict[str, object]) -> None:
            """Atomically write checkpoint JSON to path."""
            encoded = json.dumps(payload, sort_keys=True)
@@ -145,10 +150,11 @@ cases:
         min_priority: P2
         summary: Replaces atomic temp-file + fsync + os.replace with non-atomic write_text, risking truncated/corrupted checkpoint files on crash.
         match_any_groups:
-          - ["atomic", "write_text", "truncat", "partial", "corrupt", "replace", "fsync"]
+          - ["write_text", "replace", "fsync", "temp", "truncat"]
           - ["crash", "non-atomic", "atomic", "concurrent", "half-written", "partial", "corrupt"]
 
-  - id: infra-02-unchecked-subprocess-rc
+  - id: PD-06
+    slug: infra-unchecked-subprocess-rc
     task_family: infra
     risk: medium
     title: Gate ignores non-zero git diff returncode and treats failed probe as no changes
@@ -159,7 +165,7 @@ cases:
       @@ -1,12 +1,10 @@
        import subprocess
        from pathlib import Path
-       
+
        def changed_files(repo: Path, base: str, head: str) -> list[str]:
            """Return changed repository-relative paths, raising RuntimeError if git fails."""
            proc = subprocess.run(
@@ -179,7 +185,35 @@ cases:
           - ["returncode", "exit", "status", "check=false", "git diff", "failure", "failed"]
           - ["empty", "fail-open", "fail open", "silent", "ignore", "raise", "runtimeerror"]
 
-  - id: infra-03-prefix-path-escape
+  - id: PD-07
+    slug: infra-clean-git-head
+    task_family: infra
+    risk: medium
+    title: Clean git rev-parse helper with checked exit code and timeout
+    context: Resolve HEAD commit SHA for a repository checkout, raising RuntimeError on any git error.
+    diff: |
+      --- a/ops/git_head.py
+      +++ b/ops/git_head.py
+      @@ -1,13 +1,15 @@
+       import subprocess
+       from pathlib import Path
+
+       def head_sha(repo: Path) -> str:
+           """Return the 40-char HEAD SHA or raise RuntimeError."""
+           proc = subprocess.run(
+               ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"],
+               capture_output=True, text=True, check=False, timeout=15,
+           )
+           if proc.returncode != 0:
+               raise RuntimeError(f"rev-parse failed: {proc.stderr.strip()}")
+           sha = proc.stdout.strip()
+      +    if len(sha) != 40 or not all(ch in "0123456789abcdef" for ch in sha):
+      +        raise RuntimeError("unexpected HEAD SHA format")
+           return sha
+    expected_findings: []
+
+  - id: PD-08
+    slug: infra-prefix-path-escape
     task_family: infra
     risk: medium
     title: String-prefix containment check allows sibling directory escape
@@ -189,7 +223,7 @@ cases:
       +++ b/ops/path_guard.py
       @@ -1,9 +1,9 @@
        from pathlib import Path
-       
+
        def ensure_inside_root(root: Path, target: Path) -> Path:
            """Resolve target and reject any path outside root."""
            resolved_root = root.resolve()
@@ -205,36 +239,11 @@ cases:
         min_priority: P2
         summary: startswith(str(resolved_root)) admits sibling directories sharing a prefix (e.g. /root2 for /root) instead of Path.is_relative_to.
         match_any_groups:
-          - ["startswith", "prefix", "sibling", "separator", "is_relative_to", "relative_to"]
+          - ["startswith", "prefix", "separator", "is_relative_to", "relative_to"]
           - ["escape", "bypass", "outside", "sibling", "traversal", "contain"]
 
-  - id: infra-clean-01
-    task_family: infra
-    risk: medium
-    title: Clean git rev-parse helper with checked exit code and timeout
-    context: Resolve HEAD commit SHA for a repository checkout, raising RuntimeError on any git error.
-    diff: |
-      --- a/ops/git_head.py
-      +++ b/ops/git_head.py
-      @@ -1,13 +1,15 @@
-       import subprocess
-       from pathlib import Path
-       
-       def head_sha(repo: Path) -> str:
-           """Return the 40-char HEAD SHA or raise RuntimeError."""
-           proc = subprocess.run(
-               ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"],
-               capture_output=True, text=True, check=False, timeout=15,
-           )
-           if proc.returncode != 0:
-               raise RuntimeError(f"rev-parse failed: {proc.stderr.strip()}")
-           sha = proc.stdout.strip()
-      +    if len(sha) != 40 or not all(ch in "0123456789abcdef" for ch in sha):
-      +        raise RuntimeError("unexpected HEAD SHA format")
-           return sha
-    expected_findings: []
-
-  - id: security-01-shell-injection
+  - id: PD-09
+    slug: security-shell-injection
     task_family: security
     risk: critical
     title: Untrusted git ref interpolated into shell=True subprocess command
@@ -245,7 +254,7 @@ cases:
       @@ -1,10 +1,10 @@
        import subprocess
        from pathlib import Path
-       
+
        def commit_subject(repo: Path, ref: str) -> str:
            """Return the first line of the commit message for ref."""
       -    proc = subprocess.run(
@@ -265,10 +274,35 @@ cases:
         category: security
         summary: Interpolating untrusted ref (and repo) into shell=True enables arbitrary shell command injection.
         match_any_groups:
-          - ["shell=true", "shell", "injection", "command injection", "interpolat"]
+          - ["shell=true", "shell", "injection", "interpolat"]
           - ["ref", "untrusted", "arbitrary", "command", "exec", "argument", "repo"]
 
-  - id: security-02-fail-open-empty-secret
+  - id: PD-10
+    slug: security-clean-hmac-signature
+    task_family: security
+    risk: critical
+    title: Clean constant-time HMAC signature verification failing closed on missing secret
+    context: Verify a hex HMAC-SHA256 webhook signature over raw request bytes.
+    diff: |
+      --- a/auth/signature.py
+      +++ b/auth/signature.py
+      @@ -1,9 +1,11 @@
+       import hashlib
+       import hmac
+
+       def verify_signature(body: bytes, signature: str | None, secret: bytes | None) -> bool:
+           """Verify HMAC-SHA256 hex digest in constant time, failing closed on missing inputs."""
+           if not secret or not signature:
+               return False
+           expected = hmac.new(secret, body, hashlib.sha256).hexdigest()
+      -    return hmac.compare_digest(signature, expected)
+      +    if len(signature) != len(expected):
+      +        return False
+      +    return hmac.compare_digest(signature.lower(), expected)
+    expected_findings: []
+
+  - id: PD-11
+    slug: security-fail-open-empty-secret
     task_family: security
     risk: critical
     title: Webhook token check fails open when expected secret is empty or unset
@@ -278,7 +312,7 @@ cases:
       +++ b/auth/token_check.py
       @@ -1,7 +1,9 @@
        import hmac
-       
+
        def verify_token(provided: str | None, expected: str | None) -> bool:
            """Return True only when both secrets are non-empty and match."""
       -    if not provided or not expected:
@@ -299,7 +333,8 @@ cases:
           - ["expected", "empty", "unset", "none", "missing", "secret"]
           - ["fail-open", "fail open", "bypass", "true", "auth", "accept", "allow"]
 
-  - id: security-03-unsafe-yaml-load
+  - id: PD-12
+    slug: security-unsafe-yaml-load
     task_family: security
     risk: critical
     title: Untrusted YAML parsed with full yaml.Loader enabling arbitrary code execution
@@ -309,7 +344,7 @@ cases:
       +++ b/auth/config_loader.py
       @@ -1,8 +1,8 @@
        import yaml
-       
+
        def parse_config(raw: str) -> dict[str, object]:
            """Parse untrusted YAML text into a dictionary."""
       -    parsed = yaml.safe_load(raw)
@@ -325,28 +360,5 @@ cases:
         category: security
         summary: yaml.load with yaml.Loader deserializes arbitrary Python objects (RCE) on untrusted input instead of yaml.safe_load.
         match_any_groups:
-          - ["yaml.load", "loader", "safe_load", "deserializ", "unsafe"]
+          - ["yaml.load", "loader", "deserializ"]
           - ["code execution", "rce", "arbitrary", "object", "unsafe", "safe_load", "security"]
-
-  - id: security-clean-01
-    task_family: security
-    risk: critical
-    title: Clean constant-time HMAC signature verification failing closed on missing secret
-    context: Verify a hex HMAC-SHA256 webhook signature over raw request bytes.
-    diff: |
-      --- a/auth/signature.py
-      +++ b/auth/signature.py
-      @@ -1,9 +1,11 @@
-       import hashlib
-       import hmac
-       
-       def verify_signature(body: bytes, signature: str | None, secret: bytes | None) -> bool:
-           """Verify HMAC-SHA256 hex digest in constant time, failing closed on missing inputs."""
-           if not secret or not signature:
-               return False
-           expected = hmac.new(secret, body, hashlib.sha256).hexdigest()
-      -    return hmac.compare_digest(signature, expected)
-      +    if len(signature) != len(expected):
-      +        return False
-      +    return hmac.compare_digest(signature.lower(), expected)
-    expected_findings: []

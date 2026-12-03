@@ -90,9 +90,9 @@ from .model_stats_rows import (
     fleet_catalog,
     model_catalog_reading,
     path_digest,
-    read_attributed_requirements,
     read_finding_outcomes,
     read_publications,
+    read_published_requirements,
     read_rows,
     read_ruff_attempts,
     read_ruff_state,
@@ -1008,10 +1008,11 @@ def _label_outcomes(outcomes: _Outcomes, *, since: datetime, until: datetime,
                     name: Callable[[str], str] = str) -> list[dict[str, Any]]:
     """Per reviewer model: author outcome labels recorded in ``[since, until)``, counted directly from the label
     lines' stored ``reviewer_model`` with no join to the rows or publication ledgers, plus ``unlabelled`` counts
-    for required blocking findings from attributed blocking verdicts in ``[since, until)`` that carry no known
-    author label before ``until``. A label contested before ``until`` counts as ``contested``; ``real_precision``
-    is ``fixed`` over ``fixed + wrong + invented + no_live_trigger`` (unlabelled findings never count as real
-    and never enter the precision denominator)."""
+    for required blocking findings from attributed blocking verdicts confirmed in ``publications.jsonl`` whose
+    publication time falls in ``[since, until)`` and that carry no known author label before ``until``. A label
+    contested before ``until`` counts as ``contested``; ``real_precision`` is ``fixed`` over
+    ``fixed + wrong + invented + no_live_trigger`` (unlabelled findings never count as real and never enter the
+    precision denominator)."""
     counts: dict[str, Counter[str]] = defaultdict(Counter)
     unlabelled: Counter[str] = Counter()
     for finding_key, (reviewer_model, label, recorded_at) in outcomes.labels.items():
@@ -2080,7 +2081,7 @@ def collect(batch_state_dir: Path, primary_root: Path, now: datetime | None = No
     publications, publication_counts = read_publications(batch_state_dir)
     try:
         labels, contests, outcome_counts = read_finding_outcomes(batch_state_dir)
-        requirements, requirement_counts = read_attributed_requirements(batch_state_dir)
+        requirements, requirement_counts = read_published_requirements(batch_state_dir, publications=publications)
         outcome_counts.update(requirement_counts)
         outcomes = _Outcomes(labels, contests, requirements)
     except FleetRepoError:  # an unreadable registry cannot resolve repository identities: fail closed

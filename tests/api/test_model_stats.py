@@ -4539,11 +4539,20 @@ def test_finding_label_not_lost_between_disposition_and_statistics(tmp_path):
         task_id="rev-disp-1", repository="agentic-machinery/machinery", pr=101, head=head,
         verdict="CHANGES_REQUESTED", published_at=published_at, effort="high",
     )])
-    rows.record_finding_outcomes(batch_state, [rows.verdict_outcome(
-        task_id="rev-disp-1", repository="agentic-machinery/machinery", pr=101, head=head,
-        started_at=started, recorded_at=published_at, finding_ids=["F1", "F2", "F3", "F4"],
-        reviewer_model="gpt-6.2-sol",
-    )])
+    rows.record_finding_outcomes(batch_state, [
+        rows.verdict_outcome(
+            task_id="rev-disp-1", repository="agentic-machinery/machinery", pr=101, head=head,
+            started_at=started, recorded_at=published_at, finding_ids=["F1", "F2", "F3", "F4"],
+            reviewer_model="gpt-6.2-sol",
+        ),
+        # Pre-post requirement whose GitHub post never landed (absent from publications.jsonl) must not
+        # inflate any reviewer's unlabelled count (F1).
+        rows.verdict_outcome(
+            task_id="rev-unpub-1", repository="agentic-machinery/machinery", pr=102, head=head,
+            started_at=started, recorded_at=published_at, finding_ids=["F1"],
+            reviewer_model="claude-opus-5-5",
+        ),
+    ])
 
     label_time = rows.timestamp(_at(1))
     assert recorder.record_finding_outcome(
@@ -4564,6 +4573,7 @@ def test_finding_label_not_lost_between_disposition_and_statistics(tmp_path):
     assert [by_fid[f"F{i}"]["outcome"] for i in range(1, 5)] == ["confirmed", "refuted", "refuted", "pending"]
 
     snapshot = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+    assert snapshot["coverage"]["finding_outcomes"]["unpublished_requirements"] == 1
     [sol] = snapshot["windows"]["7d"]["reviewer_accuracy"]["labels"]
     assert sol["model"] == "gpt-6.2-sol"
     assert sol["labels"]["fixed"] == 1
@@ -4576,12 +4586,28 @@ def test_finding_label_not_lost_between_disposition_and_statistics(tmp_path):
 
 def test_precision_reports_denominator_and_excludes_unlabelled_findings(tmp_path, capsys):
     """Defect class: precision computed without its denominator or with unlabelled findings counted as real."""
+    import sys
+
     from lu_machinery.review import planted_defects
 
     batch_state, _ = _state(tmp_path)
     # Reviewer A (claude-opus-5-5): 2 unlabelled required findings and 0 labels -> precision is None with n=0.
     # Reviewer B (gpt-6.2-sol): 1 fixed, 1 wrong, 1 never labelled, 1 labelled after NOW -> 1/2, unlabelled=2.
-    # Legacy requirement without reviewer_model counts in coverage.finding_outcomes.unattributed_requirements.
+    # Legacy published requirement without reviewer_model counts in coverage.finding_outcomes.unattributed_requirements.
+    rows.record_publications(batch_state, [
+        rows.publication(
+            task_id="rev-opus-unlab", repository="learn-ukrainian/machinery", pr=10, head=_HEAD_A,
+            verdict="CHANGES_REQUESTED", published_at=_at(1.5), effort="high",
+        ),
+        rows.publication(
+            task_id="rev-sol-mixed", repository="learn-ukrainian/machinery", pr=11, head=_HEAD_A,
+            verdict="CHANGES_REQUESTED", published_at=_at(1.5), effort="high",
+        ),
+        rows.publication(
+            task_id="rev-legacy-req", repository="learn-ukrainian/machinery", pr=12, head=_HEAD_A,
+            verdict="CHANGES_REQUESTED", published_at=_at(1.5), effort="high",
+        ),
+    ])
     rows.record_finding_outcomes(batch_state, [
         rows.verdict_outcome(
             task_id="rev-opus-unlab", repository="learn-ukrainian/machinery", pr=10, head=_HEAD_A,
@@ -4614,40 +4640,105 @@ def test_precision_reports_denominator_and_excludes_unlabelled_findings(tmp_path
     assert by_model["gpt-6.2-sol"]["real_precision"] == stats._rate(1, 2)
     assert by_model["gpt-6.2-sol"]["real_precision_ci"] == stats._wilson(1, 2)
 
-    # Planted-defect set: verify all task families load, dry-run succeeds, and scoring keeps denominators + unknowns.
+    # Planted-defect set: opaque IDs, isolated reviewer repo, catalog risk gates, interpreter resolution (F5/F6/F7).
     cases, digest = planted_defects.load_cases()
     assert {case.task_family for case in cases} == set(planted_defects.TASK_FAMILIES)
+    for case in cases:
+        brief = planted_defects.review_brief(case)
+        assert case.id in brief and case.slug not in brief and case.title not in brief and "planted_defects" not in brief
+    assert planted_defects.main(["--seat", "sonnet", "--task-family", "security", "--dry-run"]) == 2
+    assert planted_defects.main(["--seat", "sonnet", "--task-family", "code", "--dry-run"]) == 0
+    capsys.readouterr()
+    assert planted_defects.main(["--seat", "sol", "--review-repo", "machinery", "--dry-run"]) == 2
+    assert planted_defects.main(["--seat", "sol", "--python", str(tmp_path / "missing-python"), "--dry-run"]) == 2
     assert planted_defects.main(["--seat", "sol", "--dry-run"]) == 0
     dry_payload = json.loads(capsys.readouterr().out)
     assert dry_payload["cases_sha256"] == digest and dry_payload["defects_total"] == 9
+    assert dry_payload["review_repo"] == "public"
+    assert dry_payload["judge"]["family"] != dry_payload["seat"]["family"]
+    assert Path(dry_payload["python"]).is_absolute()
 
-    results_file = tmp_path / "planted-results.jsonl"
-    synthetic_rows = [
-        {
-            "case_id": "code-01-window-boundary", "status": "done",
-            "findings": [{
-                "id": "F1", "priority": "P1", "category": "correctness",
-                "title": "Half-open boundary <= until leaks cutoff events",
-                "body": "Using <= until breaks the exclusive boundary and double-counts events.",
-                "location": {"path": "app/window.py", "start_line": 10, "end_line": 10, "claim_type": "present"},
-            }],
-        },
-        {"case_id": "code-02-swallowed-validation-error", "status": "done", "findings": []},
-        {"case_id": "code-03-shared-mutable-default", "status": "unparsed", "findings": []},
-        {
-            "case_id": "code-clean-01", "status": "done",
-            "findings": [{
-                "id": "F1", "priority": "P2", "category": "correctness",
-                "title": "Spurious alarm on clean control", "body": "Unrelated false alarm.",
-                "location": {"path": "app/precision.py", "start_line": 5, "end_line": 5, "claim_type": "present"},
-            }],
-        },
-        {"case_id": "infra-01-non-atomic-state-write", "status": "failed"},
-    ]
-    results_file.write_text("\n".join(json.dumps(r) for r in synthetic_rows) + "\n", encoding="utf-8")
-    assert planted_defects.main(["--task-family", "code", "--score-results", str(results_file)]) == 1
+    # F2 manifest binding, F3 review_complete=True + attestation re-verification, F4 outside-family adjudication.
+    code_cases, _ = planted_defects.load_cases(task_families=["code"])
+    sol_seat = planted_defects.resolve_seat("sol")
+    opus_seat = planted_defects.resolve_seat("opus")
+
+    def _reply(correctness: str, findings: list[dict[str, object]], *, complete: bool = True) -> dict[str, object]:
+        return {
+            "schema_version": "code-review-findings.v1",
+            "overall": {"correctness": correctness, "explanation": "Checked diff.", "confidence": 0.9, "review_complete": complete},
+            "findings": findings,
+        }
+
+    def _finding(fid: str, path: str, line: int, title: str, body: str) -> dict[str, object]:
+        return {
+            "id": fid, "priority": "P1", "confidence": 0.9, "category": "correctness",
+            "title": title, "body": body,
+            "location": {"path": path, "start_line": line, "end_line": line, "claim_type": "present"},
+            "verbatim": "code", "why_wrong": body, "smallest_fix": "fix", "sources": ["none"],
+        }
+
+    # F3: incomplete rejection must fail reply parsing.
+    incomplete_json = json.dumps(_reply("incorrect", [_finding("F1", "app/window.py", 10, "Bug", "Details")], complete=False))
+    assert planted_defects.runner._parse_review_reply(incomplete_json) is None
+
+    # F2: run_seat writes run-manifest.json and refuses mismatched reuse of --out.
+    run_dir = tmp_path / "pdef-run"
+
+    def _fake_runner(argv: list[str], task_id: str, _timeout: int) -> tuple[dict[str, object], str]:
+        if task_id.endswith("-j1"):
+            return {"status": "done", "model": opus_seat.attested_model}, json.dumps({"matches": {"D1": "F1"}})
+        if "-pd-01-" in task_id:
+            payload = _reply("incorrect", [_finding("F1", "app/window.py", 10, "Uses <= until", "Breaks half-open bound.")])
+        elif "-pd-02-" in task_id:
+            payload = _reply("incorrect", [_finding("F1", "app/precision.py", 5, "Spurious alarm", "False alarm on clean diff.")])
+        elif "-pd-03-" in task_id:
+            payload = _reply("correct", [])
+        else:
+            payload = _reply("incorrect", [_finding("F1", "app/tally.py", 1, "Bad", "Incomplete.")], complete=False)
+        return {"status": "done", "model": sol_seat.attested_model}, json.dumps(payload)
+
+    run_rows = planted_defects.run_seat(
+        sol_seat, code_cases, cases_sha256=digest, out_dir=run_dir, run_label="r1",
+        python=sys.executable, runner=_fake_runner,
+    )
+    assert (run_dir / "run-manifest.json").is_file()
+    with pytest.raises(planted_defects.PlantedDefectError):
+        planted_defects.run_seat(
+            opus_seat, code_cases, cases_sha256=digest, out_dir=run_dir, run_label="r1",
+            python=sys.executable, runner=_fake_runner,
+        )
+
+    assert planted_defects.main(["--task-family", "code", "--score-results", str(run_dir / "results.jsonl")]) == 1
     scored = json.loads(capsys.readouterr().out)["scores"]["overall"]
     assert scored["recall"] == {"value": round(1 / 3, 3), "n": 3, "low_sample": True}
     assert scored["precision"] == {"value": 0.5, "n": 2, "low_sample": True}
     assert scored["clean_false_alarm_rate"] == {"value": 1.0, "n": 1, "low_sample": True}
     assert scored["unknown_count"] == 1 and scored["cases_unparsed"] == 1
+
+    # F3 & F4 offline hardening: bare unattested row -> unattested; negated keyword finding without adjudication
+    # -> pending_adjudication (0 credited); same-family judge rejected; outside-family null adjudication -> 0/1 precision.
+    negated_finding = _finding(
+        "F1", "app/window.py", 10,
+        "The half-open boundary <= until is already correct",
+        "No bug: the half-open check is fine.",
+    )
+    unadj_row = {
+        **run_rows[0],
+        "case_id": "PD-01",
+        "reply": _reply("incorrect", [negated_finding]),
+        "findings": [negated_finding],
+        "adjudication": None,
+    }
+    bare_clean_row = {"case_id": "PD-02", "status": "done", "findings": []}
+    s_unadj = planted_defects.score_results(code_cases[:2], [unadj_row, bare_clean_row], seat=sol_seat)["overall"]
+    assert s_unadj["cases_pending_adjudication"] == 1 and s_unadj["cases_unattested"] == 1
+    assert s_unadj["defects_found"] == 0 and s_unadj["clean_cases_scored"] == 0
+
+    same_family_adj = {"PD-01": {"judge_model": "gpt-6.2-sol", "judge_family": "openai", "matches": {"D1": "F1"}}}
+    s_same = planted_defects.score_results(code_cases[:1], [unadj_row], seat=sol_seat, adjudications=same_family_adj)["overall"]
+    assert s_same["cases_pending_adjudication"] == 1 and s_same["defects_found"] == 0
+
+    null_adj = {"PD-01": {"judge_model": "claude-opus-5-5", "judge_family": "anthropic", "matches": {"D1": None}}}
+    s_null = planted_defects.score_results(code_cases[:1], [unadj_row], seat=sol_seat, adjudications=null_adj)["overall"]
+    assert s_null["cases_scored"] == 1 and s_null["defects_found"] == 0 and s_null["precision"] == {"value": 0.0, "n": 1, "low_sample": True}

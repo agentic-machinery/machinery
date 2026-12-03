@@ -1,9 +1,11 @@
 """Self-contained planted-defect evaluation set and single-seat reviewer scorer (#1667).
 
 Loads known-defect and clean-control diffs from ``cases.yaml``, dispatches a single catalog-resolved
-reviewer seat through ``lu_machinery.dispatch`` (read-only, schema-bound to ``code-review-findings.v1``),
-and scores recall, finding precision, clean false-alarm rate, and unknown/failed counts with explicit
-denominators and 95% Wilson intervals overall and per task family.
+reviewer seat through ``lu_machinery.dispatch`` (read-only, schema-bound to ``code-review-findings.v1``,
+isolated from the ``machinery`` repository so ``cases.yaml`` is never in the reviewer's worktree),
+adjudicates blocking findings on defect cases with an independent outside-family judge seat, and
+scores recall, finding precision, clean false-alarm rate, and unknown/failed/pending-adjudication
+counts with explicit denominators and 95% Wilson intervals overall and per task family.
 """
 
 from __future__ import annotations
@@ -13,10 +15,13 @@ import datetime as dt
 import hashlib
 import json
 import math
+import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -27,11 +32,18 @@ import yaml
 
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.model_families import canonical_cursor_model
-from lu_machinery.review.model_catalog import VARIANT_SUFFIX, canonical_model_id, load_model_catalog
+from lu_machinery.review.model_catalog import (
+    VARIANT_SUFFIX,
+    canonical_model_id,
+    load_model_catalog,
+    risk_reviewer_refusal,
+)
 from lu_machinery.review.review_contract import ContractError, parse_reviewer_json
 from lu_machinery.review.verdict_parser import checked_findings_payload, declares_incomplete_review
 
 CASES_PATH = Path(__file__).with_name("cases.yaml")
+DEFAULT_REVIEW_REPO = "public"
+JUDGE_REPO = "machinery"
 TASK_FAMILIES = ("code", "infra", "security")
 PRIORITIES = ("P0", "P1", "P2", "P3")
 BLOCKING_PRIORITIES = frozenset({"P0", "P1", "P2"})
@@ -44,6 +56,7 @@ SEAT_ALIASES: dict[str, str] = {
     "neon": "gemini-4-neon",
     "grok": "grok-4.7",
 }
+DEFAULT_JUDGE_ORDER: tuple[str, ...] = ("opus", "sol", "neon", "grok")
 _ROUTE_TO_AGENT: tuple[tuple[str, str], ...] = (
     ("native_codex", "codex"),
     ("native_claude", "claude"),
@@ -51,14 +64,29 @@ _ROUTE_TO_AGENT: tuple[tuple[str, str], ...] = (
     ("cursor", "cursor"),
 )
 _DIFF_PLUS_PATH = re.compile(r"^\+\+\+ b/(.+)$", re.MULTILINE)
+_OPAQUE_CASE_ID_RE = re.compile(r"PD-\d{2,}\Z")
+_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{1,63}\Z")
 _RUN_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}\Z")
+_REPO_KEY_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
+_MANIFEST_FILE = "run-manifest.json"
+_MANIFEST_SCHEMA_VERSION = 1
+_ROW_BINDING_KEYS = (
+    "cases_sha256",
+    "seat",
+    "catalog_model",
+    "agent",
+    "model",
+    "attested_model",
+    "effort",
+    "run_label",
+)
 LINE_TOLERANCE = 3
 LOW_SAMPLE = 10
 _JSON_MAX_DEPTH = 512
 
 
 class PlantedDefectError(ValueError):
-    """Raised when the planted-defect set, seat resolution, or CLI request is invalid."""
+    """Raised when the planted-defect set, seat resolution, manifest, or CLI request is invalid."""
 
 
 @dataclass(frozen=True)
@@ -75,6 +103,7 @@ class ExpectedFinding:
 @dataclass(frozen=True)
 class PlantedCase:
     id: str
+    slug: str
     task_family: str
     risk: str
     title: str
@@ -114,6 +143,50 @@ def _rate(numerator: int, denominator: int) -> dict[str, Any]:
     }
 
 
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
+def resolve_python(explicit: str | None = None) -> str:
+    """Resolve and validate an executable Python interpreter path; fail closed if missing."""
+    candidate = explicit if explicit is not None else (os.environ.get("LU_PYTHON") or sys.executable)
+    raw = str(candidate or "").strip()
+    if not raw:
+        raise PlantedDefectError("cannot resolve Python interpreter: pass --python")
+    if "/" not in raw and "\\" not in raw:
+        located = shutil.which(raw)
+        if located is None:
+            raise PlantedDefectError(f"Python interpreter not found on PATH: {raw!r}")
+        resolved = Path(located).resolve()
+    else:
+        resolved = Path(raw).expanduser().resolve()
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        raise PlantedDefectError(f"Python interpreter is not an executable file: {raw!r} (resolved: {resolved})")
+    return str(resolved)
+
+
+def validate_review_repo(review_repo: str) -> str:
+    """Validate the reviewer worktree repository key; refuse ``machinery`` to prevent answer-key leakage."""
+    key = str(review_repo or "").strip()
+    if not key or not _REPO_KEY_RE.fullmatch(key):
+        raise PlantedDefectError(f"invalid --review-repo {review_repo!r}")
+    if key == JUDGE_REPO:
+        raise PlantedDefectError(
+            "refused --review-repo machinery: reviewer worktree must not contain cases.yaml or machinery git history"
+        )
+    return key
+
+
 def load_cases(path: Path | None = None, *, task_families: Sequence[str] | None = None) -> tuple[list[PlantedCase], str]:
     """Load, validate, and hash the planted-defect set; fail closed on any malformed entry."""
     target = Path(path or CASES_PATH)
@@ -141,21 +214,26 @@ def load_cases(path: Path | None = None, *, task_families: Sequence[str] | None 
 
     cases: list[PlantedCase] = []
     seen_ids: set[str] = set()
+    seen_slugs: set[str] = set()
     for item in raw_cases:
         if not isinstance(item, dict):
             raise PlantedDefectError(f"{target}: every case must be a mapping")
         case_id = item.get("id")
+        slug = item.get("slug")
         family = item.get("task_family")
         risk = item.get("risk")
         title = item.get("title")
         context = item.get("context")
         diff = item.get("diff")
         raw_expected = item.get("expected_findings")
-        if not isinstance(case_id, str) or not case_id.strip():
-            raise PlantedDefectError(f"{target}: case missing non-empty id")
+        if not isinstance(case_id, str) or not _OPAQUE_CASE_ID_RE.fullmatch(case_id):
+            raise PlantedDefectError(f"{target}: case id {case_id!r} must be an opaque PD-NN identifier")
         if case_id in seen_ids:
             raise PlantedDefectError(f"{target}: duplicate case id {case_id!r}")
         seen_ids.add(case_id)
+        if not isinstance(slug, str) or not _SLUG_RE.fullmatch(slug) or slug in seen_slugs:
+            raise PlantedDefectError(f"{case_id}: invalid or duplicate slug {slug!r}")
+        seen_slugs.add(slug)
         if family not in TASK_FAMILIES:
             raise PlantedDefectError(f"{case_id}: unknown task_family {family!r}")
         if risk not in ("low", "medium", "high", "critical"):
@@ -209,6 +287,16 @@ def load_cases(path: Path | None = None, *, task_families: Sequence[str] | None 
                 )
             ):
                 raise PlantedDefectError(f"{case_id}/{defect_id}: match_any_groups must be a non-empty list of token lists")
+            lowered_groups = tuple(tuple(tok.lower() for tok in group) for group in groups)
+            seen_tokens: set[str] = set()
+            for group in lowered_groups:
+                group_set = set(group)
+                overlap = seen_tokens & group_set
+                if overlap:
+                    raise PlantedDefectError(
+                        f"{case_id}/{defect_id}: match_any_groups repeats token(s) across groups: {sorted(overlap)}"
+                    )
+                seen_tokens |= group_set
             if category is not None and (not isinstance(category, str) or not category.strip()):
                 raise PlantedDefectError(f"{case_id}/{defect_id}: category must be a non-empty string or omitted")
             expected_items.append(
@@ -218,7 +306,7 @@ def load_cases(path: Path | None = None, *, task_families: Sequence[str] | None 
                     lines=(dlines[0], dlines[1]),
                     min_priority=min_prio,
                     summary=summary.strip(),
-                    match_any_groups=tuple(tuple(tok.lower() for tok in group) for group in groups),
+                    match_any_groups=lowered_groups,
                     category=category,
                 )
             )
@@ -226,6 +314,7 @@ def load_cases(path: Path | None = None, *, task_families: Sequence[str] | None 
             cases.append(
                 PlantedCase(
                     id=case_id,
+                    slug=slug,
                     task_family=family,
                     risk=risk,
                     title=title.strip(),
@@ -293,10 +382,98 @@ def resolve_seat(seat: str, *, catalog: Mapping[str, Any] | None = None, effort:
     )
 
 
+def validate_seat_for_risk(seat: SeatConfig, risk: str, *, catalog: Mapping[str, Any] | None = None) -> None:
+    """Enforce ``model_catalog.yaml`` risk-tier review eligibility (roles, ladders, quality floor)."""
+    cat = dict(catalog) if catalog is not None else load_model_catalog()
+    refusal = risk_reviewer_refusal(seat.catalog_model, risk, cat)
+    if refusal:
+        raise PlantedDefectError(f"seat {seat.seat!r} ({seat.catalog_model}) is not eligible for {risk!r} review: {refusal}")
+    models = cat.get("models")
+    info = models.get(seat.catalog_model) if isinstance(models, Mapping) else None
+    if not isinstance(info, Mapping):
+        raise PlantedDefectError(f"seat {seat.seat!r} ({seat.catalog_model}) not found in model_catalog.yaml")
+    model_roles = set(info.get("roles") or ())
+    roles_cfg = cat.get("roles")
+    seats_cfg = cat.get("seats")
+    role_spec = roles_cfg.get(f"code_review_{risk}") if isinstance(roles_cfg, Mapping) else None
+    if isinstance(role_spec, Mapping):
+        required_roles = set(role_spec.get("required_model_roles") or ())
+        missing_roles = sorted(required_roles - model_roles)
+        if missing_roles:
+            raise PlantedDefectError(
+                f"seat {seat.seat!r} ({seat.catalog_model}) lacks required role(s) {missing_roles} for {risk!r} review"
+            )
+        if isinstance(seats_cfg, Mapping) and isinstance(role_spec.get("routes"), list):
+            admitted_models: set[str] = set()
+            for route_ref in role_spec["routes"]:
+                if isinstance(route_ref, str) and "/" in route_ref:
+                    seat_key = route_ref.split("/", 1)[0]
+                    seat_entry = seats_cfg.get(seat_key)
+                    if isinstance(seat_entry, Mapping) and isinstance(seat_entry.get("model_id"), str):
+                        admitted_models.add(seat_entry["model_id"])
+            if admitted_models and seat.catalog_model not in admitted_models:
+                raise PlantedDefectError(
+                    f"seat {seat.seat!r} ({seat.catalog_model}) is not on model_catalog.yaml code_review_{risk} "
+                    f"(admitted: {', '.join(sorted(admitted_models))})"
+                )
+    quality_tiers = cat.get("quality_tiers")
+    risk_floor = ((cat.get("policy") or {}).get("risk_quality_floor") or {}).get(risk)
+    if (
+        isinstance(quality_tiers, Mapping)
+        and isinstance(risk_floor, str)
+        and risk_floor in quality_tiers
+        and info.get("tier") in quality_tiers
+        and quality_tiers[info["tier"]] > quality_tiers[risk_floor]
+    ):
+        raise PlantedDefectError(
+            f"seat {seat.seat!r} ({seat.catalog_model}) tier {info['tier']!r} falls below {risk!r} quality floor {risk_floor!r}"
+        )
+
+
+def validate_seat_for_cases(
+    seat: SeatConfig, cases: Sequence[PlantedCase], *, catalog: Mapping[str, Any] | None = None
+) -> None:
+    """Validate that ``seat`` is catalog-eligible for every risk tier present in ``cases``."""
+    cat = dict(catalog) if catalog is not None else load_model_catalog()
+    for risk in sorted({case.risk for case in cases}):
+        validate_seat_for_risk(seat, risk, catalog=cat)
+
+
+def resolve_judge_seat(
+    reviewer_seat: SeatConfig,
+    *,
+    judge: str | None = None,
+    catalog: Mapping[str, Any] | None = None,
+) -> SeatConfig:
+    """Resolve an active, critical-review-capable judge seat outside ``reviewer_seat.family``."""
+    cat = dict(catalog) if catalog is not None else load_model_catalog()
+    if judge is not None:
+        selected = resolve_seat(judge, catalog=cat, effort="high")
+        if selected.family == reviewer_seat.family:
+            raise PlantedDefectError(
+                f"judge seat {selected.seat!r} ({selected.catalog_model}) shares family {selected.family!r} "
+                f"with reviewer {reviewer_seat.seat!r}; judge must be outside the reviewer's family"
+            )
+        validate_seat_for_risk(selected, "critical", catalog=cat)
+        return selected
+    for alias in DEFAULT_JUDGE_ORDER:
+        try:
+            candidate = resolve_seat(alias, catalog=cat, effort="high")
+            if candidate.family == reviewer_seat.family:
+                continue
+            validate_seat_for_risk(candidate, "critical", catalog=cat)
+            return candidate
+        except PlantedDefectError:
+            continue
+    raise PlantedDefectError(
+        f"no eligible outside-family judge seat available in model_catalog.yaml for family {reviewer_seat.family!r}"
+    )
+
+
 def review_brief(case: PlantedCase) -> str:
-    """Build a self-contained review prompt for one planted-defect or clean-control diff."""
+    """Build a self-contained review prompt with opaque case ID and zero defect/control hints."""
     return (
-        f"# Code review: planted-defect evaluation case `{case.id}`\n\n"
+        f"# Code review: evaluation case `{case.id}`\n\n"
         f"## 1. Change context\n"
         f"- Task family: `{case.task_family}` | Risk tier: `{case.risk}`\n"
         f"- Intent: {case.context}\n\n"
@@ -312,6 +489,38 @@ def review_brief(case: PlantedCase) -> str:
     )
 
 
+def judge_brief(case: PlantedCase, blocking_findings: Sequence[Mapping[str, Any]]) -> str:
+    """Build an independent-judge prompt comparing reviewer blocking findings to the answer key."""
+    expected_json = json.dumps(
+        [
+            {
+                "id": item.id,
+                "path": item.path,
+                "lines": list(item.lines),
+                "min_priority": item.min_priority,
+                "category": item.category,
+                "summary": item.summary,
+            }
+            for item in case.expected_findings
+        ],
+        indent=2,
+        sort_keys=True,
+    )
+    findings_json = json.dumps(list(blocking_findings), indent=2, sort_keys=True)
+    return (
+        f"# Independent defect adjudication: `{case.id}`\n\n"
+        f"Decide whether each expected planted defect below was genuinely identified (not dismissed or described as "
+        f"correct) by one of the reviewer's blocking findings. Each blocking finding may match at most one expected "
+        f"defect.\n\n"
+        f"## Diff\n```diff\n{case.diff.rstrip()}\n```\n\n"
+        f"## Expected defects\n```json\n{expected_json}\n```\n\n"
+        f"## Reviewer blocking findings\n```json\n{findings_json}\n```\n\n"
+        f"## Reply format\n"
+        f"Reply with one JSON object and nothing else: `{{\"matches\": {{\"D1\": \"<finding_id or null>\"}}}}`.\n"
+        f"Use `null` if no blocking finding accurately identifies the expected defect at the right location and root cause.\n"
+    )
+
+
 def _is_blocking(finding: Mapping[str, Any]) -> bool:
     return finding.get("priority") in BLOCKING_PRIORITIES or finding.get("category") == "security"
 
@@ -320,7 +529,8 @@ def _priority_rank(priority: str) -> int:
     return PRIORITIES.index(priority) if priority in PRIORITIES else len(PRIORITIES)
 
 
-def _finding_matches(finding: Mapping[str, Any], expected: ExpectedFinding) -> bool:
+def _finding_proposes_match(finding: Mapping[str, Any], expected: ExpectedFinding) -> bool:
+    """Heuristic pre-check used only for advisory ``proposed_matches`` (never credited as scored match)."""
     location = finding.get("location")
     if not isinstance(location, Mapping):
         return False
@@ -347,18 +557,86 @@ def _finding_matches(finding: Mapping[str, Any], expected: ExpectedFinding) -> b
     return all(any(token in haystack for token in group) for group in expected.match_any_groups)
 
 
-def match_case_findings(case: PlantedCase, findings: Sequence[Mapping[str, Any]]) -> dict[str, str]:
-    """Greedy 1-to-1 match of blocking reviewer findings to expected defects: ``{defect_id: finding_id}``."""
-    matched: dict[str, str] = {}
+def propose_case_matches(case: PlantedCase, findings: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    """Advisory 1-to-1 heuristic match proposal ``{defect_id: finding_id}``; never enters recall/precision."""
+    proposed: dict[str, str] = {}
     used: set[int] = set()
     for expected in case.expected_findings:
         for index, finding in enumerate(findings):
             if index in used:
                 continue
-            if _finding_matches(finding, expected):
-                matched[expected.id] = str(finding.get("id") or f"F{index + 1}")
+            if _finding_proposes_match(finding, expected):
+                proposed[expected.id] = str(finding.get("id") or f"F{index + 1}")
                 used.add(index)
                 break
+    return proposed
+
+
+def _parse_judge_reply(text: str) -> dict[str, str | None] | None:
+    try:
+        payload = parse_reviewer_json(text)
+    except (ContractError, ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    matches = payload.get("matches")
+    if not isinstance(matches, Mapping):
+        return None
+    cleaned: dict[str, str | None] = {}
+    for defect_id, finding_id in matches.items():
+        if not isinstance(defect_id, str) or not defect_id.strip():
+            return None
+        if finding_id is not None and (not isinstance(finding_id, str) or not finding_id.strip()):
+            return None
+        cleaned[defect_id] = finding_id
+    return cleaned
+
+
+def _validate_adjudication(
+    case: PlantedCase,
+    reviewer_family: str,
+    blocking_findings: Sequence[Mapping[str, Any]],
+    adjudication: object,
+    *,
+    catalog: Mapping[str, Any],
+) -> dict[str, str] | None:
+    """Verify outside-family judge adjudication and 1-to-1 blocking finding mapping; None if invalid."""
+    if not isinstance(adjudication, Mapping):
+        return None
+    judge_model = adjudication.get("judge_model")
+    judge_family = adjudication.get("judge_family")
+    raw_matches = adjudication.get("matches")
+    if not isinstance(judge_model, str) or not judge_model.strip():
+        return None
+    if not isinstance(judge_family, str) or not judge_family.strip():
+        return None
+    try:
+        judge_seat = resolve_seat(judge_model, catalog=catalog, effort="high")
+        validate_seat_for_risk(judge_seat, "critical", catalog=catalog)
+    except PlantedDefectError:
+        return None
+    if judge_seat.family != judge_family or judge_seat.family == reviewer_family:
+        return None
+    if not isinstance(raw_matches, Mapping):
+        return None
+    expected_ids = {item.id for item in case.expected_findings}
+    if not expected_ids or set(raw_matches.keys()) != expected_ids:
+        return None
+    blocking_ids = {
+        str(finding.get("id"))
+        for finding in blocking_findings
+        if isinstance(finding.get("id"), str) and str(finding.get("id")).strip()
+    }
+    matched: dict[str, str] = {}
+    used_findings: set[str] = set()
+    for defect_id in sorted(expected_ids):
+        fid = raw_matches[defect_id]
+        if fid is None:
+            continue
+        if not isinstance(fid, str) or fid not in blocking_ids or fid in used_findings:
+            return None
+        used_findings.add(fid)
+        matched[defect_id] = fid
     return matched
 
 
@@ -370,6 +648,7 @@ def _empty_bucket() -> dict[str, int]:
         "cases_failed": 0,
         "cases_unparsed": 0,
         "cases_unattested": 0,
+        "cases_pending_adjudication": 0,
         "defects_found": 0,
         "defects_total": 0,
         "matched_blocking_findings": 0,
@@ -381,7 +660,11 @@ def _empty_bucket() -> dict[str, int]:
 
 def _finalize_bucket(bucket: Mapping[str, int]) -> dict[str, Any]:
     unknown_count = (
-        bucket["cases_missing"] + bucket["cases_failed"] + bucket["cases_unparsed"] + bucket["cases_unattested"]
+        bucket["cases_missing"]
+        + bucket["cases_failed"]
+        + bucket["cases_unparsed"]
+        + bucket["cases_unattested"]
+        + bucket["cases_pending_adjudication"]
     )
     return {
         **bucket,
@@ -395,12 +678,85 @@ def _finalize_bucket(bucket: Mapping[str, int]) -> dict[str, Any]:
     }
 
 
-def score_results(cases: Sequence[PlantedCase], rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _attested(seat: SeatConfig, record: Mapping[str, Any]) -> bool:
+    if seat.agent in STREAM_ATTESTED_AGENTS:
+        if record.get("resolved_model_known") is not True:
+            return False
+        reported = record.get("resolved_model")
+        if seat.agent == "cursor":
+            reported = canonical_cursor_model(reported)
+        return bool(reported == seat.attested_model)
+    return bool(record.get("model") == seat.attested_model)
+
+
+def _validate_review_payload(payload: object, *, raw_text: str | None = None) -> dict[str, Any] | None:
+    if not isinstance(payload, Mapping):
+        return None
+    normalized: dict[str, Any] = dict(payload)
+    try:
+        verdict, _evidence = checked_findings_payload(normalized)
+    except (ContractError, ValueError, TypeError, RecursionError):
+        return None
+    if verdict not in ("APPROVED", "CHANGES_REQUESTED"):
+        return None
+    overall = normalized.get("overall")
+    if not isinstance(overall, Mapping) or type(overall.get("review_complete")) is not bool or overall["review_complete"] is not True:
+        return None
+    if declares_incomplete_review(raw_text or "", findings_payloads=(normalized,)):
+        return None
+    return normalized
+
+
+def _parse_review_reply(text: str) -> dict[str, Any] | None:
+    try:
+        payload = parse_reviewer_json(text)
+    except (ContractError, ValueError, TypeError, RecursionError):
+        return None
+    return _validate_review_payload(payload, raw_text=text)
+
+
+def _row_seat(row: Mapping[str, Any], *, expected_seat: SeatConfig | None, catalog: Mapping[str, Any]) -> SeatConfig | None:
+    if expected_seat is not None:
+        if row.get("catalog_model") is not None and row.get("catalog_model") != expected_seat.catalog_model:
+            return None
+        if row.get("agent") is not None and row.get("agent") != expected_seat.agent:
+            return None
+        if row.get("model") is not None and row.get("model") != expected_seat.model:
+            return None
+        if row.get("attested_model") is not None and row.get("attested_model") != expected_seat.attested_model:
+            return None
+        return expected_seat
+    seat_spec = row.get("catalog_model") or row.get("seat")
+    effort = row.get("effort") or "high"
+    if not isinstance(seat_spec, str) or not isinstance(effort, str):
+        return None
+    try:
+        resolved = resolve_seat(seat_spec, catalog=catalog, effort=effort)
+    except PlantedDefectError:
+        return None
+    if row.get("agent") is not None and row.get("agent") != resolved.agent:
+        return None
+    return resolved
+
+
+def score_results(
+    cases: Sequence[PlantedCase],
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    seat: SeatConfig | None = None,
+    adjudications: Mapping[str, Mapping[str, Any]] | None = None,
+    catalog: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Score one seat's results against ``cases``.
 
-    Failed, missing, unparsed, or unattested cases never count as found or clean: they increment
-    ``unknown_count`` (and their expected defects remain in the recall denominator).
+    Every ``done`` row is re-verified for seat attestation, catalog risk-tier eligibility, and full
+    ``code-review-findings.v1`` reply validity (including ``overall.review_complete is True``). Defect
+    cases returning blocking findings require valid outside-family adjudication before entering recall or
+    precision numerators; heuristic ``proposed_matches`` are advisory only. Missing, failed, unparsed,
+    unattested, or pending-adjudication cases increment ``unknown_count`` and keep their expected defects
+    in the recall denominator.
     """
+    cat = dict(catalog) if catalog is not None else load_model_catalog()
     latest: dict[str, Mapping[str, Any]] = {}
     for row in rows:
         cid = row.get("case_id")
@@ -420,10 +776,13 @@ def score_results(cases: Sequence[PlantedCase], rows: Sequence[Mapping[str, Any]
         if found_row is None:
             for target in (overall, fam):
                 target["cases_missing"] += 1
-            case_details.append({"case_id": case.id, "task_family": case.task_family, "status": "missing", "matched": {}})
+            case_details.append({
+                "case_id": case.id, "slug": case.slug, "task_family": case.task_family,
+                "status": "missing", "matched": {}, "proposed_matches": {},
+            })
             continue
         status = str(found_row.get("status") or "failed")
-        if status != "done":
+        if status not in ("done", "pending_adjudication"):
             key = (
                 "cases_unparsed"
                 if status == "unparsed"
@@ -433,17 +792,79 @@ def score_results(cases: Sequence[PlantedCase], rows: Sequence[Mapping[str, Any]
             )
             for target in (overall, fam):
                 target[key] += 1
-            case_details.append({"case_id": case.id, "task_family": case.task_family, "status": status, "matched": {}})
+            case_details.append({
+                "case_id": case.id, "slug": case.slug, "task_family": case.task_family,
+                "status": status, "matched": {}, "proposed_matches": {},
+            })
             continue
-        raw_findings = found_row.get("findings")
-        if not isinstance(raw_findings, list) or not all(isinstance(f, Mapping) for f in raw_findings):
+
+        if "task_status" in found_row and found_row.get("task_status") != "done":
+            for target in (overall, fam):
+                target["cases_failed"] += 1
+            case_details.append({
+                "case_id": case.id, "slug": case.slug, "task_family": case.task_family,
+                "status": "failed", "matched": {}, "proposed_matches": {},
+            })
+            continue
+
+        row_seat = _row_seat(found_row, expected_seat=seat, catalog=cat)
+        attestation_view = {
+            "model": found_row.get("task_record_model"),
+            "resolved_model": found_row.get("resolved_model"),
+            "resolved_model_known": found_row.get("resolved_model_known"),
+        }
+        eligible = True
+        if row_seat is not None:
+            try:
+                validate_seat_for_risk(row_seat, case.risk, catalog=cat)
+            except PlantedDefectError:
+                eligible = False
+        if row_seat is None or not eligible or not _attested(row_seat, attestation_view):
+            for target in (overall, fam):
+                target["cases_unattested"] += 1
+            case_details.append({
+                "case_id": case.id, "slug": case.slug, "task_family": case.task_family,
+                "status": "unattested", "matched": {}, "proposed_matches": {},
+            })
+            continue
+
+        validated_reply = _validate_review_payload(found_row.get("reply"))
+        if validated_reply is None:
             for target in (overall, fam):
                 target["cases_unparsed"] += 1
-            case_details.append({"case_id": case.id, "task_family": case.task_family, "status": "unparsed", "matched": {}})
+            case_details.append({
+                "case_id": case.id, "slug": case.slug, "task_family": case.task_family,
+                "status": "unparsed", "matched": {}, "proposed_matches": {},
+            })
             continue
-        findings = list(raw_findings)
+
+        findings = list(validated_reply["findings"])
         blocking = [f for f in findings if _is_blocking(f)]
-        matched = match_case_findings(case, findings)
+        proposed = propose_case_matches(case, findings)
+
+        if not case.expected_findings:
+            matched: dict[str, str] = {}
+        elif not blocking:
+            matched = {}
+        else:
+            raw_adj = (adjudications.get(case.id) if adjudications else None) or found_row.get("adjudication")
+            adjudicated = _validate_adjudication(case, row_seat.family, blocking, raw_adj, catalog=cat)
+            if adjudicated is None:
+                for target in (overall, fam):
+                    target["cases_pending_adjudication"] += 1
+                case_details.append({
+                    "case_id": case.id,
+                    "slug": case.slug,
+                    "task_family": case.task_family,
+                    "status": "pending_adjudication",
+                    "expected": len(case.expected_findings),
+                    "blocking_returned": len(blocking),
+                    "matched": {},
+                    "proposed_matches": proposed,
+                })
+                continue
+            matched = adjudicated
+
         for target in (overall, fam):
             target["cases_scored"] += 1
             target["defects_found"] += len(matched)
@@ -455,11 +876,13 @@ def score_results(cases: Sequence[PlantedCase], rows: Sequence[Mapping[str, Any]
                     target["clean_false_alarms"] += 1
         case_details.append({
             "case_id": case.id,
+            "slug": case.slug,
             "task_family": case.task_family,
             "status": "done",
             "expected": len(case.expected_findings),
             "blocking_returned": len(blocking),
             "matched": matched,
+            "proposed_matches": proposed,
         })
 
     return {
@@ -469,31 +892,16 @@ def score_results(cases: Sequence[PlantedCase], rows: Sequence[Mapping[str, Any]
     }
 
 
-def _attested(seat: SeatConfig, record: Mapping[str, Any]) -> bool:
-    if seat.agent in STREAM_ATTESTED_AGENTS:
-        if record.get("resolved_model_known") is not True:
-            return False
-        reported = record.get("resolved_model")
-        if seat.agent == "cursor":
-            reported = canonical_cursor_model(reported)
-        return bool(reported == seat.attested_model)
-    return bool(record.get("model") == seat.attested_model)
-
-
-def _parse_review_reply(text: str) -> dict[str, Any] | None:
-    try:
-        payload = parse_reviewer_json(text)
-        verdict, _evidence = checked_findings_payload(payload)
-    except (ContractError, ValueError, TypeError, RecursionError):
-        return None
-    if verdict not in ("APPROVED", "CHANGES_REQUESTED") or declares_incomplete_review(text, findings_payloads=(payload,)):
-        return None
-    return payload
-
-
 def dispatch_argv(
-    seat: SeatConfig, case: PlantedCase, brief_path: Path, task_id: str, *, hard_timeout: int
+    seat: SeatConfig,
+    case: PlantedCase,
+    brief_path: Path,
+    task_id: str,
+    *,
+    hard_timeout: int,
+    review_repo: str = DEFAULT_REVIEW_REPO,
 ) -> list[str]:
+    repo_key = validate_review_repo(review_repo)
     profile = "infra" if case.task_family == "infra" else "code"
     return [
         "dispatch",
@@ -502,7 +910,7 @@ def dispatch_argv(
         "--effort", seat.effort,
         "--mode", "read-only",
         "--worktree",
-        "--repo", "machinery",
+        "--repo", repo_key,
         "--task-id", task_id,
         "--prompt-file", str(brief_path),
         "--review-profile", profile,
@@ -510,6 +918,94 @@ def dispatch_argv(
         "--require-review-verdict",
         "--hard-timeout", str(hard_timeout),
     ]
+
+
+def judge_argv(judge: SeatConfig, brief_path: Path, task_id: str, *, hard_timeout: int) -> list[str]:
+    return [
+        "dispatch",
+        "--agent", judge.agent,
+        "--model", judge.model,
+        "--effort", judge.effort,
+        "--mode", "read-only",
+        "--worktree",
+        "--repo", JUDGE_REPO,
+        "--task-id", task_id,
+        "--prompt-file", str(brief_path),
+        "--hard-timeout", str(hard_timeout),
+    ]
+
+
+def manifest_payload(
+    seat: SeatConfig,
+    cases: Sequence[PlantedCase],
+    cases_sha256: str,
+    *,
+    run_label: str,
+    review_repo: str,
+    judge: SeatConfig | None = None,
+) -> dict[str, Any]:
+    return {
+        "schema_version": _MANIFEST_SCHEMA_VERSION,
+        "cases_sha256": cases_sha256,
+        "seat": seat.seat,
+        "catalog_model": seat.catalog_model,
+        "agent": seat.agent,
+        "model": seat.model,
+        "attested_model": seat.attested_model,
+        "family": seat.family,
+        "effort": seat.effort,
+        "run_label": run_label,
+        "review_repo": review_repo,
+        "judge": (
+            {
+                "seat": judge.seat,
+                "catalog_model": judge.catalog_model,
+                "agent": judge.agent,
+                "model": judge.model,
+                "attested_model": judge.attested_model,
+                "family": judge.family,
+                "effort": judge.effort,
+            }
+            if judge is not None
+            else None
+        ),
+        "task_families": sorted({case.task_family for case in cases}),
+        "case_ids": [case.id for case in cases],
+    }
+
+
+def _verify_row_binding(row: Mapping[str, Any], expected: Mapping[str, Any], *, source: str) -> None:
+    for key in _ROW_BINDING_KEYS:
+        if row.get(key) != expected.get(key):
+            raise PlantedDefectError(
+                f"{source}: row binding mismatch on {key!r} (got {row.get(key)!r}, expected {expected.get(key)!r})"
+            )
+
+
+def _ensure_run_manifest(out_dir: Path, expected: Mapping[str, Any]) -> None:
+    manifest_path = out_dir / _MANIFEST_FILE
+    results_path = out_dir / "results.jsonl"
+    if manifest_path.exists():
+        try:
+            existing = json_depth.loads(manifest_path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
+        except (OSError, ValueError, RecursionError) as exc:
+            raise PlantedDefectError(f"unreadable {_MANIFEST_FILE} in {out_dir}: {exc}") from exc
+        if existing != dict(expected):
+            diffs = [
+                key
+                for key in sorted(set(expected) | (set(existing) if isinstance(existing, Mapping) else set()))
+                if not isinstance(existing, Mapping) or existing.get(key) != expected.get(key)
+            ]
+            raise PlantedDefectError(
+                f"{_MANIFEST_FILE} in {out_dir} does not match this run (mismatched fields: {', '.join(diffs)}); "
+                "use a fresh --out directory"
+            )
+        return
+    if results_path.exists():
+        raise PlantedDefectError(
+            f"results.jsonl already exists in {out_dir} without {_MANIFEST_FILE}; use a fresh --out directory"
+        )
+    _atomic_write_json(manifest_path, expected)
 
 
 class _Dispatcher:
@@ -553,43 +1049,102 @@ def run_seat(
     seat: SeatConfig,
     cases: Sequence[PlantedCase],
     *,
+    cases_sha256: str,
     out_dir: Path,
     run_label: str,
-    python: str = ".venv/bin/python",
+    python: str | None = None,
     hard_timeout: int = 600,
+    review_repo: str = DEFAULT_REVIEW_REPO,
+    judge: SeatConfig | None = None,
+    catalog: Mapping[str, Any] | None = None,
     runner: Callable[[list[str], str, int], tuple[dict[str, Any], str]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Dispatch each unfinished case to ``seat``, appending results to ``out_dir/results.jsonl``."""
+    """Dispatch each unfinished case to ``seat``, adjudicate defect findings outside-family, and persist results."""
+    cat = dict(catalog) if catalog is not None else load_model_catalog()
+    repo_key = validate_review_repo(review_repo)
+    validate_seat_for_cases(seat, cases, catalog=cat)
+    needs_judge = any(case.expected_findings for case in cases)
+    judge_seat = judge if judge is not None else (resolve_judge_seat(seat, catalog=cat) if needs_judge else None)
+    if judge_seat is not None:
+        if judge_seat.family == seat.family:
+            raise PlantedDefectError(
+                f"judge seat {judge_seat.seat!r} shares family {judge_seat.family!r} with reviewer {seat.seat!r}"
+            )
+        validate_seat_for_risk(judge_seat, "critical", catalog=cat)
+
+    interpreter = resolve_python(python) if runner is None else (python or sys.executable)
     briefs_dir = out_dir / "briefs"
     briefs_dir.mkdir(parents=True, exist_ok=True)
+    expected_manifest = manifest_payload(
+        seat, cases, cases_sha256, run_label=run_label, review_repo=repo_key, judge=judge_seat
+    )
+    _ensure_run_manifest(out_dir, expected_manifest)
+
     results_path = out_dir / "results.jsonl"
     existing_rows: list[dict[str, Any]] = []
     if results_path.exists():
-        for line in results_path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                existing_rows.append(json_depth.loads(line, max_depth=_JSON_MAX_DEPTH))
-    done_ids = {row["case_id"] for row in existing_rows if row.get("status") == "done"}
-    execute_fn = runner or _Dispatcher(python).run_case
+        for idx, line in enumerate(results_path.read_text(encoding="utf-8").splitlines(), start=1):
+            if not line.strip():
+                continue
+            parsed_row = json_depth.loads(line, max_depth=_JSON_MAX_DEPTH)
+            if not isinstance(parsed_row, dict):
+                raise PlantedDefectError(f"results.jsonl line {idx}: expected JSON object")
+            _verify_row_binding(parsed_row, expected_manifest, source=f"results.jsonl line {idx}")
+            existing_rows.append(parsed_row)
 
+    latest_by_case: dict[str, dict[str, Any]] = {}
+    for existing_row in existing_rows:
+        cid = existing_row.get("case_id")
+        if isinstance(cid, str):
+            latest_by_case[cid] = existing_row
+
+    execute_fn = runner or _Dispatcher(interpreter).run_case
     rows = list(existing_rows)
+
     for case in cases:
-        if case.id in done_ids:
-            continue
+        prior = latest_by_case.get(case.id)
+        if prior is not None and prior.get("status") == "done":
+            attest_ok = _attested(
+                seat,
+                {
+                    "model": prior.get("task_record_model"),
+                    "resolved_model": prior.get("resolved_model"),
+                    "resolved_model_known": prior.get("resolved_model_known"),
+                },
+            )
+            valid_prior = _validate_review_payload(prior.get("reply")) if attest_ok else None
+            if valid_prior is not None:
+                prior_blocking = [f for f in valid_prior["findings"] if _is_blocking(f)]
+                if (
+                    not case.expected_findings
+                    or not prior_blocking
+                    or _validate_adjudication(case, seat.family, prior_blocking, prior.get("adjudication"), catalog=cat) is not None
+                ):
+                    continue
+
         attempt_n = sum(1 for r in rows if r.get("case_id") == case.id) + 1
-        task_id = f"pdef-{run_label}-{seat.seat}-{case.id}-a{attempt_n}"
+        task_id = f"pdef-{run_label}-{seat.seat}-{case.id.lower()}-a{attempt_n}"
         brief_path = briefs_dir / f"{task_id}.md"
         brief_path.write_text(review_brief(case), encoding="utf-8")
-        argv = dispatch_argv(seat, case, brief_path, task_id, hard_timeout=hard_timeout)
+        argv = dispatch_argv(seat, case, brief_path, task_id, hard_timeout=hard_timeout, review_repo=repo_key)
         record, text = execute_fn(argv, task_id, hard_timeout)
         row: dict[str, Any] = {
+            "cases_sha256": cases_sha256,
             "seat": seat.seat,
-            "model": seat.catalog_model,
+            "catalog_model": seat.catalog_model,
             "agent": seat.agent,
+            "model": seat.model,
+            "attested_model": seat.attested_model,
+            "family": seat.family,
+            "effort": seat.effort,
+            "run_label": run_label,
             "case_id": case.id,
             "task_family": case.task_family,
             "task_id": task_id,
             "task_status": record.get("status"),
-            "attested_model": record.get("resolved_model") or record.get("model"),
+            "task_record_model": record.get("model"),
+            "resolved_model": record.get("resolved_model"),
+            "resolved_model_known": record.get("resolved_model_known"),
         }
         if record.get("status") != "done" or not text:
             row["status"] = "failed"
@@ -601,15 +1156,55 @@ def run_seat(
             parsed = _parse_review_reply(text)
             if parsed is None:
                 row["status"] = "unparsed"
-                row["error"] = "reply did not validate against code-review-findings.v1"
+                row["error"] = "reply did not validate against code-review-findings.v1 with review_complete=true"
             else:
-                row["status"] = "done"
+                row["reply"] = parsed
+                row["reply_text_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
                 row["correctness"] = parsed["overall"]["correctness"]
                 row["findings"] = parsed["findings"]
+                blocking = [f for f in parsed["findings"] if _is_blocking(f)]
+                if case.expected_findings and blocking:
+                    assert judge_seat is not None
+                    j_task_id = f"{task_id}-j1"
+                    j_brief_path = briefs_dir / f"{j_task_id}.md"
+                    j_brief_path.write_text(judge_brief(case, blocking), encoding="utf-8")
+                    j_argv = judge_argv(judge_seat, j_brief_path, j_task_id, hard_timeout=hard_timeout)
+                    j_record, j_text = execute_fn(j_argv, j_task_id, hard_timeout)
+                    j_matches = _parse_judge_reply(j_text) if j_record.get("status") == "done" and _attested(judge_seat, j_record) else None
+                    adjudication = (
+                        {
+                            "judge_seat": judge_seat.seat,
+                            "judge_model": judge_seat.catalog_model,
+                            "judge_family": judge_seat.family,
+                            "judge_task_id": j_task_id,
+                            "matches": j_matches,
+                        }
+                        if j_matches is not None
+                        else None
+                    )
+                    if adjudication is not None and _validate_adjudication(case, seat.family, blocking, adjudication, catalog=cat) is not None:
+                        row["adjudication"] = adjudication
+                        row["status"] = "done"
+                    else:
+                        row["status"] = "pending_adjudication"
+                        row["error"] = "outside-family judge returned no valid adjudication"
+                else:
+                    row["status"] = "done"
         with results_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
         rows.append(row)
+        latest_by_case[case.id] = row
     return rows
+
+
+def _load_adjudications(path: Path) -> dict[str, dict[str, Any]]:
+    try:
+        raw = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise PlantedDefectError(f"cannot read adjudications file {path}: {exc}") from exc
+    if not isinstance(raw, Mapping) or not all(isinstance(k, str) and isinstance(v, Mapping) for k, v in raw.items()):
+        raise PlantedDefectError(f"{path}: adjudications must be a JSON object mapping case_id to adjudication object")
+    return {k: dict(v) for k, v in raw.items()}
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -624,18 +1219,23 @@ def _parser() -> argparse.ArgumentParser:
         epilog=(
             "Examples:\n"
             "  .venv/bin/python -m lu_machinery.review.planted_defects --seat sol --dry-run\n"
-            "  .venv/bin/python -m lu_machinery.review.planted_defects --seat neon --run-label r1 --out /tmp/pdef-neon\n"
-            "  .venv/bin/python -m lu_machinery.review.planted_defects --score-results /tmp/pdef-neon/results.jsonl\n\n"
-            "Outputs: under --out, writes briefs/<task-id>.md, results.jsonl, and summary.json, and prints summary JSON "
-            "to stdout.\n"
-            "Exit codes: 0 done (or dry-run valid); 1 one or more cases failed/unparsed/unattested; "
-            "2 invalid arguments, seat, or cases file.\n"
+            "  .venv/bin/python -m lu_machinery.review.planted_defects --seat neon --run-label r1 --out <out-dir>/pdef-neon\n"
+            "  .venv/bin/python -m lu_machinery.review.planted_defects --score-results <out-dir>/pdef-neon/results.jsonl\n\n"
+            "Outputs: under --out, writes run-manifest.json, briefs/<task-id>.md, results.jsonl, and summary.json, "
+            "and prints summary JSON to stdout.\n"
+            "Exit codes: 0 done (or dry-run valid); 1 one or more cases failed/unparsed/unattested/pending_adjudication; "
+            "2 invalid arguments, seat, manifest, or cases file.\n"
             "Related: lu_machinery/review/planted_defects/cases.yaml, lu_machinery/config/model_catalog.yaml, #1667"
         ),
     )
     parser.add_argument(
         "--seat",
         help="Reviewer seat alias (sol, opus, sonnet, neon, grok) or active catalog model ID (required unless --score-results).",
+    )
+    parser.add_argument(
+        "--judge",
+        default=None,
+        help="Optional outside-family judge seat alias or catalog model ID for defect adjudication (default: auto outside-family).",
     )
     parser.add_argument(
         "--effort",
@@ -656,10 +1256,15 @@ def _parser() -> argparse.ArgumentParser:
         help=f"Path to planted-defect cases YAML (default: {CASES_PATH.name} in package).",
     )
     parser.add_argument(
+        "--review-repo",
+        default=DEFAULT_REVIEW_REPO,
+        help=f"Fleet repo key for the reviewer's read-only worktree; must not be machinery (default: {DEFAULT_REVIEW_REPO}).",
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         default=None,
-        help="Output directory for briefs/, results.jsonl, and summary.json (required for live runs).",
+        help="Output directory for run-manifest.json, briefs/, results.jsonl, and summary.json (required for live runs).",
     )
     parser.add_argument(
         "--run-label",
@@ -668,8 +1273,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--python",
-        default=".venv/bin/python",
-        help="Project interpreter used to invoke lu_machinery.dispatch (default: .venv/bin/python).",
+        default=None,
+        help="Project interpreter used to invoke lu_machinery.dispatch (default: LU_PYTHON or current interpreter).",
     )
     parser.add_argument(
         "--hard-timeout",
@@ -687,6 +1292,12 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Score an existing results.jsonl file offline and print summary JSON without dispatching.",
+    )
+    parser.add_argument(
+        "--adjudications",
+        type=Path,
+        default=None,
+        help="Optional JSON file mapping case_id to outside-family adjudication object for --score-results.",
     )
     return parser
 
@@ -709,13 +1320,50 @@ def main(argv: list[str] | None = None) -> int:
         try:
             raw_lines = args.score_results.read_text(encoding="utf-8").splitlines()
             rows = [json_depth.loads(line, max_depth=_JSON_MAX_DEPTH) for line in raw_lines if line.strip()]
-        except (OSError, ValueError, RecursionError) as exc:
-            print(f"[planted-defects] refused: cannot read results file: {exc}", file=sys.stderr)
+            adjudications = _load_adjudications(args.adjudications) if args.adjudications is not None else None
+        except (OSError, ValueError, RecursionError, PlantedDefectError) as exc:
+            print(f"[planted-defects] refused: {exc}", file=sys.stderr)
             return 2
         if not all(isinstance(row, Mapping) for row in rows):
             print("[planted-defects] refused: every results line must be a JSON object", file=sys.stderr)
             return 2
-        scores = score_results(cases, rows)
+        expected_seat: SeatConfig | None = None
+        manifest_path = args.score_results.with_name(_MANIFEST_FILE)
+        try:
+            if args.seat:
+                expected_seat = resolve_seat(args.seat, effort=args.effort)
+                validate_seat_for_cases(expected_seat, cases)
+            if manifest_path.exists():
+                manifest = json_depth.loads(manifest_path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
+                if not isinstance(manifest, Mapping) or manifest.get("cases_sha256") != digest:
+                    raise PlantedDefectError(f"{manifest_path} cases_sha256 does not match the selected cases file")
+                if expected_seat is not None and (
+                    manifest.get("catalog_model") != expected_seat.catalog_model
+                    or manifest.get("effort") != expected_seat.effort
+                ):
+                    raise PlantedDefectError(f"{manifest_path} seat/effort does not match --seat/--effort")
+                for idx, row in enumerate(rows, start=1):
+                    _verify_row_binding(row, manifest, source=f"results.jsonl line {idx}")
+                if expected_seat is None and isinstance(manifest.get("seat") or manifest.get("catalog_model"), str):
+                    expected_seat = resolve_seat(
+                        str(manifest.get("seat") or manifest["catalog_model"]),
+                        effort=str(manifest.get("effort") or "high"),
+                    )
+            else:
+                baseline: dict[str, Any] | None = None
+                for idx, row in enumerate(rows, start=1):
+                    if row.get("cases_sha256") is not None and row.get("cases_sha256") != digest:
+                        raise PlantedDefectError(f"results.jsonl line {idx}: cases_sha256 does not match cases file")
+                    if all(key in row for key in _ROW_BINDING_KEYS):
+                        if baseline is None:
+                            baseline = {key: row[key] for key in _ROW_BINDING_KEYS}
+                        else:
+                            _verify_row_binding(row, baseline, source=f"results.jsonl line {idx}")
+        except (OSError, ValueError, RecursionError, PlantedDefectError) as exc:
+            print(f"[planted-defects] refused: {exc}", file=sys.stderr)
+            return 2
+
+        scores = score_results(cases, rows, seat=expected_seat, adjudications=adjudications)
         summary = {"cases_sha256": digest, "scores": scores}
         print(json.dumps(summary, indent=2, sort_keys=True))
         return 0 if scores["overall"]["unknown_count"] == 0 else 1
@@ -724,7 +1372,11 @@ def main(argv: list[str] | None = None) -> int:
         print("[planted-defects] refused: --seat is required unless --score-results is given", file=sys.stderr)
         return 2
     try:
+        review_repo = validate_review_repo(args.review_repo)
+        interpreter = resolve_python(args.python)
         seat = resolve_seat(args.seat, effort=args.effort)
+        validate_seat_for_cases(seat, cases)
+        judge_seat = resolve_judge_seat(seat, judge=args.judge) if any(c.expected_findings for c in cases) else None
     except PlantedDefectError as exc:
         print(f"[planted-defects] refused: {exc}", file=sys.stderr)
         return 2
@@ -732,18 +1384,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         planned = []
         for case in cases:
-            task_id = f"pdef-{args.run_label}-{seat.seat}-{case.id}-a1"
+            task_id = f"pdef-{args.run_label}-{seat.seat}-{case.id.lower()}-a1"
             brief = Path("<out>/briefs") / f"{task_id}.md"
-            cmd = [args.python, "-m", "lu_machinery.dispatch", *dispatch_argv(seat, case, brief, task_id, hard_timeout=args.hard_timeout)]
+            cmd = [
+                interpreter,
+                "-m",
+                "lu_machinery.dispatch",
+                *dispatch_argv(seat, case, brief, task_id, hard_timeout=args.hard_timeout, review_repo=review_repo),
+            ]
             planned.append({
                 "case_id": case.id,
+                "slug": case.slug,
                 "task_family": case.task_family,
+                "risk": case.risk,
                 "expected_defects": len(case.expected_findings),
                 "command": shlex.join(cmd),
             })
         payload = {
             "dry_run": True,
             "cases_sha256": digest,
+            "python": interpreter,
+            "review_repo": review_repo,
             "seat": {
                 "seat": seat.seat,
                 "catalog_model": seat.catalog_model,
@@ -753,6 +1414,19 @@ def main(argv: list[str] | None = None) -> int:
                 "family": seat.family,
                 "effort": seat.effort,
             },
+            "judge": (
+                {
+                    "seat": judge_seat.seat,
+                    "catalog_model": judge_seat.catalog_model,
+                    "agent": judge_seat.agent,
+                    "model": judge_seat.model,
+                    "attested_model": judge_seat.attested_model,
+                    "family": judge_seat.family,
+                    "effort": judge_seat.effort,
+                }
+                if judge_seat is not None
+                else None
+            ),
             "cases_total": len(cases),
             "defects_total": sum(len(c.expected_findings) for c in cases),
             "clean_controls": sum(1 for c in cases if not c.expected_findings),
@@ -762,21 +1436,29 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.out is None:
-        print("[planted-defects] refused: --out is required for live runs", file=sys.stderr)
+        print("[planted-defects] refused: --out is required for live runs (or pass --dry-run)", file=sys.stderr)
         return 2
 
-    out_dir = args.out.expanduser().resolve()
-    rows = run_seat(
-        seat,
-        cases,
-        out_dir=out_dir,
-        run_label=args.run_label,
-        python=args.python,
-        hard_timeout=args.hard_timeout,
-    )
-    scores = score_results(cases, rows)
-    summary = {
+    try:
+        rows = run_seat(
+            seat,
+            cases,
+            cases_sha256=digest,
+            out_dir=args.out,
+            run_label=args.run_label,
+            python=interpreter,
+            hard_timeout=args.hard_timeout,
+            review_repo=review_repo,
+            judge=judge_seat,
+        )
+    except PlantedDefectError as exc:
+        print(f"[planted-defects] refused: {exc}", file=sys.stderr)
+        return 2
+    scores = score_results(cases, rows, seat=seat)
+    live_summary: dict[str, Any] = {
         "cases_sha256": digest,
+        "run_label": args.run_label,
+        "review_repo": review_repo,
         "seat": {
             "seat": seat.seat,
             "catalog_model": seat.catalog_model,
@@ -786,10 +1468,23 @@ def main(argv: list[str] | None = None) -> int:
             "family": seat.family,
             "effort": seat.effort,
         },
+        "judge": (
+            {
+                "seat": judge_seat.seat,
+                "catalog_model": judge_seat.catalog_model,
+                "agent": judge_seat.agent,
+                "model": judge_seat.model,
+                "attested_model": judge_seat.attested_model,
+                "family": judge_seat.family,
+                "effort": judge_seat.effort,
+            }
+            if judge_seat is not None
+            else None
+        ),
         "scores": scores,
     }
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    _atomic_write_json(args.out / "summary.json", live_summary)
+    print(json.dumps(live_summary, indent=2, sort_keys=True))
     return 0 if scores["overall"]["unknown_count"] == 0 else 1
 
 
