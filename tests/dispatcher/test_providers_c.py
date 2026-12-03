@@ -947,7 +947,7 @@ def test_cursor_cli_build_refuses_a_version_command_that_fails(tmp_path):
 
 
 def test_cursor_cli_build_ignores_version_dir_running_state(tmp_path):
-    """Defect class (#1930): runtime state under the version directory changes the build identity."""
+    """Defect class (#1930): markers created during --version invalidate build identification."""
     bin_dir, entry, _ = _layout(tmp_path, "legacy")
     version_dir = entry.parent
     (version_dir / "index.js").write_text("shipped\n", encoding="utf-8")
@@ -971,24 +971,7 @@ def test_cursor_cli_build_ignores_version_dir_running_state(tmp_path):
     assert after_launcher_update["version"] == LEGACY_BANNER
     assert after_launcher_update["sha256"] != baseline["sha256"]
 
-    # Mutating and removing entries under .running between digests keeps the exact same build identity.
-    (version_dir / ".running" / "424242").write_text("node|updated\n", encoding="utf-8")
-    (version_dir / ".running" / "999999").write_text("node|2\n", encoding="utf-8")
-    assert cursor.entry_point_digest(alias) == (after_launcher_update["entry_point"], after_launcher_update["sha256"])
     (version_dir / ".running" / "424242").unlink()
-    (version_dir / ".running" / "999999").unlink()
-    assert cursor.entry_point_digest(alias) == (after_launcher_update["entry_point"], after_launcher_update["sha256"])
-
-    # Shipped files (including nested .running directories) remain covered by the digest.
-    (version_dir / "index.js").write_text("shipped-v2\n", encoding="utf-8")
-    mutated_shipped = cursor.entry_point_digest(alias)
-    assert mutated_shipped[1] != after_launcher_update["sha256"]
-    nested = version_dir / "node_modules" / "pkg" / ".running"
-    nested.mkdir(parents=True)
-    (nested / "marker.js").write_text("nested\n", encoding="utf-8")
-    assert cursor.entry_point_digest(alias)[1] != mutated_shipped[1]
-
-    # A symlinked top-level .running (directory or file) is still refused fail-closed.
     (version_dir / ".running").rmdir()
     outside = tmp_path / "outside-running"
     outside.mkdir()
@@ -998,6 +981,57 @@ def test_cursor_cli_build_ignores_version_dir_running_state(tmp_path):
     (version_dir / ".running").unlink()
     (version_dir / ".running").symlink_to(version_dir / "index.js")
     with pytest.raises(cursor.CliBuildError, match=r"^cursor_cli_build_unknown: "):
+        cursor.entry_point_digest(alias)
+
+
+def test_cursor_entry_point_digest_ignores_only_top_level_pid_markers(tmp_path):
+    """Defect class: concurrent run markers void build attestation."""
+    bin_dir, entry, _ = _layout(tmp_path, "legacy")
+    alias = str(bin_dir / "cursor-agent")
+    version_dir = entry.parent
+    payloads = [entry, version_dir / "node", version_dir / "index.js", version_dir / "pty.node",
+                version_dir / "node_modules" / "pkg" / ".running" / "payload.js"]
+    for payload in payloads[1:]:
+        payload.parent.mkdir(parents=True, exist_ok=True)
+        payload.write_bytes(b"shipped\n")
+    baseline = cursor.entry_point_digest(alias)
+
+    marker = version_dir / ".running" / "424242"
+    marker.parent.mkdir()
+    marker.write_text("node|", encoding="utf-8")
+    assert cursor.entry_point_digest(alias) == baseline
+    marker.write_text("node|1234", encoding="utf-8")
+    assert cursor.entry_point_digest(alias) == baseline
+    marker.unlink()
+    assert cursor.entry_point_digest(alias) == baseline
+
+    for payload in payloads:
+        original = payload.read_bytes()
+        payload.write_bytes(original + b"changed\n")
+        assert cursor.entry_point_digest(alias)[1] != baseline[1], payload
+        payload.write_bytes(original)
+
+
+def test_cursor_entry_point_digest_refuses_invalid_run_markers(tmp_path):
+    """Defect class: the excluded directory can hold unhashed content disguised as runtime state."""
+    bin_dir, entry, _ = _layout(tmp_path, "legacy")
+    alias = str(bin_dir / "cursor-agent")
+    marker = entry.parent / ".running" / "424242"
+    marker.parent.mkdir()
+    refusal = r"^cursor_cli_build_unknown: .*\.running.*PID marker"
+
+    for create in (lambda: marker.symlink_to(entry), lambda: os.link(entry, marker), lambda: os.mkfifo(marker)):
+        create()
+        with pytest.raises(cursor.CliBuildError, match=refusal):
+            cursor.entry_point_digest(alias)
+        marker.unlink()
+
+    marker.mkdir()
+    with pytest.raises(cursor.CliBuildError, match=refusal):
+        cursor.entry_point_digest(alias)
+    marker.rmdir()
+    marker.with_name("payload.js").write_bytes(b"unexpected\n")
+    with pytest.raises(cursor.CliBuildError, match=refusal):
         cursor.entry_point_digest(alias)
 
 

@@ -64,8 +64,6 @@ def _version_banner(executable: str, env: Mapping[str, str]) -> str:
 
 
 _MAX_BUILD_FILES = 20_000
-# Top-level directories cursor-agent writes live runtime state into inside ``versions/<version>`` (#1930).
-_RUNTIME_STATE_DIRS = frozenset({".running"})
 _SINGLE_TURN_FLAG = "--single-turn"
 _SINGLE_TURN_TOKENS = (b'"--single-turn"', b"'--single-turn'")
 _MAX_CLI_SCRIPT_BYTES = 32 * 1024 * 1024
@@ -85,13 +83,31 @@ def _file_digest(path: str) -> str:
             os.close(fd)
 
 
+def _validate_run_markers(path: str) -> None:
+    """Check the marker directory without following links or reading live marker bodies."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    # Cursor can unlink a marker after enumeration when its process exits.
+                    continue
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink > 1
+                        or not re.fullmatch(r"[1-9][0-9]*", entry.name)):
+                    raise CliBuildError("cursor_cli_build_unknown", "the .running directory holds an invalid PID marker")
+    finally:
+        os.close(fd)
+
+
 def _tree_digest(root: Path) -> str:
     """The SHA-256 of a whole build directory: each regular file's relative path and digest, in sorted order.
 
     The legacy launcher is a shell script that runs the ``node`` and JavaScript beside it, so only the whole
-    ``versions/<version>`` directory names the build that runs. Cursor's own top-level ``.running`` runtime-state
-    directory (live PID markers updated on every start and exit) is excluded; any link (including a symlinked
-    ``.running``) or special file in the build directory is refused.
+    ``versions/<version>`` directory names the build that runs. The top-level ``.running`` directory is excluded
+    after validating the PID marker entries that Cursor writes at startup and unlinks on exit. Symlinks and special
+    files in the build are refused.
     """
     def refuse(exc: OSError) -> None:
         raise exc
@@ -102,8 +118,9 @@ def _tree_digest(root: Path) -> str:
         for name in subdirectories:
             if os.path.islink(os.path.join(directory, name)):
                 raise CliBuildError("cursor_cli_build_unknown", "the build directory holds a link")
-        if directory == root_str:
-            subdirectories[:] = [name for name in subdirectories if name not in _RUNTIME_STATE_DIRS]
+        if directory == root_str and ".running" in subdirectories:
+            _validate_run_markers(os.path.join(directory, ".running"))
+            subdirectories.remove(".running")
         for name in files:
             path = os.path.join(directory, name)
             rows.append(f"{os.path.relpath(path, root_str)}\0{_file_digest(path)}")
