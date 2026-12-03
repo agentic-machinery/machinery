@@ -281,6 +281,27 @@ def _branch_is_origin_main_ancestor(repo_root: Path, head_sha: str) -> bool:
     return proc.returncode == 0
 
 
+def _git_proven_origin_reason(repo_root: Path, branch: str, head_sha: str, *, fetch_ok: bool) -> str | None:
+    """Skip the screening pull-request read only when Git already proves a delete reason.
+
+    Ancestry is a local merge-base. Scratch containment asks the live remote,
+    and only when the tip is not already an ancestor. ``fetch_ok=False`` never
+    takes this path.
+    """
+    if not fetch_ok:
+        return None
+    ancestor = _branch_is_origin_main_ancestor(repo_root, head_sha)
+    scratch_contained = False
+    if not ancestor and _is_agent_scratch_branch(branch):
+        scratch_contained = _tip_on_other_origin_ref(repo_root, head_sha, branch)
+    return worktree_git.git_proven_ref_outcome(
+        kind="origin head",
+        fetch_ok=fetch_ok,
+        ancestor_of_main=ancestor,
+        scratch_contained=scratch_contained,
+    )
+
+
 def _is_agent_scratch_branch(branch: str) -> bool:
     """Names that are a review round, a rescue, or a ``pr-N`` checkout.
 
@@ -647,6 +668,7 @@ class GitHubReads:
     def __init__(self) -> None:
         self.refusal: str | None = None
         self._seen = github_client._LAST_REFUSAL.get()
+        self._lookups = worktree_git.PullRequestLookupMemo()
 
     def degraded(self, error: str | None = None) -> bool:
         """Whether the run is degraded, entering it on a refusal recorded since the start or named in ``error``."""
@@ -668,12 +690,44 @@ class GitHubReads:
         return None, GITHUB_DEFERRED
 
     def pr_states(self, repo_root: Path, branch: str) -> tuple[list[worktree_git.PullRequestState] | None, str | None]:
-        """``worktree_git._query_pr_states``; ``(None, GITHUB_DEFERRED)`` once the run is degraded."""
+        """``worktree_git._query_pr_states``; ``(None, GITHUB_DEFERRED)`` once the run is degraded.
+
+        A successful read is reused for the rest of this run. An error or a
+        deferred read is not. The check immediately before deletion uses
+        :meth:`pr_states_authoritative` and does not see this memo.
+        """
+        cached = self._lookups.branch_states(repo_root, branch)
+        if cached is not None:
+            return cached
+        states, error = self._read(lambda: worktree_git._query_pr_states(repo_root, branch))
+        if states is not None and error is None:
+            self._lookups.store_branch(repo_root, branch, states)
+        return states, error
+
+    def pr_states_authoritative(
+        self, repo_root: Path, branch: str,
+    ) -> tuple[list[worktree_git.PullRequestState] | None, str | None]:
+        """A fresh pull-request read for the check immediately before deletion.
+
+        This neither reads nor writes the per-run memo, so a screening result
+        cannot authorize the delete, and a later local delete of the same
+        branch name still does its own read.
+        """
         return self._read(lambda: worktree_git._query_pr_states(repo_root, branch))
 
     def pr_by_number(self, repo_root: Path, number: int) -> tuple[list[worktree_git.PullRequestState] | None, str | None]:
-        """``_query_pr_by_number``; ``(None, GITHUB_DEFERRED)`` once the run is degraded."""
-        return self._read(lambda: _query_pr_by_number(repo_root, number))
+        """``_query_pr_by_number``; ``(None, GITHUB_DEFERRED)`` once the run is degraded.
+
+        A successful read of the same number is reused. The local delete still
+        checks that the branch HEAD is unchanged and that it is not checked out.
+        """
+        cached = self._lookups.number_states(repo_root, number)
+        if cached is not None:
+            return cached
+        states, error = self._read(lambda: _query_pr_by_number(repo_root, number))
+        if states is not None and error is None:
+            self._lookups.store_number(repo_root, number, states)
+        return states, error
 
 
 def _deferred(branch: str, head_sha: str) -> dict[str, Any]:
@@ -821,29 +875,36 @@ def cleanup_stale_origin_branches(
                 }
             )
             continue
-        prs, pr_error = github.pr_states(repo_root, branch)
-        if prs is None:
-            results.append(_deferred(branch, head_sha))
-            continue
-        if pr_error is not None:
-            results.append(
-                {
-                    "action": "error",
-                    "branch": branch,
-                    "head_sha": head_sha,
-                    "reason": "origin branch PR state could not be verified",
-                    "error": pr_error,
-                }
+        # Apply only. A failed fetch is not proof, and a dry run still reads
+        # pull-request state so an OPEN pull request is not reported as
+        # would_delete. The uncached read below remains the veto.
+        git_reason = _git_proven_origin_reason(repo_root, branch, head_sha, fetch_ok=fetch_ok) if apply else None
+        if git_reason is None:
+            prs, pr_error = github.pr_states(repo_root, branch)
+            if prs is None:
+                results.append(_deferred(branch, head_sha))
+                continue
+            if pr_error is not None:
+                results.append(
+                    {
+                        "action": "error",
+                        "branch": branch,
+                        "head_sha": head_sha,
+                        "reason": "origin branch PR state could not be verified",
+                        "error": pr_error,
+                    }
+                )
+                continue
+            reason, skip_reason = _stale_ref_delete_reason(
+                repo_root,
+                branch=branch,
+                prs=prs,
+                head_sha=head_sha,
+                kind="origin head",
+                fetch_ok=fetch_ok,
             )
-            continue
-        reason, skip_reason = _stale_ref_delete_reason(
-            repo_root,
-            branch=branch,
-            prs=prs,
-            head_sha=head_sha,
-            kind="origin head",
-            fetch_ok=fetch_ok,
-        )
+        else:
+            reason, skip_reason = git_reason, None
         if skip_reason is not None:
             results.append(
                 {
@@ -865,7 +926,7 @@ def cleanup_stale_origin_branches(
                 }
             )
             continue
-        prs_now, pr_error_now = github.pr_states(repo_root, branch)
+        prs_now, pr_error_now = github.pr_states_authoritative(repo_root, branch)
         if prs_now is None:
             results.append(_deferred(branch, head_sha))
             continue
