@@ -275,10 +275,10 @@ scratch's `task-services.txt` name, and a service not proven stopped keeps the
 scratch.
 
 The checks before removal keep the tree whole (`in_use`) when it holds a
-socket, a FIFO or an entry named `tmux-*` or `ssh-*` (the scratch's own name
-does not count), or when another process that `/proc` lets the agent user read
-holds any part of it as its working directory, root, executable, open
-descriptor or mapping. Holders are matched by device and inode through the
+socket or a FIFO (including a `tmux-*` or `ssh-*` directory that holds a
+socket; plain files and directories with those prefixes do not count), or when
+another process that `/proc` lets the agent user read holds any part of it as
+its working directory, root, executable, open descriptor or mapping. Holders are matched by device and inode through the
 process's view and each of its threads', never by name. A file also linked
 from outside the scratch, such as a package cache's link, counts only when the
 reference is not proven to come through an outside name. Once removal has

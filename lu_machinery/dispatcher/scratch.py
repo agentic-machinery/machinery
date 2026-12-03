@@ -7,8 +7,9 @@ directory, whatever the task's terminal status, once the caller has proven the p
 and records ``task_scratch_disposition``, ``task_scratch_disposition_reason`` and ``task_scratch_bytes``.
 :func:`pending` tells the scheduled sweep which finished tasks to retry.
 
-A tree that holds a socket, a FIFO or a ``tmux-*``/``ssh-*`` entry, or any part of which a live process holds,
-is kept whole and retried. A removal that fails partway records ``failed``, and the next pass judges what remains.
+A tree that holds a socket or a FIFO (including a ``tmux-*`` or ``ssh-*`` directory holding a socket), or any part
+of which a live process holds, is kept whole and retried. A removal that fails partway records ``failed``, and the
+next pass judges what remains.
 """
 
 from __future__ import annotations
@@ -26,8 +27,6 @@ from lu_machinery.dispatcher import environment, store
 # Outcomes the scheduled sweep retries: a provider not yet proven gone, a holder or rendezvous entry that may go
 # away, a transient error. Every other outcome (removed, absent, refused, kept) is final.
 RETRY = frozenset({"retained", "in_use", "failed"})
-# Names tmux and ssh-agent give the directories that hold their sockets.
-_AGENT_PREFIXES = ("tmux-", "ssh-")
 _DIR_FLAGS = task_scratch._DIR_OPEN_FLAGS | os.O_CLOEXEC
 
 
@@ -184,7 +183,7 @@ def _remove_held(base_fd: int, name: str, identity: tuple[int, int]) -> _Outcome
     except task_scratch.ContainmentError as exc:
         return _census_outcome(exc), str(exc)[:300], None
     if found.rendezvous:
-        reason = f"provider gone; kept whole for {found.rendezvous} socket, FIFO or tmux/ssh entry"
+        reason = f"provider gone; kept whole for {found.rendezvous} socket or FIFO"
         return "in_use", reason, found.allocated
     holders = _holders(found, str(base / name))
     if holders is None:
@@ -208,11 +207,10 @@ class _Census:
     # (device, inode) -> [allocated bytes, link count, names seen in the tree, is a directory]
     _links: dict[tuple[int, int], list[int]] = field(default_factory=dict)
 
-    def add(self, name: str | None, info: os.stat_result) -> None:
-        """Count one entry; ``name`` None for the scratch itself, whose own name is the task id's."""
+    def add(self, info: os.stat_result) -> None:
+        """Count one entry's rendezvous status, inode link count and allocated bytes."""
         key = (info.st_dev, info.st_ino)
-        if (stat.S_ISSOCK(info.st_mode) or stat.S_ISFIFO(info.st_mode)
-                or (name is not None and name.startswith(_AGENT_PREFIXES))):
+        if stat.S_ISSOCK(info.st_mode) or stat.S_ISFIFO(info.st_mode):
             self.rendezvous += 1
         entry = self._links.setdefault(key, [info.st_blocks * 512, info.st_nlink, 0, stat.S_ISDIR(info.st_mode)])
         entry[2] += 1
@@ -241,7 +239,7 @@ def _census(base_fd: int, name: str, info: os.stat_result, *, device: int, mount
     contents from the rendezvous and holder checks.
     """
     found = _Census()
-    found.add(None, info)
+    found.add(info)
     fd = _open_proven(base_fd, name, info, device=device, mount_id=mount_id)
     try:
         _walk(fd, found, device=device, mount_id=mount_id)
@@ -297,7 +295,7 @@ def _walk(dir_fd: int, found: _Census, *, device: int, mount_id: int) -> None:
     with os.scandir(dir_fd) as it:
         entries = [(entry.name, entry.stat(follow_symlinks=False)) for entry in it]
     for name, info in entries:
-        found.add(name, info)
+        found.add(info)
         if stat.S_ISDIR(info.st_mode):
             child = _open_proven(dir_fd, name, info, device=device, mount_id=mount_id)
             try:
