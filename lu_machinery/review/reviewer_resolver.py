@@ -1513,8 +1513,15 @@ def _evaluate_candidate(
             health=health,
             capacity=capacity,
         )
-    circuit_reason = circuit_exclusion_reason(candidate, inputs.routing_snapshot)
-    if circuit_reason:
+    operational_refusal = circuit_exclusion_reason(candidate, inputs.routing_snapshot)
+    review_health = record.get("health")
+    if (
+        inputs.formal_review
+        and isinstance(review_health, Mapping)
+        and review_health.get("formal_review_healthy") is False
+    ):
+        operational_refusal = "formal_review_failure_streak"
+    if operational_refusal:
         return CandidateResult(
             name=candidate.name,
             concrete_model=candidate.concrete_model,
@@ -1525,7 +1532,7 @@ def _evaluate_candidate(
             quality_tier=candidate.quality_tier,
             requires_silence_timeout=candidate.requires_silence_timeout,
             status="excluded",
-            reason=circuit_reason,
+            reason=operational_refusal,
             health=health,
             capacity=capacity,
         )

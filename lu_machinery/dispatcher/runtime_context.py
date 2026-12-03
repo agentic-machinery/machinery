@@ -15,6 +15,7 @@ from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from lu_machinery.lib import rules_core
 from lu_machinery.lint.lint_agent_skills import _frontmatter
 from lu_machinery.review.language_lane import is_ukrainian_review
+from lu_machinery.review.review_contract import packaged_review_schema_bytes
 
 
 def shared_root() -> Path:
@@ -318,7 +319,14 @@ def build(
         and spec.options.get("require_review_verdict") == "True"
         and not is_ukrainian_review(spec.options)
     ):
-        body = _CURSOR_REVIEW_REPLY + body
+        body = (
+            _CURSOR_REVIEW_REPLY
+            + b"Validate your reply against this exact schema from the installed dispatcher release. "
+            b"This schema governs the reply even if the brief or reviewed checkout describes another version.\n"
+            + packaged_review_schema_bytes()
+            + b"\n\n"
+            + body
+        )
     if spec.agent in {"claude", "codex", "cursor", "agy"}:
         body = prompt(spec, body)
     argv = list(invocation.argv)

@@ -2714,9 +2714,10 @@ _ROUTING_NUMBERS = frozenset({
     "target_used_pct", "unattributed_in_flight", "required_burn_pct_per_hour", "projected_left_at_target_pct",
     "burn_pct_per_hour", "cto_reserve_pct",
     "reference_budget_usd", "estimated_remaining_usd", "unpriced_runs", "unreadable_records",
+    "formal_review_consecutive_failures",
 })
 _ROUTING_FLAGS = frozenset({
-    "healthy", "eligible", "active", "promo_active", "stale", "will_last_to_reset", "deficit",
+    "healthy", "formal_review_healthy", "eligible", "active", "promo_active", "stale", "will_last_to_reset", "deficit",
     "headroom_blocked", "runtime_data_available", "codexbar_data_available", "budget_ledger_empty",
     "fresh_codexbar_requested", "fresh_codexbar_blocking", "fleet_burn_available", "notebook_report_available",
     "uncovered", "available", "exhausted", "verified", "blocked", "observed", "forbidden",

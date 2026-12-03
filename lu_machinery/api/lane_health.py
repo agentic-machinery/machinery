@@ -1,6 +1,13 @@
 """Lane health tracker -- checks recent task outcomes to detect and demote unhealthy lanes.
 
 Part of the routing-budget guard (epic #4707).
+
+Coding health tracks consecutive spawn failures. Within the same scan window,
+formal-review health tracks consecutive failed or crashed receipt-gated reviews
+regardless of duration. Two failures by default make a lane unavailable for
+reviewer selection. A done review, including a successful contract canary run,
+clears the streak. Pre-launch refusals, Ukrainian verdicts, timeouts,
+cancellations, and non-review tasks leave the streak unchanged.
 """
 
 import logging
@@ -16,6 +23,7 @@ from lu_machinery.agent_identity import normalize_seat, seat_read_aliases
 from lu_machinery.api.lane_health_redaction import REDACTION_PLACEHOLDER_RE, redact_lane_health_diagnostics
 from lu_machinery.common.task_store_paths import read_cached_task_record
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME, iter_task_records
+from lu_machinery.review.language_lane import is_ukrainian_review
 from lu_machinery.secret_redactor import redact_text
 
 logger = logging.getLogger("lane_health")
@@ -327,11 +335,28 @@ def scan_lane_health(
             else newest_failure.get("stderr_excerpt")
         )
 
+        formal_review_failures = 0
+        for record in reversed(tasks):
+            if (
+                record.get("schema_version") != 2
+                or record.get("require_review_verdict") is not True
+                or record.get("never_started_reason")
+                or is_ukrainian_review(record)
+            ):
+                continue
+            status = record.get("status")
+            if status == "done":
+                break
+            if status in ("failed", "crashed"):
+                formal_review_failures += 1
+
         health_data[lane] = {
             "healthy": is_healthy,
             "consecutive_failures": consecutive_failures if observed_outcome else None,
             "span_minutes": span_minutes if observed_outcome else None,
             "last_error": last_error,
+            "formal_review_healthy": formal_review_failures < failures_threshold,
+            "formal_review_consecutive_failures": formal_review_failures,
         }
 
     return LaneHealthScan(observed=True, records=health_data, window_minutes=window_minutes)
