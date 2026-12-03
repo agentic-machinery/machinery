@@ -11,6 +11,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock
@@ -20,6 +21,7 @@ import pytest
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.lib import claude_weekly_used
 from tests.helpers.product_tree import configured_roots as configured_roots
+from tests.launcher_sandbox import launcher_environment
 from tests.lib.test_launcher_contract import run_launcher
 from tests.rules_core_view import (
     _LOADER_STUB,
@@ -139,30 +141,50 @@ class _CapGuardServer:
 
     def __init__(self, checkout: Path) -> None:
         self._checkout = checkout
-        env = os.environ.copy()
-        env["LU_PYTHON"] = sys.executable
-        env["CAP_GUARD_CHECKOUT"] = str(checkout)
+        self._pending = ""
+        # A fresh launcher environment, not the caller's. SHELLOPTS such as
+        # noclobber would make the second reply's redirection fail.
+        env = launcher_environment(LU_PYTHON=sys.executable, CAP_GUARD_CHECKOUT=str(checkout))
         self._proc = subprocess.Popen(
             ["bash", "-c", _GUARD_SCRIPT],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            bufsize=0,
             env=env,
             start_new_session=True,
         )
         ready = self._read_line()
         if ready.strip() != "READY":
+            self._kill()
             raise RuntimeError(f"cap guard server failed to start: {ready!r}")
 
-    def _read_line(self) -> str:
-        """Fail the test if the server does not answer within 30 seconds."""
-        assert self._proc.stdout is not None
-        ready, _, _ = select.select([self._proc.stdout], [], [], 30)
-        if not ready:
+    def _kill(self) -> None:
+        if self._proc.poll() is None:
             os.killpg(self._proc.pid, signal.SIGKILL)
-            raise RuntimeError("cap guard server timed out")
-        return self._proc.stdout.readline()
+        self._proc.wait(timeout=5)
+
+    def _read_line(self, timeout: float = 30) -> str:
+        """Fail the test unless a whole line arrives before the deadline."""
+        assert self._proc.stdout is not None
+        deadline = time.monotonic() + timeout
+        fd = self._proc.stdout.fileno()
+        pending = self._pending
+        while "\n" not in pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._kill()
+                raise RuntimeError("cap guard server timed out")
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                self._kill()
+                raise RuntimeError("cap guard server timed out")
+            data = os.read(fd, 65536)
+            if not data:
+                self._kill()
+                raise RuntimeError("cap guard server closed its stdout")
+            pending += data.decode()
+        line, self._pending = pending.split("\n", 1)
+        return line + "\n"
 
     def close(self) -> None:
         if self._proc.poll() is not None:
@@ -172,7 +194,7 @@ class _CapGuardServer:
         try:
             self._proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            os.killpg(self._proc.pid, signal.SIGKILL)
+            self._kill()
             raise
 
     def run(self, pct: str, *args: str, name: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -181,7 +203,7 @@ class _CapGuardServer:
         fields = _guard_fields(name, args, env)
         fields[1] = pct
         assert self._proc.stdin is not None and self._proc.stdout is not None
-        self._proc.stdin.write("\x1f".join(fields) + "\n")
+        self._proc.stdin.write(("\x1f".join(fields) + "\n").encode())
         self._proc.stdin.flush()
         reply = self._read_line()
         if not reply:
