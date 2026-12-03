@@ -85,6 +85,8 @@ FILL_SHARE = 0.5
 # extra room after the main selection. The timeout includes the runner-variance
 # margin for what they use: at most ceil((406 + 60) * 1.18) = 550 seconds.
 EXTRA_DEPENDENCY_SECONDS = 60
+PR_SHARD_LIMIT = 6
+PR_SHARD_SETUP_SECONDS = 60
 # The PR tier's marker selection: nightly, release and frontend tests keep their own tiers.
 ADMISSION_MARKER = "not atlas_release and not slow and not site_toolchain"
 TEST = re.compile(r"tests/(?:[^/]+/)*test_[^/]+\.py")
@@ -213,6 +215,80 @@ def text_reading_tests(targets: set[str], entries: dict[str, str]) -> list[str]:
     # The candidate scan's one parse of each test file records its literals.
     candidate_scan(tuple(sources.items()), tuple(components.tracked_paths()))
     return sorted(text_references(sources, targets) & regular)
+
+
+_PROCESS_REFERENCE = re.compile(
+    rb"\b(?:subprocess|Popen|check_output|check_call|create_subprocess_\w+|"
+    rb"runpy|run_path|run_module|system|popen|execv\w*|spawn\w*|run_(?:hook|script|shell|cli))\b"
+)
+_REFERENCE_TOKEN = re.compile(r"[\w./-]+")
+_SCRIPT_SUFFIXES = {".py", ".sh", ".js", ".mjs", ".cjs", ".ts"}
+
+
+def execution_tests(targets: set[str], entries: dict[str, str]) -> set[str]:
+    """Conservatively match changed paths named by tests that launch processes or run modules."""
+    from lu_machinery.ci import components
+
+    sources = components.python_sources()
+    known = set(components.tracked_paths()) | targets
+    names = set()
+    for path in targets:
+        names.add(path)
+        if path.endswith(".py"):
+            module = path[:-3].replace("/", ".")
+            names.update((module, module.removesuffix(".__main__")))
+        location = PurePosixPath(path)
+        parts = location.parts
+        # A helper rooted at a package directory can take a path relative to it.
+        # Match a suffix only when it names one tracked file.
+        # A bare command like "git" may refer to a host binary or a test double.
+        stop = len(parts) if location.suffix in _SCRIPT_SUFFIXES else len(parts) - 1
+        for i in range(1, stop):
+            suffix = "/".join(parts[i:])
+            if not any(other != path and (other == suffix or other.endswith("/" + suffix)) for other in known):
+                names.add(suffix)
+
+    regular = {name for name, mode in entries.items() if TEST.fullmatch(name) and mode in {"100644", "100755"}}
+    tests = {
+        path for path in regular
+        if _PROCESS_REFERENCE.search(source := sources.get(path, b""))
+        and any(value in names
+                or not names.isdisjoint(token.removeprefix("./") for token in _REFERENCE_TOKEN.findall(value))
+                for value in string_literals(source))
+    }
+
+    # Provider fixtures stage sibling source files with Path(__file__).with_name.
+    # Promote their users, rather than every test to which pytest exposes the fixture.
+    siblings = {str(PurePosixPath(path).with_name("conftest.py")) for path in targets}
+    for conftest in siblings & sources.keys():
+        scope = PurePosixPath(conftest).parent
+        siblings_changed = {PurePosixPath(path).name for path in targets if PurePosixPath(path).parent == scope}
+        functions = [node for node in ast.parse(sources[conftest]).body if isinstance(node, ast.FunctionDef)]
+        fixtures = {
+            node.name for node in functions
+            if any(isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                   and call.func.attr == "with_name" and call.args
+                   and isinstance(call.args[0], ast.Constant) and call.args[0].value in siblings_changed
+                   for call in ast.walk(node))
+        }
+        if not fixtures:
+            continue
+        while True:
+            additional = {
+                node.name for node in functions
+                if fixtures.intersection(arg.arg for arg in (*node.args.args, *node.args.kwonlyargs))
+            } - fixtures
+            if not additional:
+                break
+            fixtures.update(additional)
+        for path in regular - tests:
+            if not PurePosixPath(path).is_relative_to(scope):
+                continue
+            if any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   and fixtures.intersection(arg.arg for arg in (*node.args.args, *node.args.kwonlyargs))
+                   for node in ast.walk(ast.parse(sources[path]))):
+                tests.add(path)
+    return tests
 
 
 # Import-time contracts of this package, checked on every PR candidate (`import_time_contracts`):
@@ -550,10 +626,12 @@ def dependent_tiers(
     return sorted(direct), sorted(shared - direct), sorted((indirect & regular) - direct - shared)
 
 
-def plan(base: str, candidate: str, *, importers: bool = True) -> dict:
-    """Use only the original base-to-candidate diff, never a current branch tip."""
+def plan(
+    base: str, candidate: str, *, importers: bool = True, required_tests: tuple[str, ...] | None = None,
+) -> dict:
+    """Plan against the original diff. Passing required tests (even empty) enables PR shards."""
     with chdir(product_root()):
-        return _plan(base, candidate, importers=importers)
+        return _plan(base, candidate, importers=importers, required_tests=required_tests)
 
 
 def manifest_run_files(candidate: str, entries: dict[str, str]) -> set[str] | None:
@@ -606,7 +684,7 @@ def infrastructure_changed(changed: list[str]) -> bool:
     )
 
 
-def _plan(base: str, candidate: str, *, importers: bool) -> dict:
+def _plan(base: str, candidate: str, *, importers: bool, required_tests: tuple[str, ...] | None) -> dict:
     entries = {name: meta[0] for name, meta in tree_entries(candidate, "tests").items()}
     changed = changed_files(base, candidate)
     # Contract tests run the code in subprocesses, out of the scan's sight: check the contracts here.
@@ -632,8 +710,11 @@ def _plan(base: str, candidate: str, *, importers: bool) -> dict:
             for entry in (*closures[label], *files) for path in changed)
         for name in tests
     })
-    mandatory = sorted(set(guards) | set(contracts))
-    for name in {guard_file(g) for g in guards} | set(tests) | contract_files:
+    required = set(required_tests or ())
+    if not required <= set(selectable):
+        raise ValueError("required selector test is not a test file the pytest job runs")
+    mandatory = sorted(set(guards) | set(contracts) | required)
+    for name in {guard_file(g) for g in guards} | set(tests) | contract_files | required:
         if not TEST.fullmatch(name) or entries.get(name) not in {"100644", "100755"}:
             raise ValueError("test is not a tracked regular file")
         path = Path(name)
@@ -748,7 +829,7 @@ def _plan(base: str, candidate: str, *, importers: bool) -> dict:
         reason = BUDGET_REASON if fill_limit == SAFE_SECONDS else "recorded estimate exceeds 600 second cap"
     # A whole file already covers its pinned ids.
     run = sorted(p for p in run if "::" not in p or guard_file(p) not in run)
-    return {
+    record = {
         "candidate": candidate,
         "base": base,
         "guards": guards,
@@ -769,6 +850,62 @@ def _plan(base: str, candidate: str, *, importers: bool) -> dict:
             p for p in changed if p.startswith("tests/") and p.endswith(".py") and p not in entries
         ),
     }
+    if required_tests is not None:
+        executed = execution_tests(sources, selectable) if sources else set()
+        return partition_pr_tests(record, executed, durations, default, set(mandatory))
+    return record
+
+
+def partition_pr_tests(
+    record: dict, executed: set[str], durations: dict[str, float], default: float, mandatory: set[str],
+) -> dict:
+    """Partition the PR selection and all affordable execution dependencies by recorded cost."""
+    from lu_machinery.ci.split_tests import assign
+
+    budget = SAFE_SECONDS + EXTRA_DEPENDENCY_SECONDS
+    available = budget - PR_SHARD_SETUP_SECONDS
+    selected = set(record["run_files"]) | executed | mandatory
+    costs = {path: durations.get(path, default) for path in selected}
+    if any(type(value) not in {int, float} or not math.isfinite(value) or value < 0 for value in costs.values()):
+        raise ValueError("invalid recorded PR shard duration")
+    oversized = {
+        path: durations[path] for path in selected | set(record["deferred_files"])
+        if "::" not in path and path in durations and durations[path] > available
+    }
+    if mandatory.intersection(oversized):
+        raise ValueError("mandatory PR test exceeds the single-shard budget")
+    selected.difference_update(oversized)
+    # Keep the existing cheapest-first priority for optional dependency tests.
+    # The PR 2019 landed diff needs room for its subprocess tests before importers.
+    optional = sorted(
+        selected - mandatory - executed - set(record["changed_test_files"]),
+        key=lambda path: (costs[path], path),
+    )
+    while True:
+        files = sorted(path for path in selected if "::" not in path or guard_file(path) not in selected)
+        floor = max(1, math.ceil(sum(costs[path] for path in files) / available))
+        for count in range(floor, min(PR_SHARD_LIMIT, len(files)) + 1):
+            shards = assign(files, costs, count)
+            estimates = [PR_SHARD_SETUP_SECONDS + sum(costs[path] for path in shard) for shard in shards]
+            if max(estimates) <= budget:
+                break
+        else:
+            if not optional:
+                raise ValueError(f"{len(files)} required PR test paths exceed {PR_SHARD_LIMIT} shards at {budget}s each")
+            selected.remove(optional.pop())
+            continue
+        break
+    record.update(
+        execution_test_files=sorted(executed),
+        run_files=files,
+        deferred_files=sorted((set(record["deferred_files"]) | set(record["run_files"]) | set(oversized))
+                              - set(files) - {path for path in mandatory if guard_file(path) in selected}),
+        oversized_files=oversized,
+        shards=shards,
+        shard_estimates=estimates,
+        estimate_seconds=max(estimates),
+    )
+    return record
 
 
 def main() -> int:

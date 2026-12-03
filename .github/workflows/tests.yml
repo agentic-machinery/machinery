@@ -7,14 +7,10 @@
 # but a tracked regular file under tests/ (a symlink or gitlink is refused),
 # lists no [run] file, or leaves any tracked tests/**/test_*.py unlisted.
 #
-# On pull_request the same job runs one shard. That shard replaces the manifest
-# with the file list from the base commit's lu_machinery.ci.pr_affected_tests
-# (changed tests, tests that import or name a changed file, and the guard list).
-# It also runs the selector tests when the selector or its tests change, then
-# runs the repo_wide invariants. It refuses to fall through to one shard of the full
-# manifest. The matrix is one shard on pull_request and six shards otherwise.
-# CI Gate requires the narrower run on pull_request and the six-shard suite
-# on merge_group.
+# On pull_request, a planning job uses the base commit's affected-test selector
+# to partition the selection into up to six shards. The first shard also
+# runs the repo_wide invariants. CI Gate requires the narrower run on
+# pull_request and the full six-shard suite on merge_group.
 #
 # - The job is a matrix of shards. Each shard gives the validated [run] list
 #   to lu_machinery.ci.split_tests (the source repository's ci.yml pattern):
@@ -86,8 +82,157 @@ env:
   MANIFEST: tests/machinery_tests.txt
 
 jobs:
+  plan-pr:
+    name: Plan PR pytest shards
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      selection: ${{ steps.plan.outputs.selection }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: ./.github/actions/uv-python # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
+        with:
+          uv-version: ${{ env.UV_VERSION }}
+          uv-sha256: ${{ env.UV_LINUX_X86_64_SHA256 }}
+
+      - name: Install selector dependencies (uv.lock)
+        run: |
+          set -euo pipefail
+          UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/test-venv" uv sync --locked --no-build --no-install-project --all-extras \
+            --group test --group typecheck
+
+      - name: Select pull request tests
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          LU_PRODUCT_ROOT: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/pytest"
+          mkdir -p "$work/home" "$work/tmp"
+          env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" LC_ALL=C.UTF-8 \
+            GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 \
+            EVENT_NAME="$EVENT_NAME" GITHUB_EVENT_PATH="$GITHUB_EVENT_PATH" \
+            GITHUB_SHA="$GITHUB_SHA" GITHUB_REF="$GITHUB_REF" LU_PRODUCT_ROOT="$LU_PRODUCT_ROOT" \
+            GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" GITHUB_OUTPUT="$GITHUB_OUTPUT" \
+            "$RUNNER_TEMP/test-venv/bin/python" -I -S -B - <<'PY'
+          import inspect
+          import io
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import sysconfig
+          import tarfile
+          import tempfile
+          from pathlib import Path
+
+
+          def fail(message):
+              print(f"::error::{message}", file=sys.stderr)
+              sys.exit(1)
+
+          try:
+              payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+              base_sha = payload["pull_request"]["base"]["sha"]
+              if not isinstance(base_sha, str) or re.fullmatch(r"[0-9a-f]{40}", base_sha) is None:
+                  fail("missing or invalid PR base SHA for the selector")
+          except (KeyError, OSError, TypeError, ValueError) as exc:
+              fail(f"could not read PR base SHA for the selector: {type(exc).__name__}")
+
+          selector_source = "lu_machinery/ci/pr_affected_tests.py"
+          selector_tests = "tests/ci/test_product_rooted_ci_data.py"
+          with tempfile.TemporaryDirectory(prefix="base-selector-") as base_tree:
+              try:
+                  snapshot = subprocess.check_output(
+                      ["git", "archive", "--format=tar", base_sha, "--", "lu_machinery"], timeout=30,
+                  )
+                  with tarfile.open(fileobj=io.BytesIO(snapshot)) as archive:
+                      archive.extractall(base_tree, filter="data")
+                  if not (Path(base_tree) / "lu_machinery" / "__init__.py").is_file():
+                      fail("base snapshot is missing the regular lu_machinery package")
+                  # The regular base package owns all its module paths. Add the venv's
+                  # locked dependencies directly, without running site startup hooks.
+                  sys.path.insert(0, base_tree)
+                  sys.path.extend(dict.fromkeys(sysconfig.get_path(key) for key in ("purelib", "platlib")))
+                  from lu_machinery.ci.gate import event_tier
+                  from lu_machinery.ci.pr_affected_tests import changed_files, manifest_run_files, plan, tree_entries
+              except (ImportError, OSError, subprocess.SubprocessError, tarfile.TarError) as exc:
+                  fail(f"could not load PR selector from base {base_sha}: {type(exc).__name__}")
+
+              try:
+                  actual = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeout=30).strip()
+                  tier = event_tier(
+                      os.environ["EVENT_NAME"], payload,
+                      os.environ["GITHUB_SHA"], os.environ["GITHUB_REF"], actual,
+                  )
+                  if tier != "admission":
+                      fail(f"pull_request must be the admission tier, got {tier}")
+                  parents = subprocess.check_output(
+                      ["git", "show", "-s", "--format=%P", actual], text=True, timeout=30,
+                  ).split()
+                  if len(parents) != 2 or parents[1] != payload["pull_request"]["head"]["sha"]:
+                      fail("PR merge candidate must have two parents and match the event head")
+                  subprocess.run(["git", "diff", "--quiet", actual, "--"], check=True, timeout=30)
+                  # The event pins the program; the tested merge's first parent pins the diff.
+                  changed = changed_files(parents[0], actual)
+                  require_selector_tests = selector_source in changed or selector_tests in changed
+                  required = (selector_tests,) if require_selector_tests else ()
+                  if "required_tests" in inspect.signature(plan).parameters:
+                      record = plan(parents[0], actual, required_tests=required)
+                  else:
+                      # The first PR shipping the new planner still uses the trusted
+                      # base selector. Its own tests exercise the new planner.
+                      entries = {name: meta[0] for name, meta in tree_entries(actual, "tests").items()}
+                      if required and selector_tests not in (manifest_run_files(actual, entries) or ()):
+                          fail(f"selector test must be a [run] file: {selector_tests}")
+                      record = plan(parents[0], actual)
+                      if required:
+                          record["run_files"] = sorted({
+                              selector_tests, *(path for path in record["run_files"]
+                                                if path.split("::", 1)[0] != selector_tests),
+                          })
+                      record["shards"] = [record["run_files"]]
+              except (ImportError, KeyError, OSError, TypeError, subprocess.SubprocessError, ValueError) as exc:
+                  detail = f": {exc}" if type(exc) is ValueError else ""
+                  fail(f"affected-test plan failed: {type(exc).__name__}{detail}")
+          if record["guards_exceed_safe_budget"]:
+              fail("guards exceed the safe budget; the full suite still runs on merge_group")
+          paths = record["run_files"]
+          shards = record["shards"]
+          if not paths or not 1 <= len(shards) <= 6:
+              fail("selector returned an empty selection or invalid shard count")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
+              stream.write(f"matrix={json.dumps(list(range(1, len(shards) + 1)))}\n")
+              stream.write(f"selection={json.dumps({'files': paths, 'shards': shards})}\n")
+          summary = [
+              f"PR affected selection: {len(paths)} test path(s) in {len(shards)} shard(s).",
+              f"Base selector {base_sha}. Estimated longest shard: {record['estimate_seconds']:.1f}s.",
+              f"Deferred test files: {len(set(record['deferred_files']) - set(paths))}.",
+          ]
+          for path, seconds in sorted(record.get("oversized_files", {}).items()):
+              summary.append(f"- Deferred oversized test file `{path}` ({seconds:.1f}s recorded).")
+          for number, (shard, seconds) in enumerate(zip(shards, record.get("shard_estimates", [record["estimate_seconds"]]), strict=True), 1):
+              summary.append(f"- Shard {number}: {len(shard)} path(s), {seconds:.1f}s estimated.")
+          output = "\n".join(summary) + "\n"
+          print(output)
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as stream:
+              stream.write(output)
+          PY
+
   pytest:
-    name: ${{ github.event_name == 'pull_request' && 'PR changed tests and guards' || format('pytest ({0})', matrix.shard) }}
+    name: ${{ github.event_name != 'pull_request' && format('pytest ({0})', matrix.shard) || (matrix.shard == 1 && 'PR changed tests and guards' || format('PR changed tests and guards ({0})', matrix.shard)) }}
+    needs: [plan-pr]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.plan-pr.result == 'success') }}
     runs-on: ubuntu-26.04
     # About 6 minutes per shard at the measured suite (see the header).
     # The pull_request shard also collects repository invariants.
@@ -108,10 +253,7 @@ jobs:
       # Every shard reports, so one failure does not hide another's.
       fail-fast: false
       matrix:
-        # actionlint 1.7.12 rejects the matrix context in a job `if`, so the
-        # pull_request run is one shard instead of six shards of which five
-        # are skipped. merge_group, push and workflow_dispatch stay six shards.
-        shard: ${{ fromJSON(github.event_name == 'pull_request' && '[1]' || '[1, 2, 3, 4, 5, 6]') }}
+        shard: ${{ fromJSON(needs.plan-pr.outputs.matrix || '[1, 2, 3, 4, 5, 6]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -362,161 +504,54 @@ jobs:
           path: ${{ runner.temp }}/release-cache/bubblewrap/archive.deb
           key: ${{ steps.cache-bubblewrap.outputs.cache-primary-key }}
 
-      - name: Select pull request tests
-        if: github.event_name == 'pull_request'
+      - name: Select this shard's tests
         env:
           EVENT_NAME: ${{ github.event_name }}
-          # An explicit root skips the product-marker check. This repository is
-          # not the curriculum checkout the scanner otherwise demands.
-          LU_PRODUCT_ROOT: ${{ github.workspace }}
-          OUT: ${{ runner.temp }}/pytest/pr-selection
-        run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/pytest"
-          env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" LC_ALL=C.UTF-8 \
-            GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 \
-            EVENT_NAME="$EVENT_NAME" GITHUB_EVENT_PATH="$GITHUB_EVENT_PATH" \
-            GITHUB_SHA="$GITHUB_SHA" GITHUB_REF="$GITHUB_REF" LU_PRODUCT_ROOT="$LU_PRODUCT_ROOT" \
-            GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" OUT="$OUT" \
-            "$RUNNER_TEMP/test-venv/bin/python" -I -S -B - <<'PY'
-          import io
-          import json
-          import os
-          import re
-          import subprocess
-          import sys
-          import sysconfig
-          import tarfile
-          import tempfile
-          from pathlib import Path
-
-
-          def fail(message):
-              print(f"::error::{message}", file=sys.stderr)
-              sys.exit(1)
-
-          try:
-              payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-              base_sha = payload["pull_request"]["base"]["sha"]
-              if not isinstance(base_sha, str) or re.fullmatch(r"[0-9a-f]{40}", base_sha) is None:
-                  fail("missing or invalid PR base SHA for the selector")
-          except (KeyError, OSError, TypeError, ValueError) as exc:
-              fail(f"could not read PR base SHA for the selector: {type(exc).__name__}")
-
-          selector_source = "lu_machinery/ci/pr_affected_tests.py"
-          selector_tests = "tests/ci/test_product_rooted_ci_data.py"
-          with tempfile.TemporaryDirectory(prefix="base-selector-") as base_tree:
-              try:
-                  snapshot = subprocess.check_output(
-                      ["git", "archive", "--format=tar", base_sha, "--", "lu_machinery"], timeout=30,
-                  )
-                  with tarfile.open(fileobj=io.BytesIO(snapshot)) as archive:
-                      archive.extractall(base_tree, filter="data")
-                  if not (Path(base_tree) / "lu_machinery" / "__init__.py").is_file():
-                      fail("base snapshot is missing the regular lu_machinery package")
-                  # The regular base package owns all its module paths. Add the venv's
-                  # locked dependencies directly, without running site startup hooks.
-                  sys.path.insert(0, base_tree)
-                  sys.path.extend(dict.fromkeys(sysconfig.get_path(key) for key in ("purelib", "platlib")))
-                  from lu_machinery.ci.gate import event_tier
-                  from lu_machinery.ci.pr_affected_tests import changed_files, plan
-              except (ImportError, OSError, subprocess.SubprocessError, tarfile.TarError) as exc:
-                  fail(f"could not load PR selector from base {base_sha}: {type(exc).__name__}")
-
-              try:
-                  actual = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeout=30).strip()
-                  tier = event_tier(
-                      os.environ["EVENT_NAME"], payload,
-                      os.environ["GITHUB_SHA"], os.environ["GITHUB_REF"], actual,
-                  )
-                  if tier != "admission":
-                      fail(f"pull_request must be the admission tier, got {tier}")
-                  parents = subprocess.check_output(
-                      ["git", "show", "-s", "--format=%P", actual], text=True, timeout=30,
-                  ).split()
-                  if len(parents) != 2 or parents[1] != payload["pull_request"]["head"]["sha"]:
-                      fail("PR merge candidate must have two parents and match the event head")
-                  subprocess.run(["git", "diff", "--quiet", actual, "--"], check=True, timeout=30)
-                  # The event pins the program; the tested merge's first parent pins the diff.
-                  changed = changed_files(parents[0], actual)
-                  require_selector_tests = selector_source in changed or selector_tests in changed
-                  if require_selector_tests:
-                      run_manifest = Path(os.environ["OUT"]).with_name("all-run-files")
-                      if selector_tests not in run_manifest.read_text(encoding="utf-8").splitlines():
-                          fail(f"selector test must be a [run] file: {selector_tests}")
-                  record = plan(parents[0], actual)
-              except (ImportError, KeyError, OSError, TypeError, subprocess.SubprocessError, ValueError) as exc:
-                  detail = f": {exc}" if type(exc) is ValueError else ""
-                  fail(f"affected-test plan failed: {type(exc).__name__}{detail}")
-          if record["guards_exceed_safe_budget"]:
-              fail("guards exceed the safe budget; the full suite still runs on merge_group")
-          paths = record["run_files"]
-          if not paths:
-              fail("selector returned no tests")
-          if require_selector_tests:
-              # A whole test file also covers any pinned test IDs it contains.
-              paths = sorted(
-                  {selector_tests} | {path for path in paths if path.split("::", 1)[0] != selector_tests}
-              )
-              print(f"Selector change requires {selector_tests}")
-          deferred = set(record["deferred_files"]) - set(paths)
-          Path(os.environ["OUT"]).write_text("".join(f"{path}\n" for path in paths), encoding="utf-8")
-          summary = (
-              f"PR affected selection: {len(paths)} path(s); "
-              f"deferred {len(deferred)}; "
-              f"base selector {base_sha} estimated {record['estimate_seconds']:.0f}s; "
-              f"reason {record['reason'] or 'none'}. "
-              "The full six-shard suite runs on merge_group.\n"
-          )
-          print(summary)
-          for path in paths:
-              print(f"  {path}")
-          if os.environ.get("GITHUB_STEP_SUMMARY"):
-              with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as stream:
-                  stream.write(summary)
-          PY
-
-      - name: Select this shard's [run] files
-        env:
-          EVENT_NAME: ${{ github.event_name }}
+          PR_SELECTION: ${{ needs.plan-pr.outputs.selection }}
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ strategy.job-total }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/pytest"
-          if [ "$EVENT_NAME" = pull_request ]; then
-            if [ ! -s "$work/pr-selection" ]; then
-              echo "::error::PR affected selection is missing; refusing to run a shard of the full suite"
-              exit 1
-            fi
-            cp "$work/pr-selection" "$work/run-files"
-            echo "This pull request runs the affected-test selection, not a shard of the full suite:"
-            cat "$work/run-files"
-            exit 0
+          if [ "$EVENT_NAME" != pull_request ]; then
+            # The installed wheel's splitter (-I keeps the checkout off sys.path)
+            # reads the committed weights for the full suite.
+            for shard in $(seq 1 "$SHARDS"); do
+              "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests split \
+                --shard "$shard" --of "$SHARDS" --durations lu_machinery/ci/pytest-file-durations.json \
+                --history /dev/null < "$work/all-run-files" > "$work/slice-$shard"
+            done
           fi
-          # The installed wheel's splitter (-I keeps the checkout off sys.path)
-          # reads the committed weights. Every slice is computed here, so this
-          # shard can prove they partition the [run] list.
-          for shard in $(seq 1 "$SHARDS"); do
-            "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests split \
-              --shard "$shard" --of "$SHARDS" --durations lu_machinery/ci/pytest-file-durations.json \
-              --history /dev/null < "$work/all-run-files" > "$work/slice-$shard"
-          done
           python -I -B - "$work" "$SHARD" "$SHARDS" <<'PY'
+          import json
+          import os
           import sys
           from pathlib import Path
 
           work, shard, shards = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
-          listed = (work / "all-run-files").read_text(encoding="utf-8").splitlines()
-          slices = [(work / f"slice-{k}").read_text(encoding="utf-8").splitlines() for k in range(1, shards + 1)]
+          manifest = (work / "all-run-files").read_text(encoding="utf-8").splitlines()
+          if os.environ["EVENT_NAME"] == "pull_request":
+              record = json.loads(os.environ["PR_SELECTION"])
+              listed, slices = record["files"], record["shards"]
+              if len(slices) != shards:
+                  sys.exit("PR affected partition does not match the shard matrix")
+          else:
+              listed = manifest
+              slices = [(work / f"slice-{k}").read_text(encoding="utf-8").splitlines() for k in range(1, shards + 1)]
           placed = [path for part in slices for path in part]
           problems = []
+          if len(listed) != len(set(listed)):
+              problems.append("the test selection contains a duplicate path")
+          if os.environ["EVENT_NAME"] == "pull_request":
+              whole_files = {path for path in listed if "::" not in path}
+              if any(path.split("::", 1)[0] in whole_files for path in listed if "::" in path):
+                  problems.append("the PR selection includes a whole file and a node from that file")
           if len(placed) != len(set(placed)):
-              problems.append("a [run] file is in more than one shard")
+              problems.append("a test path is in more than one shard")
           if set(placed) != set(listed):
               missing = sorted(set(listed) - set(placed))
               extra = sorted(set(placed) - set(listed))
-              problems.append(f"the shards do not partition the [run] list: missing {missing[:10]}, extra {extra[:10]}")
+              problems.append(f"the shards do not partition the selection: missing {missing[:10]}, extra {extra[:10]}")
           for number, part in enumerate(slices, 1):
               print(f"shard {number} of {shards}: {len(part)} file(s)")
               if not part:
@@ -525,7 +560,7 @@ jobs:
               print(f"::error::{problem}")
           if problems:
               sys.exit(1)
-          print(f"{len(placed)} of {len(listed)} [run] file(s) placed, each in exactly one shard.")
+          print(f"{len(placed)} of {len(listed)} test path(s) placed, each in exactly one shard.")
           own = sorted(slices[shard - 1])
           # Sorted, so every directory stays contiguous (see the previous step).
           (work / "run-files").write_text("".join(f"{path}\n" for path in own), encoding="utf-8")
@@ -845,7 +880,7 @@ jobs:
           PY
 
       - name: Repository invariants
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && matrix.shard == 1 }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/pytest"
