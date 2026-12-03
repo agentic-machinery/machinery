@@ -49,14 +49,16 @@ is unknown, never empty or "nothing firing".
 2. Firing alerts: `curl -sS http://127.0.0.1:8765/api/ops/v1/alerts`. An `UnrecognizedAlert`
    row still needs an owner.
 3. Owed to the owner: `lu-driver-state owner-wait list --json`, and the last seven days of
-   decisions, `curl -sS "http://127.0.0.1:8765/api/journal?type=decision&since=7d&limit=100"`
-   (paged the same way). A decision line that promises the owner something ("next:", "for owner
-   review", "decisions I need from you") needs its delivery found, or an owner and a date.
+   decisions and notes, `curl -sS "http://127.0.0.1:8765/api/journal?type=decision&since=7d&limit=100"`
+   and the same with `type=note` (paged the same way). A line that promises the owner something
+   ("next:", "for owner review", "decisions I need from you") needs its delivery found, or an
+   owner and a date.
 
-Each `incident` entry kind (the parts of one daily digest are one kind), firing alert and
-undelivered owner promise that no open tracker item, issue or live task names becomes a task or
-issue in this session: search open issues for the root cause and add to a match, else
-`lu-driver-state add --lane cto` with an owner and a done condition, and an issue for code work.
+Each `incident` entry kind, daily error digest (whatever its entry `type`, `incident` or `note`;
+all parts of one day are one kind), firing alert and undelivered owner promise that no open
+tracker item, issue or live task names becomes a task or issue in this session: search open
+issues for the root cause and add to a match, else `lu-driver-state add --lane cto` with an owner
+and a done condition, and an issue for code work.
 The first cycle report states the three reads.
 
 ## 3. Resume exactly the named rollover
