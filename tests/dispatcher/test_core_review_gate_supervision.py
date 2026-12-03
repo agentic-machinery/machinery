@@ -29,7 +29,7 @@ from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 
 
-_SCHEMA_REJECTED = "structured_output_invalid: structured output is not valid JSON"
+_SCHEMA_REJECTED = "review_structured_reply_invalid"
 
 
 @pytest.mark.parametrize("text,model,required,error", [
@@ -57,6 +57,9 @@ def test_review_gate_prevents_false_completion_and_preserves_results(sandbox, te
     assert record["status"] == ("failed" if error else "done")
     assert record["write_boundary"]["mode"] == "read-only"
     assert record["error"] == error
+    assert record.get("schema_rejection_detail") == (
+        "structured output is not valid JSON" if error == _SCHEMA_REJECTED else None
+    )
     assert record["returncode"] == (17 if model == "fail" else 0)
     assert Path(record["result_file"]).read_bytes() == text.encode()
     assert record["result_sha256"] == hashlib.sha256(text.encode()).hexdigest()

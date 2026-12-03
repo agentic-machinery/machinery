@@ -646,6 +646,8 @@ def _charges_round(run: ReviewRun) -> bool:
     keeps the head, and a missing reply whose record does not prove that
     reserves it. A completed empty reply releases it. The receipt gate can
     fail a completed run because the reply or its verdict line is invalid.
+    A supervisor-attested schema rejection charges a submitted payload even
+    when the provider parser discarded its bytes.
     Other terminal failures release a reply with no recognized verdict and
     reserve a reply if the parser raises.
     """
@@ -653,6 +655,13 @@ def _charges_round(run: ReviewRun) -> bool:
         return False
     status = run.record.get("status")
     if not isinstance(status, str) or status not in TERMINAL_TASK_STATUSES:
+        return True
+    if (
+        status == "failed"
+        and run.record.get("mode") == "read-only"
+        and run.record.get("require_review_verdict") is True
+        and run.record.get("error") == "review_structured_reply_invalid"
+    ):
         return True
     if run.reply is None:
         # Admission refusals can attest that no provider ran without writing a digest field.

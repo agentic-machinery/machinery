@@ -57,6 +57,11 @@ def plan_output_schema(plan: InvocationPlan | None) -> dict[str, Any] | None:
     return plan.metadata.get("output_schema") if plan is not None else None
 
 
+def has_submitted_payload(value: Any) -> bool:
+    """Null and blank strings carry no payload. Invalid JSON still carries bytes."""
+    return value is not None and (not isinstance(value, str) or bool(value.strip()))
+
+
 def validate_output(value: Any, schema: dict[str, Any]) -> Any:
     """Validate without leaking reviewer/corpus text into diagnostics."""
     if value is INVALID_JSON:

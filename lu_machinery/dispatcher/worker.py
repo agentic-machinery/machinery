@@ -2542,6 +2542,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
     start_refusal = None
     draft_fd: int | None = None  # a Savant write run's unnamed patch file (``_keep_savant_patch``)
     resolved_model = sources_calls = source = transport_warning = None
+    schema_rejection: str | None = None
     started = time.monotonic()
     cancel_requested = interruptible = False
     cancel_signal: int | None = None
@@ -2956,18 +2957,24 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             # Before the schema check, which would record the same terminal failure as invalid output.
             status, error = "rate_limited", parsed.error
             return
-        if spec.agent == "agy" and spec.mode == "read-only" and returncode == 0 and not lingered and text:
+        formal_schema_review = (
+            schema is not None and spec.mode == "read-only" and record.get("require_review_verdict") is True
+        )
+        if spec.agent == "agy" and spec.mode == "read-only" and exit_code == 0:
             from lu_machinery.dispatcher.providers.agy import AgyParsedResult
 
-            if isinstance(parsed, AgyParsedResult) and parsed.terminal_warning:
-                from lu_machinery.review.review_contract import ContractError, canonical_receipt_payload
+            if isinstance(parsed, AgyParsedResult):
+                if formal_schema_review:
+                    schema_rejection = parsed.schema_rejection
+                if returncode == 0 and not lingered and text and parsed.terminal_warning:
+                    from lu_machinery.review.review_contract import ContractError, canonical_receipt_payload
 
-                try:
-                    canonical_receipt_payload(text)
-                except (ContractError, ValueError, RecursionError):
-                    pass
-                else:
-                    transport_warning = parsed.terminal_warning
+                    try:
+                        canonical_receipt_payload(text)
+                    except (ContractError, ValueError, RecursionError):
+                        pass
+                    else:
+                        transport_warning = parsed.terminal_warning
         status = "done" if exit_code == 0 and (not parsed.error or transport_warning) and text and text.strip() else "failed"
         if exit_code < 0:
             status = "crashed"
@@ -2990,13 +2997,18 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             record.update(provider_terminal_status="failed", provider_terminal_error=error)
         validate = status == "done" or (spec.mode == "workspace-write" and record["provider_terminal_failure"])
         if validate and schema is not None and (spec.agent != "agy" or record["provider_terminal_failure"]):
-            from lu_machinery.agent_runtime.adapters._output_schema import json_value, structured_result
+            from lu_machinery.agent_runtime.adapters._output_schema import (
+                has_submitted_payload,
+                json_value,
+                structured_result,
+            )
 
             # A provider failure is already recorded in provider_terminal_error; for its merged-delivery
             # rescue this gate checks only the reply's content, so the exit code alone cannot refuse it.
             # The provider's own exit code stays recorded (returncode) for lane health.
+            value = json_value(text or "")
             result = structured_result(
-                json_value(text or ""), schema,
+                value, schema,
                 returncode=0 if record["provider_terminal_failure"] else exit_code, terminal_ok=True,
             )
             if not result.ok:
@@ -3005,6 +3017,8 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                     record["provider_failure_rescue_refusal"] = refusal
                 else:
                     status, error = "failed", refusal
+                    if formal_schema_review and has_submitted_payload(value):
+                        schema_rejection = result.stderr_excerpt
                 record["provider_terminal_failure"] = False
                 return
             text = result.response
@@ -3163,6 +3177,8 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                             and record.get("kill_reason") != "scope_runtime_max_timeout"
                             and not str(record.get("error") or "").startswith("orchestrator_orphaned_children:")):
                         record["error"] = f"orphaned_child_tasks: {', '.join(children)}; {record['error']}"
+                    if schema_rejection is not None and record["status"] == "failed" and record["error"] == error:
+                        record.update(error="review_structured_reply_invalid", schema_rejection_detail=schema_rejection)
                     try:
                         store.replace(record, path, require_existing=True)
                     except store.TaskRecordError:
