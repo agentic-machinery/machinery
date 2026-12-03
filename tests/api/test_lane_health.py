@@ -582,3 +582,47 @@ def test_recommendation_prefers_established_health_over_unknown():
     rec = state_router._recommend_agent(agents, [], records_loaded=1, authoritative_data_available=True)
     assert rec["primary_agent_for_code"] == "codex"
     assert any("lane health unknown for claude" in warning for warning in rec["warnings"])
+
+
+def test_formal_review_failure_streak_trips_after_two_failures_and_done_review_clears(tmp_path):
+    """Slow formal-review failures must affect review eligibility independently of coding health."""
+    now = datetime.now(UTC)
+
+    def settle(task_id, minutes_ago, status, *, formal_review=True, agent="cursor"):
+        record = {
+            "task_id": task_id,
+            "schema_version": 2,
+            "agent": agent,
+            "started_at": (now - timedelta(minutes=minutes_ago)).isoformat(),
+            "status": status,
+            "returncode": 0 if status == "done" else 1,
+            "duration_s": 900,
+            "require_review_verdict": formal_review,
+        }
+        (tmp_path / f"{task_id}.json").write_text(json.dumps(record), encoding="utf-8")
+
+    def cursor_health():
+        return scan_lane_health(tmp_path, now=now).health_for("cursor")
+
+    settle("review-failed", 100, "failed")
+    settle("coding-failed", 95, "failed", formal_review=False)
+    assert cursor_health().get("formal_review_healthy") is True
+    assert cursor_health()["formal_review_consecutive_failures"] == 1
+
+    settle("review-timeout", 90, "timeout")
+    settle("review-crashed", 80, "crashed")
+    settle("review-cancelled", 70, "cancelled")
+    settle("coding-done", 60, "done", formal_review=False)
+    settle("other-lane-done", 50, "done", agent="claude")
+    health = cursor_health()
+    assert health["healthy"] is True
+    assert health["formal_review_healthy"] is False
+    assert health["formal_review_consecutive_failures"] == 2
+    response = state_router._public_routing_budget({"agents": {"cursor": {"health": health}}})
+    published_health = response["agents"]["cursor"]["health"]
+    assert published_health["formal_review_healthy"] is False
+    assert published_health["formal_review_consecutive_failures"] == 2
+
+    settle("review-done", 30, "done")
+    assert cursor_health()["formal_review_healthy"] is True
+    assert cursor_health()["formal_review_consecutive_failures"] == 0

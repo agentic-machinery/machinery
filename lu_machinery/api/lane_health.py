@@ -1,6 +1,13 @@
 """Lane health tracker -- checks recent task outcomes to detect and demote unhealthy lanes.
 
 Part of the routing-budget guard (epic #4707).
+
+Coding health tracks consecutive spawn failures. Within the same scan window,
+formal-review health tracks consecutive failed or crashed receipt-gated reviews
+regardless of duration. Two failures by default make a lane unavailable for
+reviewer selection. A done review, including a successful contract canary run,
+clears the streak. Other outcomes, including timeouts and cancellations, and
+non-review tasks leave the review streak unchanged.
 """
 
 import logging
@@ -327,11 +334,23 @@ def scan_lane_health(
             else newest_failure.get("stderr_excerpt")
         )
 
+        formal_review_failures = 0
+        for record in reversed(tasks):
+            if record.get("schema_version") != 2 or record.get("require_review_verdict") is not True:
+                continue
+            status = record.get("status")
+            if status == "done":
+                break
+            if status in ("failed", "crashed"):
+                formal_review_failures += 1
+
         health_data[lane] = {
             "healthy": is_healthy,
             "consecutive_failures": consecutive_failures if observed_outcome else None,
             "span_minutes": span_minutes if observed_outcome else None,
             "last_error": last_error,
+            "formal_review_healthy": formal_review_failures < failures_threshold,
+            "formal_review_consecutive_failures": formal_review_failures,
         }
 
     return LaneHealthScan(observed=True, records=health_data, window_minutes=window_minutes)

@@ -195,3 +195,22 @@ def test_dry_run_constructs_context_transport_without_writes(tmp_path, provider)
 
 
 pytestmark = pytest.mark.usefixtures("sources_product_root")
+
+
+def test_cursor_review_prompt_carries_installed_findings_schema(tmp_path):
+    """A target checkout's schema can differ from the installed gate's schema."""
+    from lu_machinery.review.review_contract import SCHEMA_RELATIVE_PATH, packaged_review_schema_bytes
+
+    spec = replace(
+        spec_at(tmp_path, "cursor"),
+        mode="read-only",
+        options={"require_review_verdict": "True", "review_profile": "code"},
+    )
+    checkout_schema = spec.worktree / "lu_machinery" / SCHEMA_RELATIVE_PATH
+    checkout_schema.parent.mkdir(parents=True)
+    checkout_schema.write_bytes(b'{"required":["field_only_in_the_reviewed_checkout"]}')
+    env = {"PATH": _cursor_agent(tmp_path / "bin")}
+    for launch_prompt in (None, b"Correction prompt"):
+        invocation = runtime_context.build(spec, env, launch_prompt=launch_prompt)
+        assert packaged_review_schema_bytes() in invocation.stdin
+        assert checkout_schema.read_bytes() not in invocation.stdin

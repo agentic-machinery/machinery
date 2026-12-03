@@ -9,7 +9,9 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import replace
+
 import pytest
+
 from lu_machinery.review import closeout_cli
 from lu_machinery.review import record_cf_verdict as recorder
 from lu_machinery.review.model_catalog import ModelCatalogError, load_model_catalog, validate_catalog
@@ -20,8 +22,8 @@ from lu_machinery.review.reviewer_resolver import (
     resolve_reviewer,
 )
 from tests.claude_route_accounts import HOST_ACCOUNT
-from tests.helpers.product_tree import configured_roots  # noqa: F401
 from tests.helpers import current_sol
+from tests.helpers.product_tree import configured_roots  # noqa: F401
 from tests.review.record_support import APPROVAL_REPLY
 
 CURRENT_SOL = current_sol()
@@ -366,3 +368,17 @@ def test_a_requested_role_only_narrows_the_profile_risk_qualified_set(role):
 
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
+
+
+def test_resolver_skips_cursor_seat_with_formal_review_failure_streak():
+    """Formal-review failures must exclude Cursor even when general lane health is green."""
+    inputs = ResolverInputs(
+        author_model=CURRENT_SOL, risk="high", claude_account=HOST_ACCOUNT,
+        routing_snapshot={"agents": {"cursor": {"health": {"healthy": True, "formal_review_healthy": False}}}},
+    )
+    result = resolve_reviewer(inputs)
+    cursor = next(item for item in result.trace if item.name == GROK_SEAT)
+    assert cursor.status == "excluded"
+    assert cursor.reason == "formal_review_failure_streak"
+    assert result.selected is not None
+    assert result.selected.name != GROK_SEAT
