@@ -29,7 +29,9 @@ as directories. If roots are missing or ambiguous, treat bulk as **unavailable**
 3. **Never** set active DB tooling to a path under an external mount or
    a network share.
 4. **Never** delete, move, or auto-evict bulk corpus, Drive objects, or SMB
-   payloads unless a separate operator-authorized task says so.
+   payloads unless a separate operator-authorized task says so. Old Sources
+   generations are removed only that way, through `storage prune --apply`
+   (Sources store generations, rule 5).
 5. **Local cache:** report-only. Use standard operating system or cloud provider tools to free space.
    Do not invent eviction commands.
 6. **Bulk mirror maintenance:** only
@@ -150,8 +152,35 @@ rebaselined to `DELETE`. Rules:
    filename's 12-hex digest suffix before writing a `published` receipt.
 5. **Inspect read-only; never delete a generation from automation.** Use
    `.venv/bin/python -m lu_machinery.storage generations [--json]` to inspect the
-   selector and retained generations. Pruning is an explicit operator command
-   (not yet available).
+   selector, retained generations, pins and `pruned` tombstones. Only an
+   operator removes generations, in two steps:
+   - Dry run (read-only apart from momentary write-lease probes):
+     `.venv/bin/python -m lu_machinery.storage prune [--keep-newest 2] --json`
+     prints the keep set with reason codes, the remove set with sizes, and the
+     plan's `plan_sha256`. A generation is kept when it is `selected`, among the
+     `--keep-newest` newest by name (default 2, minimum 1), `displaced` by the
+     last selector switch (recorded in `sources-generations/.last-switch.json`
+     before every switch; for a selection made before records existed, the
+     selected receipt's `previous`, and the plan's `last_switch.source` says
+     which), `pinned`, open in any process (`open_reader`: the kernel refuses a
+     write lease), not provably idle (`lease_unprovable`), without a matching
+     `published`/`pruned` receipt (`receipt_unverified`), hard-linked
+     (`other_links`), or not a regular file or with a non-regular sidecar.
+   - Apply, only as an operator-authorized task that quotes that hash:
+     `prune --apply --expect-plan <plan_sha256> --json`. It takes the writer
+     lock, re-derives the plan, refuses `prune_plan_changed` (exit 3) unless the
+     hash matches, then for each planned generation re-checks the selector,
+     inode and lease, rewrites the receipt as a `pruned` tombstone (keeping
+     `sha256` for a later restore with `--expect-sha256`), unlinks the sidecars
+     and the file, and reports per-generation results and free bytes (exit 1
+     if any failed). No automation, timer, hook or agent runs `--apply`.
+   - **Pin any generation that code, a receipt or a running build names by
+     path:** `.venv/bin/python -m lu_machinery.storage pin <name> --reason "<who
+     needs it and why>"` writes `<name>.pin.json` under the writer lock; `unpin
+     <name>` removes it. Before the first prune of a store, pin the baseline
+     generation its tracked code and receipts name (on the product store today,
+     `sources.20261030T191244Z-485bfef02834.db`); machinery cannot see those
+     names, so the pin is the product's duty.
 6. **Bootstrap** (`.venv/bin/python -m lu_machinery.storage bootstrap
    --maintenance-window`) is a one-time operator maintenance-window step that
    requires a held pre-bootstrap regular `WAL` file, folds its WAL (refusing
