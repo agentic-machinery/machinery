@@ -1533,7 +1533,14 @@ jobs:
           expected=("${must_succeed[@]}" "${must_skip[@]}" "${optional[@]}")
           while IFS= read -r job; do
             [ -n "$job" ] || continue
-            if ! printf '%s\n' "${expected[@]}" | grep -qxF -- "$job"; then
+            found=0
+            for name in "${expected[@]}"; do
+              if [ "$name" = "$job" ]; then
+                found=1
+                break
+              fi
+            done
+            if [ "$found" -eq 0 ]; then
               echo "::error::Unexpected job ${job} in the gate's dependencies"
               failed=1
             fi
