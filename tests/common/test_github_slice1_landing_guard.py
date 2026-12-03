@@ -1538,21 +1538,24 @@ def test_retry_after_shorter_than_an_exhausted_pool_reset_binds_each_class_to_it
 
 
 @pytest.mark.parametrize("call", list(LANDING))
-def test_optional_run_deferred_by_an_inferred_hold_still_lands(tmp_path, call):
+def test_optional_run_deferred_by_an_inferred_hold_still_lands(tmp_path, monkeypatch, call):
     """A run deferred by this client's own inference still lands: only GitHub's Retry-After refuses landing.
 
     Defect class: a landing check treating an inferred hold as authentic, here through the run's
     once-per-run deferral remembering an inferred refusal as if it bound every class. The inferred
-    hold lasts GitHub's documented minute, not the primary window that still has budget.
+    hold lasts GitHub's documented minute, not the primary window that still has budget; the run's
+    ordinary calls are told that minute plus the run's re-entry offset, as admission applies it.
     """
+    jitter = 30
+    monkeypatch.setattr(gh.os, "urandom", lambda size: jitter.to_bytes(size, "big"))
     wire = Wire(_limited_reply(403, {"X-RateLimit-Remaining": "4000", "X-RateLimit-Reset": str(OPEN)}))
     client = store(tmp_path, wire)
 
     @gh.timer
     def run():
-        refused(_rest("GET", "repos/o/r/issues/1/comments")(client), "secondary_hold", NOW + 60)
+        refused(_rest("GET", "repos/o/r/issues/1/comments")(client), "secondary_hold", NOW + 60 + jitter)
         admitted(LANDING[call](client))
-        refused(_native("pr", "status")(client), "secondary_hold", NOW + 60)
+        refused(_native("pr", "status")(client), "secondary_hold", NOW + 60 + jitter)
 
     run()
     assert len(wire.sent) == 2

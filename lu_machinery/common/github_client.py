@@ -419,11 +419,10 @@ def _admission(db, scope, pools, call_class, now):
 
     An optional run (:func:`timer`) defers once: after its first refusal, every ordinary call it
     makes is refused for the rest of the run, so a hold that expires mid-run never releases it
-    together with every other caller. Its next run re-enters only its jitter after the reset.
+    together with every other caller. Such a call keeps the run's reason, and its reset is never
+    earlier than its own budgets refuse it until. Its next run re-enters only its jitter after the reset.
     """
     run = _OPTIONAL_RUN.get()
-    if run is not None and run.refusal is not None and call_class is None:
-        return run.refusal
     names = [*pools, _SYNTHETIC_HOLD, _AUTHENTIC_HOLD]
     rows = db.execute(
         "SELECT resource,remaining,reset FROM budget WHERE scope=? AND resource IN ("
@@ -437,7 +436,11 @@ def _admission(db, scope, pools, call_class, now):
             _log_implausible_reset_once(reset)
             continue
         budgets[resource] = (remaining, reset)
-    return _refusal(budgets, pools, call_class=call_class, now=now, jitter=run.jitter if run is not None else 0)
+    refusal = _refusal(budgets, pools, call_class=call_class, now=now, jitter=run.jitter if run is not None else 0)
+    if run is not None and run.refusal is not None and call_class is None:
+        reason, reset = run.refusal
+        return reason, max(reset, refusal[1]) if refusal is not None else reset
+    return refusal
 
 
 def _admit(db, scope, request, now):
@@ -562,6 +565,16 @@ def _limit_refusal(limit, observed, pools, call_class, now):
     }
     refusal = _refusal(budgets, pools, call_class=call_class, now=now)
     return reason, max(reset, refusal[1]) if refusal is not None else reset
+
+
+def _stored_refusal(limited, db, scope, pools, call_class, now):
+    """``limited`` (:func:`_limit_refusal`) once its observation is stored: never earlier than admission now refuses.
+
+    Other callers of the scope may have stored a later reset while this call was in flight, and an
+    optional run adds its offset; the reason stays GitHub's.
+    """
+    stored = _admission(db, scope, pools, call_class, now)
+    return limited if stored is None or stored[1] <= limited[1] else (limited[0], stored[1])
 
 
 # --- landing classification -----------------------------------------------------------------
@@ -1818,6 +1831,9 @@ class GitHubClient:
                             holds, reset, _reason = limit
                             for hold in holds:
                                 _store_budget(db, self.scope, hold, 0, reset, now=now)
+                            limited = _stored_refusal(
+                                limited, db, self.scope, (resource,), normalized.settled_class(), now
+                            )
                             return deferred(*limited)
                         if response.status == 304:
                             if not cached or self.clock() - cached[2] >= self.cache_ttl_seconds:
@@ -4075,6 +4091,9 @@ def _native_limit(client, request, pools, returncode, response, error):
         if budget is not None
         else None
     )
+    refusal = _limit_refusal(
+        limit, {resource: budget} if resource is not None else {}, pools, request.settled_class(), now
+    )
     for persist_attempt in range(2):
         try:
             with client._db() as db:
@@ -4082,6 +4101,7 @@ def _native_limit(client, request, pools, returncode, response, error):
                     _store_budget(db, client.scope, resource, *budget, now=now)
                 for hold in holds:
                     _store_budget(db, client.scope, hold, 0, reset, now=now)
+                refusal = _stored_refusal(refusal, db, client.scope, pools, request.settled_class(), now)
             break
         except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError) as failure:
             if _transient_lock(failure):
@@ -4093,9 +4113,7 @@ def _native_limit(client, request, pools, returncode, response, error):
                 if persist_attempt == 0:
                     continue
             break
-    return _limit_refusal(
-        limit, {resource: budget} if resource is not None else {}, pools, request.settled_class(), now
-    )
+    return refusal
 
 
 def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
