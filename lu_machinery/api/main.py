@@ -32,7 +32,7 @@ from urllib.parse import parse_qs
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
-from prometheus_client import CollectorRegistry, Counter, Histogram, generate_latest
+from prometheus_client import CollectorRegistry, Counter, Histogram, ProcessCollector, generate_latest
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metric
 from prometheus_client.exposition import CONTENT_TYPE_PLAIN_0_0_4
 from prometheus_client.registry import Collector
@@ -1999,6 +1999,8 @@ def _status_class(status_code: int) -> str:
 
 
 _METRICS_REFRESH_S = 5.0
+_PROCESS_COLLECTOR = ProcessCollector(namespace="monitor", registry=None)
+_PROCESS_METRICS = frozenset({"monitor_process_resident_memory_bytes", "monitor_process_cpu_seconds"})
 
 
 class PublicTelemetryCollector:
@@ -2061,6 +2063,13 @@ class _CollectedMetrics:
         return self.families if self.indexed else ()
 
 
+class _MetricsSnapshot(NamedTuple):
+    public_body: bytes
+    public_registry: CollectorRegistry
+    process_body: bytes
+    process_registry: CollectorRegistry
+
+
 class PrometheusMetricsMiddleware:
     """Record request totals, latency, and 5xx responses, and serve GET /metrics.
 
@@ -2107,23 +2116,35 @@ class PrometheusMetricsMiddleware:
             self._collectors += ((goatcounter, True),)
         self.snapshot = PeriodicSnapshot(self._collect_snapshot, _METRICS_REFRESH_S, dormant_wait_s=0)
 
-    def _collect_snapshot(self) -> tuple[bytes, CollectorRegistry]:
+    def _collect_snapshot(self) -> _MetricsSnapshot:
         registry = CollectorRegistry()
         for collector, indexed in self._collectors:
             registry.register(_CollectedMetrics(tuple(collector.collect()), indexed))
-        return generate_latest(registry), registry
+        # Process totals can reflect work on private stores. Add them only to
+        # the direct loopback scrape, using the same snapshot timestamp.
+        process_metrics = tuple(metric for metric in _PROCESS_COLLECTOR.collect() if metric.name in _PROCESS_METRICS)
+        process_registry = CollectorRegistry()
+        process_registry.register(_CollectedMetrics(process_metrics, True))
+        return _MetricsSnapshot(generate_latest(registry), registry, generate_latest(process_registry), process_registry)
 
     def _scrape(self, scope: Scope) -> Response:
         try:
-            (body, registry), age = self.snapshot.read()
+            snapshot, age = self.snapshot.read()
         except HTTPException as exc:
             return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
         query = scope.get("query_string", b"")
+        body = snapshot.public_body
+        local = runtime_api.local_body_read_access_refusal(Request(scope)) is None
         if query and (names := parse_qs(query.decode("utf-8")).get("name[]")):
-            body = generate_latest(registry.restricted_registry(names))
+            body = generate_latest(snapshot.public_registry.restricted_registry(names))
+            if local:
+                body += generate_latest(snapshot.process_registry.restricted_registry(names))
+        elif local:
+            body += snapshot.process_body
         return Response(body, headers={
             "Content-Type": CONTENT_TYPE_PLAIN_0_0_4,
             "X-Snapshot-Age-S": f"{age:.3f}",
+            "Cache-Control": "no-store",
         })
 
     def wrap(self, app: ASGIApp) -> ASGIApp:

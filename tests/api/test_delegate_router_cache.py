@@ -349,7 +349,9 @@ def test_db_skipping_scan_does_not_suppress_persistence_or_vanished_row_deletion
     archive.mkdir()
     added = archive / "added.json"
     added.write_text(json.dumps({"task_id": "added", "status": "done"}))
-    assert [row["task_id"] for row in delegate_router._delegate_task_rows(tasks_dir=tasks_dir)] == ["added"]
+    total, rows = delegate_router._delegate_task_rows(tasks_dir=tasks_dir)
+    assert total == 1
+    assert [row["task_id"] for row in rows] == ["added"]
     # The directory-only scan must leave the persistent index untouched.
     with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True) as db:
         assert db.execute("SELECT task_id FROM task_cache").fetchall() == [("vanished",)]

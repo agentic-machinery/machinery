@@ -46,7 +46,8 @@ def test_warm_lane_error_never_scans_tasks_on_event_loop(monkeypatch, tmp_path):
     scan_threads = []
     scan_workers = []
     refreshed = {"value": False}
-    monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: 1000.0)
+    now = [1000.0]
+    monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: now[0])
 
     def agents():
         if refreshed["value"]:
@@ -113,9 +114,7 @@ def test_warm_lane_error_never_scans_tasks_on_event_loop(monkeypatch, tmp_path):
                 "healthy": False, "reason_code": "provider_error",
             }
             assert completed.json()["agents"]["claude"]["health"] == {"healthy": True}
-            await asyncio.wait_for(scan_started.wait(), timeout=5)
-            await asyncio.to_thread(scan_workers[-1].join, 5)
-            assert not scan_workers[-1].is_alive()
+            assert len(scan_threads) == 1
 
             # Publish a newer routing snapshot with reversed lane health. The
             # previous completed error scan remains in the shared TTL cache.
@@ -149,6 +148,9 @@ def test_warm_lane_error_never_scans_tasks_on_event_loop(monkeypatch, tmp_path):
             assert completed.json()["agents"]["claude"]["health"] == {
                 "healthy": False, "reason_code": "provider_error",
             }
+            assert len(scan_threads) == 2
+            now[0] += state_router.ROUTING_BUDGET_TASK_CHECK_INTERVAL_S
+            await client.get("/api/state/routing-budget")
             await asyncio.wait_for(scan_started.wait(), timeout=5)
             await asyncio.to_thread(scan_workers[-1].join, 5)
             assert not scan_workers[-1].is_alive()

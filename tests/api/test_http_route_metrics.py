@@ -14,6 +14,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from prometheus_client.parser import text_string_to_metric_families
 
 from lu_machinery.api import model_stats_router, subscriptions
 from lu_machinery.api.main import _route_template, create_app
@@ -98,6 +99,30 @@ def test_route_label_is_full_template(tmp_path: Path, monkeypatch: pytest.Monkey
     # No matched template: one fixed label, not the request path.
     assert _route_template({"type": "http", "method": "GET", "path": "/" + _LEAK}) == "unmatched"
     assert _route_template({"type": "http", "method": "GET", "path": "/metrics"}) == "/metrics"
+
+
+def test_metrics_exports_monitor_process_resident_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: the Monitor process has no resident-memory series."""
+    monkeypatch.setattr(subscriptions, "subscriptions_snapshot", dict)
+    monkeypatch.setattr(model_stats_router, "cached_snapshot", lambda _ctx: None)
+    app = create_app(fixture_context(tmp_path), lifespan=_no_lifespan, product=ProductContribution())
+    rss_name = "monitor_process_resident_memory_bytes"
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        app.state.metrics_snapshot.refresh()
+        scrape = client.get("/metrics")
+        filtered = client.get("/metrics", params={"name[]": rss_name})
+        forwarded = client.get("/metrics", headers={"Forwarded": "for=192.0.2.1"})
+        forwarded_filtered = client.get("/metrics", params={"name[]": rss_name}, headers={"X-Forwarded-Proto": "http"})
+    assert scrape.status_code == filtered.status_code == 200
+    rss = next(family for family in text_string_to_metric_families(scrape.text) if family.name == rss_name)
+    assert rss.type == "gauge"
+    assert len(rss.samples) == 1
+    assert rss.samples[0].labels == {}
+    assert rss.samples[0].value > 0
+    assert [family.samples for family in text_string_to_metric_families(filtered.text)] == [rss.samples]
+    assert forwarded.status_code == forwarded_filtered.status_code == 200
+    assert rss_name not in forwarded.text
+    assert forwarded_filtered.text == ""
 
 
 def test_health_answers_under_saturation_and_slow_events_name_route_templates(

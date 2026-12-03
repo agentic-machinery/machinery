@@ -20,7 +20,7 @@ TASK_RECORD_CACHE_MAX_ENTRIES = 65_536
 # Candidate-file bytes also include foreign data; do not size to that whole inventory.
 TASK_RECORD_CACHE_MAX_BYTES = 256 * 1024 * 1024
 _RecordStamp = tuple[int, int, int, int, int]
-_record_cache: OrderedDict[str, tuple[_RecordStamp, dict[str, Any] | None | ValueError, int]] = OrderedDict()
+_record_cache: OrderedDict[str, tuple[_RecordStamp, dict[str, Any] | ValueError | None, int]] = OrderedDict()
 _record_cache_lock = threading.Lock()
 _record_cache_bytes = 0
 
@@ -43,6 +43,7 @@ class TaskRecordReadRefusal(ValueError):
 
 def read_cached_task_record(
     path: Path, *, tasks_dir: Path, display_unknown_schema: bool = False, max_bytes: int | None = None,
+    retain: bool = True,
 ) -> dict[str, Any] | None:
     """Read a task once per file version across Monitor collectors.
 
@@ -57,6 +58,8 @@ def read_cached_task_record(
     oversized entry is served without retention. Optional per-read byte limits
     apply to cached versions too; non-regular files are
     refused, and nonblocking opens prevent a concurrent FIFO swap from hanging.
+    Bulk readers that retain their own projections can pass ``retain=False``
+    to reuse existing hits without filling the cache with new record bodies.
     """
     global _record_cache_bytes
 
@@ -101,7 +104,7 @@ def read_cached_task_record(
                 # No traceback or JSONDecodeError.doc is retained in the cache.
                 record = ValueError(str(exc))
             # Do not memoize a concurrent rewrite under the earlier stat key.
-            if stamp == opened_stamp == finished_stamp:
+            if (retain or not isinstance(record, dict)) and stamp == opened_stamp == finished_stamp:
                 # Bound serialized content as well as the metadata entry count;
                 # parsed-object overhead is measured separately in the RSS proof.
                 cost = len(raw) if isinstance(record, dict) else len(str(record).encode("utf-8"))
