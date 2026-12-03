@@ -194,6 +194,7 @@ A brief's MAIN-PROBE line (its evidence for a claimed defect) quotes the output 
 A symptom message or an issue's line numbers alone are not evidence.
 A brief's stop or proof condition names a proof the worker can run: before dispatch, check that a tool or CI path exists that produces that proof for this change, and rewrite any condition that has none (a census nobody measured, a hosted replay of a check that CI loads from the base commit).
 Before briefing a fix for a refusal or a fail-closed check, confirm that the state after the fix is allowed by policy (attested model and variant, operator keep-list, honest provenance); a census or residual that names such a blocker stops the dispatch, and the item is recorded as blocked instead.
+For a GitHub rate census, read `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.common.github_usage pools` (sends, cache hits and refusals per pool, so Search and GraphQL volume too) and `limits` (GitHub's limit responses, oldest first, so the first one dates the trouble), both `--hours` up to 6; `top` names the heaviest core callers.
 Before choosing owned paths, `git grep` the changed modules' names in `tests/`, including the
 root `tests/*.py` files, and make every file that matches an owned path, so the worker can
 update the tests that pin the changed behaviour.
