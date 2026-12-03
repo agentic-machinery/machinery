@@ -61,7 +61,7 @@ class ReviewContractError(ValueError):
     """A review attempt's prompt cannot be tied to the code it was rendered against, or that code differs (#9163)."""
 
 
-def trusted_core_context(*, seat: str | None = None) -> tuple[str, dict[str, Any]]:
+def rules_core_context(*, seat: str | None = None) -> tuple[str, dict[str, Any]]:
     """Load machinery rules independently of learner pins and template-produced text."""
     try:
         seat = rules_core.resolve_seat(seat)
@@ -83,11 +83,15 @@ def trusted_core_context(*, seat: str | None = None) -> tuple[str, dict[str, Any
     return f"{block}\n<trusted-rules-dependency>\n{provenance}\n</trusted-rules-dependency>\n\n", dependency
 
 
+# Compatibility alias for the pinned product consumer; remove after the product consumer stops importing it (#1844).
+trusted_core_context = rules_core_context
+
+
 def check_rules_dependency(
     dependency: object, prompt_text: str | None = None, *, seat: str | None = None,
 ) -> None:
     """Refuse stale or substituted machinery rules; never repair validated prompt bytes."""
-    prefix, current = trusted_core_context(seat=seat)
+    prefix, current = rules_core_context(seat=seat)
     if dependency != current:
         raise ReviewContractError("review_rules_core_changed: trusted rules provenance differs; " + _RERENDER)
     if prompt_text is not None and not prompt_text.startswith(prefix):
@@ -316,7 +320,7 @@ def render_record(
         "review_id": review_id,
         "attempt_id": attempt_id,
         "machinery_dependencies": dict(machinery_dependencies) if machinery_dependencies is not None
-        else {"rules_core": trusted_core_context()[1]},
+        else {"rules_core": rules_core_context()[1]},
     }
 
 

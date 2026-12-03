@@ -22,7 +22,7 @@ import pytest
 
 from lu_machinery.dispatcher import checks, cli, git, store, worker
 from lu_machinery.dispatcher.types import TaskSpec
-from lu_machinery.review.render_contract import trusted_core_context
+from lu_machinery.review.render_contract import rules_core_context
 from tests.helpers import current_sol
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
@@ -332,7 +332,7 @@ def test_lexical_render_admission_rejects_tampering(tmp_path, monkeypatch):
     for module in (product_hooks, review_mcp):  # review_mcp binds the hook at import
         monkeypatch.setattr(module, "attempt_hooks", lambda **_: hooks)
 
-    prefix, dependency = trusted_core_context()
+    prefix, dependency = rules_core_context()
     prompt = prefix + "Rendered lexical review\nattempt: review/attempt\n"
     prompt_file = tmp_path / "lexical.prompt"
     prompt_file.write_text(prompt, encoding="utf-8")
@@ -398,7 +398,7 @@ def _public_review_core(monkeypatch):
     dependency = {"seat": "core", "sources": [], "block_sha256": store.digest(block.encode("utf-8"))}
     provenance = json.dumps(dependency, sort_keys=True, separators=(",", ":"))
     prefix = f"{block}\n<trusted-rules-dependency>\n{provenance}\n</trusted-rules-dependency>\n\n"
-    monkeypatch.setattr(render_contract, "trusted_core_context", lambda **_: (prefix, dependency))
+    monkeypatch.setattr(render_contract, "rules_core_context", lambda **_: (prefix, dependency))
     return prefix, dependency
 
 
