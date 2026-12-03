@@ -897,3 +897,117 @@ def test_unreadable_listener_table_keeps_a_socket_tree_held(inventory, monkeypat
         monkeypatch.setattr("lu_machinery.orchestration.tmp_leak_sweep._NET_UNIX", tmp_path / "missing")
         report = inventory.run(apply=True)
         assert path.exists() and report["rows"][0]["reason"] == "special_file"
+
+
+def test_recorded_task_scratch_reclaims_fixture_git_and_hardlinks_while_preserving_guards(
+    inventory, monkeypatch, tmp_path
+):
+    """Defect class: settled dispatcher-recorded task scratch holding pytest .git fixtures or hardlinks is never reclaimed."""
+
+    def make_task_dir(task_id: str, *, record_scratch: bool = True, ino_offset: int = 0) -> Path:
+        path = inventory.root / task_id
+        path.mkdir()
+        (path / "payload").write_bytes(b"x" * 8192)
+        old = time.time() - 86400
+        for node in (path / "payload", path):
+            os.utime(node, (old, old))
+        info = path.lstat()
+        record: dict[str, object] = {
+            "task_id": task_id,
+            "status": "done",
+            "finished_at": "2020-01-01T00:00:00Z",
+        }
+        if record_scratch:
+            record["task_scratch"] = {
+                "path": str(path),
+                "dev": info.st_dev,
+                "ino": info.st_ino + ino_offset,
+            }
+        (inventory.tasks / f"{task_id}.json").write_text(json.dumps(record))
+        return path
+
+    def age_tree(root: Path) -> None:
+        old = time.time() - 86400
+        for node in [*sorted(root.rglob("*"), reverse=True), root]:
+            os.utime(node, (old, old), follow_symlinks=False)
+
+    outside_dir = Path(tempfile.mkdtemp(prefix="impl-8755-outside-", dir=inventory.root.parent))
+    outside_link = outside_dir / "outside-hardlink"
+    try:
+        # Defect case: matching recorded task_scratch with fixture .git + hardlinks (internal and outside).
+        reclaimable = make_task_dir("task-reclaimable")
+        (reclaimable / "pytest-of-ops" / "fixture" / ".git").mkdir(parents=True)
+        (reclaimable / "pytest-of-ops" / "fixture" / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        os.link(reclaimable / "payload", reclaimable / "internal-link")
+        os.link(reclaimable / "payload", outside_link)
+        age_tree(reclaimable)
+
+        # Control 1: inode mismatch in recorded task_scratch must preserve git_metadata.
+        mismatched = make_task_dir("task-mismatched", ino_offset=1)
+        (mismatched / ".git").mkdir()
+        age_tree(mismatched)
+
+        # Control 2: unrecorded task dir (no task_scratch metadata) must preserve git_metadata.
+        unrecorded = make_task_dir("task-unrecorded", record_scratch=False)
+        (unrecorded / ".git").mkdir()
+        age_tree(unrecorded)
+
+        # Control 3: recorded task_scratch that holds a registered Git worktree must preserve.
+        registered = make_task_dir("task-registered")
+        (registered / "linked").mkdir()
+        age_tree(registered)
+        monkeypatch.setattr(sweep, "registered_worktrees", lambda _: {(registered / "linked").resolve()})
+
+        # Control 4: recorded task_scratch holding a FIFO must preserve as special_file.
+        with_fifo = make_task_dir("task-fifo")
+        os.mkfifo(with_fifo / "pipe")
+        age_tree(with_fifo)
+
+        # Control 5: recorded task_scratch holding a closed Unix socket must preserve as special_file.
+        with_socket = make_task_dir("task-socket")
+        socket_created = False
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        except PermissionError:
+            sock = None
+        if sock is not None:
+            with sock:
+                try:
+                    sock.bind(str(with_socket / "sock"))
+                    socket_created = True
+                except OSError:
+                    pass
+        if socket_created:
+            age_tree(with_socket)
+
+        dry = inventory.run(settled_task_only=True)
+        dry_rows = {row["name"]: row for row in dry["rows"]}
+        assert (dry_rows["task-reclaimable"]["decision"], dry_rows["task-reclaimable"]["reason"]) == (
+            "would_reap",
+            "dead_attributed_task",
+        )
+        assert dry_rows["task-reclaimable"]["recorded_task_scratch"] is True
+        assert dry_rows["task-mismatched"]["reason"] == "git_metadata"
+        assert dry_rows["task-unrecorded"]["reason"] == "git_metadata"
+        assert dry_rows["task-registered"]["reason"] == "registered_worktree"
+        assert dry_rows["task-fifo"]["reason"] == "special_file"
+        if socket_created:
+            assert dry_rows["task-socket"]["reason"] == "special_file"
+
+        applied = inventory.run(settled_task_only=True, apply=True)
+        applied_rows = {row["name"]: row for row in applied["rows"]}
+        assert applied["errors"] == 0
+        assert applied_rows["task-reclaimable"]["decision"] == "quarantined"
+        assert not reclaimable.exists()
+        assert all(p.is_dir() for p in (mismatched, unrecorded, registered, with_fifo))
+        if socket_created:
+            assert with_socket.is_dir()
+
+        purged = inventory.run(settled_task_only=True, apply=True, quarantine_s=1e-6)
+        purged_rows = {row["name"]: row for row in purged["rows"] if row.get("ledger_id")}
+        assert purged["errors"] == 0
+        assert purged_rows["task-reclaimable"]["decision"] == "purged"
+        assert purged["purged_entries"] == 1
+        assert outside_link.read_bytes() == b"x" * 8192
+    finally:
+        shutil.rmtree(outside_dir, ignore_errors=True)
