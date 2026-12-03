@@ -3,7 +3,6 @@
 import argparse
 import contextlib
 import functools
-import importlib
 import math
 import os
 import re
@@ -42,7 +41,9 @@ _INITIAL_RESPONSE_TIMEOUT_S = 600  # watchdog.DEFAULT_INITIAL_RESPONSE_TIMEOUT_S
 
 def __getattr__(name: str):
     if name in _EXECUTION_MODULES:
-        return importlib.import_module(_EXECUTION_MODULES[name])
+        from lu_machinery.lib.readonly_sqlite import import_named_module
+
+        return import_named_module(_EXECUTION_MODULES[name])
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
