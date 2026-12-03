@@ -12,13 +12,15 @@ logical body bytes plus persisted header UTF-8 bytes, oldest validation first,
 then scope/key ascending. Oversized responses are returned without retention.
 These bounds never prune budgets or compact SQLite's allocated file. Records
 whose stored types/headers cannot identify a response are retained untouched.
-A cache file SQLite reports as damaged is set aside and rebuilt empty. Every REST
-core request sent is counted per caller in the cache's ``usage`` table (``scripts.common.github_usage``).
+A cache file SQLite reports as damaged is set aside and rebuilt empty. Every
+non-landing call is counted per caller, pool and outcome (sent, cache hit, refused) in
+the cache's ``usage`` table (``lu_machinery.common.github_usage``).
 
 Every request path (REST, injected transports and native gh) is normalized once
 (``_normalize``) and admitted by one decision, ``_refusal``. Only GitHub's own
 Retry-After hold refuses a call that lands a PR; every local refusal is
-``github_rate_limited`` (exit 75) with a typed reason. A body is read only when that
+``github_rate_limited`` (exit 75) with a typed reason and the ``reset_at`` before which
+admission will not admit that call again. A body is read only when that
 decision depends on it, whatever its size: it is captured once and exactly those bytes
 are sent. One that cannot be captured is refused before any send as
 ``github_invalid_request`` with a typed reason, never classified by guess.
@@ -203,6 +205,9 @@ def _limited(reason, reset_at, **observation):
     if reason not in REFUSAL_REASONS:
         raise AssertionError(f"untyped GitHub refusal reason: {reason!r}")
     _LAST_REFUSAL.set((reset_at, reason))
+    run = _OPTIONAL_RUN.get()
+    if run is not None and run.refusal is None:
+        run.refusal = (reason, reset_at)
     if observation.get("stale"):
         return Result(reset_at=reset_at, reason=reason, **observation)
     return Result(status=429, error="github_rate_limited", reset_at=reset_at, reason=reason)
@@ -251,9 +256,10 @@ def refusal_of(observed, *, injected=False):
             continue
         if isinstance(detail, dict) and detail.get("error") == "github_rate_limited":
             reason = detail.get("reason")
+            reset = detail.get("reset_at")
             created_pr = created_pr_detail({"number": detail.get("pr_number"), "html_url": detail.get("pr_url")})
             return GitHubRateLimited(
-                detail.get("reset_at"),
+                reset if type(reset) is int else None,
                 reason if reason in REFUSAL_REASONS else None,
                 created_pr=created_pr or None,
             )
@@ -270,14 +276,31 @@ def refusal_of(observed, *, injected=False):
 _AUTHENTIC_HOLD = "retry_after"
 _SYNTHETIC_HOLD = "secondary"
 _FLOORED_POOLS = frozenset({"graphql", "search", "code_search"})
+SECONDARY_HOLD_SECONDS = 60
+"""How long an inferred secondary hold lasts: GitHub's documented minimum wait for a secondary
+limit that names neither a Retry-After nor an exhausted primary pool."""
+REENTRY_JITTER_SECONDS = 120
+"""Most seconds an optional run (:func:`timer`) waits past a hold's or pool's reset before it sends again."""
 
 
-def _refusal(budgets, pools, *, call_class, now):
+@dataclass
+class _OptionalRun:
+    """One optional job's run (:func:`timer`): its re-entry offset and the refusal that deferred it."""
+
+    jitter: int
+    refusal: tuple | None = None
+
+
+# The optional run in progress, else ``None``: ordinary calls of every other caller are not deferred.
+_OPTIONAL_RUN = contextvars.ContextVar("github_optional_run", default=None)
+
+
+def _refusal(budgets, pools, *, call_class, now, jitter=0):
     """The single local admission decision of every request path; ``None`` admits.
 
     ``budgets`` maps one credential scope's stored resources to ``(remaining, reset)``,
     ``pools`` are the rate-limit buckets the call can spend and ``call_class`` is
-    ``"landing"``, ``"exempt"`` or ``None``. The first match wins:
+    ``"landing"``, ``"exempt"`` or ``None``. The first match names the reason:
 
     1. GitHub's own Retry-After hold refuses every class: ``retry_after``;
     2. a landing or exempt call is admitted;
@@ -285,20 +308,24 @@ def _refusal(budgets, pools, *, call_class, now):
     4. core with its window open and ``0 <= remaining < LANDING_RESERVE``: ``core_below_landing_reserve``;
     5. graphql or search with its window open and ``remaining <= RESERVE``: ``pool_exhausted``.
 
-    An unknown or expired budget never refuses. A refusal is ``(reason, reset_at)``, the
-    latest reset among the rows that refuse.
+    An unknown or expired budget never refuses. A refusal is ``(reason, reset_at)``, and
+    ``reset_at`` is the latest reset among every row that refuses this call, so a short
+    Retry-After never hides a later primary reset of a pool the call spends: the call is not
+    admitted before ``reset_at``. ``jitter`` seconds extend every reset an ordinary call meets,
+    Retry-After included (an optional run's re-entry offset); a landing or exempt call's never.
     """
 
-    def latest(names, refuses):
+    def latest(names, refuses, extra):
         resets = [
-            budgets[name][1]
+            budgets[name][1] + extra
             for name in names
-            if name in budgets and budgets[name][1] > now and refuses(budgets[name][0])
+            if name in budgets and budgets[name][1] + extra > now and refuses(budgets[name][0])
         ]
         return max(resets, default=None)
 
+    ordinary = call_class is None
     checks = [("retry_after", [_AUTHENTIC_HOLD], lambda _: True)]
-    if call_class is None:
+    if ordinary:
         checks += [
             ("secondary_hold", [_SYNTHETIC_HOLD], lambda remaining: remaining <= RESERVE),
             (
@@ -308,11 +335,14 @@ def _refusal(budgets, pools, *, call_class, now):
             ),
             ("pool_exhausted", sorted(_FLOORED_POOLS & set(pools)), lambda remaining: remaining <= RESERVE),
         ]
-    for reason, names, refuses in checks:
-        reset = latest(names, refuses)
-        if reset is not None:
-            return reason, reset
-    return None
+    refusals = [
+        (reason, reset)
+        for reason, names, refuses in checks
+        if (reset := latest(names, refuses, jitter if ordinary else 0)) is not None
+    ]
+    if not refusals:
+        return None
+    return refusals[0][0], max(reset for _, reset in refusals)
 
 
 def _budget_reset_implausible(reset, now):
@@ -385,7 +415,15 @@ def implausible_budget_rows(connection, *, now, remaining_limit=MAX_BUDGET_REMAI
 
 
 def _admission(db, scope, pools, call_class, now):
-    """Apply :func:`_refusal` to the scope's stored budgets and holds."""
+    """Apply :func:`_refusal` to the scope's stored budgets and holds.
+
+    An optional run (:func:`timer`) defers once: after its first refusal, every ordinary call it
+    makes is refused for the rest of the run, so a hold that expires mid-run never releases it
+    together with every other caller. Its next run re-enters only its jitter after the reset.
+    """
+    run = _OPTIONAL_RUN.get()
+    if run is not None and run.refusal is not None and call_class is None:
+        return run.refusal
     names = [*pools, _SYNTHETIC_HOLD, _AUTHENTIC_HOLD]
     rows = db.execute(
         "SELECT resource,remaining,reset FROM budget WHERE scope=? AND resource IN ("
@@ -399,7 +437,7 @@ def _admission(db, scope, pools, call_class, now):
             _log_implausible_reset_once(reset)
             continue
         budgets[resource] = (remaining, reset)
-    return _refusal(budgets, pools, call_class=call_class, now=now)
+    return _refusal(budgets, pools, call_class=call_class, now=now, jitter=run.jitter if run is not None else 0)
 
 
 def _admit(db, scope, request, now):
@@ -413,9 +451,18 @@ def _admit(db, scope, request, now):
     if request.inspect is None:
         return _admission(db, scope, request.pools, request.call_class, now)
     refusal = _admission(db, scope, request.pools, None, now)
-    if refusal is None or refusal[0] == "retry_after":
+    if refusal is None:
+        return None
+    landing = _admission(db, scope, request.pools, "landing", now)
+    if landing is None:
+        return None if request.inspect() else refusal
+    if landing == refusal:
         return refusal
-    return None if request.inspect() else refusal
+    # Refused either way; only the reset depends on the class. An unreadable body is refused as ordinary.
+    try:
+        return landing if request.inspect() else refusal
+    except GitHubUnpreparedRequest:
+        return refusal
 
 
 def _retry_after_expiry(value, now):
@@ -496,7 +543,25 @@ def _limit_hold(response, now, *, graphql=False, result=None):
     budget = _budget_headers(h)
     if budget is not None and budget[0] == 0:
         return [], budget[1], "pool_exhausted"
-    return [_SYNTHETIC_HOLD], (budget[1] if budget is not None else None) or int(now + 60), "secondary_hold"
+    # A secondary limit with budget left: the primary reset is that pool's window, not this hold's.
+    return [_SYNTHETIC_HOLD], int(now + SECONDARY_HOLD_SECONDS), "secondary_hold"
+
+
+def _limit_refusal(limit, observed, pools, call_class, now):
+    """The refusal a limit response (:func:`_limit_hold`) gives its own caller: ``(reason, reset_at)``.
+
+    ``observed`` maps the pool GitHub's headers named to its ``(remaining, reset)``. The reason is
+    GitHub's; ``reset_at`` is when admission would next admit this call, decided by
+    :func:`_refusal` over this observation and the hold it asks for: a Retry-After shorter
+    than an exhausted pool's primary reset never reports the earlier time to an ordinary call.
+    """
+    holds, reset, reason = limit
+    budgets = {
+        **{name: row for name, row in observed.items() if not _observation_reset_ignored(name, row[1], now)},
+        **{hold: (0, reset) for hold in holds},
+    }
+    refusal = _refusal(budgets, pools, call_class=call_class, now=now)
+    return reason, max(reset, refusal[1]) if refusal is not None else reset
 
 
 # --- landing classification -----------------------------------------------------------------
@@ -1502,18 +1567,24 @@ class GitHubClient:
                     raise
                 self.cache_dir = None
 
-    def _count(self, endpoint, status):
-        """Count one request in a short transaction of its own, after the call's writes committed.
+    def _count(self, endpoint, status, *, pool, outcome="sent", limit=None):
+        """Count one call in a short transaction of its own, after the call's writes committed.
 
-        Best effort: the connection and the write lock together wait at most a quarter second, and
-        a row SQLite refuses, or a file that cannot be opened in that time, drops the row. Counting
-        never changes where this client keeps its budget: whatever it did to the cache connection
-        state (a lock, a file set aside as damaged), the client's own view stays as it was.
+        ``limit`` is the refusal or limit response's ``(reason, reset_at)``; the row keeps the
+        seconds left until that reset, never the reset itself. Best effort: the connection and the
+        write lock together wait at most a quarter second, and a row SQLite refuses, or a file that
+        cannot be opened in that time, drops the row. Counting never changes where this client keeps
+        its budget: whatever it did to the cache connection state (a lock, a file set aside as
+        damaged), the client's own view stays as it was.
         """
+        reason, reset = limit if limit is not None else (None, None)
+        reset_in = max(0, int(reset - self.clock())) if type(reset) is int else None
         kept = self.cache_dir, self._memory_db
         try:
             with suppress(sqlite3.Error, OSError), self._db(quick=True) as db:
-                github_usage.record(db, endpoint=endpoint, status=status)
+                github_usage.record(
+                    db, endpoint=endpoint, status=status, pool=pool, outcome=outcome, reason=reason, reset_in=reset_in
+                )
         finally:
             self.cache_dir, self._memory_db = kept
 
@@ -1650,8 +1721,14 @@ class GitHubClient:
                 )
             return _limited(reason, reset)
 
+        template = github_usage.endpoint_template(method, resource_path)
         if refusal is not None:
-            return deferred(*refusal)
+            answer = deferred(*refusal)
+            if normalized.call_class != "landing":
+                self._count(
+                    template, None, pool=resource, outcome="cache_hit" if answer.stale else "refused", limit=refusal
+                )
+            return answer
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", **(headers or {})}
         if cached and method == "GET":
             old_headers = json_depth.loads(cached[1], max_depth=_JSON_MAX_DEPTH)
@@ -1670,6 +1747,21 @@ class GitHubClient:
             now=now,
         )
         limit = _limit_hold(response, now, graphql=graphql, result=result)
+        observed_pool = h.get("x-ratelimit-resource", resource)
+        limited = (
+            _limit_refusal(
+                limit,
+                {observed_pool: budget} if budget is not None else {},
+                (resource,),
+                normalized.call_class
+                or ("landing" if normalized.provenance.classification == "graphql_landing" else None),
+                now,
+            )
+            if limit is not None
+            else ("pool_exhausted", result.reset_at)
+            if result.error == "github_rate_limited"
+            else None
+        )
         if cacheable and method == "GET" and response.status == 200 and not response.body:
             # Keep a missing JSON document distinct from a valid JSON null.
             result.value = response.body
@@ -1677,7 +1769,7 @@ class GitHubClient:
         # Counted once the call's own writes are committed, in a transaction of its own: a row SQLite
         # refuses, or space it takes, can never cost the budget observation. 599 is this client's own
         # transport failure: nothing reached GitHub. A landing call is not counted at all.
-        counted = resource == "core" and response.status != 599 and normalized.call_class != "landing"
+        counted = response.status != 599 and normalized.call_class != "landing"
 
         def visible():
             """Caller-visible result, independent of whether the cache write lands.
@@ -1686,7 +1778,7 @@ class GitHubClient:
             Conditional freshness and Retry-After handling use data already in memory.
             """
             if limit is not None:
-                return deferred(limit[2], limit[1])
+                return deferred(*limited)
             if response.status == 304:
                 if not cached or self.clock() - cached[2] >= self.cache_ttl_seconds:
                     return Result(status=304, error="github_cache_miss", headers=h)
@@ -1702,14 +1794,12 @@ class GitHubClient:
                     with self._db() as db:
                         if budget is not None:
                             remaining, reset = budget
-                            _store_budget(
-                                db, self.scope, h.get("x-ratelimit-resource", resource), remaining, reset, now=now
-                            )
+                            _store_budget(db, self.scope, observed_pool, remaining, reset, now=now)
                         if limit is not None:
-                            holds, reset, reason = limit
+                            holds, reset, _reason = limit
                             for hold in holds:
                                 _store_budget(db, self.scope, hold, 0, reset, now=now)
-                            return deferred(reason, reset)
+                            return deferred(*limited)
                         if response.status == 304:
                             if not cached or self.clock() - cached[2] >= self.cache_ttl_seconds:
                                 return Result(status=304, error="github_cache_miss", headers=h)
@@ -1752,12 +1842,12 @@ class GitHubClient:
                         if persist_attempt == 0:
                             continue
                     if limit is not None:
-                        return deferred(limit[2], limit[1])
+                        return deferred(*limited)
                     return result
             return result
         finally:
             if counted:
-                self._count(github_usage.endpoint_template(method, resource_path), response.status)
+                self._count(template, response.status, pool=resource, limit=limited)
 
 
 def _api_hosts(host):
@@ -3941,6 +4031,52 @@ def _native_response(output, error, *, paginate, complete):
     return None
 
 
+def _native_limit(client, request, pools, returncode, response, error):
+    """Store the limit a failed native command met and return its refusal (:func:`_limit_refusal`), else ``None``.
+
+    GitHub's own status and headers decide as :meth:`GitHubClient.request` does. Without them,
+    gh's stderr naming a rate limit carries no Retry-After: a synthetic hold, never binding on landing.
+    """
+    if not returncode:
+        return None
+    now = client.clock()
+    if response is not None:
+        limit = _limit_hold(response, now, graphql=request.path == "graphql")
+    elif b"rate limit" in error.lower():
+        limit = [_SYNTHETIC_HOLD], int(now + SECONDARY_HOLD_SECONDS), "secondary_hold"
+    else:
+        return None
+    if limit is None:
+        return None
+    holds, reset, _reason = limit
+    budget = _budget_headers(response.headers) if response is not None else None
+    # GitHub's pool observation: the resource it names, else the one pool the command spends.
+    resource = (
+        (response.headers.get("x-ratelimit-resource") or (pools[0] if len(pools) == 1 else None))
+        if budget is not None
+        else None
+    )
+    for persist_attempt in range(2):
+        try:
+            with client._db() as db:
+                if resource is not None:
+                    _store_budget(db, client.scope, resource, *budget, now=now)
+                for hold in holds:
+                    _store_budget(db, client.scope, hold, 0, reset, now=now)
+            break
+        except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError) as failure:
+            if _transient_lock(failure):
+                if persist_attempt == 0:
+                    continue
+                break
+            if client.cache_dir is not None:
+                client.cache_dir = None
+                if persist_attempt == 0:
+                    continue
+            break
+    return _limit_refusal(limit, {resource: budget} if resource is not None else {}, pools, request.call_class, now)
+
+
 def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
     """Fall through once using the bounded, colour-safe native transport, inside the same admission.
 
@@ -3955,7 +4091,15 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
         refusal = client._read(lambda db: _admit(db, client.scope, request, client.clock()))
     except GitHubUnpreparedRequest as refused:
         return _result_process(args, _unprepared(refused.reason), {}, kwargs)
+    # The pool a count names: the one this command spends, else ``native`` when it may spend more than one.
+    pool = pools[0] if len(pools) == 1 else "native"
+    template = (
+        github_usage.endpoint_template(request.method, request.path) if request.path else github_usage.command_label(args)
+    )
+    counted = request.call_class != "landing"
     if refusal is not None:
+        if counted:
+            client._count(template, None, pool=pool, outcome="refused", limit=refusal)
         return _result_process(args, _limited(*refusal), {}, kwargs)
     executable = client.env.get("AGENT_REAL_GH", "gh")
     executor = runner or client.runner
@@ -3986,15 +4130,6 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
         native = _transport_process(command, limit=client.max_response_bytes, framed=injected, **call)
     else:
         native = executor(command, **call)
-    if "core" in pools and request.call_class != "landing":
-        # Counted once, after it ran, however many requests gh made for it. A landing command is
-        # not counted. A command whose request admission could not read is named by its known command words.
-        client._count(
-            github_usage.endpoint_template(request.method, request.path)
-            if request.path
-            else github_usage.command_label(args),
-            None,
-        )
     output, error = (
         value.encode() if isinstance(value, str) else value or b"" for value in (native.stdout, native.stderr)
     )
@@ -4011,44 +4146,17 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
     response = framed[0] if framed is not None else None
     if injected and framed is not None:
         output = output[framed[1] :]
-    if native.returncode:
-        now = client.clock()
-        if response is not None:
-            # GitHub's own status and headers: decide as request() does.
-            limit = _limit_hold(response, now, graphql=request.path == "graphql")
-        elif b"rate limit" in error.lower():
-            # gh's stderr carries no Retry-After: a synthetic hold, never binding on landing.
-            limit = [_SYNTHETIC_HOLD], int(now + 60), "secondary_hold"
-        else:
-            limit = None
-        if limit is not None:
-            holds, reset, reason = limit
-            budget = _budget_headers(response.headers) if response is not None else None
-            # GitHub's pool observation: the resource it names, else the one pool the command spends.
-            resource = (
-                (response.headers.get("x-ratelimit-resource") or (pools[0] if len(pools) == 1 else None))
-                if budget is not None
-                else None
-            )
-            for persist_attempt in range(2):
-                try:
-                    with client._db() as db:
-                        if resource is not None:
-                            _store_budget(db, client.scope, resource, *budget, now=now)
-                        for hold in holds:
-                            _store_budget(db, client.scope, hold, 0, reset, now=now)
-                    break
-                except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError) as error:
-                    if _transient_lock(error):
-                        if persist_attempt == 0:
-                            continue
-                        break
-                    if client.cache_dir is not None:
-                        client.cache_dir = None
-                        if persist_attempt == 0:
-                            continue
-                    break
-            return _result_process(args, _limited(reason, reset), {}, kwargs)
+    limited = None
+    try:
+        limited = _native_limit(client, request, pools, native.returncode, response, error)
+    finally:
+        if counted:
+            # Counted once, after it ran, however many requests gh made for it, with GitHub's status when gh
+            # printed it. A landing command is not counted. A command whose request admission could not read
+            # is named by its known command words.
+            client._count(template, response.status if response is not None else None, pool=pool, limit=limited)
+    if limited is not None:
+        return _result_process(args, _limited(*limited), {}, kwargs)
     if client.max_response_bytes is not None and len(output) > client.max_response_bytes:
         return _result_process(args, Result(error="github_response_too_large"), {}, kwargs)
     text = kwargs.get("text") or kwargs.get("universal_newlines") or kwargs.get("encoding")
@@ -5049,11 +5157,17 @@ def _download_command(client, kind, options, positional, *, timeout):
 
 
 def timer(function):
-    """A timer skips one run on a typed limit; it does not wait or retry."""
+    """A timer skips one run on a typed limit; it does not wait or retry.
+
+    Its run is optional (:func:`_admission`): after its first refusal it sends nothing more, and a
+    run that starts after a reset waits a random offset of up to :data:`REENTRY_JITTER_SECONDS`
+    past it, so optional jobs never all re-enter at the moment a hold ends.
+    """
     from functools import wraps
 
     @wraps(function)
     def wrapped(*args, **kwargs):
+        run = _OPTIONAL_RUN.set(_OptionalRun(int.from_bytes(os.urandom(2), "big") % (REENTRY_JITTER_SECONDS + 1)))
         try:
             return function(*args, **kwargs)
         except GitHubRateLimited as exc:
@@ -5070,6 +5184,8 @@ def timer(function):
             reset = observation.reset_at
             print(f"GitHub timer: skipped github_rate_limited reset_at={reset} reason={observation.reason}")
             return 0
+        finally:
+            _OPTIONAL_RUN.reset(run)
 
     return wrapped
 
