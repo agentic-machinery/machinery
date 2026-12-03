@@ -12,7 +12,7 @@ import pytest
 from lu_machinery.lib import readonly_sqlite
 from lu_machinery.storage import generations as g
 from lu_machinery.storage import topology as t
-from lu_machinery.storage.wal_permissions import hold_database
+from lu_machinery.storage.wal_permissions import StorePermissionRefused, hold_database, lift_database
 
 
 def _make_delete_generation(directory: Path, stamp: str, value: str) -> Path:
@@ -29,7 +29,7 @@ def _make_delete_generation(directory: Path, stamp: str, value: str) -> Path:
     digest = hashlib.sha256(tmp.read_bytes()).hexdigest()
     gen = directory / f"sources.{stamp}-{digest[:12]}.db"
     tmp.rename(gen)
-    hold_database(gen)
+    hold_database(gen, allow_store_file=True)
     g.receipt_path(gen).write_text(
         json.dumps(
             {
@@ -321,7 +321,10 @@ def test_hard_link_alias_of_published_generation_is_never_a_writable_target(stor
         assert reason == ("store_alias" if ref.kind == "alias" else "selected_generation_immutable")
         with pytest.raises(readonly_sqlite.CorpusDatabaseWriteRefused, match=reason):
             readonly_sqlite.refuse_writable_corpus_database(str(alias))
-        for command in ("lift", "hold"):
+        for command, operation in (("lift", lift_database), ("hold", hold_database)):
+            with pytest.raises(StorePermissionRefused) as helper_refused:
+                operation(alias)
+            assert helper_refused.value.reason == reason
             assert cli.main([command, str(alias)]) == 3
             assert f"{command} refused: {reason}" in capsys.readouterr().err
         target = t.ExplicitStoreWriteTarget(alias, "active")
