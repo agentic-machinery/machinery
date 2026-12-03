@@ -61,7 +61,7 @@ from .codexbar_usage import (
     refresh_provider_usage_data,
     trigger_background_refresh,
 )
-from .lane_health import LaneHealthScan, scan_lane_health
+from .lane_health import AGY_GEMINI_POOL, FORMAL_REVIEW_HEALTH_FIELDS, LaneHealthScan, scan_lane_health
 from .model_stats_rows import retired_subscription_model
 from .monitor_context import MonitorContext, get_ctx
 from .project_state_store import REPORT_TTL_SECONDS, get_freshest_lane_usage
@@ -1056,7 +1056,12 @@ def _lane_health_record(health: LaneHealthScan | Mapping[str, Any] | None, lane:
     outcome, so an absent lane there is unknown too, never filled in as healthy.
     """
     if isinstance(health, LaneHealthScan):
-        return health.health_for(lane)
+        served = health.health_for(lane)
+        if lane == "gemini":
+            for key in FORMAL_REVIEW_HEALTH_FIELDS:
+                served.pop(key, None)
+            served.update(health.formal_review_pools.get(AGY_GEMINI_POOL, {}))
+        return served
     record = health.get(lane) if isinstance(health, Mapping) else None
     if isinstance(record, Mapping):
         return dict(record)
@@ -1178,7 +1183,7 @@ def _compute_dispatch_routing_budget(
     if not budgets:
         agents = {}
         for lane in SUBSCRIPTION_LANES:
-            lane_health = health_records.health_for(lane)
+            lane_health = _lane_health_record(health_records, lane)
             if lane == "claude":
                 agents[lane] = {
                     "interactive": {
@@ -1802,7 +1807,7 @@ def _compute_dispatch_routing_budget(
 
     # Map health information to all subscription lanes in the agents dict
     for lane in SUBSCRIPTION_LANES:
-        agents[lane]["health"] = health_records.health_for(lane)
+        agents[lane]["health"] = _lane_health_record(health_records, lane)
 
     _attach_credit_states(agents, current_time=current_time, snapshot_stale=is_stale, usage_dir=usage_dir)
     _attach_routing_facts(agents, current_time=current_time, snapshot_stale=is_stale, usage_dir=usage_dir)

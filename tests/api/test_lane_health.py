@@ -584,15 +584,22 @@ def test_recommendation_prefers_established_health_over_unknown():
     assert any("lane health unknown for claude" in warning for warning in rec["warnings"])
 
 
-def test_formal_review_failure_streak_trips_after_two_failures_and_done_review_clears(tmp_path):
+@pytest.mark.parametrize("agent, model, lane", [
+    ("cursor", "grok-4.7-high", "cursor"),
+    ("agy", "gemini-4-neon-high", "gemini"),
+])
+def test_formal_review_failure_streak_trips_after_two_failures_and_done_review_clears(
+    monkeypatch, tmp_path, agent, model, lane,
+):
     """Slow formal-review failures must affect review eligibility independently of coding health."""
     now = datetime.now(UTC)
 
-    def settle(task_id, minutes_ago, status, *, formal_review=True, agent="cursor", **overrides):
+    def settle(task_id, minutes_ago, status, *, formal_review=True, **overrides):
         record = {
             "task_id": task_id,
             "schema_version": 2,
             "agent": agent,
+            "model": model,
             "started_at": (now - timedelta(minutes=minutes_ago)).isoformat(),
             "status": status,
             "returncode": 0 if status == "done" else 1,
@@ -603,15 +610,27 @@ def test_formal_review_failure_streak_trips_after_two_failures_and_done_review_c
         }
         (tmp_path / f"{task_id}.json").write_text(json.dumps(record), encoding="utf-8")
 
-    def cursor_health():
-        return scan_lane_health(tmp_path, now=now).health_for("cursor")
+    budget_path = _configure_test_budgets(monkeypatch, tmp_path, [])
+
+    def published_health():
+        budget = state_router.compute_routing_budget(
+            now, budget_config_path=budget_path, tasks_dir=tmp_path,
+            project_root=tmp_path, curriculum_root=tmp_path, batch_state_dir=tmp_path,
+        )
+        return state_router._public_routing_budget(budget)["agents"][lane]["health"]
+
+    if lane == "gemini":
+        settle("unknown-model", 110, "failed", model="unknown")
+        settle("missing-model", 105, "failed", model=None)
+        assert "formal_review_healthy" not in published_health()
 
     settle("review-failed", 100, "failed")
     settle("coding-failed", 95, "failed", formal_review=False)
     settle("review-refused", 94, "failed", returncode=None, never_started_reason="settlement_registry_unavailable")
     settle("language-review-failed", 93, "failed", review_profile="ukrainian")
-    assert cursor_health().get("formal_review_healthy") is True
-    assert cursor_health()["formal_review_consecutive_failures"] == 1
+    health = published_health()
+    assert health.get("formal_review_healthy") is True
+    assert health["formal_review_consecutive_failures"] == 1
 
     settle("review-timeout", 90, "timeout")
     settle("language-review-done", 85, "done", review_language_lane=True)
@@ -619,15 +638,24 @@ def test_formal_review_failure_streak_trips_after_two_failures_and_done_review_c
     settle("review-cancelled", 70, "cancelled")
     settle("coding-done", 60, "done", formal_review=False)
     settle("other-lane-done", 50, "done", agent="claude")
-    health = cursor_health()
+    if lane == "gemini":
+        settle("agy-claude-done", 49, "done", model="claude-opus-5-5")
+        settle("agy-gpt-failed", 48, "failed", model="gpt-6.2-sol")
+        settle("unclassified-done", 47, "done", model="gemini-unknown")
+    health = published_health()
     assert health["healthy"] is True
     assert health["formal_review_healthy"] is False
     assert health["formal_review_consecutive_failures"] == 2
-    response = state_router._public_routing_budget({"agents": {"cursor": {"health": health}}})
-    published_health = response["agents"]["cursor"]["health"]
-    assert published_health["formal_review_healthy"] is False
-    assert published_health["formal_review_consecutive_failures"] == 2
-
     settle("review-done", 30, "done")
-    assert cursor_health()["formal_review_healthy"] is True
-    assert cursor_health()["formal_review_consecutive_failures"] == 0
+    health = published_health()
+    assert health["formal_review_healthy"] is True
+    assert health["formal_review_consecutive_failures"] == 0
+
+    if lane == "gemini":
+        settle("review-failed-again", 25, "failed")
+        settle("review-crashed-again", 20, "crashed")
+        assert published_health()["formal_review_consecutive_failures"] == 2
+        settle("review-contract-canary", 10, "done", pinned_head="a" * 40)
+        health = published_health()
+        assert health["formal_review_healthy"] is True
+        assert health["formal_review_consecutive_failures"] == 0

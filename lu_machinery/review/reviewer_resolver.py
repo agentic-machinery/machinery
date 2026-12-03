@@ -1514,13 +1514,16 @@ def _evaluate_candidate(
             capacity=capacity,
         )
     operational_refusal = circuit_exclusion_reason(candidate, inputs.routing_snapshot)
-    review_health = record.get("health")
-    if (
-        inputs.formal_review
-        and isinstance(review_health, Mapping)
-        and review_health.get("formal_review_healthy") is False
-    ):
-        operational_refusal = "formal_review_failure_streak"
+    if inputs.formal_review:
+        review_health = record.get("health")
+        if candidate.route == "agy" and candidate.adapter_transport == "native_agy" and candidate.family == "google":
+            # The Gemini pool's formal streak belongs to the published Gemini
+            # row. The route record may instead select the shared AGY row.
+            agents = snapshot.get("agents") if isinstance(snapshot, Mapping) else None
+            gemini = agents.get("gemini") if isinstance(agents, Mapping) else None
+            review_health = gemini.get("health") if isinstance(gemini, Mapping) else None
+        if isinstance(review_health, Mapping) and review_health.get("formal_review_healthy") is False:
+            operational_refusal = "formal_review_failure_streak"
     if operational_refusal:
         return CandidateResult(
             name=candidate.name,

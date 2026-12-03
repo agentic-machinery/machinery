@@ -370,15 +370,25 @@ def test_a_requested_role_only_narrows_the_profile_risk_qualified_set(role):
 pytestmark = pytest.mark.usefixtures("configured_roots")
 
 
-def test_resolver_skips_cursor_seat_with_formal_review_failure_streak():
-    """Formal-review failures must exclude Cursor even when general lane health is green."""
+@pytest.mark.parametrize("seat, lane, other_rows", [
+    (GROK_SEAT, "cursor", {}),
+    ("gemini-4-neon-high", "gemini", {"agy": {"health": {"healthy": True, "formal_review_healthy": True}}}),
+])
+def test_resolver_skips_cursor_seat_with_formal_review_failure_streak(seat, lane, other_rows):
+    """Formal-review failures exclude a reviewer even when general lane health is green."""
     inputs = ResolverInputs(
         author_model=CURRENT_SOL, risk="high", claude_account=HOST_ACCOUNT,
-        routing_snapshot={"agents": {"cursor": {"health": {"healthy": True, "formal_review_healthy": False}}}},
+        routing_snapshot={"agents": {**other_rows, lane: {"health": {"healthy": True, "formal_review_healthy": False}}}},
     )
     result = resolve_reviewer(inputs)
-    cursor = next(item for item in result.trace if item.name == GROK_SEAT)
-    assert cursor.status == "excluded"
-    assert cursor.reason == "formal_review_failure_streak"
+    candidate = next(item for item in result.trace if item.name == seat)
+    assert candidate.status == "excluded"
+    assert candidate.reason == "formal_review_failure_streak"
     assert result.selected is not None
-    assert result.selected.name != GROK_SEAT
+    assert result.selected.name != seat
+
+    if lane == "gemini":
+        agy_unhealthy = {"health": {"healthy": True, "formal_review_healthy": False}}
+        gemini_unknown = {"health": {"healthy": True}}
+        unknown = replace(inputs, routing_snapshot={"agents": {"agy": agy_unhealthy, lane: gemini_unknown}})
+        assert evaluate_candidate(REVIEW_CANDIDATES[seat], unknown).status == "eligible"
