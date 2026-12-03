@@ -113,6 +113,32 @@ def test_tasks_lists_state_files(tmp_path, monkeypatch):
     assert "substitution" not in data["tasks"][0]
 
 
+def test_tasks_reuses_cached_status_across_page_limits(tmp_path, monkeypatch):
+    """Defect class: a cached route recomputes on every call."""
+    tasks_dir = tmp_path / "tasks"
+    _pin_tasks_dir(monkeypatch, tasks_dir)
+    _write_task(tasks_dir / "first.json", _task_payload("first", started_at="2026-01-01T00:00:00Z"))
+    _write_task(tasks_dir / "second.json", _task_payload("second", started_at="2026-01-01T00:01:00Z"))
+    scans = []
+    list_tasks = delegate_router.list_delegate_tasks
+
+    def collect(**kwargs):
+        scans.append(kwargs["status"])
+        return list_tasks(**kwargs)
+
+    monkeypatch.setattr(delegate_router, "list_delegate_tasks", collect)
+    from lu_machinery.api import state_helpers
+
+    monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: 1000.0)
+    first = client.get("/api/delegate/tasks?status=done&limit=1")
+    second = client.get("/api/delegate/tasks?status=done&limit=2")
+    assert first.status_code == second.status_code == 200
+    assert first.json()["total"] == second.json()["total"] == 2
+    assert [row["task_id"] for row in first.json()["tasks"]] == ["second"]
+    assert [row["task_id"] for row in second.json()["tasks"]] == ["second", "first"]
+    assert scans == ["done"]
+
+
 def test_tasks_status_filter(tmp_path, monkeypatch):
     tasks_dir = tmp_path / "tasks"
     _pin_tasks_dir(monkeypatch, tasks_dir)
@@ -863,6 +889,13 @@ def test_active_snapshot_never_collects_on_requests(tmp_path, monkeypatch):
             damaged.write_bytes(body)
             delegate_router.list_delegate_tasks(ctx=ctx)
             assert sum(delegate_router._active_snapshot_tasks(ctx)["live_by_repository"].values()) == 1, body
+        # A terminal file seen only by the active scan can be reused by the writer.
+        new_run = tasks / "reused.json"
+        _write_task(new_run, _task_payload("reused"))
+        assert delegate_router._active_snapshot_tasks(ctx)["total"] == 1
+        _write_task(new_run, _task_payload("reused", status="spawning"))
+        assert delegate_router._active_snapshot_tasks(ctx)["total"] == 2
+        new_run.unlink()
         damaged.unlink()
         def forbidden(*args, **kwargs):
             raise AssertionError("request collected task history")

@@ -130,6 +130,10 @@ SUBSCRIPTION_LANES = ("claude", "codex", "gemini", "grok", "cursor")
 API_LANES = ("openrouter", "deepseek")
 AGENT_NAMES = SUBSCRIPTION_LANES  # only subscription lanes participate in CodexBar window checks
 ROUTING_BUDGET_TTL_S = 15.0
+# Inspect in-place task changes and diagnostic error text at most every 5 s
+# while polled, matching the active worker snapshot cadence. Directory-entry
+# changes and expiry still request a recompute immediately.
+ROUTING_BUDGET_TASK_CHECK_INTERVAL_S = 5.0
 # Past this age a stored snapshot must not authorize a lane. Same bound the
 # payload already publishes as diagnostics.stale_threshold_s.
 ROUTING_BUDGET_MAX_AGE_S = 900.0
@@ -2599,6 +2603,7 @@ def _with_live_lane_errors(
         return payload
 
     def _scan() -> LaneHealthScan:
+        observed.last_error_check_at = state_helpers._ttl_clock()
         try:
             health = scan_lane_health(tasks_dir)
         except Exception as exc:
@@ -2614,7 +2619,8 @@ def _with_live_lane_errors(
     # A completed or late scan belongs only to the snapshot that started it.
     # The shared scheduler key coalesces work, never supplies an older result.
     health = observed.lane_errors
-    schedule_cache_refresh(health_key, 0.0, _scan)
+    if state_helpers._ttl_clock() - observed.last_error_check_at >= ROUTING_BUDGET_TASK_CHECK_INTERVAL_S:
+        schedule_cache_refresh(health_key, 0.0, _scan)
     if health is None:
         return payload
     agents = {}
@@ -2650,6 +2656,8 @@ class _RoutingBudgetGeneration:
     started_at: float
     invalidated: threading.Event = field(default_factory=threading.Event)
     lane_errors: LaneHealthScan | None = None
+    last_inventory_check_at: float = float("-inf")
+    last_error_check_at: float = float("-inf")
 
 
 def _routing_budget_compute(
@@ -2880,12 +2888,18 @@ async def routing_budget(
         def _needs_refresh() -> bool:
             if age_s >= ROUTING_BUDGET_TTL_S or observed.invalidated.is_set():
                 return True
+            observed.last_inventory_check_at = state_helpers._ttl_clock()
             if observed.content_token != _tasks_content_token(tasks_dir):
                 observed.invalidated.set()
                 return True
             return False
 
-        schedule_cache_refresh(cache_key, ROUTING_BUDGET_TTL_S, _compute, should_refresh=_needs_refresh)
+        if (
+            age_s >= ROUTING_BUDGET_TTL_S
+            or observed.invalidated.is_set()
+            or state_helpers._ttl_clock() - observed.last_inventory_check_at >= ROUTING_BUDGET_TASK_CHECK_INTERVAL_S
+        ):
+            schedule_cache_refresh(cache_key, ROUTING_BUDGET_TTL_S, _compute, should_refresh=_needs_refresh)
         value = _with_live_lane_errors(value, tasks_dir, cache_key, observed)
         # Stat-only serving withholds changed bindings and schedules their
         # validation in the background. A warm read never waits for it.

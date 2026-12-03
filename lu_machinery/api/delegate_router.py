@@ -13,6 +13,7 @@ import threading
 import time
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
 from typing import Any, Literal
 
@@ -36,7 +37,7 @@ from . import config, panel_values
 from .lane_health import sanitize_error_excerpt
 from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .monitor_context import production_context as production_context  # re-export: test monkeypatches
-from .state_helpers import SWR_DORMANT_READ_WAIT_S, PeriodicSnapshot, swr_route
+from .state_helpers import SWR_DORMANT_READ_WAIT_S, PeriodicSnapshot, cache_read_swr
 
 
 def active_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[str, Any]]:
@@ -81,6 +82,7 @@ _SETTLED_TASK_STATUSES = TASK_STATUSES - ACTIVE_TASK_STATUSES
 # Short enough that a dead pid drops off the active list quickly, long enough
 # that a burst of dashboard polls shares one directory scan.
 DELEGATE_LIST_TTL_S = 2.0
+DELEGATE_PAGE_LIMIT = 500
 # Each active refresh stats every hot task record (18k on the host, 2026-12-02),
 # so a 2 s cadence alone held a third of the Monitor's background CPU (#1965).
 # Its strictest reader (planning's WORKER_STALE_S) accepts 10 s including the
@@ -168,7 +170,7 @@ def _task_state_path(task_id: str, ctx: MonitorContext | None = None, *, archive
 
 def _read_task_state(
     path: str, ctx: MonitorContext | None = None, *, tasks_dir: Path | None = None,
-    raise_read_errors: bool = False,
+    raise_read_errors: bool = False, retain: bool = True,
 ) -> dict[str, Any] | None:
     """Read contained task JSON; ``None`` for a file that is no task record.
 
@@ -178,7 +180,7 @@ def _read_task_state(
     root = tasks_dir if tasks_dir is not None else _tasks_dir(ctx)
     for attempt in range(TASK_READ_RETRIES):
         try:
-            data = read_cached_task_record(Path(path), tasks_dir=root, display_unknown_schema=True)
+            data = read_cached_task_record(Path(path), tasks_dir=root, display_unknown_schema=True, retain=retain)
         except (OSError, ValueError):
             if attempt + 1 == TASK_READ_RETRIES:
                 if raise_read_errors:
@@ -549,8 +551,9 @@ def _delegate_task_rows(
     ctx: MonitorContext | None = None,
     task_generation: list[str] | None = None,
     tasks_dir: Path | None = None,
-) -> list[dict[str, Any]]:
-    """Load public-safe task summaries, optionally scoped to one repository.
+    row_limit: int | None = None,
+) -> tuple[int, list[dict[str, Any]]]:
+    """Return the matching count and public-safe task summaries in start order.
 
     When *repository* is set, raw task state is filtered by the authoritative
     ``repository`` / ``repository_id`` contract **before** totals, sorting, and
@@ -574,6 +577,7 @@ def _delegate_task_rows(
     with _TASK_SCAN_LOCK:
         return _delegate_task_rows_locked(
             statuses, repository=repository, ctx=ctx, task_generation=task_generation, tasks_dir=tasks_dir,
+            row_limit=row_limit,
         )
 
 
@@ -640,13 +644,13 @@ def _task_summary_row(
     }
 
 
-def _sort_public_task_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _sort_public_task_rows(rows: list[dict[str, Any]], limit: int | None = None) -> list[dict[str, Any]]:
     rows.sort(
         key=lambda item: _parse_iso_datetime(item.get("started_at"))
         or datetime.min.replace(tzinfo=UTC),
         reverse=True,
     )
-    return [_public_task_metadata(row) for row in rows]
+    return [_public_task_metadata(row) for row in islice(rows, limit)]
 
 
 def _registered_repo_name(claimed: Any) -> str | None:
@@ -675,6 +679,13 @@ def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
     tasks_dir = _tasks_dir(ctx)
     rows = []
     claims: list[tuple[str | None, list[str]]] = []
+    # Keep a fingerprint for settled files until the history index sees them.
+    # A cold or idle history index must not make active polls retain full bodies
+    # or decode the same terminal files every time.
+    prior_settled: dict[str, _TaskFileFingerprint] = ctx.runtime.get_or_create_derived(
+        "delegate-active-settled", dict,
+    )
+    settled: dict[str, _TaskFileFingerprint] = {}
     # Live workers by claimed repository (read-only reviewers included). "" counts a confirmed live
     # record with no usable claim, so the Projects line can say how many are not attributed. A task
     # store that cannot be read and searched (one without search permission lists names but not their
@@ -683,28 +694,39 @@ def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
     # counts: it may be a live worker. Only running and spawning are live; any other string status is a
     # writer-declared non-live state, not unknown. A foreign file is no record.
     live_by_repository: dict[str, int] = {}
-    listing_failures: list[Exception] = []
+    incomplete = False
+
+    def mark_incomplete(_path: Path, _error: OSError) -> None:
+        nonlocal incomplete
+        incomplete = True
+
     store_readable = os.access(tasks_dir, os.R_OK | os.X_OK)
     for path in iter_task_records(
-        tasks_dir, include_archive=False, on_error=lambda _path, exc: listing_failures.append(exc),
+        tasks_dir, include_archive=False, on_error=mark_incomplete,
     ):
+        path_str = str(path)
         try:
             file_stat = path.stat()
-            entry = _TASK_STATE_CACHE.get(str(path))
+            fingerprint = _task_file_fingerprint(path.name, file_stat)
+            entry = _TASK_STATE_CACHE.get(path_str)
             # The history scan's cache skips only an unchanged record it parsed (it has a summary)
             # with a settled status. Foreign files and damaged records are both cached without a
             # summary, and every other record is read again (served per file version by the record
             # cache), so each one counted or skipped below is checked on its current content.
             if (entry is not None and entry[1] is not None and entry[2] in _SETTLED_TASK_STATUSES
-                    and entry[0] == _task_file_fingerprint(path.name, file_stat)):
+                    and entry[0] == fingerprint):
                 continue
-            task = _read_task_state(str(path), tasks_dir=tasks_dir, raise_read_errors=True)
+            if prior_settled.get(path_str) == fingerprint:
+                settled[path_str] = fingerprint
+                continue
+            task = _read_task_state(path_str, tasks_dir=tasks_dir, raise_read_errors=True, retain=False)
             if task is None:  # a foreign file
                 continue
             recorded = task.get("status")
             if not isinstance(recorded, str) or not recorded:
                 raise ValueError(f"task record {path} has no status")
             if recorded not in ACTIVE_TASK_STATUSES:
+                settled[path_str] = fingerprint
                 continue
             status, alive = _derived_task_status(task)
             if status not in ACTIVE_TASK_STATUSES:
@@ -713,10 +735,10 @@ def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
         except OSError as exc:
             claims.append((None, []))
             if not isinstance(exc, FileNotFoundError):  # a record removed during the scan is no worker
-                listing_failures.append(exc)
+                incomplete = True
             continue
-        except (ValueError, TypeError) as exc:  # a damaged or uninterpretable record: it may be a live worker
-            listing_failures.append(exc)
+        except (ValueError, TypeError):  # a damaged or uninterpretable record: it may be a live worker
+            incomplete = True
             continue
         claimed = (_authoritative_task_repository(task) if task else None) or ""
         row = _task_summary_row(summary, status, alive, file_stat.st_mtime)
@@ -733,10 +755,12 @@ def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
             claims.append((_authoritative_task_repository(task) if task else None, paths))
     # Checked again after the scan: a store that stopped being searchable during it read only part.
     store_readable = store_readable and os.access(tasks_dir, os.R_OK | os.X_OK)
+    prior_settled.clear()
+    prior_settled.update(settled)
     # The HTTP /active projection omits these internal claims, including grants.
     return {
         "total": len(rows), "tasks": _sort_public_task_rows(rows), "planning_claims": claims,
-        "live_by_repository": live_by_repository if store_readable and not listing_failures else None,
+        "live_by_repository": live_by_repository if store_readable and not incomplete else None,
     }
 
 
@@ -747,7 +771,8 @@ def _delegate_task_rows_locked(
     ctx: MonitorContext | None = None,
     task_generation: list[str] | None = None,
     tasks_dir: Path | None = None,
-) -> list[dict[str, Any]]:
+    row_limit: int | None = None,
+) -> tuple[int, list[dict[str, Any]]]:
     global _TASK_STATE_CACHE, _LAST_TASKS_DIR_STR
 
     # Directory-only consumers must not build unrelated app stores or write
@@ -782,7 +807,7 @@ def _delegate_task_rows_locked(
             directory_cache.clear()
         if task_generation is not None:
             task_generation.append("missing")
-        return [_public_task_metadata(row) for row in rows]
+        return 0, []
 
     is_active_query = statuses == ACTIVE_TASK_STATUSES
     include_archive = statuses is None or bool(statuses & RELEASED_TASK_STATUSES)
@@ -826,7 +851,8 @@ def _delegate_task_rows_locked(
         else:
             try:
                 task = _read_task_state(
-                    path_str, resolved, tasks_dir=None if persist_cache else tasks_dir, raise_read_errors=True,
+                    path_str, resolved, tasks_dir=None if persist_cache else tasks_dir,
+                    raise_read_errors=True, retain=False,
                 )
             except OSError:
                 # An I/O failure can recover without changing file metadata.
@@ -925,7 +951,7 @@ def _delegate_task_rows_locked(
             }
         )
 
-    return _sort_public_task_rows(rows)
+    return len(rows), _sort_public_task_rows(rows, row_limit)
 
 
 def list_delegate_tasks(
@@ -947,10 +973,10 @@ def list_delegate_tasks(
     attribution fields. ``all`` and terminal statuses include records archived
     by ``stale_task_records`` (#8625), so ``total`` counts the full history.
     """
-    task_limit = min(max(1, int(limit)), 500)
+    task_limit = min(max(1, int(limit)), DELEGATE_PAGE_LIMIT)
     statuses = None if status == "all" else {status}
-    rows = _delegate_task_rows(statuses, repository=repository, ctx=ctx)
-    return {"total": len(rows), "tasks": rows[:task_limit]}
+    total, rows = _delegate_task_rows(statuses, repository=repository, ctx=ctx, row_limit=task_limit)
+    return {"total": total, "tasks": rows}
 
 
 def _public_task_metadata(task: dict[str, Any]) -> dict[str, Any]:
@@ -1031,7 +1057,7 @@ def get_delegate_task_detail(
 
 def recent_finished_tasks(*, ctx: MonitorContext | None = None, limit: int = RECENT_FINISHED_LIMIT) -> dict[str, Any]:
     """The last ``limit`` tasks that are no longer active, newest finish first."""
-    rows = _delegate_task_rows(None, ctx=ctx)
+    _, rows = _delegate_task_rows(None, ctx=ctx)
     finished = [row for row in rows if row["status"] in RELEASED_TASK_STATUSES]
     finished.sort(key=lambda row: _parse_iso_datetime(row.get("finished_at"))
                   or _parse_iso_datetime(row.get("started_at")) or datetime.min.replace(tzinfo=UTC), reverse=True)
@@ -1045,7 +1071,8 @@ def recent_finished_tasks(*, ctx: MonitorContext | None = None, limit: int = REC
 
 
 def active_delegate_count(ctx: MonitorContext | None = None) -> int:
-    return len(_delegate_task_rows(ACTIVE_TASK_STATUSES, ctx=ctx))
+    count, _ = _delegate_task_rows(ACTIVE_TASK_STATUSES, ctx=ctx, row_limit=0)
+    return count
 
 
 def active_delegate_tasks(
@@ -1068,10 +1095,10 @@ def active_delegate_tasks(
     Summaries parsed for that directory, including files that are not task records,
     stay in memory and are reused while the file fingerprint matches.
     """
-    active = _delegate_task_rows(
+    total, active = _delegate_task_rows(
         ACTIVE_TASK_STATUSES, repository=repository, ctx=ctx, task_generation=task_generation, tasks_dir=tasks_dir,
     )
-    return {"total": len(active), "tasks": active}
+    return {"total": total, "tasks": active}
 
 
 def seat_delegate_tasks(
@@ -1088,8 +1115,8 @@ def seat_delegate_tasks(
     """
     statuses = set(ACTIVE_TASK_STATUSES)
     statuses.add("zombie")
-    rows = _delegate_task_rows(statuses, repository=repository, ctx=ctx)
-    return {"total": len(rows), "tasks": rows}
+    total, rows = _delegate_task_rows(statuses, repository=repository, ctx=ctx)
+    return {"total": total, "tasks": rows}
 
 
 def _dir_token(path: Path) -> str:
@@ -1102,17 +1129,25 @@ def _dir_token(path: Path) -> str:
 
 
 @router.get("/tasks")
-@swr_route("delegate-tasks", DELEGATE_LIST_TTL_S, vary=("status", "limit"))
-def delegate_tasks(
+async def delegate_tasks(
     status: Literal[
         "running", "done", "failed", "timeout", "spawning",
         "needs_finalize", "no_deliverable", "crashed", "cancelled", "rate_limited", "dry_run", "all",
     ] = Query("all"),
-    limit: int = Query(50, ge=1, le=500),
+    limit: int = Query(50, ge=1, le=DELEGATE_PAGE_LIMIT),
     ctx: MonitorContext = Depends(get_ctx),
 ):
     """Task summaries, newest first, served with their true age (``X-Snapshot-Age-S``)."""
-    return list_delegate_tasks(status=status, limit=limit, ctx=ctx)
+    # All limits share the same ordered page for a status. Store at most one
+    # page per status and app context, and slice it for the caller.
+    key = f"delegate-tasks:{ctx.roots!r}:{status}"
+    page, age, _ = await cache_read_swr(
+        key, DELEGATE_LIST_TTL_S, lambda: list_delegate_tasks(status=status, limit=DELEGATE_PAGE_LIMIT, ctx=ctx),
+    )
+    return JSONResponse(
+        content={"total": page["total"], "tasks": page["tasks"][:limit]},
+        headers=panel_values.snapshot_headers(age, DELEGATE_LIST_TTL_S),
+    )
 
 
 
