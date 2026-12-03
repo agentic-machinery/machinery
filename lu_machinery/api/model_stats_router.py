@@ -62,7 +62,11 @@ from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.dispatcher.types import NEVER_STARTED, StartRefusal
 from lu_machinery.orchestration.agent_ledger import TASK_FAMILIES
 from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, load_fleet_repos, resolve_fleet_repo
-from lu_machinery.review.findings import FINDING_OUTCOME_LABELS
+from lu_machinery.review.findings import (
+    FINDING_OUTCOME_LABELS,
+    PRECISION_DENOMINATOR_LABELS,
+    REAL_OUTCOME_LABELS,
+)
 from lu_machinery.review.language_lane import UKRAINIAN_TASK_FAMILIES
 from lu_machinery.review.model_catalog import (
     MECHANICAL_FAMILIES,
@@ -86,6 +90,7 @@ from .model_stats_rows import (
     fleet_catalog,
     model_catalog_reading,
     path_digest,
+    read_attributed_requirements,
     read_finding_outcomes,
     read_publications,
     read_rows,
@@ -990,32 +995,52 @@ LABEL_OUTCOMES = (*FINDING_OUTCOME_LABELS, "contested")
 @dataclass(frozen=True)
 class _Outcomes:
     """The finding-outcome ledger: attributed run-bound labels keyed by (review task, repository identity, PR,
-    finding id, head, started_at) to (reviewer model, label, recorded time), and each run-bound contested finding's
-    earliest contest time."""
+    finding id, head, started_at) to (reviewer model, label, recorded time), each run-bound contested finding's
+    earliest contest time, and attributed blocking-finding requirements keyed by (review task, repository identity,
+    PR, head, started_at) to (reviewer model, finding ids, recorded time)."""
     labels: Mapping[tuple[str, int | str, int, str, str, datetime], tuple[str, str, datetime]] = field(default_factory=dict)
     contests: Mapping[tuple[str, int | str, int, str, str, datetime], datetime] = field(default_factory=dict)
+    requirements: Mapping[tuple[str, int | str, int, str, datetime], tuple[str, tuple[str, ...], datetime]] = field(
+        default_factory=dict)
 
 
 def _label_outcomes(outcomes: _Outcomes, *, since: datetime, until: datetime,
                     name: Callable[[str], str] = str) -> list[dict[str, Any]]:
     """Per reviewer model: author outcome labels recorded in ``[since, until)``, counted directly from the label
-    lines' stored ``reviewer_model`` with no join to the rows or publication ledgers. A label contested before
-    ``until`` counts as ``contested``; ``real_precision`` is fixed over fixed plus wrong plus invented plus
-    no_live_trigger."""
+    lines' stored ``reviewer_model`` with no join to the rows or publication ledgers, plus ``unlabelled`` counts
+    for required blocking findings from attributed blocking verdicts in ``[since, until)`` that carry no known
+    author label before ``until``. A label contested before ``until`` counts as ``contested``; ``real_precision``
+    is ``fixed`` over ``fixed + wrong + invented + no_live_trigger`` (unlabelled findings never count as real
+    and never enter the precision denominator)."""
     counts: dict[str, Counter[str]] = defaultdict(Counter)
+    unlabelled: Counter[str] = Counter()
     for finding_key, (reviewer_model, label, recorded_at) in outcomes.labels.items():
         if recorded_at < since or recorded_at >= until or retired_subscription_model(reviewer_model):
             continue
         contested_at = outcomes.contests.get(finding_key)
         bucket = "contested" if contested_at is not None and contested_at < until else label
         counts[name(reviewer_model)][bucket] += 1
+    for (task_id, repo_id, pr, head, started_at), (reviewer_model, finding_ids, recorded_at) in outcomes.requirements.items():
+        if recorded_at < since or recorded_at >= until or retired_subscription_model(reviewer_model):
+            continue
+        reviewer_bucket = name(reviewer_model)
+        for finding_id in finding_ids:
+            labelled = outcomes.labels.get((task_id, repo_id, pr, finding_id, head, started_at))
+            if labelled is None or labelled[2] >= until:
+                unlabelled[reviewer_bucket] += 1
+    models = sorted(
+        set(counts) | set(unlabelled),
+        key=lambda model: (-(sum(counts[model].values()) + unlabelled[model]), model),
+    )
     out = []
-    for model, tally in sorted(counts.items(), key=lambda item: (-sum(item[1].values()), item[0])):
-        real = tally["fixed"]
-        judged = sum(tally[label] for label in ("fixed", "wrong", "invented", "no_live_trigger"))
+    for model in models:
+        tally = counts[model]
+        real = sum(tally[label] for label in REAL_OUTCOME_LABELS)
+        judged = sum(tally[label] for label in PRECISION_DENOMINATOR_LABELS)
         out.append({
             "model": model, "identity": identity(model),
             "labels": {label: tally[label] for label in LABEL_OUTCOMES},
+            "unlabelled": unlabelled[model],
             "real_precision": _rate(real, judged), "real_precision_ci": _wilson(real, judged),
         })
     return out
@@ -2055,7 +2080,9 @@ def collect(batch_state_dir: Path, primary_root: Path, now: datetime | None = No
     publications, publication_counts = read_publications(batch_state_dir)
     try:
         labels, contests, outcome_counts = read_finding_outcomes(batch_state_dir)
-        outcomes = _Outcomes(labels, contests)
+        requirements, requirement_counts = read_attributed_requirements(batch_state_dir)
+        outcome_counts.update(requirement_counts)
+        outcomes = _Outcomes(labels, contests, requirements)
     except FleetRepoError:  # an unreadable registry cannot resolve repository identities: fail closed
         outcomes, outcome_counts = _Outcomes(), Counter({"registry_unreadable": 1})
     catalog = fleet_catalog()

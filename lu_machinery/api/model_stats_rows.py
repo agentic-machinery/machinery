@@ -1364,8 +1364,11 @@ def _outcome_ok(entry: object, *, require_run_binding: bool = False, any_label: 
         return False
     expected = _OUTCOME_KEYS[kind]
     verdict_level = kind in {"verdict_requirement", "verdict_label"}
-    if kind == "resolution" or verdict_level:
+    if kind in {"resolution", "verdict_label"}:
         if entry.keys() != expected:
+            return False
+    elif kind == "verdict_requirement":
+        if not (expected <= entry.keys() <= (expected | {_OUTCOME_REVIEWER_MODEL})):
             return False
     else:
         optional = _OUTCOME_RUN_KEYS | ({_OUTCOME_REVIEWER_MODEL} if kind == "label" else frozenset())
@@ -1452,14 +1455,17 @@ def finding_outcome(*, kind: str, task_id: str, repository: str, pr: int, findin
 
 
 def verdict_outcome(*, task_id: str, repository: str, pr: int, head: str, started_at: str, recorded_at: str,
-                    finding_ids: list[str] | None = None, label: str | None = None, evidence: str | None = None,
+                    finding_ids: list[str] | None = None, reviewer_model: str | None = None,
+                    label: str | None = None, evidence: str | None = None,
                     recorded_by: str | None = None) -> dict[str, Any]:
     """Make a requirement row, or an author label for a verdict with no blocking findings."""
     entry: dict[str, Any] = dict(schema=OUTCOME_SCHEMA, task_id=task_id, repository=repository, pr=pr, head=head,
                                  started_at=started_at, recorded_at=recorded_at)
     if finding_ids is not None and label is None and evidence is None and recorded_by is None:
         entry.update(kind="verdict_requirement", finding_ids=finding_ids)
-    elif finding_ids is None and evidence:
+        if reviewer_model is not None:
+            entry[_OUTCOME_REVIEWER_MODEL] = reviewer_model
+    elif finding_ids is None and reviewer_model is None and evidence:
         entry.update(kind="verdict_label", label=label, evidence_sha256=hashlib.sha256(evidence.encode()).hexdigest(),
                      recorded_by=recorded_by)
     if not _outcome_ok(entry, require_run_binding=True):
@@ -1636,6 +1642,37 @@ def read_verdict_outcomes(batch_state_dir: Path) -> tuple[
             key = verdict_outcome_key(entry, entry["started_at"])
             labels.setdefault(key, (entry["label"], cast(datetime, timestamp(entry["recorded_at"]))))
     return requirements, labels
+
+
+def read_attributed_requirements(batch_state_dir: Path) -> tuple[
+    dict[OutcomeVerdictKey, tuple[str, tuple[str, ...], datetime]], Counter[str],
+]:
+    """Attributed blocking-finding requirements keyed by ``OutcomeVerdictKey`` to
+    ``(reviewer model, finding ids, recorded time)``, plus read counts.
+
+    Requirement lines written before ``reviewer_model`` was recorded count in ``unattributed_requirements``
+    and are attributed to no reviewer. A missing ledger gives none. FleetRepoError when the fleet registry
+    cannot be read."""
+    counts: Counter[str] = Counter()
+    requirements: dict[OutcomeVerdictKey, tuple[str, tuple[str, ...], datetime]] = {}
+    seen: set[OutcomeVerdictKey] = set()
+    for entry in _outcome_lines(batch_state_dir / ROWS_DIR / OUTCOMES_FILE, Counter()):
+        if entry["kind"] != "verdict_requirement":
+            continue
+        key = verdict_outcome_key(entry, entry["started_at"])
+        if key in seen:
+            continue
+        seen.add(key)
+        reviewer = entry.get(_OUTCOME_REVIEWER_MODEL)
+        if reviewer is None:
+            counts["unattributed_requirements"] += 1
+            continue
+        requirements[key] = (
+            model_id(reviewer),
+            tuple(entry["finding_ids"]),
+            cast(datetime, timestamp(entry["recorded_at"])),
+        )
+    return requirements, counts
 
 
 def read_finding_outcomes(batch_state_dir: Path) -> tuple[
