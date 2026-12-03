@@ -937,14 +937,23 @@ def hold_response(kind, pool, now):
     return gh.Response(403, {}, b'{"message":"You have exceeded a secondary rate limit."}')
 
 
-def hold_expectations(hold, pool, now):
-    """(what the call meeting GitHub's limit returns, what a landing call then gets, what an ordinary call gets)."""
+def hold_expectations(hold, pool, now, remaining):
+    """(what the call meeting GitHub's limit returns, what a landing call then gets, what an ordinary call gets).
+
+    An ordinary call's reset is the latest of every row that refuses it: a hold shorter than an
+    exhausted pool's primary reset reports that reset, the first time admission would send it.
+    """
+    exhausted = BUDGETS[remaining] == 0
     retry = ("retry_after", now + 120)
     return {
-        "retry_after_seconds": (retry, retry, retry),
-        "retry_after_http_date": (retry, retry, retry),
+        "retry_after_seconds": (retry, retry, ("retry_after", OPEN) if exhausted else retry),
+        "retry_after_http_date": (retry, retry, ("retry_after", OPEN) if exhausted else retry),
         "primary_reset": (("pool_exhausted", OPEN), None, (REASON[pool], OPEN)),
-        "secondary_no_retry_after": (("secondary_hold", now + 60), None, ("secondary_hold", now + 60)),
+        "secondary_no_retry_after": (
+            ("secondary_hold", now + 60),
+            None,
+            ("secondary_hold", OPEN if exhausted else now + 60),
+        ),
     }[hold]
 
 
@@ -963,7 +972,7 @@ def test_hold_matrix(context, hold, pool, kind, path, remaining):
         clock=lambda: context.now,
         env={"GH_TOKEN": TOKEN},
     )
-    triggered, landing, ordinary = hold_expectations(hold, pool, context.now)
+    triggered, landing, ordinary = hold_expectations(hold, pool, context.now, remaining)
     first = POOL_TRIGGERS[pool](trigger)
     assert (first.error, first.reason, first.reset_at) == ("github_rate_limited", *triggered)
     seed(context, budget_rows(pool, remaining))
@@ -1944,10 +1953,10 @@ def test_graphql_envelope_accepts_valid_envelopes_and_preserves_rate_limits_and_
             real_db = fb_client._db
             db_calls = [0]
 
-            def failing_db(_real=real_db, _exc=db_exc, _calls=db_calls):
+            def failing_db(_real=real_db, _exc=db_exc, _calls=db_calls, **options):
                 _calls[0] += 1
                 if _calls[0] == 1:
-                    return _real()
+                    return _real(**options)
 
                 @contextlib.contextmanager
                 def _boom():

@@ -213,12 +213,19 @@ def test_a_stored_per_pool_hold_name_carries_no_retry_after_authority(tmp_path):
 
 
 def test_refusal_precedence(tmp_path):
+    """The first matching rule names the reason; the reset is the latest of every rule that refuses this call.
+
+    Defect class: a Retry-After or inferred hold shorter than an exhausted pool's primary reset
+    reported as the call's reset, so an ordinary caller retries into a refusal it was never told about.
+    """
     rows = {"retry_after": (0, 1500), "secondary": (0, 1600), "core": (0, OPEN)}
     assert gh._refusal(rows, {"core"}, call_class="landing", now=NOW) == ("retry_after", 1500)
-    assert gh._refusal(rows, {"core"}, call_class=None, now=NOW) == ("retry_after", 1500)
+    assert gh._refusal(rows, {"core"}, call_class=None, now=NOW) == ("retry_after", OPEN)
+    assert gh._refusal(rows, {"graphql"}, call_class=None, now=NOW) == ("retry_after", 1600)
     del rows["retry_after"]
     assert gh._refusal(rows, {"core"}, call_class="landing", now=NOW) is None
-    assert gh._refusal(rows, {"core"}, call_class=None, now=NOW) == ("secondary_hold", 1600)
+    assert gh._refusal(rows, {"core"}, call_class=None, now=NOW) == ("secondary_hold", OPEN)
+    assert gh._refusal(rows, {"graphql"}, call_class=None, now=NOW) == ("secondary_hold", 1600)
     del rows["secondary"]
     assert gh._refusal(rows, {"core"}, call_class=None, now=NOW) == ("core_below_landing_reserve", OPEN)
     rows["graphql"] = (3, 1700)
@@ -1458,3 +1465,97 @@ def test_a_paginated_include_run_over_the_ceiling_reads_no_later_frame(tmp_path)
     assert result.returncode == 1 and result.github_result.error == "github_response_too_large"
     assert b"slow down" not in result.stdout
     admitted(LANDING["rest"](client))
+
+
+# --- reset-aware admission: optional runs, shorter Retry-After, inferred holds (#2039) -------
+
+
+def test_optional_run_never_sends_during_a_hold_or_before_its_reentry_offset(tmp_path, monkeypatch):
+    """An optional run (``timer``) sends nothing while a hold binds it, its own once-per-run deferral included.
+
+    Defect class: a caller sending during an active hold: a run that resumes the instant GitHub's
+    hold ends mid-run, or a later run that re-enters at the reset together with every other job.
+    A caller outside an optional run is never deferred past GitHub's reset.
+    """
+    jitter = 30
+    monkeypatch.setattr(gh.os, "urandom", lambda size: jitter.to_bytes(size, "big"))
+    clock = {"now": NOW}
+    wire = Wire()
+    client = store(tmp_path, wire, [("retry_after", 0, NOW + 120)])
+    client.clock = lambda: clock["now"]
+    read = _rest("GET", "repos/o/r/issues/1/comments")
+    seen = []
+
+    @gh.timer
+    def run():
+        seen.append(read(client))
+        clock["now"] = NOW + 121  # GitHub's hold ends mid-run
+        seen.append(read(client))
+        seen.append(_native("pr", "status")(client))
+
+    run()
+    for result in seen:
+        refused(result, "retry_after", NOW + 120 + jitter)
+    assert wire.sent == []
+
+    later = gh.timer(lambda: read(client))
+    refused(later(), "retry_after", NOW + 120 + jitter)
+    admitted(read(client))
+    assert len(wire.sent) == 1
+    clock["now"] = NOW + 120 + jitter
+    admitted(later())
+    assert len(wire.sent) == 2
+    counts = {row["pool"]: (row["sent"], row["cache_hit"], row["refused"]) for row in gh.github_usage.pools(tmp_path)}
+    assert counts == {"core": (2, 0, 3), "native": (0, 0, 1)}
+
+
+@pytest.mark.parametrize("path", ["rest", "native"])
+def test_retry_after_shorter_than_an_exhausted_pool_reset_binds_each_class_to_its_own(tmp_path, path):
+    """GitHub's Retry-After ends the hold for landing; the exhausted pool's primary reset still binds ordinary calls.
+
+    Defect class: a Retry-After shorter than reset_at being ignored, either way: an ordinary caller
+    told the hold's earlier end retries into the pool's refusal, or landing kept out past GitHub's hold.
+    The limit response is recorded with its caller, status, pool and the seconds left until its reset.
+    """
+    headers = {"Retry-After": "120", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(OPEN),
+               "X-RateLimit-Resource": "core"}
+    if path == "rest":
+        wire = Wire(_limited_reply(403, headers))
+        first = _rest("GET", "repos/o/r/issues/1/comments")
+    else:
+        wire = Wire(native=_native_limited(_include_output(403, headers)))
+        first = _native(*NATIVE_INCLUDE)
+    client = store(tmp_path, wire)
+    refused(first(client), "retry_after", OPEN)
+    refused(LANDING["rest"](client), "retry_after", NOW + 120)
+    client.clock = lambda: NOW + 121
+    admitted(LANDING["rest"](client))
+    refused(_rest("GET", "repos/o/r/issues/1/comments")(client), "core_below_landing_reserve", OPEN)
+    assert len(wire.sent) == 2
+    [limit] = gh.github_usage.limits(tmp_path)
+    assert (limit["status"], limit["pool"], limit["reason"], limit["reset_in"]) == (403, "core", "retry_after", OPEN - NOW)
+    assert limit["endpoint"] == "GET repos/:repo/issues/:n/comments"
+
+
+@pytest.mark.parametrize("call", list(LANDING))
+def test_optional_run_deferred_by_an_inferred_hold_still_lands(tmp_path, monkeypatch, call):
+    """A run deferred by this client's own inference still lands: only GitHub's Retry-After refuses landing.
+
+    Defect class: a landing check treating an inferred hold as authentic, here through the run's
+    once-per-run deferral remembering an inferred refusal as if it bound every class. The inferred
+    hold lasts GitHub's documented minute, not the primary window that still has budget; the run's
+    ordinary calls are told that minute plus the run's re-entry offset, as admission applies it.
+    """
+    jitter = 30
+    monkeypatch.setattr(gh.os, "urandom", lambda size: jitter.to_bytes(size, "big"))
+    wire = Wire(_limited_reply(403, {"X-RateLimit-Remaining": "4000", "X-RateLimit-Reset": str(OPEN)}))
+    client = store(tmp_path, wire)
+
+    @gh.timer
+    def run():
+        refused(_rest("GET", "repos/o/r/issues/1/comments")(client), "secondary_hold", NOW + 60 + jitter)
+        admitted(LANDING[call](client))
+        refused(_native("pr", "status")(client), "secondary_hold", NOW + 60 + jitter)
+
+    run()
+    assert len(wire.sent) == 2
