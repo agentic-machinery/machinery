@@ -157,7 +157,8 @@ def build_parser() -> argparse.ArgumentParser:
             "tombstone receipt, renames it to .<name>.pruning so no open by name can\n"
             "reach it, re-checks the leases, and unlinks the file and its sidecars.\n"
             "A .<name>.pruning copy left by an interrupted apply whose name was taken\n"
-            "again is listed first as a quarantine row and removed the same way."
+            "again by a verified, byte-identical copy is listed first as a quarantine\n"
+            "row and removed the same way; otherwise it is kept (restored_copy_unverified)."
         ),
         epilog=(
             f"Example: .venv/bin/python -m {_mod('storage')} prune --json\n"

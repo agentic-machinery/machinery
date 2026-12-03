@@ -189,7 +189,10 @@ rebaselined to `DELETE`. Rules:
      to its name; only another authorized prune removes it. If the name was
      taken again meanwhile (for example by a backup restore), the dry run lists
      the leftover copy first as a `quarantine: true` remove row bound by inode
-     and content digest, and apply unlinks it under a write lease. No automation, timer, hook or agent runs `--apply`.
+     and content digest, but only while the file at the name is a
+     receipt-verified, byte-identical copy (otherwise it is kept as
+     `restored_copy_unverified`), and apply re-checks that and unlinks it under
+     a write lease. No automation, timer, hook or agent runs `--apply`.
    - **Pin any generation that code, a receipt or a running build names by
      path:** `.venv/bin/python -m lu_machinery.storage pin <name> --reason "<who
      needs it and why>"` writes `<name>.pin.json` under the writer lock; `unpin

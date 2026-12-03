@@ -2193,7 +2193,9 @@ def _plan_prune(selector: Path, *, keep_newest: int) -> dict[str, Any]:
                 }
             )
         # Leftover copies first, so their generation names are clear of quarantines when reached.
-        remove[:0] = _plan_quarantines(directory, can_probe=can_probe)
+        quarantine_keep, quarantine_remove = _plan_quarantines(directory, can_probe=can_probe)
+        keep.extend(quarantine_keep)
+        remove[:0] = quarantine_remove
     return {
         "schema": PRUNE_PLAN_SCHEMA,
         "selected": selected.name,
@@ -2206,14 +2208,31 @@ def _plan_prune(selector: Path, *, keep_newest: int) -> dict[str, Any]:
     }
 
 
-def _plan_quarantines(directory: Path, *, can_probe: bool) -> list[dict[str, Any]]:
-    """Remove rows for ``.<name>.pruning`` copies an interrupted apply left while ``<name>`` was taken again.
+def _verified_copy(generation: Path, digest: str) -> bool:
+    """True when ``generation`` is a regular file whose receipt and bytes both match ``digest``."""
+    try:
+        info = generation.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        receipt = _verified_receipt(generation, info)
+        if receipt is None or receipt["sha256"].lower() != digest:
+            return False
+        return _content_stamp(generation)[0] == digest
+    except (GenerationError, OSError):
+        return False
 
-    Lock recovery renames a quarantine back only when its name is free; once a
-    restore has reused the name, the quarantined copy is listed here, bound by
-    inode and content digest in the plan hash, so only an authorized apply
-    removes it. A quarantine that is open, linked twice or unreadable is left.
+
+def _plan_quarantines(directory: Path, *, can_probe: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Keep and remove rows for ``.<name>.pruning`` copies an interrupted apply left while ``<name>`` was taken again.
+
+    Lock recovery renames a quarantine back only when its name is free. Once the
+    name is taken again, the quarantined copy is removable only when the file
+    at the name is a receipt-verified, byte-identical copy of it; the row is
+    bound by inode and content digest in the plan hash, so only an authorized
+    apply removes it. Otherwise it is kept as ``restored_copy_unverified``. A
+    quarantine that is open, linked twice or unreadable is left unlisted.
     """
+    keep: list[dict[str, Any]] = []
     rows: list[dict[str, Any]] = []
     for path in sorted(directory.iterdir()):
         original = path.name[1:].removesuffix(QUARANTINE_SUFFIX)
@@ -2230,6 +2249,9 @@ def _plan_quarantines(directory: Path, *, can_probe: bool) -> list[dict[str, Any
             digest, _stamp = _content_stamp(path)
         except (GenerationError, FileNotFoundError):
             continue
+        if not _verified_copy(directory / original, digest):
+            keep.append({"name": path.name, "size_bytes": info.st_size, "reasons": ["restored_copy_unverified"]})
+            continue
         rows.append(
             {
                 "name": path.name,
@@ -2240,7 +2262,7 @@ def _plan_quarantines(directory: Path, *, can_probe: bool) -> list[dict[str, Any
                 "st_ino": info.st_ino,
             }
         )
-    return rows
+    return keep, rows
 
 
 def _prune_quarantine(directory: Path, entry: dict[str, Any], *, can_probe: bool) -> tuple[str, int]:
@@ -2258,6 +2280,9 @@ def _prune_quarantine(directory: Path, entry: dict[str, Any], *, can_probe: bool
         return f"failed:{error.reason}", 0
     if digest != entry["sha256"]:
         return "failed:generation_changed", 0
+    original = directory / path.name[1:].removesuffix(QUARANTINE_SUFFIX)
+    if not _verified_copy(original, digest):
+        return "failed:restored_copy_unverified", 0
     if not can_probe:
         return "kept_lease_unprovable", 0
     with _write_leases([path]) as (lease, fds):

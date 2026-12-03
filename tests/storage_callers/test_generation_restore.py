@@ -2123,6 +2123,13 @@ def test_prune_interrupted_apply_quarantine_is_planned_and_removed(publish_store
     quarantine = directory / f".{g1.name}{generations.QUARANTINE_SUFFIX}"
     assert quarantine.exists() and not g1.exists()
 
+    # A copy at the vacant name that is not the generation (an incomplete restore) never licenses the quarantine's removal.
+    g1.write_bytes(backup.read_bytes()[: backup.stat().st_size // 2])
+    plan = generations.plan_prune(selector)
+    assert _keep_reasons(plan)[quarantine.name] == ["restored_copy_unverified"]
+    assert quarantine.name not in [row["name"] for row in plan["remove"]]
+    g1.unlink()
+
     # The operator restores the generation from backup into its vacant name, then the selection moves on.
     shutil.copy2(backup, g1)
     hold_database(g1)
