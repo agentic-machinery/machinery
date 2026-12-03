@@ -88,27 +88,31 @@ def test_issue_9479_real_bash_cwd_and_argv(repos, tmp_path, redirect, verb):
     recorder.write_text('#!/bin/bash\nprintf "%s\\n" "$PWD" "$@" > "$GUARD_RECORD"\n')
     recorder.chmod(0o755)
     (tmp_path / "file").touch()
-    (repos["public"] / "file").touch()
+    public_file = repos["public"] / "file"
+    public_file.touch()
     record = tmp_path / "record"
     cd_redirect = redirect if redirect != "| cat" else ""
     command = f"cd {repos['public']} {cd_redirect} && git {verb} fixture {redirect}"
-    result = subprocess.run(
-        ["bash", "-c", command],
-        cwd=tmp_path,
-        env={**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"], "GUARD_RECORD": str(record)},
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert result.returncode == 0, result.stderr
-    actual = record.read_text().splitlines()
-    assert actual == [str(repos["public"]), *verb.split(), "fixture"]
-    segments = guard._segments_with_following_operator(command)
-    cd_argv, operator = segments[0]
-    assert operator == "&&"
-    assert str(guard._cd_target(cd_argv, tmp_path)) == actual[0]
-    assert ["git", *actual[1:]] in [argv for argv, _ in segments]
-    assert guard._command_danger_reason(command, repos["other"]) is not None
+    try:
+        result = subprocess.run(
+            ["bash", "-c", command],
+            cwd=tmp_path,
+            env={**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"], "GUARD_RECORD": str(record)},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        actual = record.read_text().splitlines()
+        assert actual == [str(repos["public"]), *verb.split(), "fixture"]
+        segments = guard._segments_with_following_operator(command)
+        cd_argv, operator = segments[0]
+        assert operator == "&&"
+        assert str(guard._cd_target(cd_argv, tmp_path)) == actual[0]
+        assert ["git", *actual[1:]] in [argv for argv, _ in segments]
+        assert guard._command_danger_reason(command, repos["other"]) is not None
+    finally:
+        public_file.unlink(missing_ok=True)
 
 
 @pytest.mark.parametrize(
@@ -342,12 +346,11 @@ def _git(cwd: Path, *args: str) -> None:
     )
 
 
-@pytest.fixture
-def repos(tmp_path, monkeypatch):
+def _create_repos(root_dir: Path) -> dict[str, Path]:
     """Three independent primary repos plus an added public worktree."""
-    public = tmp_path / "public"
-    private = tmp_path / "private"
-    other = tmp_path / "other"
+    public = root_dir / "public"
+    private = root_dir / "private"
+    other = root_dir / "other"
     for root in (public, private, other):
         root.mkdir()
         _git(root, "init", "-b", "main")
@@ -358,13 +361,24 @@ def repos(tmp_path, monkeypatch):
     public_worktree = public / ".worktrees" / "topic"
     public_worktree.parent.mkdir()
     _git(public, "worktree", "add", "-b", "topic", str(public_worktree))
-    monkeypatch.setattr(guard, "PROTECTED_ROOTS", [public.resolve(), private.resolve()])
     return {
         "public": public.resolve(),
         "private": private.resolve(),
         "other": other.resolve(),
         "public_worktree": public_worktree.resolve(),
     }
+
+
+@pytest.fixture(scope="module")
+def _repos_base(tmp_path_factory):
+    return _create_repos(tmp_path_factory.mktemp("guard-repos"))
+
+
+@pytest.fixture
+def repos(_repos_base, monkeypatch):
+    """Share the immutable git repos across tests; rebind PROTECTED_ROOTS per test."""
+    monkeypatch.setattr(guard, "PROTECTED_ROOTS", [_repos_base["public"], _repos_base["private"]])
+    return dict(_repos_base)
 
 
 # --- Branch switches / creates (pre-existing behavior) ---------------------
@@ -710,22 +724,25 @@ def test_issue_9479_r2_bash_cwd(repos, tmp_path, tail):
     recorder.chmod(0o755)
     record = tmp_path / "record"
     command = f"cd {repos['public']} &&{tail}"
-    result = subprocess.run(
-        ["bash", "-c", command],
-        cwd=tmp_path,
-        env={**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"], "GUARD_RECORD": str(record)},
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert result.returncode == 0, result.stderr
-    assert record.read_text().splitlines() == [
-        str(repos["public"]),
-        *(["checkout", "-b", "fixture"] if "checkout" in tail else ["switch", "-c", "fixture"]),
-    ]
-    assert guard._command_danger_reason(command, repos["other"]) is not None
-    safe = command.replace(str(repos["public"]), str(repos["public_worktree"]))
-    assert guard._command_danger_reason(safe, repos["other"]) is None
+    try:
+        result = subprocess.run(
+            ["bash", "-c", command],
+            cwd=tmp_path,
+            env={**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"], "GUARD_RECORD": str(record)},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        assert record.read_text().splitlines() == [
+            str(repos["public"]),
+            *(["checkout", "-b", "fixture"] if "checkout" in tail else ["switch", "-c", "fixture"]),
+        ]
+        assert guard._command_danger_reason(command, repos["other"]) is not None
+        safe = command.replace(str(repos["public"]), str(repos["public_worktree"]))
+        assert guard._command_danger_reason(safe, repos["other"]) is None
+    finally:
+        (repos["public"] / "file").unlink(missing_ok=True)
 
 
 def test_issue_9479_r2_subshell_cd_stays_local(repos):
@@ -1456,16 +1473,17 @@ def test_registry_named_infra_primary_switch_is_refused(repos, tmp_path, monkeyp
     assert packaged.count(f"local_name: {local_name}\n") == 1
     registry.write_text(packaged.replace(f"local_name: {local_name}\n", f"local_name: '{local_name} '\n"), encoding="utf-8")
     monkeypatch.setattr(dispatch_git, "_fleet_repos_path", lambda: registry)
+    public = _primary_repo(tmp_path / "public").resolve()
     beside_public = _primary_repo(tmp_path / local_name)
     plane_primary = _primary_repo(tmp_path / "pla\rne" / "primary")
     beside_plane = _primary_repo(tmp_path / "pla\rne" / f"{local_name} ")
-    _registry_roots(monkeypatch, repos["public"])
+    _registry_roots(monkeypatch, public)
     monkeypatch.setenv("LU_PRIMARY_REPO_ROOT", str(plane_primary))
 
     assert dispatch_git.resolve_repo("infra-private")[0] == beside_plane.resolve()
     for infra in (beside_public, beside_plane):
         assert guard._command_danger_reason("git switch -c topic", infra) is not None
-    assert guard._command_danger_reason(f"git -C {repos['other']} switch -c topic", repos["public"]) is None
+    assert guard._command_danger_reason(f"git -C {repos['other']} switch -c topic", public) is None
 
 
 def test_unreadable_registry_keeps_public_protection_and_blocks_nothing_else(repos, tmp_path, monkeypatch, capsys):
