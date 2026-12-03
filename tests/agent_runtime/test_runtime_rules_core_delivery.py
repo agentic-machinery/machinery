@@ -15,7 +15,7 @@ from lu_machinery.agent_runtime.adapters.base import InvocationPlan
 from lu_machinery.agent_runtime.errors import AgentRuntimeError
 from lu_machinery.agent_runtime.failover import FailoverChain, FailoverRoute
 from lu_machinery.lib import rules_core
-from lu_machinery.review.render_contract import trusted_core_context
+from lu_machinery.review.render_contract import rules_core_context
 from tests.agent_runtime.product_roots import (  # noqa: F401
     agent_runtime_roots,
     configured_roots,
@@ -171,7 +171,7 @@ def test_real_controller_synthesis_cannot_spawn_without_exactly_one_core(boundar
 def _admitted(tmp_path):
     from lu_machinery.dispatcher import store
 
-    prefix, dependency = trusted_core_context()
+    prefix, dependency = rules_core_context()
     prompt = prefix + "Review the admitted task body.\n"
     digest = hashlib.sha256(prompt.encode()).hexdigest()
     record = dict(task_id="rules-bound", review_attempt=dict(review_id="review", attempt_id="attempt"),

@@ -396,13 +396,13 @@ def test_bound_attempt_runs_only_inside_the_attempt_boundary_with_the_exact_prom
 
     from lu_machinery.agent_runtime.errors import AgentTimeoutError, AgentUnavailableError
     from lu_machinery.dispatcher import headroom
-    from lu_machinery.review.render_contract import trusted_core_context
+    from lu_machinery.review.render_contract import rules_core_context
 
     destination_limit = 256
     args = cli.build_parser().parse_args(["dispatch", "--agent", "sol", "--model", CURRENT_SOL, *attempt,
                                           "--review-access", "full"])
     binding = store.review_binding(vars(args))
-    prefix, dependency = trusted_core_context()
+    prefix, dependency = rules_core_context()
     rendered = (prefix + "Rendered review prompt\nattempt: review/attempt\n").encode()
     prompt = cli._PromptPath(tmp_path / "tasks" / "task.prompt")
     prompt.content = rendered
