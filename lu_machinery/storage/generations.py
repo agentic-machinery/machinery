@@ -1201,7 +1201,12 @@ def _prove_stage_quiescent(fd: int, sealed: os.stat_result) -> None:
         finally:
             # Mode 0444 prevents new writable opens by cooperating processes
             # after release. Check for a break only after closing the lease window.
-            fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+            try:
+                fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+            except OSError as error:
+                # The kernel can expire a broken lease before we release it.
+                if notification not in signal.sigpending():
+                    raise GenerationError("stage_quiescence_unprovable") from error
         if notification in signal.sigpending():
             raise GenerationError("stage_writable_handle_open")
     finally:
