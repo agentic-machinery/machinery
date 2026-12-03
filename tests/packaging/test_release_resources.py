@@ -250,6 +250,7 @@ def _catalog(release):
     state.chmod(0o700)
     binding = scratch / "host-state.json"
     binding.write_text(json.dumps({"schema": "machinery.sandbox-state.v1", "state_root": str(state)}))
+    binding.chmod(0o600)  # the loader refuses a binding that is group- or other-writable, whatever the umask
     ran = _run(
         [str(executable), "-I", "-c", CATALOG],
         cwd=scratch,
