@@ -123,5 +123,5 @@ areas:
     aliases:
       - kube-dojo
     epics:
-      - number: 12556
+      - number: 13636
         name: "kube-dojo lane (coordinating stream for kube-dojo/kube-dojo.github.io#2272)"
