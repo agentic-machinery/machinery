@@ -1,0 +1,67 @@
+"""Regression test for task scratch settlement rendezvous census (#1994)."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import socket
+
+from lu_machinery.dispatcher import environment, scratch
+
+
+def test_settlement_census_counts_agent_prefix_only_for_top_level_socket_dirs(monkeypatch, tmp_path):
+    """Defect class (#1994): a finished task's scratch with pytest fixtures named ``ssh-keys`` or
+    ``tmux-calls.log`` (or empty ``tmux-*``/``ssh-*`` directories) is counted as a live rendezvous and
+    kept as ``in_use``.
+
+    Control: a top-level ``tmux-1000`` or ``ssh-*`` directory holding a Unix socket, or a FIFO anywhere
+    in the scratch, stays a rendezvous and keeps the scratch whole before and after the fix.
+    """
+    base = tmp_path / "var-tmp"
+    base.mkdir()
+    monkeypatch.setattr(environment, "TASK_SCRATCH_BASE", base)
+    monkeypatch.setattr(environment, "TASK_SCRATCH_PATH_MAX", 4096)
+
+    def settle(task_id: str, identity: dict, expected: str) -> dict:
+        record = {"task_id": task_id, "status": "done", "task_scratch": identity}
+        scratch.settle(record, lambda: True)
+        assert record["task_scratch_disposition"] == expected, record
+        return record
+
+    # Control: top-level tmux-1000 and ssh-* directories holding a socket, and a FIFO, stay rendezvous.
+    identity = scratch.create("control-task")
+    tree = base / "control-task"
+    (tree / "pytest-of-user").mkdir()
+    (tree / "pytest-of-user" / "payload").write_bytes(b"p" * 4096)
+    for agent_dir, sock_name in (("tmux-1000", "default"), ("ssh-XXXXabcd", "agent.1234")):
+        sock_dir = tree / agent_dir
+        sock_dir.mkdir()
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        with listener:
+            monkeypatch.chdir(sock_dir)  # bind by relative name: tmp_path can exceed sun_path
+            listener.bind(sock_name)
+            listener.listen(1)
+            monkeypatch.chdir(tmp_path)
+            record = settle("control-task", identity, "in_use")
+            assert scratch.pending(record)
+            assert (sock_dir / sock_name).exists() and (tree / "pytest-of-user" / "payload").exists()
+        shutil.rmtree(sock_dir)
+
+    fifo = tree / "pytest-of-user" / "pipe"
+    os.mkfifo(fifo)
+    record = settle("control-task", identity, "in_use")
+    assert scratch.pending(record) and fifo.exists()
+    fifo.unlink()
+
+    # Defect cases: pytest fixtures and empty directories with ssh-/tmux- prefixes are not rendezvous.
+    (tree / "ssh-keys").write_text("fixture key\n")
+    (tree / "pytest-of-user" / "tmux-calls.log").write_text("tmux call log\n")
+    (tree / "pytest-of-user" / "ssh-keys").mkdir()
+    (tree / "pytest-of-user" / "ssh-keys" / "id_ed25519").write_text("dummy\n")
+    (tree / "tmux-1000").mkdir()
+    (tree / "ssh-XXXXempty").mkdir()
+    (tree / "ssh-XXXXempty" / "notes.txt").write_text("not a socket\n")
+
+    record = settle("control-task", identity, "removed")
+    assert not scratch.pending(record)
+    assert not tree.exists()

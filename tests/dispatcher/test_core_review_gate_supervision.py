@@ -708,13 +708,12 @@ def test_task_scratch_goes_once_the_provider_is_proven_gone_whatever_the_worktre
 
 def test_settlement_keeps_a_scratch_holding_a_socket_fifo_agent_entry_or_held_path_whole(monkeypatch, tmp_path):
     """Defect (2026-11-18): an age-only temp cleanup deleted a tmux server's socket directory and stranded the
-    live server. A server finds its socket or FIFO by path, so a scratch holding one, a tmux-*/ssh-* entry, or
-    anything another live process holds stays whole; the sweep retries it.
+    live server. A server finds its socket or FIFO by path, so a scratch holding one (including a tmux-*/ssh-*
+    socket directory) or anything another live process holds stays whole; the sweep retries it.
 
     Defect class (F4): a holder matched by name misses a file literally named ``report (deleted)``, which /proc
     spells like an unlinked one, and a process view misses a file a surviving thread holds after its leader
-    exited. Holders are matched by device and inode, through each thread's view too. The rule covers entries
-    inside the scratch, never the scratch's own name.
+    exited. Holders are matched by device and inode, through each thread's view too.
     """
     _settle_with_worktree(monkeypatch, tmp_path, "removed")
     (tmp_path / "linked").symlink_to(tmp_path, target_is_directory=True)
@@ -739,17 +738,13 @@ def test_settlement_keeps_a_scratch_holding_a_socket_fifo_agent_entry_or_held_pa
         listener.listen(1)
         monkeypatch.chdir(tmp_path)
         record = settle("in_use")
-        assert "socket, FIFO or tmux/ssh entry" in record["task_scratch_disposition_reason"]
+        assert "socket or FIFO" in record["task_scratch_disposition_reason"]
         assert scratch.pending(record) and (tree / "pytest-of-user" / "junk").exists()
         monkeypatch.chdir(tree / "agents" / "tmux-1000")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.connect("default")  # the live server is still reachable
         monkeypatch.chdir(tmp_path)
     shutil.rmtree(tree / "agents")
-    for name in ("ssh-XXXXabcd", "tmux-1000"):
-        (tree / name).write_text("")
-        settle("in_use")
-        (tree / name).unlink()
     os.mkfifo(tree / "pytest-of-user" / "pipe")
     settle("in_use")
     (tree / "pytest-of-user" / "pipe").unlink()
@@ -792,6 +787,13 @@ def test_settlement_keeps_a_scratch_holding_a_socket_fifo_agent_entry_or_held_pa
             holder.wait(timeout=30)
             holder.stdout.close()
     assert not tree.exists() and record["task_scratch_bytes"] >= 65536 and cache.read_bytes() == b"c" * 4096
+    for name in ("ssh-XXXXabcd", "tmux-1000"):  # plain files with agent prefixes are not rendezvous (#1994)
+        task_id = f"plain-{name}"
+        identity = scratch.create(task_id)
+        (base / task_id / name).write_text("")
+        record = {"task_id": task_id, "status": "done", "launch_mode": "scope", "task_scratch": identity}
+        worker._settle_task_scratch(record)
+        assert record["task_scratch_disposition"] == "removed" and not (base / task_id).exists()
     for name in ("tmux-task", "ssh-task"):  # a task id with an agent prefix names the scratch, not an entry in it
         identity = scratch.create(name)
         record = {"task_id": name, "status": "done", "launch_mode": "scope", "task_scratch": identity}
@@ -1444,7 +1446,9 @@ load_post_start_code(False)
 threads = len(list(Path("/proc/self/task").iterdir()))
 from lu_machinery.common import test_slots
 test_slots.acquire(2, kind="pytest", task_id="preload-threads")
-Path(sys.argv[3]).write_text(json.dumps({"threads": threads}))
+ready_tmp = Path(sys.argv[3] + ".tmp")
+ready_tmp.write_text(json.dumps({"threads": threads}))
+os.replace(ready_tmp, sys.argv[3])
 time.sleep(30)
 """
     err = tmp_path / "child.err"
