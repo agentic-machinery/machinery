@@ -76,6 +76,7 @@ import shutil
 import signal
 import sqlite3
 import stat
+import struct
 import subprocess
 import threading
 from collections.abc import Iterator, Sequence
@@ -1171,22 +1172,45 @@ def _require_bound_seal(candidate: Path, fd: int, sealed: os.stat_result) -> Non
 
 
 def _prove_stage_quiescent(fd: int, sealed: os.stat_result) -> None:
-    setlease = getattr(fcntl, "F_SETLEASE", None)
-    if setlease is None:
+    if not hasattr(fcntl, "F_SETLEASE"):
         raise GenerationError("stage_quiescence_unprovable")
+    # Route this private descriptor's lease notification to the calling thread.
+    # A standard signal remains pending even if Linux cannot allocate siginfo.
+    notification = signal.SIGURG
+    if signal.getsignal(notification) not in (signal.SIG_DFL, signal.SIG_IGN):
+        raise GenerationError("stage_quiescence_unprovable")
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {notification})
     try:
-        fcntl.fcntl(fd, setlease, fcntl.F_RDLCK)
-    except OSError as error:
-        reason = "stage_writable_handle_open" if error.errno == errno.EAGAIN else "stage_quiescence_unprovable"
-        raise GenerationError(reason) from error
-    try:
-        current = os.fstat(fd)
-        if _file_stamp(current) != _file_stamp(sealed) or current.st_ctime_ns != sealed.st_ctime_ns:
-            raise GenerationError("stage_changed_after_seal")
+        if notification in previous_mask:
+            raise GenerationError("stage_quiescence_unprovable")
+        owner = struct.pack("ii", fcntl.F_OWNER_TID, threading.get_native_id())
+        try:
+            fcntl.fcntl(fd, fcntl.F_SETOWN_EX, owner)
+            fcntl.fcntl(fd, fcntl.F_SETSIG, notification)
+        except OSError as error:
+            raise GenerationError("stage_quiescence_unprovable") from error
+        try:
+            fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+        except OSError as error:
+            reason = "stage_writable_handle_open" if error.errno == errno.EAGAIN else "stage_quiescence_unprovable"
+            raise GenerationError(reason) from error
+        try:
+            current = os.fstat(fd)
+            if _file_stamp(current) != _file_stamp(sealed) or current.st_ctime_ns != sealed.st_ctime_ns:
+                raise GenerationError("stage_changed_after_seal")
+        finally:
+            # Mode 0444 prevents new writable opens by cooperating processes
+            # after release. Check for a break only after closing the lease window.
+            try:
+                fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+            except OSError as error:
+                # The kernel can expire a broken lease before we release it.
+                if notification not in signal.sigpending():
+                    raise GenerationError("stage_quiescence_unprovable") from error
+        if notification in signal.sigpending():
+            raise GenerationError("stage_writable_handle_open")
     finally:
-        # The lease checks existing descriptors. Mode 0444 prevents new
-        # writable opens by cooperating, unprivileged processes after release.
-        fcntl.fcntl(fd, setlease, fcntl.F_UNLCK)
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
 
 def _require_no_stage_sidecars(candidate: Path) -> None:
