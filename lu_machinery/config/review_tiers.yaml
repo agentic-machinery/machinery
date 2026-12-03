@@ -80,6 +80,9 @@ tiers:
     - 'scripts/*secret*'
     - 'lu_machinery/review/**'
     - 'scripts/review/**'
+    - lu_machinery/storage/artifacts.py
+    - lu_machinery/storage/cli.py
+    - lu_machinery/storage/generations.py
     - 'lu_machinery/ci/**'
     - 'scripts/ci/**'
     - 'lu_machinery/orchestration/integration_sweep.py'

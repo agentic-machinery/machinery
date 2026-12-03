@@ -15,7 +15,7 @@ simpler manual procedure beats new tooling.
 | Trivial | Root documentation for people (README, CHANGELOG, LICENSE, SECURITY); the product's lock bump adopting a new lu-machinery release | Required CI green only; no review of record, no review-loop |
 | Low | Deletions of unused code, test-only, data, `docs/**` | Required CI green + one quick red-team pass: one exact-head APPROVE from a qualified non-author reviewer (any family), `--risk low` |
 | Medium | Ordinary code changes | Required CI + one cross-family review |
-| High | CI workflows, launchers, publishing/merge gates, secrets/credential handling, security tooling, installers, dependency files | Required CI + one exact-head cross-family review. Resolve at `--risk high`. Security paths raise the risk to `critical`. |
+| High | CI workflows, launchers, publishing/merge gates, secrets/credential handling, security tooling, installers, dependency files, code that deletes or renames durable stored data | Required CI + one exact-head cross-family review. Resolve at `--risk high`. Security paths raise the risk to `critical`. |
 | Ukrainian content | Learner-facing Ukrainian text | Independent reviewers with Sources, seated by the [Ukrainian profile](ukrainian.md); deletions of learner-facing content keep this tier |
 
 The tier comes from the files changed, never from the author. The path-to-tier table lives in
