@@ -181,7 +181,9 @@ never fine.
    Read portfolio progress with `curl -sS "http://127.0.0.1:8765/api/milestones"` and
    `curl -sS "http://127.0.0.1:8765/api/fleet/model-stats/planning"` (Monitor Projects page
    `/projects` for people), and recent lane
-   activity from `curl -sS "http://127.0.0.1:8765/api/journal?project=<key>&since=<ISO time>"`.
+   activity from `curl -sS "http://127.0.0.1:8765/api/journal?since=24h&limit=100"`
+   (`since` is `24h`, `7d`, `30d`, `all` or RFC3339 ending in `Z`; `limit` is 1 to 100; add
+   `project=<key>` from the response's `projects` list to narrow it).
    Weekly, and before choosing an author model for a task family, read
    `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.review.first_pass_report --days 30` (`--by-reviewer` per seat;
    `docs/runbooks/review-verdicts.md`).
