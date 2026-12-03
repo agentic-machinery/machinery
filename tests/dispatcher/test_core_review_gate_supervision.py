@@ -395,6 +395,162 @@ def test_review_gate_exception_cannot_leave_supervisor_running(sandbox):
     assert "sensitive scanner diagnostic" not in json.dumps(record)
 
 
+def test_correction_relaunch_build_refusal_settles_as_typed_failure(tmp_path, monkeypatch, rejected_findings):
+    """Defect class (#1997): a build refusal on the correction relaunch is recorded as crashed,
+    hiding the cause from the resolver and telemetry.
+
+    Exercises real ``cursor.build`` / ``cursor.cli_build`` / ``cursor.admit_build`` through
+    ``worker.supervise`` when the Cursor CLI build changes between launch 1 and the correction
+    relaunch, verifies the initial-launch refusal path stays unchanged (``never_started_reason``
+    set to ``setup_refusal``), and verifies the sibling continuation relaunch path settles as a
+    typed failure too.
+    """
+    from lu_machinery.dispatcher.types import Invocation
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    (tasks / "logs").mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    worktree = tmp_path / "tree"
+    worktree.mkdir()
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("TRACEPARENT", raising=False)
+    monkeypatch.setattr(worker.headroom, "check_plan", lambda *_a, **_k: None)
+    monkeypatch.setattr(worker.headroom, "check_runtime", lambda *_a, **_k: None)
+    monkeypatch.setattr(worker, "_allowance_reading", lambda _pool: "unknown")
+    monkeypatch.setattr(worker, "_reap_settled", lambda *_a, **_k: None)
+    monkeypatch.setattr(worker, "_in_boundary", lambda _spec: False)
+    monkeypatch.setattr(worker.git, "pin_settlement_registry", lambda: None)
+    monkeypatch.setattr(worker.git, "snapshot_delivery", lambda *_a, **_k: {})
+
+    legacy_version = "2026.12.02-5c6ebdc"
+    unified_banner = "grok 2.0.6 (945b2101f8a1, public 1.0.97) [unified]"
+    first_reply = "I finished checking the diff.\n\n" + json.dumps(rejected_findings)
+    init_event = json.dumps({"type": "system", "subtype": "init", "model": "grok-4.7-high"})
+    result_event = json.dumps({
+        "type": "result", "subtype": "success", "result": first_reply, "usage": {"input_tokens": 10},
+    })
+
+    def make_cursor_bin(case: str, *, mode: str) -> Path:
+        root = tmp_path / f"cursor-{case}"
+        bin_dir = root / "bin"
+        bin_dir.mkdir(parents=True)
+        unified_dir = root / "unified"
+        unified_dir.mkdir()
+        agent_host = unified_dir / "agent-host"
+        agent_host.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(unified_banner)}\n", encoding="utf-8")
+        agent_host.chmod(0o755)
+        alias = bin_dir / "cursor-agent"
+        if mode == "initial-unqualified":
+            alias.symlink_to(agent_host)
+            return bin_dir
+        legacy_dir = root / "versions" / legacy_version
+        legacy_dir.mkdir(parents=True)
+        entry = legacy_dir / "cursor-agent"
+        marker = root / "ran-once"
+        if mode == "relaunch-ambiguous":
+            after = f"printf '1\\n' > {shlex.quote(str(marker))}"
+            version_branch = (
+                f"if [ -f {shlex.quote(str(marker))} ]; then "
+                f"printf '%s\\n' {shlex.quote(unified_banner)}; "
+                f"else printf '%s\\n' {shlex.quote(legacy_version)}; fi"
+            )
+        else:  # relaunch-unqualified: alias repoints to unified agent-host after launch 1
+            after = f"ln -sfn {shlex.quote(str(agent_host))} {shlex.quote(str(alias))}"
+            version_branch = f"printf '%s\\n' {shlex.quote(legacy_version)}"
+        entry.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            f'if [ "${{1:-}}" = "--version" ]; then {version_branch}; exit 0; fi\n'
+            f"{after}\n"
+            f"printf '%s\\n' {shlex.quote(init_event)}\n"
+            f"printf '%s\\n' {shlex.quote(result_event)}\n",
+            encoding="utf-8",
+        )
+        entry.chmod(0o755)
+        alias.symlink_to(entry)
+        return bin_dir
+
+    def run_cursor(task_id: str, bin_dir: Path) -> dict:
+        monkeypatch.setenv("PATH", os.pathsep.join((str(bin_dir), "/usr/bin", "/bin")))
+        prompt = tmp_path / f"{task_id}.prompt"
+        prompt.write_bytes(b"Review this change.")
+        options = {"branch": "agy/review-target", "require_review_verdict": "True", "review_profile": "code"}
+        spec = TaskSpec(task_id, "cursor", "grok-4.7-high", None, "read-only", worktree, prompt,
+                        tasks / f"{task_id}.result", options=options)
+        record = store.new_record(
+            spec, {"key": "public", "github": "example/repo"}, "main", "a" * 40,
+            {"research_owned_path": [], "require_review_verdict": True, "review_profile": "code"},
+        )
+        record["prompt_file"] = str(tasks / f"{task_id}.prompt")
+        path = store.create(record, b"Review this change.")
+        worker.supervise(path, options, 10)
+        return json.loads(path.read_text())
+
+    # 1. Correction relaunch hits CliBuildError (both ambiguous and unqualified build transitions).
+    for case, expected_code in (
+        ("relaunch-ambiguous", "cursor_cli_build_ambiguous"),
+        ("relaunch-unqualified", "cursor_cli_build_unqualified"),
+    ):
+        settled = run_cursor(case, make_cursor_bin(case, mode=case))
+        assert settled["status"] == "failed", settled
+        assert settled["error"] == f"provider_setup_refused: {expected_code} (CliBuildError)"
+        assert settled["never_started_reason"] is None
+        assert settled["returncode"] == 0
+        assert settled["resolved_model"] == "grok-4.7-high"
+        assert settled["usage"] == {"input_tokens": 10}
+        assert Path(settled["result_file"]).read_text() == first_reply
+        assert str(tmp_path) not in settled["error"]
+
+    # 2. Initial-launch refusal path is unchanged (pre-start setup_refusal).
+    initial = run_cursor("initial-unqualified", make_cursor_bin("initial-unqualified", mode="initial-unqualified"))
+    assert initial["status"] == "failed", initial
+    assert initial["error"] == "provider_setup_refused: cursor_cli_build_unqualified (CliBuildError)"
+    assert initial["never_started_reason"] == "setup_refusal"
+    assert initial["returncode"] is None
+    assert initial["usage"] is None
+    assert not Path(initial["result_file"]).exists()
+
+    # 3. Sibling relaunch path (AGY continuation) also settles as a typed failure, not crashed.
+    class _TypedRelaunchError(ValueError):
+        code = "relaunch_setup_blocked"
+
+    build_calls = {"count": 0}
+
+    def fake_build(spec, env, *, launch_prompt=None, conversation=None):
+        build_calls["count"] += 1
+        if conversation is not None:
+            raise _TypedRelaunchError(f"blocked under {tmp_path}/secret")
+        return Invocation([sys.executable, "-c", "print('first')"], b"", env, None)
+
+    monkeypatch.setattr(worker.runtime_context, "build", fake_build)
+    monkeypatch.setattr(worker.providers, "load", lambda _agent: SimpleNamespace(
+        parse=lambda *_a, **_k: worker.ParsedResult("partial", None, None),
+    ))
+    monkeypatch.setattr(
+        worker, "_agy_follow_up",
+        lambda _spec, _rec, parsed, *_a, **_k: ("conv-1", parsed),
+    )
+    cont_prompt = tmp_path / "cont-relaunch.prompt"
+    cont_prompt.write_bytes(b"Run task.")
+    cont_spec = TaskSpec("cont-relaunch", "agy", "gemini-4-neon-high", None, "workspace-write",
+                         worktree, cont_prompt, tasks / "cont-relaunch.result")
+    cont_record = store.new_record(cont_spec, {"key": "public", "github": "example/repo"}, "main", "a" * 40,
+                                   {"research_owned_path": []})
+    cont_record["prompt_file"] = str(tasks / "cont-relaunch.prompt")
+    cont_path = store.create(cont_record, b"Run task.")
+    monkeypatch.setattr(worker.scratch, "start", lambda *_a, **_k: None)
+    worker.supervise(cont_path, {}, 10)
+    cont_settled = json.loads(cont_path.read_text())
+    assert build_calls["count"] == 2
+    assert cont_settled["status"] == "failed", cont_settled
+    assert cont_settled["error"] == "provider_setup_refused: relaunch_setup_blocked (_TypedRelaunchError)"
+    assert cont_settled["never_started_reason"] is None
+    assert str(tmp_path) not in cont_settled["error"]
+
+
 def test_nonce_refuses_status_wait_and_cancel(sandbox):
     task = sandbox.dispatch("blocked")
     await_file(sandbox.tasks / f"{task[0]}.started")
