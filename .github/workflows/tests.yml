@@ -880,6 +880,7 @@ jobs:
           PY
 
       - name: Repository invariants
+        id: repository-invariants
         if: ${{ !cancelled() && github.event_name == 'pull_request' && matrix.shard == 1 }}
         run: |
           set -euo pipefail
@@ -903,29 +904,54 @@ jobs:
           if [ -x /usr/local/bin/bwrap ]; then
             ln -sfn /usr/local/bin/bwrap "$toolchain/bwrap"
           fi
+          pytest_env=(env -i "PATH=$toolchain:/usr/bin:/bin:$RUNNER_TEMP/trufflehog" "HOME=$work/home"
+            "TMPDIR=$work/tmp" "LU_TEST_WHEEL=$LU_TEST_WHEEL"
+            "MACHINERY_GATE_SEMGREP_VENV=$RUNNER_TEMP/semgrep-venv" "MACHINERY_GATE_RULES_SOURCE=$RUNNER_TEMP/semgrep-rules"
+            "LEARN_UKRAINIAN_CP_PG_DSN=$LEARN_UKRAINIAN_CP_PG_DSN" "LEARN_UKRAINIAN_PYTHON=$venv/bin/python"
+            "PYTEST_BREADCRUMB_DIR=$work/repo-wide-breadcrumbs")
+          pytest_options=(-p no:cacheprovider --rootdir="$PWD" -o addopts= -o timeout=120
+            -o timeout_method=thread -o faulthandler_timeout=0 -W ignore::DeprecationWarning --tb=short
+            --override-ini="norecursedirs=.* node_modules" --strict-markers
+            -m "repo_wide and not atlas_release and not slow and not site_toolchain")
+          # xdist collects all its inputs separately in every worker. Discover
+          # invariants once across the tree, then pass only those IDs to xdist.
+          # Only the execution phase needs assertion rewriting.
+          "${pytest_env[@]}" "$venv/bin/python" -I -B - "$work/repo-wide-nodeids" "${pytest_options[@]}" <<'PY'
+          import sys
+          import time
+          from pathlib import Path
+
+          from lu_machinery.ci.pytest_shards import collect_nodeids
+
+          output, *options = sys.argv[1:]
+          started = time.monotonic()
+          try:
+              nodeids = collect_nodeids(["tests", *options, "--assert=plain"])
+          except RuntimeError as exc:
+              sys.exit(f"::error::repository invariant collection failed: {exc}")
+          listing = "\n".join(nodeids) + "\n"
+          if listing.splitlines() != nodeids or any(nodeid != nodeid.strip() for nodeid in nodeids):
+              sys.exit("::error::repository invariant node IDs cannot be written as a line-delimited list")
+          Path(output).write_text(listing, encoding="utf-8")
+          print(f"repository invariants collected {len(nodeids)} in {time.monotonic() - started:.2f}s", flush=True)
+          PY
           set +e
-          env -i PATH="$toolchain:/usr/bin:/bin:$RUNNER_TEMP/trufflehog" HOME="$work/home" TMPDIR="$work/tmp" LU_TEST_WHEEL="$LU_TEST_WHEEL" \
-            MACHINERY_GATE_SEMGREP_VENV="$RUNNER_TEMP/semgrep-venv" MACHINERY_GATE_RULES_SOURCE="$RUNNER_TEMP/semgrep-rules" \
-            LEARN_UKRAINIAN_CP_PG_DSN="$LEARN_UKRAINIAN_CP_PG_DSN" \
-            LEARN_UKRAINIAN_PYTHON="$venv/bin/python" \
-            "$venv/bin/python" -I -B -m pytest tests \
-            -n logical --max-worker-restart=0 -p no:cacheprovider --rootdir="$PWD" \
-            -o addopts= -o timeout=120 -o timeout_method=thread -o faulthandler_timeout=0 \
-            -W ignore::DeprecationWarning --tb=short \
-            --override-ini="norecursedirs=.* node_modules" \
-            --strict-markers \
-            -m "repo_wide and not atlas_release and not slow and not site_toolchain" \
-            --junitxml="$work/repo-wide.xml"
+          "${pytest_env[@]}" "$venv/bin/python" -I -B -m lu_machinery.ci.pytest_shards run \
+            --nodeids "$work/repo-wide-nodeids" --execution-receipt "$work/repo-wide-inventory.json" -- \
+            "${pytest_options[@]}" -n logical --max-worker-restart=0 --junitxml="$work/repo-wide.xml"
           rc=$?
           set -e
-          "$venv/bin/python" -I -B - "$work/repo-wide.xml" "$rc" <<'PY'
+          "$venv/bin/python" -I -B - "$work" "$rc" <<'PY'
+          import json
           import sys
           import xml.etree.ElementTree as ET
+          from pathlib import Path
 
-          path, rc = sys.argv[1:]
+          work, rc = Path(sys.argv[1]), sys.argv[2]
           try:
-              cases = list(ET.parse(path).getroot().iter("testcase"))
-          except (OSError, ET.ParseError) as exc:
+              cases = list(ET.parse(work / "repo-wide.xml").getroot().iter("testcase"))
+              receipt = json.loads((work / "repo-wide-inventory.json").read_text(encoding="utf-8"))
+          except (OSError, ET.ParseError, ValueError) as exc:
               print(f"::error::repository invariants (exit {rc}) wrote no readable report: {exc}")
               sys.exit(1)
           failed = sum(case.find("failure") is not None or case.find("error") is not None for case in cases)
@@ -935,12 +961,23 @@ jobs:
               problems.append(f"pytest exited {rc}")
           if not cases:
               problems.append("repository invariants collected no test")
+          if sorted(receipt["planned_nodeids"]) != receipt["reported_nodeids"] or len(cases) != receipt["planned_count"]:
+              problems.append("repository invariant results do not match the collected node IDs")
           if failed:
               problems.append(f"{failed} repository invariant(s) failed")
           for problem in problems:
               print(f"::error::{problem}")
           sys.exit(1 if problems else 0)
           PY
+
+      - name: Upload repository invariant inventory
+        if: steps.repository-invariants.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pytest-repo-wide-inventory-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pytest/repo-wide-inventory.json
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Postgres tests must not skip
         if: ${{ !cancelled() }}
