@@ -3138,11 +3138,6 @@
       "message": "Incompatible return value type (got \"Any | None | str\", expected \"str\")"
     },
     {
-      "path": "lu_machinery/dispatcher/providers/claude.py",
-      "code": "union-attr",
-      "message": "Item \"None\" of \"Any | None\" has no attribute \"split\""
-    },
-    {
       "path": "lu_machinery/dispatcher/providers/cursor.py",
       "code": "assignment",
       "message": "Incompatible types in assignment (expression has type \"Any | None\", variable has type \"str\")"

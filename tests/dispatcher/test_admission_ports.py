@@ -355,6 +355,7 @@ def test_review_admission_refusal_persists_reason_text_in_task_record(tmp_path, 
 @pytest.fixture
 def headroom_box(tmp_path, monkeypatch, sandbox):
     from lu_machinery.agent_runtime import model_pause, usage
+    from lu_machinery.dispatcher.providers import claude
 
     tasks = tmp_path / "tasks"
     tasks.mkdir(exist_ok=True)
@@ -381,11 +382,19 @@ def headroom_box(tmp_path, monkeypatch, sandbox):
     def build(spec, env):
         launches.append((spec.agent, spec.model, spec.claude_account))
         stdin = json.dumps({"message": {"content": [{"text": "fixture"}]}}).encode() if spec.agent == "agy" else None
-        return Invocation([sys.executable, "-c", "print('literal final response')"], stdin, env, None)
+        output = "literal final response"
+        if spec.agent == "claude":
+            events = (
+                {"type": "assistant", "parent_tool_use_id": None, "message": {"model": spec.model}},
+                {"type": "result", "subtype": "success", "result": output,
+                 "modelUsage": {spec.model: {"canonicalModel": spec.model}}},
+            )
+            output = "\n".join(map(json.dumps, events))
+        return Invocation([sys.executable, "-c", f"print({output!r})"], stdin, env, None)
 
-    monkeypatch.setattr(providers, "load", lambda _agent: SimpleNamespace(
-        build=build, parse=lambda *_a: ParsedResult("literal final response", None, None)
-    ))
+    stub = SimpleNamespace(build=build, parse=lambda *_a: ParsedResult("literal final response", None, None))
+    monkeypatch.setattr(claude, "build", build)
+    monkeypatch.setattr(providers, "load", lambda agent: claude if agent == "claude" else stub)
 
     def meter(a_used=84.0, b_used=11.0, codex_used=30.0, agy_weekly=None, agy_five_hour=0.0, agy_stale=False):
         import io
@@ -503,6 +512,7 @@ def test_worker_admission_reads_the_records_claude_account(headroom_box, label, 
         assert headroom_box.launches == []
     else:
         assert headroom_box.launches == [("claude", "claude-opus-5-5", "b")]
+        assert record["resolved_model"] == "claude-opus-5-5"
 
 
 def test_invoke_rate_limit_short_circuit(headroom_box, monkeypatch):

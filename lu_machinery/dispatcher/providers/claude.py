@@ -4,13 +4,14 @@ import json
 import platform
 import subprocess
 from collections.abc import Mapping
+from functools import cache
 from pathlib import Path
 
 from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
 from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import jsonl_lines
 from lu_machinery.common.repo_root import product_root
-from lu_machinery.dispatcher.providers.stream_json import SOURCES_SERVER
+from lu_machinery.dispatcher.providers.stream_json import SOURCES_SERVER, one_model
 from lu_machinery.dispatcher.types import Invocation, ParsedResult, TaskSpec
 from lu_machinery.dispatcher.write_boundary import sources_command
 from lu_machinery.lib import rules_core
@@ -72,7 +73,7 @@ _ADVISOR_OFF_ENV = {"CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1"}
 _ADVISOR_MODEL = "opus"
 _ADVISED_MODEL = "claude-sonnet-5-5"
 _ADVISED_ON_REQUEST_MODEL = "claude-haiku-5-5"
-MODEL_USAGE_SOURCE = "claude-result-model-usage"
+MODEL_SOURCE = "claude-stream-json"
 # The managed sources --restricted keeps (https://code.claude.com/docs/en/managed-settings, "Where each
 # mechanism stores the policy"): on Linux the files under /etc/claude-code, which env_sanitize checks
 # as one root, and server-managed settings, cached in the config directory and fetched at start
@@ -149,7 +150,7 @@ def model_id(model: str) -> str | None:
 def advisor_enabled(spec: TaskSpec) -> bool:
     """Whether this run gets the Opus advisor: a workspace-write Sonnet 5.5, or a Haiku 5.5 that asked for it.
 
-    No settings file is read: a settings remap of the model is caught after the run, by ``executor_failure``.
+    No settings file is read: a settings remap of the model is caught after the run, by ``identity_failure``.
     """
     if spec.mode != "workspace-write":
         return False
@@ -166,35 +167,43 @@ def _advised_model_arg(model: str) -> str:
     return model_id(model) + model[model.index("["):] if "[" in model else model_id(model)
 
 
-def executor_failure(spec: TaskSpec, stdout: str) -> tuple[str | None, str | None] | None:
-    """The executor model an advised run's terminal result attests, and a failure naming both ids unless it is the approved one.
+@cache
+def _claude_model_ids() -> frozenset[str]:
+    """Catalog names safe to record, including historical models a fallback can report."""
+    from lu_machinery.review.model_catalog import load_model_catalog
 
-    A settings file can remap which model an id runs (https://code.claude.com/docs/en/model-config). The dispatcher
-    reads none of them; the run's own ``modelUsage`` must report the approved id instead. It reports the advisor's
-    model too, so a mismatch names the one other model as the executor, or none. None for a run without the advisor.
-    """
-    if not advisor_enabled(spec):
-        return None
-    approved, result = model_id(spec.model), {}
-    for line in jsonl_lines(stdout):
-        try:
-            event = json_depth.loads(line, max_depth=_JSON_MAX_DEPTH)
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(event, dict) and event.get("type") == "result":
-            result = event
+    return frozenset(
+        name
+        for model, spec in load_model_catalog()["models"].items()
+        if spec["family"] == "anthropic"
+        for name in (model, *spec.get("aliases", []), *spec.get("runtime_model_ids", []),
+                     spec.get("routing_wire_ids", {}).get("native_claude"))
+        if isinstance(name, str) and name
+    )
+
+
+def _reported_model(value: object) -> str:
+    model = value.split("[", 1)[0] if isinstance(value, str) else ""
+    return model if model in _claude_model_ids() else ""
+
+
+def _usage_models(result: dict) -> set[str]:
     usage = result.get("modelUsage")
-    reported = sorted({
-        (entry.get("canonicalModel") if isinstance(entry, dict) and isinstance(entry.get("canonicalModel"), str)
-         else name).split("[", 1)[0]
+    if not isinstance(usage, dict):
+        return set()
+    return {
+        _reported_model(entry.get("canonicalModel", name))
         for name, entry in usage.items()
-    }) if isinstance(usage, dict) else []
-    if approved in reported:
-        return approved, None
-    advisor = model_id(_ADVISOR_MODEL)  # the advisor may be reported under an alias key such as ``opus``
-    executors = [model for model in reported if model_id(model) != advisor]
-    return (executors[0] if len(executors) == 1 else None,
-            f"claude_advisor_executor_unverified: approved {approved}, reported {', '.join(reported) or 'none'}")
+        if isinstance(entry, dict)
+    }
+
+
+def identity_failure(requested: str, attested: str | None) -> str | None:
+    """Refuse missing evidence and execution on a different model, including same-family fallbacks."""
+    expected = model_id(requested)
+    if attested is not None and expected is not None and model_id(attested) == expected:
+        return None
+    return f"claude_model_identity_unverified: expected {expected or 'unknown'}, attested {attested or 'none'}"
 
 
 def schema_argument(options: dict) -> str | None:
@@ -273,6 +282,7 @@ def parse(
 ) -> ParsedResult:
     result, error, overloaded = {}, None, False
     stream_clean, terminals = True, 0
+    models: set[str] = set()
     final: list[tuple[object, list[str]]] = []  # (message id, text blocks) of each message after the last tool call
     # Runtime evidence for Ukrainian reviews: Sources tool calls whose result came back without error.
     sources_calls, completed = set(), set()
@@ -301,6 +311,11 @@ def parse(
         elif event.get("type") == "error":
             error = "claude: terminal error"
         elif event.get("type") in ("assistant", "user"):
+            if event["type"] == "assistant" and "parent_tool_use_id" in event and event["parent_tool_use_id"] is None:
+                message = event.get("message")
+                model = message.get("model") if isinstance(message, dict) else None
+                if model != "<synthetic>":
+                    models.add(_reported_model(model))
             _final_turn(event, final)
             for item in _content(event):
                 name, call_id, result_id = item.get("name"), item.get("id"), item.get("tool_use_id")
@@ -333,9 +348,13 @@ def parse(
         text = _structured_text(result)
         if text is None:
             error = "claude: missing structured output"
+    # Terminal usage includes auxiliary calls. It corroborates the main thread only.
+    resolved_model = one_model(models) if stream_clean and terminals == 1 else None
+    if not resolved_model or resolved_model not in _usage_models(result):
+        resolved_model = None
     return ParsedResult(
         text, usage if isinstance(usage, dict) else None, error or (None if text else "claude: missing final text"),
-        sources_mcp_call_count=len(sources_calls & completed),
+        resolved_model=resolved_model, sources_mcp_call_count=len(sources_calls & completed),
     )
 
 
