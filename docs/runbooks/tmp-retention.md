@@ -243,8 +243,8 @@ or the launch fails the same way. Read-only routes keep their boundary's
 private `TMPDIR`, and seats and hooks outside a task keep their own. A path a
 worker hard-codes, such as `/tmp/<name>`, is outside this scratch.
 
-This scratch (`dispatcher/scratch.py`) is the place for a worker's disposable
-output: scratch files, logs and saved command output. A task's
+For a workspace-write task this scratch (`dispatcher/scratch.py`) is the place
+for a worker's disposable output: scratch files, logs and saved command output. A task's
 `batch_state/tasks/<task-id>.artifacts/` directory is kept by settlement for
 good, so it holds only what someone reads after the task settles.
 

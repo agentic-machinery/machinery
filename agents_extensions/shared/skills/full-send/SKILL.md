@@ -75,11 +75,11 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
    never on `main`. Implementation and fixes go to the authoring lane: a worker makes them
    itself, a driver dispatches them (rules core P1). Fix the case that happened, not every case
    that could. Save command output (for example `dispatch.py wait` or `status`) only under
-   `$LU_TASK_SCRATCH` (the dispatcher's per-task scratch, removed at settlement), never as `*.json`
-   beside the task records, which every ledger scan reads as records. Disposable output (scratch,
-   logs, saved command output) goes only to `$LU_TASK_SCRATCH`; put a file in
-   `batch_state/tasks/<task-id>.artifacts/` only when someone must read it after the task settles
-   (settlement keeps that directory for good).
+   `$LU_TASK_SCRATCH` when your task sets it (the dispatcher's per-task scratch; a seat outside a
+   dispatched task uses its session scratch), never as `*.json` beside the task records, which every
+   ledger scan reads as records. Disposable output (scratch, logs, saved command output) goes
+   there; put a file in `batch_state/tasks/<task-id>.artifacts/` only when someone must read it
+   after the task settles (settlement keeps that directory for good).
 
    **X-Verified commit line.** Every commit adds one declaration line in the same
    paragraph as `X-Agent`. It is not a Git trailer: `git log --format=%(trailers)`

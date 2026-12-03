@@ -101,10 +101,12 @@ The broker serves only descendants of this run's bubblewrap process and accepts 
 Read-only Codex and Claude workers can write files under
 `$LU_TASKS_DIR/$LEARN_UKRAINIAN_DISPATCH_TASK_ID.artifacts/`. The launcher mounts that directory alone
 and settlement retains it, so put there only what a reader needs after the task settles (a report, a
-hand-off). Disposable output (scratch, logs, saved command output) belongs in `$LU_TASK_SCRATCH`, which
-the dispatcher removes at settlement ([Dispatched task scratch](tmp-retention.md#dispatched-task-scratch)).
-A format-correction launch reuses the directory after verifying its identity
-against the prior boundary receipt. The task store around it stays read-only.
+hand-off). A format-correction launch reuses that `.artifacts` directory after verifying its identity
+against the prior boundary receipt. The task store around it stays read-only. Disposable output
+(scratch, logs, saved command output) does not belong there. Inside this boundary `$LU_TASK_SCRATCH`
+points under the boundary's private `TMPDIR`; create it on demand (`mkdir -p "$LU_TASK_SCRATCH"`), and
+it goes when the boundary exits. The dispatcher's settlement scratch
+([Dispatched task scratch](tmp-retention.md#dispatched-task-scratch)) covers workspace-write tasks only.
 
 Use `fleet_comms channel publish` with the task ID as `--sender` and exactly one `--recipient`.
 The dispatcher binds that recipient from the parent task ID or, for a top-level dispatch, from
