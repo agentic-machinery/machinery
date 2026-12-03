@@ -39,7 +39,9 @@ PRIOR_RELEASE_OUTCOME_LABELS = frozenset({"fixed", "wrong", "invented", "out_of_
 # the author's label), or pending (no label or later-approval resolution recorded yet).
 FINDING_DISPOSITIONS = frozenset({"confirmed", "refuted", "dismissed", "contested", "pending"})
 RESOLUTION_OUTCOMES = frozenset({"confirmed", "refuted"})
+REAL_OUTCOME_LABELS = frozenset({"fixed"})
 REFUTED_OUTCOME_LABELS = frozenset({"wrong", "invented", "no_live_trigger"})
+PRECISION_DENOMINATOR_LABELS = REAL_OUTCOME_LABELS | REFUTED_OUTCOME_LABELS
 DISMISSED_OUTCOME_LABELS = frozenset({"out_of_scope", "duplicate"})
 
 
@@ -49,7 +51,7 @@ def outcome_disposition(label: str, *, contested: bool = False) -> str:
         raise ValueError(f"unknown outcome label {label!r}")
     if contested:
         return "contested"
-    if label == "fixed":
+    if label in REAL_OUTCOME_LABELS:
         return "confirmed"
     if label in REFUTED_OUTCOME_LABELS:
         return "refuted"

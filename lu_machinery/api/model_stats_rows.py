@@ -49,7 +49,7 @@ import sys
 import time
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache, partial
@@ -1364,8 +1364,11 @@ def _outcome_ok(entry: object, *, require_run_binding: bool = False, any_label: 
         return False
     expected = _OUTCOME_KEYS[kind]
     verdict_level = kind in {"verdict_requirement", "verdict_label"}
-    if kind == "resolution" or verdict_level:
+    if kind in {"resolution", "verdict_label"}:
         if entry.keys() != expected:
+            return False
+    elif kind == "verdict_requirement":
+        if not (expected <= entry.keys() <= (expected | {_OUTCOME_REVIEWER_MODEL})):
             return False
     else:
         optional = _OUTCOME_RUN_KEYS | ({_OUTCOME_REVIEWER_MODEL} if kind == "label" else frozenset())
@@ -1452,14 +1455,17 @@ def finding_outcome(*, kind: str, task_id: str, repository: str, pr: int, findin
 
 
 def verdict_outcome(*, task_id: str, repository: str, pr: int, head: str, started_at: str, recorded_at: str,
-                    finding_ids: list[str] | None = None, label: str | None = None, evidence: str | None = None,
+                    finding_ids: list[str] | None = None, reviewer_model: str | None = None,
+                    label: str | None = None, evidence: str | None = None,
                     recorded_by: str | None = None) -> dict[str, Any]:
     """Make a requirement row, or an author label for a verdict with no blocking findings."""
     entry: dict[str, Any] = dict(schema=OUTCOME_SCHEMA, task_id=task_id, repository=repository, pr=pr, head=head,
                                  started_at=started_at, recorded_at=recorded_at)
     if finding_ids is not None and label is None and evidence is None and recorded_by is None:
         entry.update(kind="verdict_requirement", finding_ids=finding_ids)
-    elif finding_ids is None and evidence:
+        if reviewer_model is not None:
+            entry[_OUTCOME_REVIEWER_MODEL] = reviewer_model
+    elif finding_ids is None and reviewer_model is None and evidence:
         entry.update(kind="verdict_label", label=label, evidence_sha256=hashlib.sha256(evidence.encode()).hexdigest(),
                      recorded_by=recorded_by)
     if not _outcome_ok(entry, require_run_binding=True):
@@ -1636,6 +1642,63 @@ def read_verdict_outcomes(batch_state_dir: Path) -> tuple[
             key = verdict_outcome_key(entry, entry["started_at"])
             labels.setdefault(key, (entry["label"], cast(datetime, timestamp(entry["recorded_at"]))))
     return requirements, labels
+
+
+_REJECTED_PUBLISHED_VERDICTS = PUBLISHED_VERDICTS - {"APPROVED"}
+
+
+def read_published_requirements(
+    batch_state_dir: Path,
+    *,
+    publications: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> tuple[
+    dict[OutcomeVerdictKey, tuple[str, tuple[str, ...], datetime]], Counter[str],
+]:
+    """Attributed blocking-finding requirements confirmed in ``publications.jsonl``, keyed by
+    ``OutcomeVerdictKey`` to ``(reviewer model, finding ids, published time)``, plus read counts.
+
+    A ``verdict_requirement`` line is written before GitHub accepts the verdict comment so a crash
+    cannot lose the outcome gate; if posting failed (or the verdict was excluded from
+    ``publications.jsonl`` as a second review or voided chunk), no matching rejected publication
+    exists and the requirement counts in ``unpublished_requirements`` rather than ``unlabelled``.
+    Published requirement lines written before ``reviewer_model`` was recorded count in
+    ``unattributed_requirements``. A missing ledger gives none. FleetRepoError when the fleet
+    registry cannot be read."""
+    counts: Counter[str] = Counter()
+    requirements: dict[OutcomeVerdictKey, tuple[str, tuple[str, ...], datetime]] = {}
+    seen: set[OutcomeVerdictKey] = set()
+    for entry in _outcome_lines(batch_state_dir / ROWS_DIR / OUTCOMES_FILE, Counter()):
+        if entry["kind"] != "verdict_requirement":
+            continue
+        key = verdict_outcome_key(entry, entry["started_at"])
+        if key in seen:
+            continue
+        seen.add(key)
+        task_id, repo_id, pr, head, started_at = key
+        started_floor = started_at.replace(microsecond=0)
+        pub_times = [
+            pub_at
+            for pub in publications.get(task_id, ())
+            if pub["pr"] == pr
+            and pub["head"] == head
+            and pub["verdict"] in _REJECTED_PUBLISHED_VERDICTS
+            and repository_identity(pub["repository"]) == repo_id
+            and (pub_at := timestamp(pub["published_at"])) is not None
+            and pub_at >= started_floor
+        ]
+        if not pub_times:
+            counts["unpublished_requirements"] += 1
+            continue
+        reviewer = entry.get(_OUTCOME_REVIEWER_MODEL)
+        if reviewer is None:
+            counts["unattributed_requirements"] += 1
+            continue
+        requirements[key] = (
+            model_id(reviewer),
+            tuple(entry["finding_ids"]),
+            min(pub_times),
+        )
+    return requirements, counts
 
 
 def read_finding_outcomes(batch_state_dir: Path) -> tuple[

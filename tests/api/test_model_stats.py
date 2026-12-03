@@ -4480,3 +4480,298 @@ def test_first_pass_report_groups_by_task_family_and_risk_tier(tmp_path):
     assert report["finding_outcomes"]["findings_by_disposition"]["confirmed"] == 1
     rendered = report_mod.format_first_pass_report(report, by_reviewer=True)
     assert "infra" in rendered and "critical" in rendered and "4/7" in rendered
+
+
+def test_finding_label_not_lost_between_disposition_and_statistics(tmp_path):
+    """Defect class: a finding label is lost between disposition and statistics."""
+    from lu_machinery.review import record_cf_verdict as recorder
+
+    batch_state, _ = _state(tmp_path)
+    tasks_root = batch_state / "tasks"
+    tasks_root.mkdir(parents=True, exist_ok=True)
+    head = "c" * 40
+    started = _at(2)
+    published_at = _at(1.5)
+    reply_payload = {
+        "schema_version": "code-review-findings.v1",
+        "overall": {
+            "correctness": "incorrect",
+            "explanation": "Four blocking defects.",
+            "confidence": 0.9,
+            "review_complete": True,
+        },
+        "findings": [
+            {
+                "id": f"F{i}",
+                "priority": "P1",
+                "confidence": 0.9,
+                "category": "correctness",
+                "title": f"Defect {i}",
+                "body": f"Details for F{i}.",
+                "location": {"path": f"lu_machinery/mod_{i}.py", "start_line": i, "end_line": i, "claim_type": "present"},
+                "verbatim": f"bad_line_{i}()",
+                "why_wrong": f"Breaks invariant {i}.",
+                "smallest_fix": f"Fix line {i}.",
+                "sources": ["none"],
+            }
+            for i in range(1, 5)
+        ],
+    }
+    raw_reply = json.dumps(reply_payload).encode("utf-8")
+    (tasks_root / "rev-disp-1.result").write_bytes(raw_reply)
+    (tasks_root / "rev-disp-1.json").write_text(json.dumps({
+        "schema_version": 2,
+        "task_id": "rev-disp-1",
+        "agent": "codex",
+        "model": "gpt-6.2-sol",
+        "resolved_model": "gpt-6.2-sol",
+        "resolved_model_known": True,
+        "status": "done",
+        "repository": "agentic-machinery/machinery",
+        "review_branch": "feat/pr-101",
+        "worktree_base_sha": head,
+        "pinned_head": head,
+        "started_at": started,
+        "result_file": str(tasks_root / "rev-disp-1.result"),
+        "result_sha256": hashlib.sha256(raw_reply).hexdigest(),
+    }), encoding="utf-8")
+    rows.record_publications(batch_state, [rows.publication(
+        task_id="rev-disp-1", repository="agentic-machinery/machinery", pr=101, head=head,
+        verdict="CHANGES_REQUESTED", published_at=published_at, effort="high",
+    )])
+    rows.record_finding_outcomes(batch_state, [
+        rows.verdict_outcome(
+            task_id="rev-disp-1", repository="agentic-machinery/machinery", pr=101, head=head,
+            started_at=started, recorded_at=published_at, finding_ids=["F1", "F2", "F3", "F4"],
+            reviewer_model="gpt-6.2-sol",
+        ),
+        # Pre-post requirement whose GitHub post never landed (absent from publications.jsonl) must not
+        # inflate any reviewer's unlabelled count (F1).
+        rows.verdict_outcome(
+            task_id="rev-unpub-1", repository="agentic-machinery/machinery", pr=102, head=head,
+            started_at=started, recorded_at=published_at, finding_ids=["F1"],
+            reviewer_model="claude-opus-5-5",
+        ),
+    ])
+
+    label_time = rows.timestamp(_at(1))
+    assert recorder.record_finding_outcome(
+        "rev-disp-1", pr_number=101, finding_id="F1", label="fixed", evidence=None,
+        task_root=tasks_root, now=label_time,
+    )["disposition"] == "confirmed"
+    assert recorder.record_finding_outcome(
+        "rev-disp-1", pr_number=101, finding_id="F2", label="wrong", evidence="guard already handles None",
+        task_root=tasks_root, now=label_time,
+    )["disposition"] == "refuted"
+    assert recorder.record_finding_outcome(
+        "rev-disp-1", pr_number=101, finding_id="F3", label="invented", evidence="cited symbol does not exist",
+        task_root=tasks_root, now=label_time,
+    )["disposition"] == "refuted"
+
+    verdict_view = recorder.read_verdict("rev-disp-1", pr_number=101, task_root=tasks_root)
+    by_fid = {item["finding_id"]: item for item in verdict_view["findings"]}
+    assert [by_fid[f"F{i}"]["outcome"] for i in range(1, 5)] == ["confirmed", "refuted", "refuted", "pending"]
+
+    snapshot = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+    assert snapshot["coverage"]["finding_outcomes"]["unpublished_requirements"] == 1
+    [sol] = snapshot["windows"]["7d"]["reviewer_accuracy"]["labels"]
+    assert sol["model"] == "gpt-6.2-sol"
+    assert sol["labels"]["fixed"] == 1
+    assert sol["labels"]["wrong"] == 1
+    assert sol["labels"]["invented"] == 1
+    assert sol["unlabelled"] == 1
+    assert sol["real_precision"] == stats._rate(1, 3)
+    assert sol["real_precision_ci"] == stats._wilson(1, 3)
+
+
+def test_precision_reports_denominator_and_excludes_unlabelled_findings(tmp_path, capsys):
+    """Defect class: precision computed without its denominator or with unlabelled findings counted as real."""
+    import sys
+
+    from lu_machinery.review import planted_defects
+
+    batch_state, _ = _state(tmp_path)
+    # Reviewer A (claude-opus-5-5): 2 unlabelled required findings and 0 labels -> precision is None with n=0.
+    # Reviewer B (gpt-6.2-sol): 1 fixed, 1 wrong, 1 never labelled, 1 labelled after NOW -> 1/2, unlabelled=2.
+    # Legacy published requirement without reviewer_model counts in coverage.finding_outcomes.unattributed_requirements.
+    rows.record_publications(batch_state, [
+        rows.publication(
+            task_id="rev-opus-unlab", repository="learn-ukrainian/machinery", pr=10, head=_HEAD_A,
+            verdict="CHANGES_REQUESTED", published_at=_at(1.5), effort="high",
+        ),
+        rows.publication(
+            task_id="rev-sol-mixed", repository="learn-ukrainian/machinery", pr=11, head=_HEAD_A,
+            verdict="CHANGES_REQUESTED", published_at=_at(1.5), effort="high",
+        ),
+        rows.publication(
+            task_id="rev-legacy-req", repository="learn-ukrainian/machinery", pr=12, head=_HEAD_A,
+            verdict="CHANGES_REQUESTED", published_at=_at(1.5), effort="high",
+        ),
+    ])
+    rows.record_finding_outcomes(batch_state, [
+        rows.verdict_outcome(
+            task_id="rev-opus-unlab", repository="learn-ukrainian/machinery", pr=10, head=_HEAD_A,
+            started_at=_START_A, recorded_at=_at(1.5), finding_ids=["F1", "F2"], reviewer_model="claude-opus-5-5",
+        ),
+        rows.verdict_outcome(
+            task_id="rev-sol-mixed", repository="learn-ukrainian/machinery", pr=11, head=_HEAD_A,
+            started_at=_START_A, recorded_at=_at(1.5), finding_ids=["F1", "F2", "F3", "F4"],
+            reviewer_model="gpt-6.2-sol",
+        ),
+        rows.verdict_outcome(
+            task_id="rev-legacy-req", repository="learn-ukrainian/machinery", pr=12, head=_HEAD_A,
+            started_at=_START_A, recorded_at=_at(1.5), finding_ids=["F1"],
+        ),
+    ])
+    assert _label(batch_state, "rev-sol-mixed", 11, "F1", "fixed", reviewer_model="gpt-6.2-sol") == 1
+    assert _label(batch_state, "rev-sol-mixed", 11, "F2", "wrong", "already checked",
+                  reviewer_model="gpt-6.2-sol") == 1
+    # Label recorded after snapshot NOW must stay unlabelled at NOW.
+    assert _label(batch_state, "rev-sol-mixed", 11, "F4", "fixed", reviewer_model="gpt-6.2-sol",
+                  recorded_at=(NOW + timedelta(hours=1)).isoformat()) == 1
+
+    snapshot = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+    assert snapshot["coverage"]["finding_outcomes"]["unattributed_requirements"] == 1
+    by_model = {row["model"]: row for row in snapshot["windows"]["7d"]["reviewer_accuracy"]["labels"]}
+    assert by_model["claude-opus-5-5"]["unlabelled"] == 2
+    assert by_model["claude-opus-5-5"]["real_precision"] == {"value": None, "n": 0, "low_sample": True}
+    assert by_model["claude-opus-5-5"]["real_precision_ci"] is None
+    assert by_model["gpt-6.2-sol"]["unlabelled"] == 2
+    assert by_model["gpt-6.2-sol"]["real_precision"] == stats._rate(1, 2)
+    assert by_model["gpt-6.2-sol"]["real_precision_ci"] == stats._wilson(1, 2)
+
+    # Planted-defect set: opaque IDs, answer key outside lu_machinery wheel, catalog risk gates,
+    # preserved venv symlink, and unique per-run task namespaces (F2/F5/F6/F7).
+    import os
+
+    cases_file = planted_defects.default_cases_path()
+    assert not cases_file.resolve().is_relative_to(Path(planted_defects.__file__).resolve().parents[2])
+    assert planted_defects.resolve_python(sys.executable) == os.path.abspath(sys.executable)
+    cases, digest = planted_defects.load_cases()
+    assert {case.task_family for case in cases} == set(planted_defects.TASK_FAMILIES)
+    for case in cases:
+        brief = planted_defects.review_brief(case)
+        assert case.id in brief and case.slug not in brief and case.title not in brief and "planted_defects" not in brief
+    assert planted_defects.main(["--seat", "sonnet", "--task-family", "security", "--dry-run"]) == 2
+    assert planted_defects.main(["--seat", "sonnet", "--task-family", "code", "--dry-run"]) == 0
+    capsys.readouterr()
+    assert planted_defects.main(["--seat", "sol", "--review-repo", "machinery", "--dry-run"]) == 2
+    assert planted_defects.main(["--seat", "sol", "--python", str(tmp_path / "missing-python"), "--dry-run"]) == 2
+    assert planted_defects.main(["--seat", "sol", "--effort", "high", "--dry-run"]) == 0
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert planted_defects.main(["--seat", "sol", "--effort", "medium", "--dry-run"]) == 0
+    dry_payload_med = json.loads(capsys.readouterr().out)
+    assert dry_payload["run_id"] != dry_payload_med["run_id"]
+    assert dry_payload["planned"][0]["command"] != dry_payload_med["planned"][0]["command"]
+    assert dry_payload["cases_sha256"] == digest and dry_payload["defects_total"] == 9
+    assert dry_payload["review_repo"] == "public"
+    assert dry_payload["judge"]["family"] != dry_payload["seat"]["family"]
+    assert Path(dry_payload["python"]).is_absolute()
+
+    # F2 manifest binding, F3 review_complete=True + attestation re-verification,
+    # F4 reply-bound outside-family adjudication, F8 manifest cohort default on --score-results.
+    code_cases, _ = planted_defects.load_cases(task_families=["code"])
+    sol_seat = planted_defects.resolve_seat("sol")
+    opus_seat = planted_defects.resolve_seat("opus")
+
+    def _reply(correctness: str, findings: list[dict[str, object]], *, complete: bool = True) -> dict[str, object]:
+        return {
+            "schema_version": "code-review-findings.v1",
+            "overall": {"correctness": correctness, "explanation": "Checked diff.", "confidence": 0.9, "review_complete": complete},
+            "findings": findings,
+        }
+
+    def _finding(fid: str, path: str, line: int, title: str, body: str) -> dict[str, object]:
+        return {
+            "id": fid, "priority": "P1", "confidence": 0.9, "category": "correctness",
+            "title": title, "body": body,
+            "location": {"path": path, "start_line": line, "end_line": line, "claim_type": "present"},
+            "verbatim": "code", "why_wrong": body, "smallest_fix": "fix", "sources": ["none"],
+        }
+
+    # F3: incomplete rejection must fail reply parsing.
+    incomplete_json = json.dumps(_reply("incorrect", [_finding("F1", "app/window.py", 10, "Bug", "Details")], complete=False))
+    assert planted_defects.runner._parse_review_reply(incomplete_json) is None
+
+    # F2: run_seat writes run-manifest.json (with run_id) and refuses mismatched reuse of --out.
+    run_dir = tmp_path / "pdef-run"
+
+    def _fake_runner(argv: list[str], task_id: str, _timeout: int) -> tuple[dict[str, object], str]:
+        if task_id.endswith("-j1"):
+            return {"status": "done", "model": opus_seat.attested_model}, json.dumps({"matches": {"D1": "F1"}})
+        if "-pd-01-" in task_id:
+            payload = _reply("incorrect", [_finding("F1", "app/window.py", 10, "Uses <= until", "Breaks half-open bound.")])
+        elif "-pd-02-" in task_id:
+            payload = _reply("incorrect", [_finding("F1", "app/precision.py", 5, "Spurious alarm", "False alarm on clean diff.")])
+        elif "-pd-03-" in task_id:
+            payload = _reply("correct", [])
+        else:
+            payload = _reply("incorrect", [_finding("F1", "app/tally.py", 1, "Bad", "Incomplete.")], complete=False)
+        return {"status": "done", "model": sol_seat.attested_model}, json.dumps(payload)
+
+    run_rows = planted_defects.run_seat(
+        sol_seat, code_cases, cases_sha256=digest, out_dir=run_dir, run_label="r1",
+        python=sys.executable, cases_path=cases_file, runner=_fake_runner,
+    )
+    assert (run_dir / "run-manifest.json").is_file()
+    with pytest.raises(planted_defects.PlantedDefectError):
+        planted_defects.run_seat(
+            opus_seat, code_cases, cases_sha256=digest, out_dir=run_dir, run_label="r1",
+            python=sys.executable, cases_path=cases_file, runner=_fake_runner,
+        )
+
+    # F8: --score-results derives the 4-case cohort from run-manifest.json without repeating --task-family,
+    # and refuses a task-family filter outside the manifest cohort.
+    assert planted_defects.main(["--task-family", "infra", "--score-results", str(run_dir / "results.jsonl")]) == 2
+    capsys.readouterr()
+    assert planted_defects.main(["--score-results", str(run_dir / "results.jsonl")]) == 1
+    scored = json.loads(capsys.readouterr().out)["scores"]["overall"]
+    assert scored["cases_total"] == 4 and scored["cases_missing"] == 0
+    assert scored["recall"] == {"value": round(1 / 3, 3), "n": 3, "low_sample": True}
+    assert scored["precision"] == {"value": 0.5, "n": 2, "low_sample": True}
+    assert scored["clean_false_alarm_rate"] == {"value": 1.0, "n": 1, "low_sample": True}
+    assert scored["unknown_count"] == 1 and scored["cases_unparsed"] == 1
+
+    # F3 & F4 offline hardening: bare unattested row -> unattested; negated keyword finding without adjudication
+    # -> pending_adjudication (0 credited); prior run's adjudication replayed against a different F1 rejected;
+    # same-family judge rejected; reply-bound outside-family null adjudication -> 0/1 precision.
+    negated_finding = _finding(
+        "F1", "app/window.py", 10,
+        "The half-open boundary <= until is already correct",
+        "No bug: the half-open check is fine.",
+    )
+    unadj_row = {
+        **run_rows[0],
+        "case_id": "PD-01",
+        "reply": _reply("incorrect", [negated_finding]),
+        "findings": [negated_finding],
+        "adjudication": None,
+    }
+    bare_clean_row = {"case_id": "PD-02", "status": "done", "findings": []}
+    s_unadj = planted_defects.score_results(code_cases[:2], [unadj_row, bare_clean_row], seat=sol_seat)["overall"]
+    assert s_unadj["cases_pending_adjudication"] == 1 and s_unadj["cases_unattested"] == 1
+    assert s_unadj["defects_found"] == 0 and s_unadj["clean_cases_scored"] == 0
+
+    replayed_adj = {"PD-01": run_rows[0]["adjudication"]}
+    s_replayed = planted_defects.score_results(code_cases[:1], [unadj_row], seat=sol_seat, adjudications=replayed_adj)["overall"]
+    assert s_replayed["cases_pending_adjudication"] == 1 and s_replayed["defects_found"] == 0
+
+    case_sha = planted_defects.case_digest(code_cases[0])
+    negated_sha = planted_defects.findings_digest([negated_finding])
+    same_family_adj = {
+        "PD-01": {
+            "judge_model": "gpt-6.2-sol", "judge_family": "openai",
+            "case_sha256": case_sha, "findings_sha256": negated_sha, "matches": {"D1": "F1"},
+        }
+    }
+    s_same = planted_defects.score_results(code_cases[:1], [unadj_row], seat=sol_seat, adjudications=same_family_adj)["overall"]
+    assert s_same["cases_pending_adjudication"] == 1 and s_same["defects_found"] == 0
+
+    null_adj = {
+        "PD-01": {
+            "judge_model": "claude-opus-5-5", "judge_family": "anthropic",
+            "case_sha256": case_sha, "findings_sha256": negated_sha, "matches": {"D1": None},
+        }
+    }
+    s_null = planted_defects.score_results(code_cases[:1], [unadj_row], seat=sol_seat, adjudications=null_adj)["overall"]
+    assert s_null["cases_scored"] == 1 and s_null["defects_found"] == 0 and s_null["precision"] == {"value": 0.0, "n": 1, "low_sample": True}

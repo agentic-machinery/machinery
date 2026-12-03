@@ -4855,10 +4855,12 @@ def record(
                 # Save before posting so a crash after GitHub accepts the comment cannot
                 # leave a published blocker with no outcome requirement.
                 try:
+                    req_model = model_stats_rows.model_id(model)
                     requirement = model_stats_rows.verdict_outcome(
                         task_id=task_id, repository=repository, pr=number, head=sha, started_at=started,
                         recorded_at=datetime.now(UTC).isoformat(),
                         finding_ids=sorted(_blocking_finding_ids(reply) or ()),
+                        reviewer_model=None if req_model == "unknown" else req_model,
                     )
                     model_stats_rows.record_finding_outcomes(
                         task_root.parent, [requirement], wait_s=model_stats_rows.SETTLEMENT_LOCK_WAIT_S,
