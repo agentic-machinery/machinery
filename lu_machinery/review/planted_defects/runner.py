@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -41,7 +42,7 @@ from lu_machinery.review.model_catalog import (
 from lu_machinery.review.review_contract import ContractError, parse_reviewer_json
 from lu_machinery.review.verdict_parser import checked_findings_payload, declares_incomplete_review
 
-CASES_PATH = Path(__file__).with_name("cases.yaml")
+CASES_PATH = Path(__file__).resolve().parents[3] / "tests" / "review" / "planted_defects" / "cases.yaml"
 DEFAULT_REVIEW_REPO = "public"
 JUDGE_REPO = "machinery"
 TASK_FAMILIES = ("code", "infra", "security")
@@ -67,11 +68,13 @@ _DIFF_PLUS_PATH = re.compile(r"^\+\+\+ b/(.+)$", re.MULTILINE)
 _OPAQUE_CASE_ID_RE = re.compile(r"PD-\d{2,}\Z")
 _SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{1,63}\Z")
 _RUN_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}\Z")
+_RUN_ID_RE = re.compile(r"[0-9a-f]{8}\Z")
 _REPO_KEY_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 _MANIFEST_FILE = "run-manifest.json"
 _MANIFEST_SCHEMA_VERSION = 1
 _ROW_BINDING_KEYS = (
     "cases_sha256",
+    "run_id",
     "seat",
     "catalog_model",
     "agent",
@@ -158,7 +161,7 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
 
 
 def resolve_python(explicit: str | None = None) -> str:
-    """Resolve and validate an executable Python interpreter path; fail closed if missing."""
+    """Resolve and validate an executable Python interpreter path while preserving venv symlinks."""
     candidate = explicit if explicit is not None else (os.environ.get("LU_PYTHON") or sys.executable)
     raw = str(candidate or "").strip()
     if not raw:
@@ -167,12 +170,114 @@ def resolve_python(explicit: str | None = None) -> str:
         located = shutil.which(raw)
         if located is None:
             raise PlantedDefectError(f"Python interpreter not found on PATH: {raw!r}")
-        resolved = Path(located).resolve()
+        executable = Path(os.path.abspath(located))
     else:
-        resolved = Path(raw).expanduser().resolve()
-    if not resolved.is_file() or not os.access(resolved, os.X_OK):
-        raise PlantedDefectError(f"Python interpreter is not an executable file: {raw!r} (resolved: {resolved})")
-    return str(resolved)
+        executable = Path(os.path.abspath(os.path.expanduser(raw)))
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        raise PlantedDefectError(f"Python interpreter is not an executable file: {raw!r} (path: {executable})")
+    return str(executable)
+
+
+def default_cases_path() -> Path:
+    """Locate ``tests/review/planted_defects/cases.yaml`` outside the packaged ``lu_machinery`` wheel."""
+    for candidate in (CASES_PATH, Path.cwd() / "tests" / "review" / "planted_defects" / "cases.yaml"):
+        if candidate.is_file():
+            return candidate
+    raise PlantedDefectError(
+        "default cases file not found (kept outside the installed lu_machinery wheel); "
+        "pass --cases <path-to-tests/review/planted_defects/cases.yaml>"
+    )
+
+
+def validate_cases_isolation(
+    cases_path: Path,
+    *,
+    review_repo: str,
+    interpreter: str,
+    probe_child_install: bool = False,
+) -> None:
+    """Refuse any ``cases.yaml`` path that would be readable inside the reviewer's read-only sandbox."""
+    resolved_cases = cases_path.resolve()
+    forbidden: list[tuple[str, Path]] = [
+        ("lu_machinery package tree", Path(__file__).resolve().parents[2]),
+        ("interpreter venv prefix", Path(os.path.abspath(interpreter)).parent.parent.resolve()),
+        ("base interpreter prefix", Path(os.path.realpath(interpreter)).parent.parent.resolve()),
+    ]
+    try:
+        from lu_machinery.dispatcher import git as dispatcher_git
+        from lu_machinery.dispatcher import write_boundary
+
+        repo_root, _ = dispatcher_git.resolve_repo(review_repo)
+        forbidden.append((f"--review-repo {review_repo!r} checkout", repo_root.resolve()))
+        product = write_boundary._product_checkout()
+        if product is not None:
+            forbidden.append(("product checkout", product.resolve()))
+    except (ImportError, OSError, RuntimeError, ValueError):
+        pass
+    if probe_child_install:
+        probe = github_client.run(
+            [
+                interpreter,
+                "-I",
+                "-c",
+                "from lu_machinery.common.repo_root import machinery_path; "
+                "print(machinery_path('dispatcher/write_boundary.py').parents[2].resolve())",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if probe.returncode != 0 or not probe.stdout.strip():
+            detail = (probe.stderr.strip() or probe.stdout.strip())[-300:]
+            raise PlantedDefectError(
+                f"interpreter {interpreter!r} cannot import lu_machinery under -I: {detail or f'exit {probe.returncode}'}"
+            )
+        forbidden.append(("dispatched lu_machinery installation", Path(probe.stdout.strip()).resolve()))
+    for label, root in forbidden:
+        if resolved_cases.is_relative_to(root):
+            raise PlantedDefectError(
+                f"cases file {cases_path} lies inside {label} ({root}) and would be readable by the reviewer; "
+                "keep cases.yaml outside the packaged wheel, venv, and reviewer checkouts"
+            )
+
+
+def case_digest(case: PlantedCase) -> str:
+    """Deterministic SHA-256 binding one planted case's diff and expected defects."""
+    canonical = json.dumps(
+        {
+            "id": case.id,
+            "task_family": case.task_family,
+            "risk": case.risk,
+            "context": case.context,
+            "diff": case.diff,
+            "expected_findings": [
+                {
+                    "id": item.id,
+                    "path": item.path,
+                    "lines": list(item.lines),
+                    "min_priority": item.min_priority,
+                    "category": item.category,
+                    "summary": item.summary,
+                }
+                for item in case.expected_findings
+            ],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def findings_digest(blocking_findings: Sequence[Mapping[str, Any]]) -> str:
+    """Deterministic SHA-256 binding the exact blocking findings sent to an outside-family judge."""
+    canonical = json.dumps(
+        list(blocking_findings),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def validate_review_repo(review_repo: str) -> str:
@@ -189,7 +294,7 @@ def validate_review_repo(review_repo: str) -> str:
 
 def load_cases(path: Path | None = None, *, task_families: Sequence[str] | None = None) -> tuple[list[PlantedCase], str]:
     """Load, validate, and hash the planted-defect set; fail closed on any malformed entry."""
-    target = Path(path or CASES_PATH)
+    target = Path(path) if path is not None else default_cases_path()
     try:
         raw_bytes = target.read_bytes()
     except OSError as exc:
@@ -617,6 +722,10 @@ def _validate_adjudication(
         return None
     if judge_seat.family != judge_family or judge_seat.family == reviewer_family:
         return None
+    if adjudication.get("case_sha256") != case_digest(case):
+        return None
+    if adjudication.get("findings_sha256") != findings_digest(blocking_findings):
+        return None
     if not isinstance(raw_matches, Mapping):
         return None
     expected_ids = {item.id for item in case.expected_findings}
@@ -942,9 +1051,10 @@ def manifest_payload(
     *,
     run_label: str,
     review_repo: str,
+    run_id: str | None = None,
     judge: SeatConfig | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,
         "cases_sha256": cases_sha256,
         "seat": seat.seat,
@@ -972,6 +1082,13 @@ def manifest_payload(
         "task_families": sorted({case.task_family for case in cases}),
         "case_ids": [case.id for case in cases],
     }
+    if run_id is not None:
+        payload["run_id"] = run_id
+    return payload
+
+
+def _new_run_id() -> str:
+    return uuid.uuid4().hex[:8]
 
 
 def _verify_row_binding(row: Mapping[str, Any], expected: Mapping[str, Any], *, source: str) -> None:
@@ -982,7 +1099,7 @@ def _verify_row_binding(row: Mapping[str, Any], expected: Mapping[str, Any], *, 
             )
 
 
-def _ensure_run_manifest(out_dir: Path, expected: Mapping[str, Any]) -> None:
+def _ensure_run_manifest(out_dir: Path, expected_without_run_id: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     manifest_path = out_dir / _MANIFEST_FILE
     results_path = out_dir / "results.jsonl"
     if manifest_path.exists():
@@ -990,22 +1107,31 @@ def _ensure_run_manifest(out_dir: Path, expected: Mapping[str, Any]) -> None:
             existing = json_depth.loads(manifest_path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
         except (OSError, ValueError, RecursionError) as exc:
             raise PlantedDefectError(f"unreadable {_MANIFEST_FILE} in {out_dir}: {exc}") from exc
-        if existing != dict(expected):
+        if not isinstance(existing, dict):
+            raise PlantedDefectError(f"{_MANIFEST_FILE} in {out_dir} must be a JSON object")
+        existing_run_id = existing.get("run_id")
+        if not isinstance(existing_run_id, str) or not _RUN_ID_RE.fullmatch(existing_run_id):
+            raise PlantedDefectError(f"{_MANIFEST_FILE} in {out_dir} has invalid or missing run_id")
+        expected = {**expected_without_run_id, "run_id": existing_run_id}
+        if existing != expected:
             diffs = [
                 key
-                for key in sorted(set(expected) | (set(existing) if isinstance(existing, Mapping) else set()))
-                if not isinstance(existing, Mapping) or existing.get(key) != expected.get(key)
+                for key in sorted(set(expected) | set(existing))
+                if existing.get(key) != expected.get(key)
             ]
             raise PlantedDefectError(
                 f"{_MANIFEST_FILE} in {out_dir} does not match this run (mismatched fields: {', '.join(diffs)}); "
                 "use a fresh --out directory"
             )
-        return
+        return existing_run_id, expected
     if results_path.exists():
         raise PlantedDefectError(
             f"results.jsonl already exists in {out_dir} without {_MANIFEST_FILE}; use a fresh --out directory"
         )
-    _atomic_write_json(manifest_path, expected)
+    run_id = _new_run_id()
+    manifest = {**expected_without_run_id, "run_id": run_id}
+    _atomic_write_json(manifest_path, manifest)
+    return run_id, manifest
 
 
 class _Dispatcher:
@@ -1014,7 +1140,7 @@ class _Dispatcher:
 
     def _cli(self, *args: str) -> subprocess.CompletedProcess[str]:
         proc: subprocess.CompletedProcess[str] = github_client.run(
-            [self.python, "-m", "lu_machinery.dispatch", *args], capture_output=True, text=True, check=False
+            [self.python, "-I", "-m", "lu_machinery.dispatch", *args], capture_output=True, text=True, check=False
         )
         return proc
 
@@ -1056,6 +1182,7 @@ def run_seat(
     hard_timeout: int = 600,
     review_repo: str = DEFAULT_REVIEW_REPO,
     judge: SeatConfig | None = None,
+    cases_path: Path | None = None,
     catalog: Mapping[str, Any] | None = None,
     runner: Callable[[list[str], str, int], tuple[dict[str, Any], str]] | None = None,
 ) -> list[dict[str, Any]]:
@@ -1073,12 +1200,16 @@ def run_seat(
         validate_seat_for_risk(judge_seat, "critical", catalog=cat)
 
     interpreter = resolve_python(python) if runner is None else (python or sys.executable)
+    if cases_path is not None:
+        validate_cases_isolation(
+            cases_path, review_repo=repo_key, interpreter=interpreter, probe_child_install=runner is None
+        )
     briefs_dir = out_dir / "briefs"
     briefs_dir.mkdir(parents=True, exist_ok=True)
-    expected_manifest = manifest_payload(
+    expected_without_run_id = manifest_payload(
         seat, cases, cases_sha256, run_label=run_label, review_repo=repo_key, judge=judge_seat
     )
-    _ensure_run_manifest(out_dir, expected_manifest)
+    run_id, expected_manifest = _ensure_run_manifest(out_dir, expected_without_run_id)
 
     results_path = out_dir / "results.jsonl"
     existing_rows: list[dict[str, Any]] = []
@@ -1123,13 +1254,14 @@ def run_seat(
                     continue
 
         attempt_n = sum(1 for r in rows if r.get("case_id") == case.id) + 1
-        task_id = f"pdef-{run_label}-{seat.seat}-{case.id.lower()}-a{attempt_n}"
+        task_id = f"pdef-{run_label}-{run_id}-{seat.seat}-{case.id.lower()}-a{attempt_n}"
         brief_path = briefs_dir / f"{task_id}.md"
         brief_path.write_text(review_brief(case), encoding="utf-8")
         argv = dispatch_argv(seat, case, brief_path, task_id, hard_timeout=hard_timeout, review_repo=repo_key)
         record, text = execute_fn(argv, task_id, hard_timeout)
         row: dict[str, Any] = {
             "cases_sha256": cases_sha256,
+            "run_id": run_id,
             "seat": seat.seat,
             "catalog_model": seat.catalog_model,
             "agent": seat.agent,
@@ -1177,6 +1309,8 @@ def run_seat(
                             "judge_model": judge_seat.catalog_model,
                             "judge_family": judge_seat.family,
                             "judge_task_id": j_task_id,
+                            "case_sha256": case_digest(case),
+                            "findings_sha256": findings_digest(blocking),
                             "matches": j_matches,
                         }
                         if j_matches is not None
@@ -1225,7 +1359,7 @@ def _parser() -> argparse.ArgumentParser:
             "and prints summary JSON to stdout.\n"
             "Exit codes: 0 done (or dry-run valid); 1 one or more cases failed/unparsed/unattested/pending_adjudication; "
             "2 invalid arguments, seat, manifest, or cases file.\n"
-            "Related: lu_machinery/review/planted_defects/cases.yaml, lu_machinery/config/model_catalog.yaml, #1667"
+            "Related: tests/review/planted_defects/cases.yaml, lu_machinery/config/model_catalog.yaml, #1667"
         ),
     )
     parser.add_argument(
@@ -1253,7 +1387,7 @@ def _parser() -> argparse.ArgumentParser:
         "--cases",
         type=Path,
         default=None,
-        help=f"Path to planted-defect cases YAML (default: {CASES_PATH.name} in package).",
+        help="Path to planted-defect cases YAML kept outside the packaged wheel (default: tests/review/planted_defects/cases.yaml).",
     )
     parser.add_argument(
         "--review-repo",
@@ -1311,7 +1445,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[planted-defects] refused: invalid --run-label {args.run_label!r}", file=sys.stderr)
         return 2
     try:
-        cases, digest = load_cases(args.cases, task_families=args.task_families)
+        resolved_cases_path = Path(args.cases) if args.cases is not None else default_cases_path()
+        all_cases, digest = load_cases(resolved_cases_path)
     except PlantedDefectError as exc:
         print(f"[planted-defects] refused: {exc}", file=sys.stderr)
         return 2
@@ -1330,18 +1465,41 @@ def main(argv: list[str] | None = None) -> int:
         expected_seat: SeatConfig | None = None
         manifest_path = args.score_results.with_name(_MANIFEST_FILE)
         try:
-            if args.seat:
-                expected_seat = resolve_seat(args.seat, effort=args.effort)
-                validate_seat_for_cases(expected_seat, cases)
             if manifest_path.exists():
                 manifest = json_depth.loads(manifest_path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
                 if not isinstance(manifest, Mapping) or manifest.get("cases_sha256") != digest:
                     raise PlantedDefectError(f"{manifest_path} cases_sha256 does not match the selected cases file")
-                if expected_seat is not None and (
-                    manifest.get("catalog_model") != expected_seat.catalog_model
-                    or manifest.get("effort") != expected_seat.effort
+                raw_run_id = manifest.get("run_id")
+                if not isinstance(raw_run_id, str) or not _RUN_ID_RE.fullmatch(raw_run_id):
+                    raise PlantedDefectError(f"{manifest_path} has invalid or missing run_id")
+                raw_case_ids = manifest.get("case_ids")
+                all_by_id = {case.id: case for case in all_cases}
+                if (
+                    not isinstance(raw_case_ids, list)
+                    or not raw_case_ids
+                    or not all(isinstance(cid, str) and cid in all_by_id for cid in raw_case_ids)
+                    or len(set(raw_case_ids)) != len(raw_case_ids)
                 ):
-                    raise PlantedDefectError(f"{manifest_path} seat/effort does not match --seat/--effort")
+                    raise PlantedDefectError(f"{manifest_path} has invalid or unknown case_ids")
+                manifest_id_set = set(raw_case_ids)
+                if args.task_families:
+                    selected = [case for case in all_cases if case.task_family in set(args.task_families)]
+                    extra = sorted({case.id for case in selected} - manifest_id_set)
+                    if not selected or extra:
+                        raise PlantedDefectError(
+                            f"requested task families include cases outside {manifest_path} cohort: {', '.join(extra)}"
+                        )
+                    cases = selected
+                else:
+                    cases = [all_by_id[cid] for cid in raw_case_ids]
+                if args.seat:
+                    expected_seat = resolve_seat(args.seat, effort=args.effort)
+                    validate_seat_for_cases(expected_seat, cases)
+                    if (
+                        manifest.get("catalog_model") != expected_seat.catalog_model
+                        or manifest.get("effort") != expected_seat.effort
+                    ):
+                        raise PlantedDefectError(f"{manifest_path} seat/effort does not match --seat/--effort")
                 for idx, row in enumerate(rows, start=1):
                     _verify_row_binding(row, manifest, source=f"results.jsonl line {idx}")
                 if expected_seat is None and isinstance(manifest.get("seat") or manifest.get("catalog_model"), str):
@@ -1350,6 +1508,16 @@ def main(argv: list[str] | None = None) -> int:
                         effort=str(manifest.get("effort") or "high"),
                     )
             else:
+                cases = (
+                    [case for case in all_cases if case.task_family in set(args.task_families)]
+                    if args.task_families
+                    else list(all_cases)
+                )
+                if not cases:
+                    raise PlantedDefectError(f"no cases matched task_families={sorted(set(args.task_families or ()))}")
+                if args.seat:
+                    expected_seat = resolve_seat(args.seat, effort=args.effort)
+                    validate_seat_for_cases(expected_seat, cases)
                 baseline: dict[str, Any] | None = None
                 for idx, row in enumerate(rows, start=1):
                     if row.get("cases_sha256") is not None and row.get("cases_sha256") != digest:
@@ -1368,12 +1536,26 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2, sort_keys=True))
         return 0 if scores["overall"]["unknown_count"] == 0 else 1
 
+    cases = (
+        [case for case in all_cases if case.task_family in set(args.task_families)]
+        if args.task_families
+        else list(all_cases)
+    )
+    if not cases:
+        print(f"[planted-defects] refused: no cases matched task_families={sorted(set(args.task_families or ()))}", file=sys.stderr)
+        return 2
     if not args.seat:
         print("[planted-defects] refused: --seat is required unless --score-results is given", file=sys.stderr)
         return 2
     try:
         review_repo = validate_review_repo(args.review_repo)
         interpreter = resolve_python(args.python)
+        validate_cases_isolation(
+            resolved_cases_path,
+            review_repo=review_repo,
+            interpreter=interpreter,
+            probe_child_install=not args.dry_run,
+        )
         seat = resolve_seat(args.seat, effort=args.effort)
         validate_seat_for_cases(seat, cases)
         judge_seat = resolve_judge_seat(seat, judge=args.judge) if any(c.expected_findings for c in cases) else None
@@ -1382,12 +1564,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.dry_run:
+        dry_run_id = _new_run_id()
         planned = []
         for case in cases:
-            task_id = f"pdef-{args.run_label}-{seat.seat}-{case.id.lower()}-a1"
+            task_id = f"pdef-{args.run_label}-{dry_run_id}-{seat.seat}-{case.id.lower()}-a1"
             brief = Path("<out>/briefs") / f"{task_id}.md"
             cmd = [
                 interpreter,
+                "-I",
                 "-m",
                 "lu_machinery.dispatch",
                 *dispatch_argv(seat, case, brief, task_id, hard_timeout=args.hard_timeout, review_repo=review_repo),
@@ -1403,6 +1587,7 @@ def main(argv: list[str] | None = None) -> int:
         payload = {
             "dry_run": True,
             "cases_sha256": digest,
+            "run_id": dry_run_id,
             "python": interpreter,
             "review_repo": review_repo,
             "seat": {
@@ -1450,6 +1635,7 @@ def main(argv: list[str] | None = None) -> int:
             hard_timeout=args.hard_timeout,
             review_repo=review_repo,
             judge=judge_seat,
+            cases_path=resolved_cases_path,
         )
     except PlantedDefectError as exc:
         print(f"[planted-defects] refused: {exc}", file=sys.stderr)
@@ -1458,6 +1644,7 @@ def main(argv: list[str] | None = None) -> int:
     live_summary: dict[str, Any] = {
         "cases_sha256": digest,
         "run_label": args.run_label,
+        "run_id": rows[-1]["run_id"] if rows else None,
         "review_repo": review_repo,
         "seat": {
             "seat": seat.seat,

@@ -4640,7 +4640,13 @@ def test_precision_reports_denominator_and_excludes_unlabelled_findings(tmp_path
     assert by_model["gpt-6.2-sol"]["real_precision"] == stats._rate(1, 2)
     assert by_model["gpt-6.2-sol"]["real_precision_ci"] == stats._wilson(1, 2)
 
-    # Planted-defect set: opaque IDs, isolated reviewer repo, catalog risk gates, interpreter resolution (F5/F6/F7).
+    # Planted-defect set: opaque IDs, answer key outside lu_machinery wheel, catalog risk gates,
+    # preserved venv symlink, and unique per-run task namespaces (F2/F5/F6/F7).
+    import os
+
+    cases_file = planted_defects.default_cases_path()
+    assert not cases_file.resolve().is_relative_to(Path(planted_defects.__file__).resolve().parents[2])
+    assert planted_defects.resolve_python(sys.executable) == os.path.abspath(sys.executable)
     cases, digest = planted_defects.load_cases()
     assert {case.task_family for case in cases} == set(planted_defects.TASK_FAMILIES)
     for case in cases:
@@ -4651,14 +4657,19 @@ def test_precision_reports_denominator_and_excludes_unlabelled_findings(tmp_path
     capsys.readouterr()
     assert planted_defects.main(["--seat", "sol", "--review-repo", "machinery", "--dry-run"]) == 2
     assert planted_defects.main(["--seat", "sol", "--python", str(tmp_path / "missing-python"), "--dry-run"]) == 2
-    assert planted_defects.main(["--seat", "sol", "--dry-run"]) == 0
+    assert planted_defects.main(["--seat", "sol", "--effort", "high", "--dry-run"]) == 0
     dry_payload = json.loads(capsys.readouterr().out)
+    assert planted_defects.main(["--seat", "sol", "--effort", "medium", "--dry-run"]) == 0
+    dry_payload_med = json.loads(capsys.readouterr().out)
+    assert dry_payload["run_id"] != dry_payload_med["run_id"]
+    assert dry_payload["planned"][0]["command"] != dry_payload_med["planned"][0]["command"]
     assert dry_payload["cases_sha256"] == digest and dry_payload["defects_total"] == 9
     assert dry_payload["review_repo"] == "public"
     assert dry_payload["judge"]["family"] != dry_payload["seat"]["family"]
     assert Path(dry_payload["python"]).is_absolute()
 
-    # F2 manifest binding, F3 review_complete=True + attestation re-verification, F4 outside-family adjudication.
+    # F2 manifest binding, F3 review_complete=True + attestation re-verification,
+    # F4 reply-bound outside-family adjudication, F8 manifest cohort default on --score-results.
     code_cases, _ = planted_defects.load_cases(task_families=["code"])
     sol_seat = planted_defects.resolve_seat("sol")
     opus_seat = planted_defects.resolve_seat("opus")
@@ -4682,7 +4693,7 @@ def test_precision_reports_denominator_and_excludes_unlabelled_findings(tmp_path
     incomplete_json = json.dumps(_reply("incorrect", [_finding("F1", "app/window.py", 10, "Bug", "Details")], complete=False))
     assert planted_defects.runner._parse_review_reply(incomplete_json) is None
 
-    # F2: run_seat writes run-manifest.json and refuses mismatched reuse of --out.
+    # F2: run_seat writes run-manifest.json (with run_id) and refuses mismatched reuse of --out.
     run_dir = tmp_path / "pdef-run"
 
     def _fake_runner(argv: list[str], task_id: str, _timeout: int) -> tuple[dict[str, object], str]:
@@ -4700,24 +4711,30 @@ def test_precision_reports_denominator_and_excludes_unlabelled_findings(tmp_path
 
     run_rows = planted_defects.run_seat(
         sol_seat, code_cases, cases_sha256=digest, out_dir=run_dir, run_label="r1",
-        python=sys.executable, runner=_fake_runner,
+        python=sys.executable, cases_path=cases_file, runner=_fake_runner,
     )
     assert (run_dir / "run-manifest.json").is_file()
     with pytest.raises(planted_defects.PlantedDefectError):
         planted_defects.run_seat(
             opus_seat, code_cases, cases_sha256=digest, out_dir=run_dir, run_label="r1",
-            python=sys.executable, runner=_fake_runner,
+            python=sys.executable, cases_path=cases_file, runner=_fake_runner,
         )
 
-    assert planted_defects.main(["--task-family", "code", "--score-results", str(run_dir / "results.jsonl")]) == 1
+    # F8: --score-results derives the 4-case cohort from run-manifest.json without repeating --task-family,
+    # and refuses a task-family filter outside the manifest cohort.
+    assert planted_defects.main(["--task-family", "infra", "--score-results", str(run_dir / "results.jsonl")]) == 2
+    capsys.readouterr()
+    assert planted_defects.main(["--score-results", str(run_dir / "results.jsonl")]) == 1
     scored = json.loads(capsys.readouterr().out)["scores"]["overall"]
+    assert scored["cases_total"] == 4 and scored["cases_missing"] == 0
     assert scored["recall"] == {"value": round(1 / 3, 3), "n": 3, "low_sample": True}
     assert scored["precision"] == {"value": 0.5, "n": 2, "low_sample": True}
     assert scored["clean_false_alarm_rate"] == {"value": 1.0, "n": 1, "low_sample": True}
     assert scored["unknown_count"] == 1 and scored["cases_unparsed"] == 1
 
     # F3 & F4 offline hardening: bare unattested row -> unattested; negated keyword finding without adjudication
-    # -> pending_adjudication (0 credited); same-family judge rejected; outside-family null adjudication -> 0/1 precision.
+    # -> pending_adjudication (0 credited); prior run's adjudication replayed against a different F1 rejected;
+    # same-family judge rejected; reply-bound outside-family null adjudication -> 0/1 precision.
     negated_finding = _finding(
         "F1", "app/window.py", 10,
         "The half-open boundary <= until is already correct",
@@ -4735,10 +4752,26 @@ def test_precision_reports_denominator_and_excludes_unlabelled_findings(tmp_path
     assert s_unadj["cases_pending_adjudication"] == 1 and s_unadj["cases_unattested"] == 1
     assert s_unadj["defects_found"] == 0 and s_unadj["clean_cases_scored"] == 0
 
-    same_family_adj = {"PD-01": {"judge_model": "gpt-6.2-sol", "judge_family": "openai", "matches": {"D1": "F1"}}}
+    replayed_adj = {"PD-01": run_rows[0]["adjudication"]}
+    s_replayed = planted_defects.score_results(code_cases[:1], [unadj_row], seat=sol_seat, adjudications=replayed_adj)["overall"]
+    assert s_replayed["cases_pending_adjudication"] == 1 and s_replayed["defects_found"] == 0
+
+    case_sha = planted_defects.case_digest(code_cases[0])
+    negated_sha = planted_defects.findings_digest([negated_finding])
+    same_family_adj = {
+        "PD-01": {
+            "judge_model": "gpt-6.2-sol", "judge_family": "openai",
+            "case_sha256": case_sha, "findings_sha256": negated_sha, "matches": {"D1": "F1"},
+        }
+    }
     s_same = planted_defects.score_results(code_cases[:1], [unadj_row], seat=sol_seat, adjudications=same_family_adj)["overall"]
     assert s_same["cases_pending_adjudication"] == 1 and s_same["defects_found"] == 0
 
-    null_adj = {"PD-01": {"judge_model": "claude-opus-5-5", "judge_family": "anthropic", "matches": {"D1": None}}}
+    null_adj = {
+        "PD-01": {
+            "judge_model": "claude-opus-5-5", "judge_family": "anthropic",
+            "case_sha256": case_sha, "findings_sha256": negated_sha, "matches": {"D1": None},
+        }
+    }
     s_null = planted_defects.score_results(code_cases[:1], [unadj_row], seat=sol_seat, adjudications=null_adj)["overall"]
     assert s_null["cases_scored"] == 1 and s_null["defects_found"] == 0 and s_null["precision"] == {"value": 0.0, "n": 1, "low_sample": True}
