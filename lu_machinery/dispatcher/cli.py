@@ -2,44 +2,49 @@
 
 import argparse
 import contextlib
-import copy
 import functools
-import json
+import importlib
 import math
 import os
 import re
-import subprocess
 import sys
 import time
-import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import get_args
+from typing import TYPE_CHECKING
 
-from lu_machinery import cto_safe_mode
-from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
-from lu_machinery.common.git_context import validate_plain_branch_name
-from lu_machinery.common.git_credentials import active_slug, repository_registry
-from lu_machinery.dispatcher import (
-    admission,
-    agy_sandbox,
-    checks,
-    git,
-    headroom,
-    host_admission,
-    ownership,
-    pool_selector,
-    providers,
-    review_attempt,
-    runtime_context,
-    scope,
-    store,
-    worker,
-)
-from lu_machinery.dispatcher.environment import child_env, probe_env
-from lu_machinery.dispatcher.types import ReviewAccess, StartRefusal, TaskSpec
-from lu_machinery.dispatcher.watchdog import DEFAULT_INITIAL_RESPONSE_TIMEOUT_S, DEFAULT_SILENCE_TIMEOUT_S, deadlines
-from lu_machinery.orchestration.task_record_store import NonFiniteRecordValue
+if TYPE_CHECKING:
+    import subprocess
+
+    from lu_machinery.dispatcher.types import TaskSpec
+
+# The modules a command runs on, loaded when its code first runs and never for help or a usage error. They stay
+# readable as ``cli.<name>`` (PEP 562), so a caller that patches one patches the module itself.
+_EXECUTION_MODULES = {
+    name: f"lu_machinery.dispatcher.{name}"
+    for name in (
+        "admission", "agy_sandbox", "checks", "git", "headroom", "host_admission", "ownership", "pool_selector",
+        "providers", "review_attempt", "runtime_context", "scope", "store", "worker",
+    )
+} | {"cto_safe_mode": "lu_machinery.cto_safe_mode"}
+
+# What the help text prints from modules this one loads late, spelled out so help imports none of them.
+# The linked test pins each to its owner.
+_SPARSE_EXCLUDE_DEFAULT = (
+    "curriculum", "data/datasets", "data/lexicon", "data/processed", "data/projects", "registry/lexicon/source-inventory",
+    "registry/lexicon/source-inventory-review-decisions", "registry/projects", "site/src/content", "site/src/data", "wiki",
+)  # git.SPARSE_EXCLUDE_DEFAULT, sorted
+_HANDOFF_RECEIPT_SCHEMA = "lu.dispatch.orchestrator-handoff-receipt.v1"  # store.HANDOFF_RECEIPT_SCHEMA
+_REVIEW_ACCESS = ("isolated", "full")  # types.ReviewAccess
+_SILENCE_TIMEOUT_S = 3600  # watchdog.DEFAULT_SILENCE_TIMEOUT_S
+_INITIAL_RESPONSE_TIMEOUT_S = 600  # watchdog.DEFAULT_INITIAL_RESPONSE_TIMEOUT_S
+
+
+def __getattr__(name: str):
+    if name in _EXECUTION_MODULES:
+        return importlib.import_module(_EXECUTION_MODULES[name])
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # Grok runs through Cursor's TUI: --agent cursor --model grok-4.7-high (grok-build is the separate Grok TUI).
 ALIASES = dict(sol="codex", gemini="agy", deepseek="opencode")
@@ -225,7 +230,7 @@ def build_parser() -> argparse.ArgumentParser:
         dispatch.add_argument(f"--{flag}", help="Bound review: id or manifest file for --review-attempt; all three "
                               "required, with a rendered --prompt-file; use --pinned-head, not --branch or --pr; "
                               "runs inside the attempt boundary (default: none)")
-    dispatch.add_argument("--review-access", choices=get_args(ReviewAccess),
+    dispatch.add_argument("--review-access", choices=_REVIEW_ACCESS,
                           help="Bound review access; full needs --full-checkout (default: isolated for bound attempts)")
     dispatch.add_argument(
         "--force-admission", metavar="REASON",
@@ -259,18 +264,18 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument(
         "--sparse-include", action="append", default=[], metavar="DIR",
         help="Keep a default-excluded tree; repeatable (default: inferred from owned paths). Example: --sparse-include curriculum. "
-        "Excluded: " + ", ".join(sorted(git.SPARSE_EXCLUDE_DEFAULT)),
+        "Excluded: " + ", ".join(_SPARSE_EXCLUDE_DEFAULT),
     )
     dispatch.add_argument(
         "--hard-timeout", type=finite_number, default=7200, help="Deadline seconds; 0 disables (default: 7200)"
     )
     dispatch.add_argument(
-        "--silence-timeout", type=int, default=DEFAULT_SILENCE_TIMEOUT_S, metavar="SECS",
+        "--silence-timeout", type=int, default=_SILENCE_TIMEOUT_S, metavar="SECS",
         help="Kill with status timeout after no stdout output for SECS (AGY also counts model requests); "
              "stderr and liveness files never count; 0 disables, --hard-timeout still applies (default: 3600)",
     )
     dispatch.add_argument(
-        "--initial-response-timeout", type=int, default=DEFAULT_INITIAL_RESPONSE_TIMEOUT_S, metavar="SECS",
+        "--initial-response-timeout", type=int, default=_INITIAL_RESPONSE_TIMEOUT_S, metavar="SECS",
         help="Kill with status timeout if no first stdout output (AGY also counts model requests) "
              "arrives within SECS; stderr never counts; 0 disables (default: 600)",
     )
@@ -302,7 +307,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"Examples:\n  .venv/bin/python {_DISPATCH} handoff-receipt \"$LEARN_UKRAINIAN_DISPATCH_TASK_ID\" "
         "--run-nonce NONCE --stream epic:1122 --handoff-ref 4711\n"
-        f"Outputs: JSON receipt (schema {store.HANDOFF_RECEIPT_SCHEMA}) with receipt_id, stream, task_id,\n"
+        f"Outputs: JSON receipt (schema {_HANDOFF_RECEIPT_SCHEMA}) with receipt_id, stream, task_id,\n"
         "  run_nonce, handoff_ref and recorded_at.\n"
         "Side effects: writes the receipt into the turn's own task record, once.\n"
         "Exit codes: 0 receipt recorded or identical retry; 2 refused or failed: another task's id, another\n"
@@ -389,7 +394,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def child_env(spec: TaskSpec) -> dict[str, str]:
+    """``environment.child_env``, loaded when a dispatch first needs it; a name here a caller may patch."""
+    from lu_machinery.dispatcher import environment
+
+    return environment.child_env(spec)
+
+
 def _tree_size(tree: str) -> int | None:
+    import subprocess
+
     try:
         output = subprocess.run(["du", "-s", "-B1", "-x", "--", tree], capture_output=True, text=True,
                                 timeout=60, check=True).stdout
@@ -400,6 +414,7 @@ def _tree_size(tree: str) -> int | None:
 
 def _worktrees(repo_key: str | None, include_archive: bool) -> list[dict]:
     """Join the repository's registered linked worktrees with the task records that name them."""
+    from lu_machinery.dispatcher import git, store
     from lu_machinery.orchestration.worktree_claims import repository_registration
 
     main_root, registered = repository_registration(git.resolve_repo(repo_key)[0])
@@ -446,6 +461,11 @@ def _orchestrator_entry(args, agent: str, *, requested: bool) -> dict:
     name, starts with ``host_admission.TURN_TASK_PREFIX`` (one is generated when omitted), and its tree is never
     placed elsewhere (``--worktree PATH``).
     """
+    import uuid
+
+    from lu_machinery import cto_safe_mode
+    from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
+    from lu_machinery.dispatcher import host_admission, store
     from lu_machinery.orchestration import task_record_store
     from lu_machinery.session_streams.model import validate_stream_id
 
@@ -505,6 +525,7 @@ def _parent_linkage(task_id: str) -> dict:
     it after a crash; a turn that is not running (settled or settling) dispatches nothing. A child of
     any other running task names that task's run nonce.
     """
+    from lu_machinery.dispatcher import ownership, store
     from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
 
     parent = os.environ.get(ownership.TASK_ID_ENV)
@@ -561,6 +582,7 @@ def _dispatch_ticket(card: str | None, brief: str, repository: str) -> str | Non
 
 
 def _review_ticket(author_task_id: str | None, repo_key: str) -> dict[str, object]:
+    from lu_machinery.dispatcher import store
     from lu_machinery.telemetry import emit
 
     if author_task_id is None:
@@ -581,6 +603,33 @@ def _dispatch(args) -> int:
     # One trace identity per dispatch, minted before anything of it exists: every refusal record, the admission hold,
     # the task record, the supervisor and a provider launched from ``child_env`` carry it. A dispatch started inside a traced run joins that trace
     # through the TRACEPARENT it inherited; an invalid one refuses (TRACETEL-1128 Slice 3).
+    import json
+    import subprocess
+    import uuid
+
+    from lu_machinery import cto_safe_mode
+    from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
+    from lu_machinery.common.git_context import validate_plain_branch_name
+    from lu_machinery.common.git_credentials import active_slug, repository_registry
+    from lu_machinery.dispatcher import (
+        admission,
+        agy_sandbox,
+        checks,
+        git,
+        headroom,
+        host_admission,
+        ownership,
+        pool_selector,
+        providers,
+        review_attempt,
+        runtime_context,
+        scope,
+        store,
+        worker,
+    )
+    from lu_machinery.dispatcher.environment import probe_env
+    from lu_machinery.dispatcher.types import StartRefusal, TaskSpec
+    from lu_machinery.dispatcher.watchdog import deadlines
     from lu_machinery.telemetry import emit
 
     trace = emit.mint_trace()
@@ -1175,6 +1224,8 @@ def _dispatch(args) -> int:
 
 
 def _status_or_fail_payload(task_id: str, *, run_nonce: str | None = None) -> dict:
+    from lu_machinery.dispatcher import store, worker
+
     try:
         record = store.read(task_id, run_nonce or None)
     except ValueError as exc:
@@ -1206,6 +1257,8 @@ def _status_or_fail_payload(task_id: str, *, run_nonce: str | None = None) -> di
 
 def _retain_worktree(task_id: str, *, hold: bool) -> dict:
     """Set or clear ``worktree_retention_hold`` under the task lock. Never pushes or removes."""
+    from lu_machinery.dispatcher import store
+
     path = store.record_path(task_id)
     with store.task_state_lock(path):
         record = store.read(task_id)
@@ -1228,6 +1281,8 @@ def _retain_worktree(task_id: str, *, hold: bool) -> dict:
 
 
 def _status_or_fail(args: argparse.Namespace) -> int:
+    import json
+
     try:
         status = _status_or_fail_payload(args.task_id, run_nonce=args.run_nonce)
     except (OSError, ValueError, TypeError, AttributeError) as exc:
@@ -1296,6 +1351,12 @@ def _failed_operation(exc: subprocess.CalledProcessError) -> str:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    # Loaded after parsing, so help and a usage error never pay for them, and before the ``try``, whose handlers name them.
+    import json
+    import subprocess
+
+    from lu_machinery.dispatcher import host_admission, store, worker
+
     try:
         if args.command == "status-or-fail":
             return _status_or_fail(args)
@@ -1364,6 +1425,11 @@ def _observe_listed(record: dict) -> dict:
     stays valid JSON for strict readers; stderr names the first such field, and the record on disk is
     unchanged.
     """
+    import copy
+
+    from lu_machinery.dispatcher import store, worker
+    from lu_machinery.orchestration.task_record_store import NonFiniteRecordValue
+
     task_id = record.get("task_id")
     try:
         row = worker._observe(copy.deepcopy(record))
