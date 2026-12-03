@@ -192,6 +192,7 @@ Before dispatching an open issue, run `git log "$BASE_SHA" --oneline --grep='#<N
 A write brief names the open issue card its PR closes unless the change is Trivial tier: the publisher refuses a non-Trivial PR without an open linked issue (`PR_ISSUE_LINK_REQUIRED`).
 A brief's MAIN-PROBE line (its evidence for a claimed defect) quotes the output of the authoritative check for that defect, run on current main or the live host, for example `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.agent_deploy --check --project-root <affected root>` (plus `--workspace` for the CTO workspace) for config drift, the merged-PR search for a stale card, or the live endpoint for a runtime claim.
 A symptom message or an issue's line numbers alone are not evidence.
+A brief's stop or proof condition names a proof the worker can run: before dispatch, check that a tool or CI path exists that produces that proof for this change, and rewrite any condition that has none (a census nobody measured, a hosted replay of a check that CI loads from the base commit).
 Before briefing a fix for a refusal or a fail-closed check, confirm that the state after the fix is allowed by policy (attested model and variant, operator keep-list, honest provenance); a census or residual that names such a blocker stops the dispatch, and the item is recorded as blocked instead.
 Before choosing owned paths, `git grep` the changed modules' names in `tests/`, including the
 root `tests/*.py` files, and make every file that matches an owned path, so the worker can
