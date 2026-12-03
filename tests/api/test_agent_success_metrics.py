@@ -336,8 +336,12 @@ def test_review_scores_aggregate_by_reviewer_and_author_model(tmp_path):
     _write(tmp_path, {
         "task_id": "sol-failed", "agent": "codex", "model": "gpt-6.1-sol", "status": "failed", "mode": "read-only",
         "started_at": "2026-10-28T01:00:00Z", "review_author_model": "claude-opus-5-5",
+        "error": "review_structured_reply_invalid",
+        "schema_rejection_detail": "structured output is not valid JSON",
     })
-    scores = collect_agent_success(tasks_dir=tmp_path, until=NOW)["review_scores"]
+    report = collect_agent_success(tasks_dir=tmp_path, until=NOW)
+    assert report["by_agent"]["codex"]["failure_classes"]["review_structured_reply_invalid"] == 1
+    scores = report["review_scores"]
     assert scores["by_reviewer_model"]["gpt-6.1-terra"] == {
         "rounds": 2, "scored": 2, "absent": 0, "mean": 9, "median": 9.0,
         # Free prose cannot establish zero findings, so the clean 10/10 has no band to compare.

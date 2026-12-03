@@ -61,6 +61,7 @@ _MODEL_UNAVAILABLE = "agy_model_unavailable: AGY does not offer the requested mo
 class AgyParsedResult(ParsedResult):
     # Settlement may accept this error only after validating the read-only result.
     terminal_warning: str | None = None
+    schema_rejection: str | None = None
 
 
 def _stderr_capacity(stderr: str) -> str | None:
@@ -550,21 +551,25 @@ def parse(
         detail = terminal_failed and error != _BARE_UNSUCCESSFUL
         error = f"agy: exited with status {returncode}" + (f"; {error.removeprefix('agy: ')}" if detail else "")
     if output_schema is not None:
-        from lu_machinery.agent_runtime.adapters._output_schema import structured_result
+        from lu_machinery.agent_runtime.adapters._output_schema import has_submitted_payload, structured_result
 
         # When only the exit failed, the exit error stays and the schema payload stays the reply, because a
         # workspace-write run's merged-delivery rescue checks this reply's content alone (#374).
+        value = result.get("structured_output")
+        terminal_ok = (exit_only or not error) and stream_clean and result.get("status") == "SUCCESS"
+        if terminal_ok and not has_submitted_payload(value):
+            return ParsedResult("", usage, error or "agy: missing structured output", one_model(models),
+                                sources_mcp_call_count=len(sources_calls))
         structured = structured_result(
-            result.get("structured_output"), output_schema, returncode=0 if exit_only else returncode,
-            terminal_ok=(exit_only or not error) and stream_clean and "structured_output" in result
-            and result.get("status") == "SUCCESS",
+            value, output_schema, returncode=0 if exit_only else returncode, terminal_ok=terminal_ok,
         )
-        return ParsedResult(
+        return AgyParsedResult(
             structured.response, usage,
             error or (f"{structured.failure_code}: {structured.stderr_excerpt}" if not structured.ok else None),
             one_model(models),
             sources_mcp_call_count=len(sources_calls),
             incomplete=incomplete,
+            schema_rejection=structured.stderr_excerpt if terminal_ok and not returncode and not structured.ok else None,
         )
     if (
         returncode == 0 and stream_clean and terminal_failed and not incomplete

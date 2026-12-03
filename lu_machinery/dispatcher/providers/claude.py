@@ -314,6 +314,8 @@ def parse(
         return ParsedResult(None, None, f"claude: {result['result']}", rate_limited=True)
     # A schema-bound run returns the receipt on structured_output. The result
     # string can be empty or a preamble; neither one is the receipt.
+    if output_schema is not None and not stream_clean:
+        error = error or "claude: event after terminal result"
     receipt = output_schema is not None and error is None and result.get("subtype") == "success" and result.get("is_error") is not True
     if returncode:
         error = f"claude: exited with status {returncode}"
@@ -333,12 +335,12 @@ def parse(
 
 def _structured_text(result: dict) -> str | None:
     """The terminal result's structured_output as reply text; None when it carries none."""
-    structured = result.get("structured_output") if "structured_output" in result else None
-    if isinstance(structured, str) and structured.strip():
-        return structured
-    if isinstance(structured, dict):
-        return json.dumps(structured)
-    return None
+    from lu_machinery.agent_runtime.adapters._output_schema import has_submitted_payload
+
+    structured = result.get("structured_output")
+    if not has_submitted_payload(structured):
+        return None
+    return structured if isinstance(structured, str) else json.dumps(structured)
 
 
 def _content(event: dict) -> list[dict]:

@@ -390,14 +390,19 @@ def test_schema_symlink_substitution_after_binding_refused(dispatch, agent):
 
 
 @pytest.mark.usefixtures('configured_roots')
-@pytest.mark.parametrize("output,status", [('{}', "failed"), ('prose', "failed"), ('{"verdict":"APPROVE"}', "done")])
+@pytest.mark.parametrize("output,status", [
+    ("{}", "failed"),
+    ("prose", "failed"),
+    ('{"schema_version":"code-review-findings.v1","findings":[],'
+     '"overall":{"correctness":"correct","explanation":"No defects.","confidence":0.9,"review_complete":true}}', "done"),
+])
 @pytest.mark.parametrize("agent", ["sol", "agy"])
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_invalid_schema_result_cannot_settle_done(dispatch, monkeypatch, output, status, agent):
     """Defect classes: a schema-bound read-only review settles done on output its schema refuses; and a read-only
     Codex review crashes in the supervisor before its provider starts because building the launch depends on a
     product module, which a machinery-only runtime cannot import (the stand-in product tree here has no such hook)."""
-    spec, _record = dispatch.invoke(agent=agent)
+    spec, _record = dispatch.invoke(path=None, agent=agent, review=True)
     path = store.record_path(spec.task_id)
     (path.parent / "logs").mkdir()
     spec.final_file.write_text(output)
@@ -432,7 +437,12 @@ def test_invalid_schema_result_cannot_settle_done(dispatch, monkeypatch, output,
     settled = json.loads(path.read_text())
     assert settled["status"] == status
     if status == "failed":
-        assert "structured_output_invalid" in settled["error"]
+        assert settled["error"] == "review_structured_reply_invalid"
+        detail = "structured output does not match schema (required)" if output == "{}" else (
+            "structured output does not match schema (type)" if agent == "agy" else "structured output is not valid JSON"
+        )
+        assert settled["schema_rejection_detail"] == detail
+        assert Path(settled["result_file"]).read_text() == ("" if agent == "agy" else output)
 
 
 _THREAD = "01a1ffab-2851-7251-9966-9ba9d341eb62"  # UUIDv7, as codex-cli 0.171.0 prints it
@@ -757,6 +767,7 @@ def test_agy_structured_missing_capability_preserved():
         parsed = agy.parse(stream, "", 0, None, output_schema=schema)
         assert parsed.error is not None
         assert "structured_output_invalid" in parsed.error
+        assert isinstance(parsed, agy.AgyParsedResult) and parsed.schema_rejection is not None
         assert not parsed.text
     payload["missing_capabilities"] = ["shell"]
     payload["overall"]["correctness"] = "correct"
