@@ -186,7 +186,10 @@ rebaselined to `DELETE`. Rules:
      `kept_now_busy`), unlinks the sidecars and the file, and reports
      per-generation results and free bytes (exit 1 if any failed). Owner lock
      acquisition renames a `.<name>.pruning` left by an interrupted prune back
-     to its name; only another authorized prune removes it. No automation, timer, hook or agent runs `--apply`.
+     to its name; only another authorized prune removes it. If the name was
+     taken again meanwhile (for example by a backup restore), the dry run lists
+     the leftover copy first as a `quarantine: true` remove row bound by inode
+     and content digest, and apply unlinks it under a write lease. No automation, timer, hook or agent runs `--apply`.
    - **Pin any generation that code, a receipt or a running build names by
      path:** `.venv/bin/python -m lu_machinery.storage pin <name> --reason "<who
      needs it and why>"` writes `<name>.pin.json` under the writer lock; `unpin

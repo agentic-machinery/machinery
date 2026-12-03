@@ -2192,6 +2192,8 @@ def _plan_prune(selector: Path, *, keep_newest: int) -> dict[str, Any]:
                     "st_ino": info.st_ino,
                 }
             )
+        # Leftover copies first, so their generation names are clear of quarantines when reached.
+        remove[:0] = _plan_quarantines(directory, can_probe=can_probe)
     return {
         "schema": PRUNE_PLAN_SCHEMA,
         "selected": selected.name,
@@ -2202,6 +2204,73 @@ def _plan_prune(selector: Path, *, keep_newest: int) -> dict[str, Any]:
         "remove_bytes": sum(item["size_bytes"] + item["sidecar_bytes"] for item in remove),
         "plan_sha256": _plan_sha256(selected.name, keep_newest, remove),
     }
+
+
+def _plan_quarantines(directory: Path, *, can_probe: bool) -> list[dict[str, Any]]:
+    """Remove rows for ``.<name>.pruning`` copies an interrupted apply left while ``<name>`` was taken again.
+
+    Lock recovery renames a quarantine back only when its name is free; once a
+    restore has reused the name, the quarantined copy is listed here, bound by
+    inode and content digest in the plan hash, so only an authorized apply
+    removes it. A quarantine that is open, linked twice or unreadable is left.
+    """
+    rows: list[dict[str, Any]] = []
+    for path in sorted(directory.iterdir()):
+        original = path.name[1:].removesuffix(QUARANTINE_SUFFIX)
+        if not (path.name.startswith(".") and path.name.endswith(QUARANTINE_SUFFIX) and is_generation_name(original)):
+            continue
+        if not os.path.lexists(directory / original):
+            continue  # the next writer lock renames it back
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                continue
+            if _generation_lease(path, [], can_probe=can_probe) != "free":
+                continue
+            digest, _stamp = _content_stamp(path)
+        except (GenerationError, FileNotFoundError):
+            continue
+        rows.append(
+            {
+                "name": path.name,
+                "quarantine": True,
+                "size_bytes": info.st_size,
+                "sidecar_bytes": 0,
+                "sha256": digest,
+                "st_ino": info.st_ino,
+            }
+        )
+    return rows
+
+
+def _prune_quarantine(directory: Path, entry: dict[str, Any], *, can_probe: bool) -> tuple[str, int]:
+    """Unlink one planned leftover quarantine under a write lease, bound to its planned inode and digest."""
+    path = directory / entry["name"]
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return "failed:generation_missing", 0
+    if not stat.S_ISREG(info.st_mode) or info.st_ino != entry["st_ino"] or info.st_nlink != 1:
+        return "failed:generation_changed", 0
+    try:
+        digest, hashed = _content_stamp(path)
+    except GenerationError as error:
+        return f"failed:{error.reason}", 0
+    if digest != entry["sha256"]:
+        return "failed:generation_changed", 0
+    if not can_probe:
+        return "kept_lease_unprovable", 0
+    with _write_leases([path]) as (lease, fds):
+        if lease != "free":
+            return ("kept_now_busy" if lease == "busy" else "kept_lease_unprovable"), 0
+        leased = os.fstat(fds[0])
+        if (leased.st_dev, leased.st_ino, leased.st_size, leased.st_mtime_ns, leased.st_ctime_ns) != hashed:
+            return "failed:generation_changed", 0
+        if not _leases_intact(fds):
+            return "kept_now_busy", 0
+        path.unlink()
+    _fsync_path(directory, directory=True)
+    return "removed", info.st_size
 
 
 def _prune_one(
@@ -2222,6 +2291,8 @@ def _prune_one(
     state = inspect_selector(held.selector)
     if state.generation is None or state.generation.name == entry["name"] or state.generation != held.generation:
         return "failed:selector_changed", 0
+    if entry.get("quarantine"):
+        return _prune_quarantine(directory, entry, can_probe=can_probe)
     path = directory / entry["name"]
     try:
         info = path.lstat()

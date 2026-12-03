@@ -155,7 +155,9 @@ def build_parser() -> argparse.ArgumentParser:
             "unless it hashes to --expect-plan, then for each planned generation\n"
             "re-hashes it, holds write leases on it and its sidecars, writes a pruned\n"
             "tombstone receipt, renames it to .<name>.pruning so no open by name can\n"
-            "reach it, re-checks the leases, and unlinks the file and its sidecars."
+            "reach it, re-checks the leases, and unlinks the file and its sidecars.\n"
+            "A .<name>.pruning copy left by an interrupted apply whose name was taken\n"
+            "again is listed first as a quarantine row and removed the same way."
         ),
         epilog=(
             f"Example: .venv/bin/python -m {_mod('storage')} prune --json\n"

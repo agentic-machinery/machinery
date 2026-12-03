@@ -2098,3 +2098,46 @@ def test_prune_apply_refuses_a_plan_that_no_longer_matches(publish_store, capsys
     assert cli.main(["generations", "--json", *store]) == 0
     rows = {row["name"]: row for row in json.loads(capsys.readouterr().out)["generations"]}
     assert rows[g1.name]["present"] is False and rows[g1.name]["receipt_state"] == "pruned"
+
+
+def test_prune_interrupted_apply_quarantine_is_planned_and_removed(publish_store, tmp_path):
+    """Defect class: an interrupted apply leaves a quarantine leftover that blocks every later apply and is hidden by the dry run."""
+    selector, directory, (g1, g2, g3) = _prune_store(publish_store)
+    backup = tmp_path / "backup.db"
+    shutil.copy2(g1, backup)
+    plan = generations.plan_prune(selector)
+
+    class _Crash(BaseException):
+        pass
+
+    real_unlink = Path.unlink
+
+    def crash_on_quarantine(self, *args, **kwargs):
+        if self.name.endswith(generations.QUARANTINE_SUFFIX):
+            raise _Crash
+        return real_unlink(self, *args, **kwargs)
+
+    with pytest.raises(_Crash), generations.writer_lock(selector) as held, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "unlink", crash_on_quarantine)
+        generations.apply_prune(held, expect_plan=plan["plan_sha256"])
+    quarantine = directory / f".{g1.name}{generations.QUARANTINE_SUFFIX}"
+    assert quarantine.exists() and not g1.exists()
+
+    # The operator restores the generation from backup into its vacant name, then the selection moves on.
+    shutil.copy2(backup, g1)
+    hold_database(g1)
+    with generations.writer_lock(selector, allow_selected_receipt_mismatch=True) as held:
+        generations.publish_generation(g1, held, mode="restore", expect_sha256=_sha256_bytes(g1))
+        generations.publish_generation(g3, held, mode="restore")
+        generations.publish_generation(g2, held, mode="restore")
+    assert quarantine.exists() and g1.exists()
+
+    plan = generations.plan_prune(selector)
+    assert [(row["name"], row.get("quarantine", False)) for row in plan["remove"]] == [
+        (quarantine.name, True),
+        (g1.name, False),
+    ]
+    with generations.writer_lock(selector) as held:
+        result = generations.apply_prune(held, expect_plan=plan["plan_sha256"])
+    assert [row["result"] for row in result["results"]] == ["removed", "removed"]
+    assert not quarantine.exists() and not g1.exists() and g2.exists() and g3.exists()
