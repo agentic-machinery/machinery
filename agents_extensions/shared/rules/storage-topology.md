@@ -90,7 +90,10 @@ directory is fsynced (exit 4 / `SelectorSwitchNotDurable` if that fsync fails,
 keeping the already-replaced selector and new generation).
 Published generations are immutable at rest: `storage hold` and `storage lift`
 refuse the store, its generations, and its stages with
-`selected_generation_immutable`. Legacy `WAL` generations (from `bootstrap` or
+`selected_generation_immutable`; the library `hold_database`/`lift_database`
+refuse those files too unless the publisher passes `allow_store_file=True`.
+`python -m lu_machinery.storage verify-selection [--json]` read-only checks the
+selected generation's sha256 against its receipt (exit 1 on mismatch). Legacy `WAL` generations (from `bootstrap` or
 backup) remain readable and restorable under the sidecar checks below, but
 ordinary staged writes refuse them (`selected_generation_legacy_wal`) until
 rebaselined to `DELETE`. Rules:
