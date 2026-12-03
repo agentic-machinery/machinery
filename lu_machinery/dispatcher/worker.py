@@ -2425,7 +2425,7 @@ _SETUP_REFUSAL_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
 
 def _provider_setup_refused(exc: BaseException) -> str:
-    """Format a pre-start provider setup refusal, keeping a safe typed code alongside the class name."""
+    """Format a launch or relaunch provider setup refusal, keeping a safe typed code alongside the class name."""
     name = type(exc).__name__
     code = getattr(exc, "code", None)
     if isinstance(code, str):
@@ -2750,11 +2750,19 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
 
         while True:
             correcting = pending_correction is not None
-            if pending_conversation:
-                invocation = runtime_context.build(spec, _provider_env(spec), conversation=pending_conversation)
-            elif correcting:
-                invocation = runtime_context.build(spec, _provider_env(spec), launch_prompt=pending_correction)
-                pending_correction = None
+            if pending_conversation or correcting:
+                try:
+                    if pending_conversation:
+                        invocation = runtime_context.build(spec, _provider_env(spec), conversation=pending_conversation)
+                    else:
+                        invocation = runtime_context.build(spec, _provider_env(spec), launch_prompt=pending_correction)
+                        pending_correction = None
+                except CodexAccountRefused as exc:
+                    status, error = "failed", str(exc)
+                    return
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    status, error = "failed", _provider_setup_refused(exc)
+                    return
             # The first launch keeps the timeout the caller passed. Only a continuation
             # spends what remains of that same deadline, and a spent deadline does not
             # become the unlimited timeout a zero means.
