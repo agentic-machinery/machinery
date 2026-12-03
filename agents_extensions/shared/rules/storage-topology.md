@@ -29,7 +29,9 @@ as directories. If roots are missing or ambiguous, treat bulk as **unavailable**
 3. **Never** set active DB tooling to a path under an external mount or
    a network share.
 4. **Never** delete, move, or auto-evict bulk corpus, Drive objects, or SMB
-   payloads unless a separate operator-authorized task says so.
+   payloads unless a separate operator-authorized task says so. Old Sources
+   generations are removed only that way, through `storage prune --apply`
+   (Sources store generations, rule 5).
 5. **Local cache:** report-only. Use standard operating system or cloud provider tools to free space.
    Do not invent eviction commands.
 6. **Bulk mirror maintenance:** only
@@ -121,7 +123,9 @@ rebaselined to `DELETE`. Rules:
    rebaseline`) — verifying the selected generation is unchanged and held. Owner
    lock acquisition recovers interrupted transient staging, link, and temp
    receipt files, verifies and promotes a matching legacy `staged` receipt on
-   the selected generation, and logs unselected orphans without deleting them.
+   the selected generation, renames an ordinary `.<name>.pruning` left by an
+   interrupted `prune --apply` (regular, one link, no sidecars of its own) back
+   to its vacant name, and logs unselected orphans without deleting them.
    Never rename, copy, or link over `data/sources.db` or a generation by hand.
 3. **Rebaseline a legacy `WAL` or receipt-drifted source in a maintenance
    window** with `.venv/bin/python -m lu_machinery.storage rebaseline
@@ -150,8 +154,78 @@ rebaselined to `DELETE`. Rules:
    filename's 12-hex digest suffix before writing a `published` receipt.
 5. **Inspect read-only; never delete a generation from automation.** Use
    `.venv/bin/python -m lu_machinery.storage generations [--json]` to inspect the
-   selector and retained generations. Pruning is an explicit operator command
-   (not yet available).
+   selector, retained generations, pins and `pruned` tombstones. Only an
+   operator removes generations, in two steps:
+   - Dry run (read-only apart from momentary write-lease probes):
+     `.venv/bin/python -m lu_machinery.storage prune [--keep-newest N] --json`
+     prints one row for every generation and every `.<name>.pruning`
+     quarantine, `keep` or `remove`, each with reason codes, the bytes the
+     remove rows free, and the `plan_sha256` of the whole plan (every row,
+     reason, file identity, digest, the selection, `--keep-newest` and the
+     resolved last switch). It classifies each name together with its
+     quarantine, by the table below. The newest two are a hard floor
+     (`--keep-newest` below 2 refuses `invalid_keep_newest`).
+   - The last switch: every selector switch first writes
+     `sources-generations/.last-switch.json`, naming the generation it
+     displaces and the new selector link by device, inode and mtime, with the
+     previously committed answer as `prior` (so a crash between the record and
+     the switch still resolves). The plan refuses `last_switch_unresolved` (exit
+     3) when no record names the live link: a store whose selection predates
+     records, or a switch made by hand or by another tool. A receipt's
+     `previous` never stands in; the next publish or restore records it.
+   - Apply, only as an operator-authorized task that quotes that hash:
+     `prune --apply --expect-plan <plan_sha256> --json`. It takes the writer
+     lock (whose recovery may rename a pending quarantine back, which changes
+     the plan), re-derives the plan, refuses `prune_plan_changed` (exit 3)
+     unless the hash matches, then runs only the remove rows in plan order.
+     A generation: re-check selector, pin, identity, sidecar identities and
+     digest; take write leases on it and its sidecars and hold them; write a
+     `pruned` tombstone receipt (keeping `sha256` for a later restore with
+     `--expect-sha256`); rename it to `.<name>.pruning` so no open by name
+     reaches it; re-check the leases and sidecars (a change renames it back
+     with its published receipt, `kept_now_busy`); unlink the sidecars and the
+     file. A duplicate quarantine: re-check its identity, digest, that the
+     generation at its name is still the same receipt-verified byte-identical
+     file, and that no sidecar exists at either name, then unlink it under a
+     write lease; the replacement's receipt is never touched. A generation whose
+     quarantine row did not return `removed` is skipped
+     (`kept_quarantine_present`). Results per row are `removed`,
+     `unlinked_not_durable` (the directory sync failed), `kept_*` or
+     `failed:*`, with the bytes each unlinked; exit 1 when any row was not
+     `removed` (run a fresh dry run). No automation, timer, hook or agent runs
+     `--apply`.
+   - Quarantine paths are private to the storage tool (the cooperative
+     pathname model): no reader opens `.<name>.pruning` by name, so a lease
+     checked just before the unlink is the last reader check.
+   - Generation rows (an occupied name). Reasons accumulate in this order:
+     `selected`, `newest`, `displaced`, `pinned` (a `<name>.pin.json` of any
+     content), `quarantine_present` (its quarantine is kept), then
+     `not_regular_file`, `receipt_unverified` (no `published`/`pruned` receipt
+     naming it with its size), `sidecar_not_regular_file`, `other_links` (the
+     file or a sidecar has another link). Only with none of those is it
+     probed: `open_reader` (the kernel refuses a write lease: some process has
+     it open), `lease_unprovable` (any other lease failure, or metadata that
+     cannot be read), then hashed: `receipt_unverified` when the bytes do not
+     hash to the receipt. Otherwise `remove` with `eligible_for_prune`.
+   - Quarantine rows. Beside a vacant name it is never removed: `keep` with
+     any `displaced`/`pinned` mark of its name, then `lease_unprovable`,
+     `not_regular_file`, `other_links`, `quarantine_sidecars_present` (a
+     sidecar at its own name), `sidecar_not_regular_file`, or
+     `quarantine_recovery_pending` (the next writer lock renames it back).
+     Beside an occupied name: the same structural reasons, or
+     `quarantine_sidecars_present` for any sidecar at either name, then
+     `open_reader` or `lease_unprovable`, then `restored_copy_unverified`
+     unless the generation's receipt and both files' bytes agree; otherwise
+     `remove` with `verified_quarantine_duplicate`, listed before the
+     generation at its name. A receipt, pin or switch record with neither file
+     present gives no row.
+   - **Pin any generation that code, a receipt or a running build names by
+     path:** `.venv/bin/python -m lu_machinery.storage pin <name> --reason "<who
+     needs it and why>"` writes `<name>.pin.json` under the writer lock; `unpin
+     <name>` removes it. Before the first prune of a store, pin the baseline
+     generation its tracked code and receipts name (on the product store today,
+     `sources.20261030T191244Z-485bfef02834.db`); machinery cannot see those
+     names, so the pin is the product's duty.
 6. **Bootstrap** (`.venv/bin/python -m lu_machinery.storage bootstrap
    --maintenance-window`) is a one-time operator maintenance-window step that
    requires a held pre-bootstrap regular `WAL` file, folds its WAL (refusing
