@@ -144,11 +144,17 @@ def build_parser() -> argparse.ArgumentParser:
             "the --keep-newest newest, displaced by the last selector switch, pinned,\n"
             "open by any process (open_reader), not provably idle (lease_unprovable),\n"
             "without a verified receipt (receipt_unverified), hard-linked (other_links),\n"
-            "or not a regular file or has a non-regular sidecar.\n"
+            "or not a regular file or has a non-regular sidecar. A generation is also\n"
+            "kept as receipt_unverified when its bytes do not hash to its receipt's\n"
+            "sha256 (every otherwise removable generation is read in full).\n"
+            "Before the first prune of a store, pin every generation that tracked code,\n"
+            "a receipt or a running build names by path (machinery cannot see those\n"
+            "names): storage pin <generation> --reason '<who needs it and why>'.\n"
             "--apply is an operator-authorized step only; no automation runs it. It\n"
             "takes the writer lock, re-derives the plan, refuses prune_plan_changed\n"
-            "unless it hashes to --expect-plan, then for each planned generation writes\n"
-            "a pruned tombstone receipt and unlinks the file and its sidecars."
+            "unless it hashes to --expect-plan, then for each planned generation\n"
+            "re-hashes it, holds write leases on it and its sidecars, writes a pruned\n"
+            "tombstone receipt and unlinks the file and its sidecars."
         ),
         epilog=(
             f"Example: .venv/bin/python -m {_mod('storage')} prune --json\n"
@@ -182,7 +188,10 @@ def build_parser() -> argparse.ArgumentParser:
         pin = sub.add_parser(
             command,
             help=text,
-            description=text + "\nPin any generation that code, a receipt or a running build names by path.",
+            description=(
+                text + "\nPin any generation that tracked code, a receipt or a running build names by path,"
+                "\nand do it before the first prune of a store: prune cannot see those names."
+            ),
             formatter_class=argparse.RawDescriptionHelpFormatter,
         )
         pin.add_argument("generation", help="Bare generation name, sources.<utc>-<sha12>.db.")

@@ -38,16 +38,18 @@ Store operations work against a selector path (``data/sources.db``) or a
 guard reads lives in ``lu_machinery.lib.readonly_sqlite``.
 
 Retention: publication keeps every generation; no automation deletes one.
-Every selector switch first records the generation it displaces in
-``data/sources-generations/.last-switch.json``. ``plan_prune`` (read-only)
+Every selector switch first records the generation it displaces, and the last
+committed switch as ``prior``, in ``data/sources-generations/.last-switch.json``. ``plan_prune`` (read-only)
 splits the present generations into a keep set with stable reason codes
 (``selected``, ``newest``, ``displaced``, ``pinned``, ``open_reader``,
 ``lease_unprovable``, ``receipt_unverified``, ``other_links``,
 ``not_regular_file``, ``sidecar_not_regular_file``) and a remove set, and hashes
-the plan. ``apply_prune``, run only by an operator-authorized
+the plan; an otherwise removable generation whose bytes do not hash to its
+receipt is kept as ``receipt_unverified``. ``apply_prune``, run only by an operator-authorized
 ``storage prune --apply --expect-plan <hash>``, re-derives the plan under the
-writer lock, refuses ``prune_plan_changed`` if the hash differs, writes a
-``pruned`` tombstone receipt and then unlinks each removed generation.
+writer lock, refuses ``prune_plan_changed`` if the hash differs, and for each planned generation
+re-hashes it, holds write leases on it and its sidecars, writes a ``pruned``
+tombstone receipt and unlinks it while the leases are held.
 ``pin_generation``/``unpin_generation`` write and remove ``<name>.pin.json``
 under the same lock.
 """
@@ -1241,41 +1243,46 @@ def _switch_selector(selector: Path, name: str, *, displaced: Path | None) -> No
     """Record the generation this switch displaces, then replace the selector.
 
     ``prune`` keeps the recorded generation, so a restore followed by a publish
-    never loses the state either switch replaced. A failed replace restores the
-    previous record; a crash between the two leaves a record whose ``selected``
-    is not the selector's, which ``plan_prune`` treats as absent.
+    never loses the state either switch replaced. The record also carries
+    ``prior``, the last committed switch resolved against the current
+    selection, so a crash between the record and the replace leaves the
+    committed answer readable: ``_resolve_last_switch`` picks whichever of the
+    two the selector names. A failed replace restores the previous record.
     """
-    record = selector.parent / GENERATIONS_DIRNAME / LAST_SWITCH_NAME
+    directory = selector.parent / GENERATIONS_DIRNAME
+    record = directory / LAST_SWITCH_NAME
     recording = displaced is not None and displaced.name != name
-    prior: dict[str, Any] | None = None
+    old: dict[str, Any] | None = None
+    payload: dict[str, Any] | None = None
     if recording:
+        assert displaced is not None
+        committed: dict[str, Any] | None = None
         with contextlib.suppress(GenerationError):
-            # A malformed or non-regular record is replaced; this switch is the only truth it needs.
-            prior = _read_json_file(record, kind="last_switch")
+            # A malformed or unresolvable record is replaced; prior then stays unknown (null).
+            old = _read_json_file(record, kind="last_switch")
+            committed = _resolve_last_switch(directory, displaced)
+        payload = {
+            "schema": LAST_SWITCH_SCHEMA,
+            "selected": name,
+            "displaced": displaced.name,
+            "prior": None if committed is None else {"selected": displaced.name, **committed},
+            "switched_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
     temporary = selector.parent / f".{selector.name}.{secrets.token_hex(6)}.link"
     try:
-        if recording:
-            assert displaced is not None
-            _write_json_atomic(
-                record,
-                {
-                    "schema": LAST_SWITCH_SCHEMA,
-                    "selected": name,
-                    "displaced": displaced.name,
-                    "switched_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                },
-            )
+        if payload is not None:
+            _write_json_atomic(record, payload)
         os.symlink(f"{GENERATIONS_DIRNAME}/{name}", temporary)
         os.replace(temporary, selector)
     except OSError:
         with contextlib.suppress(OSError):
             temporary.unlink()
-        if recording:
+        if payload is not None:
             with contextlib.suppress(OSError):
-                if prior is None:
+                if old is None:
                     record.unlink(missing_ok=True)
                 else:
-                    _write_json_atomic(record, prior)
+                    _write_json_atomic(record, old)
         raise
     try:
         _fsync_path(selector.parent, directory=True)
@@ -1919,43 +1926,67 @@ def _lease_probes_allowed() -> Iterator[bool]:
             signal.signal(signal.SIGIO, previous)
 
 
-def _lease_state(path: Path) -> Literal["free", "busy", "unprovable"]:
-    """``busy`` when the kernel refuses a write lease because another open file description exists.
+@contextlib.contextmanager
+def _write_leases(paths: Sequence[Path]) -> Iterator[tuple[str, list[int]]]:
+    """Hold a write lease on every path, yielding ``("free", fds)``, or ``("busy"|"unprovable", [])``.
 
-    A write lease is granted only when this is the file's only open description,
-    whoever (any UID or namespace) holds the other one. Any other failure
-    (not the owner, no lease support) is ``unprovable``.
+    The kernel grants a write lease only when the lease taker's descriptor is
+    the file's only open file description, whoever (any UID or namespace) holds
+    another, so ``busy`` means some process has the file open. Any other
+    failure (not the owner, no lease support) is ``unprovable``. Leases end
+    when the descriptors close on exit. Callers ignore ``SIGIO``
+    (``_lease_probes_allowed``): an opener breaking a lease signals this process.
     """
     setlease = getattr(fcntl, "F_SETLEASE", None)
     if setlease is None:
-        return "unprovable"
+        yield ("unprovable", [])
+        return
+    fds: list[int] = []
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    except OSError:
-        return "unprovable"
-    try:
-        try:
-            fcntl.fcntl(fd, setlease, fcntl.F_WRLCK)
-        except OSError as error:
-            return "busy" if error.errno == errno.EAGAIN else "unprovable"
-        with contextlib.suppress(OSError):
-            # Closing the descriptor below also drops the lease.
-            fcntl.fcntl(fd, setlease, fcntl.F_UNLCK)
-        return "free"
+        state = "free"
+        for path in paths:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            except OSError:
+                state = "unprovable"
+                break
+            fds.append(fd)
+            try:
+                fcntl.fcntl(fd, setlease, fcntl.F_WRLCK)
+            except OSError as error:
+                state = "busy" if error.errno == errno.EAGAIN else "unprovable"
+                break
+        yield (state, fds if state == "free" else [])
     finally:
-        os.close(fd)
+        for fd in fds:
+            os.close(fd)
+
+
+def _leases_intact(fds: Sequence[int]) -> bool:
+    """False once any held write lease is being broken by an opener (or was revoked)."""
+    getlease = getattr(fcntl, "F_GETLEASE", None)
+    if getlease is None:
+        return False
+    try:
+        return all(fcntl.fcntl(fd, getlease) == fcntl.F_WRLCK for fd in fds)
+    except OSError:
+        return False
 
 
 def _generation_lease(path: Path, companions: Sequence[Path], *, can_probe: bool) -> str:
-    """Combined lease state of a generation and its existing sidecars."""
+    """Momentary lease state of a generation and its existing sidecars."""
     if not can_probe:
         return "unprovable"
-    states = {_lease_state(target) for target in (path, *companions)}
-    if "busy" in states:
-        return "busy"
-    if "unprovable" in states:
-        return "unprovable"
-    return "free"
+    with _write_leases([path, *companions]) as (state, _fds):
+        return state
+
+
+def _content_stamp(path: Path) -> tuple[str, tuple[int, ...]]:
+    """SHA-256 of the file through one descriptor, with the identity and times it had while hashed."""
+    with _open_candidate(path) as fd:
+        digest, _size = _hash_held_fd(fd)
+        info = os.fstat(fd)
+    return digest, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
 def _verified_receipt(path: Path, info: os.stat_result) -> dict[str, Any] | None:
@@ -1978,34 +2009,47 @@ def _verified_receipt(path: Path, info: os.stat_result) -> dict[str, Any] | None
     return receipt
 
 
-def _last_switch(directory: Path, selected: Path) -> dict[str, Any]:
-    """The generation the last selector switch displaced, and where that answer came from.
+def _valid_switch_answer(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and value.get("source") in ("record", "receipt")
+        and (value.get("displaced") is None or (isinstance(value["displaced"], str) and is_generation_name(value["displaced"])))
+    )
 
-    ``record``: the switch record names the current selection. ``receipt``: no
-    current record (switches before records existed, or a crash between the
-    record and the switch); the selected receipt's ``previous`` is the only
-    recorded predecessor, exact for a publish, and the plan says so.
+
+def _resolve_last_switch(directory: Path, selected: Path) -> dict[str, Any] | None:
+    """The generation the last committed selector switch displaced, or ``None`` when it cannot be resolved.
+
+    ``record``: the switch record (or its ``prior``, when the newest switch never
+    committed) names the current selection. ``receipt``: no record exists
+    (every switch predates records); the selected receipt's ``previous`` is the
+    only recorded predecessor, exact for a publish, and the plan says so.
     """
     record = _read_json_file(directory / LAST_SWITCH_NAME, kind="last_switch")
-    if record is not None:
-        displaced = record.get("displaced")
-        if (
-            record.get("schema") != LAST_SWITCH_SCHEMA
-            or not isinstance(record.get("selected"), str)
-            or not isinstance(displaced, str)
-            or not is_generation_name(displaced)
-        ):
-            raise GenerationError("last_switch_malformed")
-        if record["selected"] == selected.name:
-            return {"source": "record", "displaced": displaced}
-    try:
-        receipt = read_receipt(selected)
-    except GenerationError:
-        receipt = None
-    previous = None if receipt is None else receipt.get("previous")
-    if not isinstance(previous, str) or not is_generation_name(previous):
-        previous = None
-    return {"source": "receipt", "displaced": previous}
+    if record is None:
+        try:
+            receipt = read_receipt(selected)
+        except GenerationError:
+            receipt = None
+        previous = None if receipt is None else receipt.get("previous")
+        if not isinstance(previous, str) or not is_generation_name(previous):
+            previous = None
+        return {"source": "receipt", "displaced": previous}
+    prior = record.get("prior")
+    if (
+        record.get("schema") != LAST_SWITCH_SCHEMA
+        or not isinstance(record.get("selected"), str)
+        or not isinstance(record.get("displaced"), str)
+        or not is_generation_name(record["displaced"])
+        or not (prior is None or (_valid_switch_answer(prior) and isinstance(prior.get("selected"), str)))
+    ):
+        raise GenerationError("last_switch_malformed")
+    if record["selected"] == selected.name:
+        return {"source": "record", "displaced": record["displaced"]}
+    if prior is not None and prior["selected"] == selected.name:
+        # The newest switch was recorded but never committed.
+        return {"source": prior["source"], "displaced": prior["displaced"]}
+    return None
 
 
 def _plan_sha256(selected: str, keep_newest: int, remove: list[dict[str, Any]]) -> str:
@@ -2046,7 +2090,11 @@ def _plan_prune(selector: Path, *, keep_newest: int) -> dict[str, Any]:
     directory = _generations_directory(selector)
     names = sorted(path.name for path in directory.iterdir() if is_generation_name(path.name))
     newest = set(names[-keep_newest:])
-    last_switch = _last_switch(directory, selected)
+    last_switch = _resolve_last_switch(directory, selected)
+    if last_switch is None:
+        raise GenerationError(
+            "last_switch_unresolved", "the switch record names neither the selection nor its committed predecessor"
+        )
     keep: list[dict[str, Any]] = []
     remove: list[dict[str, Any]] = []
     with _lease_probes_allowed() as can_probe:
@@ -2088,6 +2136,15 @@ def _plan_prune(selector: Path, *, keep_newest: int) -> dict[str, Any]:
                     reasons.append("open_reader")
                 elif lease == "unprovable":
                     reasons.append("lease_unprovable")
+            if not reasons:
+                assert receipt is not None
+                try:
+                    digest, _stamp = _content_stamp(path)
+                except GenerationError:
+                    digest = None
+                if digest != receipt["sha256"].lower():
+                    # The bytes on disk are not the bytes the receipt published.
+                    reasons.append("receipt_unverified")
             if reasons:
                 keep.append({"name": name, "size_bytes": info.st_size, "reasons": reasons})
                 continue
@@ -2116,7 +2173,13 @@ def _plan_prune(selector: Path, *, keep_newest: int) -> dict[str, Any]:
 def _prune_one(
     held: HeldWriter, directory: Path, entry: dict[str, Any], *, plan_sha256: str, can_probe: bool
 ) -> tuple[str, int]:
-    """Tombstone then unlink one planned generation; returns ``(result, unlinked_bytes)``."""
+    """Hash, lease, tombstone and unlink one planned generation; returns ``(result, unlinked_bytes)``.
+
+    The content is hashed first, then write leases are taken on the file and its
+    sidecars and held through the unlink, with the hashed identity and times
+    required unchanged under them. An opener that arrives later breaks a lease;
+    a broken lease before the unlink keeps the generation (``kept_now_busy``).
+    """
     state = inspect_selector(held.selector)
     if state.generation is None or state.generation.name == entry["name"] or state.generation != held.generation:
         return "failed:selector_changed", 0
@@ -2131,35 +2194,53 @@ def _prune_one(
         return "kept_now_pinned", 0
     try:
         companions = _inspect_companions(path, sidecar_error="sidecar_not_regular_file")
+        digest, hashed = _content_stamp(path)
     except GenerationError as error:
         return f"failed:{error.reason}", 0
-    sidecars = [Path(f"{path}{suffix}") for suffix in companions]
-    lease = _generation_lease(path, sidecars, can_probe=can_probe)
-    if lease == "busy":
-        return "kept_now_busy", 0
-    if lease == "unprovable":
-        return "kept_lease_unprovable", 0
     receipt = _verified_receipt(path, info)
-    if receipt is None or receipt["sha256"].lower() != entry["sha256"]:
+    if receipt is None or digest != entry["sha256"] or receipt["sha256"].lower() != digest:
         return "failed:receipt_unverified", 0
-    if receipt.get("state") != "pruned":
-        # Tombstone first: a crash before the unlink leaves a file the next run finishes.
-        _write_receipt(
-            path,
-            {
-                **receipt,
-                "state": "pruned",
-                "pruned_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "prune_plan_sha256": plan_sha256,
-            },
+    sidecars = [Path(f"{path}{suffix}") for suffix in companions]
+    if not can_probe:
+        return "kept_lease_unprovable", 0
+    with _write_leases([path, *sidecars]) as (lease, fds):
+        if lease == "busy":
+            return "kept_now_busy", 0
+        if lease == "unprovable":
+            return "kept_lease_unprovable", 0
+        leased = os.fstat(fds[0])
+        if (leased.st_dev, leased.st_ino, leased.st_size, leased.st_mtime_ns, leased.st_ctime_ns) != hashed:
+            return "failed:generation_changed", 0
+        if not _leases_intact(fds):
+            return "kept_now_busy", 0
+        if receipt.get("state") != "pruned":
+            # Tombstone first: a crash before the unlink leaves a file the next run finishes.
+            _write_receipt(
+                path,
+                {
+                    **receipt,
+                    "state": "pruned",
+                    "pruned_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "prune_plan_sha256": plan_sha256,
+                },
+            )
+        aborted = (
+            "kept_now_busy"
+            if not _leases_intact(fds)
+            else ("failed:generation_changed" if path.lstat().st_ino != leased.st_ino else None)
         )
-    unlinked = 0
-    for sidecar in sidecars:
-        size = sidecar.lstat().st_size
-        sidecar.unlink()
-        unlinked += size
-    path.unlink()
-    unlinked += info.st_size
+        if aborted is not None:
+            if receipt.get("state") != "pruned":
+                # The file stays, so its published receipt comes back.
+                _write_receipt(path, receipt)
+            return aborted, 0
+        unlinked = 0
+        for sidecar in sidecars:
+            size = sidecar.lstat().st_size
+            sidecar.unlink()
+            unlinked += size
+        path.unlink()
+        unlinked += info.st_size
     _fsync_path(directory, directory=True)
     return "removed", unlinked
 

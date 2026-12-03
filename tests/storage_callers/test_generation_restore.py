@@ -1898,6 +1898,44 @@ def test_prune_keeps_generation_open_in_another_process(publish_store):
     assert [row["name"] for row in plan["remove"]] == [g1.name]
     assert _keep_reasons(plan) == {g2.name: ["newest", "displaced"], g3.name: ["selected", "newest"]}
 
+    # A reader that opens after apply's leases are taken, before the unlink, breaks a lease and keeps the file.
+    opener = "import sys; f = open(sys.argv[1], 'rb'); f.read(16); print('opened', flush=True); sys.stdin.read()"
+    real_write_receipt = generations._write_receipt
+    late: list[subprocess.Popen] = []
+
+    def open_during_tombstone(generation, payload):
+        leased = []
+        for entry in Path("/proc/self/fd").iterdir():
+            with contextlib.suppress(OSError):
+                if os.readlink(entry) == str(g1):
+                    leased.append(int(entry.name))
+        assert leased, "apply holds no descriptor on the generation while tombstoning it"
+        late.append(
+            subprocess.Popen(
+                [sys.executable, "-c", opener, str(g1)], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            )
+        )
+        wait_until(
+            lambda: any(fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for fd in leased),
+            timeout=10,
+            message="the late reader's open to break the write lease",
+        )
+        real_write_receipt(generation, payload)
+
+    try:
+        with generations.writer_lock(selector) as held, pytest.MonkeyPatch.context() as patch:
+            patch.setattr(generations, "_write_receipt", open_during_tombstone)
+            result = generations.apply_prune(held, expect_plan=plan["plan_sha256"])
+        assert [(row["name"], row["result"]) for row in result["results"]] == [(g1.name, "kept_now_busy")]
+        assert g1.exists()
+        assert generations.read_receipt(g1)["state"] == "published"  # type: ignore[index]
+        assert late[0].stdout is not None and late[0].stdout.readline() == b"opened\n"
+        assert _keep_reasons(generations.plan_prune(selector))[g1.name] == ["open_reader"]
+    finally:
+        for child in late:
+            child.kill()
+            child.communicate(timeout=10)
+
 
 def test_prune_treats_lease_failure_as_unprovable_never_as_no_reader(publish_store, monkeypatch):
     """Defect class: a lease failure (not the owner, no lease support, no SIGIO guard) is treated as no reader."""
@@ -1982,6 +2020,27 @@ def test_prune_keeps_generation_displaced_by_last_switch(publish_store):
     assert plan["last_switch"] == {"source": "record", "displaced": g1.name}
     assert _keep_reasons(plan)[g1.name] == ["displaced"]
     assert [row["name"] for row in plan["remove"]] == [g2.name]
+
+    # A crash after the next switch is recorded but before the selector moves keeps the committed answer.
+    class _Crash(BaseException):
+        pass
+
+    def crash(*_args, **_kwargs):
+        raise _Crash
+
+    with pytest.raises(_Crash), generations.writer_lock(selector) as held, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(generations.os, "symlink", crash)
+        generations.publish_generation(g4, held, mode="restore")
+    assert selector.resolve() == g3.resolve()
+    plan = generations.plan_prune(selector)
+    assert plan["last_switch"] == {"source": "record", "displaced": g1.name}
+    assert _keep_reasons(plan)[g1.name] == ["displaced"]
+
+    # A selection the record cannot account for refuses the plan instead of guessing.
+    _select(selector, g2)
+    with pytest.raises(generations.GenerationError) as unresolved:
+        generations.plan_prune(selector)
+    assert unresolved.value.reason == "last_switch_unresolved"
 
 
 def test_prune_apply_refuses_a_plan_that_no_longer_matches(publish_store, capsys):

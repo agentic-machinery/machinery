@@ -160,17 +160,24 @@ rebaselined to `DELETE`. Rules:
      plan's `plan_sha256`. A generation is kept when it is `selected`, among the
      `--keep-newest` newest by name (default 2, minimum 1), `displaced` by the
      last selector switch (recorded in `sources-generations/.last-switch.json`
-     before every switch; for a selection made before records existed, the
-     selected receipt's `previous`, and the plan's `last_switch.source` says
-     which), `pinned`, open in any process (`open_reader`: the kernel refuses a
-     write lease), not provably idle (`lease_unprovable`), without a matching
-     `published`/`pruned` receipt (`receipt_unverified`), hard-linked
-     (`other_links`), or not a regular file or with a non-regular sidecar.
+     before every switch, with the last committed switch as `prior`, so an
+     interrupted switch still resolves; for a selection made before records
+     existed, the selected receipt's `previous`, and the plan's
+     `last_switch.source` says which; a record that names neither the selection
+     nor its committed predecessor refuses `last_switch_unresolved`), `pinned`,
+     open in any process (`open_reader`: the kernel refuses a write lease), not
+     provably idle (`lease_unprovable`), without a matching `published`/`pruned`
+     receipt or with bytes that do not hash to its `sha256`
+     (`receipt_unverified`; the dry run reads every otherwise removable
+     generation in full), hard-linked (`other_links`), or not a regular file or
+     with a non-regular sidecar.
    - Apply, only as an operator-authorized task that quotes that hash:
      `prune --apply --expect-plan <plan_sha256> --json`. It takes the writer
      lock, re-derives the plan, refuses `prune_plan_changed` (exit 3) unless the
-     hash matches, then for each planned generation re-checks the selector,
-     inode and lease, rewrites the receipt as a `pruned` tombstone (keeping
+     hash matches, then for each planned generation re-checks the selector and
+     re-hashes the file, takes write leases on it and its sidecars and holds
+     them through the unlink (an opener that breaks one keeps the generation,
+     `kept_now_busy`), rewrites the receipt as a `pruned` tombstone (keeping
      `sha256` for a later restore with `--expect-sha256`), unlinks the sidecars
      and the file, and reports per-generation results and free bytes (exit 1
      if any failed). No automation, timer, hook or agent runs `--apply`.
