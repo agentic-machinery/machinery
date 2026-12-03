@@ -924,7 +924,7 @@ def _fleet_job_caller(name: str) -> tuple[str | None, str] | None:
 
 
 _COMPLETED_READS_NAME = "completed-security-reads.json"
-_COMPLETED_READS_VERSION = 1
+_COMPLETED_READS_VERSION = 2
 _COMPLETED_READS_MAX_BYTES = 2_000_000
 _READ_KEY_SEP = "\x1f"
 
@@ -933,9 +933,10 @@ class CompletedReadCache:
     """Completed workflow bodies and check-run annotations reused across scans.
 
     A workflow body is keyed by the blob SHA from the fresh directory listing.
-    Annotations are keyed by repository, workflow path, run attempt and check
-    id, and only when the stored job conclusion still matches. A missing SHA,
-    a missing attempt, an error, or an unfinished conclusion is a miss and is
+    Annotations are keyed by repository, workflow path, run id, run attempt
+    and check id, and only when the stored job conclusion still matches. A new
+    run id drops the previous run's rows for that workflow. A missing SHA,
+    a missing run id, a missing attempt, an error, or an unfinished conclusion is a miss and is
     not stored. Open alert lists are never stored here. A corrupt or unreadable
     file is a miss; it does not fail the scan.
     """
@@ -993,15 +994,25 @@ class CompletedReadCache:
         owner: str,
         name: str,
         workflow_path: str,
+        run_id: int,
         attempt: int,
         check_id: int,
         conclusion: str,
     ) -> list[list[Any]] | None:
-        if type(attempt) is not int or attempt <= 0 or type(check_id) is not int or check_id <= 0:
+        if (
+            type(run_id) is not int
+            or run_id <= 0
+            or type(attempt) is not int
+            or attempt <= 0
+            or type(check_id) is not int
+            or check_id <= 0
+        ):
             return None
         if conclusion not in {"success", "failure"}:
             return None
-        row = self._annotations.get(_READ_KEY_SEP.join((owner, name, workflow_path, str(attempt), str(check_id))))
+        row = self._annotations.get(
+            _READ_KEY_SEP.join((owner, name, workflow_path, str(run_id), str(attempt), str(check_id)))
+        )
         if not isinstance(row, dict) or row.get("conclusion") != conclusion:
             return None
         pages = row.get("pages")
@@ -1020,12 +1031,20 @@ class CompletedReadCache:
         owner: str,
         name: str,
         workflow_path: str,
+        run_id: int,
         attempt: int,
         check_id: int,
         conclusion: str,
         pages: Sequence[Sequence[Any]],
     ) -> None:
-        if type(attempt) is not int or attempt <= 0 or type(check_id) is not int or check_id <= 0:
+        if (
+            type(run_id) is not int
+            or run_id <= 0
+            or type(attempt) is not int
+            or attempt <= 0
+            or type(check_id) is not int
+            or check_id <= 0
+        ):
             return
         if conclusion not in {"success", "failure"}:
             return
@@ -1037,12 +1056,14 @@ class CompletedReadCache:
         except (TypeError, ValueError, RecursionError):
             return
         prefix = _READ_KEY_SEP.join((owner, name, workflow_path, ""))
-        attempt_prefix = _READ_KEY_SEP.join((owner, name, workflow_path, str(attempt), ""))
-        key = attempt_prefix + str(check_id)
-        # The scan reads only the latest run. Older attempts for this workflow
-        # are never looked up again, and an append-only cache hits the size cap
-        # and then stops saving.
-        for old in [item for item in self._annotations if item.startswith(prefix) and not item.startswith(attempt_prefix)]:
+        generation = _READ_KEY_SEP.join((owner, name, workflow_path, str(run_id), str(attempt), ""))
+        key = generation + str(check_id)
+        # A new workflow run starts again at attempt 1, so the run id is part
+        # of the generation. Older generations for this workflow are never
+        # looked up again, and keeping them hits the size cap.
+        for old in [
+            item for item in self._annotations if item.startswith(prefix) and not item.startswith(generation)
+        ]:
             del self._annotations[old]
             self._dirty = True
         row = {"conclusion": conclusion, "pages": copied}
@@ -1508,7 +1529,7 @@ def _read_caller_evidence(
             cached_pages = None
             if run_attempt is not None and check_id is not None and conclusion_text in {"success", "failure"}:
                 cached_pages = reads.annotation_pages(
-                    owner, name, caller["path"], run_attempt, check_id, conclusion_text,
+                    owner, name, caller["path"], run_id, run_attempt, check_id, conclusion_text,
                 )
             if cached_pages is not None:
                 annotation_pages = [github_client.Result(status=200, value=page) for page in cached_pages]
@@ -1576,6 +1597,7 @@ def _read_caller_evidence(
                     owner,
                     name,
                     caller["path"],
+                    run_id,
                     run_attempt,
                     check_id,
                     conclusion_text,
