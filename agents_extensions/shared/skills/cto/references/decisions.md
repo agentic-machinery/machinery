@@ -110,6 +110,7 @@ same-day fix, with a short weekly summary for the owner on Sunday.
       rendering the Ukrainian locale; a string table alone is insufficient.
 - [ ] The open mistakes-ledger entries checked as known traps.
 - [ ] Orders keep issue updates in the body and one closing comment; only the CTO and eggbot file issues.
+- [ ] Before filing a defect seen on the host, compare the installed release with `origin/main` for the affected code path and search open issues and merged PRs.
 - [ ] Every factual claim in a brief, an order, or a proposal the CTO endorses or relays is checked against its source text with one command, cited, beyond confirming the source exists.
 - [ ] A worker's claim goes into a brief, a report to the owner or the tracker only with its
       source and after the CTO checked it against code or tool output; a worker's claim the CTO
