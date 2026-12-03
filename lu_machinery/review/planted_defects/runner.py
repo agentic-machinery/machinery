@@ -215,14 +215,12 @@ def validate_cases_isolation(
     except (ImportError, OSError, RuntimeError, ValueError):
         pass
     if probe_child_install:
+        probe_code = (
+            "from lu_machinery.common.repo_root import machinery_path; "
+            "print(machinery_path('dispatcher/write_boundary.py').parents[2].resolve())"
+        )
         probe = github_client.run(
-            [
-                interpreter,
-                "-I",
-                "-c",
-                "from lu_machinery.common.repo_root import machinery_path; "
-                "print(machinery_path('dispatcher/write_boundary.py').parents[2].resolve())",
-            ],
+            [interpreter, "-I", "-c", probe_code],
             capture_output=True,
             text=True,
             check=False,
