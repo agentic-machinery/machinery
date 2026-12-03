@@ -7,6 +7,7 @@ import errno
 import fcntl
 import functools
 import hashlib
+import itertools
 import json
 import os
 import select
@@ -17,6 +18,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 from collections import namedtuple
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1858,3 +1860,798 @@ def test_publisher_refuses_another_stores_generation_as_candidate(publish_store,
             assert refused.value.reason == "candidate_is_store_file", candidate
             assert {data_dir: _store_tree(data_dir) for data_dir in stores} == before
     assert alias.samefile(foreign_selected)
+
+
+# --- storage prune (#1981): helpers for the two prune tests below -------------------------------------------
+
+_PROTECTIONS = ("selected", "newest", "displaced", "pinned")
+
+
+def _record_switch(selector: Path, displaced: str | None) -> None:
+    """Write the switch record a recorded switch to the live selector link would have written."""
+    info = selector.lstat()
+    record = {
+        "schema": generations.LAST_SWITCH_SCHEMA,
+        "selected": os.readlink(selector).split("/", 1)[1],
+        "displaced": displaced,
+        "selector_identity": [info.st_dev, info.st_ino, info.st_mtime_ns],
+        "prior": None,
+        "switched_at": "2026-12-03T00:00:00Z",
+    }
+    (selector.parent / GENERATIONS_DIRNAME / generations.LAST_SWITCH_NAME).write_text(json.dumps(record))
+
+
+def _pin(directory: Path, generation: Path) -> None:
+    (directory / f"{generation.name}{generations.PIN_SUFFIX}").write_text("{}")
+
+
+def _is_quarantine_name(name: str) -> bool:
+    suffix = generations.QUARANTINE_SUFFIX
+    return name.startswith(".") and name.endswith(suffix) and topology.is_generation_name(name[1 : -len(suffix)])
+
+
+def _quarantine(generation: Path) -> Path:
+    return generation.with_name(f".{generation.name}{generations.QUARANTINE_SUFFIX}")
+
+
+class _FakeLeases:
+    """Stands in for the write-lease probe: an outcome per entry name, recording which entries were probed."""
+
+    def __init__(self, outcomes: dict[str, str] | None = None) -> None:
+        self.outcomes = outcomes or {}
+        self.probed: list[str] = []
+
+    def __call__(self, paths, *, can_probe):
+        name = Path(paths[0]).name
+        self.probed.append(name)
+        return self.outcomes.get(name, "free")
+
+
+def _rows(plan: dict) -> dict[str, tuple[str, list[str]]]:
+    """Every plan row by entry name; fails on a name that appears twice across the two sets."""
+    rows: dict[str, tuple[str, list[str]]] = {}
+    for action in ("keep", "remove"):
+        for row in plan[action]:
+            assert row["name"] not in rows, f"{row['name']} has two decisions"
+            rows[row["name"]] = (action, row["reasons"])
+    return rows
+
+
+def _assert_partition(plan: dict, directory: Path) -> None:
+    """Every present generation and quarantine entry has exactly one row; remove bytes come from remove rows only."""
+    present = {
+        path.name
+        for path in directory.iterdir()
+        if topology.is_generation_name(path.name) or _is_quarantine_name(path.name)
+    }
+    assert set(_rows(plan)) == present
+    assert plan["remove_bytes"] == sum(row["size_bytes"] + row["sidecar_bytes"] for row in plan["remove"])
+    for row in plan["remove"]:
+        if row["kind"] == "generation" and row["requires"] is not None:
+            names = [item["name"] for item in plan["remove"]]
+            assert names.index(row["requires"]) < names.index(row["name"]), "a quarantine is removed after its name"
+
+
+def _named_case(root: Path, bits: frozenset[str], static: str | None) -> tuple[Path, Path]:
+    """A store whose target generation T carries exactly the protection ``bits`` and the ``static`` defect."""
+    selector, directory = _make_store(root)
+    if "newest" in bits:
+        other = _add_generation(directory, "20261130T010000Z", ["other"])
+        target = _add_generation(directory, "20261130T020000Z", ["target"])
+    else:
+        target = _add_generation(directory, "20261130T010000Z", ["target"])
+        other = _add_generation(directory, "20261130T020000Z", ["other"])
+    newest = _add_generation(directory, "20261130T030000Z", ["newest"])
+    _select(selector, target if "selected" in bits else newest)
+    _record_switch(selector, target.name if "displaced" in bits else other.name)
+    if "pinned" in bits:
+        _pin(directory, target)
+    if static == "receipt_missing":
+        generations.receipt_path(target).unlink()
+    elif static == "bytes_mismatch":
+        _write_published_receipt(target, sha256="0" * 64)
+    elif static == "other_links":
+        os.link(target, root / "alias.db")
+    elif static == "sidecar_other_links":
+        wal = Path(f"{target}-wal")
+        wal.write_bytes(b"")
+        os.link(wal, root / "alias.db-wal")
+    elif static == "sidecar_not_regular":
+        Path(f"{target}-wal").mkdir()
+    elif static == "not_regular":
+        target.chmod(0o644)
+        target.unlink()
+        target.symlink_to("nowhere")
+    return selector, target
+
+
+# (case, setup, lease outcomes for "q"/"n", expected Q decision, expected N decision); None = no row.
+# Setup receives (root, directory, target, quarantine); the base store keeps T unprotected.
+def _vacant(root, directory, target, quarantine):
+    os.rename(target, quarantine)
+
+
+def _q_copy(root, directory, target, quarantine):
+    shutil.copy2(target, quarantine)
+
+
+def _half_copy_at_name(root, directory, target, quarantine):
+    _q_copy(root, directory, target, quarantine)
+    data = target.read_bytes()
+    target.chmod(0o644)
+    target.write_bytes(data[: len(data) // 2])
+    target.chmod(0o444)
+
+
+def _reattested_other_bytes_at_name(root, directory, target, quarantine):
+    _q_copy(root, directory, target, quarantine)
+    target.chmod(0o644)
+    target.unlink()
+    _make_sqlite_file(target, ["a different valid backup"])
+    hold_database(target)
+    _write_published_receipt(target, mode="restore")
+
+
+def _receipt_missing_at_name(root, directory, target, quarantine):
+    _q_copy(root, directory, target, quarantine)
+    generations.receipt_path(target).unlink()
+
+
+def _steps(*steps):
+    def run(root, directory, target, quarantine):
+        for step in steps:
+            step(root, directory, target, quarantine)
+
+    return run
+
+
+_PAIR_CASES = [
+    # Vacant name, quarantine present: never removable; recovery is a rename under the writer lock.
+    ("vacant_ordinary", _vacant, {}, ("keep", ["quarantine_recovery_pending"]), None),
+    ("vacant_busy", _vacant, {"q": "busy"}, ("keep", ["quarantine_recovery_pending"]), None),
+    (
+        "vacant_canonical_sidecar",
+        _steps(_vacant, lambda r, d, t, q: Path(f"{t}-wal").write_bytes(b"")),
+        {},
+        ("keep", ["quarantine_recovery_pending"]),
+        None,
+    ),
+    (
+        "vacant_pinned_displaced",
+        _steps(_vacant, lambda r, d, t, q: _pin(d, t), lambda r, d, t, q: _record_switch(d.parent / SELECTOR_NAME, t.name)),
+        {},
+        ("keep", ["displaced", "pinned", "quarantine_recovery_pending"]),
+        None,
+    ),
+    (
+        "vacant_not_regular",
+        lambda r, d, t, q: (t.chmod(0o644), t.unlink(), q.symlink_to("nowhere")),
+        {},
+        ("keep", ["not_regular_file"]),
+        None,
+    ),
+    ("vacant_linked", _steps(_vacant, lambda r, d, t, q: os.link(q, r / "alias")), {}, ("keep", ["other_links"]), None),
+    (
+        "vacant_own_sidecar",
+        _steps(_vacant, lambda r, d, t, q: Path(f"{q}-wal").write_bytes(b"")),
+        {},
+        ("keep", ["quarantine_sidecars_present"]),
+        None,
+    ),
+    (
+        "vacant_own_sidecar_not_regular",
+        _steps(_vacant, lambda r, d, t, q: Path(f"{q}-wal").mkdir()),
+        {},
+        ("keep", ["sidecar_not_regular_file"]),
+        None,
+    ),
+    ("vacant_unreadable", _vacant, {"q_lstat": "EACCES"}, ("keep", ["lease_unprovable"]), None),
+    # Vacant name, no quarantine: a receipt, pin or displacement alone never creates a row.
+    (
+        "vacant_absent",
+        lambda r, d, t, q: (t.chmod(0o644), t.unlink(), _pin(d, t), _record_switch(d.parent / SELECTOR_NAME, t.name)),
+        {},
+        None,
+        None,
+    ),
+    # Occupied name, quarantine present: a retained quarantine keeps the generation at its name.
+    (
+        "occupied_not_regular",
+        lambda r, d, t, q: q.symlink_to("nowhere"),
+        {},
+        ("keep", ["not_regular_file"]),
+        ("keep", ["quarantine_present"]),
+    ),
+    (
+        "occupied_linked",
+        _steps(_q_copy, lambda r, d, t, q: os.link(q, r / "alias")),
+        {},
+        ("keep", ["other_links"]),
+        ("keep", ["quarantine_present"]),
+    ),
+    ("occupied_unreadable", _q_copy, {"q_lstat": "EACCES"}, ("keep", ["lease_unprovable"]), ("keep", ["quarantine_present"])),
+    (
+        "occupied_own_sidecar",
+        _steps(_q_copy, lambda r, d, t, q: Path(f"{q}-wal").write_bytes(b"")),
+        {},
+        ("keep", ["quarantine_sidecars_present"]),
+        ("keep", ["quarantine_present"]),
+    ),
+    (
+        "occupied_named_sidecar",
+        _steps(_q_copy, lambda r, d, t, q: Path(f"{t}-wal").write_bytes(b"")),
+        {},
+        ("keep", ["quarantine_sidecars_present"]),
+        ("keep", ["quarantine_present"]),
+    ),
+    (
+        "occupied_sidecar_not_regular",
+        _steps(_q_copy, lambda r, d, t, q: Path(f"{t}-wal").mkdir()),
+        {},
+        ("keep", ["sidecar_not_regular_file"]),
+        ("keep", ["quarantine_present", "sidecar_not_regular_file"]),
+    ),
+    ("busy_identical", _q_copy, {"q": "busy"}, ("keep", ["open_reader"]), ("keep", ["quarantine_present"])),
+    ("busy_unverified", _half_copy_at_name, {"q": "busy"}, ("keep", ["open_reader"]), ("keep", ["quarantine_present", "receipt_unverified"])),
+    ("unprovable_identical", _q_copy, {"q": "unprovable"}, ("keep", ["lease_unprovable"]), ("keep", ["quarantine_present"])),
+    (
+        "unprovable_unverified",
+        _reattested_other_bytes_at_name,
+        {"q": "unprovable"},
+        ("keep", ["lease_unprovable"]),
+        ("keep", ["quarantine_present"]),
+    ),
+    (
+        "free_half_copy",
+        _half_copy_at_name,
+        {},
+        ("keep", ["restored_copy_unverified"]),
+        ("keep", ["quarantine_present", "receipt_unverified"]),
+    ),
+    (
+        "free_reattested_other_bytes",
+        _reattested_other_bytes_at_name,
+        {},
+        ("keep", ["restored_copy_unverified"]),
+        ("keep", ["quarantine_present"]),
+    ),
+    (
+        "free_receipt_missing",
+        _receipt_missing_at_name,
+        {},
+        ("keep", ["restored_copy_unverified"]),
+        ("keep", ["quarantine_present", "receipt_unverified"]),
+    ),
+    ("free_identical", _q_copy, {}, ("remove", ["verified_quarantine_duplicate"]), ("remove", ["eligible_for_prune"])),
+    (
+        "free_identical_protected_name",
+        _steps(_q_copy, lambda r, d, t, q: _pin(d, t)),
+        {},
+        ("remove", ["verified_quarantine_duplicate"]),
+        ("keep", ["pinned"]),
+    ),
+    ("free_identical_busy_name", _q_copy, {"n": "busy"}, ("remove", ["verified_quarantine_duplicate"]), ("keep", ["open_reader"])),
+]
+
+
+def _pair_store(root: Path) -> tuple[Path, Path, Path]:
+    """Generations O < T < Y < Z, Z selected, the last switch displaced Y: T is unprotected."""
+    selector, directory = _make_store(root)
+    _add_generation(directory, "20261130T010000Z", ["o"])
+    target = _add_generation(directory, "20261130T020000Z", ["t"])
+    displaced = _add_generation(directory, "20261130T030000Z", ["y"])
+    _select(selector, _add_generation(directory, "20261130T040000Z", ["z"]))
+    _record_switch(selector, displaced.name)
+    return selector, directory, target
+
+
+def _crash_at_quarantine_unlink(selector: Path, plan: dict) -> None:
+    """Run apply and stop it between a generation's rename to its quarantine and the unlink (an interrupted apply)."""
+
+    class _Crash(BaseException):
+        pass
+
+    real_unlink = Path.unlink
+
+    def crash(self, *args, **kwargs):
+        if self.name.endswith(generations.QUARANTINE_SUFFIX):
+            raise _Crash
+        return real_unlink(self, *args, **kwargs)
+
+    with pytest.raises(_Crash), generations.writer_lock(selector) as held, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "unlink", crash)
+        generations.apply_prune(held, expect_plan=plan["plan_sha256"])
+
+
+def _results(result: dict) -> list[tuple[str, str]]:
+    return [(row["name"], row["result"]) for row in result["results"]]
+
+
+def _spawn_open(path: Path) -> subprocess.Popen:
+    """A child process that opens ``path`` read-only, prints ``ready`` and holds it until killed."""
+    script = "import sys; f = open(sys.argv[1], 'rb'); f.read(16); print('ready', flush=True); sys.stdin.read()"
+    return subprocess.Popen([sys.executable, "-c", script, str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+
+def _hold_open(path: Path) -> subprocess.Popen:
+    """``_spawn_open``, returning once the child has the file open."""
+    child = _spawn_open(path)
+    assert child.stdout is not None
+    assert select.select([child.stdout], [], [], 10)[0], "child did not open the file"
+    assert child.stdout.readline() == b"ready\n"
+    return child
+
+
+def _release(child: subprocess.Popen) -> None:
+    child.kill()
+    child.communicate(timeout=10)
+
+
+def test_prune_plan_gives_every_generation_and_quarantine_state_one_decision(publish_store, tmp_path, capsys):
+    """Defect class: a generation or quarantine state drops out of both plan sets, or a retained quarantine
+    does not keep its generation at its name (#1987 round-3 F7), so apply removes or skips the wrong entry.
+
+    Table-driven over the reachable rows of the state table in storage-topology.md: the named table
+    (every subset of the four protections x every reader result, and the structural overrides), the
+    name/quarantine pair table, the real write-lease reader check, plan hash binding, and every F7
+    transition through dry run and apply.
+    """
+    # Named table: every protection subset x every reader result for an occupied name without a quarantine.
+    case = 0
+    for size in range(len(_PROTECTIONS) + 1):
+        for subset in itertools.combinations(_PROTECTIONS, size):
+            bits = frozenset(subset)
+            for reader in ("free", "busy", "unprovable"):
+                case += 1
+                selector, target = _named_case(tmp_path / f"named{case}", bits, None)
+                leases = _FakeLeases({target.name: reader})
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setattr(generations, "_generation_lease", leases)
+                    plan = generations.plan_prune(selector)
+                _assert_partition(plan, target.parent)
+                expected = [mark for mark in _PROTECTIONS if mark in bits]
+                if not expected:
+                    expected = {"free": ["eligible_for_prune"], "busy": ["open_reader"], "unprovable": ["lease_unprovable"]}[reader]
+                action = "remove" if expected == ["eligible_for_prune"] else "keep"
+                assert _rows(plan)[target.name] == (action, expected), (bits, reader)
+                assert (target.name in leases.probed) == (not bits), (bits, reader)
+    # Structural overrides take precedence over the reader probe and join the protections.
+    statics = {
+        "receipt_missing": ["receipt_unverified"],
+        "other_links": ["other_links"],
+        "sidecar_other_links": ["other_links"],
+        "sidecar_not_regular": ["sidecar_not_regular_file"],
+        "not_regular": ["not_regular_file"],
+    }
+    for static, reasons in statics.items():
+        for bits in (frozenset(), frozenset({"pinned"})):
+            case += 1
+            selector, target = _named_case(tmp_path / f"named{case}", bits, static)
+            leases = _FakeLeases()
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(generations, "_generation_lease", leases)
+                plan = generations.plan_prune(selector)
+            _assert_partition(plan, target.parent)
+            assert _rows(plan)[target.name] == ("keep", [*sorted(bits), *reasons]), (static, bits)
+            assert target.name not in leases.probed, static
+    # Bytes that do not hash to the receipt are found only after the reader check; a protection skips both.
+    for bits, expected in ((frozenset(), ["receipt_unverified"]), (frozenset({"pinned"}), ["pinned"])):
+        case += 1
+        selector, target = _named_case(tmp_path / f"named{case}", bits, "bytes_mismatch")
+        assert _rows(generations.plan_prune(selector))[target.name] == ("keep", expected)
+
+    # Pair table: the entry at a name and its quarantine are classified together.
+    for name, setup, outcomes, expected_q, expected_n in _PAIR_CASES:
+        root = tmp_path / f"pair-{name}"
+        selector, directory, target = _pair_store(root)
+        quarantine = _quarantine(target)
+        setup(root, directory, target, quarantine)
+        leases = _FakeLeases({quarantine.name: outcomes.get("q", "free"), target.name: outcomes.get("n", "free")})
+        real_lstat = generations._lstat_or_error
+
+        def lstat(path, real_lstat=real_lstat, quarantine=quarantine, outcomes=outcomes):
+            if path == quarantine and outcomes.get("q_lstat"):
+                return PermissionError(errno.EACCES, "injected")
+            return real_lstat(path)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(generations, "_generation_lease", leases)
+            patch.setattr(generations, "_lstat_or_error", lstat)
+            plan = generations.plan_prune(selector)
+            _assert_partition(plan, directory)
+        rows = _rows(plan)
+        assert rows.get(quarantine.name) == expected_q, name
+        assert rows.get(target.name) == expected_n, name
+        # A quarantine is probed only once its structure is clear and its name is occupied; a generation only
+        # when nothing else keeps it.
+        assert (quarantine.name in leases.probed) == (name.split("_")[0] in ("busy", "unprovable", "free")), name
+        assert (target.name in leases.probed) == (expected_n is not None and expected_n[1] in (["eligible_for_prune"], ["open_reader"])), name
+        if expected_n == ("remove", ["eligible_for_prune"]):
+            row = next(row for row in plan["remove"] if row["name"] == target.name)
+            assert row["requires"] == quarantine.name
+
+    # The real reader check: a write lease is refused while any process holds the file open.
+    selector, directory, target = _pair_store(tmp_path / "real")
+    child = _hold_open(target)
+    try:
+        assert _rows(generations.plan_prune(selector))[target.name] == ("keep", ["open_reader"])
+    finally:
+        _release(child)
+    assert _rows(generations.plan_prune(selector))[target.name] == ("remove", ["eligible_for_prune"])
+    quarantine = _quarantine(target)
+    shutil.copy2(target, quarantine)
+    child = _hold_open(quarantine)
+    try:
+        rows = _rows(generations.plan_prune(selector))
+        assert rows[quarantine.name] == ("keep", ["open_reader"])
+        assert rows[target.name] == ("keep", ["quarantine_present"])
+    finally:
+        _release(child)
+    quarantine.unlink()
+    real_fcntl = fcntl.fcntl
+
+    def refuse_lease(fd, command, *args):
+        if command == fcntl.F_SETLEASE:
+            raise OSError(errno.EACCES, "not the owner")
+        return real_fcntl(fd, command, *args)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(generations.fcntl, "fcntl", refuse_lease)
+        assert _rows(generations.plan_prune(selector))[target.name] == ("keep", ["lease_unprovable"])
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delattr(generations.fcntl, "F_SETLEASE")
+        assert _rows(generations.plan_prune(selector))[target.name] == ("keep", ["lease_unprovable"])
+    off_main: list[dict] = []
+    worker = threading.Thread(target=lambda: off_main.append(generations.plan_prune(selector)))
+    worker.start()
+    worker.join(timeout=30)
+    assert _rows(off_main[0])[target.name] == ("keep", ["lease_unprovable"])
+
+    # The hash binds the whole plan: stable on stable input, changed by a reason-only change.
+    first = generations.plan_prune(selector)
+    assert generations.plan_prune(selector)["plan_sha256"] == first["plan_sha256"]
+    displaced = directory / first["last_switch"]["displaced"]
+    _pin(directory, displaced)
+    pinned = generations.plan_prune(selector)
+    assert _rows(pinned)[displaced.name] == ("keep", ["newest", "displaced", "pinned"])
+    assert pinned["remove"] == first["remove"] and pinned["plan_sha256"] != first["plan_sha256"]
+
+    # F7 transitions through dry run and apply, on a store switched only by recorded restores.
+    selector, directory, g1 = publish_store
+    store = ["--store", str(selector)]
+    g2 = _add_generation(directory, "20261130T020000Z", ["g2"], previous=g1.name)
+    g3 = _add_generation(directory, "20261130T030000Z", ["g3"], previous=g2.name)
+    g4 = _add_generation(directory, "20261130T040000Z", ["g4"], previous=g3.name)
+    with generations.writer_lock(selector) as held:
+        generations.publish_generation(g3, held, mode="restore")
+        generations.publish_generation(g4, held, mode="restore")
+    capsys.readouterr()
+    assert cli.main(["pin", g2.name, "--reason", "named by a tracked baseline", *store]) == 0
+    assert cli.main(["prune", "--keep-newest", "1", *store]) == 3
+    assert "prune refused: invalid_keep_newest" in capsys.readouterr().err
+    assert cli.main(["prune", *store]) == 0
+    human = capsys.readouterr().out
+    assert f"keep   {g2.name}" in human and f"remove {g1.name}" in human and "plan_sha256: " in human
+    backup = tmp_path / "backup.db"
+    shutil.copy2(g1, backup)
+    quarantine = _quarantine(g1)
+
+    # Interrupted apply: the name is vacant and the quarantine stays pending; the next writer lock renames it
+    # back, so the plan quoted beforehand no longer matches and nothing is deleted.
+    plan = generations.plan_prune(selector)
+    assert _rows(plan) == {
+        g1.name: ("remove", ["eligible_for_prune"]),
+        g2.name: ("keep", ["pinned"]),
+        g3.name: ("keep", ["newest", "displaced"]),
+        g4.name: ("keep", ["selected", "newest"]),
+    }
+    _crash_at_quarantine_unlink(selector, plan)
+    assert quarantine.exists() and not g1.exists()
+    pending = generations.plan_prune(selector)
+    assert _rows(pending)[quarantine.name] == ("keep", ["quarantine_recovery_pending"]) and pending["remove"] == []
+    _assert_partition(pending, directory)
+    assert cli.main(["prune", "--apply", "--expect-plan", pending["plan_sha256"], "--json", *store]) == 3
+    assert "prune refused: prune_plan_changed" in capsys.readouterr().err
+    assert g1.read_bytes() == backup.read_bytes() and not quarantine.exists()
+    assert _rows(generations.plan_prune(selector))[g1.name] == ("remove", ["eligible_for_prune"])
+
+    # A half copy staged at the vacant name never licenses the quarantine's removal, and keeps the name.
+    _crash_at_quarantine_unlink(selector, generations.plan_prune(selector))
+    g1.write_bytes(backup.read_bytes()[: backup.stat().st_size // 2])
+    plan = generations.plan_prune(selector)
+    assert _rows(plan)[quarantine.name] == ("keep", ["restored_copy_unverified"])
+    assert _rows(plan)[g1.name] == ("keep", ["quarantine_present", "receipt_unverified"])
+    g1.unlink()
+
+    # A different backup re-attested at the name keeps both (F7 round 3): no row is planned that apply refuses.
+    _make_sqlite_file(g1, ["a different backup"])
+    hold_database(g1)
+    with generations.writer_lock(selector, allow_selected_receipt_mismatch=True) as held:
+        generations.publish_generation(g1, held, mode="restore", expect_sha256=_sha256_bytes(g1))
+        generations.publish_generation(g3, held, mode="restore")
+        generations.publish_generation(g4, held, mode="restore")
+    plan = generations.plan_prune(selector)
+    assert _rows(plan)[quarantine.name] == ("keep", ["restored_copy_unverified"])
+    assert _rows(plan)[g1.name] == ("keep", ["quarantine_present"])
+    assert plan["remove"] == [] and plan["remove_bytes"] == 0
+    with generations.writer_lock(selector) as held:
+        assert generations.apply_prune(held, expect_plan=plan["plan_sha256"])["results"] == []
+    assert quarantine.read_bytes() == backup.read_bytes()
+
+    # The verified identical backup makes the quarantine a removable duplicate, removed before its name.
+    g1.chmod(0o644)
+    g1.unlink()
+    shutil.copy2(backup, g1)
+    with generations.writer_lock(selector, allow_selected_receipt_mismatch=True) as held:
+        generations.publish_generation(g1, held, mode="restore", expect_sha256=_sha256_bytes(backup))
+        generations.publish_generation(g3, held, mode="restore")
+        generations.publish_generation(g4, held, mode="restore")
+    plan = generations.plan_prune(selector)
+    assert [(row["name"], row["reasons"]) for row in plan["remove"]] == [
+        (quarantine.name, ["verified_quarantine_duplicate"]),
+        (g1.name, ["eligible_for_prune"]),
+    ]
+    _assert_partition(plan, directory)
+
+    # A quarantine refused at apply time (here busy) skips its generation with no deletion; exit 1 (partial).
+    real_leases = generations._write_leases
+    quarantine_leases: list[int] = []
+
+    @contextlib.contextmanager
+    def busy_quarantine(paths):
+        # The re-derived plan probes the quarantine first (free); the reader arrives before apply's own lease.
+        if Path(paths[0]) == quarantine:
+            quarantine_leases.append(1)
+            if len(quarantine_leases) > 1:
+                yield ("busy", [])
+                return
+        with real_leases(paths) as state:
+            yield state
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(generations, "_write_leases", busy_quarantine)
+        assert cli.main(["prune", "--apply", "--expect-plan", plan["plan_sha256"], "--json", *store]) == 1
+    partial = json.loads(capsys.readouterr().out)
+    assert _results(partial) == [(quarantine.name, "kept_now_busy"), (g1.name, "kept_quarantine_present")]
+    assert partial["unlinked_bytes"] == 0 and partial["complete"] is False
+    assert quarantine.exists() and g1.exists()
+
+    # A failed quarantine unlink skips its generation too.
+    real_unlink = Path.unlink
+
+    def fail_quarantine(self, *args, **kwargs):
+        if self == quarantine:
+            raise OSError(errno.EIO, "injected")
+        return real_unlink(self, *args, **kwargs)
+
+    with generations.writer_lock(selector) as held, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_quarantine)
+        result = generations.apply_prune(held, expect_plan=plan["plan_sha256"])
+    assert _results(result) == [(quarantine.name, "failed:EIO"), (g1.name, "kept_quarantine_present")]
+    assert generations.read_receipt(g1)["state"] == "published"  # type: ignore[index]
+
+    # Pin and selector changes before apply invalidate the quoted plan.
+    _pin(directory, g1)
+    with generations.writer_lock(selector) as held, pytest.raises(generations.GenerationError) as changed:
+        generations.apply_prune(held, expect_plan=plan["plan_sha256"])
+    assert changed.value.reason == "prune_plan_changed"
+    (directory / f"{g1.name}{generations.PIN_SUFFIX}").unlink()
+    with generations.writer_lock(selector) as held:
+        generations.publish_generation(g2, held, mode="restore")
+        with pytest.raises(generations.GenerationError) as changed:
+            generations.apply_prune(held, expect_plan=plan["plan_sha256"])
+        assert changed.value.reason == "prune_plan_changed"
+        generations.publish_generation(g3, held, mode="restore")
+        generations.publish_generation(g4, held, mode="restore")
+
+    # A protected (here selected) generation keeps its name while its duplicate quarantine goes; its receipt is
+    # never touched by the quarantine row.
+    with generations.writer_lock(selector) as held:
+        generations.publish_generation(g1, held, mode="restore")
+    receipt_bytes = generations.receipt_path(g1).read_bytes()
+    plan = generations.plan_prune(selector)
+    assert _rows(plan)[quarantine.name] == ("remove", ["verified_quarantine_duplicate"])
+    assert _rows(plan)[g1.name] == ("keep", ["selected"])
+    with generations.writer_lock(selector) as held:
+        assert _results(generations.apply_prune(held, expect_plan=plan["plan_sha256"])) == [(quarantine.name, "removed")]
+    assert not quarantine.exists() and g1.read_bytes() == backup.read_bytes()
+    assert generations.receipt_path(g1).read_bytes() == receipt_bytes
+    shutil.copy2(g1, quarantine)
+    with generations.writer_lock(selector) as held:
+        generations.publish_generation(g3, held, mode="restore")
+        generations.publish_generation(g4, held, mode="restore")
+
+    # Joint removal: the quarantine first, then the generation, with a tombstone receipt kept for restores.
+    plan = generations.plan_prune(selector)
+    assert cli.main(["prune", "--apply", "--expect-plan", plan["plan_sha256"], "--json", *store]) == 0
+    done = json.loads(capsys.readouterr().out)
+    assert _results(done) == [(quarantine.name, "removed"), (g1.name, "removed")] and done["complete"] is True
+    assert done["unlinked_bytes"] == 2 * backup.stat().st_size
+    assert not quarantine.exists() and not g1.exists() and g2.exists() and g3.exists() and g4.exists()
+    tombstone = generations.read_receipt(g1)
+    assert tombstone is not None and tombstone["state"] == "pruned" and tombstone["prune_plan_sha256"] == plan["plan_sha256"]
+    assert cli.main(["generations", "--json", *store]) == 0
+    status = {row["name"]: row for row in json.loads(capsys.readouterr().out)["generations"]}
+    assert status[g1.name]["present"] is False and status[g2.name]["pinned"] is True
+
+    # Late sidecars after the rename put the generation back with its published receipt (F6).
+    assert cli.main(["unpin", g2.name, *store]) == 0
+    plan = generations.plan_prune(selector)
+    assert [row["name"] for row in plan["remove"]] == [g2.name]
+    real_rename = os.rename
+
+    def sidecar_after_rename(src, dst):
+        real_rename(src, dst)
+        if Path(src) == g2:
+            Path(f"{g2}-wal").write_bytes(b"")
+
+    with generations.writer_lock(selector) as held, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(generations.os, "rename", sidecar_after_rename)
+        assert _results(generations.apply_prune(held, expect_plan=plan["plan_sha256"])) == [(g2.name, "kept_now_busy")]
+    assert g2.exists() and not _quarantine(g2).exists()
+    assert generations.read_receipt(g2)["state"] == "published"  # type: ignore[index]
+    Path(f"{g2}-wal").unlink()
+
+    # A reader that opens after apply's leases are taken breaks a lease and keeps the file (F1 named path).
+    plan = generations.plan_prune(selector)
+    real_write_receipt = generations._write_receipt
+    late: list[subprocess.Popen] = []
+
+    def open_during_tombstone(generation, payload):
+        if generation == g2 and payload.get("state") == "pruned":
+            leased = []
+            for entry in Path("/proc/self/fd").iterdir():
+                with contextlib.suppress(OSError):
+                    if os.readlink(entry) == str(g2):
+                        leased.append(int(entry.name))
+            assert leased, "apply holds no descriptor on the generation while tombstoning it"
+            late.append(_spawn_open(g2))
+            wait_until(
+                lambda: any(fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK for fd in leased),
+                timeout=10,
+                message="the late reader's open to break the write lease",
+            )
+        real_write_receipt(generation, payload)
+
+    try:
+        with generations.writer_lock(selector) as held, pytest.MonkeyPatch.context() as patch:
+            patch.setattr(generations, "_write_receipt", open_during_tombstone)
+            assert _results(generations.apply_prune(held, expect_plan=plan["plan_sha256"])) == [(g2.name, "kept_now_busy")]
+        assert g2.exists() and generations.read_receipt(g2)["state"] == "published"  # type: ignore[index]
+        assert late[0].stdout is not None and late[0].stdout.readline() == b"ready\n"
+        assert _rows(generations.plan_prune(selector))[g2.name] == ("keep", ["open_reader"])
+    finally:
+        for child in late:
+            _release(child)
+
+    # Once the name is taken away under the leases, no open by name reaches the file; a failed directory
+    # sync still counts the unlinked bytes and never reports the deletion as durable.
+    plan = generations.plan_prune(selector)
+    after_rename: list[int] = []
+    unlinked: list[Path] = []
+    real_fsync = generations._fsync_path
+
+    def open_after_rename(src, dst):
+        real_rename(src, dst)
+        if Path(src) == g2:
+            probe = "import sys; open(sys.argv[1], 'rb')"
+            after_rename.append(
+                subprocess.run([sys.executable, "-c", probe, str(g2)], stderr=subprocess.DEVNULL, timeout=10).returncode
+            )
+
+    def record_unlink(self, *args, **kwargs):
+        real_unlink(self, *args, **kwargs)
+        unlinked.append(self)
+
+    def fail_sync_after_unlink(path, *, directory=False):
+        if unlinked and directory:
+            raise OSError(errno.EIO, "injected")
+        real_fsync(path, directory=directory)
+
+    size = g2.stat().st_size
+    with generations.writer_lock(selector) as held, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(generations.os, "rename", open_after_rename)
+        patch.setattr(Path, "unlink", record_unlink)
+        patch.setattr(generations, "_fsync_path", fail_sync_after_unlink)
+        result = generations.apply_prune(held, expect_plan=plan["plan_sha256"])
+    assert _results(result) == [(g2.name, "unlinked_not_durable")]
+    assert result["unlinked_bytes"] == size and result["complete"] is False
+    assert after_rename == [1]
+    assert not g2.exists() and not _quarantine(g2).exists()
+
+
+def test_prune_refuses_unprovable_displacement(publish_store, capsys):
+    """Defect class: the generation displaced by an unrecorded selector switch is planned for removal.
+
+    Prune keeps the generation the last selector switch displaced (decision C-9274). Only a switch record
+    bound to the live selector link proves which one that is: a legacy receipt's ``previous``, a record for
+    another link, or a malformed record refuses the plan instead of guessing.
+    """
+    selector, directory, g1 = publish_store
+    store = ["--store", str(selector)]
+    g2 = _add_generation(directory, "20261130T020000Z", ["g2"], previous=g1.name)
+    g3 = _add_generation(directory, "20261130T030000Z", ["g3"], previous=g2.name)
+    g4 = _add_generation(directory, "20261130T040000Z", ["g4"], previous=g3.name)
+
+    def refused() -> str:
+        with pytest.raises(generations.GenerationError) as refusal:
+            generations.plan_prune(selector)
+        return refusal.value.reason
+
+    def displaced() -> str | None:
+        return generations.plan_prune(selector)["last_switch"]["displaced"]
+
+    # Selections made before records existed (here by hand): the selected receipt's previous never stands in.
+    _select(selector, g4)
+    assert refused() == "last_switch_unresolved"
+    capsys.readouterr()
+    assert cli.main(["prune", *store]) == 3
+    assert "the next publish or restore records it" in capsys.readouterr().err
+
+    # A recorded restore proves what it displaced, and a later publish keeps the restored-over state.
+    with generations.writer_lock(selector) as held:
+        generations.publish_generation(g2, held, mode="restore")
+    assert displaced() == g4.name
+    candidate = selector.parent / "candidate.db"
+    _make_sqlite_file(candidate, ["g2", "g5"])
+    with generations.writer_lock(selector) as held:
+        g5 = generations.publish_generation(
+            candidate, held, mode="publish", now=datetime(2026, 11, 30, 5, 0, 0, tzinfo=UTC)
+        ).generation
+    plan = generations.plan_prune(selector)
+    assert plan["last_switch"]["displaced"] == g2.name
+    assert _rows(plan) == {
+        g1.name: ("remove", ["eligible_for_prune"]),
+        g2.name: ("keep", ["displaced"]),
+        g3.name: ("remove", ["eligible_for_prune"]),
+        g4.name: ("keep", ["newest"]),
+        g5.name: ("keep", ["selected", "newest"]),
+    }
+
+    # An unrecorded switch away and back leaves the selection's name unchanged but not its link: the generation
+    # it displaced (g1) cannot be told from the recorded one (g2), so nothing is planned.
+    _select(selector, g1)
+    _select(selector, g5)
+    assert refused() == "last_switch_unresolved"
+    _select(selector, g3)
+    assert refused() == "last_switch_unresolved"
+
+    # Re-selecting the selected generation proves nothing when the live link is unrecorded: still refused.
+    with generations.writer_lock(selector) as held:
+        generations.publish_generation(g3, held, mode="restore")
+    assert refused() == "last_switch_unresolved"
+
+    # The next recorded switch is provable again; re-selecting then carries the committed answer forward.
+    with generations.writer_lock(selector) as held:
+        generations.publish_generation(g4, held, mode="restore")
+    assert displaced() == g3.name
+    with generations.writer_lock(selector) as held:
+        generations.publish_generation(g4, held, mode="restore")
+    assert displaced() == g3.name
+
+    # A crash after the next switch is recorded but before the selector moves keeps the committed answer.
+    class _Crash(BaseException):
+        pass
+
+    real_replace = os.replace
+
+    def crash_at_selector(src, dst, *args, **kwargs):
+        if Path(dst) == selector:
+            raise _Crash
+        return real_replace(src, dst, *args, **kwargs)
+
+    with pytest.raises(_Crash), generations.writer_lock(selector) as held, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(generations.os, "replace", crash_at_selector)
+        generations.publish_generation(g1, held, mode="restore")
+    assert selector.resolve() == g4.resolve()
+    assert displaced() == g3.name
+
+    # A restore onto a missing selector displaces nothing and is recorded, so prune is not refused forever.
+    selector.unlink()
+    with generations.writer_lock(selector, allow_missing=True) as held:
+        generations.publish_generation(g4, held, mode="restore")
+    assert displaced() is None
+
+    # A malformed record refuses.
+    (directory / generations.LAST_SWITCH_NAME).write_text('{"schema": "sources-generation.last-switch.v1"}')
+    assert refused() == "last_switch_malformed"

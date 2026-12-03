@@ -2,10 +2,13 @@
 
 What it does: reports topology; holds/lifts database and companion permissions;
 runs a writer under the Sources store writer lock; bootstraps the generation
-layout; reports generations.
+layout; reports, pins and prunes generations.
 When to use: onboarding, path debugging, quiesced SQLite maintenance, and any
 write to the live Sources store by a script that does not take the lock itself.
-When NOT to use: do not use this to copy, delete, or evict corpus files.
+When NOT to use: do not use this to copy, delete, or evict corpus files. The
+only deletion it performs is ``prune --apply``, which removes Sources
+generations under the approved keep rule and only with the plan hash an
+operator authorized; no automation runs it.
 """
 
 from __future__ import annotations
@@ -44,7 +47,10 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Report storage topology or hold/lift SQLite database permissions.\n"
             "Use status for debugging and hold/lift for quiesced maintenance; "
-            "never use this to evict/delete bulk sources."
+            "never use this to evict/delete bulk sources.\n"
+            "prune removes Sources generations only under the approved keep rule and only\n"
+            "as an operator-authorized prune --apply --expect-plan <plan_sha256>; no\n"
+            "automation runs it."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -53,6 +59,8 @@ def build_parser() -> argparse.ArgumentParser:
             f"  .venv/bin/python -m {_mod('storage')} status --json\n"
             f"  .venv/bin/python -m {_mod('storage')} hold example.db --json\n"
             f"  .venv/bin/python -m {_mod('storage')} generations --json\n"
+            f"  .venv/bin/python -m {_mod('storage')} prune --json\n"
+            f"  .venv/bin/python -m {_mod('storage')} pin <generation-name> --reason '<who needs it and why>'\n"
             f"  .venv/bin/python -m {_mod('storage')} write -- .venv/bin/python scripts/ingest/x.py --db data/sources.db\n"
             "\n"
             "From a dispatch worktree, use the primary checkout interpreter:\n"
@@ -65,7 +73,8 @@ def build_parser() -> argparse.ArgumentParser:
             "\n"
             "Exit codes:\n"
             "  0 — status emitted or permissions changed\n"
-            "  1 — permission change failed (see stderr for rollback failures)\n"
+            "  1 — permission change failed (see stderr for rollback failures), or a\n"
+            "      prune --apply left a remove row in place (see its results)\n"
             "  2 — invalid arguments\n"
             "  3 — a Sources store operation was refused (reason on stderr)\n"
             "  4 — the selector moved, but the switch could not be confirmed durable\n"
@@ -124,6 +133,81 @@ def build_parser() -> argparse.ArgumentParser:
     )
     status_parser.add_argument("--json", action="store_true", help="Emit JSON (default: human text).")
     status_parser.add_argument("--store", type=Path, default=None, help=store_help)
+
+    prune = sub.add_parser(
+        "prune",
+        help="Plan (default) or apply removal of Sources generations under the keep rule.",
+        description=(
+            "Dry run by default (read-only apart from momentary write-lease probes):\n"
+            "prints one row for every generation and every .<name>.pruning quarantine,\n"
+            "keep or remove, each with reason codes, the bytes the remove rows free, and\n"
+            "the plan_sha256 of the whole plan. A generation is kept when it is selected,\n"
+            "among the --keep-newest newest (at least 2), displaced by the last recorded\n"
+            "selector switch, pinned, open by any process (open_reader), not provably\n"
+            "idle (lease_unprovable), without a receipt its bytes match\n"
+            "(receipt_unverified), hard-linked (other_links), not a regular file, with a\n"
+            "non-regular sidecar, or beside a quarantine that stays (quarantine_present).\n"
+            "A quarantine is removable only as a verified byte-identical duplicate of the\n"
+            "generation at its name (verified_quarantine_duplicate); beside a vacant name\n"
+            "it is kept as quarantine_recovery_pending and the next writer lock renames\n"
+            "it back. The full reason table is in storage-topology.md.\n"
+            "Refused (exit 3) when no switch record names the live selector link\n"
+            "(last_switch_unresolved): the next publish or restore records it.\n"
+            "Before the first prune of a store, pin every generation that tracked code,\n"
+            "a receipt or a running build names by path (machinery cannot see those\n"
+            "names): storage pin <generation> --reason '<who needs it and why>'.\n"
+            "--apply is an operator-authorized step only; no automation runs it. It\n"
+            "takes the writer lock (which may first rename a pending quarantine back,\n"
+            "so the plan changes and needs a fresh dry run), re-derives the plan,\n"
+            "refuses prune_plan_changed unless it hashes to --expect-plan, then removes\n"
+            "only the remove rows, a quarantine before the generation at its name."
+        ),
+        epilog=(
+            f"Example: .venv/bin/python -m {_mod('storage')} prune --json\n"
+            f"         .venv/bin/python -m {_mod('storage')} prune --apply --expect-plan <plan_sha256> --json\n"
+            "Outputs: the plan (dry run) or per-row results with unlinked bytes and free\n"
+            "bytes before and after (--apply) on stdout.\n"
+            "Exit codes: 0 planned, or every remove row removed; 1 a remove row was kept,\n"
+            "skipped or failed (partial; run a fresh dry run); 2 invalid arguments;\n"
+            "3 refused (reason on stderr)."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    prune.add_argument("--store", type=Path, default=None, help=store_help)
+    prune.add_argument(
+        "--keep-newest",
+        type=int,
+        default=generations.DEFAULT_KEEP_NEWEST,
+        help=(
+            f"Keep this many newest generations, at least {generations.DEFAULT_KEEP_NEWEST} "
+            f"(default: {generations.DEFAULT_KEEP_NEWEST})."
+        ),
+    )
+    prune.add_argument("--apply", action="store_true", help="Remove the planned generations (operator only).")
+    prune.add_argument(
+        "--expect-plan",
+        default=None,
+        help="The plan_sha256 of the dry run the operator authorized; required with --apply.",
+    )
+    prune.add_argument("--json", action="store_true", help="Emit JSON (default: human text).")
+
+    for command, text in (
+        ("pin", "Keep a generation through every prune by writing <name>.pin.json under the writer lock."),
+        ("unpin", "Remove a generation's <name>.pin.json under the writer lock."),
+    ):
+        pin = sub.add_parser(
+            command,
+            help=text,
+            description=(
+                text + "\nPin any generation that tracked code, a receipt or a running build names by path,"
+                "\nand do it before the first prune of a store: prune cannot see those names."
+            ),
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+        )
+        pin.add_argument("generation", help="Bare generation name, sources.<utc>-<sha12>.db.")
+        pin.add_argument("--store", type=Path, default=None, help=store_help)
+        if command == "pin":
+            pin.add_argument("--reason", required=True, help="Who needs the generation and why.")
 
     write = sub.add_parser(
         "write",
@@ -312,6 +396,48 @@ def _run_writer(selector: Path, command: list[str], timeout: float) -> int:
     return 0
 
 
+def _prune(selector: Path, *, apply: bool, expect_plan: str | None, keep_newest: int) -> dict:
+    if not apply:
+        if expect_plan is not None:
+            raise generations.GenerationError("expect_plan_requires_apply")
+        return generations.plan_prune(selector, keep_newest=keep_newest)
+    if expect_plan is None:
+        # Refuse before taking the lock: an apply always quotes an authorized plan.
+        raise generations.GenerationError("expect_plan_required")
+    with generations.writer_lock(selector) as held:
+        return generations.apply_prune(held, expect_plan=expect_plan, keep_newest=keep_newest)
+
+
+def _format_prune(payload: dict) -> str:
+    lines: list[str] = []
+    if payload["schema"] == generations.PRUNE_PLAN_SCHEMA:
+        lines.append(f"selected: {payload['selected']} keep_newest={payload['keep_newest']}")
+        lines.append(f"last switch displaced: {payload['last_switch']['displaced']}")
+        for action in ("keep", "remove"):
+            for row in payload[action]:
+                size = row["size_bytes"] + row["sidecar_bytes"] if action == "remove" else row["size_bytes"]
+                lines.append(f"  {action:<6} {row['name']} {size} bytes: {','.join(row['reasons'])}")
+        lines.append(f"remove_bytes: {payload['remove_bytes']}")
+        lines.append(f"plan_sha256: {payload['plan_sha256']}")
+    else:
+        for row in payload["results"]:
+            lines.append(f"  {row['result']} {row['name']} {row['unlinked_bytes']} bytes")
+        lines.append(f"complete: {str(payload['complete']).lower()}")
+        lines.append(f"unlinked_bytes: {payload['unlinked_bytes']}")
+        lines.append(f"free_bytes: {payload['free_bytes_before']} -> {payload['free_bytes_after']}")
+    return "\n".join(lines) + "\n"
+
+
+def _pin(selector: Path, command: str, name: str, reason: str | None) -> str:
+    with generations.writer_lock(selector) as held:
+        if command == "pin":
+            assert reason is not None
+            generations.pin_generation(held, name, reason=reason)
+            return f"pinned {name}"
+        generations.unpin_generation(held, name)
+        return f"unpinned {name}"
+
+
 def _bootstrap(selector: Path) -> generations.Publication:
     with generations.writer_lock(selector) as held:
         generations.checkpoint_legacy_store(held)
@@ -387,9 +513,21 @@ def _format_human(payload: dict) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command in {"generations", "write", "bootstrap", "restore-generation", "rebaseline"}:
+    if args.command in {"generations", "write", "bootstrap", "restore-generation", "rebaseline", "prune", "pin", "unpin"}:
         selector = _selector(args.store)
         try:
+            if args.command == "prune":
+                result = _prune(
+                    selector, apply=args.apply, expect_plan=args.expect_plan, keep_newest=args.keep_newest
+                )
+                if args.json:
+                    print(json.dumps(result, indent=2, sort_keys=True))
+                else:
+                    sys.stdout.write(_format_prune(result))
+                return 0 if result["schema"] == generations.PRUNE_PLAN_SCHEMA or result["complete"] else 1
+            if args.command in {"pin", "unpin"}:
+                print(_pin(selector, args.command, args.generation, getattr(args, "reason", None)))
+                return 0
             if args.command == "write":
                 return _run_writer(selector, args.writer, args.timeout)
             if args.command == "bootstrap":
@@ -418,7 +556,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{args.command}: {error.reason}", file=sys.stderr)
             return 4
         except generations.GenerationError as error:
-            print(f"{args.command} refused: {error.reason}", file=sys.stderr)
+            # prune's refusal details are path-free guidance (rerun the dry run, what records a switch).
+            print(f"{args.command} refused: {error if args.command == 'prune' else error.reason}", file=sys.stderr)
             return 3
         payload = generations.generation_status(selector)
         if args.json:
@@ -428,7 +567,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"selected: {payload['selected']} held={payload['held']}")
             for row in payload["generations"]:
                 marker = "*" if row["selected"] else " "
-                print(f" {marker} {row['name']} {row['size_bytes']} bytes receipt={row['receipt_state']}")
+                flags = ("" if row["present"] else " absent") + (" pinned" if row["pinned"] else "")
+                print(f" {marker} {row['name']} {row['size_bytes']} bytes receipt={row['receipt_state']}{flags}")
         return 0
     if args.command in {"hold", "lift"}:
         mode = 0o444 if args.command == "hold" else 0o644
