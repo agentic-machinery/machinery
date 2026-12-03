@@ -334,6 +334,64 @@ def test_cursor_reply_is_the_final_turn_after_the_last_tool_call():
     assert (parsed.text, parsed.error) == (reply, None)
 
 
+_SPLIT_REPLY = ('{"verdicts":[{"claim_id":"Z1","verdict":"supported"}', ',{"claim_id":"Z2","verdict":"unsupported"}', "]}")
+
+
+def _split_reply_stream(provider, messages):
+    """A run that narrates, calls one tool, then writes its reply across ``messages``."""
+    if provider == "claude":
+        def message(index, *content):
+            return {"type": "assistant", "message": {"id": f"msg_{index}", "model": "claude-opus-5-5",
+                                                     "content": list(content)}}
+
+        resume = {"type": "user", "message": {"role": "user", "content": "Output token limit hit. Resume directly."}}
+        events = [
+            message(0, {"type": "text", "text": "Checking the sources."},
+                    {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}}),
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "x"}]}},
+        ]
+        for index, text in enumerate(messages, 1):
+            events += [*([resume] if index > 1 else []), message(index, {"type": "text", "text": text})]
+        return stream(*events, {"type": "result", "subtype": "success", "is_error": False, "result": messages[-1]})
+    if provider == "codex":
+        def item(kind, **fields):
+            return {"type": kind, "item": fields}
+
+        return stream(
+            {"type": "thread.started", "thread_id": "fixture"},
+            item("item.completed", id="i0", type="agent_message", text="Checking the sources."),
+            item("item.started", id="i1", type="command_execution", command="cat x"),
+            item("item.completed", id="i1", type="command_execution", command="cat x"),
+            *(item("item.completed", id=f"m{index}", type="agent_message", text=text)
+              for index, text in enumerate(messages)),
+            {"type": "turn.completed", "usage": {"input_tokens": 7, "output_tokens": 3}},
+        )
+    return stream(
+        _assistant("Checking the sources."),
+        {"type": "tool_call", "subtype": "started"},
+        {"type": "tool_call", "subtype": "completed"},
+        *map(_assistant, messages),
+        {"type": "result", "subtype": "success", "is_error": False,
+         "result": "Checking the sources." + "".join(messages)},
+    )
+
+
+@pytest.mark.parametrize("count", [1, 2, 3])
+@pytest.mark.parametrize("provider", ["claude", "codex", "cursor"])
+def test_consecutive_final_messages_join_in_order(provider, count):
+    """Defect class: a final reply split over several assistant messages is truncated to its last message (#2015).
+
+    Claude's CLI resumes a reply cut at the output limit, so its pieces join as streamed; Codex and Cursor messages
+    are separate paragraphs. One message stays byte-identical to the provider's own final text.
+    """
+    messages = _SPLIT_REPLY[:count]
+    parsed = load(provider).parse(_split_reply_stream(provider, messages), "", 0, messages[-1])
+    expected = "".join(messages) if provider == "claude" else "\n\n".join(messages)
+    assert (parsed.text, parsed.error) == (expected, None)
+    if count == 3:
+        assert [entry["claim_id"] for entry in json.loads(parsed.text)["verdicts"]] == ["Z1", "Z2"]
+
+
 def test_cursor_falls_back_to_the_result_when_no_assistant_text_was_captured():
     events = [{"type": "result", "subtype": "success", "result": "Finished.\n\nVERDICT: APPROVE"}]
     parsed = cursor.parse(stream(*events), "", 0, None)

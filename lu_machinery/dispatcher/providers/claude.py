@@ -273,6 +273,7 @@ def parse(
 ) -> ParsedResult:
     result, error, overloaded = {}, None, False
     stream_clean, terminals = True, 0
+    final: list[tuple[object, list[str]]] = []  # (message id, text blocks) of each message after the last tool call
     # Runtime evidence for Ukrainian reviews: Sources tool calls whose result came back without error.
     sources_calls, completed = set(), set()
     for line in jsonl_lines(stdout):
@@ -300,6 +301,7 @@ def parse(
         elif event.get("type") == "error":
             error = "claude: terminal error"
         elif event.get("type") in ("assistant", "user"):
+            _final_turn(event, final)
             for item in _content(event):
                 name, call_id, result_id = item.get("name"), item.get("id"), item.get("tool_use_id")
                 if item.get("type") == "tool_use" and isinstance(name, str) and isinstance(call_id, str):
@@ -309,6 +311,10 @@ def parse(
                     completed.add(result_id)
     text = result.get("result")
     text = text if isinstance(text, str) and text.strip() else None
+    if text is not None and len(final) > 1 and "".join(final[-1][1]) == text:
+        # The result holds only the last message. At the output limit the CLI has the main thread resume where
+        # it stopped, so the reply is every message after the last tool call, as streamed (#2015).
+        text = "".join("".join(parts) for _, parts in final)
     usage = result.get("usage")
     if overloaded and stream_clean and terminals == 1 and error == "claude: terminal result unsuccessful" and isinstance(result.get("result"), str):
         return ParsedResult(None, None, f"claude: {result['result']}", rate_limited=True)
@@ -339,6 +345,27 @@ def _structured_text(result: dict) -> str | None:
     if isinstance(structured, dict):
         return json.dumps(structured)
     return None
+
+
+def _final_turn(event: dict, final: list[tuple[object, list[str]]]) -> None:
+    """Keep the text of each assistant message after the last tool call, in stream order.
+
+    The CLI streams one event per content block, so blocks of one message share its id. A tool call or
+    tool result starts the reply again; the CLI's synthetic messages (API errors) are not the model's reply.
+    """
+    items = _content(event)
+    if any(item.get("type") in ("tool_use", "tool_result") for item in items):
+        final.clear()
+        return
+    message = event.get("message")
+    if event.get("type") != "assistant" or not isinstance(message, dict) or message.get("model") == "<synthetic>":
+        return
+    texts = [item["text"] for item in items if item.get("type") == "text" and isinstance(item.get("text"), str)]
+    if not texts:
+        return
+    if not final or final[-1][0] is None or final[-1][0] != message.get("id"):
+        final.append((message.get("id"), []))
+    final[-1][1].extend(texts)
 
 
 def _content(event: dict) -> list[dict]:

@@ -418,10 +418,13 @@ def _rollout_policy_code(body: bytes, thread_id: str) -> str | None:
     return code if isinstance(code, str) and code in _POLICY_REFUSALS else None
 
 
-def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> ParsedResult:
+def parse(
+    stdout: str, stderr: str, returncode: int, final_text: str | None, output_schema: dict | None = None,
+) -> ParsedResult:
     usage, error, completed = None, None, False
     terminal_seen, capacity, stream_clean = False, None, True
     sources_calls: set[str] = set()
+    final: list[str] = []  # agent messages after the last tool call, in stream order
     for line in jsonl_lines(stdout):
         if not line.strip():
             continue
@@ -441,6 +444,13 @@ def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> 
             continue
         kind = event.get("type", "")
         item = event.get("item")
+        if kind in ("item.started", "item.completed") and isinstance(item, dict):
+            # Messages after the last tool call are the reply; reasoning between them is not a tool call.
+            if item.get("type") == "agent_message":
+                if kind == "item.completed" and isinstance(item.get("text"), str):
+                    final.append(item["text"])
+            elif item.get("type") != "reasoning":
+                final.clear()
         if (
             kind == "item.completed"
             and isinstance(item, dict)
@@ -475,6 +485,11 @@ def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> 
             if isinstance(tokens, dict):
                 usage = tokens
     text = final_text if isinstance(final_text, str) and final_text.strip() else None
+    replies = [message.strip() for message in final if message.strip()]
+    if output_schema is None and text is not None and len(replies) > 1 and final[-1] == text:
+        # The last-message file holds only the last message; the reply is every message after the last tool
+        # call, each its own paragraph as in Cursor's (#2015). A schema-bound reply stays the bound message.
+        text = "\n\n".join(replies)
     if capacity is not None and stream_clean:
         return ParsedResult(text, usage, f"codex: {capacity}", rate_limited=True)
     if returncode:
