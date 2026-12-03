@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.common.repo_root import machinery_path
+from tests.conftest import HOST_BINDING_ENV_VARS
 from tests.helpers.wheel import release_wheel
 from tests.host_context.conftest import build_host_layout
 
@@ -56,7 +57,12 @@ def release(tmp_path_factory):
          "--only-binary=:all:", "PyYAML==6.0.3"], cwd=scratch,
     )
     assert yaml_installed.returncode == 0, yaml_installed.stdout + yaml_installed.stderr
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("LU_", "LEARN_UKRAINIAN_"))}
+    # The consumer must not inherit any name the host binding asserts (the fleet fixture sets FLEET_COMMS_ROOT).
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("LU_", "LEARN_UKRAINIAN_")) and k not in HOST_BINDING_ENV_VARS
+    }
     env["PYTHONPATH"] = ""
     return scratch, wheel, executable, env
 
@@ -236,9 +242,19 @@ print(json.dumps({"shared": str(runtime_context.shared_root()), "skills": contex
 def _catalog(release):
     """The skills the installed dispatcher advertises to every adapter, keyed by release path."""
     scratch, _, executable, env = release
-    tasks = scratch / "tasks"
-    tasks.mkdir(exist_ok=True)
-    ran = _run([str(executable), "-I", "-c", CATALOG], cwd=scratch, env={**env, "LU_TASKS_DIR": str(tasks)})
+    # A bound host publishes /etc/machinery/host.v1.json, which refuses any other LU_TASKS_DIR. Bind the
+    # child to a scratch sandbox-state context so the result does not depend on the host's task state.
+    state = scratch / "state"
+    tasks = state / "batch_state" / "tasks"
+    tasks.mkdir(parents=True, exist_ok=True)
+    state.chmod(0o700)
+    binding = scratch / "host-state.json"
+    binding.write_text(json.dumps({"schema": "machinery.sandbox-state.v1", "state_root": str(state)}))
+    ran = _run(
+        [str(executable), "-I", "-c", CATALOG],
+        cwd=scratch,
+        env={**env, "LU_HOST_CONTEXT": str(binding), "LU_TASKS_DIR": str(tasks)},
+    )
     assert ran.returncode == 0, ran.stdout + ran.stderr
     data = json.loads(ran.stdout)
     shared = Path(data["shared"])
