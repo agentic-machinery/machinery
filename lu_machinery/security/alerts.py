@@ -32,7 +32,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 import yaml
 from prometheus_client import CollectorRegistry, Gauge, generate_latest, write_to_textfile
 
-from lu_machinery.common import github_client
+from lu_machinery.common import github_client, json_depth
 from lu_machinery.orchestration.fleet_repos import (
     ActiveFleetRepo,
     FleetRepo,
@@ -1008,8 +1008,8 @@ class CompletedReadCache:
         if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
             return None
         try:
-            copied = json.loads(json.dumps(pages))
-        except (TypeError, ValueError):
+            copied = json_depth.loads(json.dumps(pages), max_depth=512)
+        except (TypeError, ValueError, RecursionError):
             return None
         if not isinstance(copied, list) or not all(isinstance(page, list) for page in copied):
             return None
@@ -1033,8 +1033,8 @@ class CompletedReadCache:
         if not all(all(isinstance(row, Mapping) for row in page) for page in values):
             return
         try:
-            copied = json.loads(json.dumps(values))
-        except (TypeError, ValueError):
+            copied = json_depth.loads(json.dumps(values), max_depth=512)
+        except (TypeError, ValueError, RecursionError):
             return
         key = _READ_KEY_SEP.join((owner, name, workflow_path, str(attempt), str(check_id)))
         row = {"conclusion": conclusion, "pages": copied}
@@ -1098,8 +1098,8 @@ class CompletedReadCache:
         if len(raw.encode("utf-8")) > _COMPLETED_READS_MAX_BYTES:
             return
         try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
+            payload = json_depth.loads(raw, max_depth=512)
+        except (json.JSONDecodeError, RecursionError):
             return
         if not isinstance(payload, dict) or payload.get("version") != _COMPLETED_READS_VERSION:
             return
