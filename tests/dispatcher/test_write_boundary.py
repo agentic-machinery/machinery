@@ -1010,10 +1010,9 @@ def test_write_dispatch_launches_the_provider_directly_with_its_own_login(sandbo
     """Defect class: a workspace-write dispatch is wrapped in the write boundary, so the worker runs with a copied
     or bound login and no GitHub (operator order NO-WORKER-SANDBOX-1115). The supervisor must start the provider
     itself, with the dispatching user's HOME and the selected login directory, and wait on no boundary receipt."""
-    from types import SimpleNamespace
-
     from lu_machinery.dispatcher import store, worker
-    from lu_machinery.dispatcher.types import Invocation, ParsedResult, TaskSpec
+    from lu_machinery.dispatcher.providers import claude
+    from lu_machinery.dispatcher.types import Invocation, TaskSpec
     from tests.dispatcher.conftest import run_git
 
     home = tmp_path / "user-home"
@@ -1023,13 +1022,19 @@ def test_write_dispatch_launches_the_provider_directly_with_its_own_login(sandbo
     monkeypatch.delenv(write_boundary.BROKER_ENV, raising=False)
     monkeypatch.setenv("LU_TASKS_DIR", str(sandbox.tasks))
     capture = tmp_path / "provider-env.json"
-    script = "import json, os, sys; open(sys.argv[1], 'w').write(json.dumps(dict(os.environ))); print('Finished.')"
-    provider = SimpleNamespace(
-        build=lambda spec, env: Invocation([sys.executable, "-c", script, str(capture)], b"", env, None),
-        parse=lambda stdout, _stderr, _code, _final: ParsedResult(stdout.strip() or None, None, None),
+    events = (
+        {"type": "assistant", "parent_tool_use_id": None, "message": {"model": "claude-opus-5-5"}},
+        {"type": "result", "subtype": "success", "result": "Finished.",
+         "modelUsage": {"claude-opus-5-5": {"canonicalModel": "claude-opus-5-5"}}},
     )
+    stream = "\n".join(map(json.dumps, events))
+    script = ("import json, os, sys\n"
+              "open(sys.argv[1], 'w').write(json.dumps(dict(os.environ)))\n"
+              f"print({stream!r})")
     wrapped = []
-    monkeypatch.setattr(worker.providers, "load", lambda _agent: provider)
+    monkeypatch.setattr(
+        claude, "build", lambda spec, env: Invocation([sys.executable, "-c", script, str(capture)], b"", env, None),
+    )
     monkeypatch.setattr(worker.write_boundary, "launcher", lambda *args: wrapped.append("launcher") or [])
     monkeypatch.setattr(worker.write_boundary, "verify", lambda *args, **kwargs: wrapped.append("verify") or ({}, None))
     monkeypatch.setattr(worker.headroom, "check_plan", lambda *args, **kwargs: None)
@@ -1047,6 +1052,7 @@ def test_write_dispatch_launches_the_provider_directly_with_its_own_login(sandbo
     settled = json.loads(path.read_text())
     # The provider ran and committed nothing, so settlement reached the delivery check (a boundary refusal fails).
     assert (settled["status"], settled.get("error")) == ("no_deliverable", "no_commits_or_unknown")
+    assert settled["resolved_model"] == "claude-opus-5-5"
     assert wrapped == [] and "write_boundary" not in settled
     seen = json.loads(capture.read_text())
     assert seen["HOME"] == str(home)
