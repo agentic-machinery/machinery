@@ -892,6 +892,22 @@ class _Request:
         )
         return landing
 
+    def settled_class(self):
+        """The class the bookkeeping after admission uses: the reset a refusal reports and whether it is counted.
+
+        Admission reads a deferred body only when its own decision depends on it (:func:`_admit`), so a
+        GraphQL landing mutation can still be unclassified here. Its body is then read once, through the
+        same capture; a body admission already read keeps that reading, and one that cannot be read stays
+        ordinary.
+        """
+        if self.call_class is None and self.inspect is not None:
+            if self.provenance.classification == "uninspected":
+                with suppress(GitHubUnpreparedRequest):
+                    self.inspect()
+            if self.provenance.classification == "graphql_landing":
+                self.call_class = "landing"
+        return self.call_class
+
 
 def _normalize(method, path, pools, body=None):
     """The one interpretation of a request that admission, caching and every transport share.
@@ -990,11 +1006,12 @@ class _DeferredBody:
 
     Admission reads it only through :meth:`capture`, exactly once, into a spool (:func:`_spool`);
     the opener is then given those bytes (:meth:`request_for`), never the consumed original.
-    Whatever its size or representation, what is sent is what was classified.
+    Whatever its size or representation, what is sent is what was classified. A stream the opener
+    was given uncaptured is never read again.
     """
 
     def __init__(self, data):
-        self.data, self.spool = data, None
+        self.data, self.spool, self.handed_over = data, None, False
 
     def capture(self):
         """The exact bytes urllib sends for this body (bytes-like data whole, else :func:`_http_client_blocks`)."""
@@ -1003,6 +1020,8 @@ class _DeferredBody:
                 with suppress(TypeError):
                     # Sent as it is: there is nothing to replay.
                     return memoryview(self.data).tobytes()
+            if self.handed_over:
+                raise GitHubUnpreparedRequest("body_not_replayable")
             spool = _spool()
             try:
                 for block in _http_client_blocks(self.data):
@@ -1021,6 +1040,7 @@ class _DeferredBody:
         included, and leaves ``request`` unchanged.
         """
         if self.spool is None:
+            self.handed_over = True
             return request
         import copy
 
@@ -1724,7 +1744,7 @@ class GitHubClient:
         template = github_usage.endpoint_template(method, resource_path)
         if refusal is not None:
             answer = deferred(*refusal)
-            if normalized.call_class != "landing":
+            if normalized.settled_class() != "landing":
                 self._count(
                     template, None, pool=resource, outcome="cache_hit" if answer.stale else "refused", limit=refusal
                 )
@@ -1753,8 +1773,7 @@ class GitHubClient:
                 limit,
                 {observed_pool: budget} if budget is not None else {},
                 (resource,),
-                normalized.call_class
-                or ("landing" if normalized.provenance.classification == "graphql_landing" else None),
+                normalized.settled_class(),
                 now,
             )
             if limit is not None
@@ -1769,7 +1788,7 @@ class GitHubClient:
         # Counted once the call's own writes are committed, in a transaction of its own: a row SQLite
         # refuses, or space it takes, can never cost the budget observation. 599 is this client's own
         # transport failure: nothing reached GitHub. A landing call is not counted at all.
-        counted = response.status != 599 and normalized.call_class != "landing"
+        counted = response.status != 599 and normalized.settled_class() != "landing"
 
         def visible():
             """Caller-visible result, independent of whether the cache write lands.
@@ -4074,7 +4093,9 @@ def _native_limit(client, request, pools, returncode, response, error):
                 if persist_attempt == 0:
                     continue
             break
-    return _limit_refusal(limit, {resource: budget} if resource is not None else {}, pools, request.call_class, now)
+    return _limit_refusal(
+        limit, {resource: budget} if resource is not None else {}, pools, request.settled_class(), now
+    )
 
 
 def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
@@ -4096,9 +4117,8 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
     template = (
         github_usage.endpoint_template(request.method, request.path) if request.path else github_usage.command_label(args)
     )
-    counted = request.call_class != "landing"
     if refusal is not None:
-        if counted:
+        if request.settled_class() != "landing":
             client._count(template, None, pool=pool, outcome="refused", limit=refusal)
         return _result_process(args, _limited(*refusal), {}, kwargs)
     executable = client.env.get("AGENT_REAL_GH", "gh")
@@ -4146,6 +4166,7 @@ def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
     response = framed[0] if framed is not None else None
     if injected and framed is not None:
         output = output[framed[1] :]
+    counted = request.settled_class() != "landing"
     limited = None
     try:
         limited = _native_limit(client, request, pools, native.returncode, response, error)
