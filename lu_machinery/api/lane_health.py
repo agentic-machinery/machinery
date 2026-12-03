@@ -22,8 +22,10 @@ from typing import Any
 from lu_machinery.agent_identity import normalize_seat, seat_read_aliases
 from lu_machinery.api.lane_health_redaction import REDACTION_PLACEHOLDER_RE, redact_lane_health_diagnostics
 from lu_machinery.common.task_store_paths import read_cached_task_record
+from lu_machinery.orchestration.dispatch_admission import subscription_meter
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME, iter_task_records
 from lu_machinery.review.language_lane import is_ukrainian_review
+from lu_machinery.review.model_catalog import resolve_catalog_model_id
 from lu_machinery.secret_redactor import redact_text
 
 logger = logging.getLogger("lane_health")
@@ -126,6 +128,8 @@ def normalize_agent_name(raw_agent: str | None) -> str | None:
 BASIS_RECENT_TASKS = "recent_tasks"
 BASIS_SCAN_OBSERVED_IDLE = "scan_observed_idle"
 BASIS_SCAN_UNAVAILABLE = "scan_unavailable"
+AGY_GEMINI_POOL = "agy:gemini"
+FORMAL_REVIEW_HEALTH_FIELDS = ("formal_review_healthy", "formal_review_consecutive_failures")
 
 
 @dataclass(frozen=True)
@@ -134,12 +138,15 @@ class LaneHealthScan:
 
     ``observed`` is True when the scan ran; ``records`` holds the lanes that
     ran tasks in the window (the :func:`compute_lane_health` dict contract).
+    ``formal_review_pools`` holds model-specific signals when a pool had a
+    qualifying outcome in the window.
     """
 
     observed: bool
     records: dict[str, dict[str, Any]] = field(default_factory=dict)
     window_minutes: int = DEFAULT_WINDOW_MINUTES
     error: str | None = None
+    formal_review_pools: dict[str, dict[str, bool | int]] = field(default_factory=dict)
 
     def health_for(self, lane: str) -> dict[str, Any]:
         """Health record for ``lane`` with its ``basis``.
@@ -173,6 +180,42 @@ class LaneHealthScan:
             "basis": BASIS_SCAN_UNAVAILABLE,
             "error": redact_lane_health_text(self.error) if self.error else None,
         }
+
+
+def _formal_review_streak(tasks: list[dict[str, Any]], *, agy_gemini_only: bool = False) -> int | None:
+    failures = 0
+    for record in reversed(tasks):
+        status = record.get("status")
+        if (
+            record.get("schema_version") != 2
+            or record.get("require_review_verdict") is not True
+            or record.get("never_started_reason")
+            or is_ukrainian_review(record)
+            or status not in ("done", "failed", "crashed")
+        ):
+            continue
+        if agy_gemini_only:
+            # Admission defaults ambiguous AGY models to the Gemini meter. A
+            # health observation requires a positive catalog identity instead.
+            model = record.get("model")
+            model_id = resolve_catalog_model_id(model) if isinstance(model, str) else None
+            if (
+                not model_id
+                or not model_id.startswith("gemini-")
+                or subscription_meter("agy", model=model_id) != AGY_GEMINI_POOL
+            ):
+                continue
+        if status == "done":
+            return failures
+        failures += 1
+    return failures or None
+
+
+def _formal_review_fields(failures: int, threshold: int) -> dict[str, bool | int]:
+    return {
+        "formal_review_healthy": failures < threshold,
+        "formal_review_consecutive_failures": failures,
+    }
 
 
 def compute_lane_health(
@@ -217,6 +260,7 @@ def scan_lane_health(
         now = now.replace(tzinfo=UTC)
 
     health_data: dict[str, dict[str, Any]] = {}
+    formal_review_pools: dict[str, dict[str, bool | int]] = {}
     lane_tasks: dict[str, list[dict[str, Any]]] = {}
 
     tasks_path = Path(batch_state_dir)
@@ -335,28 +379,19 @@ def scan_lane_health(
             else newest_failure.get("stderr_excerpt")
         )
 
-        formal_review_failures = 0
-        for record in reversed(tasks):
-            if (
-                record.get("schema_version") != 2
-                or record.get("require_review_verdict") is not True
-                or record.get("never_started_reason")
-                or is_ukrainian_review(record)
-            ):
-                continue
-            status = record.get("status")
-            if status == "done":
-                break
-            if status in ("failed", "crashed"):
-                formal_review_failures += 1
+        if lane == "agy":
+            gemini_failures = _formal_review_streak(tasks, agy_gemini_only=True)
+            if gemini_failures is not None:
+                formal_review_pools[AGY_GEMINI_POOL] = _formal_review_fields(gemini_failures, failures_threshold)
 
         health_data[lane] = {
             "healthy": is_healthy,
             "consecutive_failures": consecutive_failures if observed_outcome else None,
             "span_minutes": span_minutes if observed_outcome else None,
             "last_error": last_error,
-            "formal_review_healthy": formal_review_failures < failures_threshold,
-            "formal_review_consecutive_failures": formal_review_failures,
+            **_formal_review_fields(_formal_review_streak(tasks) or 0, failures_threshold),
         }
 
-    return LaneHealthScan(observed=True, records=health_data, window_minutes=window_minutes)
+    return LaneHealthScan(
+        observed=True, records=health_data, window_minutes=window_minutes, formal_review_pools=formal_review_pools,
+    )
