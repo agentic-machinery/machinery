@@ -6,7 +6,9 @@ import base64
 import io
 import json
 import os
+import select
 import shlex
+import signal
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -147,17 +149,31 @@ class _CapGuardServer:
             text=True,
             bufsize=1,
             env=env,
+            start_new_session=True,
         )
-        ready = self._proc.stdout.readline() if self._proc.stdout is not None else ""
+        ready = self._read_line()
         if ready.strip() != "READY":
             raise RuntimeError(f"cap guard server failed to start: {ready!r}")
+
+    def _read_line(self) -> str:
+        """Fail the test if the server does not answer within 30 seconds."""
+        assert self._proc.stdout is not None
+        ready, _, _ = select.select([self._proc.stdout], [], [], 30)
+        if not ready:
+            os.killpg(self._proc.pid, signal.SIGKILL)
+            raise RuntimeError("cap guard server timed out")
+        return self._proc.stdout.readline()
 
     def close(self) -> None:
         if self._proc.poll() is not None:
             return
         assert self._proc.stdin is not None
         self._proc.stdin.close()
-        self._proc.wait(timeout=5)
+        try:
+            self._proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            os.killpg(self._proc.pid, signal.SIGKILL)
+            raise
 
     def run(self, pct: str, *args: str, name: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
         if self._proc.poll() is not None:
@@ -167,7 +183,7 @@ class _CapGuardServer:
         assert self._proc.stdin is not None and self._proc.stdout is not None
         self._proc.stdin.write("\x1f".join(fields) + "\n")
         self._proc.stdin.flush()
-        reply = self._proc.stdout.readline()
+        reply = self._read_line()
         if not reply:
             raise RuntimeError("cap guard server closed its stdout")
         rc_text, out_b64, err_b64 = reply.rstrip("\n").split("\x1f")
