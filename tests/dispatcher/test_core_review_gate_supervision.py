@@ -1446,7 +1446,9 @@ load_post_start_code(False)
 threads = len(list(Path("/proc/self/task").iterdir()))
 from lu_machinery.common import test_slots
 test_slots.acquire(2, kind="pytest", task_id="preload-threads")
-Path(sys.argv[3]).write_text(json.dumps({"threads": threads}))
+ready_tmp = Path(sys.argv[3] + ".tmp")
+ready_tmp.write_text(json.dumps({"threads": threads}))
+os.replace(ready_tmp, sys.argv[3])
 time.sleep(30)
 """
     err = tmp_path / "child.err"
