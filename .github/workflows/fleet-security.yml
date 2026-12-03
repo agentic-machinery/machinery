@@ -425,7 +425,8 @@ jobs:
           rm -rf "$RUNNER_TEMP/actionlint"
           mkdir -p "$RUNNER_TEMP/actionlint"
           tar -xzf "$archive" -C "$RUNNER_TEMP/actionlint" actionlint
-          reported="$("$RUNNER_TEMP/actionlint/actionlint" -version | head -n 1)"
+          version_out="$("$RUNNER_TEMP/actionlint/actionlint" -version)"
+          IFS= read -r reported <<< "$version_out"
           if [ "$reported" != "$ACTIONLINT_VERSION" ]; then
             echo "::error::Expected actionlint ${ACTIONLINT_VERSION}, got: ${reported}"
             exit 1
