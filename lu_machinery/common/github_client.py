@@ -1802,6 +1802,10 @@ class GitHubClient:
         # refuses, or space it takes, can never cost the budget observation. 599 is this client's own
         # transport failure: nothing reached GitHub. A landing call is not counted at all.
         counted = response.status != 599 and normalized.settled_class() != "landing"
+        # ``limited`` reconciled with the budgets other callers committed, read before this call's
+        # own writes: what the refusal reports when those writes cannot get the writer lock. A
+        # reader still gets in while another connection holds that lock without committing.
+        committed = limited
 
         def visible():
             """Caller-visible result, independent of whether the cache write lands.
@@ -1809,21 +1813,23 @@ class GitHubClient:
             A lock timeout must not return the preliminary 304 or rate-limit error.
             Conditional freshness and Retry-After handling use data already in memory.
             """
-            if limit is not None:
-                return deferred(*limited)
+            if committed is not None:
+                return deferred(*committed)
             if response.status == 304:
                 if not cached or self.clock() - cached[2] >= self.cache_ttl_seconds:
                     return Result(status=304, error="github_cache_miss", headers=h)
                 merged = {**json_depth.loads(cached[1], max_depth=_JSON_MAX_DEPTH), **h}
                 return Result(_cached_value(cached, graphql=graphql), status=304, headers=merged)
-            if result.error == "github_rate_limited":
-                return deferred("pool_exhausted", result.reset_at)
             return result
 
         try:
             for persist_attempt in range(2):
                 try:
                     with self._db() as db:
+                        if committed is not None:
+                            committed = _stored_refusal(
+                                committed, db, self.scope, (resource,), normalized.settled_class(), now
+                            )
                         if budget is not None:
                             remaining, reset = budget
                             _store_budget(db, self.scope, observed_pool, remaining, reset, now=now)
@@ -1850,7 +1856,10 @@ class GitHubClient:
                         if result.error == "github_rate_limited":
                             reset = result.reset_at
                             _store_budget(db, self.scope, resource, 0, reset, now=now)
-                            return deferred("pool_exhausted", reset)
+                            limited = _stored_refusal(
+                                limited, db, self.scope, (resource,), normalized.settled_class(), now
+                            )
+                            return deferred(*limited)
                         if result.error or isinstance(value, bytes):
                             return result
                         if resource_path == "rate_limit" and isinstance(value, dict):
@@ -1871,12 +1880,14 @@ class GitHubClient:
                     if _transient_lock(error):
                         if persist_attempt == 0:
                             continue
+                        limited = committed
                         return visible()
                     if self.cache_dir is not None:
                         self.cache_dir = None
                         if persist_attempt == 0:
                             continue
-                    if limit is not None:
+                    limited = committed
+                    if limited is not None:
                         return deferred(*limited)
                     return result
             return result
@@ -4094,15 +4105,19 @@ def _native_limit(client, request, pools, returncode, response, error):
     refusal = _limit_refusal(
         limit, {resource: budget} if resource is not None else {}, pools, request.settled_class(), now
     )
+    # Read before this call's own writes, which may not get the writer lock: a refusal they cannot
+    # store still reports the budgets other callers have committed.
+    committed = refusal
     for persist_attempt in range(2):
         try:
             with client._db() as db:
+                committed = _stored_refusal(committed, db, client.scope, pools, request.settled_class(), now)
                 if resource is not None:
                     _store_budget(db, client.scope, resource, *budget, now=now)
                 for hold in holds:
                     _store_budget(db, client.scope, hold, 0, reset, now=now)
-                refusal = _stored_refusal(refusal, db, client.scope, pools, request.settled_class(), now)
-            break
+                stored = _stored_refusal(refusal, db, client.scope, pools, request.settled_class(), now)
+            return stored
         except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError) as failure:
             if _transient_lock(failure):
                 if persist_attempt == 0:
@@ -4113,7 +4128,7 @@ def _native_limit(client, request, pools, returncode, response, error):
                 if persist_attempt == 0:
                     continue
             break
-    return refusal
+    return committed
 
 
 def _native_command(args, client, runner, kwargs, *, preserve_argv=False):
@@ -4990,7 +5005,11 @@ def _classify_graphql_response(response, headers, *, raw_response, reset_at, now
         validate_graphql_envelope(value)
     except GitHubGraphQLEnvelopeError as exc:
         if exc.reason == "graphql_errors" and _is_graphql_rate_limited(value):
-            return _limited("pool_exhausted", reset_at or int(now + 60))
+            # A classification, not yet the caller's refusal: the request path reconciles this reset
+            # with stored admission (:func:`_stored_refusal`) before :func:`_limited` reports it.
+            return Result(
+                status=429, error="github_rate_limited", reset_at=reset_at or int(now + 60), reason="pool_exhausted"
+            )
         return Result(
             value,
             status=response.status,
