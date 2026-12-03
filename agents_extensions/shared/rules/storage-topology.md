@@ -123,7 +123,9 @@ rebaselined to `DELETE`. Rules:
    rebaseline`) — verifying the selected generation is unchanged and held. Owner
    lock acquisition recovers interrupted transient staging, link, and temp
    receipt files, verifies and promotes a matching legacy `staged` receipt on
-   the selected generation, and logs unselected orphans without deleting them.
+   the selected generation, renames a `.<name>.pruning` left by an interrupted
+   `prune --apply` back to its name, and logs unselected orphans without
+   deleting them.
    Never rename, copy, or link over `data/sources.db` or a generation by hand.
 3. **Rebaseline a legacy `WAL` or receipt-drifted source in a maintenance
    window** with `.venv/bin/python -m lu_machinery.storage rebaseline
@@ -176,11 +178,15 @@ rebaselined to `DELETE`. Rules:
      lock, re-derives the plan, refuses `prune_plan_changed` (exit 3) unless the
      hash matches, then for each planned generation re-checks the selector and
      re-hashes the file, takes write leases on it and its sidecars and holds
-     them through the unlink (an opener that breaks one keeps the generation,
-     `kept_now_busy`), rewrites the receipt as a `pruned` tombstone (keeping
-     `sha256` for a later restore with `--expect-sha256`), unlinks the sidecars
-     and the file, and reports per-generation results and free bytes (exit 1
-     if any failed). No automation, timer, hook or agent runs `--apply`.
+     them to the end, rewrites the receipt as a `pruned` tombstone (keeping
+     `sha256` for a later restore with `--expect-sha256`), renames the file to
+     `.<name>.pruning` so no open by name can reach it, checks the leases and
+     sidecar set once more (an opener that broke a lease, or a changed sidecar
+     set, renames it back and keeps it with its published receipt,
+     `kept_now_busy`), unlinks the sidecars and the file, and reports
+     per-generation results and free bytes (exit 1 if any failed). Owner lock
+     acquisition renames a `.<name>.pruning` left by an interrupted prune back
+     to its name; only another authorized prune removes it. No automation, timer, hook or agent runs `--apply`.
    - **Pin any generation that code, a receipt or a running build names by
      path:** `.venv/bin/python -m lu_machinery.storage pin <name> --reason "<who
      needs it and why>"` writes `<name>.pin.json` under the writer lock; `unpin

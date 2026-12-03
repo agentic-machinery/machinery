@@ -49,7 +49,9 @@ receipt is kept as ``receipt_unverified``. ``apply_prune``, run only by an opera
 ``storage prune --apply --expect-plan <hash>``, re-derives the plan under the
 writer lock, refuses ``prune_plan_changed`` if the hash differs, and for each planned generation
 re-hashes it, holds write leases on it and its sidecars, writes a ``pruned``
-tombstone receipt and unlinks it while the leases are held.
+tombstone receipt, renames it to ``.<name>.pruning`` while the leases hold,
+re-checks them and unlinks it. Owner lock recovery renames an interrupted
+``.<name>.pruning`` back to its name.
 ``pin_generation``/``unpin_generation`` write and remove ``<name>.pin.json``
 under the same lock.
 """
@@ -163,6 +165,8 @@ RECEIPT_SCHEMA = "sources-generation.receipt.v1"
 PIN_SUFFIX = ".pin.json"
 PIN_SCHEMA = "sources-generation.pin.v1"
 LAST_SWITCH_NAME = ".last-switch.json"
+# ``prune --apply`` renames a generation to ``.<name>.pruning`` just before unlinking it.
+QUARANTINE_SUFFIX = ".pruning"
 LAST_SWITCH_SCHEMA = "sources-generation.last-switch.v1"
 PRUNE_PLAN_SCHEMA = "sources-generation.prune-plan.v1"
 PRUNE_RESULT_SCHEMA = "sources-generation.prune-result.v1"
@@ -1014,6 +1018,23 @@ def _recover_publication(selector: Path, state: SelectorState, *, allow_selected
             if removed:
                 _fsync_path(parent, directory=True)
 
+        if info is not None:
+            # A prune interrupted between its rename and unlink: give the file its name back.
+            # Its tombstone receipt stays, so only another authorized prune removes it.
+            restored = False
+            for path in directory.iterdir():
+                original = path.name[1:].removesuffix(QUARANTINE_SUFFIX)
+                if not (path.name.startswith(".") and path.name.endswith(QUARANTINE_SUFFIX)):
+                    continue
+                if not is_generation_name(original) or os.path.lexists(directory / original):
+                    _LOG.warning("prune_quarantine_left %r", path.name)
+                    continue
+                os.rename(path, directory / original)
+                restored = True
+                _LOG.warning("prune_quarantine_restored %r", original)
+            if restored:
+                _fsync_path(directory, directory=True)
+
         if state.layout == "selector" and state.generation is not None:
             try:
                 _verify_selected_legacy_receipt(state.generation)
@@ -1251,21 +1272,23 @@ def _switch_selector(selector: Path, name: str, *, displaced: Path | None) -> No
     """
     directory = selector.parent / GENERATIONS_DIRNAME
     record = directory / LAST_SWITCH_NAME
-    recording = displaced is not None and displaced.name != name
+    # Re-selecting the selected generation changes nothing; no selection (bootstrap,
+    # a missing selector) displaces nothing and is recorded with displaced null.
+    recording = displaced is None or displaced.name != name
     old: dict[str, Any] | None = None
     payload: dict[str, Any] | None = None
     if recording:
-        assert displaced is not None
         committed: dict[str, Any] | None = None
         with contextlib.suppress(GenerationError):
             # A malformed or unresolvable record is replaced; prior then stays unknown (null).
             old = _read_json_file(record, kind="last_switch")
-            committed = _resolve_last_switch(directory, displaced)
+            if displaced is not None:
+                committed = _resolve_last_switch(directory, displaced)
         payload = {
             "schema": LAST_SWITCH_SCHEMA,
             "selected": name,
-            "displaced": displaced.name,
-            "prior": None if committed is None else {"selected": displaced.name, **committed},
+            "displaced": None if displaced is None else displaced.name,
+            "prior": None if committed is None or displaced is None else {"selected": displaced.name, **committed},
             "switched_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
     temporary = selector.parent / f".{selector.name}.{secrets.token_hex(6)}.link"
@@ -1981,6 +2004,15 @@ def _generation_lease(path: Path, companions: Sequence[Path], *, can_probe: bool
         return state
 
 
+def _companion_paths(path: Path) -> list[Path]:
+    """The generation's existing ``-wal``/``-shm``/``-journal`` paths, in a fixed order."""
+    return [Path(f"{path}{suffix}") for suffix in _inspect_companions(path, sidecar_error="sidecar_not_regular_file")]
+
+
+def _quarantine_path(generation: Path) -> Path:
+    return generation.with_name(f".{generation.name}{QUARANTINE_SUFFIX}")
+
+
 def _content_stamp(path: Path) -> tuple[str, tuple[int, ...]]:
     """SHA-256 of the file through one descriptor, with the identity and times it had while hashed."""
     with _open_candidate(path) as fd:
@@ -2039,8 +2071,10 @@ def _resolve_last_switch(directory: Path, selected: Path) -> dict[str, Any] | No
     if (
         record.get("schema") != LAST_SWITCH_SCHEMA
         or not isinstance(record.get("selected"), str)
-        or not isinstance(record.get("displaced"), str)
-        or not is_generation_name(record["displaced"])
+        or not (
+            record.get("displaced") is None
+            or (isinstance(record.get("displaced"), str) and is_generation_name(record["displaced"]))
+        )
         or not (prior is None or (_valid_switch_answer(prior) and isinstance(prior.get("selected"), str)))
     ):
         raise GenerationError("last_switch_malformed")
@@ -2173,12 +2207,17 @@ def _plan_prune(selector: Path, *, keep_newest: int) -> dict[str, Any]:
 def _prune_one(
     held: HeldWriter, directory: Path, entry: dict[str, Any], *, plan_sha256: str, can_probe: bool
 ) -> tuple[str, int]:
-    """Hash, lease, tombstone and unlink one planned generation; returns ``(result, unlinked_bytes)``.
+    """Hash, lease, tombstone, take the name away and unlink one planned generation.
 
-    The content is hashed first, then write leases are taken on the file and its
-    sidecars and held through the unlink, with the hashed identity and times
-    required unchanged under them. An opener that arrives later breaks a lease;
-    a broken lease before the unlink keeps the generation (``kept_now_busy``).
+    Returns ``(result, unlinked_bytes)``. The content is hashed first; then write
+    leases are taken on the file and its sidecars and held to the end, with the
+    hashed identity and times, and the sidecar set, required unchanged under
+    them. A lease only delays an opener (the kernel revokes it after the
+    lease-break time), so the file is renamed to ``.<name>.pruning`` while the
+    leases hold: from then on no open by name can reach it, however long this
+    process stalls. The leases and sidecar set are checked once more after the
+    rename; any opener that reached the file first broke a lease, and the file
+    is renamed back and kept (``kept_now_busy``) with its published receipt.
     """
     state = inspect_selector(held.selector)
     if state.generation is None or state.generation.name == entry["name"] or state.generation != held.generation:
@@ -2211,7 +2250,7 @@ def _prune_one(
         leased = os.fstat(fds[0])
         if (leased.st_dev, leased.st_ino, leased.st_size, leased.st_mtime_ns, leased.st_ctime_ns) != hashed:
             return "failed:generation_changed", 0
-        if not _leases_intact(fds):
+        if not _leases_intact(fds) or _companion_paths(path) != sidecars:
             return "kept_now_busy", 0
         if receipt.get("state") != "pruned":
             # Tombstone first: a crash before the unlink leaves a file the next run finishes.
@@ -2224,11 +2263,17 @@ def _prune_one(
                     "prune_plan_sha256": plan_sha256,
                 },
             )
-        aborted = (
-            "kept_now_busy"
-            if not _leases_intact(fds)
-            else ("failed:generation_changed" if path.lstat().st_ino != leased.st_ino else None)
-        )
+        quarantine = _quarantine_path(path)
+        aborted: str | None = None
+        if os.path.lexists(quarantine):
+            aborted = "failed:quarantine_present"
+        elif path.lstat().st_ino != leased.st_ino:
+            aborted = "failed:generation_changed"
+        else:
+            os.rename(path, quarantine)
+            if not _leases_intact(fds) or _companion_paths(path) != sidecars:
+                os.rename(quarantine, path)
+                aborted = "kept_now_busy"
         if aborted is not None:
             if receipt.get("state") != "pruned":
                 # The file stays, so its published receipt comes back.
@@ -2239,7 +2284,7 @@ def _prune_one(
             size = sidecar.lstat().st_size
             sidecar.unlink()
             unlinked += size
-        path.unlink()
+        quarantine.unlink()
         unlinked += info.st_size
     _fsync_path(directory, directory=True)
     return "removed", unlinked

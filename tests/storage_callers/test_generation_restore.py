@@ -1936,6 +1936,26 @@ def test_prune_keeps_generation_open_in_another_process(publish_store):
             child.kill()
             child.communicate(timeout=10)
 
+    # Once apply has taken the name away under its leases, no open by name reaches the file, however late.
+    real_rename = os.rename
+    after_rename: list[int] = []
+
+    def open_after_rename(src, dst):
+        real_rename(src, dst)
+        if Path(src) == g1:
+            probe = "import sys; open(sys.argv[1], 'rb')"
+            after_rename.append(
+                subprocess.run([sys.executable, "-c", probe, str(g1)], stderr=subprocess.DEVNULL, timeout=10).returncode
+            )
+
+    plan = generations.plan_prune(selector)
+    with generations.writer_lock(selector) as held, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(generations.os, "rename", open_after_rename)
+        result = generations.apply_prune(held, expect_plan=plan["plan_sha256"])
+    assert [(row["name"], row["result"]) for row in result["results"]] == [(g1.name, "removed")]
+    assert after_rename == [1]
+    assert not g1.exists() and not list(g1.parent.glob("*.pruning"))
+
 
 def test_prune_treats_lease_failure_as_unprovable_never_as_no_reader(publish_store, monkeypatch):
     """Defect class: a lease failure (not the owner, no lease support, no SIGIO guard) is treated as no reader."""
@@ -2041,6 +2061,12 @@ def test_prune_keeps_generation_displaced_by_last_switch(publish_store):
     with pytest.raises(generations.GenerationError) as unresolved:
         generations.plan_prune(selector)
     assert unresolved.value.reason == "last_switch_unresolved"
+
+    # A restore onto a missing selector displaces nothing and is recorded, so prune is not refused forever.
+    selector.unlink()
+    with generations.writer_lock(selector, allow_missing=True) as held:
+        generations.publish_generation(g4, held, mode="restore")
+    assert generations.plan_prune(selector)["last_switch"] == {"source": "record", "displaced": None}
 
 
 def test_prune_apply_refuses_a_plan_that_no_longer_matches(publish_store, capsys):

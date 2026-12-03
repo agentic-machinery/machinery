@@ -154,7 +154,8 @@ def build_parser() -> argparse.ArgumentParser:
             "takes the writer lock, re-derives the plan, refuses prune_plan_changed\n"
             "unless it hashes to --expect-plan, then for each planned generation\n"
             "re-hashes it, holds write leases on it and its sidecars, writes a pruned\n"
-            "tombstone receipt and unlinks the file and its sidecars."
+            "tombstone receipt, renames it to .<name>.pruning so no open by name can\n"
+            "reach it, re-checks the leases, and unlinks the file and its sidecars."
         ),
         epilog=(
             f"Example: .venv/bin/python -m {_mod('storage')} prune --json\n"
