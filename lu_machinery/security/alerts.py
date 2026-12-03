@@ -1036,7 +1036,15 @@ class CompletedReadCache:
             copied = json_depth.loads(json.dumps(values), max_depth=512)
         except (TypeError, ValueError, RecursionError):
             return
-        key = _READ_KEY_SEP.join((owner, name, workflow_path, str(attempt), str(check_id)))
+        prefix = _READ_KEY_SEP.join((owner, name, workflow_path, ""))
+        attempt_prefix = _READ_KEY_SEP.join((owner, name, workflow_path, str(attempt), ""))
+        key = attempt_prefix + str(check_id)
+        # The scan reads only the latest run. Older attempts for this workflow
+        # are never looked up again, and an append-only cache hits the size cap
+        # and then stops saving.
+        for old in [item for item in self._annotations if item.startswith(prefix) and not item.startswith(attempt_prefix)]:
+            del self._annotations[old]
+            self._dirty = True
         row = {"conclusion": conclusion, "pages": copied}
         if self._annotations.get(key) == row:
             return

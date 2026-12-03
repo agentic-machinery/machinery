@@ -285,8 +285,10 @@ def _git_proven_origin_reason(repo_root: Path, branch: str, head_sha: str, *, fe
     """Skip the screening pull-request read only when Git already proves a delete reason.
 
     Ancestry is a local merge-base. Scratch containment asks the live remote,
-    and only when the tip is not already an ancestor. ``fetch_ok=False`` never
-    takes this path.
+    and only when the tip is not already an ancestor. A scratch tip that is
+    not contained is asked again by the screening reason, which has its own
+    containment check. That second question is the same live remote lookup,
+    not a second GitHub REST read. ``fetch_ok=False`` never takes this path.
     """
     if not fetch_ok:
         return None
@@ -710,8 +712,9 @@ class GitHubReads:
         """A fresh pull-request read for the check immediately before deletion.
 
         This neither reads nor writes the per-run memo, so a screening result
-        cannot authorize the delete, and a later local delete of the same
-        branch name still does its own read.
+        cannot authorize the delete. A later local pass may reuse this run's
+        screening read. It still requires the branch HEAD to be unchanged and
+        the branch not to be checked out.
         """
         return self._read(lambda: worktree_git._query_pr_states(repo_root, branch))
 
