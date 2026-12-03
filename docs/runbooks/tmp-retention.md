@@ -75,9 +75,9 @@ rules use filesystem ages and their own exclusions.
 
 | Entry class | Cleanup owner |
 | --- | --- |
-| Dispatch task scratch | The dispatch supervisor owns settlement cleanup. The settled-task pass quarantines attributed residue once its checks pass and purges it after the quarantine window. |
+| Dispatch task scratch | The dispatch supervisor owns settlement cleanup. The settled-task pass quarantines attributed residue once its checks pass and purges it after the quarantine window. When a settled directory matches its task record's recorded `task_scratch` path, device and inode, fixture `.git` metadata and hard-linked files inside it do not block quarantine or purge; registered worktrees, mounts, foreign owners, live processes, task references and sockets/FIFOs still preserve it. |
 | Registered Git worktree | Worktree closeout and scheduled worktree cleanup. |
-| Unregistered Git tree or tree with hard-linked content | The producer owns cleanup. Check Git registrations before assigning a `git_metadata` entry. If the producer is unknown, the entry has no task-aware cleanup job. |
+| Unregistered Git tree or tree with hard-linked content (outside a recorded `task_scratch`) | The producer owns cleanup. Check Git registrations before assigning a `git_metadata` entry. If the producer is unknown, the entry has no task-aware cleanup job. |
 | Tree containing sockets or FIFOs | The producer owns the endpoints and their cleanup. The settled-task sweep keeps these trees and can report `live_socket` or `special_file`. |
 | `.lu-tmp-sweep-quarantine-*` | The sweep's ledger owns reconciliation, restore and scheduled purge. |
 | Other quarantine or recovery staging | The recovery job or staging owner. An entry with unknown provenance has no task-aware cleanup job. |
@@ -256,10 +256,18 @@ holds a process keeps it too. A fallback (non-scope) launch's tree is never
 proven gone, so settlement never releases its scratch: it is kept for good
 (`kept`) and left to `tmp_sweep`'s settled-task rule. The hourly unit also runs
 `tmp_sweep --temp-root /var/tmp --settled-task-only`. This pass quarantines
-and purges only settled-task scratch. It leaves existing unattributed
+and purges only settled-task scratch. When a settled task's directory matches
+the exact canonical path, device and inode recorded in its `task_scratch`
+field, in-tree test-fixture `.git` metadata and hard-linked files do not block
+quarantine or purge, while registered worktrees, mounts, foreign owners,
+sockets/FIFOs (`live_socket` / `special_file`), live processes and task
+references still keep it. Unrecorded or inode-mismatched directories keep the
+full `.git` and hard-link guards. It leaves existing unattributed
 quarantine in place and skips pytest retention. The common sweep protects
 the managed `lu` scratch directory. The unattributed-scratch and pytest
-passes run with the default temp area.
+passes run with the default temp area, and pytest retention checks Git
+worktree registrations against the configured Git checkout root rather than
+a non-Git state root.
 A recorded disposition is never taken as proof. Once
 the provider is proven gone, when no task process is left to register another
 service, settlement stops and checks every service the record and the
@@ -364,18 +372,22 @@ of NUL-terminated PID, kind and path records. The sweep validates the whole
 stream and uses the paths inside those areas. Newer helpers also emit valid
 paths elsewhere, including process roots and executables.
 
-An interactive dry run needs the same helper binding to reproduce the timer's
-coverage. Without it, `holder_probe.outcome` is `unset`. Check
-`process_probe_complete` and `holder_probe.reason` in the summary. A failed
-helper run, malformed records or a location outside the helper's coverage
-leaves the sweep dependent on the invoking user's process view.
+An interactive dry run needs the same helper binding (`LU_TMP_SWEEP_HOLDER_PROBE`)
+to reproduce the timer's coverage. Without it, `holder_probe.outcome` is `unset`
+and `process_probe_complete` stays `false` on any host with other users' or
+non-dumpable processes. Check `process_probe_complete` and `holder_probe.reason`
+in the summary. A failed helper run, malformed records or a location outside
+the helper's coverage (such as `--batch-state`, which reports `out_of_scope` /
+`location_outside_probe_areas`) leaves the sweep dependent on the invoking
+user's process view.
 
 If `process_probe_complete` is `true` and `bytes_reclaimable` is zero, check
 `by_reason` and `bytes_by_reason` for the retention decisions. `unattributed`
-means the sweep found no matching task record. `git_metadata`,
-`hardlinked_content`, `live_socket` and `special_file` identify protections
-that still apply after a complete scan. Use the ownership table to route
-those entries. See [Persistent temp ownership](#persistent-temp-ownership).
+means the sweep found no matching task record. `git_metadata` and
+`hardlinked_content` protect unrecorded or inode-mismatched trees, while
+`live_socket` and `special_file` protect socket/FIFO trees even inside recorded
+task scratch. Use the ownership table to route those entries. See
+[Persistent temp ownership](#persistent-temp-ownership).
 
 ### Task coverage
 
@@ -611,10 +623,15 @@ The ledger is never compacted.
 ### Run it by hand
 
 ```bash
-# Dry run: counts, bytes, ledger location, quarantine and purge counts
-.venv/bin/python -m lu_machinery.hygiene.tmp_sweep --unattributed-scratch --summary
+# Dry run reproducing the timer's process coverage (counts, bytes, ledger, quarantine, pytest):
+LU_TMP_SWEEP_HOLDER_PROBE="sudo -n /usr/local/libexec/lu-tmp-holders" \
+  .venv/bin/python -m lu_machinery.hygiene.tmp_sweep --unattributed-scratch --summary
+# Dry run of the persistent-temp settled-task pass:
+LU_TMP_SWEEP_HOLDER_PROBE="sudo -n /usr/local/libexec/lu-tmp-holders" \
+  .venv/bin/python -m lu_machinery.hygiene.tmp_sweep --temp-root /var/tmp --settled-task-only --summary
 # Full local inventory (contains entry names; keep it out of public issues)
-.venv/bin/python -m lu_machinery.hygiene.tmp_sweep --unattributed-scratch --json
+LU_TMP_SWEEP_HOLDER_PROBE="sudo -n /usr/local/libexec/lu-tmp-holders" \
+  .venv/bin/python -m lu_machinery.hygiene.tmp_sweep --unattributed-scratch --json
 # What was removed: by path substring, date or run
 .venv/bin/python -m lu_machinery.hygiene.tmp_sweep ledger --path my-scratch --since 2026-10-01
 .venv/bin/python -m lu_machinery.hygiene.tmp_sweep ledger --run-id <run-id> --json

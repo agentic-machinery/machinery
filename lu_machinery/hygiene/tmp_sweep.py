@@ -480,6 +480,39 @@ def _drop_stem(build: _TaskBuild, stem: str) -> None:
     build.failed.discard(stem)
 
 
+def _parse_task_scratch(value: Any) -> dict[str, Any] | None:
+    """Return validated dispatcher task-scratch identity (path, dev, ino), else None."""
+    if not isinstance(value, dict):
+        return None
+    raw_path, dev, ino = value.get("path"), value.get("dev"), value.get("ino")
+    if (
+        not isinstance(raw_path, str)
+        or not raw_path
+        or "\x00" in raw_path
+        or not os.path.isabs(raw_path)
+        or os.path.normpath(raw_path) != raw_path
+        or type(dev) is not int
+        or type(ino) is not int
+    ):
+        return None
+    return {"path": raw_path, "dev": dev, "ino": ino}
+
+
+def _matches_recorded_task_scratch(resolved: Path, info: os.stat_result, record: dict[str, Any]) -> bool:
+    """True when ``resolved`` matches the task record's dispatcher-created scratch identity."""
+    recorded = _parse_task_scratch(record.get("task_scratch"))
+    if recorded is None or (recorded["dev"], recorded["ino"]) != (info.st_dev, info.st_ino):
+        return False
+    raw = Path(recorded["path"])
+    try:
+        if raw.is_symlink():
+            return False
+        recorded_path = Path(os.path.realpath(raw.parent)) / raw.name
+    except OSError:
+        return False
+    return recorded_path == resolved
+
+
 def _absorb_task_file(root: Path, name: str, build: _TaskBuild, *, listed: bool) -> None:
     """Fold one directory entry into ``build``, matching a full scan of that file.
 
@@ -540,11 +573,15 @@ def _absorb_task_file(root: Path, name: str, build: _TaskBuild, *, listed: bool)
     except (OSError, ValueError, RecursionError):
         build.failed.add(stem)
         return
-    build.records[stem] = {
+    entry_record: dict[str, Any] = {
         "status": data.get("status"),
         "finished_at": data.get("finished_at"),
         "record_sha256": hashlib.sha256(raw).hexdigest(),
     }
+    recorded_scratch = _parse_task_scratch(data.get("task_scratch"))
+    if recorded_scratch is not None:
+        entry_record["task_scratch"] = recorded_scratch
+    build.records[stem] = entry_record
     if data.get("status") not in REAPABLE_STATES:
         record_refs = set(_absolute_paths(data))
         if record_refs:
@@ -928,7 +965,9 @@ def registered_worktrees(repo_root: Path) -> set[Path] | None:
         return None
 
 
-def tree_facts(path: Path, *, run_contents: bool = False) -> tuple[int, float, float, str | None]:
+def tree_facts(
+    path: Path, *, run_contents: bool = False, task_scratch: bool = False
+) -> tuple[int, float, float, str | None]:
     """Allocated bytes, latest write and latest change; refuse Git metadata, foreign owners and mounts.
 
     Never follow symlinks or cross devices. In-tree Git metadata also protects
@@ -940,12 +979,17 @@ def tree_facts(path: Path, *, run_contents: bool = False) -> tuple[int, float, f
     run the latest change is the latest ctime alone: every write and every
     ``utime`` sets ctime to now, and nothing can set it later, whereas a test
     fixture that dates a file into the future would keep its run young forever.
+    ``task_scratch`` marks a directory whose canonical path, device and inode
+    match a task record's dispatcher-created ``task_scratch``: pytest/fixture
+    Git metadata and hard links inside it keep nothing, while foreign owners,
+    mounts and special files (sockets/FIFOs) still preserve.
     """
     allocated = 0
     newest = 0.0
     changed = 0.0
     reason = None
     listeners: frozenset[str] | None = None
+    allow_scratch_artifacts = run_contents or task_scratch
     try:
         mounts = mount_points()
         if mounts is None:
@@ -963,7 +1007,7 @@ def tree_facts(path: Path, *, run_contents: bool = False) -> tuple[int, float, f
             if identity not in seen:
                 allocated += info.st_blocks * 512
                 seen.add(identity)
-            if not run_contents and not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1:
+            if not allow_scratch_artifacts and not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1:
                 reason = reason or "hardlinked_content"
             if not run_contents and not (
                 stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
@@ -980,7 +1024,7 @@ def tree_facts(path: Path, *, run_contents: bool = False) -> tuple[int, float, f
                 reason = reason or "special_file"
             if info.st_uid != os.geteuid():
                 reason = reason or "foreign_tree_owner"
-            if not run_contents and node.name == ".git":
+            if not allow_scratch_artifacts and node.name == ".git":
                 reason = reason or "git_metadata"
             if info.st_dev != device or str(node) in mounts:
                 reason = reason or "mount_point"
@@ -1049,7 +1093,20 @@ def classify_path(
     if batch_state and path.name in EXCLUDED:
         row["reason"] = "expiry_excluded"
         return row
-    row["bytes"], newest, changed, tree_reason = tree_facts(path)
+    if not batch_state:
+        matches = task_attribution(path.name, records)
+        recorded_scratch = (
+            row["kind"] == "directory"
+            and len(matches) == 1
+            and matches[0] == path.name
+            and _matches_recorded_task_scratch(resolved, info, records[matches[0]])
+        )
+    else:
+        matches = []
+        recorded_scratch = False
+    row["bytes"], newest, changed, tree_reason = (
+        tree_facts(path, task_scratch=True) if recorded_scratch else tree_facts(path)
+    )
     row["newest_mtime"] = newest
     row["newest_change"] = changed
     row["age_hours"] = round(max(0, now - newest) / 3600, 2)
@@ -1067,11 +1124,11 @@ def classify_path(
         if changed > expiry:
             row["reason"] = "expiry_reused"
             return row
-    else:
-        matches = task_attribution(path.name, records)
     if matches:
         row["task"] = matches[0]
         row["task_record"] = records[matches[0]]
+    if recorded_scratch:
+        row["recorded_task_scratch"] = True
     row["live_pids"] = _pid_index_for(references).pids_under(resolved)
     # Conservatively protect ancestors and descendants of registrations.
     if worktrees is None:
@@ -1562,6 +1619,7 @@ def quarantine_entry(
             "reason": row["reason"],
             "task": row["task"],
             **({"expiry": row["expiry"], "task_record": row["task_record"]} if row.get("expiry") else {}),
+            **({"recorded_task_scratch": True} if row.get("recorded_task_scratch") else {}),
             "allocated_bytes": row["bytes"],
             **facts,
         }
@@ -1623,7 +1681,14 @@ def purge_problem(entry: Entry, task_root: Path) -> str | None:
         return "purge_live_process"
     if not complete:
         return "purge_liveness_unknown"
-    _allocated, _newest, changed, tree_reason = tree_facts(location)
+    recorded_scratch = (
+        entry.intent.get("recorded_task_scratch") is True
+        and entry.intent.get("reason") == "dead_attributed_task"
+        and entry.intent.get("kind") == "directory"
+    )
+    _allocated, _newest, changed, tree_reason = (
+        tree_facts(location, task_scratch=True) if recorded_scratch else tree_facts(location)
+    )
     if entry.state == "purging" and tree_reason == "tree_unknown":
         # An interrupted purge's tree that cannot be read cannot be proven untouched.
         return "purge_kept_ambiguous"
@@ -1819,7 +1884,12 @@ def sweep(
             from lu_machinery.hygiene.pytest_retention import sweep_pytest_runs
 
             report["pytest_retention"] = sweep_pytest_runs(
-                apply=apply, ledger=ledger, run_id=run_id, task_root=tasks, quarantine_s=quarantine_s, repo_root=repo_root,
+                apply=apply,
+                ledger=ledger,
+                run_id=run_id,
+                task_root=tasks,
+                quarantine_s=quarantine_s,
+                repo_root=worktree_root,
             )
             report["errors"] += report["pytest_retention"]["errors"]
         report["digest"] = plan_digest(report)

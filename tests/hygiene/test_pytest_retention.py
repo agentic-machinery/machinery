@@ -1622,3 +1622,62 @@ def test_fixture_git_custody_and_safety_preserve(area, monkeypatch, ns, case, re
         assert (row_for(report, run)["decision"], row_for(report, run)["reason"]) == ("preserve", reason)
         assert report["deleted_bytes"] == report["would_delete_bytes"] == 0
         assert tree_state(root) == before
+
+
+def test_pytest_sweep_queries_product_worktrees_when_state_root_is_non_git(tmp_path, monkeypatch):
+    """Defect class: a non-Git state root passed as repo_root makes every idle pytest run git_registration_unknown."""
+    state_root_dir = tmp_path / "non-git-state"
+    state_root_dir.mkdir()
+    product = tmp_path / "product"
+    product.mkdir()
+    subprocess.run(["git", "init", "-q", str(product)], check=True, timeout=30)
+    subprocess.run(
+        ["git", "-C", str(product), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+         "commit", "--allow-empty", "-qm", "init"],
+        check=True,
+        timeout=30,
+    )
+    root = tmp_path / "managed"
+    root.mkdir(mode=0o700)
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    temp = tmp_path / "system-temp"
+    temp.mkdir()
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    monkeypatch.setenv("LU_STATE_ROOT", str(state_root_dir))
+    monkeypatch.delenv("LEARN_UKRAINIAN_STATE_ROOT", raising=False)
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(product))
+    monkeypatch.setenv("LU_SCRATCH_ROOT", str(root))
+    monkeypatch.setattr(pytest_retention, "scratch_scan_roots", lambda: [root])
+    monkeypatch.setattr(pytest_retention, "PROC_ROOT", proc)
+    monkeypatch.setattr(tmp_sweep, "SYSTEM_TEMP_AREAS", (temp,))
+    monkeypatch.setattr(tmp_sweep, "process_snapshot", lambda: ([], True))
+    monkeypatch.delenv(tmp_sweep.HOLDER_PROBE_ENV, raising=False)
+
+    idle = unowned(root, "idle-run")
+    registered = unowned(root, "registered-run")
+    subprocess.run(
+        ["git", "-C", str(product), "worktree", "add", "--detach", "-q", str(registered / "scratch" / "linked")],
+        check=True,
+        timeout=30,
+    )
+    later(monkeypatch, 3 * HOUR)
+
+    report = tmp_sweep.sweep(
+        temp_root=temp,
+        task_root=tasks,
+        state_dir=tmp_path / "ledger-state",
+        apply=True,
+    )["pytest_retention"]
+    assert (row_for(report, idle)["decision"], row_for(report, idle)["reason"]) == (
+        "deleted",
+        "inactive_pytest_scratch",
+    )
+    assert not idle.exists()
+    assert (row_for(report, registered)["decision"], row_for(report, registered)["reason"]) == (
+        "preserve",
+        "registered_worktree",
+    )
+    assert registered.is_dir()
+    assert report["errors"] == 0
