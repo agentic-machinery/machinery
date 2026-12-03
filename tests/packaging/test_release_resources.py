@@ -271,6 +271,25 @@ def _catalog(release):
     return {Path(skill["path"]).relative_to(shared).as_posix(): Path(skill["path"]) for skill in data["skills"]}
 
 
+def test_loader_refuses_group_writable_settings(release):
+    """Defect class: the settings loader accepts a group-writable host-context (settings) file."""
+    scratch, _, executable, env = release
+    state = scratch / "refusal-state"
+    tasks = state / "batch_state" / "tasks"
+    tasks.mkdir(parents=True, exist_ok=True)
+    state.chmod(0o700)
+    binding = scratch / "refusal-host-state.json"
+    binding.write_text(json.dumps({"schema": "machinery.sandbox-state.v1", "state_root": str(state)}))
+    child_env = {**env, "LU_HOST_CONTEXT": str(binding), "LU_TASKS_DIR": str(tasks)}
+    binding.chmod(0o600)  # control: the same file, protected, loads
+    allowed = _run([str(executable), "-I", "-c", CATALOG], cwd=scratch, env=child_env)
+    assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+    binding.chmod(0o660)  # group-writable: the loader must refuse it
+    refused = _run([str(executable), "-I", "-c", CATALOG], cwd=scratch, env=child_env)
+    assert refused.returncode != 0, refused.stdout
+    assert "untrusted_context" in refused.stderr, refused.stderr
+
+
 def _wheel_digests(wheel):
     """SHA-256 of each shipped file as the wheel's RECORD declares it."""
     with zipfile.ZipFile(wheel) as archive:
