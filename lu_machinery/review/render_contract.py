@@ -83,6 +83,10 @@ def rules_core_context(*, seat: str | None = None) -> tuple[str, dict[str, Any]]
     return f"{block}\n<trusted-rules-dependency>\n{provenance}\n</trusted-rules-dependency>\n\n", dependency
 
 
+# Compatibility alias for the pinned product consumer; remove after the product consumer stops importing it (#1844).
+trusted_core_context = rules_core_context
+
+
 def check_rules_dependency(
     dependency: object, prompt_text: str | None = None, *, seat: str | None = None,
 ) -> None:
