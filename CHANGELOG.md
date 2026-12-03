@@ -9,6 +9,55 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.95"></a>
+## [0.1.95] - 2026-12-03
+
+### Added
+
+- Prune expired staged CI JUnit attempts ([#1963](https://github.com/agentic-machinery/machinery/pull/1963))
+- Add per-reviewer unlabelled outcome counts and planted-defect scorer ([#1982](https://github.com/agentic-machinery/machinery/pull/1982))
+- Add the Sources generation prune command ([#1993](https://github.com/agentic-machinery/machinery/pull/1993))
+
+### Changed
+
+- Add daily telemetry learn loop, runbook method and mistake lines (#1938) ([#1941](https://github.com/agentic-machinery/machinery/pull/1941))
+- State the 10 s API probe cap in the verify skill ([#1946](https://github.com/agentic-machinery/machinery/pull/1946))
+- Clarify telemetry triggers query in full-send skill ([#1956](https://github.com/agentic-machinery/machinery/pull/1956))
+- Explain retained temp scratch ownership ([#1950](https://github.com/agentic-machinery/machinery/pull/1950))
+- Align process_report wording with daily rolling 7-day data pack ([#1968](https://github.com/agentic-machinery/machinery/pull/1968))
+- Cut task-store stat sweeps in Monitor background refresh ([#1967](https://github.com/agentic-machinery/machinery/pull/1967))
+- Add code-scanning triage row 73 ([#1971](https://github.com/agentic-machinery/machinery/pull/1971))
+- Share the Semgrep baseline check with authors ([#1969](https://github.com/agentic-machinery/machinery/pull/1969))
+- Allow attested Grok to author security code ([#1976](https://github.com/agentic-machinery/machinery/pull/1976))
+- Judge the Claude CTO reserve on the weekly reading only (#1952) ([#1975](https://github.com/agentic-machinery/machinery/pull/1975))
+- Rename trusted_core_context so CodeQL stops flagging it (#1844) ([#1977](https://github.com/agentic-machinery/machinery/pull/1977))
+- Bound Monitor task refresh and retention ([#1979](https://github.com/agentic-machinery/machinery/pull/1979))
+- Record three cycle and filing fixes ([#1985](https://github.com/agentic-machinery/machinery/pull/1985))
+- [hold] Re-anchor the kube-dojo stream ([#1996](https://github.com/agentic-machinery/machinery/pull/1996))
+
+### Fixed
+
+- Match decoded JSON text-block values in retained Sources captures ([#1932](https://github.com/agentic-machinery/machinery/pull/1932))
+- Run legacy Cursor formal reviews with --single-turn ([#1935](https://github.com/agentic-machinery/machinery/pull/1935))
+- Bound the write-boundary import path list in task records ([#1939](https://github.com/agentic-machinery/machinery/pull/1939))
+- Run pre-review checks and refuse review dispatch on failed checks ([#1944](https://github.com/agentic-machinery/machinery/pull/1944))
+- Let every pool with headroom burn; hold only a Claude CTO-seat reserve ([#1937](https://github.com/agentic-machinery/machinery/pull/1937))
+- Name PR CI failures from attempt evidence ([#1947](https://github.com/agentic-machinery/machinery/pull/1947))
+- Keep the process report within the Monitor budget ([#1949](https://github.com/agentic-machinery/machinery/pull/1949))
+- Tolerate reset jitter in drain plans ([#1960](https://github.com/agentic-machinery/machinery/pull/1960))
+- Settle merged work as done when proof arrives after exit ([#1962](https://github.com/agentic-machinery/machinery/pull/1962))
+- Bound serialized task records ([#1961](https://github.com/agentic-machinery/machinery/pull/1961))
+- Record would-downgrade findings in shadow mode, audit-free security reads (#1942) ([#1964](https://github.com/agentic-machinery/machinery/pull/1964))
+- Join late deliveries and exact review spans ([#1973](https://github.com/agentic-machinery/machinery/pull/1973))
+- Require outcomes for blocking verdicts ([#1972](https://github.com/agentic-machinery/machinery/pull/1972))
+- Bind Cursor findings to the installed schema and skip failing review seats ([#1990](https://github.com/agentic-machinery/machinery/pull/1990))
+- Pass worktree root to pytest retention and reclaim recorded task scratch (#1859) ([#1992](https://github.com/agentic-machinery/machinery/pull/1992))
+- Charge heads for rejected completed reviews ([#1991](https://github.com/agentic-machinery/machinery/pull/1991))
+- Rate destructive storage paths as high risk ([#1999](https://github.com/agentic-machinery/machinery/pull/1999))
+- Count only sockets and FIFOs as scratch rendezvous ([#1995](https://github.com/agentic-machinery/machinery/pull/1995))
+- Refuse Sources publish when a stage lease breaks ([#2001](https://github.com/agentic-machinery/machinery/pull/2001))
+- Settle relaunch build refusals as typed failures (#1997) ([#2002](https://github.com/agentic-machinery/machinery/pull/2002))
+
 <a id="v0.1.94"></a>
 ## [0.1.94] - 2026-12-02
 
@@ -2258,7 +2307,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.94...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.95...HEAD
+[0.1.95]: https://github.com/agentic-machinery/machinery/compare/v0.1.94...v0.1.95
 [0.1.94]: https://github.com/agentic-machinery/machinery/compare/v0.1.92...v0.1.94
 [0.1.93]: https://github.com/agentic-machinery/machinery/compare/v0.1.92...v0.1.93
 [0.1.92]: https://github.com/agentic-machinery/machinery/compare/v0.1.91...v0.1.92
