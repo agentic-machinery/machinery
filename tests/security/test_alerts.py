@@ -2104,3 +2104,150 @@ def test_default_branch_alert_keeps_merged_row_requirement(
             runner=sender,
         )
     assert writes == []
+
+
+def test_stale_completed_annotation_does_not_hide_a_newer_alert(tmp_path: Path) -> None:
+    """Defect class: a stale cached annotation hiding a newer alert.
+
+    A completed check's annotations are reused only for that workflow, run
+    attempt and check id. A later attempt with a new check id stays visible,
+    and the open alert list is read again on every scan.
+    """
+    slug = "org/fixture"
+    pin = _PIN
+    blob = "a" * 40
+    enrolled = _enrolled_workflow(pin).replace(f"{_MACHINERY.github}/", "new-owner/machinery/")
+    generation = {"attempt": 1}
+
+    def workflow_document() -> dict[str, Any]:
+        raw = enrolled.encode()
+        return {
+            "type": "file",
+            "encoding": "base64",
+            "size": len(raw),
+            "sha": blob,
+            "content": base64.b64encode(raw).decode("ascii"),
+        }
+
+    def handler(endpoint: str) -> Result:
+        path = endpoint.split("?", 1)[0]
+        attempt = generation["attempt"]
+        if path == f"repos/{slug}":
+            return Result(status=200, value={"default_branch": "main", "id": 1})
+        if path.endswith("/alerts"):
+            return Result(status=200, value=[])
+        if path == f"repos/{slug}/contents/.github/workflows":
+            return Result(
+                status=200,
+                value=[{
+                    "name": "security.yml",
+                    "path": ".github/workflows/security.yml",
+                    "type": "file",
+                    "sha": blob,
+                }],
+            )
+        if path == f"repos/{slug}/contents/.github/workflows/security.yml":
+            return Result(status=200, value=workflow_document())
+        if path == f"repos/{slug}/actions/workflows/security.yml/runs":
+            run_id = 5 if attempt == 1 else 6
+            return Result(
+                status=200,
+                value={
+                    "total_count": 1,
+                    "workflow_runs": [{
+                        "id": run_id,
+                        "run_attempt": attempt,
+                        "path": ".github/workflows/security.yml",
+                        "head_branch": "main",
+                        "head_sha": _HEAD,
+                        "status": "completed",
+                        "conclusion": "failure" if attempt == 2 else "success",
+                        "event": "push",
+                        "head_repository": {"full_name": slug},
+                        "html_url": f"https://github.com/{slug}/actions/runs/{run_id}",
+                    }],
+                },
+            )
+        if path == f"repos/{slug}/actions/runs/{5 if attempt == 1 else 6}/jobs":
+            if attempt == 1:
+                jobs = [{
+                    "id": 9,
+                    "name": "fleet-security / Fleet security gate",
+                    "conclusion": "success",
+                    "check_run_url": f"https://api.github.com/repos/{slug}/check-runs/9",
+                }]
+            else:
+                jobs = [
+                    {
+                        "id": 18,
+                        "name": "fleet-security / ShellCheck",
+                        "conclusion": "failure",
+                        "check_run_url": f"https://api.github.com/repos/{slug}/check-runs/18",
+                    },
+                    {
+                        "id": 19,
+                        "name": "fleet-security / Fleet security gate",
+                        "conclusion": "failure",
+                        "check_run_url": f"https://api.github.com/repos/{slug}/check-runs/19",
+                    },
+                ]
+            return Result(status=200, value={"total_count": len(jobs), "jobs": jobs})
+        if path == f"repos/{slug}/check-runs/9/annotations":
+            return Result(status=200, value=[])
+        if path == f"repos/{slug}/check-runs/18/annotations":
+            return Result(
+                status=200,
+                value=[{
+                    "annotation_level": "failure",
+                    "message": "ShellCheck SC2086 (info) at lu_machinery/security/alerts.py:1:1",
+                }],
+            )
+        if path == f"repos/{slug}/check-runs/19/annotations":
+            return Result(
+                status=200,
+                value=[{
+                    "annotation_level": "failure",
+                    "message": "Job ShellCheck finished with result failure, expected success",
+                }],
+            )
+        raise AssertionError(endpoint)
+
+    client = _FakeGitHubClient(handler)
+    client.cache_dir = tmp_path / "gh-cache"
+    client.cache_dir.mkdir()
+    fixture = FleetRepo("fixture", slug, "fixture", "public-app", security_alerts=True)
+    repos = {"fixture": fixture, "machinery": _MACHINERY}
+
+    def counts() -> dict[str, int]:
+        return {endpoint: client.calls.count(endpoint) for endpoint in client.calls}
+
+    first = scan_fleet_alerts(repos=repos, client=client, timeout=5.0)
+    assert first["repositories"]["fixture"]["fleet_security"]["state"] == "zero_findings"
+    after_first = counts()
+    workflow_file = f"repos/{slug}/contents/.github/workflows/security.yml?ref=main"
+    workflow_list = f"repos/{slug}/contents/.github/workflows?ref=main"
+    assert after_first[workflow_file] == 1
+    assert after_first[f"repos/{slug}/check-runs/9/annotations?per_page=100"] == 1
+    assert after_first[f"repos/{slug}/code-scanning/alerts?state=open&per_page=100"] == 1
+
+    generation["attempt"] = 1
+    second = scan_fleet_alerts(repos=repos, client=client, timeout=5.0)
+    assert second["repositories"]["fixture"]["fleet_security"]["state"] == "zero_findings"
+    after_second = counts()
+    assert after_second[workflow_file] == 1
+    assert after_second[f"repos/{slug}/check-runs/9/annotations?per_page=100"] == 1
+    assert after_second[workflow_list] == 2
+    assert after_second[f"repos/{slug}/code-scanning/alerts?state=open&per_page=100"] == 2
+    assert after_second[f"repos/{slug}/dependabot/alerts?state=open&per_page=100"] == 2
+    assert after_second[f"repos/{slug}/secret-scanning/alerts?state=open&per_page=100&hide_secret=true"] == 2
+
+    generation["attempt"] = 2
+    third = scan_fleet_alerts(repos=repos, client=client, timeout=5.0)
+    findings = third["repositories"]["fixture"]["fleet_security"]["findings"]
+    assert third["repositories"]["fixture"]["fleet_security"]["state"] == "findings"
+    assert any(item["rule"] == "SC2086" for item in findings)
+    after_third = counts()
+    assert after_third[f"repos/{slug}/check-runs/18/annotations?per_page=100"] == 1
+    assert after_third[f"repos/{slug}/check-runs/19/annotations?per_page=100"] == 1
+    assert after_third[workflow_list] == 3
+    assert after_third[f"repos/{slug}/code-scanning/alerts?state=open&per_page=100"] == 3

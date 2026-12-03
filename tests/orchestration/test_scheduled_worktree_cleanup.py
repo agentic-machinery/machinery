@@ -1063,9 +1063,9 @@ def test_receipt_write_is_atomic_and_private(tmp_path: Path) -> None:
 def test_exact_merged_origin_branch_is_deleted(tmp_path: Path, monkeypatch) -> None:
     repo = _repo(tmp_path)
     branch = "codex/merged-origin"
-    _git(repo, "branch", branch, "main")
-    _git(repo, "push", "origin", branch)
-    head_sha = _git(repo, "rev-parse", branch)
+    # Not an ancestor of origin/main: ancestry would skip the screening read
+    # and the recorded reason would be the ancestor string.
+    head_sha = _unique_pushed_branch(repo, branch)
 
     def _prs(_repo: Path, candidate: str | None):
         if candidate != branch:
@@ -1872,6 +1872,55 @@ def test_origin_branch_deleted_by_someone_else_is_already_absent_not_an_error(tm
     row = next(item for item in rows if item["branch"] == branch)
     assert row["action"] == "already_absent"
     assert row["error"] is None
+
+
+def test_origin_deletion_requires_a_fresh_pr_read_and_live_head(tmp_path: Path, monkeypatch) -> None:
+    """Defect class: a deletion proceeding without the final freshness and ownership check.
+
+    A screening result must not satisfy the read immediately before deletion.
+    An ancestor whose fresh read is OPEN stays. An ancestor whose live HEAD
+    moved stays even when that fresh read has no open pull request.
+    """
+    repo = _repo(tmp_path)
+    reopened = "codex/reopened"
+    reopened_sha = _unique_pushed_branch(repo, reopened)
+    ancestor_open = "codex/ancestor-open"
+    ancestor_moved = "codex/ancestor-moved"
+    _git(repo, "branch", ancestor_open, "main")
+    _git(repo, "branch", ancestor_moved, "main")
+    _git(repo, "push", "origin", ancestor_open, ancestor_moved)
+    calls: list[str] = []
+
+    def _prs(_repo: Path, candidate: str | None):
+        calls.append(candidate or "")
+        if candidate == reopened:
+            state = "MERGED" if calls.count(reopened) == 1 else "OPEN"
+            return ([cleanup.worktree_git.PullRequestState(number=3, state=state, head_sha=reopened_sha)], None)
+        if candidate == ancestor_open:
+            return ([cleanup.worktree_git.PullRequestState(number=4, state="OPEN", head_sha=reopened_sha)], None)
+        if candidate == ancestor_moved:
+            _git(tmp_path / "origin.git", "update-ref", f"refs/heads/{ancestor_moved}", reopened_sha)
+            return [], None
+        return [], None
+
+    monkeypatch.setattr(cleanup.worktree_git, "_query_pr_states", _prs)
+
+    rows = cleanup.cleanup_stale_origin_branches(repo, apply=True)
+    by_branch = {row["branch"]: row for row in rows}
+
+    assert calls.count(reopened) == 2
+    assert by_branch[reopened]["action"] == "skipped"
+    assert "OPEN" in by_branch[reopened]["reason"]
+    assert calls.count(ancestor_open) == 1
+    assert by_branch[ancestor_open]["action"] == "skipped"
+    assert "OPEN" in by_branch[ancestor_open]["reason"]
+    assert calls.count(ancestor_moved) == 1
+    assert by_branch[ancestor_moved]["action"] == "error"
+    assert by_branch[ancestor_moved]["error"] == "origin HEAD changed during cleanup"
+    remote = _git(tmp_path / "origin.git", "for-each-ref", "--format=%(refname:short)")
+    assert reopened in remote.splitlines()
+    assert ancestor_open in remote.splitlines()
+    assert ancestor_moved in remote.splitlines()
 
 
 @pytest.fixture

@@ -14,6 +14,7 @@ evidence could be read, and any OSS findings the workflow annotations expose.
 from __future__ import annotations
 
 import base64
+import json
 import math
 import os
 import re
@@ -31,7 +32,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 import yaml
 from prometheus_client import CollectorRegistry, Gauge, generate_latest, write_to_textfile
 
-from lu_machinery.common import github_client
+from lu_machinery.common import github_client, json_depth
 from lu_machinery.orchestration.fleet_repos import (
     ActiveFleetRepo,
     FleetRepo,
@@ -922,6 +923,234 @@ def _fleet_job_caller(name: str) -> tuple[str | None, str] | None:
     return None
 
 
+_COMPLETED_READS_NAME = "completed-security-reads.json"
+_COMPLETED_READS_VERSION = 2
+_COMPLETED_READS_MAX_BYTES = 2_000_000
+_READ_KEY_SEP = "\x1f"
+
+
+class CompletedReadCache:
+    """Completed workflow bodies and check-run annotations reused across scans.
+
+    A workflow body is keyed by the blob SHA from the fresh directory listing.
+    Annotations are keyed by repository, workflow path, run id, run attempt
+    and check id, and only when the stored job conclusion still matches. A new
+    run id drops the previous run's rows for that workflow. A missing SHA,
+    a missing run id, a missing attempt, an error, or an unfinished conclusion is a miss and is
+    not stored. Open alert lists are never stored here. A corrupt or unreadable
+    file is a miss; it does not fail the scan.
+    """
+
+    def __init__(self, path: Path | None) -> None:
+        self._path: Path | None = path
+        self._workflows: dict[str, str] = {}
+        self._annotations: dict[str, dict[str, Any]] = {}
+        self._dirty = False
+        self._load()
+
+    @classmethod
+    def for_client(cls, client: Any) -> CompletedReadCache:
+        cache_dir = getattr(client, "cache_dir", None)
+        path: Path | None = None
+        if isinstance(cache_dir, Path):
+            try:
+                candidate = cache_dir / _COMPLETED_READS_NAME
+                # The client may create its cache directory on the first request,
+                # after this object is built. Remember the path and create the
+                # directory on save. A symlink is never followed.
+                if not (
+                    cache_dir.is_symlink()
+                    or candidate.is_symlink()
+                    or (cache_dir.exists() and not cache_dir.is_dir())
+                ):
+                    path = candidate
+            except OSError:
+                path = None
+        return cls(path)
+
+    def workflow_text(self, owner: str, name: str, workflow_path: str, sha: str) -> str | None:
+        if not isinstance(sha, str) or _FULL_SHA_RE.fullmatch(sha) is None:
+            return None
+        text = self._workflows.get(_READ_KEY_SEP.join((owner, name, workflow_path, sha)))
+        if not isinstance(text, str) or len(text.encode("utf-8")) > _MAX_WORKFLOW_BYTES:
+            return None
+        return text
+
+    def store_workflow(self, owner: str, name: str, workflow_path: str, sha: str, text: str) -> None:
+        if _FULL_SHA_RE.fullmatch(sha) is None or len(text.encode("utf-8")) > _MAX_WORKFLOW_BYTES:
+            return
+        prefix = _READ_KEY_SEP.join((owner, name, workflow_path, ""))
+        key = prefix + sha
+        for old in [item for item in self._workflows if item.startswith(prefix) and item != key]:
+            del self._workflows[old]
+            self._dirty = True
+        if self._workflows.get(key) == text:
+            return
+        self._workflows[key] = text
+        self._dirty = True
+
+    def annotation_pages(
+        self,
+        owner: str,
+        name: str,
+        workflow_path: str,
+        run_id: int,
+        attempt: int,
+        check_id: int,
+        conclusion: str,
+    ) -> list[list[Any]] | None:
+        if (
+            type(run_id) is not int
+            or run_id <= 0
+            or type(attempt) is not int
+            or attempt <= 0
+            or type(check_id) is not int
+            or check_id <= 0
+        ):
+            return None
+        if conclusion not in {"success", "failure"}:
+            return None
+        row = self._annotations.get(
+            _READ_KEY_SEP.join((owner, name, workflow_path, str(run_id), str(attempt), str(check_id)))
+        )
+        if not isinstance(row, dict) or row.get("conclusion") != conclusion:
+            return None
+        pages = row.get("pages")
+        if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+            return None
+        try:
+            copied = json_depth.loads(json.dumps(pages), max_depth=512)
+        except (TypeError, ValueError, RecursionError):
+            return None
+        if not isinstance(copied, list) or not all(isinstance(page, list) for page in copied):
+            return None
+        return copied
+
+    def store_annotations(
+        self,
+        owner: str,
+        name: str,
+        workflow_path: str,
+        run_id: int,
+        attempt: int,
+        check_id: int,
+        conclusion: str,
+        pages: Sequence[Sequence[Any]],
+    ) -> None:
+        if (
+            type(run_id) is not int
+            or run_id <= 0
+            or type(attempt) is not int
+            or attempt <= 0
+            or type(check_id) is not int
+            or check_id <= 0
+        ):
+            return
+        if conclusion not in {"success", "failure"}:
+            return
+        values = [list(page) for page in pages]
+        if not all(all(isinstance(row, Mapping) for row in page) for page in values):
+            return
+        try:
+            copied = json_depth.loads(json.dumps(values), max_depth=512)
+        except (TypeError, ValueError, RecursionError):
+            return
+        prefix = _READ_KEY_SEP.join((owner, name, workflow_path, ""))
+        generation = _READ_KEY_SEP.join((owner, name, workflow_path, str(run_id), str(attempt), ""))
+        key = generation + str(check_id)
+        # A new workflow run starts again at attempt 1, so the run id is part
+        # of the generation. Older generations for this workflow are never
+        # looked up again, and keeping them hits the size cap.
+        for old in [
+            item for item in self._annotations if item.startswith(prefix) and not item.startswith(generation)
+        ]:
+            del self._annotations[old]
+            self._dirty = True
+        row = {"conclusion": conclusion, "pages": copied}
+        if self._annotations.get(key) == row:
+            return
+        self._annotations[key] = row
+        self._dirty = True
+
+    def save(self) -> None:
+        if not self._dirty or self._path is None:
+            return
+        try:
+            directory = self._path.parent
+            if directory.is_symlink() or self._path.is_symlink():
+                return
+            if not directory.exists():
+                directory.mkdir(mode=0o700)
+            if not directory.is_dir():
+                return
+            payload = json.dumps(
+                {"version": _COMPLETED_READS_VERSION, "workflows": self._workflows, "annotations": self._annotations},
+                separators=(",", ":"),
+            ).encode("utf-8")
+            if len(payload) > _COMPLETED_READS_MAX_BYTES:
+                return
+            fd, tmp_name = tempfile.mkstemp(prefix=".completed-reads-", dir=directory)
+            tmp_path = Path(tmp_name)
+            written = False
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, payload)
+                os.close(fd)
+                fd = -1
+                if self._path.is_symlink():
+                    return
+                os.replace(tmp_path, self._path)
+                written = True
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+                if not written:
+                    tmp_path.unlink(missing_ok=True)
+            self._dirty = False
+        except OSError:
+            return
+
+    def _load(self) -> None:
+        if self._path is None:
+            return
+        try:
+            if self._path.is_symlink() or not self._path.is_file():
+                return
+            fd = os.open(self._path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
+            return
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                raw = handle.read(_COMPLETED_READS_MAX_BYTES + 1)
+        except OSError:
+            return
+        if len(raw.encode("utf-8")) > _COMPLETED_READS_MAX_BYTES:
+            return
+        try:
+            payload = json_depth.loads(raw, max_depth=512)
+        except (json.JSONDecodeError, RecursionError):
+            return
+        if not isinstance(payload, dict) or payload.get("version") != _COMPLETED_READS_VERSION:
+            return
+        workflows = payload.get("workflows")
+        annotations = payload.get("annotations")
+        if not isinstance(workflows, dict) or not isinstance(annotations, dict):
+            return
+        for key, text in workflows.items():
+            if isinstance(key, str) and isinstance(text, str) and len(text.encode("utf-8")) <= _MAX_WORKFLOW_BYTES:
+                self._workflows[key] = text
+        for key, row in annotations.items():
+            if not isinstance(key, str) or not isinstance(row, dict):
+                continue
+            conclusion = row.get("conclusion")
+            pages = row.get("pages")
+            if conclusion not in {"success", "failure"} or not isinstance(pages, list):
+                continue
+            if not all(isinstance(page, list) and all(isinstance(item, dict) for item in page) for page in pages):
+                continue
+            self._annotations[key] = {"conclusion": conclusion, "pages": pages}
+
+
 def _decode_workflow(document: Mapping[str, Any]) -> tuple[str | None, str | None]:
     if document.get("type") != "file" or document.get("encoding") != "base64":
         return None, "workflow_file_unreadable"
@@ -956,6 +1185,7 @@ def _read_workflow_callers(
     fleet_workflow: str,
     *,
     allow_same_commit: bool,
+    reads: CompletedReadCache,
 ) -> tuple[list[dict[str, str]], list[dict[str, str]], str | None]:
     """Return ``(callers, rejected_pins, error)``. A 404 directory is an empty caller list."""
     endpoint = _repo_api(owner, name, f"contents/.github/workflows?ref={quote(branch, safe='')}")
@@ -968,6 +1198,7 @@ def _read_workflow_callers(
         reason = _error_code(listed) if listed.error or listed.status not in {200, 304} else "github_invalid_payload"
         return [], [], reason
     files: list[str] = []
+    blob_shas: dict[str, str] = {}
     seen: set[str] = set()
     for item in listed.value:
         if not isinstance(item, Mapping):
@@ -984,6 +1215,9 @@ def _read_workflow_callers(
             return [], [], "workflow_file_unreadable"
         seen.add(filename)
         files.append(filename)
+        blob_sha = item.get("sha")
+        if isinstance(blob_sha, str) and _FULL_SHA_RE.fullmatch(blob_sha):
+            blob_shas[filename] = blob_sha
     if len(files) > _MAX_WORKFLOW_FILES:
         return [], [], "pagination_limit"
 
@@ -991,26 +1225,35 @@ def _read_workflow_callers(
     rejected: list[dict[str, str]] = []
     total_decoded = 0
     for filename in files:
-        file_endpoint = _repo_api(
-            owner,
-            name,
-            f"contents/.github/workflows/{quote(filename, safe='')}?ref={quote(branch, safe='')}",
-        )
-        document = _github_get(client, file_endpoint, timeout)
-        if document.error or document.status not in {200, 304} or not isinstance(document.value, Mapping):
-            return [], [], "workflow_file_unreadable"
-        text, decode_error = _decode_workflow(document.value)
+        workflow_path = f".github/workflows/{filename}"
+        listed_sha = blob_shas.get(filename)
+        text = reads.workflow_text(owner, name, workflow_path, listed_sha) if listed_sha else None
+        store_sha: str | None = None
         if text is None:
-            return [], [], decode_error or "workflow_file_unreadable"
+            file_endpoint = _repo_api(
+                owner,
+                name,
+                f"contents/.github/workflows/{quote(filename, safe='')}?ref={quote(branch, safe='')}",
+            )
+            document = _github_get(client, file_endpoint, timeout)
+            if document.error or document.status not in {200, 304} or not isinstance(document.value, Mapping):
+                return [], [], "workflow_file_unreadable"
+            text, decode_error = _decode_workflow(document.value)
+            if text is None:
+                return [], [], decode_error or "workflow_file_unreadable"
+            file_sha = document.value.get("sha")
+            if listed_sha and isinstance(file_sha, str) and file_sha == listed_sha:
+                store_sha = listed_sha
         total_decoded += len(text.encode("utf-8"))
         if total_decoded > _MAX_WORKFLOW_BYTES:
             return [], [], "pagination_limit"
-        workflow_path = f".github/workflows/{filename}"
         file_callers, file_rejected, pin_error = _pins_in_workflow(
             text, workflow_path, fleet_workflow, allow_same_commit=allow_same_commit,
         )
         if pin_error:
             return [], [], pin_error
+        if store_sha is not None:
+            reads.store_workflow(owner, name, workflow_path, store_sha, text)
         for row in file_callers:
             if row not in callers:
                 callers.append(row)
@@ -1128,6 +1371,16 @@ def _annotation_endpoint(
     return _repo_api(owner, name, f"check-runs/{matched.group(3)}/annotations?per_page=100")
 
 
+def _check_run_id(check_run_url: Any) -> int | None:
+    if not isinstance(check_run_url, str):
+        return None
+    matched = _CHECK_RUN_URL_RE.fullmatch(check_run_url)
+    if not matched or not matched.group(3).isdigit():
+        return None
+    value = int(matched.group(3))
+    return value if value > 0 else None
+
+
 def _read_caller_evidence(
     client: Any,
     owner: str,
@@ -1138,6 +1391,7 @@ def _read_caller_evidence(
     required_repo_id: str | None,
     *,
     allowed_slugs: Sequence[str] | None = None,
+    reads: CompletedReadCache,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], str | None]:
     filename = caller["path"].rsplit("/", 1)[-1]
     runs_endpoint = _repo_api(
@@ -1160,6 +1414,8 @@ def _read_caller_evidence(
         return None, [], "no_completed_run"
     if not workflow_runs or not isinstance(workflow_runs[0], Mapping):
         return None, [], "github_invalid_payload"
+    raw_attempt = workflow_runs[0].get("run_attempt")
+    run_attempt = raw_attempt if type(raw_attempt) is int and raw_attempt > 0 else None
     record, run_error = _run_record(owner, name, filename, workflow_runs[0], branch, allowed_slugs=allowed_slugs)
     if run_error or record is None:
         return None, [], run_error or "github_invalid_payload"
@@ -1268,16 +1524,27 @@ def _read_caller_evidence(
             if annotations_endpoint is None:
                 return None, [], "annotations_unreadable"
             expected_annotations = annotations_endpoint.split("?", 1)[0]
-            annotation_pages, annotation_error = _collect_pages(
-                client,
-                annotations_endpoint,
-                timeout=timeout,
-                owner=owner,
-                name=name,
-                expected_path=expected_annotations,
-                required_repo_id=required_repo_id,
-                allowed_slugs=allowed_slugs,
-            )
+            check_id = _check_run_id(job.get("check_run_url"))
+            conclusion_text = conclusion if isinstance(conclusion, str) else None
+            cached_pages = None
+            if run_attempt is not None and check_id is not None and conclusion_text in {"success", "failure"}:
+                cached_pages = reads.annotation_pages(
+                    owner, name, caller["path"], run_id, run_attempt, check_id, conclusion_text,
+                )
+            if cached_pages is not None:
+                annotation_pages = [github_client.Result(status=200, value=page) for page in cached_pages]
+                annotation_error = None
+            else:
+                annotation_pages, annotation_error = _collect_pages(
+                    client,
+                    annotations_endpoint,
+                    timeout=timeout,
+                    owner=owner,
+                    name=name,
+                    expected_path=expected_annotations,
+                    required_repo_id=required_repo_id,
+                    allowed_slugs=allowed_slugs,
+                )
             if annotation_error:
                 return None, [], annotation_error
             job_findings = 0
@@ -1320,6 +1587,22 @@ def _read_caller_evidence(
                     job_findings += 1
                     if len(findings) + len(caller_findings) > _MAX_OSS_FINDINGS:
                         return None, [], "pagination_limit"
+            if (
+                cached_pages is None
+                and run_attempt is not None
+                and check_id is not None
+                and conclusion_text in {"success", "failure"}
+            ):
+                reads.store_annotations(
+                    owner,
+                    name,
+                    caller["path"],
+                    run_id,
+                    run_attempt,
+                    check_id,
+                    conclusion_text,
+                    [page.value for page in annotation_pages],
+                )
             # A scanner that failed without a finding line failed for another reason. Its evidence is
             # missing, so another job's findings must not read as the complete list.
             if not is_gate and conclusion == "failure" and job_findings == 0:
@@ -1345,6 +1628,7 @@ def read_fleet_security(
     timeout: float,
     repos: Mapping[str, FleetRepo] | None = None,
     registry_path: Path | None = None,
+    reads: CompletedReadCache | None = None,
 ) -> dict[str, Any]:
     """Read one repository's fleet-security enrollment and CI evidence.
 
@@ -1353,6 +1637,27 @@ def read_fleet_security(
     caller could not be shown to be absent. Findings come only from redacted
     annotations the workflow already emits.
     """
+    owns_reads = reads is None
+    if reads is None:
+        reads = CompletedReadCache.for_client(client)
+    try:
+        return _read_fleet_security(
+            client, repo, timeout=timeout, repos=repos, registry_path=registry_path, reads=reads,
+        )
+    finally:
+        if owns_reads:
+            reads.save()
+
+
+def _read_fleet_security(
+    client: Any,
+    repo: FleetRepo,
+    *,
+    timeout: float,
+    repos: Mapping[str, FleetRepo] | None = None,
+    registry_path: Path | None = None,
+    reads: CompletedReadCache,
+) -> dict[str, Any]:
     try:
         active = resolve_active_fleet_repo(repo.key, repos={repo.key: repo}, registry_path=registry_path)
     except FleetRepoError:
@@ -1379,6 +1684,7 @@ def read_fleet_security(
     callers, rejected, list_error = _read_workflow_callers(
         client, owner, name, branch, timeout, f"{host.active_github}/{_FLEET_SECURITY_WORKFLOW_PATH}",
         allow_same_commit=allow_same_commit,
+        reads=reads,
     )
     if list_error:
         return _fleet_record("inaccessible_evidence", reason=list_error, rejected_pins=rejected)
@@ -1393,7 +1699,7 @@ def read_fleet_security(
             continue
         seen_paths.add(caller["path"])
         record, caller_findings, evidence_error = _read_caller_evidence(
-            client, owner, name, branch, caller, timeout, repo_id, allowed_slugs=allowed_slugs
+            client, owner, name, branch, caller, timeout, repo_id, allowed_slugs=allowed_slugs, reads=reads,
         )
         if evidence_error:
             return _fleet_record(
@@ -1431,12 +1737,34 @@ def scan_fleet_alerts(
     checked_timeout = _validate_timeout(timeout)
     catalog = dict(repos) if repos is not None else load_fleet_repos(registry_path)
     gh = client if client is not None else github_client.GitHubClient()
+    reads = CompletedReadCache.for_client(gh)
     scanned_epoch = float(clock())
     scanned_at = datetime.fromtimestamp(scanned_epoch, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     repositories: dict[str, dict[str, Any]] = {}
     all_ok = True
 
+    try:
+        return _scan_fleet_alerts(
+            catalog, gh, reads, checked_timeout=checked_timeout, registry_path=registry_path,
+            scanned_at=scanned_at, scanned_epoch=scanned_epoch, repositories=repositories, all_ok=all_ok,
+        )
+    finally:
+        reads.save()
+
+
+def _scan_fleet_alerts(
+    catalog: Mapping[str, FleetRepo],
+    gh: Any,
+    reads: CompletedReadCache,
+    *,
+    checked_timeout: float,
+    registry_path: Path | None,
+    scanned_at: str,
+    scanned_epoch: float,
+    repositories: dict[str, dict[str, Any]],
+    all_ok: bool,
+) -> dict[str, Any]:
     for key, repo in catalog.items():
         if not repo.security_alerts:
             continue
@@ -1481,7 +1809,7 @@ def scan_fleet_alerts(
             "source_ok": repo_ok,
             "tools": tools_payload,
             "fleet_security": read_fleet_security(
-                gh, repo, timeout=checked_timeout, repos=catalog, registry_path=registry_path,
+                gh, repo, timeout=checked_timeout, repos=catalog, registry_path=registry_path, reads=reads,
             ),
         }
 
