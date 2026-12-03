@@ -9,12 +9,13 @@ import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
+
 import pytest
+
 from lu_machinery.dispatcher import git, providers, store, worker
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
-from tests.dispatcher.conftest import run_git
-from tests.helpers.product_tree import configured_roots  # noqa: F401
 from tests.helpers import current_sol
+from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 CURRENT_SOL = current_sol()
 
@@ -151,36 +152,79 @@ def test_claude_advisor_is_attached_only_to_the_approved_runs(tmp_path, model, m
             assert invocation.env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"] == "1"
 
 
-def test_advised_claude_run_on_another_executor_model_settles_as_a_failure(sandbox, monkeypatch):
-    """Defect: an advised run silently executing on an unapproved model settled done."""
+_OPUS = "claude-opus-5-5"
+_SONNET = "claude-sonnet-5-5"
+_HAIKU = "claude-haiku-5-5"
+
+
+@pytest.mark.parametrize(
+    ("requested", "main_thread", "auxiliary", "usage", "attested", "expected_status"),
+    [
+        pytest.param("sonnet[1m]", (_SONNET,), (_OPUS,), (_SONNET, _OPUS), _SONNET, "done",
+                     id="advised-attestation-lost-in-finally"),
+        pytest.param("sonnet", ("claude-sonnet-4-6",), (_OPUS,), ("claude-sonnet-4-6", _OPUS),
+                     "claude-sonnet-4-6", "failed", id="advised-fallback-model"),
+        pytest.param("sonnet", (), (), (_SONNET,), None, "failed", id="request-echo-attested"),
+        pytest.param("sonnet", (), (_OPUS,), (_OPUS,), None, "failed", id="advisor-attested"),
+        pytest.param("opus", (_OPUS,), (_HAIKU,), (_OPUS, _HAIKU), _OPUS, "done", id="subagent-attested"),
+        pytest.param("opus", (_OPUS, "claude-opus-5"), (), (_OPUS, "claude-opus-5"), None, "failed",
+                     id="mid-run-refusal-fallback-accepted"),
+        pytest.param("opus", (_OPUS,), (_HAIKU,), (_HAIKU,), None, "failed", id="subagent-usage-disagreement"),
+        pytest.param("opus", (_OPUS,), (), (_OPUS,), _OPUS, "done", id="request-echo-instead-of-plain-executor"),
+    ],
+)
+def test_claude_worker_settles_from_executed_model(
+    tmp_path, monkeypatch, requested, main_thread, auxiliary, usage, attested, expected_status,
+):
+    from lu_machinery.dispatcher import environment
     from lu_machinery.dispatcher.providers import claude
 
-    result = {"type": "result", "subtype": "success", "is_error": False, "result": "done", "usage": {},
-              "modelUsage": {"claude-sonnet-4-6": {"canonicalModel": "claude-sonnet-4-6"},
-                             "claude-opus-5-5": {"canonicalModel": "claude-opus-5-5"}}}
-    code = f"import sys\nsys.stdin.read()\nprint({json.dumps(result)!r})\n"
-    monkeypatch.setenv("LU_TASKS_DIR", str(sandbox.tasks))
+    # Minimal identity fields from Claude Code's recorded stream, with fixture-only identifiers.
+    init_model = _HAIKU if requested == "opus" else claude.model_id(requested)
+    events = [{"type": "system", "subtype": "init", "model": init_model},
+              {"type": "assistant", "parent_tool_use_id": None, "message": {"model": "<synthetic>"}}]
+    events.extend({"type": "assistant", "parent_tool_use_id": None, "message": {"model": model}}
+                  for model in main_thread)
+    events.extend({"type": "assistant", "parent_tool_use_id": "fixture-tool", "message": {"model": model}}
+                  for model in auxiliary)
+    events.append({"type": "result", "subtype": "success", "is_error": False, "result": "done",
+                   "modelUsage": {model: {"canonicalModel": model} for model in usage}})
+    stream = "\n".join(map(json.dumps, events))
+    code = f"import sys\nsys.stdin.read()\nprint({stream!r})\n"
+    tasks = tmp_path / "tasks"
+    (tasks / "logs").mkdir(parents=True)
+    scratch_base = tmp_path / "scratch"
+    scratch_base.mkdir()
+    monkeypatch.setattr(environment, "TASK_SCRATCH_BASE", scratch_base)
+    monkeypatch.setattr(environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.delenv("TRACEPARENT", raising=False)
     monkeypatch.setattr(claude, "build", lambda spec, env: Invocation([sys.executable, "-c", code], b"", env, None))
     monkeypatch.setattr(worker, "_reap_settled", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(worker.headroom, "check_plan", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(worker.headroom, "check_runtime", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(git, "pin_settlement_registry", lambda: None)
     monkeypatch.setattr(git, "snapshot_delivery", lambda *_args: {})
-    spec = TaskSpec("advised", "claude", "sonnet", None, "workspace-write", sandbox.repo,
-                    sandbox.repo / "advised.prompt", sandbox.tasks / "advised.result")
+    monkeypatch.setattr(worker, "_enforce_delivery", lambda *_args: None)
+    spec = TaskSpec("attested", "claude", requested, None, "workspace-write", tmp_path,
+                    tmp_path / "input.prompt", tasks / "attested.result")
     spec.prompt_file.write_bytes(b"prompt")
-    record = store.new_record(spec, {"key": "public", "github": str(sandbox.remote)}, "main",
-                              run_git(sandbox.repo, "rev-parse", "HEAD"), {"research_owned_path": []})
-    record["prompt_file"] = str(sandbox.tasks / "advised.prompt")
+    record = store.new_record(spec, {"key": "public", "github": "example/repo"}, "main", "a" * 40,
+                              {"research_owned_path": []})
+    record["prompt_file"] = str(tasks / "attested.prompt")
     path = store.create(record, b"prompt")
-    (sandbox.tasks / "logs").mkdir()
     worker.supervise(path, {}, 10)
     settled = json.loads(path.read_text())
-    assert settled["status"] == "failed"
-    assert settled["error"] == (
-        "claude_advisor_executor_unverified: approved claude-sonnet-5-5, reported claude-opus-5-5, claude-sonnet-4-6"
-    )
+    assert settled["status"] == expected_status, settled["error"]
+    if expected_status == "failed":
+        assert settled["error"] == (
+            f"claude_model_identity_unverified: expected {claude.model_id(requested)}, attested {attested or 'none'}"
+        )
+    else:
+        assert settled["error"] is None
     assert (settled["resolved_model"], settled["resolved_model_known"], settled["resolved_model_source"]) == (
-        "claude-sonnet-4-6", True, "claude-result-model-usage")
+        (attested, True, "claude-stream-json") if attested else ("unknown", False, "pending")
+    )
 
 
 def _spawn_refused_record(tmp_path, monkeypatch, task_id):

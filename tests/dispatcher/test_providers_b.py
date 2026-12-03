@@ -455,7 +455,7 @@ def test_claude_task_exposes_only_the_trusted_sources_mcp_readers(tmp_path, mode
 def test_claude_parse_counts_completed_sources_mcp_calls_from_the_stream():
     """Runtime evidence, from the stream shape a live read-only verify_word call emitted (claude 2.1.312)."""
     def call(call_id, name, word):
-        return {"type": "assistant", "parent_tool_use_id": None, "message": {"role": "assistant", "content": [
+        return {"type": "assistant", "parent_tool_use_id": None, "message": {"role": "assistant", "model": "claude-opus-5-5", "content": [
             {"type": "tool_use", "id": call_id, "name": name, "input": {"word": word}, "caller": {"type": "direct"}}]}}
 
     def result(call_id, is_error=False):
@@ -469,13 +469,17 @@ def test_claude_parse_counts_completed_sources_mcp_calls_from_the_stream():
         call("toolu_02Den", "mcp__sources__verify_word", "книжка"), result("toolu_02Den", is_error=True),
         call("toolu_03Run", "mcp__sources__verify_words", "кіт"),  # no result: the call never completed
         call("toolu_04Rd", "Read", "README.md"), result("toolu_04Rd"),
-        {"type": "assistant", "message": {"content": [{"type": "text", "text": "mcp__sources__verify_word"}]}},
-        {"type": "result", "subtype": "success", "is_error": False, "result": "VERDICT: APPROVE"},
+        {"type": "assistant", "parent_tool_use_id": None, "message": {
+            "model": "claude-opus-5-5", "content": [{"type": "text", "text": "mcp__sources__verify_word"}]}},
+        {"type": "result", "subtype": "success", "is_error": False, "result": "VERDICT: APPROVE",
+         "modelUsage": {"claude-opus-5-5": {"canonicalModel": "claude-opus-5-5"},
+                        "claude-haiku-5-5": {"canonicalModel": "claude-haiku-5-5"}}},
     ]
     stream = "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events)
     parsed = load("claude").parse(stream, "", 0, None)
     assert parsed.error is None
     assert parsed.sources_mcp_call_count == 1
+    assert parsed.resolved_model == "claude-opus-5-5"
 
 
 @pytest.mark.parametrize("provider", ["cursor", "agy", "claude"])

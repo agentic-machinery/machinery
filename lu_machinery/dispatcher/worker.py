@@ -2834,7 +2834,8 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 store.replace(record, path, require_existing=True)
                 terminal_observer = getattr(provider, "terminal_result_observer", None)
                 source = getattr(provider, "MODEL_SOURCE", None)
-                observe_model = provider.model_observer(stdout_path) if source else None
+                observer = getattr(provider, "model_observer", None)
+                observe_model = observer(stdout_path) if source and observer else None
 
                 def watch(observe_model=observe_model, source=source):
                     # A running author's commits are reviewable only once its record attests the model (#12014).
@@ -2881,6 +2882,9 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             text, usage, sources_calls = parsed.text, parsed.usage, parsed.sources_mcp_call_count
             # Once parsed, the whole stream decides the model, whatever settlement follows (not the running value).
             resolved_model = parsed.resolved_model
+            claude_identity_refusal = None
+            if spec.agent == "claude":
+                claude_identity_refusal = provider.identity_failure(spec.model, resolved_model)
             conversation, parsed = _agy_follow_up(
                 spec, record, parsed, started, hard_timeout, continuations, checkpoint, exit_code=exit_code)
             if conversation is not None:
@@ -2890,7 +2894,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             text = parsed.text
             receipt_checked = parsed.error is None and schema is None
             review_refusal = _receipt_failure(record, text, lock=locked) if receipt_checked else None
-            if review_refusal and (
+            if review_refusal and not claude_identity_refusal and (
                 correction := _format_correction(record, text, correction_launches)
             ):
                 pending_correction, locked = correction
@@ -3023,18 +3027,11 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 return
             text = result.response
         if validate:
-            refusal = None
+            refusal = claude_identity_refusal
             if source == "agy-stream-json":
                 from lu_machinery.dispatcher.providers.agy import identity_failure
 
                 refusal = identity_failure(spec.model, resolved_model)
-            if not refusal and spec.agent == "claude":
-                # Another executor model never settles done, including after a provider error (#12094).
-                from lu_machinery.dispatcher.providers.claude import MODEL_USAGE_SOURCE, executor_failure
-
-                if (attested := executor_failure(spec, stdout)) is not None:
-                    record.update(_stream_attestation(MODEL_USAGE_SOURCE, attested[0]))
-                    refusal = attested[1]
             if not refusal:
                 refusal = review_refusal if receipt_checked else _receipt_failure(record, text, lock=locked)
             if refusal:
