@@ -87,4 +87,4 @@ streams:
     epics: [13277]
   kube-dojo:
     title: "kube-dojo lane — coordinating stream for kube-dojo/kube-dojo.github.io#2272"
-    epics: [12556]  # learn-ukrainian coordinating epic (hramatka pattern); the work is kube-dojo#2272
+    epics: [13636]  # Replaces learn-ukrainian #12556, transferred to machinery#14 on 2026-11-08.
