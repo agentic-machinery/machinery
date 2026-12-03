@@ -25,7 +25,7 @@ from pathlib import Path
 
 from lu_machinery.storage import generations
 from lu_machinery.storage.topology import resolve_topology
-from lu_machinery.storage.wal_permissions import hold_database, lift_database
+from lu_machinery.storage.wal_permissions import StorePermissionRefused, hold_database, lift_database
 
 
 def _machinery_top() -> str:
@@ -59,6 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
             f"  .venv/bin/python -m {_mod('storage')} status --json\n"
             f"  .venv/bin/python -m {_mod('storage')} hold example.db --json\n"
             f"  .venv/bin/python -m {_mod('storage')} generations --json\n"
+            f"  .venv/bin/python -m {_mod('storage')} verify-selection --json\n"
             f"  .venv/bin/python -m {_mod('storage')} prune --json\n"
             f"  .venv/bin/python -m {_mod('storage')} pin <generation-name> --reason '<who needs it and why>'\n"
             f"  .venv/bin/python -m {_mod('storage')} write -- .venv/bin/python scripts/ingest/x.py --db data/sources.db\n"
@@ -72,9 +73,10 @@ def build_parser() -> argparse.ArgumentParser:
             "  db and existing companion modes to 0444/0644. No cloud materialization.\n"
             "\n"
             "Exit codes:\n"
-            "  0 — status emitted or permissions changed\n"
-            "  1 — permission change failed (see stderr for rollback failures), or a\n"
-            "      prune --apply left a remove row in place (see its results)\n"
+            "  0 — status emitted, selection verified, or permissions changed\n"
+            "  1 — permission change failed (see stderr for rollback failures), a\n"
+            "      prune --apply left a remove row in place (see its results), or\n"
+            "      verify-selection detected a mismatch or unhealthy selection\n"
             "  2 — invalid arguments\n"
             "  3 — a Sources store operation was refused (reason on stderr)\n"
             "  4 — the selector moved, but the switch could not be confirmed durable\n"
@@ -133,6 +135,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     status_parser.add_argument("--json", action="store_true", help="Emit JSON (default: human text).")
     status_parser.add_argument("--store", type=Path, default=None, help=store_help)
+
+    verify_parser = sub.add_parser(
+        "verify-selection",
+        help="Verify the selected Sources generation's SHA-256 against its published receipt (read-only).",
+        description=(
+            "Read-only integrity check: validates the active selector, mode 0444, DELETE\n"
+            "header, absence of sidecars, published receipt, and full-file SHA-256 digest.\n"
+            "Emits a path-free, alert-ready result on stdout and exits 1 on mismatch."
+        ),
+        epilog=(
+            f"Example: .venv/bin/python -m {_mod('storage')} verify-selection --json\n"
+            "Outputs: human summary or JSON (schema sources-generation.selection-verify.v1) on stdout.\n"
+            "Exit codes: 0 verified; 1 mismatch or unhealthy selection (alert=true); 2 invalid arguments.\n"
+            "Related: docs/runbooks/storage-topology.md; issue #2023."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    verify_parser.add_argument("--json", action="store_true", help="Emit JSON (default: human text).")
+    verify_parser.add_argument("--store", type=Path, default=None, help=store_help)
 
     prune = sub.add_parser(
         "prune",
@@ -326,18 +347,6 @@ def _restore_generation(
 
 def _selector(argument: Path | None) -> Path:
     return argument if argument is not None else generations.live_store_path()
-
-
-def _change_permissions(command: str, db_path: Path) -> list[Path]:
-    """Hold or lift a plain database; refuse the Sources store, its generations and stages under any name."""
-    operation = hold_database if command == "hold" else lift_database
-    ref = generations.store_kind(db_path)
-    if ref.kind == "other":
-        return operation(db_path)
-    if ref.kind == "alias":
-        # A mode change reaches every name of the file, including any generation it may be.
-        raise generations.GenerationError("store_alias")
-    raise generations.GenerationError("selected_generation_immutable")
 
 
 class _AbortWriteSession(Exception):
@@ -570,11 +579,29 @@ def main(argv: list[str] | None = None) -> int:
                 flags = ("" if row["present"] else " absent") + (" pinned" if row["pinned"] else "")
                 print(f" {marker} {row['name']} {row['size_bytes']} bytes receipt={row['receipt_state']}{flags}")
         return 0
+    if args.command == "verify-selection":
+        verification = generations.verify_selection_hash(args.store)
+        if args.json:
+            print(json.dumps(verification.to_dict(), indent=2, sort_keys=True))
+        else:
+            status_label = "ok" if verification.ok else "ALERT"
+            print(f"status: {status_label} ({verification.reason})")
+            print(f"generation: {verification.generation}")
+            print(f"hash_checked: {str(verification.hash_checked).lower()}")
+            if verification.expected_sha256 is not None:
+                print(f"expected_sha256: {verification.expected_sha256}")
+            if verification.actual_sha256 is not None:
+                print(f"actual_sha256: {verification.actual_sha256}")
+            if verification.expected_size_bytes is not None or verification.actual_size_bytes is not None:
+                print(f"size_bytes: actual={verification.actual_size_bytes} expected={verification.expected_size_bytes}")
+            print(f"checked_at: {verification.checked_at}")
+        return 0 if verification.ok else 1
     if args.command in {"hold", "lift"}:
         mode = 0o444 if args.command == "hold" else 0o644
+        operation = hold_database if args.command == "hold" else lift_database
         try:
-            affected = _change_permissions(args.command, args.db_path)
-        except generations.GenerationError as error:
+            affected = operation(args.db_path)
+        except StorePermissionRefused as error:
             print(f"{args.command} refused: {error.reason}", file=sys.stderr)
             return 3
         except (OSError, ExceptionGroup) as error:

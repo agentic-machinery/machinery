@@ -126,6 +126,7 @@ __all__ = [
     "ENV_WRITER_STAGING",
     "ENV_WRITER_STAGING_ID",
     "GENERATIONS_DIRNAME",
+    "SELECTION_VERIFY_SCHEMA",
     "SELECTOR_NAME",
     "STAGE_GROWTH_BYTES",
     "STAGE_GROWTH_ENV",
@@ -133,6 +134,7 @@ __all__ = [
     "HeldWriter",
     "Layout",
     "Publication",
+    "SelectionVerification",
     "SelectorState",
     "SelectorSwitchNotDurable",
     "StoreKind",
@@ -155,6 +157,7 @@ __all__ = [
     "store_writer",
     "unpin_generation",
     "verify_selection",
+    "verify_selection_hash",
     "writable_open_refusal",
     "writer_lock",
 ]
@@ -173,6 +176,7 @@ QUARANTINE_SUFFIX = ".pruning"
 LAST_SWITCH_SCHEMA = "sources-generation.last-switch.v1"
 PRUNE_PLAN_SCHEMA = "sources-generation.prune-plan.v1"
 PRUNE_RESULT_SCHEMA = "sources-generation.prune-result.v1"
+SELECTION_VERIFY_SCHEMA = "sources-generation.selection-verify.v1"
 # The selected generation plus the one before it: one on-disk rollback step.
 DEFAULT_KEEP_NEWEST = 2
 # A process started by ``python -m lu_machinery.storage write`` inherits the
@@ -414,14 +418,52 @@ def _discard_stage(stage: Path) -> None:
             _fsync_path(stage.parent, directory=True)
 
 
+def _resolve_active_selector(selector: Path | None = None) -> Path:
+    if selector is not None:
+        return Path(os.path.abspath(os.fspath(selector)))
+    override = os.environ.get(ENV_SOURCES_DB)
+    resolved = Path(override).expanduser() if override else live_store_path()
+    if not resolved.is_absolute():
+        # The Sources unit starts in the product checkout.
+        resolved = product_root() / resolved
+    return resolved
+
+
+@dataclass(frozen=True)
+class SelectionVerification:
+    """Typed, path-free, alert-ready result of checking the selected generation against its receipt."""
+
+    ok: bool
+    alert: bool
+    reason: str
+    generation: str | None = None
+    expected_sha256: str | None = None
+    actual_sha256: str | None = None
+    expected_size_bytes: int | None = None
+    actual_size_bytes: int | None = None
+    hash_checked: bool = False
+    checked_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": SELECTION_VERIFY_SCHEMA,
+            "ok": self.ok,
+            "alert": self.alert,
+            "reason": self.reason,
+            "generation": self.generation,
+            "expected_sha256": self.expected_sha256,
+            "actual_sha256": self.actual_sha256,
+            "expected_size_bytes": self.expected_size_bytes,
+            "actual_size_bytes": self.actual_size_bytes,
+            "hash_checked": self.hash_checked,
+            "checked_at": self.checked_at,
+        }
+
+
 def verify_selection() -> None:
     """Check the active selector and its receipt without SQLite opens, locks, or hashing."""
     try:
-        override = os.environ.get(ENV_SOURCES_DB)
-        selector = Path(override).expanduser() if override else live_store_path()
-        if not selector.is_absolute():
-            # The Sources unit starts in the product checkout.
-            selector = product_root() / selector
+        selector = _resolve_active_selector()
         state = inspect_selector(selector)
         if state.layout != "selector" or state.generation is None:
             raise GenerationError(state.reason)
@@ -434,17 +476,8 @@ def verify_selection() -> None:
         raise GenerationError("selection_unknown") from None
 
 
-def _verify_selected_generation(selected: Path) -> tuple[str, int]:
-    """Require a held DELETE selected generation with no sidecars and a valid published receipt."""
-    if not is_held(selected):
-        raise GenerationError("current_generation_writable")
-    journal = _header_journal_mode(selected)
-    if journal == "wal":
-        raise GenerationError("selected_generation_legacy_wal")
-    if journal != "delete":
-        raise GenerationError("candidate_not_sqlite")
-    if _inspect_companions(selected, sidecar_error="selected_sidecar_not_regular_file"):
-        raise GenerationError("selected_sidecars_present")
+def _read_valid_selected_receipt(selected: Path) -> tuple[str, int]:
+    """Read and validate the selected generation's published receipt without comparing file size."""
     try:
         receipt = read_receipt(selected)
     except GenerationError:
@@ -457,10 +490,150 @@ def _verify_selected_generation(selected: Path) -> tuple[str, int]:
         or not isinstance(receipt.get("sha256"), str)
         or _SHA256_RE.fullmatch(receipt["sha256"]) is None
         or type(receipt.get("size_bytes")) is not int
-        or receipt["size_bytes"] != selected.lstat().st_size
     ):
         raise GenerationError("selected_receipt_mismatch")
     return receipt["sha256"].lower(), receipt["size_bytes"]
+
+
+def _verify_selected_fd(selected: Path, fd: int) -> tuple[str, int, os.stat_result]:
+    """Validate an open selected generation descriptor's mode, header, sidecars, and published receipt."""
+    before = os.fstat(fd)
+    if (before.st_mode & _WRITE_BITS) or not is_held(selected):
+        raise GenerationError("current_generation_writable")
+    journal = _sqlite_header_mode(os.pread(fd, 20, 0))
+    if journal == "wal":
+        raise GenerationError("selected_generation_legacy_wal")
+    if journal != "delete":
+        raise GenerationError("candidate_not_sqlite")
+    if _inspect_companions(selected, sidecar_error="selected_sidecar_not_regular_file"):
+        raise GenerationError("selected_sidecars_present")
+    expected_sha256, expected_size = _read_valid_selected_receipt(selected)
+    return expected_sha256, expected_size, before
+
+
+def verify_selection_hash(selector: Path | None = None) -> SelectionVerification:
+    """Verify the selected generation's mode, header, sidecars, receipt, and full SHA-256.
+
+    Read-only: takes no locks and opens no SQLite connection. Returns a typed,
+    path-free ``SelectionVerification`` with ``alert=True`` on any mismatch or
+    unhealthy selection state.
+    """
+    checked_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def fail(
+        reason: str,
+        *,
+        generation: str | None = None,
+        expected_sha256: str | None = None,
+        actual_sha256: str | None = None,
+        expected_size_bytes: int | None = None,
+        actual_size_bytes: int | None = None,
+        hash_checked: bool = False,
+    ) -> SelectionVerification:
+        return SelectionVerification(
+            ok=False,
+            alert=True,
+            reason=reason,
+            generation=generation,
+            expected_sha256=expected_sha256,
+            actual_sha256=actual_sha256,
+            expected_size_bytes=expected_size_bytes,
+            actual_size_bytes=actual_size_bytes,
+            hash_checked=hash_checked,
+            checked_at=checked_at,
+        )
+
+    generation_name_: str | None = None
+    expected_sha256: str | None = None
+    expected_size_bytes: int | None = None
+    actual_size_bytes: int | None = None
+    try:
+        resolved = _resolve_active_selector(selector)
+        state = inspect_selector(resolved)
+        if state.layout != "selector" or state.generation is None:
+            return fail(state.reason)
+        selected = state.generation
+        generation_name_ = selected.name
+        if is_network_filesystem_path(selected):
+            return fail("selection_unknown", generation=generation_name_)
+        with _open_candidate(selected) as fd:
+            actual_size_bytes = os.fstat(fd).st_size
+            expected_sha256, expected_size_bytes, before = _verify_selected_fd(selected, fd)
+            actual_size_bytes = before.st_size
+            if expected_size_bytes != actual_size_bytes:
+                return fail(
+                    "selected_receipt_mismatch",
+                    generation=generation_name_,
+                    expected_sha256=expected_sha256,
+                    expected_size_bytes=expected_size_bytes,
+                    actual_size_bytes=actual_size_bytes,
+                )
+            actual_sha256, hashed_size = _hash_held_fd(fd)
+            try:
+                current = selected.lstat()
+            except FileNotFoundError:
+                return fail(
+                    "candidate_changed_during_hash",
+                    generation=generation_name_,
+                    expected_sha256=expected_sha256,
+                    expected_size_bytes=expected_size_bytes,
+                    actual_size_bytes=hashed_size,
+                )
+            if (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino):
+                return fail(
+                    "candidate_changed_during_hash",
+                    generation=generation_name_,
+                    expected_sha256=expected_sha256,
+                    expected_size_bytes=expected_size_bytes,
+                    actual_size_bytes=hashed_size,
+                )
+            if actual_sha256 != expected_sha256 or hashed_size != expected_size_bytes:
+                return fail(
+                    "selected_hash_mismatch",
+                    generation=generation_name_,
+                    expected_sha256=expected_sha256,
+                    actual_sha256=actual_sha256,
+                    expected_size_bytes=expected_size_bytes,
+                    actual_size_bytes=hashed_size,
+                    hash_checked=True,
+                )
+            return SelectionVerification(
+                ok=True,
+                alert=False,
+                reason="ok",
+                generation=generation_name_,
+                expected_sha256=expected_sha256,
+                actual_sha256=actual_sha256,
+                expected_size_bytes=expected_size_bytes,
+                actual_size_bytes=hashed_size,
+                hash_checked=True,
+                checked_at=checked_at,
+            )
+    except GenerationError as error:
+        return fail(
+            error.reason,
+            generation=generation_name_,
+            expected_sha256=expected_sha256,
+            expected_size_bytes=expected_size_bytes,
+            actual_size_bytes=actual_size_bytes,
+        )
+    except (OSError, ProductRootError, RuntimeError, UnicodeError):
+        return fail(
+            "selection_unknown",
+            generation=generation_name_,
+            expected_sha256=expected_sha256,
+            expected_size_bytes=expected_size_bytes,
+            actual_size_bytes=actual_size_bytes,
+        )
+
+
+def _verify_selected_generation(selected: Path) -> tuple[str, int]:
+    """Require a held DELETE selected generation with no sidecars and a valid published receipt."""
+    with _open_candidate(selected) as fd:
+        expected_sha256, expected_size, before = _verify_selected_fd(selected, fd)
+    if expected_size != before.st_size:
+        raise GenerationError("selected_receipt_mismatch")
+    return expected_sha256, expected_size
 
 
 def _create_stage_copy(
@@ -1763,7 +1936,7 @@ def publish_generation(
             live = _is_live_restore_target(selector, state.layout)
             journal = _validate_restore_read_state(candidate, live=live)
             generation = candidate
-            hold_database(generation)
+            hold_database(generation, allow_store_file=True)
             digest, size_bytes = _hash_held(generation)
             if _validate_restore_read_state(generation, live=live) != journal:
                 raise GenerationError("candidate_changed_during_hash")
@@ -1832,7 +2005,7 @@ def checkpoint_legacy_store(held: HeldWriter) -> None:
         raise GenerationError("store_alias", "the pre-bootstrap file has other names")
     was_held = is_held(held.generation)
     if was_held:
-        lift_database(held.generation)
+        lift_database(held.generation, allow_store_file=True)
     try:
         connection = sqlite3.connect(held.generation.resolve().as_uri() + "?mode=rw", uri=True, isolation_level=None)
         try:
@@ -1841,7 +2014,7 @@ def checkpoint_legacy_store(held: HeldWriter) -> None:
             connection.close()
     finally:
         if was_held:
-            hold_database(held.generation, strict=False)
+            hold_database(held.generation, strict=False, allow_store_file=True)
     if busy:
         raise GenerationError("store_in_use", "a reader or writer is still connected")
     if any(Path(f"{held.generation}{suffix}").exists() for suffix in ("-wal", "-shm")):

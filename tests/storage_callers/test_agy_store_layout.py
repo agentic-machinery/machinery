@@ -126,7 +126,7 @@ def test_real_launch_reads_only_the_selected_store_and_existing_sidecars(tmp_pat
             selector.symlink_to(selected.relative_to(selector.parent))
             if mode in {"delete_no_sidecars", "staged_writer"}:
                 # Defect class: a newly sealed generation cannot be read in AGY's read-only store view.
-                hold_database(selected)
+                hold_database(selected, allow_store_file=True)
                 monkeypatch.setenv(generations.FREE_DISK_FLOOR_ENV, "0")
                 monkeypatch.setenv(generations.STAGE_GROWTH_ENV, "0")
                 monkeypatch.setenv(generations.WAL_CEILING_ENV, "0")

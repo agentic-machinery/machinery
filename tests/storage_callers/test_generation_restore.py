@@ -30,7 +30,7 @@ from lu_machinery.lib import readonly_sqlite
 from lu_machinery.lib.readonly_sqlite import open_readonly
 from lu_machinery.storage import cli, generations, topology
 from lu_machinery.storage.topology import GENERATIONS_DIRNAME, SELECTOR_NAME
-from lu_machinery.storage.wal_permissions import hold_database, lift_database
+from lu_machinery.storage.wal_permissions import StorePermissionRefused, hold_database, lift_database
 from tests.wait_helpers import wait_until
 
 _DiskUsage = namedtuple("_DiskUsage", ["total", "used", "free"])
@@ -143,7 +143,7 @@ def _add_generation(
     gen = gen_dir / f"sources.{stamp}-{digest[:12]}.db"
     tmp.rename(gen)
     if hold:
-        hold_database(gen)
+        hold_database(gen, allow_store_file=True)
     if with_receipt:
         _write_published_receipt(gen, previous=previous, state=receipt_state)
     return gen
@@ -219,7 +219,7 @@ def test_restore_refuses_receipt_mismatch_without_expected_digest(
     # Simulate in-place drift on g0 (file bytes changed while receipt still records the old digest and size).
     g0_receipt = generations.receipt_path(g0)
     stale_receipt_bytes = g0_receipt.read_bytes()
-    lift_database(g0)
+    lift_database(g0, allow_store_file=True)
     conn = sqlite3.connect(g0)
     try:
         conn.execute("INSERT INTO items VALUES ('drifted-row')")
@@ -228,7 +228,7 @@ def test_restore_refuses_receipt_mismatch_without_expected_digest(
     finally:
         conn.close()
     _create_wal_sidecars(g0, held=True)
-    hold_database(g0)
+    hold_database(g0, allow_store_file=True)
 
     with generations.writer_lock(selector) as held, pytest.raises(generations.GenerationError) as exc:
         generations.publish_generation(g0, held, mode="restore")
@@ -271,7 +271,7 @@ def test_restore_reattests_only_when_expected_digest_matches(
     _select(selector, g1)
 
     # Drift g0 so its receipt no longer matches.
-    lift_database(g0)
+    lift_database(g0, allow_store_file=True)
     conn = sqlite3.connect(g0)
     try:
         conn.execute("INSERT INTO items VALUES ('drifted')")
@@ -280,7 +280,7 @@ def test_restore_reattests_only_when_expected_digest_matches(
     finally:
         conn.close()
     _create_wal_sidecars(g0, held=True)
-    hold_database(g0)
+    hold_database(g0, allow_store_file=True)
     actual_sha = _sha256_bytes(g0)
     assert actual_sha != old_sha
 
@@ -1471,17 +1471,48 @@ def test_sources_store_aliases_unselected_and_pre_bootstrap_refused(
     assert _sha256_bytes(current) == current_hash
 
 
-def test_storage_lift_store_refused(publish_store, capsys):
-    """Defect class: storage lift/hold or writer_lock(lift=True) makes a published generation or stage writable."""
+def test_storage_lift_store_refused(publish_store, tmp_path, capsys):
+    """Defect class: storage lift/hold or direct wal_permissions helpers make a published generation writable."""
     selector, _directory, previous = publish_store
     stage = selector.parent / ".sources-staging.0123456789abcdef.db"
     stage.write_bytes(b"stage")
-    for command in ("lift", "hold"):
+    for command, operation in (("lift", lift_database), ("hold", hold_database)):
         for target in (selector, previous, stage):
+            with pytest.raises(StorePermissionRefused) as helper_refused:
+                operation(target)
+            assert helper_refused.value.reason == "selected_generation_immutable"
             rc = cli.main([command, str(target)])
             assert rc == 3
             assert "selected_generation_immutable" in capsys.readouterr().err
     assert stat.S_IMODE(previous.lstat().st_mode) == 0o444
+
+    # Non-boolean publisher flag fails closed before touching any file.
+    with pytest.raises(TypeError):
+        lift_database(previous, allow_store_file="yes")  # type: ignore[arg-type]
+    assert stat.S_IMODE(previous.lstat().st_mode) == 0o444
+
+    # A plain database whose -wal companion is a hard link to a generation is also refused before chmod.
+    decoy = tmp_path / "decoy.db"
+    decoy.write_bytes(b"decoy")
+    decoy.chmod(0o600)
+    decoy_wal = Path(f"{decoy}-wal")
+    decoy_wal.hardlink_to(previous)
+    try:
+        for operation in (lift_database, hold_database):
+            with pytest.raises(StorePermissionRefused) as companion_refused:
+                operation(decoy)
+            assert companion_refused.value.reason in {"selected_generation_immutable", "store_alias"}
+        assert stat.S_IMODE(decoy.lstat().st_mode) == 0o600
+        assert stat.S_IMODE(previous.lstat().st_mode) == 0o444
+    finally:
+        decoy_wal.unlink()
+
+    # The publisher's explicit flag allows lifting and re-holding a generation file.
+    assert lift_database(previous, allow_store_file=True) == [previous]
+    assert stat.S_IMODE(previous.lstat().st_mode) == 0o644
+    assert hold_database(previous, allow_store_file=True) == [previous]
+    assert stat.S_IMODE(previous.lstat().st_mode) == 0o444
+
     with pytest.raises(TypeError):
         generations.writer_lock(selector, lift=True)  # type: ignore[call-arg]
     stage.unlink()
@@ -1527,19 +1558,68 @@ def test_session_refuses_journal_mode_change(publish_store):
     assert not list(selector.parent.glob(".sources-staging.*"))
 
 
-def test_same_size_content_drift_refused(publish_store):
+def test_same_size_content_drift_refused(publish_store, capsys):
     """Defect class: same-size content drift on the selected generation passes size checks and gets staged."""
     selector, directory, previous = publish_store
     receipt = generations.read_receipt(previous)
     assert receipt is not None
+
+    clean = generations.verify_selection_hash(selector)
+    assert clean.ok is True
+    assert clean.alert is False
+    assert clean.reason == "ok"
+    assert clean.hash_checked is True
+    assert clean.generation == previous.name
+    assert clean.expected_sha256 == receipt["sha256"]
+    assert clean.actual_sha256 == receipt["sha256"]
+    assert clean.expected_size_bytes == receipt["size_bytes"]
+    assert clean.actual_size_bytes == receipt["size_bytes"]
+    assert cli.main(["verify-selection", "--store", str(selector), "--json"]) == 0
+    clean_out = capsys.readouterr().out
+    assert str(selector.parent) not in clean_out
+    assert json.loads(clean_out)["ok"] is True
+    assert cli.main(["verify-selection", "--store", str(selector)]) == 0
+    clean_text = capsys.readouterr().out
+    assert "status: ok (ok)" in clean_text
+    assert str(selector.parent) not in clean_text
+
+    # Unhealthy selector states return typed alerts without hashing.
+    missing = generations.verify_selection_hash(selector.parent / "absent" / "sources.db")
+    assert missing.ok is False and missing.alert is True and missing.reason == "selector_missing"
+    assert missing.hash_checked is False
+
     raw = bytearray(previous.read_bytes())
     idx = raw.index(b"previous")
     raw[idx : idx + len(b"previous")] = b"PREVIOUS"
-    lift_database(previous)
+    lift_database(previous, allow_store_file=True)
+    writable = generations.verify_selection_hash(selector)
+    assert writable.ok is False and writable.alert is True and writable.reason == "current_generation_writable"
+    assert writable.hash_checked is False
     previous.write_bytes(bytes(raw))
-    hold_database(previous)
+    hold_database(previous, allow_store_file=True)
     assert previous.stat().st_size == receipt["size_bytes"]
-    assert _sha256_bytes(previous) != receipt["sha256"]
+    drifted_sha = _sha256_bytes(previous)
+    assert drifted_sha != receipt["sha256"]
+
+    drifted = generations.verify_selection_hash(selector)
+    assert drifted.ok is False
+    assert drifted.alert is True
+    assert drifted.reason == "selected_hash_mismatch"
+    assert drifted.hash_checked is True
+    assert drifted.generation == previous.name
+    assert drifted.expected_sha256 == receipt["sha256"]
+    assert drifted.actual_sha256 == drifted_sha
+    assert drifted.expected_size_bytes == receipt["size_bytes"]
+    assert drifted.actual_size_bytes == receipt["size_bytes"]
+    assert cli.main(["verify-selection", "--store", str(selector), "--json"]) == 1
+    drifted_out = capsys.readouterr().out
+    assert str(selector.parent) not in drifted_out
+    drifted_payload = json.loads(drifted_out)
+    assert drifted_payload["schema"] == generations.SELECTION_VERIFY_SCHEMA
+    assert drifted_payload["ok"] is False
+    assert drifted_payload["alert"] is True
+    assert drifted_payload["reason"] == "selected_hash_mismatch"
+    assert drifted_payload["actual_sha256"] == drifted_sha
 
     with pytest.raises(generations.GenerationError) as refusal, generations.store_writer(selector):
         pytest.fail("drifted generation was admitted into a write session")
@@ -1988,7 +2068,7 @@ def _reattested_other_bytes_at_name(root, directory, target, quarantine):
     target.chmod(0o644)
     target.unlink()
     _make_sqlite_file(target, ["a different valid backup"])
-    hold_database(target)
+    hold_database(target, allow_store_file=True)
     _write_published_receipt(target, mode="restore")
 
 
@@ -2365,7 +2445,7 @@ def test_prune_plan_gives_every_generation_and_quarantine_state_one_decision(pub
 
     # A different backup re-attested at the name keeps both (F7 round 3): no row is planned that apply refuses.
     _make_sqlite_file(g1, ["a different backup"])
-    hold_database(g1)
+    hold_database(g1, allow_store_file=True)
     with generations.writer_lock(selector, allow_selected_receipt_mismatch=True) as held:
         generations.publish_generation(g1, held, mode="restore", expect_sha256=_sha256_bytes(g1))
         generations.publish_generation(g3, held, mode="restore")
