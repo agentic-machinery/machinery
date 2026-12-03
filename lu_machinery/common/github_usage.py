@@ -361,7 +361,8 @@ def record(db, *, endpoint, status, pool="core", outcome="sent", reason=None, re
         present = {row[1] for row in db.execute("PRAGMA table_info(usage)")}
         for name, kind in _ATTRIBUTION:
             if name not in present:
-                db.execute(f"ALTER TABLE usage ADD COLUMN {name} {kind}")
+                # The f-string interpolates only the module constant _ATTRIBUTION.
+                db.execute(f"ALTER TABLE usage ADD COLUMN {name} {kind}")  # nosemgrep: python.lang.security.audit.formatted-sql-query
         db.execute(
             "INSERT INTO usage (at, caller, endpoint, status, pool, outcome, reason, reset_in) VALUES(?,?,?,?,?,?,?,?)",
             (now, caller(), _text(endpoint), status, pool, outcome, reason if reason is None else _text(reason), reset_in),
