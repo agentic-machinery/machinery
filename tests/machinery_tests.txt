@@ -678,6 +678,7 @@ tests/dispatcher/test_retention_inventory.py
 tests/dispatcher/test_review_metadata.py
 tests/dispatcher/test_review_attempt.py
 tests/dispatcher/test_review_tools.py
+tests/dispatcher/test_scratch_rendezvous.py
 tests/dispatcher/test_site_deps_node.py
 tests/review/test_review_verdict_parser.py
 tests/review/test_routing_amendment_11327.py
