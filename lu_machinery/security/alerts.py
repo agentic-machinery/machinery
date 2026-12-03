@@ -941,7 +941,7 @@ class CompletedReadCache:
     """
 
     def __init__(self, path: Path | None) -> None:
-        self._path = path
+        self._path: Path | None = path
         self._workflows: dict[str, str] = {}
         self._annotations: dict[str, dict[str, Any]] = {}
         self._dirty = False
@@ -950,18 +950,18 @@ class CompletedReadCache:
     @classmethod
     def for_client(cls, client: Any) -> CompletedReadCache:
         cache_dir = getattr(client, "cache_dir", None)
-        path = None
+        path: Path | None = None
         if isinstance(cache_dir, Path):
             try:
                 candidate = cache_dir / _COMPLETED_READS_NAME
                 # The client may create its cache directory on the first request,
                 # after this object is built. Remember the path and create the
                 # directory on save. A symlink is never followed.
-                if cache_dir.is_symlink() or candidate.is_symlink():
-                    path = None
-                elif cache_dir.exists() and not cache_dir.is_dir():
-                    path = None
-                else:
+                if not (
+                    cache_dir.is_symlink()
+                    or candidate.is_symlink()
+                    or (cache_dir.exists() and not cache_dir.is_dir())
+                ):
                     path = candidate
             except OSError:
                 path = None
@@ -1062,6 +1062,7 @@ class CompletedReadCache:
                 return
             fd, tmp_name = tempfile.mkstemp(prefix=".completed-reads-", dir=directory)
             tmp_path = Path(tmp_name)
+            written = False
             try:
                 os.fchmod(fd, 0o600)
                 os.write(fd, payload)
@@ -1070,11 +1071,11 @@ class CompletedReadCache:
                 if self._path.is_symlink():
                     return
                 os.replace(tmp_path, self._path)
-                tmp_path = None
+                written = True
             finally:
                 if fd >= 0:
                     os.close(fd)
-                if tmp_path is not None:
+                if not written:
                     tmp_path.unlink(missing_ok=True)
             self._dirty = False
         except OSError:
