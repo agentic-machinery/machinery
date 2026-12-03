@@ -28,7 +28,7 @@ def build(spec, env):
     )
 
 
-def parse(stdout, stderr, returncode, final_text):
+def parse(stdout, stderr, returncode, final_text, output_schema=None):
     from lu_machinery.dispatcher.types import ParsedResult
 
     return ParsedResult(

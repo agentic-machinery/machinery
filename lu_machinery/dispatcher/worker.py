@@ -2875,7 +2875,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             stdout = stdout_path.read_text(errors="replace")
             stderr = stderr_path.read_text(errors="replace")
             parse_options = (
-                {"output_schema": schema} if spec.agent in {"agy", "claude"} and schema is not None else {}
+                {"output_schema": schema} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
             )
             parsed = provider.parse(stdout, stderr, exit_code, final_text, **parse_options)
             text, usage, sources_calls = parsed.text, parsed.usage, parsed.sources_mcp_call_count
