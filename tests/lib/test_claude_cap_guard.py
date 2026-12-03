@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
+import os
+import select
 import shlex
+import signal
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock
@@ -16,6 +21,7 @@ import pytest
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.lib import claude_weekly_used
 from tests.helpers.product_tree import configured_roots as configured_roots
+from tests.launcher_sandbox import launcher_environment
 from tests.lib.test_launcher_contract import run_launcher
 from tests.rules_core_view import (
     _LOADER_STUB,
@@ -69,6 +75,223 @@ def launch_with_usage(
     return launch
 
 
+# Refusal cases share one bash that calls launcher_claude_cap_guard. One case per
+# launcher and per refusal line still runs launcher_main, so an exit before the
+# guard still fails a node. Would-exec cases stay on launcher_main.
+#
+# Full launcher_main sentinels (everything else listed below uses the guard):
+# - Opus blocked: explicit opus, pct 0, CLI --model, on start-claude.sh and
+#   start-claude-driver.sh; alias claude-opus-5-5 on start-claude-cto.sh lane infra.
+# - Weekly stop: pct 99 with no model on start-claude.sh; pct 99 --model sonnet on
+#   start-claude-driver.sh; pct 99 --model opus on start-claude-cto.sh.
+#   Driver --model haiku stays on launcher_main: the guard does not certify models.
+# - Forwarded selector: start-claude.sh pct 50 -- --model opus; driver -m opus with
+#   no separator and no model; CTO -- --model opus.
+# - Parse refusal ("unknown launcher flag"): every start-claude.sh case that has
+#   no "--", because the guard never sees those arguments.
+# - Env-policy and the small CTO override cases stay on launcher_main (few).
+_GUARD_SCRIPT = r"""
+set +e
+source "$CAP_GUARD_CHECKOUT/lu_machinery/lib/launcher_core.sh" >/dev/null
+source "$CAP_GUARD_CHECKOUT/lu_machinery/lib/handoff_identity.sh" >/dev/null
+printf '%s\n' READY
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  IFS=$'\x1f' read -r -a fields <<< "$line"
+  name=${fields[0]}
+  pct=${fields[1]}
+  model=${fields[2]}
+  mode=${fields[3]}
+  epic=${fields[4]}
+  model_cli=${fields[5]}
+  override=${fields[6]}
+  forwards=("${fields[@]:7}")
+  pct_py=${pct//\\/\\\\}
+  pct_py=${pct_py//\'/\\\'}
+  printf "print('%s')\\n" "$pct_py" > "$LC_MACHINERY_DIR/lib/claude_weekly_used.py"
+  BASH_ARGV0=$name
+  LC_PROVIDER=claude
+  LC_MODE=$mode
+  LC_EPIC=$epic
+  LC_MODEL=$model
+  LC_MODEL_CLI=$model_cli
+  LC_CLAUDE_MODEL_DEFAULTED=0
+  LC_DRIVER_FORCE=0
+  if [ "${#forwards[@]}" -eq 0 ]; then
+    LC_FORWARD_ARGS=()
+  else
+    LC_FORWARD_ARGS=("${forwards[@]}")
+  fi
+  if [ -n "$override" ]; then
+    export LU_CLAUDE_CAP_OVERRIDE=$override
+  else
+    unset LU_CLAUDE_CAP_OVERRIDE
+  fi
+  out=${CAP_GUARD_CHECKOUT}/.guard.out
+  err=${CAP_GUARD_CHECKOUT}/.guard.err
+  (launcher_claude_cap_guard) >"$out" 2>"$err"
+  rc=$?
+  printf '%s\x1f%s\x1f%s\n' "$rc" "$(base64 -w0 "$out")" "$(base64 -w0 "$err")"
+done
+"""
+
+
+class _CapGuardServer:
+    """One bash for the whole session. Each request calls the real cap guard."""
+
+    def __init__(self, checkout: Path) -> None:
+        self._checkout = checkout
+        self._pending = ""
+        # A fresh launcher environment, not the caller's. SHELLOPTS such as
+        # noclobber would make the second reply's redirection fail.
+        env = launcher_environment(LU_PYTHON=sys.executable, CAP_GUARD_CHECKOUT=str(checkout))
+        self._proc = subprocess.Popen(
+            ["bash", "-c", _GUARD_SCRIPT],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            bufsize=0,
+            env=env,
+            start_new_session=True,
+        )
+        ready = self._read_line()
+        if ready.strip() != "READY":
+            self._kill()
+            raise RuntimeError(f"cap guard server failed to start: {ready!r}")
+
+    def _kill(self) -> None:
+        if self._proc.poll() is None:
+            os.killpg(self._proc.pid, signal.SIGKILL)
+        self._proc.wait(timeout=5)
+
+    def _read_line(self, timeout: float = 30) -> str:
+        """Fail the test unless a whole line arrives before the deadline."""
+        assert self._proc.stdout is not None
+        deadline = time.monotonic() + timeout
+        fd = self._proc.stdout.fileno()
+        pending = self._pending
+        while "\n" not in pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._kill()
+                raise RuntimeError("cap guard server timed out")
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                self._kill()
+                raise RuntimeError("cap guard server timed out")
+            data = os.read(fd, 65536)
+            if not data:
+                self._kill()
+                raise RuntimeError("cap guard server closed its stdout")
+            pending += data.decode()
+        line, self._pending = pending.split("\n", 1)
+        return line + "\n"
+
+    def close(self) -> None:
+        if self._proc.poll() is not None:
+            return
+        assert self._proc.stdin is not None
+        self._proc.stdin.close()
+        try:
+            self._proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self._kill()
+            raise
+
+    def run(self, pct: str, *args: str, name: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        if self._proc.poll() is not None:
+            raise RuntimeError(f"cap guard server exited {self._proc.returncode}")
+        fields = _guard_fields(name, args, env)
+        fields[1] = pct
+        assert self._proc.stdin is not None and self._proc.stdout is not None
+        self._proc.stdin.write(("\x1f".join(fields) + "\n").encode())
+        self._proc.stdin.flush()
+        reply = self._read_line()
+        if not reply:
+            raise RuntimeError("cap guard server closed its stdout")
+        rc_text, out_b64, err_b64 = reply.rstrip("\n").split("\x1f")
+        return subprocess.CompletedProcess(
+            [name, *args],
+            int(rc_text),
+            base64.b64decode(out_b64).decode(),
+            base64.b64decode(err_b64).decode(),
+        )
+
+
+def _guard_fields(name: str, args: tuple[str, ...], env: dict[str, str]) -> list[str]:
+    """The guard's inputs, from the same argv the launcher would have parsed."""
+    mode = "interactive" if name == "start-claude.sh" else "driver"
+    epic = "epics" if name == "start-claude-cto.sh" else ""
+    model = ""
+    model_cli = "0"
+    saw_model = any(arg == "--model" or arg.startswith("--model=") for arg in args)
+    if not saw_model and "LAUNCHER_MODEL" in env:
+        model = env["LAUNCHER_MODEL"]
+    override = env.get("LU_CLAUDE_CAP_OVERRIDE", "")
+    forwarded: list[str] = []
+    after_separator = False
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            after_separator = True
+            index += 1
+            continue
+        if after_separator:
+            forwarded.append(arg)
+            index += 1
+            continue
+        if arg == "--epic":
+            epic = args[index + 1]
+            index += 2
+            continue
+        if arg.startswith("--epic="):
+            epic = arg.split("=", 1)[1]
+            index += 1
+            continue
+        if arg == "--model":
+            model = args[index + 1]
+            model_cli = "1"
+            index += 2
+            continue
+        if arg.startswith("--model="):
+            model = arg.split("=", 1)[1]
+            model_cli = "1"
+            index += 1
+            continue
+        if arg.startswith("-"):
+            if mode == "driver" and epic and name != "start-claude-cto.sh":
+                forwarded.append(arg)
+                index += 1
+                continue
+            raise AssertionError(f"guard path cannot represent a parse refusal of {arg}")
+        forwarded.append(arg)
+        index += 1
+    return [name, "", model, mode, epic, model_cli, override, *forwarded]
+
+
+def _launch(
+    request: pytest.FixtureRequest,
+    full_launcher: bool,
+    pct: str,
+    *args: str,
+    name: str,
+    env: dict[str, str] | None = None,
+):
+    if full_launcher:
+        launch = request.getfixturevalue("launch_with_usage")
+        return launch(pct, *args, name=name, env=env)
+    server: _CapGuardServer = request.getfixturevalue("cap_guard_server")
+    return server.run(pct, *args, name=name, env=env or {})
+
+
+@pytest.fixture(scope="session")
+def cap_guard_server(tmp_path_factory: pytest.TempPathFactory) -> _CapGuardServer:
+    checkout = _build_view(tmp_path_factory.mktemp("cap-guard") / "checkout", {})
+    server = _CapGuardServer(checkout)
+    yield server
+    server.close()
+
+
 def _exec_line(stdout: str) -> str:
     return next(line for line in stdout.splitlines() if line.startswith("would exec "))
 
@@ -88,9 +311,16 @@ def test_default_opus_driver_always_switches_to_sonnet(pct, launch_with_usage) -
 @pytest.mark.parametrize("model", ("opus", "claude-opus-5-5[1m]"))
 @pytest.mark.parametrize("pct", ("0", "50", "98.999", "unknown"))
 @pytest.mark.parametrize("via_env", (False, True))
-def test_explicit_opus_is_always_refused(name, model, pct, via_env, launch_with_usage) -> None:
+def test_explicit_opus_is_always_refused(name, model, pct, via_env, request) -> None:
     args = ("--epic", "infra") if name == "start-claude-driver.sh" else ()
-    result = launch_with_usage(
+    # One full launcher per script. The rest call the guard with the same model.
+    full = (name, model, pct, via_env) in {
+        ("start-claude.sh", "opus", "0", False),
+        ("start-claude-driver.sh", "opus", "0", False),
+    }
+    result = _launch(
+        request,
+        full,
         pct,
         *args,
         *(() if via_env else ("--model", model)),
@@ -130,9 +360,11 @@ def test_cto_epics_explicit_cli_opus_is_admitted(model, flag, launch_with_usage)
         ("start-claude-cto.sh", "devops"),
     ),
 )
-def test_opus_aliases_stay_refused_outside_cto_epics(model, name, lane, launch_with_usage) -> None:
+def test_opus_aliases_stay_refused_outside_cto_epics(model, name, lane, request) -> None:
     args = ("--epic", lane) if lane else ()
-    result = launch_with_usage("0", *args, "--model", model, name=name)
+    # The CTO launcher's full-path sentinel for this refusal line.
+    full = name == "start-claude-cto.sh" and model == "claude-opus-5-5" and lane == "infra"
+    result = _launch(request, full, "0", *args, "--model", model, name=name)
     assert result.returncode == 7, result.stderr
     assert "Opus is blocked by operator policy" in result.stderr
     assert "would exec" not in result.stdout
@@ -159,8 +391,9 @@ def test_cto_environment_opus_never_qualifies(model, override, launch_with_usage
 
 
 @pytest.mark.parametrize("pct", ("99", "100", "101"))
-def test_cto_cli_opus_still_stops_at_weekly_cap(pct, launch_with_usage) -> None:
-    result = launch_with_usage(pct, "--model", "opus", name="start-claude-cto.sh")
+def test_cto_cli_opus_still_stops_at_weekly_cap(pct, request) -> None:
+    # pct 99 is the CTO launcher's full-path weekly-stop sentinel.
+    result = _launch(request, pct == "99", pct, "--model", "opus", name="start-claude-cto.sh")
     assert result.returncode == 7, result.stderr
     assert "stop at 99%" in result.stderr
     assert "would exec" not in result.stdout
@@ -213,9 +446,18 @@ def test_defaulted_opus_epics_driver_still_switches_to_sonnet(launch_with_usage)
         ("--fallback-model=opus",),
     ),
 )
-def test_allowed_cto_opus_refuses_forwarded_model_selectors(forwarded, launch_with_usage) -> None:
-    result = launch_with_usage(
-        "0", "--model", "opus", "--", *forwarded, name="start-claude-cto.sh", env={"LU_CLAUDE_CAP_OVERRIDE": "1"}
+def test_allowed_cto_opus_refuses_forwarded_model_selectors(forwarded, request) -> None:
+    full = forwarded == ("--model", "opus")
+    result = _launch(
+        request,
+        full,
+        "0",
+        "--model",
+        "opus",
+        "--",
+        *forwarded,
+        name="start-claude-cto.sh",
+        env={"LU_CLAUDE_CAP_OVERRIDE": "1"},
     )
     assert result.returncode == 2, result.stderr
     assert "model selectors must use the launcher --model" in result.stderr
@@ -225,9 +467,15 @@ def test_allowed_cto_opus_refuses_forwarded_model_selectors(forwarded, launch_wi
 @pytest.mark.parametrize("name", ("start-claude.sh", "start-claude-driver.sh"))
 @pytest.mark.parametrize("pct", ("99", "99.1", "100", "100.1", "101"))
 @pytest.mark.parametrize("model", ((), ("--model", "sonnet"), ("--model", "haiku")))
-def test_stop_threshold_refuses_every_claude_launch(name, pct, model, launch_with_usage) -> None:
+def test_stop_threshold_refuses_every_claude_launch(name, pct, model, request) -> None:
     args = ("--epic", "infra") if name == "start-claude-driver.sh" else ()
-    result = launch_with_usage(pct, *args, *model, name=name)
+    # Haiku on the driver is refused at certification, before the guard.
+    full = model == ("--model", "haiku") and name == "start-claude-driver.sh"
+    full = full or (name, pct, model) in {
+        ("start-claude.sh", "99", ()),
+        ("start-claude-driver.sh", "99", ("--model", "sonnet")),
+    }
+    result = _launch(request, full, pct, *args, *model, name=name)
     if name == "start-claude-driver.sh" and model == ("--model", "haiku"):
         assert result.returncode == 4
         assert "not certified" in result.stderr
@@ -253,13 +501,25 @@ def test_explicit_sonnet_launches_below_stop(name, model, pct, launch_with_usage
 @pytest.mark.rules_core_absent
 @pytest.mark.parametrize("name", ("start-claude.sh", "start-claude-driver.sh"))
 @pytest.mark.parametrize("pct", ("99", "100", "unknown"))
-def test_operator_override_bypasses_only_the_stop(name, pct, launch_with_usage) -> None:
+def test_operator_override_bypasses_only_the_stop(name, pct, request) -> None:
     args = ("--epic", "infra") if name == "start-claude-driver.sh" else ()
-    result = launch_with_usage(pct, *args, "--model", "sonnet", name=name, env={"LU_CLAUDE_CAP_OVERRIDE": "1"})
+    # The sonnet half would exec, so it stays on the launcher. One opus half per launcher does too.
+    result = _launch(
+        request, True, pct, *args, "--model", "sonnet", name=name, env={"LU_CLAUDE_CAP_OVERRIDE": "1"}
+    )
     assert result.returncode == 0, result.stderr
     assert "stop bypassed by operator override" in result.stderr
     assert "claude-sonnet-5-5" in _exec_line(result.stdout)
-    opus = launch_with_usage(pct, *args, "--model", "opus", name=name, env={"LU_CLAUDE_CAP_OVERRIDE": "1"})
+    opus = _launch(
+        request,
+        (name, pct) in {("start-claude.sh", "99"), ("start-claude-driver.sh", "99")},
+        pct,
+        *args,
+        "--model",
+        "opus",
+        name=name,
+        env={"LU_CLAUDE_CAP_OVERRIDE": "1"},
+    )
     assert opus.returncode == 7, opus.stderr
     assert "Opus is blocked by operator policy" in opus.stderr
     assert "would exec" not in opus.stdout
@@ -285,8 +545,19 @@ def test_environment_cannot_change_cap_policy(variable, value, launch_with_usage
 
 
 @pytest.mark.parametrize("override", ("0", "true", "yes", "2"))
-def test_only_exact_operator_override_bypasses_cap(override, launch_with_usage) -> None:
-    result = launch_with_usage("100", "--epic", "infra", "--model", "sonnet", env={"LU_CLAUDE_CAP_OVERRIDE": override})
+def test_only_exact_operator_override_bypasses_cap(override, request) -> None:
+    # override 0 is the full-path sentinel for "only the exact value bypasses".
+    result = _launch(
+        request,
+        override == "0",
+        "100",
+        "--epic",
+        "infra",
+        "--model",
+        "sonnet",
+        name="start-claude-driver.sh",
+        env={"LU_CLAUDE_CAP_OVERRIDE": override},
+    )
     assert result.returncode == 7
     assert "stop at 99%" in result.stderr
 
@@ -556,7 +827,7 @@ def test_weekly_reader_cannot_name_an_unbound_launch_account(
 def test_fresh_claude_usage_blocks_launch_when_other_provider_is_stale(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    launch_with_usage,
+    request: pytest.FixtureRequest,
 ) -> None:
     payload = {
         "generated_at": "2030-01-01T00:00:00Z",
@@ -571,7 +842,7 @@ def test_fresh_claude_usage_blocks_launch_when_other_provider_is_stale(
     usage = capsys.readouterr().out.strip()
     assert usage == "99"
 
-    result = launch_with_usage(usage, "--epic", "infra")
+    result = _launch(request, False, usage, "--epic", "infra", name="start-claude-driver.sh")
 
     assert result.returncode == 7
     assert "No Claude launch until the weekly reset" in result.stderr
@@ -614,10 +885,13 @@ def test_weekly_reader_override_cannot_hide_request_failure(
     ),
 )
 def test_claude_refuses_forwarded_model_selectors(
-    name: str, pct: str, forwarded: tuple[str, ...], launch_with_usage
+    name: str, pct: str, forwarded: tuple[str, ...], request: pytest.FixtureRequest
 ) -> None:
     args = ("--epic", "infra") if name == "start-claude-driver.sh" else ()
-    result = launch_with_usage(pct, *args, "--", *forwarded, name=name, env={"LU_CLAUDE_CAP_OVERRIDE": "1"})
+    full = name == "start-claude.sh" and pct == "50" and forwarded == ("--model", "opus")
+    result = _launch(
+        request, full, pct, *args, "--", *forwarded, name=name, env={"LU_CLAUDE_CAP_OVERRIDE": "1"}
+    )
     assert result.returncode == 2, result.stderr
     assert "model selectors must use the launcher --model" in result.stderr
     assert "would exec" not in result.stdout
@@ -631,9 +905,12 @@ def test_driver_rejects_forwarded_selectors_before_percentage_check(
     forwarded: tuple[str, ...],
     separator: tuple[str, ...],
     model: tuple[str, ...],
-    launch_with_usage,
+    request: pytest.FixtureRequest,
 ) -> None:
-    result = launch_with_usage("85", "--epic", "infra", *model, *separator, *forwarded)
+    full = forwarded == ("-m", "opus") and separator == () and model == ()
+    result = _launch(
+        request, full, "85", "--epic", "infra", *model, *separator, *forwarded, name="start-claude-driver.sh"
+    )
     assert result.returncode == 2, result.stderr
     assert "model selectors must use the launcher --model" in result.stderr
     assert "would exec" not in result.stdout
@@ -694,10 +971,21 @@ def test_claude_refuses_unvalidated_configuration_models(
     separator: tuple[str, ...],
     override: str,
     forwarded: tuple[str, ...],
-    launch_with_usage,
+    request: pytest.FixtureRequest,
 ) -> None:
     args = ("--epic", "infra") if name == "start-claude-driver.sh" else ()
-    result = launch_with_usage(
+    # No separator on the interactive launcher is a parse error, not the guard.
+    full = name == "start-claude.sh" and separator == ()
+    full = full or (
+        name == "start-claude-driver.sh"
+        and separator == ()
+        and model == ()
+        and override == "0"
+        and forwarded == ("--settings", '{"model":"opus"}')
+    )
+    result = _launch(
+        request,
+        full,
         "85",
         *args,
         *model,
