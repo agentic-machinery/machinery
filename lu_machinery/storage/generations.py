@@ -1914,7 +1914,9 @@ def _lease_probes_allowed() -> Iterator[bool]:
     try:
         yield True
     finally:
-        signal.signal(signal.SIGIO, previous)
+        if previous is not None:
+            # None: a handler installed outside Python, which Python cannot reinstall; SIGIO stays ignored.
+            signal.signal(signal.SIGIO, previous)
 
 
 def _lease_state(path: Path) -> Literal["free", "busy", "unprovable"]:
