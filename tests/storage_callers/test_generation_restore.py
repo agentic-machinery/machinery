@@ -2518,7 +2518,8 @@ def test_prune_plan_gives_every_generation_and_quarantine_state_one_decision(pub
             patch.setattr(generations, "_write_receipt", open_during_tombstone)
             assert _results(generations.apply_prune(held, expect_plan=plan["plan_sha256"])) == [(g2.name, "kept_now_busy")]
         assert g2.exists() and generations.read_receipt(g2)["state"] == "published"  # type: ignore[index]
-        assert late[0].stdout is not None and late[0].stdout.readline() == b"ready\n"
+        assert late[0].stdout is not None and select.select([late[0].stdout], [], [], 10)[0]
+        assert late[0].stdout.readline() == b"ready\n"
         assert _rows(generations.plan_prune(selector))[g2.name] == ("keep", ["open_reader"])
     finally:
         for child in late:
