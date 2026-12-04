@@ -240,7 +240,7 @@ def _field_ok(name: str, value: object) -> bool:
         return value == EVENT_SCHEMA_V2
     if name == "event_type":
         return value in EVENT_TYPES
-    if name in {"ts", "merged_at"} or (name in STAGE_TIMES and value is not None):
+    if name in {"ts", "merged_at"} or (name in _SETTLEMENT_TIMES and value is not None):
         return _utc_ts(value)
     if name == "visibility":
         return value in SCOPES
@@ -401,6 +401,8 @@ _CI_ATTEMPT_KEYS = frozenset({"head_sha", "run_id", "run_attempt", "started_at",
 _COMMON_REQUIRED = ("schema", "event_type", "ts", "visibility")
 # The run's stage times, in order: dispatch requested, slot admitted, provider running, provider exited, settled.
 STAGE_TIMES = ("requested_at", "admitted_at", "running_at", "provider_exited_at", "finished_at")
+DISPATCH_START_TIMES = ("requested_at", "worktree_reserved_at", "provider_started_at", "first_output_at")
+_SETTLEMENT_TIMES = tuple(dict.fromkeys((*STAGE_TIMES, *DISPATCH_START_TIMES)))
 # ``parent_*``: the dispatching task's run (private scope only); ``delivery_prs``: the merged PRs the dispatcher
 # verified as this run's delivery (#1752); ``opened_prs``: the PRs (any state) the task opened from its own branch
 # (#1786). ``pr`` is the PR the task was dispatched for (``--pr``), else its verified merged delivery, else the one PR
@@ -408,7 +410,7 @@ STAGE_TIMES = ("requested_at", "admitted_at", "running_at", "provider_exited_at"
 # live children an orchestrator turn handed on, and ``settle_cause`` the typed cause of the settlement (#1780).
 # ``invalid_fields`` stays last.
 _SETTLEMENT_OPTIONAL = ("never_started_reason", "agent", "model", "effort", "mode", "repo", "duration_s", "pr", "ticket",
-                        "pinned_head", "trace_id", "span_id", *STAGE_TIMES, "parent_task_id", "parent_run_nonce",
+                        "pinned_head", "trace_id", "span_id", *_SETTLEMENT_TIMES, "parent_task_id", "parent_run_nonce",
                         "delivery_prs", "opened_prs", "pr_source", "requested_task_id", "delegated_children",
                         "settle_cause", "review_author_span_id", "invalid_fields")
 # Required and optional members of each event type. A required member is present and never null; an optional

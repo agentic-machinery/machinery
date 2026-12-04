@@ -1,12 +1,14 @@
 """Hard, initial-response, and stdout-silence deadlines over the dispatcher's file-backed child output."""
 
 import math
+import os
 import subprocess
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 
-from lu_machinery.agent_runtime.watchdog import WatchdogState, model_activity_observer, should_kill
+from lu_machinery.agent_runtime.watchdog import WatchdogState, is_provider_event, model_activity_observer, should_kill
+from lu_machinery.common.safe_open import safe_open_below
 
 DEFAULT_HARD_TIMEOUT_S = 7200
 DEFAULT_SILENCE_TIMEOUT_S = 3600
@@ -74,6 +76,7 @@ def communicate(
     checkpoint=None,
     *,
     on_output=None,
+    on_first_output: Callable[[str], None] | None = None,
     initial_last_output_at=None,
 ):
     """Wait for a file-fed child while enforcing hard, initial-response, and stdout-silence deadlines.
@@ -81,6 +84,7 @@ def communicate(
     ``activity`` is an optional per-invocation probe (AGY model RPCs) beyond ``stdout_path``.
     ``stderr``, shared session files, and process-tree counters never reset silence.
     ``on_output`` receives the UTC ISO-8601 timestamp each time ``stdout_path`` grows.
+    ``on_first_output`` receives the observation time of the first valid stdout event.
 
     ``checkpoint`` runs between waits; whatever it raises ends the wait with the child still running.
     Returns True when the child was still alive ``TERMINAL_EXIT_GRACE_S`` after its terminal result, so
@@ -89,16 +93,19 @@ def communicate(
     started = time.monotonic()
     state = WatchdogState(start_time=started, last_activity=started, last_stdout_activity=started)
     stdout_size = stdout_offset
+    event_offset = stdout_offset
+    pending_event = bytearray()
     last_output_at = initial_last_output_at
     terminal_at = None
 
-    def observe_stdout(now):
-        nonlocal stdout_size, last_output_at
+    def observe_stdout(now, *, exited=False):
+        nonlocal stdout_size, last_output_at, event_offset, on_first_output
         try:
             size = stdout_path.stat().st_size
         except OSError:
             return
-        if size > stdout_size:
+        grew = size > stdout_size
+        if grew:
             stdout_size = size
             last_output_at = datetime.now(UTC).isoformat()
             if terminal_at is None:
@@ -109,6 +116,34 @@ def communicate(
                 on_output(last_output_at)
         elif size < stdout_size:
             stdout_size = size
+            event_offset = size
+            pending_event.clear()
+        if (on_first_output is None or last_output_at is None or not (grew or exited)
+                or (size <= event_offset and not pending_event)):
+            return
+        try:
+            dir_fd = os.open(stdout_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fd = safe_open_below(dir_fd, stdout_path.name, os.O_RDONLY)
+            finally:
+                os.close(dir_fd)
+            with os.fdopen(fd, "rb") as stream:
+                stream.seek(event_offset)
+                while event_offset < size and (line := stream.readline(size - event_offset)):
+                    event_offset = stream.tell()
+                    pending_event.extend(line)
+                    if line.endswith(b"\n"):
+                        if is_provider_event(pending_event):
+                            break
+                        pending_event.clear()
+                else:
+                    if not (exited and pending_event and is_provider_event(pending_event)):
+                        return
+        except OSError:
+            return
+        pending_event.clear()
+        on_first_output(last_output_at)
+        on_first_output = None
 
     while True:
         now = time.monotonic()
@@ -123,7 +158,7 @@ def communicate(
                 waits.append(silence_timeout - (now - state.last_activity))
         try:
             child.wait(timeout=max(0, min(waits)))
-            observe_stdout(time.monotonic())
+            observe_stdout(time.monotonic(), exited=True)
             return
         except subprocess.TimeoutExpired:
             pass

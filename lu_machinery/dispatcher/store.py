@@ -171,7 +171,7 @@ def attribute_hold(hold: dict, attribution: dict) -> None:
         if not (isinstance(current, dict) and current.get("status") == "spawning" and is_admission_hold_record(current)
                 and current.get("admission_hold") == hold["admission_hold"]):
             raise TaskRecordError("TASK_RECORD_REPLACED: admission hold changed before the worktree was named")
-        current.update(attribution)
+        current.update(attribution, worktree_reserved_at=now())
         _write(path, current)
 
 
@@ -381,6 +381,7 @@ def output_reporter(save: Callable[[str], None]) -> Callable[[str | None], None]
 
 def update_bound_provider(
     task_id: str | None, run_nonce: object, *, log: Path | None = None, last_output_at: str | None = None,
+    provider_started_at: str | None = None, first_output_at: str | None = None,
 ) -> None:
     """Record runtime observations for the supervisor's own live bound dispatch."""
     if not task_id or task_id != os.environ.get("LEARN_UKRAINIAN_DISPATCH_TASK_ID") or not isinstance(run_nonce, str):
@@ -398,6 +399,10 @@ def update_bound_provider(
             record["log_paths"]["provider"] = str(log.absolute())
         if last_output_at is not None:
             record["last_output_at"] = last_output_at
+        if provider_started_at is not None and record.get("provider_started_at") is None:
+            record["provider_started_at"] = provider_started_at
+        if first_output_at is not None and record.get("first_output_at") is None:
+            record["first_output_at"] = first_output_at
         _write_atomic(path, record, exclusive=False)
 
 
@@ -474,6 +479,8 @@ def _current_record(path: Path) -> dict | None:
 
 def _write(path: Path, record: dict, exclusive: bool = False, *, grant: dict | None = None,
            require_existing: bool = False) -> None:
+    from lu_machinery.telemetry.emit import DISPATCH_START_TIMES
+
     # Reentrant: settlement, create and grant_paths already hold this same inode lock.
     with task_state_lock(path):
         current = _current_record(path) if require_existing or not exclusive else None
@@ -492,6 +499,12 @@ def _write(path: Path, record: dict, exclusive: bool = False, *, grant: dict | N
                 record[CLIENT_CANCEL_NONCE_KEY] = current[CLIENT_CANCEL_NONCE_KEY]
             if current.get("settling_at"):
                 record["settling_at"] = current["settling_at"]
+            # The hold and the bound runner observe milestones independently of the supervisor's record copy.
+            for name in DISPATCH_START_TIMES:
+                if current.get(name) is not None:
+                    record[name] = current[name]
+                elif name in current:
+                    record.setdefault(name, None)
             # A hold or malformed hold outranks a stale supervisor copy. False is an
             # intentional clear; absence cannot discard a durable retention refusal.
             hold_error = retention_hold_error(current)
@@ -507,6 +520,9 @@ def _write(path: Path, record: dict, exclusive: bool = False, *, grant: dict | N
                     record.pop("worktree_disposition_detail", None)
         if grant is not None:
             record["owned_path_grants"] = [*record.get("owned_path_grants", []), grant]
+        if exclusive:
+            for name in DISPATCH_START_TIMES:
+                record.setdefault(name, None)
         _write_atomic(path, record, exclusive)
 
 
@@ -656,7 +672,8 @@ def record_admission_refusal(
             record["started_at"] = hold["started_at"]
             # Admitted, then refused during setup: a refusal under a new id keeps the hold's admission wait.
             record.update(requested_at=hold.get("requested_at") or record.get("requested_at"),
-                          admitted_at=hold_admitted_at(hold))
+                          admitted_at=hold_admitted_at(hold),
+                          worktree_reserved_at=current.get("worktree_reserved_at"))
             elapsed = datetime.fromisoformat(when) - datetime.fromisoformat(hold["started_at"])
             record["duration_s"] = max(0, elapsed.total_seconds())
             if _worktree_may_exist(current.get("worktree_path")):

@@ -586,6 +586,9 @@ def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, p
     try:
         if progress is not None:
             progress["record"] = True  # from here a record of this run may name the prompt file
+        # A borrowed tree attaches here under the repository lock. For a new tree, the
+        # reservation already persisted in the admission hold takes precedence at create().
+        record["worktree_reserved_at"] = store.now()
         try:
             store.create(record, prompt)
         except FileExistsError as exc:
@@ -2749,6 +2752,10 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
         report_output = store.output_reporter(persist_output)
         last_output_at: str | None = None
 
+        def persist_first_output(at: str) -> None:
+            record["first_output_at"] = at
+            store.replace(record, path, require_existing=True)
+
         while True:
             correcting = pending_correction is not None
             if pending_conversation or correcting:
@@ -2822,6 +2829,8 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                     start_new_session=True,
                     pass_fds=() if draft_fd is None else (draft_fd,),
                 )
+                if record.get("provider_started_at") is None:
+                    record["provider_started_at"] = store.now()
                 if spec.agent == "agy":
                     from lu_machinery.dispatcher.providers.agy import invocation_log_path
 
@@ -2860,6 +2869,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                         activity_observer(spec, invocation), stdout_offset,
                         terminal_observer(stdout_path) if terminal_observer else None, watch,
                         on_output=record_output,
+                        on_first_output=persist_first_output if record.get("first_output_at") is None else None,
                         initial_last_output_at=record.get("last_output_at"),
                     )
                 finally:

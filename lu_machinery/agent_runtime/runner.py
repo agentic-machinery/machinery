@@ -1699,7 +1699,18 @@ def _execute_invocation_plan(
         from lu_machinery.dispatcher.store import output_reporter, update_bound_provider
 
         run_nonce = tool_config.get("run_nonce")
-        report_output = output_reporter(lambda at: update_bound_provider(task_id, run_nonce, last_output_at=at))
+        report_latest = output_reporter(lambda at: update_bound_provider(task_id, run_nonce, last_output_at=at))
+        first_output_reported = False
+
+        def report_bound_output(state: WatchdogState, include_latest: bool) -> None:
+            nonlocal first_output_reported
+            if state.first_output_at is not None and not first_output_reported:
+                update_bound_provider(task_id, run_nonce, first_output_at=state.first_output_at)
+                first_output_reported = True
+            if include_latest:
+                report_latest(state.last_output_at)
+
+        report_output = report_bound_output
     kwargs = dict(
         agent_name=agent_name,
         adapter=adapter,
@@ -1941,7 +1952,7 @@ def _execute_invocation_once(
     initial_response_timeout: int | None = None,
     cli_version: str = "unknown",
     transcript_path: Path | None = None,
-    report_output: Callable[[str | None], None] | None = None,
+    report_output: Callable[[WatchdogState, bool], None] | None = None,
 ) -> _ExecutionOutcome:
     """Spawn one plan, run watchdog/parse flow, and return raw execution state."""
     # Exact-target review isolation (#5285): when tool_config requests
@@ -2145,12 +2156,17 @@ def _execute_invocation_once(
             write_record(record)
             raise AgentUnavailableError(f"{agent_name!r} Popen failed: {type(exc).__name__}: {exc}") from exc
 
-        if agent_name == "agy" and entrypoint == "dispatch" and tool_config and tool_config.get("review_attempt_boundary"):
-            from lu_machinery.dispatcher.providers.agy import invocation_log_path
+        if report_output is not None and tool_config is not None:
             from lu_machinery.dispatcher.store import update_bound_provider
 
-            if (provider_log := invocation_log_path(plan.cmd)) is not None:
-                update_bound_provider(task_id, tool_config.get("run_nonce"), log=provider_log)
+            provider_started_at = datetime.now(UTC).isoformat()
+            provider_log = None
+            if agent_name == "agy":
+                from lu_machinery.dispatcher.providers.agy import invocation_log_path
+
+                provider_log = invocation_log_path(plan.cmd)
+            update_bound_provider(task_id, tool_config.get("run_nonce"), log=provider_log,
+                                  provider_started_at=provider_started_at)
 
         liveness_paths = tuple(adapter.liveness_signal_paths(plan))
         if plan.output_file is not None and plan.output_file not in liveness_paths:
@@ -2171,6 +2187,7 @@ def _execute_invocation_once(
             stdout_master_fd=stdout_master_fd,
             stderr_master_fd=stderr_master_fd,
             stdout_line_transform=stdout_line_transform,
+            track_first_output=report_output is not None,
         )
         mcp_observer = _McpRuntimeObserver.from_tool_config(
             agent_name=agent_name,
@@ -2187,7 +2204,7 @@ def _execute_invocation_once(
         while True:
             save_transcript()
             if report_output is not None:
-                report_output(watchdog_state.last_output_at)
+                report_output(watchdog_state, True)
             if output_limit is not None:
                 new_stdout_lines = watchdog_state.stdout_lines[observed_output_stdout_lines:]
                 observed_output_stdout_lines = len(watchdog_state.stdout_lines)
@@ -2290,8 +2307,8 @@ def _execute_invocation_once(
         for thread in watchdog_threads:
             if "stdout" in thread.name or "stderr" in thread.name:
                 thread.join(timeout=5.0)
-        if report_output is not None and not deadline_fired:
-            report_output(watchdog_state.last_output_at)
+        if report_output is not None:
+            report_output(watchdog_state, not deadline_fired)
 
         if mcp_observer is not None:
             observed_stdout_lines = mcp_observer.observe_lines(

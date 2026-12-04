@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import sys
+from datetime import datetime
+from itertools import pairwise
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -11,6 +13,7 @@ import pytest
 
 from lu_machinery.dispatcher import watchdog, worker
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
+from lu_machinery.telemetry import query
 from tests.dispatcher.conftest import await_file, run_git
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
@@ -112,17 +115,21 @@ def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandb
 
 
 
-def test_review_dispatch_resolves_a_running_cursor_author_only_from_its_stream_attestation(sandbox):
+def test_review_dispatch_resolves_a_running_cursor_author_only_from_its_stream_attestation(sandbox, capsys):
     """Defect (#12014): a running Cursor author's PR was unreviewable until its task exited."""
     binary_dir = sandbox.repo.parent / "bin"
     binary_dir.mkdir()
+    emit_init = sandbox.tasks / "cursor.emit-init"
     release = sandbox.tasks / "cursor.release"
-    first = {"type": "system", "subtype": "init", "model": "Grok 4.7 256K High"}
+    first = json.dumps({"type": "system", "subtype": "init", "model": "Grok 4.7 256K High"})
     result = {"type": "result", "subtype": "success", "result": "done"}
     executable = binary_dir / "cursor-agent"
     executable.write_text(
         f"#!{sys.executable}\nimport pathlib, sys, time\n{_LEGACY_VERSION}sys.stdin.read()\n"
-        f"print({json.dumps(first)!r}, flush=True)\n"
+        "print('startup diagnostic', file=sys.stderr, flush=True)\n"
+        f"print('startup noise\\n{{}}')\nprint({first[:-1]!r}, end='', flush=True)\n"
+        f"while not pathlib.Path({str(emit_init)!r}).exists():\n    time.sleep(0.02)\n"
+        "print('}', flush=True)\n"
         f"while not pathlib.Path({str(release)!r}).exists():\n    time.sleep(0.02)\nprint({json.dumps(result)!r})\n"
     )
     executable.chmod(0o755)
@@ -130,12 +137,18 @@ def test_review_dispatch_resolves_a_running_cursor_author_only_from_its_stream_a
     sandbox.env["CURSOR_API_KEY"] = "stub-process-key"
     author = sandbox.cli("dispatch", "--agent", "cursor", "--model", "grok-4.7-high", "--prompt", "Author a change",
                          "--mode", "workspace-write").stdout.splitlines()
-    await_file(sandbox.tasks / "logs" / f"{author[0]}.stdout.log", ready=lambda content: content.endswith("\n"))
-    await_file(sandbox.tasks / f"{author[0]}.json", ready=lambda content: json.loads(content)["resolved_model_known"])
+    record_path = sandbox.tasks / f"{author[0]}.json"
+    before_init = json.loads(await_file(record_path, ready=lambda content: bool(json.loads(content)["last_output_at"])))
+    assert before_init["first_output_at"] is None
+    emit_init.touch()
+    await_file(record_path, ready=lambda content: json.loads(content)["resolved_model_known"])
     running = json.loads(sandbox.cli("status", author[0]).stdout)
     assert running["status"] == "running"
     assert (running["resolved_model"], running["resolved_model_known"], running["resolved_model_source"]) == (
         "Grok 4.7 256K High", True, "cursor-stream-json")
+    fields = ("requested_at", "worktree_reserved_at", "provider_started_at", "first_output_at")
+    times = [datetime.fromisoformat(running[field]) for field in fields]
+    assert times == sorted(times)
     sandbox.review_models("echo")
     head = run_git(sandbox.repo, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m",
                    f"authored change\n\nX-Agent: cursor/{author[0]}")
@@ -152,6 +165,19 @@ def test_review_dispatch_resolves_a_running_cursor_author_only_from_its_stream_a
     release.touch()
     settled = sandbox.settle(author, expected=1)
     assert settled["resolved_model_known"] is True
+    assert settled["first_output_at"] == running["first_output_at"] < settled["last_output_at"]
+    assert query.main(["--scope", "all", "--batch-state", str(sandbox.tasks.parent), "trace", author[0]]) == 0
+    trace = json.loads(capsys.readouterr().out)
+    settlement = next(entry for entry in trace["result"]["timeline"]
+                      if entry.get("task_id") == author[0] and entry["event_type"] == "task.settled")
+    assert {field: settlement[field] for field in fields} == {field: running[field] for field in fields}
+    split = settlement["dispatch_to_first_output_s"]
+    assert split == dict(zip(
+        ("request_to_reserve", "reserve_to_start", "start_to_first_output"),
+        (round((end - start).total_seconds(), 3) for start, end in pairwise(times)),
+        strict=True,
+    ))
+    print(json.dumps({**{field: settlement[field] for field in fields}, "dispatch_to_first_output_s": split}))
 
 
 
