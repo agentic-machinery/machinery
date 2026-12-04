@@ -20,6 +20,7 @@ from lu_machinery.common import repo_root
 from lu_machinery.dispatcher import git as git_module
 from lu_machinery.publish import github as publisher
 from lu_machinery.release_cut import Cut, CutError, main, preflight, record_changelog, release_notes
+from lu_machinery.review import contract_canary
 
 HEAD = "a" * 40
 TAG_COMMIT = "b" * 40
@@ -1610,6 +1611,57 @@ def test_success_reaps_only_rebuildable_scratch_and_failure_preserves_it(monkeyp
     assert (boundary / "accept").read_text() == "retain on refusal"
     assert sentinel.read_text() == "untouched"
     assert outside.stat().st_mode & 0o777 == 0o555
+
+
+
+@pytest.mark.parametrize(("canary", "refusal"), [
+    (subprocess.CompletedProcess([], 1, "code: PASS\ncodex: FAIL (exit 1)\n", ""), "contract canary failed: .*codex: FAIL"),
+    (OSError("canary interpreter missing"), "contract canary did not run: canary interpreter missing"),
+    (subprocess.CompletedProcess([], 2, "", f"{contract_canary.REASON}: refusing to start: the canary needs about "
+                                 "1.9 GiB under the home directory\n"), "contract canary failed: .*refusing to start"),
+    (subprocess.CompletedProcess([], 0, "code: PASS\ncodex: PASS (exit 0)\n", ""), None),
+], ids=["fail", "did-not-run", "space-refusal", "pass"])
+def test_release_is_not_published_before_its_contract_canary_passes(monkeypatch, tmp_path, canary, refusal):
+    """Defect class: release published before its contract canary verdict (a non-pass still tags and publishes)."""
+    work = tmp_path / "work"
+    for name in ("dist", "wheelhouse", "product"):
+        (work / name).mkdir(parents=True)
+    sums, lock = work / "dist/SHA256SUMS", work / "wheelhouse/consumer.lock"
+    sums.write_text("checksums\n")
+    lock.write_text("consumer lock\n")
+    cut = Cut(work=work, dry_run=False, machinery_remote="", product_remote="", machinery_repo=REPO,
+              product_repo="learn-ukrainian/learn-ukrainian", host_python=tmp_path / "python", primary=tmp_path,
+              alert=False, x_agent="claude/cto-e40d-q1818-opus")
+    order: list[str] = []
+    monkeypatch.setattr(cut, "preflight", lambda: (decide(), TITLES, "0.1.22"))
+    monkeypatch.setattr(cut, "build", lambda *_: {"sums": sums, "wheel": Path("lu_machinery-0.1.22-py3-none-any.whl")})
+    monkeypatch.setattr(cut, "wheelhouse", lambda *_: lock)
+    monkeypatch.setattr(cut, "install", lambda *_: work / "accept/bin/python")
+    monkeypatch.setattr(cut, "affected_product_tests", lambda *_: "1 file(s), 1 case(s) passed with the candidate")
+    monkeypatch.setattr(cut, "node_provision", lambda *_: {
+        "prefix": str(work / "accept/node"), "node": "node", "npm": "npm", "node_version": "22", "npm_version": "10",
+    })
+    for step in ("node_refusals", "node_isolation", "resources", "alert_cto", "promote", "remove_rebuildable_scratch"):
+        monkeypatch.setattr(cut, step, lambda *_a: None)
+    for step in ("publish", "open_adopt_pr", "consumer_collection"):
+        monkeypatch.setattr(cut, step, lambda *_a, _s=step, **_k: order.append(_s) or "1 test collected")
+    monkeypatch.setattr(cut, "post_release", lambda *_: 1)
+
+    def contract_canary():
+        if isinstance(canary, BaseException):
+            raise canary
+        return canary
+
+    monkeypatch.setattr(cut, "contract_canary", contract_canary)
+    if refusal is None:
+        assert release_cut.execute(cut) == 0
+        assert order == ["publish", "open_adopt_pr", "consumer_collection"]
+    else:
+        with pytest.raises(CutError, match=refusal):
+            release_cut.execute(cut)
+        assert cut.step == "contract canary"
+        assert order == []
+        assert not cut.tag_pushed and cut.adopt_pr is None
 
 
 def test_check_changelog_cli_refuses_occupied_unreleased_and_accepts_empty(tmp_path, capsys):

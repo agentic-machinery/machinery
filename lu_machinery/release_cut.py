@@ -1,15 +1,17 @@
 """Cut one lu-machinery release from main's HEAD, then publish it and open its adoption.
 
 ``docs/release.md`` ("Cut a release") is the procedure; this command is its only
-implementation. One run tags main's HEAD (there is no release PR), builds once,
-installs the wheelhouse into a clean environment, runs the product tests that import
-or read a wheel file the release changes (a failure publishes nothing), publishes a GitHub pre-release,
-opens the product's draft adopt PR, runs acceptance, then promotes the release,
-marks the adopt PR ready and opens the post-release PR that records the
-changelog and moves main to the next version. A failed product check leaves
-the adoption PR in draft status and names the failed check before rollback
-closes it. Any failure stops the run and alerts ``claude-cto`` through Fleet
-Comms. Published files are never replaced and a tag is never moved: a failed
+implementation. One run releases main's HEAD (there is no release PR). It builds once,
+installs the wheelhouse into a clean environment and runs the gates before the tag: the
+product tests that import or read a wheel file the release changes, the Node and
+packaged-resource checks and the review-contract canary. Any outcome but a pass publishes
+nothing and consumes no version. Only then does it tag main's HEAD, publish a GitHub
+pre-release, open the product's draft adopt PR and run consumer collection, the product key
+tests and Verify Agent Deployment. It then promotes the release, marks the adopt PR ready and
+opens the post-release PR that records the changelog and moves main to the next version. A
+failed product check after the tag leaves the adoption PR in draft status and names the
+failed check before rollback closes it. Any failure stops the run and alerts ``claude-cto``
+through Fleet Comms. Published files are never replaced and a tag is never moved: a failed
 pre-release is marked withdrawn and the next version replaces it.
 """
 from __future__ import annotations
@@ -62,8 +64,10 @@ _VERSION = re.compile(r"([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})")
 _X_AGENT = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*/[A-Za-z0-9._-]+")
 _X_AGENT_EXAMPLE = "claude/claude-opus-5-5"
 # ``X-Verified`` lines (docs/runbooks/agent-attribution.md): only checks the cut already ran when it writes the commit.
-# The adopt PR opens before the contract canary runs, so its line must not name the canary.
-_ADOPT_VERIFIED = "X-Verified: release_cut preflight, wheel build, clean install and published asset SHA-256 check"
+# The adopt commit follows the product tests the release changes, the Node and packaged-resource checks and the
+# contract canary, so its line names them.
+_ADOPT_VERIFIED = ("X-Verified: release_cut preflight, wheel build, clean install, product tests the release changes, "
+                   "Node and packaged-resource checks, contract canary and published asset SHA-256 check")
 _POST_RELEASE_VERIFIED = "X-Verified: release_cut changelog replay and version-file replay"
 _TAG_GLOB = "v[0-9]*.[0-9]*.[0-9]*"
 _PR_SUFFIX = re.compile(r"^(?P<text>.*?) \(#(?P<pr>\d+)\)$")
@@ -2172,15 +2176,9 @@ def execute(cut: Cut) -> int:
     consumer_lock = cut.wheelhouse(files, built)
     python = cut.install(consumer_lock, built)
     product = cut.work / "product"
-    # Before the tag: a failing product test the release changes publishes nothing and consumes no version.
+    # Before the tag: a failing product test the release changes, a failing Node or packaged-resource check and
+    # any contract canary outcome but a pass each publish nothing and consume no version.
     affected = cut.affected_product_tests(python, product, files["wheel"])
-    ci = cut.ci
-    pending = "Pre-release: acceptance is running. Adopt only after this release is no longer a pre-release.\n"
-    if cut.dry_run:
-        cut.refresh_adopt_snapshot(product)
-    else:
-        cut.publish(files, release_body(cut, section, files, consumer_lock, ci, pending))
-        cut.open_adopt_pr(product)
     canary: dict[str, subprocess.CompletedProcess[str] | BaseException] = {}
 
     def run_canary() -> None:
@@ -2196,7 +2194,6 @@ def execute(cut: Cut) -> int:
         cut.node_refusals(python.parent.parent, info)
         cut.node_isolation(python, info)
         cut.resources(python)
-        collected = cut.consumer_collection(python, product, node_tools=(info["node"], info["npm"]))
     finally:
         thread.join()
     cut.step = "contract canary"
@@ -2207,6 +2204,15 @@ def execute(cut: Cut) -> int:
     if outcome.returncode:
         raise CutError("contract canary failed: " + "; ".join(table or outcome.stderr.strip().splitlines()[-5:]))
     cut.say("contract canary: " + ("; ".join(table) if table else "dry-run plan printed, no live proof"))
+    ci = cut.ci
+    pending = "Pre-release: acceptance is running. Adopt only after this release is no longer a pre-release.\n"
+    if cut.dry_run:
+        cut.refresh_adopt_snapshot(product)
+    else:
+        cut.publish(files, release_body(cut, section, files, consumer_lock, ci, pending))
+        cut.open_adopt_pr(product)
+    # After the adopt commit, in the product checkout it was made from: collection, key tests, agent deployment.
+    collected = cut.consumer_collection(python, product, node_tools=(info["node"], info["npm"]))
     if cut.dry_run:
         notes = release_body(cut, section, files, consumer_lock, ci, "Dry run: nothing tagged or published.")
         (cut.work / "notes-dry-run.md").write_text(notes, encoding="utf-8")
@@ -2285,7 +2291,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "Related: docs/release.md#cut-a-release.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    for name, text in (("cut", "Tag main's HEAD as the next version, publish, accept and open adoption"),
+    for name, text in (("cut", "Check, tag and publish main's HEAD as the next version, open adoption and accept"),
                        ("post-release", "Open the post-release PR for the last tag (record changelog, bump)")):
         command = sub.add_parser(name, help=text, description=text)
         command.add_argument("--x-agent", required=True, type=partial(x_agent_value, command=name),

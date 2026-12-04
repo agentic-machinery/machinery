@@ -196,7 +196,7 @@ the inventory.
 | [CI Gate](../.github/workflows/ci-gate.yml) and [pytest](../.github/workflows/tests.yml) Python jobs | Locked, wheel-only syncs into runner scratch for lint, mypy, Semgrep, dependency audit, attribution and test dependencies. CI Gate's `installed-wheel` job exports the locked `build` group from `uv.lock` and installs wheels with `pip --require-hashes --only-binary=:all: --no-deps`; `tests.yml` still builds with explicit wheel hashes. Built machinery wheels install offline with a hash of the artifact built in the job. |
 | [Native CI bootstrap](../lu_machinery/ci/setup_bubblewrap.sh), also used by the product | The GitHub-hosted Ubuntu 26.04 image provides PostgreSQL 18 and the AppArmor parser. The bootstrap verifies the bubblewrap archive against [`pins.txt`](../.github/workflows/pins.txt) on every run, including cache hits. On a cache miss, it fetches the pinned archive from the Ubuntu snapshot or its security archive. It installs the executable at `/usr/local/bin/bwrap` with a CI-specific AppArmor profile. |
 | CI Gate product consumer | The pinned product checkout supplies `uv.lock`. A wheel-only sync installs the locked build tools first. The second sync builds the Git-pinned `ipa-uk` and the checkout's `learn-ukrainian-v4-runtime` using those tools in the product scratch venv. The candidate machinery wheel installs offline in a separate venv. |
-| [Release cut](../lu_machinery/release_cut.py) and [contract canary](../lu_machinery/review/contract_canary.py) | Locked `build`-group export from `uv.lock` (`pip install --require-hashes --only-binary=:all: --no-deps`) builds the release artifacts, and the locked runtime wheel export covers the wheelhouse. The cut installs the candidate offline in a scratch venv. The canary installs the exact built wheel with dependencies disabled and a verified hash. |
+| [Release cut](../lu_machinery/release_cut.py) and [contract canary](../lu_machinery/review/contract_canary.py) | Locked `build`-group export from `uv.lock` (`pip install --require-hashes --only-binary=:all: --no-deps`) builds the release artifacts, and the locked runtime wheel export covers the wheelhouse. The cut installs the candidate offline in a scratch venv. The canary installs the candidate's locked runtime export (`uv export --no-emit-project`, `pip --require-hashes --only-binary=:all:`) into its own venv and loads `lu_machinery` from a sealed read-only checkout of the candidate head; it reads neither the built nor the published wheel. |
 | ACPX release prefix and CI pytest provisioning | `npm ci --ignore-scripts` reads the packaged `package-lock.json` in a separate prefix. Sealing verifies cached archives against the lock. The documented offline restore uses the retained cache and the same lock. |
 | [Dispatched site dependencies](../lu_machinery/dispatcher/site_deps.py) | `npm ci` reads the target checkout's site lock into a staging directory with a fresh home. The lock determines reuse of the resulting tree. |
 | [Clean-machine drill](../drill/clean-machine/README.md), [filesystem parity probe](../lu_machinery/ci/linux_fs_parity.sh), [attribution](runbooks/agent-attribution.md) and [venv repair](../lu_machinery/hygiene/check_venv_integrity.py) | The drill checks the published wheel against `SHA256SUMS` and installs from the hashed consumer lock. The parity probe verifies its uv archive and installs from a hashed lock export in a container. Attribution and venv repair use hashed pip requirements. |
@@ -323,7 +323,7 @@ does these steps in order:
      candidate and in the product `main` checkout used for adoption and test
      collection. The product checkout must include `uv.lock`. These checks
      also apply to dry runs that proceed to a build.
-   - No usage window that the review-contract canary (step 9) needs reads a
+   - No usage window that the review-contract canary (step 7) needs reads a
      fresh 0% left. The route plan (route, model and account) comes from
      `_RUN_MODELS` in `$SHA`'s own `lu_machinery/review/contract_canary.py`,
      read as a literal without running candidate code. The check reads the
@@ -401,9 +401,9 @@ does these steps in order:
    tier is the whole suite, which the adopt PR's product CI runs.
 
    The selected files run as product CI runs them. The checkout is a primary
-   checkout with the adoption snapshot of step 8 measured from the candidate.
+   checkout with the adoption snapshot of step 9 measured from the candidate.
    The candidate wheelhouse is installed offline into its `.venv`, with the
-   `.pth` overlay of step 9's collection, so the candidate comes first and
+   `.pth` overlay of step 10's collection, so the candidate comes first and
    product-only packages after it; no interpreter variable is set, so the
    project interpreter is `.venv/bin/python` (`$C`). `LU_PRODUCT_ROOT` and
    `LEARN_UKRAINIAN_PRIMARY_REPO_ROOT` name the checkout. The run uses the
@@ -434,7 +434,7 @@ does these steps in order:
    0.1.87's adoption first surfaced imported a changed module directly, and
    so is in this selection.
 
-   The **product runtime sandbox** runs this step and step 9's product key
+   The **product runtime sandbox** runs this step and step 10's product key
    tests and Verify Agent Deployment under bubblewrap. It keeps bubblewrap's
    own root, binds each top-level host entry into it read-only, mounts a
    private `/dev` and private 0700 memory at `/dev/shm` and `/tmp` (`TMPDIR`),
@@ -448,34 +448,9 @@ does these steps in order:
    user namespace, and the product's pytest scratch then trusts no `TMPDIR`
    and falls back to `/dev/shm`, a path the Monitor's path redaction does not
    cover.
-7. **Tag and publish a pre-release.** The command pushes the annotated tag
-   `v$V` on `$SHA`. Then it runs `lu_machinery.publish release-create --prerelease`
-   with the wheel, the sdist and `SHA256SUMS` in one call. The notes are the
-   changelog section, then the build commit, the CI Gate run, the Identity
-   section (`SHA256SUMS` and the consumer lock) and a pending Acceptance
-   section. The command downloads the published assets and compares them with
-   `SHA256SUMS` and with the built files.
-8. **Draft adopt PR** in the product. The cut changes the wheel pin in
-   `pyproject.toml`, runs `uv lock --upgrade-package lu-machinery` to refresh
-   `uv.lock`, and verifies that the lock pins the published wheel's SHA-256.
-   Product CI runs on drafts. The merge-queue keeper refuses drafts.
-
-   To include a generated JSON snapshot in the adoption commit, add this
-   table to the product's `pyproject.toml` and track both files in product main.
-
-   ```toml
-   [tool.lu-machinery.adoption-snapshot]
-   module = "checks.route_snapshot"
-   output = "checks/route_snapshot.json"
-   ```
-
-   The cut runs the module from the scratch product checkout with the verified
-   candidate wheel first and the product's dependencies after it. The module
-   prints one JSON object to stdout and leaves the checkout untouched. The cut
-   writes that stdout to the tracked output and stages it with the pin. A
-   failure stops the cut before it pushes an adoption commit. A dry run also
-   generates the snapshot in the scratch checkout.
-9. **Acceptance.** The review-contract canary runs alongside these checks:
+7. **Acceptance before the tag.** The review-contract canary starts once step 6
+   passes and runs alongside these checks; the cut joins it and reads its
+   result before step 8:
    - **Node dependencies:** the install-and-seal block below, then admission
      of the sealed prefix.
    - **Refusals:** each case runs in its own restored copy of the environment,
@@ -499,37 +474,6 @@ does these steps in order:
      script at `$SHA` runs against the installed wheel. Then the agent deployer
      applies to a scratch consumer, and `--check` must verify it. Import alone
      is not acceptance.
-   - **Consumer test collection** from a fresh shallow clone of product `main`.
-     During a release cut, the command installs the candidate wheelhouse into
-     a disposable environment under `$WORK/tmp/collection-*` (`$C` is its
-     interpreter) rather than mutating `$WORK/accept` (`$P`), so `$WORK/accept`
-     stays machinery-only for promotion, post-release publishing, and failure
-     rollback (standalone `release_cut consumer-collection` writes the overlay
-     into the given `--python` venv for CI's key-test step). It adds one `.pth`
-     file to `$C`'s site-packages that runs `site.addsitedir` on the product
-     environment's site-packages, so the candidate's own packages come first
-     and product-only packages come from the product environment. The command
-     checks that `lu-machinery` resolves to the candidate, then runs
-     `env -u PYTHONPATH LU_PRODUCT_ROOT="$WORK/product" LEARN_UKRAINIAN_PYTHON="$C" "$C" -m pytest --collect-only -q tests`.
-     A non-zero exit or any collection error stops the cut.
-
-     The same step already runs on every PR and merge group, so a change that
-     breaks it fails before merge. The `Installed wheel` job of CI Gate runs
-     `release_cut consumer-collection` with the wheel built from the tested
-     head, against the product commit in `.github/workflows/product-consumer.pin`.
-     Using the job's single checksum-verified `UV_VERSION`, it installs the
-     product pin's `.python-version` CPython via `uv python install --no-bin`
-     and syncs from that commit's `uv.lock` with the
-     product CI exclusions (skipping `torch`, `torchvision`, `open-clip-torch`,
-     `stanza`, and `lu-machinery`). The wheel-only pass installs the locked
-     build tools. The second locked pass uses them to build the source
-     dependencies. The job then builds v4 runtime assets and creates the
-     candidate wheel venv on the same Python so the overlay matches the release
-     cut's ABI and runtime. `LEARN_UKRAINIAN_PYTHON` names the candidate
-     interpreter. The job then runs the pin's key consumer tests and reports
-     the pin and the wheel's SHA-256. The pin never follows product `main`.
-     Bump it in its own PR to a product commit whose CI Gate passed, and update
-     its test list there.
    - **Review-contract canary** once on `$SHA`, regardless of which paths
      changed. This replaces the per-PR canary gate; independent PR review and
      CI remain required. It is the candidate's own orchestration (the
@@ -546,16 +490,87 @@ does these steps in order:
      originally matched the keeper's runtime when canaries gated PR admission.
      At cut time, the candidate gate validates the models and catalog that this
      release installs together. A failing route or an incomplete run
-     blocks the release. PR merge does not require these receipts.
-10. **Promote.** `release-edit --no-prerelease --latest` writes the final
+     stops the cut before the tag. PR merge does not require these receipts.
+
+   Every outcome of this step except a pass stops the cut before the tag, so
+   nothing is published and no version is consumed: a failing check, a
+   failing canary route or receipt check, a canary that did not run (an
+   exception before it returned) and the canary's own refusals, such as too
+   little free disk space for its sealed checkout. The adopt commit (step 9)
+   is made only after this step passes, so its `X-Verified` line names the
+   canary.
+8. **Tag and publish a pre-release.** The command pushes the annotated tag
+   `v$V` on `$SHA`. Then it runs `lu_machinery.publish release-create --prerelease`
+   with the wheel, the sdist and `SHA256SUMS` in one call. The notes are the
+   changelog section, then the build commit, the CI Gate run, the Identity
+   section (`SHA256SUMS` and the consumer lock) and a pending Acceptance
+   section. The command downloads the published assets and compares them with
+   `SHA256SUMS` and with the built files.
+9. **Draft adopt PR** in the product. The cut changes the wheel pin in
+   `pyproject.toml`, runs `uv lock --upgrade-package lu-machinery` to refresh
+   `uv.lock`, and verifies that the lock pins the published wheel's SHA-256.
+   Product CI runs on drafts. The merge-queue keeper refuses drafts.
+
+   To include a generated JSON snapshot in the adoption commit, add this
+   table to the product's `pyproject.toml` and track both files in product main.
+
+   ```toml
+   [tool.lu-machinery.adoption-snapshot]
+   module = "checks.route_snapshot"
+   output = "checks/route_snapshot.json"
+   ```
+
+   The cut runs the module from the scratch product checkout with the verified
+   candidate wheel first and the product's dependencies after it. The module
+   prints one JSON object to stdout and leaves the checkout untouched. The cut
+   writes that stdout to the tracked output and stages it with the pin. A
+   failure stops the cut before it pushes an adoption commit. A dry run also
+   generates the snapshot in the scratch checkout.
+10. **Consumer acceptance** after the adopt commit, in the product checkout
+    that commit was made from: test collection, then the product key tests
+    and Verify Agent Deployment in the product runtime sandbox (step 6). A
+    failure here comes after the tag: the adopt PR stays a draft and the
+    version is withdrawn (below).
+    - **Consumer test collection** from a fresh shallow clone of product `main`.
+      During a release cut, the command installs the candidate wheelhouse into
+      a disposable environment under `$WORK/tmp/collection-*` (`$C` is its
+      interpreter) rather than mutating `$WORK/accept` (`$P`), so `$WORK/accept`
+      stays machinery-only for promotion, post-release publishing, and failure
+      rollback (standalone `release_cut consumer-collection` writes the overlay
+      into the given `--python` venv for CI's key-test step). It adds one `.pth`
+      file to `$C`'s site-packages that runs `site.addsitedir` on the product
+      environment's site-packages, so the candidate's own packages come first
+      and product-only packages come from the product environment. The command
+      checks that `lu-machinery` resolves to the candidate, then runs
+      `env -u PYTHONPATH LU_PRODUCT_ROOT="$WORK/product" LEARN_UKRAINIAN_PYTHON="$C" "$C" -m pytest --collect-only -q tests`.
+      A non-zero exit or any collection error stops the cut.
+
+      The same step already runs on every PR and merge group, so a change that
+      breaks it fails before merge. The `Installed wheel` job of CI Gate runs
+      `release_cut consumer-collection` with the wheel built from the tested
+      head, against the product commit in `.github/workflows/product-consumer.pin`.
+      Using the job's single checksum-verified `UV_VERSION`, it installs the
+      product pin's `.python-version` CPython via `uv python install --no-bin`
+      and syncs from that commit's `uv.lock` with the
+      product CI exclusions (skipping `torch`, `torchvision`, `open-clip-torch`,
+      `stanza`, and `lu-machinery`). The wheel-only pass installs the locked
+      build tools. The second locked pass uses them to build the source
+      dependencies. The job then builds v4 runtime assets and creates the
+      candidate wheel venv on the same Python so the overlay matches the release
+      cut's ABI and runtime. `LEARN_UKRAINIAN_PYTHON` names the candidate
+      interpreter. The job then runs the pin's key consumer tests and reports
+      the pin and the wheel's SHA-256. The pin never follows product `main`.
+      Bump it in its own PR to a product commit whose CI Gate passed, and update
+      its test list there.
+11. **Promote.** `release-edit --no-prerelease --latest` writes the final
     Acceptance notes and sets the full release as Latest. The cut marks the
     adopt PR ready for review only after GitHub's `releases/latest` returns
     the new tag.
-11. **Post-release PR.** One machinery PR, titled
+12. **Post-release PR.** One machinery PR, titled
     `chore(release): record $V and start <next>`, records the changelog
     section and moves the version files to the next patch version. It refreshes
     `uv.lock` offline so the updated project version passes locked CI.
-12. **Notice.** One Fleet message tells `claude-cto` that both PRs are open.
+13. **Notice.** One Fleet message tells `claude-cto` that both PRs are open.
     Each still needs a review of record and a green CI Gate.
 
 If a step fails before the tag push, nothing is published. If a step fails
