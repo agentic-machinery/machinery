@@ -157,7 +157,9 @@ Escalate a failed check or unreadable checklist to the CTO.
 
 ## Step 4: Resolve the cross-family reviewer
 
-Pull a fresh routing snapshot, then resolve:
+Pull a fresh routing snapshot, then resolve. Set `CLAUDE_ACCOUNT` to the account the review
+dispatch will run as (a, b, kk or szb) and pass that same `--claude-account` on the dispatch;
+unset, the flag is omitted and Claude seats are judged on the dispatch default account:
 
 ```bash
 curl -s 'http://localhost:8765/api/state/routing-budget?fresh_codexbar=true' \
@@ -171,6 +173,7 @@ curl -s 'http://localhost:8765/api/state/routing-budget?fresh_codexbar=true' \
   --domain "<code|infra>" \
   --data-egress-policy "<omit unless this run is genuinely local-interactive>" \
   --routing-snapshot-file /tmp/routing-snapshot.json \
+  ${CLAUDE_ACCOUNT:+--claude-account "$CLAUDE_ACCOUNT"} \
   --owned-path "<each changed per-seat adapter or reviewer hook; repeat the flag>"
 ```
 

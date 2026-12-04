@@ -35,7 +35,8 @@ the installed recorder.
 
 Red-team exception (`workflow.md` § Merge policy), for code review only:
 only when no eligible outside-family reviewer exists, resolve with
-`closeout_cli resolve-reviewer --review-mode red_team`, dispatch a
+`closeout_cli resolve-reviewer --review-mode red_team` (with the checklist Step 4's
+`--claude-account`), dispatch a
 separate review task with `dispatch.py dispatch --review-mode red_team
 --prompt-file <file>` whose prompt text names a red team, then add
 `--review-mode red_team --red-team-prompt <file>` to the recorder command above.
