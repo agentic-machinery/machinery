@@ -329,18 +329,25 @@ def _read_digest(path: Path, info: os.stat_result) -> str:
         os.close(fd)
 
 
-def build_manifest(path: Path, *, digest_limit: int = DEFAULT_DIGEST_LIMIT, ctime: bool = False) -> dict[str, Any]:
+def build_manifest(
+    path: Path,
+    *,
+    digest_limit: int = DEFAULT_DIGEST_LIMIT,
+    ctime: bool = False,
+    allow_unreadable_owner_files: bool = False,
+) -> dict[str, Any]:
     """Describe every node below ``path`` (``.`` is the entry itself), sorted by relative path.
 
     Each node has its type, permission bits and mtime (ns); regular files add
     size and, up to ``digest_limit`` bytes, a SHA-256 (larger ones carry
-    ``digest_skipped_size``, and owner-owned non-readable regular files below a
-    directory carry ``digest_skipped_unreadable``; both are counted in
-    ``digest_skipped_files``); symlinks add their target. With ``ctime`` each
-    node also carries ``ctime_ns``, for comparisons that are never recorded.
-    Symlinks are never followed and devices never crossed; raises ``OSError``
-    when a directory, top-level file, foreign-owned file or owner-readable node
-    cannot be read.
+    ``digest_skipped_size``; when ``allow_unreadable_owner_files`` is True,
+    owner-owned non-readable regular files below a directory carry
+    ``digest_skipped_unreadable``; both are counted in ``digest_skipped_files``);
+    symlinks add their target. With ``ctime`` each node also carries
+    ``ctime_ns``, for comparisons that are never recorded. Symlinks are never
+    followed and devices never crossed; raises ``OSError`` when a directory,
+    top-level file, foreign-owned file, owner-readable node or disallowed
+    unreadable file cannot be read.
     """
     nodes: list[dict[str, Any]] = []
     total = files = skipped = 0
@@ -368,14 +375,30 @@ def build_manifest(path: Path, *, digest_limit: int = DEFAULT_DIGEST_LIMIT, ctim
                 try:
                     item["sha256"] = _read_digest(node, info)
                 except PermissionError:
-                    if relative == "." or info.st_uid != os.geteuid() or (info.st_mode & stat.S_IRUSR):
+                    if (
+                        not allow_unreadable_owner_files
+                        or relative == "."
+                        or info.st_uid != os.geteuid()
+                        or (info.st_mode & stat.S_IRUSR)
+                    ):
                         raise
                     fresh = node.lstat()
-                    if (fresh.st_dev, fresh.st_ino, fresh.st_mode, fresh.st_uid) != (
+                    if (
+                        fresh.st_dev,
+                        fresh.st_ino,
+                        fresh.st_mode,
+                        fresh.st_uid,
+                        fresh.st_size,
+                        fresh.st_mtime_ns,
+                        fresh.st_ctime_ns,
+                    ) != (
                         info.st_dev,
                         info.st_ino,
                         info.st_mode,
                         info.st_uid,
+                        info.st_size,
+                        info.st_mtime_ns,
+                        info.st_ctime_ns,
                     ):
                         raise
                     item["digest_skipped_unreadable"] = True
