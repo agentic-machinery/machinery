@@ -2,6 +2,7 @@
 
 import os
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,12 +20,13 @@ from lu_machinery.common.repo_root import (
     REPOS_ROOT_ENV,
     STATE_ROOT_ENV,
     configured_interpreter,
+    configured_primary_root,
     project_interpreter,
 )
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.dispatcher import site_deps, store
 from lu_machinery.dispatcher.types import TaskSpec
-from lu_machinery.host_context import CONTEXT_ENV
+from lu_machinery.host_context import CONTEXT_ENV, HostContext, HostContextError, load_host_context
 
 # A worker's scratch lives at /var/tmp/<task-id>, exported as LU_TASK_SCRATCH. A write worker's TMPDIR is that
 # scratch: the supervisor creates it before launch and settlement removes it once the provider is proven gone,
@@ -220,12 +222,47 @@ def _trace_env(options: object) -> dict[str, str]:
     return {emit.TRACEPARENT_ENV: emit.traceparent(options)}
 
 
+def canonical_host_roots(env: Mapping[str, str]) -> dict[str, str]:
+    """A copy of ``env`` whose root settings the host binding validated and canonicalized (#2067).
+
+    The original values are validated first: ``load_host_context`` refuses any genuine conflict with a typed
+    ``HostContextError`` naming the variable. Then, under a full ``machinery.host.v1`` binding only:
+
+    - an admitted ``LU_PRODUCT_ROOT`` (a registered dispatch worktree of the default product, #1779) becomes the
+      bound product primary, so no child supervisor, provider or launcher depends on a worktree that can be
+      retired after handoff, and product policy and hooks resolve from the primary;
+    - an absent ``LEARN_UKRAINIAN_PRIMARY_REPO_ROOT`` takes the bound machinery primary, checked by the configured
+      primary rule. A product package initializer that fills an unset alias with its own checkout
+      (``os.environ.setdefault``) then keeps the machinery value, and live validation accepts it.
+
+    An absent ``LU_PRODUCT_ROOT`` stays absent. With no binding at all (default path missing and no
+    ``LU_HOST_CONTEXT``), or under a sandbox state-only binding, the copy is unchanged: no repository path is
+    manufactured there.
+    """
+    result = dict(env)
+    try:
+        context = load_host_context(role="state", env=result)
+    except HostContextError as exc:
+        if exc.code == "missing_context" and CONTEXT_ENV not in result:
+            return result
+        raise
+    if not isinstance(context, HostContext):
+        return result
+    if PRODUCT_ROOT_ENV in result:
+        result[PRODUCT_ROOT_ENV] = os.fspath(context.repos[context.products[context.default_product].repo])
+    if PRIMARY_ROOT_ENV not in result:
+        result[PRIMARY_ROOT_ENV] = os.fspath(context.repos["machinery"])
+        configured_primary_root(result)  # a linked worktree or stray .git refuses, naming the variable
+    return result
+
+
 def child_env(spec: TaskSpec) -> dict[str, str]:
-    source = os.environ
+    canonical = canonical_host_roots(os.environ)
+    source: Mapping[str, str] = canonical
     if spec.agent == "codex":
         from lu_machinery.agent_runtime.codex_accounts import codex_account_env
 
-        source = codex_account_env(spec.codex_account, source)
+        source = codex_account_env(spec.codex_account, canonical)
     names = _CONTEXT + _AUTH[spec.agent]
     if spec.provider == "openrouter" and spec.agent == "opencode":
         names = (*_CONTEXT, "OPENROUTER_API_KEY")
@@ -299,7 +336,7 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
     for name in (
         CONTEXT_ENV, PRIMARY_ROOT_ENV, LU_PRIMARY_ROOT_ENV, LU_STATE_ROOT_ENV, STATE_ROOT_ENV, REPOS_ROOT_ENV, PROFILE_PATH_ENV,
     ):
-        configured = os.environ.get(name, "")
+        configured = canonical.get(name, "")
         if configured:
             env[name] = configured
     # Git hooks and tools use the same interpreter in every provider and mode.
