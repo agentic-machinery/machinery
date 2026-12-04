@@ -2,13 +2,13 @@
 
 ``docs/release.md`` ("Cut a release") is the procedure; this command is its only
 implementation. One run tags main's HEAD (there is no release PR), builds once,
-installs the wheelhouse into a clean environment, runs the product tests that import
-or read a wheel file the release changes (a failure publishes nothing), publishes a GitHub pre-release,
-opens the product's draft adopt PR, runs acceptance, then promotes the release,
-marks the adopt PR ready and opens the post-release PR that records the
-changelog and moves main to the next version. A failed product check leaves
-the adoption PR in draft status and names the failed check before rollback
-closes it. Any failure stops the run and alerts ``claude-cto`` through Fleet
+installs the wheelhouse into a clean environment, then runs the gates before the tag: the product tests
+that import or read a wheel file the release changes, the Node and packaged-resource checks and the
+review-contract canary (any outcome but a pass publishes nothing and consumes no version). It then
+publishes a GitHub pre-release, opens the product's draft adopt PR, runs consumer collection, the product
+key tests and Verify Agent Deployment, then promotes the release, marks the adopt PR ready and opens the
+post-release PR that records the changelog and moves main to the next version. A failed product check
+after the tag leaves the adoption PR in draft status and names the failed check before rollback closes it. Any failure stops the run and alerts ``claude-cto`` through Fleet
 Comms. Published files are never replaced and a tag is never moved: a failed
 pre-release is marked withdrawn and the next version replaces it.
 """
