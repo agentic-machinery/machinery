@@ -18,6 +18,7 @@ from lu_machinery.agent_runtime.sources_read_only import SERVER_RELATIVE_PATH, s
 from lu_machinery.common.repo_root import machinery_root, product_root
 from lu_machinery.dispatcher import agy_sandbox, runtime_context, write_boundary
 from lu_machinery.dispatcher.providers import PROVIDERS, load
+from lu_machinery.dispatcher.providers import codex as codex_provider
 from lu_machinery.dispatcher.runtime_context import read_roots
 from lu_machinery.dispatcher.types import ParsedResult, TaskSpec
 from lu_machinery.lib import rules_core
@@ -325,7 +326,8 @@ def test_cli_prompt_or_mode_regression(tmp_path, monkeypatch, provider, mode, ef
         if effort:
             expected += ["-c", "model_reasoning_effort=high"]
         expected += ["-c", 'shell_environment_policy.inherit="all"',
-                     "-c", "shell_environment_policy.ignore_default_excludes=false"]
+                     "-c", "shell_environment_policy.ignore_default_excludes=false",
+                     "-c", "developer_instructions=" + json.dumps(codex_provider._SHELL_RULES)]
         sources =[*_sources_read_only_flags(sources_tool_sets()[0])]
         if mode == "workspace-write":
             url = json.loads(sources_mcp_config(mode))["mcpServers"]["sources"]["url"]
