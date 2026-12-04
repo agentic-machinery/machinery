@@ -122,10 +122,10 @@ def _link_or_copy(src: str, dst: str) -> str:
         return shutil.copy2(src, dst)
 
 
-def _rewrite_config(config_path: Path, old_text: str, new_text: str) -> None:
-    text = config_path.read_text(encoding="utf-8")
-    assert old_text in text, f"{old_text!r} not found in {config_path}"
-    config_path.write_text(text.replace(old_text, new_text), encoding="utf-8")
+def _rewrite_config_url(config_path: Path, key: str, expected_old: Path, new_value: Path) -> None:
+    current = _git(config_path.parent, "config", "--file", str(config_path), "--get", key)
+    assert current == str(expected_old), f"{key}={current!r} != {str(expected_old)!r} in {config_path}"
+    _git(config_path.parent, "config", "--file", str(config_path), key, str(new_value))
 
 
 def _get_sandbox_template(
@@ -188,7 +188,7 @@ def _get_submodules_template(
     work = base / "work"
     shutil.copytree(base_template.remote, remote)
     shutil.copytree(base_template.work, work)
-    _rewrite_config(work / ".git/config", str(base_template.remote), str(remote))
+    _rewrite_config_url(work / ".git/config", "remote.origin.url", base_template.remote, remote)
     remotes = {}
     for name in ("leaf", "sub"):
         remotes[name] = base / f"{name}.git"
@@ -281,7 +281,7 @@ def push_sandbox(tmp_path, tmp_path_factory, request):
     work = tmp_path / "work"
     shutil.copytree(template.remote, remote)
     shutil.copytree(template.work, work)
-    _rewrite_config(work / ".git/config", str(template.remote), str(remote))
+    _rewrite_config_url(work / ".git/config", "remote.origin.url", template.remote, remote)
     sandbox = _instantiate_sandbox(tmp_path, template, remote=remote, work=work)
     try:
         yield sandbox
@@ -2853,8 +2853,14 @@ def submodules(tmp_path, tmp_path_factory, request):
     shutil.copytree(sub_template.leaf, remotes["leaf"])
     shutil.copytree(sub_template.sub, remotes["sub"])
     shutil.copytree(sub_template.work, work)
-    for rel in (".git/config", ".git/modules/sub/config", ".git/modules/sub/modules/leaf/config"):
-        _rewrite_config(work / rel, f"{sub_template.base}/", f"{tmp_path}/")
+    for rel, key, old_path, new_path in (
+        (".git/config", "remote.origin.url", sub_template.remote, remote),
+        (".git/config", "submodule.sub.url", sub_template.sub, remotes["sub"]),
+        (".git/modules/sub/config", "remote.origin.url", sub_template.sub, remotes["sub"]),
+        (".git/modules/sub/config", "submodule.leaf.url", sub_template.leaf, remotes["leaf"]),
+        (".git/modules/sub/modules/leaf/config", "remote.origin.url", sub_template.leaf, remotes["leaf"]),
+    ):
+        _rewrite_config_url(work / rel, key, old_path, new_path)
     sandbox = _instantiate_sandbox(tmp_path, base_template, remote=remote, work=work)
     sandbox.submodule_remotes = remotes
     sandbox.submodule_paths = {"sub": work / "sub", "leaf": work / "sub/leaf"}
