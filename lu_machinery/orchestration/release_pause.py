@@ -9,8 +9,10 @@ boundary, workers must verify both ``sender == "claude-cto"`` and the task-store
 ``run_nonce``) via ``verify`` before stopping work. After the install, ``status`` reports each
 target's positive settlement evidence, hand-off digest, and pushed-head match, and ``resume``
 verifies the live PR and exact head, reserves a durable takeover identity under lock, and
-dispatches one ``takeover`` worker per verified hand-off while refusing any task that did not
-hand off.
+dispatches one ``takeover`` worker per verified hand-off. A same-agent takeover carries
+that worker's own Claude or Codex account. A cross-agent ``--agent`` override carries no
+account flag. The dispatcher child starts without the caller's ambient account. Resume
+refuses any task that did not hand off.
 """
 
 from __future__ import annotations
@@ -65,6 +67,25 @@ PAUSE_PREFIX = "RELEASE-PAUSE"
 VALID_TERMINALS = frozenset({"merge", "ready"})
 VALID_PR_STATES = frozenset({"draft", "ready_held"})
 _KNOWN_START_REFUSALS = frozenset(item.value for item in StartRefusal)
+# Variables that select a Claude or Codex account, or that make a labelled
+# account refuse as an ambient conflict. The takeover dispatcher is a child of
+# whoever runs resume, so it must not inherit them: the argv's account flag is
+# the only account. Names match attempt_boundary's ambient auth set plus
+# CLAUDE_CONFIG_DIR, and codex_accounts' auth set plus CODEX_HOME.
+_AMBIENT_ACCOUNT_ENV = frozenset(
+    {
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CONFIG_DIR",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "CODEX_ACCESS_TOKEN",
+        "CODEX_HOME",
+    }
+)
+_ACCOUNT_FIELD_BY_AGENT = {"claude": "claude_account", "codex": "codex_account"}
 AUTHENTICATION_NOTE = (
     "Fleet Comms authority records caller-supplied sender without cryptographic caller "
     "authentication; workers must require sender=='claude-cto' and verify pause_id+token "
@@ -581,7 +602,16 @@ def _validate_pause_target(tid: Any, raw: Any) -> dict[str, Any]:
         raise ReleasePauseError("PAUSE_RECORD_INVALID", f"target {key_tid!r} task_id mismatch")
     _validate_nonempty_nonce(raw.get("run_nonce"), field=f"targets[{key_tid}].run_nonce", code="PAUSE_RECORD_INVALID")
     _validate_string_list(raw.get("owned_paths"), field=f"targets[{key_tid}].owned_paths", code="PAUSE_RECORD_INVALID")
-    for opt_str in ("repo", "repository", "branch", "agent", "model", "effort"):
+    for opt_str in (
+        "repo",
+        "repository",
+        "branch",
+        "agent",
+        "model",
+        "effort",
+        "claude_account",
+        "codex_account",
+    ):
         val = raw.get(opt_str)
         if val is not None and not isinstance(val, str):
             raise ReleasePauseError("PAUSE_RECORD_INVALID", f"targets[{key_tid}].{opt_str} must be a string or null")
@@ -1050,6 +1080,8 @@ def send_pause(
                     "agent": rec.get("agent") if isinstance(rec.get("agent"), str) else None,
                     "model": rec.get("model") if isinstance(rec.get("model"), str) else None,
                     "effort": rec.get("effort") if isinstance(rec.get("effort"), str) else "high",
+                    "claude_account": _recorded_account_label(rec.get("claude_account")),
+                    "codex_account": _recorded_account_label(rec.get("codex_account")),
                     "owned_paths": owned_paths,
                     "prompt_file": rec.get("prompt_file") if isinstance(rec.get("prompt_file"), str) else None,
                     "worktree_path": rec.get("worktree_path") if isinstance(rec.get("worktree_path"), str) else None,
@@ -1605,10 +1637,75 @@ def _verify_live_pr_for_takeover(
     return None
 
 
+def _recorded_account_label(value: Any) -> str | None:
+    """A non-blank account label, or ``None`` when the record does not carry one."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or _has_forbidden_chars(cleaned):
+        return None
+    return cleaned
+
+
+def _predecessor_account_label(
+    tasks_dir: Path, task_id: str, target: Mapping[str, Any], field: str
+) -> str | None:
+    """The paused worker's account: pause-target snapshot, else its task record."""
+    recorded = _recorded_account_label(target.get(field))
+    if recorded is not None:
+        return recorded
+    record, err = _load_task_record_strict(tasks_dir, task_id)
+    if err is not None or not isinstance(record, Mapping):
+        return None
+    return _recorded_account_label(record.get(field))
+
+
+def _takeover_account_argv(agent: str, label: str | None) -> tuple[list[str], str | None]:
+    """The account flag for a claude or codex takeover, or an error when it cannot be named.
+
+    Other agents carry no account. A missing or unknown label is a typed refusal:
+    resume does not dispatch onto the caller's ambient account.
+    """
+    if agent not in _ACCOUNT_FIELD_BY_AGENT:
+        return [], None
+    if label is None:
+        return [], "missing_predecessor_account"
+    if agent == "claude":
+        from lu_machinery.agent_runtime.attempt_boundary import (
+            ClaudeAccountRefused,
+            resolve_claude_account_label,
+        )
+
+        try:
+            canonical = resolve_claude_account_label(label)
+        except ClaudeAccountRefused:
+            return [], "predecessor_account_invalid"
+        return ["--claude-account", canonical], None
+    from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused, resolve_codex_account_label
+
+    try:
+        canonical = resolve_codex_account_label(label)
+    except CodexAccountRefused:
+        return [], "predecessor_account_invalid"
+    return ["--codex-account", canonical], None
+
+
+def _dispatcher_child_environ(source: Mapping[str, str]) -> dict[str, str]:
+    """``source`` without the caller's Claude or Codex account variables."""
+    return {key: value for key, value in source.items() if key not in _AMBIENT_ACCOUNT_ENV}
+
+
 def _default_dispatch_runner(argv: list[str]) -> tuple[int, str, str]:
     try:
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-        completed = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=120)
+        completed = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+            env=_dispatcher_child_environ(os.environ),
+        )
     except subprocess.TimeoutExpired:
         return -1, "", "dispatch_timeout_after_120s"
     except OSError as exc:
@@ -1978,6 +2075,23 @@ def resume_pause(
                 skipped.append({"task_id": tid, "reason": pr_refusal, "pr": entry["pr"]})
                 continue
 
+            # Require the predecessor's account only when the takeover seat is that
+            # worker's own agent. A cross-agent --agent override has no account to keep;
+            # the child still starts without the caller's account variables.
+            account_argv: list[str] = []
+            predecessor_agent = target.get("agent")
+            if (
+                isinstance(predecessor_agent, str)
+                and predecessor_agent == str(use_agent)
+                and str(use_agent) in _ACCOUNT_FIELD_BY_AGENT
+            ):
+                account_field = _ACCOUNT_FIELD_BY_AGENT[str(use_agent)]
+                account_label = _predecessor_account_label(root, tid, target, account_field)
+                account_argv, account_error = _takeover_account_argv(str(use_agent), account_label)
+                if account_error is not None:
+                    failed.append({"task_id": tid, "error": account_error})
+                    continue
+
             takeover_id = reuse_takeover_id or _takeover_task_id(tid)
             brief_text = _build_takeover_brief(pause_id=resolved_id, target=target, entry=entry)
             prompt_path = root / PAUSE_DIR_NAME / resolved_id / "resumes" / f"{tid}.prompt.md"
@@ -1994,6 +2108,7 @@ def resume_pause(
                 str(use_model),
                 "--effort",
                 str(use_effort),
+                *account_argv,
                 "--mode",
                 "workspace-write",
                 "--worktree",

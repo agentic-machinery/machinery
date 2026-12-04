@@ -43,6 +43,7 @@ def _write_task_record(tasks_dir: Path, task_id: str, **overrides: Any) -> Path:
         "agent": "claude",
         "model": "claude-haiku-5-5",
         "effort": "high",
+        "claude_account": "a",
         "repo": "machinery",
         "repository": "agentic-machinery/machinery",
         "worktree_branch": f"claude/{task_id}",
@@ -558,6 +559,8 @@ def test_resume_starts_takeover_for_task_that_did_not_hand_off(
     assert resumed["dispatched"][0]["state"] == "dispatched"
     assert calls[0][calls[0].index("--branch") + 1] == "claude/w-good-stop"
     assert calls[0][calls[0].index("--expected-head") + 1] == HEAD_A
+    assert calls[0][calls[0].index("--claude-account") + 1] == "a"
+    assert "--codex-account" not in calls[0]
     assert "--pinned-head" not in calls[0]
     prompt_text = Path(resumed["dispatched"][0]["prompt_file"]).read_text(encoding="utf-8")
     assert "takeover #501 then full-stop" in prompt_text
@@ -1252,3 +1255,200 @@ def test_force_admission_refused_during_release_pause_in_host_admission(
     with pytest.raises(dispatch_host_admission.Refused, match=r"--force-admission cannot override a release pause\."):
         dispatch_host_admission.report(unreadable, force_reason="attempt override")
     assert capsys.readouterr().err == ""
+
+
+def test_takeover_account_falls_back_to_the_callers_ambient_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: takeover account falls back to the caller's ambient account."""
+    tasks_dir, fleet_root = _setup_plane(tmp_path, monkeypatch)
+    caller_claude = tmp_path / "caller-claude"
+    caller_codex = tmp_path / "caller-codex"
+    caller_claude.mkdir()
+    caller_codex.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(caller_claude))
+    monkeypatch.setenv("CODEX_HOME", str(caller_codex))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "caller-claude-key")
+    monkeypatch.setenv("CODEX_ACCESS_TOKEN", "caller-codex-token")
+
+    _write_task_record(
+        tasks_dir, "w-claude", claude_account="b", worktree_branch="claude/w-claude", repo="machinery"
+    )
+    _write_task_record(
+        tasks_dir,
+        "w-codex",
+        agent="codex",
+        model="gpt-6.2-sol",
+        claude_account=None,
+        codex_account="b-sub",
+        worktree_branch="codex/w-codex",
+        repo="machinery",
+    )
+    _write_task_record(
+        tasks_dir,
+        "w-bare",
+        claude_account=None,
+        worktree_branch="claude/w-bare",
+        repo="machinery",
+    )
+    _write_task_record(
+        tasks_dir,
+        "w-bad",
+        claude_account="not-an-account",
+        worktree_branch="claude/w-bad",
+        repo="machinery",
+    )
+    rp.send_pause(
+        confirm_owner_go="OWNER-GO-2066",
+        pause_id="rp-account-01",
+        tasks_dir=tasks_dir,
+        fleet_root=fleet_root,
+        environ=CTO_ENV,
+    )
+    pause_path = tasks_dir / "release-pauses" / "rp-account-01" / "pause.json"
+    pause_data = json.loads(pause_path.read_text(encoding="utf-8"))
+    token = pause_data["token"]
+    assert pause_data["targets"]["w-claude"]["claude_account"] == "b"
+    assert pause_data["targets"]["w-codex"]["codex_account"] == "b-sub"
+    assert pause_data["targets"]["w-bare"]["claude_account"] is None
+
+    live_prs: dict[int, dict[str, Any]] = {}
+
+    def handoff(task_id: str, pr: int, *, account: dict[str, Any]) -> None:
+        branch = f"{'codex' if task_id == 'w-codex' else 'claude'}/{task_id}"
+        path, digest = _write_handoff_file(tasks_dir, task_id, HEAD_A, pr=pr)
+        rp.record_handoff(
+            pause_id="rp-account-01",
+            token=token,
+            task_id=task_id,
+            branch=branch,
+            head_sha=HEAD_A,
+            pr_number=pr,
+            handoff_path=path,
+            handoff_sha256=digest,
+            tasks_dir=tasks_dir,
+        )
+        _write_task_record(
+            tasks_dir,
+            task_id,
+            status="done",
+            push_state="pushed",
+            head_sha=HEAD_A,
+            remote_head_sha=HEAD_A,
+            worktree_branch=branch,
+            repo="machinery",
+            **account,
+        )
+        live_prs[pr] = {
+            "state": "open",
+            "draft": True,
+            "base": {"repo": {"full_name": "agentic-machinery/machinery"}},
+            "head": {"ref": branch, "sha": HEAD_A},
+            "labels": [],
+            "auto_merge": None,
+        }
+
+    handoff("w-claude", 701, account={"agent": "claude", "claude_account": "b"})
+    handoff(
+        "w-codex",
+        702,
+        account={"agent": "codex", "model": "gpt-6.2-sol", "claude_account": None, "codex_account": "b-sub"},
+    )
+    handoff("w-bare", 703, account={"agent": "claude", "claude_account": None})
+    handoff("w-bad", 704, account={"agent": "claude", "claude_account": "not-an-account"})
+
+    def refuse_launch(_argv: list[str]) -> tuple[int, str, str]:
+        pytest.fail("dry-run must not launch a dispatcher")
+
+    with pytest.raises(rp.ReleasePauseError) as refused:
+        rp.resume_pause(
+            pause_id="rp-account-01",
+            tasks_dir=tasks_dir,
+            python_executable="/fake/python",
+            environ=CTO_ENV,
+            dry_run=True,
+            dispatch_runner=refuse_launch,
+            pr_inspector=lambda _repo, number: live_prs[number],
+        )
+    assert refused.value.code == "RESUME_DISPATCH_FAILED"
+    details = refused.value.details
+    by_source = {item["source_task_id"]: item["argv"] for item in details["dispatched"]}
+    claude_argv = by_source["w-claude"]
+    codex_argv = by_source["w-codex"]
+    assert claude_argv[claude_argv.index("--claude-account") + 1] == "b"
+    assert "--codex-account" not in claude_argv
+    assert codex_argv[codex_argv.index("--codex-account") + 1] == "b-sub"
+    assert "--claude-account" not in codex_argv
+    for argv in (claude_argv, codex_argv):
+        assert str(caller_claude) not in argv
+        assert str(caller_codex) not in argv
+    assert details["failed"] == [
+        {"task_id": "w-bad", "error": "predecessor_account_invalid"},
+        {"task_id": "w-bare", "error": "missing_predecessor_account"},
+    ]
+
+    # The pause snapshot can lose the label; the predecessor's task record still supplies it.
+    pause_data = json.loads(pause_path.read_text(encoding="utf-8"))
+    pause_data["targets"]["w-claude"]["claude_account"] = None
+    pause_path.write_text(json.dumps(pause_data) + "\n", encoding="utf-8")
+    from_record = rp.resume_pause(
+        pause_id="rp-account-01",
+        task_ids=["w-claude"],
+        tasks_dir=tasks_dir,
+        python_executable="/fake/python",
+        environ=CTO_ENV,
+        dry_run=True,
+        dispatch_runner=refuse_launch,
+        pr_inspector=lambda _repo, number: live_prs[number],
+    )
+    recorded_argv = from_record["dispatched"][0]["argv"]
+    assert recorded_argv[recorded_argv.index("--claude-account") + 1] == "b"
+
+    def assert_cross_agent(task_id: str, override: str) -> None:
+        crossed = rp.resume_pause(
+            pause_id="rp-account-01",
+            task_ids=[task_id],
+            agent=override,
+            tasks_dir=tasks_dir,
+            python_executable="/fake/python",
+            environ=CTO_ENV,
+            dry_run=True,
+            dispatch_runner=refuse_launch,
+            pr_inspector=lambda _repo, number: live_prs[number],
+        )
+        argv = crossed["dispatched"][0]["argv"]
+        assert argv[argv.index("--agent") + 1] == override
+        assert "--claude-account" not in argv
+        assert "--codex-account" not in argv
+        assert str(caller_claude) not in argv
+        assert str(caller_codex) not in argv
+        assert crossed["failed"] == []
+
+    assert_cross_agent("w-claude", "codex")
+    assert_cross_agent("w-codex", "claude")
+
+    captured: dict[str, Any] = {}
+
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured["argv"] = argv
+        captured["env"] = kwargs.get("env")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(rp.subprocess, "run", fake_run)
+    rc, _out, _err = rp._default_dispatch_runner(list(recorded_argv))
+    assert rc == 0
+    child_env = captured["env"]
+    assert isinstance(child_env, dict)
+    for name in (
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "CODEX_ACCESS_TOKEN",
+    ):
+        assert name not in child_env
+    assert child_env.get("PATH")
