@@ -355,6 +355,8 @@ def test_resolve_reviewer_cli_help_documents_subject_seat():
     assert "--subject-seat" in help_text
     assert "--subject-family" in help_text
     assert "--owned-path" in help_text
+    assert "--claude-account" in help_text
+    assert "--claude-account b" in help_text
     assert "Default: none" in help_text
     assert "grok_build.py" in help_text
     assert "Outputs:" in help_text

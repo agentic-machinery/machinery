@@ -94,9 +94,13 @@ hand off, push, open or update the draft PR, and settle per
    REVIEW_PROFILE=infra   # or code, as derived above
    "$PY" -m lu_machinery.review.closeout_cli --state-file "$STATE" \
      target --mode branch --branch "$BRANCH" --base "origin/$BASE"
+   # Set CLAUDE_ACCOUNT to the account the review dispatch will run as (a, b, kk or szb),
+   # and pass that same --claude-account on the dispatch. Unset, the flag is omitted and
+   # Claude seats are judged on the dispatch default account.
    "$PY" -m lu_machinery.review.closeout_cli --state-file "$STATE" \
      resolve-reviewer --author-model "$AUTHOR_MODEL" --review-profile "$REVIEW_PROFILE" \
-     --domain "$REVIEW_PROFILE" --risk "$RISK"
+     --domain "$REVIEW_PROFILE" --risk "$RISK" \
+     ${CLAUDE_ACCOUNT:+--claude-account "$CLAUDE_ACCOUNT"}
    ```
 
    Add `--owned-path`, `--subject-seat` or `--subject-family` when the change governs a seat's
