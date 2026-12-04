@@ -1648,6 +1648,50 @@ def test_external_tee_with_null_redirect_allowed(repo: Path):
 @pytest.mark.parametrize(
     "command",
     [
+        'pytest tests -q > "$TMPDIR/pytest.log" 2>&1',
+        "pytest tests -q 2>&1 | tee ${TMPDIR}/installed-pytest.log",
+        "cp lu_machinery/assembly.py $TMPDIR/assembly-base.py",
+        'cp -r build "$LU_TASK_SCRATCH/candidate-dir"',
+    ],
+)
+def test_guard_refuses_a_write_target_under_the_sessions_temp_directory(
+    repo: Path, outside_dir: Path, command: str
+):
+    """#2111: the session's own absolute ``$TMPDIR`` / ``$LU_TASK_SCRATCH`` is a known value."""
+    result = _bash(repo, command, env={"TMPDIR": str(outside_dir), "LU_TASK_SCRATCH": str(outside_dir)})
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("tmpdir", "command"),
+    [
+        pytest.param("<link>", 'pytest tests -q > "$TMPDIR/pytest.log"', id="tmpdir-symlinked-into-primary"),
+        pytest.param("tmp", 'pytest tests -q > "$TMPDIR/pytest.log"', id="relative-tmpdir"),
+        pytest.param(None, 'pytest tests -q > "$TMPDIR/pytest.log"', id="unset-tmpdir"),
+        pytest.param("<outside>", "export TMPDIR=<primary>; bash -c 'echo x > $TMPDIR/f'", id="nested-rebound-tmpdir"),
+        pytest.param("<outside>", "export HOME=<primary>; bash -c 'echo x > $HOME/f'", id="nested-rebound-home"),
+    ],
+)
+def test_nested_script_using_the_hooks_value_of_a_rebound_variable_stays_refused(
+    repo: Path, outside_dir: Path, monkeypatch, tmpdir: str | None, command: str
+):
+    """#2111 defect class: a nested script expanded ``$HOME``/``$TMPDIR`` with the hook's own
+    value after the command rebound it. Controls: a ``$TMPDIR`` the guard cannot prove lies
+    outside the primary checkout (symlinked into it, relative, unset)."""
+    link = outside_dir / "tmp-into-primary"
+    link.symlink_to(repo, target_is_directory=True)
+    monkeypatch.delenv("TMPDIR", raising=False)
+    env = {"HOME": str(outside_dir)}
+    if tmpdir is not None:
+        env["TMPDIR"] = tmpdir.replace("<link>", str(link)).replace("<outside>", str(outside_dir))
+    result = _bash(repo, command.replace("<primary>", str(repo)), env=env)
+    assert result.returncode == 2, result.stderr
+    assert "BLOCKED by guard-primary-checkout-write" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         'tee ">"',
         'cp /tmp/x ">"',
         'mv /tmp/x ">>"',

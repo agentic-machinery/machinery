@@ -69,7 +69,8 @@ Shell values in Bash paths (issues #5404 / #8500)
 -------------------------------------------------
 Every Bash word is expanded before classification, in command order.
 ``$NAME`` / ``${NAME}`` take a value only when the variable is **known**, and
-``~`` / ``$HOME`` expand as the shell would. Quoted or backslash-escaped ``$``/``~``
+``~`` / ``$HOME`` expand as the shell would; ``$TMPDIR`` and ``$LU_TASK_SCRATCH`` take the
+hook's own value when it is an absolute path (#2111). Quoted or backslash-escaped ``$``/``~``
 stay literal.
 
 A variable is KNOWN only when its last assignment before the use is an
@@ -81,7 +82,8 @@ no ``|``/``&`` follows it. The first element of an ``&&``/``||`` chain
 A value with whitespace is not known (an unquoted use would word-split).
 
 Everything else makes the variable UNKNOWN for the rest of the command, and
-UNKNOWN shadows the inherited environment (no fallback — ``HOME`` included):
+UNKNOWN shadows the inherited environment (no fallback — ``HOME``, ``TMPDIR`` and
+``LU_TASK_SCRATCH`` included):
 an assignment inside an ``&&``/``||`` branch, ``if``/``case``/loop body, ``{ }``
 group, subshell / ``$(...)``, pipeline stage, background job or function;
 ``NAME+=``, ``NAME[i]=``, ``S=x cmd`` prefix assignments, ``${NAME:=x}``; a
@@ -97,7 +99,8 @@ A path containing any unknown expansion is BLOCKED as
 ``unresolved_shell_variable``: the unknown value may be absolute, empty or hold
 ``..``, so no literal prefix proves it stays out of the primary. ``git -C``
 directories and git pathspecs follow the same rule. Inherited variables that the
-command never assigns (other than ``HOME``) are unknown too.
+command never assigns (other than ``HOME``, ``TMPDIR`` and ``LU_TASK_SCRATCH``) are
+unknown too.
 
 ANSI-C quoting is refused, not decoded (#10633). This guard does not model how
 Bash expands ``$'...'`` escapes, so a Bash command holding an unquoted marker
@@ -806,6 +809,12 @@ def _tokenize(command: str) -> list[str]:
 # same-command shell variable expansion (issues #5404 / #8500)
 # ---------------------------------------------------------------------------
 
+# Variables the guard reads from its own environment while the command never binds them:
+# ``HOME`` as the shell would, and the session's temp roots (#2111) only as absolute paths.
+# Only the hook's own shell inherits them; a nested script (``sh -c``, ``eval``, ``find -exec``,
+# ``xargs``) may run under rebound values, so there they are unknown. The containment check
+# still decides every expanded path.
+_INHERITED_VARIABLES = ("HOME", "TMPDIR", "LU_TASK_SCRATCH")
 _VAR_REF_RE = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
 # ``NAME=``, ``NAME+=`` and ``NAME[i]=`` (group 2 subscript, group 3 ``+``).
 _ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+?)=", re.DOTALL)
@@ -959,7 +968,7 @@ class _Expander:
     can change — an assignment in a branch, compound command, subshell, pipeline
     stage or function; ``read``/``for``/``unset``/…; ``$(...)``; ``source`` — makes
     it unknown *from that point on*, and an unknown value shadows the
-    inherited environment (``$HOME`` included).
+    inherited environment (``$HOME``, ``$TMPDIR`` and ``$LU_TASK_SCRATCH`` included).
 
     The walk runs twice. The first pass only collects which names are ever
     assigned and how; the second uses that for code that can run again or later
@@ -967,8 +976,11 @@ class _Expander:
     if it was never made unknown and only ever held one literal value.
     """
 
-    def __init__(self, tokens: list[str], first: Optional[_Expander] = None) -> None:  # noqa: UP045
+    def __init__(
+        self, tokens: list[str], first: Optional[_Expander] = None, *, inherit: bool  # noqa: UP045
+    ) -> None:
         self.tokens = tokens
+        self.inherit = inherit  # the shell inherits the hook's environment (top level only)
         self.bindings: Bindings = {}
         self.values: dict[str, set[str]] = {}
         self.tainted: set[str] = set()
@@ -997,8 +1009,11 @@ class _Expander:
             return self.bindings.get(name) if name in (self.stable or ()) else None
         if name in self.bindings:
             return self.bindings[name]
-        if name == "HOME":
-            return os.environ.get("HOME") or None
+        if self.inherit and name in _INHERITED_VARIABLES:
+            value = os.environ.get(name) or None
+            if value is not None and name != "HOME" and not os.path.isabs(value):
+                return None
+            return value
         return None
 
     def _forget(self, name: str) -> None:
@@ -1019,7 +1034,7 @@ class _Expander:
 
     def _opaque(self) -> None:
         self.opaque_seen = True
-        for name in {*self.bindings, "HOME"}:
+        for name in {*self.bindings, *_INHERITED_VARIABLES}:
             self.bindings[name] = None
             self.tainted.add(name)
 
@@ -1216,18 +1231,19 @@ class _Expander:
         return segments
 
 
-def _expanded_segments(command: str) -> list[ShellSegment]:
+def _expanded_segments(command: str, *, inherit: bool = True) -> list[ShellSegment]:
     """Per-command segments of expanded words, in command order.
 
     Variable values come only from the command itself — earlier unconditional
-    top-level literal assignments — plus ``$HOME``/``~`` from the environment
-    while nothing in the command touches ``HOME``. Words whose value is unknown
+    top-level literal assignments — plus ``$HOME``/``~``, ``$TMPDIR`` and
+    ``$LU_TASK_SCRATCH`` from the environment while nothing in the command
+    touches them and ``inherit`` says the hook's own shell runs it. Words whose value is unknown
     carry ``unresolved_at``; ``_bash_path_decision`` blocks those.
     """
     tokens = _tokenize(command)
-    first = _Expander(tokens)
+    first = _Expander(tokens, inherit=inherit)
     first.run()
-    return _Expander(tokens, first=first).run()
+    return _Expander(tokens, first=first, inherit=inherit).run()
 
 
 def _redirect_targets(tokens: list[str]) -> list[str]:
@@ -2666,7 +2682,7 @@ def _cdpath_binding(segment: list[str]) -> bool | None:
     return None
 
 
-def _segments_with_cwd(command: str, cwd: str | None, uv_env: object = _UV_DIR_INHERITED):
+def _segments_with_cwd(command: str, cwd: str | None, uv_env: object = _UV_DIR_INHERITED, *, inherit: bool):
     """Yield expanded segments with the cwd they execute from.
 
     ``uv_env`` is the ``UV_WORKING_DIR`` the shell inherits. Each segment records the
@@ -2678,7 +2694,7 @@ def _segments_with_cwd(command: str, cwd: str | None, uv_env: object = _UV_DIR_I
     scope_cwds: dict[tuple[int, ...], str | None] = {(): cwd}
     scope_dirs: dict[tuple[int, ...], list[str | None]] = {(): []}
     scope_cdpath_empty: dict[tuple[int, ...], bool] = {(): False}
-    for segment in _expanded_segments(command):
+    for segment in _expanded_segments(command, inherit=inherit):
         scope = segment.scope
         if scope not in scope_cwds:
             scope_cwds[scope] = scope_cwds.get(scope[:-1], cwd)
@@ -2756,7 +2772,7 @@ def bash_write_targets(
         return [unknown]
     targets: list[str] = []
     pipeline: list[str] = []
-    for segment, effective_cwd, shell_cwd in _segments_with_cwd(command, cwd, uv_env):
+    for segment, effective_cwd, shell_cwd in _segments_with_cwd(command, cwd, uv_env, inherit=depth == 0):
         if segment.prev_op not in {"|", "|&"}:
             pipeline = []
         pipeline.extend(segment)
@@ -2991,7 +3007,7 @@ def bash_git_write_intents(
     """
     _refuse_nested_ansi_c_quoting(command, depth)
     intents: list[dict[str, object]] = []
-    segments = list(_segments_with_cwd(command, cwd))
+    segments = list(_segments_with_cwd(command, cwd, inherit=depth == 0))
     # The target probe sees neither the command's own environment nor its Git
     # configuration, so record every override the command names at any scope.
     words = [word for segment, _, _ in segments for word in segment]
