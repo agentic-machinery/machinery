@@ -2443,10 +2443,15 @@ def _supervisor_trace_env(record: dict) -> dict[str, str]:
 
     An inherited ``TRACEPARENT`` never passes through: the dispatcher validated it when it joined that trace, and the
     supervisor's own is this task's (TRACETEL-1128 Slice 3). A record with no trace identity gets none.
+    On a bound host, root variables are validated against the host binding and an inherited
+    dispatch-worktree ``LU_PRODUCT_ROOT`` is canonicalized to the bound product primary (#2067).
     """
+    from lu_machinery.dispatcher.environment import canonicalize_host_roots
     from lu_machinery.telemetry import emit
 
-    env = {name: value for name, value in os.environ.items() if name != emit.TRACEPARENT_ENV}
+    env = canonicalize_host_roots(
+        {name: value for name, value in os.environ.items() if name != emit.TRACEPARENT_ENV}
+    )
     if emit.trace_of(record) is not None:
         env[emit.TRACEPARENT_ENV] = emit.traceparent(record)
     return env

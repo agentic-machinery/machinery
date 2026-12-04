@@ -79,6 +79,7 @@ from __future__ import annotations
 import importlib
 import importlib.abc
 import importlib.machinery
+import os
 import re
 import sys
 import threading
@@ -94,6 +95,32 @@ _SQLITE_MODULES = frozenset({"sqlite3", "_sqlite3"})
 _NAME_RE = re.compile(r"scripts(?:\.[a-z_][a-z0-9_]*)+")
 _TOP = "scripts"
 _FINDER_LOCK = threading.Lock()
+# Root and host-binding variables that product package initialization (such as a product's
+# scripts/__init__.py) must never mutate on a machinery process (#2067).
+_PROTECTED_ROOT_ENV = frozenset({
+    *repo_root.MACHINERY_ENV_VARS,
+    repo_root.PRODUCT_ROOT_ENV,
+    "LEARN_UK_REPO_ROOT",
+    "LU_HOST_CONTEXT",
+    "LU_TASKS_DIR",
+    "LEARN_UKRAINIAN_BATCH_STATE_DIR",
+    "FLEET_COMMS_ROOT",
+    "LEARN_UKRAINIAN_OWNERSHIP_LEDGER",
+    "LU_GITHUB_CACHE_DIR",
+    "LEARN_UKRAINIAN_INFRA_PRIVATE_ROOT",
+    "LU_FLEET_REPO_SELECTOR_FILE",
+    "MONITOR_PROJECT_STATE_URL",
+    "LU_MONITOR_LOOPBACK",
+    "MONITOR_API_BASE_URL",
+    "MONITOR_API_URL",
+    "AB_MONITOR_URL",
+    "MONITOR_API_URLS",
+    "AB_MONITOR_URLS",
+    "MONITOR_BASE_URLS",
+    "DELEGATE_MONITOR_API",
+})
+_ENV_RESTORE_DEPTH = 0
+_ENV_BASELINE: dict[str, str | None] | None = None
 # The file finder's loaders, in the order the import system's path hook uses them.
 _LOADER_DETAILS = (
     (importlib.machinery.ExtensionFileLoader, importlib.machinery.EXTENSION_SUFFIXES),
@@ -132,7 +159,8 @@ def load_configured_module(name: str, *, product_root: Path | None = None) -> Mo
         # Recheck present ancestors: one can appear between the snapshot's prefix lookups.
         for index, prefix in enumerate(prefixes):
             if index >= start or prefix in cached_prefixes or prefix in sys.modules:
-                module = _load_part(name, prefix, scripts_dir)
+                with _preserve_root_env():
+                    module = _load_part(name, prefix, scripts_dir)
     return module
 
 
@@ -198,6 +226,35 @@ class _ProductFinder(importlib.abc.MetaPathFinder):
             raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
         _check_spec(self.name, fullname, spec, self.scripts_dir, is_leaf=fullname == self.name)
         return spec
+
+
+@contextmanager
+def _preserve_root_env() -> Iterator[None]:
+    """Snapshot and restore machinery root env vars around product module execution (#2067).
+
+    No lock is held while product code runs. Concurrent or nested guarded imports share the
+    clean baseline captured by the outermost active import so a second caller can never
+    snapshot and write back a transient mutation before the first restores it.
+    """
+    global _ENV_RESTORE_DEPTH, _ENV_BASELINE
+    with _FINDER_LOCK:
+        if _ENV_RESTORE_DEPTH == 0:
+            _ENV_BASELINE = {name: os.environ.get(name) for name in _PROTECTED_ROOT_ENV}
+        baseline = _ENV_BASELINE
+        _ENV_RESTORE_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _FINDER_LOCK:
+            assert baseline is not None
+            for name, previous in baseline.items():
+                if previous is None:
+                    os.environ.pop(name, None)
+                elif os.environ.get(name) != previous:
+                    os.environ[name] = previous
+            _ENV_RESTORE_DEPTH -= 1
+            if _ENV_RESTORE_DEPTH == 0:
+                _ENV_BASELINE = None
 
 
 @contextmanager

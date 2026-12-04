@@ -2,6 +2,7 @@
 
 import os
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -220,12 +221,40 @@ def _trace_env(options: object) -> dict[str, str]:
     return {emit.TRACEPARENT_ENV: emit.traceparent(options)}
 
 
+def canonicalize_host_roots(env: Mapping[str, str]) -> dict[str, str]:
+    """Validate root variables against the host binding and canonicalize worktree product roots (#2067).
+
+    When a full ``machinery.host.v1`` host binding is active, ``host_context.load_host_context``
+    validates every inherited root variable and fails closed with ``HostContextError`` on any
+    genuine conflict. A ``LU_PRODUCT_ROOT`` pointing at a registered dispatch worktree of the
+    bound default product is admitted for product entry points (#1779), but must not leak into a
+    child supervisor, child provider, or boundary launcher that can outlive that worktree: it is
+    canonicalized back to the bound product primary checkout.
+
+    On an unbound host (default context missing and ``LU_HOST_CONTEXT`` unset) or under a
+    sandbox state-only binding, returns a shallow copy of ``env`` unchanged.
+    """
+    from lu_machinery import host_context
+
+    result = dict(env)
+    try:
+        context = host_context.load_host_context(role="state", env=result)
+    except host_context.HostContextError as exc:
+        if exc.code == "missing_context" and CONTEXT_ENV not in result:
+            return result
+        raise
+    if isinstance(context, host_context.HostContext) and PRODUCT_ROOT_ENV in result:
+        result[PRODUCT_ROOT_ENV] = os.fspath(context.repos[context.products[context.default_product].repo])
+    return result
+
+
 def child_env(spec: TaskSpec) -> dict[str, str]:
-    source = os.environ
+    canonical = canonicalize_host_roots(os.environ)
+    source: Mapping[str, str] = canonical
     if spec.agent == "codex":
         from lu_machinery.agent_runtime.codex_accounts import codex_account_env
 
-        source = codex_account_env(spec.codex_account, source)
+        source = codex_account_env(spec.codex_account, canonical)
     names = _CONTEXT + _AUTH[spec.agent]
     if spec.provider == "openrouter" and spec.agent == "opencode":
         names = (*_CONTEXT, "OPENROUTER_API_KEY")
@@ -299,7 +328,7 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
     for name in (
         CONTEXT_ENV, PRIMARY_ROOT_ENV, LU_PRIMARY_ROOT_ENV, LU_STATE_ROOT_ENV, STATE_ROOT_ENV, REPOS_ROOT_ENV, PROFILE_PATH_ENV,
     ):
-        configured = os.environ.get(name, "")
+        configured = canonical.get(name, "")
         if configured:
             env[name] = configured
     # Git hooks and tools use the same interpreter in every provider and mode.

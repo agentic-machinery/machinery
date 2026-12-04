@@ -223,3 +223,292 @@ def _source(code: Path) -> Path:
     if code.parent.name == "__pycache__":
         return code.parent.parent / f"{code.name.split('.', 1)[0]}.py"
     return code
+
+
+_CHILD_DISPATCH_SUPERVISOR_PROBE = """
+import json, os, sys
+from pathlib import Path
+from lu_machinery import host_context
+from lu_machinery.common import repo_root
+from lu_machinery.dispatcher import environment, store, worker, write_boundary
+from lu_machinery.dispatcher.types import Invocation, TaskSpec
+from lu_machinery.ops.product_entry import load_configured_module
+
+worktree = Path(sys.argv[1])
+public_primary = Path(sys.argv[2])
+wrong_primary = Path(sys.argv[3])
+unregistered_product = Path(sys.argv[4])
+
+# 1. Importing product hooks (as worker.supervise does via load_post_start_code) must not
+# poison os.environ with LEARN_UKRAINIAN_PRIMARY_REPO_ROOT or clobber LU_PRODUCT_ROOT.
+worker.load_post_start_code(False)
+after_hooks = {
+    "legacy_primary": os.environ.get("LEARN_UKRAINIAN_PRIMARY_REPO_ROOT"),
+    "product_root": os.environ.get("LU_PRODUCT_ROOT"),
+    "state_root": str(repo_root.state_root()),
+}
+# Create a task record and run store.begin_settlement (the exact crash site on main).
+task_id = "child-probe-1"
+record = {"task_id": task_id, "run_nonce": "nonce-1", "status": "running", "schema_version": 2}
+task_path = store.record_path(task_id)
+task_path.parent.mkdir(parents=True, exist_ok=True)
+task_path.write_text(json.dumps(record), encoding="utf-8")
+store.begin_settlement(record)
+after_hooks["settling_at"] = bool(record.get("settling_at"))
+
+# Even if a product submodule raises after scripts/__init__.py mutates os.environ, root env is restored.
+raising_exc = None
+try:
+    load_configured_module("scripts.curriculum.broken_hook")
+except RuntimeError as exc:
+    raising_exc = str(exc)
+after_hooks["raising_exc"] = raising_exc
+after_hooks["legacy_primary_after_raise"] = os.environ.get("LEARN_UKRAINIAN_PRIMARY_REPO_ROOT")
+after_hooks["product_root_after_raise"] = os.environ.get("LU_PRODUCT_ROOT")
+
+# 2. Dispatcher supervisor, child provider, and write-boundary env builders canonicalize
+# an inherited dispatch-worktree LU_PRODUCT_ROOT back to the bound product primary.
+sup_env = worker._supervisor_trace_env({})
+spec = TaskSpec(
+    task_id="child-probe-2",
+    agent="codex",
+    model="gpt-6.2-sol",
+    effort="high",
+    mode="read-only",
+    worktree=worktree,
+    prompt_file=task_path.with_suffix(".prompt"),
+    final_file=task_path.with_suffix(".result"),
+)
+prov_env = environment.child_env(spec)
+write_boundary.credential_files = lambda *_: []
+minimal_inv = Invocation(["/bin/sh"], None, {"PATH": os.environ["PATH"]}, None)
+wb_argv = write_boundary.launcher(spec, minimal_inv, task_path)
+wb_host_envs = [wb_argv[i + 1] for i in range(len(wb_argv) - 1) if wb_argv[i] == "--host-env"]
+wb_product = [item.split("=", 1)[1] for item in wb_host_envs if item.startswith("LU_PRODUCT_ROOT=")]
+
+# 3. Genuine conflicts still fail closed with HostContextError naming the variable.
+conflicts = {}
+for label, var, bad_val in (
+    ("supervisor_bad_legacy", "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", str(wrong_primary)),
+    ("child_bad_legacy", "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", str(wrong_primary)),
+    ("boundary_bad_product", "LU_PRODUCT_ROOT", str(unregistered_product)),
+):
+    saved = os.environ.get(var)
+    os.environ[var] = bad_val
+    try:
+        try:
+            if label.startswith("supervisor"):
+                worker._supervisor_trace_env({})
+            elif label.startswith("child"):
+                environment.child_env(spec)
+            else:
+                write_boundary.launcher(spec, minimal_inv, task_path)
+            conflicts[label] = "UNEXPECTED_OK"
+        except host_context.HostContextError as exc:
+            conflicts[label] = f"{exc.code}: {exc}"
+    finally:
+        if saved is None:
+            os.environ.pop(var, None)
+        else:
+            os.environ[var] = saved
+
+print(json.dumps({
+    "after_hooks": after_hooks,
+    "supervisor_product": sup_env.get("LU_PRODUCT_ROOT"),
+    "provider_product": prov_env.get("LU_PRODUCT_ROOT"),
+    "boundary_product": wb_product,
+    "conflicts": conflicts,
+}))
+"""
+
+
+def test_child_dispatch_inherits_worktree_root_variables_and_crashes_supervisor(tmp_path):
+    """Defect class: child dispatch inherits worktree root variables and crashes its supervisor (#2067).
+
+    On a bound host with distinct machinery and product checkouts, a child dispatch started from
+    a dispatch worktree with canonical host roots (LEARN_UKRAINIAN_PRIMARY_REPO_ROOT unset) or an
+    inherited dispatch-worktree LU_PRODUCT_ROOT must not let product hook imports poison
+    os.environ and crash store.begin_settlement, nor leak the parent worktree into child
+    supervisors, providers, or boundary launchers. Genuine root conflicts still refuse typed.
+    """
+    from tests.host_context.conftest import build_host_layout
+
+    layout = build_host_layout(tmp_path)
+    public = Path(layout.data["repos"]["public"])
+    _git(public, "checkout", "-q", "-B", "main")
+    shutil.copytree(_PRODUCT_TREE, public, dirs_exist_ok=True)
+    # Remove admission_policy.v1.json before creating the detached worktree so it exists only
+    # in the bound primary checkout (mirroring a sparse dispatch worktree).
+    (public / "scripts" / "curriculum" / "admission_policy.v1.json").unlink()
+    # Product scripts/__init__.py mirrors learn-ukrainian's import-time env binding.
+    (public / "scripts" / "curriculum").mkdir(parents=True, exist_ok=True)
+    (public / "scripts" / "__init__.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "from lu_machinery.common.repo_root import PRIMARY_ROOT_ENV, PRODUCT_ROOT_ENV, main_checkout_root\n"
+        "_CHECKOUT = Path(os.path.abspath(__file__)).parents[1]\n"
+        "_INHERITED = os.environ.get(PRODUCT_ROOT_ENV)\n"
+        "if not _INHERITED or main_checkout_root(Path(_INHERITED)) == main_checkout_root(_CHECKOUT):\n"
+        "    os.environ[PRODUCT_ROOT_ENV] = str(_CHECKOUT)\n"
+        "os.environ.setdefault(PRIMARY_ROOT_ENV, str(main_checkout_root(_CHECKOUT)))\n",
+        encoding="utf-8",
+    )
+    (public / "scripts" / "curriculum" / "review_hooks.v1.json").write_text(
+        json.dumps({
+            "schema": "learn-ukrainian.review-hooks",
+            "schema_version": 1,
+            "origin": "scripts/curriculum/review_hooks.v1.json",
+            "attempt_hooks": "scripts.curriculum.hooks",
+        }),
+        encoding="utf-8",
+    )
+    (public / "scripts" / "curriculum" / "hooks.py").write_text(
+        "def bind_evidence_modules():\n    return None\n"
+        "def bind_receipt_modules():\n    return None\n",
+        encoding="utf-8",
+    )
+    (public / "scripts" / "curriculum" / "broken_hook.py").write_text(
+        "import os\n"
+        "os.environ['LEARN_UKRAINIAN_PRIMARY_REPO_ROOT'] = '/tmp/poison-on-raise'\n"
+        "raise RuntimeError('boom-after-env-mutation')\n",
+        encoding="utf-8",
+    )
+    _git(public, "add", "-A")
+    _git(public, "commit", "-qm", "add product hooks")
+    public_wt = public / ".worktrees" / "dispatch" / "codex" / "parent-task"
+    _git(public, "worktree", "add", "-q", "--detach", str(public_wt))
+    # Place admission_policy.v1.json only in the bound primary checkout (absent from the
+    # detached dispatch worktree, mirroring a sparse worktree) so CLI canonicalization is
+    # directly exercised when --dry-run runs with LU_PRODUCT_ROOT=public_wt.
+    shutil.copy2(
+        _PRODUCT_TREE / "scripts" / "curriculum" / "admission_policy.v1.json",
+        public / "scripts" / "curriculum" / "admission_policy.v1.json",
+    )
+    _git(public, "add", "scripts/curriculum/admission_policy.v1.json")
+    _git(public, "commit", "-qm", "add admission policy")
+    public_origin = tmp_path / "public-origin.git"
+    _git(public, "clone", "--bare", "-q", ".", str(public_origin))
+    _git(public, "remote", "set-url", "origin", str(public_origin))
+    _git(public, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    kube = tmp_path / "checkouts" / "kube-dojo"
+    kube.mkdir(parents=True)
+    _git(kube, "init", "-q", "-b", "main")
+    _git(kube, "commit", "--allow-empty", "-qm", "init kube-dojo")
+    kube_wt = kube / ".worktrees" / "dispatch" / "codex" / "kd-task"
+    _git(kube, "worktree", "add", "-q", "--detach", str(kube_wt))
+
+    unregistered = tmp_path / "unregistered-product"
+    unregistered.mkdir()
+
+    base_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path / "home"),
+        "TMPDIR": str(tmp_path),
+        "LANG": "C.UTF-8",
+        "LU_HOST_CONTEXT": str(layout.file),
+        "LU_STATE_ROOT": layout.data["state_root"],
+        "LU_PYTHON": str(layout.python),
+        "LU_PRODUCT_ROOT": str(public_wt),
+        # LEARN_UKRAINIAN_PRIMARY_REPO_ROOT deliberately unset (canonical bound-host env).
+    }
+    Path(base_env["HOME"]).mkdir()
+
+    probe = subprocess.run(
+        [
+            str(layout.python),
+            "-I",
+            "-c",
+            _CHILD_DISPATCH_SUPERVISOR_PROBE,
+            str(kube_wt),
+            str(public),
+            str(kube),
+            str(unregistered),
+        ],
+        cwd=kube_wt,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert probe.returncode == 0, probe.stderr[-4000:]
+    report = json.loads(probe.stdout)
+    assert report["after_hooks"] == {
+        "legacy_primary": None,
+        "product_root": str(public_wt),
+        "state_root": layout.data["state_root"],
+        "settling_at": True,
+        "raising_exc": "boom-after-env-mutation",
+        "legacy_primary_after_raise": None,
+        "product_root_after_raise": str(public_wt),
+    }
+    assert report["supervisor_product"] == str(public)
+    assert report["provider_product"] == str(public)
+    assert report["boundary_product"] == [str(public)]
+    assert report["conflicts"] == {
+        "supervisor_bad_legacy": "legacy_conflict: LEARN_UKRAINIAN_PRIMARY_REPO_ROOT disagrees with host context",
+        "child_bad_legacy": "legacy_conflict: LEARN_UKRAINIAN_PRIMARY_REPO_ROOT disagrees with host context",
+        "boundary_bad_product": "legacy_conflict: LU_PRODUCT_ROOT disagrees with host context",
+    }
+
+    # CLI entry succeeds for a child dispatch started from a worktree with canonical host roots
+    # (LEARN_UKRAINIAN_PRIMARY_REPO_ROOT unset, LU_PRODUCT_ROOT pointing at a dispatch worktree).
+    dry_run = subprocess.run(
+        [
+            str(layout.python),
+            "-I",
+            "-m",
+            "lu_machinery.dispatch",
+            "dispatch",
+            "--agent",
+            "sol",
+            "--model",
+            CURRENT_SOL,
+            "--effort",
+            "high",
+            "--mode",
+            "read-only",
+            "--repo",
+            "public",
+            "--worktree",
+            "--prompt",
+            "Report repository identity; change nothing.",
+            "--dry-run",
+        ],
+        cwd=kube_wt,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert dry_run.returncode == 0, (dry_run.stdout, dry_run.stderr)
+    plan = json.loads(dry_run.stdout)
+    assert Path(plan["worktree"]).parents[1] == public / ".worktrees" / "dispatch"
+    assert Path(plan["record_path"]).parent == Path(layout.data["state_root"]) / "batch_state" / "tasks"
+
+    # CLI entry still refuses a genuine root conflict with exit 2 and names the variable.
+    refused = subprocess.run(
+        [
+            str(layout.python),
+            "-I",
+            "-m",
+            "lu_machinery.dispatch",
+            "dispatch",
+            "--agent",
+            "sol",
+            "--model",
+            CURRENT_SOL,
+            "--mode",
+            "read-only",
+            "--prompt",
+            "probe",
+            "--dry-run",
+        ],
+        cwd=kube_wt,
+        env={**base_env, "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT": str(kube)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert refused.returncode == 2, (refused.stdout, refused.stderr)
+    assert "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT disagrees with host context" in refused.stderr

@@ -111,8 +111,11 @@ _TEST_SLOT_SETTINGS = frozenset({
 # these as ``--host-env NAME=VALUE`` and applies them to itself only. The provider gets separate, validated
 # test-slot settings. No credential is ever one of these values.
 _HOST_CONTEXT = frozenset({
-    "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", "LEARN_UKRAINIAN_GITHUB_SLUG", "LEARN_UKRAINIAN_STATE_ROOT",
-    "LEARN_UKRAINIAN_PYTHON", "LU_PRODUCT_ROOT", "LU_SCRATCH_ROOT", "LU_RUNTIME_TMP_BASE_ROOT", "LU_TASKS_DIR",
+    "LU_HOST_CONTEXT", "LU_PRIMARY_REPO_ROOT", "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT",
+    "LU_GITHUB_SLUG", "LEARN_UKRAINIAN_GITHUB_SLUG",
+    "LU_STATE_ROOT", "LEARN_UKRAINIAN_STATE_ROOT",
+    "LU_PYTHON", "LEARN_UKRAINIAN_PYTHON",
+    "LU_REPOS_ROOT", "LU_PRODUCT_ROOT", "LU_SCRATCH_ROOT", "LU_RUNTIME_TMP_BASE_ROOT", "LU_TASKS_DIR",
     "FLEET_COMMS_ROOT", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
     "XDG_CACHE_HOME", "XDG_DATA_HOME", "GH_CONFIG_DIR", "DELEGATE_MONITOR_API", "LU_DISPATCH_ISOLATION",
     "LU_OPSEC_NEEDLES_FILE",
@@ -404,8 +407,11 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None) -> 
                 raise ValueError("write_boundary_refused: a Savant write run needs its patch descriptor")
             argv += ["--draft-patch-fd", str(draft_fd)]
             argv += [arg for path in owned for arg in ("--owned-path", path)]
-    host = {name: os.environ.get(name, "") for name in _HOST_CONTEXT
-            if (os.environ.get(name) and name not in invocation.env)
+    from lu_machinery.dispatcher.environment import canonicalize_host_roots
+
+    host_source = canonicalize_host_roots(os.environ)
+    host = {name: host_source.get(name, "") for name in _HOST_CONTEXT
+            if (host_source.get(name) and name not in invocation.env)
             or (name in (_HOST_ROOTS | _TEST_SLOT_SETTINGS) and name in invocation.env)}
     # The launcher starts with the provider's environment. Its own GitHub reads (the published address ranges, the
     # github-read relay) use the dispatcher's gh login, never gh under a provider's private config root, where it

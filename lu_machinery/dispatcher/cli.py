@@ -1356,9 +1356,13 @@ def main(argv=None) -> int:
     import json
     import subprocess
 
-    from lu_machinery.dispatcher import host_admission, store, worker
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+    from lu_machinery.dispatcher import environment, host_admission, store, worker
 
     try:
+        canonical_roots = environment.canonicalize_host_roots(os.environ)
+        if PRODUCT_ROOT_ENV in canonical_roots and canonical_roots[PRODUCT_ROOT_ENV] != os.environ.get(PRODUCT_ROOT_ENV):
+            os.environ[PRODUCT_ROOT_ENV] = canonical_roots[PRODUCT_ROOT_ENV]
         if args.command == "status-or-fail":
             return _status_or_fail(args)
         if args.command == "dispatch":
