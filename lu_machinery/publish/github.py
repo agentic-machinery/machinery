@@ -729,7 +729,7 @@ def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment):
         state = "needs-CF"
     if state not in {"APPROVED", "needs-CF"}:
         raise gate.PublishBlocked(f"OPSEC: merge refused: recorded review verdict is {state} at this head.")
-    needs_approval = (bool(recorder) or tier == "high") and tier != "trivial"
+    needs_approval = content or ((bool(recorder) or tier == "high") and tier != "trivial")
     if not needs_approval:
         try:
             from lu_machinery.review.security_paths import is_security_sensitive_change
@@ -1870,7 +1870,7 @@ def _pr_create_tier(
         # GitHub REST compare caps files at 300; unseen files cannot be proved Trivial.
         return "high"
     entry = _fleet_catalog_entry(dest, environment)
-    repo_ref = entry[0].repo.key if entry is not None else gh_repo
+    repo_ref = entry[0].repo.key if entry is not None else _github_slug_or_none(dest)
     return classify_pr_files(files, repository=repo_ref)
 
 
@@ -1910,7 +1910,7 @@ def _pr_edit_tier(
             f"PR_TIER_UNVERIFIABLE: PR #{number} files payload in {gh_repo} is malformed; nothing was updated."
         )
     entry = _fleet_catalog_entry(dest, environment)
-    repo_ref = entry[0].repo.key if entry is not None else gh_repo
+    repo_ref = entry[0].repo.key if entry is not None else _github_slug_or_none(dest)
     return classify_pr_files([item for page in pages for item in page], repository=repo_ref)
 
 

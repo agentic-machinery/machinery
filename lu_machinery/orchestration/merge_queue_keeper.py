@@ -2028,6 +2028,14 @@ def _canonical_slug(repository: str) -> str:
     return repository.strip().casefold() if isinstance(repository, str) and repository.isascii() else "unknown"
 
 
+def _classifier_repository(repository: str) -> str | None:
+    """Repository identifier for fleet-scoped classifiers: only ``github.com`` slugs resolve."""
+    normalized = normalize_repository(repository)
+    if normalized.startswith("github.com/"):
+        return normalized.split("/", 1)[1]
+    return None
+
+
 def _queue_hold_alert(
     previous: dict[str, Any],
     *,
@@ -3073,6 +3081,7 @@ def run(
     login = gh.identity()
     verdict_login = direct_config.verdict_recorder_login or login if direct_config is not None else login
     canonical_repo = _canonical_slug(gh.repository)
+    classifier_repo = _classifier_repository(gh.repository)
     repo_matches_direct = (
         direct_config is not None
         and normalize_repository(gh.repository) == normalize_repository(direct_config.repository)
@@ -3307,9 +3316,9 @@ def run(
             comments = gh.comments(number)
             file_rows = gh.pr_file_rows(number)
             files = pr_file_paths(file_rows)
-            tier = classify_pr_files(file_rows, repository=canonical_repo)
+            tier = classify_pr_files(file_rows, repository=classifier_repo)
             low_tier = tier in {"trivial", "low"}
-            learner_content = changes_learner_content(files, repository=canonical_repo)
+            learner_content = changes_learner_content(files, repository=classifier_repo)
             verdict = lookup_verdict(
                 comments, head, verdict_login, learner_content=learner_content, low_tier=low_tier,
             )
@@ -3539,9 +3548,9 @@ def run(
                 fresh_comments = gh.comments(number)
                 fresh_file_rows = gh.pr_file_rows(number)
                 fresh_files = pr_file_paths(fresh_file_rows)
-                fresh_tier = classify_pr_files(fresh_file_rows, repository=canonical_repo)
+                fresh_tier = classify_pr_files(fresh_file_rows, repository=classifier_repo)
                 fresh_low = fresh_tier in {"trivial", "low"}
-                fresh_learner = changes_learner_content(fresh_files, repository=canonical_repo)
+                fresh_learner = changes_learner_content(fresh_files, repository=classifier_repo)
                 fresh_verdict = lookup_verdict(
                     fresh_comments, head, verdict_login, learner_content=fresh_learner, low_tier=fresh_low,
                 )
@@ -3846,9 +3855,9 @@ def run(
                             moved_comments = gh.comments(number)
                             moved_file_rows = gh.pr_file_rows(number)
                             moved_files = pr_file_paths(moved_file_rows)
-                            moved_tier = classify_pr_files(moved_file_rows, repository=canonical_repo)
+                            moved_tier = classify_pr_files(moved_file_rows, repository=classifier_repo)
                             moved_low = moved_tier in {"trivial", "low"}
-                            moved_learner = changes_learner_content(moved_files, repository=canonical_repo)
+                            moved_learner = changes_learner_content(moved_files, repository=classifier_repo)
                             moved_verdict = lookup_verdict(
                                 moved_comments,
                                 current_head,
@@ -3889,8 +3898,8 @@ def run(
                     if learner_content is None:
                         file_rows = gh.pr_file_rows(number)
                         files = pr_file_paths(file_rows)
-                        learner_content = changes_learner_content(files, repository=canonical_repo)
-                    tier = classify_pr_files(file_rows, repository=canonical_repo)
+                        learner_content = changes_learner_content(files, repository=classifier_repo)
+                    tier = classify_pr_files(file_rows, repository=classifier_repo)
                     low_tier = tier in {"trivial", "low"}
                     current_verdict = lookup_verdict(
                         current_comments, head, verdict_login, learner_content=learner_content, low_tier=low_tier,

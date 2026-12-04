@@ -317,9 +317,15 @@ def test_english_fleet_repo_content_skips_ukrainian_quorum(monkeypatch):
         assert sweep.changes_learner_content(["scripts/example.py"], repository=product_id) is False
 
 
-def test_unknown_repo_fails_closed_to_ukrainian_quorum(monkeypatch):
+def test_unknown_repo_fails_closed_to_ukrainian_quorum(monkeypatch, tmp_path):
     """Control class: silent quorum bypass for an unresolved repository (#2100)."""
+    import json
+    import subprocess
+
+    from lu_machinery.opsec import prepublish as gate
     from lu_machinery.orchestration import fleet_repos
+    from lu_machinery.orchestration import merge_queue_keeper as keeper
+    from lu_machinery.publish import github as publisher
 
     paths = ["src/content/docs/prerequisites/philosophy-design/module-1.1-why-kubernetes-won.md"]
     for bad_repo in (
@@ -328,11 +334,30 @@ def test_unknown_repo_fails_closed_to_ukrainian_quorum(monkeypatch):
         "   ",
         "unknown/repo",
         "github.com/kube-dojo/kube-dojo.github.io",
+        "ghe.example/kube-dojo/kube-dojo.github.io",
         "kube-dojo\u200b",
     ):
         assert sweep.changes_learner_content(paths, repository=bad_repo) is True
         assert sweep.changes_learner_content(["README.md"], repository=bad_repo) is True
         assert sweep.requires_ukrainian_behavior_receipt(paths, repository=bad_repo) is True
+
+    # F1: non-github.com host destinations must not strip the host and match a registered public slug.
+    assert keeper._classifier_repository("ghe.example/kube-dojo/kube-dojo.github.io") is None
+    assert keeper._classifier_repository("github.com/kube-dojo/kube-dojo.github.io") == "kube-dojo/kube-dojo.github.io"
+    readme_row = {"filename": "README.md", "status": "modified"}
+
+    def ghe_runner(argv, **_kw):
+        endpoint = argv[4]
+        payload = {"files": [readme_row]} if "/compare/" in endpoint else [[readme_row]]
+        return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
+
+    ghe_dest = "ghe.example/kube-dojo/kube-dojo.github.io"
+    assert publisher._pr_create_tier(
+        ghe_runner, ghe_dest, "kube-dojo/kube-dojo.github.io", "main", "feat/readme", tmp_path, {},
+    ) == "ukrainian-content"
+    assert publisher._pr_edit_tier(
+        ghe_runner, ghe_dest, "kube-dojo/kube-dojo.github.io", 1, tmp_path, {},
+    ) == "ukrainian-content"
 
     # An unreadable fleet catalog also fails closed even for a registered key.
     monkeypatch.setattr(
@@ -341,6 +366,32 @@ def test_unknown_repo_fails_closed_to_ukrainian_quorum(monkeypatch):
         lambda *_a, **_kw: (_ for _ in ()).throw(fleet_repos.FleetRepoError("catalog unreadable")),
     )
     assert sweep.changes_learner_content(paths, repository="kube-dojo") is True
+
+    # F2: when strict fleet resolution fails closed on a recorder-disabled repo with no verdict
+    # markers (lookup_verdict -> needs-CF), pr-merge must refuse rather than fall through.
+    monkeypatch.setattr(
+        gate,
+        "catalog",
+        lambda: {
+            "public": {"github": "unit/public", "default": True, "verdict_recorder": True},
+            "hramatka": {"github": "learn-ukrainian/hramatka", "default": False, "verdict_recorder": False},
+        },
+    )
+
+    def hramatka_runner(argv, **_kw):
+        endpoint = argv[4]
+        if endpoint.startswith("user"):
+            payload: object = {"login": "fleet"}
+        elif "/comments" in endpoint:
+            payload = [[]]
+        else:
+            payload = [[{"filename": "lu_machinery/common/example.py", "status": "modified"}]]
+        return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
+
+    with pytest.raises(gate.PublishBlocked, match="no cross-family APPROVE"):
+        publisher._refuse_incomplete_seats(
+            "github.com/learn-ukrainian/hramatka", 1, SHA, hramatka_runner, tmp_path, {},
+        )
 
     # End-to-end: an unresolved repository requires Ukrainian seats and cannot pass on one code APPROVE.
     approve = comment(family="anthropic")
