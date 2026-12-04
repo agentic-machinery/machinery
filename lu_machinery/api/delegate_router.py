@@ -558,7 +558,7 @@ def _delegate_task_rows(
     When *repository* is set, raw task state is filtered by the authoritative
     ``repository`` / ``repository_id`` contract **before** totals, sorting, and
     any caller-side pagination. Unscoped calls (Monitor HTTP + other consumers)
-    keep the historical full inventory.
+    include the retained inventory across repositories.
 
     Repository attribution is filter-only: the returned summary rows preserve the
     legacy public shape and never include ``repository`` / ``repository_id``.
@@ -567,8 +567,8 @@ def _delegate_task_rows(
     History (#8625): ``stale_task_records archive`` moves old terminal records
     into ``archive/``. A query that can match a terminal status (``None`` for
     all, ``done``, ``failed``, …) reads the hot directory and the archive
-    through :func:`iter_task_records`, so totals and listings keep the full
-    history. Active queries (running, spawning, ``needs_finalize``) read the
+    through :func:`iter_task_records`, so totals and listings cover the retained
+    horizon after task-store retention. Active queries (running, spawning, ``needs_finalize``) read the
     hot directory only: nothing in the archive can match them.
     """
     # One scan mutates the process-wide task cache and the sidecar index.
