@@ -7,6 +7,7 @@ In-process tests call the hook's main with hand-written pre-push input.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ import sys
 import time
 import tracemalloc
 import zlib
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -26,7 +28,6 @@ from lu_machinery.common.repo_root import machinery_root
 from lu_machinery.opsec import git_push
 from lu_machinery.opsec import prepublish as gate
 from lu_machinery.publish import github
-from tests.helpers.product_tree import configured_roots  # noqa: F401
 from tests.host_context.conftest import build_host_layout, installed_hook_env
 from tests.opsec_fixtures import (
     CATALOG,
@@ -72,28 +73,177 @@ def _repository(path, *, bare=False):
     return path
 
 
-@pytest.fixture
-def push_sandbox(tmp_path):
-    """A shim copy with synthetic tooling, a work repository and a bare local (public) remote."""
-    root = tmp_path / "public-fixture"
-    shutil.copytree(machinery_root(), root / "lu_machinery", ignore=shutil.ignore_patterns("__pycache__"))
-    (root / "lu_machinery/config/fleet_repos.yaml").write_text(json.dumps({"repos": CATALOG}))
-    (root / ".venv").symlink_to(Path(sys.executable).parent.parent, target_is_directory=True)
-    _git(tmp_path, "init", "-q", str(root))
-    tooling = make_tooling(tmp_path / "private-fixture/tools/public_opsec_scan")
-    remote = _repository(tmp_path / "remote.git", bare=True)
-    work = _repository(tmp_path / "work")
+@dataclass(frozen=True)
+class _SandboxTemplate:
+    base: Path
+    root_git: Path
+    machinery: Path
+    private_fixture: Path
+    empty_bare: Path
+    remote: Path
+    work: Path
+
+
+@dataclass(frozen=True)
+class _SubmodulesTemplate:
+    base: Path
+    remote: Path
+    sub: Path
+    leaf: Path
+    work: Path
+
+
+_SANDBOX_TEMPLATES: dict[tuple[Path, Path], _SandboxTemplate] = {}
+_SUBMODULES_TEMPLATES: dict[tuple[Path, Path], _SubmodulesTemplate] = {}
+
+
+def _set_files_writable(directory: Path, *, writable: bool) -> None:
+    for root_dir, _, files in os.walk(directory):
+        for name in files:
+            path = Path(root_dir) / name
+            if path.is_symlink():
+                continue
+            mode = path.stat().st_mode
+            new_mode = (mode | 0o200) if writable else (mode & ~0o222)
+            if new_mode != mode:
+                path.chmod(new_mode)
+
+
+_HARDLINK_FALLBACK_ERRNOS = frozenset({errno.EXDEV, errno.EMLINK, errno.EPERM, errno.EOPNOTSUPP})
+
+
+def _link_or_copy(src: str, dst: str) -> str:
+    try:
+        os.link(src, dst)
+        return dst
+    except OSError as exc:
+        if exc.errno not in _HARDLINK_FALLBACK_ERRNOS:
+            raise
+        return shutil.copy2(src, dst)
+
+
+def _rewrite_config(config_path: Path, old_text: str, new_text: str) -> None:
+    text = config_path.read_text(encoding="utf-8")
+    assert old_text in text, f"{old_text!r} not found in {config_path}"
+    config_path.write_text(text.replace(old_text, new_text), encoding="utf-8")
+
+
+def _get_sandbox_template(
+    tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
+) -> _SandboxTemplate:
+    """Build the immutable fixture repositories and package tree once per pytest worker."""
+    key = (tmp_path_factory.getbasetemp(), machinery_root())
+    cached = _SANDBOX_TEMPLATES.get(key)
+    if cached is not None and cached.base.exists():
+        return cached
+    base = tmp_path_factory.mktemp("push-sandbox-template")
+    root = base / "public-fixture"
+    machinery = root / "lu_machinery"
+    shutil.copytree(machinery_root(), machinery, ignore=shutil.ignore_patterns("__pycache__"))
+    (machinery / "config/fleet_repos.yaml").write_text(json.dumps({"repos": CATALOG}))
+    _set_files_writable(machinery, writable=False)
+    _git(base, "init", "-q", str(root))
+    private_fixture = base / "private-fixture"
+    make_tooling(private_fixture / "tools/public_opsec_scan")
+    empty_bare = _repository(base / "empty-bare.git", bare=True)
+    remote = _repository(base / "remote.git", bare=True)
+    work = _repository(base / "work")
     (work / "file.txt").write_text("clean\n")
     _git(work, "add", "file.txt")
     _git(work, "commit", "-q", "-m", "clean base")
     _git(work, "remote", "add", "origin", str(remote))
     _git(work, "push", "-q", "-u", "origin", "trunk")
+    template = _SandboxTemplate(
+        base=base,
+        root_git=root / ".git",
+        machinery=machinery,
+        private_fixture=private_fixture,
+        empty_bare=empty_bare,
+        remote=remote,
+        work=work,
+    )
+    _SANDBOX_TEMPLATES[key] = template
+
+    def _cleanup() -> None:
+        _SANDBOX_TEMPLATES.pop(key, None)
+        if machinery.exists():
+            _set_files_writable(machinery, writable=True)
+
+    request.config.add_cleanup(_cleanup)
+    return template
+
+
+def _get_submodules_template(
+    tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
+) -> _SubmodulesTemplate:
+    """Build the nested submodule fixture repositories once per pytest worker."""
+    base_template = _get_sandbox_template(tmp_path_factory, request)
+    key = (tmp_path_factory.getbasetemp(), machinery_root())
+    cached = _SUBMODULES_TEMPLATES.get(key)
+    if cached is not None and cached.base.exists():
+        return cached
+    base = tmp_path_factory.mktemp("submodules-template")
+    allow = ["-c", "protocol.file.allow=always"]
+    remote = base / "remote.git"
+    work = base / "work"
+    shutil.copytree(base_template.remote, remote)
+    shutil.copytree(base_template.work, work)
+    _rewrite_config(work / ".git/config", str(base_template.remote), str(remote))
+    remotes = {}
+    for name in ("leaf", "sub"):
+        remotes[name] = base / f"{name}.git"
+        shutil.copytree(base_template.empty_bare, remotes[name])
+        seed = _repository(base / f"{name}-seed")
+        (seed / "file.txt").write_text(f"{name}\n")
+        _git(seed, "add", "file.txt")
+        _git(seed, "commit", "-q", "-m", f"clean {name} base")
+        _git(seed, "remote", "add", "origin", str(remotes[name]))
+        if name == "sub":
+            _git(seed, *allow, "submodule", "add", "-q", "../leaf.git", "leaf")
+            _git(seed, "commit", "-q", "-m", "clean leaf added")
+        _git(seed, "push", "-q", "origin", "trunk")
+    _git(work, *allow, "submodule", "add", "-q", "../sub.git", "sub")
+    _git(work, *allow, "submodule", "update", "-q", "--init", "--recursive")
+    _git(work, "commit", "-q", "-m", "clean sub added")
+    _git(work, "push", "-q", "origin", "trunk")
+    for path in (work / "sub", work / "sub/leaf"):
+        _git(path, "checkout", "-q", "-B", "trunk")
+        _git(path, "config", "user.email", "unit@example.invalid")
+        _git(path, "config", "user.name", "unit")
+    template = _SubmodulesTemplate(
+        base=base,
+        remote=remote,
+        sub=remotes["sub"],
+        leaf=remotes["leaf"],
+        work=work,
+    )
+    _SUBMODULES_TEMPLATES[key] = template
+    request.config.add_cleanup(lambda: _SUBMODULES_TEMPLATES.pop(key, None))
+    return template
+
+
+def _instantiate_sandbox(tmp_path: Path, template: _SandboxTemplate, *, remote: Path, work: Path):
+    """Create a per-test sandbox directory with independent repos and hardlinked read-only machinery."""
+    root = tmp_path / "public-fixture"
+    root.mkdir()
+    shutil.copytree(template.root_git, root / ".git")
+    shutil.copytree(template.machinery, root / "lu_machinery", copy_function=_link_or_copy)
+    (root / ".venv").symlink_to(Path(sys.executable).parent.parent, target_is_directory=True)
+    shutil.copytree(template.private_fixture, tmp_path / "private-fixture")
+    tooling = tmp_path / "private-fixture/tools/public_opsec_scan"
 
     class Sandbox:
         shim = root / "lu_machinery/agent_runtime/shims/git"
 
         def __init__(self):
             self.root, self.tooling, self.remote, self.work, self.tmp = root, tooling, remote, work, tmp_path
+
+        def isolate_machinery(self):
+            """Replace hardlinked read-only machinery files with writable independent copies."""
+            target = self.root / "lu_machinery"
+            shutil.rmtree(target)
+            shutil.copytree(template.machinery, target)
+            _set_files_writable(target, writable=True)
 
         def commit(self, message, cwd=None):
             cwd = cwd or self.work
@@ -120,10 +270,25 @@ def push_sandbox(tmp_path):
             listing = _git(remote or self.remote, "for-each-ref", "--format=%(refname) %(objectname)")
             return dict(line.split() for line in listing.splitlines())
 
+    return Sandbox()
+
+
+@pytest.fixture
+def push_sandbox(tmp_path, tmp_path_factory, request):
+    """A shim copy with synthetic tooling, a work repository and a bare local (public) remote."""
+    template = _get_sandbox_template(tmp_path_factory, request)
+    remote = tmp_path / "remote.git"
+    work = tmp_path / "work"
+    shutil.copytree(template.remote, remote)
+    shutil.copytree(template.work, work)
+    _rewrite_config(work / ".git/config", str(template.remote), str(remote))
+    sandbox = _instantiate_sandbox(tmp_path, template, remote=remote, work=work)
     try:
-        yield Sandbox()
+        yield sandbox
     finally:
-        shutil.rmtree(root / "lu_machinery")
+        machinery_copy = sandbox.root / "lu_machinery"
+        if machinery_copy.exists():
+            shutil.rmtree(machinery_copy)
 
 
 def assert_blocked(result, sandbox, before, field):
@@ -719,6 +884,7 @@ def test_slow_scan_within_its_deadline_delivers(side_effects):
 
 def test_scanner_error_sends_nothing(push_sandbox):
     """A scanner that cannot import fails the hook, and Git sends nothing."""
+    push_sandbox.isolate_machinery()
     push_sandbox.commit("clean subject")
     before = push_sandbox.remote_refs()
     (push_sandbox.root / "lu_machinery/opsec/prepublish.py").write_text("raise ImportError\n")
@@ -2311,6 +2477,7 @@ def test_discovery_refusal_does_not_disclose_config_or_change_remote(push_sandbo
 
 @pytest.mark.parametrize("damage", ["remove-hook", "unexecutable-hook", "remove-chain", "remove-scanner"])
 def test_unusable_scanner_refuses_before_git_runs(push_sandbox, damage):
+    push_sandbox.isolate_machinery()
     push_sandbox.commit("clean subject")
     before = push_sandbox.remote_refs()
     hooks = push_sandbox.root / "lu_machinery/opsec/push_hooks"
@@ -2444,11 +2611,12 @@ exec git "${command#git-}" "$FAKE_SSH_ROOT/${path#/}"
 
 
 @pytest.fixture
-def ssh_sandbox(push_sandbox, tmp_path):
+def ssh_sandbox(push_sandbox, tmp_path, tmp_path_factory, request):
     """Hosted-looking ssh URLs served from local bare repositories by an ssh program found on PATH."""
+    template = _get_sandbox_template(tmp_path_factory, request)
     served = tmp_path / "ssh-root"
     for name in ("private", "public"):
-        _repository(served / "unit" / f"{name}.git", bare=True)
+        shutil.copytree(template.empty_bare, served / "unit" / f"{name}.git")
     programs = tmp_path / "ssh-bin"
     programs.mkdir()
     (programs / "ssh").write_text(FAKE_SSH)
@@ -2674,33 +2842,28 @@ def test_push_url_destinations(url, expected):
 
 
 @pytest.fixture
-def submodules(push_sandbox):
+def submodules(tmp_path, tmp_path_factory, request):
     """work has submodule sub (remote sub.git), which has submodule leaf (remote leaf.git)."""
-    tmp = push_sandbox.tmp
-    allow = ["-c", "protocol.file.allow=always"]
-    remotes = {}
-    for name in ("leaf", "sub"):
-        remotes[name] = _repository(tmp / f"{name}.git", bare=True)
-        seed = _repository(tmp / f"{name}-seed")
-        (seed / "file.txt").write_text(f"{name}\n")
-        _git(seed, "add", "file.txt")
-        _git(seed, "commit", "-q", "-m", f"clean {name} base")
-        if name == "sub":
-            _git(seed, *allow, "submodule", "add", "-q", str(remotes["leaf"]), "leaf")
-            _git(seed, "commit", "-q", "-m", "clean leaf added")
-        _git(seed, "push", "-q", str(remotes[name]), "trunk")
-    _git(push_sandbox.work, *allow, "submodule", "add", "-q", str(remotes["sub"]), "sub")
-    _git(push_sandbox.work, *allow, "submodule", "update", "-q", "--init", "--recursive")
-    _git(push_sandbox.work, "commit", "-q", "-m", "clean sub added")
-    _git(push_sandbox.work, "push", "-q", "origin", "trunk")
-    paths = {"sub": push_sandbox.work / "sub", "leaf": push_sandbox.work / "sub/leaf"}
-    for path in paths.values():
-        _git(path, "checkout", "-q", "-B", "trunk")
-        _git(path, "config", "user.email", "unit@example.invalid")
-        _git(path, "config", "user.name", "unit")
-    push_sandbox.submodule_remotes = remotes
-    push_sandbox.submodule_paths = paths
-    return push_sandbox
+    base_template = _get_sandbox_template(tmp_path_factory, request)
+    sub_template = _get_submodules_template(tmp_path_factory, request)
+    remote = tmp_path / "remote.git"
+    work = tmp_path / "work"
+    remotes = {"leaf": tmp_path / "leaf.git", "sub": tmp_path / "sub.git"}
+    shutil.copytree(sub_template.remote, remote)
+    shutil.copytree(sub_template.leaf, remotes["leaf"])
+    shutil.copytree(sub_template.sub, remotes["sub"])
+    shutil.copytree(sub_template.work, work)
+    for rel in (".git/config", ".git/modules/sub/config", ".git/modules/sub/modules/leaf/config"):
+        _rewrite_config(work / rel, f"{sub_template.base}/", f"{tmp_path}/")
+    sandbox = _instantiate_sandbox(tmp_path, base_template, remote=remote, work=work)
+    sandbox.submodule_remotes = remotes
+    sandbox.submodule_paths = {"sub": work / "sub", "leaf": work / "sub/leaf"}
+    try:
+        yield sandbox
+    finally:
+        machinery_copy = sandbox.root / "lu_machinery"
+        if machinery_copy.exists():
+            shutil.rmtree(machinery_copy)
 
 
 def _bump(sandbox, leaf_message, sub_message="clean sub bump"):
@@ -2789,12 +2952,6 @@ def test_clean_push_latency_is_reported(push_sandbox):
     shim, plain = (sorted(values)[2] for values in times.values())
     print(f"clean push: plain git {plain:.3f}s, through the shim {shim:.3f}s, added {shim - plain:.3f}s")
     assert shim - plain < 5
-
-
-WHEEL_ROOT = machinery_root().parent
-
-
-pytestmark = [pytestmark, pytest.mark.usefixtures("configured_roots")]
 
 
 @pytest.mark.parametrize("pin", [False, True])
