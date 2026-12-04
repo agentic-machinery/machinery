@@ -317,19 +317,27 @@ _ENTRY_FIELDS = ("status", "never_started_reason", "agent", "model", "repo", "pr
                  "conclusion", "failed_jobs", "attribution", "blamed_pr", "receipt_state", "trace_id", "span_id",
                  "delivery_prs", "opened_prs", "pr_source", "review_author_span_id",
                  "head_sha", "merged_at", "timeline_state", "ci_state", "binding", "binding_reason",
-                 "requested_task_id", "settle_cause", *emit.STAGE_TIMES)
+                 "requested_task_id", "settle_cause", *dict.fromkeys((*emit.STAGE_TIMES, *emit.DISPATCH_START_TIMES)))
 # A run's stages: each lasts from one stage time to the next (emit.STAGE_TIMES order).
 RUN_STAGES = ("admission", "setup", "execution", "closeout")
+_DISPATCH_START_STAGES = ("request_to_reserve", "reserve_to_start", "start_to_first_output")
+
+
+def _stage_durations(
+    event: Mapping[str, Any], fields: tuple[str, ...], stages: tuple[str, ...],
+) -> dict[str, float | None]:
+    """A missing endpoint or backwards clock step leaves the duration unknown."""
+    times = [_parse_ts(value) if isinstance(value := event.get(name), str) else None for name in fields]
+    seconds: dict[str, float | None] = {}
+    for stage, start, end in zip(stages, times[:-1], times[1:], strict=True):
+        span = None if start is None or end is None else (end - start).total_seconds()
+        seconds[stage] = None if span is None or span < 0 else round(span, 3)
+    return seconds
 
 
 def _run_stages(event: Mapping[str, Any]) -> tuple[dict[str, float | None], str | None]:
-    """Seconds per run stage, and the slowest one. A stage with either end missing, or ending before it starts (a
-    clock step), is null: unknown, never zero. The slowest stage is named only when every stage is known."""
-    times = [_parse_ts(value) if isinstance(value := event.get(name), str) else None for name in emit.STAGE_TIMES]
-    seconds: dict[str, float | None] = {}
-    for stage, start, end in zip(RUN_STAGES, times[:-1], times[1:], strict=True):
-        span = None if start is None or end is None else (end - start).total_seconds()
-        seconds[stage] = None if span is None or span < 0 else round(span, 3)
+    """Seconds per run stage. Name the slowest stage only when every stage is known."""
+    seconds = _stage_durations(event, emit.STAGE_TIMES, RUN_STAGES)
     known = {stage: value for stage, value in seconds.items() if value is not None}
     slowest = max(known, key=lambda stage: known[stage]) if len(known) == len(RUN_STAGES) else None
     return seconds, slowest
@@ -348,6 +356,9 @@ def _entry(event: Mapping[str, Any]) -> dict[str, Any]:
         entry["unknown_reason"] = reason
     if event["event_type"] == emit.SETTLEMENT_EVENT:
         entry["run_stages_s"], entry["slowest_run_stage"] = _run_stages(event)
+        entry["dispatch_to_first_output_s"] = _stage_durations(
+            event, emit.DISPATCH_START_TIMES, _DISPATCH_START_STAGES,
+        )
     return entry
 
 

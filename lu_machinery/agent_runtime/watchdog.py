@@ -29,6 +29,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from lu_machinery.agent_runtime.attempt_safe_read import AttemptReadError, safe_read_attempt_file
+from lu_machinery.common import json_depth
 
 # Read chunk size for PTY master reads. 4 KiB matches the typical libc
 # line-buffer size; bigger reads are fine but waste no time on partial
@@ -46,6 +47,19 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 def _strip_ansi(line: str) -> str:
     """Remove ANSI SGR / CSI escape sequences from a line."""
     return _ANSI_ESCAPE_RE.sub("", line)
+
+
+def is_provider_event(line: str | bytearray) -> bool:
+    """Recognize a JSON output envelope across the dispatcher provider streams."""
+    try:
+        event = json_depth.loads(line.decode("utf-8") if isinstance(line, bytearray) else line,
+                                max_depth=json_depth.MAX_DEPTH_CEILING)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(event, dict) and any(
+        isinstance(kind := event.get(key), str) and kind.strip()
+        for key in ("type", "event", "payload_type")
+    )
 
 
 @dataclass
@@ -93,6 +107,8 @@ class WatchdogState:
     observed_io: bool = False
     stdout_lines: list[str] = field(default_factory=list)
     stderr_lines: list[str] = field(default_factory=list)
+    track_first_output: bool = False
+    first_output_at: str | None = None
 
 
 def _stdout_streamer(
@@ -263,6 +279,9 @@ def _emit_line(
         state.stdout_lines.append(retained_line)
     now = time.monotonic()
     state.last_output_at = datetime.now(UTC).isoformat()
+    if (state.track_first_output and state.first_output_at is None
+            and retained_line is not None and is_provider_event(retained_line)):
+        state.first_output_at = state.last_output_at
     state.last_stdout_activity = now
     state.last_activity = now
     state.observed_io = True
@@ -290,6 +309,7 @@ def start_watchdog(
     stdout_master_fd: int | None = None,
     stderr_master_fd: int | None = None,
     stdout_line_transform: Callable[[str], str | None] | None = None,
+    track_first_output: bool = False,
 ) -> tuple[WatchdogState, list[threading.Thread]]:
     """Start the stdout and stderr drainer threads for a running subprocess.
 
@@ -304,6 +324,7 @@ def start_watchdog(
             semantics as ``stdout_master_fd``.
         stdout_line_transform: Optional runner-owned transform applied before
             retaining a stdout line. Dropped lines still refresh liveness.
+        track_first_output: Capture the first valid retained provider event.
 
     When the fd kwargs are ``None`` the watchdog falls back to the
     legacy pipe-mode streamers — exercised by the ``DELEGATE_DISABLE_PTY``
@@ -315,7 +336,8 @@ def start_watchdog(
         to join them cleanly after the subprocess terminates.
     """
     now = time.monotonic()
-    state = WatchdogState(start_time=now, last_activity=now, last_stdout_activity=now)
+    state = WatchdogState(start_time=now, last_activity=now, last_stdout_activity=now,
+                          track_first_output=track_first_output)
 
     threads: list[threading.Thread] = []
 
@@ -447,7 +469,7 @@ def stop_watchdog(
 def should_kill(
     state: WatchdogState,
     stall_timeout: int,
-    hard_timeout: int,
+    hard_timeout: float,
     *,
     stdout_silence_timeout: int | None = None,
     initial_response_timeout: int | None = None,
