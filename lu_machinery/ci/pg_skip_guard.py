@@ -14,6 +14,7 @@ It prints a per-shard ran/skipped count on stdout for the job summary.
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from collections import Counter
@@ -30,11 +31,14 @@ _PG_FILE_MARKERS = ("pytest.mark.postgres", f"{DSN_ENV} unset/empty", "{_PG_DSN_
 
 def postgres_test_files(root: Path) -> set[str]:
     """Tracked test files that hold Postgres-backed tests."""
+    # Bytes, not text: -z keeps raw file name bytes, and text mode would turn a
+    # carriage return into a newline and reject a non-UTF-8 name.
     listed = subprocess.run(
-        ["git", "ls-files", "-z", "--", "tests"], cwd=root, capture_output=True, text=True, check=True, timeout=30
-    ).stdout.split("\0")
+        ["git", "ls-files", "-z", "--", "tests"], cwd=root, capture_output=True, check=True, timeout=30
+    ).stdout.split(b"\0")
     found = set()
-    for name in listed:
+    for raw in listed:
+        name = os.fsdecode(raw)
         if not name.endswith(".py"):
             continue
         text = (root / name).read_text(encoding="utf-8", errors="replace")
