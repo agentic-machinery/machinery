@@ -63,6 +63,8 @@ class ReportSettings:
     min_samples: int = 5
     # The smallest baseline a relative change divides by, per unit, so a change from a near-zero week is not infinite.
     floors: Mapping[str, float] = field(default_factory=_default_floors)
+    # Keep the attempt details readable without capping the failure totals.
+    max_unknown_failures: int = 30
 
 
 DEFAULT_SETTINGS = ReportSettings()
@@ -219,36 +221,60 @@ def _review_rounds(events: Sequence[Mapping[str, Any]], window: tuple[datetime, 
                   retained_share=share)
 
 
-def _failure_kind(read: query._Read, event: Mapping[str, Any], junit: Path) -> str:
-    """Prefer a failing test node, then use the exact attempt's recorded job evidence."""
+def _failure_kind(read: query._Read, event: Mapping[str, Any], junit: Path) -> tuple[str, str | None]:
+    """Prefer a failing test node, then use the attempt's job diagnosis. Explain any remaining gap."""
     try:
-        answer = query.tests(read, event["repo"], event["run_id"], run_attempt=event["run_attempt"], junit=junit)
-    except (query.NotFound, query.QueryError, query.Unavailable, KeyError):
-        pass
+        result = query.tests(read, event["repo"], event["run_id"], run_attempt=event["run_attempt"], junit=junit)["result"]
+    except (query.NotFound, query.QueryError, KeyError):
+        junit_gap = "no matching attempt for JUnit"
+    except query.Unavailable:
+        junit_gap = "staged JUnit unavailable"
     else:
-        counts = answer["result"]["test_counts"]
-        if answer["result"]["evidence"] == "exact_attempt_junit" and counts["failed"] + counts["error"]:
-            return "test_node"
+        if result["evidence"] == "exact_attempt_junit":
+            counts = result["test_counts"]
+            if counts["failed"] + counts["error"]:
+                return "test_node", None
+            junit_gap = "staged JUnit has no failing test nodes"
+        elif result["evidence"] == "missing_junit":
+            junit_gap = "no staged JUnit"
+        else:
+            junit_gap = "JUnit attempt binding unavailable"
     try:
         repo = query._repo(event["repo"])
         directory = query._attempt_directory(junit, (repo, str(event["run_id"]), str(event["run_attempt"])))
-    except (query.QueryError, query.Unavailable, KeyError):
-        return "unknown"
+    except (query.QueryError, KeyError):
+        return "unknown", "no matching attempt for evidence lookup"
+    except query.Unavailable:
+        return "unknown", "attempt evidence directory unavailable"
     receipt = query._ci_failure_receipt(directory) if directory is not None else None
-    return receipt["kind"] if receipt is not None else "unknown"
+    if receipt is not None and receipt["kind"] != "unknown":
+        return str(receipt["kind"]), None
+    job_gap = "no usable job diagnosis receipt" if receipt is None else "job diagnosis is unknown"
+    return "unknown", f"{junit_gap}, {job_gap}"
 
 
-def _ci_failures(read: query._Read, window: tuple[datetime, datetime], share: float, junit: Path) -> dict[str, Any]:
+def _ci_failures(read: query._Read, window: tuple[datetime, datetime], share: float, junit: Path,
+                 settings: ReportSettings) -> dict[str, Any]:
     attempts = [event for event in read.events
                 if event["event_type"] == emit.CI_EVENT and _in(_ts(event["ts"]), window)]
     outcomes = [query._outcome(event) for event in attempts]
     failed = [event for event, outcome in zip(attempts, outcomes, strict=True) if outcome == "failed"]
     known = sum(1 for outcome in outcomes if outcome in {"ok", "failed"})
     split = Counter(dict.fromkeys(("test_node", "infrastructure", "unknown"), 0))
-    split.update(_failure_kind(read, event, junit) for event in failed)
-    detail = {"failed": len(failed), "passed": known - len(failed), "pending": outcomes.count("pending"),
-              "failed_by_kind": dict(split),
-              "attempts_by_repo": dict(sorted(Counter(str(event["repo"]) for event in attempts).items()))}
+    unknown = []
+    for event in failed:
+        kind, gap = _failure_kind(read, event, junit)
+        split[kind] += 1
+        if gap is not None and len(unknown) < settings.max_unknown_failures:
+            unknown.append({"repo": event["repo"], "run_id": event.get("run_id"),
+                            "run_attempt": event.get("run_attempt"), "evidence_gap": gap})
+    detail: dict[str, Any] = {
+        "failed": len(failed), "passed": known - len(failed), "pending": outcomes.count("pending"),
+        "failed_by_kind": dict(split),
+        "attempts_by_repo": dict(sorted(Counter(str(event["repo"]) for event in attempts).items())),
+    }
+    if split["unknown"]:
+        detail["unknown_failures"] = unknown
     return _block(_rate(len(failed), known), len(attempts), known, detail=detail, retained_share=share)
 
 
@@ -424,7 +450,7 @@ def build(read: query._Read, *, until: str | None = None, junit: Path | None = N
         "review_rounds_per_merged_pr": lambda window, share: _review_rounds(read.events, window, share),
         "first_pass_approval_rate": lambda window, _share: (first_pass(window[1]) if trusted and first_pass is not None
                                                             else _withheld(TRUSTED_ONLY)),
-        "ci_failure_rate": lambda window, share: _ci_failures(read, window, share, junit_dir),
+        "ci_failure_rate": lambda window, share: _ci_failures(read, window, share, junit_dir, settings),
         "merge_queue_reentry_rate": lambda window, share: _reentries(read.events, window, share),
         "stage_data_complete_share": lambda window, share: _stage_complete(read, window, share),
         "worker_done_rate": lambda window, _share: (_worker_outcomes(row_list, row_counts, window) if trusted
@@ -522,6 +548,11 @@ def render_text(document: Mapping[str, Any]) -> str:
     ci = details["ci_failure_rate"]["this_week"]["detail"]
     if ci:
         lines += ["", f"PR CI failures this week by kind: {ci['failed_by_kind']}."]
+        if "unknown_failures" in ci:
+            unknown = ci["unknown_failures"]
+            lines.append(f"Unknown PR CI failures this week (showing {len(unknown)} of {ci['failed_by_kind']['unknown']}):")
+            lines.extend(f"  {row['repo']} run {row['run_id']} attempt {row['run_attempt']}: {row['evidence_gap']}"
+                         for row in unknown)
     workers = details["worker_done_rate"]["this_week"]["detail"]
     if workers:
         lines.append(f"Worker outcomes this week: {workers}.")
