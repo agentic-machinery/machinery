@@ -2512,6 +2512,8 @@ _PR_PROOFS = {
     "PR changed tests and guards": ("pr-affected-proof", "pr-affected.xml"),
     "PR repository invariants": ("pr-invariants-proof", "pr-repo-wide.xml"),
 }
+_PR_PYTEST_SHARD_JOB = re.compile(r"pytest \(([1-9][0-9]*)\)")
+_PR_PYTEST_UPLOAD_STEPS = ("Upload pytest JUnit report", "Retry pytest JUnit report upload")
 _GITHUB_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 
@@ -2604,14 +2606,23 @@ def _run_names_pr(run: Mapping[str, Any], number: int) -> bool | None:
     return True if numbers == {number} else None
 
 
-def _proof_upload_window(job: Mapping[str, Any]) -> tuple[str, str] | None:
+def _proof_upload_window(job: Mapping[str, Any], step_names: tuple[str, str] | None = None) -> tuple[str, str] | None:
     """GitHub's recorded interval for the successful upload in this attempt's job."""
     steps = job.get("steps")
     if not isinstance(steps, list):
         return None
-    uploads = [step for step in steps if isinstance(step, dict) and step.get("conclusion") == "success"
-               and str(step.get("name", "")).startswith("Run actions/upload-artifact@")]
-    if len(uploads) != 1:
+    named_steps = [step for step in steps if isinstance(step, dict) and isinstance(step.get("name"), str)]
+    if step_names is None:
+        uploads = [step for step in named_steps if step["name"].startswith("Run actions/upload-artifact@")
+                   and step.get("conclusion") == "success"]
+    else:
+        primary, retry = step_names
+        # A retry runs after a primary failure. GitHub may report that primary as successful
+        # because of continue-on-error, so the retry is authoritative if it ran.
+        uploads = [step for step in named_steps if step["name"] == retry and step.get("conclusion") != "skipped"]
+        if not uploads:
+            uploads = [step for step in named_steps if step["name"] == primary]
+    if len(uploads) != 1 or uploads[0].get("conclusion") != "success":
         return None
     job_start, job_end = job.get("started_at"), job.get("completed_at")
     start, end = uploads[0].get("started_at"), uploads[0].get("completed_at")
@@ -2697,10 +2708,18 @@ def _stage_pr_failure(gh: Any, batch_state: Path, repo: str, run: Mapping[str, A
             if receipt is None and _tested_commit(gh, run, jobs) is None:
                 return
             receipt = terminal
-        uploads = {job["name"]: window for job in jobs if _str_in(job.get("name"), _PR_PROOFS)
-                   and (window := _proof_upload_window(job)) is not None}
         failed = [job for job in jobs if job.get("status") == "completed" and _str_in(job.get("conclusion"), query._FAILED_CI)
                   and isinstance(job.get("name"), str) and job["name"] not in AGGREGATE_JOBS]
+        uploads = {
+            job["name"]: (*_PR_PROOFS[job["name"]], window)
+            for job in jobs if _str_in(job.get("name"), _PR_PROOFS)
+            and (window := _proof_upload_window(job)) is not None
+        }
+        for job in failed:
+            shard = _PR_PYTEST_SHARD_JOB.fullmatch(job["name"])
+            if shard is not None and (window := _proof_upload_window(job, _PR_PYTEST_UPLOAD_STEPS)) is not None:
+                number = shard[1]
+                uploads[job["name"]] = (f"pytest-junit-shard-{number}", f"pytest-shard-{number}.xml", window)
 
         def save(pending: Collection[str]) -> None:
             nonlocal receipt
@@ -2719,10 +2738,12 @@ def _stage_pr_failure(gh: Any, batch_state: Path, repo: str, run: Mapping[str, A
 
         settings = query.DEFAULT_SETTINGS
         staged_files = {file.name for file in query._junit_files(root, parts, settings) or ()}
-        pending = {name for name in uploads if _PR_PROOFS[name][1] not in staged_files}
+        pending = {name for name, (_, filename, _) in uploads.items() if filename not in staged_files}
         save(pending)
         if not pending:
             return
+        if len(staged_files) + len(pending) > settings.junit_max_files:
+            raise KeeperError("PR proof inventory exceeds the telemetry JUnit file bound")
         limit = settings.junit_max_file_bytes
         space = emit.disk_space(batch_state)
         if space.available < emit._reserve(space, emit.DEFAULT_LIMITS) + len(pending) * limit:
@@ -2733,8 +2754,8 @@ def _stage_pr_failure(gh: Any, batch_state: Path, repo: str, run: Mapping[str, A
                 or listing["total_count"] != len(rows) or not all(isinstance(row, dict) for row in rows)):
             raise KeeperError("PR proof artifact list incomplete")
         for name in sorted(pending):
-            artifact_name, filename = _PR_PROOFS[name]
-            artifact_id = _proof_artifact(rows, run, artifact_name, uploads[name], limit)
+            artifact_name, filename, window = uploads[name]
+            artifact_id = _proof_artifact(rows, run, artifact_name, window, limit)
             if artifact_id is None:
                 continue
             try:

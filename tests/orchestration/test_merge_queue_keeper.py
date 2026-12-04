@@ -2400,6 +2400,15 @@ def _failed_pr_attempt(
     run_id = 9001
     downloaded: list[int] = []
     listed: list[int] = []
+    job_name = "PR repository invariants" if lint else "pytest (1)"
+    artifact_name = "pr-invariants-proof" if lint else "pytest-junit-shard-1"
+    filename = "pr-repo-wide.xml" if lint else "pytest-shard-1.xml"
+    upload_name = "Run actions/upload-artifact@pinned" if lint else "Upload pytest JUnit report"
+    steps = [{"name": upload_name, "conclusion": "success",
+              "started_at": "2026-12-02T03:02:00Z", "completed_at": "2026-12-02T03:02:01Z"}]
+    if delayed:
+        steps.append({**steps[0], "name": "Retry pytest JUnit report upload"})
+        steps[0].update(started_at="2026-12-02T03:01:00Z", completed_at="2026-12-02T03:01:01Z")
 
     class FailedCi(_CiGitHub):
         root = state
@@ -2408,10 +2417,9 @@ def _failed_pr_attempt(
             gate, = super().attempt_jobs(run_id, attempt)
             return [
                 {**gate, "conclusion": "failure"},
-                {**gate, "id": 9002, "name": "PR repository invariants", "conclusion": "success" if lint else "failure",
+                {**gate, "id": 9002, "name": job_name, "conclusion": "success" if lint else "failure",
                  "started_at": "2026-12-02T03:00:00Z", "completed_at": "2026-12-02T03:02:01Z",
-                 "steps": [{"name": "Run actions/upload-artifact@pinned", "conclusion": "success",
-                            "started_at": "2026-12-02T03:02:00Z", "completed_at": "2026-12-02T03:02:01Z"}]},
+                 "steps": steps},
                 {**gate, "id": 9003, "name": "Ruff", "conclusion": "failure" if lint else "success"},
             ]
 
@@ -2419,7 +2427,7 @@ def _failed_pr_attempt(
             assert request.verb == "read-run-artifacts" and request.fields["number"] == run_id
             listed.append(run_id)
             return {"total_count": 1, "artifacts": [
-                {"id": 100, "name": "pr-invariants-proof", "expired": False, "size_in_bytes": 512,
+                {"id": 100, "name": artifact_name, "expired": False, "size_in_bytes": 512,
                  "created_at": created_at, "workflow_run": {"id": run_id, "head_sha": _CI_HEAD}},
             ]}
 
@@ -2432,7 +2440,7 @@ def _failed_pr_attempt(
         if not lint:
             case += '<failure message="fixture failure"/>'
         with zipfile.ZipFile(kwargs["stdout"], "w") as archive:
-            archive.writestr("pr-repo-wide.xml", f"<testsuite>{case}</testcase></testsuite>")
+            archive.writestr(filename, f"<testsuite>{case}</testcase></testsuite>")
         return subprocess.CompletedProcess([], 0)
 
     monkeypatch.setattr(keeper, "request_run", request_run)
@@ -2453,7 +2461,7 @@ def _pr_failure_report(state: Path) -> tuple[dict[str, Any], str]:
 def test_pr_failure_report_counts_the_failed_node_after_a_proof_download_retry(
     ci_state: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect class: the keeper discards exact failed-test proof, or dedup prevents its retry."""
+    """Defect class: the keeper discards exact failed-shard proof, or dedup prevents its retry."""
     gh, downloaded, listed = _failed_pr_attempt(ci_state, monkeypatch, created_at="2026-12-02T03:02:00Z", delayed=True)
     assert keeper._emit_ci_result(gh, 7, _CI_HEAD, [_ci_gate(9001)]) == "written"
     assert keeper._emit_ci_result(gh, 7, _CI_HEAD, [_ci_gate(9001)]) == "duplicate"
