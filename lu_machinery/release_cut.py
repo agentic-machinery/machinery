@@ -62,8 +62,10 @@ _VERSION = re.compile(r"([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})")
 _X_AGENT = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*/[A-Za-z0-9._-]+")
 _X_AGENT_EXAMPLE = "claude/claude-opus-5-5"
 # ``X-Verified`` lines (docs/runbooks/agent-attribution.md): only checks the cut already ran when it writes the commit.
-# The adopt PR opens before the contract canary runs, so its line must not name the canary.
-_ADOPT_VERIFIED = "X-Verified: release_cut preflight, wheel build, clean install and published asset SHA-256 check"
+# The adopt commit follows the product tests the release changes, the Node and packaged-resource checks and the
+# contract canary, so its line names them.
+_ADOPT_VERIFIED = ("X-Verified: release_cut preflight, wheel build, clean install, product tests the release changes, "
+                   "Node and packaged-resource checks, contract canary and published asset SHA-256 check")
 _POST_RELEASE_VERIFIED = "X-Verified: release_cut changelog replay and version-file replay"
 _TAG_GLOB = "v[0-9]*.[0-9]*.[0-9]*"
 _PR_SUFFIX = re.compile(r"^(?P<text>.*?) \(#(?P<pr>\d+)\)$")
@@ -2172,15 +2174,9 @@ def execute(cut: Cut) -> int:
     consumer_lock = cut.wheelhouse(files, built)
     python = cut.install(consumer_lock, built)
     product = cut.work / "product"
-    # Before the tag: a failing product test the release changes publishes nothing and consumes no version.
+    # Before the tag: a failing product test the release changes, a failing Node or packaged-resource check and
+    # any contract canary outcome but a pass each publish nothing and consume no version.
     affected = cut.affected_product_tests(python, product, files["wheel"])
-    ci = cut.ci
-    pending = "Pre-release: acceptance is running. Adopt only after this release is no longer a pre-release.\n"
-    if cut.dry_run:
-        cut.refresh_adopt_snapshot(product)
-    else:
-        cut.publish(files, release_body(cut, section, files, consumer_lock, ci, pending))
-        cut.open_adopt_pr(product)
     canary: dict[str, subprocess.CompletedProcess[str] | BaseException] = {}
 
     def run_canary() -> None:
@@ -2196,7 +2192,6 @@ def execute(cut: Cut) -> int:
         cut.node_refusals(python.parent.parent, info)
         cut.node_isolation(python, info)
         cut.resources(python)
-        collected = cut.consumer_collection(python, product, node_tools=(info["node"], info["npm"]))
     finally:
         thread.join()
     cut.step = "contract canary"
@@ -2207,6 +2202,15 @@ def execute(cut: Cut) -> int:
     if outcome.returncode:
         raise CutError("contract canary failed: " + "; ".join(table or outcome.stderr.strip().splitlines()[-5:]))
     cut.say("contract canary: " + ("; ".join(table) if table else "dry-run plan printed, no live proof"))
+    ci = cut.ci
+    pending = "Pre-release: acceptance is running. Adopt only after this release is no longer a pre-release.\n"
+    if cut.dry_run:
+        cut.refresh_adopt_snapshot(product)
+    else:
+        cut.publish(files, release_body(cut, section, files, consumer_lock, ci, pending))
+        cut.open_adopt_pr(product)
+    # After the adopt commit, in the product checkout it was made from: collection, key tests, agent deployment.
+    collected = cut.consumer_collection(python, product, node_tools=(info["node"], info["npm"]))
     if cut.dry_run:
         notes = release_body(cut, section, files, consumer_lock, ci, "Dry run: nothing tagged or published.")
         (cut.work / "notes-dry-run.md").write_text(notes, encoding="utf-8")
