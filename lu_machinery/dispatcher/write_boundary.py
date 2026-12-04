@@ -320,8 +320,16 @@ def discard(task_id: str) -> str | None:
 
 
 def credential_files(agent: str, env: dict[str, str]) -> list[Path]:
-    """Provider credential files a token refresh rewrites; they stay writable so a refresh is not lost."""
+    """Provider credentials a token refresh rewrites; they stay writable so a refresh is not lost.
+
+    Each is a regular file the CLI rewrites in place, or the login directory of a CLI that saves through a
+    temporary sibling renamed over its file: a bound file is a mount point, and a rename onto it fails (EBUSY).
+    """
     home = Path(env.get("HOME") or Path.home())
+    if agent == "cursor":  # the CLI's own login; an API key reaches it through the environment instead
+        login = home / ".config" / "cursor"
+        auth = login / "auth.json"
+        return [login] if auth.is_file() and not login.is_symlink() and not auth.is_symlink() else []
     if agent == "claude":
         candidates = [Path(env.get("CLAUDE_CONFIG_DIR") or home / ".claude") / ".credentials.json"]
     elif agent == "codex":
@@ -332,8 +340,6 @@ def credential_files(agent: str, env: dict[str, str]) -> list[Path]:
         candidates = [_real_agy_token()]
     elif agent == "opencode":
         candidates = [home / ".local" / "share" / "opencode" / "auth.json"]
-    elif agent == "cursor":  # the CLI's own login; an API key reaches it through the environment instead
-        candidates = [home / ".config" / "cursor" / "auth.json"]
     else:
         candidates = []
     return [path for path in candidates if path.is_file() and not path.is_symlink()]
@@ -1682,8 +1688,13 @@ class _Boundary:
             path = Path(raw)
             # Bound where it resolves: a HOME named through a link holds no mount point of its own.
             resolved = Path(os.path.realpath(path)) if path.is_absolute() else path
-            if path.is_symlink() or not resolved.is_file() or _overlaps(resolved, repository):
-                raise Refused("a credential file is not a regular file outside the primary")
+            # A login directory (credential_files) is bound whole so the CLI's rename-over save lands in it; it
+            # must be a directory below HOME, never HOME or anything holding it.
+            login_directory = resolved.is_dir() and resolved != home and resolved.is_relative_to(home)
+            if (path.is_symlink() or not (resolved.is_file() or login_directory)
+                    or _overlaps(resolved, repository)):
+                raise Refused("a credential is not a regular file or a login directory below HOME outside the "
+                              "primary")
             credentials.append(resolved)
 
         if _under(_interpreter_root(), _MASKED_ROOTS):
@@ -2702,7 +2713,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--output", action="append", help="A declared output file the provider writes")
     parser.add_argument("--task-artifacts", action="store_true",
                         help="Grant this read-only task its own persistent artifacts and final Fleet delivery")
-    parser.add_argument("--credential", action="append", help="A provider credential file a refresh rewrites")
+    parser.add_argument("--credential", action="append", help="A provider credential file, or login directory, a refresh rewrites")
     parser.add_argument("--claude-login", help="The selected Claude login directory; its guard-bound state is "
                         "projected as private copies")
     parser.add_argument("--codex-auth", help="The selected Codex account's auth.json, linked into a task-local "

@@ -408,9 +408,12 @@ def test_no_github_write_authority_is_reachable_inside_any_route(primary, monkey
     if credential is not None:  # provider refreshes persist for both authors and reviewers
         credential.parent.mkdir(parents=True, exist_ok=True)
         credential.write_text("{}")
-        extra = ["--credential", str(credential)]
+        # Cursor's login directory is bound whole: its CLI saves a refresh through a temporary file renamed over
+        # auth.json, which a bind of the file alone refuses (EBUSY).
+        extra = ["--credential", str(credential.parent if route == "cursor" else credential)]
     # Codex runs on a task-local CODEX_HOME: the Sources server and the selected login, nothing of the real home.
     home_check, refreshed = "", str(credential)
+    refresh = f" && echo refreshed > {refreshed}"
     if route == "codex":
         (home / ".codex/config.toml").write_text('[mcp_servers.foreign]\nurl = "http://127.0.0.1:8766/mcp"\n')
         extra += ["--codex-auth", str(credential)]
@@ -436,6 +439,8 @@ def test_no_github_write_authority_is_reachable_inside_any_route(primary, monkey
         profile = "$HOME/.cursor/cli-config.json"
         home_check += (f" && grep -qF 'Shell(git:push*)' {profile}"
                        f" && cp {profile} {profile}.1.tmp && mv {profile}.1.tmp {profile}")
+        saved = credential.parent / ".auth.json.1.tmp"
+        refresh = f" && echo refreshed > {saved} && mv {saved} {credential}"
     probe, report = tmp_path / "probe.py", tmp_path / "cells.json"
     probe.write_text(_CREDENTIAL_PROBE)
     code = write_boundary.main([
@@ -447,7 +452,7 @@ def test_no_github_write_authority_is_reachable_inside_any_route(primary, monkey
         # directory cannot be renamed away and replaced by one the worker controls.
         " && test -r /run/lu-write-boundary/sources-stdio.py && ! mv /run/lu-write-boundary /run/moved 2>/dev/null"
         " && test -r /run/lu-write-boundary/sources-stdio.py"
-        + home_check + (f" && echo refreshed > {refreshed}" if credential else ""),
+        + home_check + (refresh if credential else ""),
     ])
     result = json.loads(receipt.read_text())
     assert code == 0 and result["status"] == "ran", result
