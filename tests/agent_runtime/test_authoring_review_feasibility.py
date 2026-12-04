@@ -11,14 +11,18 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from lu_machinery.orchestration import fleet_repos
 from lu_machinery.orchestration.fleet_repos import FleetRepo
+from lu_machinery.orchestration.integration_sweep import lookup_verdict
+from lu_machinery.publish.github import _verify_open_pr_cross_family_approval
 from lu_machinery.review import record_cf_verdict as recorder
 from lu_machinery.review import target_resolution
+from lu_machinery.review.reviewer_resolver import resolve_reviewer
 from tests.claude_route_accounts import HOST_ACCOUNT
 from tests.helpers import current_sol
 
@@ -470,14 +474,73 @@ def test_mixed_family_at_lower_risk_keeps_a_third_family(repo, tasks, monkeypatc
     assert fact.receipt()["commits"] == 2 and len(fact.commits) == 3
     assert fact.author_models == (CURRENT_SOL, "claude-opus-5-5", CURRENT_SOL)
     resolution = recorder.structural_review_route(fact, risk="medium", claude_account=HOST_ACCOUNT)
-    assert resolution.selected is None and not resolution.quorum
-    assert "cannot partition a commit authored by both families" in resolution.fail_closed_reason
-    with pytest.raises(recorder.RecordError, match="mixed-family review requires"):
-        record_verdict(monkeypatch, tmp_path, repo, agent="agy", model="gemini-4-neon-high", review_risk="medium")
+    assert resolution.selected.family in {"google", "xai"} and not resolution.quorum
+    posted = []
+    assert record_verdict(
+        monkeypatch, tmp_path, repo, agent="agy", model="gemini-4-neon-high", review_risk="medium", comments=posted,
+    )["verdict"] == "APPROVED"
+    verdict = lookup_verdict(posted, fact.head_sha, "fleet", low_tier=False)
+    assert (verdict.state, verdict.family) == ("APPROVED", "google")
     # Neither family can review the shared commit independently.
     for agent, model in (("codex", CURRENT_SOL), ("claude", "claude-opus-5-5")):
         with pytest.raises(recorder.RecordError, match="cannot partition a commit authored by both families"):
             record_verdict(monkeypatch, tmp_path, repo, agent=agent, model=model, review_risk="medium")
+
+
+@pytest.mark.parametrize("google_author", [False, True])
+def test_shared_commit_two_families_selects_outside_reviewer(repo, tasks, monkeypatch, tmp_path, google_author):
+    """Defect class: a shared commit prevents every reviewer from being selected."""
+    authors = [OPUS, SOL]
+    if google_author:
+        authors.append("agy/gemini-4-neon-high")
+    head = repo.commit("\nX-Agent: ".join(authors))
+    repo.publish()
+    fact = facts(repo, tasks)
+    runtime = {"agy": "unhealthy" if google_author else "healthy", "cursor": "healthy"}
+    inputs = fact.resolver_inputs(
+        risk="critical", review_profile="infra", claude_account=HOST_ACCOUNT, routing_snapshot=runtime, structural=True,
+    )
+    resolution = resolve_reviewer(inputs)
+    assert resolution.selected is not None, resolution.fail_closed_reason
+    assert resolution.selected.family not in fact.existing_families and not resolution.quorum
+    omitted = resolve_reviewer(replace(inputs, author_families=inputs.author_families - {"openai"}))
+    assert omitted.selected is None and not omitted.quorum
+    assert "omits committed attribution" in omitted.fail_closed_reason
+    invalid = resolve_reviewer(replace(inputs, author_commits=(*inputs.author_commits, ("bad", "openai"))))
+    assert invalid.selected is None and not invalid.quorum
+    assert "complete commit scopes" in invalid.fail_closed_reason
+    if google_author:
+        assert (resolution.selected.family, resolution.selected.transport) == ("xai", "cursor")
+        posted = []
+        assert record_verdict(
+            monkeypatch, tmp_path, repo, agent="cursor", model="grok-4.7-high", review_profile="infra",
+            review_risk="critical", comments=posted, **GROK_RECEIPT,
+        )["verdict"] == "APPROVED"
+        verdict = lookup_verdict(posted, head, "fleet", low_tier=False)
+        assert (verdict.state, verdict.family) == ("APPROVED", "xai")
+        _verify_open_pr_cross_family_approval(posted, head, "fleet")
+
+
+@pytest.mark.parametrize("google_author", [False, True])
+def test_shared_commit_without_eligible_outsider_names_refusal(repo, tasks, google_author):
+    """Defect class: silently falling back to self-review on a shared commit."""
+    authors = [OPUS, SOL]
+    if google_author:
+        authors.append("agy/gemini-4-neon-high")
+    repo.commit("\nX-Agent: ".join(authors))
+    fact = facts(repo, tasks)
+    resolution = resolve_reviewer(fact.resolver_inputs(
+        risk="critical", review_profile="infra", claude_account=HOST_ACCOUNT, structural=True,
+        routing_snapshot={"agy": "unhealthy", "cursor": "unhealthy", "grok": "unhealthy"},
+    ))
+    assert resolution.selected is None and not resolution.quorum
+    reason = resolution.fail_closed_reason
+    if resolution.trace:
+        assert "SHARED_COMMIT_NO_ELIGIBLE_OUTSIDER" in reason
+        assert str(sorted(fact.existing_families)) in reason
+        assert "unhealthy" in reason
+    else:
+        assert reason == "mixed-family review cannot partition a commit authored by both families"
 
 
 def test_recorder_holds_a_below_critical_reviewer_to_the_recorded_risk(repo, tasks, monkeypatch, tmp_path):

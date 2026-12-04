@@ -109,6 +109,7 @@ MARKER = re.compile(  # nosemgrep: python.lang.security.audit.regex_dos
     rf"(?: review_pair=(?P<review_pair>{_REVIEW_PAIRS})"
     r" scope_commits=(?P<scope_commits>[0-9a-f]{40}(?:,[0-9a-f]{40})*))?"
     r"(?: second_review=(?P<second_review>carbon))?"
+    r"(?: shared_commit=(?P<shared_commit>yes))?"
     rf"(?: effort=(?P<effort>{_EFFORT_PATTERN}))? -->\Z"
 )
 # The marker token, and its readable line, of a binding second review (operator 2026-11-11).
@@ -375,6 +376,7 @@ def parse_marker(body: str) -> dict[str, Any] | None:
     raw_void = item.pop("void")
     pair = item.pop("review_pair")
     second = item.pop("second_review")
+    shared = item.pop("shared_commit")
     effort = item.pop("effort")
     raw_scope = item.pop("scope_commits")
     scope = raw_scope.split(",") if raw_scope is not None else None
@@ -467,6 +469,8 @@ def parse_marker(body: str) -> dict[str, Any] | None:
         identity.append(f"Chunk void: {raw_void}")
     if second is not None:
         identity.append(SECOND_REVIEW_LINE)
+    if shared is not None:
+        identity.append("Shared commit: yes")
     if effort is not None:
         identity.append(f"Reviewer effort: {effort}")
     if any(line not in readable for line in identity):
@@ -503,6 +507,16 @@ def parse_marker(body: str) -> dict[str, Any] | None:
         return None
     if attested:
         item["author_families"] = tuple(attested[0])
+    if shared is not None:
+        authors = attested_author_families([item])
+        if (
+            pair is not None or second is not None or profile is not None or mode is not None
+            or raw_denominator is not None or authors not in MIXED_REVIEW_SETS
+            or item["family"] in authors or model_family(item["model"]) != item["family"]
+            or readable.count("Shared commit: yes") != 1
+        ):
+            return None
+        item["shared_commit"] = True
     if pair is not None:
         if attested_author_families([item]) != pair_families:
             return None
@@ -845,20 +859,30 @@ def lookup_verdict(
         item for item in candidates
         if item[2]["verdict"] in REJECTED or (
             not is_second_review(item[2])
-            and reviews_of_record(item[2]["model"], recorded=True)
+            and reviews_of_record(item[2]["model"], recorded=not item[2].get("shared_commit", False))
             and (not is_ukrainian_review(item[2]) or eligible_ukrainian_marker(item[2]))
         )
     ]
     if not candidates:
         state = "CF-unrecorded" if legacy else "CF-stale" if other_head else "needs-CF"
         return Verdict(state, untrusted_markers=tuple(untrusted), superseded_markers=tuple(superseded))
+    # A recorded shared-commit approval proves that the pair cannot cover this head.
+    # It supersedes incomplete pair evidence, while any standing rejection still wins.
+    shared = max(
+        (item for item in candidates if item[2].get("shared_commit") and item[2]["verdict"] == "APPROVED"),
+        key=lambda item: (item[0], item[1]),
+        default=None,
+    )
     covered = _coverage_decision(candidates, learner_content=learner_content)
     if covered is not None:
         state, marker, seats, reason, index, started = covered
         if reason is not None:
             return unknown(reason, index, comments[index])
-        if state == "APPROVED" and not low_tier and _mixed_pair_pending(candidates):
-            state = NEEDS_SEAT
+        if state == "APPROVED" and not low_tier:
+            if shared is not None:
+                started, _, marker = shared
+            elif _mixed_pair_pending(candidates):
+                state = NEEDS_SEAT
         return Verdict(
             state,
             marker["task"],
@@ -877,6 +901,8 @@ def lookup_verdict(
     standing = [item for item in candidates if item[2]["verdict"] in REJECTED]
     if standing:
         winner = max(standing, key=lambda item: (item[0], item[1]))
+    elif shared is not None:
+        winner = shared
     else:
         latest_start = max(item[0] for item in approvals)
         winner = next(item for item in approvals if item[0] == latest_start)
@@ -894,7 +920,7 @@ def lookup_verdict(
             # A Ukrainian head is approved only once every required seat has approved it. With no
             # Ukrainian verdict the authors are unattested, so both seats are required (#12181).
             state = NEEDS_SEAT
-    if not standing and not low_tier and _mixed_pair_pending(candidates):
+    if not standing and shared is None and not low_tier and _mixed_pair_pending(candidates):
         state = NEEDS_SEAT
     return Verdict(
         state,

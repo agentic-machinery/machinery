@@ -484,7 +484,7 @@ def test_review_admission_uses_complete_branch_authorship_like_the_recorder(tmp_
         ("claude",), model="claude-opus-5-5", review_facts=facts, **trusted, claude_account=HOST_ACCOUNT
     )
     assert scoped.recipient == "claude"
-    # A third-family seat (Google; Grok is retired, GROK-CANCEL-1110) is refused for a mixed-family branch.
+    # An outside seat cannot replace the pair on a separable branch.
     with pytest.raises(ReviewAdmissionRefused, match="mixed-family review requires"):
         resolve_and_admit(
             ("agy",), model="gemini-4-neon-high", review_facts=lambda: facts, **trusted, claude_account=HOST_ACCOUNT
@@ -497,6 +497,23 @@ def test_review_admission_uses_complete_branch_authorship_like_the_recorder(tmp_
     with pytest.raises(recorder.RecordError, match="mixed-family review requires"):
         recorder._require_qualified_reviewer(
             facts, task={"agent": "agy", "review_risk": "medium"}, model="gemini-4-neon-high", family="google"
+        )
+
+    repo.commit(f"{OPUS}\nX-Agent: {SOL}", message="shared commit")
+    shared = recorder.collect_branch_review_facts(
+        repository=REPOSITORY,
+        repo_root=repo.root,
+        base_tip_sha=repo.sha("origin/main"),
+        head_sha=repo.sha("feature"),
+        task_root=tmp_path / "tasks",
+    )
+    (outside,) = resolve_and_admit(
+        ("agy",), model="gemini-4-neon-high", review_facts=shared, **trusted, claude_account=HOST_ACCOUNT
+    )
+    assert outside.recipient == "agy"
+    with pytest.raises(ReviewAdmissionRefused, match="cannot partition"):
+        resolve_and_admit(
+            ("claude",), model="claude-opus-5-5", review_facts=shared, **trusted, claude_account=HOST_ACCOUNT
         )
 
 
