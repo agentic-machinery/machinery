@@ -1,15 +1,17 @@
 """Cut one lu-machinery release from main's HEAD, then publish it and open its adoption.
 
 ``docs/release.md`` ("Cut a release") is the procedure; this command is its only
-implementation. One run tags main's HEAD (there is no release PR), builds once,
-installs the wheelhouse into a clean environment, then runs the gates before the tag: the product tests
-that import or read a wheel file the release changes, the Node and packaged-resource checks and the
-review-contract canary (any outcome but a pass publishes nothing and consumes no version). It then
-publishes a GitHub pre-release, opens the product's draft adopt PR, runs consumer collection, the product
-key tests and Verify Agent Deployment, then promotes the release, marks the adopt PR ready and opens the
-post-release PR that records the changelog and moves main to the next version. A failed product check
-after the tag leaves the adoption PR in draft status and names the failed check before rollback closes it. Any failure stops the run and alerts ``claude-cto`` through Fleet
-Comms. Published files are never replaced and a tag is never moved: a failed
+implementation. One run releases main's HEAD (there is no release PR). It builds once,
+installs the wheelhouse into a clean environment and runs the gates before the tag: the
+product tests that import or read a wheel file the release changes, the Node and
+packaged-resource checks and the review-contract canary. Any outcome but a pass publishes
+nothing and consumes no version. Only then does it tag main's HEAD, publish a GitHub
+pre-release, open the product's draft adopt PR and run consumer collection, the product key
+tests and Verify Agent Deployment. It then promotes the release, marks the adopt PR ready and
+opens the post-release PR that records the changelog and moves main to the next version. A
+failed product check after the tag leaves the adoption PR in draft status and names the
+failed check before rollback closes it. Any failure stops the run and alerts ``claude-cto``
+through Fleet Comms. Published files are never replaced and a tag is never moved: a failed
 pre-release is marked withdrawn and the next version replaces it.
 """
 from __future__ import annotations
@@ -2289,7 +2291,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "Related: docs/release.md#cut-a-release.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    for name, text in (("cut", "Tag main's HEAD as the next version, publish, accept and open adoption"),
+    for name, text in (("cut", "Check, tag and publish main's HEAD as the next version, open adoption and accept"),
                        ("post-release", "Open the post-release PR for the last tag (record changelog, bump)")):
         command = sub.add_parser(name, help=text, description=text)
         command.add_argument("--x-agent", required=True, type=partial(x_agent_value, command=name),
