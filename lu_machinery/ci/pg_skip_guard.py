@@ -20,6 +20,7 @@ from collections import Counter
 from pathlib import Path
 
 from lu_machinery.ci.junit_results import TestResult, parse_junit
+from lu_machinery.ci.split_tests import log_text
 
 DSN_ENV = "LEARN_UKRAINIAN_CP_PG_DSN"
 # `{_PG_DSN_ENV}` is the literal f-string form the test files use in their DSN
@@ -74,7 +75,8 @@ def main(argv: list[str] | None = None) -> int:
         f"skipped={counts['skipped']} failed={counts['failed'] + counts['error']}"
     )
     for problem in problems:
-        print(f"::error::{problem}", file=sys.stderr)
+        # Problems carry contributor-controlled node IDs and skip messages.
+        print(f"::error::{log_text(problem)}", file=sys.stderr)
     return 1 if problems else 0
 
 
