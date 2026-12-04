@@ -70,6 +70,8 @@ def test_client_without_cache_dir_stays_on_the_test_override(legacy):
     rows = gh.github_usage.top(store.cache_dir)
     assert sum(row["requests"] for row in rows) == 2
     assert sum(row["charged"] for row in rows) == 2
+    # A table from before the attribution columns gains them on its next count.
+    assert {row["pool"]: row["sent"] for row in gh.github_usage.pools(store.cache_dir)} == {"core": 1, "native": 1}
 
 
 def _production_cache_writable(production):
@@ -447,8 +449,8 @@ def test_post_response_pruning_commits_before_connection_close(tmp_path, monkeyp
         cache_max_bytes=6,
         transport=lambda *_args: gh.Response(200, {}, b'{"data":{}}'),
     )
-    # GraphQL is not core usage-counted: no later counting transaction can
-    # accidentally commit or prune the response and hide the missing commit.
+    # No later counting transaction may commit or prune the response and hide the missing commit.
+    monkeypatch.setattr(store, "_count", lambda *_args, **_kwargs: None)
     result = store.request("POST", "graphql", payload={"query": "query { viewer { login } }"})
     assert result.value == {"data": {}} and result.error is None
     assert transactions and not any(transactions)

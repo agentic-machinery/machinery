@@ -1,21 +1,29 @@
-"""Local, private, rolling count of the REST core requests the GitHub client sends.
+"""Local, private, rolling count of what the GitHub client's admission did with each call.
 
-Every request the shared client (:mod:`scripts.common.github_client`) sends to GitHub's core
-pool adds one row: when, who called and which endpoint. The caller is the dispatched task id
-when there is one, else the calling command (a module or script name, never its arguments). The
-endpoint is a template: owner, repository, numbers, commit SHAs and every named account, branch,
-tag or label are replaced. A ``304`` is counted but not charged, because GitHub does not charge
-a conditional request that returns it; a native ``gh`` command has no status here and counts once,
-as charged. A landing call is never counted, so counting never adds a lock wait to it.
+Every call the shared client (:mod:`lu_machinery.common.github_client`) admits or refuses adds one
+row: when, who called, which endpoint, the rate-limit pool it spends (:data:`POOLS`) and its outcome
+(:data:`OUTCOMES`): ``sent`` reached GitHub, ``cache_hit`` was refused and answered from the cache,
+``refused`` was refused with nothing to answer. The caller is the dispatched task id when there is
+one, else the calling command (a module or script name, never its arguments). The endpoint is a
+template: owner, repository, numbers, commit SHAs and every named account, branch, tag or label are
+replaced. A ``304`` is sent but not charged, because GitHub does not charge a conditional request
+that returns it; a native ``gh`` command has no status here and counts once, as charged, in its one
+pool or in ``native`` when it may spend more than one. A refusal, and a sent call GitHub answered
+with a limit, also records the limit's reason and how many seconds remained until its reset, never
+the reset itself or any header. A landing call is never counted, so counting never adds a lock wait
+to it.
 
 The rows live in the client's own cache file, owner-only. Each is written in a short transaction of
 its own, after the call's budget observation and cache writes committed, that waits at most a quarter
 second to open and lock the file: a row SQLite refuses is dropped and never fails the call or costs an
-observation. Each write drops rows older than :data:`RETENTION_SECONDS`.
+observation. Each write drops rows older than :data:`RETENTION_SECONDS` and keeps at most
+:data:`MAX_ROWS`.
 
-Print the top consumers of the last hour::
+Print the top core consumers, the per-pool outcomes and GitHub's limit responses of the last hour::
 
-    .venv/bin/python -m scripts.common.github_usage top
+    .venv/bin/python -m lu_machinery.common.github_usage top
+    .venv/bin/python -m lu_machinery.common.github_usage pools
+    .venv/bin/python -m lu_machinery.common.github_usage limits
 """
 
 from __future__ import annotations
@@ -33,9 +41,18 @@ from contextlib import suppress
 from pathlib import Path
 
 RETENTION_SECONDS = 6 * 60 * 60
+MAX_ROWS = 200_000
+"""Most rows kept, whatever their age: a refusal loop cannot grow the file without bound."""
 TASK_ENV = "LEARN_UKRAINIAN_DISPATCH_TASK_ID"
+POOLS = frozenset({"core", "search", "code_search", "graphql", "native"})
+"""GitHub's rate-limit pools a row names; ``native`` is a ``gh`` command that may spend more than one of them."""
+OUTCOMES = frozenset({"sent", "cache_hit", "refused"})
+_ATTRIBUTION = (("pool", "TEXT"), ("outcome", "TEXT"), ("reason", "TEXT"), ("reset_in", "INTEGER"))
+"""Columns added after the first schema; a row written before them reads as a core send."""
 SCHEMA = (
-    "CREATE TABLE usage (at REAL, caller TEXT, endpoint TEXT, status INTEGER)",
+    "CREATE TABLE usage (at REAL, caller TEXT, endpoint TEXT, status INTEGER, "
+    + ", ".join(f"{name} {kind}" for name, kind in _ATTRIBUTION)
+    + ")",
     "CREATE INDEX usage_at ON usage(at)",
 )
 # This module's package directory. Workflows check this module out with a minimal file set, so it
@@ -319,15 +336,20 @@ def command_label(args):
     return f"gh {words[0]} {words[1]}" if len(words) > 1 and words[1] in subcommands else f"gh {words[0]}"
 
 
-def record(db, *, endpoint, status, now=None):
-    """Count one request on a cache connection the client opened.
+def record(db, *, endpoint, status, pool="core", outcome="sent", reason=None, reset_in=None, now=None):
+    """Count one call on a cache connection the client opened.
 
-    The table is created here, on the counting connection only: the client's ordinary cache access
-    (admission, budget storage, landing calls) never touches it. A statement SQLite refuses, a table
-    that is not the expected one, or text it cannot store drops the row and never fails the call or
-    the writes beside it. Damage to the file is the exception: it reaches the client's handling of
-    that transaction, which sets the file aside.
+    ``pool`` is one of :data:`POOLS`, ``outcome`` one of :data:`OUTCOMES`; ``reason`` is the
+    client's typed refusal or limit reason and ``reset_in`` the whole seconds until that limit's
+    reset, both ``None`` for an ordinary call. The table is created, and a table from before the
+    attribution columns given them, here, on the counting connection only: the client's ordinary
+    cache access (admission, budget storage, landing calls) never touches it. A statement SQLite
+    refuses, a table that is not the expected one, or text it cannot store drops the row and never
+    fails the call or the writes beside it. Damage to the file is the exception: it reaches the
+    client's handling of that transaction, which sets the file aside.
     """
+    if pool not in POOLS or outcome not in OUTCOMES or not (reset_in is None or type(reset_in) is int):
+        raise AssertionError(f"untyped GitHub usage row: {pool!r} {outcome!r} {reset_in!r}")
     now = time.time() if now is None else now
     try:
         for statement in SCHEMA:
@@ -336,59 +358,138 @@ def record(db, *, endpoint, status, now=None):
                     "CREATE INDEX ", "CREATE INDEX IF NOT EXISTS "
                 )
             )
+        present = {row[1] for row in db.execute("PRAGMA table_info(usage)")}
+        for name, kind in _ATTRIBUTION:
+            if name not in present:
+                # The f-string interpolates only the module constant _ATTRIBUTION.
+                db.execute(f"ALTER TABLE usage ADD COLUMN {name} {kind}")  # nosemgrep: python.lang.security.audit.formatted-sql-query
         db.execute(
-            "INSERT INTO usage (at, caller, endpoint, status) VALUES(?,?,?,?)", (now, caller(), _text(endpoint), status)
+            "INSERT INTO usage (at, caller, endpoint, status, pool, outcome, reason, reset_in) VALUES(?,?,?,?,?,?,?,?)",
+            (now, caller(), _text(endpoint), status, pool, outcome, reason if reason is None else _text(reason), reset_in),
         )
         db.execute("DELETE FROM usage WHERE at<?", (now - RETENTION_SECONDS,))
+        db.execute("DELETE FROM usage WHERE rowid<=(SELECT max(rowid) FROM usage)-?", (MAX_ROWS,))
     except (sqlite3.Error, ValueError) as error:
         if corrupt(error):
             raise
 
 
-def top(directory, *, hours=1.0, limit=20, now=None):
-    """The heaviest callers and endpoints of the last ``hours``, most charged first."""
+def _report(directory, names, query, parameters):
+    """Rows of a read-only ``query`` over the usage table, as dicts keyed by ``names``.
+
+    The query names ``{pool}``, ``{outcome}``, ``{reason}`` and ``{reset_in}``: a table written
+    before those columns existed reads as core sends with no limit. A missing file or table is
+    no rows.
+    """
     from lu_machinery.lib.readonly_sqlite import open_readonly
 
     path = Path(directory) / "cache.sqlite3"
     if not path.is_file():
         return []
-    now = time.time() if now is None else now
     db = open_readonly(path)
     try:
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage'").fetchone() is None:
+        present = {row[1] for row in db.execute("PRAGMA table_info(usage)")}
+        if not present:
             return []
-        rows = db.execute(
-            """SELECT caller, endpoint, count(*) AS requests, sum(status IS NOT 304) AS charged
-            FROM usage WHERE at>=? GROUP BY caller, endpoint
-            ORDER BY charged DESC, requests DESC, caller, endpoint LIMIT ?""",
-            (now - hours * 3600, limit),
-        ).fetchall()
+        defaults = {"pool": "'core'", "outcome": "'sent'", "reason": "NULL", "reset_in": "NULL"}
+        columns = {
+            name: (f"coalesce({name},{default})" if default != "NULL" else name) if name in present else default
+            for name, default in defaults.items()
+        }
+        rows = db.execute(query.format(**columns), parameters).fetchall()
     finally:
         db.close()
-    return [dict(zip(("caller", "endpoint", "requests", "charged"), row, strict=True)) for row in rows]
+    return [dict(zip(names, row, strict=True)) for row in rows]
+
+
+def top(directory, *, hours=1.0, limit=20, now=None):
+    """The heaviest callers and endpoints of the last ``hours`` that may spend core, most charged first.
+
+    Only calls GitHub received count: a refusal or cache hit spent nothing.
+    """
+    now = time.time() if now is None else now
+    return _report(
+        directory,
+        ("caller", "endpoint", "requests", "charged"),
+        """SELECT caller, endpoint, count(*) AS requests, sum(status IS NOT 304) AS charged
+        FROM usage WHERE at>=? AND {outcome}='sent' AND {pool} IN ('core','native') GROUP BY caller, endpoint
+        ORDER BY charged DESC, requests DESC, caller, endpoint LIMIT ?""",
+        (now - hours * 3600, limit),
+    )
+
+
+def pools(directory, *, hours=1.0, now=None):
+    """Per pool for the last ``hours``: calls sent (of them ``304``s and limit responses), cache hits and refusals."""
+    now = time.time() if now is None else now
+    return _report(
+        directory,
+        ("pool", "sent", "not_modified", "limited", "cache_hit", "refused"),
+        """SELECT {pool}, sum({outcome}='sent'), sum({outcome}='sent' AND status IS 304),
+        sum({outcome}='sent' AND {reason} IS NOT NULL), sum({outcome}='cache_hit'), sum({outcome}='refused')
+        FROM usage WHERE at>=? GROUP BY {pool} ORDER BY {pool}""",
+        (now - hours * 3600,),
+    )
+
+
+def limits(directory, *, hours=1.0, limit=20, now=None):
+    """GitHub's limit responses of the last ``hours``, oldest first: the first is the one that started a hold.
+
+    Each names its caller, endpoint, status, pool, reason and the seconds that remained until its reset.
+    """
+    now = time.time() if now is None else now
+    return _report(
+        directory,
+        ("at", "caller", "endpoint", "status", "pool", "reason", "reset_in"),
+        """SELECT at, caller, endpoint, status, {pool}, {reason}, {reset_in} FROM usage
+        WHERE at>=? AND {outcome}='sent' AND {reason} IS NOT NULL ORDER BY at, rowid LIMIT ?""",
+        (now - hours * 3600, limit),
+    )
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    report = commands.add_parser("top", help="print the top REST core consumers")
-    report.add_argument("--hours", type=float, default=1.0, help="window to count (default: 1, at most 6)")
-    report.add_argument("--limit", type=int, default=20, help="rows to print (default: 20)")
-    report.add_argument("--dir", type=Path, help="cache directory (default: the GitHub client's)")
-    report.add_argument("--json", action="store_true", help="print JSON rows")
+    for name, help_text in (
+        ("top", "print the top consumers of the core pool"),
+        ("pools", "print sends, cache hits and refusals per rate-limit pool"),
+        ("limits", "print GitHub's limit responses, oldest first"),
+    ):
+        report = commands.add_parser(name, help=help_text)
+        report.add_argument("--hours", type=float, default=1.0, help="window to count (default: 1, at most 6)")
+        if name != "pools":
+            report.add_argument("--limit", type=int, default=20, help="rows to print (default: 20)")
+        report.add_argument("--dir", type=Path, help="cache directory (default: the GitHub client's)")
+        report.add_argument("--json", action="store_true", help="print JSON rows")
     args = parser.parse_args(argv)
     directory = args.dir
     if directory is None:
         from lu_machinery.common.github_client import _cache_directory
 
         directory = _cache_directory()
-    rows = top(directory, hours=args.hours, limit=args.limit) if directory is not None else []
+    reader = {"top": top, "pools": pools, "limits": limits}[args.command]
+    options = {"hours": args.hours} | ({"limit": args.limit} if args.command != "pools" else {})
+    rows = reader(directory, **options) if directory is not None else []
     if args.json:
         print(json.dumps(rows, indent=2))
         return 0
-    print(f"{'charged':>8} {'requests':>8}  caller  endpoint")
-    for row in rows:
-        print(f"{row['charged']:>8} {row['requests']:>8}  {row['caller']}  {row['endpoint']}")
+    if args.command == "top":
+        print(f"{'charged':>8} {'requests':>8}  caller  endpoint")
+        for row in rows:
+            print(f"{row['charged']:>8} {row['requests']:>8}  {row['caller']}  {row['endpoint']}")
+    elif args.command == "pools":
+        print(f"{'pool':<12} {'sent':>8} {'304':>8} {'limited':>8} {'cache_hit':>9} {'refused':>8}")
+        for row in rows:
+            print(
+                f"{row['pool']:<12} {row['sent']:>8} {row['not_modified']:>8} {row['limited']:>8}"
+                f" {row['cache_hit']:>9} {row['refused']:>8}"
+            )
+    else:
+        print("at  status  pool  reason  reset_in  caller  endpoint")
+        for row in rows:
+            print(
+                f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(row['at']))}  {row['status']}  {row['pool']}"
+                f"  {row['reason']}  {row['reset_in']}  {row['caller']}  {row['endpoint']}"
+            )
     return 0
 
 

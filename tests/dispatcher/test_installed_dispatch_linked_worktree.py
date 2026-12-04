@@ -10,11 +10,14 @@ executed or imported it. Import tracing (``PYTHONVERBOSE``) names every module f
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+from typing import get_args
 
 from tests.helpers import current_sol
 from tests.helpers.wheel import install_release, release_wheel
@@ -138,6 +141,81 @@ def test_installed_dispatch_from_linked_product_worktree_stays_installed(tmp_pat
     assert expected <= machinery, sorted(map(str, expected - machinery))
     checkouts = (primary, linked, REPO_ROOT)
     assert not [str(path) for path in sources if any(path.is_relative_to(root) for root in checkouts)]
+
+
+# What help may load: the entry, the re-exec decision with the root rule it reads (which installs the redacted environment), the command line.
+_HELP_MODULES = {
+    "lu_machinery", "lu_machinery.common", "lu_machinery.common.repo_root", "lu_machinery.dispatch",
+    "lu_machinery.dispatcher", "lu_machinery.dispatcher.cli", "lu_machinery.dispatcher.primary", "lu_machinery.lib.redacted_environ",
+}
+_HELP_PROBE = """
+import contextlib, io, json, runpy, sys
+sys.path.insert(0, sys.argv[1])
+commands = json.loads(sys.argv[2])
+
+
+def run(call):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            call()
+            code = 0
+        except SystemExit as exit_:
+            code = exit_.code
+    return {"code": code, "stdout": out.getvalue(), "stderr": err.getvalue()}
+
+
+def entry(*argv):
+    sys.argv = ["dispatch.py", *argv]
+    runpy.run_module("lu_machinery.dispatch", run_name="__main__")
+
+
+def usage_error():
+    from lu_machinery.dispatcher import cli
+    cli.main(["dispatch"])
+
+
+helps = {name: run(lambda name=name: entry(*name.split(), "--help")) for name in ["", *commands]}
+usage = run(usage_error)
+loaded = sorted(name for name in sys.modules if name == "lu_machinery" or name.startswith("lu_machinery."))
+print(json.dumps({"helps": helps, "usage": usage, "loaded": loaded}))
+"""
+
+
+def test_help_and_usage_errors_load_no_execution_module():
+    """Help path pays for execution imports (#2045): help and a usage error of every command load only the entry.
+
+    The values the help text prints from the modules that own them are spelled out in ``cli``;
+    each must equal its owner, or the help would silently differ from what the command uses.
+    """
+    from lu_machinery.dispatcher import cli, git, store, watchdog
+    from lu_machinery.dispatcher.types import ReviewAccess
+
+    parser = cli.build_parser()
+    commands = next(action for action in parser._actions if isinstance(action, argparse._SubParsersAction)).choices
+    assert {"dispatch", "grant-paths", "handoff-receipt", "wait", "status", "cancel", "list"} <= set(commands)
+
+    probe = subprocess.run(
+        [sys.executable, "-c", _HELP_PROBE, str(REPO_ROOT), json.dumps(sorted(commands))],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert probe.returncode == 0, probe.stderr[-4000:]
+    report = json.loads(probe.stdout)
+
+    for name, outcome in report["helps"].items():
+        assert outcome["code"] == 0, (name, outcome)
+        assert outcome["stdout"].startswith("usage: dispatch.py"), (name, outcome)
+        assert outcome["stderr"] == "", (name, outcome)
+    assert report["usage"]["code"] == 2 and "usage:" in report["usage"]["stderr"], report["usage"]
+    assert set(report["loaded"]) <= _HELP_MODULES, sorted(set(report["loaded"]) - _HELP_MODULES)
+
+    assert tuple(sorted(git.SPARSE_EXCLUDE_DEFAULT)) == cli._SPARSE_EXCLUDE_DEFAULT
+    assert store.HANDOFF_RECEIPT_SCHEMA == cli._HANDOFF_RECEIPT_SCHEMA
+    assert get_args(ReviewAccess) == cli._REVIEW_ACCESS
+    assert watchdog.DEFAULT_SILENCE_TIMEOUT_S == cli._SILENCE_TIMEOUT_S
+    assert watchdog.DEFAULT_INITIAL_RESPONSE_TIMEOUT_S == cli._INITIAL_RESPONSE_TIMEOUT_S
 
 
 def _source(code: Path) -> Path:
