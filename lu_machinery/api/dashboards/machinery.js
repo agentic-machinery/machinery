@@ -231,7 +231,7 @@
     if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return "—";
     const s = Math.abs(Math.round(seconds));
     const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
-    return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m` : `${s}s`;
+    return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m` : "< 1 min";
   }
 
   function plainAge(seconds) {
@@ -664,15 +664,17 @@
     return bound !== null && bound > 0 ? bound : null;
   }
 
+  // Ages read "4 min old" (plainAge); a bound is a length of time, "3 min 30 s", never "210s".
   function formatSnapshotSeconds(value) {
-    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return "unknown";
-    return `${Math.floor(value)}s`;
+    return plainAge(value) || "unknown";
   }
 
   function formatBoundSeconds(value) {
     if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return "unknown";
-    const rounded = Math.round(value * 1000) / 1000;
-    return `${rounded}s`;
+    const total = Math.round(value);
+    const minutes = Math.floor(total / 60), rest = total % 60;
+    if (!minutes) return `${rest} s`;
+    return rest ? `${minutes} min ${rest} s` : `${minutes} min`;
   }
 
   function panelFreshness(reading, now = Date.now()) {
@@ -732,7 +734,7 @@
       bad ||= fresh.state === "stale" || fresh.state === "unavailable";
       caution ||= fresh.state === "unknown";
       const prefix = sources.length > 1 ? `${(sourceLabels && sourceLabels[index]) || "Source"}: ` : "";
-      return `${prefix}${FRESHNESS_LABELS[fresh.state]} · source age ${formatSnapshotSeconds(fresh.age)}`
+      return `${prefix}${FRESHNESS_LABELS[fresh.state]} · ${fresh.age === null ? "source age unknown" : formatSnapshotSeconds(fresh.age)}`
         + ` · bound ${formatBoundSeconds(fresh.bound)}`;
     });
     return {text: `${fetched} · ${labels.join("; ")}`, bad, caution};

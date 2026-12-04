@@ -775,7 +775,7 @@ const partialSnapshotHtml = renderMilestones(partialSnapshot, completeWithOutsid
 assert.match(partialSnapshotHtml, /Blocked issues outside open milestones \\(1\\)/);
 assert.doesNotMatch(partialSnapshotHtml, /milestone membership unknown/);
 assert.doesNotMatch(partialSnapshotHtml, /STALE/);
-assert.match(partialSnapshotHtml, /data 30s \\(partial\\)/);
+assert.match(partialSnapshotHtml, /data (?:&lt;|<) 1 min \\(partial\\)/);
 assert.match(partialSnapshotHtml, /broken: github unavailable/);
 // The failed repo's blocker still has unknown membership; the snapshot expires on elapsed age only.
 const brokenBlocker = JSON.parse(JSON.stringify(completeWithOutside));

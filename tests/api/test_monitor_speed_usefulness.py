@@ -122,7 +122,7 @@ const runner = Machinery.createPanelRunner({panels: PANELS, optionalUrls: new Se
   const first = Promise.all(PANELS.map(runner.loadPanel));
   await tick();
   assert.equal(document.getElementById('fast-content').innerHTML, 'fast 0');
-  assert.match(document.getElementById('fast-age').textContent, /^Fetched at \d{2}:\d{2}:\d{2} UTC · STALE · source age 900s · bound 150s$/);
+  assert.match(document.getElementById('fast-age').textContent, /^Fetched at \d{2}:\d{2}:\d{2} UTC · STALE · 15 min old · bound 2 min 30 s$/);
   assert.equal(document.getElementById('fast-age').className, 'age bad');
   assert.equal(loginPolls, 1, 'pending login retries independently of another failed panel');
   const broken = document.getElementById('broken-content').innerHTML;
@@ -654,7 +654,7 @@ const skewed = new Date(now + 120000).toISOString();
 const line = (...readings) => headingAge(readings.map(reading => ({receivedAt: now, snapshot: true, ...reading})), false, null, undefined, now);
 // A present header wins over a body age and a future observed_at.
 assert.match(line({url: '/api/milestones', age: 40, bound: 420, state: 'fresh',
-  data: {status: 'ok', age_seconds: 817, stale: true, observed_at: skewed}}).text, /· fresh · source age 40s · bound 420s$/);
+  data: {status: 'ok', age_seconds: 817, stale: true, observed_at: skewed}}).text, /· fresh · < 1 min old · bound 7 min$/);
 assert.equal(panelAgeSeconds({ageHeader: '200', receivedAt: now - 11000, data: {observed_at: skewed}}, now), 211);
 assert.equal(panelAgeSeconds({ageHeader: '30', receivedAt: now + 5000}, now), 30);
 assert.equal(panelAgeSeconds({ageHeader: '30', receivedAt: now}, Number.NaN), null);
@@ -664,25 +664,25 @@ for (const raw of [undefined, null, '', ' ', '\t', 'unknown', '-1', '1e2', '0x10
     data: {status: 'ok', observed_at: skewed, age_seconds: 12, stale: true}};
   assert.equal(panelAgeSeconds(reading, now), null, JSON.stringify(raw));
   assert.match(line(reading).text, /source age unknown/);
-  assert.doesNotMatch(line(reading).text, /source age 0s/);
+  assert.doesNotMatch(line(reading).text, /< 1 min old/);
 }
 // A real zero stays fresh under a positive bound. Age past the bound is stale.
 assert.match(line({ageHeader: '0', boundHeader: '60', state: 'fresh', receivedAt: now, data: {status: 'ok'}}).text,
-  /· fresh · source age 0s · bound 60s$/);
+  /· fresh · < 1 min old · bound 1 min$/);
 assert.match(line({ageHeader: '0.000', boundHeader: '60.000', state: 'fresh', receivedAt: now, data: {status: 'ok'}}).text,
-  /· fresh · source age 0s · bound 60s$/);
+  /· fresh · < 1 min old · bound 1 min$/);
 assert.match(line({age: 240, bound: 210, state: 'fresh', receivedAt: now, data: {status: 'ok', observed_at: skewed}}).text,
-  /· STALE · source age 240s · bound 210s$/);
+  /· STALE · 4 min old · bound 3 min 30 s$/);
 assert.equal(line({age: 240, bound: 210, state: 'fresh', receivedAt: now, data: {status: 'ok'}}).bad, true);
 // Server state stale (partial coverage) keeps the heading stale at the header age, without observed_at.
 assert.match(line({age: 30, bound: 210, state: 'stale', receivedAt: now, url: '/api/git/pull-requests',
   data: {status: 'ok', observed_at: skewed, repositories: [{status: 'ok'}, {status: 'unknown'}]}}).text,
-  /· STALE · source age 30s · bound 210s$/);
+  /· STALE · < 1 min old · bound 3 min 30 s$/);
 assert.match(line({ageHeader: '30', boundHeader: ' 210 ', state: ' STALE ', receivedAt: now, url: '/api/git/pull-requests?limit=1',
   data: {status: 'ok', observed_at: skewed, repositories: [{status: 'ok'}]}}).text,
-  /· STALE · source age 30s · bound 210s$/);
+  /· STALE · < 1 min old · bound 3 min 30 s$/);
 assert.match(line({ageHeader: '5', boundHeader: '210', state: ' Unavailable ', receivedAt: now, url: '/api/git/pull-requests',
-  data: {status: 'ok', repositories: [{status: 'ok'}]}}).text, /· unavailable · source age 5s/);
+  data: {status: 'ok', repositories: [{status: 'ok'}]}}).text, /· unavailable · < 1 min old/);
 // No header at all is unknown, including when the body carries its own age.
 assert.match(line({url: '/api/delegate/active', data: {tasks: []}, age: null, bound: null, state: null}).text,
   /· freshness unknown · source age unknown · bound unknown$/);
@@ -690,14 +690,14 @@ assert.match(line({url: '/api/milestones', data: {status: 'ok', age_seconds: 12,
   /· freshness unknown · source age unknown/);
 assert.match(line({data: null, age: null, snapshot: false}).text, /· unavailable · source age unknown/);
 assert.match(line({url: '/api/ops/v1/alerts', age: 0, bound: 60, state: 'unavailable',
-  data: {status: 'unknown', observed_at: skewed, stale_after_s: 60}}).text, /· unavailable · source age 0s/);
+  data: {status: 'unknown', observed_at: skewed, stale_after_s: 60}}).text, /· unavailable · < 1 min old/);
 assert.match(line({url: '/api/delegate/active', data: {tasks: []}, age: 27, bound: 60, state: 'fresh'}).text,
-  /· fresh · source age 27s · bound 60s$/);
+  /· fresh · < 1 min old · bound 1 min$/);
 // Account rows still show the server's age_s. That number is not the panel age.
 const claudeRow = age => ({account: 'Claude a', reading: {status: 'fresh', age_s: age, read_at: '2030-01-01T00:00:00Z'}, plan: {status: 'ok'}});
 const subs = {stale_after_s: 900, providers: [{provider: 'claude', accounts: [claudeRow(51)]}]};
 assert.match(line({url: '/api/runtime/subscriptions', data: subs}).text, /source age unknown/);
-assert.match(subscriptionRows(subs, null).groups, /fresh, 51s old/);
+assert.match(subscriptionRows(subs, null).groups, /fresh, &lt; 1 min old/);
 assert.match(subscriptionRows({stale_after_s: 900, providers: [{provider: 'claude', accounts: [claudeRow(1800)]}]}, null).groups, /STALE, 30m old/);
 const partial = {stale_after_s: 900, providers: [{provider: 'claude', accounts: [claudeRow(51),
   {account: 'Claude b', reading: {status: 'unknown', age_s: null, reason_code: 'provider_error'}, plan: {status: 'ok'}}]}]};

@@ -837,6 +837,18 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         mutates=False,
     ),
     RouteContract(
+        "/favicon.ico",
+        "exact",
+        "http",
+        "Browser icon probe: 204 with no body, because every Monitor page declares its own inline icon.",
+        "None; a constant empty response.",
+        "Static; generated per request, no cache.",
+        ("humans",),
+        "Pages carry <link rel=\"icon\" href=\"data:,\">; this only quiets direct /favicon.ico requests.",
+        "low",
+        "keep",
+    ),
+    RouteContract(
         "/api",
         "exact",
         "http",

@@ -1183,6 +1183,8 @@ progress.goal-progress.is-stale::-moz-progress-bar {
 
 @media (max-width: 640px) {
   header { padding: 8px 10px; }
+  /* Touch targets: header buttons are 44 px tall at the small breakpoint. */
+  button.retry, button.theme-toggle { min-height: 44px; min-width: 44px; padding: 6px 14px; }
   main { padding: 10px; gap: 10px; }
   section { padding: 8px 10px; }
   .header-utils, .chips { margin-left: 0; }

@@ -649,7 +649,7 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
     assert.equal(prSnapshotFresh(reading, now), false);
     assert.equal(M.prSnapshotExpired(reading, now), false);
     assert.match(M.headingAge([reading], false, now, undefined, now).text, /source age unknown/);
-    assert.doesNotMatch(M.headingAge([reading], false, now, undefined, now).text, /source age 0s/);
+    assert.doesNotMatch(M.headingAge([reading], false, now, undefined, now).text, /< 1 min old/);
   }
   assert.equal(prSnapshotFresh({data: {...readable, observed_at: skewed}, ageHeader: '30', boundHeader: '210', state: 'fresh', receivedAt: now}, now), true);
   assert.equal(prSnapshotFresh({data: {...readable, observed_at: new Date(now).toISOString()}, ageHeader: '200', bound: 210, state: 'fresh', receivedAt: now - 20000}, now), false);
@@ -963,7 +963,7 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
     queuedInResponse = true;
     const prsClock = new Function('Machinery', extractScript('pull-requests.html', '\nrunner.start();') + '\nreturn {runner, PANELS};')(M);
     await prsClock.runner.refreshAll();
-    assert.match(document.getElementById('prs-age').textContent, /STALE · source age 240s · bound 210s/);
+    assert.match(document.getElementById('prs-age').textContent, /STALE · 4 min old · bound 3 min 30 s/);
     const prExpiredHtml = document.getElementById('prs-content').innerHTML;
     assert.match(prExpiredHtml, /PR snapshot is expired; showing cached observations/);
     assert.match(prExpiredHtml, /position 1 · queued \(cached\)/);
@@ -1042,7 +1042,7 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
       assert.equal(state.expired, false);
       assert.equal(M.panelAgeSeconds(reading, fakeNow), null);
       assert.match(M.headingAge([reading], false, fakeNow, undefined, fakeNow).text, /freshness unknown · source age unknown/);
-      assert.doesNotMatch(M.headingAge([reading], false, fakeNow, undefined, fakeNow).text, /source age 0s/);
+      assert.doesNotMatch(M.headingAge([reading], false, fakeNow, undefined, fakeNow).text, /< 1 min old/);
       const html = new Function('Machinery', extractScript('index.html', '\nrunner.start();') + '\nreturn renderQueueSummary;')(M)(reading.data, state.status);
       assert.match(html, /Pull request age is unknown/);
       assert.doesNotMatch(html, /currently in the merge queue/);
@@ -1096,7 +1096,7 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
       };
       const state = M.prSnapshotState(reading, fakeNow);
       assert.equal(state.status, 'unbounded', `bound ${JSON.stringify(boundHeader)}`);
-      assert.match(M.headingAge([reading], false, fakeNow, undefined, fakeNow).text, /freshness unknown · source age 30s · bound unknown/);
+      assert.match(M.headingAge([reading], false, fakeNow, undefined, fakeNow).text, /freshness unknown · < 1 min old · bound unknown/);
       const html = new Function('Machinery', extractScript('index.html', '\nrunner.start();') + '\nreturn renderQueueSummary;')(M)(reading.data, state.status);
       assert.match(html, /Pull request freshness is unknown/);
       assert.doesNotMatch(html, /age is unknown/);
@@ -1146,12 +1146,12 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
       };
       let statsError = null;
       try { await stats.load(); } catch (err) { statsError = err; }
-      assert.match(document.getElementById('age').textContent, /collected 0 seconds ago/, statsError && statsError.stack);
+      assert.match(document.getElementById('age').textContent, /snapshot is < 1 min old/, statsError && statsError.stack);
       assert.ok(fakeNow > wallBefore && monoNow > monoBefore);
-      monoNow += 4000;
+      monoNow += 240000;
       assert.equal(clocks.length > 0, true);
       clocks[clocks.length - 1]();
-      assert.match(document.getElementById('age').textContent, /collected 4 seconds ago/);
+      assert.match(document.getElementById('age').textContent, /snapshot is 4 min old/);
       // A window change that has not returned keeps the displayed snapshot's age moving.
       let releaseSecond;
       const secondGate = new Promise(resolve => { releaseSecond = resolve; });
@@ -1169,12 +1169,12 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
         };
       };
       const second = stats.load();
-      monoNow += 45000;
+      monoNow += 300000;
       shown();
-      assert.match(document.getElementById('age').textContent, /collected 49 seconds ago/);
+      assert.match(document.getElementById('age').textContent, /snapshot is 9 min old/);
       releaseSecond();
       try { await second; } catch { /* the page render is outside this age check */ }
-      assert.match(document.getElementById('age').textContent, /collected 0 seconds ago/);
+      assert.match(document.getElementById('age').textContent, /snapshot is < 1 min old/);
     } finally {
       globalThis.setInterval = savedInterval;
     }

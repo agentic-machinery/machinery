@@ -1470,6 +1470,12 @@ def _health_instance_identity(ctx: MonitorContext | None = None) -> dict[str, st
     }
 
 
+@core_router.get("/favicon.ico", include_in_schema=False)
+async def favicon() -> Response:
+    """Pages declare an inline icon; a browser's own /favicon.ico probe gets a quiet 204, never an error."""
+    return Response(status_code=204)
+
+
 @core_router.get("/api", status_code=307)
 async def api_index():
     """API root — redirect humans to the interactive docs explorer (#7090)."""
@@ -2317,17 +2323,18 @@ def create_app(
             yield state
 
     product = load_product(context) if product is None else checked_product(product)
+    app_version = _machinery_version() or "unversioned"
     factory_app = FastAPI(
         title="Ops API",
-        version="2.0.0",
+        version=app_version,
         description=(
             "Operator API (Ops API) for the Ukrainian curriculum pipeline. "
-            "Application version 2.0.0 (also on GET /api/health and /api/config). "
+            f"Application version {app_version} (the installed lu-machinery release, also on GET /api/health and /api/config). "
             "Stream key remains `monitor`; historic Monitor docs paths are progressive rename. "
-            "Versioning layers: app 2.0.0 · URL namespaces `/api/*/v1/*` · "
+            f"Versioning layers: app {app_version} · URL namespaces `/api/*/v1/*` · "
             "payload `response_schema_version` / `schema_version` on contracts. "
             "Agent onboard: GET /api/rules, GET /api/orient?lean=true. "
-            "Interactive explorer: /docs (Swagger) and /redoc. "
+            "Developer tools, not linked from Monitor pages: /docs (Swagger) and /redoc. "
             "Powers ops dashboards (root /), cold-start, state, comms, delegate, "
             "build events, and operational tooling."
         ),
