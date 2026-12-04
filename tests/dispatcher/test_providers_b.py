@@ -324,7 +324,9 @@ def test_cli_prompt_or_mode_regression(tmp_path, monkeypatch, provider, mode, ef
     if provider == "codex":
         if effort:
             expected += ["-c", "model_reasoning_effort=high"]
-        sources = [*_sources_read_only_flags(sources_tool_sets()[0])]
+        expected += ["-c", 'shell_environment_policy.inherit="all"',
+                     "-c", "shell_environment_policy.ignore_default_excludes=false"]
+        sources =[*_sources_read_only_flags(sources_tool_sets()[0])]
         if mode == "workspace-write":
             url = json.loads(sources_mcp_config(mode))["mcpServers"]["sources"]["url"]
             sources = ["-c", "mcp_servers.sources.url=" + json.dumps(url), *sources]

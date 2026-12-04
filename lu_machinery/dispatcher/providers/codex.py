@@ -262,6 +262,12 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         argv += ["--output-schema", schema_path]
     if spec.effort is not None:
         argv += ["-c", f"model_reasoning_effort={spec.effort}"]
+    # The worker's shell commands (push gate, nested dispatch, Fleet) read the task binding from the environment
+    # the dispatcher, or the read-only boundary inside its sandbox, gave Codex. A project's .codex/config.toml can
+    # narrow what Codex passes its shell (inherit = "core" keeps only HOME, PATH, TMPDIR and the like; #2109), so
+    # the launch pins the shell to that whole credential-free environment. Codex's default excludes stay on: names
+    # containing KEY, SECRET or TOKEN (the Sources header tokens included) never reach the shell.
+    argv += ["-c", 'shell_environment_policy.inherit="all"', "-c", "shell_environment_policy.ignore_default_excludes=false"]
     # Hosted connectors run on the provider's side, out of the egress proxy's sight (#7181). Sources is the
     # read-only boundary's relay for reviews; only Sources readers are enabled in either mode. A
     # workspace-write run has no boundary config, so the argv also names the server's transport.
