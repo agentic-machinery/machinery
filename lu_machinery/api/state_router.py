@@ -21,6 +21,7 @@ from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -342,13 +343,10 @@ def _in_flight_by_agent(
                 if task_generation is not None:
                     task_generation.append("missing")
                 return None
-            # The Monitor already indexes these records. Reuse its
-            # fingerprint-validated summaries on restart; path-only callers
-            # keep their read-only scan of the explicitly selected store.
-            if ctx is not None and tasks_dir == ctx.roots.batch_state_dir / "tasks":
-                tasks = delegate_api.active_delegate_tasks(ctx=ctx, task_generation=task_generation)["tasks"]
-            else:
-                tasks = delegate_api.active_delegate_tasks(tasks_dir=tasks_dir, task_generation=task_generation)["tasks"]
+            cache_ctx = ctx if ctx is not None and tasks_dir == ctx.roots.batch_state_dir / "tasks" else None
+            tasks = delegate_api.active_delegate_tasks(
+                ctx=cache_ctx, tasks_dir=tasks_dir, task_generation=task_generation,
+            )["tasks"]
         else:
             tasks = delegate_api.active_delegate_tasks()["tasks"]
     except Exception:
@@ -1181,8 +1179,9 @@ def _compute_dispatch_routing_budget(
         health_records = LaneHealthScan(observed=False, error=f"lane health scan failed: {type(exc).__name__}")
 
     in_flight_by_pool: dict[str, int] = {}
-    in_flight_by_agent = _in_flight_by_agent(
-        resolved_tasks_dir, ctx=ctx, task_generation=task_generation, by_pool=in_flight_by_pool
+    count_in_flight = _in_flight_by_agent if ctx is None else partial(_in_flight_by_agent, ctx=ctx)
+    in_flight_by_agent = count_in_flight(
+        resolved_tasks_dir, task_generation=task_generation, by_pool=in_flight_by_pool
     )
     pool_flight = None if in_flight_by_agent is None else in_flight_by_pool
     unattributed_in_flight = None if pool_flight is None else pool_flight.get(_UNATTRIBUTED_POOL, 0)
@@ -3011,7 +3010,10 @@ async def wait_for_routing_budget_startup(ctx: MonitorContext) -> None:
 
 
 def _run_state_scan_warmup(
-    ctx: MonitorContext, ready: Future[None], follow_ups: tuple[Callable[[MonitorContext], None], ...]
+    ctx: MonitorContext,
+    follow_ups: tuple[Callable[[MonitorContext], None], ...] = (),
+    *,
+    ready: Future[None] | None = None,
 ) -> None:
     """Warm the routing-budget cache after process start, then run the product scan warms in order."""
     global _routing_budget_startup
@@ -3025,8 +3027,10 @@ def _run_state_scan_warmup(
     except Exception as exc:
         logging.getLogger("state_router").warning("Routing-budget warmup failed: %s", exc)
     finally:
-        with _state_scan_warm_lock:  # the startup phase ends with this first attempt, either way
-            _routing_budget_startup = None
+        if ready is not None:
+            with _state_scan_warm_lock:
+                if _routing_budget_startup is not None and _routing_budget_startup[1] is ready:
+                    _routing_budget_startup = None
             ready.set_result(None)
     for follow_up in follow_ups:
         follow_up(ctx)
@@ -3048,7 +3052,8 @@ def schedule_state_scan_warmup(
         ready: Future[None] = Future()
         worker = threading.Thread(
             target=_run_state_scan_warmup,
-            args=(ctx, ready, follow_ups),
+            args=(ctx, follow_ups),
+            kwargs={"ready": ready},
             name="state-scan-warmup",
             daemon=True,
         )
