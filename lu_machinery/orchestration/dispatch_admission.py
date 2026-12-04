@@ -1,4 +1,4 @@
-"""Host admission for write-capable delegate dispatches (#8645 part A).
+"""Host admission for delegate dispatches (#8645 part A).
 
 On 2026-09-24 a global OOM on the dispatch host killed the infra driver
 and eight workers; nothing read memory or CPU before admitting a worker
@@ -7,7 +7,9 @@ dispatch`` and ``scripts.fleet.capacity_pick`` both call :func:`evaluate`, so
 the admission line an operator reads is the decision dispatch makes.
 
 A write-capable dispatch (``workspace-write``, ``danger``) is admitted only when
-every check passes. Read-only dispatches are exempt.
+every check passes. A dispatch of any other mode (read-only) gets only the
+release pause and the shared pool check (#2107): a burst of read-only workers
+fills the same memory pool.
 
 * **Live write workers below the cap.** A worker is live when its record says
   ``spawning``/``running``, its mode is write-capable and its pid is alive. A
@@ -29,11 +31,17 @@ every check passes. Read-only dispatches are exempt.
 * **``MemAvailable``** from ``/proc/meminfo`` at or above the floor.
 * **CPU:** the 1-minute load average divided by ``os.cpu_count()`` at or below
   the limit.
-* **Shared pool headroom (#9975).** ``lu.slice`` is the capped pool drivers and
-  workers share. Its non-reclaimable use (``memory.current`` minus file cache
-  from ``memory.stat``) plus a per-worker reserve must stay at or below its
-  ``memory.high``. Missing cgroup files (CI, macOS) skip this check; the reason
-  is logged and recorded (:mod:`scripts.orchestration.pool_headroom`).
+* **Shared pool headroom (#9975, #2107).** ``lu.slice`` is the capped pool
+  drivers and workers share. Its committed memory plus one per-worker reserve
+  for the new worker must stay at or below its ``memory.high``. Committed is
+  the pool's non-reclaimable use (``memory.current`` minus file cache from
+  ``memory.stat``) plus, for every live worker of any mode (orchestrator turns
+  and admission holds included), the part of the reserve it does not use yet:
+  each live worker counts as at least the reserve, or its measured non-cache
+  memory (its ``launch_unit`` scope under ``lu-dispatch.slice``) when larger.
+  A worker whose memory cannot be measured counts as a full reserve. Missing
+  pool cgroup files (CI, macOS) skip this check; the reason is logged and
+  recorded (:mod:`scripts.orchestration.pool_headroom`).
 * **Host test-slot queue (#10662).** Worker pytest runs and the pre-push gate
   wait in one FIFO queue for host test slots (:mod:`scripts.common.test_slots`).
   More waiting runs than ``DISPATCH_MAX_TEST_SLOT_QUEUE`` means the host's CPUs
@@ -134,7 +142,7 @@ if __package__ in (None, ""):  # run as a file: put the repository root on sys.p
 from lu_machinery import config
 from lu_machinery.common import json_depth, test_slots
 from lu_machinery.orchestration import admission_shadow, pool_headroom, product_policy, task_record_store, worktree_prep
-from lu_machinery.orchestration.dispatch_isolation import slice_usage_clause
+from lu_machinery.orchestration.dispatch_isolation import SLICE_UNIT, slice_usage_clause
 
 # This package's import name, from the unresolved file location: never from __package__, which a
 # short import spelling (orchestration.x with scripts/ on sys.path) shortens. Its dotted parts
@@ -406,7 +414,6 @@ class HostProbe:
 @dataclass(frozen=True)
 class AdmissionDecision:
     mode: str
-    exempt: bool
     admitted: bool
     thresholds: Thresholds | None = None
     probe: HostProbe | None = None
@@ -423,10 +430,41 @@ class AdmissionDecision:
     live_orchestrator_ids: tuple[str, ...] = ()
     orchestrator_cap_refused: bool = False
     release_pause_refused: bool = False
+    # Every live worker of any mode (#2107), and the part of their reserves they do not use yet.
+    live_worker_ids: tuple[str, ...] = ()
+    pool_pending_bytes: int | None = None
 
     @property
     def live_write_workers(self) -> int:
         return len(self.live_task_ids)
+
+    @property
+    def pool_committed_bytes(self) -> int | None:
+        """Pool non-cache use plus the reserve every live worker has not used yet; ``None`` when unmeasured."""
+        memory = self.pool.memory if self.pool is not None else None
+        if memory is None or self.pool_pending_bytes is None:
+            return None
+        return memory.nonreclaimable + self.pool_pending_bytes
+
+    def pool_commitment_clause(self) -> str | None:
+        committed = self.pool_committed_bytes
+        if committed is None or self.pool_pending_bytes is None:
+            return None
+        return (
+            f"{pool_headroom.POOL_SLICE} committed {committed / _GIB:.1f} GiB "
+            f"({len(self.live_worker_ids)} live worker(s) of every mode, "
+            f"{self.pool_pending_bytes / _GIB:.1f} GiB of their reserves not yet used)"
+        )
+
+    def _dead_records_text(self) -> str:
+        text = ""
+        unswept = list(self.dead_task_ids)
+        for task_id in self.swept_task_ids:
+            unswept.remove(task_id)
+        for ids, verb in ((self.swept_task_ids, "marked crashed"), (unswept, "dead pid, not counted")):
+            if ids:
+                text += f"; {len(ids)} record(s) {verb}: {', '.join(ids[:5])}" + (" …" if len(ids) > 5 else "")
+        return text
 
     @property
     def meter_telemetry(self) -> str:
@@ -445,8 +483,14 @@ class AdmissionDecision:
         """Measured value against threshold for every check, in one clause list."""
         if self.release_pause_refused and (self.thresholds is None or self.probe is None):
             return "; ".join(self.failures) or "release pause active"
-        if self.exempt or self.thresholds is None or self.probe is None:
-            return f"mode {self.mode} is exempt (read-only dispatches are not admission-checked)"
+        if self.thresholds is None or self.probe is None:
+            # A non-write mode is checked against the shared pool only (#2107).
+            parts = [f"mode {self.mode}: shared pool check only, live workers {len(self.live_worker_ids)} of every mode"]
+            if self.pool is not None:
+                parts.append(self.pool.clause())
+            if (commitment := self.pool_commitment_clause()) is not None:
+                parts.append(commitment)
+            return ", ".join(parts) + self._dead_records_text()
         limits = self.thresholds
         probe = self.probe
         parts = [f"live write workers {self.live_write_workers}/{limits.max_live_write_workers}"]
@@ -473,6 +517,8 @@ class AdmissionDecision:
         # no logging, so this line is the operator's only visible trace (#9975).
         if self.pool is not None:
             parts.append(self.pool.clause())
+        if (commitment := self.pool_commitment_clause()) is not None:
+            parts.append(commitment)
         if self.slots is not None:
             parts.append(
                 f"test-slot queue check skipped ({self.slots.skipped})"
@@ -494,13 +540,7 @@ class AdmissionDecision:
                 " — /proc is not available on this platform, so only the worker cap is enforced"
                 if self.meter is None else " — /proc is not available on this platform"
             )
-        unswept = list(self.dead_task_ids)
-        for task_id in self.swept_task_ids:
-            unswept.remove(task_id)
-        for ids, verb in ((self.swept_task_ids, "marked crashed"), (unswept, "dead pid, not counted")):
-            if ids:
-                text += f"; {len(ids)} record(s) {verb}: {', '.join(ids[:5])}" + (" …" if len(ids) > 5 else "")
-        return text
+        return text + self._dead_records_text()
 
     def refusal_line(self) -> str:
         """One line: the failed checks with value and threshold, and how to override."""
@@ -556,6 +596,7 @@ class AdmissionDecision:
         disk = self.disk
         disk_used = disk.probe.used_percent if disk else None
         disk_free = disk.probe.free_gib if disk else None
+        committed = self.pool_committed_bytes
         return {
             "checked_at": datetime.now(UTC).isoformat(),
             "admitted": self.admitted,
@@ -572,7 +613,11 @@ class AdmissionDecision:
             "force_reason": force_reason,
             "failures": list(self.failures),
             "live_write_workers": self.live_write_workers,
-            "max_live_write_workers": limits.max_live_write_workers if limits else None,
+            "live_workers": len(self.live_worker_ids),
+            # A non-write mode is not held to the write-worker cap (#2107).
+            "max_live_write_workers": (
+                limits.max_live_write_workers if limits and self.mode in WRITE_CAPABLE_MODES else None
+            ),
             "live_orchestrators": len(self.live_orchestrator_ids),
             "max_live_orchestrators": limits.max_live_orchestrators if limits else None,
             "orchestrator_cap_refused": self.orchestrator_cap_refused,
@@ -592,6 +637,7 @@ class AdmissionDecision:
             "pool_file_cache_gib": round(pool_memory.file_cache / _GIB, 2) if pool_memory else None,
             "pool_limit_gib": round(pool_limit / _GIB, 2) if pool_limit is not None else None,
             "worker_mem_reserve_gib": limits.worker_mem_reserve_gib if limits else None,
+            "pool_committed_gib": round(committed / _GIB, 2) if committed is not None else None,
             "pool_check_skipped": pool.skipped if pool else None,
             "test_slot_queue_depth": self.slots.depth if self.slots else None,
             "max_test_slot_queue": limits.max_test_slot_queue if limits else None,
@@ -907,6 +953,30 @@ def probe_pool(reserve_gib: float) -> pool_headroom.PoolCheck:
     ):
         return pool_headroom.PoolCheck(reserve_bytes=reserve, skipped=TEST_HOST_POOL_SKIP)
     return pool_headroom.check_pool(reserve)
+
+
+# A systemd unit name as dispatch_isolation.scope_unit_name builds it: no path separator, no leading dot.
+_SCOPE_UNIT_RE = re.compile(r"[A-Za-z0-9:_-][A-Za-z0-9:_.-]{0,248}")
+
+
+def worker_nonreclaimable_bytes(state: Mapping[str, Any], pool_dir: Path) -> int | None:
+    """A live worker's measured non-cache memory, or ``None`` when it cannot be measured (#2107).
+
+    Only a scope launch names its own cgroup: ``launch_unit`` under ``lu-dispatch.slice`` in the pool. A pid-less
+    hold, a plain-process fallback, a malformed unit name or an unreadable cgroup is unmeasured.
+    """
+    unit = state.get("launch_unit")
+    if state.get("launch_mode") != "scope" or not isinstance(unit, str) or not _SCOPE_UNIT_RE.fullmatch(unit):
+        return None
+    sample = pool_headroom.read_slice_memory(pool_dir / SLICE_UNIT / f"{unit}.scope")
+    return None if isinstance(sample, str) else sample.nonreclaimable
+
+
+def pool_pending_bytes(workers: Iterable[Mapping[str, Any]], reserve_bytes: int, pool_dir: Path) -> int:
+    """The reserve each live worker has not used yet: unmeasured workers count a full reserve."""
+    return sum(
+        max(reserve_bytes - (worker_nonreclaimable_bytes(state, pool_dir) or 0), 0) for state in workers
+    )
 
 
 def probe_test_slots() -> SlotQueueProbe:
@@ -1732,6 +1802,8 @@ class WorkerScan:
     last_meter_launch_age_s: float | None = None
     meter_recently_rate_limited: bool = False
     live_orchestrator_ids: tuple[str, ...] = ()
+    # Every live record of any mode, write workers and orchestrator turns included (#2107).
+    live_workers: tuple[Mapping[str, Any], ...] = ()
 
 
 def _is_orchestrator_turn(state: Mapping[str, Any]) -> bool:
@@ -2017,15 +2089,17 @@ def scan_task_records(
     meter: str | None = None,
     min_interval_s: float = 0.0,
 ) -> WorkerScan:
-    """Live write workers, and every active record (any mode) whose owner is gone.
+    """Live workers of every mode, the write workers among them, and every active record whose owner is gone.
 
     The owner is the worker pid, or for a pid-less worktree reservation or
     admission hold the dispatcher that wrote it (proof per
-    :func:`is_orphaned_pidless_record`).
+    :func:`is_orphaned_pidless_record`). A pid-less record of any mode is live
+    while it holds its slot (:func:`pidless_spawning_holds_slot`).
     """
     alive = pid_alive or process_alive
     clock = now or datetime.now(UTC)
     live: list[str] = []
+    live_workers: list[Mapping[str, Any]] = []
     live_orchestrators: list[str] = []
     dead: list[tuple[Path, dict[str, Any]]] = []
     live_on_meter = 0
@@ -2064,9 +2138,8 @@ def scan_task_records(
             if is_orphaned_pidless_record(state):
                 dead.append((path, state))
                 continue
-            if (write_capable or is_orchestrator) and pidless_spawning_holds_slot(
-                state, now=clock, task_id=task_id, pid_alive=alive,
-            ):
+            if pidless_spawning_holds_slot(state, now=clock, task_id=task_id, pid_alive=alive):
+                live_workers.append(state)
                 if write_capable:
                     live.append(task_id)
                     live_on_meter += on_meter
@@ -2075,6 +2148,7 @@ def scan_task_records(
             continue
         worker_live = record_liveness(state) is not False if record_liveness is not None else alive(pid)
         if worker_live:
+            live_workers.append(state)
             if write_capable:
                 live.append(task_id)
                 live_on_meter += on_meter
@@ -2089,6 +2163,7 @@ def scan_task_records(
         last_meter_launch_age_s,
         meter_recently_rate_limited,
         tuple(live_orchestrators),
+        tuple(live_workers),
     )
 
 
@@ -2197,7 +2272,7 @@ def precheck(mode: str, *, thresholds: Thresholds | None = None) -> AdmissionDec
     so dispatch can refuse an overloaded host before its costly preflights.
     The refusal carries the failure text :func:`evaluate` gives. A disk at or
     above its refuse threshold steps aside: :func:`evaluate` keeps its hard
-    stop (#10776). ``None`` (an exempt mode,
+    stop (#10776). ``None`` (a non-write mode,
     memory and load pass or are unknown, or a full disk) admits nothing:
     :func:`evaluate` under :func:`admission_lock` stays the decision. Invalid
     threshold environment variables raise ``ValueError``. A missing or
@@ -2221,7 +2296,7 @@ def precheck(mode: str, *, thresholds: Thresholds | None = None) -> AdmissionDec
         observe_pressure(probe, limits, phase="precheck")
         return None
     decision = AdmissionDecision(
-        mode=mode, exempt=False, admitted=False, thresholds=limits, probe=probe, failures=tuple(failures)
+        mode=mode, admitted=False, thresholds=limits, probe=probe, failures=tuple(failures)
     )
     return replace(decision, psi_shadow=observe_pressure(probe, limits, phase="precheck", decision=decision))
 
@@ -2287,19 +2362,19 @@ def evaluate(
     admits an orchestrator turn, which takes no write slot: the host and per-meter
     write-worker caps do not apply to it, while every host, pool, test-slot, disk
     and meter budget, rate-limit and cadence check still does (DRIVERS-1122).
+    A non-write mode (read-only) gets only the release pause and the shared pool
+    check (#2107); its decision carries no host probe.
     """
     load_product_policy()
     pause_failure = release_pause_refusal(tasks_dir)
-    if mode not in WRITE_CAPABLE_MODES:
-        if pause_failure is not None:
-            return AdmissionDecision(
-                mode=mode,
-                exempt=False,
-                admitted=False,
-                failures=(pause_failure,),
-                release_pause_refused=True,
-            )
-        return AdmissionDecision(mode=mode, exempt=True, admitted=True)
+    if mode not in WRITE_CAPABLE_MODES and pause_failure is not None:
+        return AdmissionDecision(
+            mode=mode,
+            admitted=False,
+            failures=(pause_failure,),
+            release_pause_refused=True,
+        )
+    writer = mode in WRITE_CAPABLE_MODES
     limits = thresholds or load_thresholds()
     clock = now or datetime.now(UTC)
     scan = scan_task_records(
@@ -2314,11 +2389,27 @@ def evaluate(
         for task_id, path, state in dead_ids:
             if on_dead(path, state) is True:
                 swept_ids.append(task_id)
-    probe = probe_host()
     failures: list[str] = []
     release_pause_refused = pause_failure is not None
     if pause_failure is not None:
         failures.append(pause_failure)
+    if not writer:
+        pool, pending, pool_failure = _pool_check(limits, scan.live_workers)
+        if pool_failure is not None:
+            failures.append(pool_failure)
+        return AdmissionDecision(
+            mode=mode,
+            admitted=not failures,
+            thresholds=limits,
+            live_task_ids=scan.live_task_ids,
+            dead_task_ids=tuple(task_id for task_id, _path, _state in dead_ids),
+            swept_task_ids=tuple(swept_ids),
+            failures=tuple(failures),
+            pool=pool,
+            live_worker_ids=_worker_ids(scan.live_workers),
+            pool_pending_bytes=pending,
+        )
+    probe = probe_host()
     live = len(scan.live_task_ids)
     if not orchestrator and live >= limits.max_live_write_workers:
         failures.append(
@@ -2364,15 +2455,9 @@ def evaluate(
         if defer is not None:
             failures.append(meter_check.clause())
     failures.extend(host_failures(probe, limits))
-    pool = probe_pool(limits.worker_mem_reserve_gib)
-    if pool.skipped is not None:
-        # WARNING, not INFO: callers such as dispatch.py configure no logging,
-        # so only WARNING and above reach stderr. The admitted line also
-        # carries the reason through summary().
-        log = _logger.debug if pool.skipped == TEST_HOST_POOL_SKIP else _logger.warning
-        log("dispatch admission: shared pool check skipped: %s", pool.skipped)
-    elif not pool.fits:
-        failures.append(f"{pool.failure()} ({ENV_WORKER_MEM_RESERVE_GIB}={limits.worker_mem_reserve_gib:g})")
+    pool, pending, pool_failure = _pool_check(limits, scan.live_workers)
+    if pool_failure is not None:
+        failures.append(pool_failure)
     slots = probe_test_slots()
     if slots.depth is not None and slots.depth > limits.max_test_slot_queue:
         failures.append(
@@ -2391,7 +2476,6 @@ def evaluate(
         disk = replace(disk, alert=alert)
     decision = AdmissionDecision(
         mode=mode,
-        exempt=False,
         admitted=not failures,
         thresholds=limits,
         probe=probe,
@@ -2406,10 +2490,45 @@ def evaluate(
         live_orchestrator_ids=scan.live_orchestrator_ids,
         orchestrator_cap_refused=orchestrator_cap_refused,
         release_pause_refused=release_pause_refused,
+        live_worker_ids=_worker_ids(scan.live_workers),
+        pool_pending_bytes=pending,
     )
     return replace(
         decision,
         psi_shadow=observe_pressure(probe, limits, phase="evaluate", decision=decision, record=record_shadow),
+    )
+
+
+def _worker_ids(workers: Iterable[Mapping[str, Any]]) -> tuple[str, ...]:
+    return tuple(str(state.get("task_id")) for state in workers)
+
+
+def _pool_check(
+    limits: Thresholds, workers: tuple[Mapping[str, Any], ...],
+) -> tuple[pool_headroom.PoolCheck, int | None, str | None]:
+    """The pool sample, the reserve its live workers have not used yet, and the failure when one more does not fit.
+
+    The pending reserve is ``None`` when the pool check is skipped. An uncapped pool always fits.
+    """
+    pool = probe_pool(limits.worker_mem_reserve_gib)
+    memory = pool.memory
+    if pool.skipped is not None or memory is None:
+        # WARNING, not INFO: callers such as dispatch.py configure no logging,
+        # so only WARNING and above reach stderr. The admitted line also
+        # carries the reason through summary().
+        log = _logger.debug if pool.skipped == TEST_HOST_POOL_SKIP else _logger.warning
+        log("dispatch admission: shared pool check skipped: %s", pool.skipped)
+        return pool, None, None
+    pending = pool_pending_bytes(workers, pool.reserve_bytes, pool_headroom.default_pool_cgroup())
+    if memory.limit is None or memory.nonreclaimable + pending + pool.reserve_bytes <= memory.limit:
+        return pool, pending, None
+    reserve = pool.reserve_bytes / _GIB
+    return pool, pending, (
+        f"{pool_headroom.POOL_SLICE} committed memory {(memory.nonreclaimable + pending) / _GIB:.1f} GiB "
+        f"(non-cache use {memory.nonreclaimable / _GIB:.1f} GiB plus {pending / _GIB:.1f} GiB of reserves "
+        f"not yet used by {len(workers)} live worker(s) of every mode, each counted at least {reserve:g} GiB) "
+        f"plus a {reserve:g} GiB worker reserve exceeds {memory.limit_name} {memory.limit / _GIB:.1f} GiB "
+        f"({ENV_WORKER_MEM_RESERVE_GIB}={limits.worker_mem_reserve_gib:g})"
     )
 
 

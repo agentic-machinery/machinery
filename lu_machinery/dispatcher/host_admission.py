@@ -147,7 +147,7 @@ def evaluate(mode, *, sweep, thresholds=None, disk_guard=True, meter=None, budge
 
 def allows(decision, force_reason):
     """Force may override host checks, except the disk, subscription meter, fleet orchestrator cap, and release pause."""
-    return decision.exempt or decision.admitted or (
+    return decision.admitted or (
         force_reason is not None and not (
             decision.disk_refused
             or decision.meter_refused
@@ -163,7 +163,7 @@ def _refusal_admission_record(
     failure: str,
 ) -> tuple[str, dict]:
     """Meter status clause and unforced refusal admission record for non-decision exits."""
-    if decision is not None and not decision.exempt:
+    if decision is not None:
         clause = decision.meter_status_clause()
         record = decision.to_record(force_reason=None)
         record["admitted"] = False
@@ -191,8 +191,6 @@ def _refusal_admission_record(
 
 def report(decision, *, force_reason=None):
     """Legacy refusal/admit/override text and exits."""
-    if decision.exempt:
-        return
     if decision.admitted:
         summary = decision.summary()
         if decision.meter is None:
@@ -877,8 +875,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                         hold[TURN_LEASE_KEY] = turn_lease
                     if spec is not None and meter is not None:
                         hold.update(model=spec.model, claude_account=spec.claude_account, codex_account=spec.codex_account)
-                    if not current.exempt:
-                        hold["admission"] = current.to_record(force_reason=force_reason)
+                    hold["admission"] = current.to_record(force_reason=force_reason)
                     path = store.record_path(task_id)
                     with task_state_lock(path):
                         if store.read(task_id, missing_ok=True) is not None:
@@ -900,7 +897,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
             raise Refused(f"❌ {failure} ({clause})", 1, admission_record=record) from exc
         if refusal is not None:
             raise refusal
-        if (locked is not None and not locked.exempt and decision is not None
+        if (locked is not None and decision is not None
                 and (locked.admitted, locked.meter_telemetry, locked.meter_effective_cap)
                 != (decision.admitted, decision.meter_telemetry, decision.meter_effective_cap)):
             report(locked, force_reason=force_reason)

@@ -721,7 +721,9 @@ def _routing_admission_check(record: Mapping[str, Any]) -> dict[str, list[str]]:
     if record.get("pool_check_skipped") is not None:
         unmeasured.append("shared worker memory pool")
     else:
-        used = [_routing_number(record.get(key)) for key in ("pool_nonreclaimable_gib", "worker_mem_reserve_gib")]
+        # Committed memory (#2107) counts the reserves live workers have not used yet; older records lack it.
+        committed = "pool_committed_gib" if record.get("pool_committed_gib") is not None else "pool_nonreclaimable_gib"
+        used = [_routing_number(record.get(key)) for key in (committed, "worker_mem_reserve_gib")]
         limit = _routing_number(record.get("pool_limit_gib"))
         if None in used or limit is None:
             unmeasured.append("shared worker memory pool")
@@ -815,7 +817,8 @@ def _routing_admission(record: Mapping[str, Any], *, write: bool, refusal: str |
         if check and check["failing"] and state == "deferred":
             reason = f"{reason}: {'; '.join(check['failing'])}"
         return {"state": state, "reason": reason}
-    if not write:
+    if not write and not isinstance(snapshot, Mapping):
+        # Read-only work is pool-checked since #2107; an older record without a snapshot was never checked.
         return {"state": "not_checked", "reason": "read-only work is not admission-checked"}
     if not isinstance(snapshot, Mapping) or not isinstance(snapshot.get("admitted"), bool):
         return {"state": "unknown", "reason": "no admission record"}

@@ -189,7 +189,7 @@ def test_read_only_dispatch_is_exempt_from_the_disk_check(tmp_path, monkeypatch,
 
     decision = adm.evaluate(mode, tmp_path)
 
-    assert decision.exempt and decision.admitted
+    assert decision.admitted and decision.disk is None
 
 
 def test_a_failing_disk_probe_admits_and_logs_the_reason(tmp_path, host, caplog):
@@ -435,7 +435,7 @@ def test_read_only_dispatch_is_admitted_unchecked_at_every_level(tmp_path, host,
     decision = adm.evaluate(mode, tmp_path, thresholds=_LIMITS)
     early = adm.precheck(mode, thresholds=_LIMITS)
 
-    assert decision.admitted and decision.exempt and decision.disk is None
+    assert decision.admitted and decision.disk is None and decision.probe is None
     assert early is None
     assert host["probes"] == 0 and host["alerts"] == []
 
