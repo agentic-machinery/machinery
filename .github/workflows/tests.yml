@@ -1,8 +1,7 @@
 # Machinery tests (machinery-move contract v3 step 8, first and second tranches).
 #
 # On merge_group, push and workflow_dispatch, the `pytest` job runs every
-# [run] file of tests/machinery_tests.txt as a whole file: eight shards on
-# merge_group (the #2044 trial), six on push and workflow_dispatch. The
+# [run] file of tests/machinery_tests.txt as a whole file, six shards. The
 # manifest is the only list for that full suite: the job never discovers
 # tests by itself, and it fails when the manifest is malformed, names anything
 # but a tracked regular file under tests/ (a symlink or gitlink is refused),
@@ -11,7 +10,7 @@
 # On pull_request, a planning job uses the base commit's affected-test selector
 # to partition the selection into up to six shards. The first shard also
 # runs the repo_wide invariants. CI Gate requires the narrower run on
-# pull_request and the full eight-shard suite on merge_group.
+# pull_request and the full six-shard suite on merge_group.
 #
 # - The job is a matrix of shards. Each shard gives the validated [run] list
 #   to lu_machinery.ci.split_tests (the source repository's ci.yml pattern):
@@ -28,12 +27,10 @@
 #   is 1,441 s per shard over six shards. A shard there ran 1,458 s in 8m24s
 #   of wall time, so each shard should take about 8.5 minutes, under the
 #   20-minute shard limit with room for suite growth. Add shards when the
-#   slowest shard nears 12 minutes. The merge_group count is eight for the
-#   #2044 queue-latency trial (CI Gate p50 645 s, p95 780 s); the trial's
-#   rollback restores six here.
+#   slowest shard nears 12 minutes.
 # - Each shard prints its per-file seconds (`split_tests durations` over its
-#   JUnit report). To refresh the weights, merge the objects from every shard
-#   of one successful merge-group run into pytest-file-durations.json.
+#   JUnit report). To refresh the weights, merge the six objects from one
+#   successful merge-group run into pytest-file-durations.json.
 # - `pytest shards` needs the matrix and runs always(). It fails unless every
 #   shard succeeded, so a failed, cancelled or skipped shard fails this
 #   workflow, and with it ci-gate.yml's `pytest` job.
@@ -261,19 +258,9 @@ jobs:
     strategy:
       # Every shard reports, so one failure does not hide another's.
       fail-fast: false
-      # pull_request: the plan's 1..N (N <= 6). Full suite: eight shards on
-      # merge_group (the #2044 trial), six on push and workflow_dispatch.
       matrix:
-        shard: ${{ fromJSON(needs.plan-pr.outputs.matrix || (github.event_name == 'merge_group' && '[1, 2, 3, 4, 5, 6, 7, 8]' || '[1, 2, 3, 4, 5, 6]')) }}
+        shard: ${{ fromJSON(needs.plan-pr.outputs.matrix || '[1, 2, 3, 4, 5, 6]') }}
     steps:
-      # #2044 trial evidence: the runner's CPU count and model, read before any
-      # other step so the log keeps them even when a later step fails.
-      - name: Runner CPU (merge-group trial)
-        if: github.event_name == 'merge_group'
-        run: |
-          nproc
-          lscpu | awk -F: '/^Model name:/{print $2}'
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
