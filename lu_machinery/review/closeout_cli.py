@@ -629,12 +629,12 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
                 return 1
     from lu_machinery.agent_runtime.attempt_boundary import DEFAULT_CLAUDE_ACCOUNT
 
-    # A claude reviewer runs as the account a review dispatch resolves and
-    # binds before admission: the default-account file, else the built-in
-    # default (#10619, #10733). Its seats are judged on that account; one that
-    # cannot be resolved or bound removes only the claude seats, and its code
-    # is recorded on the receipt.
-    account = claude_account_lane.resolve_route_account(None, strict=False)
+    # A claude reviewer runs as the account the review dispatch binds before
+    # admission. --claude-account names that account; omitted, it is the
+    # default-account file, else the built-in default (#10619, #10733, #2102).
+    # Its seats are judged on that account; one that cannot be resolved or
+    # bound removes only the claude seats, and its code is recorded on the receipt.
+    account = claude_account_lane.resolve_route_account(args.claude_account, strict=False)
     evidence: dict[str, Any] = {"label": account.label, "meter": None}
     if isinstance(routing_snapshot, dict):
         routing_snapshot, evidence = claude_account_lane.select_account(routing_snapshot, account=account)
@@ -1910,7 +1910,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "    resolve-reviewer --author-model claude --risk high\n"
             f"  .venv/bin/python {_ENTRY} --state-file .agent/review.json \\\n"
             "    resolve-reviewer --author-model codex:gpt-6.2-sol --domain infra --risk high \\\n"
-            f"    --owned-path {_EXAMPLE_OWNED_PATH}\n"
+            f"    --owned-path {_EXAMPLE_OWNED_PATH} --claude-account b\n"
             f"  .venv/bin/python {_ENTRY} --state-file .agent/review.json \\\n"
             "    resolve-reviewer --author-family automation --risk high\n"
             "\n"
@@ -1919,8 +1919,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "  same object stored at resolved_reviewer in --state-file. Code\n"
             "  and infra resolution require a target or owned path; security paths raise risk to critical.\n"
             "  A governed seat is excluded and the trace records why. Claude seats are judged\n"
-            "  on the account a claude dispatch would run as (the default-account file, else\n"
-            "  a); another account than a is named in claude_account.\n"
+            "  on --claude-account when it is set, otherwise on the account a claude dispatch\n"
+            "  without that flag would run as (the default-account file, else a). Another\n"
+            "  account than a is named in claude_account, including its source.\n"
             "\n"
             "Exit codes:\n"
             "  0  a reviewer was selected, or a dual-family quorum was planned\n"
@@ -2000,6 +2001,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "JSON file of route health (flat map or /api/state/routing-budget). "
             "Default: one bounded live snapshot; a file overrides it. Example: routing-snapshot.json"
+        ),
+    )
+    p_reviewer.add_argument(
+        "--claude-account",
+        default=None,
+        help=(
+            "Claude account whose quota judges Claude review seats: subscription a or b, "
+            "or API key kk or szb. Default: the dispatch default account (the default-account "
+            "file, else a), which is the account a claude dispatch without this flag runs as. "
+            "Example: --claude-account b. An unknown or unbound label excludes Claude seats "
+            "and is named on the receipt; it does not fall back to another account. Another "
+            "account than a is recorded as claude_account."
         ),
     )
     p_reviewer.add_argument(

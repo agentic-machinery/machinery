@@ -466,6 +466,29 @@ def _account_row(left):
     }
 
 
+def _report_host_root(tmp_path, monkeypatch) -> None:
+    """System ancestors owned by host root show as the overflow uid inside the worker test namespace.
+
+    The binding walk admits an ancestor only when its uid is 0 or the caller. ``test_slots`` joins an
+    unprivileged user namespace, where host root is 65534, so the same fixture CI accepts is refused.
+    The shared ancestry stand-in already clears group-write bits; this reports that uid as host root.
+    """
+    import os
+
+    ancestors = {(path.stat().st_dev, path.stat().st_ino) for path in tmp_path.parents}
+    current = os.fstat
+
+    def host_root(fd):
+        info = current(fd)
+        if info.st_uid == 65534 and (info.st_dev, info.st_ino) in ancestors:
+            fields = list(info)
+            fields[4] = 0  # st_uid follows st_mode, st_ino, st_dev, st_nlink
+            return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(os, "fstat", host_root)
+
+
 def _default_account(tmp_path, monkeypatch, label: str | None, *, bound: bool = True) -> None:
     """The default-account file naming ``label``; account b is bound like a real login (#10733: closeout binds it)."""
     if label is None:
@@ -475,6 +498,8 @@ def _default_account(tmp_path, monkeypatch, label: str | None, *, bound: bool = 
         from tests.helpers.claude_account_fixtures import bind_claude_account_b as _bind_claude_account_b
 
         _bind_claude_account_b(tmp_path, monkeypatch, bound=bound)
+        if bound:
+            _report_host_root(tmp_path, monkeypatch)
     path = tmp_path / "claude-default-account"
     path.write_bytes(f"{label}\n".encode())
     path.chmod(0o600)
@@ -595,6 +620,42 @@ def test_unbound_default_account_removes_only_claude_seats(tmp_path, capsys, mon
     assert result["selected"]["concrete_model"] == CURRENT_SOL
     assert result["claude_account_unresolved"] == "claude_account_binding_missing"
     assert "claude_account" not in result
+
+
+def test_claude_seat_capacity_uses_target_account(tmp_path, capsys, monkeypatch):
+    """Defect class: a Claude seat rejected on the default account's quota while the target account has capacity.
+
+    Account a is the dispatch default and near cap. --claude-account b judges the seat on account b,
+    which has capacity, and the receipt names that account. Omitting the option keeps the rejection.
+    """
+    from tests.helpers.claude_account_fixtures import bind_claude_account_b
+
+    bind_claude_account_b(tmp_path, monkeypatch)
+    _report_host_root(tmp_path, monkeypatch)
+    _default_account(tmp_path, monkeypatch, "a")
+    path = tmp_path / "snapshot.json"
+    path.write_text(json.dumps(snapshot(remaining=3) | {"claude_accounts": {"claude:b": _account_row(51.0)}}))
+    snapshot_args = ("--routing-snapshot-file", str(path))
+
+    rejected_code, rejected = run_cli(tmp_path, capsys, *snapshot_args)
+    opus = next(item for item in rejected["trace"] if item["name"] == "claude-opus-5-5")
+    accepted_code, accepted = run_cli(tmp_path, capsys, *snapshot_args, "--claude-account", "b")
+
+    assert rejected_code == 1 and rejected["selected"] is None
+    assert "claude_account" not in rejected
+    assert opus["capacity"]["near_cap"] is True and opus["capacity"]["remaining_pct"] == 3
+    assert "near cap" in opus["reason"]
+    assert accepted_code == 0
+    assert accepted["selected"]["name"] == "claude-opus-5-5"
+    assert accepted["selected"]["capacity"]["near_cap"] is False
+    assert accepted["selected"]["capacity"]["remaining_pct"] == 51.0
+    assert accepted["claude_account"] == {
+        "label": "b",
+        "source": "explicit",
+        "meter": "claude_accounts.claude:b",
+        "state": "ok",
+        "reason": None,
+    }
 
 
 def test_resolve_reviewer_fails_closed_on_an_unreadable_default_account(tmp_path, capsys, monkeypatch):
