@@ -1350,7 +1350,23 @@ def _failed_operation(exc: subprocess.CalledProcessError) -> str:
     return f"CalledProcessError: git{f' {subcommand}' if subcommand else ''} exited {exc.returncode}: {summary}"
 
 
-def main(argv=None) -> int:
+def _initialize_process_roots() -> None:
+    """Set this process's validated root settings once, before any product code runs (#2067).
+
+    Only the executable entry calls this, for the ``dispatch`` verb: it owns its process. Product hooks that the
+    foreground admission and the supervisor import then see the bound product primary and the machinery primary
+    alias, so a product initializer's ``setdefault`` keeps them. A genuine conflict refuses with the typed
+    ``HostContextError`` naming the variable; nothing is restored afterwards. A reusable ``main(argv)`` caller keeps
+    its own environment, and its launches still take the same projection as explicit maps.
+    """
+    from lu_machinery.dispatcher.environment import canonical_host_roots
+
+    os.environ.update({name: value for name, value in canonical_host_roots(os.environ).items()
+                       if os.environ.get(name) != value})
+
+
+def main(argv=None, *, initialize_process: bool = False) -> int:
+    """Run one dispatcher command; ``initialize_process`` is the executable entry's (``dispatch.py``)."""
     args = build_parser().parse_args(argv)
     # Loaded after parsing, so help and a usage error never pay for them, and before the ``try``, whose handlers name them.
     import json
@@ -1362,6 +1378,8 @@ def main(argv=None) -> int:
         if args.command == "status-or-fail":
             return _status_or_fail(args)
         if args.command == "dispatch":
+            if initialize_process:
+                _initialize_process_roots()
             return _dispatch(args)
         if args.command == "retain-worktree":
             print(json.dumps(_retain_worktree(args.task_id, hold=args.set), indent=2))
@@ -1447,4 +1465,4 @@ if __name__ == "__main__":
     from lu_machinery.dispatcher.primary import exec_primary
 
     exec_primary(sys.argv[1:])
-    raise SystemExit(main())
+    raise SystemExit(main(initialize_process=True))

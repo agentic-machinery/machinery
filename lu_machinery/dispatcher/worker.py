@@ -51,7 +51,7 @@ from lu_machinery.dispatcher import (
     store,
     write_boundary,
 )
-from lu_machinery.dispatcher.environment import child_env
+from lu_machinery.dispatcher.environment import canonical_host_roots, child_env
 from lu_machinery.dispatcher.types import ParsedResult, StartRefusal, TaskSpec
 from lu_machinery.dispatcher.watchdog import (
     TERMINAL_EXIT_GRACE_S,
@@ -2443,10 +2443,12 @@ def _supervisor_trace_env(record: dict) -> dict[str, str]:
 
     An inherited ``TRACEPARENT`` never passes through: the dispatcher validated it when it joined that trace, and the
     supervisor's own is this task's (TRACETEL-1128 Slice 3). A record with no trace identity gets none.
+    On a bound host the root settings are validated and canonicalized (``environment.canonical_host_roots``,
+    #2067): the supervisor imports product hooks, and a genuine conflict refuses this launch.
     """
     from lu_machinery.telemetry import emit
 
-    env = {name: value for name, value in os.environ.items() if name != emit.TRACEPARENT_ENV}
+    env = canonical_host_roots({name: value for name, value in os.environ.items() if name != emit.TRACEPARENT_ENV})
     if emit.trace_of(record) is not None:
         env[emit.TRACEPARENT_ENV] = emit.traceparent(record)
     return env

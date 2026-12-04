@@ -13,7 +13,8 @@ def main() -> int:
     # Imported here so a linked worktree's stale dispatcher modules never load before the re-exec.
     from lu_machinery.dispatcher.cli import main as cli_main
 
-    return cli_main()
+    # The executable entry owns this process, so it initializes the validated roots once (#2067).
+    return cli_main(initialize_process=True)
 
 
 if __name__ == "__main__":

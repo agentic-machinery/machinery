@@ -3028,11 +3028,6 @@
       "message": "Item \"None\" of \"None | dict[Any, Any]\" has no attribute \"pop\""
     },
     {
-      "path": "lu_machinery/dispatcher/environment.py",
-      "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"dict[str, str]\", variable has type \"_Environ[str]\")"
-    },
-    {
       "path": "lu_machinery/dispatcher/git.py",
       "code": "no-any-return",
       "message": "Returning Any from function declared to return \"None | dict[Any, Any]\""

@@ -19,7 +19,9 @@ import sys
 from pathlib import Path
 from typing import get_args
 
+from tests.dispatcher.conftest import await_file
 from tests.helpers import current_sol
+from tests.helpers.product_tree import configured_roots  # noqa: F401 - the sandbox fixture's roots
 from tests.helpers.wheel import install_release, release_wheel
 
 CURRENT_SOL = current_sol()
@@ -223,3 +225,198 @@ def _source(code: Path) -> Path:
     if code.parent.name == "__pycache__":
         return code.parent.parent / f"{code.name.split('.', 1)[0]}.py"
     return code
+
+
+# What the parent worker's product initializer does on import, as learn-ukrainian releases before #1778 do: it picks
+# its own checkout as the product and fills an unset legacy primary alias with the product primary. It also logs
+# what it saw and left, one JSON line per process, so the test observes the supervisor's environment independently.
+_OLDER_PRODUCT_INIT = """import json, os
+from pathlib import Path
+from lu_machinery.common.repo_root import PRIMARY_ROOT_ENV, PRODUCT_ROOT_ENV, main_checkout_root
+_CHECKOUT = Path(os.path.abspath(__file__)).parents[1]
+_INHERITED = os.environ.get(PRODUCT_ROOT_ENV)
+if not _INHERITED or main_checkout_root(Path(_INHERITED)) == main_checkout_root(_CHECKOUT):
+    os.environ[PRODUCT_ROOT_ENV] = str(_CHECKOUT)
+os.environ.setdefault(PRIMARY_ROOT_ENV, str(main_checkout_root(_CHECKOUT)))
+with open(_CHECKOUT.parent / "product-init.jsonl", "a", encoding="utf-8") as _log:
+    _log.write(json.dumps({"pid": os.getpid(), "product": os.environ.get(PRODUCT_ROOT_ENV),
+                           "legacy_primary": os.environ.get(PRIMARY_ROOT_ENV)}) + "\\n")
+"""
+_ATTEMPT_HOOKS = "def bind_evidence_modules():\n    return None\n\n\ndef bind_receipt_modules():\n    return None\n"
+# Every variable the host binding asserts: the bound test environment sets its own values or none.
+_ASSERTED = (
+    "LU_STATE_ROOT", "LEARN_UKRAINIAN_STATE_ROOT", "LU_TASKS_DIR", "LEARN_UKRAINIAN_BATCH_STATE_DIR", "FLEET_COMMS_ROOT",
+    "LEARN_UKRAINIAN_OWNERSHIP_LEDGER", "LU_GITHUB_CACHE_DIR", "LU_GITHUB_SLUG", "LEARN_UKRAINIAN_GITHUB_SLUG",
+    "LU_PRIMARY_REPO_ROOT", "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", "LEARN_UK_REPO_ROOT", "LU_PYTHON",
+    "LEARN_UKRAINIAN_PYTHON", "LEARN_UKRAINIAN_INFRA_PRIVATE_ROOT", "LU_FLEET_REPO_SELECTOR_FILE",
+    "MONITOR_PROJECT_STATE_URL", "LU_PROFILE_PATH", "MONITOR_API_BASE_URL", "MONITOR_API_URL", "AB_MONITOR_URL",
+    "MONITOR_API_URLS", "AB_MONITOR_URLS", "MONITOR_BASE_URLS", "LU_REPOS_ROOT", "LU_PRODUCT_ROOT", "LU_HOST_CONTEXT",
+)
+_LAUNCH_MAP_PROBE = """
+import contextlib, io, json, os, sys
+from pathlib import Path
+from lu_machinery import host_context
+from lu_machinery.dispatcher import cli, environment, store, worker, write_boundary
+from lu_machinery.dispatcher.types import Invocation, TaskSpec
+
+worktree, task_file = Path(sys.argv[1]), Path(sys.argv[2])
+before = dict(os.environ)
+spec = TaskSpec("launch-map-probe", "codex", "gpt-6.2-sol", "high", "read-only", worktree,
+                task_file.with_suffix(".prompt"), task_file.with_suffix(".result"))
+write_boundary.credential_files = lambda *_: []
+invocation = Invocation(["/bin/sh"], None, {"PATH": os.environ["PATH"]}, None)
+
+
+def launch_maps():
+    argv = write_boundary.launcher(spec, invocation, task_file)
+    host = dict(argv[i + 1].split("=", 1) for i in range(len(argv) - 1) if argv[i] == "--host-env")
+    supervisor, provider = worker._supervisor_trace_env({}), environment.child_env(spec)
+    return {name: [env.get(name) for env in (supervisor, provider, host)]
+            for name in ("LU_PRODUCT_ROOT", "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT")}
+
+
+report = {"maps": launch_maps()}
+# A provider's own root values never select the launcher's host roots.
+invocation = Invocation(["/bin/sh"], None, {"PATH": os.environ["PATH"], "LU_PRODUCT_ROOT": str(worktree),
+                                            "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT": str(worktree)}, None)
+report["provider_supplied"] = launch_maps()
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    report["list"] = cli.main(["list"])
+report["reusable_main_kept_env"] = dict(os.environ) == before
+conflicts = {}
+for label, name, value in json.loads(sys.argv[3]):
+    os.environ[name] = value
+    try:
+        for build in (lambda: worker._supervisor_trace_env({}), lambda: environment.child_env(spec),
+                      lambda: write_boundary.launcher(spec, invocation, task_file)):
+            try:
+                build()
+                conflicts.setdefault(label, []).append("UNEXPECTED_OK")
+            except host_context.HostContextError as exc:
+                conflicts.setdefault(label, []).append(f"{exc.code}: {exc}")
+    finally:
+        os.environ.clear()
+        os.environ.update(before)
+report["conflicts"] = conflicts
+# The executable entry's initialization, then a bound review supervisor's preload (product hooks with the older
+# initializer) and the settlement step that crashed (#2067).
+cli._initialize_process_roots()
+worker.load_post_start_code(True)
+record = {"task_id": "bound-review-probe", "run_nonce": "nonce", "status": "running", "schema_version": 2}
+store.record_path(record["task_id"]).write_text(json.dumps(record), encoding="utf-8")
+store.begin_settlement(record)
+report["bound_review"] = {"settling": bool(record.get("settling_at")), "product": os.environ["LU_PRODUCT_ROOT"],
+                          "legacy_primary": os.environ["LEARN_UKRAINIAN_PRIMARY_REPO_ROOT"],
+                          "hooks": "scripts.curriculum.review_attempt_hooks" in sys.modules}
+print(json.dumps(report))
+"""
+
+
+def test_child_dispatch_inherits_worktree_root_variables_and_crashes_supervisor(sandbox, tmp_path):
+    """Defect class: child dispatch inherits worktree root variables and crashes its supervisor (#2067).
+
+    A worker in another registered repository's dispatch worktree starts a child dispatch on a bound host with split
+    machinery, product and state roots. It inherits a dispatch-worktree ``LU_PRODUCT_ROOT`` of a sparse product
+    checkout (no admission policy) and no legacy primary alias, and the product's older initializer fills that alias
+    with the product primary when the supervisor imports its hooks. The child must start and settle (ordinary,
+    review and cancelled runs) with its record in the bound store; every launch map must carry the bound product
+    primary and machinery primary; a genuine conflict must refuse, typed and named, before any provider runs.
+    """
+    from tests.helpers.monitor import UNREACHABLE_MONITOR_URL
+    from tests.host_context.conftest import build_host_layout
+
+    product = sandbox.repo
+    (product / "scripts" / "__init__.py").write_text(_OLDER_PRODUCT_INIT, encoding="utf-8")
+    (product / "scripts" / "curriculum" / "review_attempt_hooks.py").write_text(_ATTEMPT_HOOKS, encoding="utf-8")
+    _git(product, "add", "-A")
+    _git(product, "commit", "-qm", "older product initializer")
+    _git(product, "push", "-q", "origin", "main")
+    inherited = product / ".worktrees" / "dispatch" / "codex" / "parent-task"
+    _git(product, "worktree", "add", "-q", "--detach", str(inherited))
+    (inherited / "scripts" / "curriculum" / "admission_policy.v1.json").unlink()  # a sparse parent worktree
+
+    layout = build_host_layout(tmp_path / "host")
+    machinery = Path(layout.data["repos"]["machinery"])
+    _git(machinery, "commit", "--allow-empty", "-qm", "machinery")
+    caller = machinery / ".worktrees" / "dispatch" / "claude" / "parent-task"
+    _git(machinery, "worktree", "add", "-q", "--detach", str(caller))
+    layout.data["repos"]["public"] = str(product)
+    layout.data["runtime"]["python"] = layout.data["products"]["public"]["python"] = sandbox.python
+    layout.data["monitor_url"] = UNREACHABLE_MONITOR_URL
+    layout.write()
+    state = Path(layout.data["state_root"])
+    tasks = state / "batch_state" / "tasks"
+    env = {name: value for name, value in sandbox.env.items() if name not in _ASSERTED}
+    env.update(LU_HOST_CONTEXT=str(layout.file), LU_STATE_ROOT=str(state), LU_TASKS_DIR=str(tasks),
+               LEARN_UKRAINIAN_PYTHON=sandbox.python, LU_PRODUCT_ROOT=str(inherited))
+    entry = str(product / "lu_machinery" / "dispatch.py")
+
+    def cli(*args, expected=0, overrides=None):
+        result = subprocess.run([sandbox.python, entry, *args], cwd=caller, env={**env, **(overrides or {})},
+                                text=True, capture_output=True, timeout=60)
+        assert result.returncode == expected, (result.stdout, result.stderr[-4000:])
+        return result
+
+    def settle(task, expected=0):
+        return json.loads(cli("wait", *task[:1], "--run-nonce", task[1], "--timeout", "30",
+                              "--poll-interval", "0.05", expected=expected).stdout)
+
+    plan = json.loads(cli("dispatch", "--agent", "sol", "--model", "echo", "--prompt", "plan", "--dry-run").stdout)
+    assert Path(plan["record_path"]).parent == tasks
+    assert Path(plan["worktree"]).parents[1] == product / ".worktrees" / "dispatch"
+
+    ordinary = cli("dispatch", "--agent", "sol", "--model", "echo", "--prompt", "literal final response")
+    record = settle(ordinary.stdout.splitlines())
+    assert (record["status"], record["returncode"], record["error"]) == ("done", 0, None)
+    assert Path(record["result_file"]).read_text() == "literal final response"
+    assert (tasks / f"{record['task_id']}.json").is_file() and not sandbox.tasks.exists()
+    assert not Path(record["worktree_path"]).exists()  # cleanup removed the child's own worktree
+
+    receipt = ('{"schema_version":"code-review-findings.v1","overall":{"correctness":"correct",'
+               '"explanation":"No defects.","confidence":0.9,"review_complete":true},"findings":[]}')
+    reviewed = cli("dispatch", "--agent", "sol", "--model", "echo", "--prompt", receipt,
+                   "--require-review-verdict", *sandbox.review_target("echo"))
+    review = settle(reviewed.stdout.splitlines())
+    assert (review["status"], review["error"]) == ("done", None)
+
+    blocked = cli("dispatch", "--agent", "sol", "--model", "blocked", "--prompt", "wait").stdout.splitlines()
+    await_file(tasks / f"{blocked[0]}.started")
+    cancelled = json.loads(cli("cancel", blocked[0], "--run-nonce", blocked[1]).stdout)
+    assert (cancelled["status"], cancelled["error"]) == ("cancelled", "cancelled by client")
+
+    # Every supervisor, and the foreground review admission, imported the product initializer with bound roots.
+    seen = [json.loads(line) for line in (product.parent / "product-init.jsonl").read_text().splitlines()]
+    assert {record["pid"], review["pid"], cancelled["pid"]} <= {row["pid"] for row in seen}
+    assert {(row["product"], row["legacy_primary"]) for row in seen} == {(str(product), str(machinery))}
+
+    conflicts = [
+        ("legacy_primary", "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", str(product)),
+        ("linked_legacy_primary", "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", str(caller)),
+        ("modern_primary", "LU_PRIMARY_REPO_ROOT", str(product)),
+        ("unregistered_product", "LU_PRODUCT_ROOT", str(tmp_path)),
+    ]
+    for _label, name, value in conflicts:
+        refused = cli("dispatch", "--agent", "sol", "--model", "echo", "--prompt", "refuse",
+                      expected=2, overrides={name: value})
+        assert refused.stderr.startswith("dispatcher: ") and name in refused.stderr, refused.stderr
+    assert sorted(path.name for path in tasks.glob("*.json")) == sorted(
+        f"{item['task_id']}.json" for item in (record, review, cancelled))
+    missing = cli("dispatch", "--agent", "sol", "--model", "echo", "--prompt", "refuse", "--dry-run",
+                  expected=2, overrides={"LU_HOST_CONTEXT": str(tmp_path / "absent.json")})
+    assert "dispatcher: " in missing.stderr
+
+    probe = subprocess.run(
+        [str(layout.python), "-I", "-c", _LAUNCH_MAP_PROBE, str(inherited), str(tasks / "launch-map-probe.json"),
+         json.dumps(conflicts)],
+        cwd=caller, env={**env, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=60,
+    )
+    assert probe.returncode == 0, probe.stderr[-4000:]
+    report = json.loads(probe.stdout)
+    bound = {"LU_PRODUCT_ROOT": [str(product)] * 3, "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT": [str(machinery)] * 3}
+    assert report["maps"] == report["provider_supplied"] == bound
+    assert report["list"] == 0 and report["reusable_main_kept_env"] is True
+    assert report["bound_review"] == {"settling": True, "product": str(product), "legacy_primary": str(machinery),
+                                      "hooks": True}
+    assert report["conflicts"] == {
+        label: [f"legacy_conflict: {name} disagrees with host context"] * 3 for label, name, _value in conflicts
+    }
