@@ -1495,9 +1495,8 @@ function retireDisplayedAge() {
 }
 function paintModelAge(records, label, reading) {
   const snapshotAge = Machinery.panelAgeSeconds(reading);
-  const collected = snapshotAge === null
-    ? "Snapshot age unknown."
-    : `The snapshot was collected ${Math.floor(snapshotAge)} seconds ago.`;
+  const age = Machinery.plainAge(snapshotAge);
+  const collected = age === null ? "Snapshot age unknown." : `The snapshot is ${age}.`;
   $("age").textContent = `${num(records)} settled tasks across all models in ${label}. ${collected}`;
 }
 function render() {

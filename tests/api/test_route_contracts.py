@@ -1146,12 +1146,12 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
       };
       let statsError = null;
       try { await stats.load(); } catch (err) { statsError = err; }
-      assert.match(document.getElementById('age').textContent, /collected 0 seconds ago/, statsError && statsError.stack);
+      assert.match(document.getElementById('age').textContent, /snapshot is < 1 min old/, statsError && statsError.stack);
       assert.ok(fakeNow > wallBefore && monoNow > monoBefore);
-      monoNow += 4000;
+      monoNow += 240000;
       assert.equal(clocks.length > 0, true);
       clocks[clocks.length - 1]();
-      assert.match(document.getElementById('age').textContent, /collected 4 seconds ago/);
+      assert.match(document.getElementById('age').textContent, /snapshot is 4 min old/);
       // A window change that has not returned keeps the displayed snapshot's age moving.
       let releaseSecond;
       const secondGate = new Promise(resolve => { releaseSecond = resolve; });
@@ -1169,12 +1169,12 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
         };
       };
       const second = stats.load();
-      monoNow += 45000;
+      monoNow += 300000;
       shown();
-      assert.match(document.getElementById('age').textContent, /collected 49 seconds ago/);
+      assert.match(document.getElementById('age').textContent, /snapshot is 9 min old/);
       releaseSecond();
       try { await second; } catch { /* the page render is outside this age check */ }
-      assert.match(document.getElementById('age').textContent, /collected 0 seconds ago/);
+      assert.match(document.getElementById('age').textContent, /snapshot is < 1 min old/);
     } finally {
       globalThis.setInterval = savedInterval;
     }
