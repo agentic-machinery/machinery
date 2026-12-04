@@ -1404,6 +1404,29 @@ def test_takeover_account_falls_back_to_the_callers_ambient_account(
     recorded_argv = from_record["dispatched"][0]["argv"]
     assert recorded_argv[recorded_argv.index("--claude-account") + 1] == "b"
 
+    def assert_cross_agent(task_id: str, override: str) -> None:
+        crossed = rp.resume_pause(
+            pause_id="rp-account-01",
+            task_ids=[task_id],
+            agent=override,
+            tasks_dir=tasks_dir,
+            python_executable="/fake/python",
+            environ=CTO_ENV,
+            dry_run=True,
+            dispatch_runner=refuse_launch,
+            pr_inspector=lambda _repo, number: live_prs[number],
+        )
+        argv = crossed["dispatched"][0]["argv"]
+        assert argv[argv.index("--agent") + 1] == override
+        assert "--claude-account" not in argv
+        assert "--codex-account" not in argv
+        assert str(caller_claude) not in argv
+        assert str(caller_codex) not in argv
+        assert crossed["failed"] == []
+
+    assert_cross_agent("w-claude", "codex")
+    assert_cross_agent("w-codex", "claude")
+
     captured: dict[str, Any] = {}
 
     def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:

@@ -9,9 +9,10 @@ boundary, workers must verify both ``sender == "claude-cto"`` and the task-store
 ``run_nonce``) via ``verify`` before stopping work. After the install, ``status`` reports each
 target's positive settlement evidence, hand-off digest, and pushed-head match, and ``resume``
 verifies the live PR and exact head, reserves a durable takeover identity under lock, and
-dispatches one ``takeover`` worker per verified hand-off on that worker's own Claude or
-Codex account, without the caller's ambient account, while refusing any task that did not
-hand off.
+dispatches one ``takeover`` worker per verified hand-off. A same-agent takeover carries
+that worker's own Claude or Codex account. A cross-agent ``--agent`` override carries no
+account flag. The dispatcher child starts without the caller's ambient account. Resume
+refuses any task that did not hand off.
 """
 
 from __future__ import annotations
@@ -2074,9 +2075,17 @@ def resume_pause(
                 skipped.append({"task_id": tid, "reason": pr_refusal, "pr": entry["pr"]})
                 continue
 
-            account_field = _ACCOUNT_FIELD_BY_AGENT.get(str(use_agent))
+            # Require the predecessor's account only when the takeover seat is that
+            # worker's own agent. A cross-agent --agent override has no account to keep;
+            # the child still starts without the caller's account variables.
             account_argv: list[str] = []
-            if account_field is not None:
+            predecessor_agent = target.get("agent")
+            if (
+                isinstance(predecessor_agent, str)
+                and predecessor_agent == str(use_agent)
+                and str(use_agent) in _ACCOUNT_FIELD_BY_AGENT
+            ):
+                account_field = _ACCOUNT_FIELD_BY_AGENT[str(use_agent)]
                 account_label = _predecessor_account_label(root, tid, target, account_field)
                 account_argv, account_error = _takeover_account_argv(str(use_agent), account_label)
                 if account_error is not None:
