@@ -1861,11 +1861,9 @@ def build_public_summary(
 
 
 def batch_state_retention_reports(repo_roots: list[Path], *, apply: bool) -> list[dict[str, Any]]:
-    """Dry-run the snapshot allowlist, then apply it when this hygiene run applies.
+    """Report snapshots and sweep expired JUnit attempts when applying.
 
-    The sweep rewrites only ``tasks/*.snapshots`` and ``tasks/archive/*.snapshots``.
-    Large files are reported for owner disposition. The run also performs a
-    separate once-per-host ended-session sweep in main().
+    The nightly task-family pass owns scheduled snapshot writes.
     """
     from lu_machinery.maintenance.batch_state_retention import plan_retention
 
@@ -1881,7 +1879,7 @@ def batch_state_retention_reports(repo_roots: list[Path], *, apply: bool) -> lis
         dry = plan_retention(batch_state, apply=False)
         entry: dict[str, Any] = {"dry_run": dry}
         if apply:
-            entry["apply"] = plan_retention(batch_state, apply=True)
+            entry["apply"] = plan_retention(batch_state, apply=True, apply_snapshots=False)
         reports.append(entry)
     return reports
 

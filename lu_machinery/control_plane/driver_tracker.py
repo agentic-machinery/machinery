@@ -205,8 +205,13 @@ def resolve(conn: psycopg.Connection[DictRow], ident: str) -> str:
 def add(conn: psycopg.Connection[DictRow], **values: Any) -> str:
     if "id" in values:
         raise ValueError("explicit item IDs are reserved")
+    if not (values.get("owner") or "").strip():
+        raise ValueError("--owner must not be blank")
     task_ids = values.get("task_ids") or []
-    if task_ids and values.get("kind") != "inflight":
+    if values.get("kind") == "inflight":
+        if not task_ids:
+            raise ValueError("--kind inflight requires --task-id")
+    elif task_ids:
         raise ValueError("--task-id requires --kind inflight")
     for task_id in task_ids:
         validate_task_id(task_id)
@@ -367,28 +372,23 @@ def list_items(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> l
 
 def flags_for(
     item: dict,
-    link_kinds: set[str],
     last_event: datetime | None,
     evidence_count: int,
     now: datetime,
 ) -> list[str]:
     flags = []
     active = item["status"] not in {"done", "dropped"}
-    # An owner wait is the owner's to answer: it never has a task or PR, and its age is
-    # shown on the Monitor feed, so neither flag would ask the driver to do anything.
-    waiting_on_owner = item["kind"] == "owner_wait"
     if (
         active
-        and not waiting_on_owner
-        and item["kind"] != "goal"
+        and item["kind"] not in {"owner_wait", "goal"}
         and item["status"] != "blocked"
         and (now - item["created_utc"]).total_seconds() >= 7200
-        and not link_kinds & {"task", "pr"}
+        and not (item["owner"] or "").strip()
     ):
         flags.append("UNOWNED")
     if (
         item["status"] in {"open", "in_progress"}
-        and not waiting_on_owner
+        and item["kind"] in {"inflight", "next_action", "blocker", "goal"}
         and (now - (last_event or item["created_utc"])).total_seconds() >= 43200
     ):
         flags.append("STALE")
@@ -403,7 +403,6 @@ def check(conn: psycopg.Connection[DictRow], lane: str | None) -> list[dict]:
     rows = conn.execute(
         "SELECT i.*, (SELECT max(utc) FROM driver_state.event WHERE item_id=i.id) AS last_event,"
         " (SELECT count(*) FROM driver_state.evidence WHERE item_id=i.id) AS evidence_count,"
-        " ARRAY(SELECT kind FROM driver_state.link WHERE item_id=i.id) AS link_kinds,"
         " now() AS checked_utc FROM driver_state.item i WHERE (%s::text IS NULL OR lane=%s)",
         (lane, lane),
     ).fetchall()
@@ -412,7 +411,6 @@ def check(conn: psycopg.Connection[DictRow], lane: str | None) -> list[dict]:
         for row in rows
         for flag in flags_for(
             row,
-            set(row["link_kinds"]),
             row["last_event"],
             row["evidence_count"],
             row["checked_utc"],
@@ -1051,7 +1049,7 @@ def parser() -> argparse.ArgumentParser:
                 "--task-id",
                 action="append",
                 default=[],
-                help="Explicit inflight task ID; repeat for each task",
+                help="Required for inflight items; repeat for each dispatched task",
             )
         if name == "link":
             sub.add_argument("kind", choices=LINKS, help="Reference kind, e.g. task")

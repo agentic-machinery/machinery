@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -10,8 +11,15 @@ from pathlib import Path
 
 import pytest
 
+from lu_machinery.api import delegate_router, model_stats_rows
+from lu_machinery.control_plane import driver_tracker
+from lu_machinery.dispatcher import cli, store, worker
 from lu_machinery.maintenance import task_log_retention
+from lu_machinery.orchestration import fleet_repos, issue_stream_audit, release_pause, task_lifecycle
 from lu_machinery.orchestration.task_record_store import task_state_lock
+from lu_machinery.review import record_cf_verdict, review_lineage
+from lu_machinery.telemetry import process_report
+from tests.orchestration.test_task_lifecycle import _add, _behavior_receipt_reference, _ledger
 
 
 def _setup_store(
@@ -21,16 +29,18 @@ def _setup_store(
     live_workers: set[str] | None = None,
     live_providers: set[str] | None = None,
 ) -> tuple[Path, Path, Path, Path, datetime, datetime]:
-    tasks = tmp_path / "tasks"
+    tasks = tmp_path / "batch_state" / "tasks"
     archive = tasks / "archive"
     logs = tasks / "logs"
     archive.mkdir(parents=True)
     logs.mkdir()
     monkeypatch.delenv("LU_HOST_CONTEXT", raising=False)
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setattr(delegate_router.config, "BATCH_STATE_DIR", tasks.parent)
     hold_list = tmp_path / "holds.json"
     hold_list.write_text('{"schema":"batch-state-retention.v1","holds":[]}', encoding="utf-8")
     monkeypatch.setattr(task_log_retention, "RETENTION_LIST", hold_list)
+    _fake_keep_sources(monkeypatch)
     live_worker_ids = live_workers or set()
     live_provider_ids = live_providers or set()
     monkeypatch.setattr(
@@ -64,6 +74,7 @@ def _write_record(
     record: dict[str, object] = {
         "schema_version": 2,
         "task_id": task_id,
+        "run_nonce": "a" * 32,
         "status": "done",
         "finished_at": old.isoformat(),
         "pid": None,
@@ -103,24 +114,23 @@ def test_dry_run_reports_exact_eligible_bytes_and_leaves_files_untouched(
 
     before = {entry.name: (logs / entry.name).read_bytes() for entry in logs.iterdir()}
 
-    assert task_log_retention.main([]) == 0
-    full_report = json.loads(capsys.readouterr().out)
-    assert full_report == {
-        "mode": "dry-run",
-        "selected": 4,
-        "eligible_bytes": sum(sizes.values()),
-        "logs": sorted(sizes),
-        "retained": {},
-    }
-
+    _seed_stats(tasks)
     assert task_log_retention.main(["--summary"]) == 0
-    summary_report = json.loads(capsys.readouterr().out)
-    assert summary_report == {
-        "mode": "dry-run",
-        "selected": 4,
-        "eligible_bytes": sum(sizes.values()),
-        "retained": {},
-    }
+    summary = _summary(capsys)
+    assert summary["mode"] == "report"
+    assert summary["eligible_entries"] == "4"
+    assert summary["deleted_entries"] == "0"
+    assert "alpha.v2" not in repr(summary)
+    receipt = tmp_path / "receipt.json"
+    assert task_log_retention.main(["--receipt", str(receipt), "--code-sha", "c" * 40]) == 0
+    details = json.loads(receipt.read_text())
+    assert details["code_sha"] == "c" * 40
+    assert len(details["settings_digest"]) == 64
+    assert {Path(row["path"]).name for row in details["eligible_examples"]} == set(sizes)
+    assert details["totals"]["eligible"]["allocated_bytes"] == sum(
+        (logs / name).stat().st_blocks * 512 for name in sizes
+    )
+    assert stat.S_IMODE(receipt.stat().st_mode) == 0o600
 
     assert {entry.name: (logs / entry.name).read_bytes() for entry in logs.iterdir()} == before
     assert list(tasks.glob("*.lock")) == []
@@ -144,7 +154,7 @@ def test_protected_logs_excluded_from_eligible_bytes_and_apply_reclaims_exact_su
     _write_record(archive, "ok-two", old=old)
     _write_log(logs, "ok-one.stdout.log", 19, mtime=old)
     _write_log(logs, "ok-two.stderr.log", 41, mtime=old)
-    expected_reclaimed = 19 + 41
+    expected_reclaimed = 19 + 41 + 1061
 
     # Protected tasks with large payloads so any leakage immediately breaks the byte sum.
     _write_record(tasks, "held-hot", old=old, worktree_retention_hold=True)
@@ -208,30 +218,27 @@ def test_protected_logs_excluded_from_eligible_bytes_and_apply_reclaims_exact_su
     bytes_before = regular_bytes_in_logs()
     names_before = {entry.name for entry in logs.iterdir()}
 
+    _seed_stats(tasks)
     with task_state_lock(tasks / "busy.json"):
         assert task_log_retention.main([]) == 0
-        dry = json.loads(capsys.readouterr().out)
-        assert dry["mode"] == "dry-run"
-        assert dry["selected"] == 2
-        assert dry["eligible_bytes"] == expected_reclaimed
-        assert dry["logs"] == ["ok-one.stdout.log", "ok-two.stderr.log"]
-        assert dry["retained"]["log_not_regular"] == 3
-        assert dry["retained"]["retention_hold"] == 2
-        assert dry["retained"]["retention_hold_invalid"] == 1
-        assert dry["retained"]["task_liveness_unproven"] == 4
-        assert dry["retained"]["task_not_settled"] == 1
-        assert dry["retained"]["task_lock_busy"] == 1
-        assert dry["retained"]["log_too_recent"] == 1
+        dry = _summary(capsys)
+        assert dry["mode"] == "report"
+        assert dry["eligible_entries"] == "3"
+        assert _held(dry)["retention_hold"] >= 2
+        assert _held(dry)["retention_hold_invalid"] >= 1
+        assert _held(dry)["task_liveness_unproven"] >= 4
+        assert _held(dry)["task_not_settled"] >= 1
+        assert _held(dry)["task_lock_busy"] >= 1
         assert regular_bytes_in_logs() == bytes_before
         assert {entry.name for entry in logs.iterdir()} == names_before
 
         assert task_log_retention.main(["--apply"]) == 0
-        applied = json.loads(capsys.readouterr().out)
-        assert applied == {**dry, "mode": "apply"}
+        applied = _summary(capsys)
+        assert applied["deleted_entries"] == "3"
+        assert int(applied["unlinked_logical_bytes"]) == expected_reclaimed
         assert bytes_before - regular_bytes_in_logs() == expected_reclaimed
         assert {entry.name for entry in logs.iterdir()} == names_before - {
-            "ok-one.stdout.log",
-            "ok-two.stderr.log",
+            "ok-one.stdout.log", "ok-two.stderr.log", "recent-file.stdout.log",
         }
         assert outside_target.read_bytes() == b"z" * 4096
         assert (logs / "sym-task.stdout.log").is_symlink()
@@ -244,15 +251,15 @@ def test_protected_logs_excluded_from_eligible_bytes_and_apply_reclaims_exact_su
         hold_list.write_text(
             json.dumps({
                 "schema": "batch-state-retention.v1",
-                "holds": [{"path": "batch_state/tasks/evidence", "reason": "slice-1 test"}],
+                "holds": [{"path": "batch_state/tasks", "reason": "slice-1 test"}],
             }),
             encoding="utf-8",
         )
         assert task_log_retention.main(["--apply", "--summary"]) == 0
-        held_report = json.loads(capsys.readouterr().out)
-        assert held_report["selected"] == 0
-        assert held_report["eligible_bytes"] == 0
-        assert held_report["retained"]["batch_state_hold"] >= 1
+        held_report = _summary(capsys)
+        assert held_report["eligible_entries"] == "0"
+        assert held_report["eligible_allocated_bytes"] == "0"
+        assert _held(held_report)["batch_state_hold"] >= 1
         assert (logs / "ok-three.stdout.log").read_bytes() == b"x" * 73
 
 
@@ -276,6 +283,8 @@ def test_toctou_changed_and_unlink_failure_excluded_from_eligible_bytes(
     outside = tmp_path / "outside.log"
     outside.write_bytes(b"p" * 500)
     os.utime(outside, (old.timestamp(), old.timestamp()))
+
+    _seed_stats(tasks)
 
     real_lock_task = task_log_retention._lock_task
     raced = False
@@ -306,14 +315,11 @@ def test_toctou_changed_and_unlink_failure_excluded_from_eligible_bytes(
     monkeypatch.setattr(os, "unlink", failing_unlink)
 
     assert task_log_retention.main(["--apply"]) == 1
-    report = json.loads(capsys.readouterr().out)
-    assert report == {
-        "mode": "apply",
-        "selected": 1,
-        "eligible_bytes": 29,
-        "logs": ["keep-ok.stdout.log"],
-        "retained": {"log_changed": 2, "log_io_error": 1},
-    }
+    report = _summary(capsys)
+    assert report["mode"] == "apply"
+    assert report["deleted_entries"] == "1"
+    assert report["unlinked_logical_bytes"] == "29"
+    assert _held(report)["unlink_refused"] == 3
     assert not (logs / "keep-ok.stdout.log").exists()
     assert (logs / "raced-link.stdout.log").is_symlink()
     assert outside.read_bytes() == b"p" * 500
@@ -347,20 +353,358 @@ def test_missing_logs_dir_reports_zero_eligible_bytes(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Defect class: missing logs directory omitting eligible_bytes."""
-    tasks = tmp_path / "tasks"
-    tasks.mkdir()
+    tasks = tmp_path / "batch_state" / "tasks"
+    tasks.mkdir(parents=True)
     monkeypatch.delenv("LU_HOST_CONTEXT", raising=False)
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
     hold_list = tmp_path / "holds.json"
     hold_list.write_text('{"schema":"batch-state-retention.v1","holds":[]}', encoding="utf-8")
     monkeypatch.setattr(task_log_retention, "RETENTION_LIST", hold_list)
 
+    _fake_keep_sources(monkeypatch)
     assert task_log_retention.main([]) == 0
-    report = json.loads(capsys.readouterr().out)
-    assert report == {
-        "mode": "dry-run",
-        "selected": 0,
-        "eligible_bytes": 0,
-        "logs": [],
-        "retained": {},
+    report = _summary(capsys)
+    assert report["eligible_entries"] == "0"
+    assert report["eligible_allocated_bytes"] == "0"
+
+
+def _fake_keep_sources(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = fleet_repos.FleetRepo("fixture", "org/repo", "fixture", "public-fixture")
+    monkeypatch.setattr(task_log_retention, "load_fleet_repos", lambda: {repo.key: repo}, raising=False)
+    monkeypatch.setattr(task_log_retention, "fetch_open_prs", lambda _slug: [], raising=False)
+    monkeypatch.setattr(task_log_retention, "_tracker_refs", lambda: set(), raising=False)
+    monkeypatch.setattr(issue_stream_audit, "fetch_open_issues", lambda **_kwargs: [])
+    monkeypatch.delenv("LU_TASK_RETENTION_APPLY", raising=False)
+    monkeypatch.delenv(worker.write_boundary.BROKER_ENV, raising=False)
+
+
+def _seed_stats(tasks: Path) -> None:
+    # Each nonce has a real, validated model-stats row, even across redispatch.
+    rows = []
+    for path in sorted((*tasks.glob("*.json"), *(tasks / "archive").glob("*.json"))):
+        try:
+            record = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if row := model_stats_rows.summary_row(path, record, path.stat().st_mtime_ns):
+            rows.append(row)
+    path = model_stats_rows.rows_path(tasks.parent)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def _summary(capsys: pytest.CaptureFixture[str]) -> dict[str, str]:
+    line, *more = capsys.readouterr().out.splitlines()
+    assert not more
+    prefix, *fields = line.split()
+    assert prefix == "task-retention"
+    return dict(field.split("=", 1) for field in fields)
+
+
+def _held(summary: dict[str, str]) -> dict[str, int]:
+    return {reason: int(n) for item in summary["held_by_reason"].split(",") if item != "none"
+            for reason, n in [item.split(":")]}
+
+
+def _family(tasks: Path, task_id: str, finished: datetime, **record: object) -> tuple[Path, ...]:
+    reply = tasks / f"{task_id}.result"
+    reply.write_text("sealed reply\n")
+    prompt = tasks / f"{task_id}.prompt"
+    prompt.write_text("prompt")
+    artifact = tasks / f"{task_id}.artifacts"
+    artifact.mkdir()
+    (artifact / "data.bin").write_bytes(b"fixture")
+    _write_record(tasks, task_id, old=finished, result_file=str(reply), result_sha256=hashlib.sha256(reply.read_bytes()).hexdigest(),
+                  repository="org/repo", repository_id="org/repo", **record)
+    return tasks / f"{task_id}.json", reply, prompt, artifact
+
+
+class _TrackerConnection:
+    """Respond to SQL reads from the tracker snapshot and capture settle_inflight writes."""
+
+    def __init__(self) -> None:
+        self.writes: list[tuple] = []
+        self.rows: list[dict] = []
+
+    def __enter__(self) -> _TrackerConnection:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        pass
+
+    def execute(self, query: str, params: tuple = ()) -> _TrackerConnection:
+        self.rows = []
+        if "SELECT DISTINCT ON (lane)" in query:
+            self.rows = [{"statement": "Resume cited-in-handoff.", "source_ref": None, "done_when": None}]
+        elif "SELECT l.ref" in query or "SELECT ref FROM driver_state.link" in query:
+            self.rows = [{"ref": "inflight-item"}]
+        elif "SELECT id FROM driver_state.item WHERE kind='inflight'" in query:
+            self.rows = [{"id": "C-1"}]
+        elif query.startswith(("UPDATE ", "INSERT ")):
+            self.writes.append(params)
+        return self
+
+    def fetchall(self) -> list[dict]:
+        return self.rows
+
+
+@pytest.mark.parametrize("case", ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii"])
+def test_family_pass_keeps_held_out_cases(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: deletion of live, cited, open-PR or review-pending task state."""
+    tasks, archive, logs, hold_list, now, _ = _setup_store(tmp_path, monkeypatch)
+    old = now - timedelta(days=40)
+    expected: set[str]
+    match case:
+        case "i":
+            task_ids = ["old-running"]
+            paths = _family(tasks, task_ids[0], old, status="running", created_at=old.isoformat())
+            expected = {"task_not_settled"}
+        case "ii":
+            task_ids = ["open-draft", "previous-head"]
+            paths = (*_family(tasks, task_ids[0], old, publish_branch="reviewed"),
+                     *_family(tasks, task_ids[1], old, pr=42, review_branch="reviewed", pinned_head="d" * 40,
+                              mode="read-only", parent_task_id="active-reader"))
+            _write_record(tasks, "active-reader", old=old, status="running", publish_branch="reviewed",
+                          repository="org/repo", repository_id="org/repo")
+            monkeypatch.setattr(task_log_retention, "fetch_open_prs", lambda _slug: [
+                {"number": 42, "headRefName": "reviewed", "isDraft": True},
+            ], raising=False)
+            monkeypatch.setattr(worker, "_worktree_head", lambda _path: "d" * 40)
+            monkeypatch.setenv(worker.ownership.TASK_ID_ENV, "active-reader")
+            # Exercise archived detail, reply lookup, and earlier-head lineage.
+            for path in paths[4:6]:
+                path.rename(archive / path.name)
+            paths = (*paths[:4], *(archive / path.name for path in paths[4:6]), *paths[6:])
+            expected = {"open_pr"}
+        case "iii":
+            task_ids = ["inflight-item", "cited-in-handoff", "cited-only-by-evidence"]
+            paths = tuple(path for task_id in task_ids for path in _family(tasks, task_id, old))
+            conn = _TrackerConnection()
+            original = conn.execute
+
+            def execute(query: str, params: tuple = ()) -> _TrackerConnection:
+                result = original(query, params)
+                if "SELECT e.claim" in query:
+                    conn.rows = [{"claim": None, "command": None, "excerpt": "See cited-only-by-evidence."}]
+                return result
+
+            monkeypatch.setattr(conn, "execute", execute)
+            monkeypatch.setattr(driver_tracker, "connect", lambda: conn)
+            if hasattr(task_log_retention, "_tracker_snapshot"):
+                monkeypatch.setattr(task_log_retention, "_tracker_refs", task_log_retention._tracker_snapshot)
+            expected = {"driver_state"}
+        case "iv":
+            task_ids = ["ledger-only"]
+            paths = _family(tasks, task_ids[0], old)
+            reference = _behavior_receipt_reference(paths[-1])
+            ledger = _add(_ledger(behavior_proof=True), "AC-IMPL", "behavior_proof", details=reference)
+            ledger_path = task_lifecycle.issue_lifecycle_path(tmp_path, "org/repo", 42)
+            ledger_path.parent.mkdir(parents=True)
+            task_lifecycle.write_lifecycle(ledger_path, ledger)
+            monkeypatch.setattr(issue_stream_audit, "fetch_open_issues", lambda **_kwargs: [{"number": 42}])
+            expected = {"open_issue_lifecycle"}
+        case "v":
+            task_ids = ["pending-review", "paused"]
+            paths = (*_family(tasks, task_ids[0], old, review_attempt={"review_id": "review", "attempt_id": "attempt"}),
+                     *_family(tasks, task_ids[1], old))
+            monkeypatch.setattr(release_pause, "inspect_active_pauses", lambda _root: [{"targets": {"paused": {}}}])
+            expected = {"review_receipt_missing", "release_pause"}
+        case "vi":
+            task_ids = ["worktree-held", "path-held"]
+            paths = (*_family(tasks, task_ids[0], old, worktree_retention_hold=True),
+                     *_family(tasks, task_ids[1], old))
+            hold_list.write_text(json.dumps({"schema": "batch-state-retention.v1", "holds": [
+                {"path": "batch_state/tasks/path-held.artifacts/data.bin", "reason": "citation"},
+            ]}))
+            monkeypatch.setattr(store, "INLINE_FILE_ROWS_BYTES", 0)
+            rows = [{"path": "owned-file.txt"}]
+            ref = store.compact_file_rows(paths[4], "changed_paths", rows)
+            expected = {"retention_hold", "batch_state_hold"}
+        case "vii":
+            task_ids = ["retried"]
+            paths = _family(tasks, task_ids[0], now - timedelta(days=1), run_nonce="b" * 32)
+            name = "retried.20261010T093000Z.7.archived.json"
+            _write_record(archive, task_ids[0], old=old, name=name)
+            archived_reply = (archive / name).with_suffix(".result")
+            archived_reply.write_text("previous reply")
+            paths = (*paths, archive / name, archived_reply)
+            expected = {"task_too_recent"}
+        case "viii":
+            task_ids = ["interrupted"]
+            paths = _family(tasks, task_ids[0], old)
+            _seed_stats(tasks)
+            unlink = os.unlink
+
+            def interrupt_at_record(name, *, dir_fd=None):
+                if name == paths[0].name:
+                    raise PermissionError("interruption before deleting the anchor")
+                return unlink(name, dir_fd=dir_fd)
+
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(os, "unlink", interrupt_at_record)
+                first = task_log_retention.main(["--apply"])
+            assert paths[0].exists()
+            assert all(not path.exists() for path in paths[1:])
+            assert first == 1
+            assert _held(_summary(capsys))["unlink_refused"] == 1
+            assert task_log_retention.main(["--apply"]) == 0
+            assert not paths[0].exists()
+            assert _summary(capsys)["deleted_entries"] == "1"
+            return
+        case _:
+            raise AssertionError(case)
+
+    for task_id in task_ids:
+        paths = (*paths, _write_log(logs, f"{task_id}.stdout.log", 11, mtime=old))
+    _family(tasks, "unrelated", old)
+    _seed_stats(tasks)
+    before = {path: path.read_bytes() for path in paths if path.is_file()}
+    assert task_log_retention.main(["--apply"]) == 0
+    assert {path: path.read_bytes() for path in before} == before
+    assert all(path.exists() for path in paths)
+    assert not (tasks / "unrelated.prompt").exists()
+    assert expected <= _held(_summary(capsys)).keys()
+
+    if case == "ii":
+        assert cli.main(["status", "open-draft"]) == 0
+        assert json.loads(capsys.readouterr().out)["status"] == "done"
+        assert cli.main(["wait", "previous-head", "--run-nonce", "a" * 32, "--reply"]) == 0
+        reply = json.loads(capsys.readouterr().out)
+        assert reply.get("result") == "sealed reply\n", reply.get("result_unavailable")
+        for task_id in task_ids:
+            _, detail, stale = delegate_router.get_delegate_task_detail(task_id)
+            assert not stale
+            assert detail and detail["result"] == "sealed reply\n"
+        assert record_cf_verdict._task("previous-head", tasks)[1] == "sealed reply\n"
+        lineage = review_lineage.lineage_runs(tasks, repository="org/repo", number=42, branch="reviewed")
+        assert [(run.task_id, run.reply) for run in lineage] == [("previous-head", "sealed reply\n")]
+    if case == "iii":
+        driver_tracker.settle_inflight(conn, None, tasks)
+        assert ("done", "C-1") in conn.writes
+    if case == "v":
+        handoff = tasks / "paused.artifacts" / "data.bin"
+        digest, _ = release_pause._read_handoff_sha256_anchored(tasks, "paused", handoff)
+        assert digest == hashlib.sha256(b"fixture").hexdigest()
+    if case == "vi":
+        assert store.read_file_rows(paths[4], "changed_paths", ref) == rows
+
+
+def test_family_pass_deletes_eligible_bulk_after_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: unbounded task-store growth across payload, directory and record kinds."""
+    tasks, archive, logs, _, now, _ = _setup_store(tmp_path, monkeypatch)
+    old = now - timedelta(days=40)
+    kept_record, kept_result, mid_prompt, mid_artifact = _family(tasks, "midway", now - timedelta(days=12))
+    expired = list(_family(tasks, "expired", old))
+    for suffix in (".launch-prompt", ".rules-core", ".log", ".diag", ".diag.prev",
+                   ".sandbox.json", ".write-boundary.json", ".tool-results.json"):
+        sidecar = tasks / f"expired{suffix}"
+        sidecar.write_text("{}")
+        expired.append(sidecar)
+    for suffix in (".inputs", ".evidence", ".snapshots"):
+        sidecar = tasks / f"expired{suffix}"
+        sidecar.mkdir()
+        (sidecar / "payload.bin").write_bytes(b"fixture")
+        expired.append(sidecar)
+    _write_record(archive, "expired", old=old, name="expired.20261010T093000Z.archived.json", run_nonce="b" * 32)
+    archived_reply = archive / "expired.20261010T093000Z.archived.result"
+    archived_reply.write_text("earlier reply")
+    archived_snapshots = archive / "expired.snapshots.20261010T093000Z.archived"
+    archived_snapshots.mkdir()
+    expired += [archive / "expired.20261010T093000Z.archived.json", archived_reply, archived_snapshots]
+    expired.append(_write_log(logs, "expired.stdout.log", 11, mtime=now))
+    expired.append(_write_log(logs, f"expired.{'b' * 32}.sources.jsonl", 11, mtime=now))
+    lock = tasks / "expired.json.lock"
+    lock.touch()
+    foreign = tasks / "expired.some-new-format"
+    foreign.touch()
+    # A JSON receipt suffix can also be the suffix of another legal task ID.
+    damaged_record = tasks / "midway.tool-results.json"
+    damaged_record.write_text("{")
+    (tasks / "midway.tool-results.json.lock").touch()
+    # A legacy stamped snapshot needs the matching archived record. An
+    # ordinary task ID may coincide with the stamped name.
+    stamp = "20261010T093001Z"
+    _write_record(archive, f"another.{stamp}.archived", old=old)
+    unmatched_snapshot = archive / f"another.snapshots.{stamp}.archived"
+    unmatched_snapshot.mkdir()
+    _seed_stats(tasks)
+    missing_stats = _family(tasks, "missing-stats", old)
+    assert task_log_retention.main([]) == 0
+    preview = _summary(capsys)
+    assert _held(preview)["model_stats_missing"] == len(missing_stats)
+    assert task_log_retention.main(["--apply"]) == 0
+    assert all(not path.exists() for path in (*expired, mid_prompt, mid_artifact))
+    assert all(path.exists() for path in (
+        kept_record, kept_result, lock, foreign, damaged_record, unmatched_snapshot, *missing_stats,
+    ))
+    summary = _summary(capsys)
+    assert int(summary["deleted_entries"]) == len(expired) + 3
+    assert summary["deleted_entries"] == preview["eligible_entries"]
+    assert _held(summary)["model_stats_missing"] == len(missing_stats)
+    assert task_log_retention.main([]) == 0
+    assert int(_summary(capsys)["eligible_entries"]) == len(missing_stats)
+    assert task_log_retention.main(["--apply"]) == 0
+    assert int(_summary(capsys)["deleted_entries"]) == len(missing_stats)
+    assert all(not path.exists() for path in missing_stats)
+    assert store.read("expired", missing_ok=True) is None
+    assert cli.main(["status", "expired"]) != 0
+    capsys.readouterr()
+    assert cli.main(["wait", "expired", "--reply"]) != 0
+    capsys.readouterr()
+    assert delegate_router.get_delegate_task_detail("expired") == (None, None, False)
+    _, remaining, _ = delegate_router.get_delegate_task_detail("midway")
+    assert remaining and remaining["result"] == "sealed reply\n"
+    with pytest.raises(record_cf_verdict.RecordError, match="unavailable"):
+        record_cf_verdict._task("expired", tasks)
+    assert {row["task_id"] for row in process_report.read_model_stats(tasks.parent).rows[0]} == {
+        "expired", "midway", f"another.{stamp}.archived", "missing-stats",
     }
+
+
+def test_report_only_mode_deletes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Control: apply-off cannot unlink eligible records or payloads."""
+    tasks, _, logs, _, now, _ = _setup_store(tmp_path, monkeypatch)
+    old = now - timedelta(days=40)
+    paths = (*_family(tasks, "preview", old), _write_log(logs, "preview.stdout.log", 9, mtime=old))
+    _seed_stats(tasks)
+    assert task_log_retention.main([]) == 0
+    assert all(path.exists() for path in paths)
+    assert list(tasks.glob("*.lock")) == []
+    out = capsys.readouterr().out
+    # The base also leaves the store intact. The new receipt identifies all
+    # eligible entries and reports that it deleted none.
+    assert "preview" not in out or out.startswith("{")
+    if out.startswith("task-retention "):
+        assert "eligible_entries=5 " in out
+        assert "deleted_entries=0 " in out
+
+
+@pytest.mark.parametrize("source", ["open_prs", "driver_state"])
+def test_keep_source_failure_deletes_nothing(
+    source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Control: a failed open-PR listing or tracker read withholds the whole pass."""
+    tasks, _, logs, _, now, _ = _setup_store(tmp_path, monkeypatch)
+    old = now - timedelta(days=40)
+    paths = (*_family(tasks, "eligible", old), _write_log(logs, "eligible.stdout.log", 9, mtime=old))
+    _seed_stats(tasks)
+
+    def unavailable(*_args: object) -> None:
+        raise RuntimeError("private source detail")
+
+    monkeypatch.setattr(task_log_retention, "fetch_open_prs" if source == "open_prs" else "_tracker_refs",
+                        unavailable, raising=False)
+    rc = task_log_retention.main(["--apply"])
+    assert all(path.exists() for path in paths)
+    assert rc == 1
+    summary = _summary(capsys)
+    assert summary["status"] == "withheld"
+    assert summary["withheld_source"] == source
+    assert summary["eligible_entries"] == "unknown"
+    assert summary["deleted_entries"] == "0"

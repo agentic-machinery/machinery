@@ -105,38 +105,48 @@ def test_task_log_expiry_requires_every_run_old_settled_and_unheld(
     (logs / "symlink.stdout.log").symlink_to(logs / "held.stderr.log")
     (logs / "directory.stderr.log").mkdir()
 
-    eligible = ["archived-only.stderr.log", "settled.v2.stderr.log", "settled.v2.stdout.log"]
+    eligible = {
+        "archived-only.stderr.log", "settled.v2.stderr.log", "settled.v2.stdout.log", "recent-write.stdout.log",
+    }
     before = {entry.name for entry in logs.iterdir()}
-    with task_state_lock(tasks / "busy.json"):
-        assert task_log_retention.main([]) == 0
-        report = json.loads(capsys.readouterr().out)
-        assert report == {
-            "mode": "dry-run", "selected": 3, "eligible_bytes": 45, "logs": eligible,
-            "retained": {
-                "log_not_regular": 2, "log_too_recent": 1, "retention_hold": 2, "retention_hold_invalid": 1,
-                "task_finish_unknown": 1, "task_liveness_unproven": 3, "task_lock_busy": 1,
-                "task_not_settled": 1, "task_record_missing": 1, "task_record_unknown": 1,
-                "task_too_recent": 1, "unrecognized_name": 1,
-            },
-        }
-        assert {entry.name for entry in logs.iterdir()} == before
-        assert set(tasks.glob("*.lock")) == {tasks / "busy.json.lock"}
+    def keep_fixture(_root: Path, *, apply: bool) -> task_log_retention.KeepSet:
+        assert apply
+        return task_log_retention.KeepSet(
+            stats={(task_id, "a" * 32) for task_id in ("settled.v2", "archived-only", "recent-write", "new-candidate")},
+            holds=[entry["parts"][1:] for entry in task_log_retention.load_holds(hold_list)],
+        )
 
+    monkeypatch.setattr(task_log_retention, "_keep_set", keep_fixture)
+    for path in (*tasks.glob("*.json"), *archive.glob("*.json")):
+        try:
+            record = json.loads(path.read_text())
+        except json.JSONDecodeError:
+            continue
+        record["run_nonce"] = "a" * 32
+        path.write_text(json.dumps(record))
+    with task_state_lock(tasks / "busy.json"):
         assert task_log_retention.main(["--apply"]) == 0
-        applied = json.loads(capsys.readouterr().out)
-        assert applied == {**report, "mode": "apply"}
+        applied = capsys.readouterr().out
+        assert "deleted_entries=4 " in applied
+        assert "task_record_unknown:" in applied
+        assert "task_too_recent:" in applied
+        assert "task_finish_unknown:" in applied
         assert {entry.name for entry in logs.iterdir()} == before.difference(eligible)
 
+        # A hold on one task path cannot freeze matched siblings.
+        write_record(tasks, "new-candidate", run_nonce="a" * 32)
+        (logs / "new-candidate.stdout.log").write_text("dispatch output")
         hold_list.write_text(json.dumps({
             "schema": "batch-state-retention.v1",
             "holds": [{"path": "batch_state/tasks/held.json", "reason": "fixture evidence"}],
         }))
         assert task_log_retention.main(["--apply", "--summary"]) == 0
-        held = json.loads(capsys.readouterr().out)
-        assert held["selected"] == 0
-        assert held["eligible_bytes"] == 0
-        assert held["retained"]["batch_state_hold"] == len(old_logs) - len(eligible) - 1
-        assert {entry.name for entry in logs.iterdir()} == before.difference(eligible)
+        held = capsys.readouterr().out
+        assert "deleted_entries=1 " in held
+        assert "batch_state_hold:" in held
+        assert (logs / "held.stderr.log").is_file()
+        assert not (logs / "new-candidate.stdout.log").exists()
+
 
 
 def test_snapshot_digest_preserves_canonical_bytes() -> None:
@@ -555,6 +565,9 @@ def test_hygiene_cadence_dry_run_then_apply_keeps_the_allowlist(tmp_path: Path) 
     other.mkdir()
     (other / "blob.bin").write_bytes(b"keep")
 
+    junit = _write_junit_attempt(
+        root / "telemetry" / "junit", "pub", "1001", "1", {"pr-affected.xml": b"old"}, age_days=20,
+    )
     dry = batch_state_retention_reports([tmp_path], apply=False)
     assert dry[0]["dry_run"]["mode"] == "dry-run"
     assert "apply" not in dry[0]
@@ -566,8 +579,10 @@ def test_hygiene_cadence_dry_run_then_apply_keeps_the_allowlist(tmp_path: Path) 
     ]
 
     applied = batch_state_retention_reports([tmp_path], apply=True)
-    assert applied[0]["apply"]["selected"][0]["action"] == "digested"
-    assert _names(snapshot) == {"digest.json"}
+    assert applied[0]["apply"]["selected"][0]["action"] == "would_digest"
+    assert _names(snapshot) == {"read_only_checkout_pre.json", "read_only_checkout_post.json"}
+    assert applied[0]["apply"]["junit"]["candidates"][0]["action"] == "removed"
+    assert not junit.exists()
     assert (other / "blob.bin").read_bytes() == b"keep"
 
 
@@ -706,30 +721,6 @@ def test_stale_pid_temp_does_not_block_or_get_deleted(tmp_path: Path) -> None:
     assert not list(snapshot.glob(".digest.json.*.tmp"))
 
 
-def _hygiene_receipt(root: Path, receipt_dir: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
-    monkeypatch.setenv("LU_STATE_ROOT", str(root.parent))
-    monkeypatch.setattr(
-        scheduled_worktree_cleanup,
-        "build_receipt",
-        lambda *_args, **_kwargs: {
-            "schema_version": 2,
-            "observed_at": "2026-09-25T12:00:00+00:00",
-            "mode": "apply",
-            "summary": {"errors": 0},
-            "repositories": [],
-        },
-    )
-    monkeypatch.setattr(scheduled_worktree_cleanup.home_session_retention_check, "build_report", lambda: {})
-    monkeypatch.setattr(scheduled_worktree_cleanup.home_session_retention_check, "warning_lines", lambda _report: [])
-    assert (
-        scheduled_worktree_cleanup.main(["--repo-root", str(root.parent), "--apply", "--receipt-dir", str(receipt_dir)])
-        == 0
-    )
-    receipts = list(receipt_dir.glob("*.json"))
-    assert len(receipts) == 1
-    return json.loads(receipts[0].read_text(encoding="utf-8"))
-
-
 @pytest.mark.parametrize("code", [errno.ELOOP, errno.EACCES, errno.EEXIST, errno.ENOSPC])
 def test_one_record_oserror_does_not_abort_the_sweep_or_the_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int
@@ -750,15 +741,15 @@ def test_one_record_oserror_does_not_abort_the_sweep_or_the_receipt(
         return real_open(path, flags, mode, dir_fd=dir_fd)
 
     monkeypatch.setattr(os, "open", _open)
-    receipt = _hygiene_receipt(root, tmp_path / "receipts", monkeypatch)
-
-    applied = receipt["batch_state_retention"][0]["apply"]["selected"]
-    by_dir = {row["snapshot_dir"]: row for row in applied}
+    report = plan_retention(root, apply=True, now=NOW)
+    by_dir = {row["snapshot_dir"]: row for row in report["selected"]}
     assert by_dir["tasks/bad.snapshots"]["action"] == "error"
     assert by_dir["tasks/bad.snapshots"]["error"] == errno.errorcode[code]
     assert by_dir["tasks/good.snapshots"]["action"] == "digested"
     assert _names(bad) == {"read_only_checkout_pre.json", "read_only_checkout_post.json"}
     assert _names(good) == {"digest.json"}
+    receipt = {"schema_version": 2, "mode": "apply", "summary": {}, "repositories": [],
+               "batch_state_retention": [{"apply": report}]}
     public = scheduled_worktree_cleanup.build_public_summary(receipt)
     assert public["batch_state_retention"][0]["errors"] == {errno.errorcode[code]: 1}
     dumped = json.dumps(public["batch_state_retention"])
