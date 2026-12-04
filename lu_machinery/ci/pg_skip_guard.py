@@ -14,12 +14,14 @@ It prints a per-shard ran/skipped count on stdout for the job summary.
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
 
 from lu_machinery.ci.junit_results import TestResult, parse_junit
+from lu_machinery.ci.split_tests import log_text
 
 DSN_ENV = "LEARN_UKRAINIAN_CP_PG_DSN"
 # `{_PG_DSN_ENV}` is the literal f-string form the test files use in their DSN
@@ -29,11 +31,14 @@ _PG_FILE_MARKERS = ("pytest.mark.postgres", f"{DSN_ENV} unset/empty", "{_PG_DSN_
 
 def postgres_test_files(root: Path) -> set[str]:
     """Tracked test files that hold Postgres-backed tests."""
+    # Bytes, not text: -z keeps raw file name bytes, and text mode would turn a
+    # carriage return into a newline and reject a non-UTF-8 name.
     listed = subprocess.run(
-        ["git", "ls-files", "--", "tests"], cwd=root, capture_output=True, text=True, check=True, timeout=30
-    ).stdout.split()
+        ["git", "ls-files", "-z", "--", "tests"], cwd=root, capture_output=True, check=True, timeout=30
+    ).stdout.split(b"\0")
     found = set()
-    for name in listed:
+    for raw in listed:
+        name = os.fsdecode(raw)
         if not name.endswith(".py"):
             continue
         text = (root / name).read_text(encoding="utf-8", errors="replace")
@@ -67,14 +72,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--title", default="pytest")
     args = parser.parse_args(argv)
 
-    results = parse_junit(args.junit)
-    problems, counts = check(results, postgres_test_files(args.root))
+    try:
+        results = parse_junit(args.junit)
+        pg_files = postgres_test_files(args.root)
+    except OSError as exc:
+        # The unreadable path can be a contributor-controlled file name.
+        print(f"::error::{log_text(f'{exc.strerror}: {exc.filename}')}", file=sys.stderr)
+        return 1
+    problems, counts = check(results, pg_files)
     print(
         f"{args.title}: Postgres-file tests passed={counts['passed']} "
         f"skipped={counts['skipped']} failed={counts['failed'] + counts['error']}"
     )
     for problem in problems:
-        print(f"::error::{problem}", file=sys.stderr)
+        # Problems carry contributor-controlled node IDs and skip messages.
+        print(f"::error::{log_text(problem)}", file=sys.stderr)
     return 1 if problems else 0
 
 

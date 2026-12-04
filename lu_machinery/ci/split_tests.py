@@ -121,6 +121,16 @@ def resolve_duration_path(refresh_result: str, snapshot: Path) -> Path:
     return snapshot
 
 
+def log_text(value: object) -> str:
+    """``value`` as one JSON string safe to print in a CI log line.
+
+    Test paths and node IDs are contributor-controlled and the runner scans a
+    whole log line for legacy ``##[`` commands, so ``#`` is escaped. JSON
+    escaping also keeps a newline from starting a second log line.
+    """
+    return json.dumps(value, ensure_ascii=False).replace("#", "\\u0023")
+
+
 def validate_durations(value: object) -> dict[str, float]:
     """Reject malformed timing data; weights must never affect test selection."""
     if not isinstance(value, dict) or not value:
@@ -287,7 +297,7 @@ def assign(
         raise ValueError("duplicate test file in the input")
     missing = sorted(set(pinned) - set(files))
     if missing:
-        raise ValueError(f"pinned files are not in the input: {', '.join(missing)}")
+        raise ValueError(f"pinned files are not in the input: {log_text(missing)}")
     known = [durations[name] for name in files if name in durations]
     default = statistics.median(known) if known else 1.0
     loads = [0.0] * shard_count
@@ -430,16 +440,22 @@ Related: .github/workflows/ci.yml; issues #9065 and #11040.
     if args.command == "durations":
         if bool(args.junit) == (args.shards is not None):
             parser.error("durations takes JUnit files or --shards, not both")
-        if args.shards is None:
-            recorded = junit_file_seconds(args.junit)
-        else:
-            recorded, speeds = shard_file_seconds(args.shards)
-            print(
-                "runner speed: " + " ".join(f"{shard}={speed:.2f}" for shard, speed in sorted(speeds.items())),
-                file=sys.stderr,
-            )
-        json.dump(validate_durations(recorded), sys.stdout, indent=2)
-        sys.stdout.write("\n")
+        try:
+            if args.shards is None:
+                recorded = junit_file_seconds(args.junit)
+            else:
+                recorded, speeds = shard_file_seconds(args.shards)
+                # Shard labels come from artifact file names, which a contributor can choose.
+                print(
+                    "runner speed: " + " ".join(f"{log_text(shard)}={speed:.2f}" for shard, speed in sorted(speeds.items())),
+                    file=sys.stderr,
+                )
+        except OSError as exc:
+            # The unreadable path can include an artifact name a contributor chose.
+            print(f"durations: {log_text(f'{exc.strerror}: {exc.filename}')}", file=sys.stderr)
+            return 1
+        # Keys are contributor-controlled test paths; "\u0023" parses back to "#".
+        sys.stdout.write(json.dumps(validate_durations(recorded), indent=2).replace("#", "\\u0023") + "\n")
         return 0
     if args.command == "validate":
         try:
