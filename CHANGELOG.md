@@ -9,6 +9,60 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.96"></a>
+## [0.1.96] - 2026-12-04
+
+### Added
+
+- Stamp settle_by deadline in record, message, and status ([#2078](https://github.com/agentic-machinery/machinery/pull/2078))
+
+### Changed
+
+- Isolate release resource tests from inherited host task state ([#2008](https://github.com/agentic-machinery/machinery/pull/2008))
+- Send disposable worker output to task scratch (#2005) ([#2018](https://github.com/agentic-machinery/machinery/pull/2018))
+- Release resource tests own their umask (#2016) ([#2017](https://github.com/agentic-machinery/machinery/pull/2017))
+- Register overflow epics root #13668 ([#2020](https://github.com/agentic-machinery/machinery/pull/2020))
+- Loader refuses a group-writable settings file (#2016) ([#2021](https://github.com/agentic-machinery/machinery/pull/2021))
+- Document library hold/lift refusal and verify-selection ([#2028](https://github.com/agentic-machinery/machinery/pull/2028))
+- Brief stop condition names a proof the worker can run ([#2030](https://github.com/agentic-machinery/machinery/pull/2030))
+- Share one cap-guard process across refusal cases ([#2034](https://github.com/agentic-machinery/machinery/pull/2034))
+- Share immutable git repos across branch-guard cases ([#2037](https://github.com/agentic-machinery/machinery/pull/2037))
+- Refresh durations for cap-guard and branch-guard tests ([#2038](https://github.com/agentic-machinery/machinery/pull/2038))
+- Answer --help and usage errors without loading execution modules ([#2047](https://github.com/agentic-machinery/machinery/pull/2047))
+- Startup reads the journal, firing alerts and owner promises first ([#2048](https://github.com/agentic-machinery/machinery/pull/2048))
+- Refresh pytest shard weights and publish inventories ([#2049](https://github.com/agentic-machinery/machinery/pull/2049))
+- Collect PR repository invariants once ([#2052](https://github.com/agentic-machinery/machinery/pull/2052))
+- Recorder prints each failed or errored node as its report arrives ([#2055](https://github.com/agentic-machinery/machinery/pull/2055))
+- Escape pytest node IDs in the shard and record-check log lines ([#2058](https://github.com/agentic-machinery/machinery/pull/2058))
+- Record dispatch-to-first-output timings ([#2059](https://github.com/agentic-machinery/machinery/pull/2059))
+- Claim cost stays flat as a recipient backlog grows ([#2054](https://github.com/agentic-machinery/machinery/pull/2054))
+- Escape test paths and node IDs in pg_skip_guard and split_tests output ([#2062](https://github.com/agentic-machinery/machinery/pull/2062))
+- Cache immutable push_sandbox templates in test_git_push_scan ([#2063](https://github.com/agentic-machinery/machinery/pull/2063))
+- Isolate override subprocess host state ([#2065](https://github.com/agentic-machinery/machinery/pull/2065))
+- Restore pytest shard weights from before the #2049 refresh ([#2068](https://github.com/agentic-machinery/machinery/pull/2068))
+- Run eight pytest shards on merge_group (#2044 trial) ([#2075](https://github.com/agentic-machinery/machinery/pull/2075))
+- Keep process reports within the Monitor budget ([#2077](https://github.com/agentic-machinery/machinery/pull/2077))
+
+### Fixed
+
+- Count native AGY Gemini failures in the Gemini pool ([#2014](https://github.com/agentic-machinery/machinery/pull/2014))
+- Charge heads for rejected structured replies ([#2012](https://github.com/agentic-machinery/machinery/pull/2012))
+- Keep a reply split over several final messages (#2015) ([#2019](https://github.com/agentic-machinery/machinery/pull/2019))
+- Refuse chmod of published generations and verify selection hash (#2023) ([#2025](https://github.com/agentic-machinery/machinery/pull/2025))
+- Shard PR tests that execute changed files (#2024) ([#2031](https://github.com/agentic-machinery/machinery/pull/2031))
+- Remove early-exit pipes under pipefail in CI Gate and fleet-security (#2033) ([#2036](https://github.com/agentic-machinery/machinery/pull/2036))
+- Attest the Claude Code executor ([#2035](https://github.com/agentic-machinery/machinery/pull/2035))
+- Reuse GitHub reads the scheduled sweep already answered ([#2041](https://github.com/agentic-machinery/machinery/pull/2041))
+- One reset-aware admission and per-pool attribution ([#2042](https://github.com/agentic-machinery/machinery/pull/2042))
+- Validate Cursor run markers before excluding them from build fingerprints ([#2043](https://github.com/agentic-machinery/machinery/pull/2043))
+- Refuse an empty or whitespace-only message body ([#2073](https://github.com/agentic-machinery/machinery/pull/2073))
+- Serve the first routing budget after startup warms it ([#2070](https://github.com/agentic-machinery/machinery/pull/2070))
+- Takeovers keep the paused worker's account ([#2069](https://github.com/agentic-machinery/machinery/pull/2069))
+- Skip digest on owner-unreadable regular files in tmp-sweep manifest (#1859) ([#2074](https://github.com/agentic-machinery/machinery/pull/2074))
+- Stage failed PR pytest shard results ([#2080](https://github.com/agentic-machinery/machinery/pull/2080))
+- Name unclassified PR CI failures ([#2082](https://github.com/agentic-machinery/machinery/pull/2082))
+- Initialize validated roots once at dispatcher startup (#2067) ([#2079](https://github.com/agentic-machinery/machinery/pull/2079))
+
 <a id="v0.1.95"></a>
 ## [0.1.95] - 2026-12-03
 
@@ -2307,7 +2361,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.95...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.96...HEAD
+[0.1.96]: https://github.com/agentic-machinery/machinery/compare/v0.1.95...v0.1.96
 [0.1.95]: https://github.com/agentic-machinery/machinery/compare/v0.1.94...v0.1.95
 [0.1.94]: https://github.com/agentic-machinery/machinery/compare/v0.1.92...v0.1.94
 [0.1.93]: https://github.com/agentic-machinery/machinery/compare/v0.1.92...v0.1.93
