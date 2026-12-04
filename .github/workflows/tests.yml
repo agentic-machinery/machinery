@@ -653,6 +653,7 @@ jobs:
           # PYTHONPATH. Both serial and parallel runs use the same hooks.
           site_packages="$("$venv/bin/python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
           cat > "$site_packages/machinery_ci_recorder.py" <<'PY'
+          import json
           import shlex
           import sys
 
@@ -724,6 +725,17 @@ jobs:
                   self.collect_errors += worker["collect_errors"]
 
               def pytest_runtest_logreport(self, report):
+                  if report.failed:
+                      # A cancelled job never reaches the session-end summary,
+                      # so name each failed or errored node as its report arrives.
+                      source = getattr(report, "node", None)
+                      worker = source.gateway.id if source is not None else "main"
+                      kind = "FAILED" if report.when == "call" else "ERROR"
+                      # A test id is contributor-controlled, and the runner scans
+                      # the whole line for legacy "##[" commands: print it as one
+                      # JSON string with "#" escaped.
+                      shown = json.dumps(report.nodeid, ensure_ascii=False).replace("#", "\\u0023")
+                      print(f"machinery-recorder: {kind} {shown} when={report.when} worker={worker}", flush=True)
                   node = report.nodeid
                   key = (node, report.when)
                   if key in self.reports:
