@@ -692,11 +692,14 @@ def _resolve_review_target(
             raise ReviewAdmissionRefused(refusal)
     concrete = requested_model.split("[", 1)[0]
     family = resolve_family(concrete or "")
-    if review_mode == "cross_family" and profile in {"code", "infra"} and facts is not None and facts.mixed_family:
+    if (
+        review_mode == "cross_family" and profile in {"code", "infra"} and facts is not None
+        and facts.mixed_family
+    ):
         from lu_machinery.review.record_cf_verdict import RecordError
 
         try:
-            scope = facts.reviewer_scope(family)
+            scope = facts if family not in facts.excluded_families and facts.shared_commit else facts.reviewer_scope(family)
         except RecordError as exc:
             raise ReviewAdmissionRefused(f"REVIEW_ROUTE_REFUSED: {exc}") from exc
         reviewer_ids = review_task_id_comparison_keys(reviewer_task_id or "", agent=seat)

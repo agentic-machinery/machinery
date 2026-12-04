@@ -128,9 +128,12 @@ keep the worktree off Python's import path and load the installed recorder.
 
 - **The verdict of record** is the reviewer's reply at the exact pushed head, recorded on the
   PR with `"$PY" -I -m lu_machinery.review.record_cf_verdict --task-id "$REVIEW_TASK" --pr "$PR"`. The live resolver picks the
-  reviewer; a moved head voids the verdict. For a branch authored by both Anthropic and OpenAI
-  (#10712) the resolver returns one seat per family, both must APPROVE the same head, and the
-  pair counts as one round.
+  reviewer. A moved head voids the verdict. For a separable mixed-family pair (#10712), both
+  scoped seats must APPROVE the same head. The pair counts as one round. If complete attribution
+  shows that a commit has multiple author families and prevents that partition (#2088), one
+  qualified reviewer outside all author families reviews the whole diff. The recorder attests
+  the shared commit on the unscoped approval. That approval satisfies the pair gate even when
+  legacy pair tokens are present. A trusted same-head rejection still blocks.
 - **Ask before each round:** The recorder's `budget-check` subcommand admits or refuses it
   and writes nothing. Use the command in [review-loop step 6](../SKILL.md#steps). The dispatcher and the recorder refuse a
   round past the budget. A head that only merges the base cleanly costs no round, and one CI

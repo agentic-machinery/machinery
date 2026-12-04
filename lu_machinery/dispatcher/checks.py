@@ -555,7 +555,8 @@ def check_branch_author_families(
     scope = facts
     if facts.mixed_family and args.review_profile in {"code", "infra"}:
         try:
-            scope = facts.reviewer_scope(reviewer)
+            if reviewer in facts.excluded_families or not facts.shared_commit:
+                scope = facts.reviewer_scope(reviewer)
         except RecordError as exc:
             raise ValueError(f"review independence: {exc}") from None
         reviewer_ids = review_task_id_comparison_keys(args.task_id or "", agent=args.agent)

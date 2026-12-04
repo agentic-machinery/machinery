@@ -148,6 +148,7 @@ from lu_machinery.review.reviewer_resolver import (
     ResolverInputs,
     ReviewerResolution,
     evaluate_candidate,
+    has_shared_author_commit,
     is_mixed_family_set,
     mixed_family_review,
     mixed_family_scope,
@@ -1240,6 +1241,18 @@ class BranchReviewFacts:
         return is_mixed_family_set(self.excluded_families)
 
     @property
+    def shared_commit(self) -> bool:
+        """Whether the otherwise applicable scoped pair has a shared commit."""
+        if not self.mixed_family or self.excluded_families != self.existing_families:
+            return False
+        try:
+            return has_shared_author_commit(
+                tuple((commit.sha, commit.family) for commit in self.commits if commit.sha and commit.family)
+            )
+        except ValueError as exc:
+            raise RecordError(str(exc)) from exc
+
+    @property
     def unresolved_authors(self) -> tuple[str, ...]:
         """Commits whose author family is unknown, so no reviewer can be proved outside it.
 
@@ -2024,7 +2037,9 @@ def _require_qualified_reviewer(
         # Only family independence is waived. The original facts still prove
         # non-authorship; model, risk, subject and harness qualification bind.
         inputs = replace(inputs, author_families=frozenset(), author_commits=(), author_model="", author_family=None)
-    if review_mode == "cross_family" and mixed_family_review(inputs):
+    if review_mode == "cross_family" and mixed_family_review(inputs) and (
+        family in facts.excluded_families or not facts.shared_commit
+    ):
         facts.reviewer_scope(family)
     results = [evaluate_candidate(candidate, inputs, review_mode=review_mode) for candidate in candidates]
     if not any(result.status == "eligible" for result in results):
@@ -2121,6 +2136,7 @@ def _withheld_comment(fields: Mapping[str, Any], finding_count: int | Literal["u
         residuals=fields["residuals"],
         scope_commits=fields["scope_commits"],
         second_review=fields["second_review"],
+        shared_commit=bool(fields.get("shared_commit")),
         effort=fields.get("effort"),
     )
 
@@ -2149,6 +2165,7 @@ def build_comment(
     repair_withheld: bool = False,
     scope_commits: Iterable[str] | None = None,
     second_review: bool = False,
+    shared_commit: bool = False,
     effort: str | None = None,
 ) -> str:
     if not SHA.fullmatch(sha):
@@ -2197,6 +2214,16 @@ def build_comment(
         other = ",".join(sorted(pair_families - {family}))
         pair_field = f" review_pair={pair_token} scope_commits={scope_token}"
         pair_lines = f"Review pair: {pair_token}\nScope author family: {other}\nScope commits: {scope_token}\n"
+    if shared_commit:
+        author_families = attested_author_families([{"author_models": authors}])
+        if (
+            not is_mixed_family_set(author_families) or family in author_families
+            or resolve_family(model) != family or scope_commits is not None
+            or review_mode != "cross_family" or ukrainian or second_review or tokens is not None
+        ):
+            raise RecordError("invalid whole-head shared-commit review")
+    shared_field = " shared_commit=yes" if shared_commit else ""
+    shared_line = "Shared commit: yes\n" if shared_commit else ""
     second_field = second_line = ""
     if second_review:
         if scope_commits is not None or review_mode != "cross_family" or ukrainian or tokens is not None:
@@ -2212,7 +2239,7 @@ def build_comment(
     marker = (
         f"<!-- cf-verdict v1 sha={sha} task={task_id} started={started} verdict={verdict} "
         f"model={model} family={family}{mode_field}{history_field}{authorship_field}{profile_field}{sources_field}"
-        f"{coverage_field}{pair_field}{second_field}{effort_field} -->"
+        f"{coverage_field}{pair_field}{second_field}{shared_field}{effort_field} -->"
     )
     prefix = (
         ("### Adversarial red-team review\n" if review_mode == "red_team" else "### Cross-family review\n")
@@ -2236,6 +2263,7 @@ def build_comment(
         + coverage_lines
         + pair_lines
         + second_line
+        + shared_line
         + "\n"
     )
     residual_ids = tuple(residuals or ())
@@ -4657,8 +4685,9 @@ def record(
     file_rows, tier = _pr_files_and_tier(GitHubAdapter(review_root), github.active, number)
     low_tier = tier == "low" and not ukrainian and review_mode == "cross_family"
     learner_content = file_rows is None or _learner_content(pr_file_paths(file_rows))
-    mixed_pair = (
-        review_mode == "cross_family" and not ukrainian and not low_tier and facts.mixed_family
+    shared = review_mode == "cross_family" and not ukrainian and not low_tier and facts.shared_commit
+    mixed_pair = review_mode == "cross_family" and not ukrainian and not low_tier and facts.mixed_family and (
+        not shared or family in facts.excluded_families
     )
     scope = facts.reviewer_scope(family) if mixed_pair else facts
     if review_mode == "red_team" or mixed_pair or low_tier:
@@ -4716,6 +4745,7 @@ def record(
         coverage=None if chunk is None else chunk.coverage,
         void=None if chunk is None else chunk.void,
         scope_commits=scope_commits,
+        shared_commit=shared,
         second_review=second_review,
         effort=review.effort,
     )
@@ -4784,6 +4814,7 @@ def record(
                         or (marker.get("effort") is not None and marker.get("effort") != review.effort)
                         or marker.get("review_mode", "cross_family") != review_mode
                         or is_second_review(marker) != second_review
+                        or bool(marker.get("shared_commit")) != shared
                         or marker.get("unknown_history", []) != list(facts.unknown_history)
                         or marker.get("authorship") != (VERIFIED_APP_BOT if facts.app_bot_commits else None)
                         or marker.get("review_profile", "code") != ("ukrainian" if ukrainian else "code")
@@ -5235,7 +5266,8 @@ def republish_withheld(
     )
     reply = repository_relative_reply(reply, task=task, primary_root=review_root)
 
-    def rendered(second: bool, verdict: str, scoped: bool, recorded_effort: str | None) -> tuple[str, list[str]]:
+    def rendered(second: bool, verdict: str, scoped: bool, recorded_effort: str | None,
+                 shared: bool) -> tuple[str, list[str]]:
         """Known forms of this recorded comment, and the full form to publish.
 
         ``scoped`` is the recorded marker's own form: a Low-tier record is unscoped even on a pair branch.
@@ -5272,6 +5304,7 @@ def republish_withheld(
             residuals=residuals,
             scope_commits=tuple(commit.sha for commit in scope.commits) if mixed_pair else None,
             second_review=second,
+            shared_commit=shared and facts.shared_commit,
             effort=recorded_effort,
         )
         comment = build_comment(**comment_fields)
@@ -5319,7 +5352,7 @@ def republish_withheld(
         if recorded_effort is not None and recorded_effort != review.effort:
             raise RecordError("a recorded verdict of this task does not match its record and sealed reply")
         withheld, full_forms = rendered(second, verdict, scoped=bool(marker.get("review_pair")),
-                                        recorded_effort=recorded_effort)
+                                        recorded_effort=recorded_effort, shared=bool(marker.get("shared_commit")))
         if any(item["body"] != withheld and item["body"] not in full_forms for item in own):
             raise RecordError("a recorded verdict of this task does not match its record and sealed reply")
         comment = full_forms[0]

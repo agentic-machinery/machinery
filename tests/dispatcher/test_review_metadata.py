@@ -484,8 +484,8 @@ def test_mislabelled_review_dispatch_cannot_avoid_the_critical_floor(dispatch, m
         assert refusal in capsys.readouterr().err
 
 
-def test_mixed_family_head_refuses_neon(dispatch, monkeypatch, tmp_path, capsys):
-    """Defect class: advisory Neon can satisfy a mixed-family review gate."""
+def test_mixed_family_head_requires_pair_only_when_separable(dispatch, monkeypatch, tmp_path, capsys):
+    """Defect class: dispatch treats a shared commit like a separable branch."""
     repo, origin = tmp_path / "repo", tmp_path / "origin.git"
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t",
@@ -513,6 +513,14 @@ def test_mixed_family_head_refuses_neon(dispatch, monkeypatch, tmp_path, capsys)
     assert "mixed-family review requires an Anthropic or OpenAI seat" in capsys.readouterr().err
     dispatch(*review, agent="agy", model="gemini-3.8-flash-high", expected=2, refusal="route_eligibility")
     assert "is retired in the model catalog" in capsys.readouterr().err
+    run(
+        "commit", "-q", "--allow-empty", "-m",
+        f"shared\n\nX-Agent: claude/claude-opus-5-5\nX-Agent: codex/{CURRENT_SOL}\nX-Agent: agy/gemini-4-neon-high",
+    )
+    head = run("rev-parse", "HEAD")
+    record = dispatch(*review, agent="cursor", model="grok-4.7-high")
+    assert record["pinned_head"] == head
+
 
 
 def test_review_dispatch_refuses_failed_required_check_and_allows_pending(dispatch, monkeypatch, capsys):

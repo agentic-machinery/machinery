@@ -1247,8 +1247,8 @@ def test_pr_mode_target_keeps_the_base_name_for_authorship_exclusion(tmp_path, m
         # Not the default branch: the main squash stays in the PR's range and is
         # attributed by its own trailers; the clean sync merge adds no author.
         assert body["branch_facts"]["existing_families"] == ["anthropic", "openai"]
-        assert result.returncode == 1 and body["selected"] is None and not body["quorum"]
-        assert "cannot partition a commit authored by both families" in body["fail_closed_reason"]
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert body["selected"]["family"] in {"google", "xai"} and not body["quorum"]
 
 
 # Re-pinned for the added b-sub trace/advisory row; every other receipt field is unchanged.

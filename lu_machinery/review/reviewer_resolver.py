@@ -804,6 +804,9 @@ def complete_author_families(inputs: ResolverInputs, single_family: str) -> froz
     A verified app bot (#10531) has no model family: it is a complete
     attribution that no reviewer family matches.
     """
+    committed = {family for _sha, family in inputs.author_commits} - {VERIFIED_APP_BOT}
+    if not committed <= inputs.author_families:
+        return None
     if not inputs.author_families:
         return frozenset({single_family})
     members = set(inputs.author_families)
@@ -837,6 +840,20 @@ def mixed_family_review(inputs: ResolverInputs) -> bool:
     )
 
 
+class SharedAuthorCommit(ValueError):
+    """A valid mixed-family attribution cannot be split into independent scopes."""
+
+
+def has_shared_author_commit(commits: tuple[tuple[str, str], ...]) -> bool:
+    """Distinguish a valid shared commit from other failures to build a pair."""
+    family = next((family for _sha, family in commits if family != VERIFIED_APP_BOT), "")
+    try:
+        mixed_family_scope(commits, family)
+    except SharedAuthorCommit:
+        return True
+    return False
+
+
 def mixed_family_scope(author_commits: Iterable[tuple[str, str]], reviewer_family: str) -> tuple[str, ...]:
     """Every commit outside the reviewer's family; a commit two families authored has no partition.
 
@@ -856,7 +873,7 @@ def mixed_family_scope(author_commits: Iterable[tuple[str, str]], reviewer_famil
     if any(not re.fullmatch(r"[0-9a-f]{40}", sha) for sha, _family in attributed):
         raise ValueError("mixed-family review requires complete commit scopes for both families")
     if len({sha for sha, _family in attributed}) != len(set(attributed)):
-        raise ValueError("mixed-family review cannot partition a commit authored by both families")
+        raise SharedAuthorCommit("mixed-family review cannot partition a commit authored by both families")
     return tuple(sorted({sha for sha, family in attributed if family != reviewer_family}))
 
 
@@ -1465,21 +1482,35 @@ def _evaluate_candidate(
             quality_tier=candidate.quality_tier,
             requires_silence_timeout=candidate.requires_silence_timeout,
             status="excluded",
-            reason="complete author family set holds an unresolved family — independence cannot be proven",
+            reason=(
+                "complete author family set holds an unresolved family or omits committed attribution "
+                "— independence cannot be proven"
+            ),
             health=health,
             capacity=capacity,
         )
     if review_mode == "cross_family" and mixed_family_review(inputs):
-        if candidate.family not in authors:
+        shared = False
+        try:
+            shared = has_shared_author_commit(inputs.author_commits)
+            refusal = (
+                "mixed-family review requires seats from two author families"
+                if not shared and candidate.family not in authors
+                else None
+            )
+        except ValueError as exc:
+            refusal = str(exc)
+        if refusal:
             return CandidateResult(
                 name=candidate.name, concrete_model=candidate.concrete_model, family=candidate.family,
                 route=candidate.route, transport=candidate.transport, invocation=candidate.invocation,
                 quality_tier=candidate.quality_tier, requires_silence_timeout=candidate.requires_silence_timeout,
-                status="excluded", reason="mixed-family review requires seats from two author families",
+                status="excluded", reason=refusal,
                 health=health, capacity=capacity,
             )
         # Independence applies to the other family's commits; all paths still set the risk floor.
-        authors = authors - {candidate.family}
+        if not shared:
+            authors = authors - {candidate.family}
     advisory: CandidateResult | None = None
     for author in sorted(authors):
         # Only the recorder's prompt-bound red-team path opts into this.
@@ -1872,7 +1903,7 @@ def resolve_reviewer(
             resolved_risk=risk,
             fail_closed_reason="The first Ukrainian reviewer must be outside the author families",
         )
-    if inputs.author_families and complete_authors is None:
+    if complete_authors is None:
         return resolution_type(
             selected=None,
             advisory=(),
@@ -1883,16 +1914,17 @@ def resolve_reviewer(
             resolved_risk=risk,
             fail_closed_reason=(
                 f"complete author family set {sorted(inputs.author_families)} (author_model="
-                f"{inputs.author_model!r}) holds an unresolved family — independence cannot be proven"
+                f"{inputs.author_model!r}) holds an unresolved family or omits committed attribution "
+                "— independence cannot be proven"
             ),
         )
     # A complete author set is already concrete; the single-author fallbacks below do not apply.
     quorum_required = author_family == UNATTESTED_AUTHOR_FAMILY and not inputs.author_families
     mixed_pair = review_mode == "cross_family" and mixed_family_review(inputs)
+    shared = False
     if mixed_pair:
         try:
-            for reviewer_family in sorted({family for _sha, family in inputs.author_commits} - {VERIFIED_APP_BOT}):
-                mixed_family_scope(inputs.author_commits, reviewer_family)
+            shared = has_shared_author_commit(inputs.author_commits)
         except ValueError as exc:
             return resolution_type(
                 selected=None, advisory=(), trace=(), substitution_note=None,
@@ -1910,11 +1942,13 @@ def resolve_reviewer(
             catalog_reviewed_on=_MODEL_CATALOG["reviewed_on"],
             resolved_risk=risk,
             fail_closed_reason=(
-                "explicit reviewer pin cannot satisfy the dual-family quorum required "
+                "explicit reviewer pin cannot authorize shared-commit review"
+                if shared else "explicit reviewer pin cannot satisfy the dual-family quorum required "
                 + ("for this mixed-family target" if mixed_pair else "for an unattested-harness author")
                 + " — two distinct-family seats must be resolved"
             ),
         )
+    mixed_pair = mixed_pair and not shared
     if author_family in UNRESOLVED_AUTHOR_FAMILIES and not quorum_required and not inputs.author_families:
         reason = {
             UNKNOWN_AUTHOR_FAMILY: (
@@ -2266,6 +2300,13 @@ def resolve_reviewer(
         and is_security_sensitive_change(inputs.changed_paths, inputs.owned_paths)
     ):
         failure = "security-sensitive target: no eligible critical reviewer; see candidate exclusion reasons in trace"
+
+    if shared and selected is None:
+        failure = (
+            f"SHARED_COMMIT_NO_ELIGIBLE_OUTSIDER: no eligible formal-review seat outside author families "
+            f"{sorted(complete_authors or ())}; "
+            + (failure or "; ".join(f"{row.name}: {row.reason or row.status}" for row in trace))
+        )
 
     return resolution_type(
         selected=selected,

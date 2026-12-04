@@ -1225,15 +1225,16 @@ to converge. Use the results as qualification evidence under the existing
 exact-head review rules.
 
 **Mixed Anthropic/OpenAI code and infra branches (#10712, approved 2026-11-03).**
-The resolver returns a pair using existing qualified seats: one Anthropic reviewer for the
+When attribution partitions the commits, the resolver returns a pair using existing qualified seats: one Anthropic reviewer for the
 OpenAI-authored commits and one OpenAI reviewer for the Anthropic-authored commits. Each
 gets the whole PR diff as context. Both must APPROVE the same exact head before enqueue;
 either rejection blocks, and a head move voids both approvals. The pair counts as one round.
 Verified app-bot commits have no model family and remain part of the whole-diff context.
 Risk floors, security sign-off roles, subject exclusions and `SELF_REVIEW_DETECTED` bind per
-seat. A commit carrying both families' trailers cannot be independently partitioned and
-fails closed. Single-family routing, red-team and zero-trailer plans remain unchanged;
-there is no new seat or override. The `review-loop` policy defines the recording contract.
+seat. When complete attribution for a mixed-family pair set identifies a commit with
+multiple author families, one qualified reviewer outside every author family reviews the
+whole head (#2088). The resolver reports the author families and candidate exclusions
+if no outside seat qualifies. The `review-loop` policy defines the recording contract.
 
 **Shielded formal CF is RETIRED.** Do not run `review-pr` / `publish-review-verdict`
 / sealed `lu-review-*` / `shielded-reviews` clones — its commands were removed in #8520
