@@ -137,6 +137,12 @@ jobs:
           from pathlib import Path
 
 
+          def shown(value):
+              # A test path is contributor-controlled, and the runner scans the whole
+              # line for legacy "##[" commands: print it as JSON with "#" escaped.
+              return json.dumps(value, ensure_ascii=False).replace("#", "\\u0023")
+
+
           def fail(message):
               print(f"::error::{message}", file=sys.stderr)
               sys.exit(1)
@@ -220,7 +226,7 @@ jobs:
               f"Deferred test files: {len(set(record['deferred_files']) - set(paths))}.",
           ]
           for path, seconds in sorted(record.get("oversized_files", {}).items()):
-              summary.append(f"- Deferred oversized test file `{path}` ({seconds:.1f}s recorded).")
+              summary.append(f"- Deferred oversized test file {shown(path)} ({seconds:.1f}s recorded).")
           for number, (shard, seconds) in enumerate(zip(shards, record.get("shard_estimates", [record["estimate_seconds"]]), strict=True), 1):
               summary.append(f"- Shard {number}: {len(shard)} path(s), {seconds:.1f}s estimated.")
           output = "\n".join(summary) + "\n"
@@ -528,6 +534,13 @@ jobs:
           import sys
           from pathlib import Path
 
+
+          def shown(value):
+              # A test id is contributor-controlled, and the runner scans the whole
+              # line for legacy "##[" commands: print it as JSON with "#" escaped.
+              return json.dumps(value, ensure_ascii=False).replace("#", "\\u0023")
+
+
           work, shard, shards = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
           manifest = (work / "all-run-files").read_text(encoding="utf-8").splitlines()
           if os.environ["EVENT_NAME"] == "pull_request":
@@ -551,7 +564,7 @@ jobs:
           if set(placed) != set(listed):
               missing = sorted(set(listed) - set(placed))
               extra = sorted(set(placed) - set(listed))
-              problems.append(f"the shards do not partition the selection: missing {missing[:10]}, extra {extra[:10]}")
+              problems.append(f"the shards do not partition the selection: missing {shown(missing[:10])}, extra {shown(extra[:10])}")
           for number, part in enumerate(slices, 1):
               print(f"shard {number} of {shards}: {len(part)} file(s)")
               if not part:
@@ -566,7 +579,7 @@ jobs:
           (work / "run-files").write_text("".join(f"{path}\n" for path in own), encoding="utf-8")
           print(f"This shard ({shard}) runs:")
           for path in own:
-              print(f"  {path}")
+              print(f"  {shown(path)}")
           PY
 
       - name: Identify prepublication scanner tests
@@ -829,6 +842,13 @@ jobs:
           import sys
           from pathlib import Path
 
+
+          def shown(value):
+              # A test id is contributor-controlled, and the runner scans the whole
+              # line for legacy "##[" commands: print it as JSON with "#" escaped.
+              return json.dumps(value, ensure_ascii=False).replace("#", "\\u0023")
+
+
           record_path, rc, *files = sys.argv[1:]
           problems = []
           try:
@@ -860,15 +880,15 @@ jobs:
               problems.append(f"{record['collect_errors']} collection error(s)")
           problems.extend(record["worker_problems"])
           if record["repeated_reports"]:
-              problems.append(f"{len(record['repeated_reports'])} repeated execution report(s): {record['repeated_reports'][:10]}")
+              problems.append(f"{len(record['repeated_reports'])} repeated execution report(s): {shown(record['repeated_reports'][:10])}")
           if duplicates:
-              problems.append(f"{len(duplicates)} node id(s) were collected more than once: {duplicates[:10]}")
+              problems.append(f"{len(duplicates)} node id(s) were collected more than once: {shown(duplicates[:10])}")
           not_run = [node for node in collected if node not in results]
           if not_run:
-              problems.append(f"{len(not_run)} collected test(s) never ran: {not_run[:10]}")
+              problems.append(f"{len(not_run)} collected test(s) never ran: {shown(not_run[:10])}")
           unknown = [node for node in results if node not in counts]
           if unknown:
-              problems.append(f"{len(unknown)} outcome(s) for test(s) never collected: {unknown[:10]}")
+              problems.append(f"{len(unknown)} outcome(s) for test(s) never collected: {shown(unknown[:10])}")
           for outcome in ("failed", "errors", "xpassed"):
               if outcomes.get(outcome):
                   problems.append(f"{outcomes[outcome]} test(s) {outcome}")
@@ -881,12 +901,12 @@ jobs:
           owners = {path: [node for node in collected if owned(path, node)] for path in files}
           stray = [node for node in collected if not any(owned(path, node) for path in files)]
           if stray:
-              problems.append(f"{len(stray)} collected test(s) belong to no [run] file: {stray[:10]}")
+              problems.append(f"{len(stray)} collected test(s) belong to no [run] file: {shown(stray[:10])}")
           for path, nodes in owners.items():
               passed = sum(1 for node in nodes if results.get(node) == "passed")
-              print(f"  {path}: {len(nodes)} collected, {passed} passed")
+              print(f"  {shown(path)}: {len(nodes)} collected, {passed} passed")
               if not passed:
-                  problems.append(f"{path}: no test of this [run] file passed")
+                  problems.append(f"{shown(path)}: no test of this [run] file passed")
           for problem in problems:
               print(f"::error::{problem}")
           if problems:
@@ -944,6 +964,9 @@ jobs:
           # invariants once across the tree, then pass only those IDs to xdist.
           # Only the execution phase needs assertion rewriting.
           "${pytest_env[@]}" "$venv/bin/python" -I -B - "$work/repo-wide-nodeids" "${pytest_options[@]}" <<'PY'
+          import contextlib
+          import io
+          import json
           import sys
           import time
           from pathlib import Path
@@ -952,9 +975,16 @@ jobs:
 
           output, *options = sys.argv[1:]
           started = time.monotonic()
+          # pytest lists every collected node ID, and an ID is contributor-controlled
+          # while the runner scans the whole line for legacy "##[" commands: keep the
+          # listing out of the log, and on failure print each line as escaped JSON.
+          listing_text = io.StringIO()
           try:
-              nodeids = collect_nodeids(["tests", *options, "--assert=plain"])
+              with contextlib.redirect_stdout(listing_text), contextlib.redirect_stderr(listing_text):
+                  nodeids = collect_nodeids(["tests", *options, "--assert=plain"])
           except RuntimeError as exc:
+              for line in listing_text.getvalue().splitlines():
+                  print(json.dumps(line, ensure_ascii=False).replace("#", "\\u0023"))
               sys.exit(f"::error::repository invariant collection failed: {exc}")
           listing = "\n".join(nodeids) + "\n"
           if listing.splitlines() != nodeids or any(nodeid != nodeid.strip() for nodeid in nodeids):
