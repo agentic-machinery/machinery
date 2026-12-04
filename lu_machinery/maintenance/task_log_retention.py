@@ -1,35 +1,61 @@
-"""Expire task stream logs and Sources captures after every run of the task ID settles and ages out."""
+"""Report and expire settled dispatch task families under the task-store locks."""
 
 from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
+import logging
 import math
 import os
 import re
 import stat
+import subprocess
 import time
 from bisect import bisect_left
 from collections import Counter, defaultdict
 from contextlib import ExitStack
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any
 
+from lu_machinery import state_paths
+from lu_machinery.api import model_stats_rows
+from lu_machinery.common.task_scratch import ContainmentError, _rmdir_held, _rmtree_fd, fd_mount_id, mount_points
 from lu_machinery.common.task_store_paths import tasks_dir
+from lu_machinery.control_plane import driver_tracker
 from lu_machinery.dispatcher import store, worker
+from lu_machinery.fleet.pr_owner_check import fetch_open_prs
 from lu_machinery.hygiene.batch_state_retention import RETENTION_LIST, load_holds
+from lu_machinery.orchestration import fleet_repos, issue_stream_audit, release_pause, task_lifecycle
 from lu_machinery.orchestration.dead_worker_state import worker_liveness
+from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 from lu_machinery.orchestration.task_record_store import (
+    _DISPATCHER_SIDECAR_SUFFIXES,
+    _REDISPATCH_ARCHIVED_STEM_RE,
     _V2_TASK_ID_RE,
     ARCHIVE_DIR_NAME,
+    _routine_kind,
     candidate_task_record_names,
     parse_task_record,
     task_archive_lock,
 )
 
 DEFAULT_MIN_AGE_DAYS = 7
+DEFAULT_RECORD_AGE_DAYS = 30
+DEFAULT_NIGHTLY_HOUR_UTC = 3
+_POLICY = "1"
+_SIDE_DIRS = frozenset({".inputs", ".artifacts", ".evidence", ".snapshots"})
+_RECORD = "record"
+_RESULT = ".result"
+_LOCK = ".json.lock"
+_SUFFIXES = tuple(sorted(_DISPATCHER_SIDECAR_SUFFIXES, key=len, reverse=True))
+_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+_STAMPED_SNAPSHOTS = re.compile(r"(?P<base>.+)\.snapshots\.(?P<tag>\d{8}T\d{6}\d*Z(?:\.\d+)?)\.archived")
+_REVIEW_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_RUN_NONCE = re.compile(r"[a-f0-9]{32}")
 _LOG_NAME = re.compile(r"(.+)\.(?:(?:stdout|stderr)\.log|[a-f0-9]{32}\.sources\.jsonl)")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -113,162 +139,739 @@ def _record_reason(record: dict, cutoff: float) -> str | None:
     return None
 
 
-def _history_reason(task_id: str, parents: list[tuple[int, list[str]]], cutoff: float) -> str | None:
-    found = False
-    for parent_fd, names in parents:
+def _task_id(value: object) -> bool:
+    return isinstance(value, str) and _V2_TASK_ID_RE.fullmatch(value) is not None and ".." not in value
+
+
+def _read_record(parent_fd: int, name: str) -> tuple[dict | None, str]:
+    fd = os.open(name, _READ_FLAGS, dir_fd=parent_fd)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_RECORD_BYTES:
+            raise ValueError("unreadable task record")
+        raw = stream.read(_MAX_RECORD_BYTES + 1)
+    if len(raw) > _MAX_RECORD_BYTES:
+        raise ValueError("oversized task record")
+    return parse_task_record(Path(name), raw), hashlib.sha256(raw).hexdigest()
+
+
+def _record_ids(name: str) -> set[str]:
+    """All possible identities for a damaged record with a collision stamp."""
+    stem = name.removesuffix(".json")
+    ids = {stem}
+    while match := _REDISPATCH_ARCHIVED_STEM_RE.fullmatch(stem):
+        stem = match["base"]
+        ids.add(stem)
+    return {task_id for task_id in ids if _task_id(task_id)}
+
+
+def _reference_tokens(text: str) -> set[str]:
+    """Match whole task IDs and task filenames, including receipt paths in prose."""
+    tokens = set(_TOKEN.findall(text))
+    tokens.update(token.rstrip(".") for token in tuple(tokens))
+    for token in tuple(tokens):
+        for suffix in (*_SUFFIXES, ".json"):
+            if token.endswith(suffix):
+                if suffix == ".json":
+                    tokens.update(_record_ids(token))
+                else:
+                    tokens.add(token.removesuffix(suffix))
+        if match := _LOG_NAME.fullmatch(token):
+            tokens.add(match[1])
+        if match := _STAMPED_SNAPSHOTS.fullmatch(token):
+            tokens.add(match["base"])
+    return tokens
+
+
+def _json_references(value: object) -> set[str]:
+    if isinstance(value, str):
+        return _reference_tokens(value)
+    if isinstance(value, dict):
+        return set().union(*(_json_references(child) for child in (*value, *value.values())))
+    if isinstance(value, list):
+        return set().union(*(_json_references(child) for child in value))
+    return set()
+
+
+def _tracker_refs() -> set[str]:
+    """Take one read-only database snapshot of the active tracker references."""
+    import psycopg
+
+    try:
+        return _tracker_snapshot()
+    except psycopg.Error as error:
+        raise ValueError("driver state unavailable") from error
+
+
+def _tracker_snapshot() -> set[str]:
+    with driver_tracker.connect() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        items = conn.execute(
+            "SELECT statement, source_ref, done_when FROM driver_state.item i "
+            "WHERE i.status NOT IN ('done','dropped') AND (i.kind <> 'handoff_note' OR i.id IN ("
+            "SELECT DISTINCT ON (lane) id FROM driver_state.item "
+            "WHERE kind='handoff_note' AND status NOT IN ('done','dropped') "
+            "ORDER BY lane, created_utc DESC, id DESC))"
+        ).fetchall()
+        links = conn.execute(
+            "SELECT l.ref FROM driver_state.link l JOIN driver_state.item i ON i.id=l.item_id "
+            "WHERE i.status NOT IN ('done','dropped') AND l.kind='task'"
+        ).fetchall()
+        evidence = conn.execute(
+            "SELECT e.claim, e.command, e.excerpt FROM driver_state.evidence e "
+            "JOIN driver_state.item i ON i.id=e.item_id WHERE i.status NOT IN ('done','dropped')"
+        ).fetchall()
+    return {row["ref"] for row in links} | _json_references(items) | _json_references(evidence)
+
+
+def _ledger_refs(task_root: Path, active_slugs: dict[str, str]) -> set[str]:
+    root = task_root.parent.parent / ".agent" / "task-lifecycle"
+    try:
+        children = list(root.iterdir())
+    except FileNotFoundError:
+        return set()
+    if not stat.S_ISDIR(root.lstat().st_mode):
+        raise ValueError("unsafe lifecycle root")
+    ledgers: dict[str, list[tuple[int, dict]]] = defaultdict(list)
+    for directory in children:
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            raise ValueError("unsafe lifecycle repository directory")
+        for path in directory.iterdir():
+            match = re.fullmatch(r"issue-([1-9][0-9]*)\.json", path.name)
+            if match is None:
+                continue
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise ValueError("unsafe lifecycle ledger")
+            ledger = task_lifecycle.load_lifecycle(path)
+            identity = ledger["identity"]
+            number = int(match[1])
+            slug = identity["repository"].casefold()
+            canonical = task_lifecycle.issue_lifecycle_path(task_root.parent.parent, identity["repository"], number)
+            if identity["github_issue_number"] != number or path != canonical or slug not in active_slugs:
+                raise ValueError("unbound lifecycle ledger")
+            ledgers[active_slugs[slug]].append((number, ledger))
+    refs: set[str] = set()
+    for slug, rows in ledgers.items():
+        # A capped open-issue listing cannot prove the status of an omitted ledger.
+        issues = issue_stream_audit.fetch_open_issues(repo_slug=slug)
+        open_numbers = {issue["number"] for issue in issues}
+        if len(issues) >= 500:
+            states, unavailable = issue_stream_audit.fetch_issue_states(
+                {number for number, _ in rows}, known_open_issue_numbers=open_numbers, repo_slug=slug,
+            )
+            if unavailable or any(states.get(number) not in {"OPEN", "CLOSED"} for number, _ in rows):
+                raise ValueError("lifecycle issue state unavailable")
+            open_numbers.update(number for number, state in states.items() if state == "OPEN")
+        for number, ledger in rows:
+            if number in open_numbers:
+                refs.update(_json_references(ledger))
+    return refs
+
+
+def _stats_runs(task_root: Path, *, apply: bool) -> set[tuple[str, str]]:
+    batch_root = task_root.parent
+    counts = model_stats_rows.backfill(task_root, batch_root, dry_run=not apply)
+    if counts.get("unreadable"):
+        raise ValueError("model stats backfill incomplete")
+    # read_rows deliberately returns only the most recent row for a task ID.
+    # Older nonces still have durable rows and can coexist with a hot retry.
+    path = model_stats_rows.rows_path(batch_root)
+    try:
+        fd = os.open(path, _READ_FLAGS)
+    except FileNotFoundError:
+        return set()
+    runs: set[tuple[str, str]] = set()
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("unsafe model stats ledger")
+        for line in stream:
+            row = model_stats_rows._load_line(line)
+            if (not isinstance(row, dict) or row.get("schema") != model_stats_rows.ROW_SCHEMA
+                    or not _task_id(row.get("task_id")) or not model_stats_rows._well_formed(row)):
+                raise ValueError("unreadable model stats row")
+            nonce = row.get("run_nonce")
+            if nonce:
+                runs.add((row["task_id"], nonce))
+    return runs
+
+
+def _review_receipts(task_root: Path) -> set[tuple[str, str]]:
+    path = state_paths.review_receipts_dir(task_root.parent.parent)
+    receipts: set[tuple[str, str]] = set()
+    with ExitStack() as root:
+        try:
+            fd = os.open(path, _DIR_FLAGS)
+        except FileNotFoundError:
+            return receipts
+        root.callback(os.close, fd)
+        for review in os.listdir(fd):
+            if not _REVIEW_COMPONENT.fullmatch(review):
+                continue
+            with ExitStack() as review_dir:
+                if not stat.S_ISDIR(os.stat(review, dir_fd=fd, follow_symlinks=False).st_mode):
+                    raise ValueError("unsafe review receipt directory")
+                child = _open_child(fd, review, review_dir)
+                if child is None:
+                    raise ValueError("review receipt directory changed")
+                for name in os.listdir(child):
+                    attempt = name.removesuffix(".jsonl")
+                    if (name != attempt and _REVIEW_COMPONENT.fullmatch(attempt)
+                            and stat.S_ISREG(os.stat(name, dir_fd=child, follow_symlinks=False).st_mode)):
+                        receipts.add((review, attempt))
+    return receipts
+
+
+@dataclass
+class KeepSet:
+    prs: dict[str, set[int]] = field(default_factory=dict)
+    branches: dict[str, set[str]] = field(default_factory=dict)
+    tracker: set[str] = field(default_factory=set)
+    lifecycle: set[str] = field(default_factory=set)
+    pauses: set[str] = field(default_factory=set)
+    receipts: set[tuple[str, str]] = field(default_factory=set)
+    stats: set[tuple[str, str]] = field(default_factory=set)
+    holds: list[tuple[str, ...]] = field(default_factory=list)
+    withheld: str = "none"
+
+    def record_reason(self, task_id: str, record: dict) -> str | None:
+        options = model_stats_rows._options(record)
+        repos = [record.get("repository"), record.get("repository_id"), record.get("repo"), options.get("repo")]
+        keys = {str(repo).casefold() for repo in repos if isinstance(repo, (int, str))}
+        known = keys & self.prs.keys()
+        if not known:
+            known = set(self.prs)
+        numbers = (record.get("pr"), options.get("pr"), record.get("pr_number"))
+        branches = tuple(fields.get(key) for fields in (record, options)
+                         for key in ("branch", "worktree_branch", "review_branch", "publish_branch"))
+        if any((any(type(n) is int and n in self.prs[key] for n in numbers)
+                or any(isinstance(b, str) and b in self.branches[key] for b in branches)) for key in known):
+            return "open_pr"
+        if task_id in self.tracker:
+            return "driver_state"
+        if task_id in self.lifecycle:
+            return "open_issue_lifecycle"
+        if task_id in self.pauses:
+            return "release_pause"
+        attempt = record.get("review_attempt")
+        if attempt is not None:
+            if not isinstance(attempt, dict):
+                return "review_receipt_missing"
+            pair = (attempt.get("review_id"), attempt.get("attempt_id"))
+            if not all(isinstance(part, str) for part in pair) or pair not in self.receipts:
+                return "review_receipt_missing"
+        nonce = record.get("run_nonce")
+        if not isinstance(nonce, str) or not _RUN_NONCE.fullmatch(nonce) or (task_id, nonce) not in self.stats:
+            return "model_stats_missing"
+        return None
+
+
+def _keep_set(task_root: Path, *, apply: bool) -> KeepSet:
+    keep = KeepSet()
+    source = "open_prs"
+    try:
+        repos = load_fleet_repos()
+        if not repos:
+            raise ValueError("empty fleet registry")
+        active_slugs = {}
+        for key, repo in repos.items():
+            slug = fleet_repos.resolve_active_fleet_repo(key, repos=repos).active_github
+            prs = fetch_open_prs(slug)
+            numbers = {row["number"] for row in prs}
+            branches = {row["headRefName"] for row in prs}
+            aliases = (key, *repo.slugs) if repo.repository_id is None else (key, *repo.slugs, str(repo.repository_id))
+            for alias in aliases:
+                keep.prs[alias.casefold()] = numbers
+                keep.branches[alias.casefold()] = branches
+            active_slugs.update({alias.casefold(): slug for alias in repo.slugs})
+        source = "driver_state"
+        keep.tracker = _tracker_refs()
+        source = "issue_lifecycle"
+        keep.lifecycle = _ledger_refs(task_root, active_slugs)
+        source = "release_pause"
+        keep.pauses = {task_id for pause in release_pause.inspect_active_pauses(task_root) for task_id in pause["targets"]}
+        source = "review_receipts"
+        keep.receipts = _review_receipts(task_root)
+        source = "retention_list"
+        keep.holds = [entry["parts"][1:] for entry in load_holds(RETENTION_LIST) if entry["parts"][0] == "tasks"]
+        source = "model_stats"
+        keep.stats = _stats_runs(task_root, apply=apply)
+    except (OSError, ValueError, RuntimeError, ImportError, subprocess.SubprocessError, release_pause.ReleasePauseError,
+            task_lifecycle.LifecycleError):
+        keep.withheld = source
+    return keep
+
+
+@dataclass
+class Entry:
+    parent: str
+    name: str
+    kind: str
+    task_id: str | None
+    info: os.stat_result
+    allocated: int
+    inodes: int = 1
+    logical: int = 0
+    state: str = "unknown"
+    reason: str = "unrecognized_name"
+    newest: str | None = None
+
+    @property
+    def path(self) -> Path:
+        return Path(self.parent) / self.name
+
+
+def _measure_tree(
+    fd: int, path: Path, mounts: frozenset[str], seen: set[tuple[int, int]], device: int,
+) -> tuple[int, int, int]:
+    """Measure without following links and refuse trees containing a mount."""
+    allocated = count = logical = 0
+    for name in os.listdir(fd):
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if info.st_dev != device or str(path / name) in mounts:
+            raise OSError("task tree contains a mount")
+        allocated += _allocated(info, seen)
+        count += 1
+        logical += info.st_size if stat.S_ISREG(info.st_mode) else 0
+        if stat.S_ISDIR(info.st_mode):
+            with ExitStack() as stack:
+                child = _open_child(fd, name, stack)
+                if child is None:
+                    raise FileNotFoundError(name)
+                size, inodes, content = _measure_tree(child, path / name, mounts, seen, device)
+                allocated += size
+                count += inodes
+                logical += content
+    return allocated, count, logical
+
+
+def _allocated(info: os.stat_result, seen: set[tuple[int, int]]) -> int:
+    if stat.S_ISDIR(info.st_mode) or info.st_nlink <= 1:
+        return info.st_blocks * 512
+    key = info.st_dev, info.st_ino
+    if key in seen:
+        return 0
+    seen.add(key)
+    return info.st_blocks * 512
+
+
+def _classify(parent: str, fd: int, name: str) -> tuple[str, str | None]:
+    if parent == "logs":
+        match = _LOG_NAME.fullmatch(name)
+        return ("stream_log", match[1]) if match and _task_id(match[1]) else ("unknown", None)
+    if name.endswith(".json"):
+        try:
+            record, _ = _read_record(fd, name)
+        except (OSError, ValueError):
+            record = None
+        if record is not None:
+            task_id = record.get("task_id")
+            if _task_id(task_id) and task_id in _record_ids(name):
+                return _RECORD, task_id
+            return "unknown", None
+    if match := _STAMPED_SNAPSHOTS.fullmatch(name):
+        return ".snapshots", f"{match['base']}.{match['tag']}.archived"
+    for suffix in _SUFFIXES:
+        if name.endswith(suffix):
+            task_id = name.removesuffix(suffix)
+            if _task_id(task_id):
+                return suffix, task_id
+    return _routine_kind(name) or "unknown", None
+
+
+def _inventory(task_root: Path, fds: dict[str, int], mounts: frozenset[str]) -> list[Entry]:
+    entries = []
+    seen: set[tuple[int, int]] = set()
+    info = os.fstat(fds[""])
+    entries.append(Entry("", ".", "container", None, info, _allocated(info, seen),
+                         state="held", reason="structural_directory"))
+    for parent, fd in fds.items():
+        for name in sorted(os.listdir(fd)):
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            container = not parent and name in fds
+            kind, task_id = ("container", None) if container else _classify(parent, fd, name)
+            entry = Entry(parent, name, kind, task_id, info, _allocated(info, seen))
+            if kind == _LOCK:
+                entry.state, entry.reason = "held", "stable_lock"
+            elif task_id is not None:
+                expected_type = stat.S_ISDIR if kind in _SIDE_DIRS else stat.S_ISREG
+                if expected_type(info.st_mode):
+                    entry.state, entry.reason = "held", "task_record_missing"
+                else:
+                    entry.reason = "unsafe_entry_type"
+            elif container:
+                entry.state, entry.reason = "held", "structural_directory"
+            if stat.S_ISREG(info.st_mode):
+                entry.logical = info.st_size
+            if stat.S_ISDIR(info.st_mode) and not container:
+                try:
+                    path = task_root / entry.path
+                    if str(path) in mounts:
+                        raise OSError("task entry is a mount")
+                    with ExitStack() as stack:
+                        child = _open_child(fd, name, stack)
+                        if child is None:
+                            raise FileNotFoundError(name)
+                        size, count, logical = _measure_tree(child, path, mounts, seen, info.st_dev)
+                    entry.allocated += size
+                    entry.inodes += count
+                    entry.logical += logical
+                except (OSError, RecursionError):
+                    entry.state, entry.reason = "unknown", "tree_inventory_unavailable"
+            entries.append(entry)
+    record_owners = {entry.path.with_suffix(""): entry.task_id for entry in entries if entry.kind == _RECORD}
+    for entry in entries:
+        if entry.kind in {_RECORD, _LOCK, "stream_log"} or entry.task_id is None:
+            continue
+        # The reaper moves snapshot/result files alongside stamped records.
+        # Resolve against the adjacent record, never the timestamp spelling alone.
+        key = Path(entry.parent) / entry.task_id
+        entry.task_id = record_owners.get(key, entry.task_id)
+    return entries
+
+
+def _family_hold(task_id: str, entries: list[Entry], keep: KeepSet) -> bool:
+    for entry in entries:
+        parts = entry.path.parts
+        if any(parts[:len(hold)] == hold or hold[:len(parts)] == parts for hold in keep.holds):
+            return True
+    for hold in keep.holds:
+        parents = {ARCHIVE_DIR_NAME, "logs"}
+        if not hold or (hold[0] in parents and len(hold) == 1):
+            continue
+        first = hold[1] if hold[0] in parents else hold[0]
+        if task_id in _reference_tokens(first):
+            return True
+    return False
+
+
+def _history_reason(
+    task_id: str, parents: list[tuple[str, int, list[str]]], entries: list[Entry], cutoff: float, keep: KeepSet,
+) -> tuple[str | None, dict[tuple[str, str], tuple[dict, str]]]:
+    records = {}
+    known = {(entry.parent, entry.name) for entry in entries if entry.kind == _RECORD}
+    for parent, fd, names in parents:
         for name in _record_names(names, task_id):
             try:
-                fd = os.open(name, _READ_FLAGS, dir_fd=parent_fd)
-                with os.fdopen(fd, "rb") as stream:
-                    info = os.fstat(stream.fileno())
-                    if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_RECORD_BYTES:
-                        return "task_record_unknown"
-                    raw = stream.read(_MAX_RECORD_BYTES + 1)
-                    if len(raw) > _MAX_RECORD_BYTES:
-                        return "task_record_unknown"
-                    record = parse_task_record(Path(name), raw)
+                record, digest = _read_record(fd, name)
             except (OSError, ValueError):
-                return "task_record_unknown"
+                return "task_record_unknown", {}
             if record is None:
-                return "task_record_unknown"
+                if not any(name.endswith(suffix) for suffix in _SUFFIXES) and _routine_kind(name) is None:
+                    return "task_record_unknown", {}
+                continue
             record_id = record.get("task_id")
-            if (not isinstance(record_id, str) or not _V2_TASK_ID_RE.fullmatch(record_id) or ".." in record_id
-                    or not candidate_task_record_names(record_id, (name,))):
-                return "task_record_unknown"
-            if record_id == task_id:
-                found = True
-                if reason := _record_reason(record, cutoff):
-                    return reason
-    return None if found else "task_record_missing"
+            if not _task_id(record_id) or record_id not in _record_ids(name):
+                return "task_record_unknown", {}
+            if record_id != task_id:
+                continue
+            if (parent, name) not in known:
+                return "task_record_changed", {}
+            if reason := _record_reason(record, cutoff):
+                return reason, {}
+            records[parent, name] = (record, digest)
+    if not records or records.keys() != known:
+        return "task_record_missing", {}
+    for record, _ in records.values():
+        if reason := keep.record_reason(task_id, record):
+            return reason, {}
+    return None, records
 
 
-def _candidate_logs(logs_fd: int, cutoff: float, retained: Counter[str]) -> dict[str, list[str]]:
-    candidates = defaultdict(list)
-    for name in sorted(os.listdir(logs_fd)):
-        match = _LOG_NAME.fullmatch(name)
-        if match is None or not _V2_TASK_ID_RE.fullmatch(match[1]) or ".." in match[1]:
-            retained["unrecognized_name"] += 1
+def _unchanged(
+    fds: dict[str, int], records: dict[tuple[str, str], tuple[dict, str]],
+) -> bool:
+    for (parent, name), (original, digest) in records.items():
+        current, current_digest = _read_record(fds[parent], name)
+        if current is None or original.get("run_nonce") != current.get("run_nonce") or current_digest != digest:
+            return False
+    return True
+
+
+def _archive_matches(tasks_fd: int, archive_fd: int | None) -> bool:
+    try:
+        current = os.stat(ARCHIVE_DIR_NAME, dir_fd=tasks_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return archive_fd is None
+    return archive_fd is not None and stat.S_ISDIR(current.st_mode) and os.path.samestat(current, os.fstat(archive_fd))
+
+
+def _entry_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size, stat.S_IFMT(info.st_mode)
+
+
+def _apply_family(
+    entries: list[Entry], records: dict[tuple[str, str], tuple[dict, str]], fds: dict[str, int],
+) -> tuple[int, int]:
+    deleted = unlinked = 0
+    for entry in entries:
+        if entry.state != "eligible":
             continue
+        fd = fds[entry.parent]
         try:
-            info = os.stat(name, dir_fd=logs_fd, follow_symlinks=False)
-        except OSError:
-            retained["log_unreadable"] += 1
-            continue
-        if not stat.S_ISREG(info.st_mode):
-            retained["log_not_regular"] += 1
-        elif info.st_mtime > cutoff:
-            retained["log_too_recent"] += 1
-        else:
-            candidates[match[1]].append(name)
-    return candidates
+            if not _unchanged(fds, records) or _entry_identity(entry.info) != _entry_identity(
+                os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
+            ):
+                raise ValueError("task changed under lock")
+            if entry.kind in _SIDE_DIRS:
+                with ExitStack() as stack:
+                    child = _open_child(fd, entry.name, stack)
+                    if child is None:
+                        raise FileNotFoundError(entry.name)
+                    held = os.fstat(child)
+                    mount = fd_mount_id(fd)
+                    if (mount is None or fd_mount_id(child) != mount or held.st_dev != os.fstat(fd).st_dev
+                            or _entry_identity(held) != _entry_identity(entry.info)):
+                        raise ValueError("task tree changed or crossed a mount")
+                    _rmtree_fd(child, device=held.st_dev, mount_id=mount)
+                    _rmdir_held(fd, entry.name, held_fd=child, held_st=held)
+            else:
+                os.unlink(entry.name, dir_fd=fd)
+        except (OSError, ValueError, RecursionError, ContainmentError):
+            # Preserve the remaining anchors, including when a partial tree delete can be retried.
+            entry.state, entry.reason = "held", "unlink_refused"
+            return deleted, unlinked
+        records.pop((entry.parent, entry.name), None)
+        deleted += 1
+        unlinked += entry.logical
+        entry.reason = "deleted"
+    return deleted, unlinked
 
 
-class SweepResult(NamedTuple):
-    """Eligible (or unlinked) basenames, retained entry counts, and exact eligible byte total."""
+@dataclass
+class SweepResult:
+    entries: list[Entry] = field(default_factory=list)
+    withheld: str = "none"
+    deleted: int = 0
+    unlinked: int = 0
+    errors: int = 0
 
-    eligible: list[str]
-    retained: Counter[str]
-    eligible_bytes: int
 
-
-def sweep(task_root: Path, *, cutoff: float, apply: bool) -> SweepResult:
-    """Return expired (or dry-run eligible) basenames, retained counts, and eligible bytes."""
+def sweep(task_root: Path, *, cutoff: float, apply: bool, record_cutoff: float | None = None) -> SweepResult:
+    """Use one plan for preview and apply, retaining every run in the collision family together."""
     if not task_root.is_absolute():
         raise ValueError("task root must be absolute")
-    if not math.isfinite(cutoff):
-        raise ValueError("cutoff must be finite")
-    eligible: list[str] = []
-    retained: Counter[str] = Counter()
-    eligible_bytes = 0
-    hold = any(entry["parts"][0] == "tasks" for entry in load_holds(RETENTION_LIST))
+    if record_cutoff is None:
+        record_cutoff = cutoff - (DEFAULT_RECORD_AGE_DAYS - DEFAULT_MIN_AGE_DAYS) * 86400
+    if not math.isfinite(cutoff) or not math.isfinite(record_cutoff) or record_cutoff > cutoff:
+        raise ValueError("cutoffs must be finite and ordered")
+    mounts = mount_points()
+    if mounts is None:
+        return SweepResult(withheld="mount_inventory", errors=1)
     with ExitStack() as roots:
         tasks_fd = os.open(task_root, _DIR_FLAGS)
         roots.callback(os.close, tasks_fd)
-        logs_fd = _open_child(tasks_fd, "logs", roots)
-        if logs_fd is None:
-            return SweepResult(eligible, retained, eligible_bytes)
-        candidates = _candidate_logs(logs_fd, cutoff, retained)
-        if hold:
-            retained["batch_state_hold"] += sum(map(len, candidates.values()))
-            return SweepResult(eligible, retained, eligible_bytes)
-
-        task_ids = tuple(candidates)
-        for offset in range(0, len(task_ids), _LOCK_BATCH_SIZE):
-            batch = task_ids[offset:offset + _LOCK_BATCH_SIZE]
-            with ExitStack() as stack:
-                # Take task locks before the archive lock, as restore does. The task lock
-                # excludes admission, settlement and hold changes for this ID until unlink.
-                locked = []
+        keep = _keep_set(task_root, apply=apply)
+        fds = {"": tasks_fd}
+        for parent in (ARCHIVE_DIR_NAME, "logs"):
+            if (child := _open_child(tasks_fd, parent, roots)) is not None:
+                fds[parent] = child
+        entries = _inventory(task_root, fds, mounts)
+        result = SweepResult(entries, keep.withheld)
+        families: dict[str, list[Entry]] = defaultdict(list)
+        for entry in entries:
+            if entry.task_id is not None:
+                families[entry.task_id].append(entry)
+        if keep.withheld != "none":
+            for entry in entries:
+                if entry.task_id is not None and entry.state == "held":
+                    entry.state, entry.reason = "unknown", "keep_source_unavailable"
+            result.errors = 1
+            return result
+        ids = sorted(task_id for task_id, entries in families.items()
+                     if any(entry.kind != _LOCK and entry.state == "held" for entry in entries))
+        for offset in range(0, len(ids), _LOCK_BATCH_SIZE):
+            with ExitStack() as locks:
+                batch = ids[offset:offset + _LOCK_BATCH_SIZE]
+                blocked = {task_id: reason for task_id in batch
+                           if (reason := _lock_task(tasks_fd, task_id, apply=apply, stack=locks))}
+                locks.enter_context(task_archive_lock(task_root, moving=apply))
+                if (not os.path.samestat(task_root.lstat(), os.fstat(tasks_fd))
+                        or not _archive_matches(tasks_fd, fds.get(ARCHIVE_DIR_NAME))):
+                    result.withheld, result.errors = "task_inventory_changed", result.errors + 1
+                    return result
+                parents = [(parent, fd, sorted(os.listdir(fd))) for parent, fd in fds.items() if parent != "logs"]
                 for task_id in batch:
-                    if reason := _lock_task(tasks_fd, task_id, apply=apply, stack=stack):
-                        retained[reason] += len(candidates[task_id])
-                    else:
-                        locked.append(task_id)
-                if not locked:
-                    continue
-                stack.enter_context(task_archive_lock(task_root))
-                archive_fd = _open_child(tasks_fd, ARCHIVE_DIR_NAME, stack)
-                parents = [(tasks_fd, sorted(os.listdir(tasks_fd)))]
-                if archive_fd is not None:
-                    parents.append((archive_fd, sorted(os.listdir(archive_fd))))
-                for task_id in locked:
-                    names = candidates[task_id]
-                    if reason := _history_reason(task_id, parents, cutoff):
-                        retained[reason] += len(names)
-                        continue
-                    for name in names:
-                        try:
-                            # A dispatch can have rewritten a log before we took the lock.
-                            info = os.stat(name, dir_fd=logs_fd, follow_symlinks=False)
-                            if not stat.S_ISREG(info.st_mode) or info.st_mtime > cutoff:
-                                retained["log_changed"] += 1
-                                continue
-                            if apply:
-                                os.unlink(name, dir_fd=logs_fd)
-                        except OSError:
-                            retained["log_io_error"] += 1
-                        else:
-                            eligible.append(name)
-                            eligible_bytes += info.st_size
-    return SweepResult(eligible, retained, eligible_bytes)
+                    family = families[task_id]
+                    reason = blocked.get(task_id)
+                    if reason is None and _family_hold(task_id, family, keep):
+                        reason = "batch_state_hold"
+                    records = {}
+                    if reason is None:
+                        reason, records = _history_reason(task_id, parents, family, cutoff, keep)
+                    newest = max((datetime.fromisoformat(record["finished_at"]) for record, _ in records.values()),
+                                 default=None)
+                    old_anchors = newest is not None and newest.timestamp() <= record_cutoff
+                    unsafe = any(entry.task_id and entry.state == "unknown" and entry.kind != _LOCK for entry in family)
+                    for entry in family:
+                        if entry.kind == _LOCK:
+                            entry.state, entry.reason = "held", "stable_lock"
+                        elif entry.state == "held":
+                            entry.newest = newest.isoformat() if newest else None
+                            hold = reason
+                            if not hold and entry.kind in {_RECORD, _RESULT}:
+                                hold = "unsafe_family_entry" if unsafe else (None if old_anchors else "anchor_too_recent")
+                            entry.state, entry.reason = ("held", hold) if hold else ("eligible", "past_floor")
+                    if apply and reason is None:
+                        # Keep the hot record last so interruption leaves the normal by-ID anchor.
+                        family.sort(key=lambda e: (e.kind == _RECORD, e.kind == _RESULT, not e.parent, e.name))
+                        deleted, unlinked = _apply_family(family, records, fds)
+                        result.deleted += deleted
+                        result.unlinked += unlinked
+                        if any(entry.reason == "unlink_refused" for entry in family):
+                            result.errors += 1
+                            for entry in family:
+                                if entry.state == "eligible" and entry.reason != "deleted":
+                                    entry.state, entry.reason = "held", "family_apply_interrupted"
+        return result
+
+
+def _entry_sample(entry: Entry) -> dict[str, Any]:
+    return {
+        "path": str(entry.path),
+        "task_id": entry.task_id,
+        "kind": entry.kind,
+        "state": entry.state,
+        "reason": entry.reason,
+        "allocated_bytes": entry.allocated,
+        "inodes": entry.inodes,
+        "newest_finished_at": entry.newest,
+    }
+
+
+def _receipt(
+    result: SweepResult, as_of: datetime, code_sha: str | None, settings: dict[str, Any],
+) -> dict[str, Any]:
+    by_kind: dict[str, dict[str, Counter]] = defaultdict(lambda: defaultdict(Counter))
+    counts: dict[str, Counter] = defaultdict(Counter)
+    held = Counter()
+    samples: dict[str, list[Entry]] = defaultdict(list)
+    for entry in result.entries:
+        totals = Counter(entries=1, allocated_bytes=entry.allocated, inodes=entry.inodes)
+        by_kind[entry.kind][entry.state].update(totals)
+        counts[entry.state].update(totals)
+        if entry.state == "held":
+            held[entry.reason] += 1
+            by_kind[entry.kind][f"held:{entry.reason}"].update(totals)
+        if entry.state == "eligible":
+            samples[entry.kind].append(entry)
+    # Start closest to each floor and rotate kinds so a high-volume kind cannot
+    # consume the entire review sample.
+    for group in samples.values():
+        group.sort(key=lambda entry: (entry.newest or "", str(entry.path)), reverse=True)
+    examples = []
+    for index in range(20):
+        for kind in sorted(samples):
+            if index < len(samples[kind]) and len(examples) < 20:
+                examples.append(_entry_sample(samples[kind][index]))
+    return {
+        "as_of": as_of.isoformat(),
+        "code_sha": code_sha,
+        "settings_digest": hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest(),
+        "settings": settings,
+        "census": dict(counts["eligible"] + counts["held"] + counts["unknown"]),
+        "by_kind": by_kind,
+        "totals": counts,
+        "held_by_reason": held,
+        "withheld_source": result.withheld,
+        "largest": [_entry_sample(entry) for entry in sorted(
+            result.entries, key=lambda entry: (-entry.allocated, str(entry.path)),
+        )[:20]],
+        "eligible_examples": examples,
+        # Keep the complete private classification so the CTO can reconcile the
+        # census against du/find and check independently selected held-out tasks.
+        "entries": [_entry_sample(entry) for entry in result.entries],
+    }
+
+
+def _journal(result: SweepResult, *, apply: bool, started: float) -> None:
+    allocated: Counter[str] = Counter()
+    counts: Counter[str] = Counter()
+    held: Counter[str] = Counter()
+    for entry in result.entries:
+        allocated[entry.state] += entry.allocated
+        counts[entry.state] += 1
+        if entry.state == "held":
+            held[entry.reason] += 1
+    print(
+        f"task-retention mode={'apply' if apply else 'report'} "
+        f"status={'withheld' if result.withheld != 'none' else 'partial' if result.errors else 'complete'} "
+        f"policy={_POLICY} scanned={len(result.entries)} allocated_bytes={sum(allocated.values())} "
+        f"eligible_entries={counts['eligible'] if result.withheld == 'none' else 'unknown'} "
+        f"eligible_allocated_bytes={allocated['eligible'] if result.withheld == 'none' else 'unknown'} "
+        f"deleted_entries={result.deleted} unlinked_logical_bytes={result.unlinked} "
+        f"held_entries={counts['held']} held_allocated_bytes={allocated['held']} "
+        f"unknown_entries={counts['unknown']} errors={result.errors} duration_s={time.monotonic() - started:.3f} "
+        f"held_by_reason={','.join(f'{key}:{held[key]}' for key in sorted(held)) or 'none'} "
+        f"withheld_source={result.withheld}"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Expire old dispatch stream logs and Sources captures after all runs settle.\n"
-        "Run without arguments to preview eligibility. Use --apply to unlink eligible logs.",
+        description="Preview expiry of finished task families. The default is report-only.",
+        epilog=(
+            "Examples:\n"
+            "  .venv/bin/python -m lu_machinery.maintenance.task_log_retention\n"
+            "  .venv/bin/python -m lu_machinery.maintenance.task_log_retention --receipt FILE --code-sha SHA\n"
+            "Outputs: one public summary line and an optional private JSON receipt.\n"
+            "Exit codes: 0 complete or outside the schedule, 1 withheld or partial, 2 invalid arguments.\n"
+            "Related: docs/runbooks/tmp-retention.md, issue #2089."
+        ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Examples:\n"
-        "  .venv/bin/python -m lu_machinery.maintenance.task_log_retention\n"
-        "  .venv/bin/python -m lu_machinery.maintenance.task_log_retention --apply --summary\n"
-        "Outputs: JSON counts, eligible_bytes and eligible basenames. Only --apply unlinks logs.\n"
-        "Exit codes: 0 completed, 1 I/O or store failure, 2 invalid arguments.\n"
-        "Related: docs/runbooks/tmp-retention.md, issue #1206.",
     )
     parser.add_argument("--min-age-days", type=float, default=DEFAULT_MIN_AGE_DAYS,
-                        help="Minimum age of the log and every run's completion, in days (default 7, example 14).")
-    parser.add_argument("--apply", action="store_true", help="Unlink eligible logs (default dry run).")
-    parser.add_argument("--summary", action="store_true", help="Omit eligible basenames (default show them).")
+                        help="Payload floor from settlement, at least 7 days (default 7).")
+    parser.add_argument("--record-age-days", type=float, default=DEFAULT_RECORD_AGE_DAYS,
+                        help="Record and result floor from settlement, at least 30 days (default 30).")
+    parser.add_argument("--apply", action="store_true", help="Unlink eligible entries. Default is report-only.")
+    parser.add_argument("--summary", action="store_true", help="Print the public summary (the default).")
+    parser.add_argument("--scheduled", action="store_true",
+                        help="Run at the configured UTC hour. Use LU_TASK_RETENTION_APPLY=1 to enable apply.")
+    parser.add_argument("--receipt", type=Path, help="Create a private JSON receipt at a new path in report-only mode.")
+    parser.add_argument("--code-sha", help="Full Git commit SHA of the code running a private receipt.")
     args = parser.parse_args(argv)
-    age = args.min_age_days * 86400
-    if not math.isfinite(age) or age <= 0:
-        parser.error("--min-age-days must be finite and positive")
+    if not (math.isfinite(args.min_age_days) and math.isfinite(args.record_age_days)
+            and args.min_age_days >= DEFAULT_MIN_AGE_DAYS
+            and args.record_age_days >= max(args.min_age_days, DEFAULT_RECORD_AGE_DAYS)):
+        parser.error("floors must be finite and at least 7 and 30 days, with the record floor at least the payload floor")
+    if args.receipt and (args.apply or args.scheduled or not re.fullmatch(r"[a-f0-9]{40}", args.code_sha or "")):
+        parser.error("--receipt requires an unscheduled report and a full --code-sha")
+    as_of = datetime.now(UTC)
+    started = time.monotonic()
+    apply = args.apply
+    if args.scheduled:
+        try:
+            hour = int(os.environ.get("LU_TASK_RETENTION_HOUR_UTC", str(DEFAULT_NIGHTLY_HOUR_UTC)))
+            apply_value = os.environ.get("LU_TASK_RETENTION_APPLY", "0")
+            if not 0 <= hour <= 23 or apply_value not in {"0", "1"} or args.apply:
+                raise ValueError("invalid nightly retention settings")
+        except ValueError:
+            _journal(SweepResult(withheld="settings", errors=1), apply=False, started=started)
+            return 1
+        if as_of.hour != hour:
+            return 0
+        apply = apply_value == "1"
     try:
-        eligible, retained, eligible_bytes = sweep(tasks_dir(), cutoff=time.time() - age, apply=args.apply)
-    except (OSError, ValueError) as error:
-        print(json.dumps({"error": "task_log_inventory_unavailable", "kind": type(error).__name__}))
-        return 1
-    report: dict[str, object] = {
-        "mode": "apply" if args.apply else "dry-run",
-        "selected": len(eligible),
-        "eligible_bytes": eligible_bytes,
-        "retained": dict(retained),
-    }
-    if not args.summary:
-        report["logs"] = eligible
-    print(json.dumps(report, sort_keys=True))
-    return int(bool(retained["log_io_error"] or retained["log_unreadable"]))
+        result = sweep(tasks_dir(), cutoff=as_of.timestamp() - args.min_age_days * 86400,
+                       record_cutoff=as_of.timestamp() - args.record_age_days * 86400, apply=apply)
+    except (OSError, ValueError, RuntimeError, OverflowError):
+        result = SweepResult(withheld="task_inventory", errors=1)
+    if args.receipt:
+        try:
+            fd = os.open(args.receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                settings = {"policy": _POLICY, "payload_days": args.min_age_days, "record_days": args.record_age_days,
+                            "apply": apply}
+                json.dump(_receipt(result, as_of, args.code_sha, settings), stream, sort_keys=True)
+                stream.write("\n")
+        except OSError:
+            result.errors += 1
+    _journal(result, apply=apply, started=started)
+    return int(bool(result.errors))
 
 
 if __name__ == "__main__":
+    # Upstream readers may log rejected filenames. The journal contract permits
+    # only aggregate fields, and the optional receipt holds the private detail.
+    logging.disable(logging.CRITICAL)
     raise SystemExit(main())

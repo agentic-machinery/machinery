@@ -1128,6 +1128,7 @@ def plan_retention(
     min_age_days: float = DEFAULT_MIN_AGE_DAYS,
     junit_min_age_days: float = DEFAULT_JUNIT_MIN_AGE_DAYS,
     apply: bool = False,
+    apply_snapshots: bool = True,
     now: datetime | None = None,
     on_before_lock: Callable[[], None] | None = None,
     on_after_digest: Callable[[], None] | None = None,
@@ -1151,6 +1152,7 @@ def plan_retention(
             min_age_days=validated_min_age,
             junit_min_age_days=validated_junit_age,
             apply=apply,
+            apply_snapshots=apply and apply_snapshots,
             now=now or datetime.now(UTC),
             on_before_lock=on_before_lock,
             on_after_digest=on_after_digest,
@@ -1167,6 +1169,7 @@ def _plan_open(
     min_age_days: float,
     junit_min_age_days: float,
     apply: bool,
+    apply_snapshots: bool,
     now: datetime,
     on_before_lock: Callable[[], None] | None,
     on_after_digest: Callable[[], None] | None,
@@ -1185,7 +1188,7 @@ def _plan_open(
                 parents.append((f"tasks/{ARCHIVE_DIR_NAME}", archive_fd))
             try:
                 for rel_dir, parent_fd in parents:
-                    _collect_own_temps(temps_removed, temps_would_remove, parent_fd, rel_dir, now=now, apply=apply)
+                    _collect_own_temps(temps_removed, temps_would_remove, parent_fd, rel_dir, now=now, apply=apply_snapshots)
                     for snapshot_name in _names(parent_fd):
                         info = _lstat_at(parent_fd, snapshot_name)
                         if (
@@ -1203,7 +1206,7 @@ def _plan_open(
                                     snap_fd,
                                     f"{rel_dir}/{snapshot_name}",
                                     now=now,
-                                    apply=apply,
+                                    apply=apply_snapshots,
                                 )
                             finally:
                                 os.close(snap_fd)
@@ -1214,7 +1217,7 @@ def _plan_open(
                             root=batch_state,
                             min_age_days=min_age_days,
                             now=now,
-                            apply=apply,
+                            apply=apply_snapshots,
                             on_before_lock=on_before_lock,
                             on_after_digest=on_after_digest,
                             crash_after=crash_after,
