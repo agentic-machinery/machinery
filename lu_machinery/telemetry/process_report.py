@@ -261,7 +261,7 @@ def _ci_failures(read: query._Read, window: tuple[datetime, datetime], share: fl
     failed = [event for event, outcome in zip(attempts, outcomes, strict=True) if outcome == "failed"]
     known = sum(1 for outcome in outcomes if outcome in {"ok", "failed"})
     split = Counter(dict.fromkeys(("test_node", "infrastructure", "unknown"), 0))
-    unknown = []
+    unknown: list[dict[str, str | int | None]] = []
     for event in failed:
         kind, gap = _failure_kind(read, event, junit)
         split[kind] += 1
