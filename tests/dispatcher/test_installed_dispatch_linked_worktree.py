@@ -233,6 +233,7 @@ from lu_machinery import host_context
 from lu_machinery.common import repo_root
 from lu_machinery.dispatcher import cli, environment, store, worker, write_boundary
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
+from lu_machinery.ops import product_entry
 from lu_machinery.ops.product_entry import load_configured_module
 
 worktree = Path(sys.argv[1])
@@ -312,6 +313,44 @@ overlap_report = {
     "after_both_legacy": os.environ.get("LEARN_UKRAINIAN_PRIMARY_REPO_ROOT"),
 }
 
+# 1b2. Non-importing thread writes and restores during an active _preserve_root_env() window
+# must survive the importer's outermost exit (PR #2072 R2 F3).
+outside_write_ready = threading.Event()
+outside_write_release = threading.Event()
+def _hold_import_scope(ready, release):
+    with product_entry._preserve_root_env():
+        os.environ["LEARN_UKRAINIAN_PRIMARY_REPO_ROOT"] = "/importer/poison"
+        ready.set()
+        assert release.wait(10)
+
+# Case (a): non-importing thread writes a protected var during the window; survives importer exit.
+t_hold_a = threading.Thread(target=_hold_import_scope, args=(outside_write_ready, outside_write_release), daemon=True)
+t_hold_a.start()
+assert outside_write_ready.wait(10)
+os.environ["LU_PRODUCT_ROOT"] = str(public_primary)
+outside_write_release.set()
+t_hold_a.join(10)
+assert not t_hold_a.is_alive()
+outside_write_survived = os.environ.get("LU_PRODUCT_ROOT")
+
+# Case (b): non-importing thread set a value before the window and restored it during the window;
+# importer exit must not re-apply the stale pre-window value.
+outside_restore_ready = threading.Event()
+outside_restore_release = threading.Event()
+t_hold_b = threading.Thread(target=_hold_import_scope, args=(outside_restore_ready, outside_restore_release), daemon=True)
+t_hold_b.start()
+assert outside_restore_ready.wait(10)
+os.environ["LU_PRODUCT_ROOT"] = initial_product
+outside_restore_release.set()
+t_hold_b.join(10)
+assert not t_hold_b.is_alive()
+outside_restore_preserved = os.environ.get("LU_PRODUCT_ROOT")
+outside_mutations = {
+    "write_survived": outside_write_survived,
+    "restore_preserved": outside_restore_preserved,
+    "importer_poison_cleared": os.environ.get("LEARN_UKRAINIAN_PRIMARY_REPO_ROOT"),
+}
+
 # 1c. In-process CLI calls preserve the caller's LU_PRODUCT_ROOT (both state commands and dispatch).
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
     list_code = cli.main(["list"])
@@ -387,6 +426,7 @@ print(json.dumps({
     "after_hooks": after_hooks,
     "nested": nested_report,
     "overlap": overlap_report,
+    "outside_mutations": outside_mutations,
     "in_process_cli": in_process_cli,
     "supervisor_product": sup_env.get("LU_PRODUCT_ROOT"),
     "provider_product": prov_env.get("LU_PRODUCT_ROOT"),
@@ -566,6 +606,11 @@ def test_child_dispatch_inherits_worktree_root_variables_and_crashes_supervisor(
         "a_after_b_exit": "/thread/a",
         "after_both_product": str(public_wt),
         "after_both_legacy": None,
+    }
+    assert report["outside_mutations"] == {
+        "write_survived": str(public),
+        "restore_preserved": str(public_wt),
+        "importer_poison_cleared": None,
     }
     assert report["in_process_cli"] == {
         "list_code": 0,

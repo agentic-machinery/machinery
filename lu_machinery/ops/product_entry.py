@@ -125,6 +125,7 @@ _ENV_LOCAL = threading.local()
 _ENV_SCOPE_DEPTH = 0
 _ORIG_ENVIRON: MutableMapping[str, str] | None = None
 _ORIG_PROTECTED_SNAPSHOT: dict[str, str | None] | None = None
+_OUTSIDE_WRITTEN: set[str] = set()
 # The file finder's loaders, in the order the import system's path hook uses them.
 _LOADER_DETAILS = (
     (importlib.machinery.ExtensionFileLoader, importlib.machinery.EXTENSION_SUFFIXES),
@@ -259,20 +260,32 @@ class _ScopedEnviron(MutableMapping[str, str]):
         return self._backing[key]
 
     def __setitem__(self, key: str, value: str) -> None:
-        if key in _PROTECTED_ROOT_ENV and (frame := _active_env_frame()) is not None:
-            if not isinstance(key, str):
-                raise TypeError(f"str expected, not {type(key).__name__}")
-            if not isinstance(value, str):
-                raise TypeError(f"str expected, not {type(value).__name__}")
-            frame[key] = value
+        if key in _PROTECTED_ROOT_ENV:
+            if (frame := _active_env_frame()) is not None:
+                if not isinstance(key, str):
+                    raise TypeError(f"str expected, not {type(key).__name__}")
+                if not isinstance(value, str):
+                    raise TypeError(f"str expected, not {type(value).__name__}")
+                frame[key] = value
+                return
+            with _FINDER_LOCK:
+                self._backing[key] = value
+                if _ENV_SCOPE_DEPTH > 0:
+                    _OUTSIDE_WRITTEN.add(key)
             return
         self._backing[key] = value
 
     def __delitem__(self, key: str) -> None:
-        if key in _PROTECTED_ROOT_ENV and (frame := _active_env_frame()) is not None:
-            if frame.get(key) is None:
-                raise KeyError(key)
-            frame[key] = None
+        if key in _PROTECTED_ROOT_ENV:
+            if (frame := _active_env_frame()) is not None:
+                if frame.get(key) is None:
+                    raise KeyError(key)
+                frame[key] = None
+                return
+            with _FINDER_LOCK:
+                del self._backing[key]
+                if _ENV_SCOPE_DEPTH > 0:
+                    _OUTSIDE_WRITTEN.add(key)
             return
         del self._backing[key]
 
@@ -333,6 +346,7 @@ def _preserve_root_env() -> Iterator[None]:
         if _ENV_SCOPE_DEPTH == 0:
             _ORIG_ENVIRON = os.environ
             _ORIG_PROTECTED_SNAPSHOT = {name: _ORIG_ENVIRON.get(name) for name in _PROTECTED_ROOT_ENV}
+            _OUTSIDE_WRITTEN.clear()
             os.environ = _ScopedEnviron(_ORIG_ENVIRON)  # type: ignore[assignment]  # noqa: B003
         assert _ORIG_ENVIRON is not None
         frame = dict(stack[-1]) if stack else {name: _ORIG_ENVIRON.get(name) for name in _PROTECTED_ROOT_ENV}
@@ -347,11 +361,15 @@ def _preserve_root_env() -> Iterator[None]:
             if _ENV_SCOPE_DEPTH == 0:
                 orig = _ORIG_ENVIRON
                 snapshot = _ORIG_PROTECTED_SNAPSHOT
+                outside_written = frozenset(_OUTSIDE_WRITTEN)
                 _ORIG_ENVIRON = None
                 _ORIG_PROTECTED_SNAPSHOT = None
+                _OUTSIDE_WRITTEN.clear()
                 if orig is not None:
                     if snapshot is not None:
                         for name, previous in snapshot.items():
+                            if name in outside_written:
+                                continue
                             if previous is None:
                                 orig.pop(name, None)
                             elif orig.get(name) != previous:
