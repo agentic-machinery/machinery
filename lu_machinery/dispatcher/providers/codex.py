@@ -35,6 +35,16 @@ _OPENAI_STRICT_FORBIDDEN_KEYWORDS = frozenset({
     "patternProperties", "minProperties", "maxProperties", "uniqueItems", "$schema", "$id",
 })
 
+# Both launch modes skip approvals, and Codex then refuses before running any command that holds a literal `rm` with a
+# force option, nested shells, `env`, `sudo` and `trap` actions included (its dangerous-command check, ForcedRm). Every
+# Codex rejection in seven days of worker sessions was this class (#2115), so the worker learns the rule up front.
+_SHELL_RULES = (
+    "Shell commands: Codex refuses, without running it, any command that contains `rm` with a force option "
+    "(`-f`, `-rf`, `-fr`, `--force` or any flag group with `f`), wherever it appears: in a pipeline, a list, "
+    "`if` or `for`, `$(...)`, `bash -c`, `env`, `sudo` or a `trap` action. Delete without the force option: "
+    "`rm -r -- <path>` or `rm -- <file>`; commands run without a terminal, so rm does not prompt. When the path may "
+    "be missing, guard it: `test ! -e <path> || rm -r -- <path>`."
+)
 
 # Failure codes (agent_runtime) for a provider that cannot take the run now: usage limits and no capacity.
 _OUT_OF_CAPACITY = frozenset({"rate_limited", "provider_overloaded"})
@@ -268,6 +278,8 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     # the launch pins the shell to that whole credential-free environment. Codex's default excludes stay on: names
     # containing KEY, SECRET or TOKEN (the Sources header tokens included) never reach the shell.
     argv += ["-c", 'shell_environment_policy.inherit="all"', "-c", "shell_environment_policy.ignore_default_excludes=false"]
+    # The launch's one developer_instructions setting; the common launch boundary puts the rules core before it.
+    argv += ["-c", "developer_instructions=" + json.dumps(_SHELL_RULES)]
     # Hosted connectors run on the provider's side, out of the egress proxy's sight (#7181). Sources is the
     # read-only boundary's relay for reviews; only Sources readers are enabled in either mode. A
     # workspace-write run has no boundary config, so the argv also names the server's transport.
