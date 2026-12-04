@@ -116,7 +116,7 @@ from .session_router import router as session_router
 from .session_streams_router import router as session_streams_router
 from .state_helpers import Demand, PeriodicSnapshot, cache_get, cache_invalidate, cache_set, ctx_cache_scope
 from .state_router import router as state_router
-from .state_router import schedule_state_scan_warmup
+from .state_router import schedule_state_scan_warmup, wait_for_routing_budget_startup
 from .telemetry.response import add_json_telemetry, session_id_from_request
 from .telemetry_router import live_revision as telemetry_live_revision
 from .telemetry_router import router as telemetry_router
@@ -202,6 +202,7 @@ async def _lifespan(_app: FastAPI):
         )
         orient_refresh_task = asyncio.create_task(refresh_orient_periodically(ctx, product), name="orient-refresh")
         start_periodic_refresh()
+        await wait_for_routing_budget_startup(ctx)
         yield
     finally:
         if orient_refresh_task is not None:

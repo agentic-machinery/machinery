@@ -256,10 +256,11 @@ def test_warm_codex_accounts_show_probe_failure_recorded_after_compute(monkeypat
 def test_startup_cold_read_answers_typed_503_within_the_request_timeout(monkeypatch, tmp_path):
     """Defect class: right after a restart the cold routing-budget read awaited the startup
     warmup's computation with no bound, so the request middleware cut it off with a 504.
-    While the first attempt runs, even with the default executor saturated, the read answers
-    the typed warming 503 with Retry-After inside the 2 s client bound, then 200 once it lands.
-    Only the context that started the warmup is starting; a running server waits longer."""
-    from lu_machinery.api import resilience
+    If the first attempt still runs when the API starts serving, the read answers a typed
+    warming 503 with Retry-After inside the 2 s client bound, even with a saturated executor.
+    It answers 200 once the first snapshot lands. An unrelated context waits longer."""
+    from lu_machinery.api import main, resilience
+    from lu_machinery.api.product_contribution import EMPTY
 
     monkeypatch.delenv("API_REQUEST_TIMEOUT_S", raising=False)  # the default 10 s limit
     release = threading.Event()
@@ -269,16 +270,17 @@ def test_startup_cold_read_answers_typed_503_within_the_request_timeout(monkeypa
         kwargs["task_generation"].append(state_router._tasks_content_token(kwargs["tasks_dir"]))
         return {"agents": {}, "diagnostics": {"data_age_s": 0, "stale": False, "stale_threshold_s": 900}}
 
-    app = _app(monkeypatch, tmp_path, compute)
-    app.middleware("http")(resilience.resilience_middleware)
-    ctx = app.state.ctx
-    warmup = state_router.schedule_state_scan_warmup(ctx)  # what the lifespan starts at process start
+    monkeypatch.setattr(state_router, "compute_routing_budget", compute)
+    ctx = fixture_context(tmp_path)
+    app = main.create_app(ctx, product=EMPTY)
+    warmup = state_router.schedule_state_scan_warmup(ctx)
     running_wait = resilience.request_timeout_s() - state_router.ROUTING_BUDGET_RESPONSE_RESERVE_S
     # Another context on the same root that would reuse this thread is not starting.
     assert state_router._routing_budget_cold_wait_s(fixture_context(tmp_path)) == running_wait
 
     async def scenario():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
             try:
                 async with _saturated_executor():
                     started = asyncio.get_running_loop().time()
@@ -295,6 +297,71 @@ def test_startup_cold_read_answers_typed_503_within_the_request_timeout(monkeypa
             assert not warmup.is_alive()
             assert state_router._routing_budget_cold_wait_s(ctx) == running_wait
             assert (await client.get("/api/state/routing-budget")).status_code == 200
+
+    asyncio.run(scenario())
+
+
+def test_monitor_startup_serves_measured_routing_budget_on_first_read(monkeypatch, tmp_path):
+    """Defect class: routing-budget serves a 503 fallback while the initial task scan runs."""
+    from lu_machinery.api import main
+    from lu_machinery.api.product_contribution import EMPTY
+
+    def noop(*_args, **_kwargs):
+        pass
+
+    async def idle(*_args, **_kwargs):
+        pass
+
+    for name in (
+        "preload_all", "install_signal_logging", "seed_manifest_inventory", "warm_projection_cache",
+        "warm_panel_metrics", "warm_pull_requests", "start_periodic_refresh", "stop_periodic_refresh",
+    ):
+        monkeypatch.setattr(main, name, noop)
+    for name in (
+        "refresh_projection_cache_periodically", "refresh_panel_metrics_periodically",
+        "refresh_pull_requests_periodically", "refresh_orient_periodically",
+    ):
+        monkeypatch.setattr(main, name, idle)
+    monkeypatch.setattr(main.isa, "schedule_refresh", noop)
+    # Make the old fallback immediate. The lifespan still has its normal
+    # startup budget to wait for the real snapshot.
+    monkeypatch.setattr(state_router, "ROUTING_BUDGET_STARTUP_COLD_WAIT_S", 0.0)
+    monkeypatch.delenv("API_REQUEST_TIMEOUT_S", raising=False)
+    release_scan = threading.Event()
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        scan_started = asyncio.Event()
+
+        def compute(**kwargs):
+            loop.call_soon_threadsafe(scan_started.set)
+            assert release_scan.wait(5), "the test did not release the startup scan"
+            kwargs["task_generation"].append(state_router._tasks_content_token(kwargs["tasks_dir"]))
+            return {
+                "agents": {"codex": {"in_flight": 3}},
+                "diagnostics": {"data_age_s": 0, "stale": False, "stale_threshold_s": 900},
+            }
+
+        monkeypatch.setattr(state_router, "compute_routing_budget", compute)
+        app = main.create_app(fixture_context(tmp_path), product=EMPTY)
+
+        async def first_read():
+            async with main._lifespan(app):
+                transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                    return await client.get("/api/state/routing-budget")
+
+        read = asyncio.create_task(first_read())
+        try:
+            await asyncio.wait_for(scan_started.wait(), timeout=5)
+            # The old lifespan lets the first read settle before the scan
+            # returns. The new lifespan waits at readiness for the snapshot.
+            await asyncio.wait({read}, timeout=0.5)
+        finally:
+            release_scan.set()
+        response = await asyncio.wait_for(read, timeout=5)
+        assert response.status_code == 200, response.text
+        assert response.json()["agents"]["codex"]["in_flight"] == 3
 
     asyncio.run(scenario())
 

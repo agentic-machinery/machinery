@@ -11,7 +11,7 @@ import re
 import sqlite3
 import threading
 import time
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, closing, suppress
 from datetime import UTC, datetime
 from itertools import islice
 from pathlib import Path
@@ -351,25 +351,25 @@ def _init_task_cache_db(db_path: Path, ctx: MonitorContext | None = None) -> SQL
 def _load_task_cache_from_db(
     tasks_dir_str: str,
     ctx: MonitorContext | None = None,
+    *,
+    read_only: bool = False,
 ) -> dict[str, tuple[_TaskFileFingerprint, dict[str, Any], str, bool, str | None, int | None]]:
     db_path = _task_cache_db_path(tasks_dir_str)
     if not db_path.exists():
         return {}
     try:
-        conn = _init_task_cache_db(db_path, ctx)
+        conn = resolve_context(ctx)._open_db(db_path, read_only=True) if read_only else _init_task_cache_db(db_path, ctx)
         if conn is None:
             return {}
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT path, fingerprint, task_id, status, derived_status, pid, alive,
-                   started_at, duration_s, agent, model, effort, cli_version,
-                   substitution, claimed_repo, run_nonce, linked_issues, model_accounting, observations
-            FROM task_cache
-            """
-        )
-        rows = cursor.fetchall()
-        conn.close()
+        with closing(conn):
+            rows = conn.execute(
+                """
+                SELECT path, fingerprint, task_id, status, derived_status, pid, alive,
+                       started_at, duration_s, agent, model, effort, cli_version,
+                       substitution, claimed_repo, run_nonce, linked_issues, model_accounting, observations
+                FROM task_cache
+                """
+            ).fetchall()
         cache: dict[
             str, tuple[_TaskFileFingerprint, dict[str, Any], str, bool, str | None, int | None]
         ] = {}
@@ -438,7 +438,7 @@ def _load_task_cache_from_db(
                 int(pid) if pid is not None else None,
             )
         return cache
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error, ValueError):
         return {}
 
 
@@ -795,7 +795,14 @@ def _delegate_task_rows_locked(
     else:
         for stale_dir in [key for key in _DIRECTORY_TASK_STATE_CACHE if not os.path.isdir(key)]:
             _DIRECTORY_TASK_STATE_CACHE.pop(stale_dir, None)
-        directory_cache = _DIRECTORY_TASK_STATE_CACHE.setdefault(tasks_dir_str, {})
+        directory_cache = _DIRECTORY_TASK_STATE_CACHE.get(tasks_dir_str)
+        if directory_cache is None:
+            directory_cache = {}
+            _DIRECTORY_TASK_STATE_CACHE[tasks_dir_str] = directory_cache
+            # The app can reuse an existing index on its first routing read.
+            # A missing or older index leaves the task files as the source.
+            if resolved is not None and tasks_dir_str != _LAST_TASKS_DIR_STR:
+                directory_cache.update(_load_task_cache_from_db(tasks_dir_str, resolved, read_only=True))
         task_cache = _TASK_STATE_CACHE.copy()
         task_cache.update(directory_cache)
 
@@ -1092,6 +1099,8 @@ def active_delegate_tasks(
     scan, or stays empty when the generation cannot be observed.
     An explicit ``tasks_dir`` reuses existing summaries without building an
     application context or updating the shared cache or persistent SQLite index.
+    A supplied app context lets the scan seed those summaries from its index
+    in read-only mode. Every summary still needs a matching file fingerprint.
     Summaries parsed for that directory, including files that are not task records,
     stay in memory and are reused while the file fingerprint matches.
     """
