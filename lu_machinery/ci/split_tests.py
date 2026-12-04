@@ -440,14 +440,20 @@ Related: .github/workflows/ci.yml; issues #9065 and #11040.
     if args.command == "durations":
         if bool(args.junit) == (args.shards is not None):
             parser.error("durations takes JUnit files or --shards, not both")
-        if args.shards is None:
-            recorded = junit_file_seconds(args.junit)
-        else:
-            recorded, speeds = shard_file_seconds(args.shards)
-            print(
-                "runner speed: " + " ".join(f"{shard}={speed:.2f}" for shard, speed in sorted(speeds.items())),
-                file=sys.stderr,
-            )
+        try:
+            if args.shards is None:
+                recorded = junit_file_seconds(args.junit)
+            else:
+                recorded, speeds = shard_file_seconds(args.shards)
+                # Shard labels come from artifact file names, which a contributor can choose.
+                print(
+                    "runner speed: " + " ".join(f"{log_text(shard)}={speed:.2f}" for shard, speed in sorted(speeds.items())),
+                    file=sys.stderr,
+                )
+        except OSError as exc:
+            # The unreadable path can include an artifact name a contributor chose.
+            print(f"durations: {log_text(f'{exc.strerror}: {exc.filename}')}", file=sys.stderr)
+            return 1
         # Keys are contributor-controlled test paths; "\u0023" parses back to "#".
         sys.stdout.write(json.dumps(validate_durations(recorded), indent=2).replace("#", "\\u0023") + "\n")
         return 0
