@@ -17,13 +17,15 @@ import math
 import os
 import threading
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import yaml
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 
 from lu_machinery import state_paths
@@ -317,7 +319,7 @@ def _snapshot_is_stale(
 
 
 def _in_flight_by_agent(
-    tasks_dir: Path | None = None, *, task_generation: list[str] | None = None,
+    tasks_dir: Path | None = None, *, ctx: MonitorContext | None = None, task_generation: list[str] | None = None,
     by_pool: dict[str, int] | None = None,
 ) -> dict[str, int] | None:
     """Count active delegate tasks, optionally scoped to a MonitorContext tasks dir.
@@ -340,7 +342,13 @@ def _in_flight_by_agent(
                 if task_generation is not None:
                     task_generation.append("missing")
                 return None
-            tasks = delegate_api.active_delegate_tasks(tasks_dir=tasks_dir, task_generation=task_generation)["tasks"]
+            # The Monitor already indexes these records. Reuse its
+            # fingerprint-validated summaries on restart; path-only callers
+            # keep their read-only scan of the explicitly selected store.
+            if ctx is not None and tasks_dir == ctx.roots.batch_state_dir / "tasks":
+                tasks = delegate_api.active_delegate_tasks(ctx=ctx, task_generation=task_generation)["tasks"]
+            else:
+                tasks = delegate_api.active_delegate_tasks(tasks_dir=tasks_dir, task_generation=task_generation)["tasks"]
         else:
             tasks = delegate_api.active_delegate_tasks()["tasks"]
     except Exception:
@@ -1141,6 +1149,7 @@ def _compute_dispatch_routing_budget(
     project_root: Path | None = None,
     curriculum_root: Path | None = None,
     batch_state_dir: Path | None = None,
+    ctx: MonitorContext | None = None,
     task_generation: list[str] | None = None,
     include_subscriptions: bool = False,
 ) -> dict[str, Any]:
@@ -1173,7 +1182,7 @@ def _compute_dispatch_routing_budget(
 
     in_flight_by_pool: dict[str, int] = {}
     in_flight_by_agent = _in_flight_by_agent(
-        resolved_tasks_dir, task_generation=task_generation, by_pool=in_flight_by_pool
+        resolved_tasks_dir, ctx=ctx, task_generation=task_generation, by_pool=in_flight_by_pool
     )
     pool_flight = None if in_flight_by_agent is None else in_flight_by_pool
     unattributed_in_flight = None if pool_flight is None else pool_flight.get(_UNATTRIBUTED_POOL, 0)
@@ -2294,6 +2303,7 @@ def compute_routing_budget(
     project_root: Path | None = None,
     curriculum_root: Path | None = None,
     batch_state_dir: Path | None = None,
+    ctx: MonitorContext | None = None,
     task_generation: list[str] | None = None,
     include_subscriptions: bool = False,
 ) -> dict[str, Any]:
@@ -2317,6 +2327,7 @@ def compute_routing_budget(
         project_root=project_root,
         curriculum_root=curriculum_root,
         batch_state_dir=batch_state_dir,
+        ctx=ctx,
         task_generation=task_generation,
         include_subscriptions=include_subscriptions,
     )
@@ -2684,6 +2695,7 @@ def _routing_budget_compute(
             project_root=ctx.roots.project_root,
             curriculum_root=ctx.roots.curriculum_root,
             batch_state_dir=ctx.roots.batch_state_dir,
+            ctx=ctx,
             task_generation=generation,
             include_subscriptions=True,
         )
@@ -2933,14 +2945,16 @@ async def routing_budget(
         # indistinguishable from a later one and answers warming: the failed
         # flight has left the in-flight map, so the Retry-After retry
         # recomputes and a persistent failure then answers 500 (#840 F10).
-        raise HTTPException(
-            status_code=503, detail="routing budget warming",
+        # Admission retries this exact body. Returning it directly keeps the
+        # application-wide HTTP exception handler from wrapping the reason.
+        return JSONResponse(
+            status_code=503, content={"detail": "routing budget warming"},
             headers={
                 "X-Snapshot-Age-S": "unknown",
                 "Retry-After": str(ROUTING_BUDGET_WARMING_RETRY_AFTER_S),
                 "Cache-Control": "no-store",
             },
-        ) from None
+        )
     elapsed_s = state_helpers._ttl_clock() - observed.started_at
     payload = _public_routing_budget(
         _aged_routing_budget(value, elapsed_s, claude_fields=claude_fields),
@@ -2959,10 +2973,13 @@ def _routing_budget_response(payload: dict[str, Any]) -> JSONResponse:
 
 _state_scan_warm_lock = threading.Lock()
 _state_scan_warm_thread: threading.Thread | None = None
-# The context whose startup warmup thread has not finished its first
-# routing-budget attempt (by identity: another context with the same root that
-# reused the thread is not starting); guarded by ``_state_scan_warm_lock``.
-_routing_budget_startup_owner: MonitorContext | None = None
+# The context and completion event for the first routing-budget attempt.
+# Another app reusing the thread does not own this startup.
+_routing_budget_startup: tuple[MonitorContext, Future[None]] | None = None
+
+
+def _routing_budget_running_cold_wait_s() -> float:
+    return max(0.0, request_timeout_s() - ROUTING_BUDGET_RESPONSE_RESERVE_S)
 
 
 def _routing_budget_cold_wait_s(ctx: MonitorContext) -> float:
@@ -2978,14 +2995,26 @@ def _routing_budget_cold_wait_s(ctx: MonitorContext) -> float:
     typed 503 at once rather than the 504.
     """
     with _state_scan_warm_lock:
-        starting = _routing_budget_startup_owner is ctx
-    bound = max(0.0, request_timeout_s() - ROUTING_BUDGET_RESPONSE_RESERVE_S)
+        starting = _routing_budget_startup is not None and _routing_budget_startup[0] is ctx
+    bound = _routing_budget_running_cold_wait_s()
     return min(ROUTING_BUDGET_STARTUP_COLD_WAIT_S, bound) if starting else bound
 
 
-def _run_state_scan_warmup(ctx: MonitorContext, follow_ups: tuple[Callable[[MonitorContext], None], ...] = ()) -> None:
+async def wait_for_routing_budget_startup(ctx: MonitorContext) -> None:
+    """Wait for this app's first budget, within the running cold-read budget."""
+    with _state_scan_warm_lock:
+        startup = _routing_budget_startup
+    if startup is not None and startup[0] is ctx:
+        with suppress(TimeoutError):
+            async with asyncio.timeout(_routing_budget_running_cold_wait_s()):
+                await asyncio.shield(asyncio.wrap_future(startup[1]))
+
+
+def _run_state_scan_warmup(
+    ctx: MonitorContext, ready: Future[None], follow_ups: tuple[Callable[[MonitorContext], None], ...]
+) -> None:
     """Warm the routing-budget cache after process start, then run the product scan warms in order."""
-    global _routing_budget_startup_owner
+    global _routing_budget_startup
     try:
         # First: a dispatch launch right after a restart reads this key (#12512).
         cache_get_or_compute(
@@ -2997,8 +3026,8 @@ def _run_state_scan_warmup(ctx: MonitorContext, follow_ups: tuple[Callable[[Moni
         logging.getLogger("state_router").warning("Routing-budget warmup failed: %s", exc)
     finally:
         with _state_scan_warm_lock:  # the startup phase ends with this first attempt, either way
-            if _routing_budget_startup_owner is ctx:
-                _routing_budget_startup_owner = None
+            _routing_budget_startup = None
+            ready.set_result(None)
     for follow_up in follow_ups:
         follow_up(ctx)
 
@@ -3012,21 +3041,22 @@ def schedule_state_scan_warmup(
     from an earlier call (which may belong to a different ctx) — so callers can
     join it instead of polling for effects (#8570).
     """
-    global _state_scan_warm_thread, _routing_budget_startup_owner
+    global _state_scan_warm_thread, _routing_budget_startup
     with _state_scan_warm_lock:
         if _state_scan_warm_thread is not None and _state_scan_warm_thread.is_alive():
             return _state_scan_warm_thread
+        ready: Future[None] = Future()
         worker = threading.Thread(
             target=_run_state_scan_warmup,
-            args=(ctx, follow_ups),
+            args=(ctx, ready, follow_ups),
             name="state-scan-warmup",
             daemon=True,
         )
-        _routing_budget_startup_owner = ctx
+        _routing_budget_startup = (ctx, ready)
         try:
             worker.start()
         except BaseException:
-            _routing_budget_startup_owner = None
+            _routing_budget_startup = None
             raise
         _state_scan_warm_thread = worker
         return worker
