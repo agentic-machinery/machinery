@@ -2031,9 +2031,10 @@ def _canonical_slug(repository: str) -> str:
 def _classifier_repository(repository: str) -> str | None:
     """Repository identifier for fleet-scoped classifiers: only ``github.com`` slugs resolve."""
     normalized = normalize_repository(repository)
-    if normalized.startswith("github.com/"):
-        return normalized.split("/", 1)[1]
-    return None
+    host, sep, slug = normalized.partition("/")
+    if host != "github.com" or not sep or not slug:
+        return None
+    return slug
 
 
 def _queue_hold_alert(
