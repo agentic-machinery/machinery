@@ -1361,11 +1361,20 @@ def main(argv=None) -> int:
 
     try:
         canonical_roots = environment.canonicalize_host_roots(os.environ)
-        if PRODUCT_ROOT_ENV in canonical_roots and canonical_roots[PRODUCT_ROOT_ENV] != os.environ.get(PRODUCT_ROOT_ENV):
-            os.environ[PRODUCT_ROOT_ENV] = canonical_roots[PRODUCT_ROOT_ENV]
         if args.command == "status-or-fail":
             return _status_or_fail(args)
         if args.command == "dispatch":
+            previous_product = os.environ.get(PRODUCT_ROOT_ENV)
+            canonical_product = canonical_roots.get(PRODUCT_ROOT_ENV)
+            if canonical_product is not None and canonical_product != previous_product:
+                os.environ[PRODUCT_ROOT_ENV] = canonical_product
+                try:
+                    return _dispatch(args)
+                finally:
+                    if previous_product is None:
+                        os.environ.pop(PRODUCT_ROOT_ENV, None)
+                    else:
+                        os.environ[PRODUCT_ROOT_ENV] = previous_product
             return _dispatch(args)
         if args.command == "retain-worktree":
             print(json.dumps(_retain_worktree(args.task_id, hold=args.set), indent=2))

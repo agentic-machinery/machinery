@@ -226,11 +226,12 @@ def _source(code: Path) -> Path:
 
 
 _CHILD_DISPATCH_SUPERVISOR_PROBE = """
-import json, os, sys
+import contextlib, io, json, os, sys, threading
 from pathlib import Path
+from types import ModuleType
 from lu_machinery import host_context
 from lu_machinery.common import repo_root
-from lu_machinery.dispatcher import environment, store, worker, write_boundary
+from lu_machinery.dispatcher import cli, environment, store, worker, write_boundary
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from lu_machinery.ops.product_entry import load_configured_module
 
@@ -238,6 +239,8 @@ worktree = Path(sys.argv[1])
 public_primary = Path(sys.argv[2])
 wrong_primary = Path(sys.argv[3])
 unregistered_product = Path(sys.argv[4])
+sol_model = sys.argv[5]
+initial_product = os.environ.get("LU_PRODUCT_ROOT")
 
 # 1. Importing product hooks (as worker.supervise does via load_post_start_code) must not
 # poison os.environ with LEARN_UKRAINIAN_PRIMARY_REPO_ROOT or clobber LU_PRODUCT_ROOT.
@@ -265,6 +268,74 @@ except RuntimeError as exc:
 after_hooks["raising_exc"] = raising_exc
 after_hooks["legacy_primary_after_raise"] = os.environ.get("LEARN_UKRAINIAN_PRIMARY_REPO_ROOT")
 after_hooks["product_root_after_raise"] = os.environ.get("LU_PRODUCT_ROOT")
+
+# 1b. Nested configured imports restore the enclosing scope without erasing outer bindings,
+# and overlapping threads stay isolated from each other and from non-importing threads (#2067).
+nested_mod = load_configured_module("scripts.curriculum.nested_outer")
+nested_report = {
+    "inner_seen": nested_mod.INNER_SEEN,
+    "outer_resumed_product": nested_mod.OUTER_RESUMED_PRODUCT,
+    "outer_resumed_legacy": nested_mod.OUTER_RESUMED_LEGACY,
+    "caller_product_after": os.environ.get("LU_PRODUCT_ROOT"),
+    "caller_legacy_after": os.environ.get("LEARN_UKRAINIAN_PRIMARY_REPO_ROOT"),
+}
+
+coord = ModuleType("_lu_probe_overlap")
+coord.a_set = threading.Event()
+coord.b_done = threading.Event()
+coord.seen = {}
+sys.modules["_lu_probe_overlap"] = coord
+
+def _run_a():
+    mod = load_configured_module("scripts.curriculum.thread_a")
+    coord.seen["a_after_b_exit"] = mod.AFTER_B_EXIT
+
+def _run_b():
+    assert coord.a_set.wait(10)
+    coord.seen["main_thread_or_b_before"] = os.environ.get("LU_PRODUCT_ROOT")
+    mod = load_configured_module("scripts.curriculum.thread_b")
+    coord.seen["b_entry"] = mod.ENTRY_PRODUCT
+    coord.b_done.set()
+
+t_a = threading.Thread(target=_run_a, daemon=True)
+t_b = threading.Thread(target=_run_b, daemon=True)
+t_a.start()
+assert coord.a_set.wait(10)
+coord.seen["outside_thread_while_a_active"] = os.environ.get("LU_PRODUCT_ROOT")
+t_b.start()
+t_a.join(10)
+t_b.join(10)
+assert not t_a.is_alive() and not t_b.is_alive()
+overlap_report = {
+    **coord.seen,
+    "after_both_product": os.environ.get("LU_PRODUCT_ROOT"),
+    "after_both_legacy": os.environ.get("LEARN_UKRAINIAN_PRIMARY_REPO_ROOT"),
+}
+
+# 1c. In-process CLI calls preserve the caller's LU_PRODUCT_ROOT (both state commands and dispatch).
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    list_code = cli.main(["list"])
+after_list_product = os.environ.get("LU_PRODUCT_ROOT")
+after_list_resolved = str(repo_root.product_root())
+dry_out = io.StringIO()
+with contextlib.redirect_stdout(dry_out), contextlib.redirect_stderr(io.StringIO()):
+    dry_code = cli.main([
+        "dispatch", "--agent", "sol", "--model", sol_model, "--effort", "high",
+        "--mode", "read-only", "--repo", "public", "--worktree",
+        "--prompt", "Report repository identity; change nothing.", "--dry-run",
+    ])
+in_process_cli = {
+    "list_code": list_code,
+    "after_list_product": after_list_product,
+    "after_list_resolved": after_list_resolved,
+    "dry_code": dry_code,
+    "after_dry_product": os.environ.get("LU_PRODUCT_ROOT"),
+    "after_dry_resolved": str(repo_root.product_root()),
+    "unchanged": (
+        after_list_product == initial_product
+        and os.environ.get("LU_PRODUCT_ROOT") == initial_product
+    ),
+}
 
 # 2. Dispatcher supervisor, child provider, and write-boundary env builders canonicalize
 # an inherited dispatch-worktree LU_PRODUCT_ROOT back to the bound product primary.
@@ -314,6 +385,9 @@ for label, var, bad_val in (
 
 print(json.dumps({
     "after_hooks": after_hooks,
+    "nested": nested_report,
+    "overlap": overlap_report,
+    "in_process_cli": in_process_cli,
     "supervisor_product": sup_env.get("LU_PRODUCT_ROOT"),
     "provider_product": prov_env.get("LU_PRODUCT_ROOT"),
     "boundary_product": wb_product,
@@ -373,6 +447,41 @@ def test_child_dispatch_inherits_worktree_root_variables_and_crashes_supervisor(
         "raise RuntimeError('boom-after-env-mutation')\n",
         encoding="utf-8",
     )
+    (public / "scripts" / "curriculum" / "nested_inner.py").write_text(
+        "import os\n"
+        "SEEN_ON_ENTRY = os.environ.get('LU_PRODUCT_ROOT')\n"
+        "os.environ['LU_PRODUCT_ROOT'] = '/nested/inner'\n"
+        "os.environ['LEARN_UKRAINIAN_PRIMARY_REPO_ROOT'] = '/nested/poison'\n",
+        encoding="utf-8",
+    )
+    (public / "scripts" / "curriculum" / "nested_outer.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "from lu_machinery.ops.product_entry import load_configured_module\n"
+        "_ROOT = Path(os.path.abspath(__file__)).parents[2]\n"
+        "os.environ['LU_PRODUCT_ROOT'] = '/nested/outer'\n"
+        "inner = load_configured_module('scripts.curriculum.nested_inner', product_root=_ROOT)\n"
+        "INNER_SEEN = inner.SEEN_ON_ENTRY\n"
+        "OUTER_RESUMED_PRODUCT = os.environ.get('LU_PRODUCT_ROOT')\n"
+        "OUTER_RESUMED_LEGACY = os.environ.get('LEARN_UKRAINIAN_PRIMARY_REPO_ROOT')\n",
+        encoding="utf-8",
+    )
+    (public / "scripts" / "curriculum" / "thread_a.py").write_text(
+        "import os, sys\n"
+        "coord = sys.modules['_lu_probe_overlap']\n"
+        "os.environ['LU_PRODUCT_ROOT'] = '/thread/a'\n"
+        "coord.a_set.set()\n"
+        "assert coord.b_done.wait(10)\n"
+        "AFTER_B_EXIT = os.environ.get('LU_PRODUCT_ROOT')\n",
+        encoding="utf-8",
+    )
+    (public / "scripts" / "curriculum" / "thread_b.py").write_text(
+        "import os\n"
+        "ENTRY_PRODUCT = os.environ.get('LU_PRODUCT_ROOT')\n"
+        "os.environ['LU_PRODUCT_ROOT'] = '/thread/b'\n"
+        "os.environ['LEARN_UKRAINIAN_PRIMARY_REPO_ROOT'] = '/thread/poison'\n",
+        encoding="utf-8",
+    )
     _git(public, "add", "-A")
     _git(public, "commit", "-qm", "add product hooks")
     public_wt = public / ".worktrees" / "dispatch" / "codex" / "parent-task"
@@ -424,6 +533,7 @@ def test_child_dispatch_inherits_worktree_root_variables_and_crashes_supervisor(
             str(public),
             str(kube),
             str(unregistered),
+            CURRENT_SOL,
         ],
         cwd=kube_wt,
         env=base_env,
@@ -441,6 +551,30 @@ def test_child_dispatch_inherits_worktree_root_variables_and_crashes_supervisor(
         "raising_exc": "boom-after-env-mutation",
         "legacy_primary_after_raise": None,
         "product_root_after_raise": str(public_wt),
+    }
+    assert report["nested"] == {
+        "inner_seen": "/nested/outer",
+        "outer_resumed_product": "/nested/outer",
+        "outer_resumed_legacy": None,
+        "caller_product_after": str(public_wt),
+        "caller_legacy_after": None,
+    }
+    assert report["overlap"] == {
+        "outside_thread_while_a_active": str(public_wt),
+        "main_thread_or_b_before": str(public_wt),
+        "b_entry": str(public_wt),
+        "a_after_b_exit": "/thread/a",
+        "after_both_product": str(public_wt),
+        "after_both_legacy": None,
+    }
+    assert report["in_process_cli"] == {
+        "list_code": 0,
+        "after_list_product": str(public_wt),
+        "after_list_resolved": str(public_wt),
+        "dry_code": 0,
+        "after_dry_product": str(public_wt),
+        "after_dry_resolved": str(public_wt),
+        "unchanged": True,
     }
     assert report["supervisor_product"] == str(public)
     assert report["provider_product"] == str(public)

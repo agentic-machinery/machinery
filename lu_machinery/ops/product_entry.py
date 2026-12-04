@@ -83,13 +83,15 @@ import os
 import re
 import sys
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping, MutableMapping
 from contextlib import contextmanager
 from importlib.machinery import ModuleSpec
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 from lu_machinery.common import repo_root
+from lu_machinery.lib.redacted_environ import RedactedEnvDict
 
 _SQLITE_MODULES = frozenset({"sqlite3", "_sqlite3"})
 _NAME_RE = re.compile(r"scripts(?:\.[a-z_][a-z0-9_]*)+")
@@ -119,8 +121,10 @@ _PROTECTED_ROOT_ENV = frozenset({
     "MONITOR_BASE_URLS",
     "DELEGATE_MONITOR_API",
 })
-_ENV_RESTORE_DEPTH = 0
-_ENV_BASELINE: dict[str, str | None] | None = None
+_ENV_LOCAL = threading.local()
+_ENV_SCOPE_DEPTH = 0
+_ORIG_ENVIRON: MutableMapping[str, str] | None = None
+_ORIG_PROTECTED_SNAPSHOT: dict[str, str | None] | None = None
 # The file finder's loaders, in the order the import system's path hook uses them.
 _LOADER_DETAILS = (
     (importlib.machinery.ExtensionFileLoader, importlib.machinery.EXTENSION_SUFFIXES),
@@ -153,14 +157,13 @@ def load_configured_module(name: str, *, product_root: Path | None = None) -> Mo
     # import: sys.modules contains packages before their initialization has finished.
     start = prefixes.index(cached_prefixes[-1]) + 1 if cached_prefixes else 0
     _preflight(name, prefixes, start, scripts_dir)
-    with _confined_imports(name, prefixes, scripts_dir):
+    with _confined_imports(name, prefixes, scripts_dir), _preserve_root_env():
         # Keep cached imports inside the guard too: failure cleanup can remove a cached part
         # before its import lock is acquired, causing import_module to resolve it again.
         # Recheck present ancestors: one can appear between the snapshot's prefix lookups.
         for index, prefix in enumerate(prefixes):
             if index >= start or prefix in cached_prefixes or prefix in sys.modules:
-                with _preserve_root_env():
-                    module = _load_part(name, prefix, scripts_dir)
+                module = _load_part(name, prefix, scripts_dir)
     return module
 
 
@@ -228,33 +231,132 @@ class _ProductFinder(importlib.abc.MetaPathFinder):
         return spec
 
 
+def _active_env_frame() -> dict[str, str | None] | None:
+    stack: list[dict[str, str | None]] | None = getattr(_ENV_LOCAL, "stack", None)
+    return stack[-1] if stack else None
+
+
+class _ScopedEnviron(MutableMapping[str, str]):
+    """Thread-local overlay for ``_PROTECTED_ROOT_ENV`` active during configured product imports (#2067).
+
+    Non-protected variables and threads outside ``load_configured_module`` pass directly through to
+    the original ``os.environ`` mapping. Protected mutations stay private to the active thread's
+    innermost import frame so nested imports restore their enclosing scope and overlapping threads
+    never observe or erase each other's bindings.
+    """
+
+    _lu_redacted_environ = True
+
+    def __init__(self, backing: MutableMapping[str, str]) -> None:
+        self._backing = backing
+
+    def __getitem__(self, key: str) -> str:
+        if key in _PROTECTED_ROOT_ENV and (frame := _active_env_frame()) is not None:
+            value = frame.get(key)
+            if value is None:
+                raise KeyError(key)
+            return value
+        return self._backing[key]
+
+    def __setitem__(self, key: str, value: str) -> None:
+        if key in _PROTECTED_ROOT_ENV and (frame := _active_env_frame()) is not None:
+            if not isinstance(key, str):
+                raise TypeError(f"str expected, not {type(key).__name__}")
+            if not isinstance(value, str):
+                raise TypeError(f"str expected, not {type(value).__name__}")
+            frame[key] = value
+            return
+        self._backing[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        if key in _PROTECTED_ROOT_ENV and (frame := _active_env_frame()) is not None:
+            if frame.get(key) is None:
+                raise KeyError(key)
+            frame[key] = None
+            return
+        del self._backing[key]
+
+    def __iter__(self) -> Iterator[str]:
+        frame = _active_env_frame()
+        if frame is None:
+            return iter(self._backing)
+        keys = [key for key in list(self._backing) if key not in _PROTECTED_ROOT_ENV]
+        keys.extend(key for key, value in frame.items() if value is not None)
+        return iter(keys)
+
+    def __len__(self) -> int:
+        frame = _active_env_frame()
+        if frame is None:
+            return len(self._backing)
+        return sum(1 for _ in self)
+
+    def copy(self) -> RedactedEnvDict:
+        return RedactedEnvDict(self)
+
+    def __or__(self, other: Any) -> RedactedEnvDict:
+        if not isinstance(other, Mapping):
+            return NotImplemented
+        merged = self.copy()
+        merged.update(other)
+        return merged
+
+    def __ror__(self, other: Any) -> RedactedEnvDict:
+        if not isinstance(other, Mapping):
+            return NotImplemented
+        merged = RedactedEnvDict(other)
+        merged.update(self)
+        return merged
+
+    def __repr__(self) -> str:
+        return f"<redacted environ n={len(self)}>"
+
+    __str__ = __repr__
+
+    def __format__(self, _spec: str) -> str:
+        return repr(self)
+
+
 @contextmanager
 def _preserve_root_env() -> Iterator[None]:
-    """Snapshot and restore machinery root env vars around product module execution (#2067).
+    """Isolate and restore machinery root env vars for the duration of a configured import (#2067).
 
-    No lock is held while product code runs. Concurrent or nested guarded imports share the
-    clean baseline captured by the outermost active import so a second caller can never
-    snapshot and write back a transient mutation before the first restores it.
+    No lock is held while product code runs. Nested imports on the same thread inherit and restore
+    their enclosing scope; overlapping threads each receive an isolated snapshot of the underlying
+    environment so concurrent exits never clobber an active import.
     """
-    global _ENV_RESTORE_DEPTH, _ENV_BASELINE
+    global _ENV_SCOPE_DEPTH, _ORIG_ENVIRON, _ORIG_PROTECTED_SNAPSHOT
+    stack: list[dict[str, str | None]] | None = getattr(_ENV_LOCAL, "stack", None)
+    if stack is None:
+        stack = []
+        _ENV_LOCAL.stack = stack
     with _FINDER_LOCK:
-        if _ENV_RESTORE_DEPTH == 0:
-            _ENV_BASELINE = {name: os.environ.get(name) for name in _PROTECTED_ROOT_ENV}
-        baseline = _ENV_BASELINE
-        _ENV_RESTORE_DEPTH += 1
+        if _ENV_SCOPE_DEPTH == 0:
+            _ORIG_ENVIRON = os.environ
+            _ORIG_PROTECTED_SNAPSHOT = {name: _ORIG_ENVIRON.get(name) for name in _PROTECTED_ROOT_ENV}
+            os.environ = _ScopedEnviron(_ORIG_ENVIRON)  # type: ignore[assignment]  # noqa: B003
+        assert _ORIG_ENVIRON is not None
+        frame = dict(stack[-1]) if stack else {name: _ORIG_ENVIRON.get(name) for name in _PROTECTED_ROOT_ENV}
+        stack.append(frame)
+        _ENV_SCOPE_DEPTH += 1
     try:
         yield
     finally:
+        stack.pop()
         with _FINDER_LOCK:
-            assert baseline is not None
-            for name, previous in baseline.items():
-                if previous is None:
-                    os.environ.pop(name, None)
-                elif os.environ.get(name) != previous:
-                    os.environ[name] = previous
-            _ENV_RESTORE_DEPTH -= 1
-            if _ENV_RESTORE_DEPTH == 0:
-                _ENV_BASELINE = None
+            _ENV_SCOPE_DEPTH -= 1
+            if _ENV_SCOPE_DEPTH == 0:
+                orig = _ORIG_ENVIRON
+                snapshot = _ORIG_PROTECTED_SNAPSHOT
+                _ORIG_ENVIRON = None
+                _ORIG_PROTECTED_SNAPSHOT = None
+                if orig is not None:
+                    if snapshot is not None:
+                        for name, previous in snapshot.items():
+                            if previous is None:
+                                orig.pop(name, None)
+                            elif orig.get(name) != previous:
+                                orig[name] = previous
+                    os.environ = orig  # type: ignore[assignment]  # noqa: B003
 
 
 @contextmanager
