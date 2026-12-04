@@ -543,6 +543,106 @@ def test_purge_accepts_unhashed_files_by_size_mtime_and_ctime(box):
     assert box.run(apply=True, digest_limit=4096)["purged_entries"] == 1 and not held.location.exists()
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
+def test_mode_000_owner_file_quarantines_and_purges_with_unverified_restore(box, capsys, monkeypatch):
+    """Defect class: owner-owned mode-000 regular file inside settled scratch passes dry-run tree_facts but fails apply build_manifest as manifest_unknown."""
+    entry = box.tree("settled-with-mode-000")
+    closed = entry / "deep" / "closed.db"
+    closed.write_bytes(b"sqlite-fixture" * 64)
+    os.utime(closed, (OLD, OLD))
+    os.chmod(closed, 0)
+    os.utime(entry / "deep", (OLD, OLD))
+    os.utime(entry, (OLD, OLD))
+
+    top_unreadable = box.root / "top-mode-000.bin"
+    top_unreadable.write_bytes(b"secret")
+    os.utime(top_unreadable, (OLD, OLD))
+    os.chmod(top_unreadable, 0)
+
+    unreadable_dir_entry = box.tree("with-mode-000-dir")
+    locked_dir = unreadable_dir_entry / "deep" / "locked"
+    locked_dir.mkdir()
+    os.utime(locked_dir, (OLD, OLD))
+    os.chmod(locked_dir, 0)
+    os.utime(unreadable_dir_entry / "deep", (OLD, OLD))
+    os.utime(unreadable_dir_entry, (OLD, OLD))
+
+    try:
+        # Fail-closed controls on build_manifest directly: top-level mode-000 file and mode-000 directory.
+        with pytest.raises(PermissionError):
+            ledger_mod.build_manifest(top_unreadable)
+        with pytest.raises(PermissionError):
+            ledger_mod.build_manifest(unreadable_dir_entry)
+
+        dry = box.run()
+        dry_rows = {row["name"]: row for row in dry["rows"]}
+        assert dry_rows[entry.name]["decision"] == "would_reap"
+        assert dry_rows[unreadable_dir_entry.name]["reason"] == "tree_unknown"
+
+        applied = box.run(apply=True)
+        applied_rows = {row["name"]: row for row in applied["rows"]}
+        assert applied["errors"] == 0
+        assert applied["quarantined_entries"] == 1
+        assert applied_rows[entry.name]["decision"] == "quarantined"
+        assert applied_rows[top_unreadable.name]["decision"] == "preserve"
+        assert applied_rows[unreadable_dir_entry.name]["decision"] == "preserve"
+        assert not entry.exists() and top_unreadable.exists() and unreadable_dir_entry.exists()
+
+        held = only(box.entries())
+        assert held.intent["digest_skipped_files"] == 1
+        manifest = {item["path"]: item for item in held.intent["manifest"]}
+        assert manifest["deep/closed.db"]["digest_skipped_unreadable"] is True
+        assert "sha256" not in manifest["deep/closed.db"]
+        assert manifest["deep/closed.db"]["mode"] == 0
+
+        # Restore reports exit 3 (unverified_digest_skipped), never falsely byte-verified.
+        assert sweep.main(["restore", held.ledger_id]) == 3
+        restored = json.loads(capsys.readouterr().out)
+        assert restored["restored"] is True
+        assert restored["verified"] is False
+        assert restored["verification"] == "unverified_digest_skipped"
+        assert restored["digest_unverified"] == ["deep/closed.db"]
+        assert (entry / "deep" / "closed.db").lstat().st_mode & 0o777 == 0
+
+        # Fail-closed controls on build_manifest: foreign owner and owner-readable ACL/LSM PermissionError.
+        real_geteuid = os.geteuid
+        monkeypatch.setattr(os, "geteuid", lambda: real_geteuid() + 1)
+        with pytest.raises(PermissionError):
+            ledger_mod.build_manifest(entry)
+        monkeypatch.setattr(os, "geteuid", real_geteuid)
+
+        real_read_digest = ledger_mod._read_digest
+
+        def deny_readable(node, info):
+            if node.name == "payload":
+                raise PermissionError(errno.EACCES, "simulated ACL denial", str(node))
+            return real_read_digest(node, info)
+
+        monkeypatch.setattr(ledger_mod, "_read_digest", deny_readable)
+        with pytest.raises(PermissionError):
+            ledger_mod.build_manifest(entry)
+        monkeypatch.setattr(ledger_mod, "_read_digest", real_read_digest)
+
+        # Re-quarantine and purge past the window: untouched mode-000 file purges cleanly.
+        re_applied = box.run(apply=True)
+        assert re_applied["quarantined_entries"] == 1
+        active = [e for e in box.entries().values() if e.state == "quarantined"]
+        assert len(active) == 1
+        box.at(8)
+        purged = box.run(apply=True)
+        assert purged["errors"] == 0
+        assert purged["purged_entries"] == 1
+        assert not active[0].location.exists()
+    finally:
+        for p, mode in ((closed, 0o600), (top_unreadable, 0o600), (locked_dir, 0o700)):
+            if os.path.lexists(p):
+                os.chmod(p, mode)
+        for held_entry in box.entries().values():
+            q_closed = held_entry.location / "deep" / "closed.db"
+            if os.path.lexists(q_closed):
+                os.chmod(q_closed, 0o600)
+
+
 @pytest.fixture
 def syncs(monkeypatch):
     """Every ``fsync`` target in call order, with ``rename`` and ``reap`` markers between them."""

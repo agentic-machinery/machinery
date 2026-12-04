@@ -334,11 +334,13 @@ def build_manifest(path: Path, *, digest_limit: int = DEFAULT_DIGEST_LIMIT, ctim
 
     Each node has its type, permission bits and mtime (ns); regular files add
     size and, up to ``digest_limit`` bytes, a SHA-256 (larger ones carry
-    ``digest_skipped_size`` and are counted in ``digest_skipped_files``);
-    symlinks add their target. With ``ctime`` each node also carries
-    ``ctime_ns``, for comparisons that are never recorded. Symlinks are never
-    followed and devices never crossed; raises ``OSError`` when a node cannot
-    be read.
+    ``digest_skipped_size``, and owner-owned non-readable regular files below a
+    directory carry ``digest_skipped_unreadable``; both are counted in
+    ``digest_skipped_files``); symlinks add their target. With ``ctime`` each
+    node also carries ``ctime_ns``, for comparisons that are never recorded.
+    Symlinks are never followed and devices never crossed; raises ``OSError``
+    when a directory, top-level file, foreign-owned file or owner-readable node
+    cannot be read.
     """
     nodes: list[dict[str, Any]] = []
     total = files = skipped = 0
@@ -363,7 +365,21 @@ def build_manifest(path: Path, *, digest_limit: int = DEFAULT_DIGEST_LIMIT, ctim
             total += info.st_size
             files += 1
             if info.st_size <= digest_limit:
-                item["sha256"] = _read_digest(node, info)
+                try:
+                    item["sha256"] = _read_digest(node, info)
+                except PermissionError:
+                    if relative == "." or info.st_uid != os.geteuid() or (info.st_mode & stat.S_IRUSR):
+                        raise
+                    fresh = node.lstat()
+                    if (fresh.st_dev, fresh.st_ino, fresh.st_mode, fresh.st_uid) != (
+                        info.st_dev,
+                        info.st_ino,
+                        info.st_mode,
+                        info.st_uid,
+                    ):
+                        raise
+                    item["digest_skipped_unreadable"] = True
+                    skipped += 1
             else:
                 item["digest_skipped_size"] = True
                 skipped += 1
@@ -392,9 +408,13 @@ def manifest_mismatches(recorded: list[dict[str, Any]], current: list[dict[str, 
 
 
 def digest_unverified(recorded: list[dict[str, Any]], mismatches: list[str]) -> list[str]:
-    """Recorded files above the digest limit that matched only by size and mtime, so their bytes are unproven."""
+    """Recorded files without a SHA-256 (above the digest limit or owner-unreadable) that matched only by metadata."""
     changed = set(mismatches)
-    return [item["path"] for item in recorded if item.get("digest_skipped_size") and item["path"] not in changed]
+    return [
+        item["path"]
+        for item in recorded
+        if (item.get("digest_skipped_size") or item.get("digest_skipped_unreadable")) and item["path"] not in changed
+    ]
 
 
 def unproven_nodes(recorded: list[dict[str, Any]], current: list[dict[str, Any]], *, changed_by: float) -> list[str]:
