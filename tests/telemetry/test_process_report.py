@@ -161,6 +161,9 @@ def test_unknown_items_are_counted_as_unknown_never_as_success(batch_state: Path
     ci = _metric(document, "ci_failure_rate")["this_week"]
     assert (ci["denominator"], ci["known"], ci["value"]) == (2, 1, 1.0)  # the unbound attempt is no pass
     assert ci["detail"]["failed_by_kind"] == {"test_node": 0, "infrastructure": 0, "unknown": 1}  # no JUnit staged
+    assert ci["detail"]["unknown_failures"] == [{"repo": "pub", "run_id": 9300, "run_attempt": 1,
+                                                  "evidence_gap": "no staged JUnit, no usable job diagnosis receipt"}]
+    assert "unknown_failures" not in _metric(document, "ci_failure_rate")["last_week"]["detail"]
     reentry = _metric(document, "merge_queue_reentry_rate")["this_week"]
     assert (reentry["denominator"], reentry["known"], reentry["detail"]["reentered"]) == (8, 7, 1)
     assert reentry["value"] == round(1 / 7, 4)
@@ -169,6 +172,15 @@ def test_unknown_items_are_counted_as_unknown_never_as_success(batch_state: Path
     stage = _metric(document, "stage_data_complete_share")["this_week"]
     assert (stage["value"], stage["denominator"], stage["reason"]) == (None, None, "denominator_incomplete")
     assert stage["detail"]["legacy_unclassified_runs"] == 1
+
+    events: list[tuple[datetime, dict[str, Any]]] = []
+    _ci(events, THIS_WEEK + timedelta(hours=13), 302, 9301, "failure")
+    _write(batch_state, events)
+    capped = _report(batch_state, settings=process_report.ReportSettings(max_unknown_failures=1))
+    text = process_report.render_text(capped)
+    assert "Unknown PR CI failures this week (showing 1 of 2):\n" in text
+    assert "  pub run 9300 attempt 1: no staged JUnit, no usable job diagnosis receipt\n" in text
+    assert "run 9301" not in text
 
 
 def test_missing_sources_are_unknown_and_public_callers_never_read_the_ledgers(
