@@ -375,7 +375,7 @@ replaces one. The non-zero and residual stop conditions above are unchanged.
 2026-07-07 one-hour out-of-lane backstop for TRACK sessions).** Multiple streams run in parallel, so a
 session's start/end sweep is **OWN-STREAM ONLY**: it may review or review-route
 **only** PRs in its own stream. Only the accountable lead, or the worker whose brief owns
-the PR, may enqueue them, after current-head approval at its review tier and green CI. Nobody arms
+the PR, may enqueue them, after the enqueue gate in item 3. Nobody arms
 auto-merge.
 
 **Stream membership is AUTHORITATIVE + FAIL-CLOSED.** A PR is *in-stream* iff its linked issue resolves
@@ -394,7 +394,7 @@ holder: Codex-main; a ROLE, not a hardcoded session/model — the roster owns re
 integration + final merge judgment). The scheduled GitHub Actions integration sweep reports PR
 state only; it never arms, enqueues, or dequeues. The local merge-queue keeper (#8564) is the
 automatic landing actor under the operator's 2026-09-23 decision. The accountable lead enqueues
-in-stream PRs once current-head approval at its review tier and green CI are verified.
+in-stream PRs once the enqueue gate in item 3 is verified.
 
 **Merge-cadence soft check (#5737 — operator/orchestrator expectation, not a hard gate).**
 No lane should routinely land **>5 PRs/day against one feature area**. Prefer one shippable
