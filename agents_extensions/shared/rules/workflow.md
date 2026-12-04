@@ -178,7 +178,8 @@ with `review-loop` for review rounds and the budget.
 
 0. **CF review on the branch (binding).** Push the implementation branch and open the PR;
    `.github/workflows/ci.yml` runs on `opened` / `synchronize` with no draft guard, so every
-   pushed fix starts CI on the new head. Run independent exact-head review at the PR's tier on that
+   pushed fix starts CI on the new head. When the PR's tier requires a review, run independent
+   exact-head review at that tier on that
    branch (`ask-<lane> --review --branch <name>` / detached dispatch; drive-epic §6) right after
    the PR is opened or updated, in parallel with PR CI on that immutable head, as `full-send`
    orders. Pending CI is not successful CI: a reviewer withholds APPROVE when evidence necessary to
@@ -188,10 +189,11 @@ with `review-loop` for review rounds and the budget.
    Continue client expiry on the same task/nonce (§6), never repeat the launch.
    On `REQUEST_CHANGES`: fix on the branch → push → re-CF that SHA while CI runs on the new head.
    An open PR or its green CI is not approval.
-1. Independent exact-head review **APPROVE** on the tip you intend to land, at the tier the
+1. When the review policy's tier requires a review, independent exact-head review **APPROVE**
+   on the tip you intend to land, at the tier the
    [review policy](../skills/review-loop/references/policy.md#2-risk-tier-is-set-by-the-change)
    sets: cross-family, except any qualified non-author reviewer at Low tier.
-2. Open the PR if it is not already open, then run `"$PY" -I -m lu_machinery.review.record_cf_verdict` to bind the completed
+2. Open the PR if it is not already open, then, when item 1 required a review, run `"$PY" -I -m lu_machinery.review.record_cf_verdict` to bind the completed
    review, reviewed head, and author qualification in a **PR comment bound to the head SHA**,
    with reviewer model/family/harness provenance. Resolve `PY` with the
    [review-loop setup](../skills/review-loop/SKILL.md#review-loop) so the bound runtime's
@@ -206,11 +208,13 @@ with `review-loop` for review rounds and the budget.
    the `repo_wide` invariants), not the pytest shards. Where the base branch has a merge
    queue, the real merge-group candidate must pass the required **CI Gate**, which runs the
    full supported pytest suite, before landing; nightly and opt-in `workflow_dispatch` runs run the full suite too.
-3. Only then enqueue: a recorded exact-head APPROVE and a green PR CI Gate, both bound to the
-   current PR head. Never arm auto-merge ahead of either gate —
+3. Only then enqueue: a recorded exact-head APPROVE at the review policy's tier (none for a
+   Trivial-tier change, review policy section 2, as `full-send` and the publisher treat it;
+   a recorded rejection or unreadable review evidence on that head still blocks) and a green
+   PR CI Gate, each bound to the current PR head. Never arm auto-merge ahead of either gate —
 early-armed auto-merge is how #7447–#7449 landed with empty reviews, and a moved head
-voids both approval and CI; re-establish both on the new head. Automated merge pipelines cannot replace review gates; land
-with the task-prescribed interpreter and `-m lu_machinery.publish pr-merge --number <N> --match-head <approved head>
+voids that enqueue gate and CI; re-establish that gate and CI on the new head. Automated merge pipelines cannot replace review gates; land
+with the task-prescribed interpreter and `-m lu_machinery.publish pr-merge --number <N> --match-head <head>
 --expect-queue <true|false>` after both gates, passing the `isMergeQueueEnabled` reading the gate was checked for
 (`full-send` steps 7 and 8; never `--auto` as a substitute for review). Do **not** pass `--delete-branch` while this repo uses a
 merge queue (head deletion mid-queue can close without landing); delete the remote branch
@@ -222,7 +226,7 @@ Queued is not MERGED: diagnose conflicts, changed bases, failed checks or queue
 ejection, and re-establish the gates before re-enqueueing.
 **No merge queue:** where `read queue-status` reports `isMergeQueueEnabled: false` for the
 base branch, no merge-group run exists. The same `pr-merge` squash-merges the PR directly,
-pinned to the approved head, after a recorded exact-head APPROVE with no blocking check on
+pinned to the head that enqueue gate covers, after that gate, with no blocking check on
 that head pending, failing or cancelled, never with `--admin`; an unreadable flag stops the
 landing. The PR-side CI rule is the same in both cases (the publisher's merge guard applies it
 before enqueue and before a direct merge). `pr-merge --expect-queue` carries the flag the
@@ -625,12 +629,13 @@ Every task follows this workflow. No exceptions for non-trivial changes.
 6. **Pass the independent review and CI gates** — review at the
    [`review-loop` policy](../skills/review-loop/references/policy.md) tier: qualified toolful
    reviewer outside the author model family (any qualified non-author reviewer at Low tier). A PR may be opened
-   before approval so CI exists; merge still needs the tier's exact-head APPROVE
+   before approval so CI exists; merge still needs the merge policy's enqueue gate
    and same-head green CI. `record_cf_verdict.py` binds verdict + findings to
    the PR head (drive-epic §6–§7). The
    shielded formal path remains retired, including for high-risk code. Non-blocking
-   findings may remain documented. If a fix changes the head, obtain approval and
-   green CI for that new head before enqueue. Do not fold unreviewed edits into merge.
+   findings may remain documented. If a fix changes the head, re-establish the merge
+   policy's enqueue gate and green CI for that new head before enqueue. Do not fold edits
+   from outside that head into the merge.
    **Gate freeze (D3, until 2026-10-28):** no new gate, admission check or refusal
    path without operator approval. Repairs to existing gates are permitted. A gate
    is removed or relaxed only with a demonstrated replacement or an approved
