@@ -543,6 +543,176 @@ def test_purge_accepts_unhashed_files_by_size_mtime_and_ctime(box):
     assert box.run(apply=True, digest_limit=4096)["purged_entries"] == 1 and not held.location.exists()
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
+def test_mode_000_owner_file_quarantines_and_purges_with_unverified_restore(box, capsys, monkeypatch):
+    """Defect class: owner-owned mode-000 regular file inside settled recorded task scratch passes dry-run tree_facts but fails apply build_manifest as manifest_unknown."""
+    entry = box.tree("settled-with-mode-000")
+    closed = entry / "deep" / "closed.db"
+    closed.write_bytes(b"sqlite-fixture" * 64)
+    os.utime(closed, (OLD, OLD))
+    os.chmod(closed, 0)
+    os.utime(entry / "deep", (OLD, OLD))
+    os.utime(entry, (OLD, OLD))
+    entry_info = entry.lstat()
+    (box.tasks / f"{entry.name}.json").write_text(
+        json.dumps(
+            {
+                "task_id": entry.name,
+                "status": "done",
+                "finished_at": "2020-01-01T00:00:00Z",
+                "task_scratch": {"path": str(entry), "dev": entry_info.st_dev, "ino": entry_info.st_ino},
+            }
+        )
+    )
+
+    unattributed = box.tree("unattributed-with-mode-000")
+    unattr_closed = unattributed / "deep" / "closed.db"
+    unattr_closed.write_bytes(b"unattributed" * 32)
+    os.utime(unattr_closed, (OLD, OLD))
+    os.chmod(unattr_closed, 0)
+    os.utime(unattributed / "deep", (OLD, OLD))
+    os.utime(unattributed, (OLD, OLD))
+
+    top_unreadable = box.root / "top-mode-000.bin"
+    top_unreadable.write_bytes(b"secret")
+    os.utime(top_unreadable, (OLD, OLD))
+    os.chmod(top_unreadable, 0)
+
+    unreadable_dir_entry = box.tree("with-mode-000-dir")
+    locked_dir = unreadable_dir_entry / "deep" / "locked"
+    locked_dir.mkdir()
+    os.utime(locked_dir, (OLD, OLD))
+    os.chmod(locked_dir, 0)
+    os.utime(unreadable_dir_entry / "deep", (OLD, OLD))
+    os.utime(unreadable_dir_entry, (OLD, OLD))
+
+    try:
+        # Fail-closed controls on build_manifest directly: default False, top-level file, and mode-000 directory.
+        with pytest.raises(PermissionError):
+            ledger_mod.build_manifest(entry)
+        with pytest.raises(PermissionError):
+            ledger_mod.build_manifest(top_unreadable, allow_unreadable_owner_files=True)
+        with pytest.raises(PermissionError):
+            ledger_mod.build_manifest(unreadable_dir_entry, allow_unreadable_owner_files=True)
+
+        # Unattributed scratch with a mode-000 file remains fail-closed (manifest_unknown).
+        unattr_applied = box.run(apply=True)
+        unattr_rows = {row["name"]: row for row in unattr_applied["rows"]}
+        assert unattr_rows[unattributed.name]["decision"] == "preserve"
+        assert unattr_rows[unattributed.name]["reason"] == "manifest_unknown"
+        assert unattr_rows[top_unreadable.name]["decision"] == "preserve"
+        assert unattr_rows[unreadable_dir_entry.name]["decision"] == "preserve"
+        assert unattributed.exists() and top_unreadable.exists() and unreadable_dir_entry.exists()
+        # The settled recorded task scratch quarantined cleanly in the same sweep; restore and test settled_task_only too.
+        assert unattr_rows[entry.name]["decision"] == "quarantined"
+        assert unattr_applied["quarantined_entries"] == 1 and not entry.exists()
+
+        held = only(box.entries())
+        assert held.intent["recorded_task_scratch"] is True
+        assert held.intent["digest_skipped_files"] == 1
+        manifest = {item["path"]: item for item in held.intent["manifest"]}
+        assert manifest["deep/closed.db"]["digest_skipped_unreadable"] is True
+        assert "sha256" not in manifest["deep/closed.db"]
+        assert manifest["deep/closed.db"]["mode"] == 0
+
+        # Restore reports exit 3 (unverified_digest_skipped), never falsely byte-verified.
+        assert sweep.main(["restore", held.ledger_id]) == 3
+        restored = json.loads(capsys.readouterr().out)
+        assert restored["restored"] is True
+        assert restored["verified"] is False
+        assert restored["verification"] == "unverified_digest_skipped"
+        assert restored["digest_unverified"] == ["deep/closed.db"]
+        assert (entry / "deep" / "closed.db").lstat().st_mode & 0o777 == 0
+
+        # Fail-closed controls on build_manifest(..., allow_unreadable_owner_files=True):
+        # foreign owner, owner-readable PermissionError, and ctime change across denied read.
+        real_geteuid = os.geteuid
+        monkeypatch.setattr(os, "geteuid", lambda: real_geteuid() + 1)
+        with pytest.raises(PermissionError):
+            ledger_mod.build_manifest(entry, allow_unreadable_owner_files=True)
+        monkeypatch.setattr(os, "geteuid", real_geteuid)
+
+        real_read_digest = ledger_mod._read_digest
+
+        def deny_readable(node, info):
+            if node.name == "payload":
+                raise PermissionError(errno.EACCES, "simulated ACL denial", str(node))
+            return real_read_digest(node, info)
+
+        monkeypatch.setattr(ledger_mod, "_read_digest", deny_readable)
+        with pytest.raises(PermissionError):
+            ledger_mod.build_manifest(entry, allow_unreadable_owner_files=True)
+
+        real_lstat = Path.lstat
+        closed_lstats = 0
+
+        def bump_ctime_on_recheck(self):
+            nonlocal closed_lstats
+            info = real_lstat(self)
+            if self.name == "closed.db":
+                closed_lstats += 1
+                if closed_lstats >= 2:
+                    return SimpleNamespace(
+                        st_dev=info.st_dev,
+                        st_ino=info.st_ino,
+                        st_mode=info.st_mode,
+                        st_uid=info.st_uid,
+                        st_size=info.st_size,
+                        st_mtime_ns=info.st_mtime_ns,
+                        st_ctime_ns=info.st_ctime_ns + 1,
+                    )
+            return info
+
+        monkeypatch.setattr(ledger_mod, "_read_digest", real_read_digest)
+        monkeypatch.setattr(Path, "lstat", bump_ctime_on_recheck)
+        with pytest.raises(PermissionError):
+            ledger_mod.build_manifest(entry, allow_unreadable_owner_files=True)
+        monkeypatch.setattr(Path, "lstat", real_lstat)
+
+        # Re-quarantine via --settled-task-only; verify dry-run -> apply -> ctime-race refusal -> clean purge.
+        dry = box.run(scratch=None, settled_task_only=True)
+        dry_rows = {row["name"]: row for row in dry["rows"]}
+        assert dry_rows[entry.name]["decision"] == "would_reap"
+        assert dry_rows[unattributed.name]["reason"] == "unattributed"
+
+        re_applied = box.run(scratch=None, settled_task_only=True, apply=True)
+        assert re_applied["errors"] == 0 and re_applied["quarantined_entries"] == 1
+        active = [e for e in box.entries().values() if e.state == "quarantined"]
+        assert len(active) == 1
+
+        # Normal purge checks ctime inside build_manifest: an unreadable file whose ctime advances past
+        # confirmed after tree_facts() must refuse purge as purge_recent_write.
+        box.at(8)
+        real_build_manifest = sweep.build_manifest
+
+        def late_ctime_manifest(*args, **kwargs):
+            result = real_build_manifest(*args, **kwargs)
+            for node in result["manifest"]:
+                if node["path"] == "deep/closed.db":
+                    node["ctime_ns"] = int((active[0].confirmed_at + 60) * 1e9)
+            return result
+
+        monkeypatch.setattr(sweep, "build_manifest", late_ctime_manifest)
+        refused = box.run(scratch=None, settled_task_only=True, apply=True)
+        refused_row = next(r for r in refused["rows"] if r.get("ledger_id") == active[0].ledger_id)
+        assert (refused_row["decision"], refused_row["reason"]) == ("preserve", "purge_recent_write")
+        assert active[0].location.is_dir()
+        monkeypatch.setattr(sweep, "build_manifest", real_build_manifest)
+
+        purged = box.run(scratch=None, settled_task_only=True, apply=True)
+        assert purged["errors"] == 0
+        assert purged["purged_entries"] == 1
+        assert not active[0].location.exists()
+    finally:
+        for p, mode in ((closed, 0o600), (unattr_closed, 0o600), (top_unreadable, 0o600), (locked_dir, 0o700)):
+            if os.path.lexists(p):
+                os.chmod(p, mode)
+        for held_entry in box.entries().values():
+            q_closed = held_entry.location / "deep" / "closed.db"
+            if os.path.lexists(q_closed):
+                os.chmod(q_closed, 0o600)
+
+
 @pytest.fixture
 def syncs(monkeypatch):
     """Every ``fsync`` target in call order, with ``rename`` and ``reap`` markers between them."""

@@ -127,8 +127,6 @@ SYSTEM_TEMP_AREAS = (Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"))
 # them out of candidacy; recovery, not the main scan, reports their entries.
 QUARANTINE_PREFIX = ".lu-tmp-sweep-quarantine-"
 _RENAME_NOREPLACE = 1
-# Manifest comparison outcomes that permit a purge; only "verified" proves byte identity.
-MANIFEST_MATCHES = frozenset({"verified", "unverified_digest_skipped"})
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 
@@ -1398,6 +1396,14 @@ def _entry_row(entry: Entry, decision: str, reason: str, **extra: Any) -> dict[s
     )
 
 
+def _is_recorded_task_scratch_entry(entry: Entry) -> bool:
+    return (
+        entry.intent.get("recorded_task_scratch") is True
+        and entry.intent.get("reason") == "dead_attributed_task"
+        and entry.intent.get("kind") == "directory"
+    )
+
+
 def verify_restored(entry: Entry, path: Path) -> dict[str, Any]:
     """Compare ``path`` with the entry's recorded manifest, at the digest limit it was recorded with.
 
@@ -1408,7 +1414,11 @@ def verify_restored(entry: Entry, path: Path) -> dict[str, Any]:
     ``verified`` stays False. Otherwise ``mismatch`` or ``unreadable``.
     """
     try:
-        current = build_manifest(path, digest_limit=entry.intent["digest_limit_bytes"])
+        current = build_manifest(
+            path,
+            digest_limit=entry.intent["digest_limit_bytes"],
+            allow_unreadable_owner_files=_is_recorded_task_scratch_entry(entry),
+        )
     except OSError as error:
         return {"verified": False, "verification": "unreadable", "verify_error": _errno_name(error)}
     recorded = entry.intent["manifest"]
@@ -1600,8 +1610,13 @@ def quarantine_entry(
     """
     name = path.name
     quarantined = quarantine.path / name
+    recorded_scratch = (
+        row.get("recorded_task_scratch") is True
+        and row.get("reason") == "dead_attributed_task"
+        and row.get("kind") == "directory"
+    )
     try:
-        facts = build_manifest(path, digest_limit=digest_limit)
+        facts = build_manifest(path, digest_limit=digest_limit, allow_unreadable_owner_files=recorded_scratch)
     except OSError:
         return row | {"decision": "preserve", "reason": "manifest_unknown"}
     entry_id = new_id()
@@ -1681,11 +1696,7 @@ def purge_problem(entry: Entry, task_root: Path) -> str | None:
         return "purge_live_process"
     if not complete:
         return "purge_liveness_unknown"
-    recorded_scratch = (
-        entry.intent.get("recorded_task_scratch") is True
-        and entry.intent.get("reason") == "dead_attributed_task"
-        and entry.intent.get("kind") == "directory"
-    )
+    recorded_scratch = _is_recorded_task_scratch_entry(entry)
     _allocated, _newest, changed, tree_reason = (
         tree_facts(location, task_scratch=True) if recorded_scratch else tree_facts(location)
     )
@@ -1701,9 +1712,21 @@ def purge_problem(entry: Entry, task_root: Path) -> str | None:
         return purge_retry_problem(entry, confirmed)
     if changed > confirmed:
         return "purge_recent_write"
-    # Size, mtime and the ctime check above stand in for files above the digest limit.
-    if verify_restored(entry, location)["verification"] not in MANIFEST_MATCHES:
+    # Verify manifest and ctime in one pass so unhashed files cannot change between tree_facts and manifest build.
+    try:
+        current = build_manifest(
+            location,
+            digest_limit=entry.intent["digest_limit_bytes"],
+            ctime=True,
+            allow_unreadable_owner_files=recorded_scratch,
+        )
+    except OSError:
         return "purge_manifest_changed"
+    stripped = [{key: value for key, value in item.items() if key != "ctime_ns"} for item in current["manifest"]]
+    if manifest_mismatches(entry.intent["manifest"], stripped):
+        return "purge_manifest_changed"
+    if any(item["ctime_ns"] / 1e9 > confirmed for item in current["manifest"]):
+        return "purge_recent_write"
     return None
 
 
@@ -1718,7 +1741,12 @@ def purge_retry_problem(entry: Entry, confirmed: float) -> str | None:
     deleted on a guess, as is a tree that cannot be read.
     """
     try:
-        current = build_manifest(entry.location, digest_limit=entry.intent["digest_limit_bytes"], ctime=True)
+        current = build_manifest(
+            entry.location,
+            digest_limit=entry.intent["digest_limit_bytes"],
+            ctime=True,
+            allow_unreadable_owner_files=_is_recorded_task_scratch_entry(entry),
+        )
     except OSError:
         return "purge_kept_ambiguous"
     if unproven_nodes(entry.intent["manifest"], current["manifest"], changed_by=confirmed):

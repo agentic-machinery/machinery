@@ -513,7 +513,7 @@ before the rename. It holds:
 | `kind`, `reason`, `task` | File or directory, why it was proven removable, owning task if any |
 | `allocated_bytes`, `total_bytes`, `file_count` | Disk use, sum of file sizes, number of regular files |
 | `newest_mtime`, `newest_ctime` | Latest write and change anywhere inside (UTC) |
-| `digest_limit_bytes`, `digest_skipped_files`, `manifest` | Per node: relative path (`.` is the entry), type, mode, mtime (ns); files add size and SHA-256, or `digest_skipped_size` above the limit (default 64 MiB, `--digest-limit-mib`; counted in `digest_skipped_files`); symlinks add their target |
+| `digest_limit_bytes`, `digest_skipped_files`, `manifest` | Per node: relative path (`.` is the entry), type, mode, mtime (ns); files add size and SHA-256, `digest_skipped_size` above the limit (default 64 MiB, `--digest-limit-mib`), or `digest_skipped_unreadable` for owner-owned regular files without read permission inside recorded task scratch (both counted in `digest_skipped_files` and reported as `unverified_digest_skipped` on restore); symlinks add their target |
 
 Every later step appends a short record with the same `ledger_id`:
 `quarantined` (re-verified after the rename, retained), `returned` (the
