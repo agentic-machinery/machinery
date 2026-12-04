@@ -469,7 +469,7 @@ def stop_watchdog(
 def should_kill(
     state: WatchdogState,
     stall_timeout: int,
-    hard_timeout: int,
+    hard_timeout: float,
     *,
     stdout_silence_timeout: int | None = None,
     initial_response_timeout: int | None = None,
