@@ -67,6 +67,7 @@ def _setup_plane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path,
     tasks_dir.mkdir(parents=True, exist_ok=True)
     fleet_root.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(dispatch_store, "tasks_dir", lambda: tasks_dir)
+    monkeypatch.delenv(rp.ENV_SETTLE_SECONDS, raising=False)
     with AuthorityService(root=fleet_root) as svc:
         svc.create_channel("cto")
     return tasks_dir, fleet_root
@@ -114,7 +115,12 @@ def test_worker_keeps_writing_after_verified_release_pause(
     assert sent["ok"] is True
     assert sent["targets"] == ["w-alpha"]
     assert sent["sent"] == 1
+    assert sent["settle_seconds"] == rp.DEFAULT_SETTLE_SECONDS
+    assert isinstance(sent["settle_by"], str)
     assert Path(sent["pause_record"]).is_file()
+    pause_record = json.loads(Path(sent["pause_record"]).read_text(encoding="utf-8"))
+    assert pause_record["settle_by"] == sent["settle_by"]
+    assert pause_record["settle_seconds"] == rp.DEFAULT_SETTLE_SECONDS
 
     # Worker checks its inbox at the step boundary, verifies against the task store, and halts further writes.
     with AuthorityService(root=fleet_root) as svc:
@@ -124,9 +130,11 @@ def test_worker_keeps_writing_after_verified_release_pause(
         msg = svc.get_message(lease.delivery.message_id)
         delivery = {"sender": msg.sender, "body": body}
 
+    assert sent["settle_by"] in body
     verified = rp.verify_pause_delivery(delivery, task_id="w-alpha", tasks_dir=tasks_dir)
     assert verified["verified"] is True
     assert verified["pause_id"] == "rp-test-01"
+    assert verified["settle_by"] == sent["settle_by"]
 
     # Hand-off files outside the task's .artifacts directory are refused (F11).
     parsed = rp.parse_release_pause_message(body)
@@ -164,6 +172,8 @@ def test_worker_keeps_writing_after_verified_release_pause(
     # Before the worker settles, status still reports it active and not yet handed off.
     pre_settle = rp.pause_status(pause_id="rp-test-01", tasks_dir=tasks_dir)
     assert pre_settle["all_settled"] is False
+    assert pre_settle["settle_by"] == sent["settle_by"]
+    assert pre_settle["settle_seconds"] == rp.DEFAULT_SETTLE_SECONDS
     assert pre_settle["tasks"][0]["handed_off"] is False
     assert pre_settle["tasks"][0]["not_handed_off_reason"] == "task_still_running"
 
@@ -1452,3 +1462,217 @@ def test_takeover_account_falls_back_to_the_callers_ambient_account(
     ):
         assert name not in child_env
     assert child_env.get("PATH")
+
+
+def test_release_pause_gives_workers_no_handoff_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Defect class: release pause gives workers no hand-off deadline."""
+    tasks_dir, fleet_root = _setup_plane(tmp_path, monkeypatch)
+    _write_task_record(tasks_dir, "w-alpha")
+    fixed_now = "2026-12-04T06:00:00+00:00"
+    monkeypatch.setattr(rp, "_utc_now", lambda: fixed_now)
+
+    assert rp.DEFAULT_SETTLE_SECONDS == 900
+    assert rp.ENV_SETTLE_SECONDS == "LU_RELEASE_PAUSE_SETTLE_SECONDS"
+
+    # Dry-run send computes settle_by = send time + default (900 s), shows record and worker message, writes nothing.
+    for marker in cto_safe_mode._WORKER_MARKERS:
+        monkeypatch.delenv(marker, raising=False)
+    monkeypatch.setenv("SESSION_SEAT", "cto")
+    rc = rp.main(
+        [
+            "send",
+            "--confirm-owner-go",
+            "OWNER-GO-2076",
+            "--reason",
+            "install 0.1.96",
+            "--pause-id",
+            "rp-dry-01",
+            "--dry-run",
+            "--tasks-dir",
+            str(tasks_dir),
+            "--fleet-root",
+            str(fleet_root),
+        ]
+    )
+    assert rc == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    expected_default = "2026-12-04T06:15:00+00:00"
+    assert dry_out["ok"] is True
+    assert dry_out["dry_run"] is True
+    assert dry_out["sent"] == 0
+    assert dry_out["created_at"] == fixed_now
+    assert dry_out["settle_seconds"] == 900
+    assert dry_out["settle_by"] == expected_default
+    assert dry_out["record"]["settle_seconds"] == 900
+    assert dry_out["record"]["settle_by"] == expected_default
+    dry_msg = dry_out["messages"]["w-alpha"]
+    assert f"settle_by={expected_default}" in dry_msg.splitlines()[0]
+    assert f"settle_by: {expected_default}" in dry_msg
+    assert f"by {expected_default}." in dry_msg
+    assert rp.parse_release_pause_message(dry_msg)["settle_by"] == expected_default
+    assert not (tasks_dir / rp.PAUSE_DIR_NAME).exists()
+    assert not (tasks_dir / ".dispatch-admission.lock").exists()
+    with AuthorityService(root=fleet_root) as svc:
+        assert svc.claim_next_delivery("w-alpha", "w-alpha", resume_owned=True) is None
+
+    # Dry-run still fails closed on missing owner GO and non-CTO callers.
+    with pytest.raises(rp.ReleasePauseError) as missing_go:
+        rp.send_pause(confirm_owner_go=None, dry_run=True, tasks_dir=tasks_dir, fleet_root=fleet_root, environ=CTO_ENV)
+    assert missing_go.value.code == "OWNER_GO_REQUIRED"
+    with pytest.raises(rp.ReleasePauseError) as non_cto:
+        rp.send_pause(
+            confirm_owner_go="OWNER-GO-2076", dry_run=True, tasks_dir=tasks_dir, fleet_root=fleet_root, environ=WORKER_ENV
+        )
+    assert non_cto.value.code == "CTO_CALLER_REQUIRED"
+
+    # Real send stamps the same settle_by into pause.json, the delivered Fleet Comms message, verify, and status.
+    sent = rp.send_pause(
+        confirm_owner_go="OWNER-GO-2076",
+        reason="install 0.1.96",
+        pause_id="rp-deadline-01",
+        tasks_dir=tasks_dir,
+        fleet_root=fleet_root,
+        environ=CTO_ENV,
+    )
+    assert sent["dry_run"] is False
+    assert sent["settle_seconds"] == 900
+    assert sent["settle_by"] == expected_default
+    pause_path = tasks_dir / rp.PAUSE_DIR_NAME / "rp-deadline-01" / "pause.json"
+    pause_record = json.loads(pause_path.read_text(encoding="utf-8"))
+    assert pause_record["created_at"] == fixed_now
+    assert pause_record["settle_seconds"] == 900
+    assert pause_record["settle_by"] == expected_default
+
+    with AuthorityService(root=fleet_root) as svc:
+        lease = svc.claim_next_delivery("w-alpha", "w-alpha", resume_owned=True)
+        assert lease is not None
+        body = svc.read_delivery_body(lease.delivery.delivery_id, worker_id="w-alpha", fence_token=lease.fence_token)
+        msg = svc.get_message(lease.delivery.message_id)
+        delivery = {"sender": msg.sender, "body": body}
+
+    assert f"settle_by={expected_default}" in body.splitlines()[0]
+    assert f"settle_by: {expected_default}" in body
+    assert f"by {expected_default}." in body
+    verified = rp.verify_pause_delivery(delivery, task_id="w-alpha", tasks_dir=tasks_dir)
+    assert verified["settle_seconds"] == 900
+    assert verified["settle_by"] == expected_default
+
+    rc_status = rp.main(["status", "--pause-id", "rp-deadline-01", "--tasks-dir", str(tasks_dir)])
+    assert rc_status == 0
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_out["created_at"] == fixed_now
+    assert status_out["settle_seconds"] == 900
+    assert status_out["settle_by"] == expected_default
+
+    # Duplicate pause_id is still refused on dry-run once the pause exists.
+    with pytest.raises(rp.ReleasePauseError) as dup_dry:
+        rp.send_pause(
+            confirm_owner_go="OWNER-GO-2076",
+            pause_id="rp-deadline-01",
+            dry_run=True,
+            tasks_dir=tasks_dir,
+            fleet_root=fleet_root,
+            environ=CTO_ENV,
+        )
+    assert dup_dry.value.code == "PAUSE_ALREADY_EXISTS"
+
+    # Setting precedence: explicit --settle-seconds > LU_RELEASE_PAUSE_SETTLE_SECONDS env > default 900 s.
+    env_override = rp.send_pause(
+        confirm_owner_go="OWNER-GO-2076",
+        pause_id="rp-deadline-env",
+        dry_run=True,
+        tasks_dir=tasks_dir,
+        fleet_root=fleet_root,
+        environ={**CTO_ENV, rp.ENV_SETTLE_SECONDS: "1200"},
+    )
+    assert env_override["settle_seconds"] == 1200
+    assert env_override["settle_by"] == "2026-12-04T06:20:00+00:00"
+
+    explicit_override = rp.send_pause(
+        confirm_owner_go="OWNER-GO-2076",
+        pause_id="rp-deadline-cli",
+        settle_seconds=300,
+        dry_run=True,
+        tasks_dir=tasks_dir,
+        fleet_root=fleet_root,
+        environ={**CTO_ENV, rp.ENV_SETTLE_SECONDS: "1200"},
+    )
+    assert explicit_override["settle_seconds"] == 300
+    assert explicit_override["settle_by"] == "2026-12-04T06:05:00+00:00"
+
+    blank_env = rp.send_pause(
+        confirm_owner_go="OWNER-GO-2076",
+        pause_id="rp-deadline-blank",
+        dry_run=True,
+        tasks_dir=tasks_dir,
+        fleet_root=fleet_root,
+        environ={**CTO_ENV, rp.ENV_SETTLE_SECONDS: "   "},
+    )
+    assert blank_env["settle_seconds"] == 900
+    assert blank_env["settle_by"] == expected_default
+
+    # Fail closed on invalid setting values (env or explicit, including overflow).
+    for bad_env in ("0", "-10", "abc", "15.5", "9_00", "٩٠٠"):
+        with pytest.raises(rp.ReleasePauseError) as bad:
+            rp.send_pause(
+                confirm_owner_go="OWNER-GO-2076",
+                pause_id="rp-bad-env",
+                dry_run=True,
+                tasks_dir=tasks_dir,
+                fleet_root=fleet_root,
+                environ={**CTO_ENV, rp.ENV_SETTLE_SECONDS: bad_env},
+            )
+        assert bad.value.code == "INVALID_SETTLE_SECONDS", bad_env
+
+    for bad_arg in (0, -1, True, 10**20):
+        with pytest.raises(rp.ReleasePauseError) as bad:
+            rp.send_pause(
+                confirm_owner_go="OWNER-GO-2076",
+                pause_id="rp-bad-arg",
+                settle_seconds=bad_arg,
+                dry_run=True,
+                tasks_dir=tasks_dir,
+                fleet_root=fleet_root,
+                environ=CTO_ENV,
+            )
+        assert bad.value.code == "INVALID_SETTLE_SECONDS", bad_arg
+
+    # Fail closed on tampered or malformed settle_by in message header or pause.json.
+    tampered_header = {
+        "sender": "claude-cto",
+        "body": f"RELEASE-PAUSE pause_id=rp-deadline-01 token={pause_record['token']} owner_go=OWNER-GO-2076 settle_by=2026-12-04T07:00:00+00:00\n",
+    }
+    with pytest.raises(rp.ReleasePauseError) as mismatch:
+        rp.verify_pause_delivery(tampered_header, task_id="w-alpha", tasks_dir=tasks_dir)
+    assert mismatch.value.code == "MESSAGE_HEADER_MISMATCH"
+
+    malformed_header = {
+        "sender": "claude-cto",
+        "body": f"RELEASE-PAUSE pause_id=rp-deadline-01 token={pause_record['token']} owner_go=OWNER-GO-2076 settle_by=not-a-timestamp\n",
+    }
+    with pytest.raises(rp.ReleasePauseError) as bad_hdr:
+        rp.verify_pause_delivery(malformed_header, task_id="w-alpha", tasks_dir=tasks_dir)
+    assert bad_hdr.value.code == "SETTLE_BY_INVALID"
+
+    for corrupt_patch in (
+        {"settle_by": "not-a-timestamp"},
+        {"settle_by": "2026-12-04T06:15:00"},
+        {"settle_seconds": 0},
+        {"settle_seconds": True},
+    ):
+        pause_path.write_text(json.dumps({**pause_record, **corrupt_patch}) + "\n", encoding="utf-8")
+        with pytest.raises(rp.ReleasePauseError) as bad_rec:
+            rp.pause_status(pause_id="rp-deadline-01", tasks_dir=tasks_dir)
+        assert bad_rec.value.code == "PAUSE_RECORD_INVALID", corrupt_patch
+
+    # Pre-upgrade legacy pause.json without settle_by/settle_seconds still reads cleanly, but rejects forged header settle_by.
+    legacy = {k: v for k, v in pause_record.items() if k not in {"settle_by", "settle_seconds"}}
+    pause_path.write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    legacy_status = rp.pause_status(pause_id="rp-deadline-01", tasks_dir=tasks_dir)
+    assert legacy_status["settle_by"] is None
+    assert legacy_status["settle_seconds"] is None
+    with pytest.raises(rp.ReleasePauseError) as forged_legacy:
+        rp.verify_pause_delivery(tampered_header, task_id="w-alpha", tasks_dir=tasks_dir)
+    assert forged_legacy.value.code == "MESSAGE_HEADER_MISMATCH"

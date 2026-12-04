@@ -1,14 +1,15 @@
 """Coordinate release-install worker pause, hand-off verification, and takeover resume.
 
 When a release must be installed, the CTO runs ``send`` (requiring ``--confirm-owner-go``) to
-record an authoritative pause in the task store and publish ``RELEASE-PAUSE`` on Fleet Comms to
-every live write worker. Because Fleet Comms ``AuthorityService`` records caller-supplied
-``sender`` without cryptographic caller authentication and write workers run outside the write
-boundary, workers must verify both ``sender == "claude-cto"`` and the task-store pause record
-(``pause_id``, ``token``, ``owner_go_ref``, active state, target membership, and exact nonempty
-``run_nonce``) via ``verify`` before stopping work. After the install, ``status`` reports each
-target's positive settlement evidence, hand-off digest, and pushed-head match, and ``resume``
-verifies the live PR and exact head, reserves a durable takeover identity under lock, and
+record an authoritative pause in the task store (stamping ``settle_by = send time + settle_seconds``,
+controlled by ``--settle-seconds`` / ``LU_RELEASE_PAUSE_SETTLE_SECONDS``, default 900 s) and publish
+``RELEASE-PAUSE`` on Fleet Comms to every live write worker. Because Fleet Comms ``AuthorityService``
+records caller-supplied ``sender`` without cryptographic caller authentication and write workers run
+outside the write boundary, workers must verify both ``sender == "claude-cto"`` and the task-store
+pause record (``pause_id``, ``token``, ``owner_go_ref``, active state, target membership, and exact
+nonempty ``run_nonce``) via ``verify`` before stopping work. After the install, ``status`` reports
+``settle_by``, each target's positive settlement evidence, hand-off digest, and pushed-head match, and
+``resume`` verifies the live PR and exact head, reserves a durable takeover identity under lock, and
 dispatches one ``takeover`` worker per verified hand-off. A same-agent takeover carries
 that worker's own Claude or Codex account. A cross-agent ``--agent`` override carries no
 account flag. The dispatcher child starts without the caller's ambient account. Resume
@@ -32,7 +33,7 @@ import sys
 import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +63,11 @@ SCHEMA_VERSION = 1
 CTO_SENDER = cto_safe_mode.CTO_SEAT
 DEFAULT_CHANNEL = "cto"
 DEFAULT_REASON = "release install"
+# Hand-off window default (seconds), matching the full-send release-pause rule
+# ("within 15 minutes", agents_extensions/shared/skills/full-send/references/delivery.md#release-pause).
+DEFAULT_SETTLE_SECONDS = 900
+ENV_SETTLE_SECONDS = "LU_RELEASE_PAUSE_SETTLE_SECONDS"
+_DRY_RUN_TOKEN = "0" * 32
 PAUSE_DIR_NAME = "release-pauses"
 PAUSE_PREFIX = "RELEASE-PAUSE"
 VALID_TERMINALS = frozenset({"merge", "ready"})
@@ -193,6 +199,42 @@ def _validate_sha256(value: Any, *, field: str = "handoff_sha256") -> str:
 def _validate_pr(value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ReleasePauseError("INVALID_PR_NUMBER", "pr must be a positive integer")
+    return value
+
+
+def _validate_settle_seconds(value: Any, *, source: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ReleasePauseError(
+            "INVALID_SETTLE_SECONDS",
+            f"{source} must be a positive integer number of seconds",
+        )
+    return value
+
+
+def _resolve_settle_seconds(settle_seconds: int | None, environ: Mapping[str, str]) -> int:
+    if settle_seconds is not None:
+        return _validate_settle_seconds(settle_seconds, source="settle_seconds")
+    raw = environ.get(ENV_SETTLE_SECONDS)
+    if raw is None or not raw.strip():
+        return DEFAULT_SETTLE_SECONDS
+    cleaned = raw.strip()
+    if not cleaned.isascii() or not cleaned.isdigit():
+        raise ReleasePauseError(
+            "INVALID_SETTLE_SECONDS",
+            f"{ENV_SETTLE_SECONDS} must be a positive integer number of seconds",
+        )
+    return _validate_settle_seconds(int(cleaned), source=ENV_SETTLE_SECONDS)
+
+
+def _validate_iso_timestamp(value: Any, *, field: str, code: str) -> str:
+    if not isinstance(value, str) or not value or _has_forbidden_chars(value) or any(ch.isspace() for ch in value):
+        raise ReleasePauseError(code, f"{field} must be a non-empty timezone-aware ISO-8601 timestamp")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise ReleasePauseError(code, f"{field} must be a valid timezone-aware ISO-8601 timestamp") from None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ReleasePauseError(code, f"{field} must include an explicit timezone offset")
     return value
 
 
@@ -567,7 +609,12 @@ def parse_release_pause_message(body: str) -> dict[str, str]:
     pause_id = _validate_slug(fields.get("pause_id", ""), field="pause_id", code="PAUSE_ID_INVALID")
     token = _validate_token(fields.get("token"))
     owner_go = _validate_single_line(fields.get("owner_go"), field="owner_go", code="OWNER_GO_REQUIRED", max_len=128)
-    return {"pause_id": pause_id, "token": token, "owner_go": owner_go}
+    parsed: dict[str, str] = {"pause_id": pause_id, "token": token, "owner_go": owner_go}
+    if "settle_by" in fields:
+        parsed["settle_by"] = _validate_iso_timestamp(
+            fields["settle_by"], field="settle_by", code="SETTLE_BY_INVALID"
+        )
+    return parsed
 
 
 def _format_pause_message(
@@ -578,10 +625,12 @@ def _format_pause_message(
     reason: str,
     task_id: str,
     run_nonce: str,
+    settle_by: str,
 ) -> str:
     return (
-        f"{PAUSE_PREFIX} pause_id={pause_id} token={token} owner_go={owner_go_ref}\n"
+        f"{PAUSE_PREFIX} pause_id={pause_id} token={token} owner_go={owner_go_ref} settle_by={settle_by}\n"
         f"reason: {reason}\n"
+        f"settle_by: {settle_by}\n"
         f"target_task_id: {task_id}\n"
         f"target_run_nonce: {run_nonce}\n"
         "Verify before acting:\n"
@@ -590,7 +639,7 @@ def _format_pause_message(
         "After verification exits 0: stop new edits/reviews, commit and push HEAD explicitly to your "
         "designated publish branch, open or update a draft PR (or hold an existing ready PR) carrying "
         "your hand-off record, record the hand-off via release_pause record-handoff, notify claude-cto "
-        "on channel cto, ack this delivery, and settle with a clean worktree.\n"
+        f"on channel cto, ack this delivery, and settle with a clean worktree by {settle_by}.\n"
     )
 
 
@@ -631,6 +680,12 @@ def _load_pause_record(tasks_dir: Path, pause_id: str) -> dict[str, Any]:
         raise ReleasePauseError("PAUSE_RECORD_INVALID", "pause.json schema_version or pause_id mismatch")
     if record.get("state") not in {"active", "closed"}:
         raise ReleasePauseError("PAUSE_RECORD_INVALID", "pause.json state must be 'active' or 'closed'")
+    if "settle_by" in record and record["settle_by"] is not None:
+        _validate_iso_timestamp(record["settle_by"], field="settle_by", code="PAUSE_RECORD_INVALID")
+    if "settle_seconds" in record and record["settle_seconds"] is not None:
+        raw_seconds = record["settle_seconds"]
+        if isinstance(raw_seconds, bool) or not isinstance(raw_seconds, int) or raw_seconds < 1:
+            raise ReleasePauseError("PAUSE_RECORD_INVALID", "pause.json settle_seconds must be a positive integer")
     targets = record.get("targets")
     if not isinstance(targets, dict):
         raise ReleasePauseError("PAUSE_RECORD_INVALID", "pause.json targets must be an object")
@@ -991,6 +1046,74 @@ def active_pause_refusal(
     )
 
 
+def _build_pause_targets(
+    root: Path,
+    *,
+    task_ids: Sequence[str] | None,
+) -> dict[str, dict[str, Any]]:
+    live_write = _discover_live_write_tasks(root)
+    if task_ids:
+        selected: dict[str, dict[str, Any]] = {}
+        seen_ids: set[str] = set()
+        for raw_tid in task_ids:
+            tid = _validate_slug(raw_tid, field="task_id", code="TASK_ID_INVALID")
+            if tid in seen_ids:
+                raise ReleasePauseError("DUPLICATE_TARGET", f"duplicate --task-id {tid!r}")
+            seen_ids.add(tid)
+            if tid not in live_write:
+                raise ReleasePauseError(
+                    "TARGET_NOT_LIVE_WRITE_TASK",
+                    f"task {tid!r} is not a live workspace-write worker in {root}",
+                )
+            selected[tid] = live_write[tid]
+    else:
+        selected = live_write
+
+    targets: dict[str, dict[str, Any]] = {}
+    for tid in sorted(selected):
+        rec = selected[tid]
+        branch = rec.get("publish_branch") or rec.get("worktree_branch")
+        if branch is not None and not isinstance(branch, str):
+            raise ReleasePauseError("TASK_RECORD_INVALID", f"task {tid!r} has non-string branch")
+        run_nonce = _validate_nonempty_nonce(rec.get("run_nonce"), field=f"{tid}.run_nonce", code="TASK_RECORD_INVALID")
+        owned_paths = _validate_string_list(rec.get("owned_paths"), field=f"{tid}.owned_paths", code="TASK_RECORD_INVALID")
+        targets[tid] = {
+            "task_id": tid,
+            "run_nonce": run_nonce,
+            "repo": rec.get("repo") if isinstance(rec.get("repo"), str) else None,
+            "repository": rec.get("repository") if isinstance(rec.get("repository"), str) else None,
+            "branch": branch,
+            "agent": rec.get("agent") if isinstance(rec.get("agent"), str) else None,
+            "model": rec.get("model") if isinstance(rec.get("model"), str) else None,
+            "effort": rec.get("effort") if isinstance(rec.get("effort"), str) else "high",
+            "claude_account": _recorded_account_label(rec.get("claude_account")),
+            "codex_account": _recorded_account_label(rec.get("codex_account")),
+            "owned_paths": owned_paths,
+            "prompt_file": rec.get("prompt_file") if isinstance(rec.get("prompt_file"), str) else None,
+            "worktree_path": rec.get("worktree_path") if isinstance(rec.get("worktree_path"), str) else None,
+            "started_at": rec.get("started_at") if isinstance(rec.get("started_at"), str) else None,
+            "message_id": None,
+            "delivery_ids": [],
+        }
+    return targets
+
+
+def _check_pause_id_available(root: Path, pause_id: str, *, create_dir: bool) -> None:
+    try:
+        pause_root_fd = _open_dir_chain(root, PAUSE_DIR_NAME, create=create_dir)
+    except FileNotFoundError:
+        return
+    try:
+        try:
+            os.lstat(pause_id, dir_fd=pause_root_fd)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ReleasePauseError("PAUSE_ALREADY_EXISTS", f"pause_id {pause_id!r} already exists")
+    finally:
+        os.close(pause_root_fd)
+
+
 def send_pause(
     *,
     confirm_owner_go: str | None,
@@ -998,6 +1121,8 @@ def send_pause(
     pause_id: str | None = None,
     task_ids: Sequence[str] | None = None,
     channel: str = DEFAULT_CHANNEL,
+    settle_seconds: int | None = None,
+    dry_run: bool = False,
     initiator: str | None = None,
     tasks_dir: Path | None = None,
     fleet_root: Path | None = None,
@@ -1016,10 +1141,20 @@ def send_pause(
     _require_cto_caller(env, initiator)
     clean_reason = _validate_single_line(reason, field="reason", code="INVALID_REASON", max_len=240)
     clean_channel = _validate_slug(channel, field="channel", code="INVALID_CHANNEL")
+    resolved_settle_seconds = _resolve_settle_seconds(settle_seconds, env)
     root = _resolve_tasks_dir(tasks_dir)
 
+    created_at = _utc_now()
+    try:
+        sent_at = datetime.fromisoformat(created_at)
+        if sent_at.tzinfo is None or sent_at.utcoffset() is None:
+            raise ValueError("naive created_at")
+        settle_by = (sent_at + timedelta(seconds=resolved_settle_seconds)).isoformat()
+    except (ValueError, OverflowError):
+        raise ReleasePauseError("INVALID_SETTLE_SECONDS", "settle_seconds exceeds supported timestamp range") from None
+
     if pause_id is None:
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        stamp = sent_at.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
         resolved_pause_id = f"rp-{stamp}-{secrets.token_hex(3)}"
     else:
         resolved_pause_id = _validate_slug(pause_id, field="pause_id", code="PAUSE_ID_INVALID")
@@ -1031,66 +1166,63 @@ def send_pause(
         raise ReleasePauseError("TASKS_DIR_MISSING", f"task store directory does not exist: {root}") from None
     os.close(root_fd)
 
+    if dry_run:
+        targets = _build_pause_targets(root, task_ids=task_ids)
+        _check_pause_id_available(root, resolved_pause_id, create_dir=False)
+        token = _DRY_RUN_TOKEN
+        pause_record: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "pause_id": resolved_pause_id,
+            "state": "active",
+            "sender": CTO_SENDER,
+            "owner_go_ref": owner_go,
+            "reason": clean_reason,
+            "token": token,
+            "created_at": created_at,
+            "settle_seconds": resolved_settle_seconds,
+            "settle_by": settle_by,
+            "channel": clean_channel,
+            "targets": targets,
+        }
+        planned_messages = {
+            tid: _format_pause_message(
+                pause_id=resolved_pause_id,
+                token=token,
+                owner_go_ref=owner_go,
+                reason=clean_reason,
+                task_id=tid,
+                run_nonce=str(target["run_nonce"]),
+                settle_by=settle_by,
+            )
+            for tid, target in targets.items()
+        }
+        return {
+            "ok": True,
+            "dry_run": True,
+            "pause_id": resolved_pause_id,
+            "pause_record": str(root / PAUSE_DIR_NAME / resolved_pause_id / "pause.json"),
+            "record": pause_record,
+            "messages": planned_messages,
+            "state": "active",
+            "owner_go_ref": owner_go,
+            "reason": clean_reason,
+            "created_at": created_at,
+            "settle_seconds": resolved_settle_seconds,
+            "settle_by": settle_by,
+            "channel": clean_channel,
+            "sent": 0,
+            "targets": sorted(targets),
+            "failed_publishes": [],
+            "authentication_note": AUTHENTICATION_NOTE,
+        }
+
     token = secrets.token_hex(16)
-    created_at = _utc_now()
-    targets: dict[str, dict[str, Any]] = {}
+    targets = {}
     try:
         with admission_lock(root):
-            live_write = _discover_live_write_tasks(root)
-            pause_root_fd = _open_dir_chain(root, PAUSE_DIR_NAME, create=True)
-            try:
-                try:
-                    os.lstat(resolved_pause_id, dir_fd=pause_root_fd)
-                except FileNotFoundError:
-                    pass
-                else:
-                    raise ReleasePauseError("PAUSE_ALREADY_EXISTS", f"pause_id {resolved_pause_id!r} already exists")
-            finally:
-                os.close(pause_root_fd)
-            if task_ids:
-                selected: dict[str, dict[str, Any]] = {}
-                seen_ids: set[str] = set()
-                for raw_tid in task_ids:
-                    tid = _validate_slug(raw_tid, field="task_id", code="TASK_ID_INVALID")
-                    if tid in seen_ids:
-                        raise ReleasePauseError("DUPLICATE_TARGET", f"duplicate --task-id {tid!r}")
-                    seen_ids.add(tid)
-                    if tid not in live_write:
-                        raise ReleasePauseError(
-                            "TARGET_NOT_LIVE_WRITE_TASK",
-                            f"task {tid!r} is not a live workspace-write worker in {root}",
-                        )
-                    selected[tid] = live_write[tid]
-            else:
-                selected = live_write
-
-            for tid in sorted(selected):
-                rec = selected[tid]
-                branch = rec.get("publish_branch") or rec.get("worktree_branch")
-                if branch is not None and not isinstance(branch, str):
-                    raise ReleasePauseError("TASK_RECORD_INVALID", f"task {tid!r} has non-string branch")
-                run_nonce = _validate_nonempty_nonce(rec.get("run_nonce"), field=f"{tid}.run_nonce", code="TASK_RECORD_INVALID")
-                owned_paths = _validate_string_list(rec.get("owned_paths"), field=f"{tid}.owned_paths", code="TASK_RECORD_INVALID")
-                targets[tid] = {
-                    "task_id": tid,
-                    "run_nonce": run_nonce,
-                    "repo": rec.get("repo") if isinstance(rec.get("repo"), str) else None,
-                    "repository": rec.get("repository") if isinstance(rec.get("repository"), str) else None,
-                    "branch": branch,
-                    "agent": rec.get("agent") if isinstance(rec.get("agent"), str) else None,
-                    "model": rec.get("model") if isinstance(rec.get("model"), str) else None,
-                    "effort": rec.get("effort") if isinstance(rec.get("effort"), str) else "high",
-                    "claude_account": _recorded_account_label(rec.get("claude_account")),
-                    "codex_account": _recorded_account_label(rec.get("codex_account")),
-                    "owned_paths": owned_paths,
-                    "prompt_file": rec.get("prompt_file") if isinstance(rec.get("prompt_file"), str) else None,
-                    "worktree_path": rec.get("worktree_path") if isinstance(rec.get("worktree_path"), str) else None,
-                    "started_at": rec.get("started_at") if isinstance(rec.get("started_at"), str) else None,
-                    "message_id": None,
-                    "delivery_ids": [],
-                }
-
-            pause_record: dict[str, Any] = {
+            targets = _build_pause_targets(root, task_ids=task_ids)
+            _check_pause_id_available(root, resolved_pause_id, create_dir=True)
+            pause_record = {
                 "schema_version": SCHEMA_VERSION,
                 "pause_id": resolved_pause_id,
                 "state": "active",
@@ -1099,6 +1231,8 @@ def send_pause(
                 "reason": clean_reason,
                 "token": token,
                 "created_at": created_at,
+                "settle_seconds": resolved_settle_seconds,
+                "settle_by": settle_by,
                 "channel": clean_channel,
                 "targets": targets,
             }
@@ -1120,6 +1254,7 @@ def send_pause(
                         reason=clean_reason,
                         task_id=tid,
                         run_nonce=str(target["run_nonce"]),
+                        settle_by=settle_by,
                     )
                     try:
                         message = service.publish_message(
@@ -1143,12 +1278,15 @@ def send_pause(
 
     result: dict[str, Any] = {
         "ok": len(failed_publishes) == 0,
+        "dry_run": False,
         "pause_id": resolved_pause_id,
         "pause_record": str(record_path),
         "state": "active",
         "owner_go_ref": owner_go,
         "reason": clean_reason,
         "created_at": created_at,
+        "settle_seconds": resolved_settle_seconds,
+        "settle_by": settle_by,
         "channel": clean_channel,
         "sent": sent_count,
         "targets": sorted(targets),
@@ -1184,6 +1322,7 @@ def verify_pause(
     clean_token = _validate_token(token)
     clean_task_id = _validate_slug(task_id, field="task_id", code="TASK_ID_INVALID")
 
+    parsed_header: dict[str, str] | None = None
     if message_body is not None:
         parsed_header = parse_release_pause_message(message_body)
         if parsed_header["pause_id"] != clean_pause_id or not hmac.compare_digest(parsed_header["token"], clean_token):
@@ -1201,6 +1340,11 @@ def verify_pause(
         raise ReleasePauseError("PAUSE_RECORD_INVALID", "pause record token is missing or invalid")
     if not hmac.compare_digest(stored_token, clean_token):
         raise ReleasePauseError("PAUSE_TOKEN_MISMATCH", "token does not match the task-store pause record")
+    if parsed_header is not None and "settle_by" in parsed_header and record.get("settle_by") != parsed_header["settle_by"]:
+        raise ReleasePauseError(
+            "MESSAGE_HEADER_MISMATCH",
+            "message header settle_by disagrees with task-store pause record",
+        )
 
     target = record["targets"].get(clean_task_id)
     if not isinstance(target, dict):
@@ -1235,6 +1379,8 @@ def verify_pause(
         "owner_go_ref": owner_go,
         "reason": record.get("reason"),
         "created_at": record.get("created_at"),
+        "settle_seconds": record.get("settle_seconds"),
+        "settle_by": record.get("settle_by"),
     }
 
 
@@ -1555,6 +1701,8 @@ def pause_status(
         "owner_go_ref": pause_record.get("owner_go_ref"),
         "reason": pause_record.get("reason"),
         "created_at": pause_record.get("created_at"),
+        "settle_seconds": pause_record.get("settle_seconds"),
+        "settle_by": pause_record.get("settle_by"),
         "all_settled": all_settled,
         "counts": counts,
         "tasks": tasks_out,
@@ -2329,7 +2477,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Examples:\n"
             "  $LU_PYTHON -m lu_machinery.orchestration.release_pause send --confirm-owner-go OWNER-GO-1129\n"
-            "Outputs: pause.json under <tasks-dir>/release-pauses/<pause-id>/ and Fleet Comms deliveries.\n"
+            "  $LU_PYTHON -m lu_machinery.orchestration.release_pause send --confirm-owner-go OWNER-GO-1129 --dry-run\n"
+            "Outputs: pause.json under <tasks-dir>/release-pauses/<pause-id>/ and Fleet Comms deliveries (or planned JSON on --dry-run).\n"
             "Exit codes: 0 when all deliveries succeed, 2 on refusal (missing owner GO or non-CTO caller).\n"
             "Related: status, verify, resume."
         ),
@@ -2360,6 +2509,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--channel",
         default=DEFAULT_CHANNEL,
         help=f"Fleet Comms channel for RELEASE-PAUSE messages (default: {DEFAULT_CHANNEL!r})",
+    )
+    p_send.add_argument(
+        "--settle-seconds",
+        type=int,
+        default=None,
+        help=(
+            "Seconds after send by which workers must hand off "
+            f"(default: {ENV_SETTLE_SECONDS} env var, else {DEFAULT_SETTLE_SECONDS}, e.g. 900)"
+        ),
+    )
+    p_send.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the planned pause record and worker messages without writing files or publishing (default: off)",
     )
     p_send.add_argument(
         "--initiator",
@@ -2547,6 +2710,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pause_id=args.pause_id,
                 task_ids=args.task_id or None,
                 channel=args.channel,
+                settle_seconds=args.settle_seconds,
+                dry_run=args.dry_run,
                 initiator=args.initiator,
                 tasks_dir=args.tasks_dir,
                 fleet_root=args.fleet_root,
