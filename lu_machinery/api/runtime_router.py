@@ -61,6 +61,7 @@ from lu_machinery.orchestration import codex_transport_health, dispatch_admissio
 from lu_machinery.orchestration.dead_worker_state import worker_liveness
 from lu_machinery.review.model_catalog import VALID_CODEX_EFFORTS, canonical_model_id, load_model_catalog
 from lu_machinery.secret_redactor import REDACTION, redact_text, redact_value
+from lu_machinery.telemetry import emit
 
 from . import account_logins, panel_values, subscriptions
 from . import delegate_router as delegate_api
@@ -884,10 +885,24 @@ def _routing_status(record: Mapping[str, Any], *, now: datetime) -> tuple[str, b
     return ("running", True) if alive else ("zombie", False)
 
 
-def _routing_decision(record: Mapping[str, Any], *, now: datetime) -> dict[str, Any] | None:
+def _routing_ticket(record: Mapping[str, Any], repos: Mapping[str, Any] | None) -> str | None:
+    """The card the task serves (``owner/repo#N``), only when the record is public; else None.
+
+    ``record_visibility`` is the one public/private rule telemetry uses: a private record, a private
+    ticket source, a ticket outside a registered public repository, or an unreadable registry all
+    withhold it. ``none`` (no card recorded) projects as None too.
+    """
+    ticket = emit.ticket_reference(record.get("ticket"))
+    if repos is None or ticket in (None, "none") or emit.record_visibility(record, repos) != emit.PUBLIC:
+        return None
+    return ticket
+
+
+def _routing_decision(record: Mapping[str, Any], *, now: datetime, repos: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
     """One allowlisted row, or None outside the window; raises ``_RoutingMalformed`` for an unreadable record.
 
     Rows carry ids, labels, model names and fixed words only, never paths, prompts or free text.
+    ``repos`` is the fleet registry the public-ticket rule reads; None withholds every ticket.
     """
     # A refused start is recorded under its own id and names the asked-for id; any other record is its task id.
     refusal, cli_record = _routing_refusal(record)
@@ -911,6 +926,7 @@ def _routing_decision(record: Mapping[str, Any], *, now: datetime) -> dict[str, 
     risk = record.get("review_risk")
     return {
         "task_id": panel_values.task_reference(raw_id),  # None: withheld by the public task-reference policy
+        "ticket": _routing_ticket(record, repos),  # the card in words; None: none recorded or not public
         "started_at": _routing_iso_z(started),
         "kind": "review" if review else "write" if write else "read_only",
         "role": panel_values.choice(record.get("research_role"), _ROUTING_ROLES),
@@ -972,6 +988,10 @@ def routing_decisions(ctx: MonitorContext | None = None) -> dict[str, Any]:
     if fault is not None:
         return {"status": "unknown", "reason": fault, "as_of": _routing_iso_z(now)}
     cutoff = now.timestamp() - ROUTING_WINDOW_S
+    try:
+        repos: Mapping[str, Any] | None = emit.load_fleet_repos()  # once per scan, not per record
+    except Exception:  # an unreadable registry withholds tickets; the rows stay readable
+        repos = None
     rows: list[dict[str, Any]] = []
     unreadable = 0
     for path in candidates:
@@ -985,7 +1005,7 @@ def routing_decisions(ctx: MonitorContext | None = None) -> dict[str, Any]:
             record = read_cached_task_record(path, tasks_dir=tasks_dir, display_unknown_schema=True)
             if record is None:
                 continue  # a foreign file in the store, not a task record
-            row = _routing_decision(record, now=now)
+            row = _routing_decision(record, now=now, repos=repos)
         except (OSError, ValueError, TypeError, OverflowError, RecursionError):
             unreadable += 1
             continue

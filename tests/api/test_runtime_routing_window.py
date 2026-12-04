@@ -216,3 +216,32 @@ def test_missing_task_store_is_unknown_not_an_empty_day(tmp_path, monkeypatch):
         assert "counts" not in warm["recent"]
         # Unknown since the last reading, never since this attempt.
         assert warm["recent"]["as_of"] == last_reading
+
+
+def test_private_ticket_never_projected_in_routing_row(tmp_path, monkeypatch):
+    """Defect class: a private ticket reference exposed in a public routing row.
+
+    Only a public record naming a ticket in a registered public repository projects it. A
+    ``ticket_source_private`` record, the ``none`` marker, a missing ticket and an unreadable
+    registry all project no ticket text.
+    """
+    from types import SimpleNamespace
+
+    repos = {"machinery": SimpleNamespace(slugs=("agentic-machinery/machinery",), authorized_visibility="public")}
+    monkeypatch.setattr(runtime_router.emit, "load_fleet_repos", lambda: repos)
+    tasks = tmp_path / "batch_state" / "tasks"
+    ticket = "agentic-machinery/machinery#1663"
+    started = _NOW - timedelta(minutes=5)
+    for name, extra in {"public": {"ticket": ticket}, "private": {"ticket": ticket, "ticket_source_private": True},
+                        "marker": {"ticket": "none"}, "absent": {}}.items():
+        _write_record(tasks, name, _write_task(name, started=started, repo="machinery", **extra))
+
+    rows = {row["task_id"]: row for row in runtime_router.routing_decisions(_ctx(tmp_path / "batch_state"))["decisions"]}
+    assert {name: row["ticket"] for name, row in rows.items()} == {"public": ticket, "private": None, "marker": None, "absent": None}
+
+    def unreadable():
+        raise OSError("registry unreadable")
+
+    monkeypatch.setattr(runtime_router.emit, "load_fleet_repos", unreadable)
+    rows = runtime_router.routing_decisions(_ctx(tmp_path / "batch_state"))["decisions"]
+    assert [row["ticket"] for row in rows] == [None] * 4
