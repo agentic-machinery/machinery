@@ -398,7 +398,7 @@ def head_facts(post: Post, event: Event, members: list[Member]) -> dict[str, Hea
     return facts
 
 
-def member_tier(member: Member) -> str:
+def member_tier(member: Member, *, repository: str | None = None) -> str:
     """The review tier of the change this member lands: its squash commit against the queue parent.
 
     ``includes_head`` has shown that diff is the PR's current head merged onto the parent.
@@ -407,7 +407,10 @@ def member_tier(member: Member) -> str:
     try:
         from lu_machinery.review.tiers import classify_pr_files, diff_file_rows
 
-        return classify_pr_files(diff_file_rows(Path.cwd(), member.squash.parent, member.squash.sha))
+        return classify_pr_files(
+            diff_file_rows(Path.cwd(), member.squash.parent, member.squash.sha),
+            repository=repository,
+        )
     except ImportError as error:
         return f"unreadable ({type(error).__name__}: {error.name})"
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -432,7 +435,7 @@ def evaluate(event: Event, post: Post) -> list[str]:
             continue
         state = facts[member.head].state
         if state is None:
-            tier = member_tier(member)
+            tier = member_tier(member, repository=event.repository)
             if tier == "trivial":
                 print(f"{label}: Trivial tier, no review required")
             else:

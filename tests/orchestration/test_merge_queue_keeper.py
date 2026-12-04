@@ -25,6 +25,8 @@ HEAD_B = "b" * 40
 @pytest.fixture(autouse=True)
 def product_policy(monkeypatch: pytest.MonkeyPatch, configured_roots) -> None:
     """Return the keeper policy, read through the hermetic product tree."""
+    from lu_machinery.orchestration import fleet_repos
+
     policy = DeployPaths(
         content_path_prefixes=("curriculum/",),
         site_code_path_exceptions=frozenset(),
@@ -38,6 +40,26 @@ def product_policy(monkeypatch: pytest.MonkeyPatch, configured_roots) -> None:
         return policy
 
     monkeypatch.setattr(sweep, "load_deploy_paths", load)
+    real_catalog = fleet_repos.load_fleet_repos()
+    fixture_catalog = {
+        **real_catalog,
+        "unit-public": fleet_repos.FleetRepo(
+            key="unit-public",
+            github="unit/public",
+            local_name="unit-public",
+            role="public-monorepo",
+            default=False,
+            admission_policy=fleet_repos.POLICY_REL,
+        ),
+        "unit-private-infra": fleet_repos.FleetRepo(
+            key="unit-private-infra",
+            github="unit/private-infra",
+            local_name="unit-private-infra",
+            role="private-infra",
+            default=False,
+        ),
+    }
+    monkeypatch.setattr(fleet_repos, "load_fleet_repos", lambda *_a, **_kw: fixture_catalog)
 
 
 def pr(**changes: Any) -> dict[str, Any]:

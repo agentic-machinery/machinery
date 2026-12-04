@@ -700,12 +700,13 @@ def _refuse_incomplete_seats(dest, number, head, runner, cwd, environment):
         if not isinstance(login, str) or not re.fullmatch(r"\S+", login):
             raise ValueError
         verdict_login = configured_recorder_login or login
+        repo_ref = entry[0].repo.key if entry is not None else _github_slug_or_none(dest)
         file_rows = [item for page in files for item in page]
         paths = pr_file_paths(file_rows)
-        tier = classify_pr_files(file_rows)
+        tier = classify_pr_files(file_rows, repository=repo_ref)
         # A review run on a Trivial head is held to Low's non-author rule.
         low_tier = tier in {"trivial", "low"}
-        content = changes_learner_content(paths)
+        content = changes_learner_content(paths, repository=repo_ref)
         verdict = lookup_verdict(
             [item for page in pages for item in page], head, verdict_login, learner_content=content, low_tier=low_tier,
         )
@@ -1035,7 +1036,8 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
         raise gate.PublishBlocked(recovery.spent_reason(prior))
     comments = fetch("comments", number=number)
     files = fetch("pr-files", number=number)
-    content = changes_learner_content(files)
+    repo_ref = catalog_entry[0].repo.key if catalog_entry is not None else _github_slug_or_none(dest)
+    content = changes_learner_content(files, repository=repo_ref)
     identity = fetch("identity")
     login = identity.get("login") if isinstance(identity, dict) else None
     if not isinstance(login, str) or not login:
@@ -1867,7 +1869,9 @@ def _pr_create_tier(
     if len(files) >= _PR_COMPARE_FILES_LIMIT:
         # GitHub REST compare caps files at 300; unseen files cannot be proved Trivial.
         return "high"
-    return classify_pr_files(files)
+    entry = _fleet_catalog_entry(dest, environment)
+    repo_ref = entry[0].repo.key if entry is not None else gh_repo
+    return classify_pr_files(files, repository=repo_ref)
 
 
 def _pr_edit_tier(
@@ -1905,7 +1909,9 @@ def _pr_edit_tier(
         raise gate.PublishBlocked(
             f"PR_TIER_UNVERIFIABLE: PR #{number} files payload in {gh_repo} is malformed; nothing was updated."
         )
-    return classify_pr_files([item for page in pages for item in page])
+    entry = _fleet_catalog_entry(dest, environment)
+    repo_ref = entry[0].repo.key if entry is not None else gh_repo
+    return classify_pr_files([item for page in pages for item in page], repository=repo_ref)
 
 
 def _fetch_issue_document(

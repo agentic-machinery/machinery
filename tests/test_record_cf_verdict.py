@@ -316,7 +316,9 @@ def test_head_and_branch_mismatch_refused(monkeypatch, low_review, tmp_path):
     task.update(model=CURRENT_SOL, agent="codex")
     (tasks / "review-one.json").write_text(json.dumps(task))
     # This fixture's product-independent policy must be shared with the recorder as well.
-    monkeypatch.setattr(sweep, "changes_learner_content", lambda paths: any(p.startswith("curriculum/") for p in paths))
+    monkeypatch.setattr(
+        sweep, "changes_learner_content", lambda paths, *_a, **_kw: any(p.startswith("curriculum/") for p in paths)
+    )
     result = recorder.record("review-one", pr_number=1, task_root=tasks, lock_root=tmp_path / "locks")
     assert result["verdict"] == "APPROVED" and statuses[-1]["state"] == "pending"
     assert sweep.lookup_verdict(comments, task["worktree_base_sha"], "fleet", second_review=True,
@@ -334,7 +336,7 @@ def test_head_and_branch_mismatch_refused(monkeypatch, low_review, tmp_path):
     assert context == {"second_review": False, "repository": "owner/repo", "learner_content": False, "low_tier": True}
     # A missing product policy cannot crash after publication or waive learner seats.
     monkeypatch.setattr(sweep, "changes_learner_content",
-                        lambda _: (_ for _ in ()).throw(sweep.DeployPathsError("policy unavailable")))
+                        lambda _paths, *_a, **_kw: (_ for _ in ()).throw(sweep.DeployPathsError("policy unavailable")))
     unknown = recorder.record("review-one", pr_number=1, lock_root=tmp_path / "locks")
     assert unknown["verdict"] == "APPROVED" and statuses[-1]["state"] == "pending" and len(comments) == 2
     assert recorder.head_approval_context(tmp_path, "a" * 40, repository="owner/repo", fetch=False)["learner_content"] is True
@@ -914,7 +916,11 @@ def test_republish_withheld_refuses_comment_without_timestamps(low_review, tmp_p
 
 
 def setup_record(monkeypatch, tmp_path, **kwargs):
+    from lu_machinery.orchestration import fleet_repos
+
     result = _setup_record(monkeypatch, tmp_path, **kwargs)
+    catalog = recorder.load_fleet_repos()
+    monkeypatch.setattr(fleet_repos, "load_fleet_repos", lambda *_a, **_kw: catalog)
     # The fixture owns GitHub reads. The package also reads the PR file list
     # before choosing its learner-content seats; this is an ordinary code PR.
     monkeypatch.setattr(
@@ -2773,9 +2779,10 @@ def test_metadata_only_release_manifest_merges_without_a_ukrainian_seat(monkeypa
           else row for row in rows], True),
     ):
         classified = sweep.pr_file_paths(files)
-        assert sweep.requires_ukrainian_behavior_receipt(classified) is needs_ukrainian
+        product_repo = "learn-ukrainian/learn-ukrainian.github.io"
+        assert sweep.requires_ukrainian_behavior_receipt(classified, repository=product_repo) is needs_ukrainian
         verdict = sweep.lookup_verdict(
-            comments, SHA, "fleet", learner_content=sweep.changes_learner_content(classified),
+            comments, SHA, "fleet", learner_content=sweep.changes_learner_content(classified, repository=product_repo),
         )
         assert verdict.state == (sweep.NEEDS_SEAT if needs_ukrainian else "APPROVED")
         if needs_ukrainian:

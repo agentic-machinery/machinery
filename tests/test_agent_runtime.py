@@ -3854,7 +3854,7 @@ def test_pr_create_applies_explicit_and_inherited_milestones_and_refuses_invalid
     from lu_machinery.publish import github as pub
     from lu_machinery.review import tiers as review_tiers
 
-    monkeypatch.setattr(review_tiers, "classify_pr_files", lambda _rows: "trivial")
+    monkeypatch.setattr(review_tiers, "classify_pr_files", lambda _rows, **_kw: "trivial")
     scanned: list[tuple[str, str]] = []
 
     def fake_check_texts(_dest, texts, *, environment=None, field_names=None):
@@ -3963,7 +3963,7 @@ def test_pr_create_milestone_patch_confirmation_not_found_and_rate_limit(tmp_pat
     from lu_machinery.review import tiers as review_tiers
 
     monkeypatch.setattr(gate, "check_texts", lambda *_a, **_kw: None)
-    monkeypatch.setattr(review_tiers, "classify_pr_files", lambda _rows: "trivial")
+    monkeypatch.setattr(review_tiers, "classify_pr_files", lambda _rows, **_kw: "trivial")
     milestones_page = [[{"number": 13, "title": "v0.11.0", "state": "open"}]]
 
     def _guard_get(argv):

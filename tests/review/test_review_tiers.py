@@ -417,8 +417,9 @@ def _release_cut() -> list[dict[str, str]]:
 @pytest.mark.usefixtures("configured_roots")
 def test_docs_only_pr_is_trivial():
     """Defect class: root documentation for people still demands a review of record."""
-    assert classify_pr_files([_modified("CHANGELOG.md"), _modified("README.md")]) == "trivial"
-    assert classify_pr_files([{"filename": "SECURITY.md", "status": "removed"}]) == "trivial"
+    repo = "learn-ukrainian/learn-ukrainian.github.io"
+    assert classify_pr_files([_modified("CHANGELOG.md"), _modified("README.md")], repository=repo) == "trivial"
+    assert classify_pr_files([{"filename": "SECURITY.md", "status": "removed"}], repository=repo) == "trivial"
 
 
 @pytest.mark.usefixtures("configured_roots")
@@ -461,7 +462,8 @@ def test_agents_extensions_and_model_facing_docs_are_not_trivial(path):
 @pytest.mark.usefixtures("configured_roots")
 def test_release_adoption_lock_bump_is_trivial():
     """Defect class: the product's adoption of an accepted release still needs a review."""
-    assert classify_pr_files([_modified("requirements-machinery.lock", LOCK_BUMP)]) == "trivial"
+    repo = "learn-ukrainian/learn-ukrainian.github.io"
+    assert classify_pr_files([_modified("requirements-machinery.lock", LOCK_BUMP)], repository=repo) == "trivial"
     # The adoption PR that also fixes product tests takes the tests' tier.
     assert classify_pr_files([
         _modified("requirements-machinery.lock", LOCK_BUMP), _modified("tests/test_orient_api.py"),

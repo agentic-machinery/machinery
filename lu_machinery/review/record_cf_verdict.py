@@ -2692,7 +2692,7 @@ def _pr_files_and_tier(
     except SweepError:
         # The budget uses its smallest default and reviewer qualification stays conservative.
         return None, None
-    return rows, classify_pr_files(rows)
+    return rows, classify_pr_files(rows, repository=repository)
 
 
 def _trusted_markers(
@@ -2797,10 +2797,10 @@ def _clean_merge_descent_prover(
     return prove
 
 
-def _learner_content(paths: Iterable[str]) -> bool:
+def _learner_content(paths: Iterable[str], *, repository: str | None = None) -> bool:
     """An unreadable product policy cannot waive the learner seats."""
     try:
-        return integration_sweep.changes_learner_content(paths)
+        return integration_sweep.changes_learner_content(paths, repository=repository)
     except DeployPathsError:
         return True
 
@@ -2821,7 +2821,8 @@ def head_approval_context(repo_root: Path, head: str, *, repository: str, fetch:
     paths = pr_file_paths(rows)
     return {
         "second_review": False, "repository": repository,
-        "learner_content": _learner_content(paths), "low_tier": classify_pr_files(rows) == "low",
+        "learner_content": _learner_content(paths, repository=repository),
+        "low_tier": classify_pr_files(rows, repository=repository) == "low",
     }
 
 
@@ -4684,7 +4685,7 @@ def record(
         raise RecordError("PR has no attributed author commits")
     file_rows, tier = _pr_files_and_tier(GitHubAdapter(review_root), github.active, number)
     low_tier = tier == "low" and not ukrainian and review_mode == "cross_family"
-    learner_content = file_rows is None or _learner_content(pr_file_paths(file_rows))
+    learner_content = file_rows is None or _learner_content(pr_file_paths(file_rows), repository=github.active)
     shared = review_mode == "cross_family" and not ukrainian and not low_tier and facts.shared_commit
     mixed_pair = review_mode == "cross_family" and not ukrainian and not low_tier and facts.mixed_family and (
         not shared or family in facts.excluded_families
