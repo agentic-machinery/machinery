@@ -270,28 +270,31 @@ def _ledger_refs(task_root: Path, active_slugs: dict[str, str]) -> set[str]:
 
 def _stats_runs(task_root: Path, *, apply: bool) -> set[tuple[str, str]]:
     batch_root = task_root.parent
-    counts = model_stats_rows.backfill(task_root, batch_root, dry_run=not apply)
-    if counts.get("unreadable"):
-        raise ValueError("model stats backfill incomplete")
     # read_rows deliberately returns only the most recent row for a task ID.
     # Older nonces still have durable rows and can coexist with a hot retry.
     path = model_stats_rows.rows_path(batch_root)
+    runs: set[tuple[str, str]] = set()
     try:
         fd = os.open(path, _READ_FLAGS)
     except FileNotFoundError:
-        return set()
-    runs: set[tuple[str, str]] = set()
-    with os.fdopen(fd, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise ValueError("unsafe model stats ledger")
-        for line in stream:
-            row = model_stats_rows._load_line(line)
-            if (not isinstance(row, dict) or row.get("schema") != model_stats_rows.ROW_SCHEMA
-                    or not _task_id(row.get("task_id")) or not model_stats_rows._well_formed(row)):
-                raise ValueError("unreadable model stats row")
-            nonce = row.get("run_nonce")
-            if nonce:
-                runs.add((row["task_id"], nonce))
+        pass
+    else:
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("unsafe model stats ledger")
+            for line in stream:
+                row = model_stats_rows._load_line(line)
+                if (not isinstance(row, dict) or row.get("schema") != model_stats_rows.ROW_SCHEMA
+                        or not _task_id(row.get("task_id")) or not model_stats_rows._well_formed(row)):
+                    raise ValueError("unreadable model stats row")
+                nonce = row.get("run_nonce")
+                if nonce:
+                    runs.add((row["task_id"], nonce))
+    # Both modes plan from the same existing evidence. Rows repaired by an
+    # apply run can qualify their families on the following pass.
+    counts = model_stats_rows.backfill(task_root, batch_root, dry_run=not apply)
+    if counts.get("unreadable"):
+        raise ValueError("model stats backfill incomplete")
     return runs
 
 
@@ -462,7 +465,9 @@ def _classify(parent: str, fd: int, name: str) -> tuple[str, str | None]:
         try:
             record, _ = _read_record(fd, name)
         except (OSError, ValueError):
-            record = None
+            # A receipt suffix can also be the suffix of a legitimate task
+            # ID. Unreadable bytes cannot establish which writer owns it.
+            return "unknown", None
         if record is not None:
             task_id = record.get("task_id")
             if _task_id(task_id) and task_id in _record_ids(name):
@@ -525,7 +530,14 @@ def _inventory(task_root: Path, fds: dict[str, int], mounts: frozenset[str]) -> 
         # The reaper moves snapshot/result files alongside stamped records.
         # Resolve against the adjacent record, never the timestamp spelling alone.
         key = Path(entry.parent) / entry.task_id
-        entry.task_id = record_owners.get(key, entry.task_id)
+        owner = record_owners.get(key)
+        if (entry.kind == ".snapshots" and (stamp := _STAMPED_SNAPSHOTS.fullmatch(entry.name))
+                and owner != stamp["base"]):
+            entry.task_id = None
+            entry.state, entry.reason = "unknown", "stamped_snapshot_owner_unknown"
+            continue
+        if owner is not None:
+            entry.task_id = owner
     return entries
 
 

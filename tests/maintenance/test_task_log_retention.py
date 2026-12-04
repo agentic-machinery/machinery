@@ -284,6 +284,8 @@ def test_toctou_changed_and_unlink_failure_excluded_from_eligible_bytes(
     outside.write_bytes(b"p" * 500)
     os.utime(outside, (old.timestamp(), old.timestamp()))
 
+    _seed_stats(tasks)
+
     real_lock_task = task_log_retention._lock_task
     raced = False
 
@@ -619,12 +621,35 @@ def test_family_pass_deletes_eligible_bulk_after_floor(
     lock.touch()
     foreign = tasks / "expired.some-new-format"
     foreign.touch()
+    # A JSON receipt suffix can also be the suffix of another legal task ID.
+    damaged_record = tasks / "midway.tool-results.json"
+    damaged_record.write_text("{")
+    (tasks / "midway.tool-results.json.lock").touch()
+    # A legacy stamped snapshot needs the matching archived record. An
+    # ordinary task ID may coincide with the stamped name.
+    stamp = "20261010T093001Z"
+    _write_record(archive, f"another.{stamp}.archived", old=old)
+    unmatched_snapshot = archive / f"another.snapshots.{stamp}.archived"
+    unmatched_snapshot.mkdir()
     _seed_stats(tasks)
+    missing_stats = _family(tasks, "missing-stats", old)
+    assert task_log_retention.main([]) == 0
+    preview = _summary(capsys)
+    assert _held(preview)["model_stats_missing"] == len(missing_stats)
     assert task_log_retention.main(["--apply"]) == 0
     assert all(not path.exists() for path in (*expired, mid_prompt, mid_artifact))
-    assert all(path.exists() for path in (kept_record, kept_result, lock, foreign))
+    assert all(path.exists() for path in (
+        kept_record, kept_result, lock, foreign, damaged_record, unmatched_snapshot, *missing_stats,
+    ))
     summary = _summary(capsys)
-    assert int(summary["deleted_entries"]) == len(expired) + 2
+    assert int(summary["deleted_entries"]) == len(expired) + 3
+    assert summary["deleted_entries"] == preview["eligible_entries"]
+    assert _held(summary)["model_stats_missing"] == len(missing_stats)
+    assert task_log_retention.main([]) == 0
+    assert int(_summary(capsys)["eligible_entries"]) == len(missing_stats)
+    assert task_log_retention.main(["--apply"]) == 0
+    assert int(_summary(capsys)["deleted_entries"]) == len(missing_stats)
+    assert all(not path.exists() for path in missing_stats)
     assert store.read("expired", missing_ok=True) is None
     assert cli.main(["status", "expired"]) != 0
     capsys.readouterr()
@@ -635,7 +660,9 @@ def test_family_pass_deletes_eligible_bulk_after_floor(
     assert remaining and remaining["result"] == "sealed reply\n"
     with pytest.raises(record_cf_verdict.RecordError, match="unavailable"):
         record_cf_verdict._task("expired", tasks)
-    assert {row["task_id"] for row in process_report.read_model_stats(tasks.parent).rows[0]} == {"expired", "midway"}
+    assert {row["task_id"] for row in process_report.read_model_stats(tasks.parent).rows[0]} == {
+        "expired", "midway", f"another.{stamp}.archived", "missing-stats",
+    }
 
 
 def test_report_only_mode_deletes_nothing(
