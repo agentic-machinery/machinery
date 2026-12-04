@@ -97,13 +97,19 @@ def test_v10_migration_is_idempotent_and_has_authority_tables(tmp_path: Path) ->
 
     The pinned version is deliberately a literal, not ``MIGRATIONS[-1]``
     compared to itself: adding a migration must be a conscious edit here,
-    with the new tables asserted below. Head is 11 since #513 moved alert
-    lifecycle metadata into the Fleet authority store.
+    with the new tables asserted below. Head is 12 since #2051 indexed the
+    delivery claim order and the open-delivery deadline reclaim.
     """
     connection = sqlite3.connect(tmp_path / "comms.sqlite3")
     try:
-        assert apply_migrations(connection) == MIGRATIONS[-1].version == 11
-        assert apply_migrations(connection) == 11, "re-applying the ledger must be an idempotent no-op"
+        assert apply_migrations(connection) == MIGRATIONS[-1].version == 12
+        assert apply_migrations(connection) == 12, "re-applying the ledger must be an idempotent no-op"
+        delivery_indexes = {
+            str(row[1]): [str(column[2]) for column in connection.execute(f"PRAGMA index_info({row[1]})")]
+            for row in connection.execute("PRAGMA index_list(authority_deliveries)")
+        }
+        assert delivery_indexes["idx_authority_delivery_order"] == ["state", "recipient", "created_at", "delivery_id"]
+        assert delivery_indexes["idx_authority_delivery_open_deadline"] == ["state", "deadline_at"]
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert {"routing_reservations", "routing_reservation_decisions", "routing_circuit_state"} <= tables
         assert {

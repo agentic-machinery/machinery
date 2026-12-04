@@ -613,6 +613,16 @@ _V11_STATEMENTS = (
 )""",
 )
 
+# #2051: a delivery claim reads only open rows, in claim order. The first index
+# serves the ordered claim (state = 'queued' AND recipient = ? ORDER BY
+# created_at, delivery_id) without sorting the recipient's whole backlog; the
+# second serves the claim's deadline reclaim over open rows without scanning
+# every terminal delivery the store has ever held.
+_V12_STATEMENTS = (
+    "CREATE INDEX IF NOT EXISTS idx_authority_delivery_order ON authority_deliveries(state, recipient, created_at, delivery_id)",
+    "CREATE INDEX IF NOT EXISTS idx_authority_delivery_open_deadline ON authority_deliveries(state, deadline_at)",
+)
+
 MIGRATIONS = (
     Migration(version=1, name="fleet-comms-v1-contracts", statements=_V1_STATEMENTS),
     Migration(
@@ -657,6 +667,7 @@ MIGRATIONS = (
         statements=_V10_STATEMENTS,
     ),
     Migration(version=11, name="fleet-comms-v11-alert-consumers", statements=_V11_STATEMENTS),
+    Migration(version=12, name="fleet-comms-v12-delivery-claim-order", statements=_V12_STATEMENTS),
 )
 
 # During the pre-merge #6159 soak, one development build applied the v5
