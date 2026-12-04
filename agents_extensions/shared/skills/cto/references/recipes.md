@@ -150,9 +150,11 @@ guarded remover.
   pick an author only when every seat of that plan is eligible. A resolver preview that only adds the new author's
   family can return a different plan, so it does not settle this.
 
-Record each new in-flight task with `lu-driver-state add --lane cto --kind inflight`, its
-owner and done condition. Attach its task ID with `link <id> task <task-id>` and record the
-FULL run nonce with `note <id> <text>` so the tracker handoff can re-arm its wait.
+Record each new in-flight task with
+`lu-driver-state add --lane cto --kind inflight --task-id <task-id> --statement "<work>" --owner <owner> --done-when "<condition>"`.
+Record the full run nonce with `lu-driver-state note <id> "<run-nonce>"` so the tracker
+handoff can re-arm its wait. Use `next_action` for work without a dispatch and
+`handoff_note` for session handoffs.
 
 Run every dispatch through the scratch table helper. It builds each
 `dispatch.py dispatch` argv from a table and logs stdout and stderr per task; grep the log

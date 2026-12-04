@@ -7,6 +7,7 @@ import json
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import psycopg
@@ -101,16 +102,74 @@ def test_check_flags_cover_grace_and_terminal_states():
     now = datetime(2026, 10, 21, tzinfo=UTC)
     row = {
         "status": "open",
-        "kind": "commitment",
+        "kind": "next_action",
+        "owner": None,
         "created_utc": now - timedelta(hours=13),
         "target_utc": now - timedelta(hours=1),
     }
-    assert tracker.flags_for(row, set(), None, 0, now) == ["UNOWNED", "STALE", "OVERDUE"]
-    assert tracker.flags_for({**row, "status": "done"}, set(), None, 0, now) == ["DONE_WITHOUT_EVIDENCE"]
-    assert tracker.flags_for({**row, "status": "done"}, set(), None, 1, now) == []
-    assert tracker.flags_for({**row, "status": "dropped"}, set(), None, 0, now) == []
-    assert tracker.flags_for(row, {"task"}, now, 0, now) == ["OVERDUE"]
-    assert tracker.flags_for({**row, "created_utc": now, "target_utc": None}, set(), None, 0, now) == []
+    assert tracker.flags_for(row, None, 0, now) == ["UNOWNED", "STALE", "OVERDUE"]
+    assert tracker.flags_for({**row, "status": "done"}, None, 0, now) == ["DONE_WITHOUT_EVIDENCE"]
+    assert tracker.flags_for({**row, "status": "done"}, None, 1, now) == []
+    assert tracker.flags_for({**row, "status": "dropped"}, None, 0, now) == []
+    assert tracker.flags_for({**row, "owner": " \t"}, now, 0, now) == ["UNOWNED", "OVERDUE"]
+    assert tracker.flags_for({**row, "created_utc": now, "target_utc": None}, None, 0, now) == []
+
+
+def test_owned_item_without_link_is_not_unowned():
+    """Catch the UNOWNED check ignoring the stored owner."""
+    now = datetime(2026, 12, 4, tzinfo=UTC)
+    row = {
+        "status": "open",
+        "kind": "next_action",
+        "created_utc": now - timedelta(hours=3),
+        "target_utc": None,
+        "owner": "fixture-seat",
+    }
+    assert tracker.flags_for(row, None, 0, now) == []
+
+
+def test_record_kinds_never_stale():
+    """Catch record kinds flagged as stale solely because of age."""
+    now = datetime(2026, 12, 4, tzinfo=UTC)
+    row = {
+        "status": "open",
+        "created_utc": now - timedelta(hours=13),
+        "target_utc": None,
+        "owner": "fixture-seat",
+    }
+    for kind in ("operator_order", "standing_order", "decision", "commitment", "handoff_note", "owner_wait"):
+        assert tracker.flags_for({**row, "kind": kind}, None, 0, now) == [], kind
+    for kind in ("inflight", "next_action", "blocker", "goal"):
+        assert tracker.flags_for({**row, "kind": kind}, None, 0, now) == ["STALE"], kind
+
+
+def test_inflight_add_requires_task_id(monkeypatch, capsys):
+    """Catch creation of an inflight item that check can never settle."""
+    connection = MagicMock()
+    conn = connection.__enter__.return_value
+    conn.execute.return_value.fetchone.return_value = {"id": "C-0001"}
+    monkeypatch.setattr(tracker, "connect", lambda: connection)
+    args = [
+        "add",
+        "--lane",
+        "cto",
+        "--kind",
+        "inflight",
+        "--statement",
+        "Track the dispatch",
+        "--done-when",
+        "The task settles",
+    ]
+    assert tracker.main([*args, "--owner", "fixture-seat"]) == 2
+    assert "--kind inflight requires --task-id" in capsys.readouterr().err
+    assert tracker.main([*args, "--owner", "  ", "--task-id", "fixture-task"]) == 2
+    assert "--owner must not be blank" in capsys.readouterr().err
+    assert tracker.main([*args, "--owner", "fixture-seat", "--task-id", "fixture-task"]) == 0
+    assert capsys.readouterr().out == "C-0001\n"
+    conn.execute.assert_any_call(
+        "INSERT INTO driver_state.link (item_id,kind,ref) VALUES (%s,'task',%s)",
+        ("C-0001", "fixture-task"),
+    )
 
 
 def test_public_help_and_explicit_tasks_dir(monkeypatch, tmp_path, capsys):
@@ -255,10 +314,16 @@ def test_actor_defaults_use_worker_then_explicit_environment_and_cli_override(mo
 def test_owner_wait_is_not_flagged_unowned_or_stale():
     """Catch the tracker flagging an ask that only the owner can answer (UNOWNED after 2 h, STALE after 12 h)."""
     now = datetime(2026, 11, 30, tzinfo=UTC)
-    row = {"status": "open", "kind": "owner_wait", "created_utc": now - timedelta(hours=3), "target_utc": None}
-    assert tracker.flags_for(row, set(), None, 0, now) == []
-    assert tracker.flags_for({**row, "created_utc": now - timedelta(hours=13)}, set(), None, 0, now) == []
-    assert tracker.flags_for({**row, "kind": "commitment"}, set(), None, 0, now) == ["UNOWNED"]
+    row = {
+        "status": "open",
+        "kind": "owner_wait",
+        "owner": None,
+        "created_utc": now - timedelta(hours=3),
+        "target_utc": None,
+    }
+    assert tracker.flags_for(row, None, 0, now) == []
+    assert tracker.flags_for({**row, "created_utc": now - timedelta(hours=13)}, None, 0, now) == []
+    assert tracker.flags_for({**row, "kind": "commitment"}, None, 0, now) == ["UNOWNED"]
 
 
 @pytest.mark.parametrize(
