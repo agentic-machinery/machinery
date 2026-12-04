@@ -137,10 +137,10 @@ def command(sandbox, argv, **extra):
     """
     override = extra.pop("LU_OPSEC_OVERRIDE", None)
     line = ('export LU_OPSEC_OVERRIDE="$1"; ' if override is not None else "") + 'shift; "$@"; exit $?'
-    env = _env(PATH=os.pathsep.join([str(sandbox.shim.parent), str(sandbox.real_git_dir), os.defpath]),
-               LU_PRODUCT_ROOT=str(sandbox.root), LEARN_UKRAINIAN_PRIMARY_REPO_ROOT=str(sandbox.root),
-               LU_STATE_ROOT=str(sandbox.root),
-               LEARN_UKRAINIAN_PYTHON=sys.executable, **extra)
+    env = sandbox.env(
+        PATH=os.pathsep.join([str(sandbox.shim.parent), str(sandbox.real_git_dir), os.defpath]),
+        **extra,
+    )
     return subprocess.run(
         ["bash", "-c", line, "bash", override or "", *argv],
         cwd=sandbox.work,
@@ -180,7 +180,7 @@ def drive(sandbox, *steps, body="clean body", **extra):
 
 
 def log_rows(sandbox):
-    log = sandbox.root / "batch_state/opsec/overrides.jsonl"
+    log = sandbox.override_log
     return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
 
@@ -345,7 +345,7 @@ def test_clean_publish_and_push_under_an_override_claim_nothing(sandbox):
     outcome = drive(sandbox, "comment", "push", body="clean body", LU_OPSEC_OVERRIDE=REASON)
     assert outcome["comment"] == 0 and outcome["push"]["status"] == 0, outcome
     assert _remote_has(sandbox, clean) and sandbox.sent.exists()
-    assert not (sandbox.root / "batch_state/opsec").exists()
+    assert not sandbox.override_log.parent.exists()
 
 
 # --- Only claimants receive the override (review-9681 F2) ---
