@@ -724,6 +724,13 @@ jobs:
                   self.collect_errors += worker["collect_errors"]
 
               def pytest_runtest_logreport(self, report):
+                  if report.failed:
+                      # A cancelled job never reaches the session-end summary,
+                      # so name each failed or errored node as its report arrives.
+                      source = getattr(report, "node", None)
+                      worker = source.gateway.id if source is not None else "main"
+                      kind = "FAILED" if report.when == "call" else "ERROR"
+                      print(f"machinery-recorder: {kind} {report.nodeid} when={report.when} worker={worker}", flush=True)
                   node = report.nodeid
                   key = (node, report.when)
                   if key in self.reports:
