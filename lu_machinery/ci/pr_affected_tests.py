@@ -626,6 +626,181 @@ def dependent_tiers(
     return sorted(direct), sorted(shared - direct), sorted((indirect & regular) - direct - shared)
 
 
+
+def _path_list(value: object) -> list[str]:
+    """A record field that must be a list of repository paths."""
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError("expected a list of paths")
+    return value
+
+
+def _selection_edges(targets: set[str], deleted: set[str], base: str) -> list[tuple[str, str]]:
+    """File edges `importing_tests` uses, including a deleted module's base-tree importers."""
+    from lu_machinery.ci import components
+    from lu_machinery.common.repo_root import product_root
+
+    sources = components.python_sources()
+    scan = candidate_scan(tuple(sources.items()), tuple(components.tracked_paths()))
+    edges = list(scan["file_edges"])
+    if deleted:
+        tree = tree_entries(base)
+        blobs = tuple((name, meta[2]) for name, meta in tree.items() if name.endswith(".py") and meta[1] == "blob")
+        indexed = components.indexed_python_sources(str(product_root()), blobs, ())
+        base_scan = components.scan_imports(indexed, set(tree))
+        edges.extend(edge for edge in base_scan["file_edges"] if edge[1] in deleted)
+    return edges
+
+
+def _shard_selection_fits(selected: set[str], durations: dict[str, float], default: float) -> bool:
+    """Whether `selected` fits in the PR shard cap, using the partition's own cost and assign."""
+    from lu_machinery.ci.split_tests import assign
+
+    budget = SAFE_SECONDS + EXTRA_DEPENDENCY_SECONDS
+    available = budget - PR_SHARD_SETUP_SECONDS
+    costs = {path: durations.get(path, default) for path in selected}
+    if any(type(value) not in {int, float} or not math.isfinite(value) or value < 0 for value in costs.values()):
+        return False
+    files = sorted(path for path in selected if "::" not in path or guard_file(path) not in selected)
+    if any(costs[path] > available for path in files):
+        return False
+    if not files:
+        return True
+    floor = max(1, math.ceil(sum(costs[path] for path in files) / available))
+    if floor > PR_SHARD_LIMIT:
+        return False
+    for count in range(floor, min(PR_SHARD_LIMIT, len(files)) + 1):
+        shards = assign(files, costs, count)
+        estimates = [PR_SHARD_SETUP_SECONDS + sum(costs[path] for path in shard) for shard in shards]
+        if max(estimates) <= budget:
+            return True
+    return False
+
+
+def _admit_deferred_direct_importers(
+    selected: set[str],
+    deferred: list[str],
+    edges: list[tuple[str, str]],
+    targets: set[str],
+    durations: dict[str, float],
+    default: float,
+) -> set[str]:
+    """Direct importers the one-job fill deferred, in the order a six-shard plan can still run.
+
+    The fill stops at one job's safe budget, then the shard partition only packs what survived
+    it. An expensive test named for the changed module, and an importer with no recorded
+    duration (costed at the 95th percentile, so the fill never prefers it), stay out of PR CI
+    even when a shard has room. Admit the named tests first, then unrecorded importers one
+    changed module at a time (narrow fan-in first), then recorded importers the same way,
+    cheapest first, and stop a module when its next file does not fit.
+    """
+    modules = {path for path in targets if path.endswith(".py")}
+    importers: dict[str, set[str]] = {module: set() for module in modules}
+    for importer, target in edges:
+        if target in importers and TEST.fullmatch(importer):
+            importers[target].add(importer)
+    order = sorted(modules, key=lambda module: (len(importers[module]), module))
+    stem_owner = {PurePosixPath(module).stem: module for module in order}
+    narrowest: dict[str, str] = {}
+    for module in order:
+        for importer in importers[module]:
+            narrowest.setdefault(importer, module)
+
+    def home(path: str) -> str | None:
+        named = stem_owner.get(PurePosixPath(path).stem.removeprefix("test_"))
+        if named is not None and path in importers[named]:
+            return named
+        return narrowest.get(path)
+
+    chosen = set(selected)
+    admitted: set[str] = set()
+
+    def take(path: str) -> bool:
+        if path in chosen or not _shard_selection_fits(chosen | {path}, durations, default):
+            return False
+        chosen.add(path)
+        admitted.add(path)
+        return True
+
+    pending = [path for path in deferred if home(path) is not None]
+    named = sorted(
+        (
+            path
+            for path in pending
+            if PurePosixPath(path).stem.removeprefix("test_") in stem_owner
+            and path in importers[stem_owner[PurePosixPath(path).stem.removeprefix("test_")]]
+        ),
+        key=lambda path: (durations.get(path, default), path),
+    )
+    for path in named:
+        take(path)
+    recorded = set(durations)
+
+    def drain(buckets: dict[str, list[str]], *, stop_when_blocked: bool) -> None:
+        while True:
+            progress = False
+            for module in order:
+                queue = buckets[module]
+                if not queue:
+                    continue
+                path = queue.pop(0)
+                if take(path):
+                    progress = True
+                elif stop_when_blocked:
+                    queue.clear()
+            if not progress:
+                return
+
+    drain(
+        {
+            module: sorted(
+                (path for path in pending if home(path) == module and path not in recorded and path not in admitted),
+                key=lambda path: (durations.get(path, default), path),
+            )
+            for module in order
+        },
+        stop_when_blocked=False,
+    )
+    drain(
+        {
+            module: sorted(
+                (path for path in pending if home(path) == module and path in recorded and path not in admitted),
+                key=lambda path: (durations.get(path, default), path),
+            )
+            for module in order
+        },
+        stop_when_blocked=True,
+    )
+    return admitted
+
+
+def _assign_held_shards(record: dict, durations: dict[str, float], default: float) -> None:
+    """Shard `run_files` as it stands. The caller has already checked that the set fits."""
+    from lu_machinery.ci.split_tests import assign
+
+    budget = SAFE_SECONDS + EXTRA_DEPENDENCY_SECONDS
+    available = budget - PR_SHARD_SETUP_SECONDS
+    selected = set(_path_list(record["run_files"]))
+    costs = {path: durations.get(path, default) for path in selected}
+    files = sorted(path for path in selected if "::" not in path or guard_file(path) not in selected)
+    floor = max(1, math.ceil(sum(costs[path] for path in files) / available))
+    shards: list[list[str]] | None = None
+    estimates: list[float] | None = None
+    for count in range(floor, min(PR_SHARD_LIMIT, len(files)) + 1):
+        placed = assign(files, costs, count)
+        trial = [PR_SHARD_SETUP_SECONDS + sum(costs[path] for path in shard) for shard in placed]
+        if max(trial) <= budget:
+            shards, estimates = placed, trial
+            break
+    if shards is None or estimates is None:
+        raise ValueError("admitted PR importers do not fit the shard budget")
+    record.update(
+        run_files=files,
+        deferred_files=sorted(set(_path_list(record["deferred_files"])) - set(files)),
+        shards=shards,
+        shard_estimates=estimates,
+        estimate_seconds=max(estimates),
+    )
+
 def plan(
     base: str, candidate: str, *, importers: bool = True, required_tests: tuple[str, ...] | None = None,
 ) -> dict:
@@ -852,7 +1027,20 @@ def _plan(base: str, candidate: str, *, importers: bool, required_tests: tuple[s
     }
     if required_tests is not None:
         executed = execution_tests(sources, selectable) if sources else set()
-        return partition_pr_tests(record, executed, durations, default, set(mandatory))
+        record = partition_pr_tests(record, executed, durations, default, set(mandatory))
+        # The one-job fill above never sees the six-shard budget. Put back direct importers
+        # it deferred, while that budget still holds, without dropping what the partition kept.
+        deferred_now = set(_path_list(record["deferred_files"]))
+        deferred_direct = [path for path in direct if path in deferred_now]
+        if deferred_direct and sources:
+            admitted = _admit_deferred_direct_importers(
+                set(_path_list(record["run_files"])), deferred_direct,
+                _selection_edges(sources, deleted, base), sources, durations, default,
+            )
+            if admitted:
+                record["run_files"] = sorted(set(_path_list(record["run_files"])) | admitted)
+                _assign_held_shards(record, durations, default)
+        return record
     return record
 
 
