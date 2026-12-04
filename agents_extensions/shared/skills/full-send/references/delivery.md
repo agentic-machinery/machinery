@@ -126,12 +126,15 @@ Proof is evidence observed in this session: command output, a reproduction, a ru
 Every item must hold on the **current** head. A moved head voids the verdict and the CI.
 
 1. Proof covers every change in the diff.
-2. A recorded exact-head APPROVE from the reviewer of record (`review-loop`), with no open
+2. Except for a Trivial-tier PR (review policy section 2: no review of record; the publisher's
+   merge guard treats it as required CI only), a recorded exact-head APPROVE from the reviewer
+   of record (`review-loop`), with no open
    blocker applicable to that head ([policy §3](../../review-loop/references/policy.md#3-findings),
    [§4](../../review-loop/references/policy.md#4-convergence)). For an inherited blocker assigned
    elsewhere, approval requires exact-head evidence and the reviewer's confirmation under
    [policy §4](../../review-loop/references/policy.md#4-convergence). A missing or unverified
-   disposition still blocks. The optional DeepSeek pre-check (DS-PRECHECK-1101) is never a review
+   disposition still blocks. A recorded rejection or unreadable review evidence blocks a
+   Trivial-tier head too. The optional DeepSeek pre-check (DS-PRECHECK-1101) is never a review
    of record and never satisfies or waives this gate.
 3. Same-head PR CI green, the same with or without a merge queue: no blocking check on the live
    head pending, red or cancelled, including the PR `CI Gate` (affected tests and Frontend, not

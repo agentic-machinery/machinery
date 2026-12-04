@@ -102,6 +102,9 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
    and record that evidence in the PR body. In the machinery worktree, commit the
    candidate and run `bash .github/workflows/semgrep-check.sh origin/main` before pushing.
    Use the intended comparison base if it differs from `origin/main`.
+   Before pushing, the author may run the deterministic pre-PR checks that already exist: read
+   the scoped diff (`git diff origin/main...HEAD`), run the affected tests, and run `blast-radius`
+   for consumers. They are not a review of record and never satisfy or waive step 5.
 4. **Open or update the PR after pushing the head** ([pr-body](references/pr-body.md)).
    Push the branch and open a non-draft PR so CI runs on the exact head. PR CI runs
    Frontend and the affected tests (changed tests, tests that import or read changed files,
@@ -162,7 +165,8 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
    for step 8. Any other reading (a failed read, a missing or non-boolean field) means stop;
    never guess. `headRefOid`
    must equal the head of the recorded APPROVE and of green PR CI, which is the same in both
-   kinds: no blocking check on that head pending, red or cancelled, the `CI Gate` among them
+   kinds (a Trivial-tier change has no recorded APPROVE to match: `headRefOid` must equal the
+   green PR CI head, and a recorded rejection or unreadable review evidence still blocks): no blocking check on that head pending, red or cancelled, the `CI Gate` among them
    where the repository runs one. `pr-merge`'s merge guard refuses otherwise before it enqueues
    or merges. If CI evidence that arrived
    after the verdict materially undermines it (for example a failure in code the review relied
@@ -170,7 +174,7 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
    admits; a fix that moves the head returns to step 4.
    Send follow-ups to the CTO through Fleet Comms
    (`"$PY" -I -m lu_machinery.fleet_comms channel publish … --recipient claude-cto`; the CTO's one durable recipient, never a `claude-cto-<id>` name).
-8. **Drain the inbox, then land** at the approved head, once step 7 holds for the kind you read.
+8. **Drain the inbox, then land** at the approved head (a Trivial-tier change: the green-CI head), once step 7 holds for the kind you read.
    Before you land, tick each acceptance-criterion box on the card your PR body closes, with
    its evidence, because the merge closes the card (`publish issue-edit --body-file`).
 
@@ -182,7 +186,7 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
      merge-group CI Gate on the real candidate. Queued is not merged. A PR the CTO labelled
      `merge-priority` after its exact-head approval enqueues at the front of the queue on its
      own (`workflow.md` § Merge policy, priority line); never apply that label yourself.
-   - No merge queue: `pr-merge` squash-merges the PR directly, pinned to the approved head.
+   - No merge queue: `pr-merge` squash-merges the PR directly, pinned to the approved head (Trivial tier: the green-CI head).
      Step 7 is the whole landing gate; no merge-group run exists to wait for, so its absence is
      no reason to stop.
 
