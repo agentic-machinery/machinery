@@ -24,11 +24,12 @@ import os
 import re
 import stat
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -121,6 +122,10 @@ class _Read:
         if self._events is None:
             self._events = self._load()
         return self._events
+
+    @cached_property
+    def stage_events(self) -> _StageEvents:
+        return _StageEvents(self.events)
 
     def as_of(self, until: datetime) -> _Read:
         """Pin the read before deduplication, so an append cannot replace a row on a later page."""
@@ -550,7 +555,7 @@ def _work_result(read: _Read, events: Sequence[dict[str, Any]], *, query: str, t
               "unknown_reasons": unknown_reasons,
               "timeline": page, "timeline_truncated": len(page) < len(entries), "timeline_total": len(entries),
               "next_offset": offset + len(page) if start else None,
-              "runs": _task_runs(read.events, task_id)[-settings.max_items:] if task_id is not None else []}
+              "runs": _task_runs(read.stage_events, task_id)[-settings.max_items:] if task_id is not None else []}
     return read.envelope(query, result, considered=len(entries))
 
 
@@ -768,6 +773,46 @@ def _opened_landings(events: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str
     return by_run
 
 
+class _StageEvents:
+    """Index the visible events once for all stage windows on one read."""
+
+    def __init__(self, events: Sequence[Mapping[str, Any]]) -> None:
+        self.events = events
+        self.opened_landings = _opened_landings(events)
+        self.settlements: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+        self.pr_offsets: dict[tuple[str | None, int], list[int]] = defaultdict(list)
+        for offset, event in enumerate(events):
+            kind = event["event_type"]
+            if kind == emit.SETTLEMENT_EVENT:
+                task_id = event["task_id"]
+                self.settlements[task_id].append(event)
+                requested = event.get("requested_task_id")
+                if requested is not None and requested != task_id:
+                    self.settlements[requested].append(event)
+                if event.get("mode") == "workspace-write":
+                    prs = set(event.get("opened_prs") or ()) | set(event.get("delivery_prs") or ())
+                elif event.get("mode") == _REVIEW_MODE and event.get("pr") is not None:
+                    prs = {event["pr"]}
+                else:
+                    continue
+            elif kind in {emit.LANDING_EVENT, emit.REVIEW_EVENT}:
+                prs = {event["pr"]}
+            else:
+                continue
+            for pr in prs:
+                self.pr_offsets[event.get("repo"), pr].append(offset)
+
+    def for_prs(self, repo: str | None, prs: set[int]) -> list[Mapping[str, Any]]:
+        # A writer can appear under several PRs. Keep each event once, in source order,
+        # so equal timestamps and repeated evidence resolve as in the original event stream.
+        offsets = {offset for pr in prs for offset in self.pr_offsets.get((repo, pr), [])}
+        return [self.events[offset] for offset in sorted(offsets)]
+
+
+def _delivered_prs(run: Mapping[str, Any], opened_landings: set[int]) -> set[int]:
+    return set(run.get("delivery_prs") or ()) | opened_landings
+
+
 def run_split(events: Sequence[Mapping[str, Any]], run: Mapping[str, Any], runs_of_task: int,
               opened_landings: set[int]) -> dict[str, Any]:
     """One run's stage spans and additive split (``runs[]`` of ``trace``; ``split_state`` says why it may be
@@ -775,7 +820,7 @@ def run_split(events: Sequence[Mapping[str, Any]], run: Mapping[str, Any], runs_
     ``complete``)."""
     start, end = _time(run.get("running_at")), _time(run.get("provider_exited_at"))
     execution = None if start is None or end is None or end < start else (start, end)
-    prs = set(run.get("delivery_prs") or ()) | opened_landings
+    prs = _delivered_prs(run, opened_landings)
     block: dict[str, Any] = {"run_nonce": run["run_nonce"], "settled_at": run["ts"],
                              "execution_s": None if execution is None else round(_length([execution]), 3),
                              "delivery_prs": sorted(prs) if prs else run.get("delivery_prs"), "spans": [],
@@ -809,17 +854,18 @@ def _slowest(seconds: Mapping[str, float | None]) -> str:
     return max(SPAN_STAGES, key=lambda stage: seconds[stage] or 0.0)
 
 
-def _task_runs(events: Sequence[Mapping[str, Any]], task_id: str, *,
-               opened_landings: Mapping[tuple[str, str], Mapping[int, datetime]] | None = None,
+def _task_runs(index: _StageEvents, task_id: str, *,
                until: datetime | None = None) -> list[dict[str, Any]]:
-    if opened_landings is None:
-        opened_landings = _opened_landings(events)
-    settled = [event for event in events if event["event_type"] == emit.SETTLEMENT_EVENT
-               and _matches_task(event, task_id)]
-    return [run_split(events, run, len(settled), {
-        pr for pr, merged_at in opened_landings.get((run["task_id"], run["run_nonce"]), {}).items()
-        if until is None or merged_at <= until
-    }) for run in settled if until is None or _event_time(run) <= until]
+    settled = index.settlements.get(task_id, [])
+    splits = []
+    for run in settled:
+        if until is not None and _event_time(run) > until:
+            continue
+        opened = {pr for pr, merged_at in index.opened_landings.get((run["task_id"], run["run_nonce"]), {}).items()
+                  if until is None or merged_at <= until}
+        events = index.for_prs(run.get("repo"), _delivered_prs(run, opened))
+        splits.append(run_split(events, run, len(settled), opened))
+    return splits
 
 
 def _percentile(values: Sequence[float], percent: int) -> float | None:
@@ -845,7 +891,7 @@ def stage_aggregate(read: _Read, *, since: str | None = None, hours: int | None 
     window = _window(since, hours, settings, until=until)
     since_time, until_time = window
     events = read.events
-    opened_landings = _opened_landings(events)
+    index = read.stage_events
     tasks: set[str] = set()
     linked: set[tuple[str, int]] = set()
     settled = legacy = 0
@@ -853,7 +899,7 @@ def stage_aggregate(read: _Read, *, since: str | None = None, hours: int | None 
         if event["event_type"] != emit.SETTLEMENT_EVENT or (settled_at := _event_time(event)) > until_time:
             continue
         recorded = set(event.get("delivery_prs") or ())
-        opened = {pr: merged_at for pr, merged_at in opened_landings.get(
+        opened = {pr: merged_at for pr, merged_at in index.opened_landings.get(
             (event["task_id"], event["run_nonce"]), {}).items() if merged_at <= until_time}
         linked.update((event["repo"], pr) for pr in recorded)
         linked.update((event["repo"], pr) for pr in opened)
@@ -875,7 +921,7 @@ def stage_aggregate(read: _Read, *, since: str | None = None, hours: int | None 
     for task_id in sorted(tasks):
         # Every run whose delivery was recorded, carried or not: one that could not be carried keeps the task's split
         # unknown, wherever it falls in the task's history.
-        runs = [run for run in _task_runs(events, task_id, opened_landings=opened_landings, until=until_time)
+        runs = [run for run in _task_runs(index, task_id, until=until_time)
                 if run["split_state"] not in _UNDELIVERED]
         complete = all(run["split_state"] == "complete" for run in runs)
         totals = {stage: round(sum(run["stage_seconds"][stage] for run in runs), 3) if complete else None
