@@ -44,14 +44,25 @@ if TYPE_CHECKING:
     from lu_machinery.review.first_pass_report import FirstPassInputs
 
 
-_PROCESS_REPORT_STATS_REFRESH_S = 300.0
+_PROCESS_REPORT_REFRESH_S = 300.0
 
 
-def process_report_stats_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[FirstPassInputs]:
-    snapshot: PeriodicSnapshot[FirstPassInputs] = ctx.runtime.get_or_create_derived(
-        "process-report-model-stats",
-        lambda: PeriodicSnapshot(lambda: process_report.read_model_stats(ctx.roots.batch_state_dir),
-                                 _PROCESS_REPORT_STATS_REFRESH_S, dormant_wait_s=SWR_DORMANT_READ_WAIT_S),
+@dataclass(frozen=True)
+class _ProcessReportSnapshot:
+    report: dict[str, Any]
+    model_stats: FirstPassInputs
+
+
+def _process_report_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[_ProcessReportSnapshot]:
+    def build_snapshot() -> _ProcessReportSnapshot:
+        batch_state = ctx.roots.batch_state_dir
+        inputs = process_report.read_model_stats(batch_state)
+        read = telemetry_query.open_read(batch_state, telemetry_query.TRUSTED_CALLER)
+        return _ProcessReportSnapshot(process_report.build(read, model_stats=lambda: inputs), inputs)
+
+    snapshot: PeriodicSnapshot[_ProcessReportSnapshot] = ctx.runtime.get_or_create_derived(
+        "process-report",
+        lambda: PeriodicSnapshot(build_snapshot, _PROCESS_REPORT_REFRESH_S, dormant_wait_s=SWR_DORMANT_READ_WAIT_S),
     )
     return snapshot
 
@@ -62,7 +73,7 @@ async def _telemetry_lifespan(app):
     if ctx is None:
         yield
         return
-    async with process_report_stats_snapshot(ctx).lifespan():
+    async with _process_report_snapshot(ctx).lifespan():
         yield
 
 
@@ -405,9 +416,15 @@ async def telemetry_v1_capacity(request: Request, task_id: str | None = Query(No
 async def telemetry_v1_process_report(request: Request, until: str | None = Query(None),
                                       ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """The weekly process report (#1880): flow metrics this week against last week, with denominators, unknown
-    shares and the top bottleneck. Model-stats metrics are answered only for the trusted local caller."""
+    shares and the top bottleneck. Trusted default reads use the last complete report."""
+    if until is None and _caller(request) is telemetry_query.TRUSTED_CALLER:
+        # On the event loop, read() wakes a dormant refresh without waiting for it.
+        snapshot, age = _process_report_snapshot(ctx).read()
+        document = snapshot.report
+        freshness = {**document["freshness"], "report_stale": age >= _PROCESS_REPORT_REFRESH_S}
+        return JSONResponse(content={**document, "freshness": freshness}, headers=_NO_STORE)
     return await _answer(request, ctx, lambda read: process_report.build(
-        read, until=until, model_stats=lambda: process_report_stats_snapshot(ctx).read()[0]))
+        read, until=until, model_stats=lambda: _process_report_snapshot(ctx).read()[0].model_stats))
 
 
 # --- /api/telemetry/v1/tasks & host-configured observability links (TEL-UI-1128) ------------------------------------

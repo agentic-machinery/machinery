@@ -329,6 +329,7 @@ def test_monitor_route_reads_each_model_stats_input_once_for_both_weeks(
     body = response.json()
     assert body["caller_scope"] == "trusted"
     assert body["generated_at"] == NOW.isoformat()
+    assert body["freshness"]["report_stale"] is False
     assert historical.status_code == 200
     assert historical.json()["window"]["until"] == historical_end
     first_pass = _metric(body, "first_pass_approval_rate")
