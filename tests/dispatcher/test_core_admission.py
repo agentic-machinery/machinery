@@ -407,12 +407,13 @@ def test_dispatch_refuses_a_write_worker_at_the_cap_with_one_line(admission_disp
     assert not (admission_dispatch.box.tasks / "adm-worker.json").exists()
 
 
-def test_read_only_dispatch_is_exempt(admission_dispatch, monkeypatch, capsys):
-    """Ported from tests/test_delegate_admission.py::test_read_only_dispatch_is_exempt."""
+def test_read_only_dispatch_skips_the_write_cap_but_records_the_pool_check(admission_dispatch, monkeypatch, capsys):
+    """Ported from tests/test_delegate_admission.py::test_read_only_dispatch_is_exempt; #2107 adds the pool check."""
     monkeypatch.setenv("DISPATCH_MAX_LIVE_WRITE_WORKERS", "0")
     assert admission_dispatch.dispatch(mode="read-only") == 0
-    assert "admission" not in capsys.readouterr().err
-    assert "admission" not in store.read("adm-worker")
+    assert "dispatch admission: admitted — mode read-only: shared pool check only" in capsys.readouterr().err
+    admission = store.read("adm-worker")["admission"]
+    assert admission["admitted"] is True and admission["live_workers"] == 0
 
 
 @pytest.mark.parametrize("gate,cause,rc", [
@@ -475,8 +476,9 @@ def test_full_shared_pool_refuses_a_write_worker(admission_dispatch, tmp_path, m
     pool = _fake_pool(tmp_path / "lu.slice", current=21 * 1024**3, file_cache=1024**3 // 2)
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
     assert admission_dispatch.dispatch() == 3
-    assert ("lu.slice non-cache use 20.5 GiB plus a 2.5 GiB worker reserve exceeds MemoryHigh 21.0 GiB "
-            "(DISPATCH_WORKER_MEM_RESERVE_GIB=2.5)") in capsys.readouterr().err
+    assert ("lu.slice committed memory 20.5 GiB (non-cache use 20.5 GiB plus 0.0 GiB of reserves not yet used by "
+            "0 live worker(s) of every mode, each counted at least 2.5 GiB) plus a 2.5 GiB worker reserve exceeds "
+            "MemoryHigh 21.0 GiB (DISPATCH_WORKER_MEM_RESERVE_GIB=2.5)") in capsys.readouterr().err
     assert not admission_dispatch.spawned
     assert not (admission_dispatch.box.repo / ".worktrees").exists()
     _assert_pre_start_refusal(_admission_refusal("adm-worker"), "admission_capacity")
@@ -987,14 +989,14 @@ def test_early_refusal_reports_an_invalid_threshold_as_an_invalid_request(admiss
     assert lock_refusal["admission"]["forced"] is False
 
 
-def test_read_only_dispatch_on_an_overloaded_host_is_exempt(admission_dispatch, monkeypatch, capsys):
+def test_read_only_dispatch_on_an_overloaded_host_skips_host_checks(admission_dispatch, monkeypatch, capsys):
     """Ported from tests/test_delegate_admission.py::test_read_only_dispatch_on_an_overloaded_host_is_exempt."""
     from lu_machinery.orchestration import dispatch_admission
 
     overloaded = dispatch_admission.HostProbe(mem_available_bytes=1024**3, load1=40.0, cpu_count=8, proc_available=True)
     monkeypatch.setattr(dispatch_admission, "probe_host", lambda: overloaded)
     assert admission_dispatch.dispatch(mode="read-only") == 0
-    assert "admission" not in capsys.readouterr().err
+    assert "MemAvailable" not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("failure", ["prompt-collision", "log-directory", "interrupted-setup"])

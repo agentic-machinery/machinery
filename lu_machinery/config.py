@@ -8,7 +8,8 @@ and live in ``scripts/curriculum/pedagogy_config.py`` (#12680).
 
 # Dispatch admission (#8645 part A; scripts/orchestration/dispatch_admission.py).
 # Legacy dispatch admission refuses a new write-capable worker (workspace-write,
-# danger) when any check fails; read-only dispatches are exempt. An environment
+# danger) when any check fails; a read-only dispatch gets only the release pause
+# and the shared pool check (#2107). An environment
 # variable with the same name overrides each default; `--force-admission
 # "<reason>"` can override host checks for one dispatch and records its reason.
 # Disk and subscription meter refusals are mandatory.
@@ -32,9 +33,11 @@ DISPATCH_MIN_METER_LAUNCH_INTERVAL_S = 30.0
 DISPATCH_MIN_MEM_AVAILABLE_GIB = 8.5
 # 1-minute load average divided by os.cpu_count(); refused above this.
 DISPATCH_MAX_LOAD_PER_CPU = 1.0
-# Shared lu.slice pool (#9975): refused when the pool's non-reclaimable use
-# (memory.current minus file cache) plus this per-worker reserve, in GiB, would
-# exceed lu.slice memory.high. Skipped when the cgroup files are missing.
+# Shared lu.slice pool (#9975, #2107): a worker of any mode is refused when the
+# pool's committed memory plus this per-worker reserve, in GiB, would exceed
+# lu.slice memory.high. Committed is the pool's non-reclaimable use
+# (memory.current minus file cache) plus, for each live worker of any mode, the
+# part of this reserve it does not use yet. Skipped when the cgroup files are missing.
 DISPATCH_WORKER_MEM_RESERVE_GIB = 2.5
 # Host test-slot pool (#10662): refused while more test runs than this wait for
 # slots (scripts/common/test_slots.py). Skipped when the pool is disabled.

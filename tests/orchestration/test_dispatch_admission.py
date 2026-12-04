@@ -816,13 +816,12 @@ def test_every_failed_check_is_named_in_one_refusal_line(tmp_path, probe):
         assert name in line
 
 
-def test_read_only_mode_is_exempt_without_scanning(tmp_path, monkeypatch):
-    monkeypatch.setattr(adm, "scan_task_records", lambda *_a, **_k: pytest.fail("read-only must not scan"))
-    monkeypatch.setattr(adm, "probe_host", lambda *_a, **_k: pytest.fail("read-only must not probe"))
+def test_read_only_mode_skips_host_checks(tmp_path, monkeypatch):
+    monkeypatch.setattr(adm, "probe_host", lambda *_a, **_k: pytest.fail("read-only must not probe the host"))
 
     decision = adm.evaluate("read-only", tmp_path / "tasks", thresholds=_LIMITS)
 
-    assert decision.exempt and decision.admitted
+    assert decision.admitted and decision.probe is None
 
 
 def test_without_proc_memory_and_cpu_are_unknown_and_only_the_cap_applies(tmp_path, monkeypatch):
@@ -864,7 +863,7 @@ def test_probe_host_reads_meminfo_and_loadavg(tmp_path):
     assert probe.cpu_steal_ticks == 8
     assert probe.cpu_total_ticks == 558
     snapshot = adm.AdmissionDecision(
-        mode="workspace-write", exempt=False, admitted=True, thresholds=_LIMITS, probe=probe
+        mode="workspace-write", admitted=True, thresholds=_LIMITS, probe=probe
     ).to_record()
     assert (snapshot["cpu_steal_ticks"], snapshot["cpu_total_ticks"]) == (8, 558)
 
@@ -1066,8 +1065,9 @@ def test_full_shared_pool_refuses_a_write_worker(tmp_path, probe, monkeypatch):
     assert not decision.admitted
     [failure] = decision.failures
     assert failure == (
-        "lu.slice non-cache use 20.5 GiB plus a 2.5 GiB worker reserve exceeds MemoryHigh 21.0 GiB "
-        "(DISPATCH_WORKER_MEM_RESERVE_GIB=2.5)"
+        "lu.slice committed memory 20.5 GiB (non-cache use 20.5 GiB plus 0.0 GiB of reserves not yet used by "
+        "0 live worker(s) of every mode, each counted at least 2.5 GiB) plus a 2.5 GiB worker reserve exceeds "
+        "MemoryHigh 21.0 GiB (DISPATCH_WORKER_MEM_RESERVE_GIB=2.5)"
     )
     record = decision.to_record()
     assert record["pool_nonreclaimable_gib"] == 20.5
@@ -1141,10 +1141,49 @@ def test_healthy_test_host_never_reads_the_real_pool(tmp_path, probe, monkeypatc
     assert "lu.slice pool check skipped (test host)" in decision.summary()
 
 
-def test_read_only_dispatch_does_not_probe_the_pool(tmp_path, monkeypatch):
-    monkeypatch.setattr(adm, "probe_pool", lambda *_a, **_k: pytest.fail("read-only must not probe the pool"))
+def test_pool_check_reserves_memory_for_every_live_worker_of_any_mode(tmp_path, monkeypatch):
+    """Defect class: admission admits a burst whose already-admitted workers have not yet grown (#2107).
 
-    assert adm.evaluate("read-only", tmp_path / "tasks").admitted
+    The pool shows only what workers use now. Live workers of every mode (read-only, write, orchestrator turn,
+    pid-less admission hold) still owe the rest of their reserve, so a new worker of any mode must be refused once
+    that committed memory plus its own reserve exceeds the pool limit. A grown worker counts at its measured size.
+    """
+    pool = _fake_pool(tmp_path / "lu.slice", current=10 * _GIB, file_cache=0)
+    grown = _fake_pool(pool / "lu-dispatch.slice" / "grown-unit.scope", current=4 * _GIB, file_cache=0)
+    young = _fake_pool(pool / "lu-dispatch.slice" / "young-unit.scope", current=_GIB, file_cache=0)
+    assert grown.is_dir() and young.is_dir()
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    monkeypatch.setattr(adm, "probe_host", lambda *_a, **_k: _healthy_probe())
+    tasks = tmp_path / "tasks"
+    _record(tasks, "grown-reader", pid=11, mode="read-only", launch_mode="scope", launch_unit="grown-unit")
+    _record(tasks, "young-reader", pid=12, mode="read-only", launch_mode="scope", launch_unit="young-unit")
+    _record(tasks, "unmeasured-reader", pid=13, mode="read-only", launch_mode="popen-fallback")
+    _record(tasks, "turn", pid=14, orchestrator={"stream": "epic:1"})
+    _record(tasks, "hold", pid=None, status="spawning", mode="read-only")
+    limits = replace(_LIMITS, max_live_write_workers=10)
+
+    decisions = {
+        mode: adm.evaluate(mode, tasks, pid_alive=lambda _pid: True, thresholds=limits)
+        for mode in ("read-only", "workspace-write")
+    }
+
+    # 10 GiB used; grown 4 GiB owes nothing, young 1 GiB owes 1.5, three unmeasured owe 2.5 each: 19 GiB committed.
+    for mode, decision in decisions.items():
+        assert not decision.admitted, mode
+        assert decision.live_worker_ids == ("grown-reader", "hold", "turn", "unmeasured-reader", "young-reader")
+        [failure] = decision.failures
+        assert failure.startswith("lu.slice committed memory 19.0 GiB (non-cache use 10.0 GiB plus 9.0 GiB")
+        assert "5 live worker(s) of every mode" in failure
+        assert "exceeds MemoryHigh 21.0 GiB" in failure
+        record = decision.to_record()
+        assert record["live_workers"] == 5
+        assert record["pool_committed_gib"] == 19.0
+    with pytest.raises(host_admission.Refused) as refused:
+        host_admission.report(decisions["read-only"])
+    assert refused.value.code == 3
+    assert "lu.slice committed memory 19.0 GiB" in str(refused.value)
+    roomy = replace(limits, worker_mem_reserve_gib=2.0)
+    assert adm.evaluate("read-only", tasks, pid_alive=lambda _pid: True, thresholds=roomy).admitted
 
 
 def test_deployment_env_file_fills_thresholds_the_environment_does_not_set(tmp_path):
