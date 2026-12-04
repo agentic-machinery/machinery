@@ -2513,7 +2513,7 @@ _PR_PROOFS = {
     "PR repository invariants": ("pr-invariants-proof", "pr-repo-wide.xml"),
 }
 _PR_PYTEST_SHARD_JOB = re.compile(r"pytest \(([1-9][0-9]*)\)")
-_PR_PYTEST_UPLOAD_STEPS = frozenset({"Upload pytest JUnit report", "Retry pytest JUnit report upload"})
+_PR_PYTEST_UPLOAD_STEPS = ("Upload pytest JUnit report", "Retry pytest JUnit report upload")
 _GITHUB_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 
@@ -2606,17 +2606,23 @@ def _run_names_pr(run: Mapping[str, Any], number: int) -> bool | None:
     return True if numbers == {number} else None
 
 
-def _proof_upload_window(job: Mapping[str, Any], step_names: Collection[str] = ()) -> tuple[str, str] | None:
+def _proof_upload_window(job: Mapping[str, Any], step_names: tuple[str, str] | None = None) -> tuple[str, str] | None:
     """GitHub's recorded interval for the successful upload in this attempt's job."""
     steps = job.get("steps")
     if not isinstance(steps, list):
         return None
-    uploads = [
-        step for step in steps if isinstance(step, dict) and step.get("conclusion") == "success"
-        and isinstance(name := step.get("name"), str)
-        and (name in step_names if step_names else name.startswith("Run actions/upload-artifact@"))
-    ]
-    if len(uploads) != 1:
+    named_steps = [step for step in steps if isinstance(step, dict) and isinstance(step.get("name"), str)]
+    if step_names is None:
+        uploads = [step for step in named_steps if step["name"].startswith("Run actions/upload-artifact@")
+                   and step.get("conclusion") == "success"]
+    else:
+        primary, retry = step_names
+        # A retry runs after a primary failure. GitHub may report that primary as successful
+        # because of continue-on-error, so the retry is authoritative if it ran.
+        uploads = [step for step in named_steps if step["name"] == retry and step.get("conclusion") != "skipped"]
+        if not uploads:
+            uploads = [step for step in named_steps if step["name"] == primary]
+    if len(uploads) != 1 or uploads[0].get("conclusion") != "success":
         return None
     job_start, job_end = job.get("started_at"), job.get("completed_at")
     start, end = uploads[0].get("started_at"), uploads[0].get("completed_at")

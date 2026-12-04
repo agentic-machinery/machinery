@@ -2407,8 +2407,8 @@ def _failed_pr_attempt(
     steps = [{"name": upload_name, "conclusion": "success",
               "started_at": "2026-12-02T03:02:00Z", "completed_at": "2026-12-02T03:02:01Z"}]
     if delayed:
-        steps[0]["conclusion"] = "failure"
-        steps.append({**steps[0], "name": "Retry pytest JUnit report upload", "conclusion": "success"})
+        steps.append({**steps[0], "name": "Retry pytest JUnit report upload"})
+        steps[0].update(started_at="2026-12-02T03:01:00Z", completed_at="2026-12-02T03:01:01Z")
 
     class FailedCi(_CiGitHub):
         root = state
