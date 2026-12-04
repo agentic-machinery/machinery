@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 
+from lu_machinery import host_context
 from lu_machinery.common.repo_root import machinery_root
 from lu_machinery.opsec import git_push
 from lu_machinery.opsec import prepublish as gate
@@ -232,8 +233,19 @@ def _instantiate_sandbox(tmp_path: Path, template: _SandboxTemplate, *, remote: 
     shutil.copytree(template.private_fixture, tmp_path / "private-fixture")
     tooling = tmp_path / "private-fixture/tools/public_opsec_scan"
 
+    # Publishers and hooks in fresh processes share this test's audit state.
+    state_root = tmp_path / "state"
+    state_root.mkdir(mode=0o700)
+    binding = tmp_path / "host-state.json"
+    binding.touch(mode=0o600)
+    binding.write_text(
+        json.dumps({"schema": "machinery.sandbox-state.v1", "state_root": str(state_root)}),
+        encoding="utf-8",
+    )
+
     class Sandbox:
         shim = root / "lu_machinery/agent_runtime/shims/git"
+        override_log = state_root / "batch_state/opsec/overrides.jsonl"
 
         def __init__(self):
             self.root, self.tooling, self.remote, self.work, self.tmp = root, tooling, remote, work, tmp_path
@@ -251,15 +263,22 @@ def _instantiate_sandbox(tmp_path: Path, template: _SandboxTemplate, *, remote: 
             _git(cwd, "commit", "-q", "-am", message)
             return _git(cwd, "rev-parse", "HEAD")
 
+        def env(self, **extra):
+            return _env(**{
+                host_context.CONTEXT_ENV: str(binding),
+                # The child binding must agree with the state aliases pytest installs.
+                **{name: str(path) for name, path in host_context._state_assertions(state_root).items()},
+                "LU_PRODUCT_ROOT": str(self.root),
+                "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT": str(self.root),
+                "LEARN_UKRAINIAN_PYTHON": sys.executable,
+                **extra,
+            })
+
         def push(self, *args, cwd=None, **extra):
             return subprocess.run(
                 [str(self.shim), *args],
                 cwd=cwd or self.work,
-                env=_env(**{
-                    "LU_PRODUCT_ROOT": str(self.root), "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT": str(self.root),
-                    "LU_STATE_ROOT": str(self.root),
-                    "LEARN_UKRAINIAN_PYTHON": sys.executable, **extra,
-                }),
+                env=self.env(**extra),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -786,7 +805,7 @@ def test_override_is_logged_and_single_use(push_sandbox):
     push_sandbox.commit("subject " + TOKEN)
     first = push_sandbox.push("push", "origin", "HEAD:refs/heads/feature", LU_OPSEC_OVERRIDE="synthetic false positive")
     assert first.returncode == 0, first.stderr
-    log = push_sandbox.root / "batch_state/opsec/overrides.jsonl"
+    log = push_sandbox.override_log
     rows = [json.loads(line) for line in log.read_text().splitlines()]
     assert len(rows) == 1 and rows[0]["rule_ids"] == ["synthetic-rule"]
     assert rows[0]["reason"] == "synthetic false positive" and TOKEN not in log.read_text()
