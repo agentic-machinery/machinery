@@ -232,14 +232,18 @@ def test_planning_ranks_product_blocker_and_withholds_colliding_cards(tmp_path, 
         assert result["coverage"]["open_issues"] == 19
         assert result["coverage"]["dependency_unknown"] == 1
         assert result["blockers"][0] == {
-            "ref": product_ref, "direct": 3, "total": 6, "created_at": "2026-01-02T03:04:05Z"}
-        assert {"ref": None, "direct": 1, "total": 1, "created_at": None} in result["blockers"]
+            "ref": product_ref, "private": False, "direct": 3, "total": 6, "created_at": "2026-01-02T03:04:05Z"}
+        # Every blocker says what it is: a public one by ref, a private one typed and unnamed.
+        assert {"ref": None, "private": True, "direct": 1, "total": 1, "created_at": None} in result["blockers"]
         assert result["blocked"][0] == {"ref": f"{machinery}#503", "blocked_by": [product_ref], "private_blockers": 0}
         assert result["ready_now"] == [{"ref": f"{machinery}#585"}, {"ref": product_ref}]
         assert result["coverage"]["path_conflicts"] == 1
-        assert result["coverage"]["scope_unknown"] == 7
+        assert result["coverage"]["scope_unknown"] == 6
         assert {"ref": f"{machinery}#584", "path_status": "path_conflicts"} in result["ready"]
-        for issue_number in range(591, 597):
+        # A named path with prose beside it is a floor: free of workers, never ready now.
+        assert result["coverage"]["scope_partial"] == 1
+        assert {"ref": f"{machinery}#591", "path_status": "scope_partial"} in result["ready"]
+        for issue_number in range(592, 597):
             assert {"ref": f"{machinery}#{issue_number}", "path_status": "scope_unknown"} in result["ready"]
         assert private not in response.text
         assert "src/owned" not in response.text
@@ -307,7 +311,8 @@ def test_planning_reads_a_registered_repository_prefix_as_that_repository():
         f"{machinery}#7": "path_conflicts",
         f"{machinery}#8": "ready_now",
         f"{product}#9": "path_conflicts",
-        f"{product}#10": "scope_unknown",
+        # The bad line is skipped, and the valid line beside it still proves the overlap.
+        f"{product}#10": "path_conflicts",
         f"{product}#11": "path_conflicts",
         f"{product}#12": "path_conflicts",
         f"{product}#13": "scope_unknown",
@@ -321,8 +326,61 @@ def test_planning_reads_a_registered_repository_prefix_as_that_repository():
     assert all(row["ref"] != f"{product}#1" for row in withheld["ready_now"])
 
 
+@pytest.mark.parametrize(("line", "entries"), [
+    ("#2039 (GitHub rate limits) for the root cause of the stale snapshot.", ["#2039"]),
+    ("#1756 (an outcome per verdict) and #1667 (validity labels) landed.", ["#1756", "#1667"]),
+    ("sample/product#5 (plans 1-8) merged first, so the store is current.", ["sample/product#5"]),
+    ("#3; #4", ["#3", "#4"]),
+    ("None (PR #1949 handles the report separately)", []),
+    ("None. Reuse the generator if that work lands.", []),
+    ("#1, design approval and a CI environment", ["#1, design approval and a CI environment"]),
+    ("#1 or #2", ["#1 or #2"]),
+    ("#1 and access to review provenance", ["#1 and access to review provenance"]),
+    ("Designated approval before build", ["Designated approval before build"]),
+    ("Nonetheless #3 lands", ["Nonetheless #3 lands"]),
+])
+def test_planning_reads_references_that_open_a_dependency_line(line, entries):
+    """Defect class: a card's dependency line was unknown unless a reference stood alone on it.
+
+    Cards write ``#N (gloss) why``; those were counted dependency_unknown. A line that adds a
+    condition the reader cannot settle (a joined prose item, an alternative) must stay unresolved.
+    """
+    assert planning._dependency_entries([line]) == entries
+
+
+def test_planning_reads_paths_named_in_prose_scope_as_a_floor():
+    """Defect class: an In scope section written as prose gave no comparable paths at all.
+
+    The paths it names may prove a conflict with a live worker; when they do not, the card is
+    scope_partial and never ready now, because the prose part is not checked.
+    """
+    repo = "sample/machinery"
+    snap = planning.IssueSnapshot(
+        frozenset({repo}), {"machinery": repo},
+        {
+            (repo, 1): planning.Issue("free", "## In scope\n`lu_machinery/api` routers and their tests.\n"),
+            (repo, 2): planning.Issue("held", "## In scope\nThe reader in lu_machinery/review/verdict.py and its callers.\n"),
+            (repo, 3): planning.Issue("words", "## In scope\nRead/write N/A and CI/CD wording only.\n"),
+            (repo, 4): planning.Issue("list", "## In scope\n- lu_machinery/api/planning.py\n"),
+        },
+        {}, frozenset(), 1,
+    )
+    workers = {repo: planning.expand_claim("lu_machinery/review/")}
+    result = planning.project_issues(snap, workers, stale=False)
+    assert {row["ref"]: row["path_status"] for row in result["ready"]} == {
+        f"{repo}#1": "scope_partial", f"{repo}#2": "path_conflicts", f"{repo}#3": "scope_unknown",
+        f"{repo}#4": "ready_now",
+    }
+    assert result["ready_now"] == [{"ref": f"{repo}#4"}]
+
+
 def test_planning_forecast_matches_two_meter_readings(tmp_path, monkeypatch):
-    """Recent burn comes from two observations of one reset window, independent of the reported average."""
+    """Recent burn comes from two observations of one reset window, independent of the reported average.
+
+    Defect class: reader and scorecard publisher vocabulary drift. The publisher's pool labels
+    (``codex-b``) and its required-burn series must reach the planning row; a renamed series
+    or label left every pool's burn, unused allowance and workers needed null.
+    """
     now = datetime.now(UTC)
     earlier = now - timedelta(hours=2, minutes=10)
     reset = now + timedelta(hours=25)
@@ -340,13 +398,16 @@ def test_planning_forecast_matches_two_meter_readings(tmp_path, monkeypatch):
         samples.extend([
             series("lu_cto_source_ok", 1, previous=previous),
             series("node_textfile_mtime_seconds", when.timestamp(), previous=previous),
-            series("lu_cto_pool_left_percent", remaining, previous=previous, pool="claude-a"),
-            series("lu_cto_pool_reset_days", round((reset - when).total_seconds() / 86400, 1),
-                   previous=previous, pool="claude-a"),
         ])
+        for pool, left in (("claude-a", remaining), ("codex-b", remaining + 40)):
+            samples.extend([
+                series("lu_cto_pool_left_percent", left, previous=previous, pool=pool),
+                series("lu_cto_pool_reset_days", round((reset - when).total_seconds() / 86400, 1),
+                       previous=previous, pool=pool),
+            ])
     samples.extend([
         series("lu_cto_pool_burn_percent_per_hour", 0.9, pool="claude-a"),
-        series("lu_cto_pool_sustainable_percent_per_hour", 0.8, pool="claude-a"),
+        series("lu_cto_pool_required_burn_percent_per_hour", 0.8, pool="claude-a"),
     ])
     monkeypatch.setattr(planning, "_prometheus", lambda: samples)
     monkeypatch.setattr(planning.subscriptions, "subscriptions_snapshot", lambda **_: {"providers": [{
@@ -374,10 +435,15 @@ def test_planning_forecast_matches_two_meter_readings(tmp_path, monkeypatch):
     assert abs(claude["unused_pct"] - 8.46) < 0.1
     assert claude["burn_pct_per_hour"] == 0.462
     assert claude["reported_burn_pct_per_hour"] == 0.9
+    assert claude["sustainable_pct_per_hour"] == 0.8
     assert claude["workers_needed"] == 2
     assert claude["worker_samples"] == 12
-    assert pools["codex:b"]["remaining_pct"] == 60
-    assert pools["codex:b"]["unused_pct"] is None
+    codex = pools["codex:b"]
+    # The publisher reports no rates for this pool; the measured burn still computes.
+    assert codex["remaining_pct"] == 60 and codex["burn_pct_per_hour"] == 0.462
+    assert abs(codex["unused_pct"] - 48.46) < 0.1
+    assert codex["reported_burn_pct_per_hour"] is None and codex["sustainable_pct_per_hour"] is None
+    assert codex["workers_needed"] == 6  # 48.46 points over 25 hours at 0.35 per worker-hour
 
     meter_key = ctx_scoped_ttl_key(context, "planning", "meters", context.roots)
     for row in samples:

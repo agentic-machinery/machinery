@@ -39,21 +39,32 @@ METER_STALE_S = 1800.0  # Two cycles of the scorecard publisher.
 ISSUE_LIMIT = 2000  # The shared REST client's page ceiling.
 FORGE_TIMEOUT_S = 20.0
 _SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
+# A card's dependency line may open with its references, each with an optional parenthetical
+# gloss, joined by a comma, a semicolon or "and"; free text after them describes them.
+_LEADING_REF = re.compile(r"(?:[A-Za-z0-9][\w.-]*/[\w.-]+)?#[1-9][0-9]*(?![\w/#])(?:[ \t]*\([^()]*\))?", re.ASCII)
+_REF_JOIN = re.compile(r"[ \t]*(?:[,;][ \t]*(?:and\b[ \t]*)?|and\b[ \t]*|or\b[ \t]*)", re.I)
+_NO_DEPENDENCY = re.compile(r"none(?:[ \t]*[(.,;:]|[ \t]*$)", re.I)
 _SCOPE = re.compile(r"^##[ \t]+In scope[ \t]*$(.*?)(?=^#{1,2}[ \t]|\Z)", re.M | re.S)
 _SCOPE_ITEM = re.compile(r"^(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?(?:Paths:[ \t]*)?", re.I)
 _SCOPE_SEPARATOR = re.compile(r"\s*(?:[,;]\s*(?:and\s+)?|\s+and\s+)\s*")
 _SOURCE_LINE = re.compile(r":[1-9][0-9]*(?:-[1-9][0-9]*)?$")
 _PATH = re.compile(r"(?:\./)?[\w.@+-][\w.@+*/?\[\]-]*")
 _FILE_SUFFIX = re.compile(r"\.[A-Za-z][A-Za-z0-9_-]*$")
-_SCORECARD_POOLS = {"claude-a": "claude:a", "claude-b": "claude:b", "codex": "codex:a", "grok": "grok"}
+_PROSE_PATH = re.compile(r"`([^`\s]+)`|(?<![\w./`-])([\w.@+-][\w.@+*/?\[\]-]*/[\w.@+*/?\[\]-]*)")
+# The scorecard publisher's pool labels (its ``_POOL_LABELS``) for each subscription pool id.
+_SCORECARD_POOLS = {
+    "claude-a": "claude:a", "claude-b": "claude:b", "codex-a": "codex:a", "codex-b": "codex:b",
+    "agy": "agy:gemini", "agy-claude-gpt": "agy:claude_gpt", "grok-cursor": "grok",
+}
 _ALLOWANCE_POOLS = {"grok": "cursor", "agy:gemini": "gemini", "agy:claude_gpt": "agy_claude"}
 _METRICS = frozenset(f"lu_cto_pool_{field}" for field in (
-    "left_percent", "reset_days", "burn_percent_per_hour", "sustainable_percent_per_hour",
+    "left_percent", "reset_days", "burn_percent_per_hour", "required_burn_percent_per_hour",
 ))
 _LEFT = "lu_cto_pool_left_percent"
 _RESET = "lu_cto_pool_reset_days"
 _BURN = "lu_cto_pool_burn_percent_per_hour"
-_SUSTAIN = "lu_cto_pool_sustainable_percent_per_hour"
+# The burn that reaches the pool's effective target; the planning row reports it as the sustainable pace.
+_SUSTAIN = "lu_cto_pool_required_burn_percent_per_hour"
 _HEALTH = "lu_cto_source_ok"
 _MTIME = "node_textfile_mtime_seconds"
 _HISTORY_HOURS = 2
@@ -106,6 +117,37 @@ def _inventory(slug: str) -> tuple[dict[Ref, Issue], bool]:
             continue
         found[slug, value] = Issue(title, body if isinstance(body, str) else "", timestamp(row.get("createdAt")))
     return found, complete
+
+
+def _leading_refs(line: str) -> list[str] | None:
+    """The references a dependency line opens with, or None when it does not open with one.
+
+    A joiner followed by anything but another reference (``#1, design approval``) and an
+    alternative (``#1 or #2``) are conditions this reader cannot settle, so the line stays
+    unresolved.
+    """
+    refs: list[str] = []
+    rest = line
+    while match := _LEADING_REF.match(rest):
+        refs.append(match[0].split("(", 1)[0].strip())
+        rest = rest[match.end():]
+        if not (join := _REF_JOIN.match(rest)):
+            return refs
+        if join[0].strip().lower() == "or":
+            return None
+        rest = rest[join.end():]
+    return None
+
+
+def _dependency_entries(lines: list[str]) -> list[str]:
+    """Card dependency lines as resolvable entries: ``None ...`` drops, leading references split out."""
+    entries: list[str] = []
+    for line in lines:
+        if _NO_DEPENDENCY.match(line):
+            continue
+        refs = _leading_refs(line)
+        entries.extend(refs if refs else [line])
+    return entries
 
 
 def _literal_ref(entry: str, repo: str) -> Ref | None:
@@ -236,7 +278,8 @@ def collect_issues() -> IssueSnapshot | None:
     with ThreadPoolExecutor(max_workers=8) as pool:
         inventories = list(pool.map(_inventory, valid))
     issues = {ref: issue for rows, _ in inventories for ref, issue in rows.items()}
-    entries = {ref: lines for ref, issue in issues.items() if (lines := card_dependencies(issue.body)) is not None}
+    entries = {ref: _dependency_entries(lines) for ref, issue in issues.items()
+               if (lines := card_dependencies(issue.body)) is not None}
     deps, unresolved = _lookup_refs(entries, issues, sorted(valid), aliases)
     return IssueSnapshot(
         frozenset(slug for slug, public in valid.items() if public),
@@ -290,6 +333,26 @@ def _relative_scope_rejected(token: str, repositories: Collection[str], *, prefi
     )
 
 
+def _scope_claims(token: str, repositories: Collection[str]) -> list[tuple[str | None, PathClaim]] | None:
+    """The claims one scope token names, or None when it is not a path this reader can compare."""
+    token = _SOURCE_LINE.sub("", token)
+    # A repeated slash is not a relative path. Normalizing it would keep the claim
+    # in the issue's repository and hide a worker in the repository the slug names.
+    if token.startswith("-") or token.endswith(".") or "//" in token or not _PATH.fullmatch(token):
+        return None
+    repo, path = _registered_prefix(token, repositories)
+    # A parent segment is not a relative path we can reassign. Collapsing it would
+    # hide the bad item and could mark the issue ready in another repository.
+    if repo is not None and ".." in path.split("/"):
+        return None
+    if _relative_scope_rejected(path, repositories, prefixed=repo is not None):
+        return None
+    claims = expand_claim(path)
+    if any(claim.kind == ClaimKind.UNKNOWN for claim in claims):
+        return None
+    return [(repo, claim) for claim in claims]
+
+
 def _scope(body: str, repositories: Collection[str]) -> list[tuple[str | None, PathClaim]]:
     """Read explicit path lists. A prose or unreadable item makes the scope unknown.
 
@@ -308,22 +371,32 @@ def _scope(body: str, repositories: Collection[str]) -> list[tuple[str | None, P
             for wrapper in ("**", "`"):
                 if len(item) > 2 * len(wrapper) and item.startswith(wrapper) and item.endswith(wrapper):
                     item = item[len(wrapper):-len(wrapper)]
-            token = _SOURCE_LINE.sub("", item)
-            # A repeated slash is not a relative path. Normalizing it would keep the claim
-            # in the issue's repository and hide a worker in the repository the slug names.
-            if token.startswith("-") or token.endswith(".") or "//" in token or not _PATH.fullmatch(token):
+            claims = _scope_claims(item, repositories)
+            if claims is None:
                 return []
-            repo, path = _registered_prefix(token, repositories)
-            # A parent segment is not a relative path we can reassign. Collapsing it would
-            # hide the bad item and could mark the issue ready in another repository.
-            if repo is not None and ".." in path.split("/"):
-                return []
-            if _relative_scope_rejected(path, repositories, prefixed=repo is not None):
-                return []
-            claims = expand_claim(path)
-            if any(claim.kind == ClaimKind.UNKNOWN for claim in claims):
-                return []
-            paths.extend((repo, claim) for claim in claims)
+            paths.extend(claims)
+    return paths
+
+
+def _named_scope(body: str, repositories: Collection[str]) -> list[tuple[str | None, PathClaim]]:
+    """The paths a prose In scope section names: a floor of its scope, never all of it.
+
+    A token counts when it is a path by the list reader's rules (a file or a ``dir/``), or
+    when it is code-quoted and holds a slash, which prose uses for a directory. Other words
+    are prose and are skipped.
+    """
+    section = _SCOPE.search(body)
+    if section is None:
+        return []
+    paths: list[tuple[str | None, PathClaim]] = []
+    for quoted, bare in _PROSE_PATH.findall(section[1]):
+        token = quoted or bare.rstrip(".,;:)")
+        if "/" not in token:
+            continue
+        claims = _scope_claims(token, repositories)
+        if claims is None and quoted and not token.endswith("/"):
+            claims = _scope_claims(token + "/", repositories)
+        paths.extend(claims or [])
     return paths
 
 
@@ -388,6 +461,8 @@ def project_issues(
         elif ref not in snap.unresolved:
             states["ready"] += 1
             scope = _scope(issue.body, repositories)
+            # Paths named in prose are a floor: they can prove a conflict, never readiness.
+            partial = not scope and bool(scope := _named_scope(issue.body, repositories))
             if not scope:
                 path_status = "scope_unknown"
             elif workers is None or stale:
@@ -406,6 +481,8 @@ def project_issues(
                     path_status = "path_conflicts"
                 elif unknown:
                     path_status = "worker_scope_unknown"
+                elif partial:
+                    path_status = "scope_partial"
                 else:
                     path_status = "ready_now"
             states[path_status] += 1
@@ -421,7 +498,8 @@ def project_issues(
         "coverage": {"repositories_read": snap.repositories_read, "repositories_total": total,
                      "open_issues": len(snap.issues), "dependency_unknown": len(snap.unresolved),
                      "private_open_issues": sum(repo not in snap.public for repo, _ in snap.issues), **states},
-        "blockers": [{"ref": _ref_text(ref) if ref[0] in snap.public else None,
+        # A private blocker is typed, never named: its repository and number stay out of the response.
+        "blockers": [{"ref": _ref_text(ref) if ref[0] in snap.public else None, "private": ref[0] not in snap.public,
                       "direct": direct_count, "total": blocked_count,
                       "created_at": snap.issues[ref].created_at if ref[0] in snap.public and ref in snap.issues else None}
                      for blocked_count, direct_count, ref in sorted(ranking, key=lambda row: (-row[0], -row[1], row[2]))],
@@ -434,8 +512,8 @@ class Meter:
     observed_at: datetime
     remaining_pct: float
     reset_at: datetime
-    reported_burn: float
-    sustainable: float
+    reported_burn: float | None
+    sustainable: float | None
 
 
 @dataclass(frozen=True)
@@ -505,11 +583,10 @@ def _meter_samples(rows: list[Any], *, previous: bool, now: datetime) -> dict[st
         burn, sustainable = values.get((_BURN, label)), values.get((_SUSTAIN, label))
         if remaining is None or not 0 <= remaining <= 100 or reset_days is None or not 0 < reset_days <= 7:
             continue
-        if previous:
-            # Only left and reset are used to compare the earlier observation.
-            burn = sustainable = 0.0
-        if burn is None or not 0 <= burn <= 200 or sustainable is None or not 0 <= sustainable <= 200:
-            continue
+        # Only left and reset are compared across observations. The reported rates are optional:
+        # a missing or invalid one is unknown and does not hide the measured burn.
+        burn = None if previous or burn is None or not 0 <= burn <= 200 else burn
+        sustainable = None if previous or sustainable is None or not 0 <= sustainable <= 200 else sustainable
         meters[pool] = Meter(observed_at, remaining, observed_at + timedelta(days=reset_days), burn, sustainable)
     return meters
 

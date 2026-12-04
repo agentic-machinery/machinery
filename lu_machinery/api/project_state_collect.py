@@ -17,6 +17,7 @@ from lu_machinery.api.fleet_workers_collect import collect_local_workers_for_rep
 from lu_machinery.api.project_state_sanitize import sanitize_lane_usage_entry
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.release_layout import is_release_root
+from lu_machinery.common.repo_root import configured_product_root
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos
 
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -74,6 +75,16 @@ def resolve_primary_repo_root(start: Path) -> Path:
     if common and Path(common).name == ".git":
         return Path(common).parent.resolve()
     return start
+
+
+def default_collection_root() -> Path:
+    """The checkout a collection reads when none is given: the configured product root.
+
+    The reporter unit runs from that checkout, but the Monitor API runs from its state
+    directory, which is not a checkout (#2118). Without a configured root, the process
+    directory is used, as the reporter command line does.
+    """
+    return configured_product_root() or Path.cwd()
 
 
 def resolve_work_private_root(primary_root: Path) -> Path:
@@ -248,8 +259,8 @@ def _default_service_state(name: str, definition: ServiceDefinition) -> str:
     if pid is None:
         if name == "work":
             try:
-                private = resolve_work_private_root(resolve_primary_repo_root(Path.cwd()))
-            except FleetRepoError:
+                private = resolve_work_private_root(resolve_primary_repo_root(default_collection_root()))
+            except ValueError:  # FleetRepoError, or an unusable configured product root
                 return "unavailable"
             if not (private / ".git").exists() and not (private / ".git").is_file():
                 return "unavailable"
@@ -353,7 +364,7 @@ def collect_local_document(
     process_cwd: ProcessCwdFn | None = None,
     include_lane_usage: bool = False,
 ) -> dict[str, Any] | None:
-    start = (repo_root or Path.cwd()).resolve()
+    start = (repo_root or default_collection_root()).resolve()
     primary_root = resolve_primary_repo_root(start)
     primary = collect_primary_state(primary_root)
     if primary is None:

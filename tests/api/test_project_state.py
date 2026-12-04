@@ -366,6 +366,50 @@ def test_in_process_self_host_is_fresh(monkeypatch: pytest.MonkeyPatch) -> None:
     assert host["age_s"] == 0.0
 
 
+def test_self_host_reads_the_product_checkout_not_the_process_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """Defect class: the in-process self-host collector read the API process's working directory.
+
+    The Monitor runs from its state directory, which is not a checkout, so its own host was
+    always unknown while the reporter unit posted every five minutes (#2118). It reads the
+    configured product checkout, and with no readable checkout it serves the reporter's
+    stored report with that report's own age.
+    """
+    from lu_machinery.api import project_state_collect
+
+    repo = tmp_path / "product"
+    repo.mkdir()
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    for command in (
+        ["init", "-q", "-b", "main"],
+        ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"],
+        ["update-ref", "refs/remotes/origin/main", "HEAD"],
+    ):
+        subprocess.run(["git", "-C", str(repo), *command], check=True, capture_output=True, env=env, timeout=30)
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.chdir(state)
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(repo))
+    monkeypatch.setenv("MONITOR_OCCUPANCY_HOST_IDS", _PLACEHOLDER_MAP)
+    monkeypatch.setenv("LU_MONITOR_HOST_ID", "host-worker")
+    monkeypatch.setattr(router_mod, "_self_host_ids", lambda: {"host-worker"})
+    monkeypatch.setattr(project_state_collect, "collect_service_row", lambda definition, **_: _service("api"))
+    monkeypatch.setattr(project_state_collect, "collect_local_workers_for_reporter", lambda: None)
+
+    host = client.get("/api/fleet/projects/v1?host_id=host-worker").json()["hosts"]["host-worker"]
+    assert host["freshness"] == "fresh"
+    assert host["primary"] is not None and host["worktrees"] == {"count": 1}
+
+    router_mod.reset_local_document_cache()
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(state))
+    reported = _document("host-worker")
+    assert _post_report(reported).status_code == 200
+    host = client.get("/api/fleet/projects/v1?host_id=host-worker").json()["hosts"]["host-worker"]
+    assert host["freshness"] == "fresh" and host["collected_at"] == reported["collected_at"]
+    assert host["age_s"] is not None and host["primary"] is not None
+
+
 def test_never_fetched_checkout_serves_unknown_upstream_age(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     """Defect class: a checkout with origin/main but no FETCH_HEAD (every fresh clone) made the
     collector report origin_main_age_s as inf, which JSON cannot encode, so the projects read

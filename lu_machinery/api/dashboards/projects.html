@@ -533,6 +533,7 @@ function readyStatusBadge(enriched, plan) {
   }
   if (readyStatus === "path_conflicts") return '<span class="ms-badge warn">Path conflict</span>';
   if (readyStatus === "scope_unknown") return '<span class="ms-badge muted">Scope unknown</span>';
+  if (readyStatus === "scope_partial") return '<span class="ms-badge muted">Named paths free · rest of scope unchecked</span>';
   if (readyStatus === "worker_scope_unknown") return '<span class="ms-badge warn">Ready · worker paths unknown</span>';
   if (readyStatus) return '<span class="ms-badge ok">Ready</span>';
   return plan.status === "partial"
@@ -994,6 +995,9 @@ function renderReadyNow(plan) {
   }
   if (isNonNegInt(plan.coverage.scope_unknown) && plan.coverage.scope_unknown > 0) {
     notes.push(`${plural(plan.coverage.scope_unknown, "ready card has", "ready cards have")} no comparable scope paths, so they cannot be checked against live workers.`);
+  }
+  if (isNonNegInt(plan.coverage.scope_partial) && plan.coverage.scope_partial > 0) {
+    notes.push(`${plural(plan.coverage.scope_partial, "ready card names", "ready cards name")} paths that no live worker holds, but the rest of the scope is prose and is not checked.`);
   }
   const unknownDeps = plan.coverage.dependency_unknown;
   if (!plan.complete && isNonNegInt(unknownDeps) && unknownDeps > 0) {

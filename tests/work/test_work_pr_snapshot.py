@@ -66,6 +66,8 @@ def test_refresh_never_publishes_partial_or_reages_old_snapshot(monkeypatch, fai
     result = snapshot.read()
     if failure:
         assert result.status == "stale" and result.observed_at == observed and result.count == 1
+        # A retained observation says why it was not replaced, not only that it is old.
+        assert result.reason == "gh_pr_list_timeout"
     else:
         assert result.status == "truncated" and result.count == 40 and result.truncated
         assert result.observed_at != observed
