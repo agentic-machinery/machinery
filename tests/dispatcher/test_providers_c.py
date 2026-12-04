@@ -710,6 +710,45 @@ def test_codex_workspace_sources_supports_url_and_stdio_and_fails_closed(
     assert any("codex_sources_mcp_unavailable" in record.message for record in caplog.records)
 
 
+@pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
+def test_codex_exec_shell_keeps_the_dispatcher_task_binding(tmp_path, mode, configured_roots, monkeypatch):  # noqa: F811
+    """Defect class: Codex exec shell drops the dispatcher task binding (#2109).
+
+    A project ``.codex/config.toml`` with ``shell_environment_policy.inherit = "core"`` (kube-dojo's) left the
+    worker's shell only HOME, PATH, TMPDIR and the like: the pre-push gate, nested dispatch and Fleet lost the task.
+    Codex applies ``-c`` overrides above the project layer, and its default excludes drop names containing KEY,
+    SECRET or TOKEN, so every binding name must also avoid those words.
+    """
+    import re
+    import tomllib
+
+    from lu_machinery.dispatcher import environment
+    from lu_machinery.dispatcher.providers import codex
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
+    monkeypatch.setenv("LU_PRIMARY_REPO_ROOT", os.environ["LEARN_UKRAINIAN_PRIMARY_REPO_ROOT"])
+    monkeypatch.setattr(environment, "npm_shim_dir", lambda: None)
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("Print the binding names.\n", encoding="utf-8")
+    spec = TaskSpec("codex-binding", "codex", "gpt-6.2-sol", None, mode, worktree, prompt, tmp_path / "final")
+    env = environment.child_env(spec)
+    invocation = codex.build(spec, env)
+
+    policy: dict[str, object] = {"inherit": "core"}  # the project layer that dropped the binding
+    for flag, value in zip(invocation.argv, invocation.argv[1:], strict=False):
+        if flag == "-c" and value.startswith("shell_environment_policy."):
+            key, _, raw = value.removeprefix("shell_environment_policy.").partition("=")
+            policy[key] = tomllib.loads(f"value = {raw}")["value"]
+    assert policy == {"inherit": "all", "ignore_default_excludes": False}
+    binding = {name: env[name] for name in env if name not in {"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME"}}
+    assert {"LEARN_UKRAINIAN_DISPATCH_TASK_ID", "LU_TASK_SCRATCH", "LU_PRIMARY_REPO_ROOT"} <= binding.keys()
+    assert binding["LEARN_UKRAINIAN_DISPATCH_TASK_ID"] == "codex-binding"
+    assert not [name for name in binding if re.search("KEY|SECRET|TOKEN", name, re.IGNORECASE)]
+    assert all(invocation.env[name] == value for name, value in binding.items())
+
+
 @pytest.mark.parametrize("agent", ["agy", "cursor"])
 def test_agy_and_cursor_workspace_sources_fail_closed_for_ukrainian_and_warn_otherwise(
     tmp_path, monkeypatch, caplog, capsys, agent,
