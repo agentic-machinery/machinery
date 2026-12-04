@@ -137,6 +137,12 @@ jobs:
           from pathlib import Path
 
 
+          def shown(value):
+              # A test path is contributor-controlled, and the runner scans the whole
+              # line for legacy "##[" commands: print it as JSON with "#" escaped.
+              return json.dumps(value, ensure_ascii=False).replace("#", "\\u0023")
+
+
           def fail(message):
               print(f"::error::{message}", file=sys.stderr)
               sys.exit(1)
@@ -220,7 +226,7 @@ jobs:
               f"Deferred test files: {len(set(record['deferred_files']) - set(paths))}.",
           ]
           for path, seconds in sorted(record.get("oversized_files", {}).items()):
-              summary.append(f"- Deferred oversized test file `{path}` ({seconds:.1f}s recorded).")
+              summary.append(f"- Deferred oversized test file {shown(path)} ({seconds:.1f}s recorded).")
           for number, (shard, seconds) in enumerate(zip(shards, record.get("shard_estimates", [record["estimate_seconds"]]), strict=True), 1):
               summary.append(f"- Shard {number}: {len(shard)} path(s), {seconds:.1f}s estimated.")
           output = "\n".join(summary) + "\n"
@@ -958,6 +964,9 @@ jobs:
           # invariants once across the tree, then pass only those IDs to xdist.
           # Only the execution phase needs assertion rewriting.
           "${pytest_env[@]}" "$venv/bin/python" -I -B - "$work/repo-wide-nodeids" "${pytest_options[@]}" <<'PY'
+          import contextlib
+          import io
+          import json
           import sys
           import time
           from pathlib import Path
@@ -966,9 +975,16 @@ jobs:
 
           output, *options = sys.argv[1:]
           started = time.monotonic()
+          # pytest lists every collected node ID, and an ID is contributor-controlled
+          # while the runner scans the whole line for legacy "##[" commands: keep the
+          # listing out of the log, and on failure print each line as escaped JSON.
+          listing_text = io.StringIO()
           try:
-              nodeids = collect_nodeids(["tests", *options, "--assert=plain"])
+              with contextlib.redirect_stdout(listing_text), contextlib.redirect_stderr(listing_text):
+                  nodeids = collect_nodeids(["tests", *options, "--assert=plain"])
           except RuntimeError as exc:
+              for line in listing_text.getvalue().splitlines():
+                  print(json.dumps(line, ensure_ascii=False).replace("#", "\\u0023"))
               sys.exit(f"::error::repository invariant collection failed: {exc}")
           listing = "\n".join(nodeids) + "\n"
           if listing.splitlines() != nodeids or any(nodeid != nodeid.strip() for nodeid in nodeids):
