@@ -102,6 +102,9 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
    and record that evidence in the PR body. In the machinery worktree, commit the
    candidate and run `bash .github/workflows/semgrep-check.sh origin/main` before pushing.
    Use the intended comparison base if it differs from `origin/main`.
+   Before pushing, the author may run the deterministic pre-PR checks that already exist: read
+   the scoped diff (`git diff origin/main...HEAD`), run the affected tests, and run `blast-radius`
+   for consumers. They are not a review of record and never satisfy or waive step 5.
 4. **Open or update the PR after pushing the head** ([pr-body](references/pr-body.md)).
    Push the branch and open a non-draft PR so CI runs on the exact head. PR CI runs
    Frontend and the affected tests (changed tests, tests that import or read changed files,
