@@ -547,7 +547,7 @@ def _family_hold(task_id: str, entries: list[Entry], keep: KeepSet) -> bool:
 def _history_reason(
     task_id: str, parents: list[tuple[str, int, list[str]]], entries: list[Entry], cutoff: float, keep: KeepSet,
 ) -> tuple[str | None, dict[tuple[str, str], tuple[dict, str]]]:
-    records = {}
+    records: dict[tuple[str, str], tuple[dict, str]] = {}
     known = {(entry.parent, entry.name) for entry in entries if entry.kind == _RECORD}
     for parent, fd, names in parents:
         for name in _record_names(names, task_id):
@@ -695,7 +695,7 @@ def sweep(task_root: Path, *, cutoff: float, apply: bool, record_cutoff: float |
                     reason = blocked.get(task_id)
                     if reason is None and _family_hold(task_id, family, keep):
                         reason = "batch_state_hold"
-                    records = {}
+                    records: dict[tuple[str, str], tuple[dict, str]] = {}
                     if reason is None:
                         reason, records = _history_reason(task_id, parents, family, cutoff, keep)
                     newest = max((datetime.fromisoformat(record["finished_at"]) for record, _ in records.values()),
@@ -743,7 +743,7 @@ def _receipt(
 ) -> dict[str, Any]:
     by_kind: dict[str, dict[str, Counter]] = defaultdict(lambda: defaultdict(Counter))
     counts: dict[str, Counter] = defaultdict(Counter)
-    held = Counter()
+    held: Counter[str] = Counter()
     samples: dict[str, list[Entry]] = defaultdict(list)
     for entry in result.entries:
         totals = Counter(entries=1, allocated_bytes=entry.allocated, inodes=entry.inodes)
@@ -758,7 +758,7 @@ def _receipt(
     # consume the entire review sample.
     for group in samples.values():
         group.sort(key=lambda entry: (entry.newest or "", str(entry.path)), reverse=True)
-    examples = []
+    examples: list[dict[str, Any]] = []
     for index in range(20):
         for kind in sorted(samples):
             if index < len(samples[kind]) and len(examples) < 20:
