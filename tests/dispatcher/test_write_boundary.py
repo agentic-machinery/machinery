@@ -1416,14 +1416,30 @@ def test_a_cursor_run_whose_build_changed_while_it_ran_cannot_settle(tmp_path, b
     """Defect class (#1777): an update moves or rewrites the cursor-agent entry point between the boundary's
     identification and the provider's exit, and the task record names a build that did not run."""
     alias = tmp_path / "bin/cursor-agent"
-    entry = _cursor_agent(tmp_path / "v1", "2026.12.01-2cce722")
+    version = "2026.12.01-2cce722"
+    entry = _cursor_agent(tmp_path / "versions" / version, version)
+    payload = entry.parent / "index.js"
+    payload.write_bytes(b"shipped\n")
     alias.parent.mkdir()
     alias.symlink_to(entry)
-    receipt = {"cli_build": {"entry_point": str(entry.resolve()),
-                             "sha256": hashlib.sha256(entry.read_bytes()).hexdigest()}}
-    boundary = SimpleNamespace(receipt=receipt)
+    receipt = {}
+    boundary = SimpleNamespace(args=SimpleNamespace(provider_env={"PATH": str(alias.parent)}, cursor_build="legacy"),
+                               receipt=receipt)
+    assert write_boundary._Boundary._cursor_build(boundary, str(alias)) == str(entry)
+
+    marker = entry.parent / ".running" / "424242"
+    marker.parent.mkdir()
+    marker.write_bytes(b"node|1234")
     write_boundary._Boundary._cursor_build_stable(boundary, str(alias))
     assert receipt["cli_build"]["stable"] is True
+    marker.unlink()
+    write_boundary._Boundary._cursor_build_stable(boundary, str(alias))
+    assert receipt["cli_build"]["stable"] is True
+    payload.write_bytes(b"changed\n")
+    write_boundary._Boundary._cursor_build_stable(boundary, str(alias))
+    assert receipt["cli_build"]["stable"] is False
+    payload.write_bytes(b"shipped\n")
+
     alias.unlink()
     alias.symlink_to(_cursor_agent(tmp_path / "v2", "2026.12.02-3ddf833"))
     write_boundary._Boundary._cursor_build_stable(boundary, str(alias))
