@@ -19,9 +19,25 @@ from lu_machinery.common import github_client
 from lu_machinery.opsec import prepublish as gate
 from lu_machinery.publish import github as pub
 from tests.helpers import product_tree
+from tests.opsec_fixtures import CATALOG
 
 _NOW = datetime(2026, 11, 29, 12, 0, 0, tzinfo=UTC)
+_TEST_CATALOG = {
+    **CATALOG,
+    "other": {
+        "github": "other/repo",
+        "default": False,
+        "local_name": "other",
+        "role": "public-labs",
+        "verdict_recorder": True,
+    },
+}
 configured_roots = product_tree.configured_roots
+
+
+@pytest.fixture(autouse=True)
+def _catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gate, "catalog", lambda: _TEST_CATALOG)
 
 
 def _iso(dt: datetime) -> str:

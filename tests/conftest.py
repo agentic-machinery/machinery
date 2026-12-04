@@ -4449,7 +4449,7 @@ def low_review(monkeypatch, tmp_path):
         "public": {"github": REPOSITORY, "default": True, "verdict_recorder": True},
     })
     # These fixtures contain no learner paths. Product content policy is independent.
-    monkeypatch.setattr(sweep, "changes_learner_content", lambda _: False)
+    monkeypatch.setattr(sweep, "changes_learner_content", lambda _paths, *_a, **_kw: False)
 
     def send(args, **_kwargs):
         if args[:3] == ["gh", "pr", "view"]:

@@ -196,9 +196,24 @@ class Subject(keeper.GitHub):
 
 @pytest.fixture
 def transport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, synthetic_opsec, publisher_transport) -> Transport:
+    from lu_machinery.orchestration import fleet_repos
+
     monkeypatch.setenv("GH_REPO", "unit/public")
     # The publisher's merge guard reads the registry's verdict_recorder for unit/public (#12031).
     monkeypatch.setattr(publisher.gate, "catalog", lambda: CATALOG)
+    real_catalog = fleet_repos.load_fleet_repos()
+    fixture_catalog = {
+        **real_catalog,
+        "unit-public": fleet_repos.FleetRepo(
+            key="unit-public",
+            github="unit/public",
+            local_name="unit-public",
+            role="public-monorepo",
+            default=False,
+            admission_policy=fleet_repos.POLICY_REL,
+        ),
+    }
+    monkeypatch.setattr(fleet_repos, "load_fleet_repos", lambda *_a, **_kw: fixture_catalog)
     common = tmp_path / ".git"
     common.mkdir()
     monkeypatch.setattr(recovery, "ledger_path", lambda cwd: common / "ci-recovery.sqlite3")

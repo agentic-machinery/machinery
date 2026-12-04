@@ -324,9 +324,27 @@ def _first_member_changes(candidate: Candidate, files: dict[str, str]) -> None:
 
 @pytest.mark.usefixtures("configured_roots")
 def test_trivial_member_passes_without_review_status(
-    candidate: Candidate, capsys: pytest.CaptureFixture[str]
+    candidate: Candidate, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Defect class: the queue ejects a Trivial PR for a review status the Trivial tier does not require."""
+    from lu_machinery.orchestration import fleet_repos
+
+    real_catalog = fleet_repos.load_fleet_repos()
+    monkeypatch.setattr(
+        fleet_repos,
+        "load_fleet_repos",
+        lambda *_a, **_kw: {
+            **real_catalog,
+            "owner-repo": fleet_repos.FleetRepo(
+                key="owner-repo",
+                github=REPOSITORY,
+                local_name="owner-repo",
+                role="public-monorepo",
+                default=False,
+                admission_policy=fleet_repos.POLICY_REL,
+            ),
+        },
+    )
     _first_member_changes(candidate, {"README.md": "1\n"})
     github = FakeGitHub(candidate.tip, [[candidate.entry(1), candidate.entry(2)]], {candidate.heads[2]: "SUCCESS"})
     assert _run(candidate, github) == 0

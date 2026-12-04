@@ -13,7 +13,33 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.orchestration import task_closeout, task_identity, task_lifecycle
+from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.test_fleet_repos import transferred_catalog
+
+
+@pytest.fixture(autouse=True)
+def _register_org_repo(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Register the suite's synthetic ``org/repo`` in ``fleet_repos`` without shadowing custom paths."""
+    from lu_machinery.orchestration import fleet_repos
+
+    real_load = fleet_repos.load_fleet_repos
+
+    def load(path: Path | None = None) -> dict[str, fleet_repos.FleetRepo]:
+        catalog = real_load(path)
+        if path is not None or "org-repo" in catalog:
+            return catalog
+        return {
+            **catalog,
+            "org-repo": fleet_repos.FleetRepo(
+                key="org-repo",
+                github="org/repo",
+                local_name="org-repo",
+                role="public-labs",
+                default=False,
+            ),
+        }
+
+    monkeypatch.setattr(fleet_repos, "load_fleet_repos", load)
 
 NOW = "2026-07-16T10:00:00Z"
 HEAD = "a" * 40
@@ -3294,8 +3320,27 @@ def test_closeout_observation_keeps_comment_trust_fields(tmp_path: Path, monkeyp
     assert without_pr["comments"] == []
 
 
-def test_learner_content_diff_refuses_code_behavior_receipt(tmp_path: Path) -> None:
+@pytest.mark.usefixtures("configured_roots")
+def test_learner_content_diff_refuses_code_behavior_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A learner-content diff does not reconcile a code-profile behavior receipt."""
+    from lu_machinery.orchestration import fleet_repos
+
+    real_load = fleet_repos.load_fleet_repos
+    monkeypatch.setattr(
+        fleet_repos,
+        "load_fleet_repos",
+        lambda path=None: {
+            **real_load(path),
+            "org-repo": fleet_repos.FleetRepo(
+                key="org-repo",
+                github="org/repo",
+                local_name="org-repo",
+                role="public-labs",
+                default=False,
+                admission_policy=fleet_repos.POLICY_REL,
+            ),
+        },
+    )
     reference = _behavior_receipt_reference(tmp_path)
     ledger = _add(
         _ready_evidence(_ledger(behavior_proof=True)),
@@ -3318,6 +3363,7 @@ def test_learner_content_diff_refuses_code_behavior_receipt(tmp_path: Path) -> N
     assert "behavior_proof" not in local_result["valid_evidence"].get("AC-IMPL", set())
 
 
+@pytest.mark.usefixtures("configured_roots")
 def test_runtime_release_metadata_accepts_infra_proof_without_exempting_learner_payloads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3330,9 +3376,27 @@ def test_runtime_release_metadata_accepts_infra_proof_without_exempting_learner_
     receipt and seat. Auto-deploy eligibility stays on the content prefix.
     """
     from lu_machinery.ci.deploy_paths import decide_auto_deploy
+    from lu_machinery.orchestration import fleet_repos
     from lu_machinery.orchestration.integration_sweep import (
         METADATA_ONLY_RELEASE_MANIFESTS,
         changes_learner_content,
+    )
+
+    real_load = fleet_repos.load_fleet_repos
+    monkeypatch.setattr(
+        fleet_repos,
+        "load_fleet_repos",
+        lambda path=None: {
+            **real_load(path),
+            "org-repo": fleet_repos.FleetRepo(
+                key="org-repo",
+                github="org/repo",
+                local_name="org-repo",
+                role="public-labs",
+                default=False,
+                admission_policy=fleet_repos.POLICY_REL,
+            ),
+        },
     )
 
     manifest = "registry/lexicon/atlas-runtime-release.json"
@@ -3346,7 +3410,7 @@ def test_runtime_release_metadata_accepts_infra_proof_without_exempting_learner_
     payload = "curriculum/l2-uk-en/a2/liudyna-i-stosunky.mdx"
     lookalike = "registry/lexicon/atlas-runtime-release.jsonl"
     code = "scripts/deploy/prepare_atlas_runtime_release.py"
-    assert changes_learner_content([manifest]) is False
+    assert changes_learner_content([manifest], repository="learn-ukrainian/learn-ukrainian.github.io") is False
     decision = decide_auto_deploy([manifest])
     assert decision.deploy is False and decision.reason == "content_drift"
 

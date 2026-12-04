@@ -609,23 +609,49 @@ def _content_prefix_path(path: str) -> bool:
     return path not in policy.site_code_path_exceptions and path.startswith(policy.content_path_prefixes)
 
 
-def changes_learner_content(paths: Iterable[str]) -> bool:
-    """Whether a change to ``paths`` changes learner content, which takes the Ukrainian seats.
+def _repository_ukrainian_quorum_applies(repository: str | None) -> bool | None:
+    """Whether ``repository`` is the Ukrainian product repository whose content takes Ukrainian seats.
 
-    The content surfaces are the auto-deploy ones, the repository's one list of
-    paths that can change published learner content (#12181). Only the exact
-    metadata-only manifests are exempt from Ukrainian seats and receipts
-    (#12653, #12687). Auto-deploy eligibility uses its own classifier and stays unchanged.
+    Returns ``True`` for the Ukrainian product repository (the fleet row declaring
+    ``admission_policy`` or role ``public-monorepo``), ``False`` for every other
+    registered fleet repository, and ``None`` when ``repository`` is missing, malformed,
+    unregistered, or the fleet catalog cannot be read (callers fail closed).
     """
+    if not isinstance(repository, str) or not repository.strip():
+        return None
+    from lu_machinery.orchestration.fleet_repos import FleetRepoError, resolve_fleet_repo_by_slug
+
+    try:
+        repo = resolve_fleet_repo_by_slug(repository)
+    except FleetRepoError:
+        return None
+    return repo.admission_policy is not None or repo.role == "public-monorepo"
+
+
+def changes_learner_content(paths: Iterable[str], repository: str | None = None) -> bool:
+    """Whether a change to ``paths`` in ``repository`` changes Ukrainian learner content.
+
+    Only the Ukrainian product repository (``learn-ukrainian``) uses its deploy-path
+    content prefixes (#12181) and exact metadata-only manifest exemptions (#12653, #12687).
+    Every other registered fleet repository returns ``False`` without reading the product's
+    deploy-path policy. A missing, unknown, or unresolvable repository fails closed
+    (returns ``True``), never open. Auto-deploy eligibility uses its own classifier and
+    stays unchanged.
+    """
+    applies = _repository_ukrainian_quorum_applies(repository)
+    if applies is None:
+        return True
+    if not applies:
+        return False
     return any(_content_prefix_path(path) and path not in METADATA_ONLY_RELEASE_MANIFESTS for path in paths)
 
 
-def requires_ukrainian_behavior_receipt(paths: Iterable[str]) -> bool:
+def requires_ukrainian_behavior_receipt(paths: Iterable[str], repository: str | None = None) -> bool:
     """Whether closeout requires a Ukrainian behavior-proof receipt (#12653).
 
     Share the Ukrainian seat classifier so closeout and merge admission agree.
     """
-    return changes_learner_content(paths)
+    return changes_learner_content(paths, repository=repository)
 
 
 def ukrainian_seat_families(markers: Iterable[Mapping[str, Any]]) -> set[str]:
@@ -1369,8 +1395,8 @@ def run(adapter: GitHubAdapter, repository: str, *, now: datetime | None = None)
         try:
             comments = adapter.comments(repository, number)
             files = adapter.pr_file_rows(repository, number)
-            content = changes_learner_content(pr_file_paths(files))
-            tier = classify_pr_files(files)
+            content = changes_learner_content(pr_file_paths(files), repository=repository)
+            tier = classify_pr_files(files, repository=repository)
             verdict = lookup_verdict(
                 comments, head, login, learner_content=content, low_tier=tier in {"trivial", "low"},
             )

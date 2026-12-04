@@ -122,7 +122,12 @@ def _load_table(table_path: Path | None) -> dict[str, object] | None:
     return table
 
 
-def classify_pr_files(rows: object, *, table_path: Path | None = None) -> ReviewTier:
+def classify_pr_files(
+    rows: object,
+    *,
+    repository: str | None = None,
+    table_path: Path | None = None,
+) -> ReviewTier:
     """Classify a complete REST PR-files response; unknown input/table is High.
 
     Use the sweep's validator, including its rename and 3,000-file protections.
@@ -147,6 +152,17 @@ def classify_pr_files(rows: object, *, table_path: Path | None = None) -> Review
         path_tiers: list[ReviewTier] = []
         # Release version files whose patch changes only their version: (version pair, path tier).
         bumps: list[tuple[tuple[tuple[int, ...], tuple[int, ...]], ReviewTier]] = []
+        from lu_machinery.orchestration.integration_sweep import (
+            _repository_ukrainian_quorum_applies,
+            changes_learner_content,
+        )
+
+        ukrainian_repo = _repository_ukrainian_quorum_applies(repository)
+        match_order: tuple[ReviewTier, ...] = (
+            tuple(tier for tier in _MATCH_ORDER if tier != "ukrainian-content")
+            if ukrainian_repo is False
+            else _MATCH_ORDER
+        )
         # pr_file_paths validated the shape; every status must also be explicit.
         assert isinstance(rows, list)
         for row in rows:
@@ -155,7 +171,7 @@ def classify_pr_files(rows: object, *, table_path: Path | None = None) -> Review
                 return "high"
             for path in pr_file_paths([row]):
                 tier: ReviewTier = next(
-                    (tier for tier in _MATCH_ORDER if any(fnmatchcase(path, pattern) for pattern in tiers[tier])),
+                    (tier for tier in match_order if any(fnmatchcase(path, pattern) for pattern in tiers[tier])),
                     "medium",
                 )
                 if status == "removed" and tier == "medium":
@@ -178,13 +194,10 @@ def classify_pr_files(rows: object, *, table_path: Path | None = None) -> Review
             # Security paths and learner content (the product's deploy policy, which can name
             # more than the table) are never Trivial; an unreadable policy is unknown, so High.
             from lu_machinery.ci.deploy_paths import DeployPathsError
-            from lu_machinery.orchestration.integration_sweep import (
-                changes_learner_content,
-            )
             if is_security_sensitive_change(paths):
                 return "medium"
             try:
-                if changes_learner_content(paths):
+                if changes_learner_content(paths, repository=repository):
                     return "ukrainian-content"
             except DeployPathsError:
                 return "high"
@@ -286,7 +299,7 @@ def main(argv: list[str] | None = None) -> int:
                 rows = None
     except (OSError, ValueError):
         rows = None
-    tier = classify_pr_files(rows)
+    tier = classify_pr_files(rows, repository=args.repository)
     try:
         risk = effective_review_risk(tier, pr_file_paths(rows))
     except ValueError:
