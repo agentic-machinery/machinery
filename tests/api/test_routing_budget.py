@@ -194,6 +194,47 @@ def test_authenticated_cursor_with_fleet_burn_and_empty_codexbar(monkeypatch, tm
     assert data["recommendation"]["primary_agent_for_code"] == "cursor"
 
 
+def test_cursor_grok_bot_window_survives_public_projection(monkeypatch, tmp_path):
+    """Defect class: a provider usage window dropped by the public routing projection."""
+    _budget_path = _configure_base(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        state_router,
+        "get_cursor_lane_usage",
+        lambda **kwargs: {
+            "lane": "cursor",
+            "login_state": "authenticated",
+            "probe_state": "healthy",
+            "status": "cool",
+            "primary_used_pct": 8.0,
+            "provider_windows": {
+                "auto": {"window": "monthly", "used_pct": 8.0, "remaining_pct": 92.0, "resets_at": "2026-09-01T00:00:00Z"},
+                "grok_bot": {
+                    "window": "weekly",
+                    "used_pct": 30.0,
+                    "remaining_pct": 70.0,
+                    "resets_at": "2026-08-31T00:00:00Z",
+                },
+            },
+            "source": "cursor_native",
+        },
+    )
+    monkeypatch.setattr(state_router, "summarize_fleet_burn", lambda agent, **kwargs: {"source": "agent_runtime_jsonl", "agent": agent, "windows": {}})
+
+    data = state_router.compute_routing_budget(
+        datetime(2026, 8, 26, 12, 0, tzinfo=UTC),
+        budget_config_path=_budget_path,
+        tasks_dir=tmp_path / "tasks",
+        project_root=tmp_path,
+        curriculum_root=tmp_path,
+        batch_state_dir=tmp_path,
+    )
+    public = state_router._public_routing_budget(data)
+    grok = public["agents"]["cursor"]["provider_windows"]["grok_bot"]
+    assert grok["used_pct"] == 30.0
+    assert grok["remaining_pct"] == 70.0
+    assert grok["resets_at"] == "2026-08-31T00:00:00Z"
+
+
 def test_need_probe_with_fleet_burn_still_picks_cursor(monkeypatch, tmp_path):
     """NEED_PROBE + JSONL activity must not leave cursor unknown / unpicked."""
     _budget_path = _configure_base(monkeypatch, tmp_path)

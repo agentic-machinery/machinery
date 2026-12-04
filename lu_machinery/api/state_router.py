@@ -2749,7 +2749,7 @@ _ROUTING_TIMES = frozenset({
 _ROUTING_CONTAINERS = frozenset({
     "agents", "api_accounts", "codex_accounts", "codex_api_credit", "in_flight", "diagnostics", "recommendation",
     "interactive", "agentic_pool", "health", "runtime", "codexbar", "windows", "provider_windows",
-    "primary", "secondary", "tertiary", "weekly", "five_hour", "session5h", "auto", "api", "total", "session",
+    "primary", "secondary", "tertiary", "weekly", "five_hour", "session5h", "auto", "api", "grok_bot", "total", "session",
     "claude_accounts", "a", "b", "claude:a", "claude:b", "codex:a", "codex:b", "fleet_burn", "counts", "5m", "1h", "24h", "7d",
     "credit", "routing", "pace_deficit", "pool_pace", "notebook_report", "reset_reserve", "evidence", "reset_advice", "reset_credits", "claude_usage", "claude_gpt_windows", "fable_weekly",
     "pools", *subscriptions.POOL_IDS.values(),
