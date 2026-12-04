@@ -2674,10 +2674,14 @@ class AuthorityService:
         """
         reclaimed = 0
         cleanup_expired: list[str] = []
+        # Each expired row may publish a notice as it is visited, so the visit
+        # order is the notices' order: keep it the stored row order whichever
+        # index serves the filter (#2051).
         expired = self._conn.execute(
             """SELECT delivery_id, fence_token, recipient, message_id FROM authority_deliveries
                WHERE state IN ('queued', 'running') AND deadline_at IS NOT NULL
-                 AND deadline_at <= ?""",
+                 AND deadline_at <= ?
+               ORDER BY rowid""",
             (now,),
         ).fetchall()
         for row in expired:
