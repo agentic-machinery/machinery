@@ -2103,7 +2103,12 @@ def test_orchestrator_turn_exports_unique_inbox_worker_registered_slot_and_sessi
 
 
 def test_bounded_wait_keepalive_never_resets_stdout_silence(task_store, tmp_path):
-    """Dispatch wait emits stderr keepalives and returns 124 with JSON; stderr-only noise never resets stdout silence (#1718)."""
+    """Dispatch wait emits stderr keepalives and returns 124 with JSON; stderr-only noise never resets stdout silence (#1718).
+
+    The silence budget starts at ``Popen``, so it also covers interpreter start-up and the dispatcher import before
+    the first keepalive. It stays well below the wait's own ``--timeout``, so a keepalive that reset stdout silence
+    would let the wait reach its exit-124 JSON instead of the silence deadline (#2067 merge-group ejection).
+    """
     from lu_machinery.dispatcher import watchdog
     from lu_machinery.dispatcher.types import Invocation
 
@@ -2123,7 +2128,7 @@ def test_bounded_wait_keepalive_never_resets_stdout_silence(task_store, tmp_path
     argv = [
         sys.executable, "-c",
         runner_prefix + "raise SystemExit(cli.main("
-        "['wait', 'child-slow', '--run-nonce', 'nonce-slow', '--timeout', '2.0', "
+        "['wait', 'child-slow', '--run-nonce', 'nonce-slow', '--timeout', '6.0', "
         "'--poll-interval', '0.1', '--keepalive-interval', '0.2']))",
     ]
     env = {
@@ -2138,7 +2143,7 @@ def test_bounded_wait_keepalive_never_resets_stdout_silence(task_store, tmp_path
             with pytest.raises(watchdog.DeadlineExpired) as expired:
                 watchdog.communicate(
                     proc, inv, stdout_path,
-                    hard_timeout=15.0, silence_timeout=0.7, initial_response_timeout=5.0,
+                    hard_timeout=15.0, silence_timeout=3.0, initial_response_timeout=5.0,
                     activity=None, stdout_offset=0,
                 )
         finally:
