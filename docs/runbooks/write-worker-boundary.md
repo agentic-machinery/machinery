@@ -167,9 +167,12 @@ One bubblewrap invocation per launch, built in full by the launcher:
   reduced to its `env` map and account and organisation ids. The selected credential is bound on top.
   An existing Claude profile store refuses the run, because the CLI would prefer it to the login. An API-key login's key helper must be `cat <absolute file>`: that file is its
   selected credential and is restored read-only, and any other helper form refuses the run. Cursor's own
-  login directory (`~/.config/cursor`, which holds only `auth.json`) is a writable bind: the CLI saves a
-  refresh through a temporary sibling renamed over `auth.json`, and a rename onto a bound file fails
-  with `EBUSY`. A login directory must lie strictly below HOME. Every selected path is bound where it resolves, and a
+  login directory (`~/.config/cursor`, which holds only `auth.json`) is bound from a writable task-local
+  copy, because the CLI saves a refresh through a temporary sibling renamed over `auth.json` and a rename
+  onto a bound file fails with `EBUSY`. After the run the launcher saves the copy's `auth.json` back
+  through a temporary file and rename, only if it is a regular file (never followed or waited on), at
+  most 64 KiB and a JSON object; the receipt's `login_save` records `saved`, `unchanged` or a refusal
+  reason. A login directory must lie strictly below HOME. Every selected path is bound where it resolves, and a
   HOME named through a link below an emptied root stays a link to the overlay. No other provider
   configuration is restored: Codex runs on its task-local
   `CODEX_HOME`, and no other account's or provider's login, no transcript, history or plugin and no
