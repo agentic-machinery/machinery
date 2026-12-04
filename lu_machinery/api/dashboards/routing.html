@@ -87,7 +87,7 @@
 <script src="/machinery.js"></script>
 <script>
 "use strict";
-const {escapeHtml, utc, span, table, td, text, chip, createPanelRunner} = Machinery;
+const {escapeHtml, safeHttpUrl, utc, span, table, td, text, chip, createPanelRunner} = Machinery;
 
 const PAGE_ROWS = 25;
 const STALE_AFTER_S = 90;
@@ -218,6 +218,23 @@ function asked(row) {
   return `${row.kind === "write" ? "write" : "read-only"} · ${row.role ? row.role.replaceAll("_", " ") : "role not recorded"}`;
 }
 
+// The card the task serves, linked; the API sends it only for public records. Anything else renders as text.
+const TICKET_RE = /^([A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*)#([1-9][0-9]*)$/;
+
+function ticketLink(ticket) {
+  const match = typeof ticket === "string" ? TICKET_RE.exec(ticket) : null;
+  const url = match ? safeHttpUrl(`https://github.com/${match[1]}/issues/${match[2]}`) : null;
+  return url ? `<a href="${escapeHtml(url)}">${escapeHtml(ticket)}</a>` : escapeHtml(ticket);
+}
+
+// Primary label: the card; the raw task id (or its absence) is the secondary line.
+function workCell(row) {
+  const id = row.task_id ? escapeHtml(row.task_id) : '<span class="muted">id withheld</span>';
+  const when = escapeHtml(utc(row.started_at));
+  if (row.ticket) return `${ticketLink(row.ticket)}<span class="why">task ${id} · ${when}</span>`;
+  return `${id}<span class="why">no card recorded · ${when}</span>`;
+}
+
 function decisionRow(row) {
   const status = row.live ? "running" : row.status;
   const admission = row.admission || {};
@@ -228,7 +245,7 @@ function decisionRow(row) {
     + `<span class="why">account: ${escapeHtml(ACCOUNT_BY[row.account_by] || (row.pool ? "not recorded" : "—"))}</span>`;
   const why = [admission.reason, row.substitution ? `substitution: ${row.substitution}` : null].filter(Boolean);
   return [
-    cell(`${row.task_id ? escapeHtml(row.task_id) : '<span class="muted">id withheld</span>'}<span class="why">${escapeHtml(utc(row.started_at))}</span>`),
+    cell(workCell(row)),
     text(asked(row)),
     cell(chosen),
     cell(by),
@@ -258,7 +275,7 @@ function renderDecisions(data) {
     ? `<p class="pager"><button type="button" class="retry" id="show-more">Show ${Math.min(PAGE_ROWS, rows.length - shown.length)} more</button> <span class="muted">${shown.length} of ${rows.length} shown</span></p>`
     : `<p class="muted">${rows.length} shown.</p>`;
   return recentNote(data)
-    + table(["Task", "Asked for", "Chosen", "Chosen by", "Admission and substitution", "Status"], shown.map(decisionRow), true)
+    + table(["Work", "Asked for", "Chosen", "Chosen by", "Admission and substitution", "Status"], shown.map(decisionRow), true)
     + more;
 }
 
