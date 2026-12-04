@@ -148,8 +148,9 @@ How to read the answers:
   attempt's own JUnit (default: the newest recorded attempt). `evidence` is `exact_attempt_junit`,
   `missing_junit` (the run id is then in `queue_missing_junit_run_ids`: no JUnit is not zero failures) or
   `unbound_attempt`. A failing id that is not a repository-relative `file.py::name` (an absolute or `..` path, a
-  malformed name) is never served and is counted in `unrecognized_failing_ids`. JUnit is read from `<batch_state>/telemetry/junit/<repo>/<run_id>/<run_attempt>/*.xml`; no
-  producer stages it yet, so until one exists every failing run reports `missing_junit`.
+  malformed name) is never served and is counted in `unrecognized_failing_ids`. On observing an exact failed
+  PR CI attempt, the merge-queue keeper stages supported JUnit from the targeted test jobs and any failed
+  pytest shards into `<batch_state>/telemetry/junit/<repo>/<run_id>/<run_attempt>/*.xml`.
 - **deploy-check**: the route reads the live `service_code.commit_sha` itself (the CLI takes `--live-revision`
   from `GET /api/health` or `lu_build_info{revision}` on `/metrics`). The baseline is the equal-length window just
   before `deployed_at`, over the same scopes and event types (settlements and CI and merge-group attempts; review
@@ -177,8 +178,9 @@ The daily improvement loop's data pack (#1880, #1938):
   unknown, never zero, and an unknown item never counts as a success.
 - **Metrics.** Lead time from the delivering run's dispatch to merge (p50, with p95), review rounds per merged PR
   (the recorder's round number), first-pass review approval (by task family and risk tier), PR CI failure rate
-  (failures split into failing test node, infrastructure, or unknown when no JUnit is staged), merged PRs that
-  re-entered the merge queue (an ejection or a deliberate dequeue; the timeline records no cause), the share of
+  (failures split into failing test node, confirmed infrastructure, named check, or unknown when evidence is
+  missing), merged PRs that re-entered the merge queue (an ejection or a deliberate dequeue; the timeline records
+  no cause), the share of
   delivered tasks with a complete stage split (unknown while the window holds runs the reader cannot classify), and
   worker outcomes (done, no_deliverable, failed, timeout and the other terminal statuses). Each metric's
   `definition` names its source and what counts as unknown. Merge-queue ejections (failure-only events, no
