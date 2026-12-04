@@ -598,15 +598,17 @@ def start(spec: TaskSpec, record: dict, prompt: bytes, hard_timeout: float, *, p
         with open(stderr_path, "ab", opener=lambda p, f: os.open(p, f, 0o600)) as err:
             mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
             try:
+                # The spawn's inputs can refuse (a root conflict, #2067); they are read before the start marker, so
+                # such a refusal still proves no supervisor ran.
+                cwd = state_root()
+                env = {**_supervisor_trace_env(record), "LEARN_UKRAINIAN_DISPATCH_TASK_ID": spec.task_id,
+                       "LEARN_UKRAINIAN_DISPATCH_AGENT": spec.agent}
                 if progress is not None:
                     progress["started"] = True  # from here on a supervisor may run
                 process, launch = admission.spawn_supervisor(
                     [sys.executable, "-I", "-m", "lu_machinery.dispatcher.worker", str(path)],
-                    task_id=spec.task_id, run_nonce=record["run_nonce"], cwd=state_root(),
-                    stderr=err, stderr_log=stderr_path,
-                    env={**_supervisor_trace_env(record),
-                         "LEARN_UKRAINIAN_DISPATCH_TASK_ID": spec.task_id,
-                         "LEARN_UKRAINIAN_DISPATCH_AGENT": spec.agent},
+                    task_id=spec.task_id, run_nonce=record["run_nonce"], cwd=cwd,
+                    stderr=err, stderr_log=stderr_path, env=env,
                     **({} if scope_limits is None else {"scope_limits": scope_limits}),
                 )
             finally:

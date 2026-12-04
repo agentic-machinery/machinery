@@ -121,8 +121,9 @@ _HOST_CONTEXT = frozenset({
 # (gh and the masks of its credential stores) always take the dispatcher's values, an empty value meaning unset;
 # the provider keeps its own.
 _HOST_ROOTS = frozenset({"XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"})
-# The root settings the host binding canonicalizes (``environment.canonical_host_roots``, #2067): the launcher's host
-# steps always take the validated values too, whatever the provider's environment holds.
+# The root settings the host binding canonicalizes (``environment.canonical_host_roots``, #2067). The launcher's host
+# steps use the validated value: a provider value that differs is replaced (an empty value meaning unset), and a
+# matching one is not repeated. The provider keeps its own.
 _BOUND_ROOTS = frozenset({"LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", "LU_PRODUCT_ROOT"})
 
 # Native read-only workers use the host broker for named GitHub reads and a final Fleet delivery.
@@ -413,7 +414,8 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None) -> 
     host_source = canonical_host_roots(os.environ)
     host = {name: host_source.get(name, "") for name in _HOST_CONTEXT
             if (host_source.get(name) and name not in invocation.env)
-            or (name in (_HOST_ROOTS | _BOUND_ROOTS | _TEST_SLOT_SETTINGS) and name in invocation.env)}
+            or (name in (_HOST_ROOTS | _TEST_SLOT_SETTINGS) and name in invocation.env)
+            or (name in _BOUND_ROOTS and invocation.env.get(name) != host_source.get(name))}
     # The launcher starts with the provider's environment. Its own GitHub reads (the published address ranges, the
     # github-read relay) use the dispatcher's gh login, never gh under a provider's private config root, where it
     # reads anonymously and the client refuses it below the landing reserve. No GH_* variable reaches the provider.

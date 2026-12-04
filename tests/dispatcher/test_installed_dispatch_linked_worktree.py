@@ -280,6 +280,10 @@ report = {"maps": launch_maps()}
 invocation = Invocation(["/bin/sh"], None, {"PATH": os.environ["PATH"], "LU_PRODUCT_ROOT": str(worktree),
                                             "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT": str(worktree)}, None)
 report["provider_supplied"] = launch_maps()
+# A provider value that already matches is not repeated as a host setting.
+invocation = Invocation(["/bin/sh"], None, {"PATH": os.environ["PATH"], **{
+    name: environment.child_env(spec)[name] for name in ("LU_PRODUCT_ROOT", "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT")}}, None)
+report["provider_matching"] = launch_maps()
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
     report["list"] = cli.main(["list"])
 report["reusable_main_kept_env"] = dict(os.environ) == before
@@ -414,6 +418,7 @@ def test_child_dispatch_inherits_worktree_root_variables_and_crashes_supervisor(
     report = json.loads(probe.stdout)
     bound = {"LU_PRODUCT_ROOT": [str(product)] * 3, "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT": [str(machinery)] * 3}
     assert report["maps"] == report["provider_supplied"] == bound
+    assert report["provider_matching"] == {name: [*values[:2], None] for name, values in bound.items()}
     assert report["list"] == 0 and report["reusable_main_kept_env"] is True
     assert report["bound_review"] == {"settling": True, "product": str(product), "legacy_primary": str(machinery),
                                       "hooks": True}
