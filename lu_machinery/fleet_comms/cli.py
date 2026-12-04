@@ -901,7 +901,11 @@ def _add_deliveries_parser(sub: Any) -> None:
 
 
 def _body_argument(value: str) -> str:
-    return sys.stdin.read() if value == "-" else value
+    """Resolve a message body argument ("-" reads stdin); an empty or whitespace-only body is refused."""
+    body = sys.stdin.read() if value == "-" else value
+    if not body.strip():
+        raise FleetCommsCliError("message_body_empty: put the content in the message body")
+    return body
 
 
 def _json_object(value: str | None) -> dict[str, Any]:
@@ -969,11 +973,12 @@ def cmd_channel_context(args: argparse.Namespace) -> int:
     """Seal a context revision and atomically make it current for the channel."""
     from lu_machinery.fleet_comms.authority import AuthorityService, AuthorityServiceError
 
+    body = _body_argument(args.body)
     try:
         with AuthorityService(root=_authority_root(args)) as service:
             revision = service.set_channel_context(
                 args.name,
-                _body_argument(args.body),
+                body,
                 producer=args.producer,
             )
     except AuthorityServiceError as exc:
@@ -987,6 +992,7 @@ def cmd_channel_publish(args: argparse.Namespace) -> int:
     from lu_machinery.fleet_comms.authority import AuthorityService, AuthorityServiceError
 
     _refuse_kimi_recipients(args.recipient)
+    body = _body_argument(args.body)
     if os.environ.get("LU_WRITE_BOUNDARY_BROKER"):
         from lu_machinery.dispatcher.write_boundary import broker_call
 
@@ -997,7 +1003,7 @@ def cmd_channel_publish(args: argparse.Namespace) -> int:
             raise FleetCommsCliError("a read-only worker can publish one plain final message to its dispatcher")
         try:
             reply = broker_call("fleet-publish", {
-                "channel": args.name, "body": _body_argument(args.body), "sender": args.sender,
+                "channel": args.name, "body": body, "sender": args.sender,
                 "recipient": args.recipient[0],
             })
         except OSError as exc:
@@ -1010,7 +1016,7 @@ def cmd_channel_publish(args: argparse.Namespace) -> int:
         with AuthorityService(root=_authority_root(args)) as service:
             message = service.publish_message(
                 sender=args.sender,
-                body=_body_argument(args.body),
+                body=body,
                 channel=args.name,
                 recipients=args.recipient or None,
                 kind=args.kind,
