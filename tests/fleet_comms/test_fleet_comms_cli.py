@@ -459,6 +459,33 @@ def _publish_receipt(capsys, argv: list[str], expected: int = EXIT_OK) -> dict |
 
 
 @pytest.mark.usefixtures("placeholder_seats_registered")
+def test_publish_accepts_an_empty_message_body_defect_class(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """Defect class: publish accepts an empty message body.
+
+    "-" with empty stdin and a whitespace-only literal were delivered as the
+    empty-string digest; both must be refused with ``message_body_empty``
+    before any message is written.
+    """
+    from lu_machinery.fleet_comms.authority import AuthorityService
+
+    root = tmp_path / "plane"
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(root))
+    monkeypatch.delenv("LU_WRITE_BOUNDARY_BROKER", raising=False)
+    assert main(["channel", "create", "cto", "--subscriber", "codex"]) == EXIT_OK
+    capsys.readouterr()
+    for body, stdin in (("-", ""), ("  \n\t", None)):
+        if stdin is not None:
+            monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
+        argv = ["channel", "publish", "cto", body, "--sender", "devops", "--idempotency-key", f"empty-{len(body)}"]
+        assert main(argv) == EXIT_ERROR
+        assert "message_body_empty" in capsys.readouterr().err
+    with AuthorityService(root=root) as service:
+        assert service.store.connection.execute("SELECT COUNT(*) FROM comms_messages").fetchone()[0] == 0
+
+
+@pytest.mark.usefixtures("placeholder_seats_registered")
 def test_publish_retry_after_context_revision_returns_original_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
