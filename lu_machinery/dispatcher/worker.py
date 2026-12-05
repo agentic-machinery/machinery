@@ -2502,9 +2502,8 @@ def _allowance_pool(record: dict) -> tuple[str, str, claude_account_lane.ClaudeA
     if agent == "cursor":
         return "cursor", "cursor", None
     if agent == "grok":
-        # Grok and Cursor are one pool, kept under Cursor's pool key (admission's grok+cursor meter, the scorecard's
-        # Grok+Cursor row), read from the Grok lane's own meter.
-        return "cursor", "grok", None
+        # Its own series: the Grok lane's meter is not the Cursor lane's, so one key would mix two probes (#2133).
+        return "grok", "grok", None
     return None
 
 
