@@ -913,6 +913,13 @@ def test_query_reports_missing_record_types(batch_state: Path, tmp_path: Path,
     assert untraced == {"state": "missing", "sources": {
         "trace_context": {"state": "missing", "reason": "no_trace_context_recorded"}}}
 
+    child = {"task_id": "corr-child-review", "run_nonce": "cr1", "repo": "priv", "parent_task_id": "corr-running"}
+    fixtures._append(batch_state, emit_mod.review_round_event(
+        child, pr=103, reviewed_sha=fixtures.SHA["test"], review_round=1, verdict="APPROVED", now=NOW, repos=REPOS), NOW)
+    running = query.trace(query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS), "corr-running")["result"]
+    assert running["records"]["events"]["sources"]["telemetry_v2"] == {
+        "state": "missing", "reason": "no_record_of_the_task", "linked": 3}  # its child's review and the PR's CI
+
     public = query.trace(_public(batch_state), fix)["result"]["records"]
     assert public["metrics"]["state"] == public["logs"]["state"] == "withheld"
     assert {source["reason"] for kind in ("metrics", "logs") for source in public[kind]["sources"].values()} == {

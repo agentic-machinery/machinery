@@ -71,7 +71,7 @@ How to read the answers:
 
   | Kind | Sources |
   | --- | --- |
-  | `events` | `telemetry_v2` (this log: `count` and `by_type` of the events naming the task, `linked` for the PR, review and CI events joined to it), `telemetry_v1` (the legacy event files), `primary_integrity` |
+  | `events` | `telemetry_v2` (this log: `count` and `by_type` of the events naming the task, `linked` for the PR, review and CI events joined to it; `missing` when only a child's review names the task), `telemetry_v1` (the legacy event files), `primary_integrity` |
   | `metrics` | `model_stats` (the settlement row; `latest` gives its status, times, duration and tokens), `review_publications`, `verdict_receipts`, `finding_outcomes`, `api_usage` |
   | `logs` | `stdout` and `stderr` (the task's own log files) and `sources.<run_nonce>` (a run's Sources relay capture); file `count` and total `bytes` only, never text or locations |
   | `traces` | `trace_context`: the trace and span IDs on the task's settlement and review events |

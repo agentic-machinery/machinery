@@ -751,8 +751,11 @@ def task_records(read: _Read, task_id: str, own: Sequence[Mapping[str, Any]], se
     ids = sorted({task_id, *(event["task_id"] for event in mine if isinstance(event.get("task_id"), str))})
     by_type = Counter(event["event_type"] for event in mine)
     sources: dict[str, dict[str, dict[str, Any]]] = {kind: {} for kind in RECORD_KINDS}
-    sources["events"]["telemetry_v2"] = {"state": "present", "count": len(mine), "by_type": dict(sorted(by_type.items())),
-                                         "linked": len(selected) - len(mine)}
+    # A task found only through a child's parent link (it has not settled yet, or its settlement aged out) has no
+    # event of its own: that is missing, never a present zero.
+    sources["events"]["telemetry_v2"] = (
+        {"state": "present", "count": len(mine), "by_type": dict(sorted(by_type.items()))} if mine
+        else {"state": "missing", "reason": "no_record_of_the_task"}) | {"linked": len(selected) - len(mine)}
     sources["traces"]["trace_context"] = _trace_source(own, ids, settings)
     trusted = read.caller is TRUSTED_CALLER
     for kind, name, parts, pattern, fields in settings.task_ledgers:
