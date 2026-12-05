@@ -32,7 +32,7 @@ from typing import Any
 import yaml
 
 from lu_machinery.common import github_client, json_depth
-from lu_machinery.model_families import canonical_cursor_model
+from lu_machinery.dispatcher.providers import grok
 from lu_machinery.review.model_catalog import (
     VARIANT_SUFFIX,
     canonical_model_id,
@@ -48,7 +48,7 @@ JUDGE_REPO = "machinery"
 TASK_FAMILIES = ("code", "infra", "security")
 PRIORITIES = ("P0", "P1", "P2", "P3")
 BLOCKING_PRIORITIES = frozenset({"P0", "P1", "P2"})
-STREAM_ATTESTED_AGENTS = frozenset({"cursor", "agy"})
+STREAM_ATTESTED_AGENTS = frozenset({"grok", "agy"})
 REVIEW_ROLES = frozenset({"standard_review", "critical_review", "strong_review"})
 SEAT_ALIASES: dict[str, str] = {
     "sol": "gpt-6.2-sol",
@@ -62,7 +62,7 @@ _ROUTE_TO_AGENT: tuple[tuple[str, str], ...] = (
     ("native_codex", "codex"),
     ("native_claude", "claude"),
     ("agy", "agy"),
-    ("cursor", "cursor"),
+    ("native_grok", "grok"),
 )
 _DIFF_PLUS_PATH = re.compile(r"^\+\+\+ b/(.+)$", re.MULTILINE)
 _OPAQUE_CASE_ID_RE = re.compile(r"PD-\d{2,}\Z")
@@ -468,8 +468,11 @@ def resolve_seat(seat: str, *, catalog: Mapping[str, Any] | None = None, effort:
     family = str(info.get("family") or "").strip()
     if not family:
         raise PlantedDefectError(f"seat {seat!r} ({catalog_id}) has no family in model_catalog.yaml")
-    if agent == "cursor":
-        attested = canonical_cursor_model(wire_model) or catalog_id
+    if agent == "grok":
+        runtime_ids = info.get("runtime_model_ids")
+        if not isinstance(runtime_ids, list) or len(runtime_ids) != 1:
+            raise PlantedDefectError(f"seat {seat!r} ({catalog_id}) needs one native Grok runtime model ID")
+        attested = runtime_ids[0]
     elif agent == "agy":
         attested = wire_model
     else:
@@ -790,8 +793,8 @@ def _attested(seat: SeatConfig, record: Mapping[str, Any]) -> bool:
         if record.get("resolved_model_known") is not True:
             return False
         reported = record.get("resolved_model")
-        if seat.agent == "cursor":
-            reported = canonical_cursor_model(reported)
+        if seat.agent == "grok" and record.get("resolved_model_source") != grok.MODEL_SOURCE:
+            return False
         return bool(reported == seat.attested_model)
     return bool(record.get("model") == seat.attested_model)
 
@@ -919,6 +922,7 @@ def score_results(
             "model": found_row.get("task_record_model"),
             "resolved_model": found_row.get("resolved_model"),
             "resolved_model_known": found_row.get("resolved_model_known"),
+            "resolved_model_source": found_row.get("resolved_model_source"),
         }
         eligible = True
         if row_seat is not None:
@@ -1188,6 +1192,8 @@ def run_seat(
     cat = dict(catalog) if catalog is not None else load_model_catalog()
     repo_key = validate_review_repo(review_repo)
     validate_seat_for_cases(seat, cases, catalog=cat)
+    if seat.agent == "grok" and not grok.formal_review_admitted():
+        raise PlantedDefectError("grok_formal_review_off: the catalog does not admit native Grok to formal review")
     needs_judge = any(case.expected_findings for case in cases)
     judge_seat = judge if judge is not None else (resolve_judge_seat(seat, catalog=cat) if needs_judge else None)
     if judge_seat is not None:
@@ -1239,6 +1245,7 @@ def run_seat(
                     "model": prior.get("task_record_model"),
                     "resolved_model": prior.get("resolved_model"),
                     "resolved_model_known": prior.get("resolved_model_known"),
+                    "resolved_model_source": prior.get("resolved_model_source"),
                 },
             )
             valid_prior = _validate_review_payload(prior.get("reply")) if attest_ok else None
@@ -1275,6 +1282,7 @@ def run_seat(
             "task_record_model": record.get("model"),
             "resolved_model": record.get("resolved_model"),
             "resolved_model_known": record.get("resolved_model_known"),
+            "resolved_model_source": record.get("resolved_model_source"),
         }
         if record.get("status") != "done" or not text:
             row["status"] = "failed"

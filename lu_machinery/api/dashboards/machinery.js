@@ -430,7 +430,7 @@
       if (model.startsWith("claude") || model.startsWith("gpt")) return "AGY Claude/GPT";
       return "AGY";
     }
-    if (task.agent === "cursor") return "Grok+Cursor";
+    if (task.agent === "cursor" || task.agent === "grok") return "Grok+Cursor";
     if (task.agent === "opencode") return "OpenCode";
     return null;
   }
