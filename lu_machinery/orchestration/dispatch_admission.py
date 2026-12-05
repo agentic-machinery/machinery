@@ -31,17 +31,28 @@ fills the same memory pool.
 * **``MemAvailable``** from ``/proc/meminfo`` at or above the floor.
 * **CPU:** the 1-minute load average divided by ``os.cpu_count()`` at or below
   the limit.
-* **Shared pool headroom (#9975, #2107).** ``lu.slice`` is the capped pool
-  drivers and workers share. Its committed memory plus one per-worker reserve
-  for the new worker must stay at or below its ``memory.high``. Committed is
-  the pool's non-reclaimable use (``memory.current`` minus file cache from
-  ``memory.stat``) plus, for every live worker of any mode (orchestrator turns
-  and admission holds included), the part of the reserve it does not use yet:
-  each live worker counts as at least the reserve, or its measured non-cache
-  memory (its ``launch_unit`` scope under ``lu-dispatch.slice``) when larger.
-  A worker whose memory cannot be measured counts as a full reserve. Missing
-  pool cgroup files (CI, macOS) skip this check; the reason is logged and
-  recorded (:mod:`scripts.orchestration.pool_headroom`).
+* **Shared pool headroom (#9975, #2107, #2121).** ``lu.slice`` is the capped
+  pool drivers and workers share. Its committed memory plus the incoming
+  worker's calibrated reserve must stay at or below its ``memory.high``.
+  Committed is the pool's non-reclaimable use (``memory.current`` minus file
+  cache from ``memory.stat``) plus, for every live worker of any mode
+  (orchestrator turns and admission holds included), the part of its effective
+  reserve it does not use yet. Initial reserves come from the configurable
+  ``(provider, mode)`` matrix (:data:`ENV_WORKER_MEM_RESERVE_MATRIX_GIB`,
+  calibrated from measured scope non-cache peaks with a safety margin). Write-
+  capable classes (``workspace-write``, ``danger``) never decay and always keep
+  their full class reserve. Once a scoped ``read-only`` or ``orchestrator``
+  worker of a known class has run at least :data:`ENV_WORKER_MEM_WARMUP_S`
+  seconds since ``provider_started_at`` with readable non-cache cgroup memory,
+  its reserve decays toward ``max(nonreclaimable_hwm * margin, floor)`` using a
+  per-worker monotone non-cache high-water mark stored atomically in
+  :data:`POOL_HWM_STATE_NAME` (capped at its initial class reserve; raw cgroup
+  ``memory.peak`` includes reclaimable page cache and is not used). Unknown
+  providers or modes, malformed orchestrator metadata, and launched workers
+  whose scope cgroup cannot be read fail closed to the full fallback reserve
+  (:data:`ENV_WORKER_MEM_RESERVE_GIB`). Missing pool cgroup files (CI, macOS)
+  skip this check; the reason is logged and recorded
+  (:mod:`scripts.orchestration.pool_headroom`).
 * **Host test-slot queue (#10662).** Worker pytest runs and the pre-push gate
   wait in one FIFO queue for host test slots (:mod:`scripts.common.test_slots`).
   More waiting runs than ``DISPATCH_MAX_TEST_SLOT_QUEUE`` means the host's CPUs
@@ -130,6 +141,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -202,11 +214,21 @@ ENV_MIN_METER_LAUNCH_INTERVAL_S = "DISPATCH_MIN_METER_LAUNCH_INTERVAL_S"
 ENV_MIN_MEM_AVAILABLE_GIB = "DISPATCH_MIN_MEM_AVAILABLE_GIB"
 ENV_MAX_LOAD_PER_CPU = "DISPATCH_MAX_LOAD_PER_CPU"
 ENV_WORKER_MEM_RESERVE_GIB = "DISPATCH_WORKER_MEM_RESERVE_GIB"
+ENV_WORKER_MEM_RESERVE_MATRIX_GIB = "DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB"
+ENV_WORKER_MEM_WARMUP_S = "DISPATCH_WORKER_MEM_WARMUP_S"
+ENV_WORKER_MEM_DECAY_MARGIN = "DISPATCH_WORKER_MEM_DECAY_MARGIN"
+ENV_WORKER_MEM_DECAY_FLOOR_GIB = "DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB"
 ENV_MAX_TEST_SLOT_QUEUE = "DISPATCH_MAX_TEST_SLOT_QUEUE"
 ENV_DISK_REAP_USED_PERCENT = "DISPATCH_DISK_REAP_USED_PERCENT"
 ENV_DISK_REFUSE_USED_PERCENT = "DISPATCH_DISK_REFUSE_USED_PERCENT"
 ENV_DISK_ALERT_USED_PERCENT = "DISPATCH_DISK_ALERT_USED_PERCENT"
 _DEFAULT_WORKER_MEM_RESERVE_GIB = 2.5
+_RESERVE_MODES = frozenset({"read-only", "orchestrator", "workspace-write", "danger"})
+_DECAYABLE_RESERVE_MODES = frozenset({"read-only", "orchestrator"})
+_RESERVE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}:(?:read-only|orchestrator|workspace-write|danger)$")
+_DEFAULT_WORKER_MEM_RESERVE_MATRIX_GIB: tuple[tuple[str, float], ...] = tuple(
+    sorted((key, float(value)) for key, value in config.DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB.items())
+)
 _DEFAULT_MAX_TEST_SLOT_QUEUE = 4
 _DEFAULT_DISK_REAP_USED_PERCENT = 85.0
 _DEFAULT_DISK_REFUSE_USED_PERCENT = 90.0
@@ -216,6 +238,14 @@ _DEFAULT_DISK_ALERT_USED_PERCENT = 75.0
 # the shorter backoff. The state file sits beside the admission lock and has
 # no ``.json`` suffix, so task-record scans never read it.
 DISK_ALERT_STATE_NAME = "dispatch-admission-disk-alert.state"
+# Monotone non-cache high-water marks per live API-bound worker (#2121), beside
+# the admission lock and without a ``.json`` suffix so task-record scans never
+# read them. Writers serialize on POOL_HWM_LOCK_NAME and replace atomically.
+POOL_HWM_STATE_NAME = "dispatch-admission-hwm.state"
+POOL_HWM_LOCK_NAME = "dispatch-admission-hwm.lock"
+_POOL_HWM_MAX_BYTES = 1024 * 1024
+_POOL_HWM_LOCK_TIMEOUT_S = 2.0
+_POOL_HWM_LOCK_POLL_S = 0.01
 DISK_ALERT_INTERVAL_S = 6 * 3600.0
 DISK_ALERT_RETRY_S = 15 * 60.0
 DISK_ALERT_CHANNEL = "epics"
@@ -243,6 +273,10 @@ _THRESHOLD_ENV_NAMES = (
     ENV_MIN_MEM_AVAILABLE_GIB,
     ENV_MAX_LOAD_PER_CPU,
     ENV_WORKER_MEM_RESERVE_GIB,
+    ENV_WORKER_MEM_RESERVE_MATRIX_GIB,
+    ENV_WORKER_MEM_WARMUP_S,
+    ENV_WORKER_MEM_DECAY_MARGIN,
+    ENV_WORKER_MEM_DECAY_FLOOR_GIB,
     ENV_MAX_TEST_SLOT_QUEUE,
     ENV_DISK_REAP_USED_PERCENT,
     ENV_DISK_REFUSE_USED_PERCENT,
@@ -269,6 +303,23 @@ class DiskWatermarkConfigError(ValueError):
     """The cto alert watermark is not strictly below the refuse watermark (#10871)."""
 
 
+def _validate_reserve_matrix(matrix: Iterable[tuple[str, float]]) -> None:
+    seen: set[str] = set()
+    for entry in matrix:
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            raise ValueError(f"{ENV_WORKER_MEM_RESERVE_MATRIX_GIB} entries must be (key, gib) pairs")
+        key, value = entry
+        if not isinstance(key, str) or not _RESERVE_KEY_RE.fullmatch(key):
+            raise ValueError(
+                f"{ENV_WORKER_MEM_RESERVE_MATRIX_GIB} key {key!r} must match '<provider>:<mode>'"
+            )
+        if key in seen:
+            raise ValueError(f"{ENV_WORKER_MEM_RESERVE_MATRIX_GIB} has duplicate key {key!r}")
+        seen.add(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"{ENV_WORKER_MEM_RESERVE_MATRIX_GIB}[{key!r}]={value!r} must be a finite number >= 0")
+
+
 @dataclass(frozen=True)
 class Thresholds:
     max_live_write_workers: int
@@ -284,6 +335,10 @@ class Thresholds:
     min_meter_launch_interval_s: float = config.DISPATCH_MIN_METER_LAUNCH_INTERVAL_S
     max_live_orchestrators: int = config.DISPATCH_MAX_LIVE_ORCHESTRATORS
     max_children_per_turn: int = config.DISPATCH_MAX_CHILDREN_PER_TURN
+    worker_mem_reserve_matrix_gib: tuple[tuple[str, float], ...] = _DEFAULT_WORKER_MEM_RESERVE_MATRIX_GIB
+    worker_mem_warmup_s: float = config.DISPATCH_WORKER_MEM_WARMUP_S
+    worker_mem_decay_margin: float = config.DISPATCH_WORKER_MEM_DECAY_MARGIN
+    worker_mem_decay_floor_gib: float = config.DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB
 
     def __post_init__(self) -> None:
         unknown_cap = self.max_live_write_workers_per_meter_unknown
@@ -297,6 +352,18 @@ class Thresholds:
         ):
             if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0 or cap > ceiling:
                 raise ValueError(f"{env_name}={cap!r} must be a whole number between 0 and {ceiling}")
+        for env_name, val, minimum in (
+            (ENV_WORKER_MEM_RESERVE_GIB, self.worker_mem_reserve_gib, 0.0),
+            (ENV_WORKER_MEM_WARMUP_S, self.worker_mem_warmup_s, 0.0),
+            (ENV_WORKER_MEM_DECAY_MARGIN, self.worker_mem_decay_margin, 1.0),
+            (ENV_WORKER_MEM_DECAY_FLOOR_GIB, self.worker_mem_decay_floor_gib, 0.0),
+        ):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < minimum:
+                raise ValueError(f"{env_name}={val!r} must be a finite number >= {minimum:g}")
+        _validate_reserve_matrix(self.worker_mem_reserve_matrix_gib)
+
+    def reserve_matrix_map(self) -> dict[str, float]:
+        return {key: float(value) for key, value in self.worker_mem_reserve_matrix_gib}
 
 
 class MeterDefer(StrEnum):
@@ -430,9 +497,14 @@ class AdmissionDecision:
     live_orchestrator_ids: tuple[str, ...] = ()
     orchestrator_cap_refused: bool = False
     release_pause_refused: bool = False
-    # Every live worker of any mode (#2107), and the part of their reserves they do not use yet.
+    # Every live worker of any mode (#2107), and the part of their reserves they do not use yet (#2121).
     live_worker_ids: tuple[str, ...] = ()
     pool_pending_bytes: int | None = None
+    pool_reserve_class: str | None = None
+    pool_incoming_reserve_gib: float | None = None
+    pool_measured_worker_bytes: int | None = None
+    pool_unmeasured_workers: int | None = None
+    pool_decayed_workers: int | None = None
 
     @property
     def live_write_workers(self) -> int:
@@ -636,8 +708,17 @@ class AdmissionDecision:
             "pool_nonreclaimable_gib": round(pool_memory.nonreclaimable / _GIB, 2) if pool_memory else None,
             "pool_file_cache_gib": round(pool_memory.file_cache / _GIB, 2) if pool_memory else None,
             "pool_limit_gib": round(pool_limit / _GIB, 2) if pool_limit is not None else None,
-            "worker_mem_reserve_gib": limits.worker_mem_reserve_gib if limits else None,
+            "worker_mem_reserve_gib": (
+                self.pool_incoming_reserve_gib
+                if self.pool_incoming_reserve_gib is not None
+                else (limits.worker_mem_reserve_gib if limits else None)
+            ),
+            "worker_mem_reserve_class": self.pool_reserve_class,
             "pool_committed_gib": round(committed / _GIB, 2) if committed is not None else None,
+            "pool_pending_gib": round(self.pool_pending_bytes / _GIB, 2) if self.pool_pending_bytes is not None else None,
+            "pool_measured_worker_bytes": self.pool_measured_worker_bytes,
+            "pool_unmeasured_workers": self.pool_unmeasured_workers,
+            "pool_decayed_workers": self.pool_decayed_workers,
             "pool_check_skipped": pool.skipped if pool else None,
             "test_slot_queue_depth": self.slots.depth if self.slots else None,
             "max_test_slot_queue": limits.max_test_slot_queue if limits else None,
@@ -721,6 +802,12 @@ def config_defaults() -> Thresholds:
         min_meter_launch_interval_s=float(config.DISPATCH_MIN_METER_LAUNCH_INTERVAL_S),
         max_live_orchestrators=int(config.DISPATCH_MAX_LIVE_ORCHESTRATORS),
         max_children_per_turn=int(config.DISPATCH_MAX_CHILDREN_PER_TURN),
+        worker_mem_reserve_matrix_gib=tuple(
+            sorted((key, float(value)) for key, value in config.DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB.items())
+        ),
+        worker_mem_warmup_s=float(config.DISPATCH_WORKER_MEM_WARMUP_S),
+        worker_mem_decay_margin=float(config.DISPATCH_WORKER_MEM_DECAY_MARGIN),
+        worker_mem_decay_floor_gib=float(config.DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB),
     )
 
 
@@ -733,9 +820,59 @@ def _env_number(env: Mapping[str, str], name: str, default: float, *, integer: b
     except ValueError:
         kind = "a whole number" if integer else "a number"
         raise ValueError(f"{name}={raw!r} is not {kind}") from None
-    if value < 0 or value != value:  # negative or NaN
+    if not math.isfinite(value):
+        raise ValueError(f"{name}={raw!r} must be a finite number")
+    if value < 0:
         raise ValueError(f"{name}={raw!r} must be zero or more")
     return value
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant {token!r} is not allowed")
+
+
+def _no_duplicate_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate key {key!r}")
+        out[key] = value
+    return out
+
+
+def _parse_reserve_matrix_env(
+    env: Mapping[str, str], default: tuple[tuple[str, float], ...],
+) -> tuple[tuple[str, float], ...]:
+    """Parse ``DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB`` JSON overrides on top of ``default``; fail closed."""
+    raw = env.get(ENV_WORKER_MEM_RESERVE_MATRIX_GIB)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = json_depth.loads(
+            raw,
+            max_depth=4,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_no_duplicate_object_pairs,
+        )
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"{ENV_WORKER_MEM_RESERVE_MATRIX_GIB} is not a valid JSON object: {exc}") from None
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{ENV_WORKER_MEM_RESERVE_MATRIX_GIB} must be a JSON object mapping '<provider>:<mode>' to GiB")
+    overrides: list[tuple[str, float]] = []
+    for key, value in parsed.items():
+        if not isinstance(key, str) or not _RESERVE_KEY_RE.fullmatch(key):
+            raise ValueError(
+                f"{ENV_WORKER_MEM_RESERVE_MATRIX_GIB} key {key!r} must match '<provider>:<mode>'"
+            )
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise ValueError(
+                f"{ENV_WORKER_MEM_RESERVE_MATRIX_GIB}[{key!r}]={value!r} must be a finite number >= 0"
+            )
+        overrides.append((key, float(value)))
+    merged = {key: float(value) for key, value in default}
+    for key, value in overrides:
+        merged[key] = value
+    return tuple(sorted(merged.items()))
 
 
 def admission_env_file(environ: Mapping[str, str], *, live: bool) -> Path | None:
@@ -850,6 +987,16 @@ def load_thresholds(environ: Mapping[str, str] | None = None) -> Thresholds:
         max_children_per_turn=int(
             _env_number(env, ENV_MAX_CHILDREN_PER_TURN, defaults.max_children_per_turn, integer=True)
         ),
+        worker_mem_reserve_matrix_gib=_parse_reserve_matrix_env(env, defaults.worker_mem_reserve_matrix_gib),
+        worker_mem_warmup_s=_env_number(
+            env, ENV_WORKER_MEM_WARMUP_S, defaults.worker_mem_warmup_s, integer=False
+        ),
+        worker_mem_decay_margin=_env_number(
+            env, ENV_WORKER_MEM_DECAY_MARGIN, defaults.worker_mem_decay_margin, integer=False
+        ),
+        worker_mem_decay_floor_gib=_env_number(
+            env, ENV_WORKER_MEM_DECAY_FLOOR_GIB, defaults.worker_mem_decay_floor_gib, integer=False
+        ),
     )
     validate_disk_watermarks(limits)
     return limits
@@ -959,6 +1106,236 @@ def probe_pool(reserve_gib: float) -> pool_headroom.PoolCheck:
 _SCOPE_UNIT_RE = re.compile(r"[A-Za-z0-9:_-][A-Za-z0-9:_.-]{0,248}")
 
 
+@dataclass(frozen=True)
+class WorkerReserveAccounting:
+    """Calibrated reserve accounting for one live worker (#2121)."""
+
+    reserve_class: str
+    initial_reserve_bytes: int
+    effective_reserve_bytes: int
+    measured_nonreclaimable_bytes: int | None
+    measured_hwm_bytes: int | None
+    pending_bytes: int
+    decayed: bool
+    unmeasured: bool
+
+
+@dataclass(frozen=True)
+class PoolPendingSummary:
+    """Aggregate reserve accounting across every live worker in ``lu.slice`` (#2121)."""
+
+    pending_bytes: int
+    measured_nonreclaimable_bytes: int
+    unmeasured_workers: int
+    decayed_workers: int
+    workers: tuple[WorkerReserveAccounting, ...] = ()
+
+
+def _worker_hwm_key(state: Mapping[str, Any]) -> str | None:
+    task_id = state.get("task_id")
+    run_nonce = state.get("run_nonce")
+    if not (_is_valid_run_identity(task_id) and _is_valid_run_identity(run_nonce)):
+        return None
+    return f"{task_id}:{run_nonce}"
+
+
+def _read_hwm_map(descriptor: int) -> dict[str, int] | None:
+    """Parse ``{key: non_negative_int_bytes}`` from an open regular file; ``None`` on malformed data."""
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    raw = b""
+    while chunk := os.read(descriptor, 65536):
+        raw += chunk
+        if len(raw) > _POOL_HWM_MAX_BYTES:
+            return None
+    if not raw.strip():
+        return {}
+    try:
+        parsed = json_depth.loads(
+            raw.decode("utf-8"),
+            max_depth=4,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_no_duplicate_object_pairs,
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    out: dict[str, int] = {}
+    for key, value in parsed.items():
+        if not isinstance(key, str) or isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        out[key] = value
+    return out
+
+
+def _reserve_class_decayable(reserve_class: str) -> bool:
+    """True only for steady API-bound classes (``read-only``, ``orchestrator``); write classes never decay (#2121)."""
+    _, sep, mode = reserve_class.partition(":")
+    return bool(sep) and mode in _DECAYABLE_RESERVE_MODES
+
+
+def _read_hwm_state_file(state_path: Path) -> tuple[dict[str, int] | None, str | None]:
+    """Read ``state_path`` safely via ``O_NOFOLLOW`` + ``S_ISREG``; returns ``(map_or_None, error_kind)``.
+
+    ``error_kind`` is ``None`` on success or absent file (returns ``{}``), ``"malformed"`` on corrupt
+    content (safe for a writer to self-heal after failing closed on this cycle), or ``"unsafe"`` on
+    symlinks, non-regular files, or OS errors (never overwritten).
+    """
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(state_path, flags)
+    except FileNotFoundError:
+        return {}, None
+    except OSError:
+        return None, "unsafe"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, "unsafe"
+        parsed = _read_hwm_map(fd)
+    except OSError:
+        return None, "unsafe"
+    finally:
+        os.close(fd)
+    if parsed is None:
+        return None, "malformed"
+    return parsed, None
+
+
+def _write_hwm_state_atomic(tasks_dir: Path, state_path: Path, data: Mapping[str, int]) -> bool:
+    """Atomically write ``data`` to ``state_path`` via temp file + ``fsync`` + ``os.replace``."""
+    payload = (json.dumps(dict(data), sort_keys=True) + "\n").encode("utf-8")
+    tmp_path = tasks_dir / f".{POOL_HWM_STATE_NAME}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd: int | None = None
+    try:
+        fd = os.open(tmp_path, flags, 0o600)
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(tmp_path, state_path)
+        return True
+    except OSError:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        return False
+
+
+def _acquire_hwm_lock(lock_path: Path, *, timeout_s: float = _POOL_HWM_LOCK_TIMEOUT_S) -> int | None:
+    """Acquire an exclusive flock on ``lock_path`` with a short bounded timeout; ``None`` on failure."""
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    return None
+                time.sleep(_POOL_HWM_LOCK_POLL_S)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        return None
+
+
+def _load_and_update_pool_hwm(
+    tasks_dir: Path | None,
+    workers: tuple[Mapping[str, Any], ...],
+    measured_by_index: Mapping[int, int],
+    *,
+    write: bool,
+) -> dict[str, int] | None:
+    """Read (and when ``write=True``, atomically update/prune) live worker non-cache HWMs (#2121).
+
+    Readers open the atomically replaced file lock-free via ``O_NOFOLLOW`` + ``S_ISREG``.
+    Writers serialize on :data:`POOL_HWM_LOCK_NAME` with a bounded timeout and write via
+    temp file + ``fsync`` + ``os.replace``. Malformed JSON logs a warning, self-heals to the
+    current live samples for subsequent calls, and returns ``None`` for this cycle so the
+    corrupted evaluation fails closed. Symlinks, non-regular files, and OS/lock errors log a
+    warning and return ``None`` without touching the target.
+    """
+    live_keys: dict[int, str] = {}
+    for idx, state in enumerate(workers):
+        if (key := _worker_hwm_key(state)) is not None:
+            live_keys[idx] = key
+    if tasks_dir is None:
+        return {live_keys[i]: m for i, m in measured_by_index.items() if i in live_keys}
+    state_path = tasks_dir / POOL_HWM_STATE_NAME
+    if not write:
+        existing, err = _read_hwm_state_file(state_path)
+        if existing is None:
+            _logger.warning("dispatch admission: %s unreadable (%s); skipping warm decay", POOL_HWM_STATE_NAME, err)
+            return None
+        merged = dict(existing)
+        for idx, measured in measured_by_index.items():
+            if idx in live_keys:
+                key = live_keys[idx]
+                merged[key] = max(merged.get(key, 0), measured)
+        return merged
+
+    if not tasks_dir.is_dir():
+        return {live_keys[i]: m for i, m in measured_by_index.items() if i in live_keys}
+    if not live_keys:
+        try:
+            state_path.lstat()
+        except FileNotFoundError:
+            return {}
+        except OSError:
+            return None
+    lock_fd = _acquire_hwm_lock(tasks_dir / POOL_HWM_LOCK_NAME)
+    if lock_fd is None:
+        _logger.warning("dispatch admission: %s busy or unavailable; skipping warm decay", POOL_HWM_LOCK_NAME)
+        return None
+    try:
+        existing, err = _read_hwm_state_file(state_path)
+        active_set = set(live_keys.values())
+        current_samples: dict[str, int] = {}
+        for idx, measured in measured_by_index.items():
+            if idx in live_keys:
+                key = live_keys[idx]
+                current_samples[key] = max(current_samples.get(key, 0), measured)
+        if existing is None:
+            if err == "malformed":
+                _logger.warning(
+                    "dispatch admission: %s malformed; resetting to current samples and skipping warm decay this cycle",
+                    POOL_HWM_STATE_NAME,
+                )
+                _write_hwm_state_atomic(tasks_dir, state_path, current_samples)
+            else:
+                _logger.warning(
+                    "dispatch admission: %s unsafe or unreadable; skipping warm decay", POOL_HWM_STATE_NAME
+                )
+            return None
+        updated: dict[str, int] = {key: value for key, value in existing.items() if key in active_set}
+        for key, measured in current_samples.items():
+            updated[key] = max(updated.get(key, 0), measured)
+        if not _write_hwm_state_atomic(tasks_dir, state_path, updated):
+            _logger.warning("dispatch admission: could not update %s; skipping warm decay", POOL_HWM_STATE_NAME)
+            return None
+        return updated
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(lock_fd)
+
+
 def worker_nonreclaimable_bytes(state: Mapping[str, Any], pool_dir: Path) -> int | None:
     """A live worker's measured non-cache memory, or ``None`` when it cannot be measured (#2107).
 
@@ -972,8 +1349,176 @@ def worker_nonreclaimable_bytes(state: Mapping[str, Any], pool_dir: Path) -> int
     return None if isinstance(sample, str) else sample.nonreclaimable
 
 
-def pool_pending_bytes(workers: Iterable[Mapping[str, Any]], reserve_bytes: int, pool_dir: Path) -> int:
+def worker_reserve_for(
+    mode: str | None,
+    agent: object,
+    limits: Thresholds,
+    *,
+    orchestrator: bool = False,
+) -> tuple[str, float]:
+    """Calibrated initial reserve ``(reserve_class, reserve_gib)`` for one ``(provider, mode)`` (#2121).
+
+    Unknown providers, unknown modes, or missing matrix entries fail closed to ``("default", worker_mem_reserve_gib)``.
+    """
+    effective_mode = "orchestrator" if orchestrator else mode
+    if not isinstance(effective_mode, str) or effective_mode not in _RESERVE_MODES:
+        return "default", limits.worker_mem_reserve_gib
+    if not isinstance(agent, str):
+        return "default", limits.worker_mem_reserve_gib
+    provider = agent.strip().lower()
+    if not provider:
+        return "default", limits.worker_mem_reserve_gib
+    key = f"{provider}:{effective_mode}"
+    matrix = limits.reserve_matrix_map()
+    if key in matrix:
+        return key, matrix[key]
+    return "default", limits.worker_mem_reserve_gib
+
+
+def worker_state_reserve_class(state: Mapping[str, Any], limits: Thresholds) -> tuple[str, float]:
+    """Calibrated initial reserve ``(reserve_class, reserve_gib)`` for a live task record; fails closed."""
+    try:
+        is_orchestrator = orchestrator_stream(state) is not None
+    except ValueError:
+        return "default", limits.worker_mem_reserve_gib
+    raw_mode = state.get("mode")
+    if not is_orchestrator and (not isinstance(raw_mode, str) or raw_mode == "orchestrator"):
+        return "default", limits.worker_mem_reserve_gib
+    return worker_reserve_for(raw_mode if isinstance(raw_mode, str) else None, state.get("agent"), limits, orchestrator=is_orchestrator)
+
+
+def account_live_worker(
+    state: Mapping[str, Any],
+    limits: Thresholds,
+    pool_dir: Path,
+    *,
+    now: datetime,
+    measured: int | None = None,
+    measured_provided: bool = False,
+    hwm_by_key: Mapping[str, int] | None = None,
+) -> WorkerReserveAccounting:
+    """Compute effective reserve and pending bytes for one live worker (#2121).
+
+    - A pre-launch pid-less hold (``spawning`` with no pid or launch fields) books its un-decayed class reserve
+      (or the full fallback reserve when its provider/mode is unknown).
+    - A launched/running worker whose scope cgroup cannot be read (e.g. ``popen-fallback`` or missing cgroup files)
+      is unmeasured and fails closed to ``max(worker_mem_reserve_gib, class_reserve)``.
+    - Write-capable classes (``workspace-write``, ``danger``) never decay and always retain their full class reserve.
+    - A scoped ``read-only`` or ``orchestrator`` worker of a known class with readable ``memory.current``/``memory.stat``
+      starts at its class reserve and decays to ``min(class_reserve, max(ceil(hwm * margin), floor))`` once it has run
+      at least ``warmup_s`` seconds since ``provider_started_at`` (never ``started_at``, which is admission time),
+      using its monotone non-cache high-water mark from ``hwm_by_key``. Missing/future ``provider_started_at``,
+      missing run identity, or an unavailable HWM store (``hwm_by_key is None``) never decays.
+    """
+    reserve_class, initial_gib = worker_state_reserve_class(state, limits)
+    initial_bytes = int(initial_gib * _GIB)
+    fallback_bytes = max(int(limits.worker_mem_reserve_gib * _GIB), initial_bytes)
+    is_prelaunch_hold = (
+        state.get("status") == "spawning"
+        and all(state.get(field) is None for field in NEVER_STARTED_LAUNCH_FIELDS)
+    )
+    current_measured = measured if measured_provided else worker_nonreclaimable_bytes(state, pool_dir)
+    if current_measured is None:
+        effective = initial_bytes if is_prelaunch_hold else fallback_bytes
+        return WorkerReserveAccounting(
+            reserve_class=reserve_class if is_prelaunch_hold else "unmeasured",
+            initial_reserve_bytes=initial_bytes,
+            effective_reserve_bytes=effective,
+            measured_nonreclaimable_bytes=None,
+            measured_hwm_bytes=None,
+            pending_bytes=effective,
+            decayed=False,
+            unmeasured=True,
+        )
+    hwm_key = _worker_hwm_key(state)
+    hwm_bytes: int | None = None
+    if hwm_by_key is not None and hwm_key is not None:
+        prior = hwm_by_key.get(hwm_key, 0)
+        if not isinstance(prior, bool) and isinstance(prior, int) and prior >= 0:
+            hwm_bytes = max(prior, current_measured)
+    effective = initial_bytes
+    decayed = False
+    if _reserve_class_decayable(reserve_class) and hwm_bytes is not None:
+        age_s = _age_s(state.get("provider_started_at"), now)
+        if age_s is not None and age_s >= limits.worker_mem_warmup_s:
+            floor_bytes = int(limits.worker_mem_decay_floor_gib * _GIB)
+            decayed_bytes = max(math.ceil(hwm_bytes * limits.worker_mem_decay_margin), floor_bytes)
+            if decayed_bytes < initial_bytes:
+                effective = decayed_bytes
+                decayed = True
+    return WorkerReserveAccounting(
+        reserve_class=reserve_class,
+        initial_reserve_bytes=initial_bytes,
+        effective_reserve_bytes=effective,
+        measured_nonreclaimable_bytes=current_measured,
+        measured_hwm_bytes=hwm_bytes,
+        pending_bytes=max(effective - current_measured, 0),
+        decayed=decayed,
+        unmeasured=False,
+    )
+
+
+def summarize_pool_pending(
+    workers: Iterable[Mapping[str, Any]],
+    limits: Thresholds,
+    pool_dir: Path,
+    *,
+    now: datetime | None = None,
+    tasks_dir: Path | None = None,
+    record_hwm: bool = False,
+) -> PoolPendingSummary:
+    """Summarize calibrated reserves and pending bytes across all live workers (#2121)."""
+    clock = now or datetime.now(UTC)
+    worker_list = tuple(workers)
+    measured_by_index: dict[int, int] = {}
+    for idx, state in enumerate(worker_list):
+        sample = worker_nonreclaimable_bytes(state, pool_dir)
+        if sample is not None:
+            measured_by_index[idx] = sample
+    decayable_workers = tuple(
+        state for state in worker_list if _reserve_class_decayable(worker_state_reserve_class(state, limits)[0])
+    )
+    decayable_measured = {
+        new_idx: measured_by_index[orig_idx]
+        for new_idx, orig_idx in enumerate(
+            i for i, s in enumerate(worker_list) if _reserve_class_decayable(worker_state_reserve_class(s, limits)[0])
+        )
+        if orig_idx in measured_by_index
+    }
+    hwm_by_key = _load_and_update_pool_hwm(tasks_dir, decayable_workers, decayable_measured, write=record_hwm)
+    entries = tuple(
+        account_live_worker(
+            state,
+            limits,
+            pool_dir,
+            now=clock,
+            measured=measured_by_index.get(idx),
+            measured_provided=True,
+            hwm_by_key=hwm_by_key,
+        )
+        for idx, state in enumerate(worker_list)
+    )
+    return PoolPendingSummary(
+        pending_bytes=sum(entry.pending_bytes for entry in entries),
+        measured_nonreclaimable_bytes=sum(
+            entry.measured_nonreclaimable_bytes for entry in entries if entry.measured_nonreclaimable_bytes is not None
+        ),
+        unmeasured_workers=sum(1 for entry in entries if entry.unmeasured),
+        decayed_workers=sum(1 for entry in entries if entry.decayed),
+        workers=entries,
+    )
+
+
+def pool_pending_bytes(
+    workers: Iterable[Mapping[str, Any]],
+    reserve_bytes: int | Thresholds,
+    pool_dir: Path,
+    *,
+    now: datetime | None = None,
+) -> int:
     """The reserve each live worker has not used yet: unmeasured workers count a full reserve."""
+    if isinstance(reserve_bytes, Thresholds):
+        return summarize_pool_pending(workers, reserve_bytes, pool_dir, now=now).pending_bytes
     return sum(
         max(reserve_bytes - (worker_nonreclaimable_bytes(state, pool_dir) or 0), 0) for state in workers
     )
@@ -2344,6 +2889,7 @@ def evaluate(
     meter_budget_error: str | None = None,
     now: datetime | None = None,
     orchestrator: bool = False,
+    agent: str | None = None,
 ) -> AdmissionDecision:
     """Decide whether a ``mode`` dispatch may start a worker on this host now.
 
@@ -2394,7 +2940,16 @@ def evaluate(
     if pause_failure is not None:
         failures.append(pause_failure)
     if not writer:
-        pool, pending, pool_failure = _pool_check(limits, scan.live_workers)
+        pool, pending_summary, reserve_class, incoming_reserve_gib, pool_failure = _pool_check(
+            limits,
+            scan.live_workers,
+            mode=mode,
+            agent=agent,
+            orchestrator=orchestrator,
+            now=clock,
+            tasks_dir=tasks_dir,
+            record_hwm=record_shadow,
+        )
         if pool_failure is not None:
             failures.append(pool_failure)
         return AdmissionDecision(
@@ -2407,7 +2962,14 @@ def evaluate(
             failures=tuple(failures),
             pool=pool,
             live_worker_ids=_worker_ids(scan.live_workers),
-            pool_pending_bytes=pending,
+            pool_pending_bytes=pending_summary.pending_bytes if pending_summary is not None else None,
+            pool_reserve_class=reserve_class,
+            pool_incoming_reserve_gib=incoming_reserve_gib,
+            pool_measured_worker_bytes=(
+                pending_summary.measured_nonreclaimable_bytes if pending_summary is not None else None
+            ),
+            pool_unmeasured_workers=pending_summary.unmeasured_workers if pending_summary is not None else None,
+            pool_decayed_workers=pending_summary.decayed_workers if pending_summary is not None else None,
         )
     probe = probe_host()
     live = len(scan.live_task_ids)
@@ -2455,7 +3017,16 @@ def evaluate(
         if defer is not None:
             failures.append(meter_check.clause())
     failures.extend(host_failures(probe, limits))
-    pool, pending, pool_failure = _pool_check(limits, scan.live_workers)
+    pool, pending_summary, reserve_class, incoming_reserve_gib, pool_failure = _pool_check(
+        limits,
+        scan.live_workers,
+        mode=mode,
+        agent=agent,
+        orchestrator=orchestrator,
+        now=clock,
+        tasks_dir=tasks_dir,
+        record_hwm=record_shadow,
+    )
     if pool_failure is not None:
         failures.append(pool_failure)
     slots = probe_test_slots()
@@ -2491,7 +3062,14 @@ def evaluate(
         orchestrator_cap_refused=orchestrator_cap_refused,
         release_pause_refused=release_pause_refused,
         live_worker_ids=_worker_ids(scan.live_workers),
-        pool_pending_bytes=pending,
+        pool_pending_bytes=pending_summary.pending_bytes if pending_summary is not None else None,
+        pool_reserve_class=reserve_class,
+        pool_incoming_reserve_gib=incoming_reserve_gib,
+        pool_measured_worker_bytes=(
+            pending_summary.measured_nonreclaimable_bytes if pending_summary is not None else None
+        ),
+        pool_unmeasured_workers=pending_summary.unmeasured_workers if pending_summary is not None else None,
+        pool_decayed_workers=pending_summary.decayed_workers if pending_summary is not None else None,
     )
     return replace(
         decision,
@@ -2504,13 +3082,22 @@ def _worker_ids(workers: Iterable[Mapping[str, Any]]) -> tuple[str, ...]:
 
 
 def _pool_check(
-    limits: Thresholds, workers: tuple[Mapping[str, Any], ...],
-) -> tuple[pool_headroom.PoolCheck, int | None, str | None]:
-    """The pool sample, the reserve its live workers have not used yet, and the failure when one more does not fit.
+    limits: Thresholds,
+    workers: tuple[Mapping[str, Any], ...],
+    *,
+    mode: str | None = None,
+    agent: str | None = None,
+    orchestrator: bool = False,
+    now: datetime | None = None,
+    tasks_dir: Path | None = None,
+    record_hwm: bool = False,
+) -> tuple[pool_headroom.PoolCheck, PoolPendingSummary | None, str, float, str | None]:
+    """The pool sample, calibrated pending reserve summary, reserve class, incoming reserve, and refusal if over limit.
 
-    The pending reserve is ``None`` when the pool check is skipped. An uncapped pool always fits.
+    The pending summary is ``None`` when the pool check is skipped. An uncapped pool always fits.
     """
-    pool = probe_pool(limits.worker_mem_reserve_gib)
+    reserve_class, incoming_reserve_gib = worker_reserve_for(mode, agent, limits, orchestrator=orchestrator)
+    pool = probe_pool(incoming_reserve_gib)
     memory = pool.memory
     if pool.skipped is not None or memory is None:
         # WARNING, not INFO: callers such as dispatch.py configure no logging,
@@ -2518,16 +3105,25 @@ def _pool_check(
         # carries the reason through summary().
         log = _logger.debug if pool.skipped == TEST_HOST_POOL_SKIP else _logger.warning
         log("dispatch admission: shared pool check skipped: %s", pool.skipped)
-        return pool, None, None
-    pending = pool_pending_bytes(workers, pool.reserve_bytes, pool_headroom.default_pool_cgroup())
+        return pool, None, reserve_class, incoming_reserve_gib, None
+    summary = summarize_pool_pending(
+        workers,
+        limits,
+        pool_headroom.default_pool_cgroup(),
+        now=now,
+        tasks_dir=tasks_dir,
+        record_hwm=record_hwm,
+    )
+    pending = summary.pending_bytes
     if memory.limit is None or memory.nonreclaimable + pending + pool.reserve_bytes <= memory.limit:
-        return pool, pending, None
-    reserve = pool.reserve_bytes / _GIB
-    return pool, pending, (
+        return pool, summary, reserve_class, incoming_reserve_gib, None
+    return pool, summary, reserve_class, incoming_reserve_gib, (
         f"{pool_headroom.POOL_SLICE} committed memory {(memory.nonreclaimable + pending) / _GIB:.1f} GiB "
         f"(non-cache use {memory.nonreclaimable / _GIB:.1f} GiB plus {pending / _GIB:.1f} GiB of reserves "
-        f"not yet used by {len(workers)} live worker(s) of every mode, each counted at least {reserve:g} GiB) "
-        f"plus a {reserve:g} GiB worker reserve exceeds {memory.limit_name} {memory.limit / _GIB:.1f} GiB "
+        f"not yet used by {len(workers)} live worker(s) of every mode; "
+        f"{summary.unmeasured_workers} unmeasured, {summary.decayed_workers} decayed) "
+        f"plus a {incoming_reserve_gib:g} GiB worker reserve ({reserve_class}) exceeds {memory.limit_name} "
+        f"{memory.limit / _GIB:.1f} GiB "
         f"({ENV_WORKER_MEM_RESERVE_GIB}={limits.worker_mem_reserve_gib:g})"
     )
 

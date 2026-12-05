@@ -131,7 +131,18 @@ def _meter_budget(spec):
     return meter, budget, budget_error
 
 
-def evaluate(mode, *, sweep, thresholds=None, disk_guard=True, meter=None, budget=None, budget_error=None, orchestrator=False):
+def evaluate(
+    mode,
+    *,
+    sweep,
+    thresholds=None,
+    disk_guard=True,
+    meter=None,
+    budget=None,
+    budget_error=None,
+    orchestrator=False,
+    agent=None,
+):
     """Copy-adapted from delegate._evaluate_dispatch_admission, including v2 liveness.
 
     Disk admission measures, alerts and refuses; it never removes anything. Each task's creator
@@ -142,6 +153,7 @@ def evaluate(mode, *, sweep, thresholds=None, disk_guard=True, meter=None, budge
         record_liveness=lambda record: worker_liveness(record, pid_alive=legacy.process_alive),
         on_dead=_heal_dead_in_scan if sweep else None, thresholds=thresholds, disk_guard=disk_guard,
         meter=meter, meter_budget=budget, meter_budget_error=budget_error, orchestrator=orchestrator,
+        agent=agent,
     )
 
 
@@ -230,6 +242,7 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
             mode, sweep=not dry_run, disk_guard=disk_guard,
             meter=meter, budget=budget, budget_error=budget_error,
             orchestrator=orchestrator is not None,
+            agent=spec.agent if spec is not None else None,
         )
     except ValueError as exc:
         failure = f"invalid dispatch admission threshold: {exc}"
@@ -861,6 +874,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     mode, sweep=True, thresholds=decision.thresholds, disk_guard=disk_guard(),
                     meter=meter, budget=budget, budget_error=budget_error,
                     orchestrator=orchestrator is not None,
+                    agent=agent or (spec.agent if spec is not None else None),
                 )
                 locked_eval = current
                 if allows(current, force_reason):
