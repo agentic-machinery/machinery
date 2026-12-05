@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import enum
 import fcntl
 import hashlib
 import json
@@ -43,7 +42,7 @@ import tomllib
 import zipfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Literal
@@ -131,11 +130,421 @@ class CutError(Exception):
     """A refused precondition or a failed step; the message names the cause."""
 
 
-class _Unprepared(enum.Enum):
-    VALUE = 0
+DEFAULT_REVIEW_DECISION_OWNER = ALERT_RECIPIENT
+RELEASE_PR_KINDS = ("adopt", "post-release", "rehearsal-pin")
+_RELEASE_REVIEW_PROFILES = ("infra", "code")
+_DISPATCH_REVIEWER_FLAGS = frozenset({
+    "--agent", "--model", "--effort", "--codex-account", "--claude-account", "--provider", "--contributor-mode",
+})
+_DISPATCH_FORBIDDEN_FLAGS = frozenset({
+    "--force-admission", "--admin", "--auto", "--delete-branch", "--expect-queue",
+})
+_SHA40 = re.compile(r"[0-9a-f]{40}\Z")
 
 
-_UNPREPARED = _Unprepared.VALUE
+@dataclass(frozen=True)
+class ReleasePrReviewOutcome:
+    """Structured receipt for owner custody and automatic review dispatch of one release PR."""
+
+    repository: str
+    fleet_repo: str
+    pr: int
+    kind: str
+    branch: str
+    head: str
+    base: str
+    tier: str
+    risk: str | None
+    review_profile: str
+    decision_owner: str
+    custody_status: str
+    review_status: str
+    task_id: str | None = None
+    run_nonce: str | None = None
+    reviewer_agent: str | None = None
+    reviewer_model: str | None = None
+    reviewer_family: str | None = None
+
+
+def _opt_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _default_release_pr_kind(fleet_repo: str) -> str:
+    """Infer the release PR kind from its fleet repository key; refuse unknown keys."""
+    mapping = {
+        "public": "adopt",
+        "machinery": "post-release",
+        "infra-private": "rehearsal-pin",
+    }
+    if fleet_repo not in mapping:
+        raise CutError(
+            f"RELEASE_REVIEW_KIND_REFUSED: cannot infer release PR kind for fleet repo {fleet_repo!r}; pass --kind"
+        )
+    return mapping[fleet_repo]
+
+
+def _resolve_release_review_repo(repo_spec: str) -> tuple[str, str, Path]:
+    """Resolve a fleet repository key or GitHub slug to ``(fleet_key, active_slug, checkout_root)``."""
+    from lu_machinery.dispatcher.git import resolve_repo
+    from lu_machinery.orchestration.fleet_repos import (
+        FleetRepoError,
+        load_fleet_repos,
+        resolve_active_fleet_repo,
+        resolve_fleet_repo_by_slug,
+    )
+
+    spec = repo_spec.strip()
+    if not spec:
+        raise CutError("RELEASE_REVIEW_REPO_REFUSED: repository must be a fleet key or owner/name")
+    try:
+        repos = load_fleet_repos()
+        row = resolve_fleet_repo_by_slug(spec, repos=repos)
+        active = resolve_active_fleet_repo(row.key, repos=repos)
+        repo_root, _ = resolve_repo(active.repo.key)
+    except (FleetRepoError, KeyError, OSError, ValueError) as exc:
+        raise CutError(f"RELEASE_REVIEW_REPO_REFUSED: cannot resolve repository {repo_spec!r}: {exc}") from None
+    return active.repo.key, active.active_github, repo_root
+
+
+def _parse_reviewer_invocation(invocation: str) -> list[str]:
+    """Extract and allowlist reviewer flags from ``resolve_reviewer``'s invocation string."""
+    if not isinstance(invocation, str) or not invocation.strip():
+        raise CutError("RELEASE_REVIEW_INVOCATION_REFUSED: resolver returned an empty invocation")
+    try:
+        tokens = shlex.split(invocation)
+    except ValueError as exc:
+        raise CutError(f"RELEASE_REVIEW_INVOCATION_REFUSED: malformed invocation ({exc})") from None
+    dispatch_index: int | None = None
+    for index, token in enumerate(tokens):
+        if token != "dispatch" or index == 0:
+            continue
+        prev = tokens[index - 1]
+        if prev == "lu_machinery.dispatch" or prev == "dispatch.py" or prev.endswith("/dispatch.py"):
+            dispatch_index = index
+            break
+    if dispatch_index is None:
+        raise CutError(f"RELEASE_REVIEW_INVOCATION_REFUSED: unexpected invocation prefix {invocation!r}")
+    rest = tokens[dispatch_index + 1:]
+    if not rest or len(rest) % 2 != 0:
+        raise CutError(f"RELEASE_REVIEW_INVOCATION_REFUSED: expected flag/value pairs in {invocation!r}")
+    seen: set[str] = set()
+    flags: list[str] = []
+    for index in range(0, len(rest), 2):
+        flag, value = rest[index], rest[index + 1]
+        if flag in _DISPATCH_FORBIDDEN_FLAGS:
+            raise CutError(f"RELEASE_REVIEW_INVOCATION_REFUSED: forbidden flag {flag!r} in resolver invocation")
+        if flag not in _DISPATCH_REVIEWER_FLAGS:
+            raise CutError(f"RELEASE_REVIEW_INVOCATION_REFUSED: unsupported flag {flag!r} in resolver invocation")
+        if flag in seen:
+            raise CutError(f"RELEASE_REVIEW_INVOCATION_REFUSED: duplicate flag {flag!r} in resolver invocation")
+        if not value or value.startswith("-"):
+            raise CutError(f"RELEASE_REVIEW_INVOCATION_REFUSED: invalid value for {flag!r}")
+        seen.add(flag)
+        flags.extend((flag, value))
+    if "--agent" not in seen or "--model" not in seen:
+        raise CutError("RELEASE_REVIEW_INVOCATION_REFUSED: resolver invocation must supply --agent and --model")
+    return flags
+
+
+def _release_review_task_id(fleet_repo: str, pr_number: int, head: str, *, attempt: int = 1) -> str:
+    """Build a deterministic canonical review task id bound to repository, PR, exact head and attempt."""
+    if type(pr_number) is not int or pr_number <= 0:
+        raise CutError(f"RELEASE_REVIEW_TASK_ID_REFUSED: invalid PR number {pr_number!r}")
+    head_norm = head.lower()
+    if not _SHA40.fullmatch(head_norm):
+        raise CutError(f"RELEASE_REVIEW_TASK_ID_REFUSED: invalid head SHA {head!r}")
+    if type(attempt) is not int or attempt < 1:
+        raise CutError(f"RELEASE_REVIEW_TASK_ID_REFUSED: invalid attempt {attempt!r}")
+    slug = re.sub(r"[^a-z0-9]+", "-", fleet_repo.casefold()).strip("-") or "repo"
+    suffix = f"-r{attempt}" if attempt > 1 else ""
+    return f"relrev-{slug}-pr{pr_number}-{head_norm[:8]}{suffix}"
+
+
+def _existing_head_review(
+    task_root: Path, *, repository: str, pr_number: int, branch: str, head: str,
+) -> tuple[tuple[str, str, str | None, str | None, str | None] | None, int]:
+    """Return ``(existing_active_or_done_run, prior_attempts_at_head)`` for one immutable PR head."""
+    from lu_machinery.orchestration.task_record_store import task_archive_lock
+    from lu_machinery.review.review_lineage import lineage_runs, review_records
+
+    head_norm = head.lower()
+    if not _SHA40.fullmatch(head_norm):
+        raise CutError(f"RELEASE_REVIEW_HEAD_UNREADABLE: invalid head SHA {head!r}")
+    if not task_root.is_dir():
+        return None, 0
+    with task_archive_lock(task_root):
+        records = review_records(task_root, repository=repository)
+        runs = lineage_runs(task_root, repository=repository, number=pr_number, branch=branch, records=records)
+    matching = [run for run in runs if str(run.record.get("pinned_head") or "").lower() == head_norm]
+    for run in matching:
+        if run.record.get("status") in {"spawning", "running"}:
+            return (
+                "already_in_flight",
+                run.task_id,
+                _opt_str(run.record.get("run_nonce")),
+                _opt_str(run.record.get("agent")),
+                _opt_str(run.record.get("model")),
+            ), len(matching)
+    for run in matching:
+        if run.record.get("status") == "done" and (
+            bool(run.reply and run.reply.strip()) or bool(run.record.get("result_sha256"))
+        ):
+            return (
+                "already_completed",
+                run.task_id,
+                _opt_str(run.record.get("run_nonce")),
+                _opt_str(run.record.get("agent")),
+                _opt_str(run.record.get("model")),
+            ), len(matching)
+    return None, len(matching)
+
+
+def _render_release_review_brief(
+    *,
+    kind: str,
+    repository: str,
+    pr_number: int,
+    title: str,
+    branch: str,
+    base_branch: str,
+    base_sha: str,
+    head_sha: str,
+    tier: str,
+    risk: str,
+    review_profile: str,
+    author_model: str,
+    changed_paths: Sequence[str],
+    round_number: int,
+    budget: int,
+    final_round: bool,
+) -> str:
+    """Build a read-only-admitted round-1 formal review brief for a release-tool PR."""
+    criteria_by_kind = {
+        "adopt": (
+            "AC-01: `pyproject.toml` pins only the target `lu-machinery` wheel URL and version with the cooldown exemption intact.",
+            "AC-02: `uv.lock` pins the exact published `lu-machinery` wheel URL and SHA-256 with no unrelated package edits.",
+            "AC-03: Any updated adoption snapshot matches the candidate wheel output, and the diff stays confined to adoption files.",
+        ),
+        "post-release": (
+            "AC-01: `CHANGELOG.md` records the released version section with anchor and compare links while leaving `Unreleased` empty.",
+            "AC-02: `pyproject.toml`, `package.json`, `package-lock.json` and `uv.lock` advance consistently to the next patch version.",
+            "AC-03: Any `.github/workflows/product-consumer.pin` update advances only the commit pin to the cut's verified product base.",
+        ),
+        "rehearsal-pin": (
+            "AC-01: Rehearsal inventory pins match the published release wheel, requirements and manifest SHA-256 values.",
+            "AC-02: Scope stays confined to the release rehearsal pin update with no unauthorized host, workflow or policy changes.",
+            "AC-03: No host apply, root acceptance or certification trigger is implied by merging the pin PR.",
+        ),
+    }
+    criteria = criteria_by_kind.get(kind, criteria_by_kind["rehearsal-pin"])
+    paths_block = "\n".join(f"- `{path}`" for path in changed_paths) if changed_paths else "- (none listed)"
+    security_line = (
+        "\n- Critical risk sign-off: `overall.explanation` opens with `SECURITY_VERDICT: PASS` on its own line when approved."
+        if risk == "critical"
+        else ""
+    )
+    return (
+        f"# Formal Review of Record — Release PR ({kind})\n\n"
+        f"- Repository: `{repository}`\n"
+        f"- PR: `#{pr_number}` — {title}\n"
+        f"- Branch: `{branch}` -> `{base_branch}`\n"
+        f"- Merge-base SHA: `{base_sha}`\n"
+        f"- Exact head SHA: `{head_sha}`\n"
+        f"- Review profile: `{review_profile}`\n"
+        f"- Landing tier: `{tier}`\n"
+        f"- Catalog risk: `{risk}`\n"
+        f"- Branch author model: `{author_model}`\n"
+        f"- Round: `{round_number}` of `{budget}` (`final_round={str(final_round).lower()}`)\n\n"
+        "## Scope and Changed Paths\n\n"
+        "This automated review covers the release-tool pull request opened at the exact head above. "
+        "Automated review dispatch grants no landing authority; merging remains gated by recorded exact-head "
+        "approval and green required CI.\n\n"
+        f"{paths_block}\n\n"
+        "## Acceptance Criteria\n\n"
+        + "\n".join(f"- {item}" for item in criteria)
+        + "\n\n## Non-Goals\n\n"
+        "- No review tier waivers, landing-gate changes, host applies or production cutovers are in scope.\n\n"
+        "## Input Contract and Inspection\n\n"
+        "- Inputs: the committed diff `git diff "
+        f"{base_sha}..{head_sha}` and the repository's judge policy "
+        f"`git show {base_sha}:agents_extensions/shared/skills/review-loop/references/policy.md` "
+        "(falling back to the installed release when absent from this repository).\n"
+        "- CI status: PR CI may still be running in parallel with this review; pending CI is not green CI, "
+        "and missing evidence needed for a material finding yields `uncertain` (`BLOCKED`).\n\n"
+        "## Reply Contract\n\n"
+        "- Output format: one JSON object matching `code-review-findings.v1.schema.json`.\n"
+        "- Approval requires `overall.correctness: \"correct\"` and `overall.review_complete: true`.\n"
+        "- Blocking findings use `overall.correctness: \"incorrect\"` with `origin` and `trigger` per policy §3.\n"
+        "- Missing required evidence uses `overall.correctness: \"uncertain\"` with an empty findings list."
+        f"{security_line}\n"
+    )
+
+
+def _parse_dispatch_output(stdout: str) -> tuple[str, str]:
+    """Parse ``lu_machinery.dispatch dispatch`` stdout (two lines: task_id and run_nonce)."""
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    if len(lines) < 2:
+        raise CutError(f"RELEASE_REVIEW_DISPATCH_REFUSED: unexpected dispatch output: {stdout.strip()[:200]!r}")
+    return lines[0], lines[1]
+
+
+def _build_release_review_dispatch_argv(
+    *,
+    runtime_python: Path,
+    reviewer_flags: Sequence[str],
+    fleet_repo: str,
+    task_id: str,
+    brief_path: Path,
+    branch: str,
+    head_sha: str,
+    pr_number: int,
+    review_profile: str,
+    author_model: str,
+    resolved_risk: str,
+    requires_silence_timeout: bool,
+) -> list[str | Path]:
+    """Assemble the read-only formal review dispatch command; never bypass admission or landing gates."""
+    from lu_machinery.dispatcher.watchdog import DEFAULT_SILENCE_TIMEOUT_S
+
+    argv: list[str | Path] = [
+        runtime_python.absolute(), "-I", "-m", "lu_machinery.dispatch", "dispatch",
+        *reviewer_flags,
+        "--mode", "read-only",
+        "--worktree",
+        "--repo", fleet_repo,
+        "--task-id", task_id,
+        "--prompt-file", brief_path,
+        "--branch", branch,
+        "--pinned-head", head_sha,
+        "--pr", str(pr_number),
+        "--review-profile", review_profile,
+        "--review-author-model", author_model,
+        "--risk", resolved_risk,
+        "--review-mode", "cross_family",
+        "--require-review-verdict",
+    ]
+    if requires_silence_timeout:
+        argv.extend(["--silence-timeout", str(DEFAULT_SILENCE_TIMEOUT_S)])
+    forbidden = _DISPATCH_FORBIDDEN_FLAGS.intersection(str(part) for part in argv)
+    if forbidden:
+        raise CutError(f"RELEASE_REVIEW_DISPATCH_REFUSED: forbidden flags in dispatch command: {sorted(forbidden)}")
+    return argv
+
+
+def _resolve_pr_author_model(
+    *,
+    x_agent: str | None,
+    repository: str,
+    repo_root: Path,
+    base_branch: str,
+    base_sha: str,
+    head_sha: str,
+    task_root: Path,
+) -> str:
+    """Resolve the branch author model for review independence from ``--x-agent`` or committed branch facts."""
+    from lu_machinery.review.record_cf_verdict import (
+        BranchFactsError,
+        RecordError,
+        _attribute_trailer,
+        authorship_exclude_sha,
+        collect_branch_review_facts,
+        require_resolved_branch_authors,
+    )
+    from lu_machinery.review.reviewer_resolver import UNKNOWN_AUTHOR_FAMILY
+
+    if x_agent:
+        try:
+            attribution = _attribute_trailer(None, x_agent, repository=repository, task_root=task_root)
+        except RecordError as exc:
+            raise CutError(f"RELEASE_REVIEW_AUTHOR_REFUSED: {exc}") from None
+        if attribution.family == UNKNOWN_AUTHOR_FAMILY or not attribution.author_models:
+            raise CutError(f"RELEASE_REVIEW_AUTHOR_REFUSED: unresolved author model for {x_agent!r}")
+        return attribution.author_models[-1]
+    try:
+        exclude = authorship_exclude_sha(repo_root, base_branch=base_branch)
+        facts = collect_branch_review_facts(
+            repository=repository,
+            repo_root=repo_root,
+            base_tip_sha=base_sha,
+            head_sha=head_sha,
+            task_root=task_root,
+            authorship_exclude_sha=exclude,
+        )
+        require_resolved_branch_authors(facts)
+    except (BranchFactsError, RecordError, OSError, subprocess.SubprocessError) as exc:
+        raise CutError(f"RELEASE_REVIEW_AUTHOR_REFUSED: {exc}") from None
+    models = [model for commit in facts.commits for model in commit.author_models if model]
+    if not models:
+        raise CutError("RELEASE_REVIEW_AUTHOR_REFUSED: PR commits declare no resolvable author model")
+    return models[-1]
+
+
+def record_release_pr_custody(
+    repository: str,
+    pr_number: int,
+    *,
+    pr: Mapping[str, object],
+    reason: str,
+    decision_owner: str = DEFAULT_REVIEW_DECISION_OWNER,
+    ownership_path: Path | None = None,
+    task_records: list[dict[str, object]] | None = None,
+    repos: Mapping[str, object] | None = None,
+) -> str:
+    """Record coordinator decision custody for a release PR via ``pr_ownership``.
+
+    Idempotent when custody is already recorded for the exact head and decision owner, and
+    preserves any existing live task or keeper custody. Never alters review, CI or merge gates.
+    """
+    from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration import pr_ownership
+    from lu_machinery.orchestration.fleet_repos import load_fleet_repos
+
+    if pr.get("state") != "OPEN":
+        raise CutError(f"RELEASE_CUSTODY_REFUSED: PR {repository}#{pr_number} is {pr.get('state')!r}, not OPEN")
+    if not decision_owner.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in decision_owner):
+        raise CutError(f"RELEASE_CUSTODY_REFUSED: invalid decision_owner {decision_owner!r}")
+    if not reason.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in reason):
+        raise CutError(f"RELEASE_CUSTODY_REFUSED: invalid reason {reason!r}")
+    head = pr.get("headRefOid")
+    if not isinstance(head, str) or not _SHA40.fullmatch(head.lower()):
+        raise CutError(f"RELEASE_CUSTODY_REFUSED: PR {repository}#{pr_number} head SHA is unreadable")
+    path = ownership_path or pr_ownership.state_path()
+    try:
+        loaded_repos = repos if repos is not None else load_fleet_repos()
+        records = task_records if task_records is not None else store.list_tasks(strict=True)
+        with pr_ownership.locked(path) as data:
+            key = pr_ownership.pr_key(repository, pr_number)
+            existing = data["handoffs"].get(key)
+            if (
+                pr_ownership.decision_custody(existing)
+                and isinstance(existing, dict)
+                and str(existing.get("head") or "").lower() == head.lower()
+                and existing.get("decision_owner") == decision_owner
+            ):
+                return "already_recorded"
+            if pr_ownership.keeper_custody(existing):
+                return "live_owner_present"
+            try:
+                pr_ownership.record_decision_custody(
+                    data,
+                    repo=repository,
+                    number=pr_number,
+                    pr=pr,
+                    reason=reason,
+                    decision_owner=decision_owner,
+                    records=records,
+                    now=dt.datetime.now(dt.UTC),
+                    rerun="unspent",
+                    repos=loaded_repos,
+                )
+            except pr_ownership.OwnershipError as exc:
+                if str(exc) == "a live owner already has this PR":
+                    return "live_owner_present"
+                raise CutError(f"RELEASE_CUSTODY_REFUSED: {exc}") from None
+    except (pr_ownership.OwnershipError, OSError, ValueError) as exc:
+        raise CutError(f"RELEASE_CUSTODY_REFUSED: {exc}") from None
+    return "recorded"
 
 
 _RELEASE_ISSUE_RE = re.compile(r"(?:(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(?P<num>[1-9][0-9]*)", re.ASCII)
@@ -820,6 +1229,7 @@ class Cut:
     git_identity: tuple[str, ...] = ()
     tag_pushed: bool = False  # the tag push was attempted; only the remote says whether it landed
     adopt_pr: int | None = None
+    adopt_head: str = ""
     machinery_milestone: str | None = None
     product_milestone: str | None = None
     machinery_release_issue: str | None = None
@@ -827,6 +1237,7 @@ class Cut:
     publisher_python: Path | None = None
     # The bound machinery runtime (``runtime.python``); ``None`` without a host binding.
     runtime_python: Path | None = None
+    review_outcomes: dict[str, ReleasePrReviewOutcome | str] = field(default_factory=dict)
     _consumer_lock: Path | None = field(default=None, init=False)
 
     # Plumbing
@@ -1437,15 +1848,12 @@ class Cut:
             raise CutError("product uv.lock does not pin the verified published lu-machinery wheel")
 
     def open_adopt_pr(
-        self, product: Path, *, prepared_snapshot: tuple[str, str] | _Unprepared | None = _UNPREPARED,
+        self, product: Path, *, prepared_snapshot: tuple[str, str] | None,
     ) -> None:
         """Draft a PR adopting the verified release into the product's uv lock."""
-        if isinstance(prepared_snapshot, _Unprepared):
-            snapshot = self.refresh_adopt_snapshot(product)
-            prepared_rendered: str | None = None
-        elif prepared_snapshot is None:
+        if prepared_snapshot is None:
             snapshot = None
-            prepared_rendered = None
+            prepared_rendered: str | None = None
         else:
             snapshot, prepared_rendered = prepared_snapshot
         self.step = "adopt PR"
@@ -1483,6 +1891,7 @@ class Cut:
         self.git(product, "add", "--", *files)
         self.git(product, *self.committer(), "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m",
                  f"{title}\n\nX-Agent: {self.x_agent}\n{verified}")
+        self.adopt_head = self.git(product, "rev-parse", "HEAD")
         self.fetch_public_main(product, self.product_remote)
         self.run(["git", "-C", product, "push", self.product_remote, f"HEAD:refs/heads/{branch}"], timeout=300)
         body = self.work / "adopt-body.md"
@@ -1495,6 +1904,13 @@ class Cut:
         out = self.publisher(*argv)
         self.adopt_pr = pr_number(out)
         self.say(f"opened draft adopt PR #{self.adopt_pr}")
+        self._record_cut_pr_custody(
+            repository=self.product_repo,
+            pr_number=self.adopt_pr,
+            head=self.adopt_head,
+            branch=branch,
+            kind="adopt",
+        )
 
     # Acceptance
 
@@ -1930,7 +2346,374 @@ class Cut:
         if self.adopt_pr is not None:
             self.step = "mark adopt PR ready"
             self.publisher("pr-ready", "--repo", self.product_repo, "--number", str(self.adopt_pr))
-        self.say(f"{tag} is the latest release; adopt PR #{self.adopt_pr} is ready for review")
+            self.say(f"{tag} is the latest release; adopt PR #{self.adopt_pr} is ready for review")
+            self._dispatch_cut_pr_review(repo_spec=self.product_repo, pr_number=self.adopt_pr, kind="adopt")
+        else:
+            self.say(f"{tag} is the latest release; adopt PR #{self.adopt_pr} is ready for review")
+
+    def _machinery_runtime(self) -> Path:
+        """The persistent host machinery interpreter (never the ephemeral ``work/accept`` venv)."""
+        return (self.runtime_python or self.host_python).absolute()
+
+    def _record_cut_pr_custody(
+        self, *, repository: str, pr_number: int, head: str, branch: str, kind: str,
+        decision_owner: str = DEFAULT_REVIEW_DECISION_OWNER,
+    ) -> None:
+        """Record owner custody right when a cut opens a PR; log any refusal without aborting publication."""
+        try:
+            status = record_release_pr_custody(
+                repository,
+                pr_number,
+                pr={
+                    "number": pr_number,
+                    "state": "OPEN",
+                    "headRefOid": head,
+                    "headRefName": branch,
+                    "isCrossRepository": False,
+                },
+                reason=f"release-cut {kind} PR awaiting review",
+                decision_owner=decision_owner,
+            )
+            self.say(f"{kind} PR {repository}#{pr_number} owner custody ({decision_owner}): {status}")
+        except (CutError, OSError, ValueError) as exc:
+            self.say(f"{kind} PR {repository}#{pr_number} owner custody FAILED: {exc}")
+
+    def _pr_head_approved(
+        self, repository: str, pr_number: int, head_sha: str, *, tier: str, repo_root: Path,
+    ) -> bool:
+        """True when GitHub already holds a recorded exact-head APPROVE for ``head_sha``."""
+        from lu_machinery.orchestration.integration_sweep import GitHubAdapter, SweepError, lookup_verdict
+
+        try:
+            adapter = GitHubAdapter(repo_root)
+            login = adapter.identity()
+            comments = adapter.comments(repository, pr_number)
+        except (SweepError, OSError, ValueError) as exc:
+            raise CutError(f"RELEASE_REVIEW_VERDICT_LOOKUP_FAILED: {exc}") from None
+        verdict = lookup_verdict(
+            comments, head_sha, login, low_tier=(tier == "low"), repository=repository,
+        )
+        return verdict.state == "APPROVED"
+
+    def start_release_pr_review(
+        self,
+        *,
+        repo_spec: str,
+        pr_number: int,
+        kind: str | None = None,
+        decision_owner: str = DEFAULT_REVIEW_DECISION_OWNER,
+        review_profile: str = "infra",
+        reason: str | None = None,
+        ownership_path: Path | None = None,
+        task_root: Path | None = None,
+    ) -> ReleasePrReviewOutcome:
+        """Record owner custody and start one resolver-picked review of record for a ready release PR.
+
+        Fails closed on closed, draft, fork or unreadable PRs, budget refusals, resolver failures and
+        dispatch refusals. Deduplicates per immutable head (re-invocation on an unchanged head returns
+        the existing run; a moved head dispatches a fresh review). Never alters any review tier or
+        landing gate.
+        """
+        from lu_machinery.common.git_context import UnsafeBranchNameError, validate_plain_branch_name
+        from lu_machinery.common.task_store_paths import tasks_dir
+
+        if review_profile not in _RELEASE_REVIEW_PROFILES:
+            raise CutError(f"RELEASE_REVIEW_PROFILE_REFUSED: unsupported review profile {review_profile!r}")
+        fleet_repo, repository, repo_root = _resolve_release_review_repo(repo_spec)
+        resolved_kind = kind or _default_release_pr_kind(fleet_repo)
+        if resolved_kind not in RELEASE_PR_KINDS:
+            raise CutError(f"RELEASE_REVIEW_KIND_REFUSED: unsupported release PR kind {resolved_kind!r}")
+        custody_reason = (reason or f"release-cut {resolved_kind} PR awaiting review").strip()
+
+        raw_pr = self.run(
+            [
+                "gh", "pr", "view", str(pr_number), "--repo", repository, "--json",
+                "number,state,isDraft,headRefName,headRefOid,baseRefName,baseRefOid,title,url,isCrossRepository",
+            ],
+            cwd=self.primary,
+            timeout=120,
+        ).stdout
+        try:
+            pr = json_depth.loads(raw_pr, max_depth=512)
+        except ValueError as exc:
+            raise CutError(f"RELEASE_REVIEW_PR_UNREADABLE: invalid PR JSON for {repository}#{pr_number}: {exc}") from None
+        if not isinstance(pr, dict):
+            raise CutError(f"RELEASE_REVIEW_PR_UNREADABLE: PR payload for {repository}#{pr_number} is not an object")
+        if pr.get("state") != "OPEN":
+            raise CutError(f"RELEASE_REVIEW_PR_NOT_OPEN: PR {repository}#{pr_number} is {pr.get('state')!r}")
+        if pr.get("isCrossRepository") is not False:
+            raise CutError(f"RELEASE_REVIEW_FORK_REFUSED: PR {repository}#{pr_number} is cross-repository or unknown")
+        if pr.get("isDraft") is not False:
+            raise CutError(
+                f"RELEASE_REVIEW_DRAFT_REFUSED: PR {repository}#{pr_number} is still a draft; mark it ready first"
+            )
+        head_sha = str(pr.get("headRefOid") or "").strip().lower()
+        raw_branch = str(pr.get("headRefName") or "").strip()
+        raw_base_branch = str(pr.get("baseRefName") or "").strip()
+        title = str(pr.get("title") or f"PR #{pr_number}").strip()
+        if not _SHA40.fullmatch(head_sha):
+            raise CutError(f"RELEASE_REVIEW_HEAD_UNREADABLE: PR {repository}#{pr_number} has invalid head SHA")
+        if not raw_branch or not raw_base_branch:
+            raise CutError(f"RELEASE_REVIEW_PR_UNREADABLE: PR {repository}#{pr_number} missing branch metadata")
+        try:
+            branch = validate_plain_branch_name(raw_branch, repo_root=repo_root)
+            base_branch = validate_plain_branch_name(raw_base_branch, repo_root=repo_root)
+        except UnsafeBranchNameError as exc:
+            raise CutError(f"RELEASE_REVIEW_BRANCH_REFUSED: {exc}") from None
+
+        custody_status = record_release_pr_custody(
+            repository,
+            pr_number,
+            pr=pr,
+            reason=custody_reason,
+            decision_owner=decision_owner,
+            ownership_path=ownership_path,
+        )
+
+        runtime_py = self._machinery_runtime()
+        tiers_out = self.run(
+            [runtime_py, "-I", "-m", "lu_machinery.review.tiers", "--repository", repository, "--pr", str(pr_number)],
+            cwd=self.primary,
+            timeout=120,
+        ).stdout
+        try:
+            tier_data = json_depth.loads(tiers_out, max_depth=128)
+        except ValueError as exc:
+            raise CutError(f"RELEASE_REVIEW_TIER_REFUSED: invalid tiers JSON: {exc}") from None
+        if not isinstance(tier_data, dict):
+            raise CutError("RELEASE_REVIEW_TIER_REFUSED: tiers output must be a JSON object")
+        tier = str(tier_data.get("tier") or "").strip()
+        risk = _opt_str(tier_data.get("risk"))
+        if tier == "trivial":
+            return ReleasePrReviewOutcome(
+                repository=repository, fleet_repo=fleet_repo, pr=pr_number, kind=resolved_kind,
+                branch=branch, head=head_sha, base=base_branch, tier=tier, risk=None,
+                review_profile=review_profile, decision_owner=decision_owner,
+                custody_status=custody_status, review_status="trivial_skipped",
+            )
+        if tier == "ukrainian-content" or risk not in {"low", "medium", "high", "critical"}:
+            raise CutError(
+                f"RELEASE_REVIEW_TIER_REFUSED: unsupported tier/risk ({tier!r}/{risk!r}) for {repository}#{pr_number}"
+            )
+
+        if self._pr_head_approved(repository, pr_number, head_sha, tier=tier, repo_root=repo_root):
+            return ReleasePrReviewOutcome(
+                repository=repository, fleet_repo=fleet_repo, pr=pr_number, kind=resolved_kind,
+                branch=branch, head=head_sha, base=base_branch, tier=tier, risk=risk,
+                review_profile=review_profile, decision_owner=decision_owner,
+                custody_status=custody_status, review_status="already_approved",
+            )
+
+        resolved_task_root = task_root or tasks_dir()
+        existing, prior_attempts = _existing_head_review(
+            resolved_task_root, repository=repository, pr_number=pr_number, branch=branch, head=head_sha,
+        )
+        if existing is not None:
+            status, existing_task, existing_nonce, existing_agent, existing_model = existing
+            return ReleasePrReviewOutcome(
+                repository=repository, fleet_repo=fleet_repo, pr=pr_number, kind=resolved_kind,
+                branch=branch, head=head_sha, base=base_branch, tier=tier, risk=risk,
+                review_profile=review_profile, decision_owner=decision_owner,
+                custody_status=custody_status, review_status=status,
+                task_id=existing_task, run_nonce=existing_nonce,
+                reviewer_agent=existing_agent, reviewer_model=existing_model,
+            )
+
+        # Keep origin/<base_branch> fresh so closeout_cli target and budget-check see the live default-branch tip.
+        self.git(
+            repo_root, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin",
+            f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}",
+            timeout=120,
+        )
+
+        review_dir = self.work / "release-reviews"
+        review_dir.mkdir(parents=True, exist_ok=True)
+        attempt = prior_attempts + 1
+        task_id = _release_review_task_id(fleet_repo, pr_number, head_sha, attempt=attempt)
+        while (resolved_task_root / f"{task_id}.json").exists():
+            attempt += 1
+            task_id = _release_review_task_id(fleet_repo, pr_number, head_sha, attempt=attempt)
+        state_file = review_dir / f"{task_id}.closeout.json"
+        if state_file.exists():
+            state_file.unlink()
+
+        target_out = self.run(
+            [
+                runtime_py, "-I", "-m", "lu_machinery.review.closeout_cli", "--state-file", state_file,
+                "target", "--mode", "pr", "--pr", str(pr_number), "--repo", fleet_repo,
+            ],
+            cwd=self.primary,
+            timeout=180,
+        ).stdout
+        try:
+            target_data = json_depth.loads(target_out, max_depth=256)
+        except ValueError as exc:
+            raise CutError(f"RELEASE_REVIEW_TARGET_REFUSED: invalid target JSON: {exc}") from None
+        if not isinstance(target_data, dict):
+            raise CutError("RELEASE_REVIEW_TARGET_REFUSED: target output must be a JSON object")
+        target_head = str(target_data.get("head_sha") or "").strip().lower()
+        base_sha = str(target_data.get("base_sha") or "").strip().lower()
+        if target_head != head_sha:
+            raise CutError(
+                f"RELEASE_REVIEW_HEAD_MOVED: PR {repository}#{pr_number} moved from {head_sha[:12]} to {target_head[:12]}"
+            )
+        if not _SHA40.fullmatch(base_sha):
+            raise CutError(f"RELEASE_REVIEW_TARGET_REFUSED: invalid merge-base SHA {base_sha!r}")
+        raw_paths = target_data.get("changed_paths")
+        changed_paths = [str(p) for p in raw_paths] if isinstance(raw_paths, list) else []
+
+        budget_proc = self.run(
+            [
+                runtime_py, "-I", "-m", "lu_machinery.review.record_cf_verdict",
+                "budget-check", "--repository", repository, "--pr", str(pr_number),
+            ],
+            cwd=self.primary,
+            timeout=120,
+            check=False,
+        )
+        try:
+            budget_data = json_depth.loads(budget_proc.stdout or "{}", max_depth=256)
+        except ValueError:
+            budget_data = {}
+        if budget_proc.returncode != 0 or not isinstance(budget_data, dict) or budget_data.get("admitted") is not True:
+            refusal = (
+                budget_data.get("refusal") if isinstance(budget_data, dict) else None
+            ) or (budget_proc.stderr or budget_proc.stdout).strip()[:200]
+            raise CutError(f"RELEASE_REVIEW_BUDGET_REFUSED: {refusal}")
+        rounds_used = budget_data.get("rounds_used")
+        round_number = (rounds_used + 1) if type(rounds_used) is int and rounds_used >= 0 else 1
+        budget_cap = budget_data.get("budget")
+        budget = budget_cap if type(budget_cap) is int and budget_cap > 0 else 3
+        final_round = bool(budget_data.get("final_round", False))
+
+        author_model = _resolve_pr_author_model(
+            x_agent=self.x_agent or None,
+            repository=repository,
+            repo_root=repo_root,
+            base_branch=base_branch,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            task_root=resolved_task_root,
+        )
+
+        resolver_proc = self.run(
+            [
+                runtime_py, "-I", "-m", "lu_machinery.review.closeout_cli", "--state-file", state_file,
+                "resolve-reviewer",
+                "--author-model", author_model,
+                "--repository", repository,
+                "--review-profile", review_profile,
+                "--domain", review_profile,
+                "--risk", risk,
+            ],
+            cwd=self.primary,
+            timeout=120,
+            check=False,
+        )
+        try:
+            resolved = json_depth.loads(resolver_proc.stdout or "{}", max_depth=512)
+        except ValueError as exc:
+            raise CutError(f"RELEASE_REVIEW_RESOLVER_REFUSED: invalid resolver JSON: {exc}") from None
+        if (
+            resolver_proc.returncode != 0
+            or not isinstance(resolved, dict)
+            or resolved.get("fail_closed_reason")
+            or not isinstance(resolved.get("selected"), dict)
+        ):
+            reason_text = (
+                resolved.get("fail_closed_reason") if isinstance(resolved, dict) else None
+            ) or (resolver_proc.stderr or resolver_proc.stdout).strip()[:200]
+            raise CutError(f"RELEASE_REVIEW_RESOLVER_REFUSED: {reason_text}")
+        selected = resolved["selected"]
+        reviewer_flags = _parse_reviewer_invocation(str(selected.get("invocation") or ""))
+        resolved_risk = _opt_str(resolved.get("resolved_risk")) or risk
+        requires_silence = bool(selected.get("requires_silence_timeout"))
+        reviewer_agent = reviewer_flags[reviewer_flags.index("--agent") + 1]
+        reviewer_model = _opt_str(selected.get("concrete_model")) or reviewer_flags[reviewer_flags.index("--model") + 1]
+        reviewer_family = _opt_str(selected.get("family"))
+
+        brief_path = review_dir / f"{task_id}.md"
+        brief_path.write_text(
+            _render_release_review_brief(
+                kind=resolved_kind,
+                repository=repository,
+                pr_number=pr_number,
+                title=title,
+                branch=branch,
+                base_branch=base_branch,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                tier=tier,
+                risk=resolved_risk,
+                review_profile=review_profile,
+                author_model=author_model,
+                changed_paths=changed_paths,
+                round_number=round_number,
+                budget=budget,
+                final_round=final_round,
+            ),
+            encoding="utf-8",
+        )
+
+        dispatch_argv = _build_release_review_dispatch_argv(
+            runtime_python=runtime_py,
+            reviewer_flags=reviewer_flags,
+            fleet_repo=fleet_repo,
+            task_id=task_id,
+            brief_path=brief_path,
+            branch=branch,
+            head_sha=head_sha,
+            pr_number=pr_number,
+            review_profile=review_profile,
+            author_model=author_model,
+            resolved_risk=resolved_risk,
+            requires_silence_timeout=requires_silence,
+        )
+        dispatched = self.run(dispatch_argv, cwd=self.primary, timeout=180)
+        dispatched_task_id, run_nonce = _parse_dispatch_output(dispatched.stdout)
+        outcome = ReleasePrReviewOutcome(
+            repository=repository,
+            fleet_repo=fleet_repo,
+            pr=pr_number,
+            kind=resolved_kind,
+            branch=branch,
+            head=head_sha,
+            base=base_branch,
+            tier=tier,
+            risk=resolved_risk,
+            review_profile=review_profile,
+            decision_owner=decision_owner,
+            custody_status=custody_status,
+            review_status="dispatched",
+            task_id=dispatched_task_id,
+            run_nonce=run_nonce,
+            reviewer_agent=reviewer_agent,
+            reviewer_model=reviewer_model,
+            reviewer_family=reviewer_family,
+        )
+        return outcome
+
+    def _dispatch_cut_pr_review(self, *, repo_spec: str, pr_number: int, kind: str) -> None:
+        """Start review + custody for a PR just created/readied by the cut without aborting publication."""
+        try:
+            outcome = self.start_release_pr_review(repo_spec=repo_spec, pr_number=pr_number, kind=kind)
+            self.review_outcomes[kind] = outcome
+            if outcome.task_id:
+                self.say(
+                    f"{outcome.kind} PR {outcome.repository}#{outcome.pr}@{outcome.head[:12]}: "
+                    f"review {outcome.review_status} ({outcome.task_id}, nonce={outcome.run_nonce}, "
+                    f"{outcome.reviewer_agent}/{outcome.reviewer_model}, risk={outcome.risk}, "
+                    f"custody={outcome.custody_status})"
+                )
+            else:
+                self.say(
+                    f"{outcome.kind} PR {outcome.repository}#{outcome.pr}@{outcome.head[:12]}: "
+                    f"review {outcome.review_status} (custody={outcome.custody_status})"
+                )
+        except (CutError, OSError, subprocess.SubprocessError, ValueError) as exc:
+            detail = (str(exc) or type(exc).__name__).splitlines()[0][:240]
+            self.review_outcomes[kind] = f"FAILED: {detail}"
+            self.say(f"automatic review dispatch for {kind} PR {repo_spec}#{pr_number} FAILED: {detail}")
 
     def probe[T](self, argv: Sequence[str | Path], parse: Callable[[subprocess.CompletedProcess[str]], T]) -> T | None:
         """One read of remote state. Any failure, a timeout included, is unknown (None), never an exception."""
@@ -2155,6 +2938,7 @@ class Cut:
             raise CutError(f"{exc}\nManual recovery: {guidance}") from exc
         number = pr_number(self.publisher(*argv))
         self.say(f"opened post-release PR #{number}")
+        self._dispatch_cut_pr_review(repo_spec=self.machinery_repo, pr_number=number, kind="post-release")
         return number
 
 
@@ -2269,10 +3053,25 @@ def execute(cut: Cut) -> int:
     product_commit = cut.git(product, "rev-parse", "--verify", "HEAD^1^{commit}")
     cut.promote(release_body(cut, section, files, consumer_lock, ci, acceptance))
     post = cut.post_release(section, product_commit=product_commit)
+
+    def _review_summary(kind: str) -> str:
+        entry = cut.review_outcomes.get(kind)
+        if isinstance(entry, ReleasePrReviewOutcome):
+            if entry.task_id:
+                return (
+                    f"review {entry.review_status} ({entry.task_id}, "
+                    f"{entry.reviewer_agent}/{entry.reviewer_model}, custody={entry.custody_status})"
+                )
+            return f"review {entry.review_status} (custody={entry.custody_status})"
+        if isinstance(entry, str):
+            return f"review {entry}"
+        return "review not dispatched"
+
     cut.alert_cto(
-        f"release-cut: lu-machinery {cut.version} released from {cut.head}. Adopt PR "
-        f"{cut.product_repo}#{cut.adopt_pr} is ready and post-release PR {cut.machinery_repo}#{post} is open; "
-        "both need a review of record.",
+        f"release-cut: lu-machinery {cut.version} released from {cut.head}. "
+        f"Adopt PR {cut.product_repo}#{cut.adopt_pr} ({_review_summary('adopt')}); "
+        f"post-release PR {cut.machinery_repo}#{post} ({_review_summary('post-release')}). "
+        "Landing still requires recorded exact-head approval and a green CI Gate.",
         f"release-cut-{cut.version}-released",
     )
     cut.remove_rebuildable_scratch()
@@ -2312,6 +3111,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"  .venv/bin/python -I -m lu_machinery.release_cut cut --x-agent {_X_AGENT_EXAMPLE}\n"
         f"  .venv/bin/python -I -m lu_machinery.release_cut cut --dry-run --x-agent {_X_AGENT_EXAMPLE}\n"
         f"  .venv/bin/python -I -m lu_machinery.release_cut post-release --x-agent {_X_AGENT_EXAMPLE}\n"
+        "  .venv/bin/python -I -m lu_machinery.release_cut dispatch-review --repo infra-private --pr 42\n"
         "  accept/bin/python -I -m lu_machinery.release_cut consumer-collection --python accept/bin/python \\\n"
         "      --product product --product-python product-venv/bin/python --version 0.1.24\n"
         "  .venv/bin/python -m lu_machinery.release_cut check-changelog\n"
@@ -2355,11 +3155,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     check_changelog = sub.add_parser("check-changelog", help=check_text, description=check_text)
     check_changelog.add_argument("--path", type=Path, default=Path("CHANGELOG.md"),
                                  help="Changelog file to check (default: CHANGELOG.md)")
+    review_text = (
+        "Record owner custody and dispatch one resolver-picked review of record for an open, ready release PR "
+        "(adopt, post-release or rehearsal-pin)"
+    )
+    review_cmd = sub.add_parser("dispatch-review", help=review_text, description=review_text)
+    review_cmd.add_argument("--repo", required=True,
+                            help="Fleet repo key (public, machinery, infra-private) or active GitHub owner/name")
+    review_cmd.add_argument("--pr", type=int, required=True, help="Open, non-draft pull request number")
+    review_cmd.add_argument("--kind", choices=RELEASE_PR_KINDS, default=None,
+                            help="Release PR kind (default: inferred from fleet repo)")
+    review_cmd.add_argument("--x-agent", default=None,
+                            help=f"Optional <agent>/<task-or-seat> author trailer (example: {_X_AGENT_EXAMPLE}); "
+                                 "omitted derives author model from the PR commits")
+    review_cmd.add_argument("--decision-owner", default=DEFAULT_REVIEW_DECISION_OWNER,
+                            help=f"Coordinator decision owner recorded in pr_ownership (default: {DEFAULT_REVIEW_DECISION_OWNER})")
+    review_cmd.add_argument("--reason", default=None, help="Single-line custody reason (default: release-cut <kind> PR awaiting review)")
+    review_cmd.add_argument("--review-profile", choices=_RELEASE_REVIEW_PROFILES, default="infra",
+                            help="Review profile passed to resolver and dispatch (default: infra)")
+    review_cmd.add_argument("--work", type=Path, default=None,
+                            help="Scratch directory for closeout state and review brief (default: temporary directory)")
     args = parser.parse_args(argv)
     if args.command == "consumer-selection":
         return _consumer_selection(args)
     if args.command == "check-changelog":
         return _check_changelog(args)
+    if args.command == "dispatch-review":
+        return _dispatch_review(args)
     # Runtime admission refuses group- or other-writable Node and agent artifacts, and every path the cut
     # writes (venvs, pip and npm installs, the prepared Node prefix) is made by this process or a child that
     # inherits its umask. Add 022 to the caller's mask for the whole run; a stricter mask is kept.
@@ -2484,6 +3306,64 @@ def _check_changelog(args: argparse.Namespace) -> int:
         return 1
     print(f"CHANGELOG.md check passed: {path} Unreleased section is empty")
     return 0
+
+
+def _dispatch_review(args: argparse.Namespace) -> int:
+    """Record owner custody and dispatch one resolver-picked review of record for a release PR."""
+    from lu_machinery.common.repo_root import primary_root, project_interpreter
+
+    if type(args.pr) is not int or args.pr <= 0:
+        print(f"dispatch-review failed: --pr must be a positive integer, got {args.pr!r}", file=sys.stderr)
+        return 2
+    if args.x_agent is not None and not _X_AGENT.fullmatch(args.x_agent):
+        print(
+            f"dispatch-review failed: --x-agent {args.x_agent!r} must be <agent>/<task-or-seat>, "
+            f"for example {_X_AGENT_EXAMPLE}",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        bound = _bound_interpreters()
+        host_python, runtime_python = bound if bound is not None else (project_interpreter(), None)
+        primary = primary_root()
+    except (CutError, OSError, ValueError) as exc:
+        print(f"dispatch-review failed: {exc}", file=sys.stderr)
+        return 1
+
+    def _run_in(work: Path) -> int:
+        work.mkdir(parents=True, exist_ok=True)
+        cut = Cut(
+            work=work,
+            dry_run=False,
+            machinery_remote="",
+            product_remote="",
+            machinery_repo="",
+            product_repo="",
+            host_python=host_python,
+            runtime_python=runtime_python,
+            primary=primary,
+            alert=False,
+            x_agent=args.x_agent or "",
+        )
+        try:
+            outcome = cut.start_release_pr_review(
+                repo_spec=args.repo,
+                pr_number=args.pr,
+                kind=args.kind,
+                decision_owner=args.decision_owner,
+                review_profile=args.review_profile,
+                reason=args.reason,
+            )
+        except (CutError, OSError, subprocess.SubprocessError, ValueError) as exc:
+            print(f"dispatch-review failed: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(asdict(outcome), sort_keys=True))
+        return 0
+
+    if args.work is not None:
+        return _run_in(args.work.absolute())
+    with tempfile.TemporaryDirectory(prefix="lu-release-review-") as tmp:
+        return _run_in(Path(tmp))
 
 
 def _consumer_collection(args: argparse.Namespace) -> int:

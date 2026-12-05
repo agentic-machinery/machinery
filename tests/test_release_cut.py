@@ -535,7 +535,7 @@ def test_created_commit_message_declares_x_agent_and_x_verified(tmp_path, monkey
         return run(argv, **kwargs)
 
     cut.run = run_uv_adoption
-    cut.open_adopt_pr(product)
+    cut.open_adopt_pr(product, prepared_snapshot=None)
     assert cut.git(product, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines() == [
         "pyproject.toml", "uv.lock",
     ]
@@ -634,7 +634,10 @@ def test_adopt_pr_commits_candidate_snapshot(tmp_path, monkeypatch):
     cut._install_venv = install_candidate
     cut.release_duplicate_conflicts = lambda *_args: []
     cut.publisher = lambda *args: "https://github.com/example/product/pull/701\n"
-    cut.open_adopt_pr(product)
+    prepared_snapshot = cut.prepare_local_adoption(product)
+    assert prepared_snapshot is not None
+    cut._reset_product_checkout(product)
+    cut.open_adopt_pr(product, prepared_snapshot=prepared_snapshot)
 
     assert cut.adopt_pr == 701
     assert len(pushed) == 1
@@ -2202,7 +2205,7 @@ def test_release_prs_pass_configured_milestones_and_dry_run_reports_them(
     assert "Supersedes" not in post_body
 
     _stub_adopt_input_refresh(cut, monkeypatch)
-    cut.open_adopt_pr(product)
+    cut.open_adopt_pr(product, prepared_snapshot=None)
     assert "--milestone" in published_calls[-1]
     assert published_calls[-1][published_calls[-1].index("--milestone") + 1] == "Machinery simplification (product side)"
     adopt_body = Path(published_calls[-1][published_calls[-1].index("--body-file") + 1]).read_text(encoding="utf-8")
@@ -2216,7 +2219,7 @@ def test_release_prs_pass_configured_milestones_and_dry_run_reports_them(
     pushes_before, calls_before = len(pushes), len(published_calls)
     cut.release_duplicate_conflicts = lambda _repo, title, _body: [(13465, "open", title, ["same title"])]
     with pytest.raises(CutError, match=r"PR_DUPLICATE_REFUSED.*#13465"):
-        cut.open_adopt_pr(product)
+        cut.open_adopt_pr(product, prepared_snapshot=None)
     assert len(pushes) == pushes_before
     assert len(published_calls) == calls_before
     assert subprocess.run(
@@ -2508,6 +2511,22 @@ def test_publisher_uses_release_interpreter_not_stale_host_python(tmp_path, monk
 
     cut.run = run
     cut.release_duplicate_conflicts = lambda *_args: []
+    review_dispatches: list[tuple[str, int, str]] = []
+    monkeypatch.setattr(
+        cut,
+        "start_release_pr_review",
+        lambda *, repo_spec, pr_number, kind=None, **_k: (
+            review_dispatches.append((repo_spec, pr_number, kind or ""))
+            or release_cut.ReleasePrReviewOutcome(
+                repository=repo_spec, fleet_repo="public" if kind == "adopt" else "machinery",
+                pr=pr_number, kind=kind or "", branch="release/test", head="a" * 40, base="main",
+                tier="high", risk="high", review_profile="infra", decision_owner="claude-cto",
+                custody_status="recorded", review_status="dispatched",
+                task_id=f"relrev-{kind}-{pr_number}", run_nonce="nonce-1",
+                reviewer_agent="codex", reviewer_model="gpt-6.2-sol", reviewer_family="openai",
+            )
+        ),
+    )
 
     # 1. After install(), every publisher verb in cut runs accept/bin/python -I (never stale host_python).
     installed = cut.install(lock, "0.1.62")
@@ -2518,9 +2537,14 @@ def test_publisher_uses_release_interpreter_not_stale_host_python(tmp_path, monk
     assert repo_root.primary_root(env=pub_env) == primary
     cut.publish(files, "notes\n")
     _stub_adopt_input_refresh(cut, monkeypatch)
-    cut.open_adopt_pr(product)
+    cut.open_adopt_pr(product, prepared_snapshot=None)
+    assert review_dispatches == []  # draft adopt PR waits until promote() marks it ready
     cut.promote("final notes\n")
     assert cut.post_release("### Fixed\n\n- Fix\n") == 1275
+    assert review_dispatches == [
+        ("learn-ukrainian/learn-ukrainian.github.io", 1275, "adopt"),
+        (REPO, 1275, "post-release"),
+    ]
 
     assert not host_log.exists(), f"stale host_python must never run lu_machinery.publish: {host_log.read_text()}"
     verbs = [line.split()[3] for line in accept_log.read_text(encoding="utf-8").splitlines()]
@@ -3172,3 +3196,486 @@ def test_ci_receipt_recorded_under_either_baked_slug_proves_the_active_repositor
             validate()
     else:
         assert validate() is None
+
+
+def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, monkeypatch, capsys):
+    """Defect class: a release PR (adopt, post-release, or rehearsal-pin) is created or readied without an automatic
+    resolver-picked review dispatch and owner custody, or duplicates/misses reviews across unchanged and moved heads."""
+    from lu_machinery.orchestration import pr_ownership
+
+    # #2156 review carry-over: _Unprepared/_UNPREPARED are removed and prepared_snapshot is required.
+    assert not hasattr(release_cut, "_Unprepared")
+    assert not hasattr(release_cut, "_UNPREPARED")
+
+    state = tmp_path / "state"
+    tasks = state / "batch_state" / "tasks"
+    tasks.mkdir(parents=True)
+    ownership_path = state / "batch_state" / "pr_ownership" / "state.json"
+    monkeypatch.setenv("LU_STATE_ROOT", str(state))
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+
+    # Build isolated local git repos for all three release-PR repositories (public, machinery, infra-private).
+    repos_root = tmp_path / "repos"
+    repos_root.mkdir()
+    public_repo = "learn-ukrainian/learn-ukrainian.github.io"
+    machinery_repo = "agentic-machinery/machinery"
+    infra_repo = "agentic-machinery/machinery-infra"
+
+    public_checkout = repos_root / "learn-ukrainian"
+    machinery_checkout = repos_root / "machinery"
+    infra_checkout = repos_root / "machinery-infra"
+    for checkout in (public_checkout, machinery_checkout, infra_checkout):
+        _init_repo(checkout)
+
+    # Create a real committed rehearsal-pin branch in infra_checkout with an X-Agent trailer
+    # so dispatch-review proves author derivation from committed history when --x-agent is omitted.
+    base_sha = _git(infra_checkout, "rev-parse", "HEAD")
+    _git(infra_checkout, "update-ref", "refs/remotes/origin/main", base_sha)
+    _git(infra_checkout, "switch", "--quiet", "-c", "release/rehearsal-pin-0.1.98")
+    (infra_checkout / "pins.yml").write_text("lu_machinery: 0.1.98\n", encoding="utf-8")
+    _git(infra_checkout, "add", "pins.yml")
+    _git(
+        infra_checkout, "-c", "core.hooksPath=/dev/null", "commit", "--quiet",
+        "-m", "chore(rehearsal): pin lu-machinery 0.1.98\n\nX-Agent: claude/claude-opus-5-5",
+    )
+    infra_head_1 = _git(infra_checkout, "rev-parse", "HEAD")
+    (infra_checkout / "pins.yml").write_text("lu_machinery: 0.1.98\nwheel_sha256: abcdef\n", encoding="utf-8")
+    _git(infra_checkout, "add", "pins.yml")
+    _git(
+        infra_checkout, "-c", "core.hooksPath=/dev/null", "commit", "--quiet",
+        "-m", "fix(rehearsal): record wheel digest\n\nX-Agent: claude/claude-opus-5-5",
+    )
+    infra_head_2 = _git(infra_checkout, "rev-parse", "HEAD")
+
+    repo_map = {
+        "public": ("public", public_repo, public_checkout),
+        public_repo: ("public", public_repo, public_checkout),
+        "machinery": ("machinery", machinery_repo, machinery_checkout),
+        machinery_repo: ("machinery", machinery_repo, machinery_checkout),
+        "infra-private": ("infra-private", infra_repo, infra_checkout),
+        infra_repo: ("infra-private", infra_repo, infra_checkout),
+    }
+    monkeypatch.setattr(release_cut, "_resolve_release_review_repo", lambda spec: repo_map[spec])
+
+    # Prepare product & machinery clones for a Cut exercising open_adopt_pr -> promote -> post_release.
+    product_seed = tmp_path / "product-seed"
+    _init_repo(product_seed)
+    (product_seed / "pyproject.toml").write_text(
+        '[project]\nname = "product"\nversion = "0.1.0"\ndependencies = ["lu-machinery==0.1.97"]\n'
+        f'[tool.uv.sources]\nlu-machinery = {{ url = "https://github.com/{machinery_repo}/releases/download/v0.1.97/lu_machinery-0.1.97-py3-none-any.whl" }}\n',
+        encoding="utf-8",
+    )
+    (product_seed / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    _git(product_seed, "add", ".")
+    _git(product_seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "initial product")
+
+    machinery_seed = tmp_path / "machinery-seed"
+    _init_repo(machinery_seed)
+    (machinery_seed / "CHANGELOG.md").write_text(
+        f"# Changelog\n\n## [Unreleased]\n\n[Unreleased]: https://github.com/{machinery_repo}/compare/v0.1.97...HEAD\n",
+        encoding="utf-8",
+    )
+    (machinery_seed / "pyproject.toml").write_text('[project]\nname = "lu-machinery"\nversion = "0.1.98"\n', encoding="utf-8")
+    (machinery_seed / "package.json").write_text(json.dumps({"name": "lu", "version": "0.1.98"}, indent=2) + "\n", encoding="utf-8")
+    (machinery_seed / "package-lock.json").write_text(
+        json.dumps({"name": "lu", "version": "0.1.98", "packages": {"": {"version": "0.1.98"}}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    _git(machinery_seed, "add", ".")
+    _git(machinery_seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "initial machinery")
+
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "home").mkdir()
+    (work / "tmp").mkdir()
+    product = work / "product"
+    machinery = work / "machinery"
+    _bare_checkout(product_seed, tmp_path / "product.git", product)
+    _bare_checkout(machinery_seed, tmp_path / "machinery.git", machinery)
+
+    cut = Cut(
+        work=work, dry_run=False, machinery_remote=str(tmp_path / "machinery.git"),
+        product_remote=str(tmp_path / "product.git"), machinery_repo=machinery_repo,
+        product_repo=public_repo, host_python=Path(sys.executable), runtime_python=Path(sys.executable),
+        primary=public_checkout, alert=False, x_agent="claude/claude-opus-5-5",
+        version="0.1.98", previous="0.1.97", baseline="0.1.97",
+        git_identity=("-c", "user.name=Release Cut", "-c", "user.email=release-cut@example.invalid"),
+        head=_git(machinery, "rev-parse", "HEAD"),
+    )
+
+    # Omitting prepared_snapshot is a TypeError now that _UNPREPARED is gone.
+    with pytest.raises(TypeError, match="prepared_snapshot"):
+        cut.open_adopt_pr(product)  # type: ignore[call-arg]
+
+    # Live PR table mutated by fake publisher & read by fake gh pr view.
+    pr_table: dict[tuple[str, int], dict[str, object]] = {}
+    dispatched_commands: list[list[str]] = []
+    resolver_calls: list[list[str]] = []
+    real_run = cut.run
+
+    def fake_publisher(*args):
+        verb = args[0]
+        repo = args[args.index("--repo") + 1]
+        if verb == "pr-create":
+            number = 13702 if repo == public_repo else 2145
+            head_sha = cut.git(product if repo == public_repo else machinery, "rev-parse", "HEAD")
+            pr_table[(repo, number)] = {
+                "number": number,
+                "state": "OPEN",
+                "isDraft": "--draft" in args,
+                "headRefName": args[args.index("--head") + 1],
+                "headRefOid": head_sha,
+                "baseRefName": "main",
+                "baseRefOid": base_sha,
+                "title": args[args.index("--title") + 1],
+                "url": f"https://github.com/{repo}/pull/{number}",
+                "isCrossRepository": False,
+            }
+            return f"https://github.com/{repo}/pull/{number}\n"
+        if verb == "pr-ready":
+            number = int(args[args.index("--number") + 1])
+            pr_table[(repo, number)]["isDraft"] = False
+            return ""
+        return ""
+
+    def fake_run(argv, **kwargs):
+        cmd = [str(part) for part in argv]
+        if cmd[:2] == ["git", "-C"] and ("push" in cmd or "fetch" in cmd):
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:3] == ["gh", "api", f"repos/{machinery_repo}/releases/latest"]:
+            return subprocess.CompletedProcess(cmd, 0, "v0.1.98\n", "")
+        if cmd[:3] == ["gh", "pr", "view"]:
+            number = int(cmd[3])
+            repo = cmd[cmd.index("--repo") + 1]
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(pr_table[(repo, number)]), "")
+        if "-m" in cmd:
+            mod = cmd[cmd.index("-m") + 1]
+            if mod == "lu_machinery.review.tiers":
+                repo = cmd[cmd.index("--repository") + 1]
+                risk = "critical" if repo == machinery_repo else "high"
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"tier": "high", "risk": risk, "review": "cf"}), "")
+            if mod == "lu_machinery.review.closeout_cli":
+                if "target" in cmd:
+                    number = int(cmd[cmd.index("--pr") + 1])
+                    repo_key = cmd[cmd.index("--repo") + 1]
+                    repo = repo_map[repo_key][1]
+                    pr_row = pr_table[(repo, number)]
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps({
+                            "mode": "pr", "base_sha": base_sha, "head_sha": pr_row["headRefOid"],
+                            "changed_paths": ["pyproject.toml", "uv.lock"], "non_test_loc": 10,
+                            "clean_tree": False, "description": f"PR #{number}", "base_ref_name": "main",
+                        }), "",
+                    )
+                if "resolve-reviewer" in cmd:
+                    resolver_calls.append(cmd)
+                    risk = cmd[cmd.index("--risk") + 1]
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps({
+                            "selected": {
+                                "name": "openai_frontier_b",
+                                "concrete_model": "gpt-6.2-sol",
+                                "family": "openai",
+                                "route": "codex",
+                                "transport": "codex",
+                                "invocation": ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account b-sub --model gpt-6.2-sol --effort high",
+                                "requires_silence_timeout": True,
+                            },
+                            "resolved_risk": risk,
+                            "fail_closed_reason": None,
+                        }), "",
+                    )
+            if mod == "lu_machinery.review.record_cf_verdict" and "budget-check" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"admitted": True, "rounds_used": 0, "budget": 3, "final_round": False}), "",
+                )
+            if mod == "lu_machinery.dispatch" and "dispatch" in cmd:
+                dispatched_commands.append(cmd)
+                tid = cmd[cmd.index("--task-id") + 1]
+                nonce = f"nonce-{len(dispatched_commands)}"
+                # Persist an active review task record so duplicate invocations see it in tasks_dir().
+                repo_key = cmd[cmd.index("--repo") + 1]
+                (tasks / f"{tid}.json").write_text(json.dumps({
+                    "schema_version": 2,
+                    "task_id": tid,
+                    "run_nonce": nonce,
+                    "status": "running",
+                    "agent": cmd[cmd.index("--agent") + 1],
+                    "model": cmd[cmd.index("--model") + 1],
+                    "mode": "read-only",
+                    "repository": repo_map[repo_key][1],
+                    "pr": int(cmd[cmd.index("--pr") + 1]),
+                    "review_branch": cmd[cmd.index("--branch") + 1],
+                    "pinned_head": cmd[cmd.index("--pinned-head") + 1],
+                    "require_review_verdict": True,
+                    "review_mode": "cross_family",
+                    "review_profile": "infra",
+                }), encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, f"{tid}\n{nonce}\n", "")
+        return real_run(argv, **kwargs)
+
+    cut.publisher = fake_publisher
+    cut.run = fake_run
+    cut.release_duplicate_conflicts = lambda *_a: []
+    monkeypatch.setattr(cut, "_pr_head_approved", lambda *_a, **_k: False)
+    _stub_adopt_input_refresh(cut, monkeypatch)
+
+    # 1. Draft adopt PR records owner custody at creation and dispatches NO review while draft.
+    cut.open_adopt_pr(product, prepared_snapshot=None)
+    assert cut.adopt_pr == 13702
+    assert dispatched_commands == []
+    owned = pr_ownership.load(ownership_path)
+    adopt_handoff = owned["handoffs"][pr_ownership.pr_key(public_repo, 13702)]
+    assert pr_ownership.decision_custody(adopt_handoff)
+    assert adopt_handoff["decision_owner"] == "claude-cto"
+    assert adopt_handoff["head"] == cut.adopt_head
+
+    # 2. promote() marks adopt PR ready and dispatches the resolver's pick at once.
+    cut.promote("release notes\n")
+    assert len(dispatched_commands) == 1
+    adopt_cmd = dispatched_commands[0]
+    assert "--agent" in adopt_cmd and adopt_cmd[adopt_cmd.index("--agent") + 1] == "codex"
+    assert "--codex-account" in adopt_cmd and adopt_cmd[adopt_cmd.index("--codex-account") + 1] == "b-sub"
+    assert "--model" in adopt_cmd and adopt_cmd[adopt_cmd.index("--model") + 1] == "gpt-6.2-sol"
+    assert "--mode" in adopt_cmd and adopt_cmd[adopt_cmd.index("--mode") + 1] == "read-only"
+    assert "--require-review-verdict" in adopt_cmd
+    assert "--silence-timeout" in adopt_cmd
+    assert adopt_cmd[adopt_cmd.index("--pinned-head") + 1] == cut.adopt_head
+    assert adopt_cmd[adopt_cmd.index("--pr") + 1] == "13702"
+    adopt_outcome = cut.review_outcomes["adopt"]
+    assert isinstance(adopt_outcome, release_cut.ReleasePrReviewOutcome)
+    assert adopt_outcome.review_status == "dispatched"
+    assert adopt_outcome.custody_status == "already_recorded"
+    assert adopt_outcome.reviewer_model == "gpt-6.2-sol"
+
+    # 3. post_release() opens the machinery PR, records owner custody, and dispatches review immediately.
+    post_num = cut.post_release("### Changed\n\n- Speed up releases\n")
+    assert post_num == 2145
+    assert len(dispatched_commands) == 2
+    post_cmd = dispatched_commands[1]
+    assert post_cmd[post_cmd.index("--repo") + 1] == "machinery"
+    assert post_cmd[post_cmd.index("--pr") + 1] == "2145"
+    assert post_cmd[post_cmd.index("--risk") + 1] == "critical"
+    owned = pr_ownership.load(ownership_path)
+    assert pr_ownership.decision_custody(owned["handoffs"][pr_ownership.pr_key(machinery_repo, 2145)])
+    post_outcome = cut.review_outcomes["post-release"]
+    assert isinstance(post_outcome, release_cut.ReleasePrReviewOutcome)
+    assert post_outcome.review_status == "dispatched"
+    assert post_outcome.custody_status == "recorded"
+
+    # 4. Rehearsal-pin PR (machinery-infra) via CLI `release_cut dispatch-review`:
+    #    - refuses draft first
+    #    - dispatches once on ready head H1 (deriving author model from commit trailer without --x-agent)
+    #    - deduplicates duplicate invocation on unchanged head H1
+    #    - dispatches a fresh review when head moves to H2 and updates custody head
+    pr_table[(infra_repo, 42)] = {
+        "number": 42, "state": "OPEN", "isDraft": True,
+        "headRefName": "release/rehearsal-pin-0.1.98", "headRefOid": infra_head_1,
+        "baseRefName": "main", "baseRefOid": base_sha,
+        "title": "chore(rehearsal): pin lu-machinery 0.1.98",
+        "url": f"https://github.com/{infra_repo}/pull/42", "isCrossRepository": False,
+    }
+    monkeypatch.setattr(release_cut, "_bound_interpreters", lambda: (Path(sys.executable), Path(sys.executable)))
+    monkeypatch.setattr("lu_machinery.common.repo_root.primary_root", lambda: public_checkout)
+    monkeypatch.setattr(Cut, "run", lambda self, argv, **kwargs: fake_run(argv, **kwargs))
+    monkeypatch.setattr(Cut, "_pr_head_approved", lambda self, *_a, **_k: False)
+
+    # Draft rehearsal-pin PR is refused fail-closed.
+    assert main(["dispatch-review", "--repo", "infra-private", "--pr", "42"]) == 1
+    assert "RELEASE_REVIEW_DRAFT_REFUSED" in capsys.readouterr().err
+    assert len(dispatched_commands) == 2
+
+    # Ready rehearsal-pin PR at H1 dispatches once and prints JSON receipt.
+    pr_table[(infra_repo, 42)]["isDraft"] = False
+    assert main(["dispatch-review", "--repo", "infra-private", "--pr", "42"]) == 0
+    first_receipt = json.loads(capsys.readouterr().out)
+    assert first_receipt["kind"] == "rehearsal-pin"
+    assert first_receipt["review_status"] == "dispatched"
+    assert first_receipt["custody_status"] == "recorded"
+    assert first_receipt["head"] == infra_head_1
+    assert first_receipt["reviewer_model"] == "gpt-6.2-sol"
+    assert len(dispatched_commands) == 3
+
+    # Duplicate invocation on unchanged head H1 produces ZERO extra review dispatches.
+    assert main(["dispatch-review", "--repo", "infra-private", "--pr", "42"]) == 0
+    dup_receipt = json.loads(capsys.readouterr().out)
+    assert dup_receipt["review_status"] == "already_in_flight"
+    assert dup_receipt["custody_status"] == "already_recorded"
+    assert dup_receipt["task_id"] == first_receipt["task_id"]
+    assert len(dispatched_commands) == 3
+
+    # Moved head H1 -> H2 gets a fresh review dispatch pinned to H2 and updated owner custody.
+    pr_table[(infra_repo, 42)]["headRefOid"] = infra_head_2
+    assert main(["dispatch-review", "--repo", "infra-private", "--pr", "42"]) == 0
+    moved_receipt = json.loads(capsys.readouterr().out)
+    assert moved_receipt["review_status"] == "dispatched"
+    assert moved_receipt["head"] == infra_head_2
+    assert moved_receipt["task_id"] != first_receipt["task_id"]
+    assert len(dispatched_commands) == 4
+    owned = pr_ownership.load(ownership_path)
+    assert owned["handoffs"][pr_ownership.pr_key(infra_repo, 42)]["head"] == infra_head_2
+
+
+def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypatch):
+    """Defect class: automated release-PR review dispatch bypasses a landing gate (force-admission, merge verb,
+    budget/resolver/tier refusal bypass, fork/closed PR, or overwriting live owner/keeper custody)."""
+    from lu_machinery.orchestration import pr_ownership
+
+    state = tmp_path / "state"
+    tasks = state / "batch_state" / "tasks"
+    tasks.mkdir(parents=True)
+    ownership_path = state / "batch_state" / "pr_ownership" / "state.json"
+    monkeypatch.setenv("LU_STATE_ROOT", str(state))
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+
+    repo_root = tmp_path / "machinery"
+    _init_repo(repo_root)
+    head_sha = _git(repo_root, "rev-parse", "HEAD")
+    machinery_repo = "agentic-machinery/machinery"
+
+    # 1. Resolver invocation parser refuses forbidden/landing-bypass flags and non-allowlisted flags.
+    for bad in (
+        ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model gpt-6.2-sol --force-admission urgent",
+        ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model gpt-6.2-sol --admin yes",
+        ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model gpt-6.2-sol --auto yes",
+        ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model gpt-6.2-sol --mode workspace-write",
+        ".venv/bin/python -m lu_machinery.publish pr-merge --number 1",
+        ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex",
+    ):
+        with pytest.raises(CutError, match="RELEASE_REVIEW_INVOCATION_REFUSED"):
+            release_cut._parse_reviewer_invocation(bad)
+
+    # 2. Dispatch argv builder never emits admission/merge-bypass flags and always requires read-only + verdict.
+    brief = tmp_path / "brief.md"
+    brief_text = release_cut._render_release_review_brief(
+        kind="post-release", repository=machinery_repo, pr_number=99,
+        title="chore(release): record 0.1.98 and start 0.1.99",
+        branch="release/start-0.1.99", base_branch="main", base_sha="a" * 40, head_sha=head_sha,
+        tier="high", risk="critical", review_profile="infra", author_model="claude-opus-5-5",
+        changed_paths=["CHANGELOG.md", ".github/workflows/product-consumer.pin"],
+        round_number=1, budget=3, final_round=False,
+    )
+    assert "grants no landing authority" in brief_text
+    assert "SECURITY_VERDICT: PASS" in brief_text
+    brief.write_text(brief_text, encoding="utf-8")
+    argv = release_cut._build_release_review_dispatch_argv(
+        runtime_python=Path(sys.executable),
+        reviewer_flags=["--agent", "codex", "--model", "gpt-6.2-sol", "--effort", "high"],
+        fleet_repo="machinery", task_id="relrev-machinery-pr99-12345678",
+        brief_path=brief, branch="release/start-0.1.99", head_sha=head_sha, pr_number=99,
+        review_profile="infra", author_model="claude-opus-5-5", resolved_risk="critical",
+        requires_silence_timeout=False,
+    )
+    tokens = [str(part) for part in argv]
+    assert "--mode" in tokens and tokens[tokens.index("--mode") + 1] == "read-only"
+    assert "--require-review-verdict" in tokens
+    assert release_cut._DISPATCH_FORBIDDEN_FLAGS.isdisjoint(tokens)
+    assert "pr-merge" not in tokens
+
+    # 3. Fail-closed gate checks: closed PR, fork PR, ukrainian-content tier, budget refusal, resolver refusal.
+    monkeypatch.setattr(
+        release_cut, "_resolve_release_review_repo", lambda _spec: ("machinery", machinery_repo, repo_root),
+    )
+    work = tmp_path / "work"
+    work.mkdir()
+    cut = Cut(
+        work=work, dry_run=False, machinery_remote="", product_remote="",
+        machinery_repo=machinery_repo, product_repo="", host_python=Path(sys.executable),
+        runtime_python=Path(sys.executable), primary=repo_root, alert=False,
+        x_agent="claude/claude-opus-5-5",
+    )
+
+    pr_payload: dict[str, object] = {
+        "number": 99, "state": "CLOSED", "isDraft": False, "headRefName": "release/start-0.1.99",
+        "headRefOid": head_sha, "baseRefName": "main", "baseRefOid": "a" * 40,
+        "title": "chore(release): record 0.1.98 and start 0.1.99", "isCrossRepository": False,
+    }
+    tiers_payload: dict[str, object] = {"tier": "high", "risk": "high", "review": "cf"}
+    budget_payload: dict[str, object] = {"admitted": False, "refusal": "REVIEW_BUDGET_EXHAUSTED"}
+    resolver_payload: dict[str, object] = {"selected": None, "fail_closed_reason": "no eligible reviewer"}
+    dispatches: list[list[str]] = []
+
+    def fake_run(argv_in, **kwargs):
+        cmd = [str(part) for part in argv_in]
+        if cmd[:3] == ["gh", "pr", "view"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(pr_payload), "")
+        if cmd[:2] == ["git", "-C"] and "fetch" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if "-m" in cmd:
+            mod = cmd[cmd.index("-m") + 1]
+            if mod == "lu_machinery.review.tiers":
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(tiers_payload), "")
+            if mod == "lu_machinery.review.closeout_cli":
+                if "target" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                        "mode": "pr", "base_sha": "a" * 40, "head_sha": head_sha,
+                        "changed_paths": ["pyproject.toml"], "non_test_loc": 2,
+                        "clean_tree": False, "description": "PR #99", "base_ref_name": "main",
+                    }), "")
+                if "resolve-reviewer" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, json.dumps(resolver_payload), "")
+            if mod == "lu_machinery.review.record_cf_verdict" and "budget-check" in cmd:
+                rc = 0 if budget_payload.get("admitted") else 1
+                return subprocess.CompletedProcess(cmd, rc, json.dumps(budget_payload), "")
+            if mod == "lu_machinery.dispatch":
+                dispatches.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "unexpected\nnonce\n", "")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    cut.run = fake_run
+    monkeypatch.setattr(cut, "_pr_head_approved", lambda *_a, **_k: False)
+
+    # Closed PR refuses before any custody or dispatch.
+    with pytest.raises(CutError, match="RELEASE_REVIEW_PR_NOT_OPEN"):
+        cut.start_release_pr_review(repo_spec="machinery", pr_number=99, ownership_path=ownership_path, task_root=tasks)
+    assert not ownership_path.exists()
+
+    # Fork PR refuses before any custody or dispatch.
+    pr_payload["state"] = "OPEN"
+    pr_payload["isCrossRepository"] = True
+    with pytest.raises(CutError, match="RELEASE_REVIEW_FORK_REFUSED"):
+        cut.start_release_pr_review(repo_spec="machinery", pr_number=99, ownership_path=ownership_path, task_root=tasks)
+
+    # Ukrainian-content tier on a release PR refuses fail-closed.
+    pr_payload["isCrossRepository"] = False
+    tiers_payload = {"tier": "ukrainian-content", "risk": None, "review": "uk"}
+    with pytest.raises(CutError, match="RELEASE_REVIEW_TIER_REFUSED"):
+        cut.start_release_pr_review(repo_spec="machinery", pr_number=99, ownership_path=ownership_path, task_root=tasks)
+
+    # Budget refusal blocks dispatch.
+    tiers_payload = {"tier": "high", "risk": "high", "review": "cf"}
+    with pytest.raises(CutError, match=r"RELEASE_REVIEW_BUDGET_REFUSED.*REVIEW_BUDGET_EXHAUSTED"):
+        cut.start_release_pr_review(repo_spec="machinery", pr_number=99, ownership_path=ownership_path, task_root=tasks)
+
+    # Resolver fail-closed blocks dispatch.
+    budget_payload = {"admitted": True, "rounds_used": 0, "budget": 3, "final_round": False}
+    with pytest.raises(CutError, match=r"RELEASE_REVIEW_RESOLVER_REFUSED.*no eligible reviewer"):
+        cut.start_release_pr_review(repo_spec="machinery", pr_number=99, ownership_path=ownership_path, task_root=tasks)
+
+    # Already-approved exact head skips dispatch cleanly (no re-review of approved unchanged head).
+    monkeypatch.setattr(cut, "_pr_head_approved", lambda *_a, **_k: True)
+    approved_outcome = cut.start_release_pr_review(
+        repo_spec="machinery", pr_number=99, ownership_path=ownership_path, task_root=tasks,
+    )
+    assert approved_outcome.review_status == "already_approved"
+    assert dispatches == []
+
+    # Recorded decision custody never confers merge-gate authority (custody=[]) and never overwrites keeper custody.
+    owned = pr_ownership.load(ownership_path)
+    handoff = owned["handoffs"][pr_ownership.pr_key(machinery_repo, 99)]
+    assert handoff["custody"] == []
+    assert handoff["decision_owner"] == "claude-cto"
+
+    # When a live owner already exists, record_release_pr_custody preserves it without overwriting.
+    monkeypatch.setattr(
+        pr_ownership,
+        "record_decision_custody",
+        lambda *_a, **_k: (_ for _ in ()).throw(pr_ownership.OwnershipError("a live owner already has this PR")),
+    )
+    live_status = release_cut.record_release_pr_custody(
+        machinery_repo, 100, pr={**pr_payload, "number": 100},
+        reason="release-cut post-release PR awaiting review", ownership_path=ownership_path,
+    )
+    assert live_status == "live_owner_present"
+    assert pr_ownership.pr_key(machinery_repo, 100) not in pr_ownership.load(ownership_path)["handoffs"]
+
