@@ -1414,7 +1414,8 @@ def _merged_delivery_candidates(record: dict, repo: str) -> Iterator[int]:
         yield number
     head = record.get("head_sha")
     # A zero-commit snapshot cannot attribute a PR by head association alone: another task's
-    # merged PR can share that starting head. Branch candidates still require a task trailer or acceptance.
+    # merged PR can share that starting head. A branch candidate still needs a task trailer,
+    # acceptance, or an unchanged exit head on the recorded publish branch.
     commits = record.get("commits_ahead")
     if head and type(commits) is int and commits > 0 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
         # --slurp keeps every page on the client's conditional path: without it a page that is not
@@ -1494,7 +1495,8 @@ def merged_delivery(record: dict) -> dict | None:
     it MERGED after the task started into the task's recorded base branch or the remote's
     default branch (a stacked task's base is the parent branch, and the pull request is
     retargeted onto the default branch once that parent is gone), with a merge commit and a
-    task-authored commit, an exact exit head on a recorded branch, or explicit task acceptance. All attributed
+    task-authored commit, an exact exit head on a recorded branch, an unchanged exit head on
+    the recorded publish branch, or explicit task acceptance. All attributed
     candidates contribute paths, so an earlier valid split cannot hide a later ownership violation. Any lookup
     failure is None, so the caller falls back to refusing on the local evidence; the dispatcher asks again after
     exit, until a bounded deadline, for a refusal that merged proof can answer. ``paths`` is
@@ -1548,9 +1550,20 @@ def merged_delivery(record: dict) -> dict | None:
             exact_snapshot = pr_head == snapshot
             # Some release tools supply their own trailer. An exact exit head on the recorded
             # branch can prove new commits through the same Git walk as a live branch.
-            exact_delivery = exact_snapshot and recorded_branch and (record.get("commits_ahead") or 0) > 0
+            # A --branch takeover's publish branch is that existing PR head. Landing it
+            # unchanged leaves commits_ahead at 0. The commits keep a predecessor's
+            # trailer, or none when a bot authored the head, so the trailer check would
+            # refuse the only PR the task was dispatched to land.
+            # exact_delivery stays false: it requires commits, and an empty start..head
+            # range must not raise "empty ownership range with recorded commits ahead".
+            commits = record.get("commits_ahead")
+            publish = record.get("publish_branch")
+            exact_delivery = exact_snapshot and recorded_branch and (commits or 0) > 0
+            unchanged_publish_head = (
+                exact_snapshot and pr_head == start and type(commits) is int and commits == 0
+                and isinstance(publish, str) and publish != "" and pr["headRefName"] == publish)
             strong = number in accepted or recorded_branch or exact_snapshot
-            if number not in accepted and not exact_delivery:
+            if number not in accepted and not exact_delivery and not unchanged_publish_head:
                 trailer = f"X-Agent: {record['agent']}/{record['task_id']}"
                 trailers = [line for message in _commit_messages(repo, number) for line in message.splitlines()
                             if line.startswith("X-Agent:")]
