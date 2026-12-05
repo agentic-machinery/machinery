@@ -115,6 +115,56 @@ def test_ownership_walk_excludes_all_merge_bases(sandbox, delivery_settle):
     assert (delivered["status"], delivered["error"]) == ("done", None)
 
 
+def test_files_that_arrive_by_merging_the_base_branch_are_not_counted_as_out_of_scope_edits(tmp_path):
+    """Defect class: files that arrive by merging the base branch counted as the worker's out-of-scope edits (#2153).
+
+    A merge written with ``merge-tree`` from a newer base tip than its recorded parent holds base
+    changes its parents do not explain. Those are the base's content, not the worker's; a worker
+    commit or a merge resolution edit outside the owned paths still counts.
+    """
+    repo = tmp_path / "repo"
+    run_git(tmp_path, "init", "-b", "main", str(repo))
+    run_git(repo, "config", "user.email", "stub@example.invalid")
+    run_git(repo, "config", "user.name", "Stub")
+
+    def commit(message, **files):
+        for name, text in files.items():
+            (repo / name).write_text(text)
+        run_git(repo, "add", "-A")
+        run_git(repo, "commit", "-m", message)
+        return run_git(repo, "rev-parse", "HEAD")
+
+    start = commit("base", **{"owned.txt": "owned\n", "shared.txt": "shared\n"})
+    recorded_parent = commit("base change", **{"upstream.txt": "upstream\n"})
+    newer_base = commit("newer base change", **{"later.txt": "later\n"})
+    run_git(repo, "checkout", "-b", "task", start)
+    commit("owned edit", **{"owned.txt": "owned edit\n"})
+    # The worker's merge records the older base tip but writes the newer base's merged tree.
+    tree = run_git(repo, "merge-tree", "--write-tree", "HEAD", newer_base)
+    merge = run_git(repo, "commit-tree", tree, "-p", "HEAD", "-p", recorded_parent, "-m", "bring main into the branch")
+    run_git(repo, "reset", "--hard", merge)
+    run = ownership._local_git(repo)
+
+    def delivered(upstream):
+        return set(ownership.delivered_paths(run, run_git(repo, "rev-parse", "HEAD"), upstream, start)) - {""}
+
+    assert delivered(newer_base) == {"owned.txt"}
+
+    run_git(repo, "checkout", "-b", "outside-commit")
+    commit("worker outside scope", **{"outside.txt": "outside\n"})
+    assert delivered(newer_base) == {"owned.txt", "outside.txt"}
+
+    run_git(repo, "checkout", "main")
+    conflicting_base = commit("conflicting base change", **{"owned.txt": "base edit\n"})
+    run_git(repo, "checkout", "task")
+    assert subprocess.run(["git", "-C", str(repo), "merge", "--no-edit", "main"], capture_output=True, timeout=30).returncode == 1
+    (repo / "owned.txt").write_text("resolved\n")
+    (repo / "shared.txt").write_text("resolution edit outside scope\n")
+    run_git(repo, "add", "owned.txt", "shared.txt")
+    run_git(repo, "commit", "--no-edit")
+    assert delivered(conflicting_base) == {"owned.txt", "shared.txt"}
+
+
 @pytest.mark.parametrize("publish_branch", ["release", "fix/published"])
 def test_ownership_walk_requires_distinct_refs_and_nonempty_range(sandbox, delivery_settle, publish_branch):
     """Equal delivery/base refs and empty inspected ranges fail ownership verification."""

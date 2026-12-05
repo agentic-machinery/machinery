@@ -119,20 +119,29 @@ def delivered_paths(run: Callable[..., str], head_sha: str, upstream_sha: str, s
     """Every path the task's own commits touch, as settlement reads them.
 
     Exclude every ancestor of the task start, trusted upstream and already checked commits.
-    Remerge diffs isolate resolution edits. Older Git and octopus merges cannot prove those
-    edits absent.
+    A merge's own edits are its remerge diff: what it holds beyond re-running the merge of its
+    parents. A merge built from a newer upstream tree than its recorded parent carries upstream
+    changes there too, so a remerge path counts only when the merge's content for it differs
+    from the trusted upstream's (#2153). Older Git and octopus merges cannot prove those edits
+    absent.
     """
     revision_range = (head_sha, "--not", upstream_sha, start_sha, *other_bases)
     if commits_expected and not run("rev-list", "--max-count=1", *revision_range):
         raise ValueError("empty ownership range with recorded commits ahead")
     version = tuple(int(part) for part in run("version").split()[2].split(".")[:2])
-    remerge = version >= (2, 36)
-    paths = run(
-        "log", "--format=", "--name-only", "-z", "-r", "--no-renames", "--root",
-        "--remerge-diff" if remerge else "--cc", *revision_range, strip=False,
-    ).split("\0")
-    if run("rev-list", "--min-parents=3" if remerge else "--min-parents=2", *revision_range):
+    if run("rev-list", "--min-parents=3" if version >= (2, 36) else "--min-parents=2", *revision_range):
         raise ValueError("merge resolution paths cannot be verified")
+    paths = run(
+        "log", "--format=", "--name-only", "-z", "-r", "--no-renames", "--root", "--no-merges",
+        *revision_range, strip=False,
+    ).split("\0")
+    for merge in run("rev-list", "--merges", *revision_range).split():
+        edits = set(run("log", "-1", "--format=", "--name-only", "-z", "-r", "--no-renames", "--remerge-diff",
+                        merge, strip=False).split("\0")) - {""}
+        if edits:
+            upstream_differs = run("diff-tree", "-r", "-z", "--no-renames", "--name-only", merge, upstream_sha,
+                                   strip=False).split("\0")
+            paths += sorted(edits.intersection(upstream_differs))
     return paths
 
 
