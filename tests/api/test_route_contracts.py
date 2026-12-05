@@ -892,7 +892,8 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
   let fakeNow = Date.now();
   const realDateNow = Date.now;
   const realPerfNow = performance.now.bind(performance);
-  let monoNow = realPerfNow();
+  // A whole-millisecond start: a fractional one makes exact minute boundaries round below them.
+  let monoNow = Math.floor(realPerfNow());
   let prFetchCount = 0;
   let queuedInResponse = true;
   let customAgeS = 200;
