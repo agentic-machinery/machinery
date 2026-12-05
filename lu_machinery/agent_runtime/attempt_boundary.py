@@ -89,7 +89,8 @@ _CLAUDE_DEFAULT_ACCOUNT_MAX_BYTES = 64
 # value-free authentication receipt.
 CLAUDE_ACCOUNT_SOURCE_KEY = "claude_account_source"
 # ``record``: a re-dispatch of the same task id keeps its earlier record's label.
-CLAUDE_ACCOUNT_SOURCES = ("explicit", "default-file", "builtin", "record")
+# ``pace``: the dispatcher chose the label furthest behind pace (lu_machinery.dispatcher.pool_pace).
+CLAUDE_ACCOUNT_SOURCES = ("explicit", "default-file", "builtin", "record", "pace")
 # Authentication method classes a receipt may name. The default label runs on
 # the host's own login and is not probed; a non-default label is verified by
 # the Claude adapter's auth-status check (ordinary run) or by the sealed

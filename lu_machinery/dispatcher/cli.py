@@ -139,8 +139,11 @@ def build_parser() -> argparse.ArgumentParser:
                        "deployment (its start or HEAD tracks agents_extensions/deployment.v1.json) is refused and "
                        "needs a fresh worktree; read-only tasks may borrow any tree (default: create one)")),
         ("review-author-model", None, "Author model for family check (default: no review check)"),
-        ("codex-account", None, "Codex route: sub or api (account a; also a-sub, a-api), b-sub (also b) or b-api (default: sub; every route but sub requires its entry in the private codex_accounts.json)"),
-        ("claude-account", None, "Claude account: subscription a or b, or API key kk or szb (default: inherited configuration)"),
+        ("codex-account", None, "Codex route: sub or api (account a; also a-sub, a-api), b-sub (also b) or b-api (default: the route furthest behind pace, else sub; every route but sub requires its entry in the private codex_accounts.json)"),
+        ("claude-account", None, "Claude account: subscription a or b, or API key kk or szb "
+         "(default: the account furthest behind pace, else inherited configuration)"),
+        ("account-reason", None, "Why --claude-account or --codex-account pins the account, recorded with the "
+         "choice (default: none, recorded as unstated)"),
         ("max-budget-usd", None, "Spend cap in USD for a Claude API-key account, at most its configured amount "
          "(default: that amount)"),
         ("provider", None, "Explicit upstream, e.g. openrouter (default: native)"),
@@ -600,6 +603,50 @@ def _review_ticket(author_task_id: str | None, repo_key: str) -> dict[str, objec
     return {"ticket": ticket, "ticket_source_private": emit.record_visibility(author) != emit.PUBLIC}
 
 
+def choose_account(args, agent: str) -> dict | None:
+    """The account choice record of a Claude or Codex dispatch; it sets an unpinned dispatch's label.
+
+    A pinned label wins and records its ``--account-reason`` (``None`` when unstated). A review
+    keeps the default account, the one the reviewer resolver judged the seat on. Any other
+    unpinned dispatch takes :func:`pool_pace.choose`: the eligible account furthest behind pace,
+    else the default. The record lists every candidate's inputs and goes on the task record; a
+    pace choice is also printed as one stderr line (a kept default is recorded, not printed).
+    """
+    from lu_machinery.dispatcher import admission, pool_pace, pool_selector
+
+    if agent not in ("claude", "codex"):
+        if args.account_reason is not None:
+            raise ValueError("--account-reason applies only to a claude or codex dispatch")
+        return None
+    explicit = args.claude_account if agent == "claude" else args.codex_account
+    base = {"schema": pool_pace.SCHEMA, "agent": agent}
+    if explicit is not None:
+        if args.account_reason is None:
+            print(f"dispatcher: --{agent}-account pinned without --account-reason; recorded as unstated",
+                  file=sys.stderr)
+        return {**base, "chosen": explicit, "source": "explicit", "reason": args.account_reason}
+    if args.account_reason is not None:
+        raise ValueError("--account-reason requires --claude-account or --codex-account")
+    default, default_source = admission.default_account(agent)
+    if admission.review_typed(vars(args)) or args.risk:
+        return {**base, "default": default, "default_source": default_source, "chosen": default,
+                "source": "default", "reason": "review_keeps_default"}
+    try:
+        budget = pool_selector.read_budget()
+    except Exception:  # an unreadable snapshot keeps the default; the reason is recorded
+        budget = None
+    record = pool_pace.choose(
+        agent, default, budget, lambda label: admission.account_refusal(agent, args.model, label, vars(args)))
+    record["default_source"] = default_source
+    if record["source"] == "pace":
+        if agent == "claude":
+            args.claude_account = record["chosen"]
+        else:
+            args.codex_account = record["chosen"]
+        print(pool_pace.summary(record), file=sys.stderr)
+    return record
+
+
 def _dispatch(args) -> int:
     # One trace identity per dispatch, minted before anything of it exists: every refusal record, the admission hold,
     # the task record, the supervisor and a provider launched from ``child_env`` carry it. A dispatch started inside a traced run joins that trace
@@ -745,10 +792,17 @@ def _dispatch(args) -> int:
         if args.cwd or args.pinned_head:
             raise ValueError("expected_head_conflict: --expected-head cannot be combined with --cwd or --pinned-head")
     with record_refusal(args, agent, StartRefusal.ACCOUNT):
+        account_choice = choose_account(args, agent)
         account_fields = admission.claude_account(agent, args.claude_account)
         args.claude_account = account_fields.get("claude_account", args.claude_account)
         budget = admission.claude_budget(args.claude_account, args.max_budget_usd)
         account_fields.update(admission.codex_account(agent, args.codex_account))
+        if account_choice is not None:
+            if account_choice["source"] == "pace" and agent == "claude":
+                account_fields["claude_account_source"] = "pace"
+            # The recorded label after alias resolution, e.g. b-sub for --codex-account b.
+            account_choice["chosen"] = account_fields.get(f"{agent}_account", account_choice["chosen"])
+            account_fields["account_choice"] = account_choice
     if budget is None and args.max_budget_usd is not None:
         raise ValueError("--max-budget-usd applies only to a Claude API-key account")
     args.codex_account = account_fields.get("codex_account")

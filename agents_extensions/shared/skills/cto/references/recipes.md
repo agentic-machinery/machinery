@@ -185,9 +185,13 @@ Run Claude-account dispatches from the seat as `env -u CLAUDE_CONFIG_DIR "$LEARN
 -m lu_machinery.dispatch dispatch ... --claude-account <label>`: the launcher exports
 `CLAUDE_CONFIG_DIR` into the seat's shells, and the dispatcher refuses an explicit account
 while that ambient value is set (`claude_account_ambient_conflict`).
-CTO dispatches omit `--claude-account` unless a current order names an exception: the saved
-dispatch default account carries the active account order, and an explicit account overrides it.
-Read pace from routing-budget `pools` before choosing an account or a provider. A row's
+CTO dispatches omit `--claude-account` and `--codex-account` unless a current order names an
+exception. The dispatcher then runs the dispatch on the eligible account furthest behind pace
+(`lu_machinery/dispatcher/pool_pace.py`) and records the inputs as the task's `account_choice`.
+When pace is unknown, or the dispatch is a review, it keeps the saved default account. Run unpinned
+Claude dispatches with `env -u CLAUDE_CONFIG_DIR` too, or the ambient conflict refuses account b
+and only the default stays eligible. An explicit account wins; pass `--account-reason` with it.
+Read pace from routing-budget `pools` before choosing a provider. A row's
 `pace_deficit_pct_per_hour` above 0 means the pool is behind its target, and `extra_workers` is
 how many more workers it can take. `target_source` and `window_start_source` say where its target
 and window start come from (reset models in `lu_machinery/config/pool_pace.yaml`). `credit_pools`

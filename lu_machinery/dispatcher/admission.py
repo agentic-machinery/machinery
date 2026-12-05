@@ -115,6 +115,51 @@ def claude_account(agent: str, explicit: str | None) -> dict:
     return fields
 
 
+def default_account(agent: str) -> tuple[str, str]:
+    """The label and source an unpinned dispatch gets without pace: the default file, else built in."""
+    if agent == "claude":
+        from lu_machinery.agent_runtime.attempt_boundary import ClaudeAccountRefused, resolve_dispatch_claude_account
+
+        try:
+            return resolve_dispatch_claude_account(None)
+        except ClaudeAccountRefused as exc:
+            raise ValueError(f"CLAUDE_ACCOUNT_REFUSED: {exc.code}") from None
+    from lu_machinery.agent_runtime.codex_accounts import DEFAULT_CODEX_ACCOUNT
+
+    return DEFAULT_CODEX_ACCOUNT, "builtin"
+
+
+def account_refusal(agent: str, model: str, label: str, record: dict) -> str | None:
+    """Why ``label`` cannot run this dispatch now, or ``None``: the gates a pinned label meets.
+
+    The pace choice (:mod:`lu_machinery.dispatcher.pool_pace`) applies these before it ranks a
+    label, so it never picks an account the same dispatch could not pin: the binding and its
+    credential sources, an API-key route (paid runs are always pinned: Claude kk and szb, Codex
+    api and b-api), the plan and model pauses, the credit period and a recent rate limit.
+    Admission checks the chosen label again.
+    """
+    from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS, resolve_codex_account_label
+    from lu_machinery.dispatcher import headroom, host_admission
+
+    try:
+        if agent == "codex" and resolve_codex_account_label(label) not in CODEX_SUBSCRIPTION_ACCOUNTS:
+            return "api_key_label"
+        if agent == "claude":
+            fields = claude_account(agent, label)
+            fields["claude_account_source"] = "pace"
+            if claude_budget(label, None) is not None:
+                return "api_key_label"
+        else:
+            fields = codex_account(agent, label)
+        candidate = {**record, **fields}
+        headroom.check_plan(agent, model, candidate, review=False)
+        host_admission.check_credit(agent, model, fields.get("codex_account"))
+        headroom.check_runtime(agent, model, codex_account=fields.get("codex_account"))
+    except Exception as exc:  # every gate's refusal excludes the label; its text is value-free
+        return f"{type(exc).__name__}: {str(exc)[:200]}"
+    return None
+
+
 def claude_budget(label: str | None, requested: str | None) -> float | None:
     """The spend cap in USD of a dispatch on ``label``, or ``None`` for a subscription label.
 
