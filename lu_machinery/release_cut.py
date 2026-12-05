@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -2462,6 +2463,9 @@ def _run(args: argparse.Namespace) -> int:
         print(f"release cut refused: {exc}", file=sys.stderr)
         return 1
     work = (args.work or Path(tempfile.mkdtemp(prefix=".lu-release-cut-", dir=Path.home()))).absolute()
+    # One alert key per attempt: a redelivery of this attempt's alert deduplicates, while a later attempt
+    # failing at the same head and step still reports (cut097: idempotency_key_reused_with_different_payload).
+    attempt = secrets.token_hex(6)
     work.mkdir(parents=True, exist_ok=True)
     if any(path.name != "home" for path in work.iterdir()):
         print(f"--work {work} must be empty", file=sys.stderr)
@@ -2520,7 +2524,7 @@ def _run(args: argparse.Namespace) -> int:
         try:
             cut.alert_cto(f"release-cut FAILED ({'dry run' if cut.dry_run else 'cut'}) at {cause}\n"
                           f"main {cut.head or 'unknown'}; work directory {work} (cut.log).",
-                          f"release-cut-{cut.head or 'nohead'}-{'dry' if cut.dry_run else 'cut'}-{failed_step}")
+                          f"release-cut-{cut.head or 'nohead'}-{'dry' if cut.dry_run else 'cut'}-{failed_step}-{attempt}")
         except (CutError, OSError, subprocess.SubprocessError) as exc:
             print(f"alert to {ALERT_RECIPIENT} failed: {exc}", file=sys.stderr)
         return 1

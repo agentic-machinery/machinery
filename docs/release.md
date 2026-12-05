@@ -491,6 +491,34 @@ does these steps in order:
      At cut time, the candidate gate validates the models and catalog that this
      release installs together. A failing route or an incomplete run
      stops the cut before the tag. PR merge does not require these receipts.
+   - **Release hold (#2132).** A busy fleet must not fail the canary. When
+     the canary starts, it writes one release hold (`release-hold.state` in
+     the task store, under the dispatch admission lock). The hold carries a
+     per-run nonce, the head and an expiry `DISPATCH_RELEASE_HOLD_S` seconds
+     ahead (default 900, at most 3600; set it in the dispatch admission
+     environment file). While the hold is active, dispatch admission refuses
+     every new launch that does not name the hold's nonce with exit 3 and
+     `release_hold_active`. Running workers are not touched, so they free
+     memory reserves for the canary. `--force-admission` still overrides the
+     hold, attributed like any other override. The canary's four route units
+     carry the nonce, so the hold never refuses them. They still pass the
+     ordinary admission checks.
+
+     A route is retried, with backoff from 5 s up to 60 s, only when the
+     dispatcher exits 3 with its admission refusal line and no task record
+     holds the route's task id. That combination is a refusal before
+     launch. Any other outcome is handled as before; this includes a
+     missing completion record, which may mean a run started. A route still
+     refused when the hold ends fails with
+     `admission_wait_timed_out`, not `route completion unknown`. The
+     canary removes its own hold when it returns. If the cut dies, admission
+     ignores the hold once `min(expires_at, created_at + DISPATCH_RELEASE_HOLD_S)`
+     passes. An unreadable hold file refuses launches
+     (`release_hold_unreadable`) only until it is that old. A second canary
+     cannot replace another run's active hold and stops with
+     `release_hold_active`. The hold only works when the host's installed
+     dispatcher includes this admission check: fleet launches go through
+     the installed release, not the candidate.
 
    Every outcome of this step except a pass stops the cut before the tag, so
    nothing is published and no version is consumed: a failing check, a

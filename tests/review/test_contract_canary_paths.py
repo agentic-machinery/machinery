@@ -712,7 +712,7 @@ def test_route_bootstrap_records_only_terminal_success_and_cancels_interruption(
     monkeypatch.setattr(cli, "main", main)
     monkeypatch.setattr(canary, "record", lambda task_id: receipts.append(task_id))
     monkeypatch.setattr(signal, "signal", lambda *args: None)
-    monkeypatch.setattr(sys, "argv", ["bootstrap", "dispatch"])
+    monkeypatch.setattr(sys, "argv", ["bootstrap", "0", "dispatch", "--task-id", "canary-task"])
     if outcome == "done":
         exec(compile(canary._RUN_ROUTE, "<canary-bootstrap>", "exec"), {})
         assert calls == ["dispatch", "wait"]
@@ -737,3 +737,183 @@ def test_route_bootstrap_records_only_terminal_success_and_cancels_interruption(
     assert ("CANARY-ROUTE-SETTLED" in capsys.readouterr().out.splitlines()) == (
         outcome in {"done", "failed", "interrupted", "recovered-wait"}
     )
+
+
+# --- Admission wait under a release hold (#2132) ----------------------------------------------------------------------
+
+_POOL_REFUSAL = ("❌ dispatch admission refused for a read-only worker: lu.slice committed memory 19.0 GiB plus a "
+                 "2.5 GiB worker reserve exceeds MemoryHigh 21.0 GiB; meter telemetry=not checked, effective cap=none")
+_ROUTE_ARGV = ["dispatch", "--agent", "codex", "--task-id", "canary-codex", "--mode", "read-only"]
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.waits: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        self.now += seconds
+
+
+def _refusing_main(attempts: list[list[str]], refusals: int):
+    """A dispatcher that refuses at admission ``refusals`` times, then launches (prints its id and nonce)."""
+    import sys
+
+    def main(argv):
+        attempts.append(list(argv))
+        if len(attempts) <= refusals:
+            print(_POOL_REFUSAL, file=sys.stderr)
+            return 3
+        print("canary-codex\nnonce-42")
+        return 0
+
+    return main
+
+
+def test_a_route_refused_before_launch_waits_and_then_runs(capsys):
+    """Defect class: a busy fleet's pre-launch admission refusal fails the release canary (cut097)."""
+    clock = _FakeClock()
+    attempts: list[list[str]] = []
+
+    code, output = canary.dispatch_when_admitted(
+        _refusing_main(attempts, refusals=2), _ROUTE_ARGV, clock.now + 900,
+        task_exists=lambda task: False, clock=clock, sleep=clock.sleep,
+    )
+
+    assert (code, output) == (0, "canary-codex\nnonce-42\n")
+    assert attempts == [_ROUTE_ARGV] * 3
+    assert clock.waits == [5.0, 10.0]
+    # Each refusal reason stays in the unit's log.
+    assert capsys.readouterr().err.count("lu.slice committed memory") == 2
+
+
+def test_sustained_admission_pressure_ends_with_a_distinct_timeout(monkeypatch, capsys):
+    """Defect class: an admission wait that never clears is reported as 'route completion unknown' or never ends."""
+    import signal
+    import sys
+    from lu_machinery.dispatcher import cli, store
+
+    clock = _FakeClock()
+    attempts: list[list[str]] = []
+    with pytest.raises(canary.AdmissionWaitTimeout, match=canary.ADMISSION_TIMEOUT_REASON):
+        canary.dispatch_when_admitted(
+            _refusing_main(attempts, refusals=10**6), _ROUTE_ARGV, clock.now + 30,
+            task_exists=lambda task: False, clock=clock, sleep=clock.sleep,
+        )
+    # Backoff doubles and the last wait stops at the deadline: the window bounds the wait.
+    assert clock.waits == [5.0, 10.0, 15.0]
+    assert len(attempts) == 4
+    capsys.readouterr()
+
+    # The route's unit marks the timeout and never waits on, cancels or records a task that never started.
+    calls: list[str] = []
+
+    def unit_main(argv):
+        calls.append(argv[0])
+        print(_POOL_REFUSAL, file=sys.stderr)
+        return 3
+
+    monkeypatch.setattr(cli, "main", unit_main)
+    monkeypatch.setattr(store, "read", lambda task, **_kw: None)
+    monkeypatch.setattr(canary, "record", lambda task_id: pytest.fail("recorded a route that never started"))
+    monkeypatch.setattr(signal, "signal", lambda *args: None)
+    monkeypatch.setattr(sys, "argv", ["bootstrap", "0", *_ROUTE_ARGV])
+    with pytest.raises(SystemExit) as exc:
+        exec(compile(canary._RUN_ROUTE, "<canary-bootstrap>", "exec"), {})
+    assert exc.value.code == 3
+    assert calls == ["dispatch"]
+    out = capsys.readouterr().out.splitlines()
+    assert canary.ADMISSION_TIMEOUT_MARK in out and "CANARY-ROUTE-SETTLED" not in out
+
+
+@pytest.mark.parametrize("code, stderr, recorded", [
+    (3, _POOL_REFUSAL, True),  # refused, yet a record holds the id: a run may exist
+    (3, "❌ release pause RP-1 is active; dispatch refused", False),  # not an admission refusal line
+    (3, f"{_POOL_REFUSAL}\ndispatcher: supervisor exited", False),  # the refusal is not the last word
+    (1, "dispatcher: failed to spawn worker for 'canary-codex'", False),
+    (2, "dispatcher: task id already exists; choose a new task id", False),
+])
+def test_an_ambiguous_dispatch_outcome_is_never_launched_again(code, stderr, recorded):
+    """Defect class: a retry after an outcome that may have started a run launches a route twice."""
+    import sys
+
+    attempts: list[list[str]] = []
+    checked: list[str] = []
+
+    def main(argv):
+        attempts.append(list(argv))
+        print(stderr, file=sys.stderr)
+        return code
+
+    def task_exists(task: str) -> bool:
+        checked.append(task)
+        return recorded
+
+    clock = _FakeClock()
+    result = canary.dispatch_when_admitted(main, _ROUTE_ARGV, clock.now + 900, task_exists=task_exists,
+                                           clock=clock, sleep=clock.sleep)
+
+    assert result == (code, "")
+    assert len(attempts) == 1 and clock.waits == []
+    # The record lookup is only the last proof for an otherwise retryable refusal.
+    assert checked == (["canary-codex"] if code == 3 and stderr == _POOL_REFUSAL else [])
+
+
+@pytest.mark.parametrize("timed_out", ["agy", "claude", "codex", "cursor"])
+def test_every_route_runs_under_the_hold_and_a_timed_out_route_fails_distinctly(
+    runner_roots, monkeypatch, capsys, timed_out,
+):
+    """Defect class: the hold refuses the canary's own routes, outlives the run, or a never-started route
+    retains the candidate as 'route completion unknown'."""
+    from lu_machinery.orchestration import dispatch_admission as adm
+
+    seen: dict[str, tuple[str, float]] = {}
+    cleanup = []
+
+    def invoke(argv, *, cwd, env, check=True):
+        output = ""
+        fake_setup(argv, cwd)
+        if argv[0] == "systemd-run":
+            route = argv[argv.index("--agent") + 1]
+            hold = json.loads(adm.release_hold_path(Path(env["LU_TASKS_DIR"])).read_text(encoding="utf-8"))
+            nonce = next(a.split("=", 2)[2] for a in argv if a.startswith(f"--setenv={adm.ENV_RELEASE_HOLD_NONCE}="))
+            admit_by = float(argv[argv.index("dispatch") - 1])
+            seen[route] = (nonce, admit_by)
+            assert nonce == hold["nonce"] and admit_by == pytest.approx(hold["expires_at"], abs=0.001)
+            # The hold's own route is admitted by it; a launch without the nonce is held.
+            limits = adm.load_thresholds()
+            assert adm.release_hold_refusal(Path(env["LU_TASKS_DIR"]), limits, now=hold["created_at"],
+                                            holder_nonce=nonce) is None
+            assert adm.release_hold_refusal(Path(env["LU_TASKS_DIR"]), limits, now=hold["created_at"],
+                                            holder_nonce=None).startswith(adm.RELEASE_HOLD_ACTIVE)
+            output = canary.ADMISSION_TIMEOUT_MARK if route == timed_out else "CANARY-ROUTE-SETTLED"
+            return subprocess.CompletedProcess(argv, 3 if route == timed_out else 0, output + "\n", "")
+        if "-u" in argv:
+            cleanup.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "ok\n" if "check" in argv else "", "")
+
+    monkeypatch.setattr(canary, "_invoke", invoke)
+    monkeypatch.setattr(canary.os.path, "ismount", lambda path: not cleanup)
+    tasks = []
+    real_remove = adm.remove_release_hold
+
+    def remove(tasks_dir, nonce):
+        tasks.append(tasks_dir)
+        return real_remove(tasks_dir, nonce)
+
+    monkeypatch.setattr(adm, "remove_release_hold", remove)
+
+    assert canary.main(["run", "--head", "b" * 40]) == 1
+    out = capsys.readouterr().out
+    assert set(seen) == set(canary.required_routes())
+    assert len({nonce for nonce, _ in seen.values()}) == 1
+    assert f"{timed_out}: FAIL ({canary.ADMISSION_TIMEOUT_REASON}" in out
+    assert all(f"{route}: PASS" in out for route in set(seen) - {timed_out})
+    # No task started for the timed-out route, so the candidate is unmounted and nothing is retained.
+    assert len(cleanup) == 1 and list(runner_roots.iterdir()) == []
+    [tasks_dir] = tasks
+    assert not adm.release_hold_path(tasks_dir).exists()

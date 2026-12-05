@@ -130,6 +130,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import fcntl
+import hmac
 import json
 import logging
 import math
@@ -222,6 +223,10 @@ ENV_MAX_TEST_SLOT_QUEUE = "DISPATCH_MAX_TEST_SLOT_QUEUE"
 ENV_DISK_REAP_USED_PERCENT = "DISPATCH_DISK_REAP_USED_PERCENT"
 ENV_DISK_REFUSE_USED_PERCENT = "DISPATCH_DISK_REFUSE_USED_PERCENT"
 ENV_DISK_ALERT_USED_PERCENT = "DISPATCH_DISK_ALERT_USED_PERCENT"
+# How long a release contract canary may hold new non-release launches (#2132).
+ENV_RELEASE_HOLD_S = "DISPATCH_RELEASE_HOLD_S"
+# The hold's own launches name its nonce here; every other launch is held while the hold is active.
+ENV_RELEASE_HOLD_NONCE = "LU_RELEASE_HOLD_NONCE"
 _DEFAULT_WORKER_MEM_RESERVE_GIB = 2.5
 _RESERVE_MODES = frozenset({"read-only", "orchestrator", "workspace-write", "danger"})
 _DECAYABLE_RESERVE_MODES = frozenset({"read-only", "orchestrator"})
@@ -233,6 +238,9 @@ _DEFAULT_MAX_TEST_SLOT_QUEUE = 4
 _DEFAULT_DISK_REAP_USED_PERCENT = 85.0
 _DEFAULT_DISK_REFUSE_USED_PERCENT = 90.0
 _DEFAULT_DISK_ALERT_USED_PERCENT = 75.0
+_DEFAULT_RELEASE_HOLD_S = 900.0
+# The setting's ceiling: no value, typo included, holds the fleet for longer than an hour.
+_MAX_RELEASE_HOLD_S = 3600.0
 
 # Disk alert (#10776): one post per interval; a failed post is retried after
 # the shorter backoff. The state file sits beside the admission lock and has
@@ -281,6 +289,7 @@ _THRESHOLD_ENV_NAMES = (
     ENV_DISK_REAP_USED_PERCENT,
     ENV_DISK_REFUSE_USED_PERCENT,
     ENV_DISK_ALERT_USED_PERCENT,
+    ENV_RELEASE_HOLD_S,
 )
 
 METER_TELEMETRY_NOT_CHECKED = "not checked"
@@ -339,6 +348,7 @@ class Thresholds:
     worker_mem_warmup_s: float = config.DISPATCH_WORKER_MEM_WARMUP_S
     worker_mem_decay_margin: float = config.DISPATCH_WORKER_MEM_DECAY_MARGIN
     worker_mem_decay_floor_gib: float = config.DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB
+    release_hold_s: float = _DEFAULT_RELEASE_HOLD_S
 
     def __post_init__(self) -> None:
         unknown_cap = self.max_live_write_workers_per_meter_unknown
@@ -361,6 +371,10 @@ class Thresholds:
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < minimum:
                 raise ValueError(f"{env_name}={val!r} must be a finite number >= {minimum:g}")
         _validate_reserve_matrix(self.worker_mem_reserve_matrix_gib)
+        hold = self.release_hold_s
+        if (isinstance(hold, bool) or not isinstance(hold, (int, float)) or not math.isfinite(hold)
+                or not 0 < hold <= _MAX_RELEASE_HOLD_S):
+            raise ValueError(f"{ENV_RELEASE_HOLD_S}={hold!r} must be above 0 and at most {_MAX_RELEASE_HOLD_S:g} seconds")
 
     def reserve_matrix_map(self) -> dict[str, float]:
         return {key: float(value) for key, value in self.worker_mem_reserve_matrix_gib}
@@ -997,6 +1011,7 @@ def load_thresholds(environ: Mapping[str, str] | None = None) -> Thresholds:
         worker_mem_decay_floor_gib=_env_number(
             env, ENV_WORKER_MEM_DECAY_FLOOR_GIB, defaults.worker_mem_decay_floor_gib, integer=False
         ),
+        release_hold_s=_env_number(env, ENV_RELEASE_HOLD_S, defaults.release_hold_s, integer=False),
     )
     validate_disk_watermarks(limits)
     return limits
@@ -2874,6 +2889,162 @@ def release_pause_refusal(tasks_dir: Path, *, takeover_grant: Any = None) -> str
     return active_pause_refusal(tasks_dir, takeover_grant=grant)
 
 
+# --- Release hold (#2132) ---------------------------------------------------------------------------------------------
+# A release cut's contract canary holds new non-release launches while its routes are admitted, so a busy fleet
+# cannot take the capacity running workers free. One record in the task store, written and removed under the
+# admission lock by the hold's owner: a nonce, the candidate head and an expiry. Admission honours it only until
+# min(expires_at, created_at + DISPATCH_RELEASE_HOLD_S), so a dead cut's hold ends on its own and a stale record is
+# ignored. Running workers are never touched. Not ``*.json``: task-record scans read every ``*.json`` here.
+RELEASE_HOLD_STATE_NAME = "release-hold.state"
+RELEASE_HOLD_SCHEMA = "release-hold.v1"
+RELEASE_HOLD_ACTIVE = "release_hold_active"
+RELEASE_HOLD_UNREADABLE = "release_hold_unreadable"
+_RELEASE_HOLD_MAX_BYTES = 4096
+_RELEASE_HOLD_CLOCK_SKEW_S = 60.0
+_RELEASE_HOLD_NONCE_RE = re.compile(r"[0-9a-f]{32}\Z")
+_RELEASE_HOLD_HEAD_RE = re.compile(r"[0-9a-f]{40}\Z")
+
+
+class ReleaseHoldBusy(RuntimeError):
+    """Another run's release hold is active; a second hold never replaces it."""
+
+
+def release_hold_path(tasks_dir: Path) -> Path:
+    return tasks_dir / RELEASE_HOLD_STATE_NAME
+
+
+def _read_release_hold(path: Path, now: float) -> dict[str, Any] | None:
+    """The hold record, or ``None`` when there is none; ``ValueError`` saying why an existing one is unusable."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(f"unreadable ({exc.strerror or type(exc).__name__})") from None
+    with os.fdopen(descriptor, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("not a regular file")
+        data = handle.read(_RELEASE_HOLD_MAX_BYTES + 1)
+    if len(data) > _RELEASE_HOLD_MAX_BYTES:
+        raise ValueError(f"larger than {_RELEASE_HOLD_MAX_BYTES} bytes")
+    try:
+        record = json.loads(data.decode("utf-8"), parse_constant=_reject_json_constant,
+                            object_pairs_hook=_no_duplicate_object_pairs)
+    except ValueError:
+        raise ValueError("not a JSON object") from None
+    if not isinstance(record, dict) or record.get("schema") != RELEASE_HOLD_SCHEMA:
+        raise ValueError(f"not a {RELEASE_HOLD_SCHEMA} record")
+    if not isinstance(record.get("nonce"), str) or not _RELEASE_HOLD_NONCE_RE.match(record["nonce"]):
+        raise ValueError("missing its 32-hex nonce")
+    if not isinstance(record.get("head"), str) or not _RELEASE_HOLD_HEAD_RE.match(record["head"]):
+        raise ValueError("missing its 40-hex head")
+    for key in ("created_at", "expires_at"):
+        value = record.get(key)
+        if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+            raise ValueError(f"missing a finite {key}")
+    if record["expires_at"] <= record["created_at"]:
+        raise ValueError("expiring before it was created")
+    if record["created_at"] > now + _RELEASE_HOLD_CLOCK_SKEW_S:
+        raise ValueError("dated in the future")
+    return record
+
+
+def _release_hold_end(record: Mapping[str, Any], window_s: float) -> float:
+    return min(float(record["expires_at"]), float(record["created_at"]) + window_s)
+
+
+def release_hold_refusal(
+    tasks_dir: Path, limits: Thresholds, *, now: float, holder_nonce: str | None,
+) -> str | None:
+    """A typed refusal while another run's release hold is active, else ``None``.
+
+    A launch naming the hold's own nonce is the release's and is not held. An unusable record refuses
+    (fail closed) only until it is ``DISPATCH_RELEASE_HOLD_S`` old by its modification time, so even a damaged
+    hold ends on its own.
+    """
+    path = release_hold_path(tasks_dir)
+    try:
+        hold = _read_release_hold(path, now)
+    except ValueError as exc:
+        try:
+            age = now - os.lstat(path).st_mtime
+        except FileNotFoundError:
+            return None
+        except OSError:
+            age = 0.0
+        if age >= limits.release_hold_s:
+            return None
+        return (
+            f"{RELEASE_HOLD_UNREADABLE}: the release hold {RELEASE_HOLD_STATE_NAME} in the task store is {exc}; "
+            f"new launches wait until it is removed or for {limits.release_hold_s - age:.0f}s more "
+            f"({ENV_RELEASE_HOLD_S}={limits.release_hold_s:g})"
+        )
+    if hold is None:
+        return None
+    end = _release_hold_end(hold, limits.release_hold_s)
+    if now >= end:
+        return None
+    if holder_nonce and hmac.compare_digest(holder_nonce.encode(), hold["nonce"].encode()):
+        return None
+    return (
+        f"{RELEASE_HOLD_ACTIVE}: a release contract canary at {hold['head'][:12]} holds new non-release launches "
+        f"for {end - now:.0f}s more ({ENV_RELEASE_HOLD_S}={limits.release_hold_s:g}); running workers are not affected"
+    )
+
+
+def write_release_hold(tasks_dir: Path, *, nonce: str, head: str, expires_at: float, now: float | None = None) -> None:
+    """Publish this run's release hold under the admission lock.
+
+    Raises ``ReleaseHoldBusy`` while another run's hold is active, and ``ValueError`` for an invalid nonce, head or
+    an expiry outside (now, now + the setting's ceiling]. An expired or unusable record is replaced.
+    """
+    clock = time.time() if now is None else now
+    if not _RELEASE_HOLD_NONCE_RE.match(nonce) or not _RELEASE_HOLD_HEAD_RE.match(head):
+        raise ValueError("a release hold needs a 32-hex nonce and a 40-hex head")
+    if (isinstance(expires_at, bool) or not isinstance(expires_at, int | float) or not math.isfinite(expires_at)
+            or not clock < expires_at <= clock + _MAX_RELEASE_HOLD_S):
+        raise ValueError(f"a release hold must expire within {_MAX_RELEASE_HOLD_S:g}s")
+    path = release_hold_path(tasks_dir)
+    with admission_lock(tasks_dir):
+        try:
+            current = _read_release_hold(path, clock)
+        except ValueError:
+            current = None
+        if (current is not None and current["nonce"] != nonce
+                and clock < _release_hold_end(current, _MAX_RELEASE_HOLD_S)):
+            raise ReleaseHoldBusy(
+                f"{RELEASE_HOLD_ACTIVE}: another release hold for {current['head'][:12]} is active for "
+                f"{_release_hold_end(current, _MAX_RELEASE_HOLD_S) - clock:.0f}s more; one release canary runs at a time"
+            )
+        record = {"schema": RELEASE_HOLD_SCHEMA, "nonce": nonce, "head": head, "pid": os.getpid(),
+                  "created_at": clock, "expires_at": float(expires_at)}
+        temporary = tasks_dir / f".{RELEASE_HOLD_STATE_NAME}.{uuid.uuid4().hex}.tmp"
+        try:
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(json.dumps(record, sort_keys=True).encode())
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporary)
+
+
+def remove_release_hold(tasks_dir: Path, nonce: str) -> bool:
+    """Remove the release hold only when it is this run's (same nonce); return whether it was removed."""
+    path = release_hold_path(tasks_dir)
+    with admission_lock(tasks_dir):
+        try:
+            current = _read_release_hold(path, time.time())
+        except ValueError:
+            return False
+        if current is None or not hmac.compare_digest(current["nonce"].encode(), nonce.encode()):
+            return False
+        path.unlink()
+        return True
+
+
 def evaluate(
     mode: str,
     tasks_dir: Path,
@@ -2908,8 +3079,10 @@ def evaluate(
     admits an orchestrator turn, which takes no write slot: the host and per-meter
     write-worker caps do not apply to it, while every host, pool, test-slot, disk
     and meter budget, rate-limit and cadence check still does (DRIVERS-1122).
-    A non-write mode (read-only) gets only the release pause and the shared pool
-    check (#2107); its decision carries no host probe.
+    A non-write mode (read-only) gets only the release pause, the release hold and the
+    shared pool check (#2107); its decision carries no host probe. Every mode is held by an
+    active release hold (:func:`release_hold_refusal`, #2132) unless its process names the
+    hold's nonce in ``LU_RELEASE_HOLD_NONCE``.
     """
     load_product_policy()
     pause_failure = release_pause_refusal(tasks_dir)
@@ -2939,6 +3112,11 @@ def evaluate(
     release_pause_refused = pause_failure is not None
     if pause_failure is not None:
         failures.append(pause_failure)
+    hold_failure = release_hold_refusal(
+        tasks_dir, limits, now=clock.timestamp(), holder_nonce=os.environ.get(ENV_RELEASE_HOLD_NONCE) or None,
+    )
+    if hold_failure is not None:
+        failures.append(hold_failure)
     if not writer:
         pool, pending_summary, reserve_class, incoming_reserve_gib, pool_failure = _pool_check(
             limits,
