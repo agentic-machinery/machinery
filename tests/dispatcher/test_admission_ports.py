@@ -464,7 +464,7 @@ def test_plan_headroom_stop_cannot_be_bypassed_by_pin_or_host_override(headroom_
     """Granted D6 defect class: v2 launches a pinned account at the plan-headroom threshold."""
     box = headroom_box
     box.meter(a_used=80.0 if label == "a" else 11.0, b_used=80.0 if label == "b" else 11.0)
-    assert box.dispatch("--mode", mode, "--claude-account", label, *force) == 2
+    assert box.dispatch("--mode", mode, "--claude-account", label, "--account-reason", "pinned account", *force) == 2
     assert capsys.readouterr().err == "❌ MODEL_HEADROOM: claude-opus-5-5 is held for plan headroom\n"
     assert box.launches == []
     assert list(box.tasks.glob("*.json")) == []

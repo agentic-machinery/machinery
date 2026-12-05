@@ -547,7 +547,8 @@ def test_locked_recheck_refuses_a_dispatch_that_lost_the_race(admission_dispatch
 
     def degrading_budget():
         reads["n"] += 1
-        if reads["n"] == 1:
+        # The first read is the account choice's (lu_machinery.dispatcher.pool_pace), the second admission's.
+        if reads["n"] <= 2:
             return {"generated_at": now_iso,
                     "codex_accounts": {"codex:a": {"status": "cool", "freshness": "fresh", "age_s": 5, "remaining_pct": 80}}}
         raise urllib.error.HTTPError("http://127.0.0.1:8765/api/state/routing-budget", 403, "Forbidden", {}, io.BytesIO())
