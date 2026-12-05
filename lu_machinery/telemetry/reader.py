@@ -35,6 +35,12 @@ _MAX_ROW_BYTES = 64 * 1024
 _TAIL_CHUNK = 64 * 1024
 
 
+def event_host_id(event: Mapping[str, Any]) -> str:
+    """Return the stored server from a validated event, or unknown for a legacy row."""
+    host_id = event.get("host_id")
+    return host_id if isinstance(host_id, str) else emit.UNKNOWN_HOST_ID
+
+
 def _decode(line: bytes, limits: emit.EventLogLimits) -> dict[str, Any] | None:
     if len(line) > limits.record_bytes or not line.endswith(b"\n"):
         return None

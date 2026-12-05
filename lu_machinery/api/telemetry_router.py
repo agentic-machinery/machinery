@@ -33,6 +33,7 @@ from lu_machinery.lib.readonly_sqlite import SQLiteConnection
 from lu_machinery.telemetry import emit as telemetry_emit
 from lu_machinery.telemetry import process_report
 from lu_machinery.telemetry import query as telemetry_query
+from lu_machinery.telemetry import reader as telemetry_reader
 
 from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .project_state_router import BodyTooLargeError, read_json_body_bounded
@@ -340,14 +341,14 @@ def live_revision(ctx: MonitorContext) -> str | None:
     return _revision_cache[key][1]
 
 
-async def _answer(request: Request, ctx: MonitorContext, run: Any) -> JSONResponse:
-    read = telemetry_query.open_read(ctx.roots.batch_state_dir, _caller(request))
-    return await asyncio.get_running_loop().run_in_executor(_query_executor, _run_query, read, run)
+async def _answer(request: Request, ctx: MonitorContext, run: Any, *, host_id: str | None = None) -> JSONResponse:
+    return await asyncio.get_running_loop().run_in_executor(
+        _query_executor, _run_query, ctx.roots.batch_state_dir, _caller(request), run, host_id)
 
 
-def _run_query(read: telemetry_query._Read, run: Any) -> JSONResponse:
+def _run_query(batch_state: Path, caller: telemetry_query.Caller, run: Any, host_id: str | None) -> JSONResponse:
     try:
-        body = run(read)
+        body = run(telemetry_query.open_read(batch_state, caller, host_id=host_id))
     except telemetry_query.NotFound:
         return JSONResponse(status_code=404, content={"detail": "not_found"}, headers=_NO_STORE)
     except telemetry_query.QueryError as exc:
@@ -364,19 +365,21 @@ def _run_query(read: telemetry_query._Read, run: Any) -> JSONResponse:
 
 @router.get("/v1/trace/{task_id}")
 async def telemetry_v1_trace(task_id: str, request: Request, offset: int = Query(0),
+                             host_id: str | None = Query(None),
                              ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """One task's ticket, acceptance criteria and timeline through review, CI and the merge group."""
     return await _answer(request, ctx, lambda read: telemetry_query.trace(
-        read, task_id, state_root=ctx.roots.state_root, offset=offset))
+        read, task_id, state_root=ctx.roots.state_root, offset=offset), host_id=host_id)
 
 
 @router.get("/v1/work-item")
 async def telemetry_v1_work_item(request: Request, ticket: str | None = Query(None),
                                  repo: str | None = Query(None), pr: int | None = Query(None),
-                                 offset: int = Query(0), ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+                                 offset: int = Query(0), host_id: str | None = Query(None),
+                                 ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """One work item's timeline by ticket or by repository and PR."""
     return await _answer(request, ctx, lambda read: telemetry_query.work_item(
-        read, ticket=ticket, repo=repo, pr=pr, state_root=ctx.roots.state_root, offset=offset))
+        read, ticket=ticket, repo=repo, pr=pr, state_root=ctx.roots.state_root, offset=offset), host_id=host_id)
 
 
 # The steering view's failure groups: the public scope only, the last six hours.
@@ -414,9 +417,10 @@ def stored_public_failures(ctx: MonitorContext) -> dict[str, Any] | None:
 
 @router.get("/v1/errors")
 async def telemetry_v1_errors(request: Request, hours: int | None = Query(None), since: str | None = Query(None),
-                        ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+                              host_id: str | None = Query(None), ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """Failures in a window by stage and typed code."""
-    return await _answer(request, ctx, lambda read: telemetry_query.errors(read, since=since, hours=hours))
+    return await _answer(request, ctx, lambda read: telemetry_query.errors(read, since=since, hours=hours),
+                         host_id=host_id)
 
 
 @router.get("/v1/triggers")
@@ -445,25 +449,27 @@ async def telemetry_v1_deploy_check(request: Request, deployed_at: str = Query(.
 
 @router.get("/v1/capacity")
 async def telemetry_v1_capacity(request: Request, task_id: str | None = Query(None), hours: int | None = Query(None),
-                          since: str | None = Query(None), ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+                                since: str | None = Query(None), host_id: str | None = Query(None),
+                                ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """Recorded admission constraints versus unknown, for one task or a window."""
     return await _answer(request, ctx, lambda read: telemetry_query.capacity(read, task_id=task_id, since=since,
-                                                                       hours=hours))
+                                                                       hours=hours), host_id=host_id)
 
 
 @router.get("/v1/process-report")
 async def telemetry_v1_process_report(request: Request, until: str | None = Query(None),
+                                      host_id: str | None = Query(None),
                                       ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """The weekly process report (#1880): flow metrics this week against last week, with denominators, unknown
     shares and the top bottleneck. Trusted default reads use the last complete report."""
-    if until is None and _caller(request) is telemetry_query.TRUSTED_CALLER:
+    if until is None and host_id is None and _caller(request) is telemetry_query.TRUSTED_CALLER:
         # On the event loop, read() wakes a dormant refresh without waiting for it.
         snapshot, age = _process_report_snapshot(ctx).read()
         document = snapshot.report
         freshness = {**document["freshness"], "report_stale": age >= _PROCESS_REPORT_REFRESH_S}
         return JSONResponse(content={**document, "freshness": freshness}, headers=_NO_STORE)
     return await _answer(request, ctx, lambda read: process_report.build(
-        read, until=until, model_stats=lambda: _process_report_snapshot(ctx).read()[0].model_stats))
+        read, until=until, model_stats=lambda: _process_report_snapshot(ctx).read()[0].model_stats), host_id=host_id)
 
 
 # --- /api/telemetry/v1/tasks & host-configured observability links (TEL-UI-1128) ------------------------------------
@@ -973,6 +979,7 @@ def _tasks_summary(
                 "pr": pr,
                 "agent": latest_settlement.get("agent") if latest_settlement else None,
                 "model": latest_settlement.get("model") if latest_settlement else None,
+                "host_id": telemetry_reader.event_host_id(own_owned[-1] if own_owned else own_events[-1]),
                 "status": latest_settlement.get("status") if latest_settlement else None,
                 "outcome": telemetry_query._outcome(latest_settlement) if latest_settlement else None,
                 "never_started_reason": latest_settlement.get("never_started_reason") if latest_settlement else None,
@@ -991,6 +998,7 @@ def _tasks_summary(
     page_end = offset + len(rows)
     result = {
         "tasks": rows,
+        "host_ids": sorted({telemetry_reader.event_host_id(event) for event in read.all_events}),
         "total_tasks": len(candidates),
         "tasks_truncated": len(rows) < len(candidates),
         "offset": offset,
@@ -1006,7 +1014,8 @@ def _tasks_summary(
 @router.get("/v1/tasks")
 async def telemetry_v1_tasks(request: Request, hours: int | None = Query(None), since: str | None = Query(None),
                              until: str | None = Query(None), offset: int = Query(0), limit: int | None = Query(None),
+                             host_id: str | None = Query(None),
                              ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """Caller-scoped tasks active in a window plus host-configured Grafana/Loki link settings."""
     return await _answer(request, ctx, lambda read: _tasks_summary(
-        read, since=since, hours=hours, until=until, offset=offset, limit=limit))
+        read, since=since, hours=hours, until=until, offset=offset, limit=limit), host_id=host_id)

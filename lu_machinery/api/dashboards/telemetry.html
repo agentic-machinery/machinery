@@ -179,6 +179,12 @@
           <option value="336">Last 14 d</option>
         </select>
       </label>
+      <label><span id="telemetry-host-label">Server</span>
+        <select id="telemetry-host" name="host_id" aria-labelledby="telemetry-host-label" autocomplete="off">
+          <option value="">All servers</option>
+          <option value="unknown">unknown</option>
+        </select>
+      </label>
       <label>Task ID
         <input id="task-id-input" class="task-input" type="text" name="task_id" autocomplete="off" placeholder="Pick below or enter a task id">
       </label>
@@ -276,6 +282,7 @@ const DEFAULT_LOKI_SELECTOR = '{job=~".+"}';
 const state = {
   hours: DEFAULT_HOURS,
   taskId: "",
+  hostId: "",
   tasksDoc: null,
   tasksError: null,
   tasksPageError: null,
@@ -657,6 +664,7 @@ function renderTaskCapacitySubpanel(doc, err) {
     const tone = att.admission === "admitted" ? "ok" : att.admission === "constraint_recorded" ? "bad" : "warn";
     return [
       text(utc(att.ts)),
+      text(att.host_id || "unknown"),
       td(`<span class="mono">${escapeHtml(att.run_nonce)}</span>`),
       text(att.status),
       td(`<span class="badge ${tone}">${escapeHtml(att.admission)}</span>`),
@@ -664,7 +672,7 @@ function renderTaskCapacitySubpanel(doc, err) {
     ];
   });
   return `<div class="subpanel"><h3>Admission &amp; refusals <span class="muted">(latest: ${escapeHtml(doc.result.latest)})</span></h3>`
-    + table(["Time (UTC)", "Run nonce", "Settlement status", "Admission", "Constraint"], rows, true)
+    + table(["Time (UTC)", "Server", "Run nonce", "Settlement status", "Admission", "Constraint"], rows, true)
     + `</div>`;
 }
 
@@ -749,6 +757,7 @@ function renderTrace(traceDoc, traceError, options = {}) {
       : "—";
     return [
       text(tsText),
+      text(entry.host_id || "unknown"),
       text(STAGE_LABELS[entry.stage] || entry.stage),
       td(`<span class="mono">${escapeHtml(entry.event_type)}</span>`),
       td(outcomeBadge(entry.outcome)),
@@ -766,7 +775,7 @@ function renderTrace(traceDoc, traceError, options = {}) {
     tasksError: options.tasksError ?? state.tasksError,
   });
   const timelineHtml = `<h3>Timeline (${timeline.length} event${timeline.length === 1 ? "" : "s"})</h3>`
-    + table(["Time (UTC)", "Stage", "Event", "Outcome", "Details", "Trace / Span"], rows, true);
+    + table(["Time (UTC)", "Server", "Stage", "Event", "Outcome", "Details", "Trace / Span"], rows, true);
 
   return meta
     + renderLogCompletenessNote(traceDoc)
@@ -831,6 +840,7 @@ function renderTasks(doc, err, filter = {}) {
     return [
       td(`<button type="button" class="link-btn mono" data-select-task="${escapeHtml(item.task_id)}"${selected ? ' aria-current="true"' : ""}>${escapeHtml(item.task_id)}</button>${selected ? ' <span class="badge info">selected</span>' : ""}`),
       text(utc(item.last_ts)),
+      text(item.host_id || "unknown"),
       td(`<span class="badge ${item.visibility === "private" ? "info" : "muted"}">${escapeHtml(item.visibility)}</span>`),
       text(item.repo ? `${item.repo}${item.pr != null ? `#${item.pr}` : ""}` : null),
       text([item.agent, item.model].filter(Boolean).join(" / ") || null),
@@ -839,7 +849,7 @@ function renderTasks(doc, err, filter = {}) {
       text(statusText, statusCls),
     ];
   });
-  return notes.join("") + table(["Task", "Latest (UTC)", "Visibility", "Repo / PR", "Agent / Model", "Stages", "Reviews", "Status / Refusal"], rows, true) + paging;
+  return notes.join("") + table(["Task", "Latest (UTC)", "Task server", "Visibility", "Repo / PR", "Agent / Model", "Stages", "Reviews", "Status / Refusal"], rows, true) + paging;
 }
 
 function renderKvCard(title, obj, emptyText = "None observed.") {
@@ -896,6 +906,7 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError) {
   }
 
   const cards = `<div class="summary-grid">`
+    + renderKvCard("Settlements by server", capRes?.settlements_by_host, "No settlements in window.")
     + renderKvCard("Failures by stage", errRes.failures_by_stage, "No failures in window.")
     + renderKvCard("Failures by code", errRes.failures_by_code, "No failure codes in window.")
     + renderKvCard("Review outcomes", errRes.review_outcomes, "No review outcomes.")
@@ -918,6 +929,7 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError) {
       : text(null, "muted");
     return [
       text(utc(item.ts)),
+      text(item.host_id || "unknown"),
       text(STAGE_LABELS[item.stage] || item.stage),
       td(`<span class="mono">${escapeHtml(item.event_type)}</span>`),
       taskCell,
@@ -928,7 +940,7 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError) {
     + cards
     + `<h3>${escapeHtml(heading)}</h3>`
     + truncatedNote
-    + table(["Time (UTC)", "Stage", "Event", "Task", "Details"], rows, true);
+    + table(["Time (UTC)", "Server", "Stage", "Event", "Task", "Details"], rows, true);
 }
 
 function renderDeployCheck(doc, err) {
@@ -1022,7 +1034,7 @@ function renderProcessReport(doc, err, observability = null) {
   const seriesUrl = built.baseUrl
     ? buildGrafanaDashboardUrl(built.baseUrl, observability?.dashboards?.process, Date.now() - PROCESS_SERIES_MS, Date.now())
     : null;
-  const series = seriesUrl
+  const series = doc.host_id ? "" : seriesUrl
     ? `<div class="links-row"><a href="${escapeHtml(seriesUrl)}" target="_blank" rel="noopener noreferrer">Grafana: Process metrics over time ↗</a></div>`
     : '<p class="muted">Weekly series of these metrics (the <code>lu_process_*</code> gauges) open in Grafana for trusted local callers when <code>LU_GRAFANA_URL</code> is configured.</p>';
   return renderLogCompletenessNote(doc)
@@ -1031,6 +1043,7 @@ function renderProcessReport(doc, err, observability = null) {
     + `<div class="meta-strip"><span>This week ${escapeHtml(utc(r.weeks?.this_week?.since))} → ${escapeHtml(utc(r.weeks?.this_week?.until))}</span>`
     + `<span>Event log holds data from ${escapeHtml(utc(r.event_log_retained_since))}</span>`
     + `<span>Scope: ${escapeHtml(doc.caller_scope)}</span></div>`
+    + renderKvCard("Events by server", r.events_by_host, "No events in either week.")
     + table(["Metric", "This week", "Last week", "Change", "This week items", "Last week items"], rows, true)
     + `<p class="muted">Unknown is never zero or success. Gaps (no denominator or no recorded source): ${escapeHtml(Object.keys(r.gaps || {}).join(", ") || "none")}. Hover a metric for its definition.</p>`;
 }
@@ -1169,6 +1182,7 @@ function paintAll() {
   if (traceEl) traceEl.innerHTML = renderTrace(state.traceDoc, state.traceError);
 
   const tasksEl = document.getElementById("tasks-content");
+  if (state.tasksDoc) syncServerOptions();
   const searchEl = document.getElementById("task-search");
   const filterEl = document.getElementById("task-filter");
   if (tasksEl) {
@@ -1214,8 +1228,8 @@ async function loadMoreTasks() {
   state.tasksPageError = null;
   paintAll();
   try {
-    const qs = new URLSearchParams({hours: state.hours, offset: current.next_offset, until: current.page_until});
-    const page = await fetchTelemetry(`${API_TASKS}?${qs}`, signal);
+    const url = serverFilteredUrl(API_TASKS, {hours: state.hours, offset: current.next_offset, until: current.page_until});
+    const page = await fetchTelemetry(url, signal);
     if (signal.aborted) return;
     const tasks = [...current.tasks, ...page.result.tasks];
     state.tasksDoc = {...page, result: {...page.result, tasks, tasks_truncated: tasks.length < page.result.total_tasks}};
@@ -1237,10 +1251,12 @@ async function loadWindow() {
   state.tasksLoadingMore = false;
   state.tasksPageError = null;
   state.tasksDoc = null;
+  state.errorsDoc = null;
+  state.capacityDoc = null;
   setStatusText(`Loading telemetry for the last ${hours} hours.`);
 
   try {
-    state.tasksDoc = await fetchTelemetry(`${API_TASKS}?hours=${hours}`, signal);
+    state.tasksDoc = await fetchTelemetry(serverFilteredUrl(API_TASKS, {hours}), signal);
     if (signal.aborted) return;
     state.tasksError = null;
   } catch (err) {
@@ -1252,7 +1268,7 @@ async function loadWindow() {
   paintAll();
 
   try {
-    state.errorsDoc = await fetchTelemetry(`${API_ERRORS}?hours=${hours}`, signal);
+    state.errorsDoc = await fetchTelemetry(serverFilteredUrl(API_ERRORS, {hours}), signal);
     if (signal.aborted) return;
     state.errorsError = null;
   } catch (err) {
@@ -1261,7 +1277,7 @@ async function loadWindow() {
     state.errorsError = err;
   }
   try {
-    state.capacityDoc = await fetchTelemetry(`${API_CAPACITY}?hours=${hours}`, signal);
+    state.capacityDoc = await fetchTelemetry(serverFilteredUrl(API_CAPACITY, {hours}), signal);
     if (signal.aborted) return;
     state.capacityError = null;
   } catch (err) {
@@ -1295,7 +1311,7 @@ async function loadSelectedTask(taskId) {
   setStatusText(`Loading trace for ${taskId}.`);
 
   try {
-    state.traceDoc = await fetchTelemetry(`${API_TRACE}/${encodeURIComponent(taskId)}`, signal);
+    state.traceDoc = await fetchTelemetry(serverFilteredUrl(`${API_TRACE}/${encodeURIComponent(taskId)}`), signal);
     if (signal.aborted) return;
     state.traceError = null;
   } catch (err) {
@@ -1314,7 +1330,7 @@ async function loadSelectedTask(taskId) {
   const lastRepoEntry = state.traceDoc?.result?.prs?.[0]
     || [...timeline].reverse().find(item => item.repo && validPositiveInt(item.pr));
   try {
-    state.taskCapacityDoc = await fetchTelemetry(`${API_CAPACITY}?task_id=${encodeURIComponent(taskId)}`, signal);
+    state.taskCapacityDoc = await fetchTelemetry(serverFilteredUrl(API_CAPACITY, {task_id: taskId}), signal);
     if (signal.aborted) return;
     state.taskCapacityError = null;
   } catch (err) {
@@ -1322,7 +1338,7 @@ async function loadSelectedTask(taskId) {
     state.taskCapacityDoc = null;
     state.taskCapacityError = err;
   }
-  if (lastRepoEntry) {
+  if (lastRepoEntry && !state.hostId) {
     try {
       const qs = new URLSearchParams({repo: lastRepoEntry.repo, pr: String(lastRepoEntry.number ?? lastRepoEntry.pr)}).toString();
       state.triggersDoc = await fetchTelemetry(`${API_TRIGGERS}?${qs}`, signal);
@@ -1388,7 +1404,25 @@ function readUrlState() {
   return {
     hours: parseHours(params.get("hours")),
     taskId: (params.get("task_id") || "").trim(),
+    hostId: params.get("host_id") || "",
   };
+}
+
+function serverFilteredUrl(path, values = {}) {
+  const params = new URLSearchParams(values);
+  if (state.hostId) params.set("host_id", state.hostId);
+  return params.size ? `${path}?${params}` : path;
+}
+
+function syncServerOptions() {
+  const select = document.getElementById("telemetry-host");
+  if (!select) return;
+  const ids = [...new Set(["unknown", ...(state.tasksDoc?.result?.host_ids || []), state.hostId])].filter(Boolean).sort();
+  const values = ["", ...ids];
+  if (Array.from(select.options, option => option.value).join() !== values.join()) {
+    select.replaceChildren(...values.map(id => new Option(id || "All servers", id)));
+  }
+  select.value = state.hostId;
 }
 
 function syncFormInputs() {
@@ -1396,26 +1430,38 @@ function syncFormInputs() {
   if (hoursEl) hoursEl.value = String(state.hours);
   const taskEl = document.getElementById("task-id-input");
   if (taskEl) taskEl.value = state.taskId;
+  syncServerOptions();
 }
 
-function navigateTo(hours, taskId) {
+function applySelection({hours, taskId, hostId}) {
+  const hostChanged = hostId !== state.hostId;
+  const windowChanged = hours !== state.hours || hostChanged;
+  const taskChanged = taskId !== state.taskId || hostChanged;
+  state.hours = hours;
+  state.taskId = taskId;
+  state.hostId = hostId;
+  syncFormInputs();
+  if (windowChanged) loadWindow();
+  if (taskChanged || !windowChanged) loadSelectedTask(taskId);
+  if (hostChanged && processController) {
+    state.processDoc = null;
+    state.processError = null;
+    loadProcessReport();
+  }
+}
+
+function navigateTo(hours, taskId, hostId = state.hostId) {
   const params = new URLSearchParams();
   if (hours !== DEFAULT_HOURS) params.set("hours", String(hours));
   if (taskId) params.set("task_id", taskId);
+  if (hostId) params.set("host_id", hostId);
   const qs = params.toString();
   const path = (typeof location === "object" && location && location.pathname) ? location.pathname : "/telemetry";
   const target = qs ? `${path}?${qs}` : path;
   if (typeof history === "object" && history && typeof history.pushState === "function") {
     history.pushState(null, "", target);
   }
-  const windowChanged = hours !== state.hours;
-  const taskChanged = taskId !== state.taskId;
-  state.hours = hours;
-  state.taskId = taskId;
-  syncFormInputs();
-  if (windowChanged) loadWindow();
-  if (taskChanged) loadSelectedTask(taskId);
-  else if (!windowChanged) loadSelectedTask(taskId);
+  applySelection({hours, taskId, hostId});
 }
 
 async function loadProcessReport() {
@@ -1425,7 +1471,7 @@ async function loadProcessReport() {
   const ageEl = document.getElementById("process-age");
   if (ageEl) ageEl.textContent = "Building…";
   try {
-    state.processDoc = await fetchTelemetry(API_PROCESS_REPORT, signal, PROCESS_TIMEOUT_MS);
+    state.processDoc = await fetchTelemetry(serverFilteredUrl(API_PROCESS_REPORT), signal, PROCESS_TIMEOUT_MS);
     if (signal.aborted) return;
     state.processError = null;
     if (ageEl) ageEl.textContent = `Built ${clockUtc()}`;
@@ -1445,6 +1491,7 @@ function bindTelemetryPage() {
   const initial = readUrlState();
   state.hours = initial.hours;
   state.taskId = initial.taskId;
+  state.hostId = initial.hostId;
   syncFormInputs();
 
   const form = document.getElementById("trace-form");
@@ -1454,7 +1501,7 @@ function bindTelemetryPage() {
       event.preventDefault();
       const hours = parseHours(document.getElementById("window-hours")?.value);
       const taskId = String(document.getElementById("task-id-input")?.value || "").trim();
-      navigateTo(hours, taskId);
+      navigateTo(hours, taskId, document.getElementById("telemetry-host")?.value || "");
     });
     const hoursEl = document.getElementById("window-hours");
     if (hoursEl) {
@@ -1464,6 +1511,8 @@ function bindTelemetryPage() {
         navigateTo(hours, taskId);
       });
     }
+    const serverEl = document.getElementById("telemetry-host");
+    if (serverEl) serverEl.addEventListener("change", () => navigateTo(state.hours, state.taskId, serverEl.value));
   }
 
   const clearBtn = document.getElementById("clear-task");
@@ -1554,16 +1603,7 @@ function bindTelemetryPage() {
   }
 
   if (typeof window === "object" && window && typeof window.addEventListener === "function") {
-    window.addEventListener("popstate", () => {
-      const next = readUrlState();
-      const windowChanged = next.hours !== state.hours;
-      const taskChanged = next.taskId !== state.taskId;
-      state.hours = next.hours;
-      state.taskId = next.taskId;
-      syncFormInputs();
-      if (windowChanged) loadWindow();
-      if (taskChanged) loadSelectedTask(next.taskId);
-    });
+    window.addEventListener("popstate", () => applySelection(readUrlState()));
   }
 
   loadWindow();

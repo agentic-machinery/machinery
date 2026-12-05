@@ -35,6 +35,20 @@ def _public(batch_state: Path) -> query._Read:
     return query.open_read(batch_state, query.PUBLIC_CALLER, repos=REPOS)
 
 
+def test_legacy_event_shown_with_a_guessed_server(
+        batch_state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LU_MONITOR_HOST_ID", "host-beta")
+    task = "heldout-fix-1"
+    timeline = query.trace(_public(batch_state), task)["result"]["timeline"]
+    assert [event["host_id"] for event in timeline] == ["unknown", "host-alpha", "host-beta", "host-beta"]
+    mismatched = query.open_read(batch_state, query.PUBLIC_CALLER, repos=REPOS, host_id="unknown")
+    assert [event["host_id"] for event in query.trace(mismatched, task)["result"]["timeline"]] == ["unknown"]
+    selected = query.open_read(batch_state, query.PUBLIC_CALLER, repos=REPOS, host_id="host-beta")
+    filtered = query.trace(selected, task)["result"]["timeline"]
+    assert [event["stage"] for event in filtered] == ["review", "ci"]
+    assert [event["host_id"] for event in query.errors(selected)["result"]["failures"]] == ["host-beta"]
+
+
 @pytest.mark.usefixtures("configured_roots")
 def test_task_trace_names_the_ticket_it_was_dispatched_for(
         batch_state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hermetic_monitor: None,

@@ -70,6 +70,25 @@ def _segment(batch_state: Path, scope: str, day: datetime = NOW) -> Path:
     return emit_mod.events_root(batch_state) / scope / f"{day:%Y-%m-%d}.jsonl"
 
 
+def test_event_emitted_without_its_server(batch_state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LU_MONITOR_HOST_ID", "host-alpha")
+    monkeypatch.setenv("LU_TELEMETRY_EVENTS_DIR", str(emit_mod.events_root(batch_state)))
+    emit_mod.emit_event("fixture", {"host_id": "host-beta"})
+    assert emit_mod.emit_settlement(_record(), batch_state) == "written"
+
+    monkeypatch.setenv("LU_MONITOR_HOST_ID", "host-beta")
+    review = emit_mod.review_round_event(
+        _record(), pr=1, reviewed_sha="b" * 40, review_round=1, verdict="APPROVED", now=NOW, repos=REPOS,
+    )
+    assert emit_mod.emit_v2({**review, "host_id": "host-alpha"}, batch_state) == "written"
+
+    legacy = next(emit_mod.events_root(batch_state).glob("*.jsonl"))
+    assert json.loads(legacy.read_text())["host_id"] == "host-alpha"
+    assert [event["host_id"] for event in reader.events(batch_state, "public", today=NOW, repos=REPOS)] == [
+        "host-alpha", "host-beta",
+    ]
+
+
 def test_failed_dispatch_refusal_writes_settlement_event(batch_state: Path) -> None:
     """Defect class: a dispatch refused before start (no supervisor) settles without any settlement event."""
     store.record_admission_refusal(None, "claude", {"repo": "pub", "model": "claude-opus-5-5", "effort": "high"},

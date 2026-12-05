@@ -6,6 +6,7 @@ unrecorded lead time, an unbound CI attempt, an unrecorded queue timeline or a m
 
 from __future__ import annotations
 
+import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -253,11 +254,16 @@ def test_prometheus_output_omits_unknown_values_and_the_cli_answers(
     out = tmp_path / "process.prom"
     monkeypatch.setattr(process_report, "_model_stats_rows", lambda _root: _stable_rows())
     monkeypatch.setattr(process_report, "_first_pass", lambda _root, _inputs, until: _stable_first_pass(until))
-    monkeypatch.setattr(query, "open_read", lambda root, caller: query._Read(
-        root, caller, repos=REPOS, limits=None, today=NOW))
+    monkeypatch.setattr(query, "open_read", lambda root, caller, **kwargs: query._Read(
+        root, caller, repos=REPOS, limits=None, today=NOW, **kwargs))
     assert process_report.main(["--scope", "all", "--batch-state", str(batch_state), "--prom-out", str(out)]) == 0
     assert "Top bottleneck: Lead time" in capsys.readouterr().out
     assert out.read_text(encoding="utf-8").startswith("# HELP lu_process_metric_value")
+    assert process_report.main(["--scope", "all", "--batch-state", str(batch_state), "--host-id", "unknown", "--json"]) == 0
+    filtered = json.loads(capsys.readouterr().out)
+    assert filtered["host_id"] == "unknown"
+    assert set(filtered["result"]["events_by_host"]) == {"unknown"}
+    assert _metric(filtered, "worker_done_rate")["this_week"]["reason"] == "server_scope_unavailable"
     assert process_report.main(["--batch-state", str(batch_state), "--until", "2026-11-01T00:00:00+00:00"]) == 2
 
 
