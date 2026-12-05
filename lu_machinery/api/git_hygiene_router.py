@@ -1115,7 +1115,8 @@ def confirmed_public_by_key(ctx: MonitorContext) -> frozenset[tuple[str, str]]:
         return frozenset()
     if stored is None or not isinstance(stored[0], dict):
         return frozenset()
-    payload, cache_age = stored
+    payload: dict[str, Any] = stored[0]
+    cache_age = stored[1]
     observed_age = panel_values.observation_age_s(payload.get("observed_at"))
     if observed_age is None or max(cache_age, observed_age) > PULL_REQUESTS_FRESHNESS_BOUND_S:
         return frozenset()

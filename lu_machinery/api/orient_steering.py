@@ -29,6 +29,8 @@ from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
+from lu_machinery.common import json_depth
+
 SCHEMA = "orient-steering.v1"
 ROUTE = "/api/orient?lean=true&view=steering&cache_only=true"
 MAX_PACKET_BYTES = 16_384
@@ -58,6 +60,10 @@ _GAP_SHORT = {"dependency_unknown": "dep_unk", "scope_unknown": "scope_unk", "wo
 # Freshness bounds (seconds) for sections whose producer has no bound of its own in the reading.
 OWNER_WAITS_FRESH_S = 90.0
 TELEMETRY_FRESH_S = 300.0
+
+
+def _map(value: object) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
 
 
 def _ref(value: object) -> str | None:
@@ -117,7 +123,7 @@ def ready_now_state(issues: Mapping[str, Any]) -> dict[str, Any]:
     repositories and partial planning or worker readings.
     """
     status, workers = issues.get("status"), issues.get("workers")
-    coverage = issues.get("coverage") if isinstance(issues.get("coverage"), Mapping) else {}
+    coverage = _map(issues.get("coverage"))
     total = _count(coverage.get("ready_now", 0)) or 0
     refs = [ref for row in issues.get("ready_now") or [] if isinstance(row, Mapping) and (ref := _ref(row.get("ref")))]
     gaps = {key: value for key, value in coverage.items()
@@ -161,7 +167,7 @@ def _readers() -> Any:
 def _planning_section(ctx: Any, now: datetime) -> tuple[dict[str, Any], dict[str, Any]]:
     readers = _readers()
     payload = readers.model_stats.stored_planning(ctx, cache_only=True)
-    issues = payload.get("issues") if isinstance(payload.get("issues"), Mapping) else {}
+    issues = _map(payload.get("issues"))
     status = issues.get("status")
     blockers = []
     private_blockers = 0
@@ -374,8 +380,10 @@ def _n(value: object) -> str:
 
 
 def _ready_text(ready: Mapping[str, Any]) -> str:
-    gaps = ready.get("gaps") if isinstance(ready.get("gaps"), Mapping) else {}
-    repos = ready.get("repos") if isinstance(ready.get("repos"), list) and len(ready["repos"]) == 2 else [None, None]
+    gaps = _map(ready.get("gaps"))
+    repos = ready.get("repos")
+    if not isinstance(repos, list) or len(repos) != 2:
+        repos = [None, None]
     gap_text = ", ".join(f"{_token(key) or 'other'}={_n(value)}" for key, value in gaps.items())
     gap_text = (gap_text + ", " if gap_text else "") + f"repos={_n(repos[0])}/{_n(repos[1])}"
     state, count, public = ready.get("state"), _n(ready.get("count")), _n(ready.get("public_total"))
@@ -390,7 +398,7 @@ def _ready_text(ready: Mapping[str, Any]) -> str:
 
 def _lines(packet: Mapping[str, Any], *, detail: int, profile: str) -> list[str]:
     """Text lines at a detail level: 2 full, 1 short lists, 0 the compact digest."""
-    sections = packet.get("sections") if isinstance(packet.get("sections"), Mapping) else {}
+    sections = _map(packet.get("sections"))
 
     def get(name: str) -> Mapping[str, Any]:
         value = sections.get(name)
@@ -407,7 +415,7 @@ def _lines(packet: Mapping[str, Any], *, detail: int, profile: str) -> list[str]
     text = "; ".join(f"{row['ref']} blocks {_n(row.get('total'))}" for row in blockers[:keep])
     lines.append(f"planning [{_state(planning)}]: blockers={_n(planning.get('blockers_total'))}"
                  f"(+{_n(planning.get('private_blockers'))} private){': ' + text if text else ''}")
-    ready = planning.get("ready_now") if isinstance(planning.get("ready_now"), Mapping) else {}
+    ready = _map(planning.get("ready_now"))
     refs = [ref for ref in ready.get("public_refs") or [] if _ref(ref)]
     lines.append("  " + _ready_text(ready) + (f": {' '.join(refs[:keep])}" if refs and keep else ""))
 
@@ -431,7 +439,7 @@ def _lines(packet: Mapping[str, Any], *, detail: int, profile: str) -> list[str]
 
     workers, waits, alerts = get("workers"), get("owner_waits"), get("alerts")
     lines.append(f"workers [{_state(workers)}]: live={_n(workers.get('live'))}")
-    lanes = waits.get("lanes") if isinstance(waits.get("lanes"), Mapping) else {}
+    lanes = _map(waits.get("lanes"))
     lane_text = ", ".join(f"{lane} {_n(count)}" for lane, count in lanes.items() if _token(lane)) if detail else ""
     lines.append(f"owner_waits [{_state(waits)}]: open={_n(waits.get('total'))}"
                  + (f" oldest={_stamp(waits.get('oldest_since'))}" if _stamp(waits.get("oldest_since")) else "")
@@ -456,7 +464,7 @@ def _lines(packet: Mapping[str, Any], *, detail: int, profile: str) -> list[str]
     lines.append(f"pools [{_state(pools)}]: {text or 'none read'}")
 
     telemetry = get("telemetry")
-    stages = telemetry.get("by_stage") if isinstance(telemetry.get("by_stage"), Mapping) else {}
+    stages = _map(telemetry.get("by_stage"))
     text = ", ".join(f"{stage} {_n(count)}" for stage, count in list(stages.items())[:keep] if _token(stage))
     lines.append(f"telemetry {_n(telemetry.get('window_hours'))}h [{_state(telemetry)}]:"
                  f" failures={_n(telemetry.get('failures'))}{' (' + text + ')' if text else ''}")
@@ -526,7 +534,7 @@ def fetch_packet(base: str, *, timeout: float) -> dict[str, Any]:
     if len(body) > MAX_PACKET_BYTES:
         raise _Refused("oversize")
     try:
-        packet = json.loads(body)
+        packet = json_depth.loads(body, max_depth=16)
     except (ValueError, RecursionError) as exc:
         raise _Refused("invalid_response") from exc
     if not isinstance(packet, dict):

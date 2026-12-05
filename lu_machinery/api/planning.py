@@ -148,10 +148,11 @@ class _BudgetRefused(github.GitHubRestRateLimited):
         super().__init__(None, "planning_hourly_budget")
 
 
-class _Budgeted:
+class _Budgeted(github.GitHubRestCache):
     """The shared REST cache, with every send admitted by one hourly budget and counted."""
 
     def __init__(self, budget: _HourlyBudget, counts: Counter[str], name: str) -> None:
+        super().__init__()
         self._budget, self._counts, self._name = budget, counts, name
 
     def get_json(self, path: str, *, timeout: float) -> github.RestResult:
@@ -162,7 +163,7 @@ class _Budgeted:
         return github.shared_cache().get_json(path, timeout=timeout)
 
 
-def _inventory(slug: str, cache: Any = None) -> tuple[dict[Ref, Issue], bool]:
+def _inventory(slug: str, cache: github.GitHubRestCache | None = None) -> tuple[dict[Ref, Issue], bool]:
     try:
         page = github.list_open_issues(slug, limit=ISSUE_LIMIT, timeout=FORGE_TIMEOUT_S, cache=cache)
     except (github.GitHubRestError, github.GitHubRestTimeout):
@@ -228,7 +229,7 @@ def _searchable(title: str) -> bool:
 
 
 def _title_ref(title: str, repos: Sequence[str], aliases: Mapping[str, str], timeout: float,
-               cache: Any = None) -> Ref | None:
+               cache: github.GitHubRestCache | None = None) -> Ref | None:
     """The one registered issue with exactly this title, or None when there is none or several.
 
     A read that settles nothing raises :class:`_NoAnswer`; a rate refusal (GitHub's or this
