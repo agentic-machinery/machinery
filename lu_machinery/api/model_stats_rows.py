@@ -350,7 +350,7 @@ def variant_effort(raw: object) -> str | None:
 # Harnesses that pass an explicit effort flag separately from the model selector.
 # For OpenCode, Model Stats uses the requested flag effort only for a matching SubQ Savant attestation.
 # DeepSeek routes pass the requested effort via --variant, or use the endpoint default when omitted.
-_EFFORT_FLAG_AGENTS = frozenset({"claude", "codex", "muse"})
+_EFFORT_FLAG_AGENTS = frozenset({"claude", "codex", "grok", "muse"})
 
 
 def _newest_claude_id(family: str) -> str | None:
