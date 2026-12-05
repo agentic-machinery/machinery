@@ -21,8 +21,10 @@ import datetime as dt
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -63,6 +65,8 @@ _VERSION = re.compile(r"([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})")
 # Same value grammar as lu_machinery.ci.check_agent_attribution (``X-Agent: <agent>/<task-id>``).
 _X_AGENT = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*/[A-Za-z0-9._-]+")
 _X_AGENT_EXAMPLE = "claude/claude-opus-5-5"
+# The contract canary's outer deadline before its admission wait: route run (1200 s), settlement and cleanup.
+_CANARY_ALLOWANCE_S = 2400
 # ``X-Verified`` lines (docs/runbooks/agent-attribution.md): only checks the cut already ran when it writes the commit.
 # The adopt commit follows the product tests the release changes, the Node and packaged-resource checks and the
 # contract canary, so its line names them.
@@ -1833,12 +1837,16 @@ class Cut:
 
     def contract_canary(self) -> subprocess.CompletedProcess[str]:
         """The candidate's canary orchestration and sealed candidate receipt gate."""
+        from lu_machinery.orchestration.dispatch_admission import load_thresholds
         from lu_machinery.review.contract_canary import canary_environment
 
         argv: list[str | Path] = [self.host_python, "-m", "lu_machinery.review.contract_canary", "run", "--repo",
                 "machinery", "--head", self.head]
         env = self.env(PYTHONPATH=str(self.work / "src"))
-        return self.run([*argv, "--dry-run"] if self.dry_run else argv, timeout=2400, check=False,
+        # The canary may wait up to the release hold window (DISPATCH_RELEASE_HOLD_S) for admission before its
+        # routes' run, settlement and cleanup, which the earlier 2400 s allowance still covers (#2132).
+        timeout = _CANARY_ALLOWANCE_S + math.ceil(load_thresholds().release_hold_s)
+        return self.run([*argv, "--dry-run"] if self.dry_run else argv, timeout=timeout, check=False,
                         env=canary_environment(env) or env)
 
     # Promotion and post-release
@@ -2542,6 +2550,9 @@ def _run(args: argparse.Namespace) -> int:
         print(f"release cut refused: {exc}", file=sys.stderr)
         return 1
     work = (args.work or Path(tempfile.mkdtemp(prefix=".lu-release-cut-", dir=Path.home()))).absolute()
+    # One alert key per attempt: a redelivery of this attempt's alert deduplicates, while a later attempt
+    # failing at the same head and step still reports (cut097: idempotency_key_reused_with_different_payload).
+    attempt = secrets.token_hex(6)
     work.mkdir(parents=True, exist_ok=True)
     if any(path.name != "home" for path in work.iterdir()):
         print(f"--work {work} must be empty", file=sys.stderr)
@@ -2600,7 +2611,7 @@ def _run(args: argparse.Namespace) -> int:
         try:
             cut.alert_cto(f"release-cut FAILED ({'dry run' if cut.dry_run else 'cut'}) at {cause}\n"
                           f"main {cut.head or 'unknown'}; work directory {work} (cut.log).",
-                          f"release-cut-{cut.head or 'nohead'}-{'dry' if cut.dry_run else 'cut'}-{failed_step}")
+                          f"release-cut-{cut.head or 'nohead'}-{'dry' if cut.dry_run else 'cut'}-{failed_step}-{attempt}")
         except (CutError, OSError, subprocess.SubprocessError) as exc:
             print(f"alert to {ALERT_RECIPIENT} failed: {exc}", file=sys.stderr)
         return 1

@@ -1502,7 +1502,8 @@ def test_paths_the_cut_creates_are_admitted_under_a_group_writable_umask(monkeyp
 
 
 def test_failure_alert_is_published_from_the_primary_checkout(monkeypatch, tmp_path, capsys):
-    """Defect class: the failure alert runs in the non-Git work directory, so Fleet Comms refuses to anchor the plane."""
+    """Defect class: the failure alert runs in the non-Git work directory, so Fleet Comms refuses to anchor the plane,
+    or a second failed attempt at the same head and step reuses the first attempt's key and is refused (cut097)."""
     record = tmp_path / "alert.txt"
     publisher = tmp_path / "bin/python"
     publisher.parent.mkdir()
@@ -1530,6 +1531,10 @@ def test_failure_alert_is_published_from_the_primary_checkout(monkeypatch, tmp_p
     assert Path(toplevel).resolve() == primary.resolve()
     assert "channel publish cto - --sender release-cut --source release --recipient claude-cto" in argv
     assert body.startswith("release-cut FAILED (dry run) at Node provisioning: Unsafe Node dependency artifact")
+    first = argv.split("--idempotency-key ", 1)[1]
+    assert main(["cut", "--dry-run", "--x-agent", "claude/claude-opus-5-5"]) == 1
+    second = record.read_text(encoding="utf-8").split("\n", 2)[1].split("--idempotency-key ", 1)[1]
+    assert first.startswith("release-cut-nohead-dry-Node provisioning-") and second != first
 
 
 _HOST_ASSERTED_ENV = (

@@ -16,16 +16,20 @@ lookup reads. Runbook: ``docs/runbooks/write-worker-boundary.md#review-contract-
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
@@ -322,6 +326,61 @@ def record(task_id: str, root: Path | None = None) -> Path:
     return path
 
 
+# A route whose dispatch admission never cleared within the release hold: no task started for it (#2132).
+ADMISSION_TIMEOUT_MARK = "CANARY-ROUTE-ADMISSION-TIMEOUT"
+ADMISSION_TIMEOUT_REASON = "admission_wait_timed_out"
+# The dispatcher's admission refusal line (dispatch_admission.AdmissionDecision.refusal_line) on exit 3.
+_ADMISSION_REFUSAL_PREFIXES = ("❌ dispatch admission refused for a ", "❌ dispatch admission deferred for a ")
+_ADMISSION_RETRY_FIRST_S = 5.0
+_ADMISSION_RETRY_MAX_S = 60.0
+
+
+class AdmissionWaitTimeout(CanaryError):
+    """Every dispatch of a route was refused before launch until its admission deadline passed."""
+
+
+def _admission_refused(code: int, stderr: str) -> bool:
+    """Exit 3 whose last message is the dispatcher's admission refusal: refused before any task started."""
+    lines = [line for line in stderr.splitlines() if line.strip()]
+    return code == 3 and bool(lines) and lines[-1].startswith(_ADMISSION_REFUSAL_PREFIXES)
+
+
+def dispatch_when_admitted(
+    main: Callable[[list[str]], int], argv: Sequence[str], admit_by: float, *,
+    task_exists: Callable[[str], bool], clock: Callable[[], float] = time.time,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[int, str]:
+    """Run one route's ``dispatch`` and return its exit code and standard output.
+
+    Only a positively identified pre-launch admission refusal is retried, with backoff, and only while the retry
+    still starts before ``admit_by``: exit 3 with the dispatcher's admission refusal line while no record holds the
+    requested task id. Any other outcome, an ambiguous one included, returns as it is, so a route is never launched
+    twice. ``AdmissionWaitTimeout`` when the next retry would start at or after the deadline with the route still
+    refused; no dispatch ever starts after it.
+    """
+    argv = list(argv)
+    task_id = argv[argv.index("--task-id") + 1]
+    delay = _ADMISSION_RETRY_FIRST_S
+    while True:
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            code = main(argv)
+        sys.stderr.write(errors.getvalue())
+        if not _admission_refused(code, errors.getvalue()) or task_exists(task_id):
+            return code, output.getvalue()
+        expired = AdmissionWaitTimeout(f"{ADMISSION_TIMEOUT_REASON}: dispatch admission still refused {task_id} "
+                                       "at the end of the release hold; no task started")
+        if clock() + delay >= admit_by:
+            raise expired
+        print(f"{task_id}: dispatch admission refused before launch; retrying in {delay:.0f}s", file=sys.stderr,
+              flush=True)
+        sleep(delay)
+        # A late wake-up must not start a retry once the hold has ended.
+        if clock() >= admit_by:
+            raise expired
+        delay = min(2 * delay, _ADMISSION_RETRY_MAX_S)
+
+
 _RUN_MODELS = {
     "codex": ("gpt-6.2-sol", "--codex-account", "sub"),
     "claude": ("claude-sonnet-5-5", "--claude-account", "b"),
@@ -333,24 +392,34 @@ _CODEX_UNIT_UNSET = ("CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACC
 # Run inside the candidate interpreter, with the existing dispatcher and recorder.
 # Keep dispatch and wait in one user unit; receipts are never reviews of record.
 _RUN_ROUTE = """\
-import contextlib, io, signal, sys
+import signal, sys
+from lu_machinery.dispatcher import store
 from lu_machinery.dispatcher.cli import main
-from lu_machinery.review.contract_canary import record
+from lu_machinery.review.contract_canary import (
+    ADMISSION_TIMEOUT_MARK, AdmissionWaitTimeout, dispatch_when_admitted, record,
+)
 def interrupted(signum, frame):
     raise KeyboardInterrupt
 signal.signal(signal.SIGTERM, interrupted)
 identity = None
 settled = False
 try:
-    output = io.StringIO()
-    with contextlib.redirect_stdout(output):
-        code = main(sys.argv[1:])
+    try:
+        code, output = dispatch_when_admitted(
+            main, sys.argv[2:], float(sys.argv[1]),
+            task_exists=lambda task: store.read(task, missing_ok=True) is not None,
+        )
+    except AdmissionWaitTimeout as exc:
+        # Every attempt was refused before launch: no task exists to settle.
+        print(exc, file=sys.stderr)
+        print(ADMISSION_TIMEOUT_MARK)
+        raise SystemExit(3)
     if code:
         # Dispatch may have started a supervisor before reporting an error.
         # Without a task identity and terminal wait, settlement is unknown.
-        print(output.getvalue())
+        print(output)
         raise SystemExit(code)
-    task_id, nonce = output.getvalue().strip().splitlines()[-2:]
+    task_id, nonce = output.strip().splitlines()[-2:]
     identity = [task_id, '--run-nonce', nonce]
     code = main(['wait', *identity])
     settled = code in (0, 1)
@@ -406,14 +475,19 @@ def canary_environment(env: Mapping[str, str]) -> dict[str, str] | None:
 
 def _run_steps(
     work: Path, source: Path, repo_key: str, repo: str, head: str, interpreter: Path, routes: Sequence[str],
-    hard_timeout: int, env: Mapping[str, str], wheelhouse: str,
+    hard_timeout: int, env: Mapping[str, str], wheelhouse: str, hold_nonce: str, admit_by: float,
 ) -> tuple[list[list[str]], list[tuple[str, list[str]]], list[str]]:
     """Build the exact argv plan without creating files, units, mounts or tasks.
+
+    Each unit names the release hold's nonce, so the hold does not refuse its own routes, and retries a
+    pre-launch admission refusal until ``admit_by`` (the hold's expiry).
 
     The checkout holds only the candidate commit (a depth-1 fetch, never the repository's
     history), and ``run`` removes it once the image is built. With a wheelhouse, the consumer
     venv also finds wheels there; the lock's hashes still decide which bytes install.
     """
+    from lu_machinery.orchestration.dispatch_admission import ENV_RELEASE_HOLD_NONCE
+
     clone, mount = work / "source", work / "mount"
     python = str(work / "consumer/bin/python")
     url = f"https://github.com/{repo}.git"
@@ -469,7 +543,8 @@ def _run_steps(
         if unset:
             argv.append(f"--property=UnsetEnvironment={' '.join(unset)}")
         argv += [f"--setenv={key}={env[key]}" for key in context if env.get(key)]
-        argv += [python, "-I", "-B", "-c", _RUN_ROUTE, "dispatch", "--repo", repo_key,
+        argv.append(f"--setenv={ENV_RELEASE_HOLD_NONCE}={hold_nonce}")
+        argv += [python, "-I", "-B", "-c", _RUN_ROUTE, f"{admit_by:.3f}", "dispatch", "--repo", repo_key,
                  "--agent", route, "--model", model, *account, "--effort", "high", "--mode", "read-only",
                  "--worktree", "--task-id", f"{unit}", "--pinned-head", head, "--base", head,
                  "--review-profile", "code", "--require-review-verdict", "--hard-timeout", str(hard_timeout),
@@ -582,6 +657,12 @@ def run(args: argparse.Namespace) -> int:
     wheelhouse = os.environ.get(WHEELHOUSE_ENV, "")
     if wheelhouse and not (os.path.isabs(wheelhouse) and os.path.isdir(wheelhouse)):
         raise CanaryError(f"{WHEELHOUSE_ENV} must be the absolute path of an existing wheelhouse directory")
+    from lu_machinery.orchestration import dispatch_admission
+
+    # The release hold's window is the admission setting; the routes' admission deadline is its expiry.
+    window = dispatch_admission.load_thresholds().release_hold_s
+    hold_nonce = "DRY-RUN" if args.dry_run else secrets.token_hex(16)
+    admit_by = time.time() + window
     if args.dry_run:
         work = Path.home() / ".lu-contract-canary-DRY-RUN"
     elif refused := _space_refusal(Path.home(), source, env):
@@ -590,7 +671,7 @@ def run(args: argparse.Namespace) -> int:
         work = Path(tempfile.mkdtemp(prefix=".lu-contract-canary-", dir=Path.home()))
     setup, route_commands, unmount = _run_steps(
         work, source, repository["key"], github, head, interpreter, routes, args.hard_timeout, env,
-        wheelhouse,
+        wheelhouse, hold_nonce, admit_by,
     )
     # Force a full score even if this head's changed files do not touch the contract.
     # The sealed candidate supplies the gate and catalog that will be installed together.
@@ -602,6 +683,8 @@ def run(args: argparse.Namespace) -> int:
               f"{_VENV_ALLOWANCE // 2**20} MiB below the dispatch admission's disk refuse level")
         if not wheelhouse:
             print(f"{WHEELHOUSE_ENV} is unset: pip uses the package index only")
+        print(f"hold new non-release launches for up to {window:g}s "
+              f"({dispatch_admission.ENV_RELEASE_HOLD_S}) while the routes are admitted; remove the hold at the end")
         print(f"mkdir {work / 'mount'} (temporary directory under home; fusermount refuses /var/tmp)")
         for command in setup:
             print(shlex.join(command))
@@ -614,7 +697,18 @@ def run(args: argparse.Namespace) -> int:
     mount_attempted = False
     pending: dict[str, Future[subprocess.CompletedProcess[str]]] = {}
     submitting_route: str | None = None
+    tasks = Path(env["LU_TASKS_DIR"])
+    hold_written = False
+    forwarded: set[str] = set()  # routes whose captured stderr is already in this run's log
     try:
+        # Hold new non-release launches from now: running workers free capacity while the image is built (#2132).
+        try:
+            dispatch_admission.write_release_hold(tasks, nonce=hold_nonce, head=head, expires_at=admit_by,
+                                                  window_s=window)
+        except (dispatch_admission.ReleaseHoldBusy, dispatch_admission.AdmissionLockTimeout) as exc:
+            raise CanaryError(str(exc)) from None
+        hold_written = True
+        print(f"release hold: new non-release launches held for up to {window:g}s", flush=True)
         (work / "mount").mkdir()
         for command in setup:
             if command[0] == "snapfuse":
@@ -636,24 +730,43 @@ def run(args: argparse.Namespace) -> int:
                 submitting_route = None
             for route, future in pending.items():
                 result = future.result()
+                if ADMISSION_TIMEOUT_MARK in result.stdout.splitlines():
+                    failures += 1
+                    print(f"{route}: FAIL ({ADMISSION_TIMEOUT_REASON}: dispatch admission refused it for the whole "
+                          f"{window:g}s release hold; no task started)", flush=True)
+                    print(result.stderr, end="", file=sys.stderr)
+                    forwarded.add(route)
+                    continue
                 if "CANARY-ROUTE-SETTLED" not in result.stdout.splitlines():
                     print(result.stdout, end="")
                     print(result.stderr, end="", file=sys.stderr)
+                    forwarded.add(route)
                     raise CanaryError(f"{route}: user unit returned without terminal-task confirmation")
                 failures += bool(result.returncode)
                 print(f"{route}: {'FAIL' if result.returncode else 'PASS'} (exit {result.returncode})", flush=True)
                 if result.returncode:
                     print(result.stdout, end="")
-                    print(result.stderr, end="", file=sys.stderr)
+                # Every route's log, a passing one included, keeps the admission refusals it waited through.
+                print(result.stderr, end="", file=sys.stderr)
+                forwarded.add(route)
         result = _invoke(check, cwd=work, env=env, check=False)
         print(result.stdout, end="")
         print(result.stderr, end="", file=sys.stderr)
         return 1 if failures or result.returncode else 0
     finally:
+        # A unit the collection never reached (an earlier route stopped it) still reports its refusals, once.
+        for route, future in pending.items():
+            if route not in forwarded and future.done() and not future.cancelled() and future.exception() is None:
+                print(future.result().stderr, end="", file=sys.stderr)
+        if hold_written:
+            try:
+                dispatch_admission.remove_release_hold(tasks, hold_nonce)
+            except (OSError, dispatch_admission.AdmissionLockTimeout) as exc:
+                print(f"release hold not removed ({exc}); it expires on its own", file=sys.stderr)
         unknown = [
             route for route, future in pending.items()
             if not future.done() or future.exception() is not None
-            or "CANARY-ROUTE-SETTLED" not in future.result().stdout.splitlines()
+            or not {"CANARY-ROUTE-SETTLED", ADMISSION_TIMEOUT_MARK} & set(future.result().stdout.splitlines())
         ]
         # submit can queue work and then be interrupted before returning its future.
         if submitting_route is not None and submitting_route not in pending:
@@ -698,7 +811,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "Run on the host with a working user bus and existing provider credentials; workers use --dry-run.\n"
         f"Only machinery heads are supported. {WHEELHOUSE_ENV}, when set, is an absolute wheelhouse\n"
         "path pip also searches. A run refuses before creating\n"
-        "anything when its estimated disk need would reach the dispatch admission's disk refuse level.",
+        "anything when its estimated disk need would reach the dispatch admission's disk refuse level.\n"
+        "A live run holds new non-release dispatches for up to DISPATCH_RELEASE_HOLD_S seconds (default 900)\n"
+        "and retries a route refused by dispatch admission before launch until the hold ends.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Examples:\n"
         f"  {WHEELHOUSE_ENV}=<wheelhouse> .venv/bin/python -m lu_machinery.review.contract_canary run --repo machinery --pr 585\n"
@@ -706,7 +821,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "Outputs: temporary SquashFS/venv under home (the depth-1 checkout is removed once the image is built);\n"
         "live read-only tasks and shared canary receipts.\n"
         "The mount and temporary directory are removed; failed unmount retains the directory for recovery.\n"
-        "Exit codes: 0 all routes and check pass, or dry-run plan; 1 route/check failure;\n"
+        "Exit codes: 0 all routes and check pass, or dry-run plan; 1 route/check failure, including\n"
+        "admission_wait_timed_out (a route refused admission for the whole hold, no task started);\n"
         "2 invalid input, too little disk, setup or cleanup failure.\n"
         "Related: docs/runbooks/write-worker-boundary.md#review-contract-canary.",
     )
