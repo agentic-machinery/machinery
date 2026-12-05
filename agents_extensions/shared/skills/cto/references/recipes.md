@@ -133,6 +133,10 @@ Classify each granted case before the grant is sent:
 The PR body lists which cases are defect cases and which are controls, with the before and
 after result of each. Never require a control case to fail before the fix.
 
+When you approve a worker's plan step that writes a path outside its owned paths, grant that
+path in the same action with `lu_machinery.dispatch grant-paths`, before you send the approval
+message.
+
 ## Disposition of a residual for a worker
 
 Before recording a "not reachable" disposition for a worker, cite evidence of what that worker
