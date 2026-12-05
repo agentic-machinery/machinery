@@ -558,7 +558,7 @@ def test_cursor_login_save_back_refuses_a_planted_special_file(primary, plant):
 def test_unverified_refreshed_grok_login_is_never_written_over_the_host_login(tmp_path, monkeypatch):
     """Defect class (#2133 F2): an unverified refreshed login written over the host login. A Grok refresh may rotate
     the host's refresh token, so the run's refreshed login is saved, but only once xAI accepts it (a failed check
-    writes nothing), only by one saver at a time (another waits for the host-wide lock or is refused), and only after
+    writes nothing), only by one saver at a time (another waits for the host-wide lock), and only after
     the host's previous login is kept as a backup that a rollback renames back."""
     host, copy = tmp_path / "host", tmp_path / "copy"
     host.mkdir()
@@ -594,14 +594,17 @@ def test_unverified_refreshed_grok_login_is_never_written_over_the_host_login(tm
     assert auth.read_bytes() == original and sorted(path.name for path in host.iterdir()) == ["auth.json"]
     assert checked == [True]  # the check ran under the host-wide lock
 
-    # A second refresher while one holds the lock: refused after its wait, unchecked and unwritten ...
+    # A second refresher while another holds the lock waits for it, and only then checks and writes.
     holder = os.open(host, os.O_RDONLY | os.O_DIRECTORY)
     fcntl.flock(holder, fcntl.LOCK_EX)
-    result = write_boundary._save_login(host, copy, original, verifier(None), wait=0.2)
-    assert result == {"status": "refused", "reason": "login_save_busy"} and checked == [True]
-    assert auth.read_bytes() == original and not backup.exists()
-    # ... or, when the holder finishes within the wait, saved after it.
-    threading.Timer(0.2, os.close, (holder,)).start()
+    released: list[tuple[bytes, int]] = []
+
+    def release():
+        released.append((auth.read_bytes(), len(checked)))  # nothing checked or written while the other held it
+        os.close(holder)
+
+    timer = threading.Timer(0.3, release)
+    timer.start()
 
     written: list[tuple[str, bytes | None]] = []
     replace = write_boundary._replace_below
@@ -611,11 +614,13 @@ def test_unverified_refreshed_grok_login_is_never_written_over_the_host_login(tm
         replace(parent, name, data)
 
     monkeypatch.setattr(write_boundary, "_replace_below", spy)
-    result = write_boundary._save_login(host, copy, original, verifier(None), wait=10)
+    result = write_boundary._save_login(host, copy, original, verifier(None))
+    timer.join()
+    assert released == [(original, 1)] and checked == [True, True]
     assert result == {"status": "saved", "verified": True, "backup": "auth.json.known-good"}
     # The backup holds the host's previous login before the refreshed one is written.
     assert written == [("auth.json.known-good", None), ("auth.json", original)]
-    assert auth.read_bytes() == refreshed and checked == [True, True]
+    assert auth.read_bytes() == refreshed
     # A rollback (the backup renamed back over the login) restores the previous login without a new sign-in.
     os.rename(backup, auth)
     assert auth.read_bytes() == original

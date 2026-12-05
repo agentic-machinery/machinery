@@ -405,9 +405,8 @@ def _refresh_shaped(original: bytes, data: bytes) -> bool:
 
 
 # A verified save keeps the host's previous login beside it, so a bad save is undone by renaming this back over
-# ``auth.json``, never by signing in again; and waits this long for another run's save before refusing.
+# ``auth.json``, never by signing in again.
 _LOGIN_BACKUP = f"{_LOGIN_FILE}.known-good"
-_LOGIN_SAVE_WAIT_S = 120.0
 
 
 def _replace_below(parent: int, name: str, data: bytes) -> None:
@@ -427,22 +426,8 @@ def _replace_below(parent: int, name: str, data: bytes) -> None:
         raise
 
 
-def _lock_login(parent: int, wait: float) -> bool:
-    """Take the host-wide exclusive lock on the login directory ``parent`` (held until it is closed), waiting at
-    most ``wait`` seconds for another saver; False when it stays busy."""
-    deadline = time.monotonic() + wait
-    while True:
-        try:
-            fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return True
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(0.05)
-
-
-def _save_login(target: Path, copy: Path, original: bytes, verify: Callable[[bytes], str | None] | None = None,
-                wait: float = _LOGIN_SAVE_WAIT_S) -> dict[str, str | bool]:
+def _save_login(target: Path, copy: Path, original: bytes,
+                verify: Callable[[bytes], str | None] | None = None) -> dict[str, str | bool]:
     """Save a login the run refreshed in its task-local ``copy`` back to the host login directory ``target``.
 
     Only what ``_read_login`` accepts is saved, and only a refresh of the original (``_refresh_shaped``): the run's
@@ -453,8 +438,9 @@ def _save_login(target: Path, copy: Path, original: bytes, verify: Callable[[byt
 
     With ``verify`` (Grok's: its refresh tokens may rotate on use, so an unsaved refresh can leave the host login
     dead, and a saved bad one certainly does) a refresh is saved only under the host-wide lock on ``target``, one
-    saver at a time, only once ``verify`` accepts it (None, else its fixed reason), and only after the host's
-    current login is kept as ``_LOGIN_BACKUP``. A failed check, a busy lock or a failed backup writes nothing.
+    saver at a time (another waits for it; the holder's check is bounded and a dead holder's lock is released), only
+    once ``verify`` accepts it (None, else its fixed reason), and only after the host's current login is kept as
+    ``_LOGIN_BACKUP``. A failed check or a failed backup writes nothing.
     Without ``verify`` (Cursor's) a same-account token replacement still passes. The result names a fixed reason,
     never content.
     """
@@ -472,8 +458,7 @@ def _save_login(target: Path, copy: Path, original: bytes, verify: Callable[[byt
         return {"status": "refused", "reason": f"host_write_failed_{type(exc).__name__}"}
     try:
         if verify is not None:
-            if not _lock_login(parent, wait):
-                return {"status": "refused", "reason": "login_save_busy"}
+            fcntl.flock(parent, fcntl.LOCK_EX)  # host-wide: every run's save of this login takes it
             if (reason := verify(data)) is not None:
                 return {"status": "refused", "reason": f"verification_failed_{reason}"}
             try:
