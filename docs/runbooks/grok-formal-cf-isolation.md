@@ -1,38 +1,35 @@
 # Grok code and infra review routing
 
-Native Grok dispatch and the former sealed formal CF path are retired.
-Grok 4.7 code and infra reviews run through the Cursor seat at `grok-4.7-high`.
-The catalog and reviewer resolver determine eligibility at every risk, including critical.
+Grok 4.7 runs through xAI's Grok CLI (operator decision 2026-12-05, #2133).
+For coding, run `dispatch --agent grok --model grok-4.7 --effort high`. Formal Grok
+review stays off while `review_scheduler.endpoints.grok.formal_review_eligible` is false. Use the
+reviewer resolver's eligible pick for a review of record.
 
-## Dispatch
+## Native dispatch
 
-Use the resolver-selected invocation. The explicit Grok dispatch route is:
+A read-only Grok task uses this command. Replace the bracketed values with
+the task ID and path to the brief.
 
 ```bash
-.venv/bin/python lu_machinery/dispatch.py dispatch --agent cursor --model grok-4.7-high \
-  --mode read-only --task-id <task-id> --prompt-file <brief>
+.venv/bin/python -m lu_machinery.dispatch dispatch --agent grok --model grok-4.7 --effort high \
+  --mode read-only --worktree --task-id <task-id> --prompt-file <brief>
 ```
 
-grok-build is the Grok TUI and is not a dispatch v2 provider; `--agent grok` is an unknown agent.
-Grok dispatch is `--agent cursor --model grok-4.7-high`, which does not launch the native Grok CLI. Native TUI and bridge callers
-outside detached dispatch retain their own interfaces and do not establish
-eligibility for resolver-selected review.
+A read-only dispatch can inspect a diff and run commands within its sandbox.
+Formal Grok review is unavailable until the catalog switch is enabled.
 
-## Review requirements
+## Formal review requirements after enablement
 
-- Pin `grok-4.7-high` and require Cursor's runtime model attestation.
-- Exclude xAI-authored work and the reviewer's own subject seat.
-- Supply the diff and exact-head CI evidence. Cursor allows shell commands
-  inside the read-only dispatch boundary. Name any interpreter probes, scripts,
-  or tests the reviewer needs. See the [review brief capability table](../../agents_extensions/shared/skills/review-loop/references/brief.md#commands-a-read-only-reviewer-can-run).
-- Record the exact reviewed head and concrete model, family and transport.
-  Follow `review-loop` and the same-head CI gate before landing.
-- The resolver can select the attested Cursor pin for code or infra review at
-  every risk, including critical and security paths. Ukrainian review uses its
-  own profile.
+- Use the resolver-selected invocation at the requested risk. Native Grok can
+  join the rotation at every risk, including critical and security paths.
+  The resolver excludes xAI-authored work and the reviewer's own subject seat.
+- The CLI reports `grok-4.7-build` as the executed model. The receipt binds
+  the requested high effort to the CLI binary's SHA-256 and banner.
+- Provide the exact head, diff and required checks in the brief. Record the
+  reviewed head, model, family and transport. Follow `review-loop` and the
+  same-head CI gate before landing.
 
-The retired sealed path supplies no current isolation or review receipt guarantee.
 See [model assignment](../../agents_extensions/shared/rules/model-assignment.md)
-and [the activity matrix](../best-practices/agent-activity-matrix.md).
+for eligibility and the approval required to enable the switch.
 
 Parent: #5557 · stream #4707 · product #5512.

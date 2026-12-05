@@ -74,7 +74,8 @@ Use one command per call so a denied command does not obscure the result of anot
 | --- | --- |
 | Native Claude Code | Bash inside the whole-process read-only boundary. Claude's tool policy also denies file edits and selected Git and GitHub writes. |
 | Native Codex | Shell inside the whole-process read-only boundary, which provides the filesystem sandbox. |
-| Cursor (including Grok) | Shell and file reads inside the whole-process read-only boundary. Cursor denies file writes, selected Git and GitHub write commands, and Sources tools that persist data. |
+| Cursor | Shell and file reads inside the whole-process read-only boundary. Cursor denies file writes, selected Git and GitHub write commands, and Sources tools that persist data. |
+| Native Grok | Shell and file reads inside the whole-process read-only boundary. The formal-review switch is off. |
 | Native AGY | Shell inside AGY's own bubblewrap boundary, with a read-only checkout and writable scratch. |
 | OpenCode (DeepSeek direct or OpenRouter) | Bash and `.venv/bin/python` inside the whole-process read-only boundary. Sources reader tools use the boundary relay, and native `webfetch` uses the public HTTPS proxy. OpenCode denies edit and task tools. |
 

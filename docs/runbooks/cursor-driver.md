@@ -2,6 +2,26 @@
 
 Parent epic: [#6952](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/6952) · Scope: [#6955](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/6955) · Stream: `infra-harness` ([#6943](https://github.com/learn-ukrainian/learn-ukrainian.github.io/issues/6943)).
 
+## Current routing
+
+Use `cursor-agent` only on the designated primary host. Cursor pins no
+formal reviewer. For Grok 4.7 coding, run `dispatch --agent grok --model grok-4.7 --effort high`
+through xAI's Grok CLI. See [Grok review routing](grok-formal-cf-isolation.md) for formal review eligibility.
+
+Cursor Auto applies only to well-defined write implementation dispatches with
+`--research-role implementation`, `--owned-path` and a PASS DoR issue card.
+Use the catalog allowlist, which is currently empty. The driver checks this
+policy (operator decision 2026-09-30, #9274). The legacy Auto DoR admission
+gate is retired.
+
+See [model assignment](../../agents_extensions/shared/rules/model-assignment.md)
+for current Cursor author attribution.
+
+## Historical driver charter
+
+The sections below record the earlier Cursor driver and identity contract (#6952,
+#6955). Use the current routing above for dispatch and reviewer selection.
+
 ## Overview
 
 Cursor is a first-class worker and orchestrator seat in the fleet roster. Promoting Cursor to an orchestrator seat is a roster change (leases, launcher, comms, identity) using the **existing** fleet-comms plane and the common `drive-epic` playbook. It is **not** a second control program, nor a separate bus.

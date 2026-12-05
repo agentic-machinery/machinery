@@ -1,8 +1,8 @@
 # Native Grok reviewer permission incompatibility (#9987)
 
 This runbook records the historical native `grok` CLI permission probe.
-Current formal Grok reviews run through Cursor, which allows shell commands
-inside the read-only dispatch boundary. See the [current review routing](grok-formal-cf-isolation.md).
+The current Grok dispatch uses xAI's Grok CLI. Formal Grok review is off.
+See [Grok review routing](grok-formal-cf-isolation.md) for the current gate.
 
 The retained native profile used `auto` with unconditional `Bash`, `Write`,
 and `Edit` denies. It exposed `read_file`, `list_dir`, and `grep` through

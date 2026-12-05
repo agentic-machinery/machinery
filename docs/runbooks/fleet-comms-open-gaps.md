@@ -70,9 +70,11 @@ lint: #5642 / `lu_machinery/lint/lint_fleet_roster.py`.
 | --- | --- | --- | --- |
 | **claude** | `claude-opus-5-5` @ high (operator 2026-09-22) | **`gpt-6.2-sol` @ high** (cross-family) | yes (`ask-claude --type review`; Sonnet default, Opus 5.5 escalation) |
 | **codex** | `gpt-6.2-sol` @ high | **`gpt-6.2-sol` @ high** | yes (`ask-codex --type review`) |
-| **grok** | `grok-4.7` @ high | same SKU (Cursor = avail. fallback) | yes (`ask-grok --type review`) |
 | **agy** | `gemini-3.8-flash-high` @ high | **`gemini-3.8-flash-high` @ high** | no until #5555 — still *requests* CF |
-| **cursor** | `grok-4.7` @ high (or `composer-2.5`; Auto only for a well-defined coding dispatch) | **`gpt-6.2-sol` @ high** | no — formal CF requires attested `resolved_model` |
+
+For Grok 4.7 coding, run `dispatch --agent grok --model grok-4.7 --effort high`. See
+[Grok review routing](grok-formal-cf-isolation.md) for the formal-review gate. Use `cursor-agent` only on
+the designated primary host.
 
 <!-- fleet-roster-projection:begin orchestrator_seats -->
 | seat | model_id | effort | escalate_model_id | escalate_effort |
@@ -205,10 +207,10 @@ not erase routing evidence.
 Do **not** write `laguna-s2`, `laguna.s2`, or `laguna.m1` as IDs — hyphens and the `m.1` minor are load-bearing.
 
 - Resolve code and infra reviewers from the live catalog and the rotation in [model assignment](../../agents_extensions/shared/rules/model-assignment.md). Security paths raise the risk to `critical`.
-- Formal Grok review uses the attested Cursor CLI pin `grok-4.7-high`. Kimi is retired and refused by `retired_seat_admission`. AGY's text-only ACP wrapper cannot consume the parent-owned sealed MCP. Legacy native-isolation helpers stay unsupported.
+- Formal Grok review stays off while `review_scheduler.endpoints.grok.formal_review_eligible` is false. Kimi is retired and refused by `retired_seat_admission`. AGY's text-only ACP wrapper cannot consume the parent-owned sealed MCP. Legacy native-isolation helpers stay unsupported.
 - Isolation runbooks: `docs/runbooks/agy-formal-cf-isolation.md` · `grok-formal-cf-isolation.md`
 
-## Closeout checklist
+## Historical closeout checklist
 
 - [x] #5392 — green tests for sidecar + TRUNCATED footer (`tests/test_reply_sidecar.py` 8/8, 2026-07-22)
 - [x] dual-write-status returns registered streams (`inventory --register` → 17/17 ok, drift=0; cutover still blocked by operator gate)
