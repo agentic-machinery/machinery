@@ -195,16 +195,33 @@ def test_a_grok_receipt_names_the_build_and_the_requested_effort_that_ran(repo, 
     assert receipt["cli_build"] == GROK_BUILD  # build, bytes and requested effort; never the host path
     with pytest.raises(canary.CanaryError, match="did not record the grok CLI build"):
         canary.build_receipt(task("grok", head, write_boundary={"cli_build": build}), RECEIPT, head=head)
+    # A recorded build at another effort, or an effort claimed as runtime-reported, is no review-effort evidence.
+    for other in ({"effort": "medium"}, {"effort": "low"}, {"effort_source": "runtime"}):
+        wrong = {**GROK_BUILD, **other, "stable": True}
+        with pytest.raises(canary.CanaryError, match="did not run grok at the requested review effort high"):
+            canary.build_receipt(task("grok", head, write_boundary={"cli_build": wrong}), RECEIPT, head=head)
 
 
 @pytest.mark.usefixtures('configured_roots', 'tasks')
 def test_a_switched_off_grok_route_is_neither_required_nor_canary_evidence(repo) -> None:
-    """Defect class (#2133): Grok's formal review switch is off, yet the canary requires or records a grok route,
-    or Cursor still counts as the xAI reviewer route."""
+    """Defect class (#2133): Grok's formal review switch is off, yet the canary requires, plans or records a grok
+    route (the release cut's allowance preflight reads the plan), or Cursor still counts as the xAI reviewer route."""
     _, head = repo
     assert "grok" not in canary.required_routes() and "cursor" not in canary.required_routes()
+    assert set(canary._RUN_MODELS) == set(canary.required_routes())
     with pytest.raises(canary.CanaryError, match="route 'grok' is not a required reviewer route"):
         canary.build_receipt(task("grok", head), RECEIPT, head=head)
+
+
+@pytest.mark.usefixtures('grok_review_on')
+def test_turning_grok_review_on_without_its_canary_route_refuses_the_run(runner_roots, monkeypatch, capsys):
+    """Defect class (#2133): the switch turns on while the canary plan lacks the grok route, and the run scores
+    green without ever running Grok."""
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "worker-585")
+    monkeypatch.setattr(canary, "_invoke", lambda *a, **kw: pytest.fail("a refused run executed a command"))
+    assert "grok" in canary.required_routes()
+    assert canary.main(["run", "--head", "a" * 40, "--dry-run"]) == 2
+    assert "required routes changed" in capsys.readouterr().err
 
 
 @pytest.mark.usefixtures('configured_roots', 'tasks')
@@ -343,7 +360,6 @@ def fake_setup(argv, cwd) -> None:
         assert not (cwd / "source").exists()
 
 
-@pytest.mark.usefixtures('grok_review_on')
 def test_runner_dry_run_never_mounts_dispatches_or_writes(runner_roots, monkeypatch, capsys):
     """Defect class: scoring candidate routes with an installed gate that rejects new models."""
     import sys
@@ -378,9 +394,9 @@ def test_runner_dry_run_never_mounts_dispatches_or_writes(runner_roots, monkeypa
     candidate = runner_roots / ".lu-contract-canary-DRY-RUN/consumer/bin/python"
     assert f"{candidate} -I -B -m lu_machinery.review.contract_canary check" in output
     assert f"{sys.executable} -I -B -m lu_machinery.review.contract_canary check" not in output
-    assert output.count("systemd-run --user") == 4
-    # The xAI route runs xAI's own CLI at the effort its receipt binds (#2133); Cursor is no reviewer route.
-    assert "--agent grok --model grok-4.7 --effort high" in output and "--agent cursor" not in output
+    assert output.count("systemd-run --user") == len(canary.required_routes()) == 3
+    # The xAI route is off (#2133): neither Grok nor Cursor runs in the canary.
+    assert "--agent grok" not in output and "--agent cursor" not in output
     assert list(runner_roots.iterdir()) == []
     assert canary.main(["run", "--head", "a" * 40]) == 2
     assert "outside a dispatched worker" in capsys.readouterr().err

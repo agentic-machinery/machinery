@@ -1232,6 +1232,9 @@ def test_grok_runs_only_the_native_build_and_reviews_only_at_the_bound_effort(tm
     assert argv[argv.index("--effort") + 1] == effort and argv[argv.index("-m") + 1] == "grok-4.7"
     assert argv[argv.index("--prompt-file") + 1] == str(prompt) and invocation.stdin is None
     assert "ask_user_question" in argv[argv.index("--disallowed-tools") + 1].split(",")
+    # The update channel is printed only when the user's configuration names one.
+    plain = {"PATH": str(_cursor_cli(tmp_path / "plain", NATIVE_GROK_BANNER.removesuffix(" [stable]"), "grok"))}
+    assert grok.build(spec, plain).argv == argv
     for banner in (UNIFIED_BANNER, LEGACY_BANNER):
         other = {"PATH": str(_cursor_cli(tmp_path / banner[:4], banner, "grok"))}
         with pytest.raises(grok.CliBuildError, match=r"^grok_cli_build_unknown: "):

@@ -33,9 +33,10 @@ from lu_machinery.dispatcher.types import Invocation, ParsedResult, TaskSpec
 # The verdict recorder admits a native Grok reviewer only from this runtime-report source (record_cf_verdict).
 MODEL_SOURCE = "grok-model-usage"
 CLI = "grok"
-# The native CLI's own banner, ``grok 1.0.104 (c886b8920efa) [stable]``. The unified 2.x build runs Cursor's
-# harness under the same name and is the Cursor provider's (``providers.cursor``), never this one.
-_BANNER = re.compile(r"grok (1\.[0-9]{1,4}\.[0-9]{1,4}) \([0-9a-f]{7,40}\) \[[a-z]{1,16}\]")
+# The native CLI's own banner, ``grok 1.0.104 (c886b8920efa)``, with the update channel (`` [stable]``) only when the
+# user's configuration names one. The unified 2.x build runs Cursor's harness under the same name and is the Cursor
+# provider's (``providers.cursor``), never this one.
+_BANNER = re.compile(r"grok (1\.[0-9]{1,4}\.[0-9]{1,4}) \([0-9a-f]{7,40}\)(?: \[[a-z]{1,16}\])?")
 # The effort a review of record runs at; the CLI does not report effort, so it is bound as requested.
 REVIEW_EFFORT = "high"
 EFFORT_SOURCE = "requested"

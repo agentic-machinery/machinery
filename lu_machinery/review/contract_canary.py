@@ -244,6 +244,12 @@ def _cli_build(record: Mapping[str, Any], route: str) -> dict[str, str]:
     if not isinstance(build, Mapping) or build.get("stable") is not True or not all(
             isinstance(build.get(field), str) and build[field] for field in fields):
         raise CanaryError(f"task did not record the {route} CLI build that ran")
+    if route == "grok":
+        from lu_machinery.dispatcher.providers.grok import EFFORT_SOURCE, REVIEW_EFFORT
+
+        # The effort a Grok review of record runs at, bound as requested: the CLI never reports its effort.
+        if (build["effort"], build["effort_source"]) != (REVIEW_EFFORT, EFFORT_SOURCE):
+            raise CanaryError(f"task did not run grok at the requested review effort {REVIEW_EFFORT}")
     return {field: build[field] for field in fields}
 
 
@@ -332,9 +338,11 @@ def record(task_id: str, root: Path | None = None) -> Path:
 _RUN_MODELS = {
     "codex": ("gpt-6.2-sol", "--codex-account", "sub"),
     "claude": ("claude-sonnet-5-5", "--claude-account", "b"),
-    "grok": ("grok-4.7",),
     "agy": ("gemini-4-neon-high",),
 }
+# The xAI route, grok ("grok-4.7"), joins this map in the change that turns its formal review on
+# (review_scheduler.endpoints.grok.formal_review_eligible, #2133): the release cut's allowance preflight reads this
+# literal as the routes the canary runs.
 _CODEX_UNIT_UNSET = ("CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
 
 # Run inside the candidate interpreter, with the existing dispatcher and recorder.
@@ -584,9 +592,7 @@ def run(args: argparse.Namespace) -> int:
     if args.hard_timeout <= 0:
         raise CanaryError("--hard-timeout must be positive")
     routes = required_routes()
-    # The map may also name a route whose formal review the catalog has switched off (endpoint
-    # formal_review_eligible false); only the catalog's required routes run.
-    if not set(routes) <= set(_RUN_MODELS):
+    if set(routes) != set(_RUN_MODELS):
         raise CanaryError("required routes changed; update the supported canary model map before running")
     wheelhouse = os.environ.get(WHEELHOUSE_ENV, "")
     if wheelhouse and not (os.path.isabs(wheelhouse) and os.path.isdir(wheelhouse)):

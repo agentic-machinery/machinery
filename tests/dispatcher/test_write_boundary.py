@@ -1437,6 +1437,7 @@ def test_the_boundary_starts_only_a_recognised_cursor_build_and_reviews_only_on_
 
 @pytest.mark.parametrize(("banner", "refusal"), [
     ("grok 1.0.104 (c886b8920efa) [stable]", None),
+    ("grok 1.0.104 (c886b8920efa)", None),  # no update channel in the user's configuration
     ("grok 2.0.6 (945b2101f8a1, public 1.0.97) [unified]", "grok_cli_build_unknown"),
     ("2026.12.01-2cce722", "grok_cli_build_unknown"),
 ])
