@@ -43,8 +43,9 @@ DISPATCH_MAX_LOAD_PER_CPU = 1.0
 # missing.
 DISPATCH_WORKER_MEM_RESERVE_GIB = 2.5
 # Calibrated per-(provider, mode) initial reserves in GiB (#2121), derived from
-# measured scope non-cache peaks with a safety margin. Keys are
-# "<provider>:<mode>" where mode is one of read-only, orchestrator,
+# measured scope non-cache peaks with a safety margin (see
+# docs/runbooks/admission-psi-shadow.md for sample counts and observations).
+# Keys are "<provider>:<mode>" where mode is one of read-only, orchestrator,
 # workspace-write, or danger. Override individual entries or add providers via
 # DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB (JSON object) in the deployment env
 # file; any missing key fails closed to DISPATCH_WORKER_MEM_RESERVE_GIB.
@@ -52,10 +53,10 @@ DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB: dict[str, float] = {
     "agy:read-only": 0.6,
     "gemini:read-only": 0.6,
     "codex:read-only": 0.6,
-    "claude:read-only": 0.75,
-    "cursor:read-only": 0.75,
-    "grok:read-only": 0.75,
-    "opencode:read-only": 0.75,
+    "claude:read-only": 1.5,
+    "cursor:read-only": 1.0,
+    "grok:read-only": 1.0,
+    "opencode:read-only": 1.0,
     "agy:orchestrator": 0.75,
     "gemini:orchestrator": 0.75,
     "codex:orchestrator": 0.75,
@@ -80,11 +81,12 @@ DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB: dict[str, float] = {
 }
 # Warm-worker reserve decay (#2121): once a scoped worker of a known
 # (provider, mode) class has run at least DISPATCH_WORKER_MEM_WARMUP_S seconds
-# with readable cgroup memory.current and memory.stat, its reserve decays from
-# its initial class reserve to
-# min(initial, max(measured_nonreclaimable * margin, floor)). Raw cgroup
+# since provider_started_at with readable cgroup memory.current and memory.stat,
+# its reserve decays from its initial class reserve to
+# min(initial, max(monotone_nonreclaimable_hwm * margin, floor)). Raw cgroup
 # memory.peak includes reclaimable file page cache and is not used here.
-# Missing cgroup data never decays and fails closed.
+# Missing cgroup data, missing provider_started_at, or an unreadable HWM store
+# never decays and fails closed.
 DISPATCH_WORKER_MEM_WARMUP_S = 60.0
 DISPATCH_WORKER_MEM_DECAY_MARGIN = 1.25
 DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB = 0.25

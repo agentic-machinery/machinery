@@ -84,7 +84,7 @@ The shared `lu.slice` pool check (#9975, #2107) prevents bursts of any mode (rea
 orchestrator, or write-capable) from over-committing `lu.slice` `memory.high` (`memory.max`
 when `high` is unset). Instead of charging one flat reserve to every live worker forever,
 `dispatch_admission` books each worker from a configurable `(provider, mode)` reserve matrix
-and decays warm, measured scopes toward their observed non-reclaimable use:
+and decays warm, measured scopes toward a per-worker monotone non-cache high-water mark:
 
 - **Fallback reserve (`DISPATCH_WORKER_MEM_RESERVE_GIB`, default `2.5` GiB):** Fail-closed
   reserve used for unknown providers, unknown modes, malformed `orchestrator` metadata, and
@@ -94,21 +94,28 @@ and decays warm, measured scopes toward their observed non-reclaimable use:
   object overriding or extending `lu_machinery.config.DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB`
   in the deployment env file (`dispatch-admission.env`) or environment. Keys must match
   `<provider>:<mode>` where `<mode>` is `read-only`, `orchestrator`, `workspace-write`, or
-  `danger`. Built-in defaults reflect measured scope non-cache peaks plus safety margin:
-  `read-only` cloud workers `0.6–0.75` GiB (`agy`/`gemini`/`codex` `0.6`, `claude`/`cursor`/`grok`/`opencode` `0.75`),
-  `orchestrator` turns `0.75–0.85` GiB, and `workspace-write`/`danger` workers `2.0–2.5` GiB.
-  Malformed JSON, duplicate keys, non-finite numbers, negative values, or invalid key formats
-  raise `ValueError` (fail closed, exit 2).
+  `danger`. Malformed JSON, duplicate keys, non-finite numbers, negative values, or invalid
+  key formats raise `ValueError` (fail closed, exit 2).
 - **Warm-worker decay (`DISPATCH_WORKER_MEM_WARMUP_S` default `60`,
   `DISPATCH_WORKER_MEM_DECAY_MARGIN` default `1.25`,
-  `DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB` default `0.25`):** Once a scoped worker of a known
-  `(provider, mode)` class has been running for at least `warmup_s` seconds and exposes
-  readable `memory.current` and `memory.stat`, its effective reserve decays to
-  `min(initial_class_reserve, max(ceil(nonreclaimable * margin), floor))`. Linux cgroup v2
-  `memory.peak` is intentionally not used because it latches reclaimable file page cache
-  (`active_file + inactive_file`) across the scope's lifetime, inflating apparent peaks by
-  5–24× over actual non-reclaimable memory and reproducing flat-reserve starvation. Young
-  scopes (`< warmup_s`), unknown classes, or missing/future `started_at` never decay.
+  `DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB` default `0.25`):**
+  - Warm-up age is measured strictly from `provider_started_at` (written when the provider
+    process starts), never from `started_at` (admission time, which includes worktree/setup
+    delay). Missing, unparsable, or future `provider_started_at` never decays.
+  - Every admission evaluation records a monotone per-worker non-cache high-water mark
+    (`max(prior_hwm, memory.current - active_file - inactive_file)`) keyed by
+    `task_id:run_nonce` in `dispatch-admission-hwm.state` beside the admission lock (no
+    `.json` suffix; `O_NOFOLLOW`, `S_ISREG`, `flock`, pruned to currently live workers;
+    read-only for `record_shadow=False` callers).
+  - Once `provider_started_at` age reaches `warmup_s`, a scoped worker of a known class
+    decays to `min(initial_class_reserve, max(ceil(hwm * margin), floor))`. A worker that
+    bursts and then idles between runs retains its observed non-cache HWM rather than
+    releasing headroom during an idle dip. Any symlink, non-regular file, lock contention,
+    missing run identity, or corrupt HWM state fails closed (no decay, full class reserve).
+  - Linux cgroup v2 `memory.peak` is intentionally not used because it latches reclaimable
+    file page cache (`active_file + inactive_file`) across the scope's lifetime, inflating
+    apparent peaks by 5–24× over non-reclaimable memory and reproducing flat-reserve
+    starvation.
 - **Pre-launch admission holds:** A pid-less `spawning` hold with no launch fields reserves
   its full un-decayed `(provider, mode)` class reserve (or the fallback reserve when its
   provider or mode is unknown) until its scope exists, so a rapid fan-out burst is counted
@@ -119,3 +126,27 @@ and decays warm, measured scopes toward their observed non-reclaimable use:
   `pool_unmeasured_workers`, and `pool_decayed_workers`. Disk, subscription meter,
   `MemAvailable`, load, test-slot queue, `memory.high`, and release-pause hard stops are
   unchanged.
+
+### Calibration basis for default matrix entries
+
+Task records on `main` do not persist settled cgroup memory peaks yet, so a 7-day
+historical peak ledger does not exist in stored records. Built-in defaults were calibrated
+from live cgroup v2 non-cache (`memory.current - active_file - inactive_file`) snapshots
+across 20 running scoped workers on 2026-12-05 (`dispatch list --status running` joined
+with scope `memory.current`/`memory.stat`), with conservative headroom for classes absent
+from that snapshot and write-mode burst budgets:
+
+| Reserve class | Snapshot `n` | Non-cache min / med / max (GiB) | Anon max (GiB) | Default reserve (GiB) | Basis |
+| --- | ---: | --- | ---: | ---: | --- |
+| `agy:read-only`, `gemini:read-only` | 5 | 0.36 / 0.39 / 0.42 | 0.42 | 0.60 | 1.43× observed non-cache max |
+| `codex:read-only` | 0 | — (bounded by `codex:workspace-write` steady 0.12–0.17) | — | 0.60 | Conservative bound; tune via env |
+| `claude:read-only` | 1 | 1.38 / 1.38 / 1.38 | 0.57 | 1.50 | Above observed 1.38 GiB non-cache (anon + slab) |
+| `cursor:read-only`, `grok:read-only`, `opencode:read-only` | 0 | — | — | 1.00 | Conservative estimate for unmeasured snapshot classes |
+| `claude:orchestrator` | 1 | 0.30 / 0.30 / 0.30 | 0.24 | 0.85 | 2.8× observed non-cache max |
+| `agy:orchestrator`, `gemini:orchestrator`, `codex:orchestrator` | 0 | — | — | 0.75 | Conservative bound for API-only orchestrator |
+| `cursor:orchestrator`, `grok:orchestrator`, `opencode:orchestrator` | 0 | — | — | 0.85 | Matches `claude:orchestrator` |
+| `agy:workspace-write`, `gemini:workspace-write`, `cursor:workspace-write`, `grok:workspace-write`, `opencode:workspace-write` (and `:danger`) | 2 (`agy`) | 0.28 / 0.47 / 0.47 (steady) | 0.46 | 2.00 | Covers local lint/test bursts |
+| `claude:workspace-write`, `codex:workspace-write` (and `:danger`) | 6 (`claude`), 5 (`codex`) | `claude` 0.20–0.50; `codex` 0.12–0.17 (steady) | 0.43 / 0.13 | 2.50 | Matches fallback reserve for pytest/build bursts |
+
+Operators override any class via `DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB` as measured HWM
+and `pool_measured_worker_bytes` history accumulates.

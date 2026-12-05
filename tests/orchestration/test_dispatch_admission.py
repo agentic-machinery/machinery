@@ -1206,7 +1206,7 @@ def test_readonly_cloud_worker_uses_mode_reserve(tmp_path, probe, monkeypatch):
     """Defect class: flat-reserve over-booking of read-only cloud workers and settled scopes (#2121)."""
     now = datetime(2026, 12, 4, 23, 0, tzinfo=UTC)
     pool = _fake_pool(tmp_path / "lu.slice", current=6 * _GIB, file_cache=0, high=24 * _GIB)
-    # Warm scoped AGY reader (age 180 s, nonrec 0.25 GiB -> decays to 0.3125 GiB, pending 0.0625 GiB).
+    # Warm scoped AGY reader (launched 180 s ago, nonrec 0.25 GiB -> decays to 0.3125 GiB, pending 0.0625 GiB).
     _fake_pool(
         pool / "lu-dispatch.slice" / "warm-agy.scope",
         current=int(0.25 * _GIB), file_cache=0, peak=int(0.30 * _GIB),
@@ -1216,24 +1216,27 @@ def test_readonly_cloud_worker_uses_mode_reserve(tmp_path, probe, monkeypatch):
         pool / "lu-dispatch.slice" / "cache-codex.scope",
         current=int(1.40 * _GIB), file_cache=int(1.20 * _GIB), peak=int(2.60 * _GIB),
     )
-    # Young scoped Claude reader (age 15 s < 60 s warmup) -> keeps full class reserve 0.75 GiB (pending 0.45 GiB).
+    # Young scoped Claude reader (admitted 180 s ago, but provider launched 15 s ago < 60 s warmup)
+    # -> keeps full class reserve 1.50 GiB (pending 1.20 GiB).
     _fake_pool(
         pool / "lu-dispatch.slice" / "young-claude.scope",
         current=int(0.30 * _GIB), file_cache=0, peak=int(0.32 * _GIB),
     )
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
     tasks = tmp_path / "tasks"
+    old_ts = (now - timedelta(seconds=180)).isoformat()
     _record(
         tasks, "warm-agy", pid=11, mode="read-only", agent="agy", launch_mode="scope",
-        launch_unit="warm-agy", started_at=(now - timedelta(seconds=180)).isoformat(),
+        launch_unit="warm-agy", started_at=old_ts, provider_started_at=old_ts,
     )
     _record(
         tasks, "cache-codex", pid=12, mode="read-only", agent="codex", launch_mode="scope",
-        launch_unit="cache-codex", started_at=(now - timedelta(seconds=180)).isoformat(),
+        launch_unit="cache-codex", started_at=old_ts, provider_started_at=old_ts,
     )
     _record(
         tasks, "young-claude", pid=13, mode="read-only", agent="claude", launch_mode="scope",
-        launch_unit="young-claude", started_at=(now - timedelta(seconds=15)).isoformat(),
+        launch_unit="young-claude", started_at=old_ts,
+        provider_started_at=(now - timedelta(seconds=15)).isoformat(),
     )
 
     decision = adm.evaluate(
@@ -1249,9 +1252,9 @@ def test_readonly_cloud_worker_uses_mode_reserve(tmp_path, probe, monkeypatch):
     assert record["pool_measured_worker_bytes"] == (
         int(0.25 * _GIB) + (int(1.40 * _GIB) - int(1.20 * _GIB)) + int(0.30 * _GIB)
     )
-    # Pending = 0.0625 + 0.05 + 0.45 = 0.5625 GiB; committed = 6.5625 GiB (vs 12.75 GiB under flat 2.5 GiB).
-    assert record["pool_pending_gib"] == pytest.approx(0.56, abs=0.02)
-    assert record["pool_committed_gib"] == pytest.approx(6.56, abs=0.02)
+    # Pending = 0.0625 + 0.05 + 1.20 = 1.3125 GiB; committed = 7.3125 GiB (vs 12.75 GiB under flat 2.5 GiB).
+    assert record["pool_pending_gib"] == pytest.approx(1.31, abs=0.02)
+    assert record["pool_committed_gib"] == pytest.approx(7.31, abs=0.02)
 
     # Reserve matrix and decay settings come from configuration/env, not hardcoded host constants.
     custom = adm.load_thresholds({
@@ -1271,50 +1274,61 @@ def test_readonly_cloud_worker_uses_mode_reserve(tmp_path, probe, monkeypatch):
 
 
 def test_unmeasured_worker_keeps_full_reserve(tmp_path, probe, monkeypatch):
-    """Defect class: fail-open when cgroup data is missing or worker metadata is unknown (#2121)."""
+    """Defect class: fail-open when cgroup data, launch time, HWM store, or metadata is missing (#2121)."""
     now = datetime(2026, 12, 4, 23, 0, tzinfo=UTC)
     pool = _fake_pool(tmp_path / "lu.slice", current=10 * _GIB, file_cache=0, high=24 * _GIB)
     # Scoped worker with unreadable memory.stat -> unmeasured, fails closed to full 2.5 GiB reserve.
     broken_scope = pool / "lu-dispatch.slice" / "broken-stat.scope"
     broken_scope.mkdir(parents=True, exist_ok=True)
     (broken_scope / "memory.current").write_text(f"{int(0.25 * _GIB)}\n", encoding="ascii")
-    # Scoped worker with future started_at -> must not decay (keeps full 0.6 GiB class reserve).
-    _fake_pool(
-        pool / "lu-dispatch.slice" / "future-start.scope",
-        current=int(0.25 * _GIB), file_cache=0,
-    )
+    # Scoped worker admitted 300 s ago, but provider_started_at is only 5 s ago -> must not decay (F1).
+    _fake_pool(pool / "lu-dispatch.slice" / "fresh-launch.scope", current=int(0.15 * _GIB), file_cache=0)
+    # Scoped worker admitted 300 s ago with missing provider_started_at -> must not decay (F1).
+    _fake_pool(pool / "lu-dispatch.slice" / "no-launch-ts.scope", current=int(0.25 * _GIB), file_cache=0)
+    # Scoped worker with future provider_started_at -> must not decay.
+    _fake_pool(pool / "lu-dispatch.slice" / "future-start.scope", current=int(0.25 * _GIB), file_cache=0)
     # Scoped worker with malformed orchestrator field -> fails closed to full 2.5 GiB fallback reserve.
-    _fake_pool(
-        pool / "lu-dispatch.slice" / "bad-orch.scope",
-        current=int(0.25 * _GIB), file_cache=0,
-    )
+    _fake_pool(pool / "lu-dispatch.slice" / "bad-orch.scope", current=int(0.25 * _GIB), file_cache=0)
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
     tasks = tmp_path / "tasks"
     old_ts = (now - timedelta(seconds=300)).isoformat()
     # Missing cgroup directory for a running scoped read-only AGY worker -> full fallback reserve 2.5 GiB.
     _record(
         tasks, "missing-cgroup", pid=11, mode="read-only", agent="agy", launch_mode="scope",
-        launch_unit="absent-unit", started_at=old_ts,
+        launch_unit="absent-unit", started_at=old_ts, provider_started_at=old_ts,
     )
     # Plain-process fallback for a running read-only AGY worker -> full fallback reserve 2.5 GiB.
     _record(
         tasks, "plain-fallback", pid=12, mode="read-only", agent="agy", launch_mode="popen-fallback",
-        started_at=old_ts,
+        started_at=old_ts, provider_started_at=old_ts,
     )
     # Scoped worker missing memory.stat -> unmeasured -> full fallback reserve 2.5 GiB.
     _record(
         tasks, "broken-stat", pid=13, mode="read-only", agent="agy", launch_mode="scope",
-        launch_unit="broken-stat", started_at=old_ts,
+        launch_unit="broken-stat", started_at=old_ts, provider_started_at=old_ts,
     )
-    # Scoped worker with future started_at -> keeps full class reserve 0.6 GiB (pending 0.35 GiB).
+    # Admitted 300 s ago, launched 5 s ago (claude:workspace-write) -> full 2.5 GiB (pending 2.35 GiB), never decays.
     _record(
-        tasks, "future-start", pid=14, mode="read-only", agent="agy", launch_mode="scope",
-        launch_unit="future-start", started_at=(now + timedelta(seconds=10)).isoformat(),
+        tasks, "fresh-launch", pid=14, mode="workspace-write", agent="claude", launch_mode="scope",
+        launch_unit="fresh-launch", started_at=old_ts,
+        provider_started_at=(now - timedelta(seconds=5)).isoformat(),
+    )
+    # Missing provider_started_at despite old started_at -> full class reserve 0.6 GiB (pending 0.35 GiB).
+    _record(
+        tasks, "no-launch-ts", pid=15, mode="read-only", agent="agy", launch_mode="scope",
+        launch_unit="no-launch-ts", started_at=old_ts,
+    )
+    # Future provider_started_at -> keeps full class reserve 0.6 GiB (pending 0.35 GiB).
+    _record(
+        tasks, "future-start", pid=16, mode="read-only", agent="agy", launch_mode="scope",
+        launch_unit="future-start", started_at=old_ts,
+        provider_started_at=(now + timedelta(seconds=10)).isoformat(),
     )
     # Malformed orchestrator metadata -> fails closed to full fallback reserve 2.5 GiB (pending 2.25 GiB).
     _record(
-        tasks, "bad-orch", pid=15, mode="workspace-write", agent="claude", launch_mode="scope",
+        tasks, "bad-orch", pid=17, mode="workspace-write", agent="claude", launch_mode="scope",
         launch_unit="bad-orch", orchestrator={"stream": "not-canonical"}, started_at=old_ts,
+        provider_started_at=old_ts,
     )
 
     summary = adm.summarize_pool_pending(
@@ -1322,37 +1336,65 @@ def test_unmeasured_worker_keeps_full_reserve(tmp_path, probe, monkeypatch):
         _LIMITS,
         pool,
         now=now,
+        tasks_dir=tasks,
+        record_hwm=True,
     )
     pending_list = [entry.pending_bytes for entry in summary.workers]
     assert summary.decayed_workers == 0
     assert summary.unmeasured_workers == 3
-    # Expected pending: bad-orch 2.25 + broken-stat 2.5 + future-start 0.35 + missing-cgroup 2.5 + plain-fallback 2.5 = 10.10 GiB.
-    assert summary.pending_bytes / _GIB == pytest.approx(10.10, abs=0.02)
+    # Expected pending: bad-orch 2.25 + broken-stat 2.5 + fresh-launch 2.35 + future-start 0.35
+    # + missing-cgroup 2.5 + no-launch-ts 0.35 + plain-fallback 2.5 = 12.80 GiB.
+    assert summary.pending_bytes / _GIB == pytest.approx(12.80, abs=0.02)
     assert pending_list.count(int(2.5 * _GIB)) == 3
 
     # Unknown provider for the incoming worker also fails closed to worker_mem_reserve_gib (2.5 GiB).
     decision = adm.evaluate(
         "read-only", tasks, pid_alive=lambda _pid: True, thresholds=_LIMITS, now=now, agent="unknown-local",
     )
-    assert decision.admitted  # 10 + 10.10 + 2.5 = 22.60 <= 24.0
+    assert not decision.admitted  # 10 + 12.80 + 2.5 = 25.30 > 24.0
     record = decision.to_record()
     assert record["worker_mem_reserve_class"] == "default"
     assert record["worker_mem_reserve_gib"] == 2.5
     assert record["pool_unmeasured_workers"] == 3
     assert record["pool_decayed_workers"] == 0
 
+    # Corrupt or symlinked HWM state file fails closed (no warm worker decays).
+    hwm_tasks = tmp_path / "corrupt-hwm-tasks"
+    _fake_pool(pool / "lu-dispatch.slice" / "warm-ok.scope", current=int(0.25 * _GIB), file_cache=0)
+    _record(
+        hwm_tasks, "warm-ok", pid=18, mode="read-only", agent="agy", launch_mode="scope",
+        launch_unit="warm-ok", started_at=old_ts, provider_started_at=old_ts,
+    )
+    hwm_file = hwm_tasks / adm.POOL_HWM_STATE_NAME
+    hwm_file.write_text("{corrupt", encoding="utf-8")
+    corrupt_dec = adm.evaluate(
+        "read-only", hwm_tasks, pid_alive=lambda _pid: True, thresholds=_LIMITS, now=now, agent="agy",
+    )
+    assert corrupt_dec.pool_decayed_workers == 0
+    assert corrupt_dec.pool_pending_bytes == int(0.6 * _GIB) - int(0.25 * _GIB)
+
+    target_file = tmp_path / "elsewhere.state"
+    target_file.write_text("{}", encoding="utf-8")
+    hwm_file.unlink()
+    hwm_file.symlink_to(target_file)
+    symlink_dec = adm.evaluate(
+        "read-only", hwm_tasks, pid_alive=lambda _pid: True, thresholds=_LIMITS, now=now, agent="agy",
+    )
+    assert symlink_dec.pool_decayed_workers == 0
+    assert symlink_dec.pool_pending_bytes == int(0.6 * _GIB) - int(0.25 * _GIB)
+
 
 def test_write_worker_burst_still_refuses_above_memory_high(tmp_path, probe, monkeypatch):
-    """Defect class: OOM guard loosened for write-worker bursts above memory.high (#2121)."""
+    """Defect class: OOM guard loosened for write-worker bursts and idle dips above memory.high (#2121)."""
     now = datetime(2026, 12, 4, 23, 0, tzinfo=UTC)
     pool = _fake_pool(tmp_path / "lu.slice", current=15 * _GIB, file_cache=0, high=24 * _GIB)
-    # Two warm write workers actively bursting at 2.0 GiB non-cache each (2.0 * 1.25 = 2.5 GiB -> pending 0.5 GiB each).
+    # Two warm write workers burst to 2.0 GiB non-cache during sample 1 (recorded in monotone HWM).
     for idx in range(2):
         _fake_pool(
             pool / "lu-dispatch.slice" / f"burst-writer-{idx}.scope",
             current=int(2.0 * _GIB), file_cache=0, peak=int(3.0 * _GIB),
         )
-    # Two young write workers (age 10 s) keep full 2.5 GiB reserve (currently 0.3 GiB each -> pending 2.2 GiB each).
+    # Two young write workers (launched 10 s ago) keep full 2.5 GiB reserve (currently 0.3 GiB each).
     for idx in range(2):
         _fake_pool(
             pool / "lu-dispatch.slice" / f"young-writer-{idx}.scope",
@@ -1360,16 +1402,17 @@ def test_write_worker_burst_still_refuses_above_memory_high(tmp_path, probe, mon
         )
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
     tasks = tmp_path / "tasks"
+    old_ts = (now - timedelta(seconds=300)).isoformat()
     for idx in range(2):
         _record(
             tasks, f"burst-writer-{idx}", pid=20 + idx, mode="workspace-write", agent="claude",
             launch_mode="scope", launch_unit=f"burst-writer-{idx}",
-            started_at=(now - timedelta(seconds=300)).isoformat(),
+            started_at=old_ts, provider_started_at=old_ts,
         )
         _record(
             tasks, f"young-writer-{idx}", pid=30 + idx, mode="workspace-write", agent="codex",
             launch_mode="scope", launch_unit=f"young-writer-{idx}",
-            started_at=(now - timedelta(seconds=10)).isoformat(),
+            started_at=old_ts, provider_started_at=(now - timedelta(seconds=10)).isoformat(),
         )
     # One spawning write admission hold (claude:workspace-write = 2.5 GiB pending).
     _record(
@@ -1378,19 +1421,33 @@ def test_write_worker_burst_still_refuses_above_memory_high(tmp_path, probe, mon
     )
     limits = replace(_LIMITS, max_live_write_workers=10)
 
-    # Pending: 2*0.5 + 2*2.2 + 2.5 = 7.9 GiB; committed = 15.0 + 7.9 = 22.9 GiB.
+    # Sample 1 (during burst): Pending = 2*0.5 + 2*2.2 + 2.5 = 7.9 GiB; committed = 22.9 GiB.
     # Incoming claude:workspace-write (+2.5 GiB) -> 25.4 GiB > 24.0 GiB MemoryHigh -> REFUSED.
     decision = adm.evaluate(
         "workspace-write", tasks, pid_alive=lambda _pid: True, thresholds=limits, now=now, agent="claude",
     )
-
     assert not decision.admitted
     [failure] = decision.failures
     assert "lu.slice committed memory 22.9 GiB" in failure
     assert "plus a 2.5 GiB worker reserve (claude:workspace-write) exceeds MemoryHigh 24.0 GiB" in failure
-    record = decision.to_record()
-    assert record["pool_decayed_workers"] == 0
-    assert record["pool_committed_gib"] == pytest.approx(22.9, abs=0.05)
+    assert decision.to_record()["pool_decayed_workers"] == 0
+
+    # Sample 2 (F2 idle-dip regression check): both burst writers drop to 0.4 GiB non-cache between runs
+    # (pool drops by 3.2 GiB to 11.8 GiB). Because their monotone HWM stayed at 2.0 GiB, each still
+    # reserves 2.5 GiB (pending 2.1 GiB each, NOT 0.1 GiB): committed remains 11.8 + 4.2 + 4.4 + 2.5 = 22.9 GiB!
+    _fake_pool(pool, current=int(11.8 * _GIB), file_cache=0, high=24 * _GIB)
+    for idx in range(2):
+        _fake_pool(
+            pool / "lu-dispatch.slice" / f"burst-writer-{idx}.scope",
+            current=int(0.4 * _GIB), file_cache=0, peak=int(3.0 * _GIB),
+        )
+    idle_dip_decision = adm.evaluate(
+        "workspace-write", tasks, pid_alive=lambda _pid: True, thresholds=limits,
+        now=now + timedelta(seconds=30), agent="claude",
+    )
+    assert not idle_dip_decision.admitted
+    assert idle_dip_decision.to_record()["pool_decayed_workers"] == 0
+    assert idle_dip_decision.to_record()["pool_committed_gib"] == pytest.approx(22.9, abs=0.05)
 
 
 def test_replay_2026_12_04_admits_review_and_refuses_56_batch_fanout(tmp_path, probe, monkeypatch):
@@ -1424,7 +1481,8 @@ def test_replay_2026_12_04_admits_review_and_refuses_56_batch_fanout(tmp_path, p
         extra = {"orchestrator": {"stream": f"epic:{idx + 1}"}} if is_orch else {}
         _record(
             tasks_a, unit, pid=100 + idx, mode=wmode, agent=wagent,
-            launch_mode="scope", launch_unit=unit, started_at=started_at, **extra,
+            launch_mode="scope", launch_unit=unit, started_at=started_at,
+            provider_started_at=started_at, **extra,
         )
 
     # Confirm the legacy flat 2.0 GiB reserve model starved the review (committed > 35 GiB >> 24 GiB).
@@ -1441,7 +1499,7 @@ def test_replay_2026_12_04_admits_review_and_refuses_56_batch_fanout(tmp_path, p
     review_rec = review_decision.to_record()
     assert review_rec["live_workers"] == 18
     assert review_rec["worker_mem_reserve_class"] == "claude:read-only"
-    assert review_rec["worker_mem_reserve_gib"] == 0.75
+    assert review_rec["worker_mem_reserve_gib"] == 1.5
     assert review_rec["pool_committed_gib"] + review_rec["worker_mem_reserve_gib"] <= 24.0
     assert review_rec["pool_committed_gib"] < 15.0
 
@@ -1475,10 +1533,12 @@ def test_replay_2026_12_04_admits_review_and_refuses_56_batch_fanout(tmp_path, p
             refused_count += 1
             assert any("exceeds MemoryHigh 24.0 GiB" in f for f in decision.failures)
 
-    # With 7.5 GiB base and 0.6 GiB per agy:read-only batch, at most floor((24.0 - 7.5) / 0.6) = 27 fit.
+    # With 7.5 GiB base and 0.6 GiB per agy:read-only batch (1.43x observed 0.42 GiB max), at most 27 fit.
     assert admitted_count == 27
     assert refused_count == 29
     assert base_nonrec_gib + admitted_count * 0.6 <= memory_high_gib
+    # Even if every admitted batch simultaneously hits the observed 0.42 GiB agy:read-only peak, memory.high holds.
+    assert base_nonrec_gib + admitted_count * 0.42 <= memory_high_gib
 
     # --- Part C: 0.1.97 contract-canary shape (22 live workers, 9.4 GiB non-cache, realistic high page-cache peaks) ---
     pool_c = _fake_pool(
@@ -1506,7 +1566,8 @@ def test_replay_2026_12_04_admits_review_and_refuses_56_batch_fanout(tmp_path, p
         extra = {"orchestrator": {"stream": f"epic:{idx + 1}"}} if is_orch else {}
         _record(
             tasks_c, unit, pid=200 + idx, mode=wmode, agent=wagent,
-            launch_mode="scope", launch_unit=unit, started_at=started_at, **extra,
+            launch_mode="scope", launch_unit=unit, started_at=started_at,
+            provider_started_at=started_at, **extra,
         )
 
     live_workers_c = adm.scan_task_records(tasks_c, pid_alive=lambda _pid: True, now=now).live_workers
