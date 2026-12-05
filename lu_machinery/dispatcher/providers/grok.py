@@ -121,8 +121,9 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
             "--no-alt-screen", "--cwd", str(spec.worktree), "-m", spec.model, "--effort", effort,
             "--permission-mode", "bypassPermissions", "--always-approve", "--no-plan"]
     if spec.mode == "read-only":
-        # The OS boundary is the containment: Grok's own sandbox would nest a second bubblewrap, which cannot start.
-        argv += ["--sandbox", "disabled", "--no-memory", "--no-subagents"]
+        # The OS boundary is the containment; Grok's own profile stays at its built-in ``off``, whatever a
+        # configuration file or GROK_SANDBOX would choose.
+        argv += ["--sandbox", "off", "--no-memory", "--no-subagents"]
         argv += [argument for rule in _read_only_denies() for argument in ("--deny", rule)]
         argv += ["--disallowed-tools", ",".join((*_HEADLESS_REMOVED, _NO_EDIT_TOOL))]
     elif spec.mode == "workspace-write":

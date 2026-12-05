@@ -377,13 +377,29 @@ def _read_login(directory: Path) -> bytes:
     return data
 
 
-def _refresh_shaped(original: bytes, data: bytes) -> bool:
-    """Whether ``data`` only refreshes the ``original`` login: the same top-level keys, each value of the same JSON type.
+# Login fields that name the account, not its tokens: a refresh never changes them (Grok's per-issuer credential).
+_LOGIN_IDENTITY_FIELDS = frozenset({"user_id", "email", "oidc_issuer", "oidc_client_id", "auth_mode"})
 
-    Both are logins ``_read_login`` accepted (JSON objects within its size and depth bounds).
-    """
+
+def _same_shape(before: object, after: object) -> bool:
+    """Whether ``after`` keeps ``before``'s shape at every depth: the same object keys, list lengths and JSON types,
+    identity fields unchanged, and no string emptied."""
+    if isinstance(before, dict):
+        return isinstance(after, dict) and before.keys() == after.keys() and all(
+            before[key] == after[key] if key in _LOGIN_IDENTITY_FIELDS else _same_shape(before[key], after[key])
+            for key in before)
+    if isinstance(before, list):
+        return isinstance(after, list) and len(before) == len(after) and all(map(_same_shape, before, after))
+    if isinstance(before, str):
+        return isinstance(after, str) and (bool(after) or not before)
+    return type(before) is type(after)
+
+
+def _refresh_shaped(original: bytes, data: bytes) -> bool:
+    """Whether ``data`` only refreshes the ``original`` login (``_same_shape``): token values may change, the account
+    and the structure may not. Both are logins ``_read_login`` accepted (JSON objects within its bounds)."""
     before, after = (json_depth.loads(login, max_depth=64) for login in (original, data))
-    return before.keys() == after.keys() and all(type(before[key]) is type(after[key]) for key in before)
+    return _same_shape(before, after)
 
 
 def _save_login(target: Path, copy: Path, original: bytes) -> dict[str, str]:
@@ -391,7 +407,8 @@ def _save_login(target: Path, copy: Path, original: bytes) -> dict[str, str]:
 
     Only what ``_read_login`` accepts is saved, and only a refresh of the original (``_refresh_shaped``): the run's
     agent and its tools can read and write the copy, so any other login it leaves there (another account, a
-    stripped or extended one) stays in the discarded copy (#2133). It goes to a fresh temporary sibling renamed over
+    stripped, extended or restructured one, at any depth) stays in the discarded copy (#2133). A same-account
+    token replacement still passes; only a credential broker would close that. It goes to a fresh temporary sibling renamed over
     the host file, so a concurrent reader or saver sees one whole login (the last save wins), and nothing the worker
     planted in its copy (a FIFO, a link) is followed, waited on or carried over. The result names a fixed reason,
     never content.

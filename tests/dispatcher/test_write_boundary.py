@@ -491,22 +491,45 @@ def test_no_github_write_authority_is_reachable_inside_any_route(primary, monkey
         assert "sources_mcp" not in result
 
 
-@pytest.mark.parametrize("replacement", ['{"accessToken": "other-account", "planted": true}', '{}',
-                                         '{"accessToken": ["not", "a", "token"]}'],
-                         ids=["extra-key", "stripped", "retyped"])
-def test_login_save_back_refuses_a_login_that_is_not_a_refresh(primary, replacement):
+# A native Grok login: one credential per issuer and client, nested (the CLI's auth model).
+_GROK_LOGIN = {"https://auth.x.ai::client-1": {
+    "key": "tok-2133-sentinel", "auth_mode": "oauth", "create_time": 1, "expires_at": 2, "user_id": "u-1",
+    "email": "user@example.invalid", "refresh_token": "ref-2133-sentinel", "oidc_issuer": "https://auth.x.ai",
+    "oidc_client_id": "client-1"}}
+_GROK_CRED = _GROK_LOGIN["https://auth.x.ai::client-1"]
+
+
+@pytest.mark.parametrize(("original", "replacement", "saved"), [
+    ({"accessToken": "tok-2133-sentinel"}, {"accessToken": "other-account", "planted": True}, False),
+    ({"accessToken": "tok-2133-sentinel"}, {}, False),
+    ({"accessToken": "tok-2133-sentinel"}, {"accessToken": ["not", "a", "token"]}, False),
+    (_GROK_LOGIN, {"https://auth.x.ai::client-1": {**_GROK_CRED, "key": "tok-new", "expires_at": 3}}, True),
+    (_GROK_LOGIN, {"https://auth.x.ai::client-1": {}}, False),
+    (_GROK_LOGIN, {"https://auth.x.ai::client-1": {**_GROK_CRED, "user_id": "u-2", "email": "x@example.invalid"}},
+     False),
+    (_GROK_LOGIN, {"https://auth.x.ai::client-1": {**_GROK_CRED, "planted": True}}, False),
+    (_GROK_LOGIN, {"https://auth.x.ai::client-1": {**_GROK_CRED, "refresh_token": ""}}, False),
+], ids=["extra-key", "stripped", "retyped", "grok-refresh", "grok-stripped-inside", "grok-other-account",
+        "grok-extended-inside", "grok-emptied-token"])
+def test_login_save_back_refuses_a_login_that_is_not_a_refresh(primary, original, replacement, saved):
     """Defect class (#2133): the run's agent or a repository-provided tool rewrites its task-local login copy (another
-    account, a stripped or extended login) and the save-back carries it over the shared host login. Only a refresh
-    of the original's shape is saved; anything else is refused with a typed reason and the host login is unchanged."""
+    account, a stripped, extended or restructured login, at any depth) and the save-back carries it over the shared
+    host login. Only a refresh of the original's shape (token values, same account) is saved; anything else is
+    refused with a typed reason and the host login is unchanged."""
     home = Path(write_boundary.os.environ["HOME"])
     login = home / ".config/cursor"
     login.mkdir(parents=True, exist_ok=True)
-    original = '{"accessToken": "tok-2133-sentinel"}'
-    (login / "auth.json").write_text(original)
-    code, receipt = _run(primary, f"printf '%s' '{replacement}' > {login}/auth.json", "--credential", str(login))
+    (login / "auth.json").write_text(json.dumps(original))
+    # Written inside the run, where only the login copy is visible (no single quotes occur in these logins).
+    code, receipt = _run(primary, f"printf '%s' '{json.dumps(replacement)}' > {login}/auth.json",
+                         "--credential", str(login))
     assert code == 0 and receipt["status"] == "ran", receipt
-    assert receipt["login_save"] == [{"status": "refused", "reason": "not_refresh_shaped"}]
-    assert (login / "auth.json").read_text() == original
+    if saved:
+        assert receipt["login_save"] == [{"status": "saved"}]
+        assert json.loads((login / "auth.json").read_text()) == replacement
+    else:
+        assert receipt["login_save"] == [{"status": "refused", "reason": "not_refresh_shaped"}]
+        assert json.loads((login / "auth.json").read_text()) == original
     assert "tok-2133-sentinel" not in json.dumps(receipt)
 
 

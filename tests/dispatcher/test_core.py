@@ -490,12 +490,12 @@ def test_read_only_mode_denies_edits_on_every_provider(sandbox, tmp_path, monkey
         assert {"--disable-write", "--disable-shell"} <= set(argv)
     elif agent == "grok":
         # Headless: every tool is approved without a prompt, and the denies win over that approval. The write
-        # boundary holds the policy; Grok's own sandbox, which would nest a second bubblewrap, stays off.
+        # boundary holds the policy; Grok's own sandbox profile is its built-in ``off``.
         denies = {argv[index + 1] for index, part in enumerate(argv) if part == "--deny"}
         assert {"Write", "Edit", "Bash(git push *)", "Bash(gh pr merge *)"} <= denies and "Bash" not in denies
         assert {"--always-approve", "--no-plan"} <= set(argv)
         assert argv[argv.index("--permission-mode") + 1] == "bypassPermissions"
-        assert argv[argv.index("--sandbox") + 1] == "disabled"
+        assert argv[argv.index("--sandbox") + 1] == "off"  # the CLI's built-in no-sandbox profile
         assert argv[argv.index("--disallowed-tools") + 1].split(",") == [
             "ask_user_question", "scheduler_create", "monitor", "workflow", "search_replace"]
         assert invocation.env["GROK_DISABLE_AUTOUPDATER"] == "1" and invocation.stdin is None
