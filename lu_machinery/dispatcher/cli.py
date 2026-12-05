@@ -609,7 +609,8 @@ def choose_account(args, agent: str) -> dict | None:
     A pinned label wins and records its ``--account-reason`` (``None`` when unstated). A review
     keeps the default account, the one the reviewer resolver judged the seat on. Any other
     unpinned dispatch takes :func:`pool_pace.choose`: the eligible account furthest behind pace,
-    else the default. The record lists every candidate's inputs and goes on the task record.
+    else the default. The record lists every candidate's inputs and goes on the task record; a
+    pace choice is also printed as one stderr line (a kept default is recorded, not printed).
     """
     from lu_machinery.dispatcher import admission, pool_pace, pool_selector
 
@@ -642,7 +643,7 @@ def choose_account(args, agent: str) -> dict | None:
             args.claude_account = record["chosen"]
         else:
             args.codex_account = record["chosen"]
-    print(pool_pace.summary(record), file=sys.stderr)
+        print(pool_pace.summary(record), file=sys.stderr)
     return record
 
 
