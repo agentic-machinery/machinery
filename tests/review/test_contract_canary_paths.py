@@ -919,7 +919,7 @@ def test_an_ambiguous_dispatch_outcome_is_never_launched_again(code, stderr, rec
     assert checked == (["canary-codex"] if code == 3 and stderr == _POOL_REFUSAL else [])
 
 
-@pytest.mark.parametrize("timed_out", ["agy", "claude", "codex", "cursor"])
+@pytest.mark.parametrize("timed_out", ["agy", "claude", "codex"])  # the routes _RUN_MODELS runs (#2133)
 def test_every_route_runs_under_the_hold_and_a_timed_out_route_fails_distinctly(
     runner_roots, monkeypatch, capsys, timed_out,
 ):
