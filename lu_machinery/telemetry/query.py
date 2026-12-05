@@ -2,7 +2,8 @@
 
 One reader for the Monitor routes under ``/api/telemetry/v1`` and for the agent CLI
 (``.venv/bin/python -m lu_machinery.telemetry.query``). ``trace`` and ``work-item`` show a timeline by task,
-ticket or PR, from dispatch through review, CI and merge.
+ticket or PR, from dispatch through review, CI and merge; ``trace`` also groups the task's events, metrics, logs and
+trace context by its ``task_id`` (``records``).
 Other queries include ``errors`` (failures in a window), ``triggers`` (per reviewed head: an observed CI trigger, a clean exact run, or
 missing coverage), ``tests`` (the exact failing tests of one CI attempt), ``deploy-check`` (the live service
 revision and a regression check against a comparable baseline), ``capacity`` (recorded admission constraints
@@ -63,6 +64,20 @@ class QuerySettings:
     deploy_min_samples: int = 5  # settlements each window needs before a regression verdict
     junit_max_files: int = 64
     junit_max_file_bytes: int = 8 * 1024 * 1024
+    # The task-keyed stores a trace reads besides the v2 log (#1712): (record kind, source name, directory below the
+    # batch state, file name pattern, bounded fields returned from the newest matching record).
+    task_ledgers: tuple[tuple[str, str, tuple[str, ...], str, tuple[str, ...]], ...] = (
+        ("events", "telemetry_v1", ("telemetry", "events"), r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.jsonl", ()),
+        ("events", "primary_integrity", ("telemetry", "primary-integrity"), r"events\.jsonl", ()),
+        ("metrics", "model_stats", ("model-stats",), r"rows\.jsonl",
+         ("status", "started_at", "finished_at", "duration_s", "tokens", "usage_known")),
+        ("metrics", "review_publications", ("model-stats",), r"publications\.jsonl", ()),
+        ("metrics", "verdict_receipts", ("model-stats",), r"verdict-receipts\.jsonl", ()),
+        ("metrics", "finding_outcomes", ("model-stats",), r"finding-outcomes\.jsonl", ()),
+        ("metrics", "api_usage", ("api_usage",), r"usage_[A-Za-z0-9._-]+\.jsonl", ()),
+    )
+    task_log_dir: tuple[str, ...] = ("tasks", "logs")
+    ledger_max_bytes: int = 256 * 1024 * 1024  # per file; a larger file makes its store unknown, never partly read
 
 
 DEFAULT_SETTINGS = QuerySettings()
@@ -465,9 +480,10 @@ def _task_events(events: Sequence[dict[str, Any]], task_id: str) -> list[dict[st
         raise NotFound(task_id)
     spans = {(event.get("trace_id"), event.get("span_id")) for event in own
              if event["event_type"] == emit.SETTLEMENT_EVENT and event.get("trace_id") and event.get("span_id")}
+    named = {id(event) for event in own}  # an event naming the task and linked by span is still one event
     for event in events:
         kind = event["event_type"]
-        if kind == emit.SETTLEMENT_EVENT:
+        if kind == emit.SETTLEMENT_EVENT or id(event) in named:
             continue
         if ((kind == emit.REVIEW_EVENT and (event.get("trace_id"), event.get("parent_span_id")) in spans)
                 or (kind == emit.CI_EVENT and (event.get("trace_id"), event.get("span_id")) in spans)
@@ -571,8 +587,173 @@ def trace(read: _Read, task_id: str, *, state_root: Path | None = None, offset: 
     tickets = {ticket.lower()} if ticket is not None and ticket != "none" else set()
     prs = set().union(*(_pr_keys(event) for event in own if event["event_type"] != emit.MERGE_GROUP_EVENT))
     selected = _work_events(read.events, own, tickets, prs)
-    return _work_result(read, selected, query="trace", task_id=task_id, ticket=ticket, prs=prs,
-                        state_root=state_root, offset=offset, settings=settings)
+    answer = _work_result(read, selected, query="trace", task_id=task_id, ticket=ticket, prs=prs,
+                          state_root=state_root, offset=offset, settings=settings)
+    answer["result"]["records"] = task_records(read, task_id, own, selected, settings=settings)
+    return answer
+
+
+# --- One task's records of every kind (#1712) ----------------------------------------------------------------------
+#
+# Every record a dispatched task writes carries its ``task_id``: the v2 events, the legacy v1 events and the
+# primary-integrity log as a field, the model-stats and usage ledgers as a field, the task's own logs in their file
+# names (``<task_id>.stdout.log``, ``<task_id>.stderr.log``, ``<task_id>.<run_nonce>.sources.jsonl``), and its trace
+# context on its events. ``records`` groups them by kind. A source is ``present`` (with a count), ``missing`` (no
+# store, or no record of this task in it), ``unknown`` (unreadable, oversize, or lines naming the task that do not
+# parse) or ``withheld`` (a public caller reads only the public v2 log). A kind is ``present`` when any source is,
+# else ``unknown`` when any source is, else ``withheld`` or ``missing``: never an empty list.
+
+RECORD_KINDS = ("events", "metrics", "logs", "traces")
+_LOG_STREAMS = ("stdout", "stderr")
+_WITHHELD = {"state": "withheld", "reason": "trusted_scope_only"}
+
+
+def _open_store(batch_state: Path, parts: Sequence[str]) -> int:
+    """A directory fd below ``batch_state``, opened one component at a time without following a link below it."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(batch_state, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)  # the caller chose the store root
+    try:
+        for part in parts:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _bounded(value: object) -> bool:
+    if value is None or isinstance(value, bool | int | float):
+        return True
+    if isinstance(value, str):
+        return len(value) <= 64
+    return isinstance(value, dict) and len(value) <= 8 and all(
+        isinstance(key, str) and len(key) <= 64 and (item is None or type(item) is int) for key, item in value.items())
+
+
+def _ledger(directory: int, names: Sequence[str], task_id: str, fields: Sequence[str],
+            settings: QuerySettings) -> dict[str, Any]:
+    """Count the records naming ``task_id`` in the ``names`` files of one store (a cheap byte filter first)."""
+    needle = json.dumps(task_id).encode()
+    count = unparsed = 0
+    newest: Mapping[str, Any] | None = None
+    for name in names:
+        try:
+            fd = safe_open_below(directory, name, os.O_RDONLY)
+        except FileNotFoundError:
+            continue  # removed by retention between the listing and the open
+        except OSError:
+            return {"state": "unknown", "reason": "store_unreadable"}
+        with os.fdopen(fd, "rb") as stream:
+            if os.fstat(stream.fileno()).st_size > settings.ledger_max_bytes:
+                return {"state": "unknown", "reason": "store_oversize"}
+            for line in stream:
+                if needle not in line:
+                    continue
+                try:
+                    record = json_depth.loads(line, max_depth=64)
+                except (ValueError, RecursionError):
+                    unparsed += 1
+                    continue
+                if isinstance(record, dict) and record.get("task_id") == task_id:
+                    count += 1
+                    newest = record
+    if count:
+        found: dict[str, Any] = {"state": "present", "count": count}
+        if fields and newest is not None:
+            found["latest"] = {name: newest.get(name) for name in fields if _bounded(newest.get(name))}
+        return found
+    if unparsed:
+        return {"state": "unknown", "reason": "unparsed_lines_name_the_task"}
+    return {"state": "missing", "reason": "no_record_of_the_task"}
+
+
+def _ledger_source(batch_state: Path, parts: Sequence[str], pattern: str, task_id: str, fields: Sequence[str],
+                   settings: QuerySettings) -> dict[str, Any]:
+    try:
+        directory = _open_store(batch_state, parts)
+    except FileNotFoundError:
+        return {"state": "missing", "reason": "no_store"}
+    except OSError:
+        return {"state": "unknown", "reason": "store_unreadable"}
+    try:
+        names = sorted(name for name in os.listdir(directory) if re.fullmatch(pattern, name))
+        return _ledger(directory, names, task_id, fields, settings) if names else {
+            "state": "missing", "reason": "no_store"}
+    except OSError:
+        return {"state": "unknown", "reason": "store_unreadable"}
+    finally:
+        os.close(directory)
+
+
+def _log_sources(batch_state: Path, task_id: str, nonces: Iterable[str],
+                 settings: QuerySettings) -> dict[str, dict[str, Any]]:
+    """The task's own log files by stream: their sizes, never their text or location."""
+    names = {stream: f"{task_id}.{stream}.log" for stream in _LOG_STREAMS}
+    names.update({f"sources.{nonce}": f"{task_id}.{nonce}.sources.jsonl" for nonce in sorted(nonces)})
+    try:
+        directory = _open_store(batch_state, settings.task_log_dir)
+    except FileNotFoundError:
+        return {"logs": {"state": "missing", "reason": "no_store"}}
+    except OSError:
+        return {"logs": {"state": "unknown", "reason": "store_unreadable"}}
+    found: dict[str, dict[str, Any]] = {}
+    try:
+        for stream, name in names.items():
+            try:
+                fd = safe_open_below(directory, name, os.O_RDONLY)
+            except FileNotFoundError:
+                if stream in _LOG_STREAMS:
+                    found[stream] = {"state": "missing", "reason": "no_record_of_the_task"}
+                continue  # a run without a Sources relay writes no capture
+            except OSError:
+                found[stream] = {"state": "unknown", "reason": "store_unreadable"}
+                continue
+            try:
+                found[stream] = {"state": "present", "bytes": os.fstat(fd).st_size}
+            finally:
+                os.close(fd)
+    finally:
+        os.close(directory)
+    return found
+
+
+def _trace_source(own: Sequence[Mapping[str, Any]], task_id: str, settings: QuerySettings) -> dict[str, Any]:
+    spans = [{"trace_id": event["trace_id"], "span_id": event.get("span_id"),
+              "parent_span_id": event.get("parent_span_id"), "run_nonce": event.get("run_nonce")}
+             for event in sorted(own, key=_event_time)
+             if event["event_type"] in {emit.SETTLEMENT_EVENT, emit.REVIEW_EVENT} and event.get("task_id") == task_id
+             and isinstance(event.get("trace_id"), str)]
+    if not spans:
+        return {"state": "missing", "reason": "no_trace_context_recorded"}
+    return {"state": "present", "count": len(spans), "trace_ids": sorted({span["trace_id"] for span in spans}),
+            "spans": spans[-settings.max_items:]}
+
+
+def _kind_state(sources: Mapping[str, Mapping[str, Any]]) -> str:
+    states = {source["state"] for source in sources.values()}
+    return next((state for state in ("present", "unknown", "withheld") if state in states), "missing")
+
+
+def task_records(read: _Read, task_id: str, own: Sequence[Mapping[str, Any]], selected: Sequence[Mapping[str, Any]],
+                 *, settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
+    """One task's events, metrics, logs and traces by kind; a public caller gets only the public v2 log."""
+    mine = [event for event in own if _matches_task(event, task_id)]
+    by_type = Counter(event["event_type"] for event in mine)
+    sources: dict[str, dict[str, dict[str, Any]]] = {kind: {} for kind in RECORD_KINDS}
+    sources["events"]["telemetry_v2"] = {"state": "present", "count": len(mine), "by_type": dict(sorted(by_type.items())),
+                                         "linked": len(selected) - len(mine)}
+    sources["traces"]["trace_context"] = _trace_source(own, task_id, settings)
+    trusted = read.caller is TRUSTED_CALLER
+    for kind, name, parts, pattern, fields in settings.task_ledgers:
+        sources[kind][name] = (_ledger_source(read.batch_state, parts, pattern, task_id, fields, settings)
+                               if trusted else dict(_WITHHELD))
+    nonces = {event["run_nonce"] for event in mine
+              if event["event_type"] == emit.SETTLEMENT_EVENT and isinstance(event.get("run_nonce"), str)}
+    sources["logs"] = (_log_sources(read.batch_state, task_id, nonces, settings) if trusted
+                       else {stream: dict(_WITHHELD) for stream in _LOG_STREAMS})
+    return {kind: {"state": _kind_state(sources[kind]), "sources": sources[kind]} for kind in RECORD_KINDS}
 
 
 def work_item(read: _Read, *, ticket: str | None = None, repo: str | None = None, pr: int | None = None,
@@ -1300,7 +1481,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--junit-root", type=Path, default=None,
                         help="Staged attempt JUnit root (default <batch-state>/telemetry/junit)")
     sub = parser.add_subparsers(dest="query", required=True)
-    one = sub.add_parser("trace", help="one task's ticket, timeline and failed stage")
+    one = sub.add_parser("trace", help="one task's ticket, timeline, failed stage and records of every kind")
     one.add_argument("task_id")
     one.add_argument("--offset", type=int, default=0, help="skip this many newest timeline events")
     work = sub.add_parser("work-item", help="the timeline for a ticket or a repository PR")

@@ -29,7 +29,7 @@ The global options (`--scope`, `--batch-state`, `--junit-root`) go before the su
 | Question | CLI | Monitor route |
 | --- | --- | --- |
 | Which tasks were active recently? | *(Monitor UI picker)* | `/api/telemetry/v1/tasks?hours=24&limit=200` |
-| What is my task's ticket, and which stage failed? | `.venv/bin/python -m lu_machinery.telemetry.query trace <task-id>` | `/api/telemetry/v1/trace/<task-id>` |
+| What is my task's ticket, which stage failed, and which records did it write? | `.venv/bin/python -m lu_machinery.telemetry.query trace <task-id>` | `/api/telemetry/v1/trace/<task-id>` |
 | What happened on this ticket or PR? | `... query work-item --ticket owner/repo#N` or `... query work-item --repo <key> --pr <N>` | `/api/telemetry/v1/work-item?ticket=owner%2Frepo%23N` or `/api/telemetry/v1/work-item?repo=<key>&pr=<N>` |
 | What failed recently? | `... query errors --hours 6` (or `--since <ISO time>`) | `/api/telemetry/v1/errors?hours=6` |
 | Did CI observe the reviewer's trigger, or is the path uncovered? | `... query triggers --repo <fleet key> --pr <N>` | `/api/telemetry/v1/triggers?repo=<key>&pr=<N>` |
@@ -65,6 +65,23 @@ How to read the answers:
   | `task.settled` | `repo` and integer `pr` identify the PR when known; `pr_source` says where it came from: `dispatched` (the PR the task was dispatched for), `merged_delivery` (its verified merged delivery) or `opened` (the one PR it opened, in any state, so an author run joins its PR while it is open, closed or merged by a successor). `opened_prs` lists the PRs the task opened from its own branch since it started (empty when none); it is null when the settlement could not read them (`opened_prs_lookup` in the task record) and on runs settled before it was recorded. `requested_task_id` is the ID supplied to a refused dispatch. `delegated_children` holds the known live child IDs when visible to the caller. `settle_cause` holds the typed cause, including `orchestrator_orphaned_children`. |
   | `ci.result` | `repo`, integer `pr`, and `head_sha` identify the PR and its head. `ticket` names the issue when resolvable. `binding` is `exact` when the run ran this head and its `pull_requests[]` names this PR alone. It is `by_head_sha` when the run ran this head but the list is unreadable (missing, not a list, or with any malformed row) or names this PR with others. Otherwise it is `unbound` with a `binding_reason`. The keeper writes no event for a readable list that excludes this PR, including an empty one. |
   | `merge_group.result` | `pr` is a list of PR numbers for the candidate's observed queue ref. `head_sha`, `ticket`, `binding`, and `binding_reason` describe that association. `receipts` names candidate membership, and `blamed_pr` identifies a PR when the evidence attributes a failure to it. |
+
+  `records` groups everything the task wrote by its `task_id`, in four kinds: `events`, `metrics`, `logs` and
+  `traces`. Each kind has a `state` and its `sources`:
+
+  | Kind | Sources |
+  | --- | --- |
+  | `events` | `telemetry_v2` (this log: `count` and `by_type` of the events naming the task, `linked` for the PR, review and CI events joined to it), `telemetry_v1` (the legacy event files), `primary_integrity` |
+  | `metrics` | `model_stats` (the settlement row; `latest` gives its status, times, duration and tokens), `review_publications`, `verdict_receipts`, `finding_outcomes`, `api_usage` |
+  | `logs` | `stdout` and `stderr` (the task's own log files) and `sources.<run_nonce>` (a run's Sources relay capture); sizes only, never text or locations |
+  | `traces` | `trace_context`: the trace and span IDs on the task's settlement and review events |
+
+  A source is `present` (with a `count` or `bytes`), `missing` (`no_store`, or `no_record_of_the_task`), `unknown`
+  (`store_unreadable`, `store_oversize` past `QuerySettings.ledger_max_bytes`, or `unparsed_lines_name_the_task`) or
+  `withheld` (`trusted_scope_only`: public callers read only the public v2 log). A kind is `present` when any source
+  is, else `unknown`, `withheld` or `missing`, in that order: missing data is never an empty list or a zero.
+  `ci.result`, `merge_group.result` and `pr.landed` are PR records written by the keeper and closeout. They carry no
+  `task_id` and join a task through its recorded span and PR, as in `timeline`.
 
   Trusted local traces also read the issue's canonical lifecycle ledger when available. Each
   `acceptance_criteria` entry gives the criterion ID, due state, and state at the latest reconciliation.

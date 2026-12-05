@@ -799,3 +799,145 @@ def test_before_hold_refusal_keeps_request_time_and_untimed_review_stays_unknown
     (run,) = _runs(spans_state)
     assert run["stage_seconds"]["review"] is None and run["unknown_reasons"]["review"] == "endpoint_missing"
     assert [span["seconds"] for span in run["spans"] if span["stage"] == "review"] == [600.0, None]
+
+
+_TASK = "corr-task-1"
+_TRACE = {"trace_id": "c1" * 16, "span_id": "d1" * 8}
+_NONCE = "c0ffee" * 5 + "c0"  # the dispatcher mints 32 hex digits
+
+
+def _correlated_task(batch_state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
+    """Every record type one dispatched task produces, written by its real producer into ``batch_state``."""
+    from lu_machinery.agent_runtime import primary_tree_watch, usage
+    from lu_machinery.api import model_stats_rows as rows
+    from lu_machinery.dispatcher import store, write_boundary
+    from lu_machinery.research import consumption
+
+    monkeypatch.setattr(emit_mod, "disk_space", fixtures._ample_disk)
+    head = fixtures.SHA["fix"]
+    record = {"task_id": _TASK, "run_nonce": _NONCE, "repo": "pub", "pr": 171, "pinned_head": head,
+              "agent": "claude", "mode": "read-only", "status": "done", "started_at": _at(0), "finished_at": _at(5),
+              "duration_s": 300.0, "ticket": fixtures.TICKET, **_TRACE}
+    fixtures._settle(batch_state, NOW, **record)
+    fixtures._append(batch_state, emit_mod.review_round_event(
+        record, pr=171, reviewed_sha=head, review_round=1, verdict="APPROVED", now=NOW, repos=REPOS), NOW)
+    ci = emit_mod.ci_result_event(
+        repo="pub", visibility="public", pr=171, pr_head_sha=head, runs=[fixtures._run(5171, 1, head, "success")[0]],
+        tested_sha=fixtures.SHA["tested"], jobs=fixtures._run(5171, 1, head, "success")[1], jobs_attempt=1,
+        owners=[{**record, "head_sha": head}], now=NOW, repos=REPOS, run_names_pr=True)
+    fixtures._append(batch_state, ci, NOW)
+
+    monkeypatch.delenv("LU_TELEMETRY_DISABLED", raising=False)
+    monkeypatch.setenv("LU_TELEMETRY_EVENTS_DIR", str(batch_state / "telemetry" / "events"))
+    consumption.emit_consumption(task_id=_TASK, research_id="research-1", status=200)
+    primary_tree_watch.PrimaryTreeWatch(
+        main_root=tmp_path, baseline=set(), agent_name="claude", mode="workspace-write", task_id=_TASK,
+        worktree=tmp_path, interval_s=1.0, event_sink=None,
+        state_dir=batch_state / "telemetry" / "primary-integrity")._record(["tracked.py"])
+
+    task_path = batch_state / "tasks" / f"{_TASK}.json"
+    rows.append_row(batch_state, rows.summary_row(task_path, record))
+    rows.record_publications(batch_state, [rows.publication(
+        task_id=_TASK, repository="example-org/pub", pr=171, head=head, verdict="APPROVED", published_at=_at(6))])
+    rows.record_verdict_receipts(batch_state, [rows.verdict_receipt(
+        task_id=_TASK, repository="example-org/pub", pr=171, head=head, verdict="APPROVED", published_at=_at(6),
+        second_review=True)])
+    rows.record_finding_outcomes(batch_state, [rows.finding_outcome(
+        kind="contest", task_id=_TASK, repository="example-org/pub", pr=171, finding_id="F1", head=head,
+        started_at=_at(0), contested_by="corr-task-2", recorded_at=_at(7))])
+    (batch_state / "api_usage").mkdir()
+    monkeypatch.setattr(usage, "_usage_dir", lambda: batch_state / "api_usage")
+    usage.write_record({"ts": _at(5), "agent": "claude", "entrypoint": "dispatch", "model": "claude-opus-5-5",
+                        "outcome": "success", "task_id": _TASK})
+
+    stdout, stderr = store.name_stream_logs({}, task_path)
+    stdout.parent.mkdir(parents=True)
+    stdout.write_text("provider output\n", encoding="utf-8")
+    stderr.write_text("", encoding="utf-8")
+    write_boundary.sources_capture_path(batch_state / "tasks", _TASK, _NONCE).write_text("{}\n", encoding="utf-8")
+    return ci
+
+
+def test_every_record_type_carries_task_id(batch_state: Path, tmp_path: Path,
+                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a record a dispatched task produces is written without the task identifier, so one query
+    cannot return the task's events, metrics, logs and traces together."""
+    state = tmp_path / "correlated" / "batch_state"
+    state.mkdir(parents=True)
+    ci = _correlated_task(state, tmp_path, monkeypatch)
+    pr_records = {emit_mod.CI_EVENT, emit_mod.MERGE_GROUP_EVENT, emit_mod.LANDING_EVENT}  # PR records: keeper, closeout
+    task_records = {kind for kind, (required, _) in emit_mod._SCHEMAS.items() if "task_id" in required}
+    assert task_records | pr_records == emit_mod.EVENT_TYPES and not task_records & pr_records
+    written = [path for path in state.rglob("*") if path.is_file() and path.suffix in {".jsonl", ".log"}]
+    assert {path.parent.name for path in written} == {
+        "public", "events", "primary-integrity", "model-stats", "api_usage", "logs"}
+    for path in written:
+        if path.parent.name == "logs":
+            assert path.name.startswith(f"{_TASK}."), path.name  # a log carries the task id in its name
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            record = json.loads(line)
+            if record.get("event_type") not in pr_records:
+                assert record.get("task_id") == _TASK, (path.name, line[:120])
+
+    result = query.trace(query.open_read(state, query.TRUSTED_CALLER, repos=REPOS), _TASK)["result"]
+    records = result["records"]
+    assert list(records) == list(query.RECORD_KINDS)
+    for kind, found in records.items():
+        assert found["state"] == "present", kind
+        assert {name: source["state"] for name, source in found["sources"].items()} == dict.fromkeys(
+            found["sources"], "present"), kind
+    configured = {(kind, name) for kind, name, *_ in query.DEFAULT_SETTINGS.task_ledgers}
+    assert configured <= {(kind, name) for kind in records for name in records[kind]["sources"]}
+    events = records["events"]["sources"]["telemetry_v2"]
+    # The keeper's ci.result is a PR record joined to its owner's span, so it is linked, never counted as own.
+    assert events["by_type"] == {emit_mod.REVIEW_EVENT: 1, emit_mod.SETTLEMENT_EVENT: 1}
+    assert events["linked"] >= 1 and ci["span_id"] == _TRACE["span_id"]
+    assert records["metrics"]["sources"]["model_stats"]["latest"]["duration_s"] == 300.0
+    assert set(records["logs"]["sources"]) == {"stdout", "stderr", f"sources.{_NONCE}"}
+    assert records["traces"]["sources"]["trace_context"]["trace_ids"] == [_TRACE["trace_id"]]
+
+
+def test_query_reports_missing_record_types(batch_state: Path, tmp_path: Path,
+                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: missing data shown as empty: a record type the task has none of, cannot be read, or the caller
+    may not see comes back as an empty list or zero count instead of a typed missing, unknown or withheld state."""
+    fix = "heldout-fix-1"
+    trusted = query.trace(query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS), fix)["result"]["records"]
+    assert {kind: found["state"] for kind, found in trusted.items()} == {
+        "events": "present", "metrics": "missing", "logs": "missing", "traces": "present"}
+    assert trusted["metrics"]["sources"]["model_stats"] == {"state": "missing", "reason": "no_store"}
+    assert trusted["logs"]["sources"] == {"logs": {"state": "missing", "reason": "no_store"}}
+    untraced = query.trace(query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS),
+                           "heldout-deploy-before-0")["result"]["records"]["traces"]
+    assert untraced == {"state": "missing", "sources": {
+        "trace_context": {"state": "missing", "reason": "no_trace_context_recorded"}}}
+
+    public = query.trace(_public(batch_state), fix)["result"]["records"]
+    assert public["metrics"]["state"] == public["logs"]["state"] == "withheld"
+    assert {source["reason"] for kind in ("metrics", "logs") for source in public[kind]["sources"].values()} == {
+        "trusted_scope_only"}
+
+    _correlated_task(batch_state, tmp_path, monkeypatch)
+    (batch_state / "tasks" / "logs" / f"{_TASK}.stderr.log").unlink()
+    with (batch_state / "model-stats" / "publications.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(f'{{"task_id": "{_TASK}", truncated\n')
+    usage_dir = batch_state / "api_usage"
+    usage_dir.rename(batch_state / "api_usage_real")
+    usage_dir.symlink_to(batch_state / "api_usage_real")
+    small = query.QuerySettings(ledger_max_bytes=64)
+    read = query.open_read(batch_state, query.TRUSTED_CALLER, repos=REPOS)
+    records = query.trace(read, _TASK)["result"]["records"]
+    assert records["logs"]["sources"]["stderr"] == {"state": "missing", "reason": "no_record_of_the_task"}
+    assert records["metrics"]["sources"]["review_publications"]["state"] == "present"
+    assert records["metrics"]["sources"]["api_usage"] == {"state": "unknown", "reason": "store_unreadable"}
+    oversize = query.trace(read, _TASK, settings=small)["result"]["records"]["metrics"]
+    assert oversize["state"] == "unknown"
+    assert oversize["sources"]["model_stats"] == {"state": "unknown", "reason": "store_oversize"}
+    (batch_state / "model-stats" / "verdict-receipts.jsonl").write_text(
+        f'{{"task_id": "{_TASK}", broken\n', encoding="utf-8")
+    receipts = query.trace(read, _TASK)["result"]["records"]["metrics"]["sources"]["verdict_receipts"]
+    assert receipts == {"state": "unknown", "reason": "unparsed_lines_name_the_task"}
+    for answer in (trusted, public, records, oversize):
+        for found in answer.values() if "state" not in answer else (answer,):
+            assert found["state"] in {"present", "missing", "unknown", "withheld"} and found["sources"]
