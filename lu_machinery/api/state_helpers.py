@@ -124,16 +124,24 @@ class PeriodicSnapshot[T]:
             )
         return entry[1], max(0.0, _ttl_clock() - entry[0])
 
-    def _join_wake_refresh(self) -> None:
-        """Wake a dormant writer; off its event loop, wait for that refresh to settle.
+    def read_stored(self, *, wake: bool = True) -> tuple[T, float] | None:
+        """The last observation and its age, or None before the first; never waits.
 
-        Every reader that arrives before the wake-up refresh settles joins it,
-        not only the one that woke the writer.
+        With ``wake`` the read counts as demand and wakes a dormant writer, sharing
+        one wake-up with any concurrent :meth:`read`. The observation returned is the
+        stored one: a wake cannot make it fresh, so the caller labels it by its age.
         """
+        if wake:
+            self._signal_demand()
+        entry = self._entry
+        return None if entry is None else (entry[1], max(0.0, _ttl_clock() - entry[0]))
+
+    def _signal_demand(self) -> int | None:
+        """Record a read and wake a dormant writer; the attempt count a reader may wait past, else None."""
         loop, wake = self._loop, self._wake
         if loop is None or wake is None:
             self._demand.touch()
-            return
+            return None
         with self._settled:
             woke = self._demand.touch() and self._pending is None
             if woke:
@@ -145,7 +153,17 @@ class PeriodicSnapshot[T]:
             except RuntimeError:  # the loop already closed at shutdown
                 with self._settled:
                     self._pending = None
-                return
+                return None
+        return pending
+
+    def _join_wake_refresh(self) -> None:
+        """Wake a dormant writer; off its event loop, wait for that refresh to settle.
+
+        Every reader that arrives before the wake-up refresh settles joins it,
+        not only the one that woke the writer.
+        """
+        loop = self._loop
+        pending = self._signal_demand()
         if pending is None:
             return
         try:

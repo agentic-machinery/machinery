@@ -7,11 +7,12 @@ import json
 import math
 import os
 import re
+import threading
 import time
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlencode
@@ -26,6 +27,7 @@ from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_re
 
 from . import subscriptions
 from .delegate_router import active_snapshot
+from .git_hygiene_router import confirmed_public_by_key, registry_public
 from .monitor_context import MonitorContext
 from .panel_values import mapping, number, timestamp
 from .state_helpers import cache_get_stored, ctx_scoped_ttl_key, schedule_cache_refresh
@@ -38,6 +40,15 @@ METER_REFRESH_S = 30.0
 METER_STALE_S = 1800.0  # Two cycles of the scorecard publisher.
 ISSUE_LIMIT = 2000  # The shared REST client's page ceiling.
 FORGE_TIMEOUT_S = 20.0
+# GitHub request ceilings for the issue collector, across scheduled and page-driven runs alike.
+# Core: issue inventories and issue-state reads (ETag 304s still count as sends here).
+CORE_SENDS_PER_HOUR = 480
+# Search: exact-title dependency lookups. A run searches at most this many uncached titles.
+MAX_TITLE_SEARCHES_PER_RUN = 10
+SEARCH_SENDS_PER_HOUR = 120
+# A definitive title answer (found, absent or ambiguous) is reused this long; failures are not kept.
+TITLE_MEMO_S = 1800.0
+TITLE_MEMO_MAX = 512
 _SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
 # A card's dependency line may open with its references, each with an optional parenthetical
 # gloss, joined by a comma, a semicolon or "and"; free text after them describes them.
@@ -98,11 +109,63 @@ class IssueSnapshot:
     dependencies: Mapping[Ref, frozenset[Ref]]
     unresolved: frozenset[Ref]
     repositories_read: int
+    # The registry key each collected active slug belongs to: public evidence is per (key, slug).
+    key_by_slug: Mapping[str, str] = field(default_factory=dict)
+    observed_at: str | None = None
+    # What this collection sent to GitHub, by pool, and the title backlog it left (counts only).
+    forge_reads: Mapping[str, int] = field(default_factory=dict)
 
 
-def _inventory(slug: str) -> tuple[dict[Ref, Issue], bool]:
+class _HourlyBudget:
+    """A rolling one-hour send ceiling shared by every collection in this process."""
+
+    def __init__(self, per_hour: int) -> None:
+        self.per_hour = per_hour
+        self._sent: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def admit(self) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            while self._sent and now - self._sent[0] >= 3600.0:
+                self._sent.popleft()
+            if len(self._sent) >= self.per_hour:
+                return False
+            self._sent.append(now)
+            return True
+
+
+_CORE_BUDGET = _HourlyBudget(CORE_SENDS_PER_HOUR)
+_SEARCH_BUDGET = _HourlyBudget(SEARCH_SENDS_PER_HOUR)
+_TITLE_MEMO: OrderedDict[tuple[str, tuple[str, ...]], tuple[float, Ref | None]] = OrderedDict()
+_TITLE_MEMO_LOCK = threading.Lock()
+
+
+class _BudgetRefused(github.GitHubRestRateLimited):
+    """This process's own hourly ceiling refused the send: handled exactly as GitHub's typed refusal."""
+
+    def __init__(self) -> None:
+        super().__init__(None, "planning_hourly_budget")
+
+
+class _Budgeted(github.GitHubRestCache):
+    """The shared REST cache, with every send admitted by one hourly budget and counted."""
+
+    def __init__(self, budget: _HourlyBudget, counts: Counter[str], name: str) -> None:
+        super().__init__()
+        self._budget, self._counts, self._name = budget, counts, name
+
+    def get_json(self, path: str, *, timeout: float) -> github.RestResult:
+        if not self._budget.admit():
+            self._counts[f"{self._name}_refused"] += 1
+            raise _BudgetRefused()
+        self._counts[self._name] += 1
+        return github.shared_cache().get_json(path, timeout=timeout)
+
+
+def _inventory(slug: str, cache: github.GitHubRestCache | None = None) -> tuple[dict[Ref, Issue], bool]:
     try:
-        page = github.list_open_issues(slug, limit=ISSUE_LIMIT, timeout=FORGE_TIMEOUT_S)
+        page = github.list_open_issues(slug, limit=ISSUE_LIMIT, timeout=FORGE_TIMEOUT_S, cache=cache)
     except (github.GitHubRestError, github.GitHubRestTimeout):
         return {}, False
     if page.stale:
@@ -157,23 +220,39 @@ def _literal_ref(entry: str, repo: str) -> Ref | None:
     return (match[1] or repo).lower(), int(match[2])
 
 
-def _title_ref(title: str, repos: Sequence[str], aliases: Mapping[str, str], timeout: float) -> Ref | None:
+class _NoAnswer(Exception):
+    """A search that settled nothing (error, timeout, stale or incomplete page): never remembered."""
+
+
+def _searchable(title: str) -> bool:
+    return title.isprintable() and 0 < len(title) <= 256
+
+
+def _title_ref(title: str, repos: Sequence[str], aliases: Mapping[str, str], timeout: float,
+               cache: github.GitHubRestCache | None = None) -> Ref | None:
+    """The one registered issue with exactly this title, or None when there is none or several.
+
+    A read that settles nothing raises :class:`_NoAnswer`; a rate refusal (GitHub's or this
+    process's budget) propagates as :class:`github.GitHubRestRateLimited` so the caller stops.
+    """
     # GitHub search supplies candidates. Only an exact title in a registered repository can resolve.
-    if not title.isprintable() or not 0 < len(title) <= 256 or not repos:
+    if not _searchable(title) or not repos:
         return None
     terms = f'{json.dumps(title, ensure_ascii=False)} in:title is:issue'
     endpoint = "search/issues?" + urlencode({
         "q": " ".join([terms, *(f"repo:{repo}" for repo in repos)]), "per_page": 100,
     })
     try:
-        result = github.shared_cache().get_json(endpoint, timeout=timeout)
-    except (github.GitHubRestError, github.GitHubRestTimeout):
-        return None
+        result = (cache or github.shared_cache()).get_json(endpoint, timeout=timeout)
+    except github.GitHubRestRateLimited:
+        raise
+    except (github.GitHubRestError, github.GitHubRestTimeout) as exc:
+        raise _NoAnswer from exc
     page = mapping(result.body)
     items = page.get("items")
     if (result.stale or result.status == 404 or result.link_next or page.get("incomplete_results") is not False
             or not isinstance(items, list) or page.get("total_count") != len(items)):
-        return None
+        raise _NoAnswer
     found = set()
     for item in items:
         row = mapping(item)
@@ -194,10 +273,70 @@ def _title_ref(title: str, repos: Sequence[str], aliases: Mapping[str, str], tim
     return next(iter(found)) if len(found) == 1 else None
 
 
+def _memo_get(key: tuple[str, tuple[str, ...]]) -> tuple[bool, Ref | None]:
+    with _TITLE_MEMO_LOCK:
+        entry = _TITLE_MEMO.get(key)
+        if entry is None or time.monotonic() - entry[0] >= TITLE_MEMO_S:
+            _TITLE_MEMO.pop(key, None)
+            return False, None
+        return True, entry[1]
+
+
+def _memo_put(key: tuple[str, tuple[str, ...]], value: Ref | None) -> None:
+    with _TITLE_MEMO_LOCK:
+        _TITLE_MEMO[key] = (time.monotonic(), value)
+        _TITLE_MEMO.move_to_end(key)
+        while len(_TITLE_MEMO) > TITLE_MEMO_MAX:
+            _TITLE_MEMO.popitem(last=False)
+
+
+def _search_titles(titles: Sequence[str], slugs: Sequence[str], aliases: Mapping[str, str],
+                   counts: Counter[str]) -> dict[str, Ref]:
+    """Resolve titles from the memo, then search at most ``MAX_TITLE_SEARCHES_PER_RUN`` uncached ones.
+
+    Searches run one at a time and stop at the first rate refusal; every title left is unresolved
+    this run. ``counts`` records the uncached and unsearched backlog for the request budget report.
+    """
+    found: dict[str, Ref] = {}
+    uncached: list[str] = []
+    slugs_key = tuple(sorted(slugs))
+    for title in titles:
+        if not _searchable(title):
+            continue
+        known, ref = _memo_get((title, slugs_key))
+        if not known:
+            uncached.append(title)
+        elif ref is not None:
+            found[title] = ref
+    counts["titles_uncached"] = len(uncached)
+    cache = _Budgeted(_SEARCH_BUDGET, counts, "search")
+    deadline = time.monotonic() + FORGE_TIMEOUT_S
+    searched = 0
+    for title in uncached[:MAX_TITLE_SEARCHES_PER_RUN]:
+        left = min(5.0, deadline - time.monotonic())
+        if left <= 0:
+            break
+        try:
+            ref = _title_ref(title, slugs, aliases, left, cache)
+        except github.GitHubRestRateLimited:
+            counts["search_stopped"] = 1
+            break
+        except _NoAnswer:
+            searched += 1
+            continue
+        searched += 1
+        _memo_put((title, slugs_key), ref)
+        if ref is not None:
+            found[title] = ref
+    counts["titles_unsearched"] = len(uncached) - searched
+    return found
+
+
 def _lookup_refs(
     entries: Mapping[Ref, list[str]], issues: Mapping[Ref, Issue], slugs: Sequence[str],
-    aliases: Mapping[str, str],
+    aliases: Mapping[str, str], counts: Counter[str] | None = None,
 ) -> tuple[dict[Ref, set[Ref]], set[Ref]]:
+    counts = Counter() if counts is None else counts
     by_title: dict[str, set[Ref]] = defaultdict(set)
     for issue_ref, card in issues.items():
         by_title[card.title].add(issue_ref)
@@ -208,16 +347,9 @@ def _lookup_refs(
                      [line, *(piece.strip() for piece in line.split(";"))]
                      if part and part not in by_title and _ISSUE_REF.fullmatch(part) is None},
                     key=lambda title: (";" in title, title))
-    deadline = time.monotonic() + FORGE_TIMEOUT_S
-
-    def search(title: str) -> Ref | None:
-        return _title_ref(title, slugs, aliases, min(5.0, deadline - time.monotonic()))
-
     # A refresh cannot turn arbitrary issue prose into unlimited forge reads.
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for title, found in zip(titles[:100], pool.map(search, titles[:100]), strict=True):
-            if found is not None:
-                by_title[title].add(found)
+    for title, found in _search_titles(titles, slugs, aliases, counts).items():
+        by_title[title].add(found)
 
     def resolve(entry: str, repo: str) -> Ref | None:
         if ref := _literal_ref(entry, repo):
@@ -245,8 +377,9 @@ def _lookup_refs(
                 absent[repo].add(issue_number)
     closed: set[Ref] = set()
     deadline = time.monotonic() + FORGE_TIMEOUT_S
+    core = _Budgeted(_CORE_BUDGET, counts, "core")
     for repo, values in sorted(absent.items()):
-        states = github.issue_states(repo, sorted(values), timeout=deadline - time.monotonic())
+        states = github.issue_states(repo, sorted(values), timeout=deadline - time.monotonic(), cache=core)
         closed.update((repo, issue) for issue, state in states.items() if state == "closed")
     for source, dests in deps.items():
         if dests - closed - issues.keys():
@@ -256,12 +389,14 @@ def _lookup_refs(
 
 
 def collect_issues() -> IssueSnapshot | None:
+    observed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     try:
         repos = load_fleet_repos()
     except FleetRepoError:
         return None
     aliases: dict[str, str] = {}
     valid: dict[str, bool] = {}
+    key_by_slug: dict[str, str] = {}
     for key, repo in repos.items():
         try:
             slug = resolve_active_fleet_repo(key, repos=repos).active_github
@@ -274,18 +409,23 @@ def collect_issues() -> IssueSnapshot | None:
             active = slug.lower()
             aliases[key] = active
             aliases.update({name.lower(): active for name in repo.slugs if _SLUG.fullmatch(name)})
-            valid[active] = repo.role.startswith("public-")
+            # Collection-time evidence is the registry's; serving adds the fresh GitHub confirmation.
+            valid[active] = registry_public(repo)
+            key_by_slug[active] = key
+    counts: Counter[str] = Counter()
+    core = _Budgeted(_CORE_BUDGET, counts, "core")
     with ThreadPoolExecutor(max_workers=8) as pool:
-        inventories = list(pool.map(_inventory, valid))
+        inventories = list(pool.map(lambda slug: _inventory(slug, core), valid))
     issues = {ref: issue for rows, _ in inventories for ref, issue in rows.items()}
     entries = {ref: _dependency_entries(lines) for ref, issue in issues.items()
                if (lines := card_dependencies(issue.body)) is not None}
-    deps, unresolved = _lookup_refs(entries, issues, sorted(valid), aliases)
+    deps, unresolved = _lookup_refs(entries, issues, sorted(valid), aliases, counts)
     return IssueSnapshot(
         frozenset(slug for slug, public in valid.items() if public),
         aliases,
         issues, {ref: frozenset(dests) for ref, dests in deps.items()}, frozenset(unresolved),
         sum(complete for _, complete in inventories),
+        key_by_slug, observed_at, dict(counts),
     )
 
 
@@ -400,13 +540,26 @@ def _named_scope(body: str, repositories: Collection[str]) -> list[tuple[str | N
     return paths
 
 
-def _workers(ctx: MonitorContext, aliases: Mapping[str, str]) -> dict[str, list[PathClaim] | None] | None:
-    try:
-        snapshot, age = active_snapshot(ctx).read()
-    except HTTPException:
-        return None
+def _workers(
+    ctx: MonitorContext, aliases: Mapping[str, str], *, cache_only: bool = False,
+) -> dict[str, list[PathClaim] | None] | None:
+    """Live workers' claims by repository, or None when the observation is not current and complete.
+
+    ``cache_only`` never waits on a dormant writer: it wakes it and reads the stored observation.
+    """
+    if cache_only:
+        stored = active_snapshot(ctx).read_stored(wake=True)
+        if stored is None:
+            return None
+        snapshot, age = stored
+    else:
+        try:
+            snapshot, age = active_snapshot(ctx).read()
+        except HTTPException:
+            return None
     rows = snapshot.get("planning_claims")
-    if age > WORKER_STALE_S or not isinstance(rows, list):
+    # A store read only in part lists only some workers: no claim list proves a path free.
+    if age > WORKER_STALE_S or not isinstance(rows, list) or snapshot.get("live_by_repository") is None:
         return None
     known = set(aliases.values())
     claims: dict[str, list[PathClaim] | None] = {}
@@ -649,23 +802,42 @@ def forecast(snap: MeterSnapshot, rates: Mapping[str, Any], *, now: datetime) ->
     return rows
 
 
-def _cached(ctx: MonitorContext, name: str, interval: float, collect: Callable[[], object]) -> tuple[object, float] | None:
+def _cached(
+    ctx: MonitorContext, name: str, interval: float, collect: Callable[[], object], *, schedule: bool = True,
+) -> tuple[object, float] | None:
     key = ctx_scoped_ttl_key(ctx, "planning", name, ctx.roots)
     stored = cache_get_stored(key)
-    if stored is None or stored[1] >= interval:
+    if schedule and (stored is None or stored[1] >= interval):
         schedule_cache_refresh(key, interval, collect)
     return stored
 
 
-def payload(ctx: MonitorContext, rates: Mapping[str, Any]) -> dict[str, Any]:
-    stored_issues = _cached(ctx, "issues", ISSUE_REFRESH_S, collect_issues)
-    stored_meters = _cached(ctx, "meters", METER_REFRESH_S, collect_meters)
+def warm_planning(ctx: MonitorContext) -> None:
+    """The scheduled warmer's planning step: the same refresh rule a page read applies."""
+    _cached(ctx, "issues", ISSUE_REFRESH_S, collect_issues)
+    _cached(ctx, "meters", METER_REFRESH_S, collect_meters)
+
+
+def _served_public(snap: IssueSnapshot, confirmed: frozenset[tuple[str, str]]) -> IssueSnapshot:
+    """The snapshot with only the slugs GitHub confirms public now, for the key they were collected under."""
+    return replace(snap, public=frozenset(
+        slug for slug in snap.public if (key := snap.key_by_slug.get(slug)) is not None and (key, slug) in confirmed))
+
+
+def stored_payload(ctx: MonitorContext, rates: Mapping[str, Any], *, cache_only: bool = False) -> dict[str, Any]:
+    """The planning payload from stored collections; ``cache_only`` schedules nothing and never waits."""
+    stored_issues = _cached(ctx, "issues", ISSUE_REFRESH_S, collect_issues, schedule=not cache_only)
+    stored_meters = _cached(ctx, "meters", METER_REFRESH_S, collect_meters, schedule=not cache_only)
     issues: dict[str, Any] = {"status": "pending" if stored_issues is None else "unknown"}
     if stored_issues is not None and isinstance(snap := stored_issues[0], IssueSnapshot):
         age = stored_issues[1]
         stale = age > ISSUE_STALE_S
-        issues = project_issues(snap, _workers(ctx, snap.aliases) if not stale else None, stale=stale)
+        snap = _served_public(snap, confirmed_public_by_key(ctx))
+        issues = project_issues(
+            snap, _workers(ctx, snap.aliases, cache_only=cache_only) if not stale else None, stale=stale)
         issues["age_s"] = round(age, 2)
+        issues["observed_at"] = snap.observed_at
+        issues["forge_reads"] = dict(snap.forge_reads)
     meters = MeterSnapshot({}, {}, {})
     if stored_meters is not None and stored_meters[1] <= METER_STALE_S and isinstance(stored_meters[0], MeterSnapshot):
         meters = stored_meters[0]

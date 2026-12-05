@@ -16,7 +16,7 @@ from lu_machinery.common import json_depth, test_slots
 
 from . import load_samples, panel_values
 from .monitor_context import MonitorContext, get_ctx
-from .state_helpers import cache_get_or_compute_async, ctx_scoped_ttl_key
+from .state_helpers import cache_get_or_compute, cache_get_or_compute_async, cache_get_stored, ctx_scoped_ttl_key
 from .subscriptions import POOL_IDS
 
 logger = logging.getLogger(__name__)
@@ -443,6 +443,17 @@ async def firing_alerts(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
         panel_values.observation_age_s(payload.get("observed_at")), ALERTS_STALE_AFTER_S,
         unavailable=payload.get("status") != "ok",
     ))
+
+
+def warm_alerts(ctx: MonitorContext) -> None:
+    """Keep the alerts reading current without a page open: one loopback read per TTL at most."""
+    cache_get_or_compute(ctx_scoped_ttl_key(ctx, "ops", "alerts"), ALERTS_TTL_S, _alerts_reading)
+
+
+def stored_alerts(ctx: MonitorContext) -> dict | None:
+    """The last alerts reading, never a new one; None before the first."""
+    stored = cache_get_stored(ctx_scoped_ttl_key(ctx, "ops", "alerts"))
+    return stored[0] if stored is not None and isinstance(stored[0], dict) else None
 
 
 @router.get("/v1/load-samples")

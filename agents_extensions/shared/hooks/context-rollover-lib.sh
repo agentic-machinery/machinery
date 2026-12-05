@@ -22,7 +22,13 @@ context_machinery_bootstrap() {
     printf '%s\n' 'HOOK-BOOTSTRAP-FAILED: [missing_interpreter_binding] LU_PYTHON must name an absolute executable.' >&2
     return 2
   fi
-  assignments="$("$python" -I -B -m lu_machinery.host_context shell)" || return 2
+  # A hook with a real-time deadline (session-setup.sh's _hook_deadline) bounds
+  # this read by what is left of it; other callers run it as before.
+  if declare -F _hook_deadline >/dev/null; then
+    assignments="$(_hook_deadline 3 "$python" -I -B -m lu_machinery.host_context shell)" || return 2
+  else
+    assignments="$("$python" -I -B -m lu_machinery.host_context shell)" || return 2
+  fi
   eval "$assignments"
   # shellcheck disable=SC2034  # Read by the hooks that source this library.
   PROJECT_DIR="$LU_PRODUCT_ROOT"

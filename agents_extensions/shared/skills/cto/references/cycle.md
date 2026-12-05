@@ -10,8 +10,11 @@ never fine.
    (`lu_cto_source_ok == 0`) is an attention item. Use hand-run commands (`gh`, usage
    meters) only for what no metric covers; a missing or wrong metric is a monitoring task,
    not a reason to keep measuring by hand.
-   Read the orientation snapshot once per cycle with `curl -sS "http://127.0.0.1:8765/api/orient?lean=true"`
-   before reading individual sources by hand.
+   Read the Monitor steering snapshot once per cycle with
+   `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.api.orient_steering --seat cto` before reading
+   individual sources by hand. It is a pointer, not evidence: read a `stale` or `unknown` section
+   from its drill-down (step 8, [Monitor reads](recipes.md#which-monitor-read-answers-which-question))
+   before citing it.
    Read failures and refusals with `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.query --scope all errors --hours 6`
    and `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.query --scope all capacity --hours 6`
    (recipes: `docs/runbooks/agent-telemetry.md`). Telemetry comes first, never alone: when a

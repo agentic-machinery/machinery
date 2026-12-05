@@ -3,6 +3,24 @@
 Ways of working earlier CTO sessions settled on. Each procedure lives with its owner; this
 file only points there and adds what the CTO seat learned on top.
 
+## Which Monitor read answers which question
+
+Read fleet state from the Monitor; run `gh` by hand only for what no row below covers (one PR's
+diff or checks, an issue's comments). Every route is on the loopback Monitor
+(`http://127.0.0.1:8765`); an `unknown` or `stale` answer is unknown, never zero.
+
+| Question | Read |
+| --- | --- |
+| All of it, in one screen | `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.api.orient_steering --seat cto` (`--seat driver` for a lane) |
+| Milestones and their progress | `/api/milestones` |
+| What blocks the most work, what is ready now, pool burn against reset | `/api/fleet/model-stats/planning` |
+| Open PRs, CI, review and queue state, live workers per project | `/api/git/pull-requests` |
+| Owner waits | `/api/state/owner-waits/v1` |
+| Firing alerts | `/api/ops/v1/alerts` |
+| Failures by stage and code | `/api/telemetry/v1/errors?hours=6` |
+| Lane activity | `/api/journal?since=24h&limit=100` |
+| A stream's pick list | `/api/work/v1/next?stream=<stream>` |
+
 ## Writes and merging
 
 - Delivery follows the `full-send` and `full-stop` skills; publishing follows

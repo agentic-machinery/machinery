@@ -38,7 +38,13 @@ from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .project_state_router import BodyTooLargeError, read_json_body_bounded
 from .repository_authority import _release_identity
 from .runtime_router import local_body_read_access_refusal, local_body_read_refusal_response
-from .state_helpers import SWR_DORMANT_READ_WAIT_S, PeriodicSnapshot
+from .state_helpers import (
+    SWR_DORMANT_READ_WAIT_S,
+    PeriodicSnapshot,
+    cache_get_or_compute,
+    cache_get_stored,
+    ctx_scoped_ttl_key,
+)
 
 if TYPE_CHECKING:
     from lu_machinery.review.first_pass_report import FirstPassInputs
@@ -371,6 +377,39 @@ async def telemetry_v1_work_item(request: Request, ticket: str | None = Query(No
     """One work item's timeline by ticket or by repository and PR."""
     return await _answer(request, ctx, lambda read: telemetry_query.work_item(
         read, ticket=ticket, repo=repo, pr=pr, state_root=ctx.roots.state_root, offset=offset))
+
+
+# The steering view's failure groups: the public scope only, the last six hours.
+FAILURES_TTL_S = 120.0
+FAILURES_WINDOW_HOURS = 6
+
+
+def _public_failures(ctx: MonitorContext) -> dict[str, Any]:
+    observed_at = _now_z()
+    try:
+        read = telemetry_query.open_read(ctx.roots.batch_state_dir, telemetry_query.PUBLIC_CALLER)
+        body = telemetry_query.errors(read, hours=FAILURES_WINDOW_HOURS)
+    except (telemetry_query.QueryError, telemetry_query.Unavailable, OSError, sqlite3.Error):
+        return {"status": "unknown", "reason": "telemetry_unavailable", "observed_at": observed_at}
+    result, denominators = body.get("result") or {}, body.get("denominators") or {}
+    # Counts only: the failure rows carry event text, which never leaves this reading.
+    return {"status": "ok", "observed_at": observed_at,
+            "failures_by_stage": result.get("failures_by_stage") or {},
+            "failures_by_code": result.get("failures_by_code") or {},
+            "events_considered": denominators.get("events_considered"),
+            "log_complete": denominators.get("log_complete") is True}
+
+
+def warm_public_failures(ctx: MonitorContext) -> None:
+    """Keep the public failure groups current without a page open: one scan per TTL at most."""
+    cache_get_or_compute(ctx_scoped_ttl_key(ctx, "telemetry", "public-failures"), FAILURES_TTL_S,
+                         lambda: _public_failures(ctx))
+
+
+def stored_public_failures(ctx: MonitorContext) -> dict[str, Any] | None:
+    """The last public failure reading, never a new one; None before the first."""
+    stored = cache_get_stored(ctx_scoped_ttl_key(ctx, "telemetry", "public-failures"))
+    return stored[0] if stored is not None and isinstance(stored[0], dict) else None
 
 
 @router.get("/v1/errors")

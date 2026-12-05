@@ -24,12 +24,12 @@ from fastapi.testclient import TestClient
 from prometheus_client import CollectorRegistry, generate_latest
 
 from lu_machinery.agent_runtime import model_pause
+from lu_machinery.api import git_hygiene_router, planning
 from lu_machinery.api import model_stats_router as stats
 from lu_machinery.api import model_stats_rows as rows
-from lu_machinery.api import planning
 from lu_machinery.api.delegate_router import active_snapshot
 from lu_machinery.api.monitor_context import fixture_context, get_ctx
-from lu_machinery.api.state_helpers import cache_get_or_compute, cache_invalidate, ctx_scoped_ttl_key
+from lu_machinery.api.state_helpers import cache_get_or_compute, cache_invalidate, cache_set, ctx_scoped_ttl_key
 from lu_machinery.common import git_credentials, github_client
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.dispatcher import store, worker
@@ -193,6 +193,7 @@ def test_planning_ranks_product_blocker_and_withholds_colliding_cards(tmp_path, 
         private: [{**issue(999, "Private work", product_ref), "createdAt": "2026-01-03T00:00:00Z"}],
     }
     monkeypatch.setattr(planning, "load_fleet_repos", lambda: repos)
+    monkeypatch.setattr(git_hygiene_router, "load_fleet_repos", lambda: repos)
     monkeypatch.setattr(planning.github, "list_open_issues",
                         lambda repo, **_: RestPage(inventories[repo], truncated=False))
     monkeypatch.setattr(planning.github, "issue_states", lambda repo, numbers, **_: {
@@ -219,6 +220,12 @@ def test_planning_ranks_product_blocker_and_withholds_colliding_cards(tmp_path, 
     app = FastAPI()
     app.state.ctx = context
     app.include_router(stats.router, prefix="/api/fleet/model-stats")
+    # Issue refs are public only with a fresh PR reading that GitHub confirmed public at each exact active slug.
+    cache_set(git_hygiene_router._pull_requests_cache_key(context), {
+        "status": "ok", "observed_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"), "repositories": [
+            {"key": product, "repository": product, "status": "ok", "private": False},
+            {"key": "machinery", "repository": machinery, "status": "ok", "private": False},
+            {"key": private, "repository": private, "status": "ok", "private": True}]})
 
     key = ctx_scoped_ttl_key(context, "planning", "issues", context.roots)
     cache_get_or_compute(key, 300, planning.collect_issues)

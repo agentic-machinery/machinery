@@ -26,7 +26,7 @@ from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
@@ -60,7 +60,7 @@ except ImportError:
 from lu_machinery.orchestration import issue_stream_audit as isa
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, resolve_active_fleet_repo
 
-from . import config, subscriptions
+from . import config, orient_steering, subscriptions
 from . import delegate_router as delegate_api
 from . import runtime_router as runtime_api
 from . import state_router as state_api
@@ -81,18 +81,22 @@ from .git_hygiene_router import refresh_pull_requests_periodically, warm_pull_re
 from .git_hygiene_router import router as git_hygiene_router
 from .goatcounter_prometheus import GoatCounterCollector
 from .issues_router import router as issues_router
-from .journal_router import owner_waits_router
+from .journal_router import owner_waits_router, warm_owner_waits
 from .journal_router import router as journal_router
 from .knowledge_router import router as knowledge_router
 from .milestones_router import router as milestones_router
+from .milestones_router import warm_milestones
 from .model_stats_router import ModelStatsCollector
+from .model_stats_router import cached_snapshot as model_stats_cached_snapshot
 from .model_stats_router import router as model_stats_router
 from .monitor_context import MonitorContext, get_ctx, production_context, resolve_context
 from .observer_presence import router as observer_presence_router
 from .occupancy import router as occupancy_router
 from .occupancy_local import resolve_launcher_host_id
 from .ops_router import router as ops_router
+from .ops_router import warm_alerts
 from .opsec_sanitize import opsec_path_sanitizer_middleware
+from .planning import warm_planning
 from .preload import preload_all
 from .product_contribution import (
     PRODUCT_DATA,
@@ -120,6 +124,7 @@ from .state_router import schedule_state_scan_warmup, wait_for_routing_budget_st
 from .telemetry.response import add_json_telemetry, session_id_from_request
 from .telemetry_router import live_revision as telemetry_live_revision
 from .telemetry_router import router as telemetry_router
+from .telemetry_router import warm_public_failures
 from .work_router import drain_context_background_work, refresh_projection_cache_periodically, warm_projection_cache
 from .work_router import router as work_router
 from .worktrees_router import router as worktrees_router
@@ -165,6 +170,7 @@ async def _lifespan(_app: FastAPI):
     panel_refresh_task = None
     pull_requests_refresh_task = None
     orient_refresh_task = None
+    steering_refresh_task = None
     try:
         # Reuse assert_component_supported; do not add a second allow-list.
         # ControlPlaneUnsupportedComponentError names the store and authority
@@ -201,10 +207,17 @@ async def _lifespan(_app: FastAPI):
             refresh_pull_requests_periodically(ctx), name="pull-requests-refresh"
         )
         orient_refresh_task = asyncio.create_task(refresh_orient_periodically(ctx, product), name="orient-refresh")
+        steering_refresh_task = asyncio.create_task(
+            refresh_steering_caches_periodically(ctx), name="steering-refresh"
+        )
         start_periodic_refresh()
         await wait_for_routing_budget_startup(ctx)
         yield
     finally:
+        if steering_refresh_task is not None:
+            steering_refresh_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await steering_refresh_task
         if orient_refresh_task is not None:
             orient_refresh_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -1647,6 +1660,40 @@ async def refresh_orient_periodically(ctx: MonitorContext, product: ProductContr
         await asyncio.sleep(ORIENT_REFRESH_INTERVAL_S)
 
 
+# The steering snapshot reads only stored values, so this loop keeps them current with no page
+# open. Each step refreshes only what its own TTL has expired: GitHub-backed collections every
+# 300 s within their hourly ceilings, local readings (alerts, owner waits, failures, workers) each
+# tick, so a session start after a long idle reads a current picture rather than a woken one.
+STEERING_REFRESH_INTERVAL_S = 30.0
+
+
+def _wake_worker_snapshot(ctx: MonitorContext) -> None:
+    """Count the steering view as a reader of the live-worker snapshot, so its writer stays awake."""
+    delegate_api.active_snapshot(ctx).read_stored(wake=True)
+
+
+_STEERING_WARM_STEPS: tuple[Callable[[MonitorContext], Any], ...] = (
+    warm_alerts,
+    warm_owner_waits,
+    warm_public_failures,
+    _wake_worker_snapshot,
+    warm_planning,
+    warm_milestones,
+    model_stats_cached_snapshot,
+)
+
+
+async def refresh_steering_caches_periodically(ctx: MonitorContext) -> None:
+    """Keep every steering source current between session starts and CTO cycles."""
+    while True:
+        for step in _STEERING_WARM_STEPS:
+            try:
+                await asyncio.to_thread(step, ctx)
+            except Exception:
+                logger.warning("Steering refresh step failed", exc_info=True)
+        await asyncio.sleep(STEERING_REFRESH_INTERVAL_S)
+
+
 def _cap_lean_orient(response: dict[str, Any]) -> dict[str, Any]:
     """Keep the lean preset inside the orientation byte bound.
 
@@ -1724,6 +1771,15 @@ async def orient(
         max_length=reg.MAX_QUERY_VALUE_LEN,
         description="Opt-in ADR-011 P3 cold-start research role. Adds pointer-only research.",
     ),
+    view: Literal["default", "steering"] = Query(
+        "default",
+        description="'steering': the bounded public-safe Monitor steering snapshot (lu_machinery.api.orient_steering). "
+        "Local callers only; needs lean=true and cache_only=true and takes no sections or role.",
+    ),
+    cache_only: bool = Query(
+        False,
+        description="Serve stored readings only: start no collection and wait on nothing. Only with view=steering.",
+    ),
 ):
     """One-shot agent orientation.
 
@@ -1747,6 +1803,16 @@ async def orient(
             the shared ``orient_*`` cache, so two roles can never contaminate
             each other's pointers.
     """
+    if cache_only and fresh:
+        raise HTTPException(status_code=400, detail="cache_only_and_fresh_mutually_exclusive")
+    if view == "steering" or cache_only:
+        # Owner waits and live workers are local operating state: the shared local guard decides.
+        if (refusal := runtime_api.local_body_read_refusal_response(request)) is not None:
+            return refusal
+        if view != "steering" or not lean or not cache_only or sections is not None or role is not None:
+            raise HTTPException(status_code=400, detail="steering_view_needs_lean_and_cache_only_alone")
+        packet = await asyncio.to_thread(orient_steering.build_packet, get_ctx(request))
+        return JSONResponse(packet, headers={"Cache-Control": "no-store"})
     if fresh:
         # A fresh read reruns every collector (Git, GitHub, the product's), so
         # only a caller the shared local guard accepts may ask for it.
