@@ -9,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -17,7 +18,7 @@ import pytest
 from lu_machinery import host_context, release_cut
 from lu_machinery.agent_runtime.adapters.acpx import _check_node_artifact
 from lu_machinery.ci import check_agent_attribution as attribution
-from lu_machinery.common import repo_root
+from lu_machinery.common import repo_root, task_scratch
 from lu_machinery.dispatcher import git as git_module
 from lu_machinery.publish import github as publisher
 from lu_machinery.release_cut import Cut, CutError, main, preflight, record_changelog, release_notes
@@ -1471,6 +1472,9 @@ def _host(monkeypatch, tmp_path, interpreter):
     """Point main() at a fixture primary checkout and interpreter instead of the registered repositories."""
     primary = tmp_path / "primary"
     _init_repo(primary)
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setenv("LU_STATE_ROOT", str(state))
     monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
     monkeypatch.setattr(git_module, "resolve_repo", lambda name=None: (primary, {"github": f"learn-ukrainian/{name or 'learn-ukrainian'}"}))
     monkeypatch.setattr(repo_root, "primary_root", lambda *args, **kwargs: primary)
@@ -1483,8 +1487,10 @@ def test_successful_default_work_is_removed_and_log_archived(monkeypatch, tmp_pa
     _host(monkeypatch, tmp_path, sys.executable)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    workdirs = []
 
     def execute(cut):
+        workdirs.append(cut.work)
         cut.version = "1.2.3"
         with (cut.work / "cut.log").open("a") as log:
             log.write("fixture release complete\n")
@@ -1498,10 +1504,56 @@ def test_successful_default_work_is_removed_and_log_archived(monkeypatch, tmp_pa
 
     monkeypatch.setattr(release_cut, "execute", execute)
     assert main(["cut", "--dry-run", "--no-alert", "--x-agent", "claude/claude-opus-5-5"]) == 0
+    (work,) = workdirs
+    assert work.is_relative_to(tmp_path / "state")
+    assert not work.parent.exists()
     assert not list(tmp_path.glob(".lu-release-cut-*"))
     logs = list((tmp_path / "state" / "lu-release-cut").glob("1.2.3-*.log"))
     assert len(logs) == 1
     assert "fixture release complete" in logs[0].read_text()
+
+
+def test_release_cut_leaves_its_temporary_build_workdir_behind_after_it_ends(monkeypatch, tmp_path):
+    """Defect class: release cut leaves its temporary build workdir behind after it ends."""
+    _host(monkeypatch, tmp_path, Path(sys.executable))
+    home = tmp_path / "home"
+    home.mkdir()
+    state = tmp_path / "state"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    workdirs = []
+
+    def fail(cut):
+        workdirs.append(cut.work)
+        (cut.work / "build-artifact").write_text("failed build", encoding="utf-8")
+        raise CutError("fixture failure")
+
+    monkeypatch.setattr(release_cut, "execute", fail)
+    assert main(["cut", "--dry-run", "--no-alert", "--x-agent", "claude/claude-opus-5-5"]) == 1
+    (failed_work,) = workdirs
+    assert not list(home.glob(".lu-release-cut-*"))
+    assert failed_work.is_relative_to(state)
+    assert (failed_work / "build-artifact").read_text(encoding="utf-8") == "failed build"
+    outside = tmp_path / "outside"
+    outside.write_text("keep", encoding="utf-8")
+    (failed_work / "venv-link").symlink_to(outside)
+
+    now = time.time()
+    monkeypatch.setattr(task_scratch, "owner_alive", lambda pid, _start: False if pid == os.getpid() else None)
+    fresh = task_scratch.recover_orphans(root=state, now=now, apply=True, min_free_gb=0)
+    assert fresh["preserved_by_reason"] == {"too_young": 1}
+    expired = task_scratch.recover_orphans(
+        root=state, now=now + task_scratch.DEFAULT_MIN_AGE_S + 1, apply=True, min_free_gb=0,
+    )
+    assert expired["reaped"] == 1
+    assert not failed_work.parent.exists()
+    assert outside.read_text(encoding="utf-8") == "keep"
+
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "release-fixture")
+    assert main(["cut", "--no-alert", "--x-agent", "claude/claude-opus-5-5"]) == 2
+    assert workdirs == [failed_work]
+    assert not list(home.glob(".lu-release-cut-*"))
+    assert not list(task_scratch.task_scratch_namespace(state).iterdir())
 
 
 # prepare_node_dependencies, in the accept interpreter: parents, the 0755 prefix, then the contract copies.
@@ -1583,7 +1635,7 @@ def test_failure_alert_is_published_from_the_primary_checkout(monkeypatch, tmp_p
 
     monkeypatch.setattr(release_cut, "execute", execute)
     assert main(["cut", "--dry-run", "--x-agent", "claude/claude-opus-5-5"]) == 1
-    assert len(list(tmp_path.glob(".lu-release-cut-*/cut.log"))) == 1
+    assert len(list(task_scratch.task_scratch_namespace(tmp_path / "state").glob("*/scratch/cut.log"))) == 1
     assert "alert to claude-cto failed" not in capsys.readouterr().err
     toplevel, argv, body = record.read_text(encoding="utf-8").split("\n", 2)
     assert Path(toplevel).resolve() == primary.resolve()

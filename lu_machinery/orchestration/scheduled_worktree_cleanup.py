@@ -34,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -43,7 +44,15 @@ if _IMPORT_ROOT not in sys.path:
     sys.path.insert(0, _IMPORT_ROOT)
 from lu_machinery import state_paths
 from lu_machinery.common import github_client, json_depth
-from lu_machinery.common.repo_root import MachineryConfigError, main_checkout_root, product_root, repos_root, state_root
+from lu_machinery.common.repo_root import (
+    MachineryConfigError,
+    configured_state_root,
+    main_checkout_root,
+    product_root,
+    repos_root,
+    state_root,
+)
+from lu_machinery.common.scratch import resolve_scratch_root
 from lu_machinery.common.task_scratch import recover_orphans as recover_task_scratch
 from lu_machinery.dispatcher.store import retention_hold_disposition
 from lu_machinery.hygiene import fetch_refspecs, home_session_retention_check
@@ -1555,21 +1564,29 @@ def _repo_result_unlocked(repo_root: Path, *, apply: bool, github: GitHubReads |
                 result["errors"].append(f"tmp leak sweep encountered {leak_res['errors']} error(s)")
         except Exception as exc:
             result["errors"].append(f"tmp leak sweep failed: {exc}")
-        # #8738: task-owned scratch leases whose owner and child group are
-        # provably dead. Counts only — never paths — reach the receipt.
+        # #8738: recover scratch leases whose owners and child groups are provably dead.
+        # Release cuts (#2165) use the same lease under the configured state root.
         try:
-            scratch_res = recover_task_scratch(apply=apply)
-            result["task_scratch_recovery"] = {
-                "candidates": scratch_res.get("candidates", 0),
-                "reaped": scratch_res.get("reaped", 0),
-                "bytes_freed": scratch_res.get("bytes_freed", 0),
-                "preserved": scratch_res.get("preserved", 0),
-                "preserved_by_reason": dict(scratch_res.get("preserved_by_reason") or {}),
-                "errors": scratch_res.get("errors", 0),
-                "disk_pressure": scratch_res.get("disk_pressure"),
+            fleet_scratch = resolve_scratch_root().resolve()
+            durable_state = configured_state_root()
+            roots = [fleet_scratch]
+            if durable_state is not None and durable_state.resolve() != fleet_scratch:
+                roots.append(durable_state)
+            recoveries = [recover_task_scratch(apply=apply, root=root) for root in roots]
+            totals = {
+                field: sum(recovery.get(field, 0) for recovery in recoveries)
+                for field in ("candidates", "reaped", "bytes_freed", "preserved", "errors")
             }
-            if scratch_res.get("errors"):
-                result["errors"].append(f"task scratch recovery encountered {scratch_res['errors']} error(s)")
+            reasons: Counter[str] = Counter()
+            for recovery in recoveries:
+                reasons.update(recovery.get("preserved_by_reason", {}))
+            result["task_scratch_recovery"] = {
+                **totals,
+                "preserved_by_reason": dict(reasons),
+                "disk_pressure": any(recovery.get("disk_pressure") for recovery in recoveries),
+            }
+            if totals["errors"]:
+                result["errors"].append(f"task scratch recovery encountered {totals['errors']} error(s)")
         except Exception as exc:
             result["errors"].append(f"task scratch recovery failed: {exc}")
     except github_client.GitHubRateLimited:
