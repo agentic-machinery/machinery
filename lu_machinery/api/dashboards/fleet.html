@@ -150,7 +150,7 @@ function workerSnapshotState(reading, now = Date.now()) {
 function observedAgents(host) {
   const workers = Array.isArray(host.workers) ? host.workers : [];
   const dispatches = new Map(
-    workers.filter(worker => worker.source === "delegate" && worker.state === "live")
+    workers.filter(worker => worker.source === "delegate" && (worker.state === "live" || worker.state === "starting"))
       .map(worker => [worker.id, worker]),
   );
   return workers.filter(worker => {
@@ -167,9 +167,11 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
   const index = prIndex(prs);
   const summaries = [];
   const rows = [];
-  for (const host of fleet.hosts) {
+  const unmapped = Array.isArray(fleet.unmapped_workers) ? fleet.unmapped_workers : [];
+  for (const host of [...fleet.hosts, {host_id: "unattributed", workers: unmapped}]) {
     const server = host.host_id === "unattributed" ? "Unknown" : host.host_id;
-    const freshness = host.freshness === "fresh" && snapshotState !== "fresh" ? snapshotState : host.freshness;
+    const observedFreshness = host.worker_freshness ?? host.freshness;
+    const freshness = observedFreshness === "fresh" && snapshotState !== "fresh" ? snapshotState : observedFreshness;
     const workers = observedAgents(host);
     if (server !== "Unknown") {
       const reported = host.workers_status === "reported";
@@ -397,7 +399,7 @@ function renderChips(latest) {
   if (latest.workers) {
     const fresh = workerSnapshotState(latestWorkerInputs?.reading) === "fresh";
     const hosts = Array.isArray(latest.workers.hosts) ? latest.workers.hosts : [];
-    const live = hosts.filter(host => host.freshness === "fresh")
+    const live = hosts.filter(host => (host.worker_freshness ?? host.freshness) === "fresh")
       .flatMap(observedAgents).filter(worker => worker.state === "live").length;
     out.push(chip("#fleet", fresh ? live : "?", "observed live agents"));
   }

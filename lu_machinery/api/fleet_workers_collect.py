@@ -438,11 +438,16 @@ def collect_driver_workers(
 
 
 def collect_observer_workers(
-    presence_rows: list[ObserverPresence],
     *,
-    now: datetime,
+    now_mono: float | None = None,
     tally: SkipTally | None = None,
+    presence_store: Any = None,
+    presence_rows: list[ObserverPresence] | None = None,
+    now: datetime | None = None,
 ) -> list[CollectedWorker]:
+    clock = now or datetime.now(UTC)
+    if presence_rows is None:
+        presence_rows = list_live(now_mono=now_mono, store=presence_store)
     rows: list[CollectedWorker] = []
     for presence in presence_rows:
         agent = _agent_token(presence.agent)
@@ -458,7 +463,7 @@ def collect_observer_workers(
             run_id=None,
             epic=_epic_token(presence.epic),
             state="live",
-            age_s=_age_seconds(presence.updated_at, now=now),
+            age_s=_age_seconds(presence.updated_at, now=clock),
             seat_model="single",
         )
         if row is None:
@@ -477,21 +482,20 @@ def collect_observer_workers(
 
 def collect_job_workers(
     *,
-    mapping: dict[str, str],
-    local_hosts: set[str],
-    selected: list[str],
+    canonical_host: str | None,
+    local_only: bool = False,
     now: datetime | None = None,
-) -> tuple[dict[str, list[CollectedWorker]], dict[str, SkipTally]]:
+    tally: SkipTally | None = None,
+) -> tuple[list[CollectedWorker], dict[str, Any] | None]:
     clock = now or datetime.now(UTC)
-    by_host: dict[str, list[CollectedWorker]] = {}
-    tallies: dict[str, SkipTally] = {}
+    rows: list[CollectedWorker] = []
     atlas = atlas_provider()
     try:
         if atlas is None:
-            return by_host, tallies
+            raise LookupError("no Atlas provider")
         registry = atlas.list_registry()
     except Exception:
-        return by_host, tallies
+        return rows, {"source": "job", "state": "unknown", "count": 0, "reason": "registry unreadable"}
     for item in registry:
         if not isinstance(item, dict):
             continue
@@ -503,12 +507,10 @@ def collect_job_workers(
         if not isinstance(raw_host, str) or not raw_host:
             continue
         canonical = atlas.canonical_host(raw_host)
-        host_id = mapping.get(canonical)
-        if host_id is None and len(local_hosts) == 1 and atlas.is_self_host(canonical):
-            host_id = next(iter(local_hosts))
-        if host_id is None or host_id not in selected:
+        if canonical_host is not None and canonical != canonical_host:
             continue
-        tally = tallies.setdefault(host_id, SkipTally())
+        if local_only and not atlas.is_self_host(canonical):
+            continue
         job_id = _worker_id_token(item.get("id"), tally=tally)
         plan = item.get("plan") if isinstance(item.get("plan"), dict) else {}
         agent = _agent_token(item.get("agent") or plan.get("agent"))
@@ -527,16 +529,16 @@ def collect_job_workers(
         )
         if row is None:
             continue
-        by_host.setdefault(host_id, []).append(
+        rows.append(
             CollectedWorker(
                 source="job",
                 row=row,
-                host_id=host_id,
+                host_id=None,
                 identity=WorkerIdentity("job", "job", job_id),
                 task_id=job_id,
             )
         )
-    return by_host, tallies
+    return rows, None
 
 
 def collect_marker_workers(
@@ -732,10 +734,11 @@ def _build_workers_payload(
     reverse = {opaque: canonical for canonical, opaque in mapping.items()}
     local_hosts = _self_host_ids() - {UNATTRIBUTED_HOST_ID}
     presence = list_live(now_mono=stamp, store=presence_store)
-    observer_hosts = (CLOUD_OBSERVER_HOST_ID, MAC_OPERATOR_HOST_ID)
+    observer_hosts: tuple[str, ...] = (CLOUD_OBSERVER_HOST_ID,)
+    if any(item.host_id == MAC_OPERATOR_HOST_ID for item in presence):
+        observer_hosts += (MAC_OPERATOR_HOST_ID,)
     known_hosts = list(dict.fromkeys((*DEFAULT_HOST_IDS, *sorted(reverse.keys() | local_hosts), *observer_hosts)))
     selected = known_hosts if host_id is None else [host_id] if host_id in known_hosts else []
-    job_workers, job_tallies = collect_job_workers(mapping=mapping, local_hosts=local_hosts, selected=selected, now=clock)
     hosts: list[dict[str, Any]] = []
     attention: list[str] = []
     tally = SkipTally()
@@ -768,9 +771,8 @@ def _build_workers_payload(
             if (driver.task_id, driver.dispatch_nonce, driver.row.agent) in local_turns:
                 driver.host_id = next(iter(local_hosts))
                 driver_attributed.append(driver)
-    all_unattributed.extend(
-        worker for worker in (*driver_unattributed, *driver_attributed) if worker.host_id not in known_hosts
-    )
+    all_unattributed.extend(worker for worker in driver_unattributed if worker.host_id is None)
+    unmapped = [worker for worker in driver_attributed if worker.host_id not in known_hosts]
     host_skipped: dict[str, int] = {}
     filtered_driver_readable: dict[str, bool] = {}
     unknown_driver = {"state": "unknown", "count": 0, "reason": "session stream store unreadable"}
@@ -779,18 +781,20 @@ def _build_workers_payload(
         if opaque == UNATTRIBUTED_HOST_ID:
             continue
         skipped_before = tally.count
+        canonical = reverse.get(opaque)
         host_presence = [item for item in presence if item.host_id == opaque]
         host_workers = [worker for worker in driver_attributed if worker.host_id == opaque]
-        host_workers.extend(job_workers.get(opaque, []))
-        if opaque in job_tallies:
-            tally.bump(job_tallies[opaque].count)
-        host_workers.extend(collect_observer_workers(host_presence, now=clock, tally=tally))
+        if canonical is not None or (opaque in local_hosts and len(local_hosts) == 1):
+            job_workers, _ = collect_job_workers(
+                canonical_host=canonical, local_only=canonical is None, now=clock, tally=tally,
+            )
+            host_workers.extend(job_workers)
+        host_workers.extend(collect_observer_workers(presence_rows=host_presence, now=clock, tally=tally))
         age_s: float | None = None
         unattributed_burn: dict[str, Any] = {}
         reason: str | None = None
 
         if opaque in local_hosts:
-            canonical = reverse.get(opaque)
             # Each selected host gets its own relationship links.
             host_workers.extend(copy.deepcopy(delegates) if len(local_hosts) > 1 else delegates)
             tally.bump(dispatch_tally.count)
@@ -821,7 +825,7 @@ def _build_workers_payload(
                         host_id=opaque, mapping=mapping, selected=single_host, db_path=session_db, now=clock,
                     ).readable
         elif opaque in observer_hosts and opaque not in reverse:
-            workers_status = "reported" if host_presence else "unreported"
+            workers_status = "reported"
             if host_presence:
                 age_s = round(max(0.0, stamp - max(item.updated_at_mono for item in host_presence)), 3)
         else:
@@ -859,7 +863,7 @@ def _build_workers_payload(
                 "workers_status": "reported",
                 "workers": shaped,
                 "unattributed_burn": {},
-                "reason": "lease has no recognized host claim",
+                "reason": "lease has no host claim",
             }
         )
 
@@ -872,6 +876,7 @@ def _build_workers_payload(
         },
         "attention": attention,
         "hosts": hosts,
+        "unmapped_workers": [_shape_worker(worker) for worker in unmapped] if host_id is None else [],
     }
     reconcile_worker_counts(payload)
     if host_payloads is not None:
@@ -881,6 +886,7 @@ def _build_workers_payload(
         for selected_id in [*selected, UNATTRIBUTED_HOST_ID, ""]:
             filtered = copy.deepcopy(payload)
             filtered["hosts"] = [host for host in filtered["hosts"] if host["host_id"] == selected_id]
+            filtered["unmapped_workers"] = []
             if selected_id in filtered_driver_readable:
                 burn = filtered["hosts"][0]["unattributed_burn"]
                 burn.pop("driver", None)

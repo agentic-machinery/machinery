@@ -4,15 +4,13 @@ from __future__ import annotations
 
 import json
 import subprocess
-from pathlib import Path
 
 from fastapi import FastAPI
 
 from lu_machinery.api.fleet_router import router as fleet_router
 from lu_machinery.api.monitor_context import production_context
 from lu_machinery.api.route_contracts import contract_for_route
-
-_DASHBOARDS = Path(__file__).resolve().parents[2] / "lu_machinery" / "api" / "dashboards"
+from lu_machinery.common.repo_root import machinery_path
 
 
 def test_fleet_routes_are_registered_get_only_and_contracted() -> None:
@@ -57,7 +55,7 @@ const render = new Function("Machinery", script.split("const OUTCOME_CLASS")[0] 
 const {hosts, snapshotState} = JSON.parse(fs.readFileSync(0, "utf8"));
 process.stdout.write(render(machinery)({hosts}, null, snapshotState));
 """],
-        cwd=_DASHBOARDS,
+        cwd=machinery_path("api/dashboards"),
         input=json.dumps({"hosts": hosts, "snapshotState": snapshot_state}),
         check=True, capture_output=True, text=True, timeout=10,
     ).stdout
@@ -69,16 +67,20 @@ def test_live_worker_shown_without_its_server() -> None:
             "id": "review-task", "agent": "codex", "kind": "delegate", "source": "project_state",
             "state": "live", "age_s": 12,
         }]},
-        {"host_id": "host-primary", "freshness": "fresh", "workers_status": "reported", "workers": [
+        {"host_id": "host-primary", "freshness": "unknown", "worker_freshness": "fresh", "workers_status": "reported", "workers": [
             {"id": "turn-task", "agent": "codex", "source": "delegate", "state": "live", "run_id": "abc123de"},
             {"id": "turn-abc123de", "task_id": "turn-task", "agent": "codex", "source": "driver",
              "harness": "dispatch-turn", "state": "live", "run_id": "abc123de"},
+            {"id": "starting-turn", "agent": "codex", "source": "delegate", "state": "starting", "run_id": "123abcde"},
+            {"id": "turn-123abcde", "task_id": "starting-turn", "agent": "codex", "source": "driver",
+             "harness": "dispatch-turn", "state": "live", "run_id": "123abcde"},
         ]},
     )
     assert '<td>review-task</td><td data-label="Agent">codex</td><td data-label="Server">host-secondary</td>' in html
     assert '<td>host-secondary</td><td data-label="Live agents" class="num">1</td>' in html
     assert '<td>host-primary</td><td data-label="Live agents" class="num">1</td>' in html
     assert html.count('<td>turn-task</td>') == 1
+    assert html.count('<td>starting-turn</td>') == 1
 
 
 def test_unobservable_server_rendered_as_zero_agents() -> None:

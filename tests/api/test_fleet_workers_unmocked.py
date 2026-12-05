@@ -95,6 +95,13 @@ def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch)
             "UPDATE stream_leases SET holder_harness = ?, holder_agent = ?, holder_task_id = ?, holder_instance_id = ?",
             ("dispatch-turn", "cursor", "live-task", "probe-nonce-1234"),
         )
+        db.execute("INSERT INTO sessions VALUES ('epic:7300', 'sess-other', 'open')")
+        db.execute(
+            """INSERT INTO stream_leases
+               SELECT 'epic:7300', 'sess-other', state, 'claude', 'claude-code',
+                      'inst-other', 'task-other', 'unmapped-fixture', heartbeat_at, expires_at
+               FROM stream_leases""",
+        )
 
     response = _workers_get("/api/fleet/workers/v1?host_id=host-worker", ctx)
     assert response.status_code == 200
@@ -103,8 +110,7 @@ def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch)
     assert isinstance(payload["hosts"], list)
     host = _host_by_id(payload, "host-worker")
     assert host["workers_status"] == "reported"
-    assert host["freshness"] == "fresh"
-    assert host["age_s"] == 0
+    assert host["worker_freshness"] == "fresh"
     kinds = {row["kind"] for row in host["workers"]}
     assert "delegate" in kinds
     delegate = next(row for row in host["workers"] if row["kind"] == "delegate")
@@ -117,6 +123,8 @@ def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch)
 
     combined = _workers_get("/api/fleet/workers/v1", ctx).json()
     assert UNATTRIBUTED_HOST_ID not in {host["host_id"] for host in combined["hosts"]}
+    assert [row["task_id"] for row in combined["unmapped_workers"]] == ["task-other"]
+    assert "unmapped-fixture" not in json.dumps(combined)
     observer = _host_by_id(combined, "cloud-observer")
     assert [row["task_id"] for row in observer["workers"]] == ["observe-1"]
     remote = _host_by_id(combined, "host-teacher")
@@ -183,7 +191,7 @@ def test_unmocked_local_host_driver_lease_in_unattributed_bucket(tmp_path: Path,
     assert response.status_code == 200
     payload = response.json()
     unattributed = _host_by_id(payload, UNATTRIBUTED_HOST_ID)
-    assert unattributed["reason"] == "lease has no recognized host claim"
+    assert unattributed["reason"] == "lease has no host claim"
     worker_ids = {row["id"] for row in unattributed["workers"]}
     assert worker_ids == {"inst-local-7265"}
     assert unattributed["freshness"] == "unknown"
@@ -228,6 +236,7 @@ def test_workers_snapshot_never_collects_on_requests(tmp_path, monkeypatch):
             raise AssertionError("request collected workers")
         with monkeypatch.context() as reads:
             reads.setattr(fleet_workers_collect, "_build_workers_payload", forbidden)
+            reads.setattr(fleet_workers_router, "get_cached_local_document", forbidden)
             reads.setattr(state_helpers, "_ttl_clock", lambda: 1e12)
             for host_id in (None, "cloud-observer", "unattributed", "unknown-host"):
                 query = "" if host_id is None else f"?host_id={host_id}"
