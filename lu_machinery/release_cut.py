@@ -2,22 +2,25 @@
 
 ``docs/release.md`` ("Cut a release") is the procedure; this command is its only
 implementation. One run releases main's HEAD (there is no release PR). It builds once,
-installs the wheelhouse into a clean environment and runs the gates before the tag: the
-product tests that import or read a wheel file the release changes, the Node and
-packaged-resource checks and the review-contract canary. Any outcome but a pass publishes
-nothing and consumes no version. Only then does it tag main's HEAD, publish a GitHub
-pre-release, open the product's draft adopt PR and run consumer collection, the product key
-tests and Verify Agent Deployment. It then promotes the release, marks the adopt PR ready and
-opens the post-release PR that records the changelog and moves main to the next version. A
-failed product check after the tag leaves the adoption PR in draft status and names the
-failed check before rollback closes it. Any failure stops the run and alerts ``claude-cto``
-through Fleet Comms. Published files are never replaced and a tag is never moved: a failed
-pre-release is marked withdrawn and the next version replaces it.
+installs the wheelhouse into a clean environment and runs every candidate gate before the
+tag: the product tests that import or read a wheel file the release changes, the Node and
+packaged-resource checks, the review-contract canary, and consumer acceptance (test
+collection, product key tests and Verify Agent Deployment) on an equivalent local adoption
+tree using a fresh disposable overlay. Any outcome but a pass publishes nothing, pushes no
+adoption branch and consumes no version, so a paired dry run before every cut is not needed
+(``--dry-run`` stays opt-in). Only then does it tag main's HEAD, publish a GitHub
+pre-release with downloaded-asset SHA-256 verification, open the product's draft adopt PR
+with lock verification against the downloaded wheel, promote the release to Latest, mark
+the adopt PR ready and open the post-release PR that records the changelog and moves main
+to the next version. Any failure stops the run and alerts ``claude-cto`` through Fleet
+Comms. Published files are never replaced and a tag is never moved: a failed pre-release is
+marked withdrawn and the next version replaces it.
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import enum
 import fcntl
 import hashlib
 import json
@@ -68,10 +71,10 @@ _X_AGENT_EXAMPLE = "claude/claude-opus-5-5"
 # The contract canary's outer deadline before its admission wait: route run (1200 s), settlement and cleanup.
 _CANARY_ALLOWANCE_S = 2400
 # ``X-Verified`` lines (docs/runbooks/agent-attribution.md): only checks the cut already ran when it writes the commit.
-# The adopt commit follows the product tests the release changes, the Node and packaged-resource checks and the
-# contract canary, so its line names them.
+# The adopt commit follows the product tests the release changes, the Node and packaged-resource checks, the
+# contract canary, pre-tag consumer acceptance and published asset readback, so its line names them.
 _ADOPT_VERIFIED = ("X-Verified: release_cut preflight, wheel build, clean install, product tests the release changes, "
-                   "Node and packaged-resource checks, contract canary and published asset SHA-256 check")
+                   "Node and packaged-resource checks, contract canary, consumer acceptance and published asset SHA-256 check")
 _POST_RELEASE_VERIFIED = "X-Verified: release_cut changelog replay and version-file replay"
 _TAG_GLOB = "v[0-9]*.[0-9]*.[0-9]*"
 _PR_SUFFIX = re.compile(r"^(?P<text>.*?) \(#(?P<pr>\d+)\)$")
@@ -128,8 +131,11 @@ class CutError(Exception):
     """A refused precondition or a failed step; the message names the cause."""
 
 
-class ConsumerCheckError(CutError):
-    """The candidate failed product validation, which is recorded on the adoption draft."""
+class _Unprepared(enum.Enum):
+    VALUE = 0
+
+
+_UNPREPARED = _Unprepared.VALUE
 
 
 _RELEASE_ISSUE_RE = re.compile(r"(?:(?P<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(?P<num>[1-9][0-9]*)", re.ASCII)
@@ -1380,21 +1386,45 @@ class Cut:
         self.say(f"measured adoption snapshot with lu-machinery {self.built}: {output}")
         return output
 
+    def _adopt_manifest_text(self, product: Path) -> tuple[str, str]:
+        """Compute the updated product pyproject.toml and target wheel URL for this release."""
+        manifest = product / "pyproject.toml"
+        from lu_machinery.orchestration.fleet_repos import repository_slugs
+
+        release_base = f"https://github.com/{self.machinery_repo}/releases/download"
+        previous = tuple(f"https://github.com/{slug}/releases/download" for slug in repository_slugs(self.machinery_repo))
+        return adopt_manifest(
+            manifest.read_text(encoding="utf-8"), release_base, self.version, previous_bases=previous
+        )
+
+    def _reset_product_checkout(self, product: Path) -> None:
+        """Return the product scratch checkout to its cloned commit, dropping local edits and check artifacts."""
+        self.git(product, "reset", "--quiet", "--hard", "HEAD")
+        self.git(product, "clean", "-ffdxq")
+
+    def prepare_local_adoption(self, product: Path) -> tuple[str, str] | None:
+        """Prepare the equivalent local adoption tree before publication: candidate snapshot and adopted manifest.
+
+        Runs on the clean product checkout before consumer collection, key tests and Verify Agent Deployment so
+        pre-tag checks see the same candidate snapshot and ``pyproject.toml`` pin that ``open_adopt_pr`` later
+        commits. Returns ``(output_path, rendered_json)`` when the product configures an adoption snapshot, or
+        ``None`` otherwise.
+        """
+        snapshot = self.refresh_adopt_snapshot(product)
+        rendered = (product / snapshot).read_text(encoding="utf-8") if snapshot is not None else None
+        self.step = "adopt manifest"
+        updated, _url = self._adopt_manifest_text(product)
+        (product / "pyproject.toml").write_text(updated, encoding="utf-8")
+        return (snapshot, rendered) if snapshot is not None and rendered is not None else None
+
     def update_adopt_inputs(self, product: Path) -> None:
         """Update the product's uv pin and verify it resolves to the published wheel."""
         lock = product / "uv.lock"
         uv = self.uv or shutil.which("uv")
         if uv is None:
             raise CutError("uv is not on PATH; cannot refresh the product's uv.lock")
-        manifest = product / "pyproject.toml"
-        from lu_machinery.orchestration.fleet_repos import repository_slugs
-
-        release_base = f"https://github.com/{self.machinery_repo}/releases/download"
-        previous = tuple(f"https://github.com/{slug}/releases/download" for slug in repository_slugs(self.machinery_repo))
-        updated, url = adopt_manifest(
-            manifest.read_text(encoding="utf-8"), release_base, self.version, previous_bases=previous
-        )
-        manifest.write_text(updated, encoding="utf-8")
+        updated, url = self._adopt_manifest_text(product)
+        (product / "pyproject.toml").write_text(updated, encoding="utf-8")
         self.run([uv, "lock", "--upgrade-package", "lu-machinery", "--exclude-newer-package", "lu-machinery=false",
                   "--no-python-downloads", "--python", self.host_python], cwd=product, env=self.scratch_env())
         selected = [package for package in _uv_packages(lock) if package["name"] == "lu-machinery"]
@@ -1406,9 +1436,18 @@ class Cut:
                 != [(url, expected_hash)]):
             raise CutError("product uv.lock does not pin the verified published lu-machinery wheel")
 
-    def open_adopt_pr(self, product: Path) -> None:
+    def open_adopt_pr(
+        self, product: Path, *, prepared_snapshot: tuple[str, str] | _Unprepared | None = _UNPREPARED,
+    ) -> None:
         """Draft a PR adopting the verified release into the product's uv lock."""
-        snapshot = self.refresh_adopt_snapshot(product)
+        if isinstance(prepared_snapshot, _Unprepared):
+            snapshot = self.refresh_adopt_snapshot(product)
+            prepared_rendered: str | None = None
+        elif prepared_snapshot is None:
+            snapshot = None
+            prepared_rendered = None
+        else:
+            snapshot, prepared_rendered = prepared_snapshot
         self.step = "adopt PR"
         branch = f"release/lu-machinery-{self.version}"
         pin_summary = "`pyproject.toml` points to the release wheel and `uv.lock` pins its verified SHA-256."
@@ -1423,13 +1462,18 @@ class Cut:
         adopt_text = (
             f"Adopts [lu-machinery {self.version}](https://github.com/{self.machinery_repo}/releases/tag/"
             f"v{self.version}). {pin_summary}\n\n"
-            "Opened as a draft by the release cut. It is marked ready when release acceptance passes; "
+            "Opened as a draft by the release cut. It is marked ready once the release is promoted to Latest; "
             "it still needs a review of record and a green CI Gate.\n"
             f"{issue_line}"
         )
         # Check duplicates before the branch is created or pushed: an open conflict leaves no remote residue.
         adopt_text = self._with_release_supersedes(self.product_repo, title, adopt_text)
         self.git(product, "switch", "--quiet", "-c", branch)
+        if snapshot is not None and prepared_rendered is not None:
+            target = product / snapshot
+            if target.resolve(strict=True) != product.resolve(strict=True) / snapshot or not target.is_file():
+                raise CutError(f"ADOPTION_SNAPSHOT_PATH: expected a regular file in the product checkout: {snapshot}")
+            target.write_text(prepared_rendered, encoding="utf-8")
         self.update_adopt_inputs(product)
         verified = _ADOPT_VERIFIED
         files: tuple[str, ...] = ("pyproject.toml", "uv.lock")
@@ -1699,9 +1743,8 @@ class Cut:
         except subprocess.TimeoutExpired as exc:
             raise CutError(f"product tests the release changes did not finish in {exc.timeout} s; see cut.log") from exc
         finally:
-            # Adoption starts from product main as cloned: drop whatever the tests left in the checkout.
-            self.git(product, "reset", "--quiet", "--hard", "HEAD")
-            self.git(product, "clean", "-ffdxq")
+            # Subsequent checks and adoption start from product main as cloned: drop whatever the tests left.
+            self._reset_product_checkout(product)
         cases = parse_junit([junit]) if junit.is_file() else []
         failed = [case.node_id for case in cases if case.outcome in {"failed", "error"}]
         if failed:
@@ -1769,23 +1812,18 @@ class Cut:
     ) -> str:
         """Collect product tests and, during a cut, exercise the product with the same candidate overlay."""
         self.step = "consumer test collection"
-        try:
-            python = self._consumer_interpreter(python, product)
-            with tempfile.TemporaryDirectory(prefix="consumer-state-", dir=self.work) as scratch:
-                result = self.run(
-                    [python, "-m", "pytest", "--collect-only", "-q", "tests"],
-                    cwd=product, timeout=1800, env=self._consumer_env(Path(scratch), python, product), check=False,
-                )
-            summary = (result.stdout.strip().splitlines() or ["no output"])[-1]
-            if result.returncode:
-                raise CutError(f"product test collection failed (exit {result.returncode}): {summary}")
-            self.say(f"product collection at {self.git(product, 'rev-parse', 'HEAD')[:12]}: {summary}")
-            if node_tools is not None:
-                self.consumer_checks(python, product, node_tools)
-        except (CutError, OSError, subprocess.SubprocessError, ValueError) as exc:
-            if node_tools is None:
-                raise
-            raise ConsumerCheckError(str(exc)) from exc
+        python = self._consumer_interpreter(python, product)
+        with tempfile.TemporaryDirectory(prefix="consumer-state-", dir=self.work) as scratch:
+            result = self.run(
+                [python, "-m", "pytest", "--collect-only", "-q", "tests"],
+                cwd=product, timeout=1800, env=self._consumer_env(Path(scratch), python, product), check=False,
+            )
+        summary = (result.stdout.strip().splitlines() or ["no output"])[-1]
+        if result.returncode:
+            raise CutError(f"product test collection failed (exit {result.returncode}): {summary}")
+        self.say(f"product collection at {self.git(product, 'rev-parse', 'HEAD')[:12]}: {summary}")
+        if node_tools is not None:
+            self.consumer_checks(python, product, node_tools)
         return summary
 
     def consumer_checks(
@@ -2192,15 +2230,12 @@ def execute(cut: Cut) -> int:
     if outcome.returncode:
         raise CutError("contract canary failed: " + "; ".join(table or outcome.stderr.strip().splitlines()[-5:]))
     cut.say("contract canary: " + ("; ".join(table) if table else "dry-run plan printed, no live proof"))
-    ci = cut.ci
-    pending = "Pre-release: acceptance is running. Adopt only after this release is no longer a pre-release.\n"
-    if cut.dry_run:
-        cut.refresh_adopt_snapshot(product)
-    else:
-        cut.publish(files, release_body(cut, section, files, consumer_lock, ci, pending))
-        cut.open_adopt_pr(product)
-    # After the adopt commit, in the product checkout it was made from: collection, key tests, agent deployment.
+    # Before the tag, in the equivalent local adoption tree (candidate snapshot + adopted manifest) with a fresh
+    # disposable overlay under work/tmp: collection, product key tests and Verify Agent Deployment. Live cuts and
+    # dry runs execute the same pre-tag sequence.
+    prepared_snapshot = cut.prepare_local_adoption(product)
     collected = cut.consumer_collection(python, product, node_tools=(info["node"], info["npm"]))
+    ci = cut.ci
     if cut.dry_run:
         notes = release_body(cut, section, files, consumer_lock, ci, "Dry run: nothing tagged or published.")
         (cut.work / "notes-dry-run.md").write_text(notes, encoding="utf-8")
@@ -2210,6 +2245,12 @@ def execute(cut: Cut) -> int:
             f"notes preview at {cut.work / 'notes-dry-run.md'}"
         )
         return 0
+    # Return product to its cloned commit before open_adopt_pr creates the adoption branch and commit,
+    # dropping any artifacts consumer collection, key tests or Verify Agent Deployment wrote.
+    cut._reset_product_checkout(product)
+    pending = "Pre-release: publication and adoption are running. Adopt only after this release is no longer a pre-release.\n"
+    cut.publish(files, release_body(cut, section, files, consumer_lock, ci, pending))
+    cut.open_adopt_pr(product, prepared_snapshot=prepared_snapshot)
     prefix = Path(info["prefix"])
     acceptance = (
         f"- Clean machinery-only install of the consumer lock: `pip check` and isolated import of {cut.version}.\n"
@@ -2220,8 +2261,8 @@ def execute(cut: Cut) -> int:
         "- Every module imports from the installed wheel; agent deployer apply and `--check` pass on a scratch "
         "consumer.\n"
         f"- Product tests that import or read a wheel file changed since v{cut.baseline}, before the tag: {affected}.\n"
-        f"- Product test collection with the candidate first: {collected}.\n"
-        "- Product key tests and the Verify Agent Deployment entry point passed with the candidate wheel.\n"
+        f"- Product test collection with the candidate first, before the tag: {collected}.\n"
+        "- Product key tests and the Verify Agent Deployment entry point passed with the candidate wheel, before the tag.\n"
         f"- Review-contract canary at `{cut.head}`: {'; '.join(table)}; receipt check passed."
     )
     # The accepted adopt commit retains its base even if the adoption push refreshed origin/main.
@@ -2281,7 +2322,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "Related: docs/release.md#cut-a-release.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    for name, text in (("cut", "Check, tag and publish main's HEAD as the next version, open adoption and accept"),
+    for name, text in (("cut", "Run candidate checks before the tag, publish main's HEAD as the next version, open adoption and promote"),
                        ("post-release", "Open the post-release PR for the last tag (record changelog, bump)")):
         command = sub.add_parser(name, help=text, description=text)
         command.add_argument("--x-agent", required=True, type=partial(x_agent_value, command=name),
@@ -2293,7 +2334,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         command.add_argument("--no-alert", action="store_true", help="Print instead of alerting claude-cto (default: alert)")
         if name == "cut":
             command.add_argument("--dry-run", action="store_true",
-                                 help="Build, install, notes, Node, resources and collection; no tag, publish or PR")
+                                 help="Optional diagnostic: run pre-tag build, install, notes, Node, resources, canary plan and consumer checks; no tag, publish or PR")
     text = "Run the cut's consumer test collection step alone, against a given product checkout (CI Gate)"
     collect = sub.add_parser("consumer-collection", help=text, description=text)
     collect.add_argument("--python", type=Path, required=True,
@@ -2588,20 +2629,6 @@ def _run(args: argparse.Namespace) -> int:
         cause = f"{failed_step}: {exc}"
         cut.say(f"FAILED at {cause}")
         if cut.tag_pushed and not cut.dry_run:
-            if isinstance(exc, ConsumerCheckError) and cut.adopt_pr is not None:
-                try:
-                    body = work / "adopt-body.md"
-                    body.write_text(
-                        body.read_text(encoding="utf-8")
-                        + f"\nRelease acceptance failed at **{failed_step}**. This PR remains a draft.\n",
-                        encoding="utf-8",
-                    )
-                    cut.publisher("pr-edit", "--repo", cut.product_repo, "--number", str(cut.adopt_pr),
-                                  "--body-file", str(body))
-                except (CutError, OSError, subprocess.SubprocessError, ValueError) as error:
-                    detail = f"could not update adoption draft #{cut.adopt_pr}: {error}"
-                    cut.say(detail)
-                    cause += f"; {detail}"
             try:
                 cleanup = cut.clean_up(failed_step)
             except (CutError, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:

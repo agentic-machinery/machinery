@@ -1267,19 +1267,45 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
     context_file.parent.mkdir()
     monkeypatch.setattr(host_context, "DEFAULT_PATH", context_file)
     calls = []
+    state: dict[str, object] = {
+        "publish_calls": 0,
+        "pushed_refs": [],
+        "post_release_commits": [],
+        "observed_manifests": {},
+    }
+    release_base = f"https://github.com/{REPO}/releases/download"
+    old_url = f"{release_base}/v0.1.21/lu_machinery-0.1.21-py3-none-any.whl"
+    new_url = f"{release_base}/v0.1.22/lu_machinery-0.1.22-py3-none-any.whl"
+
+    product_seed = tmp_path / "product-seed"
 
     def preflight(cut):
-        _init_repo(product)
-        remote = tmp_path / "product.git"
-        _git(tmp_path, "clone", "--bare", str(product), str(remote))
-        cut.product_remote = str(remote)
-        (product / "tests").mkdir()
-        (product / hook_test).write_text("def test_hook(): pass\n")
+        _init_repo(product_seed)
+        (product_seed / "pyproject.toml").write_text(
+            '[project]\nname = "product"\nversion = "1.0.0"\n'
+            'dependencies = ["lu-machinery==0.1.21"]\n'
+            f'[tool.uv.sources]\nlu-machinery = {{ url = "{old_url}" }}\n',
+            encoding="utf-8",
+        )
+        (product_seed / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+        (product_seed / "tests").mkdir()
+        (product_seed / hook_test).write_text("def test_hook(): pass\n", encoding="utf-8")
+        _git(product_seed, "add", ".")
+        _git(product_seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "fixture product pin")
+        state["initial_product_head"] = _git(product_seed, "rev-parse", "HEAD")
+        _git(tmp_path, "clone", "--quiet", str(product_seed), str(product))
+        cut.product_remote = str(product_seed)
         pin = work / "src/.github/workflows/product-consumer.pin"
         pin.parent.mkdir(parents=True)
         pin.write_text(f"commit {HEAD}\ntest {hook_test}\n")
         cut.version = "0.1.22"
-        _stub_adopt_input_refresh(cut, monkeypatch)
+
+        def refresh(prod):
+            updated, _url = cut._adopt_manifest_text(prod)
+            (prod / "pyproject.toml").write_text(updated, encoding="utf-8")
+            (prod / "uv.lock").write_text('version = 1\n# adopted 0.1.22\n', encoding="utf-8")
+
+        monkeypatch.setattr(cut, "update_adopt_inputs", refresh)
         return decide(), TITLES, cut.version
 
     def build(_cut, _version):
@@ -1293,8 +1319,13 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
         return lock
 
     def publish(cut, _files, notes):
+        cut.step = "tag and publish"
+        state["publish_calls"] = int(state["publish_calls"]) + 1
         cut.tag_pushed = True
         cut.notes = notes
+        # Advance product remote main during the cut to prove execute() pins the tested base, not moving origin/main.
+        _git(product_seed, "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "--quiet", "-m", "main moved")
+        state["advanced_product_main"] = _git(product_seed, "rev-parse", "HEAD")
 
     def publisher_call(_cut, verb, *args):
         content = next(
@@ -1310,10 +1341,16 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
         command = [str(part) for part in argv]
         if command[:4] == [str(candidate), "-m", "pytest", "--collect-only"]:
             assert Path(kwargs["env"]["LU_STATE_ROOT"]).is_dir()
+            observed = (product / "pyproject.toml").read_text(encoding="utf-8")
+            assert new_url in observed and 'lu-machinery==0.1.22' in observed
+            state["observed_manifests"]["collection"] = observed
+            if failing_check == "consumer test collection":
+                return subprocess.CompletedProcess(command, 1, "1 error during collection\n", "")
             return subprocess.CompletedProcess(command, 0, "1 test collected\n", "")
         if command[:2] == ["gh", "api"]:
             return subprocess.CompletedProcess(command, 0, "v0.1.22\n", "")
         if command[:2] == ["git", "-C"] and "push" in command:
+            state["pushed_refs"].append(command[-1])
             return subprocess.CompletedProcess(command, 0, "", "")
         if command[0] != str(sandbox):
             return real_run(cut, argv, **kwargs)
@@ -1333,6 +1370,8 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
         ]
         assert kwargs["env"]["TMPDIR"] == "/tmp"
         consumer = command[delimiter + 1:]
+        observed = (product / "pyproject.toml").read_text(encoding="utf-8")
+        assert new_url in observed and 'lu-machinery==0.1.22' in observed
         if consumer[:3] == [str(candidate), "-m", "pytest"]:
             assert hook_test in consumer
             assert "LU_STATE_ROOT" not in kwargs["env"]
@@ -1345,12 +1384,22 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
             binding = Path(kwargs["env"][host_context.CONTEXT_ENV])
             assert binding.is_relative_to(work)
             assert Path(kwargs["env"]["LU_STATE_ROOT"]).parent == binding.parent
+            # Simulate deploy outputs that must be wiped before open_adopt_pr commits.
+            (product / ".claude-deploy-marker").write_text("deployed\n", encoding="utf-8")
             check = "Verify Agent Deployment"
+        state["observed_manifests"][check] = observed
         assert kwargs["cwd"] == product
         assert kwargs["env"]["LEARN_UKRAINIAN_PYTHON"] == str(candidate)
         assert 0 < kwargs["timeout"] <= 300
         assert kwargs["kill_group"] is True
         return real_run(cut, [sys.executable, "-I", "-c", f"raise SystemExit({int(check == failing_check)})"], **kwargs)
+
+    def post_release(_cut, _section, *, yanked=False, product_commit=None):
+        state["post_release_commits"].append(product_commit)
+        if not yanked and product.is_dir():
+            state["product_origin_main_after_adopt"] = _git(product, "rev-parse", "origin/main")
+            state["deploy_marker_present_after_adopt"] = (product / ".claude-deploy-marker").exists()
+        return 43
 
     monkeypatch.setattr(Cut, "preflight", preflight)
     monkeypatch.setattr(Cut, "build", build)
@@ -1370,35 +1419,41 @@ def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
     monkeypatch.setattr(Cut, "affected_product_tests", lambda *_: "1 file(s), 1 case(s) passed with the candidate")
     monkeypatch.setattr(Cut, "contract_canary", lambda *_: subprocess.CompletedProcess([], 0, "code: PASS", ""))
     monkeypatch.setattr(Cut, "remote_state", lambda *_: (True, "prerelease", [42]))
-    monkeypatch.setattr(Cut, "post_release", lambda *_a, **_k: 43)
+    monkeypatch.setattr(Cut, "post_release", post_release)
     result = main(["cut", "--no-alert", "--work", str(work), "--x-agent", "claude/claude-opus-5-5"])
-    return result, calls
+    return result, calls, state
 
 
-def test_failing_consumer_check_keeps_adopt_pr_draft(monkeypatch, tmp_path):
-    """Defect class: a cut readies an adoption draft after a consumer runtime failure."""
-    for failed_check in ("product key tests", "Verify Agent Deployment"):
-        fixture = tmp_path / failed_check
+def test_failing_pretag_consumer_check_publishes_nothing(monkeypatch, tmp_path):
+    """Defect class: a consumer check failure tags, publishes, or opens an adoption branch instead of aborting pre-tag."""
+    for failed_check in ("consumer test collection", "product key tests", "Verify Agent Deployment"):
+        fixture = tmp_path / failed_check.replace(" ", "-")
         fixture.mkdir()
         with monkeypatch.context() as patch:
-            result, calls = _simulate_consumer_adoption(patch, fixture, failed_check)
+            result, calls, state = _simulate_consumer_adoption(patch, fixture, failed_check)
         assert result == 1
-        assert [verb for verb, _, _ in calls] == ["pr-create", "pr-edit", "release-edit", "pr-close"]
-        assert "--draft" in calls[0][1]
-        assert "--number" in calls[1][1] and calls[1][1][calls[1][1].index("--number") + 1] == "42"
-        assert failed_check in calls[1][2]
-        assert "remains a draft" in calls[1][2]
-        assert "**Withdrawn:**" in calls[2][2]
-        assert calls[3][1][-2:] == ("--number", "42")
+        assert calls == []
+        assert state["publish_calls"] == 0
+        assert state["pushed_refs"] == []
+        assert state["post_release_commits"] == []
 
 
 def test_passing_consumer_check_marks_adopt_pr_ready(monkeypatch, tmp_path):
-    result, calls = _simulate_consumer_adoption(monkeypatch, tmp_path)
+    """Defect class: passing pre-tag consumer checks fail to promote/ready adoption or drop the execute() product pin."""
+    result, calls, state = _simulate_consumer_adoption(monkeypatch, tmp_path)
     assert result == 0
+    assert state["publish_calls"] == 1
     assert [verb for verb, _, _ in calls] == ["pr-create", "release-edit", "pr-ready"]
     assert "--draft" in calls[0][1]
     assert "--no-prerelease" in calls[1][1]
     assert calls[2][1][-2:] == ("--number", "42")
+    # F2 (#2142): execute() passes the tested adoption parent (not moved origin/main) directly to post_release.
+    assert state["initial_product_head"] != state["advanced_product_main"]
+    assert state["product_origin_main_after_adopt"] == state["advanced_product_main"]
+    assert state["post_release_commits"] == [state["initial_product_head"]]
+    assert state["deploy_marker_present_after_adopt"] is False
+    assert set(state["observed_manifests"]) == {"collection", "product key tests", "Verify Agent Deployment"}
+    assert len(set(state["observed_manifests"].values())) == 1
 
 
 @pytest.fixture
@@ -1646,8 +1701,11 @@ def test_success_reaps_only_rebuildable_scratch_and_failure_preserves_it(monkeyp
         monkeypatch.setattr(cut, "wheelhouse", lambda *_: lock)
         monkeypatch.setattr(cut, "install", lambda *_: work / "accept/bin/python")
         monkeypatch.setattr(cut, "run", lambda *_a, **_k: subprocess.CompletedProcess([], 0, "", ""))
-        for step in ("publish", "open_adopt_pr", "node_refusals", "node_isolation", "resources", "alert_cto", "promote"):
-            monkeypatch.setattr(cut, step, lambda *_a: None)
+        for step in (
+            "prepare_local_adoption", "_reset_product_checkout",
+            "publish", "open_adopt_pr", "node_refusals", "node_isolation", "resources", "alert_cto", "promote",
+        ):
+            monkeypatch.setattr(cut, step, lambda *_a, **_k: None)
         monkeypatch.setattr(cut, "node_provision", lambda *_: {
             "prefix": str(work / "accept/node"), "node": "node", "npm": "npm",
             "node_version": "22", "npm_version": "10",
@@ -1731,10 +1789,13 @@ def test_release_is_not_published_before_its_contract_canary_passes(monkeypatch,
     monkeypatch.setattr(cut, "node_provision", lambda *_: {
         "prefix": str(work / "accept/node"), "node": "node", "npm": "npm", "node_version": "22", "npm_version": "10",
     })
-    for step in ("node_refusals", "node_isolation", "resources", "alert_cto", "promote", "remove_rebuildable_scratch"):
-        monkeypatch.setattr(cut, step, lambda *_a: None)
-    for step in ("publish", "open_adopt_pr", "consumer_collection"):
-        monkeypatch.setattr(cut, step, lambda *_a, _s=step, **_k: order.append(_s) or "1 test collected")
+    for step in (
+        "node_refusals", "node_isolation", "resources", "_reset_product_checkout",
+        "alert_cto", "promote", "remove_rebuildable_scratch",
+    ):
+        monkeypatch.setattr(cut, step, lambda *_a, **_k: None)
+    for step in ("prepare_local_adoption", "consumer_collection", "publish", "open_adopt_pr"):
+        monkeypatch.setattr(cut, step, lambda *_a, _s=step, **_k: order.append(_s) or ("1 test collected" if _s == "consumer_collection" else None))
     monkeypatch.setattr(cut, "git", lambda *_: HEAD)
     monkeypatch.setattr(cut, "post_release", lambda *_a, **_k: 1)
 
@@ -1746,13 +1807,265 @@ def test_release_is_not_published_before_its_contract_canary_passes(monkeypatch,
     monkeypatch.setattr(cut, "contract_canary", contract_canary)
     if refusal is None:
         assert release_cut.execute(cut) == 0
-        assert order == ["publish", "open_adopt_pr", "consumer_collection"]
+        assert order == ["prepare_local_adoption", "consumer_collection", "publish", "open_adopt_pr"]
     else:
         with pytest.raises(CutError, match=refusal):
             release_cut.execute(cut)
         assert cut.step == "contract canary"
         assert order == []
         assert not cut.tag_pushed and cut.adopt_pr is None
+
+
+def test_live_and_dry_run_share_pretag_steps_and_post_tag_recovery_stays_intact(monkeypatch, tmp_path):
+    """Defect class: live and dry cuts diverge before publish, dead ConsumerCheckError remains, or post-tag recovery breaks."""
+    assert not hasattr(release_cut, "ConsumerCheckError")
+    recorded: dict[str, list[str]] = {}
+    for dry_run in (True, False):
+        work = tmp_path / ("dry" if dry_run else "live")
+        for name in ("dist", "wheelhouse", "product"):
+            (work / name).mkdir(parents=True)
+        sums, lock = work / "dist/SHA256SUMS", work / "wheelhouse/consumer.lock"
+        sums.write_text("checksums\n", encoding="utf-8")
+        lock.write_text("consumer lock\n", encoding="utf-8")
+        steps: list[str] = []
+        cut = Cut(
+            work=work, dry_run=dry_run, machinery_remote="", product_remote="", machinery_repo=REPO,
+            product_repo="learn-ukrainian/learn-ukrainian", host_python=tmp_path / "python", primary=tmp_path,
+            alert=False, x_agent="claude/claude-opus-5-5",
+        )
+        monkeypatch.setattr(cut, "preflight", lambda _s=steps: _s.append("preflight") or (decide(), TITLES, "0.1.22"))
+        monkeypatch.setattr(cut, "report_release_milestones", lambda _s=steps, **_k: _s.append("report_release_milestones"))
+        monkeypatch.setattr(cut, "build", lambda *_a, _s=steps, _sums=sums: _s.append("build") or {"sums": _sums, "wheel": Path("w.whl")})
+        monkeypatch.setattr(cut, "wheelhouse", lambda *_a, _s=steps, _lock=lock: _s.append("wheelhouse") or _lock)
+        monkeypatch.setattr(cut, "install", lambda *_a, _s=steps, _w=work: _s.append("install") or (_w / "accept/bin/python"))
+        monkeypatch.setattr(cut, "affected_product_tests", lambda *_a, _s=steps: _s.append("affected_product_tests") or "0 files")
+        monkeypatch.setattr(cut, "contract_canary", lambda _s=steps: subprocess.CompletedProcess([], 0, "code: PASS", ""))
+        monkeypatch.setattr(
+            cut, "node_provision",
+            lambda *_a, _s=steps, _w=work: _s.append("node_provision") or {
+                "prefix": str(_w / "accept/node"), "node": "node", "npm": "npm",
+                "node_version": "22", "npm_version": "10",
+            },
+        )
+        for name in ("node_refusals", "node_isolation", "resources", "prepare_local_adoption",
+                     "_reset_product_checkout", "publish", "open_adopt_pr", "promote",
+                     "alert_cto", "remove_rebuildable_scratch"):
+            monkeypatch.setattr(cut, name, lambda *_a, _n=name, _s=steps, **_k: _s.append(_n))
+        monkeypatch.setattr(cut, "consumer_collection", lambda *_a, _s=steps, **_k: _s.append("consumer_collection") or "1 test collected")
+        monkeypatch.setattr(cut, "git", lambda *_a: HEAD)
+        monkeypatch.setattr(cut, "post_release", lambda *_a, _s=steps, **_k: _s.append("post_release") or 1)
+        assert release_cut.execute(cut) == 0
+        recorded["dry" if dry_run else "live"] = steps
+
+    expected_pretag = [
+        "preflight", "report_release_milestones", "build", "wheelhouse", "install",
+        "affected_product_tests", "node_provision", "node_refusals", "node_isolation", "resources",
+        "prepare_local_adoption", "consumer_collection",
+    ]
+    assert recorded["dry"] == expected_pretag
+    assert recorded["live"][:len(expected_pretag)] == expected_pretag
+    assert recorded["live"][len(expected_pretag):] == [
+        "_reset_product_checkout", "publish", "open_adopt_pr", "promote",
+        "post_release", "alert_cto", "remove_rebuildable_scratch",
+    ]
+
+    # Post-tag failure (for example, adopt-lock mismatch after publish) still runs clean_up recovery.
+    recovery_work = tmp_path / "post-tag-recovery"
+    recovery_work.mkdir()
+    yanked_calls: list[bool] = []
+    with monkeypatch.context() as patch:
+        _host(patch, recovery_work, Path(sys.executable))
+        patch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+        pub_calls: list[tuple[str, tuple[str, ...], str]] = []
+
+        def fake_execute(cut):
+            cut.version = "0.1.22"
+            cut.section = "### Fixed\n\n- Fix\n"
+            cut.notes = "Pre-release notes\n"
+            cut.tag_pushed = True
+            cut.step = "adopt PR"
+            raise CutError("product uv.lock does not pin the verified published lu-machinery wheel")
+
+        def fake_publisher(_cut, verb, *args):
+            content = next(
+                (Path(args[args.index(flag) + 1]).read_text(encoding="utf-8")
+                 for flag in ("--body-file", "--notes-file") if flag in args),
+                "",
+            )
+            pub_calls.append((verb, args, content))
+            return "ok\n"
+
+        def fake_post_release(_cut, _section, *, yanked=False, product_commit=None):
+            yanked_calls.append(yanked)
+            return 99
+
+        patch.setattr(release_cut, "execute", fake_execute)
+        patch.setattr(Cut, "remote_state", lambda *_: (True, "prerelease", [42]))
+        patch.setattr(Cut, "publisher", fake_publisher)
+        patch.setattr(Cut, "post_release", fake_post_release)
+        assert main(["cut", "--no-alert", "--work", str(recovery_work / "work"), "--x-agent", "claude/claude-opus-5-5"]) == 1
+    assert [verb for verb, _, _ in pub_calls] == ["release-edit", "pr-close"]
+    assert "**Withdrawn:**" in pub_calls[0][2]
+    assert pub_calls[1][1][-2:] == ("--number", "42")
+    assert yanked_calls == [True]
+
+
+def test_pretag_consumer_checks_use_fresh_disposable_overlay_and_match_adopt_commit(monkeypatch, tmp_path):
+    """Defect class: pre-tag consumer checks reuse product/.venv, mutate work/accept, or diverge from the adoption commit."""
+    work = tmp_path / "work"
+    work.mkdir()
+    for name in ("home", "tmp", "published", "npm-cache"):
+        (work / name).mkdir()
+    product = work / "product"
+    _init_repo(product)
+    release_base = f"https://github.com/{REPO}/releases/download"
+    old_url = f"{release_base}/v0.1.22/lu_machinery-0.1.22-py3-none-any.whl"
+    wheel_name = "lu_machinery-0.1.23-py3-none-any.whl"
+    new_url = f"{release_base}/v0.1.23/{wheel_name}"
+    (product / "pyproject.toml").write_text(
+        '[project]\nname = "example-product"\nversion = "0.1.0"\n'
+        'dependencies = ["lu-machinery==0.1.22"]\n'
+        f'[tool.uv.sources]\nlu-machinery = {{ url = "{old_url}" }}\n'
+        '[tool.lu-machinery.adoption-snapshot]\nmodule = "route_snapshot"\noutput = "snapshot.json"\n',
+        encoding="utf-8",
+    )
+    (product / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (product / "snapshot.json").write_text('{"routes": ["GET /old"]}\n', encoding="utf-8")
+    (product / "route_snapshot.py").write_text(
+        'import json\nfrom lu_machinery import ROUTES\nprint(json.dumps({"routes": ROUTES}))\n',
+        encoding="utf-8",
+    )
+    (product / "tests").mkdir()
+    (product / "tests/test_key.py").write_text("def test_key(): pass\n", encoding="utf-8")
+    _git(product, "add", ".")
+    _git(product, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "product base")
+    remote = tmp_path / "product.git"
+    _git(tmp_path, "clone", "--bare", str(product), str(remote))
+
+    pin = work / "src/.github/workflows/product-consumer.pin"
+    pin.parent.mkdir(parents=True)
+    pin.write_text(f"commit {HEAD}\ntest tests/test_key.py\n", encoding="utf-8")
+    wheel_bytes = b"verified candidate and published wheel"
+    (work / "published" / wheel_name).write_bytes(wheel_bytes)
+    wheel_digest = hashlib.sha256(wheel_bytes).hexdigest()
+    lock = work / "consumer.lock"
+    lock.write_text(f"lu-machinery==0.1.23 \\\n    --hash=sha256:{wheel_digest}\n", encoding="utf-8")
+
+    sandbox = tmp_path / "bin/bwrap"
+    sandbox.parent.mkdir()
+    sandbox.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    sandbox.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{sandbox.parent}:{os.environ['PATH']}")
+
+    host_python = Path(sys.executable)
+    accept = work / "accept"
+    cut = Cut(
+        work=work, dry_run=False, machinery_remote="", product_remote=str(remote), machinery_repo=REPO,
+        product_repo="example/product", host_python=host_python, primary=tmp_path,
+        alert=False, x_agent="claude/claude-opus-5-5", version="0.1.23", built="0.1.23",
+        git_identity=("-c", "user.name=Release Cut", "-c", "user.email=release-cut@example.invalid"),
+    )
+    cut.uv = tmp_path / "uv"
+    installed_venvs: list[Path] = []
+
+    def install_candidate(venv, consumer_lock, version):
+        assert (consumer_lock, version) == (lock, "0.1.23")
+        installed_venvs.append(venv)
+        cut.run([host_python, "-I", "-m", "venv", "--without-pip", venv])
+        candidate = venv / "bin/python"
+        site = Path(cut.run([candidate, "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"]).stdout.strip())
+        (site / "lu_machinery").mkdir()
+        (site / "lu_machinery/__init__.py").write_text("ROUTES = ['GET /old', 'GET /new']\n", encoding="utf-8")
+        metadata = site / "lu_machinery-0.1.23.dist-info"
+        metadata.mkdir()
+        (metadata / "METADATA").write_text("Name: lu-machinery\nVersion: 0.1.23\n", encoding="utf-8")
+        return candidate
+
+    cut._install_venv = install_candidate
+    accept_python = install_candidate(accept, lock, "0.1.23").absolute()
+    cut.publisher_python = accept_python
+    cut._consumer_lock = lock
+    accept_site = Path(cut.run([accept_python, "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"]).stdout.strip())
+
+    seen_trees: dict[str, tuple[str, str]] = {}
+    collection_interpreters: list[Path] = []
+    real_run = cut.run
+    tamper_lock = False
+
+    def run_intercept(argv, **kwargs):
+        command = [str(part) for part in argv]
+        if command[0] == str(cut.uv):
+            digest = ("0" * 64) if tamper_lock else wheel_digest
+            (product / "uv.lock").write_text(
+                'version = 1\n[[package]]\nname = "lu-machinery"\nversion = "0.1.23"\n'
+                f'source = {{ url = "{new_url}" }}\nwheels = [{{ url = "{new_url}", hash = "sha256:{digest}" }}]\n',
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if len(command) >= 4 and command[1:4] == ["-m", "pytest", "--collect-only"]:
+            collection_interpreters.append(Path(command[0]))
+            seen_trees["collection"] = (
+                (product / "pyproject.toml").read_text(encoding="utf-8"),
+                (product / "snapshot.json").read_text(encoding="utf-8"),
+            )
+            (product / ".pytest_cache").mkdir(exist_ok=True)
+            (product / ".pytest_cache/marker").write_text("cache\n", encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, "1 test collected\n", "")
+        if command[0] == str(sandbox):
+            inner = command[command.index("--") + 1:]
+            label = "key_tests" if inner[1:3] == ["-m", "pytest"] else "agents_deploy"
+            seen_trees[label] = (
+                (product / "pyproject.toml").read_text(encoding="utf-8"),
+                (product / "snapshot.json").read_text(encoding="utf-8"),
+            )
+            if label == "agents_deploy":
+                (product / ".claude").mkdir(exist_ok=True)
+                (product / ".claude/deployed.txt").write_text("deploy artifact\n", encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:3] == ["git", "-C", str(product)] and "push" in command:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        return real_run(argv, **kwargs)
+
+    cut.run = run_intercept
+    cut.release_duplicate_conflicts = lambda *_a: []
+    cut.publisher = lambda *_a: "https://github.com/example/product/pull/702\n"
+
+    # Pre-tag preparation and consumer acceptance (zero product/.venv exists).
+    assert not (product / ".venv").exists()
+    prepared_snapshot = cut.prepare_local_adoption(product)
+    assert prepared_snapshot is not None
+    assert cut.consumer_collection(accept_python, product, node_tools=("fixture-node", "fixture-npm")) == "1 test collected"
+
+    # Fresh disposable overlays under work/tmp only; never product/.venv and never mutating work/accept.
+    assert not (product / ".venv").exists()
+    assert not (accept_site / "zz-release-cut-consumer.pth").exists()
+    assert len(collection_interpreters) == 1
+    assert collection_interpreters[0].is_relative_to(work / "tmp")
+    assert all(venv == accept or venv.is_relative_to(work / "tmp") for venv in installed_venvs)
+
+    # Reset product before publication/adoption, then open_adopt_pr with the verified snapshot.
+    cut._reset_product_checkout(product)
+    assert not (product / ".claude").exists()
+    assert not (product / ".pytest_cache").exists()
+    cut.open_adopt_pr(product, prepared_snapshot=prepared_snapshot)
+
+    committed_manifest = cut.git(product, "show", "HEAD:pyproject.toml") + "\n"
+    committed_snapshot = cut.git(product, "show", "HEAD:snapshot.json") + "\n"
+    assert set(seen_trees) == {"collection", "key_tests", "agents_deploy"}
+    for stage, (seen_manifest, seen_snapshot) in seen_trees.items():
+        assert seen_manifest == committed_manifest, f"{stage} manifest diverged from adoption commit"
+        assert seen_snapshot == committed_snapshot, f"{stage} snapshot diverged from adoption commit"
+    assert json.loads(committed_snapshot) == {"routes": ["GET /old", "GET /new"]}
+    assert cut.git(product, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines() == [
+        "pyproject.toml", "snapshot.json", "uv.lock",
+    ]
+    assert f"sha256:{wheel_digest}" in cut.git(product, "show", "HEAD:uv.lock")
+
+    # Downloaded-wheel lock verification still fails closed on a hash mismatch.
+    tamper_lock = True
+    cut.git(product, "switch", "--quiet", "main")
+    with pytest.raises(CutError, match="does not pin the verified published lu-machinery wheel"):
+        cut.update_adopt_inputs(product)
 
 
 def test_check_changelog_cli_refuses_occupied_unreleased_and_accepts_empty(tmp_path, capsys):
