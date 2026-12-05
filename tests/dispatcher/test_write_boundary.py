@@ -594,18 +594,6 @@ def test_unverified_refreshed_grok_login_is_never_written_over_the_host_login(tm
     assert auth.read_bytes() == original and sorted(path.name for path in host.iterdir()) == ["auth.json"]
     assert checked == [True]  # the check ran under the host-wide lock
 
-    # A second refresher while another holds the lock waits for it, and only then checks and writes.
-    holder = os.open(host, os.O_RDONLY | os.O_DIRECTORY)
-    fcntl.flock(holder, fcntl.LOCK_EX)
-    released: list[tuple[bytes, int]] = []
-
-    def release():
-        released.append((auth.read_bytes(), len(checked)))  # nothing checked or written while the other held it
-        os.close(holder)
-
-    timer = threading.Timer(0.3, release)
-    timer.start()
-
     written: list[tuple[str, bytes | None]] = []
     replace = write_boundary._replace_below
 
@@ -614,9 +602,19 @@ def test_unverified_refreshed_grok_login_is_never_written_over_the_host_login(tm
         replace(parent, name, data)
 
     monkeypatch.setattr(write_boundary, "_replace_below", spy)
-    result = write_boundary._save_login(host, copy, original, verifier(None))
-    timer.join()
-    assert released == [(original, 1)] and checked == [True, True]
+    # A second refresher while another holds the lock waits for it, and only then checks and writes.
+    holder = os.open(host, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    results: list[dict] = []
+    saver = threading.Thread(target=lambda: results.append(
+        write_boundary._save_login(host, copy, original, verifier(None))))
+    saver.start()
+    saver.join(0.5)  # expected to time out: the saver is blocked on the holder's lock
+    assert saver.is_alive() and checked == [True] and written == [] and auth.read_bytes() == original
+    os.close(holder)
+    saver.join(30)
+    assert not saver.is_alive() and checked == [True, True]
+    (result,) = results
     assert result == {"status": "saved", "verified": True, "backup": "auth.json.known-good"}
     # The backup holds the host's previous login before the refreshed one is written.
     assert written == [("auth.json.known-good", None), ("auth.json", original)]
