@@ -1478,6 +1478,49 @@ def test_replay_2026_12_04_admits_review_and_refuses_56_batch_fanout(tmp_path, p
     assert refused_count == 29
     assert base_nonrec_gib + admitted_count * 0.6 <= memory_high_gib
 
+    # --- Part C: 0.1.97 contract-canary shape (22 live workers, 9.4 GiB non-cache vs 24 GiB MemoryHigh) ---
+    pool_c = _fake_pool(
+        tmp_path / "replay-c" / "lu.slice",
+        current=int(15.4 * _GIB), file_cache=int(6.0 * _GIB), high=24 * _GIB,
+    )
+    tasks_c = tmp_path / "replay-c" / "tasks"
+    mix_c = [
+        *[("read-only", "agy", 0.28, 0.34, settled_ts, False) for _ in range(8)],
+        *[("read-only", "codex", 0.30, 0.38, settled_ts, False) for _ in range(5)],
+        *[("read-only", "claude", 0.38, 0.46, settled_ts, False) for _ in range(2)],
+        ("workspace-write", "claude", 0.35, 0.45, settled_ts, True),
+        ("workspace-write", "codex", 0.32, 0.42, settled_ts, True),
+        *[("workspace-write", "claude", 0.40, 0.70, settled_ts, False) for _ in range(2)],
+        *[("workspace-write", "agy", 0.35, 0.55, settled_ts, False) for _ in range(2)],
+        ("workspace-write", "codex", 0.30, 0.35, young_ts, False),
+    ]
+    assert len(mix_c) == 22
+    for idx, (wmode, wagent, nonrec_gib, peak_gib, started_at, is_orch) in enumerate(mix_c):
+        unit = f"canary-live-{idx:02d}"
+        _fake_pool(
+            pool_c / "lu-dispatch.slice" / f"{unit}.scope",
+            current=int((nonrec_gib + 0.15) * _GIB), file_cache=int(0.15 * _GIB), peak=int(peak_gib * _GIB),
+        )
+        extra = {"orchestrator": {"stream": f"epic:{idx + 1}"}} if is_orch else {}
+        _record(
+            tasks_c, unit, pid=200 + idx, mode=wmode, agent=wagent,
+            launch_mode="scope", launch_unit=unit, started_at=started_at, **extra,
+        )
+
+    live_workers_c = adm.scan_task_records(tasks_c, pid_alive=lambda _pid: True, now=now).live_workers
+    legacy_pending_c_gib = adm.pool_pending_bytes(live_workers_c, int(2.0 * _GIB), pool_c) / _GIB
+    assert 9.4 + legacy_pending_c_gib > 45.0
+
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool_c))
+    for canary_agent in ("agy", "codex", "claude"):
+        canary_decision = adm.evaluate(
+            "read-only", tasks_c, pid_alive=lambda _pid: True, thresholds=_LIMITS, now=now, agent=canary_agent,
+        )
+        assert canary_decision.admitted, canary_agent
+        canary_rec = canary_decision.to_record()
+        assert canary_rec["live_workers"] == 22
+        assert canary_rec["pool_committed_gib"] + canary_rec["worker_mem_reserve_gib"] <= 24.0
+
 
 def test_deployment_env_file_fills_thresholds_the_environment_does_not_set(tmp_path):
     env_file = tmp_path / "admission.env"
