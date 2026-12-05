@@ -345,3 +345,130 @@ def test_repository_registration_reads_the_primary_and_fails_closed(tmp_path, mo
     monkeypatch.setattr(worktree_containment, "resolve_main_root", outside_git)
     with pytest.raises(ValueError, match="worktree registration unavailable"):
         worktree_claims.repository_registration(tmp_path)
+
+
+def test_disjoint_worktree_remove_and_create_no_lock_convoy(tmp_path, monkeypatch):
+    """Defect class: repository-wide lock contention."""
+    import threading
+
+    from lu_machinery.dispatcher import git as dispatcher_git
+    from lu_machinery.fleet import ignored_task_output
+    from tests.orchestration.test_worktree_claims_cli import _git, _primary, configure_state_anchor
+
+    state_root = configure_state_anchor(tmp_path / "state-anchor", monkeypatch)
+    primary = _primary(tmp_path)
+    head = _git(primary, "rev-parse", "HEAD")
+    tasks = state_root / "batch_state" / "tasks"
+    tasks.mkdir(parents=True, exist_ok=True)
+    lock_dir = worktree_claims.repository_lock_dir(state_root)
+
+    tree_a = primary / ".worktrees" / "dispatch" / "codex" / "disjoint-a"
+    tree_b = primary / ".worktrees" / "dispatch" / "codex" / "disjoint-b"
+    tree_c = primary / ".worktrees" / "dispatch" / "codex" / "disjoint-c"
+    dispatcher_git.create_worktree(primary, tree_a, "codex/disjoint-a", head)
+    # Seed a helper creator + finished task so tree_a exercises the full removal pipeline.
+    (tasks / "disjoint-a.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "task_id": "disjoint-a",
+                "run_nonce": "nonce-a",
+                "status": "done",
+                "worktree_path": str(tree_a),
+                "worktree_start_sha": head,
+                "options": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Removal paused in artifact preservation on tree_a must not block create_worktree on disjoint tree_b.
+    entered_preserve = threading.Event()
+    release_preserve = threading.Event()
+    real_preserve = ignored_task_output.preserve_worktree_artifacts
+
+    def gated_preserve(worktree, *args, **kwargs):
+        if Path(worktree).resolve() == tree_a.resolve():
+            entered_preserve.set()
+            assert release_preserve.wait(timeout=10), "timed out waiting to release preserve gate"
+        return real_preserve(worktree, *args, **kwargs)
+
+    monkeypatch.setattr(ignored_task_output, "preserve_worktree_artifacts", gated_preserve)
+    removal_result: list[worktree_claims.WorktreeRemoval] = []
+
+    def remove_a() -> None:
+        removal_result.append(
+            worktree_claims.remove_unclaimed_worktree(
+                tree_a,
+                repo_root=primary,
+                control_root=state_root,
+                tasks_dir=tasks,
+                lock_dir=lock_dir,
+                owner_task_id="disjoint-a",
+                reason="disjoint test",
+            )
+        )
+
+    remover = threading.Thread(target=remove_a)
+    remover.start()
+    try:
+        assert entered_preserve.wait(timeout=10), "removal never entered preservation"
+        dispatcher_git.create_worktree(primary, tree_b, "codex/disjoint-b", head)
+        assert tree_b.is_dir()
+    finally:
+        release_preserve.set()
+        remover.join(timeout=15)
+    assert len(removal_result) == 1 and removal_result[0].action == "removed", removal_result
+    assert not tree_a.exists()
+
+    # 2. create_worktree paused in deploy_agent_extensions on tree_c must not block removal of disjoint tree_b.
+    entered_deploy = threading.Event()
+    release_deploy = threading.Event()
+
+    def gated_deploy(path, _commit):
+        if Path(path).resolve() == tree_c.resolve():
+            entered_deploy.set()
+            assert release_deploy.wait(timeout=10), "timed out waiting to release deploy gate"
+        return False
+
+    monkeypatch.setattr(dispatcher_git, "deploy_agent_extensions", gated_deploy)
+    create_error: list[BaseException] = []
+
+    def create_c() -> None:
+        try:
+            dispatcher_git.create_worktree(primary, tree_c, "codex/disjoint-c", head, deploy_agents=True)
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            create_error.append(exc)
+
+    creator = threading.Thread(target=create_c)
+    creator.start()
+    try:
+        assert entered_deploy.wait(timeout=10), "create_worktree never entered deploy_agent_extensions"
+        remove_b = worktree_claims.remove_unclaimed_worktree(
+            tree_b,
+            repo_root=primary,
+            control_root=state_root,
+            tasks_dir=tasks,
+            lock_dir=lock_dir,
+            owner_task_id=None,
+            reason="disjoint while deploying",
+            lock_timeout_s=1.0,
+        )
+        assert remove_b.action == "removed", remove_b
+        # Same-worktree removal on tree_c STILL fails closed with LOCK_BUSY while tree_c is being created.
+        remove_c_busy = worktree_claims.remove_unclaimed_worktree(
+            tree_c,
+            repo_root=primary,
+            control_root=state_root,
+            tasks_dir=tasks,
+            lock_dir=lock_dir,
+            owner_task_id=None,
+            reason="same tree busy check",
+            lock_timeout_s=0.0,
+        )
+        assert remove_c_busy.action == "skipped" and remove_c_busy.reason == worktree_claims.LOCK_BUSY
+    finally:
+        release_deploy.set()
+        creator.join(timeout=15)
+    assert not create_error, create_error
+    assert tree_c.is_dir()

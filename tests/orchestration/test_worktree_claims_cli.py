@@ -880,3 +880,94 @@ def test_lock_error_survives_fd_close_failure(tmp_path, monkeypatch, caplog):
         pass
     assert any("injected fd close failure" in note for note in raised.value.__notes__)
     assert "worktree lock fd cleanup failed" in caplog.text
+
+
+def test_claim_prefilter_avoids_parsing_released_records(tmp_path, monkeypatch):
+    """Defect class: redundant parse before the claim filter."""
+    target = tmp_path / "target-wt"
+    target.mkdir()
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    for index in range(20):
+        (tasks / f"released-{index:02d}.json").write_text(
+            json.dumps(
+                {
+                    "task_id": f"released-{index:02d}",
+                    "status": "done",
+                    "worktree_path": str(tmp_path / f"other-{index:02d}"),
+                }
+            ),
+            encoding="utf-8",
+        )
+    (tasks / "match-done.json").write_text(
+        json.dumps({"task_id": "match-done", "status": "done", "worktree_path": str(target)}),
+        encoding="utf-8",
+    )
+    (tasks / "live-other.json").write_text(
+        json.dumps({"task_id": "live-other", "status": "running", "worktree_path": str(tmp_path / "live-elsewhere")}),
+        encoding="utf-8",
+    )
+
+    parsed: list[str] = []
+    real_parse = worktree_claims.parse_task_record
+
+    def spy_parse(path, raw, *args, **kwargs):
+        parsed.append(path.name)
+        return real_parse(path, raw, *args, **kwargs)
+
+    monkeypatch.setattr(worktree_claims, "parse_task_record", spy_parse)
+
+    assert worktree_claims.active_worktree_claim_refusal(target, tasks_dir=tasks, repo_root=tmp_path) is None
+    assert parsed == ["live-other.json", "match-done.json"]
+
+    # An active claim still refuses.
+    (tasks / "live-other.json").write_text(
+        json.dumps({"task_id": "live-other", "status": "running", "worktree_path": str(target)}),
+        encoding="utf-8",
+    )
+    assert (
+        worktree_claims.active_worktree_claim_refusal(target, tasks_dir=tasks, repo_root=tmp_path)
+        == "worktree claimed by active task live-other"
+    )
+
+
+def test_corrupt_candidate_record_still_refuses_removal(tmp_path, _state_anchor):
+    """Defect class: fail-closed guard lost."""
+    primary = _primary(tmp_path)
+    worktree = _linked(primary, "codex/corrupt-candidate")
+    tasks = _state_anchor / "batch_state" / "tasks"
+    tasks.mkdir(parents=True, exist_ok=True)
+
+    # An unrelated released corrupt record is skipped by the prefilter.
+    unrelated = tasks / "unrelated-done.json"
+    unrelated.write_bytes(b'{"task_id": "unrelated-done", "status": "done", "worktree_path": "/other/tree", broken')
+    assert worktree_claims.active_worktree_claim_refusal(worktree, tasks_dir=tasks, repo_root=primary) is None
+    unrelated.unlink()
+
+    candidate_cases = [
+        ("corrupt-running.json", b'{"task_id": "corrupt-running", "status": "running", "worktree_path": '),
+        (
+            "corrupt-matching.json",
+            b'{"task_id": "corrupt-matching", "status": "done", "worktree_path": "' + str(worktree).encode(),
+        ),
+        ("corrupt-identity.json", b'{"task_id": "corrupt-identity", "status": "done", "worker_identity": {"pid": '),
+        ("corrupt-no-status.json", b'{"task_id": "corrupt-no-status", "worktree_path": "/other/tree"'),
+    ]
+    for filename, payload in candidate_cases:
+        corrupt = tasks / filename
+        corrupt.write_bytes(payload)
+        try:
+            refusal = worktree_claims.active_worktree_claim_refusal(worktree, tasks_dir=tasks, repo_root=primary)
+            assert refusal == f"task record {corrupt} unreadable; refusing worktree removal", filename
+            outcome = worktree_claims.remove_unclaimed_worktree(
+                worktree,
+                repo_root=primary,
+                control_root=_state_anchor,
+                tasks_dir=tasks,
+                owner_task_id=None,
+                reason="test corrupt candidate",
+            )
+            assert outcome.action == "skipped", filename
+            assert worktree.exists(), filename
+        finally:
+            corrupt.unlink()

@@ -1139,7 +1139,7 @@ def _dispatch(args) -> int:
             with record_refusal(args, agent, StartRefusal.REVIEW_SETUP):
                 if args.pr is not None:
                     checks.check_review_required_checks(github, args.pr, sha)
-                stack.enter_context(git.worktree_lock(repo))
+                stack.enter_context(git.review_budget_lock(info["github"], tasks_root=store.tasks_dir()))
                 checks.check_review_budget(args, info, sha)
         launch = {"record": False, "started": False}  # worker.start marks each just before that step
         # A turn's run nonce exists before its lease is claimed, which names it; the hold, record and scope keep it.
@@ -1191,9 +1191,9 @@ def _dispatch(args) -> int:
                 record["requested_contributor_mode"] = args.contributor_mode or "off"
                 record["contributor_mode"] = "off"
         try:
-            # Attach to a borrowed worktree under the lock its settlement removes it under, so an
-            # active record names it before any removal can start.
-            with git.worktree_lock(repo) if args.cwd else contextlib.nullcontext():
+            # Attach to a borrowed worktree under the per-worktree lock its settlement removes it under,
+            # so an active record names it before any removal can start without blocking other worktrees.
+            with git.worktree_path_lock(repo, worktree) if args.cwd else contextlib.nullcontext():
                 with record_refusal(args, agent, StartRefusal.SETUP, task_id=task_id, hold=hold):
                     if args.cwd and not worktree.is_dir():
                         raise ValueError("cwd worktree was removed before the task started")

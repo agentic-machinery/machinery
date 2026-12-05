@@ -467,6 +467,8 @@ def active_worktree_claim_refusal(
                     continue
                 except OSError:
                     return refused(state_file, "unreadable")
+                if not record_may_claim_worktree(raw, needles):
+                    continue
                 try:
                     record = parse_task_record(state_file, raw)
                 except TaskIdentityMismatch as exc:
@@ -476,7 +478,7 @@ def active_worktree_claim_refusal(
                     return refused(state_file, f"unreadable ({misnamed_record_refusal(state_file)})")
                 except (ValueError, RecursionError):
                     return refused(state_file, "unreadable")
-                if record is None or not record_may_claim_worktree(raw, needles):
+                if record is None:
                     continue
                 if not isinstance(record, dict):
                     # Valid JSON that is not an object (a worker's proof list) is no task record; a
@@ -644,27 +646,40 @@ def public_primary_root() -> Path:
 
 
 def identity_cache_publication_allowed(worktree: Path, tasks_dir: Path) -> bool:
-    """Publish only for the public repository's own tree and task directory.
+    """Publish only for the public repository or a registered sibling using the control-plane task store.
 
     Use the tree's Git metadata, never a caller's repo/control-root hint.
-    Sibling maintenance must leave even the public control plane unchanged
-    (#9797). Foreign or unresolvable task directories remain read-only.
+    Registered fleet sibling repositories share the control-plane task store
+    (#2120) and may update its identity cache; unregistered repositories and
+    foreign, sibling-local, or unresolvable task directories remain read-only.
     """
     try:
         public = public_primary_root().resolve(strict=True)
         if tasks_dir.resolve(strict=True) != state_paths.tasks_dir(public):
             return False
         owner = main_checkout_root(worktree.resolve(strict=True)).resolve(strict=True)
-        if (public / ".git").is_dir():
-            return owner == public
+        if (public / ".git").is_dir() and owner == public:
+            return True
         primary_cfg = configured_primary_root()
-        if primary_cfg is not None:
-            return owner == primary_cfg.resolve(strict=True)
+        if primary_cfg is not None and owner == primary_cfg.resolve(strict=True):
+            return True
         product_cfg = configured_product_root()
-        if product_cfg is not None:
-            return owner == main_checkout_root(product_cfg).resolve(strict=True)
+        if product_cfg is not None and owner == main_checkout_root(product_cfg).resolve(strict=True):
+            return True
+        catalog = load_fleet_repos()
+        repos_base = configured_repos_root()
+        if repos_base is not None:
+            sibling_parent = repos_base.resolve(strict=True)
+        elif (public / ".git").is_dir():
+            sibling_parent = public.parent
+        else:
+            sibling_parent = repos_root().resolve(strict=True)
+        for fleet_repo in catalog.values():
+            candidate = sibling_parent / fleet_repo.local_name
+            if (candidate / ".git").exists() and candidate.resolve(strict=True) == owner:
+                return True
         return False
-    except (OSError, ValueError, RuntimeError):
+    except (FleetRepoError, MachineryConfigError, OSError, ValueError, RuntimeError):
         return False
 
 
@@ -875,6 +890,7 @@ def remove_unclaimed_worktree(
     settled_claim: Callable[[dict[str, Any]], bool] | None = None,
     stage_removal: RemovalStager | None = None,
     preserve_files: list[str] | None = None,
+    after_removed: Callable[[], None] | None = None,
 ) -> WorktreeRemoval:
     """Remove ``worktree`` unless a live task claims it. Every remover comes here (#8610).
 
@@ -912,7 +928,6 @@ def remove_unclaimed_worktree(
     branch: str | None = None
     dirty: bool | None = None
     preservation_receipt: dict[str, Any] = {}
-    helper_locked = False
 
     @contextlib.contextmanager
     def preserved_stage(target: Path) -> Iterator[Path]:
@@ -944,13 +959,6 @@ def remove_unclaimed_worktree(
 
     with contextlib.ExitStack() as locks:
         try:
-            # Match the helper/--cwd attachment lock before taking the path lock.
-            # Settlement may already hold it; the dispatch lock is reentrant.
-            if (worktree / ".git").is_file() and read_helper_creator(worktree, repo_root=repo_root) is not None:
-                from lu_machinery.dispatcher.git import worktree_lock as attachment_lock
-
-                locks.enter_context(attachment_lock(repo_root, timeout=DEFAULT_LOCK_TIMEOUT_S))
-                helper_locked = True
             if tasks_dir is None or lock_dir is None:
                 control_root = control_root if control_root is not None else control_plane_root(repo_root)
             if tasks_dir is None:
@@ -958,8 +966,6 @@ def remove_unclaimed_worktree(
             if lock_dir is None:
                 lock_dir = repository_lock_dir(control_root)
             locks.enter_context(worktree_lock(worktree, lock_dir=lock_dir, timeout_s=lock_timeout_s))
-            if not helper_locked and (worktree / ".git").is_file() and read_helper_creator(worktree, repo_root=repo_root) is not None:
-                return outcome("skipped", "helper creator appeared while locking; retry after creation settles")
         except (ControlPlaneError, OSError, ValueError) as exc:
             return outcome("skipped", LOCK_UNAVAILABLE, error=str(exc))
         except WorktreeLockError as exc:
@@ -1014,6 +1020,8 @@ def remove_unclaimed_worktree(
             if error.startswith(("artifact preservation failed:", REMOVAL_STAGE_REFUSED)):
                 return outcome("skipped", error)
             return outcome("error", "worktree removal failed", error=error)
+        if after_removed is not None:
+            after_removed()
         return outcome("removed", f"{reason} ({detail})" if detail else reason)
 
 
@@ -1182,7 +1190,13 @@ def publish_helper_creator(path: Path, record: dict[str, Any]) -> None:
     _atomic_write(path, record)
 
 
-def helper_borrowers(worktree: Path, *, repo_root: Path, tasks_dir: Path) -> list[tuple[Path, dict[str, Any]]]:
+def helper_borrowers(
+    worktree: Path,
+    *,
+    repo_root: Path,
+    tasks_dir: Path,
+    members: list[tuple[Path, dict[str, Any]]] | None = None,
+) -> list[tuple[Path, dict[str, Any]]]:
     """Every hot or archived reference must be a settled borrower, never a creator."""
     from lu_machinery.dispatcher.store import retention_hold_disposition
     from lu_machinery.fleet.ignored_task_output import matching_worktree_records
@@ -1190,7 +1204,8 @@ def helper_borrowers(worktree: Path, *, repo_root: Path, tasks_dir: Path) -> lis
     refusal = active_worktree_claim_refusal(worktree, tasks_dir=tasks_dir, repo_root=repo_root)
     if refusal:
         raise ValueError(refusal)
-    members = matching_worktree_records(worktree, tasks_dir, repo_root=repo_root, publish_cache=False)
+    if members is None:
+        members = matching_worktree_records(worktree, tasks_dir, repo_root=repo_root, publish_cache=False)
     if not members:
         raise ValueError("helper attribution requires borrower task records")
     for _, member in members:
@@ -1348,11 +1363,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _cli_attribution(args: argparse.Namespace, worktree: Path, *, repo_root: Path, control_root: Path) -> WorktreeRemoval:
-    from lu_machinery.dispatcher.git import worktree_lock as attachment_lock
     from lu_machinery.fleet.ignored_task_output import preserve_helper_output
 
     try:
-        with attachment_lock(repo_root, timeout=DEFAULT_LOCK_TIMEOUT_S), worktree_lock(worktree, lock_dir=repository_lock_dir(control_root)):
+        with worktree_lock(worktree, lock_dir=repository_lock_dir(control_root)):
             parent = repo_root / ".worktrees/dispatch"
             if not worktree.is_relative_to(parent) or len(worktree.relative_to(parent).parts) != 2:
                 raise ValueError("legacy helper attribution requires an agent/task dispatch path")
@@ -1397,10 +1411,15 @@ def _cli_removal(args: argparse.Namespace, worktree: Path, *, repo_root: Path, c
 
             helper = read_helper_creator(worktree, repo_root=repo_root)
             if helper is not None:
-                members = matching_worktree_records(worktree, tasks_dir, repo_root=repo_root, publish_cache=False)
+                members = matching_worktree_records(
+                    worktree,
+                    tasks_dir,
+                    repo_root=repo_root,
+                    publish_cache=identity_cache_publication_allowed(worktree, tasks_dir),
+                )
                 if members and not any(_created_worktree(member) for _, member in members):
                     try:
-                        helper_borrowers(worktree, repo_root=repo_root, tasks_dir=tasks_dir)
+                        helper_borrowers(worktree, repo_root=repo_root, tasks_dir=tasks_dir, members=members)
                     except (OSError, ValueError, RuntimeError) as exc:
                         return False, str(exc)
                     return True, f"helper creator {helper[1]['creator_id']}"
