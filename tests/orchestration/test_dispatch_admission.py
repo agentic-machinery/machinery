@@ -1256,6 +1256,16 @@ def test_readonly_cloud_worker_uses_mode_reserve(tmp_path, probe, monkeypatch):
     assert record["pool_pending_gib"] == pytest.approx(1.31, abs=0.02)
     assert record["pool_committed_gib"] == pytest.approx(7.31, abs=0.02)
 
+    # Monotone HWM retention for read-only workers: warm-agy spikes to 0.40 GiB then dips to 0.25 GiB;
+    # its HWM stays 0.40 GiB (effective 0.50 GiB, pending 0.25 GiB instead of 0.0625 GiB).
+    _fake_pool(pool / "lu-dispatch.slice" / "warm-agy.scope", current=int(0.40 * _GIB), file_cache=0)
+    adm.evaluate("read-only", tasks, pid_alive=lambda _pid: True, thresholds=_LIMITS, now=now, agent="agy")
+    _fake_pool(pool / "lu-dispatch.slice" / "warm-agy.scope", current=int(0.25 * _GIB), file_cache=0)
+    after_dip = adm.evaluate(
+        "read-only", tasks, pid_alive=lambda _pid: True, thresholds=_LIMITS, now=now, agent="agy", record_shadow=False,
+    )
+    assert after_dip.to_record()["pool_pending_gib"] == pytest.approx(1.50, abs=0.02)
+
     # Reserve matrix and decay settings come from configuration/env, not hardcoded host constants.
     custom = adm.load_thresholds({
         adm.ENV_WORKER_MEM_RESERVE_MATRIX_GIB: '{"agy:read-only": 18.0}',
@@ -1358,7 +1368,7 @@ def test_unmeasured_worker_keeps_full_reserve(tmp_path, probe, monkeypatch):
     assert record["pool_unmeasured_workers"] == 3
     assert record["pool_decayed_workers"] == 0
 
-    # Corrupt or symlinked HWM state file fails closed (no warm worker decays).
+    # Corrupt HWM state fails closed on that cycle and self-heals for the next call; symlink stays untouched and fails closed.
     hwm_tasks = tmp_path / "corrupt-hwm-tasks"
     _fake_pool(pool / "lu-dispatch.slice" / "warm-ok.scope", current=int(0.25 * _GIB), file_cache=0)
     _record(
@@ -1372,6 +1382,10 @@ def test_unmeasured_worker_keeps_full_reserve(tmp_path, probe, monkeypatch):
     )
     assert corrupt_dec.pool_decayed_workers == 0
     assert corrupt_dec.pool_pending_bytes == int(0.6 * _GIB) - int(0.25 * _GIB)
+    recovered_dec = adm.evaluate(
+        "read-only", hwm_tasks, pid_alive=lambda _pid: True, thresholds=_LIMITS, now=now, agent="agy",
+    )
+    assert recovered_dec.pool_decayed_workers == 1
 
     target_file = tmp_path / "elsewhere.state"
     target_file.write_text("{}", encoding="utf-8")
@@ -1382,17 +1396,19 @@ def test_unmeasured_worker_keeps_full_reserve(tmp_path, probe, monkeypatch):
     )
     assert symlink_dec.pool_decayed_workers == 0
     assert symlink_dec.pool_pending_bytes == int(0.6 * _GIB) - int(0.25 * _GIB)
+    assert hwm_file.is_symlink()
 
 
 def test_write_worker_burst_still_refuses_above_memory_high(tmp_path, probe, monkeypatch):
     """Defect class: OOM guard loosened for write-worker bursts and idle dips above memory.high (#2121)."""
     now = datetime(2026, 12, 4, 23, 0, tzinfo=UTC)
-    pool = _fake_pool(tmp_path / "lu.slice", current=15 * _GIB, file_cache=0, high=24 * _GIB)
-    # Two warm write workers burst to 2.0 GiB non-cache during sample 1 (recorded in monotone HWM).
+    pool = _fake_pool(tmp_path / "lu.slice", current=12 * _GIB, file_cache=0, high=24 * _GIB)
+    # Two warm write workers sampled while IDLE first (0.4 GiB non-cache, no prior burst observed):
+    # write-capable classes NEVER decay, so both keep their full 2.5 GiB class reserve (pending 2.1 GiB each).
     for idx in range(2):
         _fake_pool(
             pool / "lu-dispatch.slice" / f"burst-writer-{idx}.scope",
-            current=int(2.0 * _GIB), file_cache=0, peak=int(3.0 * _GIB),
+            current=int(0.4 * _GIB), file_cache=0, peak=int(0.45 * _GIB),
         )
     # Two young write workers (launched 10 s ago) keep full 2.5 GiB reserve (currently 0.3 GiB each).
     for idx in range(2):
@@ -1421,33 +1437,31 @@ def test_write_worker_burst_still_refuses_above_memory_high(tmp_path, probe, mon
     )
     limits = replace(_LIMITS, max_live_write_workers=10)
 
-    # Sample 1 (during burst): Pending = 2*0.5 + 2*2.2 + 2.5 = 7.9 GiB; committed = 22.9 GiB.
-    # Incoming claude:workspace-write (+2.5 GiB) -> 25.4 GiB > 24.0 GiB MemoryHigh -> REFUSED.
+    # Sample 1 (idle before any burst): Pending = 2*2.1 + 2*2.2 + 2.5 = 11.1 GiB; committed = 23.1 GiB.
+    # Incoming claude:workspace-write (+2.5 GiB) -> 25.6 GiB > 24.0 GiB MemoryHigh -> REFUSED.
     decision = adm.evaluate(
         "workspace-write", tasks, pid_alive=lambda _pid: True, thresholds=limits, now=now, agent="claude",
     )
     assert not decision.admitted
     [failure] = decision.failures
-    assert "lu.slice committed memory 22.9 GiB" in failure
+    assert "lu.slice committed memory 23.1 GiB" in failure
     assert "plus a 2.5 GiB worker reserve (claude:workspace-write) exceeds MemoryHigh 24.0 GiB" in failure
     assert decision.to_record()["pool_decayed_workers"] == 0
 
-    # Sample 2 (F2 idle-dip regression check): both burst writers drop to 0.4 GiB non-cache between runs
-    # (pool drops by 3.2 GiB to 11.8 GiB). Because their monotone HWM stayed at 2.0 GiB, each still
-    # reserves 2.5 GiB (pending 2.1 GiB each, NOT 0.1 GiB): committed remains 11.8 + 4.2 + 4.4 + 2.5 = 22.9 GiB!
-    _fake_pool(pool, current=int(11.8 * _GIB), file_cache=0, high=24 * _GIB)
+    # Sample 2 (during active 2.0 GiB burst, pool rises by 3.2 GiB to 15.2 GiB): committed stays 23.1 GiB -> REFUSED.
+    _fake_pool(pool, current=int(15.2 * _GIB), file_cache=0, high=24 * _GIB)
     for idx in range(2):
         _fake_pool(
             pool / "lu-dispatch.slice" / f"burst-writer-{idx}.scope",
-            current=int(0.4 * _GIB), file_cache=0, peak=int(3.0 * _GIB),
+            current=int(2.0 * _GIB), file_cache=0, peak=int(3.0 * _GIB),
         )
-    idle_dip_decision = adm.evaluate(
+    burst_decision = adm.evaluate(
         "workspace-write", tasks, pid_alive=lambda _pid: True, thresholds=limits,
         now=now + timedelta(seconds=30), agent="claude",
     )
-    assert not idle_dip_decision.admitted
-    assert idle_dip_decision.to_record()["pool_decayed_workers"] == 0
-    assert idle_dip_decision.to_record()["pool_committed_gib"] == pytest.approx(22.9, abs=0.05)
+    assert not burst_decision.admitted
+    assert burst_decision.to_record()["pool_decayed_workers"] == 0
+    assert burst_decision.to_record()["pool_committed_gib"] == pytest.approx(23.1, abs=0.05)
 
 
 def test_replay_2026_12_04_admits_review_and_refuses_56_batch_fanout(tmp_path, probe, monkeypatch):
@@ -1501,7 +1515,7 @@ def test_replay_2026_12_04_admits_review_and_refuses_56_batch_fanout(tmp_path, p
     assert review_rec["worker_mem_reserve_class"] == "claude:read-only"
     assert review_rec["worker_mem_reserve_gib"] == 1.5
     assert review_rec["pool_committed_gib"] + review_rec["worker_mem_reserve_gib"] <= 24.0
-    assert review_rec["pool_committed_gib"] < 15.0
+    assert review_rec["pool_committed_gib"] < 19.0
 
     # --- Part B: 2026-12-04 56-batch fan-out shape (56 concurrent AGY read-only verifier batches) ---
     memory_high_gib = 24.0
@@ -1582,7 +1596,7 @@ def test_replay_2026_12_04_admits_review_and_refuses_56_batch_fanout(tmp_path, p
         assert canary_decision.admitted, canary_agent
         canary_rec = canary_decision.to_record()
         assert canary_rec["live_workers"] == 22
-        assert canary_rec["pool_committed_gib"] < 15.0
+        assert canary_rec["pool_committed_gib"] < 22.0
         assert canary_rec["pool_committed_gib"] + canary_rec["worker_mem_reserve_gib"] <= 24.0
 
 

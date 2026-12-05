@@ -99,19 +99,27 @@ and decays warm, measured scopes toward a per-worker monotone non-cache high-wat
 - **Warm-worker decay (`DISPATCH_WORKER_MEM_WARMUP_S` default `60`,
   `DISPATCH_WORKER_MEM_DECAY_MARGIN` default `1.25`,
   `DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB` default `0.25`):**
+  - Applies **only** to steady API-bound classes (`read-only` and `orchestrator`).
+    Write-capable classes (`workspace-write`, `danger`) **never decay** and always retain
+    their full configured class reserve so local `pytest`/`mypy`/build bursts between
+    admission samples cannot over-commit `lu.slice`.
   - Warm-up age is measured strictly from `provider_started_at` (written when the provider
     process starts), never from `started_at` (admission time, which includes worktree/setup
     delay). Missing, unparsable, or future `provider_started_at` never decays.
   - Every admission evaluation records a monotone per-worker non-cache high-water mark
-    (`max(prior_hwm, memory.current - active_file - inactive_file)`) keyed by
-    `task_id:run_nonce` in `dispatch-admission-hwm.state` beside the admission lock (no
-    `.json` suffix; `O_NOFOLLOW`, `S_ISREG`, `flock`, pruned to currently live workers;
-    read-only for `record_shadow=False` callers).
-  - Once `provider_started_at` age reaches `warmup_s`, a scoped worker of a known class
-    decays to `min(initial_class_reserve, max(ceil(hwm * margin), floor))`. A worker that
-    bursts and then idles between runs retains its observed non-cache HWM rather than
-    releasing headroom during an idle dip. Any symlink, non-regular file, lock contention,
-    missing run identity, or corrupt HWM state fails closed (no decay, full class reserve).
+    (`max(prior_hwm, memory.current - active_file - inactive_file)`) for live `read-only`
+    and `orchestrator` workers keyed by `task_id:run_nonce` in
+    `dispatch-admission-hwm.state` beside the admission lock (no `.json` suffix; writers
+    serialize on `dispatch-admission-hwm.lock` with a 2 s bounded timeout and write
+    atomically via temp file + `fsync` + `os.replace`, pruned to currently live workers;
+    `record_shadow=False` callers read lock-free via `O_NOFOLLOW`).
+  - Once `provider_started_at` age reaches `warmup_s`, a scoped `read-only` or
+    `orchestrator` worker of a known class decays to
+    `min(initial_class_reserve, max(ceil(hwm * margin), floor))`. Malformed JSON logs a
+    warning, self-heals to the current live samples for subsequent calls, and fails closed
+    (no decay) for the corrupted evaluation. Symlinks, non-regular files, missing run
+    identity, or lock/I/O failures log a warning and fail closed (no decay) without
+    modifying the path.
   - Linux cgroup v2 `memory.peak` is intentionally not used because it latches reclaimable
     file page cache (`active_file + inactive_file`) across the scope's lifetime, inflating
     apparent peaks by 5–24× over non-reclaimable memory and reproducing flat-reserve

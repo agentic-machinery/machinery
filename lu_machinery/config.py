@@ -79,12 +79,14 @@ DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB: dict[str, float] = {
     "grok:danger": 2.0,
     "opencode:danger": 2.0,
 }
-# Warm-worker reserve decay (#2121): once a scoped worker of a known
-# (provider, mode) class has run at least DISPATCH_WORKER_MEM_WARMUP_S seconds
-# since provider_started_at with readable cgroup memory.current and memory.stat,
-# its reserve decays from its initial class reserve to
-# min(initial, max(monotone_nonreclaimable_hwm * margin, floor)). Raw cgroup
-# memory.peak includes reclaimable file page cache and is not used here.
+# Warm-worker reserve decay (#2121): applies only to steady API-bound classes
+# (read-only and orchestrator); write-capable classes (workspace-write, danger)
+# never decay and always keep their full class reserve. Once a scoped read-only
+# or orchestrator worker of a known class has run at least
+# DISPATCH_WORKER_MEM_WARMUP_S seconds since provider_started_at with readable
+# cgroup memory.current and memory.stat, its reserve decays from its initial
+# class reserve to min(initial, max(monotone_nonreclaimable_hwm * margin, floor)).
+# Raw cgroup memory.peak includes reclaimable file page cache and is not used.
 # Missing cgroup data, missing provider_started_at, or an unreadable HWM store
 # never decays and fails closed.
 DISPATCH_WORKER_MEM_WARMUP_S = 60.0
