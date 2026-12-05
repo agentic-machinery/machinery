@@ -268,14 +268,17 @@ the matching `contract_canary` directly during the transition, use the same
 Exit 0 means released, or skipped as unchanged. Exit 1 means refused or failed:
 the command stops at that step and sends a Fleet alert to `claude-cto` that
 names the step. The alert is published from `$PRIMARY`, so it reaches the
-primary checkout's Fleet plane. On success, a default work directory
-(`~/.lu-release-cut-*`) is removed after its `cut.log` is copied to
+primary checkout's Fleet plane. By default, the command creates a managed work
+directory under `task-scratch/` in the configured machinery state root. On
+success, it removes that directory after copying `cut.log` to
 `${XDG_STATE_HOME:-~/.local/state}/lu-release-cut/<version-or-head>-<UTC>.log`.
 This includes successful dry runs and post-release runs. Use `--work` to keep
 the work directory and its outputs; a successful cut still removes its named
-rebuildable scratch entries there. Failed and interrupted runs keep their work
-directory for diagnosis. If archiving or removal fails, the command reports the
-work path and returns 1. The command adds
+rebuildable scratch entries there. Failed and interrupted default runs keep
+their work directory for diagnosis. Scheduled scratch recovery can remove it
+after it verifies the lease owner has exited and the most recent write is at
+least two hours old, or 30 minutes old under disk pressure. If archiving or
+removal fails, the command reports the work path and returns 1. The command adds
 022 to the caller's umask for the whole run, so nothing it creates is group- or
 other-writable and Node admission accepts the prefix it provisions. `cut` and
 `post-release` require `--x-agent <agent>/<task-or-seat>`. The value is the

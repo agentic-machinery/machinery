@@ -41,14 +41,14 @@ import time
 import tomllib
 import zipfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import asdict, dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Literal
 
 from lu_machinery import host_context
-from lu_machinery.common import json_depth, test_slots
+from lu_machinery.common import json_depth, task_scratch, test_slots
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import (
     ENV_ALIASES,
@@ -3122,8 +3122,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "  accept/bin/python -I -m lu_machinery.release_cut consumer-collection --python accept/bin/python \\\n"
         "      --product product --product-python product-venv/bin/python --version 0.1.24\n"
         "  .venv/bin/python -m lu_machinery.release_cut check-changelog\n"
-        "Outputs: step lines on stdout; successful default runs archive cut.log in XDG state and remove work;\n"
-        "caller-supplied work, failed and interrupted runs keep their work directory.\n"
+        "Outputs: step lines on stdout. Successful default cuts and post-release runs archive cut.log in XDG\n"
+        "state and remove work. Failed and interrupted default runs keep work under the configured state root\n"
+        "until scheduled scratch recovery expires it. Use --work to keep caller-managed outputs.\n"
         "Exit codes: 0 released, skipped as unchanged, dry run passed, consumer collection passed or changelog\n"
         "check passed; 1 refused or failed (cut and post-release alert claude-cto); 2 invalid input.\n"
         "Related: docs/release.md#cut-a-release.",
@@ -3135,7 +3136,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         command.add_argument("--x-agent", required=True, type=partial(x_agent_value, command=name),
                              help=f"Required <agent>/<task-or-seat> trailer. The review recorder must resolve its "
                                   f"author family. Example: {_X_AGENT_EXAMPLE}")
-        command.add_argument("--work", type=Path, help="Empty work directory (default: a new ~/.lu-release-cut-*)")
+        command.add_argument("--work", type=Path,
+                             help="Empty caller-managed directory, e.g. ./cut-work (default: managed scratch under the state root)")
         command.add_argument("--machinery-remote", help="Machinery Git remote (default: its GitHub URL)")
         command.add_argument("--product-remote", help="Product Git remote or local path (default: its GitHub URL)")
         command.add_argument("--no-alert", action="store_true", help="Print instead of alerting claude-cto (default: alert)")
@@ -3150,7 +3152,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     collect.add_argument("--product-python", type=Path, required=True,
                          help="Product environment's interpreter; its site-packages follow the candidate's")
     collect.add_argument("--version", required=True, help="lu-machinery version the candidate must resolve to")
-    collect.add_argument("--work", type=Path, help="Empty work directory (default: a new temporary directory)")
+    collect.add_argument("--work", type=Path,
+                         help="Empty directory to keep, e.g. ./collection (default: temporary directory removed on exit)")
     select_text = "Select the pinned product tests affected by a wheel over a machinery commit range"
     select = sub.add_parser("consumer-selection", help=select_text, description=select_text)
     select.add_argument("--machinery", type=Path, required=True, help="Machinery Git checkout")
@@ -3375,7 +3378,13 @@ def _dispatch_review(args: argparse.Namespace) -> int:
 
 def _consumer_collection(args: argparse.Namespace) -> int:
     """The cut's consumer_collection, unchanged, for CI: the product environment stands in for the host's."""
-    work = (args.work or Path(tempfile.mkdtemp(prefix="lu-consumer-collection-"))).absolute()
+    if args.work is not None:
+        return _collect_in(args, args.work.absolute())
+    with tempfile.TemporaryDirectory(prefix="lu-consumer-collection-") as temporary:
+        return _collect_in(args, Path(temporary))
+
+
+def _collect_in(args: argparse.Namespace, work: Path) -> int:
     work.mkdir(parents=True, exist_ok=True)
     if any(work.iterdir()):
         print(f"--work {work} must be empty", file=sys.stderr)
@@ -3446,8 +3455,14 @@ def _bound_interpreters() -> tuple[Path, Path] | None:
 
 def _run(args: argparse.Namespace) -> int:
     from lu_machinery.common.git_credentials import SelectorError, active_slug
-    from lu_machinery.common.repo_root import primary_root, project_interpreter
+    from lu_machinery.common.repo_root import MachineryConfigError, primary_root, project_interpreter, state_root
     from lu_machinery.dispatcher.git import resolve_repo
+
+    dry_run = getattr(args, "dry_run", False)
+    if not dry_run and os.environ.get("LEARN_UKRAINIAN_DISPATCH_TASK_ID"):
+        print("cut and post-release run on the host, outside a dispatched worker; use cut --dry-run here",
+              file=sys.stderr)
+        return 2
 
     machinery_checkout, machinery = resolve_repo("machinery")
     _, product = resolve_repo()
@@ -3477,40 +3492,48 @@ def _run(args: argparse.Namespace) -> int:
     except CutError as exc:
         print(f"release cut refused: {exc}", file=sys.stderr)
         return 1
-    work = (args.work or Path(tempfile.mkdtemp(prefix=".lu-release-cut-", dir=Path.home()))).absolute()
+    with ExitStack() as cleanup:
+        try:
+            scratch = None if args.work is not None else task_scratch.allocate("lu-release-cut", root=state_root().resolve())
+        except (MachineryConfigError, OSError, task_scratch.TaskScratchError) as exc:
+            print(f"release cut refused: cannot allocate work directory: {exc}", file=sys.stderr)
+            return 1
+        if scratch is not None:
+            cleanup.callback(scratch.preserve)
+        work = scratch.payload_dir if scratch is not None else args.work.absolute()
+        work.mkdir(parents=True, exist_ok=True)
+        if any(path.name != "home" for path in work.iterdir()):
+            print(f"--work {work} must be empty", file=sys.stderr)
+            return 2
+        for name in ("home", "tmp"):
+            (work / name).mkdir(exist_ok=True)
+        cut = Cut(work=work, dry_run=dry_run,
+                  machinery_remote=machinery_override or f"https://github.com/{machinery_repo}.git",
+                  product_remote=product_override or f"https://github.com/{product_repo}.git",
+                  machinery_repo=machinery_repo, product_repo=product_repo, host_python=host_python,
+                  runtime_python=runtime_python, primary=primary_root(), alert=not args.no_alert, x_agent=args.x_agent,
+                  machinery_milestone=machinery_milestone, product_milestone=product_milestone,
+                  machinery_release_issue=machinery_release_issue, product_release_issue=product_release_issue)
+        cut.say(f"work directory {work}")
+        name, email = (cut.git(machinery_checkout, "config", "--get", key, check=False) for key in ("user.name", "user.email"))
+        if name and email:
+            cut.git_identity = ("-c", f"user.name={name}", "-c", f"user.email={email}")
+        if selector is not None:
+            # The step line and the archived cut.log both name the release's repository selector.
+            line = "fleet_repo_selector: " + json.dumps(selector.receipt(machinery.get("key")), sort_keys=True)
+            cut.say(line)
+            with (work / "cut.log").open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+        return _finish_cut(cut, args.command, scratch)
+
+
+def _finish_cut(cut: Cut, command: str, scratch: task_scratch.TaskScratch | None) -> int:
+    work = cut.work
     # One alert key per attempt: a redelivery of this attempt's alert deduplicates, while a later attempt
     # failing at the same head and step still reports (cut097: idempotency_key_reused_with_different_payload).
     attempt = secrets.token_hex(6)
-    work.mkdir(parents=True, exist_ok=True)
-    if any(path.name != "home" for path in work.iterdir()):
-        print(f"--work {work} must be empty", file=sys.stderr)
-        return 2
-    for name in ("home", "tmp"):
-        (work / name).mkdir(exist_ok=True)
-    dry_run = getattr(args, "dry_run", False)
-    if not dry_run and os.environ.get("LEARN_UKRAINIAN_DISPATCH_TASK_ID"):
-        print("cut and post-release run on the host, outside a dispatched worker; use cut --dry-run here",
-              file=sys.stderr)
-        return 2
-    cut = Cut(work=work, dry_run=dry_run,
-              machinery_remote=machinery_override or f"https://github.com/{machinery_repo}.git",
-              product_remote=product_override or f"https://github.com/{product_repo}.git",
-              machinery_repo=machinery_repo, product_repo=product_repo, host_python=host_python,
-              runtime_python=runtime_python, primary=primary_root(), alert=not args.no_alert, x_agent=args.x_agent,
-              machinery_milestone=machinery_milestone, product_milestone=product_milestone,
-              machinery_release_issue=machinery_release_issue, product_release_issue=product_release_issue)
-    name, email = (cut.git(machinery_checkout, "config", "--get", key, check=False) for key in ("user.name", "user.email"))
-    if name and email:
-        cut.git_identity = ("-c", f"user.name={name}", "-c", f"user.email={email}")
-    cut.say(f"work directory {work}")
-    if selector is not None:
-        # The release receipt: the step line and the archived cut.log both name the selector the cut relied on.
-        line = "fleet_repo_selector: " + json.dumps(selector.receipt(machinery.get("key")), sort_keys=True)
-        cut.say(line)
-        with (work / "cut.log").open("a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
     try:
-        result = open_post_release(cut) if args.command == "post-release" else execute(cut)
+        result = open_post_release(cut) if command == "post-release" else execute(cut)
     except (CutError, OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
         failed_step = cut.step
         cause = f"{failed_step}: {exc}"
@@ -3529,7 +3552,7 @@ def _run(args: argparse.Namespace) -> int:
         except (CutError, OSError, subprocess.SubprocessError) as exc:
             print(f"alert to {ALERT_RECIPIENT} failed: {exc}", file=sys.stderr)
         return 1
-    if result == 0 and args.work is None:
+    if result == 0 and scratch is not None:
         try:
             state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "lu-release-cut"
             state.mkdir(parents=True, exist_ok=True)
@@ -3537,10 +3560,9 @@ def _run(args: argparse.Namespace) -> int:
             log = state / f"{cut.version or cut.head or 'unknown'}-{stamp}.log"
             with (work / "cut.log").open("rb") as source, log.open("xb") as destination:
                 shutil.copyfileobj(source, destination)
-            cut.remove_rebuildable_scratch()
-            shutil.rmtree(work)
+            scratch.remove()
             print(f"release log: {log}")
-        except (CutError, OSError) as exc:
+        except (OSError, task_scratch.TaskScratchError) as exc:
             print(f"release completed but work cleanup failed: {exc}; work directory: {work}", file=sys.stderr)
             return 1
     return result

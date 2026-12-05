@@ -33,6 +33,7 @@ def _isolated_task_scratch_root(tmp_path_factory, monkeypatch) -> Path:
     """
     root = tmp_path_factory.mktemp("task-scratch-root")
     monkeypatch.setenv("LU_SCRATCH_ROOT", str(root))
+    monkeypatch.setenv("LU_STATE_ROOT", str(tmp_path_factory.mktemp("state-root")))
     session_root = root / f"claude-{os.getuid()}"
     monkeypatch.setattr(cleanup, "sweep_sessions", lambda **kwargs: sweep_sessions(session_root, **kwargs))
     real_tmp_sweep = cleanup.sweep_tmp_leaks
@@ -781,7 +782,7 @@ def test_hourly_fetch_never_starts_maintenance(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(
         cleanup,
         "recover_task_scratch",
-        lambda apply=False: {"errors": 0, "candidates": 0, "reaped": 0, "bytes_freed": 0, "preserved": 0},
+        lambda *, apply, root: {"errors": 0, "candidates": 0, "reaped": 0, "bytes_freed": 0, "preserved": 0},
     )
 
     result = cleanup._repo_result(repo, apply=True)
@@ -1807,7 +1808,9 @@ def test_scheduled_dry_run_reports_task_scratch_without_mutation(tmp_path: Path,
 
 def test_scheduled_apply_reclaims_proven_orphan_and_reports_counts_only(tmp_path: Path, monkeypatch) -> None:
     root = Path(os.environ["LU_SCRATCH_ROOT"])
+    state = Path(os.environ["LU_STATE_ROOT"])
     orphan = _plant_dead_orphan(root, age_s=10 * 3600)
+    release_orphan = _plant_dead_orphan(state, age_s=10 * 3600)
     live = task_scratch.allocate("8738-live", root=root)  # lock held: must be preserved
     repo = _repo(tmp_path)
     calls: list[bool] = []
@@ -1818,10 +1821,11 @@ def test_scheduled_apply_reclaims_proven_orphan_and_reports_counts_only(tmp_path
         live.preserve()
 
     assert not orphan.exists()
+    assert not release_orphan.exists()
     assert live.path.is_dir()
     recovery = result["task_scratch_recovery"]
-    assert recovery["reaped"] == 1
-    assert recovery["bytes_freed"] >= 4096
+    assert recovery["reaped"] == 2
+    assert recovery["bytes_freed"] >= 8192
     assert recovery["preserved_by_reason"] == {"in_use": 1}
     assert recovery["errors"] == 0
     assert result["errors"] == []
@@ -1831,6 +1835,7 @@ def test_scheduled_apply_reclaims_proven_orphan_and_reports_counts_only(tmp_path
     assert public["summary"]["task_scratch_reaped"] == 0  # second pass: already reclaimed
     serialized = json.dumps(public)
     assert str(root) not in serialized
+    assert str(state) not in serialized
     assert "8738-orphan" not in serialized
 
 
@@ -1839,7 +1844,7 @@ def test_scheduled_recovery_failure_is_reported_not_fatal(tmp_path: Path, monkey
     calls: list[bool] = []
     _stub_repo_hooks(monkeypatch, leak_sweep_calls=calls)
 
-    def boom(*, apply: bool):
+    def boom(*, apply: bool, root: Path):
         raise RuntimeError("namespace exploded")
 
     monkeypatch.setattr(cleanup, "recover_task_scratch", boom)
