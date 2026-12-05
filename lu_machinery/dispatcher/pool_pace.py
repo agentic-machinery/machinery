@@ -13,7 +13,7 @@ positive deficit. Hard filters come first: a used-up or reserved pool (``near_ca
 and ``refusal(label)`` applies the same admission gates a pinned label meets (binding, plan and
 model pauses, credit period, recent rate limits). A credit pool that only API or batch jobs can
 spend (``use: api_batch``) is never a route. Anything unknown keeps the default account: an
-unreadable or old snapshot, a subscription pool whose pace is unknown, no route behind pace, or a
+unreadable, old or malformed snapshot, a subscription pool whose pace is unknown, no route behind pace, or a
 tie that does not include the default. A tie including the default keeps the default; any other
 tie takes the first label in sorted order. The returned record lists every candidate's inputs.
 """
@@ -48,18 +48,30 @@ def _moment(value: object) -> datetime | None:
     return moment.astimezone(UTC) if moment.tzinfo is not None else None
 
 
-def _routes(agent: str, budget: Mapping[str, Any]) -> dict[str, list[tuple[str, str, Mapping[str, Any]]]]:
-    """Route label -> (kind, pool id, row) for every pool the agent's dispatches draw on."""
+def _routes(agent: str, budget: Mapping[str, Any]) -> dict[str, list[tuple[str, str, Mapping[str, Any]]]] | None:
+    """Route label -> (kind, pool id, row) for every pool the agent's dispatches draw on.
+
+    ``None`` when a present ``pools`` or ``credit_pools`` value, a row or a row's route is
+    malformed: such a row could belong to any route, so no route can be ranked against it.
+    """
     routes: dict[str, list[tuple[str, str, Mapping[str, Any]]]] = {}
     for kind, key in (("subscription", "pools"), ("credit", "credit_pools")):
-        rows = budget.get(key)
-        for pool, row in (rows.items() if isinstance(rows, Mapping) else ()):
+        if key not in budget:
+            continue
+        rows = budget[key]
+        if not isinstance(rows, Mapping):
+            return None
+        for pool, row in rows.items():
             if not isinstance(pool, str) or not isinstance(row, Mapping):
-                continue  # a malformed row names no route
+                return None
             route = row.get("route")
+            if route is not None and not (
+                    isinstance(route, Mapping) and isinstance(route.get("agent"), str)
+                    and isinstance(route.get("account"), str)):
+                return None
             if kind == "credit" and row.get("use") != "dispatch":
                 continue  # API credits never pay for agent CLI work
-            if isinstance(route, Mapping) and route.get("agent") == agent and isinstance(route.get("account"), str):
+            if route is not None and route["agent"] == agent:
                 routes.setdefault(route["account"], []).append((kind, pool, row))
     return routes
 
@@ -96,6 +108,8 @@ def choose(
     if generated is None or not 0 <= (now - generated).total_seconds() <= MAX_BUDGET_AGE_S:
         return keep_default("budget_stale")
     routes = _routes(agent, budget)
+    if routes is None:
+        return keep_default("budget_malformed")
     if not routes:
         return keep_default("no_paced_route")
 
