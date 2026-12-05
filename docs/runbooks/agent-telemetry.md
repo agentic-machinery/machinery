@@ -25,6 +25,13 @@ stderr, paths or parameterized test ids. Never paste a `--scope all` answer into
 
 Run the CLI from a machinery checkout with the project interpreter; `--batch-state <dir>` reads another store.
 The global options (`--scope`, `--batch-state`, `--junit-root`) go before the subcommand.
+Use `--host-id <opaque-id>` after `trace`, `work-item`, `errors` or `capacity` to select the server that emitted the
+event. The separate `telemetry.process_report` command accepts the same option. For example,
+`.venv/bin/python -m lu_machinery.telemetry.query errors --hours 6 --host-id unknown` selects events with no server
+attribution, including older events with no `host_id` field. The equivalent Monitor query parameter is `host_id`.
+Emitters use the Fleet occupancy identity. Set `LU_MONITOR_HOST_ID` to the configured opaque ID when the process
+cannot resolve a self-mapping. The field identifies where the telemetry record was emitted, including for CI
+events about work that ran elsewhere.
 
 | Question | CLI | Monitor route |
 | --- | --- | --- |
@@ -277,12 +284,17 @@ The Monitor page at `/telemetry` (`lu_machinery/api/dashboards/telemetry.html`) 
 
 - Lists recent visible tasks and fetches the next page when you select **Load more tasks**. Search and filters
   apply to the pages you have loaded. You can also open any visible `task_id` via `?task_id=<id>`.
+- The **Server** selector filters recent tasks, the task timeline, errors, admission capacity and the process
+  report at the API. Trace links can connect events emitted on different servers. The filter selects which linked
+  events appear in the timeline. `unknown` is a separate choice for records with no attributed server.
 - Shows the selected task's timeline through admission, execution, review, CI, the merge group and the merge.
   The page also shows PR trigger coverage, admission constraints, exact-attempt CI test failures, errors and
   deploy regression checks.
 - **Process health** builds the [weekly process report](#weekly-process-report) when you ask for it. It shows each
   core metric this week against last week, with item counts, unknown shares and the top bottleneck. For trusted
   callers it links the Grafana process dashboard, which charts the weekly gauges as series.
+  A server-filtered report selects each metric's event cohort by emitter and uses linked events as evidence.
+  It withholds metrics from ledgers without server attribution. `--prom-out` exports the all-server report.
 - Inherits the exact `/api/telemetry/v1` caller boundary: untrusted callers see confirmed-public tasks only, receive uniform `404 not_found` for private/unclassified/unknown task IDs, and never receive host Grafana URLs.
 - Rebuilds no charting library; links to Grafana dashboards and Loki Explore are enabled only for trusted local callers when configured through host environment settings (never hardcoded to `localhost:PORT`):
   - `LU_GRAFANA_URL`: base `https://`/`http://` URL or root-relative prefix (e.g. `/grafana`); unset or invalid fails closed.

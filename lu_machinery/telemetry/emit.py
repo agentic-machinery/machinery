@@ -23,11 +23,13 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery import state_paths
+from lu_machinery.api.occupancy_sanitize import opaque_host_id
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import state_root
 from lu_machinery.secret_redactor import redact_text, redact_value
 
 SCHEMA_VERSION = 1
+UNKNOWN_HOST_ID = "unknown"
 _DISABLED_ENV = "LU_TELEMETRY_DISABLED"
 _EVENTS_DIR_ENV = "LU_TELEMETRY_EVENTS_DIR"
 _RUN_ID_ENV = "LU_RUN_ID"
@@ -81,6 +83,7 @@ def emit_event(
             }
             event.update(payload)
             event = redact_value(event)
+            event["host_id"] = _emitter_host_id()
 
             path = _event_file()
             line = (
@@ -101,6 +104,33 @@ def emit_event(
             safe_exc,
         )
     return None
+
+
+def valid_event_host_id(value: object) -> bool:
+    return isinstance(value, str) and value != "local" and opaque_host_id(value)
+
+
+def _emitter_host_id() -> str:
+    """Use Fleet's configured or self-mapped identity, without its single-host display default."""
+    explicit = os.environ.get("LU_MONITOR_HOST_ID")
+    if explicit is not None:
+        return explicit if valid_event_host_id(explicit) else UNKNOWN_HOST_ID
+    try:
+        from lu_machinery.api.occupancy_local import ENV_DRIVER_HOST_ID  # lazy-ok: occupancy imports telemetry callers
+
+        driver_id = os.environ.get(ENV_DRIVER_HOST_ID, "").strip().lower()
+        if valid_event_host_id(driver_id):
+            return driver_id
+        if os.environ.get("MONITOR_OCCUPANCY_HOST_IDS", "").strip():
+            from lu_machinery.api.occupancy import parse_host_id_map  # lazy-ok: occupancy imports telemetry callers
+            from lu_machinery.api.occupancy_local import self_host_opaque_ids  # lazy-ok: same occupancy cycle
+
+            ids = self_host_opaque_ids(parse_host_id_map()) - {"local", UNKNOWN_HOST_ID}
+            if len(ids) == 1:
+                return ids.pop()
+    except Exception as exc:
+        _logger.debug("telemetry host id unavailable: %s", type(exc).__name__)
+    return UNKNOWN_HOST_ID
 
 
 def _current_or_new_env_id(env_name: str, prefix: str) -> str:
@@ -244,6 +274,8 @@ def _field_ok(name: str, value: object) -> bool:
         return _utc_ts(value)
     if name == "visibility":
         return value in SCOPES
+    if name == "host_id":
+        return valid_event_host_id(value)
     if name in {"task_id", "parent_task_id"} and value is not None:
         return isinstance(value, str) and bool(_TASK_ID.match(value))
     if name in {"run_nonce", "parent_run_nonce"} and value is not None:
@@ -431,9 +463,10 @@ _SCHEMAS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 }
 # Settlement callers and tests read these names (Slice 2).
 _REQUIRED_FIELDS = (*_COMMON_REQUIRED, *_SCHEMAS[SETTLEMENT_EVENT][0])
+_COMMON_OPTIONAL = ("host_id",)
 _OPTIONAL_FIELDS = _SETTLEMENT_OPTIONAL
 ALLOWED_FIELDS = frozenset(name for required, optional in _SCHEMAS.values() for name in (*_COMMON_REQUIRED, *required,
-                                                                                          *optional))
+                                                                                          *optional, *_COMMON_OPTIONAL))
 
 
 def _terminal_statuses() -> frozenset[str]:
@@ -460,13 +493,14 @@ def validate_event(event: object) -> str | None:
             return "unallowlisted_key"
         return "missing_field" if "event_type" not in event else "bad_event_type"
     required = (*_COMMON_REQUIRED, *schema[0])
-    if any(key not in required and key not in schema[1] for key in event):
+    optional = (*schema[1], *_COMMON_OPTIONAL)
+    if any(key not in required and key not in optional for key in event):
         return "unallowlisted_key"
     if any(name not in event for name in required):
         return "missing_field"
     for name, value in event.items():
         check = _EVENT_FIELD_CHECKS.get((event["event_type"], name), partial(_field_ok, name))
-        if not (name in schema[1] if value is None else check(value)):
+        if not (name in optional if value is None else check(value)):
             return f"bad_{name}"  # null only for this event type's optional members
     if (event.get("binding") == "unbound") != (event.get("binding_reason") is not None):
         return "bad_binding_reason"  # an unbound event says why; a bound one gives no reason
@@ -972,7 +1006,7 @@ def emit_settlement(record: Mapping[str, Any], batch_state: Path) -> str:
     except Exception as exc:
         _logger.warning("telemetry settlement event not built: %s", type(exc).__name__)
         return "error"
-    return append_event(batch_state, event)
+    return emit_v2(event, batch_state)
 
 
 # --- Trace identity (Slice 3) --------------------------------------------------------------------------------------
@@ -1480,8 +1514,8 @@ def emit_v2(event: Mapping[str, Any], batch_state: Path | None = None, *,
 
     ``unique_key`` makes the write once-only (``append_event``)."""
     try:
-        return append_event(default_batch_state() if batch_state is None else batch_state, dict(event),
-                            unique_key=unique_key)
+        return append_event(default_batch_state() if batch_state is None else batch_state,
+                            {**event, "host_id": _emitter_host_id()}, unique_key=unique_key)
     except Exception as exc:
         _logger.warning("telemetry %s event not written: %s", event.get("event_type"), type(exc).__name__)
         return "error"

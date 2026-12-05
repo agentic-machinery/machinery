@@ -125,28 +125,37 @@ class _Read:
     """The validated events one caller may see, loaded after argument validation."""
 
     def __init__(self, batch_state: Path, caller: Caller, *, repos: Mapping[str, Any] | None,
-                 limits: emit.EventLogLimits | None, today: datetime | None) -> None:
+                 limits: emit.EventLogLimits | None, today: datetime | None, host_id: str | None = None) -> None:
+        if host_id is not None and not emit.valid_event_host_id(host_id):
+            raise QueryError("host_id must be an opaque server ID or unknown")
         self.batch_state = batch_state
         self.caller = caller
+        self.host_id = host_id
         self._source = (repos, limits, today)
-        self._events: list[dict[str, Any]] | None = None
         self.counters: dict[str, Any] = {}
 
-    @property
+    @cached_property
+    def all_events(self) -> list[dict[str, Any]]:
+        return self._load()
+
+    @cached_property
     def events(self) -> list[dict[str, Any]]:
-        if self._events is None:
-            self._events = self._load()
-        return self._events
+        return self.matching_host(self.all_events)
+
+    def matching_host(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if self.host_id is None:
+            return events
+        return [event for event in events if reader.event_host_id(event) == self.host_id]
 
     @cached_property
     def stage_events(self) -> _StageEvents:
-        return _StageEvents(self.events)
+        return _StageEvents(self.all_events)
 
     def as_of(self, until: datetime) -> _Read:
         """Pin the read before deduplication, so an append cannot replace a row on a later page."""
         repos, limits, today = self._source
-        snapshot = _Read(self.batch_state, self.caller, repos=repos, limits=limits, today=today)
-        snapshot._events = snapshot._load(until=until)
+        snapshot = _Read(self.batch_state, self.caller, repos=repos, limits=limits, today=today, host_id=self.host_id)
+        snapshot.all_events = snapshot._load(until=until)
         return snapshot
 
     def _load(self, *, until: datetime | None = None) -> list[dict[str, Any]]:
@@ -181,6 +190,7 @@ class _Read:
             "schema": QUERY_SCHEMA,
             "query": query,
             "caller_scope": self.caller.name,
+            "host_id": self.host_id,
             "scopes": list(self.caller.scopes),
             "generated_at": _iso(_now()),
             "window": None if window is None else {"since": _iso(window[0]), "until": _iso(window[1])},
@@ -193,7 +203,11 @@ class _Read:
 
     def in_window(self, window: tuple[datetime, datetime]) -> list[dict[str, Any]]:
         since, until = window
-        return [event for event in self.events if since <= _parse_ts(event["ts"]) <= until]
+        return [event for event in self.events if since <= _event_time(event) <= until]
+
+
+def event_counts_by_host(events: Iterable[Mapping[str, Any]]) -> dict[str, int]:
+    return dict(sorted(Counter(reader.event_host_id(event) for event in events).items()))
 
 
 def _key(event: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -365,7 +379,7 @@ def _run_stages(event: Mapping[str, Any]) -> tuple[dict[str, float | None], str 
 
 def _entry(event: Mapping[str, Any]) -> dict[str, Any]:
     entry = {"ts": event.get("merged_at", event["ts"]), "stage": _stage(event), "event_type": event["event_type"],
-             "outcome": _outcome(event), "visibility": event["visibility"]}
+             "outcome": _outcome(event), "visibility": event["visibility"], "host_id": reader.event_host_id(event)}
     if "task_id" in event:
         entry["task_id"] = event["task_id"]
         entry["run_nonce"] = event["run_nonce"]
@@ -571,7 +585,8 @@ def _work_result(read: _Read, events: Sequence[dict[str, Any]], *, query: str, t
               "unknown_reasons": unknown_reasons,
               "timeline": page, "timeline_truncated": len(page) < len(entries), "timeline_total": len(entries),
               "next_offset": offset + len(page) if start else None,
-              "runs": _task_runs(read.stage_events, task_id)[-settings.max_items:] if task_id is not None else []}
+              "runs": read.matching_host(_task_runs(read.stage_events, task_id))[-settings.max_items:]
+              if task_id is not None else []}
     return read.envelope(query, result, considered=len(entries))
 
 
@@ -580,16 +595,16 @@ def trace(read: _Read, task_id: str, *, state_root: Path | None = None, offset: 
     """A task and its work item's timeline. Links come from recorded identities, never task name similarity."""
     task_id = _task_id(task_id)
     _validate_offset(offset)
-    own = _task_events(read.events, task_id)
+    own = _task_events(read.all_events, task_id)
     ordered = sorted(own, key=_event_time)
     ticket = next((event["ticket"] for event in reversed(ordered)
                    if _matches_task(event, task_id) and event.get("ticket") is not None), None)
     tickets = {ticket.lower()} if ticket is not None and ticket != "none" else set()
     prs = set().union(*(_pr_keys(event) for event in own if event["event_type"] != emit.MERGE_GROUP_EVENT))
-    selected = _work_events(read.events, own, tickets, prs)
+    selected = read.matching_host(_work_events(read.all_events, own, tickets, prs))
     answer = _work_result(read, selected, query="trace", task_id=task_id, ticket=ticket, prs=prs,
                           state_root=state_root, offset=offset, settings=settings)
-    answer["result"]["records"] = task_records(read, task_id, own, selected, settings=settings)
+    answer["result"]["records"] = task_records(read, task_id, read.matching_host(own), selected, settings=settings)
     return answer
 
 
@@ -757,13 +772,14 @@ def task_records(read: _Read, task_id: str, own: Sequence[Mapping[str, Any]], se
         {"state": "present", "count": len(mine), "by_type": dict(sorted(by_type.items()))} if mine
         else {"state": "missing", "reason": "no_record_of_the_task"}) | {"linked": len(selected) - len(mine)}
     sources["traces"]["trace_context"] = _trace_source(own, ids, settings)
-    trusted = read.caller is TRUSTED_CALLER
+    trusted = read.caller is TRUSTED_CALLER and read.host_id is None
+    withheld = _WITHHELD if read.caller is PUBLIC_CALLER else {"state": "withheld", "reason": "server_scope_unavailable"}
     for kind, name, parts, pattern, fields in settings.task_ledgers:
         sources[kind][name] = (_ledger_source(read.batch_state, parts, pattern, ids, fields, settings)
-                               if trusted else dict(_WITHHELD))
+                               if trusted else dict(withheld))
     runs = {(event["task_id"], event["run_nonce"]) for event in mine if event["event_type"] == emit.SETTLEMENT_EVENT}
     sources["logs"] = (_log_sources(read.batch_state, ids, runs, settings) if trusted
-                       else {stream: dict(_WITHHELD) for stream in _LOG_STREAMS})
+                       else {stream: dict(withheld) for stream in _LOG_STREAMS})
     return {kind: {"state": _kind_state(sources[kind]), "sources": sources[kind]} for kind in RECORD_KINDS}
 
 
@@ -780,7 +796,7 @@ def work_item(read: _Read, *, ticket: str | None = None, repo: str | None = None
         tickets.add(ticket.lower())
     else:
         prs.add((_repo(repo), _pr(pr)))
-    selected = _work_events(read.events, (), tickets, prs)
+    selected = read.matching_host(_work_events(read.all_events, (), tickets, prs))
     if not selected:
         raise NotFound("work item")
     return _work_result(read, selected, query="work-item", task_id=None, ticket=ticket, prs=prs,
@@ -1013,7 +1029,7 @@ def run_split(events: Sequence[Mapping[str, Any]], run: Mapping[str, Any], runs_
     start, end = _time(run.get("running_at")), _time(run.get("provider_exited_at"))
     execution = None if start is None or end is None or end < start else (start, end)
     prs = _delivered_prs(run, opened_landings)
-    block: dict[str, Any] = {"run_nonce": run["run_nonce"], "settled_at": run["ts"],
+    block: dict[str, Any] = {"run_nonce": run["run_nonce"], "settled_at": run["ts"], "host_id": reader.event_host_id(run),
                              "execution_s": None if execution is None else round(_length([execution]), 3),
                              "delivery_prs": sorted(prs) if prs else run.get("delivery_prs"), "spans": [],
                              "stage_seconds": dict.fromkeys(SPAN_STAGES), "slowest_stage": None,
@@ -1113,7 +1129,7 @@ def stage_aggregate(read: _Read, *, since: str | None = None, hours: int | None 
     for task_id in sorted(tasks):
         # Every run whose delivery was recorded, carried or not: one that could not be carried keeps the task's split
         # unknown, wherever it falls in the task's history.
-        runs = [run for run in _task_runs(index, task_id, until=until_time)
+        runs = [run for run in read.matching_host(_task_runs(index, task_id, until=until_time))
                 if run["split_state"] not in _UNDELIVERED]
         complete = all(run["split_state"] == "complete" for run in runs)
         totals = {stage: round(sum(run["stage_seconds"][stage] for run in runs), 3) if complete else None
@@ -1139,7 +1155,8 @@ def errors(read: _Read, *, since: str | None = None, hours: int | None = None,
            settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     """Failures in a window by stage and typed code; newest failures first. Counts cover only readable scopes."""
     window = _window(since, hours, settings)
-    entries = [_entry(event) for event in read.in_window(window)]
+    events = read.in_window(window)
+    entries = [_entry(event) for event in events]
     failures = [entry for entry in entries if entry["outcome"] == "failed"]
     by_stage = Counter(entry["stage"] for entry in failures)
     codes = Counter(f"{entry['stage']}:{entry['failure_code']}" for entry in failures)
@@ -1151,7 +1168,8 @@ def errors(read: _Read, *, since: str | None = None, hours: int | None = None,
               "unknown_by_stage": dict(sorted(unknown.items())),
               "unknown_by_reason": dict(sorted(unknown_reasons.items())),
               "review_outcomes": {key: reviews[key] for key in ("approved", "changes_requested", "unrecorded")},
-              "delegated": delegated, "failures": failures[::-1][:settings.max_items]}
+              "delegated": delegated, "failures": failures[::-1][:settings.max_items],
+              "events_by_host": event_counts_by_host(events)}
     return read.envelope("errors", result, window=window, considered=len(entries))
 
 
@@ -1430,7 +1448,8 @@ def capacity(read: _Read, *, task_id: str | None = None, since: str | None = Non
         if not mine:
             raise NotFound(task_id)
         attempts = [{"run_nonce": event["run_nonce"], "ts": event["ts"], "status": event["status"],
-                     "admission": _admission(event), "constraint": event.get("never_started_reason")}
+                     "host_id": reader.event_host_id(event), "admission": _admission(event),
+                     "constraint": event.get("never_started_reason")}
                     for event in mine]
         return read.envelope("capacity", {"task_id": task_id, "attempts": attempts[-settings.max_items:],
                                           "latest": attempts[-1]["admission"]}, considered=len(mine))
@@ -1444,17 +1463,19 @@ def capacity(read: _Read, *, task_id: str | None = None, since: str | None = Non
         "admitted": states["admitted"] if settled else None,
         "unknown": states["unknown"] if settled else None,
         "constraints": dict(sorted(constraints.items())) if settled else None,
+        "settlements_by_host": event_counts_by_host(settled),
         "state": "observed" if settled else "unknown",
     }
     return read.envelope("capacity", result, window=window, considered=len(settled))
 
 
 def open_read(batch_state: Path, caller: Caller, *, repos: Mapping[str, Any] | None = None,
-              limits: emit.EventLogLimits | None = None, today: datetime | None = None) -> _Read:
+              limits: emit.EventLogLimits | None = None, today: datetime | None = None,
+              host_id: str | None = None) -> _Read:
     """The caller's scopes, read once on first use. ``caller`` comes from trusted code, never from the request."""
     if caller is not PUBLIC_CALLER and caller is not TRUSTED_CALLER:
         raise QueryError("unknown caller scope")
-    return _Read(Path(batch_state), caller, repos=repos, limits=limits, today=today)
+    return _Read(Path(batch_state), caller, repos=repos, limits=limits, today=today, host_id=host_id)
 
 
 # --- CLI -----------------------------------------------------------------------------------------------------------
@@ -1521,6 +1542,8 @@ def _parser() -> argparse.ArgumentParser:
     cap.add_argument("--task-id", default=None)
     cap.add_argument("--hours", type=int, default=None)
     cap.add_argument("--since", default=None)
+    for command in (one, work, err, cap):
+        command.add_argument("--host-id", help="Filter by opaque server ID or 'unknown' (default: all servers)")
     return parser
 
 
@@ -1532,7 +1555,8 @@ def _default_batch_state() -> Path:
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
     batch_state = args.batch_state or _default_batch_state()
-    read = open_read(batch_state, TRUSTED_CALLER if args.scope == "all" else PUBLIC_CALLER)
+    read = open_read(batch_state, TRUSTED_CALLER if args.scope == "all" else PUBLIC_CALLER,
+                     host_id=getattr(args, "host_id", None))
     return _run(read, args, batch_state)
 
 

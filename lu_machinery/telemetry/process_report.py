@@ -185,16 +185,15 @@ def _landings(events: Sequence[Mapping[str, Any]], window: tuple[datetime, datet
             if event["event_type"] == emit.LANDING_EVENT and _in(_ts(event.get("merged_at")), window)]
 
 
-def _lead_time(events: Sequence[Mapping[str, Any]], window: tuple[datetime, datetime],
-               share: float) -> dict[str, Any]:
+def _lead_time(read: query._Read, window: tuple[datetime, datetime], share: float) -> dict[str, Any]:
     # Each delivering run's own requested_at, from the settlement that names the PR: no earlier event is needed, so
     # nothing that aged out of the log can shorten a lead time that still reads as known.
     starts: dict[tuple[object, int], list[datetime | None]] = {}  # a settlement repo can be absent (null)
-    for event in events:
+    for event in read.all_events:
         if event["event_type"] == emit.SETTLEMENT_EVENT and event.get("mode") != query._REVIEW_MODE:
             for pr in event.get("delivery_prs") or ():
                 starts.setdefault((event.get("repo"), pr), []).append(_ts(event.get("requested_at")))
-    landed = _landings(events, window)
+    landed = _landings(read.events, window)
     seconds = []
     for landing in landed:
         requested = starts.get((landing["repo"], landing["pr"]), [])
@@ -207,14 +206,13 @@ def _lead_time(events: Sequence[Mapping[str, Any]], window: tuple[datetime, date
                   detail={"p95_s": query._percentile(seconds, 95)}, retained_share=share)
 
 
-def _review_rounds(events: Sequence[Mapping[str, Any]], window: tuple[datetime, datetime],
-                   share: float) -> dict[str, Any]:
+def _review_rounds(read: query._Read, window: tuple[datetime, datetime], share: float) -> dict[str, Any]:
     highest: dict[tuple[str, int], int] = {}
-    for event in events:
+    for event in read.all_events:
         if event["event_type"] == emit.REVIEW_EVENT:
             key = (event["repo"], event["pr"])
             highest[key] = max(highest.get(key, 0), event["review_round"])
-    landed = _landings(events, window)
+    landed = _landings(read.events, window)
     rounds = [highest[key] for landing in landed if (key := (landing["repo"], landing["pr"])) in highest]
     return _block(sum(rounds) / len(rounds) if rounds else None, len(landed), len(rounds),
                   detail={"distribution": {str(count): number for count, number in sorted(Counter(rounds).items())}},
@@ -434,7 +432,8 @@ def build(read: query._Read, *, until: str | None = None, junit: Path | None = N
     matched_from = max(windows["last_week"][0], kept_from)
     matched = ({"this_week": (matched_from + WEEK, end), "last_week": (matched_from, end - WEEK)}
                if matched_from < end - WEEK else None)
-    trusted = read.caller is query.TRUSTED_CALLER
+    trusted = read.caller is query.TRUSTED_CALLER and read.host_id is None
+    withheld_reason = TRUSTED_ONLY if read.caller is query.PUBLIC_CALLER else "server_scope_unavailable"
     log_missing = not any(emit.events_root(read.batch_state).joinpath(scope).is_dir() for scope in read.caller.scopes)
     junit_dir = junit if junit is not None else query.junit_root(read.batch_state)
     read_rows = rows or (lambda: _model_stats_rows(read.batch_state))
@@ -446,15 +445,15 @@ def build(read: query._Read, *, until: str | None = None, junit: Path | None = N
     else:
         row_list, row_counts = read_rows() if trusted else ((), {})
     builders: dict[str, Callable[[_Window, float], dict[str, Any]]] = {
-        "lead_time_p50_s": lambda window, share: _lead_time(read.events, window, share),
-        "review_rounds_per_merged_pr": lambda window, share: _review_rounds(read.events, window, share),
+        "lead_time_p50_s": lambda window, share: _lead_time(read, window, share),
+        "review_rounds_per_merged_pr": lambda window, share: _review_rounds(read, window, share),
         "first_pass_approval_rate": lambda window, _share: (first_pass(window[1]) if trusted and first_pass is not None
-                                                            else _withheld(TRUSTED_ONLY)),
+                                                            else _withheld(withheld_reason)),
         "ci_failure_rate": lambda window, share: _ci_failures(read, window, share, junit_dir, settings),
         "merge_queue_reentry_rate": lambda window, share: _reentries(read.events, window, share),
         "stage_data_complete_share": lambda window, share: _stage_complete(read, window, share),
         "worker_done_rate": lambda window, _share: (_worker_outcomes(row_list, row_counts, window) if trusted
-                                                    else _withheld(TRUSTED_ONLY)),
+                                                    else _withheld(withheld_reason)),
     }
     metrics = []
     for spec in SPECS:
@@ -473,6 +472,8 @@ def build(read: query._Read, *, until: str | None = None, junit: Path | None = N
         metrics.append({"id": spec.id, "title": spec.title, "unit": spec.unit, "better": spec.better,
                         "source": spec.source, "ranked": spec.ranked, "definition": spec.definition,
                         **blocks, "change": change})
+    report_window = (windows["last_week"][0], end)
+    report_events = read.in_window(report_window)
     result: dict[str, Any] = {
         "schema_version": REPORT_SCHEMA,
         "weeks": {week: {"since": _iso(start), "until": _iso(stop), "retained_share": shares[week]}
@@ -484,9 +485,9 @@ def build(read: query._Read, *, until: str | None = None, junit: Path | None = N
         "bottleneck": None,
         "gaps": dict(GAPS),
         "metrics": metrics,
+        "events_by_host": query.event_counts_by_host(report_events),
     }
-    document = read.envelope("process-report", result, window=(windows["last_week"][0], end),
-                             considered=len(read.events))
+    document = read.envelope("process-report", result, window=report_window, considered=len(report_events))
     if inputs is not None:
         document["freshness"]["model_stats_read_at"] = _iso(inputs.read_at)
     result["bottleneck"] = _bottleneck(metrics, settings, log_complete=document["denominators"]["log_complete"])
@@ -527,6 +528,10 @@ def render_text(document: Mapping[str, Any]) -> str:
         f"Event log holds data from {report['event_log_retained_since']}; log complete: "
         + f"{document['denominators']['log_complete']}.",
     ]
+    if document.get("host_id") is not None:
+        lines.append(f"Server filter: {document['host_id']}.")
+    server_counts = ", ".join(f"{host_id}: {count}" for host_id, count in report["events_by_host"].items())
+    lines.append(f"Events by server: {server_counts or 'none in window'}.")
     if bottleneck["metric"] is None:
         lines.append(f"Top bottleneck: none ({bottleneck['reason']}).")
     else:
@@ -623,18 +628,23 @@ def _parser() -> argparse.ArgumentParser:
                         help="Scopes to read (default public); 'all' needs read access to the state root")
     parser.add_argument("--batch-state", type=Path, default=None,
                         help="Batch state directory (default: the configured task store's parent)")
+    parser.add_argument("--host-id", help="Filter by opaque server ID or 'unknown' (default: all servers)")
     parser.add_argument("--until", default=None,
                         help="End of this week's window, ISO 8601 with offset, within the last 7 days (default now)")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Print the JSON document instead of text")
-    parser.add_argument("--prom-out", type=Path, default=None, help="Also write Prometheus gauges to this file")
+    parser.add_argument("--prom-out", type=Path, default=None, help="Also write all-server Prometheus gauges to this file")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.host_id is not None and args.prom_out is not None:
+        parser.error("--prom-out requires a report for all servers")
     batch_state = args.batch_state or query._default_batch_state()
-    read = query.open_read(batch_state, query.TRUSTED_CALLER if args.scope == "all" else query.PUBLIC_CALLER)
     try:
+        read = query.open_read(batch_state, query.TRUSTED_CALLER if args.scope == "all" else query.PUBLIC_CALLER,
+                               host_id=args.host_id)
         document = build(read, until=args.until)
         if args.prom_out is not None:
             from lu_machinery.cli_health.check import write_atomic_text  # lazy-ok: only --prom-out writes

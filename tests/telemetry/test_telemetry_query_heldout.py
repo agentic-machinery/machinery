@@ -77,7 +77,7 @@ def test_capacity_separates_a_recorded_constraint_from_unknown(built: dict) -> N
     first, second = built["capacity"]["task_ids"]
     assert query.capacity(_read(built), task_id=first)["result"]["attempts"][0] | {"ts": None} == {
         "run_nonce": "c1", "ts": None, "status": "failed", "admission": "constraint_recorded",
-        "constraint": "admission_capacity"}
+        "constraint": "admission_capacity", "host_id": "unknown"}
     assert query.capacity(_read(built), task_id=second)["result"]["latest"] == "unknown"
 
 

@@ -82,7 +82,8 @@ def _run(run_id: int, attempt: int, head: str, conclusion: str) -> tuple[dict[st
 
 
 def _ci(batch_state: Path, at: datetime, *, repo: str, pr: int, head: str, run_id: int | None = None,
-        attempt: int = 1, conclusion: str = "failure", owners: tuple[dict[str, Any], ...] = ()) -> None:
+        attempt: int = 1, conclusion: str = "failure", owners: tuple[dict[str, Any], ...] = (),
+        host_id: str | None = None) -> None:
     runs: list[dict[str, Any]] = []
     jobs: list[dict[str, Any]] | None = None
     if run_id is not None:
@@ -93,6 +94,8 @@ def _ci(batch_state: Path, at: datetime, *, repo: str, pr: int, head: str, run_i
                                  tested_sha=SHA["tested"] if run_id else None, jobs=jobs,
                                  jobs_attempt=attempt if run_id else None, owners=list(owners), now=at, repos=REPOS,
                                  run_names_pr=True if run_id else None)
+    if host_id is not None:
+        event["host_id"] = host_id
     _append(batch_state, event, at)
 
 
@@ -106,14 +109,17 @@ def build(root: Path, now: datetime) -> dict[str, Any]:
     # fix: a failed first attempt, a successful retry, an approving review, and an exactly bound failing CI attempt.
     fix = {"task_id": "heldout-fix-1", "repo": "pub", "pr": 101, "pinned_head": SHA["fix"], "agent": "claude"}
     _settle(batch_state, early, **fix, run_nonce="n1", status="failed")
-    _settle(batch_state, early + timedelta(minutes=10), **fix, run_nonce="n2", status="done", **TRACE_FIX)
+    retry_at = early + timedelta(minutes=10)
+    retry = emit.settlement_event({**fix, "run_nonce": "n2", "status": "done", **TRACE_FIX}, now=retry_at, repos=REPOS)
+    _append(batch_state, {**retry, "host_id": "host-alpha"}, retry_at)
     review_task = {"task_id": "heldout-fix-1-review", "run_nonce": "r1", "repo": "pub", "parent_task_id": fix["task_id"]}
-    _append(batch_state, emit.review_round_event(review_task, pr=101, reviewed_sha=SHA["fix"], review_round=1,
-                                                 verdict="APPROVED", now=early + timedelta(minutes=20), repos=REPOS),
-            early + timedelta(minutes=20))
+    reviewed_at = early + timedelta(minutes=20)
+    review = emit.review_round_event(review_task, pr=101, reviewed_sha=SHA["fix"], review_round=1,
+                                    verdict="APPROVED", now=reviewed_at, repos=REPOS)
+    _append(batch_state, {**review, "host_id": "host-beta"}, reviewed_at)
     owner = {"pr": 101, "head_sha": SHA["fix"], "repo": "pub", "ticket": TICKET, **TRACE_FIX}
     _ci(batch_state, early + timedelta(minutes=30), repo="pub", pr=101, head=SHA["fix"], run_id=5101,
-        conclusion="failure", owners=(owner,))
+        conclusion="failure", owners=(owner,), host_id="host-beta")
 
     # review: CI observed a failure at the first reviewed head; nothing ran at the second.
     for round_number, head, verdict in ((1, SHA["review_a"], "CHANGES_REQUESTED"), (2, SHA["review_b"], "APPROVED")):

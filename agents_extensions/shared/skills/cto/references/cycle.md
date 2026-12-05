@@ -17,7 +17,8 @@ never fine.
    before citing it.
    Read failures and refusals with `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.query --scope all errors --hours 6`
    and `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.query --scope all capacity --hours 6`
-   (recipes: `docs/runbooks/agent-telemetry.md`). Telemetry comes first, never alone: when a
+   (recipes: `docs/runbooks/agent-telemetry.md`). Add `--host-id <opaque-id>` to either command to focus on one
+   event emitter, or `--host-id unknown` to inspect events with no server attribution. Telemetry comes first, never alone: when a
    query does not answer for the task, stage, head or attempt in question (a non-zero exit, a stage missing from the timeline
    or in `unknown_stages`, `log_complete: false`, `missing_coverage`, `missing_junit`,
    `unbound_attempt`, a `null` or `unknown` value, or an empty list), read the task record,
