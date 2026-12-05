@@ -24,6 +24,7 @@ from lu_machinery.review.ukrainian_seats import (
 from tests.review.record_support import SHA as SHA, setup_record as _setup_record
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.agent_runtime.product_roots import agent_runtime_roots as agent_runtime_roots
+from tests.review.conftest import grok_review_on as grok_review_on  # the catalog with its Grok review switch on (#2133)
 from tests.helpers import current_sol
 
 CURRENT_SOL = current_sol()
@@ -1382,6 +1383,7 @@ def test_blocking_verdict_outcome_required_before_next_round_and_approval(kind, 
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
 @pytest.mark.usefixtures("agent_runtime_roots")
+@pytest.mark.usefixtures("grok_review_on")
 def test_finding_outcome_verb_refuses_unpublished_unknown_or_nonblocking_findings(monkeypatch, tmp_path, capsys):
     """Defect class: an outcome label recorded for a finding the statistics cannot attribute to the review's own
     published blocking verdict (no publication, a publication at another head, an unknown id, a P3 finding, an
@@ -1453,10 +1455,11 @@ def test_finding_outcome_verb_refuses_unpublished_unknown_or_nonblocking_finding
         "evidence_sha256": hashlib.sha256(b"scripts/example.py:1 already resets the state").hexdigest(),
         "recorded_at": line["recorded_at"],
     }
-    # A Cursor Grok review stores its canonical catalog model id (grok-4.7), never the effort variant or display name.
+    # A native Grok review (#2133, its catalog switch on) stores its canonical catalog model id (grok-4.7), never the
+    # runtime build id.
     write_task(
-        tasks, task_id="review-grok", reply=_blocking_reply(["P1", "P1"]), agent="cursor", model="grok-4.7-high",
-        resolved_model="Grok 4.7 256K High", resolved_model_known=True, resolved_model_source="cursor-stream-json",
+        tasks, task_id="review-grok", reply=_blocking_reply(["P1", "P1"]), agent="grok", model="grok-4.7",
+        resolved_model="grok-4.7-build", resolved_model_known=True, resolved_model_source="grok-model-usage",
     )
     model_stats_rows.record_publications(tmp_path, [model_stats_rows.publication(
         task_id="review-grok", repository="owner/repo", pr=42, head=SHA, verdict="CHANGES_REQUESTED",
