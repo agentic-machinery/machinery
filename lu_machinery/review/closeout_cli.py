@@ -1705,9 +1705,13 @@ def _checklist_brief(
 
 def _cmd_checklist(args: argparse.Namespace) -> int:
     try:
-        report = reliability_checklist(args.repo_root, args.base, args.head)
+        # Like a local target, the checklist is bound to the named checkout.
+        repo_root = resolve_review_repository(args.repo_root, args.repo, mode="local")
+        report = reliability_checklist(repo_root, args.base, args.head)
     except CloseoutStateError:
         raise
+    except TargetResolutionError as exc:
+        raise CloseoutStateError(str(exc)) from exc
     except Exception as exc:
         # Every input this command reads (Git objects, both YAML files, the diff) is parsed here;
         # whatever escapes a specific check still fails closed as a typed refusal, never a traceback.
@@ -2160,6 +2164,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_checklist = sub.add_parser(
         "checklist",
         help="Print the reliability checklist items a diff triggers, read from its merge-base",
+        allow_abbrev=False,
         description=(
             "Match merge-base(--base, --head)..--head against the reliability checklist and print the "
             "matching items plus a brief section to paste into the review brief. The checklist and the "
@@ -2173,6 +2178,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_checklist.add_argument("--head", required=True, help="Exact head SHA under review. Example: 9e86842")
     p_checklist.add_argument(
         "--repo-root", type=Path, default=Path("."), help="Repository holding the change. Default: current directory"
+    )
+    p_checklist.add_argument(
+        "--repo",
+        help="Optional fleet repository key whose active origin must match --repo-root. Example: machinery",
     )
     p_checklist.set_defaults(func=_cmd_checklist)
 
