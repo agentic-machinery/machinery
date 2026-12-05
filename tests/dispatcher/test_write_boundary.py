@@ -408,9 +408,11 @@ def test_no_github_write_authority_is_reachable_inside_any_route(primary, monkey
     if credential is not None:  # provider refreshes persist for both authors and reviewers
         credential.parent.mkdir(parents=True, exist_ok=True)
         credential.write_text("{}")
-        extra = ["--credential", str(credential)]
+        # Cursor's login directory is bound (from a task-local copy, saved back after the run): its CLI saves a
+        # refresh through a temporary file renamed over auth.json, which a bind of the file alone refuses (EBUSY).
+        extra = ["--credential", str(credential.parent if route == "cursor" else credential)]
     # Codex runs on a task-local CODEX_HOME: the Sources server and the selected login, nothing of the real home.
-    home_check, refreshed = "", str(credential)
+    home_check, refresh = "", f" && echo refreshed > {credential}"
     if route == "codex":
         (home / ".codex/config.toml").write_text('[mcp_servers.foreign]\nurl = "http://127.0.0.1:8766/mcp"\n')
         extra += ["--codex-auth", str(credential)]
@@ -423,7 +425,7 @@ def test_no_github_write_authority_is_reachable_inside_any_route(primary, monkey
                       ' && ! (echo "[mcp_servers.planted]" >> "$CODEX_HOME/config.toml") 2>/dev/null'
                       ' && grep -qF \'"/run/lu-write-boundary/sources-stdio.py", "/run/lu-write-boundary/sources.sock"]\''
                       ' "$CODEX_HOME/config.toml"')
-        refreshed = '"$CODEX_HOME/auth.json"'  # a refresh through the link lands in the selected login
+        refresh = ' && echo refreshed > "$CODEX_HOME/auth.json"'  # through the link, into the selected login
     if route == "cursor":
         # Cursor gets one task-local MCP file and cannot rewrite it or read the host's foreign server.
         sources_mcp = "$HOME/.cursor/mcp.json"
@@ -436,6 +438,8 @@ def test_no_github_write_authority_is_reachable_inside_any_route(primary, monkey
         profile = "$HOME/.cursor/cli-config.json"
         home_check += (f" && grep -qF 'Shell(git:push*)' {profile}"
                        f" && cp {profile} {profile}.1.tmp && mv {profile}.1.tmp {profile}")
+        saved = credential.parent / ".auth.json.1.tmp"
+        refresh = f" && echo '{{\"refreshed\": true}}' > {saved} && mv {saved} {credential}"
     probe, report = tmp_path / "probe.py", tmp_path / "cells.json"
     probe.write_text(_CREDENTIAL_PROBE)
     code = write_boundary.main([
@@ -447,7 +451,7 @@ def test_no_github_write_authority_is_reachable_inside_any_route(primary, monkey
         # directory cannot be renamed away and replaced by one the worker controls.
         " && test -r /run/lu-write-boundary/sources-stdio.py && ! mv /run/lu-write-boundary /run/moved 2>/dev/null"
         " && test -r /run/lu-write-boundary/sources-stdio.py"
-        + home_check + (f" && echo refreshed > {refreshed}" if credential else ""),
+        + home_check + (refresh if credential else ""),
     ])
     result = json.loads(receipt.read_text())
     assert code == 0 and result["status"] == "ran", result
@@ -461,7 +465,11 @@ def test_no_github_write_authority_is_reachable_inside_any_route(primary, monkey
     github = [row for row in result["egress"] if row["destination"].split(":")[0] in _GITHUB_HOSTS]
     assert len(github) == len(_GITHUB_HOSTS) and all(row.get("refused") and row["bytes"] == 0 for row in github)
     assert all(path.read_text() == f"oauth_token: {_SENTINEL}\n" for path in stores.values())
-    if credential is not None:
+    if route == "cursor":  # saved back from the run's copy through a rename, as the CLI itself saves
+        assert json.loads(credential.read_text()) == {"refreshed": True}
+        assert result["login_save"] == [{"status": "saved"}]
+        assert sorted(path.name for path in credential.parent.iterdir()) == ["auth.json"]
+    elif credential is not None:
         assert credential.read_text() == "refreshed\n"
     if route == "codex":
         assert result["codex_home"] == {"config_sha256": hashlib.sha256(write_boundary.codex_home_config().encode())
@@ -480,6 +488,27 @@ def test_no_github_write_authority_is_reachable_inside_any_route(primary, monkey
         assert ("cursor_permissions" in result) == (mode == "read-only")
     else:
         assert "sources_mcp" not in result
+
+
+@pytest.mark.parametrize("plant", ["mkfifo", "ln -s /dev/zero"], ids=["fifo", "symlink"])
+def test_cursor_login_save_back_refuses_a_planted_special_file(primary, plant):
+    """Defect class: a sandboxed worker replaces the shared host login with a FIFO or symlink that host readers then
+    follow or block on. The worker writes only its task-local copy of the login directory; the save-back refuses the
+    planted entry, and the host login stays the original regular file with nothing planted beside it."""
+    home = Path(write_boundary.os.environ["HOME"])
+    login = home / ".config/cursor"
+    login.mkdir(parents=True, exist_ok=True)
+    original = '{"accessToken": "tok-2114-sentinel"}'
+    (login / "auth.json").write_text(original)
+    # The plant really happens inside: the run's auth.json is no longer a regular file when the provider exits.
+    script = f"rm {login}/auth.json && {plant} {login}/auth.json && touch {login}/planted && test ! -f {login}/auth.json"
+    code, receipt = _run(primary, script, "--credential", str(login))
+    assert code == 0 and receipt["status"] == "ran", receipt
+    assert receipt["login_save"] == [{"status": "refused", "reason": "not_a_regular_file"}]
+    auth = login / "auth.json"
+    assert auth.is_file() and not auth.is_symlink() and auth.read_text() == original
+    assert sorted(path.name for path in login.iterdir()) == ["auth.json"]
+    assert "tok-2114-sentinel" not in json.dumps(receipt)
 
 
 @pytest.mark.parametrize("planted", [True, False], ids=["policy-rollout", "plain-exit"])

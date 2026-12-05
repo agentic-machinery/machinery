@@ -45,7 +45,7 @@ from lu_machinery.common.repo_root import (
     main_checkout_root,
     project_interpreter,
 )
-from lu_machinery.common.safe_open import safe_open_below
+from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
 from lu_machinery.common.scratch import ensure_scratch_root
 from lu_machinery.dispatcher import agy_sandbox
 from lu_machinery.dispatcher.agy_sandbox import REFUSED, Refused, _now, _remove, _write_private, _write_receipt
@@ -320,8 +320,17 @@ def discard(task_id: str) -> str | None:
 
 
 def credential_files(agent: str, env: dict[str, str]) -> list[Path]:
-    """Provider credential files a token refresh rewrites; they stay writable so a refresh is not lost."""
+    """Provider credentials a token refresh rewrites; they stay writable so a refresh is not lost.
+
+    Each is a regular file the CLI rewrites in place, or the login directory of a CLI that saves through a
+    temporary sibling renamed over its file (a bound file is a mount point, and a rename onto it fails with EBUSY).
+    A login directory is bound from a task-local copy and its login file saved back after the run (``_save_login``).
+    """
     home = Path(env.get("HOME") or Path.home())
+    if agent == "cursor":  # the CLI's own login; an API key reaches it through the environment instead
+        login = home / ".config" / "cursor"
+        auth = login / "auth.json"
+        return [login] if auth.is_file() and not login.is_symlink() and not auth.is_symlink() else []
     if agent == "claude":
         candidates = [Path(env.get("CLAUDE_CONFIG_DIR") or home / ".claude") / ".credentials.json"]
     elif agent == "codex":
@@ -332,11 +341,75 @@ def credential_files(agent: str, env: dict[str, str]) -> list[Path]:
         candidates = [_real_agy_token()]
     elif agent == "opencode":
         candidates = [home / ".local" / "share" / "opencode" / "auth.json"]
-    elif agent == "cursor":  # the CLI's own login; an API key reaches it through the environment instead
-        candidates = [home / ".config" / "cursor" / "auth.json"]
     else:
         candidates = []
     return [path for path in candidates if path.is_file() and not path.is_symlink()]
+
+
+# The login file of a login directory credential (Cursor's), and the largest one the boundary copies either way.
+_LOGIN_FILE = "auth.json"
+_MAX_LOGIN_BYTES = 64 * 1024
+
+
+def _read_login(directory: Path) -> bytes:
+    """The login file below ``directory``: a regular file we own, opened without following a link or blocking on a
+    FIFO, at most ``_MAX_LOGIN_BYTES`` and a JSON object. Raises ``ValueError`` with a fixed reason, never content."""
+    try:
+        parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            descriptor = safe_open_below(parent, _LOGIN_FILE, os.O_RDONLY, blocking=False)
+        finally:
+            os.close(parent)
+        with os.fdopen(descriptor, "rb") as handle:
+            data = handle.read(_MAX_LOGIN_BYTES + 1)
+    except UnsafeEntryError:
+        raise ValueError("not_a_regular_file") from None
+    except OSError as exc:
+        raise ValueError(f"unreadable_{type(exc).__name__}") from None
+    if len(data) > _MAX_LOGIN_BYTES:
+        raise ValueError("over_size_limit")
+    try:
+        login = json_depth.loads(data, max_depth=64)
+    except (ValueError, RecursionError):
+        raise ValueError("not_json") from None
+    if not isinstance(login, dict):
+        raise ValueError("not_a_json_object")
+    return data
+
+
+def _save_login(target: Path, copy: Path, original: bytes) -> dict[str, str]:
+    """Save a login the run refreshed in its task-local ``copy`` back to the host login directory ``target``.
+
+    Only what ``_read_login`` accepts is saved. It goes to a fresh temporary sibling renamed over the host file, so
+    a concurrent reader or saver sees one whole login (the last save wins), and nothing the worker planted in its
+    copy (a FIFO, a link) is followed, waited on or carried over. The result names a fixed reason, never content.
+    """
+    try:
+        data = _read_login(copy)
+    except ValueError as exc:
+        return {"status": "refused", "reason": str(exc)}
+    if data == original:
+        return {"status": "unchanged"}
+    name = f".{_LOGIN_FILE}.{uuid.uuid4().hex[:12]}.tmp"
+    try:
+        parent = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            descriptor = safe_open_below(parent, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            try:
+                with os.fdopen(descriptor, "wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.rename(name, _LOGIN_FILE, src_dir_fd=parent, dst_dir_fd=parent)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(name, dir_fd=parent)
+                raise
+        finally:
+            os.close(parent)
+    except (OSError, UnsafeEntryError) as exc:
+        return {"status": "refused", "reason": f"host_write_failed_{type(exc).__name__}"}
+    return {"status": "saved"}
 
 
 def declared_outputs(spec, invocation) -> list[Path]:
@@ -1678,12 +1751,29 @@ class _Boundary:
             outputs.append(artifacts)
             final_delivery = _final_delivery(record, self.args.task_id, nonce)
         credentials = []
+        logins: dict[Path, tuple[Path, bytes]] = {}  # login directory -> its task-local copy, original login
         for raw in self.args.credential or []:
             path = Path(raw)
             # Bound where it resolves: a HOME named through a link holds no mount point of its own.
             resolved = Path(os.path.realpath(path)) if path.is_absolute() else path
-            if path.is_symlink() or not resolved.is_file() or _overlaps(resolved, repository):
-                raise Refused("a credential file is not a regular file outside the primary")
+            # A login directory (credential_files) is bound whole so the CLI's rename-over save lands in it; it
+            # must be a directory below HOME, never HOME or anything holding it.
+            login_directory = resolved.is_dir() and resolved != home and resolved.is_relative_to(home)
+            if (path.is_symlink() or not (resolved.is_file() or login_directory)
+                    or _overlaps(resolved, repository)):
+                raise Refused("a credential is not a regular file or a login directory below HOME outside the "
+                              "primary")
+            if login_directory and resolved not in logins:
+                # The worker writes only a task-local copy: nothing it plants there reaches the host directory or
+                # the host's readers of the login. A refreshed login is saved back after the run (_save_login).
+                try:
+                    original = _read_login(resolved)
+                except ValueError as exc:
+                    raise Refused(f"the login directory's {_LOGIN_FILE} is unusable ({exc})") from None
+                copy = self.base / f"login-{len(logins)}"
+                copy.mkdir(mode=0o700)
+                _write_private(copy / _LOGIN_FILE, original, 0o600)
+                logins[resolved] = (copy, original)
             credentials.append(resolved)
 
         if _under(_interpreter_root(), _MASKED_ROOTS):
@@ -1824,7 +1914,8 @@ class _Boundary:
                      "--ro-bind", str(dot_git), str(dot_git)]
         for path in credentials:
             # DeepSeek and OpenRouter use static keys. Shell access needs no writable shared login.
-            argv += ["--ro-bind" if opencode else "--bind", str(path), str(path)]
+            source = logins[path][0] if path in logins else path
+            argv += ["--ro-bind" if opencode else "--bind", str(source), str(path)]
         for path in outputs:
             argv += ["--bind", str(path), str(path)]
         argv += ["--bind", str(tmp), str(tmp), "--ro-bind", str(boundary), str(boundary)]
@@ -1980,6 +2071,9 @@ class _Boundary:
         self.receipt["status"] = "ran"
         returncode = process.wait()
         self.receipt["returncode"] = returncode
+        if logins:  # the sandbox has stopped: what its copy holds now is final
+            self.receipt["login_save"] = [_save_login(target, copy, original)
+                                          for target, (copy, original) in logins.items()]
         if self.args.cursor_build is not None:
             self._cursor_build_stable(command[0])
         if self.args.codex_auth is not None and returncode != 0:
@@ -2702,7 +2796,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--output", action="append", help="A declared output file the provider writes")
     parser.add_argument("--task-artifacts", action="store_true",
                         help="Grant this read-only task its own persistent artifacts and final Fleet delivery")
-    parser.add_argument("--credential", action="append", help="A provider credential file a refresh rewrites")
+    parser.add_argument("--credential", action="append", help="A provider credential file, or login directory, a refresh rewrites")
     parser.add_argument("--claude-login", help="The selected Claude login directory; its guard-bound state is "
                         "projected as private copies")
     parser.add_argument("--codex-auth", help="The selected Codex account's auth.json, linked into a task-local "
