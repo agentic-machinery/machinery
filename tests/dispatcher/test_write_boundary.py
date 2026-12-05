@@ -1,5 +1,6 @@
 """Read-only isolation against real bubblewrap and a disposable primary with one linked worktree."""
 
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -552,6 +553,73 @@ def test_cursor_login_save_back_refuses_a_planted_special_file(primary, plant):
     assert auth.is_file() and not auth.is_symlink() and auth.read_text() == original
     assert sorted(path.name for path in login.iterdir()) == ["auth.json"]
     assert "tok-2114-sentinel" not in json.dumps(receipt)
+
+
+def test_unverified_refreshed_grok_login_is_never_written_over_the_host_login(tmp_path, monkeypatch):
+    """Defect class (#2133 F2): an unverified refreshed login written over the host login. A Grok refresh may rotate
+    the host's refresh token, so the run's refreshed login is saved, but only once xAI accepts it (a failed check
+    writes nothing), only by one saver at a time (another waits for the host-wide lock or is refused), and only after
+    the host's previous login is kept as a backup that a rollback renames back."""
+    host, copy = tmp_path / "host", tmp_path / "copy"
+    host.mkdir()
+    copy.mkdir()
+    auth, backup = host / "auth.json", host / "auth.json.known-good"
+    original = json.dumps(_GROK_LOGIN).encode()
+    refreshed = json.dumps({"https://auth.x.ai::client-1": {**_GROK_CRED, "key": "tok-new", "expires_at": 3}}).encode()
+    auth.write_bytes(original)
+    (copy / "auth.json").write_bytes(refreshed)
+
+    def holds_lock() -> bool:
+        other = os.open(host, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(other)
+
+    checked: list[bool] = []
+
+    def verifier(reason):
+        def verify(data):
+            assert data == refreshed
+            checked.append(holds_lock())
+            return reason
+        return verify
+
+    # A failed check writes nothing: the host login stays the original and no backup is left.
+    result = write_boundary._save_login(host, copy, original, verifier("http_401"))
+    assert result == {"status": "refused", "reason": "verification_failed_http_401"}
+    assert auth.read_bytes() == original and sorted(path.name for path in host.iterdir()) == ["auth.json"]
+    assert checked == [True]  # the check ran under the host-wide lock
+
+    # A second refresher while one holds the lock: refused after its wait, unchecked and unwritten ...
+    holder = os.open(host, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    result = write_boundary._save_login(host, copy, original, verifier(None), wait=0.2)
+    assert result == {"status": "refused", "reason": "login_save_busy"} and checked == [True]
+    assert auth.read_bytes() == original and not backup.exists()
+    # ... or, when the holder finishes within the wait, saved after it.
+    threading.Timer(0.2, os.close, (holder,)).start()
+
+    written: list[tuple[str, bytes | None]] = []
+    replace = write_boundary._replace_below
+
+    def spy(parent, name, data):
+        written.append((name, backup.read_bytes() if backup.exists() else None))
+        replace(parent, name, data)
+
+    monkeypatch.setattr(write_boundary, "_replace_below", spy)
+    result = write_boundary._save_login(host, copy, original, verifier(None), wait=10)
+    assert result == {"status": "saved", "verified": True, "backup": "auth.json.known-good"}
+    # The backup holds the host's previous login before the refreshed one is written.
+    assert written == [("auth.json.known-good", None), ("auth.json", original)]
+    assert auth.read_bytes() == refreshed and checked == [True, True]
+    # A rollback (the backup renamed back over the login) restores the previous login without a new sign-in.
+    os.rename(backup, auth)
+    assert auth.read_bytes() == original
+    assert "tok-new" not in json.dumps(result) and "ref-2133-sentinel" not in json.dumps(result)
 
 
 @pytest.mark.parametrize("planted", [True, False], ids=["policy-rollout", "plain-exit"])

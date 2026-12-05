@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -403,15 +404,58 @@ def _refresh_shaped(original: bytes, data: bytes) -> bool:
     return _same_shape(before, after)
 
 
-def _save_login(target: Path, copy: Path, original: bytes) -> dict[str, str]:
+# A verified save keeps the host's previous login beside it, so a bad save is undone by renaming this back over
+# ``auth.json``, never by signing in again; and waits this long for another run's save before refusing.
+_LOGIN_BACKUP = f"{_LOGIN_FILE}.known-good"
+_LOGIN_SAVE_WAIT_S = 120.0
+
+
+def _replace_below(parent: int, name: str, data: bytes) -> None:
+    """Write ``data`` to a fresh temporary sibling and rename it over ``name`` below the directory ``parent``, so a
+    concurrent reader sees one whole file. Nothing already there (a FIFO, a link) is followed or waited on."""
+    temporary = f".{name}.{uuid.uuid4().hex[:12]}.tmp"
+    descriptor = safe_open_below(parent, temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.rename(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary, dir_fd=parent)
+        raise
+
+
+def _lock_login(parent: int, wait: float) -> bool:
+    """Take the host-wide exclusive lock on the login directory ``parent`` (held until it is closed), waiting at
+    most ``wait`` seconds for another saver; False when it stays busy."""
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+
+def _save_login(target: Path, copy: Path, original: bytes, verify: Callable[[bytes], str | None] | None = None,
+                wait: float = _LOGIN_SAVE_WAIT_S) -> dict[str, str | bool]:
     """Save a login the run refreshed in its task-local ``copy`` back to the host login directory ``target``.
 
     Only what ``_read_login`` accepts is saved, and only a refresh of the original (``_refresh_shaped``): the run's
     agent and its tools can read and write the copy, so any other login it leaves there (another account, a
-    stripped, extended or restructured one, at any depth) stays in the discarded copy (#2133). A same-account
-    token replacement still passes; only a credential broker would close that. It goes to a fresh temporary sibling renamed over
-    the host file, so a concurrent reader or saver sees one whole login (the last save wins), and nothing the worker
-    planted in its copy (a FIFO, a link) is followed, waited on or carried over. The result names a fixed reason,
+    stripped, extended or restructured one, at any depth) stays in the discarded copy (#2133). It goes to a fresh
+    temporary sibling renamed over the host file, so a concurrent reader sees one whole login, and nothing the
+    worker planted in its copy (a FIFO, a link) is followed, waited on or carried over.
+
+    With ``verify`` (Grok's: its refresh tokens may rotate on use, so an unsaved refresh can leave the host login
+    dead, and a saved bad one certainly does) a refresh is saved only under the host-wide lock on ``target``, one
+    saver at a time, only once ``verify`` accepts it (None, else its fixed reason), and only after the host's
+    current login is kept as ``_LOGIN_BACKUP``. A failed check, a busy lock or a failed backup writes nothing.
+    Without ``verify`` (Cursor's) a same-account token replacement still passes. The result names a fixed reason,
     never content.
     """
     try:
@@ -422,26 +466,28 @@ def _save_login(target: Path, copy: Path, original: bytes) -> dict[str, str]:
         return {"status": "unchanged"}
     if not _refresh_shaped(original, data):
         return {"status": "refused", "reason": "not_refresh_shaped"}
-    name = f".{_LOGIN_FILE}.{uuid.uuid4().hex[:12]}.tmp"
     try:
         parent = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            descriptor = safe_open_below(parent, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-            try:
-                with os.fdopen(descriptor, "wb") as handle:
-                    handle.write(data)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.rename(name, _LOGIN_FILE, src_dir_fd=parent, dst_dir_fd=parent)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.unlink(name, dir_fd=parent)
-                raise
-        finally:
-            os.close(parent)
-    except (OSError, UnsafeEntryError) as exc:
+    except OSError as exc:
         return {"status": "refused", "reason": f"host_write_failed_{type(exc).__name__}"}
-    return {"status": "saved"}
+    try:
+        if verify is not None:
+            if not _lock_login(parent, wait):
+                return {"status": "refused", "reason": "login_save_busy"}
+            if (reason := verify(data)) is not None:
+                return {"status": "refused", "reason": f"verification_failed_{reason}"}
+            try:
+                _replace_below(parent, _LOGIN_BACKUP, _read_login(target))
+            except (ValueError, OSError, UnsafeEntryError) as exc:
+                reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                return {"status": "refused", "reason": f"backup_failed_{reason}"}
+        try:
+            _replace_below(parent, _LOGIN_FILE, data)
+        except (OSError, UnsafeEntryError) as exc:
+            return {"status": "refused", "reason": f"host_write_failed_{type(exc).__name__}"}
+    finally:
+        os.close(parent)  # releases the lock
+    return {"status": "saved", "verified": True, "backup": _LOGIN_BACKUP} if verify else {"status": "saved"}
 
 
 def declared_outputs(spec, invocation) -> list[Path]:
@@ -2108,7 +2154,11 @@ class _Boundary:
         returncode = process.wait()
         self.receipt["returncode"] = returncode
         if logins:  # the sandbox has stopped: what its copy holds now is final
-            self.receipt["login_save"] = [_save_login(target, copy, original)
+            from lu_machinery.dispatcher.providers import grok
+
+            # Grok's refreshed login is checked with xAI before it replaces the host's (grok.verify_login).
+            verify = grok.verify_login if self.args.grok_build else None
+            self.receipt["login_save"] = [_save_login(target, copy, original, verify)
                                           for target, (copy, original) in logins.items()]
         if self.args.cursor_build is not None or self.args.grok_build:
             self._cli_build_stable(command[0])

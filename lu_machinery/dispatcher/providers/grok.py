@@ -5,18 +5,22 @@ The flags, model and effort vocabulary, and the stream parser are the native ada
 (``--prompt-file``) that ``runtime_context`` writes beside the task record, so it never reaches argv. Every run
 approves its own tools (``bypassPermissions`` with ``--always-approve``), so a headless run never waits on a prompt.
 
-A read-only run is contained by the write boundary, which projects a task-local copy of the ``~/.grok`` login and
-records the build it starts (``cli_build``): the entry point, its SHA-256 and version banner, and the model and
-effort the run requested. The CLI reports the model it ran (``modelUsage``) but not its effort, so the effort is
+A read-only run is contained by the write boundary, which projects a task-local copy of the ``~/.grok`` login (a
+login the run refreshed is saved back only once ``verify_login`` accepts it, one saver at a time, after the host's
+previous login is kept as ``auth.json.known-good``) and records the build it starts (``cli_build``): the entry
+point, its SHA-256 and version banner, and the model and effort the run requested. The CLI reports the model it ran (``modelUsage``) but not its effort, so the effort is
 the requested one (``effort_source: requested``), never a runtime report; a review of record therefore requires
 ``--effort high``.
 """
 
 from __future__ import annotations
 
+import http.client
 import os
 import re
 import shutil
+import urllib.error
+import urllib.request
 from collections.abc import Mapping, Sequence
 
 from lu_machinery.agent_runtime.adapters.grok_build import (
@@ -26,6 +30,7 @@ from lu_machinery.agent_runtime.adapters.grok_build import (
     _grok_stream_envelope,
     validate_grok_effort,
 )
+from lu_machinery.common import json_depth
 from lu_machinery.dispatcher.providers import cursor
 from lu_machinery.dispatcher.providers.stream_json import model_observer as _observe
 from lu_machinery.dispatcher.types import Invocation, ParsedResult, TaskSpec
@@ -47,6 +52,10 @@ _NO_EDIT_TOOL = "search_replace"
 # Tools no headless run keeps: a question to a user who is not there, and work scheduled to outlive the single
 # turn (the counterpart of Claude's background denies, ``providers.claude._BACKGROUND_DENIES``).
 _HEADLESS_REMOVED = ("ask_user_question", "scheduler_create", "monitor", "workflow")
+# The CLI's default chat proxy (its README: the ``base_url`` every built-in model defaults to) and its model list,
+# which answers 401 to a token xAI does not accept: the check a refreshed login passes before it is saved.
+AUTH_CHECK_URL = "https://cli-chat-proxy.grok.com/v1/models"
+AUTH_CHECK_TIMEOUT_S = 20.0
 
 
 class CliBuildError(ValueError):
@@ -86,6 +95,41 @@ def cli_build(executable: str, env: Mapping[str, str], argv: Sequence[str] = ())
         build["effort"] = _requested(argv, "--effort") or ""
         build["effort_source"] = EFFORT_SOURCE
     return build
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would carry the bearer token to whatever host it names: it is a failed check instead."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def verify_login(data: bytes) -> str | None:
+    """None when the login ``data`` (an ``auth.json`` the write boundary read) is accepted by xAI now, else a fixed
+    reason, never content.
+
+    The check is one authenticated model-list request with the login's access token, as the CLI's own README shows
+    for an ``auth.json`` login ("Using auth.json for API Access"): no model call, no refresh, nothing written. A
+    refreshed login that fails it is never saved over the host's (``write_boundary._save_login``).
+    """
+    try:
+        login = json_depth.loads(data, max_depth=64)
+    except (ValueError, RecursionError):
+        return "not_json"
+    entries = [entry for entry in login.values() if isinstance(entry, dict)] if isinstance(login, dict) else []
+    tokens = [entry.get("key") for entry in entries]
+    if len(tokens) != 1 or not isinstance(tokens[0], str) or not tokens[0]:
+        return "no_single_access_token"
+    request = urllib.request.Request(AUTH_CHECK_URL, headers={
+        "Authorization": f"Bearer {tokens[0]}", "X-XAI-Token-Auth": "xai-grok-cli"})
+    try:
+        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=AUTH_CHECK_TIMEOUT_S) as response:
+            status = response.status
+    except urllib.error.HTTPError as exc:
+        return f"http_{exc.code}"
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        return f"unreachable_{type(exc).__name__}"
+    return None if status == 200 else f"http_{status}"
 
 
 def _read_only_denies() -> list[str]:
