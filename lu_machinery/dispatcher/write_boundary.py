@@ -377,12 +377,24 @@ def _read_login(directory: Path) -> bytes:
     return data
 
 
+def _refresh_shaped(original: bytes, data: bytes) -> bool:
+    """Whether ``data`` only refreshes the ``original`` login: the same top-level keys, each value of the same JSON type.
+
+    Both are logins ``_read_login`` accepted (JSON objects within its size and depth bounds).
+    """
+    before, after = (json_depth.loads(login, max_depth=64) for login in (original, data))
+    return before.keys() == after.keys() and all(type(before[key]) is type(after[key]) for key in before)
+
+
 def _save_login(target: Path, copy: Path, original: bytes) -> dict[str, str]:
     """Save a login the run refreshed in its task-local ``copy`` back to the host login directory ``target``.
 
-    Only what ``_read_login`` accepts is saved. It goes to a fresh temporary sibling renamed over the host file, so
-    a concurrent reader or saver sees one whole login (the last save wins), and nothing the worker planted in its
-    copy (a FIFO, a link) is followed, waited on or carried over. The result names a fixed reason, never content.
+    Only what ``_read_login`` accepts is saved, and only a refresh of the original (``_refresh_shaped``): the run's
+    agent and its tools can read and write the copy, so any other login it leaves there (another account, a
+    stripped or extended one) stays in the discarded copy (#2133). It goes to a fresh temporary sibling renamed over
+    the host file, so a concurrent reader or saver sees one whole login (the last save wins), and nothing the worker
+    planted in its copy (a FIFO, a link) is followed, waited on or carried over. The result names a fixed reason,
+    never content.
     """
     try:
         data = _read_login(copy)
@@ -390,6 +402,8 @@ def _save_login(target: Path, copy: Path, original: bytes) -> dict[str, str]:
         return {"status": "refused", "reason": str(exc)}
     if data == original:
         return {"status": "unchanged"}
+    if not _refresh_shaped(original, data):
+        return {"status": "refused", "reason": "not_refresh_shaped"}
     name = f".{_LOGIN_FILE}.{uuid.uuid4().hex[:12]}.tmp"
     try:
         parent = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)

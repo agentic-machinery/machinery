@@ -407,7 +407,8 @@ def test_no_github_write_authority_is_reachable_inside_any_route(primary, monkey
     extra = []
     if credential is not None:  # provider refreshes persist for both authors and reviewers
         credential.parent.mkdir(parents=True, exist_ok=True)
-        credential.write_text("{}")
+        # A refresh keeps the login's shape: the same keys, each of the same type (save-back refuses others, #2133).
+        credential.write_text('{"refreshed": false}' if route == "cursor" else "{}")
         # Cursor's login directory is bound (from a task-local copy, saved back after the run): its CLI saves a
         # refresh through a temporary file renamed over auth.json, which a bind of the file alone refuses (EBUSY).
         extra = ["--credential", str(credential.parent if route == "cursor" else credential)]
@@ -488,6 +489,25 @@ def test_no_github_write_authority_is_reachable_inside_any_route(primary, monkey
         assert ("cursor_permissions" in result) == (mode == "read-only")
     else:
         assert "sources_mcp" not in result
+
+
+@pytest.mark.parametrize("replacement", ['{"accessToken": "other-account", "planted": true}', '{}',
+                                         '{"accessToken": ["not", "a", "token"]}'],
+                         ids=["extra-key", "stripped", "retyped"])
+def test_login_save_back_refuses_a_login_that_is_not_a_refresh(primary, replacement):
+    """Defect class (#2133): the run's agent or a repository-provided tool rewrites its task-local login copy (another
+    account, a stripped or extended login) and the save-back carries it over the shared host login. Only a refresh
+    of the original's shape is saved; anything else is refused with a typed reason and the host login is unchanged."""
+    home = Path(write_boundary.os.environ["HOME"])
+    login = home / ".config/cursor"
+    login.mkdir(parents=True, exist_ok=True)
+    original = '{"accessToken": "tok-2133-sentinel"}'
+    (login / "auth.json").write_text(original)
+    code, receipt = _run(primary, f"printf '%s' '{replacement}' > {login}/auth.json", "--credential", str(login))
+    assert code == 0 and receipt["status"] == "ran", receipt
+    assert receipt["login_save"] == [{"status": "refused", "reason": "not_refresh_shaped"}]
+    assert (login / "auth.json").read_text() == original
+    assert "tok-2133-sentinel" not in json.dumps(receipt)
 
 
 @pytest.mark.parametrize("plant", ["mkfifo", "ln -s /dev/zero"], ids=["fifo", "symlink"])
