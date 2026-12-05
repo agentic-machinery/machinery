@@ -149,16 +149,8 @@ function workerSnapshotState(reading, now = Date.now()) {
 
 function observedAgents(host) {
   const workers = Array.isArray(host.workers) ? host.workers : [];
-  const dispatches = new Map(
-    workers.filter(worker => worker.source === "delegate" && (worker.state === "live" || worker.state === "starting"))
-      .map(worker => [worker.id, worker]),
-  );
-  return workers.filter(worker => {
-    if (worker.state !== "live" && worker.state !== "starting") return false;
-    if (worker.source !== "driver" || worker.harness !== "dispatch-turn" || !worker.run_id) return true;
-    const dispatch = dispatches.get(worker.task_id);
-    return !dispatch || dispatch.run_id !== worker.run_id || dispatch.agent !== worker.agent;
-  });
+  return workers.filter(worker => !worker.represented_by_dispatch
+    && (worker.state === "live" || worker.state === "starting"));
 }
 
 function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {

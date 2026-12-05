@@ -14,7 +14,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from lu_machinery.api import fleet_workers_router
-from lu_machinery.api.fleet_workers_collect import UNATTRIBUTED_HOST_ID
+from lu_machinery.api.fleet_workers_collect import UNATTRIBUTED_HOST_ID, workers_payload
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.observer_presence import PresenceRequest, upsert_presence
 from lu_machinery.api.occupancy_local import write_marker
@@ -119,7 +119,12 @@ def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch)
     driver = next(row for row in host["workers"] if row["kind"] == "driver")
     assert driver["id"] == f"turn-{delegate['run_id']}"
     assert driver["task_id"] == "live-task"
+    assert driver["represented_by_dispatch"] is True
     assert "probe-nonce-1234" not in response.text
+    local = workers_payload(
+        host_id="host-worker", tasks_dir=tasks, session_db=ctx.roots.session_streams_db_path, markers_root=markers,
+    )
+    assert local["counts"]["live"] == 2  # One dispatch and one marker.
 
     combined = _workers_get("/api/fleet/workers/v1", ctx).json()
     assert UNATTRIBUTED_HOST_ID not in {host["host_id"] for host in combined["hosts"]}

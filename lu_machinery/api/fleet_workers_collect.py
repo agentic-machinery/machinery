@@ -113,6 +113,7 @@ class CollectedWorker:
     instance_id: str | None = None
     task_id: str | None = None
     dispatch_nonce: str | None = None
+    represented_by_dispatch: bool = False
     related: list[dict[str, str]] = field(default_factory=list)
 
 
@@ -652,6 +653,8 @@ def _shape_worker(worker: CollectedWorker) -> dict[str, Any]:
     payload["source"] = worker.source
     payload["task_id"] = worker.task_id
     payload["related"] = list(worker.related)
+    if worker.represented_by_dispatch:
+        payload["represented_by_dispatch"] = True
     return payload
 
 
@@ -705,7 +708,7 @@ def reconcile_worker_counts(payload: dict[str, Any]) -> None:
     hosts = payload["hosts"]
     payload["counts"].update(
         live=sum(
-            row["state"] == "live"
+            row["state"] == "live" and not row.get("represented_by_dispatch")
             for host in hosts
             if host["host_id"] != UNATTRIBUTED_HOST_ID
             and host["freshness"] == "fresh"
@@ -770,6 +773,7 @@ def _build_workers_payload(
         for driver in driver_unattributed:
             if (driver.task_id, driver.dispatch_nonce, driver.row.agent) in local_turns:
                 driver.host_id = next(iter(local_hosts))
+                driver.represented_by_dispatch = True
                 driver_attributed.append(driver)
     all_unattributed.extend(worker for worker in driver_unattributed if worker.host_id is None)
     unmapped = [worker for worker in driver_attributed if worker.host_id not in known_hosts]

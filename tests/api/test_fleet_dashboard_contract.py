@@ -70,10 +70,10 @@ def test_live_worker_shown_without_its_server() -> None:
         {"host_id": "host-primary", "freshness": "unknown", "worker_freshness": "fresh", "workers_status": "reported", "workers": [
             {"id": "turn-task", "agent": "codex", "source": "delegate", "state": "live", "run_id": "abc123de"},
             {"id": "turn-abc123de", "task_id": "turn-task", "agent": "codex", "source": "driver",
-             "harness": "dispatch-turn", "state": "live", "run_id": "abc123de"},
+             "harness": "dispatch-turn", "state": "live", "run_id": "abc123de", "represented_by_dispatch": True},
             {"id": "starting-turn", "agent": "codex", "source": "delegate", "state": "starting", "run_id": "123abcde"},
             {"id": "turn-123abcde", "task_id": "starting-turn", "agent": "codex", "source": "driver",
-             "harness": "dispatch-turn", "state": "live", "run_id": "123abcde"},
+             "harness": "dispatch-turn", "state": "live", "run_id": "123abcde", "represented_by_dispatch": True},
         ]},
     )
     assert '<td>review-task</td><td data-label="Agent">codex</td><td data-label="Server">host-secondary</td>' in html
