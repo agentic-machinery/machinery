@@ -368,12 +368,16 @@ def dispatch_when_admitted(
         sys.stderr.write(errors.getvalue())
         if not _admission_refused(code, errors.getvalue()) or task_exists(task_id):
             return code, output.getvalue()
-        if clock() + delay >= admit_by:
-            raise AdmissionWaitTimeout(f"{ADMISSION_TIMEOUT_REASON}: dispatch admission still refused {task_id} "
+        expired = AdmissionWaitTimeout(f"{ADMISSION_TIMEOUT_REASON}: dispatch admission still refused {task_id} "
                                        "at the end of the release hold; no task started")
+        if clock() + delay >= admit_by:
+            raise expired
         print(f"{task_id}: dispatch admission refused before launch; retrying in {delay:.0f}s", file=sys.stderr,
               flush=True)
         sleep(delay)
+        # A late wake-up must not start a retry once the hold has ended.
+        if clock() >= admit_by:
+            raise expired
         delay = min(2 * delay, _ADMISSION_RETRY_MAX_S)
 
 
@@ -695,6 +699,7 @@ def run(args: argparse.Namespace) -> int:
     submitting_route: str | None = None
     tasks = Path(env["LU_TASKS_DIR"])
     hold_written = False
+    forwarded: set[str] = set()  # routes whose captured stderr is already in this run's log
     try:
         # Hold new non-release launches from now: running workers free capacity while the image is built (#2132).
         try:
@@ -730,10 +735,12 @@ def run(args: argparse.Namespace) -> int:
                     print(f"{route}: FAIL ({ADMISSION_TIMEOUT_REASON}: dispatch admission refused it for the whole "
                           f"{window:g}s release hold; no task started)", flush=True)
                     print(result.stderr, end="", file=sys.stderr)
+                    forwarded.add(route)
                     continue
                 if "CANARY-ROUTE-SETTLED" not in result.stdout.splitlines():
                     print(result.stdout, end="")
                     print(result.stderr, end="", file=sys.stderr)
+                    forwarded.add(route)
                     raise CanaryError(f"{route}: user unit returned without terminal-task confirmation")
                 failures += bool(result.returncode)
                 print(f"{route}: {'FAIL' if result.returncode else 'PASS'} (exit {result.returncode})", flush=True)
@@ -741,11 +748,16 @@ def run(args: argparse.Namespace) -> int:
                     print(result.stdout, end="")
                 # Every route's log, a passing one included, keeps the admission refusals it waited through.
                 print(result.stderr, end="", file=sys.stderr)
+                forwarded.add(route)
         result = _invoke(check, cwd=work, env=env, check=False)
         print(result.stdout, end="")
         print(result.stderr, end="", file=sys.stderr)
         return 1 if failures or result.returncode else 0
     finally:
+        # A unit the collection never reached (an earlier route stopped it) still reports its refusals, once.
+        for route, future in pending.items():
+            if route not in forwarded and future.done() and not future.cancelled() and future.exception() is None:
+                print(future.result().stderr, end="", file=sys.stderr)
         if hold_written:
             try:
                 dispatch_admission.remove_release_hold(tasks, hold_nonce)

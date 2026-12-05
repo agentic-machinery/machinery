@@ -392,7 +392,8 @@ def test_runner_dry_run_never_mounts_dispatches_or_writes(runner_roots, monkeypa
 def test_runner_failures_cannot_score_green_or_delete_a_live_mount(
     runner_roots, monkeypatch, capsys, failure,
 ):
-    """Route/check failure fails closed; setup and cleanup errors preserve a mounted tree."""
+    """Route/check failure fails closed; setup and cleanup errors preserve a mounted tree; a route that stops the
+    collection early does not drop the other units' admission refusals from the log."""
     commands = []
     mounted = False
 
@@ -418,7 +419,9 @@ def test_runner_failures_cannot_score_green_or_delete_a_live_mount(
             if failure == "interrupt":
                 raise KeyboardInterrupt
             code = 1 if failure == "route" and route == "claude" else 0
-            output = "" if failure == "unit-lost" else "CANARY-ROUTE-SETTLED\n"
+            lost = failure == "unit-lost" and route == canary.required_routes()[0]
+            output = "" if lost else "CANARY-ROUTE-SETTLED\n"
+            return subprocess.CompletedProcess(argv, code, output, f"{route}-unit refused before launch\n")
         if "check" in argv:
             assert argv[:5] == [str(cwd / "consumer/bin/python"), "-I", "-B", "-m",
                                "lu_machinery.review.contract_canary"]
@@ -460,6 +463,8 @@ def test_runner_failures_cannot_score_green_or_delete_a_live_mount(
         assert sum(cmd[0] == "systemd-run" for cmd in commands) == 4
         assert "squashfs sha256:" in output.out
         assert "claude: FAIL" in output.out if failure == "route" else "claude: PASS" in output.out
+    if failure == "unit-lost":
+        assert all(output.err.count(f"{route}-unit refused before launch") == 1 for route in canary.required_routes())
     if failure in {"unmount", "unmount-noop", "interrupt", "unit-lost", "submit-interrupt"}:
         assert mounted
         assert "retained" in output.err
@@ -755,13 +760,14 @@ class _FakeClock:
         self.now = 1000.0
         self.waits: list[float] = []
         self.starts: list[float] = []
+        self.late = 0.0  # extra seconds a sleep oversleeps, as a loaded host can
 
     def __call__(self) -> float:
         return self.now
 
     def sleep(self, seconds: float) -> None:
         self.waits.append(seconds)
-        self.now += seconds
+        self.now += seconds + self.late
 
 
 def _refusing_main(attempts: list[list[str]], refusals: int, clock: _FakeClock | None = None):
@@ -823,6 +829,13 @@ def test_sustained_admission_pressure_ends_with_a_distinct_timeout(monkeypatch, 
         canary.dispatch_when_admitted(_refusing_main(attempts, refusals=10**6, clock=exact), _ROUTE_ARGV,
                                       exact.now + 5, task_exists=lambda task: False, clock=exact, sleep=exact.sleep)
     assert exact.starts == [1000.0]
+    # A backoff that wakes up late, past the deadline, never starts another dispatch.
+    late, attempts = _FakeClock(), []
+    late.late = 2.0
+    with pytest.raises(canary.AdmissionWaitTimeout):
+        canary.dispatch_when_admitted(_refusing_main(attempts, refusals=10**6, clock=late), _ROUTE_ARGV,
+                                      late.now + 6, task_exists=lambda task: False, clock=late, sleep=late.sleep)
+    assert late.starts == [1000.0] and late.waits == [5.0]
     capsys.readouterr()
 
     # The route's unit marks the timeout and never waits on, cancels or records a task that never started.
