@@ -30,7 +30,8 @@
 #   core and per-extra venvs and imports every lu_machinery module on the pinned
 #   Python. On PRs and merge groups it checks the wheel against the product
 #   commit in product-consumer.pin. It runs release_cut consumer-collection and
-#   the pin's key consumer tests.
+#   the pin's key consumer tests. PRs also run product tests selected by
+#   the release cut's affected-test rule.
 #   pytest calls tests.yml for the full six-shard suite on
 #   merge_group, unmatched push and workflow_dispatch. pull_request calls that workflow
 #   as pr-affected and does not run the full suite.
@@ -940,6 +941,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
 
       - uses: ./.github/actions/uv-python # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
         with:
@@ -1244,6 +1246,37 @@ jobs:
           path: product
           persist-credentials: false
 
+      - name: Select affected consumer tests
+        if: github.event_name == 'pull_request'
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PRODUCT_COMMIT: ${{ steps.pin.outputs.commit }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/installed-wheel"
+          product="$GITHUB_WORKSPACE/product"
+          head="$(git rev-parse HEAD)"
+          read -r tested_base tested_pr extra <<< "$(git show -s --format=%P "$head")"
+          if [[ "$head" != "$GITHUB_SHA" || -z "$tested_base" || "$tested_pr" != "$PR_HEAD" || -n "$extra" ||
+                "$(git -C "$product" rev-parse HEAD)" != "$PRODUCT_COMMIT" ]]; then
+            echo "::error::Affected consumer selection requires the exact PR merge candidate and product pin"
+            exit 1
+          fi
+          base="$(git merge-base --all "$tested_base" "$tested_pr")"
+          wheel="$(find "$work/dist" -maxdepth 1 -name 'lu_machinery-*-py3-none-any.whl')"
+          "$work/consumer/bin/python" -I -m lu_machinery.release_cut consumer-selection \
+            --machinery "$GITHUB_WORKSPACE" --base "$base" --head "$head" --wheel "$wheel" --product "$product" \
+            > "$work/affected-product.json"
+          printf 'Affected consumer selection from %s to %s against product %s\n' "$base" "$head" "$PRODUCT_COMMIT"
+          jq . "$work/affected-product.json"
+          jq -r '"Affected consumer tests: \(.tests | length) files for \(.targets) changed wheel paths."' \
+            "$work/affected-product.json" >> "$GITHUB_STEP_SUMMARY"
+          if jq -e '.needs_history == true' "$work/affected-product.json" > /dev/null; then
+            git -C "$product" fetch --quiet --unshallow --no-tags --no-recurse-submodules origin "$PRODUCT_COMMIT"
+            test "$(git -C "$product" rev-parse --is-shallow-repository)" = false
+            git -C "$product" update-ref refs/remotes/origin/main "$PRODUCT_COMMIT"
+          fi
+
       - name: Build the product environment at the pin
         env:
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/installed-wheel/product-venv
@@ -1320,6 +1353,35 @@ jobs:
             LU_STATE_ROOT="$state" LEARN_UKRAINIAN_PRIMARY_REPO_ROOT="$product" \
             "$candidate" -m pytest "${tests[@]}"
           echo "Key consumer tests passed: ${tests[*]}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run affected consumer tests with the candidate first
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/installed-wheel"
+          product="$GITHUB_WORKSPACE/product"
+          candidate="$work/product-consumer/bin/python"
+          plan="$work/affected-product.json"
+          jq -j '.tests[] + "\u0000"' "$plan" > "$work/affected-tests"
+          mapfile -d '' -t tests < "$work/affected-tests"
+          if [[ "${#tests[@]}" != "$(jq -e '.tests | length' "$plan")" ]]; then
+            echo "::error::Incomplete affected consumer test selection"
+            exit 1
+          fi
+          if [[ "${#tests[@]}" -eq 0 ]]; then
+            echo "No affected consumer tests to run."
+            exit 0
+          fi
+          marker="$(jq -er '.marker' "$plan")"
+          state="$(mktemp -d "$work/affected-state.XXXXXX")"
+          cd "$product"
+          # Distribute the whole selection by file. A crashed worker fails the run.
+          env -u PYTHONPATH LEARN_UKRAINIAN_PYTHON="$candidate" LU_PRODUCT_ROOT="$product" \
+            LU_STATE_ROOT="$state" LEARN_UKRAINIAN_PRIMARY_REPO_ROOT="$product" \
+            "$candidate" -m pytest -q -p no:cacheprovider -p no:rerunfailures -n 2 --dist=loadfile --max-worker-restart=0 \
+            --timeout=120 --timeout-method=thread --strict-markers -m "$marker" -- "${tests[@]}"
+          printf 'Affected consumer tests passed (%s selected files).\n' "${#tests[@]}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove build files
         if: always()
