@@ -1643,24 +1643,7 @@ class Cut:
         wheel ships. A deleted module's last released source joins the scan, so a product test that still
         imports it is selected.
         """
-        clone = self.work / "machinery"
-        with zipfile.ZipFile(wheel) as archive:
-            names = [name for name in archive.namelist() if not name.endswith("/")]
-            shipped = {name: archive.read(name) for name in names if name.endswith(".py")}
-        tops = {name.split("/", 1)[0] for name in names
-                if "/" in name and not name.split("/", 1)[0].endswith((".dist-info", ".data"))}
-
-        def diff(*extra: str) -> list[str]:
-            listed = self.git(clone, "diff", "--no-renames", "--name-only", "-z", *extra,
-                              f"v{self.baseline}", self.head, "--")
-            return [path for path in listed.split("\0") if path]
-
-        deleted = {path for path in diff("--diff-filter=D") if path.split("/", 1)[0] in tops}
-        targets = {path for path in diff() if path in names} | deleted
-        for path in sorted(deleted):
-            if path.endswith(".py"):
-                shipped[path] = self.run(["git", "-C", clone, "show", f"v{self.baseline}:{path}"]).stdout.encode()
-        return targets, shipped
+        return _wheel_targets(self.work / "machinery", f"v{self.baseline}", self.head, wheel)
 
     def affected_product_tests(self, python: Path, product: Path, wheel: Path) -> str:
         """Run the product tests that import or read a file the release changes, before anything is published.
@@ -1673,7 +1656,6 @@ class Cut:
         Tests reached only through a conftest or a second import edge are left to the adopt PR's product CI.
         A failing or erroring node stops the cut with its node id.
         """
-        from lu_machinery.ci import components, pr_affected_tests, split_tests
         from lu_machinery.ci.junit_results import SUMMARY_ROW_CAP, parse_junit
 
         self.step = "product tests the release changes"
@@ -1682,37 +1664,19 @@ class Cut:
             summary = f"no wheel file changed since v{self.baseline}"
             self.say(f"product tests the release changes: {summary}")
             return summary
-        tracked = self.git(product, "ls-files", "-s", "-z", "--", "tests").split("\0")
-        regular = {entry.split("\t", 1)[1] for entry in tracked if entry
-                   and entry.split(" ", 1)[0] in {"100644", "100755"}
-                   and pr_affected_tests.TEST.fullmatch(entry.split("\t", 1)[1])}
-        own = components.python_sources(product)
-        # On a shared path the product's own file wins, as the product root precedes site-packages.
-        scan = components.scan_imports({**shipped, **own}, set(components.tracked_paths(product)) | set(shipped))
-        direct, _shared, _indirect = pr_affected_tests.dependent_tiers(
-            scan["file_edges"], scan["directory_edges"], targets, regular)
-        readers = pr_affected_tests.text_references({path: own[path] for path in regular if path in own}, targets)
-        selected = sorted(set(direct) | readers)
-        self.say(f"product tests the release changes: {len(selected)} file(s) import ({len(direct)}) or read "
-                 f"({len(readers - set(direct))}) {len(targets)} changed wheel file(s) since v{self.baseline}")
+        selected, imports, reads = _select_product_tests(product, targets, shipped)
+        self.say(f"product tests the release changes: {len(selected)} file(s) import ({imports}) or read "
+                 f"({reads}) {len(targets)} changed wheel file(s) since v{self.baseline}")
         if not selected:
             return f"no product test imports or reads the {len(targets)} changed wheel file(s)"
-        history_list = product_tree_path(*split_tests.DEFAULT_HISTORY.parts, root=product).resolve()
-        if not history_list.is_relative_to(product.resolve()):
-            raise CutError("product CI history list must stay within the product checkout")
-        try:
-            history_tests = split_tests.read_list(history_list)
-        except FileNotFoundError:
-            # A product without a history manifest declares no history-dependent tests.
-            history_tests = []
-        if not set(selected).isdisjoint(history_tests):
+        if _needs_product_history(product, selected):
             self.say("selected product tests need Git history; unshallowing the product checkout")
             # Fetch main's history without moving the checkout or its origin/main snapshot.
             self.git(product, "fetch", "--quiet", "--unshallow", "--no-tags", "--refmap=", "--",
                      "origin", "refs/heads/main", timeout=900)
         python = self._consumer_interpreter(python, product, overlay=product / ".venv")
         junit = self.work / "product-affected.xml"
-        marker = f"({pr_affected_tests.ADMISSION_MARKER}) and not repo_wide"
+        marker = _product_test_marker()
         argv: list[str | Path] = [
             python, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-n", "2", "--dist=worksteal",
             "--max-worker-restart=0", "--timeout=120", "--timeout-method=thread", "-m", marker,
@@ -2048,7 +2012,7 @@ class Cut:
             f"Withdrawn: release acceptance failed at {cause}.\n\n" + self.section, yanked=True))
         return f"{tag} {release}: " + "; ".join(done)
 
-    def post_release(self, section: str, *, yanked: bool = False) -> int:
+    def post_release(self, section: str, *, yanked: bool = False, product_commit: str | None = None) -> int:
         """One PR: record the released section in CHANGELOG.md and move main to the next version."""
         self.step = "post-release PR"
         clone = self.work / "machinery"
@@ -2081,6 +2045,22 @@ class Cut:
             path.write_text(bump_version_file(name, path.read_text(encoding="utf-8"), self.version, upcoming),
                             encoding="utf-8")
         version_files = list(VERSION_FILES)
+        if product_commit is not None:
+            pin_name = ".github/workflows/product-consumer.pin"
+            pin = clone / pin_name
+            current = pin.read_text(encoding="utf-8")
+            original = self.git(clone, "show", f"{self.head}:{pin_name}")
+            if current.strip() == original:
+                updated, count = re.subn(r"(?m)^commit [a-f0-9]{40}$", f"commit {product_commit}", current)
+                if count != 1:
+                    raise CutError(f"{pin_name} must contain exactly one full commit pin")
+                pin.write_text(updated, encoding="utf-8")
+                version_files.append(pin_name)
+                post_text += (
+                    f"\nPins product main at `{product_commit}`, the base of the adoption commit tested by the cut.\n"
+                )
+            else:
+                self.say("product consumer pin changed on machinery main during the cut; retaining the reviewed pin")
         if (clone / "uv.lock").is_file():
             uv = shutil.which("uv")
             if uv is None:
@@ -2236,8 +2216,10 @@ def execute(cut: Cut) -> int:
         "- Product key tests and the Verify Agent Deployment entry point passed with the candidate wheel.\n"
         f"- Review-contract canary at `{cut.head}`: {'; '.join(table)}; receipt check passed."
     )
+    # The accepted adopt commit retains its base even if the adoption push refreshed origin/main.
+    product_commit = cut.git(product, "rev-parse", "--verify", "HEAD^1^{commit}")
     cut.promote(release_body(cut, section, files, consumer_lock, ci, acceptance))
-    post = cut.post_release(section)
+    post = cut.post_release(section, product_commit=product_commit)
     cut.alert_cto(
         f"release-cut: lu-machinery {cut.version} released from {cut.head}. Adopt PR "
         f"{cut.product_repo}#{cut.adopt_pr} is ready and post-release PR {cut.machinery_repo}#{post} is open; "
@@ -2313,11 +2295,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                          help="Product environment's interpreter; its site-packages follow the candidate's")
     collect.add_argument("--version", required=True, help="lu-machinery version the candidate must resolve to")
     collect.add_argument("--work", type=Path, help="Empty work directory (default: a new temporary directory)")
+    select_text = "Select the pinned product tests affected by a wheel over a machinery commit range"
+    select = sub.add_parser("consumer-selection", help=select_text, description=select_text)
+    select.add_argument("--machinery", type=Path, required=True, help="Machinery Git checkout")
+    select.add_argument("--base", required=True, help="Full baseline commit SHA")
+    select.add_argument("--head", required=True, help="Full candidate commit SHA")
+    select.add_argument("--wheel", type=Path, required=True, help="Wheel built from the candidate")
+    select.add_argument("--product", type=Path, required=True, help="Pinned product checkout")
     check_text = "Verify that CHANGELOG.md has an empty Unreleased section (CI Gate)"
     check_changelog = sub.add_parser("check-changelog", help=check_text, description=check_text)
     check_changelog.add_argument("--path", type=Path, default=Path("CHANGELOG.md"),
                                  help="Changelog file to check (default: CHANGELOG.md)")
     args = parser.parse_args(argv)
+    if args.command == "consumer-selection":
+        return _consumer_selection(args)
     if args.command == "check-changelog":
         return _check_changelog(args)
     # Runtime admission refuses group- or other-writable Node and agent artifacts, and every path the cut
@@ -2331,6 +2322,95 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _locked_run(args)
     finally:
         os.umask(previous_umask)
+
+
+def _selection_git(repo: Path, *args: str) -> bytes:
+    return subprocess.check_output(
+        ["git", "-C", repo, *args], env=sanitized_git_env(strip_config_injection=True), timeout=60,
+    )
+
+
+def _wheel_targets(machinery: Path, base: str, head: str, wheel: Path) -> tuple[set[str], dict[str, bytes]]:
+    """Find changed wheel paths and retain deleted Python sources for import resolution."""
+    with zipfile.ZipFile(wheel) as archive:
+        names = {name for name in archive.namelist() if not name.endswith("/")}
+        tops = {name.split("/", 1)[0] for name in names
+                if "/" in name and not name.split("/", 1)[0].endswith((".dist-info", ".data"))}
+
+        def diff(*extra: str) -> set[str]:
+            listed = _selection_git(machinery, "diff", "--no-renames", "--name-only", "-z", *extra, base, head, "--")
+            return set(os.fsdecode(listed).split("\0")) - {""}
+
+        deleted = {path for path in diff("--diff-filter=D") if path.split("/", 1)[0] in tops}
+        targets = (diff() & names) | deleted
+        if not targets:
+            return targets, {}
+        shipped = {name: archive.read(name) for name in sorted(names) if name.endswith(".py")}
+    for path in sorted(deleted):
+        if path.endswith(".py"):
+            shipped[path] = _selection_git(machinery, "show", f"{base}:{path}")
+    return targets, shipped
+
+
+def _select_product_tests(
+    product: Path, targets: set[str], shipped: dict[str, bytes],
+) -> tuple[list[str], int, int]:
+    from lu_machinery.ci import components, pr_affected_tests
+
+    if not targets:
+        return [], 0, 0
+    tracked = os.fsdecode(_selection_git(product, "ls-files", "-s", "-z", "--", "tests")).split("\0")
+    regular = {entry.split("\t", 1)[1] for entry in tracked if entry
+               and entry.split(" ", 1)[0] in {"100644", "100755"}
+               and pr_affected_tests.TEST.fullmatch(entry.split("\t", 1)[1])}
+    own = components.python_sources(product)
+    # Product files take precedence, as the product root precedes site-packages.
+    scan = components.scan_imports(
+        {**shipped, **own}, set(components.tracked_paths(product)) | set(shipped), importers=regular,
+    )
+    unparsed = sorted(edge["path"] for edge in scan["unresolved_edges"] if edge["reason"] == "parse-error")
+    if unparsed:
+        raise CutError(f"cannot select affected tests from invalid Python sources: {unparsed!r}")
+    direct, _shared, _indirect = pr_affected_tests.dependent_tiers(
+        scan["file_edges"], scan["directory_edges"], targets, regular)
+    readers = pr_affected_tests.text_references({path: own[path] for path in regular}, targets)
+    imports = set(direct)
+    return sorted(pr_affected_tests.safe_path(path) for path in imports | readers), len(imports), len(readers - imports)
+
+
+def _needs_product_history(product: Path, selected: list[str]) -> bool:
+    from lu_machinery.ci import split_tests
+
+    history_list = product_tree_path(*split_tests.DEFAULT_HISTORY.parts, root=product).resolve()
+    if not history_list.is_relative_to(product.resolve()):
+        raise CutError("product CI history list must stay within the product checkout")
+    try:
+        history_tests = split_tests.read_list(history_list)
+    except FileNotFoundError:
+        # Products without a history manifest declare no history-dependent tests.
+        return False
+    return not set(selected).isdisjoint(history_tests)
+
+
+def _product_test_marker() -> str:
+    from lu_machinery.ci.pr_affected_tests import ADMISSION_MARKER
+
+    return f"({ADMISSION_MARKER}) and not repo_wide"
+
+
+def _consumer_selection(args: argparse.Namespace) -> int:
+    try:
+        if not all(re.fullmatch(r"[a-f0-9]{40}", sha) for sha in (args.base, args.head)):
+            raise CutError("expected full machinery commit SHAs")
+        targets, shipped = _wheel_targets(args.machinery, args.base, args.head, args.wheel)
+        selected, imports, reads = _select_product_tests(args.product, targets, shipped)
+        history = bool(selected) and _needs_product_history(args.product, selected)
+    except (CutError, OSError, subprocess.SubprocessError, ValueError, zipfile.BadZipFile) as exc:
+        print(f"consumer selection failed: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"tests": selected, "needs_history": history, "marker": _product_test_marker(),
+                      "targets": len(targets), "imports": imports, "reads": reads}))
+    return 0
 
 
 def _check_changelog(args: argparse.Namespace) -> int:

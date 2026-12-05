@@ -1,19 +1,20 @@
 # The product revision CI Gate checks each machinery wheel against: the
 # installed-wheel job of ci-gate.yml checks out learn-ukrainian/
 # learn-ukrainian.github.io at `commit`, collects its tests with the release
-# cut's consumer_collection step and runs the `test` files below, all with
-# the wheel built from the tested head first on the path.
+# cut's consumer_collection step and runs the `test` files below. On PRs it also
+# runs the release cut's affected-test selection. All checks put the wheel built
+# from the tested revision first on the path.
 #
-# Bump deliberately, never to "latest main": pick a product main commit whose
-# CI Gate succeeded, set `commit` to its full SHA, check that every `test`
-# path still exists there (move or replace one the product moved), and land it
-# as its own PR. That PR's CI run is the proof that the bump collects and
-# passes. A product change that needs a newer machinery release is not a
-# reason to bump past that release's adoption.
+# A successful cut's reviewed post-release PR advances the pin to the product
+# main revision underlying its validated adoption commit. A machinery PR may
+# also pin a specific green product main commit if the two repos need to change
+# together. Check that the key test paths still exist and that the pin does not
+# advance past a required machinery adoption. The pin change's CI proves
+# collection and execution with the candidate wheel.
 #
-# Pinned 2026-11-27: product main 27937045 (merge of product #13439).
-# Product merge-group CI passed in run 45988593617.
-commit 27937045549ae848ff0e1eb27e67c0b54d4d7d8e
+# Pinned 2026-12-05: product main d1c755c0 (merge of product #13699).
+# Product merge-group CI passed in run 47471461589.
+commit d1c755c0f671028a08c4f2b82e606b674f36f480
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py
