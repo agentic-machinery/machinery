@@ -1,0 +1,290 @@
+"""Prove a finished read-only child belongs to an adopting orchestrator turn."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime
+from io import BufferedReader, FileIO
+from pathlib import Path
+from typing import Any, TypedDict
+
+from lu_machinery.common.repo_root import StateRootError
+from lu_machinery.common.safe_open import safe_open_below
+from lu_machinery.dispatcher import store
+from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
+from lu_machinery.orchestration.fleet_repos import ascii_repo_slug
+from lu_machinery.orchestration.task_record_store import parse_task_record, task_archive_lock
+from lu_machinery.session_streams.model import STREAM_ID_RE
+
+_SUCCESSOR_OF = re.compile(rb"Successor-of: ([A-Za-z0-9_.-]+) ([0-9a-f]{32}) ([0-9a-f]{64})")
+
+
+class LineageRefusal(ValueError):
+    """The supplied binding cannot be proven from the dispatcher store."""
+
+
+class TaskIdentity(TypedDict):
+    task_id: str
+    run_nonce: str
+
+
+class Handoff(TypedDict):
+    predecessor: TaskIdentity
+    successor: TaskIdentity
+    receipt_id: str
+
+
+class LineageProof(TypedDict):
+    schema: str
+    child: TaskIdentity
+    original_parent: TaskIdentity
+    adopting_turn: TaskIdentity
+    stream: str
+    repository: str
+    target_sha: str
+    prompt_sha256: str
+    result_sha256: str
+    handoffs: list[Handoff]
+
+
+def _hex(value: object, size: int) -> bool:
+    return isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{size}}}", value) is not None
+
+
+@contextmanager
+def _open_task_file(path: Path) -> Iterator[BufferedReader[FileIO]]:
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        with BufferedReader(os.fdopen(safe_open_below(directory, path.name, os.O_RDONLY), "rb", buffering=0)) as stream:
+            yield stream
+    finally:
+        os.close(directory)
+
+
+def _record(root: Path, task_id: str, run_nonce: str) -> tuple[Path, dict[str, Any]]:
+    if not isinstance(task_id, str) or not _hex(run_nonce, 32):
+        raise LineageRefusal("invalid_task_identity")
+    try:
+        store.record_path(task_id)  # Apply the dispatcher's task ID validation before looking up the filename.
+        path = store._locate_record(root, task_id)
+        if path is None:
+            raise LineageRefusal("task_record_missing")
+        with _open_task_file(path) as stream:
+            record = parse_task_record(path, stream.read())
+    except LineageRefusal:
+        raise
+    except (OSError, ValueError, RecursionError):
+        raise LineageRefusal("task_record_unreadable") from None
+    if (record is None or record.get("schema_version") != 2 or record.get("task_id") != task_id
+            or record.get("run_nonce") != run_nonce):
+        raise LineageRefusal("task_record_identity_mismatch")
+    return path, record
+
+
+def _read_prompt(root: Path, record: dict[str, Any]) -> bytes:
+    # The archive keeps prompts at their original names.
+    path = root / f"{record['task_id']}.prompt"
+    if record.get("prompt_file") != str(path):
+        raise LineageRefusal("prompt_path_mismatch")
+    try:
+        with _open_task_file(path) as stream:
+            prompt = stream.read()
+    except OSError:
+        raise LineageRefusal("prompt_unreadable") from None
+    if store.digest(prompt) != record.get("prompt_sha256"):
+        raise LineageRefusal("prompt_digest_mismatch")
+    return prompt
+
+
+def _predecessor(root: Path, turn: dict[str, Any]) -> tuple[TaskIdentity, str]:
+    line, newline, _ = _read_prompt(root, turn).partition(b"\n")
+    link = _SUCCESSOR_OF.fullmatch(line) if newline else None
+    if link is None:
+        raise LineageRefusal("successor_link_missing_or_invalid")
+    task_id, run_nonce, receipt_id = (part.decode("ascii") for part in link.groups())
+    return {"task_id": task_id, "run_nonce": run_nonce}, receipt_id
+
+
+def _stream(record: dict[str, Any]) -> str | None:
+    try:
+        return orchestrator_stream(record)
+    except ValueError:
+        raise LineageRefusal("stream_binding_mismatch") from None
+
+
+def _matches_repository(record: dict[str, Any], repository: str) -> bool:
+    return all(ascii_repo_slug(record.get(key), strip=False) == repository for key in ("repository_id", "repository"))
+
+
+def _verify_handoff(
+    turn: dict[str, Any], started: datetime, successor_started: datetime, receipt_id: str,
+) -> None:
+    if refusal := store.handoff_receipt_refusal(turn):
+        raise LineageRefusal(refusal)
+    receipt = turn[store.HANDOFF_RECEIPT_KEY]
+    if receipt["receipt_id"] != receipt_id:
+        raise LineageRefusal("handoff_receipt_mismatch")
+    # Settlement checks the note, tree and child state before issuing these dispositions.
+    outcome = receipt["outcome"]
+    handoff_ref = receipt["handoff_ref"]
+    disposition = {
+        "blocked": f"orchestrator_blocked: turn ended blocked (handoff_ref={handoff_ref})",
+        "handoff": f"orchestrator_handoff: turn handed off (handoff_ref={handoff_ref})",
+    }.get(outcome)
+    verified = turn.get("status") == "done" if outcome == "done" else (
+        turn.get("status") == "no_deliverable" and turn.get("no_deliverable_reason") == disposition
+    )
+    if not verified:
+        raise LineageRefusal("predecessor_handoff_not_verified_at_settlement")
+    finished = store.parse_utc_timestamp(turn.get("finished_at"))
+    recorded = store.parse_utc_timestamp(receipt["recorded_at"])
+    if finished is None or recorded is None or not started <= recorded <= finished <= successor_started:
+        raise LineageRefusal("turn_timing_invalid")
+
+
+def prove(
+    *,
+    task_id: str,
+    run_nonce: str,
+    adopting_turn: str,
+    adopting_run_nonce: str,
+    stream: str,
+    repository: str,
+    target_sha: str,
+    prompt_sha256: str,
+    result_sha256: str,
+) -> LineageProof:
+    """Verify one batch against independently expected bindings and return its provenance.
+
+    Read the configured dispatcher store and its sealed artifacts. Refuse with
+    ``LineageRefusal`` on incomplete, inconsistent or inaccessible evidence.
+    """
+    repo_slug = ascii_repo_slug(repository, strip=False)
+    if repo_slug is None:
+        raise LineageRefusal("invalid_repository")
+    if not isinstance(stream, str) or not stream.startswith("epic:") or not STREAM_ID_RE.fullmatch(stream):
+        raise LineageRefusal("invalid_stream")
+    if not (_hex(target_sha, 40) and _hex(prompt_sha256, 64) and _hex(result_sha256, 64)):
+        raise LineageRefusal("invalid_expected_digest")
+
+    child_ref: TaskIdentity = {"task_id": task_id, "run_nonce": run_nonce}
+    adopter: TaskIdentity = {"task_id": adopting_turn, "run_nonce": adopting_run_nonce}
+    handoffs: list[Handoff] = []
+    try:
+        root = store.tasks_dir()
+        with task_archive_lock(root):
+            child_path, child = _record(root, **child_ref)
+            if child.get("mode") != "read-only" or "orchestrator" in child or child.get("status") != "done":
+                raise LineageRefusal("child_not_done")
+            if child.get("parent_stream") != stream:
+                raise LineageRefusal("stream_binding_mismatch")
+            repo = child.get("repo")
+            if not isinstance(repo, str) or not repo or not _matches_repository(child, repo_slug):
+                raise LineageRefusal("repository_binding_mismatch")
+            if child.get("worktree_base_sha") != target_sha:
+                raise LineageRefusal("target_sha_mismatch")
+            if child.get("prompt_sha256") != prompt_sha256:
+                raise LineageRefusal("prompt_digest_mismatch")
+            if child.get("result_sha256") != result_sha256:
+                raise LineageRefusal("result_digest_mismatch")
+            child_started = store.parse_utc_timestamp(child.get("started_at"))
+            child_finished = store.parse_utc_timestamp(child.get("finished_at"))
+            if child_started is None or child_finished is None or child_finished < child_started:
+                raise LineageRefusal("child_timing_invalid")
+
+            current = adopter
+            visited: set[str] = set()
+            successor_started = None
+            while True:
+                if current["task_id"] in visited:
+                    raise LineageRefusal("successor_link_cycle")
+                visited.add(current["task_id"])
+                _, turn = _record(root, **current)
+                if _stream(turn) != stream:
+                    raise LineageRefusal("stream_binding_mismatch")
+                if not _matches_repository(turn, repo_slug) or turn.get("repo") != repo:
+                    raise LineageRefusal("repository_binding_mismatch")
+                started = store.parse_utc_timestamp(turn.get("started_at"))
+                if started is None:
+                    raise LineageRefusal("turn_timing_invalid")
+                status = turn.get("status")
+                if successor_started is not None:
+                    _verify_handoff(turn, started, successor_started, handoffs[-1]["receipt_id"])
+                elif not isinstance(status, str) or (status != "running" and status not in store.TERMINAL):
+                    raise LineageRefusal("adopting_turn_not_started")
+                if current["task_id"] == child.get("parent_task_id"):
+                    if current["run_nonce"] != child.get("parent_run_nonce"):
+                        raise LineageRefusal("parent_run_nonce_mismatch")
+                    if child_started < started or (successor_started is not None and child_finished > successor_started):
+                        raise LineageRefusal("child_timing_invalid")
+                    break
+                predecessor, receipt_id = _predecessor(root, turn)
+                handoffs.append({"predecessor": predecessor, "successor": current, "receipt_id": receipt_id})
+                current, successor_started = predecessor, started
+
+            _read_prompt(root, child)
+            # Archive moves results with their records. Require that sibling even if the old hot name exists.
+            if child.get("result_file") != str(root / f"{task_id}.result"):
+                raise LineageRefusal("result_path_mismatch")
+            with _open_task_file(child_path.with_suffix(".result")) as result:
+                if hashlib.file_digest(result, "sha256").hexdigest() != result_sha256:
+                    raise LineageRefusal("result_digest_mismatch")
+    except (OSError, StateRootError):
+        raise LineageRefusal("task_store_or_result_unreadable") from None
+
+    return {
+        "schema": "lu.dispatch.lineage-proof.v1",
+        "child": child_ref,
+        "original_parent": current,
+        "adopting_turn": adopter,
+        "stream": stream,
+        "repository": repo_slug,
+        "target_sha": target_sha,
+        "prompt_sha256": prompt_sha256,
+        "result_sha256": result_sha256,
+        "handoffs": list(reversed(handoffs)),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Prove a finished dispatcher batch's lineage and emit JSON provenance.\n"
+        "Use with trusted task-store access and independently pinned batch inputs.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Example:
+  .venv/bin/python -m lu_machinery.dispatcher.lineage --task-id batch-01 \\
+    --run-nonce "$BATCH_NONCE" --adopting-turn turn-02 --adopting-run-nonce "$TURN_NONCE" \\
+    --stream epic:123 --repository owner/name --target-sha "$TARGET_SHA" \\
+    --prompt-sha256 "$PROMPT_SHA256" --result-sha256 "$RESULT_SHA256"
+Outputs: one JSON proof on stdout. No state or files are written.
+Exit codes: 0 proof, 1 refusal with reason on stderr, 2 invalid CLI usage.
+Related: docs/design/dispatch-v2.md; dispatcher handoff-receipt; machinery #2123.""",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--task-id", required=True, help="Finished batch task ID, e.g. batch-01")
+    parser.add_argument("--run-nonce", required=True, help="Batch run nonce, 32 lowercase hex digits")
+    parser.add_argument("--adopting-turn", required=True, help="Turn adopting the batch, e.g. turn-02")
+    parser.add_argument("--adopting-run-nonce", required=True, help="Adopting run nonce, 32 lowercase hex digits")
+    parser.add_argument("--stream", required=True, help="Expected stream, e.g. epic:123")
+    parser.add_argument("--repository", required=True, help="Expected canonical dispatcher repository, e.g. owner/name")
+    parser.add_argument("--target-sha", required=True, help="Expected batch target commit, 40 lowercase hex digits")
+    parser.add_argument("--prompt-sha256", required=True, help="Expected batch prompt digest, 64 lowercase hex digits")
+    parser.add_argument("--result-sha256", required=True, help="Digest of the batch reply to consume, 64 lowercase hex digits")
+    try:
+        proof = prove(**vars(parser.parse_args(argv)))
+    except LineageRefusal as exc:
+        print(f"lineage_refused: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(proof))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
