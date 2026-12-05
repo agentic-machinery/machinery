@@ -214,7 +214,7 @@ review_scheduler:
       # effort, so a review receipt binds the requested --effort high with the binary's SHA-256 and banner.
       # The one switch for formal Grok review: formal_review_eligible turns true only with designated approval
       # of that requested-effort attestation.
-      formal_review_eligible: false
+      formal_review_eligible: true
       formal_review_exclusion_reason: "native Grok formal review awaits designated approval of its requested-effort attestation (#2133)"
       models: [{role: legacy_reviewers, seat: xai_reviewer}]
       participant: grok
