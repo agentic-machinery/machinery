@@ -699,17 +699,18 @@ ROTATED_HEADS = ("4" * 40, "5" * 40)
 
 
 def _rotated_round(task, sha, reply, *, minute, family, monkeypatch):
-    """One round of the rotation: Sol, then native AGY Neon, then attested Cursor Grok."""
+    """One round of the rotation: Sol, then native AGY Neon, then attested native Grok (#2133)."""
     monkeypatch.setitem(SEATS, "google", ("gemini-4-neon-high", "agy"))
-    monkeypatch.setitem(SEATS, "xai", ("grok-4.7", "cursor"))
+    monkeypatch.setitem(SEATS, "xai", ("grok-4.7", "grok"))
     run, comment = review(task, sha, reply, minute=minute, family=family)
     if family == "xai":
-        attested = {"resolved_model": "Grok 4.7 256K High", "resolved_model_known": True,
-                    "resolved_model_source": "cursor-stream-json"}
+        attested = {"resolved_model": "grok-4.7-build", "resolved_model_known": True,
+                    "resolved_model_source": "grok-model-usage"}
         run = ReviewRun(run.task_id, {**run.record, **attested}, run.reply)
     return run, comment
 
 
+@pytest.mark.usefixtures("grok_review_on")
 def test_rotated_family_rejection_on_an_older_head_does_not_block_the_repair_round(monkeypatch):
     """Defect class: a superseded older-head rejection blocks the approval of record (#1738).
 
@@ -726,6 +727,7 @@ def test_rotated_family_rejection_on_an_older_head_does_not_block_the_repair_rou
     assert lineage(*rounds, exclude_head=CANDIDATE) == (["xai"], [])
 
 
+@pytest.mark.usefixtures("grok_review_on")
 def test_a_rejection_on_the_approved_head_still_refuses_the_repair_round(monkeypatch):
     """Defect class: the fix admits an unapproved last head.
 

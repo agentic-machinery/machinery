@@ -5,17 +5,22 @@
 **Review admission:** `claude-fable-5` is retired.
 Fable (5.1, 5.2): explicit pin only, per task, CTO-decided and recorded (FABLE-NEED-ONLY-1109); never default, routine, review, advisory or approval (catalog rows).
 Grok 4.7 is active again (operator order C-5307, 2026-11-12; trial C-5308; learn-ukrainian PR 12986).
-It codes and reviews through Cursor: `dispatch.py dispatch --agent cursor --model grok-4.7-high`.
+Since the operator decision of 2026-12-05 (#2133) it codes and reviews through xAI's own CLI:
+`dispatch.py dispatch --agent grok --model grok-4.7 --effort high`. The CLI attests the model it ran
+(`grok-4.7-build`) but not its effort, so a review receipt binds the requested effort with the binary's
+SHA-256 and banner. Formal Grok review stays off until designated approval of that attestation turns on
+`review_scheduler.endpoints.grok.formal_review_eligible`; until then the resolver excludes the seat and the
+verdict recorder refuses its verdicts. Cursor pins no reviewer.
 `grok-4.6` and `grok-4.5` stay retired, with no transport, so dispatch and review admission refuse
-them by name and recorded verdicts still resolve. `dispatch.py` has no `grok` agent and rejects
-`--agent grok`. The native runtime supports coding, and the read-only canary attests `grok-4.7-build`.
-Grok is excluded from xAI-authored reviews and holds no driver, Ukrainian or advisory seat.
+them by name and recorded verdicts still resolve.
+Grok is excluded from xAI-authored reviews on every CLI and holds no driver, Ukrainian or advisory seat.
 The LANGUAGE-LANES RULE amendment (2026-11-16) allows Ukrainian council and discussion questions.
-Cursor's approved pin is `grok-4.7-high`. `cursor:auto` is never a formal-review identity.
+Cursor coding keeps the pin `grok-4.7-high`. `cursor:auto` is never a formal-review identity.
 GROK-CANCEL-1110 (2026-11-10) is superseded for `grok-4.7` only.
 **Review rotation (REVIEW-ROTATION-GROK-1127, extended by the operator on 2026-11-28).**
-Sol 6.2, Opus 5.5, native AGY Gemini 4 Neon High and attested Cursor `grok-4.7-high` share
-one code and infra review group at every risk, including critical and security sign-off.
+Sol 6.2, Opus 5.5, native AGY Gemini 4 Neon High and attested native `grok-4.7` share
+one code and infra review group at every risk, including critical and security sign-off, once Grok's
+formal review is on.
 At every risk the resolver applies its hard filters and cross-family exclusions, then compares fit
 (primary before last resort, then profile suitability, then quality tier). The group's seats tie on
 fit, so among them the eligible seat with the fewest recent reviews of record wins, and catalog order

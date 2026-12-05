@@ -1660,6 +1660,7 @@ def _load_provider_modules() -> None:
             claude,
             codex,
             cursor,
+            grok,
             muse,
             opencode,
             stream_json,
@@ -1702,6 +1703,7 @@ def load_post_start_code(bound_review: bool = False) -> None:
             codex,
             codex_events,
             cursor,
+            grok_build,
             muse,
         )
     if bound_review:
@@ -2499,6 +2501,8 @@ def _allowance_pool(record: dict) -> tuple[str, str, claude_account_lane.ClaudeA
         return lane, lane, None
     if agent == "cursor":
         return "cursor", "cursor", None
+    if agent == "grok":  # admission meters it with Cursor as one pool (dispatch_admission.subscription_meter)
+        return "grok", "grok", None
     return None
 
 
@@ -2912,7 +2916,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 correction := _format_correction(record, text, correction_launches)
             ):
                 pending_correction, locked = correction
-                if spec.agent == "cursor":
+                if spec.agent in {"cursor", "grok"}:
                     pending_correction = spec.prompt_file.read_bytes() + b"\n\n" + pending_correction
                 correction_launches += 1
                 continue
@@ -2998,7 +3002,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             status = "crashed"
         if spec.mode == "read-only" and exit_code == 0 and not (text and text.strip()) and parsed.error in {
             None, "codex: missing completion or final text", "claude: missing final text", "cursor: missing result",
-            "agy: missing final text", "muse missing final response", "opencode missing final response",
+            "grok: missing final text", "agy: missing final text", "muse missing final response", "opencode missing final response",
         }:
             status = "no_deliverable"
             record["no_deliverable_reason"] = "missing_final_message"

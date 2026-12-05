@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from lu_machinery.common.git_context import sanitized_git_env
 from tests.helpers.python import project_python
+from tests.review.conftest import grok_review_on  # noqa: F401  (the catalog with its one Grok review switch on)
 
 
 @pytest.fixture(autouse=True)
@@ -285,6 +286,7 @@ def test_resolve_reviewer_cli_selects_single_reviewer_outside_union_for_cursor_a
     assert payload["quorum"] == []
 
 
+@pytest.mark.usefixtures("grok_review_on")
 def test_resolve_reviewer_cli_excludes_fresh_zero_allowance_on_non_claude_lane(tmp_path):
     """A fresh zero allowance on AGY must exclude the seat before reviewer ranking."""
     path = tmp_path / "routing.json"
@@ -292,7 +294,7 @@ def test_resolve_reviewer_cli_excludes_fresh_zero_allowance_on_non_claude_lane(t
         "diagnostics": {"stale": False},
         "agents": {
             "agy": {"remaining_pct": 0, "freshness": "fresh", "age_s": 30},
-            "cursor": {"remaining_pct": 80, "freshness": "fresh", "age_s": 30},
+            "grok": {"remaining_pct": 80, "freshness": "fresh", "age_s": 30},
         },
         "codex_accounts": {"codex:a": {"eligible": False}, "codex:b": {"eligible": False}},
     }), encoding="utf-8")
@@ -308,11 +310,14 @@ def test_resolve_reviewer_cli_excludes_fresh_zero_allowance_on_non_claude_lane(t
     neon = next(row for row in payload["trace"] if row["name"] == "gemini-4-neon-high")
     assert neon["status"] == "excluded"
     assert neon["reason"] == neon["capacity"]["hard_reason"] == "Review allowance exhausted (0% remaining)"
-    assert payload["selected"]["name"] == "grok-4.7-cursor-fallback"
+    assert payload["selected"]["name"] == "grok-4.7-native"
 
 
+@pytest.mark.usefixtures("grok_review_on")
+@pytest.mark.parametrize("adapter", ["lu_machinery/agent_runtime/adapters/grok_build.py",
+                                     "lu_machinery/dispatcher/providers/grok.py"])
 @pytest.mark.parametrize("risk", ["medium", "high"])
-def test_resolve_reviewer_cli_excludes_grok_for_grok_adapter_path(tmp_path, risk):
+def test_resolve_reviewer_cli_excludes_grok_for_grok_adapter_path(tmp_path, risk, adapter):
     state_file = tmp_path / "state.json"
     proc = _run_cli(
         state_file,
@@ -324,7 +329,7 @@ def test_resolve_reviewer_cli_excludes_grok_for_grok_adapter_path(tmp_path, risk
         "--risk",
         risk,
         "--owned-path",
-        "lu_machinery/agent_runtime/adapters/grok_build.py",
+        adapter,
         "--routing-snapshot-file",
         str(_write_claude_unhealthy_snapshot(tmp_path)),
     )
@@ -332,7 +337,7 @@ def test_resolve_reviewer_cli_excludes_grok_for_grok_adapter_path(tmp_path, risk
     assert payload["resolved_risk"] == "critical"
     grok_entries = [entry for entry in payload["trace"] if entry["family"] == "xai"]
     [grok] = grok_entries
-    assert grok["name"] == "grok-4.7-cursor-fallback"
+    assert grok["name"] == "grok-4.7-native"
     assert grok["status"] == "excluded"
     assert "subject exclusion" in grok["reason"]
     assert "subject seat grok" in grok["reason"]
@@ -1268,16 +1273,18 @@ def test_pr_mode_target_keeps_the_base_name_for_authorship_exclusion(tmp_path, m
 # REVIEW-ROTATION-GROK-1127 added the four-peer rotation below critical. The
 # 2026-11-28 extension adds the pinned Cursor trace row to the security-path receipt.
 # #1667 re-pins only the invocation strings for the four Claude/AGY routes and Cursor.
+# #2133 re-pins all three: the only change is the xAI trace row, now grok-4.7-native on the native grok route,
+# excluded while the catalog's formal-review switch for it is off.
 @pytest.mark.parametrize(
     "author,risk,path,digest",
     [
-        (CURRENT_SOL, "medium", "ordinary.py", "ba3a6a649cd6770e5e076b7a8caf01da01487fb7eaf2cf1469bdef01571e6461"),
-        ("claude-opus-5-5", "low", "ordinary.py", "a7eb98c097a3587164fcb87399f40f994801ca1e8a831991615a1e5eda87f476"),
+        (CURRENT_SOL, "medium", "ordinary.py", "060aa0923da0a593bf8aeb58eb96e6fcda1f172046c7e0bc23186f28c4059d4a"),
+        ("claude-opus-5-5", "low", "ordinary.py", "d720312984e40d2a4ed172a5b77991838e97bfdb5f4d975839c60e6f24b349b6"),
         (
             CURRENT_SOL,
             "low",
             "lu_machinery/agent_runtime/target_admission.py",
-            "cd617fabd514121411145045e70b42765f3defb39520f6fd533ecfb2e873c0c8",
+            "264c3f4c7b5e3eb2a0baf78654aeb5abadf0f2cd74cd527d98c8179ec6d0d878",
         ),
     ],
 )

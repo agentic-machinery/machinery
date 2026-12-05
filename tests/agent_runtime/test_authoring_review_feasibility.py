@@ -25,6 +25,7 @@ from lu_machinery.review import target_resolution
 from lu_machinery.review.reviewer_resolver import resolve_reviewer
 from tests.claude_route_accounts import HOST_ACCOUNT
 from tests.helpers import current_sol
+from tests.review.conftest import grok_review_on  # noqa: F401  (the catalog with its one Grok review switch on)
 
 CURRENT_SOL = current_sol()
 
@@ -316,17 +317,19 @@ def signed_off_reply(explanation: str) -> str:
     }, ensure_ascii=False)
 
 
+# The native grok CLI's runtime report (#2133); the cases that record it run with the catalog's switch on.
 GROK_RECEIPT = {
-    "resolved_model": "Grok 4.7 256K High",
+    "resolved_model": "grok-4.7-build",
     "resolved_model_known": True,
-    "resolved_model_source": "cursor-stream-json",
+    "resolved_model_source": "grok-model-usage",
 }
 
 
+@pytest.mark.usefixtures("grok_review_on")
 @pytest.mark.parametrize("trailer", ["cursor/feature", "cursor/auto", "cursor/unattested", "codex/unrecognized"])
 @pytest.mark.parametrize(
     "agent,model,review",
-    [("claude", "claude-opus-5-5", {}), ("codex", CURRENT_SOL, {}), ("cursor", "grok-4.7-high", GROK_RECEIPT)],
+    [("claude", "claude-opus-5-5", {}), ("codex", CURRENT_SOL, {}), ("grok", "grok-4.7", GROK_RECEIPT)],
 )
 def test_auto_and_unknown_authors_preserve_review_independence(
     repo, tasks, monkeypatch, tmp_path, trailer, agent, model, review
@@ -342,10 +345,7 @@ def test_auto_and_unknown_authors_preserve_review_independence(
         with pytest.raises(recorder.RecordError, match="AUTHOR_UNRESOLVED"):
             record_verdict(monkeypatch, tmp_path, repo, agent=agent, model=model, **review)
         return
-    if agent == "cursor":
-        with pytest.raises(recorder.RecordError, match="Cursor-as-reviewer is ineligible for Cursor-authored work"):
-            record_verdict(monkeypatch, tmp_path, repo, agent=agent, model=model, **review)
-        return
+    # Native Grok shares no harness with Cursor-authored work since #2133, as Sol and Opus do not.
     receipt = record_verdict(monkeypatch, tmp_path, repo, agent=agent, model=model, **review)
     assert receipt["head"] == head and receipt["verdict"] == "APPROVED"
     assert receipt["comment"] == "posted" and receipt["status"] == "posted"
@@ -487,6 +487,7 @@ def test_mixed_family_at_lower_risk_keeps_a_third_family(repo, tasks, monkeypatc
             record_verdict(monkeypatch, tmp_path, repo, agent=agent, model=model, review_risk="medium")
 
 
+@pytest.mark.usefixtures("grok_review_on")
 @pytest.mark.parametrize("google_author", [False, True])
 def test_shared_commit_two_families_selects_outside_reviewer(repo, tasks, monkeypatch, tmp_path, google_author):
     """Defect class: a shared commit prevents every reviewer from being selected."""
@@ -496,7 +497,7 @@ def test_shared_commit_two_families_selects_outside_reviewer(repo, tasks, monkey
     head = repo.commit("\nX-Agent: ".join(authors))
     repo.publish()
     fact = facts(repo, tasks)
-    runtime = {"agy": "unhealthy" if google_author else "healthy", "cursor": "healthy"}
+    runtime = {"agy": "unhealthy" if google_author else "healthy", "grok": "healthy"}
     inputs = fact.resolver_inputs(
         risk="critical", review_profile="infra", claude_account=HOST_ACCOUNT, routing_snapshot=runtime, structural=True,
     )
@@ -510,10 +511,10 @@ def test_shared_commit_two_families_selects_outside_reviewer(repo, tasks, monkey
     assert invalid.selected is None and not invalid.quorum
     assert "complete commit scopes" in invalid.fail_closed_reason
     if google_author:
-        assert (resolution.selected.family, resolution.selected.transport) == ("xai", "cursor")
+        assert (resolution.selected.family, resolution.selected.transport) == ("xai", "native_grok")
         posted = []
         assert record_verdict(
-            monkeypatch, tmp_path, repo, agent="cursor", model="grok-4.7-high", review_profile="infra",
+            monkeypatch, tmp_path, repo, agent="grok", model="grok-4.7", review_profile="infra",
             review_risk="critical", comments=posted, **GROK_RECEIPT,
         )["verdict"] == "APPROVED"
         verdict = lookup_verdict(posted, head, "fleet", low_tier=False)
@@ -521,6 +522,7 @@ def test_shared_commit_two_families_selects_outside_reviewer(repo, tasks, monkey
         _verify_open_pr_cross_family_approval(posted, head, "fleet")
 
 
+@pytest.mark.usefixtures("grok_review_on")
 @pytest.mark.parametrize("google_author", [False, True])
 def test_shared_commit_without_eligible_outsider_names_refusal(repo, tasks, google_author):
     """Defect class: silently falling back to self-review on a shared commit."""
@@ -569,6 +571,7 @@ def test_incoming_family_joins_the_authors(repo, tasks):
     assert selected(facts(repo, tasks, writer=SOL), "critical") is None
 
 
+@pytest.mark.usefixtures("grok_review_on")
 def test_cursor_auto_incoming_writer_adds_only_cursor_family(repo, tasks):
     repo.commit(OPUS)
     repo.commit(SOL)
@@ -576,8 +579,8 @@ def test_cursor_auto_incoming_writer_adds_only_cursor_family(repo, tasks):
 
     assert auto.incoming_family == "cursor"
     assert auto.excluded_families == {"anthropic", "openai", "cursor"}
-    # AGY remains independent. No Cursor review route remains (the Grok one
-    # retired, GROK-CANCEL-1110), so none can review a Cursor-authored branch.
+    # AGY remains independent. No Cursor review route remains (the xAI seat runs the native grok CLI since
+    # #2133), so no reviewer shares the Cursor harness with a Cursor-authored branch.
     pair = recorder.structural_review_route(facts(repo, tasks, writer=OPUS), risk="medium", claude_account=HOST_ACCOUNT)
     assert pair.selected is None and {seat.family for seat in pair.quorum} == {"anthropic", "openai"}
     assert {scope.reviewer_family: scope.commits for scope in pair.review_scopes} == {
@@ -587,8 +590,8 @@ def test_cursor_auto_incoming_writer_adds_only_cursor_family(repo, tasks):
     assert resolution.selected.name == "gemini-4-neon-high"
     trace = {entry.name: entry for entry in resolution.trace}
     assert "grok-4.7" not in trace
-    assert trace["grok-4.7-cursor-fallback"].status == "excluded"
-    assert "Cursor-as-reviewer is ineligible" in trace["grok-4.7-cursor-fallback"].reason
+    assert trace["grok-4.7-native"].transport == "native_grok"
+    assert not [entry for entry in resolution.trace if entry.transport == "cursor"]
     assert resolution.selected.transport != "cursor"
 
 

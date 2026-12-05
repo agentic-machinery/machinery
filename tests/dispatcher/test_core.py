@@ -423,12 +423,13 @@ def test_cursor_child_env_corrupt_invalid_utf8_file_forwards_no_key_without_rais
     assert capsys.readouterr() == ("", "")
 
 
-def test_grok_is_no_alias_and_an_unknown_agent_names_the_supported_agents(sandbox):
-    """Operator 2026-10-27: --agent grok silently launched cursor-agent; Grok runs as cursor + grok-4.7-high."""
-    result = sandbox.cli("dispatch", "--agent", "grok", "--model", "grok-4.7-high", "--prompt", "Explain X",
+def test_grok_build_is_no_alias_and_an_unknown_agent_names_the_supported_agents(sandbox):
+    """Operator 2026-10-27: an agent alias silently launched another CLI. Grok runs as its own provider (#2133);
+    the historical seat name grok-build is no alias for it and is refused, naming the supported agents."""
+    result = sandbox.cli("dispatch", "--agent", "grok-build", "--model", "grok-4.7", "--prompt", "Explain X",
                          expected=2)
-    assert "unknown agent 'grok'; supported agents: codex, claude, cursor, agy, muse, opencode" in result.stderr
-    assert "dispatch Grok as --agent cursor --model grok-4.7-high" in result.stderr
+    assert "unknown agent 'grok-build'; supported agents: codex, claude, cursor, grok, agy, muse, opencode" in result.stderr
+    assert "dispatch Grok as --agent grok --model grok-4.7" in result.stderr
     assert not sandbox.tasks.exists()
 
 
@@ -437,7 +438,8 @@ def test_read_only_mode_denies_edits_on_every_provider(sandbox, tmp_path, monkey
     """C-2916 P6 removed the lexical refusal; read-only is now held by each CLI's own write lock or refused."""
     prompt = tmp_path / "prompt.txt"
     prompt.write_text("Fix the bug in X.\n")
-    spec = TaskSpec("ro", agent, "vendor/model", None, "read-only", tmp_path, prompt, tmp_path / "final", "a")
+    model = "grok-4.7" if agent == "grok" else "vendor/model"  # the native CLI runs only its allowed model
+    spec = TaskSpec("ro", agent, model, None, "read-only", tmp_path, prompt, tmp_path / "final", "a")
     if agent == "muse":
         workspace = sandbox.repo / ".worktrees/dispatch/muse/ro"
         workspace.mkdir(parents=True)
@@ -464,6 +466,11 @@ def test_read_only_mode_denies_edits_on_every_provider(sandbox, tmp_path, monkey
         (tmp_path / "bin/cursor-agent").write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 2026.12.01-2cce722\n")
         (tmp_path / "bin/cursor-agent").chmod(0o755)
         env = {"PATH": str(tmp_path / "bin")}
+    if agent == "grok":  # a stand-in reporting the native build: a grok launch identifies its build first
+        (tmp_path / "bin").mkdir()
+        (tmp_path / "bin/grok").write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 'grok 1.0.104 (c886b8920efa) [stable]'\n")
+        (tmp_path / "bin/grok").chmod(0o755)
+        env = {"PATH": str(tmp_path / "bin")}
     invocation = providers.load(agent).build(spec, env)
     argv = invocation.argv
     if agent == "agy":
@@ -481,6 +488,17 @@ def test_read_only_mode_denies_edits_on_every_provider(sandbox, tmp_path, monkey
         assert "--disable-project-configs" in argv and not {"--mode", "--force", "--yolo", "--sandbox"} & set(argv)
     elif agent == "muse":
         assert {"--disable-write", "--disable-shell"} <= set(argv)
+    elif agent == "grok":
+        # Headless: every tool is approved without a prompt, and the denies win over that approval. The write
+        # boundary holds the policy; Grok's own sandbox, which would nest a second bubblewrap, stays off.
+        denies = {argv[index + 1] for index, part in enumerate(argv) if part == "--deny"}
+        assert {"Write", "Edit", "Bash(git push *)", "Bash(gh pr merge *)"} <= denies and "Bash" not in denies
+        assert {"--always-approve", "--no-plan"} <= set(argv)
+        assert argv[argv.index("--permission-mode") + 1] == "bypassPermissions"
+        assert argv[argv.index("--sandbox") + 1] == "disabled"
+        assert argv[argv.index("--disallowed-tools") + 1].split(",") == [
+            "ask_user_question", "scheduler_create", "monitor", "workflow", "search_replace"]
+        assert invocation.env["GROK_DISABLE_AUTOUPDATER"] == "1" and invocation.stdin is None
     elif agent == "claude":
         assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
         # A direct provider build publishes no per-shell prefix. The supervisor's write boundary holds Bash.
@@ -503,7 +521,7 @@ def test_read_only_mode_denies_edits_on_every_provider(sandbox, tmp_path, monkey
             source.write_text(policy)
             assert providers.read_only_refusal(agent, run_env) == (
                 f"read_only_unenforceable: claude cannot run --mode read-only: {expected}; "
-                "use codex, cursor, agy, muse, opencode"
+                "use codex, cursor, grok, agy, muse, opencode"
             )
             source.unlink()
         assert providers.read_only_refusal(agent, run_env) is None

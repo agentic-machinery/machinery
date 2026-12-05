@@ -3325,6 +3325,9 @@ def _require_formal_reviewer(
     else:
         admitted = family not in NATIVE_NON_REVIEWER_FAMILIES or (
             native_grok and model == _native_grok_reviewer_identity()[0]
+            # #2133: only while the catalog's one switch (review_scheduler.endpoints.grok.formal_review_eligible)
+            # admits the grok route, which the resolver's candidates carry.
+            and any(item.route == "grok" and item.formal_review_eligible for item in REVIEW_CANDIDATES.values())
         )
     if not admitted:
         raise RecordError(f"reviewer model unknown: {model!r} is not a formal reviewer on this harness")

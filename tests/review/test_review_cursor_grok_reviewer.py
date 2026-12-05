@@ -1,7 +1,9 @@
-"""Cursor Grok review seat: admission, independence and attestation.
+"""The xAI review seat: admission, independence and attestation.
 
 #9769 admitted Grok 4.7 through Cursor; operator order GROK-CANCEL-1110 (2026-11-10) retired every
-Grok model. C-5307 restores the explicit review pin without changing the ordinary ladders.
+Grok model and C-5307 restored the explicit review pin. #2133 (operator 2026-12-05) moves the seat to
+xAI's own grok CLI. These cases run with the catalog's one Grok review switch on (``grok_review_on``);
+``tests/review/test_model_catalog.py`` holds the switched-off cases.
 """
 
 from __future__ import annotations
@@ -32,8 +34,7 @@ CURRENT_SOL = current_sol()
 
 
 
-GROK_SEAT = "grok-4.7-cursor-fallback"
-GROK_PIN = "grok-4.7-high"
+GROK_SEAT = "grok-4.7-native"
 GROK_SEATS = (GROK_SEAT,)
 RISKS = ("critical", "high", "medium", "low")
 AUTHORS = ("claude-opus-5-5", CURRENT_SOL, "grok-4.7", "cursor:auto")
@@ -42,10 +43,11 @@ SOL_STATES = {"healthy": None, "unavailable": {"codex": "unhealthy"}}
 
 @pytest.mark.parametrize("profile", ["code", "infra"])
 @pytest.mark.parametrize("risk", RISKS)
-@pytest.mark.parametrize("author", ["claude-opus-5-5", CURRENT_SOL, "grok-4.7", "composer-2.5", "cursor:auto"])
-@pytest.mark.parametrize("health", ["healthy", "cursor_dark"])
+@pytest.mark.parametrize("author", ["claude-opus-5-5", CURRENT_SOL, "grok-4.7", "cursor:grok-4.7-high", "composer-2.5",
+                                    "cursor:auto"])
+@pytest.mark.parametrize("health", ["healthy", "grok_dark"])
 def test_denominator_admission_and_independence(profile, risk, author, health):
-    snapshot = {"cursor": "unhealthy"} if health == "cursor_dark" else {}
+    snapshot = {"grok": "unhealthy"} if health == "grok_dark" else {}
     inputs = ResolverInputs(author_model=author, risk=risk, review_profile=profile, routing_snapshot=snapshot, claude_account=HOST_ACCOUNT)
     resolution = resolve_reviewer(inputs)
     assert resolution.selected is not None
@@ -59,14 +61,16 @@ def test_denominator_admission_and_independence(profile, risk, author, health):
     assert GROK_SEAT in REVIEW_CANDIDATES
     grok_trace = [item for item in resolution.trace if item.name == GROK_SEAT]
     assert len(grok_trace) == 1
-    if author in {"grok-4.7", "composer-2.5", "cursor:auto"} or health == "cursor_dark":
+    # Grok-written work, through any CLI, never gets Grok (#2133). Composer (Moonshot) and Cursor Auto authors are
+    # their own families, as they already are for Sol and Opus; only the Cursor transport shared their harness.
+    if author in {"grok-4.7", "cursor:grok-4.7-high"} or health == "grok_dark":
         assert grok_trace[0].status == "excluded"
     else:
         assert grok_trace[0].status in {"eligible", "selected"}
 
 
 @pytest.mark.parametrize("risk", RISKS)
-def test_cursor_grok_fills_in_when_opus_and_neon_are_unavailable(risk):
+def test_grok_fills_in_when_opus_and_neon_are_unavailable(risk):
     snapshot = {"claude": "unhealthy", "agy": "unhealthy"}
     result = resolve_reviewer(ResolverInputs(author_model=CURRENT_SOL, risk=risk, routing_snapshot=snapshot, claude_account=HOST_ACCOUNT))
     assert result.selected is not None and result.selected.name == GROK_SEAT
@@ -74,7 +78,7 @@ def test_cursor_grok_fills_in_when_opus_and_neon_are_unavailable(risk):
         ResolverInputs(
             author_model=CURRENT_SOL,
             risk=risk,
-            routing_snapshot={**snapshot, "cursor": "unhealthy"},
+            routing_snapshot={**snapshot, "grok": "unhealthy"},
             claude_account=HOST_ACCOUNT,
         )
     )
@@ -83,7 +87,7 @@ def test_cursor_grok_fills_in_when_opus_and_neon_are_unavailable(risk):
 
 @pytest.mark.parametrize("risk", RISKS)
 @pytest.mark.parametrize("subject", [{"subject_seats": ("grok",)}, {"subject_seats": ("cursor",)}, {"subject_families": ("xai",)}])
-def test_cursor_grok_refuses_subject_seats_and_families(risk, subject):
+def test_grok_refuses_subject_seats_and_families(risk, subject):
     inputs = ResolverInputs(author_model=CURRENT_SOL, risk=risk, **subject, claude_account=HOST_ACCOUNT)
     result = resolve_reviewer(inputs)
     assert result.selected.family != "xai"
@@ -92,11 +96,12 @@ def test_cursor_grok_refuses_subject_seats_and_families(risk, subject):
     assert "subject exclusion" in grok.reason
 
 
-def test_grok_never_reviews_its_own_adapter():
+@pytest.mark.parametrize("path", ["lu_machinery/agent_runtime/adapters/grok_build.py",
+                                  "lu_machinery/dispatcher/providers/grok.py"])
+def test_grok_never_reviews_its_own_adapter(path):
     for risk in ("high", "critical"):
         result = resolve_reviewer(ResolverInputs(
-            author_model=CURRENT_SOL, risk=risk, owned_paths=("lu_machinery/agent_runtime/adapters/grok_build.py",),
-            claude_account=HOST_ACCOUNT,
+            author_model=CURRENT_SOL, risk=risk, owned_paths=(path,), claude_account=HOST_ACCOUNT,
         ))
         assert result.resolved_risk == "critical"
         assert result.selected.name == "claude-opus-5-5"
@@ -110,13 +115,13 @@ def test_grok_never_reviews_its_own_adapter():
 @pytest.mark.parametrize("name", GROK_SEATS)
 def test_explicit_grok_pin_is_admitted_at_every_risk(profile, risk, name):
     inputs = ResolverInputs(author_model=CURRENT_SOL, risk=risk, review_profile=profile,
-                            routing_snapshot={"cursor": "healthy"}, claude_account=HOST_ACCOUNT)
+                            routing_snapshot={"grok": "healthy"}, claude_account=HOST_ACCOUNT)
     pinned = resolve_reviewer(replace(inputs, pinned_candidate=name, pressure_override_reason="admission probe"))
     assert pinned.selected is not None and pinned.selected.name == name
     assert name in REVIEW_CANDIDATES
 
 
-def test_closeout_cli_fails_closed_without_a_cursor_grok_fallback(tmp_path, capsys):
+def test_closeout_cli_fails_closed_without_a_grok_fallback(tmp_path, capsys):
     snapshot = tmp_path / "routing.json"
     snapshot.write_text(json.dumps({"claude": "unhealthy", "agy": "unhealthy"}))
     state = tmp_path / "state.json"
@@ -128,7 +133,7 @@ def test_closeout_cli_fails_closed_without_a_cursor_grok_fallback(tmp_path, caps
         code, payload = resolve(risk)
         assert code == 0
         assert payload["selected"]["name"] == GROK_SEAT
-    snapshot.write_text(json.dumps({"claude": "unhealthy", "agy": "unhealthy", "cursor": "unhealthy"}))
+    snapshot.write_text(json.dumps({"claude": "unhealthy", "agy": "unhealthy", "grok": "unhealthy"}))
     code_down, payload_down = resolve("critical")
     assert code_down == 1
     assert payload_down["selected"] is None
@@ -139,13 +144,17 @@ def _catalog():
 
 
 @pytest.mark.parametrize("risk", RISKS)
-def test_catalog_lists_cursor_grok_in_the_first_rung(risk):
+def test_catalog_lists_native_grok_in_the_first_rung(risk):
+    """Defect class (#2133): the xAI seat still reviews through Cursor, or leaves the first rung."""
     catalog = load_model_catalog()
     first_rung = catalog["review_ladders"][risk][0]
     peers = ["openai_frontier_b", "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", "gemini-4-neon-high"]
     assert first_rung == [*peers, GROK_SEAT]
     for name in GROK_SEATS:
-        assert catalog["review_candidates"][name]["transport"] == "cursor"
+        candidate = catalog["review_candidates"][name]
+        assert (candidate["route"], candidate["transport"]) == ("grok", "native_grok")
+        assert candidate["invocation"].endswith("--agent grok --model grok-4.7 --effort high")
+    assert not any(candidate["route"] == "cursor" for candidate in catalog["review_candidates"].values())
     grok = catalog["models"]["grok-4.7"]
     assert (grok["lifecycle"], grok["transports"], grok["roles"]) == (
         "active", ["native_grok", "cursor"], ["coding", "standard_review", "critical_review"],
@@ -165,8 +174,8 @@ def test_catalog_refuses_a_cursor_review_pin_outside_policy(model):
 def test_catalog_refuses_a_grok_route_role_missing_from_the_model():
     catalog = _catalog()
     catalog["review_candidates"][GROK_SEAT] = {
-        "model_id": "grok-4.7", "route": "cursor", "transport": "cursor",
-        "invocation": ".venv/bin/python scripts/dispatch.py dispatch --agent cursor --model grok-4.7-high",
+        "model_id": "grok-4.7", "route": "grok", "transport": "native_grok",
+        "invocation": ".venv/bin/python scripts/dispatch.py dispatch --agent grok --model grok-4.7 --effort high",
         "review_profiles": ["code", "infra"], "capabilities": ["code_review"], "suitability_roles": ["security_review"],
     }
     with pytest.raises(ModelCatalogError, match="suitability_roles must be held by its model"):
@@ -217,11 +226,11 @@ def _record(monkeypatch, tmp_path, *, resolved_model, families=frozenset({"anthr
         "repository": REPOSITORY,
         "worktree_branch": "feature",
         "worktree_base_sha": repo.sha("HEAD"),
-        "agent": "cursor",
+        "agent": "grok",
         "model": resolved_model,
         "resolved_model": resolved_model,
         "resolved_model_known": True,
-        "resolved_model_source": "cursor-stream-json",
+        "resolved_model_source": "grok-model-usage",
         "started_at": "2026-10-02T12:00:00.000001+00:00",
         "status": "done",
         **extra,
@@ -262,8 +271,8 @@ def _record(monkeypatch, tmp_path, *, resolved_model, families=frozenset({"anthr
 
 
 @pytest.mark.usefixtures("_publishing")
-def test_runtime_reported_grok_high_receipt_is_accepted_at_critical(monkeypatch, tmp_path):
-    result, comments = _record(monkeypatch, tmp_path, resolved_model="Grok 4.7 256K High", review_risk="critical")
+def test_runtime_reported_grok_receipt_is_accepted_at_critical(monkeypatch, tmp_path):
+    result, comments = _record(monkeypatch, tmp_path, resolved_model="grok-4.7-build", review_risk="critical")
     assert result["comment"] == "posted"
     assert "model=grok-4.7 family=xai" in comments[0]["body"]
 
@@ -271,17 +280,20 @@ def test_runtime_reported_grok_high_receipt_is_accepted_at_critical(monkeypatch,
 @pytest.mark.usefixtures("_publishing")
 @pytest.mark.parametrize(
     "resolved_model",
-    ["Grok 4.7 256K High Fast", "Grok 4.7 256K Medium", "Grok 4.7 High", "Grok 4.6", "GroK 4.7 256K High"],
+    ["Grok 4.7 256K High", "Grok 4.7 256K High Fast", "Grok 4.7 256K Medium", "Grok 4.7 High", "Grok 4.6",
+     "GroK 4.7 256K High"],
 )
-def test_a_grok_receipt_that_is_not_the_pinned_high_variant_is_refused(monkeypatch, tmp_path, resolved_model):
+def test_a_cursor_grok_receipt_is_refused_once_the_seat_is_native(monkeypatch, tmp_path, resolved_model):
+    """Defect class (#2133): a Cursor-run Grok verdict, even the formerly pinned High variant, still counts."""
     with pytest.raises(recorder.RecordError, match="reviewer model unknown"):
-        _record(monkeypatch, tmp_path, resolved_model=resolved_model, review_risk="critical")
+        _record(monkeypatch, tmp_path, resolved_model=resolved_model, review_risk="critical", agent="cursor",
+                model="grok-4.7-high", resolved_model_source="cursor-stream-json")
 
 
 @pytest.mark.usefixtures("_publishing")
 def test_a_grok_verdict_on_a_grok_authored_change_is_refused(monkeypatch, tmp_path):
     with pytest.raises(recorder.RecordError, match=r"reviewer model unknown|reviewer family equals an author family"):
-        _record(monkeypatch, tmp_path, resolved_model="Grok 4.7 256K High", families=frozenset({"xai"}))
+        _record(monkeypatch, tmp_path, resolved_model="grok-4.7-build", families=frozenset({"xai"}))
 
 
 # --- second review round (#9488): fail closed on every ineligible identity -----
@@ -306,7 +318,8 @@ def test_a_runtime_attested_cursor_identity_the_resolver_never_selects_is_refuse
     monkeypatch, tmp_path, resolved_model
 ):
     with pytest.raises(recorder.RecordError, match="reviewer model unknown"):
-        _record(monkeypatch, tmp_path, resolved_model=resolved_model)
+        _record(monkeypatch, tmp_path, resolved_model=resolved_model, agent="cursor",
+                resolved_model_source="cursor-stream-json")
 
 
 @pytest.mark.usefixtures("_publishing")
@@ -342,7 +355,7 @@ def _all_catalog_roles() -> list[str]:
 
 @pytest.mark.parametrize("role", _all_catalog_roles())
 def test_requested_roles_preserve_author_independence_at_critical(role):
-    for author in ("grok-4.7", "cursor:auto"):
+    for author in ("grok-4.7", "cursor:grok-4.7-high"):
         for name in GROK_SEATS:
             result = resolve_reviewer(ResolverInputs(author_model=author, risk="critical", requested_role=role, pinned_candidate=name, pressure_override_reason="self-review probe", claude_account=HOST_ACCOUNT))
             assert result.selected is None
@@ -367,11 +380,11 @@ def test_a_requested_role_only_narrows_the_profile_risk_qualified_set(role):
                     assert unnarrowed.status == "eligible", (author, profile, risk, role, selected.name)
 
 
-pytestmark = pytest.mark.usefixtures("configured_roots")
+pytestmark = pytest.mark.usefixtures("configured_roots", "grok_review_on")
 
 
 @pytest.mark.parametrize("seat, lane, other_rows", [
-    (GROK_SEAT, "cursor", {}),
+    (GROK_SEAT, "grok", {}),
     ("gemini-4-neon-high", "gemini", {"agy": {"health": {"healthy": True, "formal_review_healthy": True}}}),
 ])
 def test_resolver_skips_cursor_seat_with_formal_review_failure_streak(seat, lane, other_rows):

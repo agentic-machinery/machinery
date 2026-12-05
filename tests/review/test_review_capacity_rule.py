@@ -130,15 +130,15 @@ def test_stale_or_missing_allowance_is_advisory_and_recorded(data):
     assert not capacity.near_cap
 
 
-def test_stale_zero_allowance_does_not_exclude_cursor_reviewer():
+def test_stale_zero_allowance_does_not_exclude_the_grok_reviewer():
     """A stale routing snapshot cannot turn a zero allowance into a hard exclusion."""
     data = snapshot(stale=True, status="unhealthy")
-    data["agents"]["cursor"] = {"remaining_pct": 0.0, "freshness": "fresh", "age_s": 30}
+    data["agents"]["grok"] = {"remaining_pct": 0.0, "freshness": "fresh", "age_s": 30}
     request = replace(inputs(data), language_lane=False)
 
     selected = resolve_reviewer(request).selected
 
-    assert selected.name == "grok-4.7-cursor-fallback"
+    assert selected.name == "grok-4.7-native"
     assert selected.capacity.remaining_pct == 0
     assert selected.capacity.freshness == credit_lane.STALE
     assert selected.capacity.hard_reason is None
@@ -321,7 +321,7 @@ def test_need_login_lane_is_excluded_without_failing_snapshot_resolution():
             "claude": {"status": "cool", "health": {"healthy": True}},
             "codex": {"status": "cool", "health": {"healthy": True}},
             "agy": {"status": "cool", "health": {"healthy": True}},
-            "cursor": {
+            "grok": {
                 "status": "need_login",
                 "login_state": "NEED_LOGIN",
                 "probe_state": "NEED_LOGIN",
@@ -329,7 +329,7 @@ def test_need_login_lane_is_excluded_without_failing_snapshot_resolution():
             },
         },
     }
-    assert normalize_routing_snapshot(data)["cursor"] == "unhealthy"
+    assert normalize_routing_snapshot(data)["grok"] == "unhealthy"
     assert normalize_routing_snapshot({"cursor": "need_login"}) == {"cursor": "unhealthy"}
 
     result = resolve_reviewer(
@@ -345,19 +345,19 @@ def test_need_login_lane_is_excluded_without_failing_snapshot_resolution():
     )
     assert result.fail_closed_reason is None
     assert result.selected is not None
-    assert result.selected.route != "cursor"
-    cursor_trace = next(item for item in result.trace if item.route == "cursor")
-    assert cursor_trace.status == "excluded"
-    assert cursor_trace.health == "unhealthy"
-    assert cursor_trace.reason == "NEED_LOGIN"
+    assert result.selected.route != "grok"
+    grok_trace = next(item for item in result.trace if item.route == "grok")
+    assert grok_trace.status == "excluded"
+    assert grok_trace.health == "unhealthy"
+    assert grok_trace.reason == "NEED_LOGIN"
 
-    # Even a status-only need_login record (without login_state/probe_state) excludes only Cursor.
+    # Even a status-only need_login record (without login_state/probe_state) excludes only Grok.
     minimal = {
         "diagnostics": {"stale": False, "records_loaded": 5},
         "agents": {
             "claude": {"status": "cool", "health": {"healthy": True}},
             "codex": {"status": "cool", "health": {"healthy": True}},
-            "cursor": {"status": "need_login", "health": {"healthy": True}},
+            "grok": {"status": "need_login", "health": {"healthy": True}},
         },
     }
     minimal_result = resolve_reviewer(
@@ -373,10 +373,10 @@ def test_need_login_lane_is_excluded_without_failing_snapshot_resolution():
     )
     assert minimal_result.fail_closed_reason is None
     assert minimal_result.selected is not None
-    assert minimal_result.selected.route != "cursor"
-    minimal_cursor = next(item for item in minimal_result.trace if item.route == "cursor")
-    assert minimal_cursor.status == "excluded"
-    assert minimal_cursor.health == "unhealthy"
+    assert minimal_result.selected.route != "grok"
+    minimal_grok = next(item for item in minimal_result.trace if item.route == "grok")
+    assert minimal_grok.status == "excluded"
+    assert minimal_grok.health == "unhealthy"
 
 
 @pytest.mark.parametrize(
@@ -675,4 +675,5 @@ def test_resolve_reviewer_fails_closed_on_an_unreadable_default_account(tmp_path
 
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
-pytestmark = pytest.mark.usefixtures("configured_roots")
+# The xAI seat's capacity cases hold once its one catalog switch is on (#2133).
+pytestmark = pytest.mark.usefixtures("configured_roots", "grok_review_on")

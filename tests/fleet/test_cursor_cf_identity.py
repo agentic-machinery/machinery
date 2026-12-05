@@ -56,10 +56,10 @@ def test_cursor_attested_composer_author_refuses_same_family_review():
 
 
 def test_cursor_attested_grok_author_refuses_same_family_review():
-    """An attested xAI author cannot use the restored Grok reviewer (C-5307)."""
+    """An attested xAI author cannot use the Grok reviewer (C-5307), now on the native grok CLI (#2133)."""
     inputs = ResolverInputs(author_model="cursor:grok-4.7", risk="medium", claude_account=HOST_ACCOUNT)
     assert resolve_author_family(inputs.author_model) == "xai"
-    assert REVIEW_CANDIDATES["grok-4.7-cursor-fallback"].family == "xai"
+    assert REVIEW_CANDIDATES["grok-4.7-native"].family == "xai"
 
     resolution = resolve_reviewer(inputs)
     assert resolution.fail_closed_reason is None

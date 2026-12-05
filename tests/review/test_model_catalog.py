@@ -53,6 +53,7 @@ def encode(value):
     return (json.dumps(plain(value), ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()
 
 
+@pytest.mark.usefixtures("grok_review_on")
 def test_critical_resolver_admits_grok_when_other_seats_excluded(tmp_path, monkeypatch):
     """A critical security review must have a seat despite author and subject exclusions."""
     from lu_machinery.review import closeout_cli, reviewer_resolver
@@ -63,7 +64,7 @@ def test_critical_resolver_admits_grok_when_other_seats_excluded(tmp_path, monke
     repo.commit("agy/gemini-4-neon-high", path="docs/feature.md")
     state = ["--state-file", str(tmp_path / "review.json")]
     snapshot = tmp_path / "routing.json"
-    snapshot.write_text('{"cursor": "healthy"}', encoding="utf-8")
+    snapshot.write_text('{"grok": "healthy"}', encoding="utf-8")
     monkeypatch.setattr(reviewer_resolver, "read_recent_review_counts", lambda: {})
 
     assert closeout_cli.main([
@@ -82,8 +83,8 @@ def test_critical_resolver_admits_grok_when_other_seats_excluded(tmp_path, monke
     assert resolution["branch_facts"]["subject_seats"] == ["codex"]
     assert resolution["resolved_risk"] == "critical"
     seat = resolution["selected"]
-    assert (seat["name"], seat["family"], seat["transport"]) == ("grok-4.7-cursor-fallback", "xai", "cursor")
-    assert "--model grok-4.7-high" in seat["invocation"]
+    assert (seat["name"], seat["family"], seat["transport"]) == ("grok-4.7-native", "xai", "native_grok")
+    assert seat["invocation"].endswith("--agent grok --model grok-4.7 --effort high")
 
 
 def observed(call):
@@ -933,7 +934,7 @@ def test_grok_ukrainian_role_confers_no_ukrainian_review_route():
     assert catalog["models"]["grok-4.7"]["lifecycle"] == "active"
     assert catalog["models"]["grok-4.7"]["roles"] == ["coding", "standard_review", "critical_review"]
     assert catalog["models"]["grok-4.7"]["transports"] == ["native_grok", "cursor"]
-    assert catalog["seats"]["xai_reviewer"]["routes"]["cursor_fallback"]["review_profiles"] == ["code", "infra"]
+    assert catalog["seats"]["xai_reviewer"]["routes"]["native"]["review_profiles"] == ["code", "infra"]
 
 
 def guard_policy(settings):
@@ -997,12 +998,13 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
         on_ladder = {name for rung in ladders[risk] for name in rung}
         assert ("claude-sonnet-5-5" in on_ladder) == (risk in {"medium", "low"}), risk
         assert "claude-opus-5-5" in on_ladder, risk
-        assert [name for name in on_ladder if candidates[name]["transport"] == "cursor"] == [
-            "grok-4.7-cursor-fallback"
-        ], risk
+        # #2133: the xAI seat reviews through its native CLI; no reviewer runs through Cursor.
+        assert not [name for name in on_ladder if candidates[name]["transport"] == "cursor"], risk
+        assert "grok-4.7-native" in on_ladder, risk
     for risk in ("low", "medium", "high", "critical"):
         routes = catalog["roles"][f"code_review_{risk}"]["routes"]
-        assert [route for route in routes if route.endswith("/cursor_fallback")] == ["xai_reviewer/cursor_fallback"]
+        assert not [route for route in routes if route.endswith("/cursor_fallback")]
+        assert "xai_reviewer/native" in routes
     assert list(catalog["seats"]["anthropic_authority"]["routes"]) == ["native", "agy"]
     assert catalog["seats"]["xai_reviewer"]["model_id"] == "grok-4.7"
     opus = catalog["models"]["claude-opus-5-5"]
@@ -1021,7 +1023,7 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
 # the #10262 explicit AGY review-risk refusals in both configurations, and the #10630
 # capture-driver account; see SPEC.md.
 PINNED_DIGESTS = {
-    "v2-baseline.json.gz": "f3d5bef750bc530c6312dd2f5bdf04d117fc9f3a0c6dc1a785a44191742392c3",
+    "v2-baseline.json.gz": "dc0bc1c554559e586b73a43698e88ab6bb8d122580e438d374c185960674f877",
     "routing-10263.json.gz": "3385853a0070ab9a2f77e1fb40d9178ce195e44e7fd6b8c8245702ec529b7d16",
     "SHA256SUMS": "4cba22dff8338f75c8ae96b35119c3da2bea3b3d7d6418c49e466ddc0ddf73a8",
     "SPEC.md": "ed7438340b60df7dcf51271dac1b03952fe96617edd249f14aaed1ecb33a0ede",
@@ -1127,13 +1129,15 @@ _V2_BASELINE = json.loads(gzip.decompress(_V2_BASELINE_PATH.read_bytes()))
 # The Sol 6.2 recapture (2026-11-17) also carries the corrected hramatka Gemma text.
 # The NEON-SOLTIER-1120 recapture (2026-11-20) admits Neon on infra and critical/security review.
 # The 2026-11-28 recapture extends the four-peer rotation to critical and security review.
+# The #2133 recapture (2026-12-05) moves the xAI seat to the native grok route (label grok-4.7-native, also in
+# the inputs) with its formal review switched off; only the catalog rows that change were replaced.
 CURRENT_BASELINE = approved_need_login_1893_baseline(approved_review_effort_1667_baseline(_V2_BASELINE["baseline"]))
 CURRENT_INPUTS = _V2_BASELINE["inputs"]
 CURRENT_CATALOG_REVIEW_DATE = "2026-11-23"
 
 GROK_REVIEW_CANDIDATE = {
-    "model_id": "grok-4.7", "route": "cursor", "transport": "cursor",
-    "invocation": ".venv/bin/python scripts/dispatch.py dispatch --agent cursor --model grok-4.7-high",
+    "model_id": "grok-4.7", "route": "grok", "transport": "native_grok",
+    "invocation": ".venv/bin/python scripts/dispatch.py dispatch --agent grok --model grok-4.7 --effort high",
     "review_profiles": ["code", "infra"], "capabilities": ["code_review"],
     "suitability_roles": ["standard_review", "critical_review"],
 }

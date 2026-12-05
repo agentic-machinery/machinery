@@ -100,11 +100,13 @@ def test_authorities_have_one_native_holder_per_family():
 def test_wire_ids_belong_to_identity_and_transport_and_opus_has_native_and_agy_pins(catalog):
     """Opus has native and AGY review routes, and neither uses Cursor.
 
-    Only Grok's explicit review seat uses Cursor (C-5307).
+    No reviewer launches through Cursor: the xAI seat runs the native grok CLI since #2133.
     """
     result = resolve_role("legacy_reviewers", purpose="launch", transport="cursor")
-    assert [(row.model_id, row.wire_id) for row in result.candidates if not row.exclusion_reasons] == [
-        ("grok-4.7", "grok-4.7-high"),
+    assert [(row.model_id, row.wire_id) for row in result.candidates if not row.exclusion_reasons] == []
+    native = resolve_role("legacy_reviewers", purpose="launch", transport="native_grok")
+    assert [(row.model_id, row.wire_id) for row in native.candidates if not row.exclusion_reasons] == [
+        ("grok-4.7", "grok-4.7"),
     ]
     assert catalog["seats"]["xai_reviewer"]["model_id"] == "grok-4.7"
     assert catalog["models"]["grok-4.7"]["routing_wire_ids"] == {
@@ -122,7 +124,7 @@ def test_wire_ids_belong_to_identity_and_transport_and_opus_has_native_and_agy_p
     }
     expected_candidates = deepcopy(APPROVED_BASELINE["catalog"]["review_candidates"])
     expected_candidates.pop("muse", None)
-    expected_candidates["grok-4.7-cursor-fallback"] = GROK_REVIEW_CANDIDATE
+    expected_candidates["grok-4.7-native"] = GROK_REVIEW_CANDIDATE
     for name in UKRAINIAN_REVIEW_CANDIDATES:
         expected_candidates[name]["review_profiles"].append("ukrainian")
     assert approved_dispatcher_spelling(expanded_legacy_view(catalog)["review_candidates"]) == expected_candidates
@@ -469,6 +471,7 @@ def test_frozen_complete_reviewer_receipts(index, tmp_path, monkeypatch):
     assert res == expected
 
 
+@pytest.mark.usefixtures("grok_review_on")
 def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
     """Defect class: catalog order pinning one reviewer or leaking author/capped/excluded seats."""
     from lu_machinery.review.reviewer_resolver import REVIEW_CANDIDATES, candidate_dispatch_model
@@ -479,7 +482,7 @@ def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
         "agents": {
             "claude": {"status": "cool", "remaining_pct": 60, "health": {"healthy": True}, "codexbar": {**fresh, "weekly_remaining_pct": 60, "primary_remaining_pct": 60}},
             "agy": {"status": "cool", "health": {"healthy": True}},
-            "cursor": {"status": "cool", "health": {"healthy": True}},
+            "grok": {"status": "cool", "health": {"healthy": True}},
             "codex": {"status": "near_cap", "remaining_pct": 3, "health": {"healthy": True}, "codexbar": {**fresh, "weekly_remaining_pct": 3}},
         },
         "codex_accounts": {
@@ -488,9 +491,9 @@ def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
         },
     }
     expected_cycle = {
-        "anthropic": ["openai_frontier_b", "gemini-4-neon-high", "grok-4.7-cursor-fallback"],
-        "openai": ["claude-opus-5-5", "gemini-4-neon-high", "grok-4.7-cursor-fallback"],
-        "google": ["openai_frontier_b", "claude-opus-5-5", "grok-4.7-cursor-fallback"],
+        "anthropic": ["openai_frontier_b", "gemini-4-neon-high", "grok-4.7-native"],
+        "openai": ["claude-opus-5-5", "gemini-4-neon-high", "grok-4.7-native"],
+        "google": ["openai_frontier_b", "claude-opus-5-5", "grok-4.7-native"],
         "xai": ["openai_frontier_b", "claude-opus-5-5", "gemini-4-neon-high"],
     }
     authors = {
@@ -520,8 +523,8 @@ def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
                     assert res.selected.family != family
                     assert res.selected.name != "openai_frontier"  # codex:a yields to funded codex:b
                     if res.selected.family == "xai":
-                        assert res.selected.transport == "cursor"
-                        assert candidate_dispatch_model(REVIEW_CANDIDATES[res.selected.name]) == "grok-4.7-high"
+                        assert res.selected.transport == "native_grok"
+                        assert candidate_dispatch_model(REVIEW_CANDIDATES[res.selected.name]) == "grok-4.7"
                     picks.append(res.selected.name)
                     counts[res.selected.concrete_model] = counts.get(res.selected.concrete_model, 0) + 1
                 cycle = expected_cycle[family]
@@ -531,7 +534,7 @@ def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
     unequal_load = deepcopy(snapshot)
     unequal_load["agents"]["claude"]["scheduler"] = {"completed_input_bytes": 100, "inflight": 3, "failures": 1}
     unequal_load["agents"]["agy"]["scheduler"] = {"completed_input_bytes": 10, "inflight": 1, "failures": 0}
-    unequal_load["agents"]["cursor"]["scheduler"] = {"completed_input_bytes": 5, "inflight": 0, "failures": 0}
+    unequal_load["agents"]["grok"]["scheduler"] = {"completed_input_bytes": 5, "inflight": 0, "failures": 0}
     tied_counts = {"claude-opus-5-5": 2, "gemini-4-neon": 2, "grok-4.7": 2}
     for risk in ("critical", "high", "medium", "low"):
         for profile in ("code", "infra"):
@@ -559,7 +562,7 @@ def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
         excluded_quota_buckets=frozenset({"codex:a"}),
         recent_review_counts={"grok-4.7": 99},
     )
-    assert res_capped.selected is not None and res_capped.selected.name == "grok-4.7-cursor-fallback"
+    assert res_capped.selected is not None and res_capped.selected.name == "grok-4.7-native"
     trace_by_name = {entry.name: entry for entry in res_capped.trace}
     assert trace_by_name["claude-opus-5-5"].status == "excluded"
     assert trace_by_name["openai_frontier"].status == "excluded"
@@ -571,11 +574,12 @@ def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
         recent_review_counts={},
     )
     assert res_capped_critical.selected is not None
-    assert res_capped_critical.selected.name == "grok-4.7-cursor-fallback"
+    assert res_capped_critical.selected.name == "grok-4.7-native"
 
 
 @pytest.mark.parametrize("profile", ["code", "infra"])
 @pytest.mark.parametrize("requested_risk", ["low", "medium", "high"])
+@pytest.mark.usefixtures("grok_review_on")
 def test_security_path_review_preserves_grok_rotation_at_critical(profile, requested_risk):
     """Security paths raise the risk floor and still rotate the least-used eligible reviewer."""
     fresh = {"freshness": "fresh", "age_s": 10}
@@ -585,7 +589,7 @@ def test_security_path_review_preserves_grok_rotation_at_critical(profile, reque
         "agents": {
             "claude": {**healthy, "codexbar": {**fresh, "weekly_remaining_pct": 60, "primary_remaining_pct": 60}},
             "agy": {"status": "cool", "health": {"healthy": True}},
-            "cursor": {"status": "cool", "health": {"healthy": True}},
+            "grok": {"status": "cool", "health": {"healthy": True}},
             "codex": {**healthy, "codexbar": {**fresh, "weekly_remaining_pct": 60}},
         },
         "codex_accounts": {"codex:b": {**healthy, "codexbar": {**fresh, "weekly_remaining_pct": 63}}},
@@ -607,7 +611,7 @@ def test_security_path_review_preserves_grok_rotation_at_critical(profile, reque
         )
         assert res.selected is not None, (author, res.fail_closed_reason)
         assert res.resolved_risk == "critical"
-        assert res.selected.name == "grok-4.7-cursor-fallback", (author, requested_risk)
+        assert res.selected.name == "grok-4.7-native", (author, requested_risk)
         # An ordinary path retains the requested risk and picks the same peer.
         plain = resolve_reviewer(
             ResolverInputs(

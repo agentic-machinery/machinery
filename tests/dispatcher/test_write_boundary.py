@@ -1435,6 +1435,59 @@ def test_the_boundary_starts_only_a_recognised_cursor_build_and_reviews_only_on_
     assert ("cli_build" in boundary.receipt) == (refusal == "cursor_cli_build_unqualified")
 
 
+@pytest.mark.parametrize(("banner", "refusal"), [
+    ("grok 1.0.104 (c886b8920efa) [stable]", None),
+    ("grok 2.0.6 (945b2101f8a1, public 1.0.97) [unified]", "grok_cli_build_unknown"),
+    ("2026.12.01-2cce722", "grok_cli_build_unknown"),
+])
+def test_the_boundary_starts_only_the_native_grok_build_and_records_its_requested_effort(tmp_path, banner, refusal):
+    """Defect class (#2133): a grok run starts an unidentified build (the unified 2.x CLI under the same name, or
+    any other binary), or its receipt passes off the requested effort as one the runtime reported."""
+    from lu_machinery.dispatcher.types import Invocation, TaskSpec
+
+    alias = tmp_path / "bin/grok"
+    alias.parent.mkdir()
+    alias.symlink_to(_cursor_agent(tmp_path / "install", banner, "grok-native"))
+    spec = TaskSpec("wb-test", "grok", "grok-4.7", "high", "read-only", tmp_path, tmp_path / "prompt",
+                    tmp_path / "final", options={"branch": "claude/x", "pr": "7"})
+    argv = write_boundary.launcher(spec, Invocation([str(alias)], None, {"PATH": str(alias.parent)}, None),
+                                   tmp_path / "wb-test.json")
+    assert "--grok-build" in argv[:argv.index("--")] and "--cursor-build" not in argv
+    boundary = SimpleNamespace(args=SimpleNamespace(provider_env={"PATH": str(alias.parent)}, cursor_build=None,
+                                                    grok_build=True), receipt={})
+    command = [str(alias), "--prompt-file", "p", "-m", "grok-4.7", "--effort", "high"]
+    if refusal is not None:
+        with pytest.raises(write_boundary.Refused, match=f"^{refusal}: "):
+            write_boundary._Boundary._grok_build(boundary, command)
+        assert "cli_build" not in boundary.receipt
+        return
+    entry = str((tmp_path / "install/grok-native").resolve())
+    # The run starts the identified file, never the alias a concurrent update could repoint.
+    assert write_boundary._Boundary._grok_build(boundary, command) == entry
+    build = boundary.receipt["cli_build"]
+    assert (build["channel"], build["version"], build["entry_point"]) == ("native", "1.0.104", entry)
+    assert (build["requested_model"], build["effort"], build["effort_source"]) == ("grok-4.7", "high", "requested")
+    write_boundary._Boundary._cli_build_stable(boundary, entry)
+    assert build["stable"] is True
+    (tmp_path / "install/grok-native").write_text("#!/bin/sh\necho updated\n")
+    write_boundary._Boundary._cli_build_stable(boundary, entry)
+    assert build["stable"] is False
+
+
+def test_the_grok_login_is_projected_as_a_login_directory(tmp_path):
+    """Defect class (#2133): the boundary binds the host ~/.grok whole (sessions, config, hooks) or follows a
+    planted link, instead of a task-local copy of the login file saved back after the run."""
+    home = tmp_path / "home"
+    (home / ".grok").mkdir(parents=True)
+    assert write_boundary.credential_files("grok", {"HOME": str(home)}) == []
+    (home / ".grok/auth.json").write_text("{}")
+    assert write_boundary.credential_files("grok", {"HOME": str(home)}) == [home / ".grok"]
+    (home / ".grok/auth.json").unlink()
+    (home / ".grok/auth.json").symlink_to(tmp_path / "elsewhere.json")
+    (tmp_path / "elsewhere.json").write_text("{}")
+    assert write_boundary.credential_files("grok", {"HOME": str(home)}) == []
+
+
 @pytest.mark.parametrize(("build", "refused"), [
     ({"channel": "legacy", "sha256": "a" * 64, "stable": True}, False),
     ({"channel": "legacy", "sha256": "a" * 64, "stable": False}, True),
@@ -1459,19 +1512,19 @@ def test_a_cursor_run_whose_build_changed_while_it_ran_cannot_settle(tmp_path, b
     marker = entry.parent / ".running" / "424242"
     marker.parent.mkdir()
     marker.write_bytes(b"node|1234")
-    write_boundary._Boundary._cursor_build_stable(boundary, str(alias))
+    write_boundary._Boundary._cli_build_stable(boundary, str(alias))
     assert receipt["cli_build"]["stable"] is True
     marker.unlink()
-    write_boundary._Boundary._cursor_build_stable(boundary, str(alias))
+    write_boundary._Boundary._cli_build_stable(boundary, str(alias))
     assert receipt["cli_build"]["stable"] is True
     payload.write_bytes(b"changed\n")
-    write_boundary._Boundary._cursor_build_stable(boundary, str(alias))
+    write_boundary._Boundary._cli_build_stable(boundary, str(alias))
     assert receipt["cli_build"]["stable"] is False
     payload.write_bytes(b"shipped\n")
 
     alias.unlink()
     alias.symlink_to(_cursor_agent(tmp_path / "v2", "2026.12.02-3ddf833"))
-    write_boundary._Boundary._cursor_build_stable(boundary, str(alias))
+    write_boundary._Boundary._cli_build_stable(boundary, str(alias))
     assert receipt["cli_build"]["stable"] is False
     task = tmp_path / "wb-test.json"
     write_boundary.receipt_file(task).write_text(json.dumps({
@@ -1479,5 +1532,5 @@ def test_a_cursor_run_whose_build_changed_while_it_ran_cannot_settle(tmp_path, b
         "canary": {"passed": True}, "import": {"status": "unchanged"}, "cli_build": build}))
     summary, refusal = write_boundary.verify(task, "wb-test", "read-only")
     assert summary["cli_build"] == build
-    assert refusal == ("write_boundary_unproven: the cursor-agent build changed while the run set up or ran"
+    assert refusal == ("write_boundary_unproven: the provider CLI build changed while the run set up or ran"
                        if refused else None)

@@ -724,8 +724,9 @@ def test_catalog_rejects_cursor_auto_as_formal_review_identity():
     broken_ep["review_scheduler"]["endpoints"]["cursor"]["models"] = ["composer-2.5"]
     with pytest.raises(ModelCatalogError, match="references retired model"):
         validate_catalog(broken_ep)
-    # C-5307 restores the formal endpoint; removing its exact pin must still fail.
-    assert load_model_catalog()["review_scheduler"]["endpoints"]["cursor"]["formal_review_eligible"] is True
+    # #2133 moves the xAI seat to the native grok CLI, so the Cursor endpoint pins no formal reviewer;
+    # turning it back on without an exact pin must still fail.
+    assert load_model_catalog()["review_scheduler"]["endpoints"]["cursor"]["formal_review_eligible"] is False
     unpinned_ep = deepcopy(load_model_catalog())
     unpinned_ep["review_scheduler"]["endpoints"]["cursor"]["formal_review_eligible"] = True
     unpinned_ep["review_scheduler"]["endpoints"]["cursor"]["models"] = []

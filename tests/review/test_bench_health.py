@@ -25,12 +25,12 @@ CURRENT_SOL = current_sol()
 
 
 # REVIEW-ROTATION-GROK-1127: pinned Cursor Grok sits in the equal peer row at every risk.
-GROK = "grok-4.7-cursor-fallback"
+GROK = "grok-4.7-native"
 DEFAULT_COUNTS = {
     "anthropic": [GROK, "openai_frontier"],
     "google": [GROK, "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy"],
     "openai": [GROK, "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy"],
-    "moonshot": ["openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy"],
+    "moonshot": [GROK, "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy"],
     "zhipu": [GROK, "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy"],
     "xai": ["openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy"],
     "deepseek": [GROK, "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy"],
@@ -112,7 +112,7 @@ def test_bench_exclusions_match_automatic_resolver(risk, profile, capsys):
             "openai": [GROK, "claude-opus-5-5", "claude-opus-5-5-agy", *neon],
         }
         for family in set(AUTHOR_FAMILIES) - {"anthropic", "openai"}:
-            grok_seat = [] if family in {"xai", "moonshot"} else [GROK]
+            grok_seat = [] if family == "xai" else [GROK]  # Moonshot shared only Cursor's harness (#2133)
             own = [] if family == "google" else neon
             assert results[family] == [*grok_seat, "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", *own]
     if risk == "high":
@@ -301,10 +301,11 @@ def test_accepted_single_seat_still_requires_available_reviewer(risk, status, ro
         assert results[family] == ([GROK, "openai_frontier", *neon] if neon_fills else [GROK])
         findings = _findings(captured)
         if route == "claude":
-            # Claude's cap drops Opus; non-Claude near_cap leaves Cursor Grok eligible for every
-            # non-{xai,moonshot} family (1 seat for openai = accepted single seat; 2 seats for other
-            # families; xai and moonshot keep openai_frontier only -> 1 < 2 shortfall).
-            assert {finding["author_family"] for finding in findings} == {"xai", "moonshot"}
+            # Claude's cap drops Opus; non-Claude near_cap leaves native Grok eligible for every
+            # non-xai family (1 seat for openai = accepted single seat; 2 seats for other
+            # families; xai keeps openai_frontier only -> 1 < 2 shortfall). Moonshot shared only
+            # Cursor's harness with the former Grok route (#2133).
+            assert {finding["author_family"] for finding in findings} == {"xai"}
             for finding in findings:
                 assert (finding["minimum"], finding["counted_seats"]) == (2, ["openai_frontier"])
                 assert finding["excluded_seats"]["claude-opus-5-5"] == (
@@ -359,3 +360,7 @@ def test_bench_health_help_documents_inventory_and_exit_codes(capsys):
         assert text in help_text
     assert "Anthropic/OpenAI authors at high/critical risk" in help_text
     assert "Zero seats always fails" in help_text
+
+
+# The bench counts the xAI seat once its one catalog switch is on (#2133).
+pytestmark = pytest.mark.usefixtures("grok_review_on")

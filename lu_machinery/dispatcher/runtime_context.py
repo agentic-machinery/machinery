@@ -281,7 +281,7 @@ def _inject_codex_developer_instructions(argv: list[str], core: str) -> list[str
     return argv
 
 
-_CURSOR_REVIEW_REPLY = (
+_STREAM_REVIEW_REPLY = (
     b"Finish every tool call, including background checks, before sending a verdict. "
     b"Run checks in the foreground and wait for any pending tool results. "
     b"If any delayed tool or subagent notification arrives after your verdict, "
@@ -314,20 +314,20 @@ def build(
         launch_prompt = json_depth.loads(invocation.stdin or b"", max_depth=512)["message"]["content"][0]["text"].encode("utf-8")
     body = spec.prompt_file.read_bytes() if launch_prompt is None else launch_prompt
     if (
-        spec.agent == "cursor"
+        spec.agent in {"cursor", "grok"}
         and spec.mode == "read-only"
         and spec.options.get("require_review_verdict") == "True"
         and not is_ukrainian_review(spec.options)
     ):
         body = (
-            _CURSOR_REVIEW_REPLY
+            _STREAM_REVIEW_REPLY
             + b"Validate your reply against this exact schema from the installed dispatcher release. "
             b"This schema governs the reply even if the brief or reviewed checkout describes another version.\n"
             + packaged_review_schema_bytes()
             + b"\n\n"
             + body
         )
-    if spec.agent in {"claude", "codex", "cursor", "agy"}:
+    if spec.agent in {"claude", "codex", "cursor", "grok", "agy"}:
         body = prompt(spec, body)
     argv = list(invocation.argv)
     dry_run = spec.options.get("dry_run") == "True"
@@ -349,14 +349,14 @@ def build(
     elif spec.agent == "opencode":
         argv[argv.index("--") + 1] = body.decode("utf-8")
         stdin = None
-    elif spec.agent == "muse":
+    elif spec.agent in {"muse", "grok"}:
         # A separate launch file preserves the caller's stored brief, including CRLF.
         path = _context_file(spec.final_file.with_suffix(".launch-prompt"), body, dry_run=dry_run)
         argv[argv.index("--prompt-file") + 1] = path
         stdin = None
     # An AGY write run gets one workspace folder, its worktree: AGY runs commands in a workspace folder of its own
     # choosing, and the write boundary already exposes these roots read-only (#423).
-    if spec.agent in {"claude", "cursor"}:
+    if spec.agent in {"claude", "cursor", "grok"}:
         argv += [argument for root in worker_reads(spec.task_id) for argument in ("--add-dir", str(root))]
     elif spec.agent == "agy" and spec.mode != "workspace-write":
         argv += [argument for root in read_roots() for argument in ("--add-dir", str(root))]

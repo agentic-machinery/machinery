@@ -24,3 +24,24 @@ def review_world_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     finally:
         patcher.undo()
     return root
+
+
+@pytest.fixture
+def grok_review_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The resolver as it runs once the catalog's one Grok review switch is on.
+
+    The shipped catalog keeps ``review_scheduler.endpoints.grok.formal_review_eligible`` false until designated
+    approval of the requested-effort attestation (#2133). Its review candidates are built at import, so the switch
+    is turned on in the grok candidate and in every ladder that holds it.
+    """
+    from dataclasses import replace
+
+    from lu_machinery.review import reviewer_resolver
+
+    name = "grok-4.7-native"
+    on = replace(reviewer_resolver.REVIEW_CANDIDATES[name], formal_review_eligible=True,
+                 formal_review_exclusion_reason="")
+    monkeypatch.setitem(reviewer_resolver.REVIEW_CANDIDATES, name, on)
+    for risk, ladder in list(reviewer_resolver.REVIEW_LADDERS.items()):
+        patched = tuple(tuple(on if candidate.name == name else candidate for candidate in rung) for rung in ladder)
+        monkeypatch.setitem(reviewer_resolver.REVIEW_LADDERS, risk, patched)

@@ -48,13 +48,13 @@ MODELS = {
     "agy": "gemini-4-neon-high",
     "claude": "claude-sonnet-5-5",
     "codex": CURRENT_SOL,
-    "cursor": "grok-4.7-high",
+    "grok": "grok-4.7",
     "muse": "muse-wonder-full-1.0",
 }
 
 
-CURSOR_BUILD = {"channel": "legacy", "version": "2026.12.01-2cce722", "banner": "2026.12.01-2cce722",
-                "sha256": "a" * 64}
+GROK_BUILD = {"channel": "native", "version": "1.0.104", "banner": "grok 1.0.104 (c886b8920efa) [stable]",
+              "sha256": "a" * 64, "requested_model": "grok-4.7", "effort": "high", "effort_source": "requested"}
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -115,11 +115,11 @@ def task(route: str, head: str, **changes: object) -> dict:
         "result_sha256": hashlib.sha256(RECEIPT.encode()).hexdigest(),
     }
     # The providers that attest the model from their own stream, as the live records show.
-    if route == "cursor":
-        record.update(resolved_model="Grok 4.7 256K High", resolved_model_known=True,
-                      resolved_model_source="cursor-stream-json", write_boundary={"status": "ran", "cli_build": dict(
-                          CURSOR_BUILD, entry_point="/home/u/.local/share/cursor-agent/versions/2026.12.01-2cce722/"
-                          "cursor-agent", stable=True)})
+    if route == "grok":
+        record.update(resolved_model="grok-4.7-build", resolved_model_known=True,
+                      resolved_model_source="grok-model-usage", write_boundary={"status": "ran", "cli_build": dict(
+                          GROK_BUILD, entry_point="/home/u/.local/lib/node_modules/@xai-official/grok/bin/grok-native",
+                          stable=True)})
     elif route == "agy":
         record.update(resolved_model=MODELS["agy"], resolved_model_known=True, resolved_model_source="agy-stream-json")
     record.update(changes)
@@ -163,12 +163,13 @@ def test_record_refuses_a_task_that_is_not_canary_evidence(repo, changes: dict, 
         canary.build_receipt(task("claude", head, **changes), RECEIPT, head=head)
 
 
-@pytest.mark.usefixtures('configured_roots', 'tasks')
+@pytest.mark.usefixtures('configured_roots', 'tasks', 'grok_review_on')
 @pytest.mark.parametrize(
     ("route", "changes"),
     [
-        ("cursor", {"resolved_model": "Claude Fable 5.1"}),
-        ("cursor", {"resolved_model_known": False}),
+        ("grok", {"resolved_model": "grok-4.7"}),  # the requested selector, not the runtime report
+        ("grok", {"resolved_model_known": False}),
+        ("grok", {"resolved_model_source": "cursor-stream-json"}),
         ("agy", {"resolved_model": "gemini-4-hydrogen-medium"}),
         ("agy", {"resolved_model_known": False}),
     ],
@@ -180,23 +181,30 @@ def test_record_refuses_a_route_whose_attested_model_is_not_formal(repo, route: 
         canary.build_receipt(task(route, head, **changes), RECEIPT, head=head)
 
 
-@pytest.mark.usefixtures('configured_roots', 'tasks')
+@pytest.mark.usefixtures('configured_roots', 'tasks', 'grok_review_on')
 @pytest.mark.parametrize("build", [
-    None, {}, {"stable": True}, {**CURSOR_BUILD, "stable": False}, {**CURSOR_BUILD, "sha256": ""},
-    {**CURSOR_BUILD, "stable": "true"},
+    None, {}, {"stable": True}, {**GROK_BUILD, "stable": False}, {**GROK_BUILD, "sha256": ""},
+    {**GROK_BUILD, "stable": "true"}, {**GROK_BUILD, "effort": "", "stable": True},
+    {key: value for key, value in GROK_BUILD.items() if key != "effort_source"} | {"stable": True},
 ])
-def test_a_cursor_receipt_names_the_cli_build_that_ran(repo, build) -> None:
-    """Defect class (#1777): a Cursor canary receipt cannot say which cursor-agent build ran, so a legacy pass
-    stands in for a unified run at the same head, or a build that changed mid-run, or the reverse."""
+def test_a_grok_receipt_names_the_build_and_the_requested_effort_that_ran(repo, build) -> None:
+    """Defect class (#1777, #2133): a native Grok canary receipt cannot say which grok build ran, or at which
+    requested effort, so a pass stands in for another build, a build that changed mid-run, or another effort."""
     _, head = repo
-    receipt = canary.build_receipt(task("cursor", head), RECEIPT, head=head)
-    assert receipt["cli_build"] == CURSOR_BUILD  # channel, version, banner and bytes; never the host path
-    unified = {**CURSOR_BUILD, "channel": "unified", "version": "2.0.6",
-               "banner": "grok 2.0.6 (945b2101f8a1, public 1.0.97) [unified]", "stable": True}
-    assert canary.build_receipt(task("cursor", head, write_boundary={"cli_build": unified}), RECEIPT,
-                                head=head)["cli_build"]["channel"] == "unified"
-    with pytest.raises(canary.CanaryError, match="did not record the cursor-agent build"):
-        canary.build_receipt(task("cursor", head, write_boundary={"cli_build": build}), RECEIPT, head=head)
+    receipt = canary.build_receipt(task("grok", head), RECEIPT, head=head)
+    assert receipt["cli_build"] == GROK_BUILD  # build, bytes and requested effort; never the host path
+    with pytest.raises(canary.CanaryError, match="did not record the grok CLI build"):
+        canary.build_receipt(task("grok", head, write_boundary={"cli_build": build}), RECEIPT, head=head)
+
+
+@pytest.mark.usefixtures('configured_roots', 'tasks')
+def test_a_switched_off_grok_route_is_neither_required_nor_canary_evidence(repo) -> None:
+    """Defect class (#2133): Grok's formal review switch is off, yet the canary requires or records a grok route,
+    or Cursor still counts as the xAI reviewer route."""
+    _, head = repo
+    assert "grok" not in canary.required_routes() and "cursor" not in canary.required_routes()
+    with pytest.raises(canary.CanaryError, match="route 'grok' is not a required reviewer route"):
+        canary.build_receipt(task("grok", head), RECEIPT, head=head)
 
 
 @pytest.mark.usefixtures('configured_roots', 'tasks')
@@ -335,6 +343,7 @@ def fake_setup(argv, cwd) -> None:
         assert not (cwd / "source").exists()
 
 
+@pytest.mark.usefixtures('grok_review_on')
 def test_runner_dry_run_never_mounts_dispatches_or_writes(runner_roots, monkeypatch, capsys):
     """Defect class: scoring candidate routes with an installed gate that rejects new models."""
     import sys
@@ -370,6 +379,8 @@ def test_runner_dry_run_never_mounts_dispatches_or_writes(runner_roots, monkeypa
     assert f"{candidate} -I -B -m lu_machinery.review.contract_canary check" in output
     assert f"{sys.executable} -I -B -m lu_machinery.review.contract_canary check" not in output
     assert output.count("systemd-run --user") == 4
+    # The xAI route runs xAI's own CLI at the effort its receipt binds (#2133); Cursor is no reviewer route.
+    assert "--agent grok --model grok-4.7 --effort high" in output and "--agent cursor" not in output
     assert list(runner_roots.iterdir()) == []
     assert canary.main(["run", "--head", "a" * 40]) == 2
     assert "outside a dispatched worker" in capsys.readouterr().err
@@ -457,7 +468,7 @@ def test_runner_failures_cannot_score_green_or_delete_a_live_mount(
         assert canary.main(["run", "--head", "b" * 40]) == expected
     output = capsys.readouterr()
     if failure in {None, "route", "check"}:
-        assert sum(cmd[0] == "systemd-run" for cmd in commands) == 4
+        assert sum(cmd[0] == "systemd-run" for cmd in commands) == len(canary.required_routes())
         assert "squashfs sha256:" in output.out
         assert "claude: FAIL" in output.out if failure == "route" else "claude: PASS" in output.out
     if failure in {"unmount", "unmount-noop", "interrupt", "unit-lost", "submit-interrupt"}:

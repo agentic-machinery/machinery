@@ -47,7 +47,7 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# Grok runs through Cursor's TUI: --agent cursor --model grok-4.7-high (grok-build is the separate Grok TUI).
+# Grok runs through xAI's own CLI: --agent grok --model grok-4.7 --effort high (#2133).
 ALIASES = dict(sol="codex", gemini="agy", deepseek="opencode")
 
 
@@ -113,7 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="Examples:\n"
         f"  .venv/bin/python {_DISPATCH} dispatch --agent muse --model muse-wonder-full-1.0 "
         "--prompt 'Explain X' --contributor-mode on --dry-run\n"
-        f"  .venv/bin/python {_DISPATCH} dispatch --agent cursor --model grok-4.7-high --prompt 'Explain X'\n"
+        f"  .venv/bin/python {_DISPATCH} dispatch --agent grok --model grok-4.7 --effort high --prompt 'Explain X'\n"
         f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-sonnet-5-5 --mode workspace-write "
         "--prompt-file brief.md --owned-path docs/x.md --task-card '#583' --allow-open-dependency '#575' "
         "--refuse-on-overlap --dry-run\n"
@@ -125,7 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
         "Related: docs/design/dispatch-v2.md.",
     )
     for flag, default, help_text in (
-        ("agent", None, "Provider or alias, e.g. sol; Grok is cursor with --model grok-4.7-high (required)"),
+        ("agent", None, "Provider or alias, e.g. sol; Grok is grok with --model grok-4.7 (required)"),
         ("model", None, "Exact provider model, e.g. gpt-6.2-sol (required)"),
         ("task-id", None, "Unique safe task ID (default: random UUID)"),
         ("prompt-file", None, "UTF-8 prompt path; '-' reads stdin (one source required)"),
@@ -709,7 +709,7 @@ def _dispatch(args) -> int:
     if agent not in providers.PROVIDERS:
         aliases = ", ".join(f"{name}={target}" for name, target in ALIASES.items())
         raise ValueError(f"unknown agent {args.agent!r}; supported agents: {', '.join(providers.PROVIDERS)} "
-                         f"(aliases: {aliases}); dispatch Grok as --agent cursor --model grok-4.7-high")
+                         f"(aliases: {aliases}); dispatch Grok as --agent grok --model grok-4.7")
     if agent == "muse" and args.mode != "read-only":
         raise ValueError("muse_worker_mode_refused")
     if args.contributor_mode is not None and agent != "muse":

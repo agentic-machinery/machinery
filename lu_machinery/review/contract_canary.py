@@ -58,6 +58,7 @@ CONTRACT_PATHS: tuple[str, ...] = (
     f"{_MACHINERY}/dispatcher/providers/claude.py",
     f"{_MACHINERY}/dispatcher/providers/codex.py",
     f"{_MACHINERY}/dispatcher/providers/cursor.py",
+    f"{_MACHINERY}/dispatcher/providers/grok.py",
     f"{_MACHINERY}/dispatcher/providers/muse.py",
     f"{_MACHINERY}/dispatcher/providers/stream_json.py",
 )
@@ -221,23 +222,29 @@ def _settled_receipt(record: Mapping[str, Any], result: str, *, head: str) -> di
         "result_sha256": record["result_sha256"],
         "dispatcher_head": code["head"],
     }
-    if route == "cursor":
-        receipt["cli_build"] = _cursor_build(record)
+    if route in _CLI_BUILD_FIELDS:
+        receipt["cli_build"] = _cli_build(record, route)
     return receipt
 
 
-_CLI_BUILD_FIELDS = ("channel", "version", "banner", "sha256")
+# The build facts a route's receipt names. Native Grok also names the model and effort the run requested: its
+# CLI reports the model it ran but not the effort (#2133).
+_CLI_BUILD_FIELDS = {
+    "cursor": ("channel", "version", "banner", "sha256"),
+    "grok": ("channel", "version", "banner", "sha256", "requested_model", "effort", "effort_source"),
+}
 
 
-def _cursor_build(record: Mapping[str, Any]) -> dict[str, str]:
-    """The cursor-agent build that ran the task, as its write boundary identified it before the start and found
-    unchanged after the exit (machinery-infra #1777): a Cursor receipt always says which build ran."""
+def _cli_build(record: Mapping[str, Any], route: str) -> dict[str, str]:
+    """The CLI build that ran the task, as its write boundary identified it before the start and found unchanged
+    after the exit (machinery-infra #1777): a Cursor or native Grok receipt always says which build ran."""
     boundary = record.get("write_boundary")
     build = boundary.get("cli_build") if isinstance(boundary, Mapping) else None
+    fields = _CLI_BUILD_FIELDS[route]
     if not isinstance(build, Mapping) or build.get("stable") is not True or not all(
-            isinstance(build.get(field), str) and build[field] for field in _CLI_BUILD_FIELDS):
-        raise CanaryError("task did not record the cursor-agent build that ran")
-    return {field: build[field] for field in _CLI_BUILD_FIELDS}
+            isinstance(build.get(field), str) and build[field] for field in fields):
+        raise CanaryError(f"task did not record the {route} CLI build that ran")
+    return {field: build[field] for field in fields}
 
 
 def build_receipt(record: Mapping[str, Any], result: str, *, head: str) -> dict:
@@ -325,7 +332,7 @@ def record(task_id: str, root: Path | None = None) -> Path:
 _RUN_MODELS = {
     "codex": ("gpt-6.2-sol", "--codex-account", "sub"),
     "claude": ("claude-sonnet-5-5", "--claude-account", "b"),
-    "cursor": ("grok-4.7-high",),
+    "grok": ("grok-4.7",),
     "agy": ("gemini-4-neon-high",),
 }
 _CODEX_UNIT_UNSET = ("CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
@@ -577,7 +584,9 @@ def run(args: argparse.Namespace) -> int:
     if args.hard_timeout <= 0:
         raise CanaryError("--hard-timeout must be positive")
     routes = required_routes()
-    if set(routes) != set(_RUN_MODELS):
+    # The map may also name a route whose formal review the catalog has switched off (endpoint
+    # formal_review_eligible false); only the catalog's required routes run.
+    if not set(routes) <= set(_RUN_MODELS):
         raise CanaryError("required routes changed; update the supported canary model map before running")
     wheelhouse = os.environ.get(WHEELHOUSE_ENV, "")
     if wheelhouse and not (os.path.isabs(wheelhouse) and os.path.isdir(wheelhouse)):

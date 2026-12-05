@@ -37,7 +37,8 @@ def spec_at(tmp_path, provider):
     checkout.mkdir(parents=True)
     brief = tmp_path / "brief"
     brief.write_bytes(b"Original brief\r\n")
-    return TaskSpec("delivery", provider, "stub", "high", "workspace-write", checkout, brief, tmp_path / "result")
+    model = "grok-4.7" if provider == "grok" else "stub"  # the native Grok CLI runs only its admitted model
+    return TaskSpec("delivery", provider, model, "high", "workspace-write", checkout, brief, tmp_path / "result")
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
@@ -190,7 +191,7 @@ def test_dry_run_constructs_context_transport_without_writes(tmp_path, provider)
     assert sorted(tmp_path.rglob("*")) == before
     if provider == "claude":
         assert "--append-system-prompt-file" in invocation.argv
-    if provider == "muse":
+    if provider in {"muse", "grok"}:
         assert "--prompt-file" in invocation.argv
 
 

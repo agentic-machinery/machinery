@@ -151,6 +151,7 @@ DISPATCHER_PROVIDER_AUTH: dict[str, frozenset[str]] = {
     "codex": frozenset({"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME"}),
     "claude": frozenset({"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_API_KEY", "CLAUDE_CONFIG_DIR"}),
     "cursor": frozenset({"CURSOR_API_KEY"}),
+    "grok": frozenset(),  # the native CLI's own ~/.grok OAuth login; no key reaches it (#2133)
     "agy": frozenset({"AGY_API_KEY", "AGY_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"}),
     "muse": frozenset({"MUSE_API_KEY", "MUSE_TOKEN"}),
     "opencode": frozenset({"DEEPSEEK_API_KEY"}),
