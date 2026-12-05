@@ -1,10 +1,11 @@
 """The machinery pre-publication gate blocks history-only findings and binds its clearance.
 
-Each case builds a throwaway repository in tmp_path and runs
+The gate cases build a throwaway repository in tmp_path and run
 packaging/machinery-security/prepublication-gate.sh with the real scanners.
-A case fails when the pinned TruffleHog executable, the
-hash-locked Semgrep venv (MACHINERY_GATE_SEMGREP_VENV, or semgrep on PATH) or
-the pinned semgrep-rules commit is unavailable.
+The Fleet workflow case runs pinned TruffleHog in a network namespace.
+Gate cases require the pinned TruffleHog executable, the
+hash-locked Semgrep venv (MACHINERY_GATE_SEMGREP_VENV, or semgrep on PATH) and
+the pinned semgrep-rules commit.
 """
 
 from __future__ import annotations
@@ -12,11 +13,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 SECURITY_DIR = Path(__file__).resolve().parents[2] / "packaging" / "machinery-security"
 GATE = SECURITY_DIR / "prepublication-gate.sh"
@@ -89,6 +92,73 @@ def _new_repo(tmp_path: Path) -> Path:
     repo.mkdir()
     _git(repo, "init", "--quiet", "--initial-branch=main")
     return repo
+
+
+def test_secret_scan_sends_no_candidates_to_providers_and_ignores_inline_ignore_notes(
+    tmp_path: Path, trufflehog: Path,
+) -> None:
+    """Defect class: the scan sends candidates to providers or obeys inline ignore notes."""
+    workflows = SECURITY_DIR.parents[1] / ".github" / "workflows"
+    workflow = yaml.safe_load((workflows / "fleet-security.yml").read_text(encoding="utf-8"))
+    scan = next(step for step in workflow["jobs"]["secret-scan"]["steps"] if step.get("id") == "scan")
+    repo = _new_repo(tmp_path)
+    base = _commit(repo, {"README.md": "Synthetic scan fixture\n"}, "Base")
+    head = _commit(
+        repo, {"fixture.txt": "purple penguin # trufflehog:ignore\n"}, "Add scan fixture",
+    )
+    detector = tmp_path / "detector.yml"
+    detector.write_text(
+        "detectors:\n"
+        "  - name: FixtureDetector\n"
+        "    keywords: [penguin]\n"
+        "    regex:\n"
+        "      fixture: '(purple penguin)'\n",
+        encoding="utf-8",
+    )
+    # Supply a detector for ordinary words, and capture the workflow's actual arguments.
+    args = tmp_path / "scanner-args"
+    scanner = tmp_path / "scan-fixture"
+    scanner.write_text(
+        "#!/bin/bash\n"
+        f'printf "%s\\n" "$@" > {shlex.quote(str(args))}\n'
+        f'exec {shlex.quote(str(trufflehog))} "$@" --config={shlex.quote(str(detector))}\n',
+        encoding="utf-8",
+    )
+    scanner.chmod(0o755)
+    output = tmp_path / "output"
+    result = subprocess.run(
+        [
+            "bwrap", "--die-with-parent", "--unshare-net", "--ro-bind", "/", "/",
+            "--bind", str(tmp_path), str(tmp_path),
+            "--dev", "/dev", "--proc", "/proc", "--chdir", str(repo), "--", "bash", "-c", scan["run"],
+        ],
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(tmp_path),
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_WORKSPACE": str(repo),
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+            "GITHUB_OUTPUT": str(output),
+            "EVENT_NAME": "pull_request",
+            "PR_BASE": base,
+            "PR_HEAD": head,
+            "INPUT_REQUIRED_EXTS": "",
+            "TRUSTED_TRUFFLEHOG_IGNORE": "",
+            "TRUFFLEHOG_BIN": str(scanner),
+            "TRUFFLEHOG_VERSION": workflow["env"]["TRUFFLEHOG_VERSION"],
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 1 and output.is_file(), result.stdout + result.stderr
+    receipt = json.loads(output.read_text(encoding="utf-8").removeprefix("receipt="))
+    assert (receipt["status"], receipt["findings"], receipt["findings_by_severity"]) == (
+        "finding", 1, {"high": 1},
+    )
+    assert "--no-verification" in args.read_text(encoding="utf-8").splitlines()
+    assert "purple penguin" not in result.stdout + result.stderr
 
 
 @pytest.fixture(scope="session")
