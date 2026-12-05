@@ -1332,6 +1332,78 @@ def _outcomes(tmp_path):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
+def test_historical_cursor_grok_verdict_loses_finding_outcome_or_carry_over_after_seat_moved(
+    monkeypatch, tmp_path, capsys,
+):
+    """Defect class: a historical Cursor-Grok verdict loses finding outcome or carry-over after the seat moved."""
+    from lu_machinery.review.review_lineage import check_lineage, lineage_runs
+    from tests.review.record_support import BRANCH, OTHER, REPOSITORY
+
+    tasks, comments, _ = setup_record(monkeypatch, tmp_path)
+    reply = _blocking_reply(["P1"])
+    historical_start = "2026-09-23T12:00:00.000001+00:00"
+    historical_post = "2026-09-23T13:00:00Z"
+    write_task(
+        tasks, task_id="review-cursor-grok", pr=42, reply=reply, started_at=historical_start,
+        agent="cursor", model="grok-4.7-high", resolved_model="Grok 4.7 256K High",
+        resolved_model_known=True, resolved_model_source="cursor-stream-json",
+    )
+    comments.append({
+        "id": 1,
+        "body": recorder.build_comment(
+            sha=SHA, task_id="review-cursor-grok", started=historical_start, verdict="CHANGES_REQUESTED",
+            model="grok-4.7", family="xai", reply=reply,
+        ),
+        "user": {"login": "fleet"}, "author_association": "MEMBER",
+        "created_at": historical_post, "updated_at": historical_post,
+    })
+    imported = recorder.import_publications(days=1, dry_run=False, task_root=tasks, only=(REPOSITORY, 42))
+    assert imported["added"] == 1
+
+    def label():
+        return recorder.record_finding_outcome(
+            "review-cursor-grok", pr_number=42, finding_id="F1", label="fixed", evidence=None, task_root=tasks,
+        )
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    assert recorder.finding_outcome_main([
+        "--task-id", "review-cursor-grok", "--pr", "42", "--finding", "F1", "--label", "fixed",
+    ]) == 0
+    outcome = json.loads(capsys.readouterr().out)
+    assert (outcome["status"], outcome["reviewer_model"]) == ("recorded", "grok-4.7")
+    [stored] = _outcomes(tmp_path)
+    assert stored["reviewer_model"] == "grok-4.7"
+
+    with monkeypatch.context() as patch:
+        def unavailable(*_args):
+            raise recorder.SweepError("comments unavailable")
+
+        patch.setattr(recorder.GitHubAdapter, "comments", unavailable)
+        with pytest.raises(recorder.RecordError, match="historical Cursor-Grok verdict lookup failed"):
+            label()
+    with monkeypatch.context() as patch:
+        patch.setitem(comments[0], "updated_at", "2026-09-23T13:30:00Z")
+        with pytest.raises(recorder.RecordError, match="no matching trusted historical Cursor-Grok verdict"):
+            label()
+    assert _outcomes(tmp_path) == [stored]
+
+    later_start = "2026-09-23T14:00:00.000001+00:00"
+    later_post = "2026-09-23T15:00:00Z"
+    write_task(tasks, pr=42, worktree_base_sha=OTHER, reply=attested_approval(), started_at=later_start)
+    comments.append({
+        "id": 2,
+        "body": recorder.build_comment(
+            sha=OTHER, task_id="review-one", started=later_start, verdict="APPROVED",
+            model=CURRENT_SOL, family="openai", reply=attested_approval(),
+        ),
+        "user": {"login": "fleet"}, "author_association": "MEMBER",
+        "created_at": later_post, "updated_at": later_post,
+    })
+    runs = lineage_runs(tasks, repository=REPOSITORY, number=42, branch=BRANCH)
+    assert {run.task_id for run in runs} == {"review-cursor-grok", "review-one"}
+    assert check_lineage(runs=runs, comments=comments, login="fleet", approved=OTHER, second_review=False) == ["openai"]
+
+
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
 @pytest.mark.parametrize("kind", ["structured", "prose", "blocked", "withheld_security"])
 def test_blocking_verdict_outcome_required_before_next_round_and_approval(kind, monkeypatch, tmp_path, capsys):

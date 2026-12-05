@@ -1023,9 +1023,11 @@ def check_lineage(
                 classified.add((run.task_id, events[0].started))
                 continue
             verdict = recorder._review_verdict_and_count(run.reply)[0]
-            # The recorder's own attestation and formal-reviewer rules decide who reviewed.
+            published_model = next((m["model"] for m in published
+                                    if not m.get("void") and not recorder.is_second_review(m)), None)
             model, family = recorder.reviewer_identity(
                 run.record, historical_second_review=bool(published) and all(recorder.is_second_review(m) for m in published),
+                published_model=published_model,
             )
         except LineageRefused:
             raise
