@@ -85,6 +85,85 @@ def test_landing_only_task_gets_credit_for_pr_accepted_before_transfer(tmp_path,
     assert "merged_delivery_lookup" not in record
 
 
+def test_dispatch_on_existing_pr_head_lands_unchanged_as_delivered(tmp_path, monkeypatch):
+    """Defect class: dispatch on an existing PR head that lands it unchanged settles no_deliverable.
+
+    A ``--branch`` takeover checks out that pull request's head (``publish_branch``) and can
+    merge it without a new commit. The commits are not this task's: a predecessor's
+    ``X-Agent`` trailer, or none at all when a bot authored the head. ``commits_ahead`` is 0,
+    and the task never accepts the PR through ``pr_ownership``. Settlement must still name
+    that merged PR as the deliverable. A zero-commit head on any other branch stays
+    uncredited: commit association is not how this candidate is found.
+    """
+    from urllib.parse import parse_qs
+
+    repo, number = "org/repo", 13701
+    publish, task_branch = "release/existing", "claude/land-unchanged"
+    start = pr_head = "c" * 40
+    merge, parent = "e" * 40, "d" * 40
+    monkeypatch.setattr(pr_ownership, "state_path", lambda: tmp_path / "ownership.json")
+    record = dict(
+        task_id="land-unchanged", agent="claude", mode="workspace-write", status="done", error=None,
+        owned_paths=["pyproject.toml"], worktree_remote_url=f"https://github.com/{repo}.git",
+        worktree_base_ref="origin/main", worktree_branch=task_branch, publish_branch=publish,
+        worktree_base_sha=start, worktree_start_sha=start, head_sha=pr_head,
+        started_at="2026-12-05T04:55:46+00:00", commits_ahead=0, worktree_dirty_on_exit=False,
+        push_state="unpushed", push_state_reason="remote_branch_missing",
+    )
+
+    def gh(*args):
+        if args[0] == "api" and "pulls?" in args[-1]:
+            assert "--slurp" in args, args
+            head = parse_qs(args[-1].partition("?")[2]).get("head", [""])[0]
+            if head != f"org:{publish}":
+                return "[[]]"
+            return json.dumps([[{
+                "number": number, "state": "closed", "merged_at": "2026-12-05T05:14:41Z",
+                "head": {"ref": publish, "sha": pr_head, "repo": {"full_name": repo}},
+                "base": {"repo": {"full_name": repo}},
+            }]])
+        if args[:2] == ("pr", "view"):
+            return json.dumps({
+                "state": "MERGED", "baseRefName": "main", "mergedAt": "2026-12-05T05:14:41Z",
+                "headRefOid": pr_head, "headRefName": publish, "mergeCommit": {"oid": merge},
+                "isCrossRepository": False,
+            })
+        if args[0] == "api" and "/commits?" in args[-1]:
+            # A bot-authored head has no X-Agent line. A predecessor trailer is the same refusal:
+            # this task's trailer is absent, which is why main settles no_deliverable.
+            return json.dumps([[{"commit": {"message": "deps: bump minimatch from 11.0.9 to 11.0.10\n"}}]])
+        raise AssertionError(args)
+
+    def run(command, *args, **_kwargs):
+        if command == "fetch":
+            return ""
+        if command == "rev-parse" and args[:1] == ("--is-shallow-repository",):
+            return "false"
+        if command == "rev-parse":
+            return parent
+        if command == "rev-list":
+            return ""  # start is the PR head: this task added no commit
+        if command == "version":
+            return "git version 2.47.0"
+        if command == "log":
+            return ""
+        raise AssertionError((command, args))
+
+    @contextmanager
+    def ownership_git(_record, *, head):
+        assert head == pr_head
+        yield run
+
+    monkeypatch.setattr(git, "_gh", gh)
+    monkeypatch.setattr(git, "ownership_git", ownership_git)
+    worker._enforce_delivery(record)
+
+    assert (record["status"], record["error"]) == ("done", None)
+    assert (record["delivery_pr"], record["delivery_merge_sha"]) == (f"{repo}#{number}", merge)
+    assert "merged_delivery_lookup" not in record
+    assert "no_deliverable_reason" not in record
+
+
 @pytest.mark.parametrize(("task", "number", "head", "merge", "status", "verification_error"), [
     ("cto-1949-canary-opus", 336, "18ebfefd3431ffe6938d572439ab54c490bce033",
      "20eee9cf52219bb9d0a2ddaab3bb59fa7a29f100", "done", ValueError("remote delivery tip does not match snapshot")),
