@@ -8,6 +8,7 @@ import shlex
 import subprocess
 import sys
 from dataclasses import replace
+from pathlib import Path
 import pytest
 from lu_machinery.dispatcher.providers import cursor, load, muse, opencode
 from lu_machinery.dispatcher.types import TaskSpec
@@ -1166,3 +1167,79 @@ def test_cursor_formal_review_passes_single_turn_only_on_verified_legacy_builds(
     assert not provider.supports_single_turn(
         {"channel": provider.UNIFIED, "entry_point": str(entry.resolve())}
     )
+
+
+GROK_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/grok"
+NATIVE_GROK_BANNER = "grok 1.0.104 (c886b8920efa) [stable]"
+
+
+def test_grok_attests_only_the_runtime_reported_model_of_a_finished_turn(tmp_path):
+    """Defect class (#2133): a grok run settles done, or attests a model, without the CLI's end_turn result and its
+    modelUsage report (a truncated stream, a provider error, or the requested selector in the init event)."""
+    from lu_machinery.dispatcher.providers import grok
+
+    stream = (GROK_FIXTURES / "streaming-messages-multi.jsonl").read_text(encoding="utf-8")
+    parsed = grok.parse(stream, "", 0, None)
+    assert (parsed.error, parsed.resolved_model) == (None, "grok-4.7-build")
+    assert parsed.text and "pinecone" in parsed.text and parsed.usage == json.loads(
+        stream.splitlines()[-1])["modelUsage"]
+    # The init event names the requested selector (grok-4.7); only the terminal modelUsage attests.
+    log = tmp_path / "stdout.jsonl"
+    observe = grok.model_observer(log)
+    lines = stream.splitlines(keepends=True)
+    log.write_text("".join(lines[:-1]), encoding="utf-8")
+    assert observe() is None
+    log.write_text(stream, encoding="utf-8")
+    assert observe() == "grok-4.7-build"
+    truncated = grok.parse("".join(lines[:-1]), "", 0, None)
+    assert (truncated.text, truncated.resolved_model) == (None, None)
+    assert truncated.error == "grok: provider_stream_incomplete"
+    failed = grok.parse((GROK_FIXTURES / "invalid-model-streaming-messages.jsonl").read_text(encoding="utf-8"),
+                        "", 1, None)
+    assert failed.error and failed.text is None and failed.resolved_model is None
+
+
+@pytest.mark.parametrize(("mode", "options", "effort", "switch", "refusal"), [
+    ("read-only", {"branch": "claude/x", "pr": "12"}, "high", True, None),
+    ("read-only", {"branch": "claude/x", "pr": "12"}, "medium", True, "grok_review_effort_refused"),
+    ("read-only", {"branch": "claude/x", "pr": "12"}, "high", False, "grok_formal_review_off"),
+    ("read-only", {"review_attempt": "/m.json", "review_id": "r", "attempt_id": "a"}, "high", False,
+     "grok_formal_review_off"),
+    ("read-only", {"pinned_head": "a" * 40}, "medium", False, None),  # a canary is no review of record
+    ("workspace-write", {}, "low", False, None),
+])
+def test_grok_runs_only_the_native_build_and_reviews_only_at_the_bound_effort(tmp_path, monkeypatch, mode, options,
+                                                                               effort, switch, refusal):
+    """Defect class (#2133): a grok task starts the unified 2.x build or an unknown binary, runs a model the
+    native CLI does not admit, or becomes a review of record while the catalog's switch is off or at an effort
+    its receipt does not bind."""
+    from lu_machinery.dispatcher.providers import grok
+
+    assert grok.formal_review_admitted() is False  # the shipped catalog keeps the switch off
+    monkeypatch.setattr(grok, "formal_review_admitted", lambda: switch)
+
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("review\n", encoding="utf-8")
+    spec = TaskSpec("grok-task", "grok", "grok-4.7", effort, mode, tmp_path, prompt, tmp_path / "final",
+                    options=options)
+    env = {"PATH": str(_cursor_cli(tmp_path / "native", NATIVE_GROK_BANNER, "grok"))}
+    if refusal is not None:
+        with pytest.raises(ValueError, match=f"^{refusal}: "):
+            grok.build(spec, env)
+        return
+    invocation = grok.build(spec, env)
+    argv = invocation.argv
+    assert argv[argv.index("--effort") + 1] == effort and argv[argv.index("-m") + 1] == "grok-4.7"
+    assert argv[argv.index("--prompt-file") + 1] == str(prompt) and invocation.stdin is None
+    assert "ask_user_question" in argv[argv.index("--disallowed-tools") + 1].split(",")
+    # The update channel is printed only when the user's configuration names one.
+    plain = {"PATH": str(_cursor_cli(tmp_path / "plain", NATIVE_GROK_BANNER.removesuffix(" [stable]"), "grok"))}
+    assert grok.build(spec, plain).argv == argv
+    for banner in (UNIFIED_BANNER, LEGACY_BANNER):
+        other = {"PATH": str(_cursor_cli(tmp_path / banner[:4], banner, "grok"))}
+        with pytest.raises(grok.CliBuildError, match=r"^grok_cli_build_unknown: "):
+            grok.build(spec, other)
+    with pytest.raises(grok.CliBuildError, match=r"^grok_cli_build_unknown: grok is not on PATH"):
+        grok.build(spec, {"PATH": str(tmp_path / "empty")})
+    with pytest.raises(ValueError, match=r"^grok: unsupported model 'grok-4\.7-high'"):
+        grok.build(replace(spec, model="grok-4.7-high"), env)

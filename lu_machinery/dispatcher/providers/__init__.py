@@ -21,7 +21,7 @@ from lu_machinery.common.repo_root import product_root
 from lu_machinery.dispatcher.providers.stream_json import SOURCES_SERVER
 from lu_machinery.dispatcher.types import TaskSpec
 
-PROVIDERS = ("codex", "claude", "cursor", "agy", "muse", "opencode")
+PROVIDERS = ("codex", "claude", "cursor", "grok", "agy", "muse", "opencode")
 _SOURCES_JSON_MAX_DEPTH = 512
 _SOURCES_CONFIG_MAX_BYTES = 1024 * 1024
 
@@ -308,6 +308,10 @@ def load(name: str) -> ModuleType:
         from lu_machinery.dispatcher.providers import claude as module
     elif name == "cursor":
         from lu_machinery.dispatcher.providers import cursor as module
+    elif name == "grok":
+        from lu_machinery.dispatcher.providers import grok
+
+        return grok  # its own name: one more ``module`` binding is a mypy no-redef the ratchet refuses
     elif name == "agy":
         from lu_machinery.dispatcher.providers import agy as module
     elif name == "muse":

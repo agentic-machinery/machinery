@@ -40,18 +40,20 @@ def test_instruction_free_dispatch_delivers_trusted_core(tmp_path, monkeypatch, 
     brief = tmp_path / "brief"
     original = b'Inspect "this".\r\nPreserve brief bytes.\n'
     brief.write_bytes(original)
-    spec = TaskSpec("core-delivery", provider, "grok-4.7-high" if provider == "cursor" else "stub",
-                    "high", mode, checkout, brief, tmp_path / "result")
+    model = {"cursor": "grok-4.7-high", "grok": "grok-4.7"}.get(provider, "stub")
+    spec = TaskSpec("core-delivery", provider, model, "high", mode, checkout, brief, tmp_path / "result")
     monkeypatch.setattr(agy_sandbox, "launcher", lambda spec, argv: argv)
     if provider == "agy":
         monkeypatch.setattr(agy_sandbox, "unavailable", lambda: None)
     monkeypatch.setattr(muse, "confined_muse_argv", lambda argv, *args: argv)
     binary = tmp_path / ("cursor-agent" if provider == "cursor" else provider)
-    binary.write_text(f"#!{sys.executable}\n" + r'''
+    # The build a Cursor (legacy) or native Grok launch identifies first.
+    banner = "grok 1.0.104 (c886b8920efa) [stable]" if provider == "grok" else "2026.12.01-2cce722"
+    binary.write_text(f"#!{sys.executable}\nBANNER = {banner!r}\n" + r'''
 import json, pathlib, sys, tomllib
 args = sys.argv[1:]
-if args == ["--version"]:  # the legacy build a Cursor launch identifies first
-    sys.exit(print("2026.12.01-2cce722"))
+if args == ["--version"]:
+    sys.exit(print(BANNER))
 layers = [sys.stdin.buffer.read().decode()]
 for i, arg in enumerate(args[:-1]):
     if arg in {"--prompt-file", "--append-system-prompt-file"}:

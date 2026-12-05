@@ -389,27 +389,17 @@ def test_auto_author_excludes_cursor_transport_candidates():
             assert entry.status == "excluded", (entry.name, entry.family, entry.status)
 
 
-CURSOR_TRANSPORT_REVIEWERS = ("grok-4.7-cursor-fallback",)
-
-
 @pytest.mark.usefixtures('configured_roots')
-def test_cursor_as_reviewer_excluded_against_xai_and_moonshot_authors():
-    assert {name for name, cand in REVIEW_CANDIDATES.items() if cand.transport == "cursor"} == set(
-        CURSOR_TRANSPORT_REVIEWERS
-    )
-    # Moonshot-family author: Cursor-transport candidates must be excluded
-    kimi_inputs = ResolverInputs(author_model="kimi-code/k3", claude_account=HOST_ACCOUNT)
-    for cand_name in CURSOR_TRANSPORT_REVIEWERS:
-        cand = REVIEW_CANDIDATES[cand_name]
-        res = evaluate_candidate(cand, kimi_inputs)
-        assert res.status == "excluded", (cand_name, res.status)
-
-    # xAI-family author: Cursor-transport candidates must be excluded
-    grok_inputs = ResolverInputs(author_model="grok-4.6", claude_account=HOST_ACCOUNT)
-    for cand_name in CURSOR_TRANSPORT_REVIEWERS:
-        cand = REVIEW_CANDIDATES[cand_name]
-        res = evaluate_candidate(cand, grok_inputs)
-        assert res.status == "excluded", (cand_name, res.status)
+def test_no_reviewer_runs_through_cursor_and_native_grok_never_reviews_xai_authors():
+    """Defect class (#2133): a reviewer still runs through Cursor, or native Grok reviews Grok-written work."""
+    assert not {name for name, cand in REVIEW_CANDIDATES.items() if "cursor" in {cand.transport, cand.route}}
+    grok = REVIEW_CANDIDATES["grok-4.7-native"]
+    for author in ("grok-4.6", "grok-4.7", "cursor:grok-4.7-high"):
+        res = evaluate_candidate(grok, ResolverInputs(author_model=author, claude_account=HOST_ACCOUNT))
+        assert res.status == "excluded" and "same family as author (xai)" in res.reason, author
+    # A Moonshot author is another family: only the shared Cursor harness excluded Grok before.
+    kimi = evaluate_candidate(grok, ResolverInputs(author_model="kimi-code/k3", claude_account=HOST_ACCOUNT))
+    assert kimi.status == "eligible"
 
 
 @pytest.mark.usefixtures('configured_roots')
@@ -523,16 +513,16 @@ def test_critical_review_never_falls_back_to_fable(author):
         ResolverInputs(
             author_model=author,
             risk="critical",
-            routing_snapshot={"claude": "unhealthy", "agy": "unhealthy", "codex": "unhealthy", "cursor": "healthy"}, claude_account=HOST_ACCOUNT,
+            routing_snapshot={"claude": "unhealthy", "agy": "unhealthy", "codex": "unhealthy", "grok": "healthy"}, claude_account=HOST_ACCOUNT,
         )
     )
-    assert resolution.selected is not None and resolution.selected.name == "grok-4.7-cursor-fallback"
+    assert resolution.selected is not None and resolution.selected.name == "grok-4.7-native"
     assert not any(entry.name.startswith("claude-fable") for entry in resolution.trace)
     all_down = resolve_reviewer(
         ResolverInputs(
             author_model=author,
             risk="critical",
-            routing_snapshot={"claude": "unhealthy", "agy": "unhealthy", "codex": "unhealthy", "cursor": "unhealthy"},
+            routing_snapshot={"claude": "unhealthy", "agy": "unhealthy", "codex": "unhealthy", "grok": "unhealthy"},
             claude_account=HOST_ACCOUNT,
         )
     )
@@ -1463,7 +1453,7 @@ def test_scripts_relocation_follows_the_reviewed_repository(repository, relocate
     )
     governed = [entry.name for entry in result.trace if "subject exclusion" in (entry.reason or "")]
     if relocated:
-        assert result.selected is not None and result.selected.name == "grok-4.7-cursor-fallback"
+        assert result.selected is not None and result.selected.name == "grok-4.7-native"
         assert "openai_frontier" in governed and "gemini-4-neon-high" in governed
     else:
         assert result.selected is not None and result.selected.family != "anthropic"
@@ -1536,7 +1526,7 @@ def test_reviewer_preview_without_branch_facts_judges_scripts_paths_by_repositor
     payload = json.loads(capsys.readouterr().out)
     governed = [entry["name"] for entry in payload["trace"] if "subject exclusion" in (entry.get("reason") or "")]
     if relocated:
-        assert code == 0 and payload["selected"]["name"] == "grok-4.7-cursor-fallback"
+        assert code == 0 and payload["selected"]["name"] == "grok-4.7-native"
         assert "openai_frontier" in governed
     else:
         assert code == 0 and payload["selected"]["family"] != "anthropic"
@@ -1636,12 +1626,13 @@ def test_resolve_reviewer_subject_seat_cursor_excludes_cursor_transport_only():
             claude_account=HOST_ACCOUNT,
         )
     )
-    # REVIEW-ROTATION-GROK-1127: Cursor-transport Grok is subject-excluded; native seats are not.
+    # The Cursor seat governs Grok's model on both CLIs (subject_seat: cursor adds the xai family), so native
+    # Grok is subject-excluded; other native seats are not.
     native = next(entry for entry in resolution.trace if entry.name == "claude-opus-5-5")
     assert "subject exclusion" not in (native.reason or "")
-    cursor_entries = [entry for entry in resolution.trace if entry.transport == "cursor"]
-    assert [entry.name for entry in cursor_entries] == ["grok-4.7-cursor-fallback"]
-    assert cursor_entries[0].status == "excluded" and "subject exclusion" in cursor_entries[0].reason
+    assert not [entry for entry in resolution.trace if entry.transport == "cursor"]
+    grok = next(entry for entry in resolution.trace if entry.name == "grok-4.7-native")
+    assert grok.status == "excluded" and "subject exclusion" in grok.reason
     assert "composer-2.5" not in {entry.name for entry in resolution.trace}
 
 
@@ -1860,11 +1851,11 @@ _AUTHORITY_DOWN = {
 def test_exact_review_seat_matrix(author, risk, profile, state, snapshot, fallback):
     """Whole-ladder choices preserve other models' suitability at every risk."""
     if fallback:
-        # Cursor still requires a healthy route and independent lineage at every risk.
+        # Native Grok still requires a healthy route and independent lineage at every risk (#2133).
         expected = (
             None
-            if state == "all-down" or author in {"grok-4.7", "kimi-code/k3"}
-            else "grok-4.7-cursor-fallback"
+            if state in {"all-down", "native-down"} or author == "grok-4.7"
+            else "grok-4.7-native"
         )
     elif author == CURRENT_SOL:
         expected = "claude-opus-5-5"
@@ -1902,7 +1893,7 @@ def test_last_resort_never_beats_eligible_sol_or_opus(profile, primary):
 
 
 @pytest.mark.usefixtures('configured_roots')
-@pytest.mark.parametrize("candidate", ["grok-4.7-cursor-fallback"])
+@pytest.mark.parametrize("candidate", ["grok-4.7-native"])
 @pytest.mark.parametrize("profile", ["code", "infra"])
 def test_grok_critical_review_pin_qualifies_for_both_profiles(candidate, profile):
     inputs = ResolverInputs(
@@ -1925,7 +1916,7 @@ _HIGH_SEATS = {
     "claude-opus-5-5",
     "claude-opus-5-5-agy",
     "gemini-4-neon-high",
-    "grok-4.7-cursor-fallback",
+    "grok-4.7-native",
 }
 
 
@@ -2066,7 +2057,7 @@ def test_critical_ladder_admits_neon_for_non_google_authors_and_excludes_google_
         "claude-opus-5-5",
         "claude-opus-5-5-agy",
         "gemini-4-neon-high",
-        "grok-4.7-cursor-fallback",
+        "grok-4.7-native",
     ]
     # Non-Google authors: Sol/Opus stay primary when healthy, and Neon fills critical/security when they are down.
     anthropic_down = resolve_reviewer(
@@ -2464,12 +2455,9 @@ def test_complete_set_with_an_unresolved_member_fails_closed(families, author_mo
 @pytest.mark.usefixtures('configured_roots')
 def test_cursor_auto_member_keeps_cursor_transport_restrictions():
     resolution = _complete({"openai", "cursor"})
-    # REVIEW-ROTATION-GROK-1127: Cursor-transport Grok stays excluded for Cursor-authored work.
-    cursor_entries = [entry for entry in resolution.trace if entry.transport == "cursor"]
-    assert [entry.name for entry in cursor_entries] == ["grok-4.7-cursor-fallback"]
-    assert cursor_entries[0].status == "excluded"
-    assert "Cursor-as-reviewer is ineligible" in cursor_entries[0].reason
-    assert resolution.selected.family == "anthropic"
+    # No reviewer shares the Cursor harness since #2133; every family of the complete set stays excluded.
+    assert not [entry for entry in resolution.trace if entry.transport == "cursor"]
+    assert resolution.selected.family not in {"openai", "cursor"}
 
 
 @pytest.mark.usefixtures('configured_roots')
@@ -2501,9 +2489,12 @@ def test_unknown_committed_author_does_not_hide_known_author_exclusions():
 @pytest.mark.usefixtures('configured_roots')
 def test_unknown_committed_author_does_not_hide_incoming_cursor_family():
     inputs = ResolverInputs(author_model="cursor:auto", author_families=frozenset({"unknown", "cursor"}), claude_account=HOST_ACCOUNT)
-    assert evaluate_candidate(REVIEW_CANDIDATES["grok-4.7-cursor-fallback"], inputs).status == "excluded"
+    alone = ResolverInputs(author_model="cursor:auto", claude_account=HOST_ACCOUNT)
+    # The unknown member neither hides nor widens the Cursor member's exclusions.
+    for candidate in REVIEW_CANDIDATES.values():
+        assert evaluate_candidate(candidate, inputs).status == evaluate_candidate(candidate, alone).status
     selected = resolve_reviewer(inputs).selected
-    assert selected is not None and selected.family in {"anthropic", "openai"}
+    assert selected is not None and selected.family != "cursor"
 
 
 @pytest.mark.usefixtures('configured_roots')
@@ -2536,3 +2527,8 @@ def test_cursor_author_accepts_each_other_qualified_family(candidate):
 def test_cursor_family_reviewer_cannot_certify_cursor_author():
     candidate = replace(OPENAI_FRONTIER, family="cursor")
     assert evaluate_candidate(candidate, ResolverInputs(author_model="cursor:auto", claude_account=HOST_ACCOUNT)).status == "excluded"
+
+
+# The xAI seat's whole-ladder contracts hold once its one catalog switch is on (#2133); the shipped,
+# switched-off catalog is pinned by the frozen receipts in test_model_catalog_roles.py.
+pytestmark = pytest.mark.usefixtures("grok_review_on")

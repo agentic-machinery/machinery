@@ -67,7 +67,7 @@ _SCORECARD_POOLS = {
     "claude-a": "claude:a", "claude-b": "claude:b", "codex-a": "codex:a", "codex-b": "codex:b",
     "agy": "agy:gemini", "agy-claude-gpt": "agy:claude_gpt", "grok-cursor": "grok",
 }
-_ALLOWANCE_POOLS = {"grok": "cursor", "agy:gemini": "gemini", "agy:claude_gpt": "agy_claude"}
+_ALLOWANCE_POOLS = {"agy:gemini": "gemini", "agy:claude_gpt": "agy_claude"}
 _METRICS = frozenset(f"lu_cto_pool_{field}" for field in (
     "left_percent", "reset_days", "burn_percent_per_hour", "required_burn_percent_per_hour",
 ))

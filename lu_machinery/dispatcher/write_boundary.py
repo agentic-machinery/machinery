@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -327,8 +328,8 @@ def credential_files(agent: str, env: dict[str, str]) -> list[Path]:
     A login directory is bound from a task-local copy and its login file saved back after the run (``_save_login``).
     """
     home = Path(env.get("HOME") or Path.home())
-    if agent == "cursor":  # the CLI's own login; an API key reaches it through the environment instead
-        login = home / ".config" / "cursor"
+    if agent in {"cursor", "grok"}:  # the CLI's own login; Cursor's API key reaches it through the environment
+        login = home / ".config" / "cursor" if agent == "cursor" else home / ".grok"
         auth = login / "auth.json"
         return [login] if auth.is_file() and not login.is_symlink() and not auth.is_symlink() else []
     if agent == "claude":
@@ -346,7 +347,7 @@ def credential_files(agent: str, env: dict[str, str]) -> list[Path]:
     return [path for path in candidates if path.is_file() and not path.is_symlink()]
 
 
-# The login file of a login directory credential (Cursor's), and the largest one the boundary copies either way.
+# The login file of a login directory credential (Cursor's, Grok's), and the largest one the boundary copies either way.
 _LOGIN_FILE = "auth.json"
 _MAX_LOGIN_BYTES = 64 * 1024
 
@@ -377,12 +378,71 @@ def _read_login(directory: Path) -> bytes:
     return data
 
 
-def _save_login(target: Path, copy: Path, original: bytes) -> dict[str, str]:
+# Login fields that name the account, not its tokens: a refresh never changes them (Grok's per-issuer credential).
+_LOGIN_IDENTITY_FIELDS = frozenset({"user_id", "email", "oidc_issuer", "oidc_client_id", "auth_mode"})
+
+
+def _same_shape(before: object, after: object) -> bool:
+    """Whether ``after`` keeps ``before``'s shape at every depth: the same object keys, list lengths and JSON types,
+    identity fields unchanged, and no string emptied."""
+    if isinstance(before, dict):
+        return isinstance(after, dict) and before.keys() == after.keys() and all(
+            before[key] == after[key] if key in _LOGIN_IDENTITY_FIELDS else _same_shape(before[key], after[key])
+            for key in before)
+    if isinstance(before, list):
+        return isinstance(after, list) and len(before) == len(after) and all(
+            _same_shape(item, other) for item, other in zip(before, after, strict=True))
+    if isinstance(before, str):
+        return isinstance(after, str) and (bool(after) or not before)
+    return type(before) is type(after)
+
+
+def _refresh_shaped(original: bytes, data: bytes) -> bool:
+    """Whether ``data`` only refreshes the ``original`` login (``_same_shape``): token values may change, the account
+    and the structure may not. Both are logins ``_read_login`` accepted (JSON objects within its bounds)."""
+    before, after = (json_depth.loads(login, max_depth=64) for login in (original, data))
+    return _same_shape(before, after)
+
+
+# A verified save keeps the host's previous login beside it, so a bad save is undone by renaming this back over
+# ``auth.json``, never by signing in again.
+_LOGIN_BACKUP = f"{_LOGIN_FILE}.known-good"
+
+
+def _replace_below(parent: int, name: str, data: bytes) -> None:
+    """Write ``data`` to a fresh temporary sibling and rename it over ``name`` below the directory ``parent``, so a
+    concurrent reader sees one whole file. Nothing already there (a FIFO, a link) is followed or waited on."""
+    temporary = f".{name}.{uuid.uuid4().hex[:12]}.tmp"
+    descriptor = safe_open_below(parent, temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.rename(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary, dir_fd=parent)
+        raise
+
+
+def _save_login(target: Path, copy: Path, original: bytes,
+                verify: Callable[[bytes], str | None] | None = None) -> dict[str, str | bool]:
     """Save a login the run refreshed in its task-local ``copy`` back to the host login directory ``target``.
 
-    Only what ``_read_login`` accepts is saved. It goes to a fresh temporary sibling renamed over the host file, so
-    a concurrent reader or saver sees one whole login (the last save wins), and nothing the worker planted in its
-    copy (a FIFO, a link) is followed, waited on or carried over. The result names a fixed reason, never content.
+    Only what ``_read_login`` accepts is saved, and only a refresh of the original (``_refresh_shaped``): the run's
+    agent and its tools can read and write the copy, so any other login it leaves there (another account, a
+    stripped, extended or restructured one, at any depth) stays in the discarded copy (#2133). It goes to a fresh
+    temporary sibling renamed over the host file, so a concurrent reader sees one whole login, and nothing the
+    worker planted in its copy (a FIFO, a link) is followed, waited on or carried over.
+
+    With ``verify`` (Grok's: its refresh tokens may rotate on use, so an unsaved refresh can leave the host login
+    dead, and a saved bad one certainly does) a refresh is saved only under the host-wide lock on ``target``, one
+    saver at a time (another waits for it; the holder's check is bounded and a dead holder's lock is released), only
+    once ``verify`` accepts it (None, else its fixed reason), and only after the host's current login is kept as
+    ``_LOGIN_BACKUP``. A failed check or a failed backup writes nothing.
+    Without ``verify`` (Cursor's) a same-account token replacement still passes. The result names a fixed reason,
+    never content.
     """
     try:
         data = _read_login(copy)
@@ -390,26 +450,29 @@ def _save_login(target: Path, copy: Path, original: bytes) -> dict[str, str]:
         return {"status": "refused", "reason": str(exc)}
     if data == original:
         return {"status": "unchanged"}
-    name = f".{_LOGIN_FILE}.{uuid.uuid4().hex[:12]}.tmp"
+    if not _refresh_shaped(original, data):
+        return {"status": "refused", "reason": "not_refresh_shaped"}
     try:
         parent = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            descriptor = safe_open_below(parent, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-            try:
-                with os.fdopen(descriptor, "wb") as handle:
-                    handle.write(data)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.rename(name, _LOGIN_FILE, src_dir_fd=parent, dst_dir_fd=parent)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.unlink(name, dir_fd=parent)
-                raise
-        finally:
-            os.close(parent)
-    except (OSError, UnsafeEntryError) as exc:
+    except OSError as exc:
         return {"status": "refused", "reason": f"host_write_failed_{type(exc).__name__}"}
-    return {"status": "saved"}
+    try:
+        if verify is not None:
+            fcntl.flock(parent, fcntl.LOCK_EX)  # host-wide: every run's save of this login takes it
+            if (reason := verify(data)) is not None:
+                return {"status": "refused", "reason": f"verification_failed_{reason}"}
+            try:
+                _replace_below(parent, _LOGIN_BACKUP, _read_login(target))
+            except (ValueError, OSError, UnsafeEntryError) as exc:
+                reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                return {"status": "refused", "reason": f"backup_failed_{reason}"}
+        try:
+            _replace_below(parent, _LOGIN_FILE, data)
+        except (OSError, UnsafeEntryError) as exc:
+            return {"status": "refused", "reason": f"host_write_failed_{type(exc).__name__}"}
+    finally:
+        os.close(parent)  # releases the lock
+    return {"status": "saved", "verified": True, "backup": _LOGIN_BACKUP} if verify else {"status": "saved"}
 
 
 def declared_outputs(spec, invocation) -> list[Path]:
@@ -454,6 +517,8 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None) -> 
         from lu_machinery.dispatcher.providers.cursor import formal_review
 
         argv += ["--cursor-build", "legacy" if formal_review(spec) else "any"]
+    if spec.agent == "grok":
+        argv.append("--grok-build")
     if spec.options.get("pr"):
         # The task record's PR, frozen here: a private repository's github-read is that PR and its checks (#565).
         argv += ["--pr", str(spec.options["pr"])]
@@ -514,7 +579,7 @@ def verify(task_file: Path, task_id: str, mode: str = "read-only") -> tuple[dict
     canary = receipt.get("canary")
     # Only the launcher's Boolean true proves containment; any other value, however truthy, does not.
     summary["canary_passed"] = isinstance(canary, dict) and canary.get("passed") is True
-    if "cli_build" in receipt:  # the cursor-agent build a Cursor run started, or was refused for
+    if "cli_build" in receipt:  # the cursor-agent or grok build the run started, or was refused for
         summary["cli_build"] = receipt["cli_build"]
     imported = summary["import"]
     if isinstance(imported, dict) and isinstance(imported.get("paths"), list):
@@ -553,7 +618,7 @@ def verify(task_file: Path, task_id: str, mode: str = "read-only") -> tuple[dict
     if "cli_build" in summary:
         build = summary["cli_build"]
         if not isinstance(build, dict) or build.get("stable") is not True:
-            return summary, "write_boundary_unproven: the cursor-agent build changed while the run set up or ran"
+            return summary, "write_boundary_unproven: the provider CLI build changed while the run set up or ran"
     return summary, None
 
 
@@ -1664,6 +1729,8 @@ class _Boundary:
             raise Refused("the provider executable is not an absolute path")
         if self.args.cursor_build is not None:
             command = [self._cursor_build(command[0]), *command[1:]]
+        if self.args.grok_build:
+            command = [self._grok_build(command), *command[1:]]
         git_dir =Path(_git(self.worktree, "rev-parse", "--absolute-git-dir").strip()).resolve(strict=True)
         common = Path(_git(self.worktree, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
                       ).resolve(strict=True)
@@ -2072,10 +2139,14 @@ class _Boundary:
         returncode = process.wait()
         self.receipt["returncode"] = returncode
         if logins:  # the sandbox has stopped: what its copy holds now is final
-            self.receipt["login_save"] = [_save_login(target, copy, original)
+            from lu_machinery.dispatcher.providers import grok
+
+            # Grok's refreshed login is checked with xAI before it replaces the host's (grok.verify_login).
+            verify = grok.verify_login if self.args.grok_build else None
+            self.receipt["login_save"] = [_save_login(target, copy, original, verify)
                                           for target, (copy, original) in logins.items()]
-        if self.args.cursor_build is not None:
-            self._cursor_build_stable(command[0])
+        if self.args.cursor_build is not None or self.args.grok_build:
+            self._cli_build_stable(command[0])
         if self.args.codex_auth is not None and returncode != 0:
             from lu_machinery.dispatcher.providers.codex import task_home_policy
 
@@ -2291,8 +2362,22 @@ class _Boundary:
             raise Refused(str(exc)) from None
         return build["entry_point"] if build["channel"] == LEGACY else executable
 
-    def _cursor_build_stable(self, executable: str) -> None:
-        """Whether the executable still resolves to the recorded entry point and bytes once the provider has exited.
+    def _grok_build(self, command: list[str]) -> str:
+        """Identify the native ``grok`` build this run starts and record it with the model and effort the run requests,
+        or refuse an unknown build; return its entry point, so a repointed alias cannot start another build.
+
+        The CLI reports the model it ran but not its effort, so the receipt names the requested effort as such.
+        """
+        from lu_machinery.dispatcher.providers.grok import CliBuildError, cli_build
+
+        try:
+            self.receipt["cli_build"] = build = cli_build(command[0], self.args.provider_env, command)
+        except CliBuildError as exc:
+            raise Refused(str(exc)) from None
+        return build["entry_point"]
+
+    def _cli_build_stable(self, executable: str) -> None:
+        """Whether the started CLI still resolves to the recorded entry point and bytes once the provider has exited.
 
         The provider is started by the same path, so an update that moved or rewrote the entry point while this run
         set up or ran leaves ``stable`` false, and ``verify`` refuses the run: its receipt cannot name the build.
@@ -2806,6 +2891,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--cursor-build", choices=("any", "legacy"),
                         help="Identify and record the cursor-agent build the provider is; legacy also refuses every "
                         "other build, for a run that can become a review of record (default: no check)")
+    parser.add_argument("--grok-build", action="store_true",
+                        help="Identify and record the native grok build the provider is, with its requested model and "
+                        "effort, and refuse any other build (default: no check)")
     parser.add_argument("--upload-ceiling", type=_positive_bytes,
                         help="At most this many bytes sent upstream by the whole run, e.g. 16777216 (default: none)")
     parser.add_argument("--no-github-relays", action="store_true",

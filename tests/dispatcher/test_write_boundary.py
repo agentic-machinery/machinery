@@ -1,5 +1,6 @@
 """Read-only isolation against real bubblewrap and a disposable primary with one linked worktree."""
 
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -407,7 +408,8 @@ def test_no_github_write_authority_is_reachable_inside_any_route(primary, monkey
     extra = []
     if credential is not None:  # provider refreshes persist for both authors and reviewers
         credential.parent.mkdir(parents=True, exist_ok=True)
-        credential.write_text("{}")
+        # A refresh keeps the login's shape: the same keys, each of the same type (save-back refuses others, #2133).
+        credential.write_text('{"refreshed": false}' if route == "cursor" else "{}")
         # Cursor's login directory is bound (from a task-local copy, saved back after the run): its CLI saves a
         # refresh through a temporary file renamed over auth.json, which a bind of the file alone refuses (EBUSY).
         extra = ["--credential", str(credential.parent if route == "cursor" else credential)]
@@ -490,6 +492,48 @@ def test_no_github_write_authority_is_reachable_inside_any_route(primary, monkey
         assert "sources_mcp" not in result
 
 
+# A native Grok login: one credential per issuer and client, nested (the CLI's auth model).
+_GROK_LOGIN = {"https://auth.x.ai::client-1": {
+    "key": "tok-2133-sentinel", "auth_mode": "oauth", "create_time": 1, "expires_at": 2, "user_id": "u-1",
+    "email": "user@example.invalid", "refresh_token": "ref-2133-sentinel", "oidc_issuer": "https://auth.x.ai",
+    "oidc_client_id": "client-1"}}
+_GROK_CRED = _GROK_LOGIN["https://auth.x.ai::client-1"]
+
+
+@pytest.mark.parametrize(("original", "replacement", "saved"), [
+    ({"accessToken": "tok-2133-sentinel"}, {"accessToken": "other-account", "planted": True}, False),
+    ({"accessToken": "tok-2133-sentinel"}, {}, False),
+    ({"accessToken": "tok-2133-sentinel"}, {"accessToken": ["not", "a", "token"]}, False),
+    (_GROK_LOGIN, {"https://auth.x.ai::client-1": {**_GROK_CRED, "key": "tok-new", "expires_at": 3}}, True),
+    (_GROK_LOGIN, {"https://auth.x.ai::client-1": {}}, False),
+    (_GROK_LOGIN, {"https://auth.x.ai::client-1": {**_GROK_CRED, "user_id": "u-2", "email": "x@example.invalid"}},
+     False),
+    (_GROK_LOGIN, {"https://auth.x.ai::client-1": {**_GROK_CRED, "planted": True}}, False),
+    (_GROK_LOGIN, {"https://auth.x.ai::client-1": {**_GROK_CRED, "refresh_token": ""}}, False),
+], ids=["extra-key", "stripped", "retyped", "grok-refresh", "grok-stripped-inside", "grok-other-account",
+        "grok-extended-inside", "grok-emptied-token"])
+def test_login_save_back_refuses_a_login_that_is_not_a_refresh(primary, original, replacement, saved):
+    """Defect class (#2133): the run's agent or a repository-provided tool rewrites its task-local login copy (another
+    account, a stripped, extended or restructured login, at any depth) and the save-back carries it over the shared
+    host login. Only a refresh of the original's shape (token values, same account) is saved; anything else is
+    refused with a typed reason and the host login is unchanged."""
+    home = Path(write_boundary.os.environ["HOME"])
+    login = home / ".config/cursor"
+    login.mkdir(parents=True, exist_ok=True)
+    (login / "auth.json").write_text(json.dumps(original))
+    # Written inside the run, where only the login copy is visible (no single quotes occur in these logins).
+    code, receipt = _run(primary, f"printf '%s' '{json.dumps(replacement)}' > {login}/auth.json",
+                         "--credential", str(login))
+    assert code == 0 and receipt["status"] == "ran", receipt
+    if saved:
+        assert receipt["login_save"] == [{"status": "saved"}]
+        assert json.loads((login / "auth.json").read_text()) == replacement
+    else:
+        assert receipt["login_save"] == [{"status": "refused", "reason": "not_refresh_shaped"}]
+        assert json.loads((login / "auth.json").read_text()) == original
+    assert "tok-2133-sentinel" not in json.dumps(receipt)
+
+
 @pytest.mark.parametrize("plant", ["mkfifo", "ln -s /dev/zero"], ids=["fifo", "symlink"])
 def test_cursor_login_save_back_refuses_a_planted_special_file(primary, plant):
     """Defect class: a sandboxed worker replaces the shared host login with a FIFO or symlink that host readers then
@@ -509,6 +553,76 @@ def test_cursor_login_save_back_refuses_a_planted_special_file(primary, plant):
     assert auth.is_file() and not auth.is_symlink() and auth.read_text() == original
     assert sorted(path.name for path in login.iterdir()) == ["auth.json"]
     assert "tok-2114-sentinel" not in json.dumps(receipt)
+
+
+def test_unverified_refreshed_grok_login_is_never_written_over_the_host_login(tmp_path, monkeypatch):
+    """Defect class (#2133 F2): an unverified refreshed login written over the host login. A Grok refresh may rotate
+    the host's refresh token, so the run's refreshed login is saved, but only once xAI accepts it (a failed check
+    writes nothing), only by one saver at a time (another waits for the host-wide lock), and only after
+    the host's previous login is kept as a backup that a rollback renames back."""
+    host, copy = tmp_path / "host", tmp_path / "copy"
+    host.mkdir()
+    copy.mkdir()
+    auth, backup = host / "auth.json", host / "auth.json.known-good"
+    original = json.dumps(_GROK_LOGIN).encode()
+    refreshed = json.dumps({"https://auth.x.ai::client-1": {**_GROK_CRED, "key": "tok-new", "expires_at": 3}}).encode()
+    auth.write_bytes(original)
+    (copy / "auth.json").write_bytes(refreshed)
+
+    def holds_lock() -> bool:
+        other = os.open(host, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(other)
+
+    checked: list[bool] = []
+
+    def verifier(reason):
+        def verify(data):
+            assert data == refreshed
+            checked.append(holds_lock())
+            return reason
+        return verify
+
+    # A failed check writes nothing: the host login stays the original and no backup is left.
+    result = write_boundary._save_login(host, copy, original, verifier("http_401"))
+    assert result == {"status": "refused", "reason": "verification_failed_http_401"}
+    assert auth.read_bytes() == original and sorted(path.name for path in host.iterdir()) == ["auth.json"]
+    assert checked == [True]  # the check ran under the host-wide lock
+
+    written: list[tuple[str, bytes | None]] = []
+    replace = write_boundary._replace_below
+
+    def spy(parent, name, data):
+        written.append((name, backup.read_bytes() if backup.exists() else None))
+        replace(parent, name, data)
+
+    monkeypatch.setattr(write_boundary, "_replace_below", spy)
+    # A second refresher while another holds the lock waits for it, and only then checks and writes.
+    holder = os.open(host, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    results: list[dict] = []
+    saver = threading.Thread(target=lambda: results.append(
+        write_boundary._save_login(host, copy, original, verifier(None))))
+    saver.start()
+    saver.join(0.5)  # expected to time out: the saver is blocked on the holder's lock
+    assert saver.is_alive() and checked == [True] and written == [] and auth.read_bytes() == original
+    os.close(holder)
+    saver.join(30)
+    assert not saver.is_alive() and checked == [True, True]
+    (result,) = results
+    assert result == {"status": "saved", "verified": True, "backup": "auth.json.known-good"}
+    # The backup holds the host's previous login before the refreshed one is written.
+    assert written == [("auth.json.known-good", None), ("auth.json", original)]
+    assert auth.read_bytes() == refreshed
+    # A rollback (the backup renamed back over the login) restores the previous login without a new sign-in.
+    os.rename(backup, auth)
+    assert auth.read_bytes() == original
+    assert "tok-new" not in json.dumps(result) and "ref-2133-sentinel" not in json.dumps(result)
 
 
 @pytest.mark.parametrize("planted", [True, False], ids=["policy-rollout", "plain-exit"])
@@ -1435,6 +1549,60 @@ def test_the_boundary_starts_only_a_recognised_cursor_build_and_reviews_only_on_
     assert ("cli_build" in boundary.receipt) == (refusal == "cursor_cli_build_unqualified")
 
 
+@pytest.mark.parametrize(("banner", "refusal"), [
+    ("grok 1.0.104 (c886b8920efa) [stable]", None),
+    ("grok 1.0.104 (c886b8920efa)", None),  # no update channel in the user's configuration
+    ("grok 2.0.6 (945b2101f8a1, public 1.0.97) [unified]", "grok_cli_build_unknown"),
+    ("2026.12.01-2cce722", "grok_cli_build_unknown"),
+])
+def test_the_boundary_starts_only_the_native_grok_build_and_records_its_requested_effort(tmp_path, banner, refusal):
+    """Defect class (#2133): a grok run starts an unidentified build (the unified 2.x CLI under the same name, or
+    any other binary), or its receipt passes off the requested effort as one the runtime reported."""
+    from lu_machinery.dispatcher.types import Invocation, TaskSpec
+
+    alias = tmp_path / "bin/grok"
+    alias.parent.mkdir()
+    alias.symlink_to(_cursor_agent(tmp_path / "install", banner, "grok-native"))
+    spec = TaskSpec("wb-test", "grok", "grok-4.7", "high", "read-only", tmp_path, tmp_path / "prompt",
+                    tmp_path / "final", options={"branch": "claude/x", "pr": "7"})
+    argv = write_boundary.launcher(spec, Invocation([str(alias)], None, {"PATH": str(alias.parent)}, None),
+                                   tmp_path / "wb-test.json")
+    assert "--grok-build" in argv[:argv.index("--")] and "--cursor-build" not in argv
+    boundary = SimpleNamespace(args=SimpleNamespace(provider_env={"PATH": str(alias.parent)}, cursor_build=None,
+                                                    grok_build=True), receipt={})
+    command = [str(alias), "--prompt-file", "p", "-m", "grok-4.7", "--effort", "high"]
+    if refusal is not None:
+        with pytest.raises(write_boundary.Refused, match=f"^{refusal}: "):
+            write_boundary._Boundary._grok_build(boundary, command)
+        assert "cli_build" not in boundary.receipt
+        return
+    entry = str((tmp_path / "install/grok-native").resolve())
+    # The run starts the identified file, never the alias a concurrent update could repoint.
+    assert write_boundary._Boundary._grok_build(boundary, command) == entry
+    build = boundary.receipt["cli_build"]
+    assert (build["channel"], build["version"], build["entry_point"]) == ("native", "1.0.104", entry)
+    assert (build["requested_model"], build["effort"], build["effort_source"]) == ("grok-4.7", "high", "requested")
+    write_boundary._Boundary._cli_build_stable(boundary, entry)
+    assert build["stable"] is True
+    (tmp_path / "install/grok-native").write_text("#!/bin/sh\necho updated\n")
+    write_boundary._Boundary._cli_build_stable(boundary, entry)
+    assert build["stable"] is False
+
+
+def test_the_grok_login_is_projected_as_a_login_directory(tmp_path):
+    """Defect class (#2133): the boundary binds the host ~/.grok whole (sessions, config, hooks) or follows a
+    planted link, instead of a task-local copy of the login file saved back after the run."""
+    home = tmp_path / "home"
+    (home / ".grok").mkdir(parents=True)
+    assert write_boundary.credential_files("grok", {"HOME": str(home)}) == []
+    (home / ".grok/auth.json").write_text("{}")
+    assert write_boundary.credential_files("grok", {"HOME": str(home)}) == [home / ".grok"]
+    (home / ".grok/auth.json").unlink()
+    (home / ".grok/auth.json").symlink_to(tmp_path / "elsewhere.json")
+    (tmp_path / "elsewhere.json").write_text("{}")
+    assert write_boundary.credential_files("grok", {"HOME": str(home)}) == []
+
+
 @pytest.mark.parametrize(("build", "refused"), [
     ({"channel": "legacy", "sha256": "a" * 64, "stable": True}, False),
     ({"channel": "legacy", "sha256": "a" * 64, "stable": False}, True),
@@ -1459,19 +1627,19 @@ def test_a_cursor_run_whose_build_changed_while_it_ran_cannot_settle(tmp_path, b
     marker = entry.parent / ".running" / "424242"
     marker.parent.mkdir()
     marker.write_bytes(b"node|1234")
-    write_boundary._Boundary._cursor_build_stable(boundary, str(alias))
+    write_boundary._Boundary._cli_build_stable(boundary, str(alias))
     assert receipt["cli_build"]["stable"] is True
     marker.unlink()
-    write_boundary._Boundary._cursor_build_stable(boundary, str(alias))
+    write_boundary._Boundary._cli_build_stable(boundary, str(alias))
     assert receipt["cli_build"]["stable"] is True
     payload.write_bytes(b"changed\n")
-    write_boundary._Boundary._cursor_build_stable(boundary, str(alias))
+    write_boundary._Boundary._cli_build_stable(boundary, str(alias))
     assert receipt["cli_build"]["stable"] is False
     payload.write_bytes(b"shipped\n")
 
     alias.unlink()
     alias.symlink_to(_cursor_agent(tmp_path / "v2", "2026.12.02-3ddf833"))
-    write_boundary._Boundary._cursor_build_stable(boundary, str(alias))
+    write_boundary._Boundary._cli_build_stable(boundary, str(alias))
     assert receipt["cli_build"]["stable"] is False
     task = tmp_path / "wb-test.json"
     write_boundary.receipt_file(task).write_text(json.dumps({
@@ -1479,5 +1647,5 @@ def test_a_cursor_run_whose_build_changed_while_it_ran_cannot_settle(tmp_path, b
         "canary": {"passed": True}, "import": {"status": "unchanged"}, "cli_build": build}))
     summary, refusal = write_boundary.verify(task, "wb-test", "read-only")
     assert summary["cli_build"] == build
-    assert refusal == ("write_boundary_unproven: the cursor-agent build changed while the run set up or ran"
+    assert refusal == ("write_boundary_unproven: the provider CLI build changed while the run set up or ran"
                        if refused else None)

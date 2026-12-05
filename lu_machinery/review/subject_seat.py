@@ -37,7 +37,7 @@ _SUBJECT_ALIASES: dict[str, str] = {
     "grok-4.7": "grok",
     "grok-4.6": "grok",
     "grok-4.5": "grok",
-    "grok-4.7-cursor-fallback": "grok",
+    "grok-4.7-native": "grok",
     "opencode": "deepseek",
     "claude-desktop": "claude",
     "claude-infra": "claude",

@@ -1406,6 +1406,9 @@ def test_model_version_and_effort_are_never_collapsed_or_defaulted(tmp_path, mon
     batch_state, tasks = _state(tmp_path)
     cases = {
         "grok": dict(agent="cursor", model="grok-4.7-high", effort=None),
+        # The native grok CLI takes effort as a flag, as Claude and Codex do (#2133).
+        "grok-native": dict(agent="grok", model="grok-4.7", effort="high", resolved_model="grok-4.7-build",
+                            resolved_model_known=True),
         "flash-medium": dict(agent="agy", model="gemini-3.8-flash-medium", effort=None),
         "flash-id": dict(agent="agy", model="gemini-3.8-flash-high", effort=None),
         "bare-alias": dict(agent="claude", model="opus", effort=None),
@@ -1489,6 +1492,7 @@ def test_model_version_and_effort_are_never_collapsed_or_defaulted(tmp_path, mon
 
     assert stored == {
         "grok": ("grok-4.7", "high"),
+        "grok-native": ("grok-4.7", "high"),
         "flash-medium": ("gemini-3.8-flash-high", "medium"),
         "flash-id": ("gemini-3.8-flash-high", "unset"),
         "bare-alias": ("opus", "unset"),

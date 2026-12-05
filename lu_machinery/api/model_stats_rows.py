@@ -140,7 +140,7 @@ _EFFORT_SUFFIX = re.compile(rf"-({VARIANT_SUFFIX.pattern})\Z")
 _RETIRED_SUBSCRIPTION_MODEL = re.compile(r"(?<![a-z0-9])(?:glm|kimi)(?:cc)?(?![a-z])", re.I)
 # Plan-metered pools only; an API-key account label names no allowance and is never stored.
 POOLS = frozenset({*(f"claude:{label}" for label in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS),
-                   "codex:a", "codex:b", "agy_claude", "gemini", "cursor"})
+                   "codex:a", "codex:b", "agy_claude", "gemini", "cursor", "grok"})
 
 _log = logging.getLogger(__name__)
 
@@ -350,7 +350,7 @@ def variant_effort(raw: object) -> str | None:
 # Harnesses that pass an explicit effort flag separately from the model selector.
 # For OpenCode, Model Stats uses the requested flag effort only for a matching SubQ Savant attestation.
 # DeepSeek routes pass the requested effort via --variant, or use the endpoint default when omitted.
-_EFFORT_FLAG_AGENTS = frozenset({"claude", "codex", "muse"})
+_EFFORT_FLAG_AGENTS = frozenset({"claude", "codex", "grok", "muse"})
 
 
 def _newest_claude_id(family: str) -> str | None:

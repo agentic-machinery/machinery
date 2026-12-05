@@ -245,7 +245,7 @@ def test_grok_ukrainian_role_confers_no_ukrainian_review_route():
     assert catalog["models"]["grok-4.7"]["lifecycle"] == "active"
     assert catalog["models"]["grok-4.7"]["roles"] == ["coding", "standard_review", "critical_review"]
     assert catalog["models"]["grok-4.7"]["transports"] == ["native_grok", "cursor"]
-    assert catalog["seats"]["xai_reviewer"]["routes"]["cursor_fallback"]["review_profiles"] == ["code", "infra"]
+    assert catalog["seats"]["xai_reviewer"]["routes"]["native"]["review_profiles"] == ["code", "infra"]
 
 
 @pytest.mark.usefixtures("catalog_baseline_paths")
@@ -304,12 +304,13 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
         on_ladder = {name for rung in ladders[risk] for name in rung}
         assert ("claude-sonnet-5-5" in on_ladder) == (risk in {"medium", "low"}), risk
         assert "claude-opus-5-5" in on_ladder, risk
-        assert [name for name in on_ladder if candidates[name]["transport"] == "cursor"] == [
-            "grok-4.7-cursor-fallback"
-        ], risk
+        # #2133: the xAI seat reviews through its native CLI; no reviewer runs through Cursor.
+        assert not [name for name in on_ladder if candidates[name]["transport"] == "cursor"], risk
+        assert "grok-4.7-native" in on_ladder, risk
     for risk in ("low", "medium", "high", "critical"):
         routes = catalog["roles"][f"code_review_{risk}"]["routes"]
-        assert [route for route in routes if route.endswith("/cursor_fallback")] == ["xai_reviewer/cursor_fallback"]
+        assert not [route for route in routes if route.endswith("/cursor_fallback")]
+        assert "xai_reviewer/native" in routes
     assert list(catalog["seats"]["anthropic_authority"]["routes"]) == ["native", "agy"]
     assert catalog["seats"]["xai_reviewer"]["model_id"] == "grok-4.7"
     opus = catalog["models"]["claude-opus-5-5"]

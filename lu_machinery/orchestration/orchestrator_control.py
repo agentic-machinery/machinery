@@ -42,8 +42,8 @@ _PACKAGE = f"{Path(os.path.abspath(__file__)).parents[1].name}.{Path(os.path.abs
 _MACHINERY = _PACKAGE.partition(".")[0]
 
 SCHEMA_VERSION = 1
-# Dispatch v2 has no grok alias (grok-build is the Grok TUI); the Grok seat runs as the Cursor TUI.
-SEAT_PROVIDERS = {**ALIASES, "grok": "cursor"}
+# The Grok seat is the native grok provider (#2133); grok-build stays no alias.
+SEAT_PROVIDERS = {**ALIASES}
 DEFAULT_DISPATCH_TIMEOUT_SECONDS = 180.0
 TASK_STATUS_ATTENTION = {
     "cancelled",

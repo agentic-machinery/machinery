@@ -208,7 +208,7 @@ it raised (a timeout inside the collect included), answers 503 and the page show
   finding of its blocking reviews of record (`findings`), author-labelled finding outcomes (`labels`), and the
   planted-defect recall. See [Reviewer accuracy](#reviewer-accuracy).
 - **Allowance**: the dispatcher records the task's pool (`claude:<subscription label>`, `codex:a|b`, `gemini`,
-  `agy_claude`, `cursor`) and its remaining weekly allowance at start and finish from the Monitor
+  `agy_claude`, `cursor`, `grok`) and its remaining weekly allowance at start and finish from the Monitor
   routing-budget, or `unknown` when no plan meter funds the seat or no fresh reading exists. Each reading is one
   request of at most 2 s with no readiness wait, so it never delays a launch or a settlement; `agy_claude` records
   its weekly window, not the stricter five-hour one admission uses. Only tasks with both readings join allowance

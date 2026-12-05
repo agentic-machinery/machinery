@@ -201,20 +201,36 @@ def test_legacy_allowlist_cannot_expand_from_injected_cursor_candidates():
         validate_catalog(catalog)
 
 
-def test_verdict_recorder_accepts_attested_grok_and_refuses_unpinned_cursor_models():
-    # C-5307 restores Grok's holder and exact Cursor runtime identity.
+_NATIVE_GROK_TASKS = [
+    {"agent": agent, "model": "grok-4.7", "resolved_model": "grok-4.7-build",
+     "resolved_model_known": True, "resolved_model_source": "grok-model-usage"}
+    for agent in ("grok", "grok-build")
+]
+
+
+@pytest.mark.usefixtures("grok_review_on")
+def test_verdict_recorder_accepts_attested_native_grok_and_refuses_cursor_grok():
+    """C-5307 restored Grok's holder; #2133 moves it from Cursor to the native grok CLI."""
     from lu_machinery.review import record_cf_verdict
 
-    for agent in ("grok", "grok-build"):
-        task = {
-            "agent": agent, "model": "grok-4.7", "resolved_model": "grok-4.7-build",
-            "resolved_model_known": True, "resolved_model_source": "grok-model-usage",
-        }
+    for task in _NATIVE_GROK_TASKS:
         assert record_cf_verdict.reviewer_identity(task) == ("grok-4.7", "xai")
     for reported, model in (("grok-4.7-build", "grok-4.7"), ("Grok 4.7 256K High", "grok-4.7")):
+        for cursor in (False, True):  # not attested as native Grok, nor pinned through Cursor any more
+            with pytest.raises(record_cf_verdict.RecordError, match="not a formal reviewer"):
+                record_cf_verdict._require_formal_reviewer(cursor=cursor, reported=reported, model=model, family="xai")
+
+
+def test_native_grok_verdict_is_no_review_of_record_while_the_catalog_switch_is_off():
+    """Defect class (#2133): native Grok verdict recorded as review of record while
+    review_scheduler.endpoints.grok.formal_review_eligible is false."""
+    from lu_machinery.review import record_cf_verdict
+    from lu_machinery.review.model_catalog import load_model_catalog
+
+    assert load_model_catalog()["review_scheduler"]["endpoints"]["grok"]["formal_review_eligible"] is False
+    for task in _NATIVE_GROK_TASKS:
         with pytest.raises(record_cf_verdict.RecordError, match="not a formal reviewer"):
-            record_cf_verdict._require_formal_reviewer(cursor=False, reported=reported, model=model, family="xai")
-        record_cf_verdict._require_formal_reviewer(cursor=True, reported=reported, model=model, family="xai")
+            record_cf_verdict.reviewer_identity(task)
 
 
 @pytest.mark.parametrize(

@@ -404,6 +404,9 @@ def test_review_route_effort_reaches_provider_argv(tmp_path, monkeypatch):
     (tmp_path / "bin").mkdir()
     (tmp_path / "bin/cursor-agent").write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 2026.12.01-2cce722\n")
     (tmp_path / "bin/cursor-agent").chmod(0o755)
+    # A native grok stand-in: a grok launch identifies its build first too (#2133).
+    (tmp_path / "bin/grok").write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 'grok 1.0.104 (c886b8920efa) [stable]'\n")
+    (tmp_path / "bin/grok").chmod(0o755)
     catalog = load_model_catalog()
     for seat_name, seat in catalog["seats"].items():
         for route_name, route in seat["routes"].items():
@@ -417,7 +420,7 @@ def test_review_route_effort_reaches_provider_argv(tmp_path, monkeypatch):
             model = dispatch[dispatch.index("--model") + 1]
             argv = providers.load(agent).build(
                 TaskSpec("review-effort", agent, model, effort, "read-only", tmp_path, brief, tmp_path / "reply"),
-                {"PATH": str(tmp_path / "bin")} if agent == "cursor" else {},
+                {"PATH": str(tmp_path / "bin")} if agent in {"cursor", "grok"} else {},
             ).argv
             declared = route["effort"]
             if agent == "cursor":

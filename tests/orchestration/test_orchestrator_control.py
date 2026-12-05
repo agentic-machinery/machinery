@@ -281,7 +281,7 @@ def test_recent_inbox_declares_hot_only_history(tmp_path: Path, capsys):
     assert [task["task_id"] for task in payload["tasks"]] == ["hot-worker"]
 
 
-@pytest.mark.parametrize("seat,provider", [("gemini", "agy"), ("grok", "cursor"), ("deepseek", "opencode")])
+@pytest.mark.parametrize("seat,provider", [("gemini", "agy"), ("grok", "grok"), ("deepseek", "opencode")])
 @pytest.mark.parametrize("base", ["main", "origin/main", "topic/repair", ""])
 @pytest.mark.parametrize("watchdogs", [None, (0, 0), (3600, 180), (7, 11)])
 def test_v2_launch_flag_parity_and_watchdog_forwarding(tmp_path: Path, capsys, monkeypatch, seat, provider, base, watchdogs):
