@@ -820,8 +820,10 @@ def _env_number(env: Mapping[str, str], name: str, default: float, *, integer: b
     except ValueError:
         kind = "a whole number" if integer else "a number"
         raise ValueError(f"{name}={raw!r} is not {kind}") from None
-    if not math.isfinite(value) or value < 0:
-        raise ValueError(f"{name}={raw!r} must be a finite number of zero or more")
+    if not math.isfinite(value):
+        raise ValueError(f"{name}={raw!r} must be a finite number")
+    if value < 0:
+        raise ValueError(f"{name}={raw!r} must be zero or more")
     return value
 
 
