@@ -2816,3 +2816,118 @@ def test_a_v2_policy_with_any_other_new_seat_is_refused():
         with pytest.raises(product_policy.ProductPolicyError) as exc_info:
             product_policy.parse_policy(_signed_policy(doc), file_name="admission_policy.v2.json")
         assert exc_info.value.code == "policy_outside_v2_envelope"
+
+
+# --- Release hold (#2132) ---------------------------------------------------------------------------------------------
+
+_HOLD_NONCE = "a" * 32
+_OTHER_NONCE = "b" * 32
+_HOLD_HEAD = "c" * 40
+
+
+def test_a_release_hold_holds_only_new_non_release_launches_and_ends_on_its_own(tmp_path, probe, monkeypatch):
+    """Defect class: a release hold that blocks the canary itself, never ends after a dead cut, stops workers, or
+    ends earlier for a dispatcher whose own setting is shorter than the owner's."""
+    tasks = tmp_path / "tasks"
+    _record(tasks, "running-writer", pid=11)
+    start = datetime(2026, 12, 5, 4, 0, tzinfo=UTC)
+    limits = replace(_LIMITS, max_live_write_workers=5, release_hold_s=600.0)
+    adm.write_release_hold(tasks, nonce=_HOLD_NONCE, head=_HOLD_HEAD, expires_at=start.timestamp() + 600,
+                           window_s=600.0, now=start.timestamp())
+    assert not list(tasks.glob(".release-hold*"))  # nothing left beside the record
+
+    def decide(mode, at, nonce=None):
+        if nonce is None:
+            monkeypatch.delenv(adm.ENV_RELEASE_HOLD_NONCE, raising=False)
+        else:
+            monkeypatch.setenv(adm.ENV_RELEASE_HOLD_NONCE, nonce)
+        return adm.evaluate(mode, tasks, pid_alive=lambda _pid: True, thresholds=limits, now=at)
+
+    during = start + timedelta(seconds=60)
+    for mode in ("read-only", "workspace-write"):
+        held = decide(mode, during)
+        assert not held.admitted
+        [failure] = held.failures
+        assert failure.startswith(f"{adm.RELEASE_HOLD_ACTIVE}: a release contract canary at {_HOLD_HEAD[:12]}")
+        assert "540s more" in failure
+        # The hold's own launches and the running worker are untouched.
+        assert decide(mode, during, _HOLD_NONCE).admitted
+        assert not decide(mode, during, _OTHER_NONCE).admitted
+    assert json.loads((tasks / "running-writer.json").read_text())["status"] == "running"
+    # A dead cut's hold is stale at its recorded expiry.
+    assert decide("read-only", start + timedelta(seconds=600)).admitted
+    # The record decides, not this process's shorter setting; nothing is honoured past the 3600 s ceiling.
+    record = json.loads(adm.release_hold_path(tasks).read_text())
+    adm.release_hold_path(tasks).write_text(json.dumps({**record, "expires_at": record["created_at"] + 1200}))
+    assert not decide("read-only", start + timedelta(seconds=1199)).admitted
+    assert decide("read-only", start + timedelta(seconds=1200)).admitted
+    adm.release_hold_path(tasks).write_text(json.dumps({**record, "expires_at": record["created_at"] + 7200}))
+    assert not decide("read-only", start + timedelta(seconds=3599)).admitted
+    assert decide("read-only", start + timedelta(seconds=3600)).admitted
+    # An unusable record fails closed, but only until it is as old as the setting allows a hold to be.
+    adm.release_hold_path(tasks).write_text("{not json")
+    os.utime(adm.release_hold_path(tasks), (start.timestamp(), start.timestamp()))
+    [failure] = decide("read-only", during).failures
+    assert failure.startswith(f"{adm.RELEASE_HOLD_UNREADABLE}: ") and "not a JSON object" in failure
+    assert decide("read-only", start + timedelta(seconds=600)).admitted
+    with pytest.raises(ValueError, match="above 0 and at most 3600"):
+        replace(_LIMITS, release_hold_s=3601.0)
+    monkeypatch.setenv(adm.ENV_RELEASE_HOLD_S, "120")
+    monkeypatch.setenv(adm.ENV_ADMISSION_FILE, "")
+    assert adm.load_thresholds().release_hold_s == 120.0
+
+
+def test_concurrent_release_holds_never_replace_each_other(tmp_path, monkeypatch):
+    """Defect class: two cuts' canaries race and one silently replaces or removes the other's hold, a contender
+    with a shorter setting displaces a live owner, or a dead cut's hold that admission ignores refuses the next cut."""
+    import threading
+
+    tasks = tmp_path / "tasks"
+    now = 1_000_000.0
+    barrier = threading.Barrier(2, timeout=5)
+    outcomes: dict[str, str] = {}
+
+    def claim(nonce: str) -> None:
+        barrier.wait()
+        try:
+            adm.write_release_hold(tasks, nonce=nonce, head=_HOLD_HEAD, expires_at=now + 600, window_s=600.0, now=now)
+            outcomes[nonce] = "held"
+        except adm.ReleaseHoldBusy as exc:
+            outcomes[nonce] = str(exc)
+
+    threads = [threading.Thread(target=claim, args=(nonce,)) for nonce in (_HOLD_NONCE, _OTHER_NONCE)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    [winner] = [nonce for nonce, outcome in outcomes.items() if outcome == "held"]
+    [loser] = [nonce for nonce in outcomes if nonce != winner]
+    assert outcomes[loser].startswith(f"{adm.RELEASE_HOLD_ACTIVE}: another release hold")
+    assert json.loads(adm.release_hold_path(tasks).read_text())["nonce"] == winner
+    # Only the owner removes its hold; the loser's cleanup leaves it in place.
+    assert adm.remove_release_hold(tasks, loser) is False
+    assert adm.release_hold_path(tasks).exists()
+    assert adm.remove_release_hold(tasks, winner) is True
+    assert not adm.release_hold_path(tasks).exists()
+    # An expired hold no longer blocks the next run.
+    adm.write_release_hold(tasks, nonce=winner, head=_HOLD_HEAD, expires_at=now + 60, window_s=600.0, now=now)
+    adm.write_release_hold(tasks, nonce=loser, head=_HOLD_HEAD, expires_at=now + 660, window_s=600.0, now=now + 60)
+    assert json.loads(adm.release_hold_path(tasks).read_text())["nonce"] == loser
+    # A contender with a shorter setting never displaces a live owner (this process) before its recorded expiry.
+    with pytest.raises(adm.ReleaseHoldBusy, match="539s more"):
+        adm.write_release_hold(tasks, nonce=winner, head=_HOLD_HEAD, expires_at=now + 181, window_s=60.0,
+                               now=now + 121)
+    # Admission keeps honouring that hold through its recorded expiry, whatever a dispatcher's own setting.
+    limits = replace(_LIMITS, release_hold_s=60.0)
+    assert adm.release_hold_refusal(tasks, limits, now=now + 121, holder_nonce=None).startswith(adm.RELEASE_HOLD_ACTIVE)
+    # Once the owner is dead, the next canary reclaims its hold by the current setting and is never refused by it.
+    probed: list[int] = []
+    monkeypatch.setattr(adm, "process_alive", lambda pid: probed.append(pid) or False)
+    adm.write_release_hold(tasks, nonce=winner, head=_HOLD_HEAD, expires_at=now + 181, window_s=60.0, now=now + 121)
+    assert json.loads(adm.release_hold_path(tasks).read_text())["nonce"] == winner and probed == [os.getpid()]
+    assert adm.release_hold_refusal(tasks, limits, now=now + 122, holder_nonce=winner) is None
+    assert adm.release_hold_refusal(tasks, limits, now=now + 122, holder_nonce=loser).startswith(adm.RELEASE_HOLD_ACTIVE)
+    with pytest.raises(ValueError, match="within its 60s window"):
+        adm.write_release_hold(tasks, nonce=winner, head=_HOLD_HEAD, expires_at=now + 300, window_s=60.0,
+                               now=now + 121)

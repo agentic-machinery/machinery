@@ -491,6 +491,41 @@ does these steps in order:
      At cut time, the candidate gate validates the models and catalog that this
      release installs together. A failing route or an incomplete run
      stops the cut before the tag. PR merge does not require these receipts.
+   - **Release hold (#2132).** A busy fleet must not fail the canary. When
+     the canary starts, it writes one release hold (`release-hold.state` in
+     the task store, under the dispatch admission lock). The hold carries a
+     per-run nonce, the head and an expiry `DISPATCH_RELEASE_HOLD_S` seconds
+     ahead (default 900, at most 3600; set it in the dispatch admission
+     environment file, so the cut and the canary resolve the same value). While the hold is active, dispatch admission refuses
+     every new launch that does not name the hold's nonce with exit 3 and
+     `release_hold_active`. Running workers are not touched, so they free
+     memory reserves for the canary. `--force-admission` still overrides the
+     hold, attributed like any other override. The canary's four route units
+     carry the nonce, so the hold never refuses them. They still pass the
+     ordinary admission checks.
+
+     A route is retried, with backoff from 5 s up to 60 s, only when the
+     dispatcher exits 3 with its admission refusal line and no task record
+     holds the route's task id. That combination is a refusal before
+     launch. Any other outcome is handled as before; this includes a
+     missing completion record, which may mean a run started. No retry
+     starts at or after the hold's expiry. A route still refused then fails
+     with `admission_wait_timed_out`, not `route completion unknown`. Each
+     route's refusal reasons reach the cut log, including for a route that
+     later passes. The cut gives the canary 2400 s plus
+     `DISPATCH_RELEASE_HOLD_S` before it stops it. The canary removes its
+     own hold when it returns. Every dispatcher honours the hold until
+     its recorded `expires_at`, at most 3600 s after `created_at`. The
+     record decides, not each dispatcher's own setting, so a dead cut's hold
+     ends on its own and all launches agree on when. An unreadable hold file
+     has no expiry to trust: it refuses launches (`release_hold_unreadable`)
+     only until it is `DISPATCH_RELEASE_HOLD_S` old. A second canary cannot
+     replace another run's hold while that run's process is alive and the
+     hold has not expired; it stops with `release_hold_active`. A dead
+     owner's hold can be replaced once it is `DISPATCH_RELEASE_HOLD_S` old
+     by the new canary's setting. The hold only works when the host's installed
+     dispatcher includes this admission check: fleet launches go through
+     the installed release, not the candidate.
 
    Every outcome of this step except a pass stops the cut before the tag, so
    nothing is published and no version is consumed: a failing check, a
