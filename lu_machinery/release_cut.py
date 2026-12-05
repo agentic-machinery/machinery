@@ -2012,7 +2012,7 @@ class Cut:
             f"Withdrawn: release acceptance failed at {cause}.\n\n" + self.section, yanked=True))
         return f"{tag} {release}: " + "; ".join(done)
 
-    def post_release(self, section: str, *, yanked: bool = False, product: Path | None = None) -> int:
+    def post_release(self, section: str, *, yanked: bool = False, product_commit: str | None = None) -> int:
         """One PR: record the released section in CHANGELOG.md and move main to the next version."""
         self.step = "post-release PR"
         clone = self.work / "machinery"
@@ -2045,23 +2045,20 @@ class Cut:
             path.write_text(bump_version_file(name, path.read_text(encoding="utf-8"), self.version, upcoming),
                             encoding="utf-8")
         version_files = list(VERSION_FILES)
-        if product is not None:
-            # Acceptance ran on the adoption commit. Its parent is the product
-            # main revision the next wheel can check out, even before adoption lands.
-            commit = self.git(product, "rev-parse", "HEAD^")
-            if commit != self.git(product, "rev-parse", "refs/remotes/origin/main"):
-                raise CutError("accepted product commit is not based on the pinned product main")
+        if product_commit is not None:
             pin_name = ".github/workflows/product-consumer.pin"
             pin = clone / pin_name
             current = pin.read_text(encoding="utf-8")
             original = self.git(clone, "show", f"{self.head}:{pin_name}")
             if current.strip() == original:
-                updated, count = re.subn(r"(?m)^commit [a-f0-9]{40}$", f"commit {commit}", current)
+                updated, count = re.subn(r"(?m)^commit [a-f0-9]{40}$", f"commit {product_commit}", current)
                 if count != 1:
                     raise CutError(f"{pin_name} must contain exactly one full commit pin")
                 pin.write_text(updated, encoding="utf-8")
                 version_files.append(pin_name)
-                post_text += f"\nPins product main at `{commit}`, the base of the adoption commit tested by the cut.\n"
+                post_text += (
+                    f"\nPins product main at `{product_commit}`, the base of the adoption commit tested by the cut.\n"
+                )
             else:
                 self.say("product consumer pin changed on machinery main during the cut; retaining the reviewed pin")
         if (clone / "uv.lock").is_file():
@@ -2219,8 +2216,10 @@ def execute(cut: Cut) -> int:
         "- Product key tests and the Verify Agent Deployment entry point passed with the candidate wheel.\n"
         f"- Review-contract canary at `{cut.head}`: {'; '.join(table)}; receipt check passed."
     )
+    # The accepted adopt commit retains its base even if the adoption push refreshed origin/main.
+    product_commit = cut.git(product, "rev-parse", "--verify", "HEAD^1^{commit}")
     cut.promote(release_body(cut, section, files, consumer_lock, ci, acceptance))
-    post = cut.post_release(section, product=product)
+    post = cut.post_release(section, product_commit=product_commit)
     cut.alert_cto(
         f"release-cut: lu-machinery {cut.version} released from {cut.head}. Adopt PR "
         f"{cut.product_repo}#{cut.adopt_pr} is ready and post-release PR {cut.machinery_repo}#{post} is open; "

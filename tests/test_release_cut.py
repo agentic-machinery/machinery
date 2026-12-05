@@ -480,7 +480,11 @@ def test_created_commit_message_declares_x_agent_and_x_verified(tmp_path, monkey
     _git(product, "switch", "-c", "accepted-adoption")
     cut.git(product, *cut.committer(), "-c", "core.hooksPath=/dev/null",
             "commit", "--allow-empty", "-m", "Accepted adoption")
-    assert cut.post_release("### Changed\n\n- Note\n", product=product) == 633
+    _git(product_seed, "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "Product main advances")
+    cut.fetch_public_main(product, str(product_seed))
+    assert cut.git(product, "rev-parse", "origin/main") != product_main
+    accepted_base = cut.git(product, "rev-parse", "--verify", "HEAD^1^{commit}")
+    assert cut.post_release("### Changed\n\n- Note\n", product_commit=accepted_base) == 633
     assert cut.git(machinery, "show", f"HEAD:{pin_name}") == f"commit {product_main}\ntest tests/test_hooks.py"
     assert product_main != _git(product, "rev-parse", "HEAD")
     _git(product, "switch", "main")
@@ -1726,6 +1730,7 @@ def test_release_is_not_published_before_its_contract_canary_passes(monkeypatch,
         monkeypatch.setattr(cut, step, lambda *_a: None)
     for step in ("publish", "open_adopt_pr", "consumer_collection"):
         monkeypatch.setattr(cut, step, lambda *_a, _s=step, **_k: order.append(_s) or "1 test collected")
+    monkeypatch.setattr(cut, "git", lambda *_: HEAD)
     monkeypatch.setattr(cut, "post_release", lambda *_a, **_k: 1)
 
     def contract_canary():
