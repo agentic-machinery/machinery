@@ -632,10 +632,10 @@ def _bounded(value: object) -> bool:
         isinstance(key, str) and len(key) <= 64 and (item is None or type(item) is int) for key, item in value.items())
 
 
-def _ledger(directory: int, names: Sequence[str], task_id: str, fields: Sequence[str],
+def _ledger(directory: int, names: Sequence[str], ids: Sequence[str], fields: Sequence[str],
             settings: QuerySettings) -> dict[str, Any]:
-    """Count the records naming ``task_id`` in the ``names`` files of one store (a cheap byte filter first)."""
-    needle = json.dumps(task_id).encode()
+    """Count the records naming one of ``ids`` in the ``names`` files of one store (a cheap byte filter first)."""
+    needles = [json.dumps(task_id).encode() for task_id in ids]
     count = unparsed = 0
     newest: Mapping[str, Any] | None = None
     for name in names:
@@ -649,14 +649,14 @@ def _ledger(directory: int, names: Sequence[str], task_id: str, fields: Sequence
             if os.fstat(stream.fileno()).st_size > settings.ledger_max_bytes:
                 return {"state": "unknown", "reason": "store_oversize"}
             for line in stream:
-                if needle not in line:
+                if not any(needle in line for needle in needles):
                     continue
                 try:
                     record = json_depth.loads(line, max_depth=64)
                 except (ValueError, RecursionError):
                     unparsed += 1
                     continue
-                if isinstance(record, dict) and record.get("task_id") == task_id:
+                if isinstance(record, dict) and record.get("task_id") in ids:
                     count += 1
                     newest = record
     if count:
@@ -669,7 +669,7 @@ def _ledger(directory: int, names: Sequence[str], task_id: str, fields: Sequence
     return {"state": "missing", "reason": "no_record_of_the_task"}
 
 
-def _ledger_source(batch_state: Path, parts: Sequence[str], pattern: str, task_id: str, fields: Sequence[str],
+def _ledger_source(batch_state: Path, parts: Sequence[str], pattern: str, ids: Sequence[str], fields: Sequence[str],
                    settings: QuerySettings) -> dict[str, Any]:
     try:
         directory = _open_store(batch_state, parts)
@@ -679,7 +679,7 @@ def _ledger_source(batch_state: Path, parts: Sequence[str], pattern: str, task_i
         return {"state": "unknown", "reason": "store_unreadable"}
     try:
         names = sorted(name for name in os.listdir(directory) if re.fullmatch(pattern, name))
-        return _ledger(directory, names, task_id, fields, settings) if names else {
+        return _ledger(directory, names, ids, fields, settings) if names else {
             "state": "missing", "reason": "no_store"}
     except OSError:
         return {"state": "unknown", "reason": "store_unreadable"}
@@ -687,11 +687,11 @@ def _ledger_source(batch_state: Path, parts: Sequence[str], pattern: str, task_i
         os.close(directory)
 
 
-def _log_sources(batch_state: Path, task_id: str, nonces: Iterable[str],
+def _log_sources(batch_state: Path, ids: Sequence[str], runs: Iterable[tuple[str, str]],
                  settings: QuerySettings) -> dict[str, dict[str, Any]]:
-    """The task's own log files by stream: their sizes, never their text or location."""
-    names = {stream: f"{task_id}.{stream}.log" for stream in _LOG_STREAMS}
-    names.update({f"sources.{nonce}": f"{task_id}.{nonce}.sources.jsonl" for nonce in sorted(nonces)})
+    """The task's own log files by stream: their count and total size, never their text or location."""
+    names = {stream: [f"{task_id}.{stream}.log" for task_id in ids] for stream in _LOG_STREAMS}
+    names.update({f"sources.{nonce}": [f"{task_id}.{nonce}.sources.jsonl"] for task_id, nonce in sorted(runs)})
     try:
         directory = _open_store(batch_state, settings.task_log_dir)
     except FileNotFoundError:
@@ -700,30 +700,35 @@ def _log_sources(batch_state: Path, task_id: str, nonces: Iterable[str],
         return {"logs": {"state": "unknown", "reason": "store_unreadable"}}
     found: dict[str, dict[str, Any]] = {}
     try:
-        for stream, name in names.items():
-            try:
-                fd = safe_open_below(directory, name, os.O_RDONLY)
-            except FileNotFoundError:
-                if stream in _LOG_STREAMS:
+        for stream, files in names.items():
+            sizes = []
+            for name in files:
+                try:
+                    fd = safe_open_below(directory, name, os.O_RDONLY)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    found[stream] = {"state": "unknown", "reason": "store_unreadable"}
+                    break
+                try:
+                    sizes.append(os.fstat(fd).st_size)
+                finally:
+                    os.close(fd)
+            else:
+                if sizes:
+                    found[stream] = {"state": "present", "count": len(sizes), "bytes": sum(sizes)}
+                elif stream in _LOG_STREAMS:  # a run without a Sources relay writes no capture
                     found[stream] = {"state": "missing", "reason": "no_record_of_the_task"}
-                continue  # a run without a Sources relay writes no capture
-            except OSError:
-                found[stream] = {"state": "unknown", "reason": "store_unreadable"}
-                continue
-            try:
-                found[stream] = {"state": "present", "bytes": os.fstat(fd).st_size}
-            finally:
-                os.close(fd)
     finally:
         os.close(directory)
     return found
 
 
-def _trace_source(own: Sequence[Mapping[str, Any]], task_id: str, settings: QuerySettings) -> dict[str, Any]:
+def _trace_source(own: Sequence[Mapping[str, Any]], ids: Sequence[str], settings: QuerySettings) -> dict[str, Any]:
     spans = [{"trace_id": event["trace_id"], "span_id": event.get("span_id"),
               "parent_span_id": event.get("parent_span_id"), "run_nonce": event.get("run_nonce")}
              for event in sorted(own, key=_event_time)
-             if event["event_type"] in {emit.SETTLEMENT_EVENT, emit.REVIEW_EVENT} and event.get("task_id") == task_id
+             if event["event_type"] in {emit.SETTLEMENT_EVENT, emit.REVIEW_EVENT} and event.get("task_id") in ids
              and isinstance(event.get("trace_id"), str)]
     if not spans:
         return {"state": "missing", "reason": "no_trace_context_recorded"}
@@ -738,20 +743,23 @@ def _kind_state(sources: Mapping[str, Mapping[str, Any]]) -> str:
 
 def task_records(read: _Read, task_id: str, own: Sequence[Mapping[str, Any]], selected: Sequence[Mapping[str, Any]],
                  *, settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
-    """One task's events, metrics, logs and traces by kind; a public caller gets only the public v2 log."""
+    """One task's events, metrics, logs and traces by kind; a public caller gets only the public v2 log.
+
+    A refused dispatch looked up by the ID its caller requested is stored under the refusal's own ``task_id``, so
+    every ``task_id`` the task's events name is searched."""
     mine = [event for event in own if _matches_task(event, task_id)]
+    ids = sorted({task_id, *(event["task_id"] for event in mine if isinstance(event.get("task_id"), str))})
     by_type = Counter(event["event_type"] for event in mine)
     sources: dict[str, dict[str, dict[str, Any]]] = {kind: {} for kind in RECORD_KINDS}
     sources["events"]["telemetry_v2"] = {"state": "present", "count": len(mine), "by_type": dict(sorted(by_type.items())),
                                          "linked": len(selected) - len(mine)}
-    sources["traces"]["trace_context"] = _trace_source(own, task_id, settings)
+    sources["traces"]["trace_context"] = _trace_source(own, ids, settings)
     trusted = read.caller is TRUSTED_CALLER
     for kind, name, parts, pattern, fields in settings.task_ledgers:
-        sources[kind][name] = (_ledger_source(read.batch_state, parts, pattern, task_id, fields, settings)
+        sources[kind][name] = (_ledger_source(read.batch_state, parts, pattern, ids, fields, settings)
                                if trusted else dict(_WITHHELD))
-    nonces = {event["run_nonce"] for event in mine
-              if event["event_type"] == emit.SETTLEMENT_EVENT and isinstance(event.get("run_nonce"), str)}
-    sources["logs"] = (_log_sources(read.batch_state, task_id, nonces, settings) if trusted
+    runs = {(event["task_id"], event["run_nonce"]) for event in mine if event["event_type"] == emit.SETTLEMENT_EVENT}
+    sources["logs"] = (_log_sources(read.batch_state, ids, runs, settings) if trusted
                        else {stream: dict(_WITHHELD) for stream in _LOG_STREAMS})
     return {kind: {"state": _kind_state(sources[kind]), "sources": sources[kind]} for kind in RECORD_KINDS}
 

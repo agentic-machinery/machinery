@@ -938,6 +938,10 @@ def test_query_reports_missing_record_types(batch_state: Path, tmp_path: Path,
         f'{{"task_id": "{_TASK}", broken\n', encoding="utf-8")
     receipts = query.trace(read, _TASK)["result"]["records"]["metrics"]["sources"]["verdict_receipts"]
     assert receipts == {"state": "unknown", "reason": "unparsed_lines_name_the_task"}
+    with (batch_state / "model-stats" / "rows.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write('{"task_id": "heldout-capacity-1", "status": "never_started"}\n')
+    asked = query.trace(read, "heldout-capacity-asked-1")["result"]["records"]["metrics"]["sources"]["model_stats"]
+    assert asked["state"] == "present"  # a refusal looked up by its requested ID: its row is under its own ID
     for answer in (trusted, public, records, oversize):
         for found in answer.values() if "state" not in answer else (answer,):
             assert found["state"] in {"present", "missing", "unknown", "withheld"} and found["sources"]

@@ -73,13 +73,15 @@ How to read the answers:
   | --- | --- |
   | `events` | `telemetry_v2` (this log: `count` and `by_type` of the events naming the task, `linked` for the PR, review and CI events joined to it), `telemetry_v1` (the legacy event files), `primary_integrity` |
   | `metrics` | `model_stats` (the settlement row; `latest` gives its status, times, duration and tokens), `review_publications`, `verdict_receipts`, `finding_outcomes`, `api_usage` |
-  | `logs` | `stdout` and `stderr` (the task's own log files) and `sources.<run_nonce>` (a run's Sources relay capture); sizes only, never text or locations |
+  | `logs` | `stdout` and `stderr` (the task's own log files) and `sources.<run_nonce>` (a run's Sources relay capture); file `count` and total `bytes` only, never text or locations |
   | `traces` | `trace_context`: the trace and span IDs on the task's settlement and review events |
 
   A source is `present` (with a `count` or `bytes`), `missing` (`no_store`, or `no_record_of_the_task`), `unknown`
   (`store_unreadable`, `store_oversize` past `QuerySettings.ledger_max_bytes`, or `unparsed_lines_name_the_task`) or
   `withheld` (`trusted_scope_only`: public callers read only the public v2 log). A kind is `present` when any source
   is, else `unknown`, `withheld` or `missing`, in that order: missing data is never an empty list or a zero.
+  A refused dispatch looked up by the ID its caller requested is stored under the refusal's own `task_id`; both
+  IDs are searched.
   `ci.result`, `merge_group.result` and `pr.landed` are PR records written by the keeper and closeout. They carry no
   `task_id` and join a task through its recorded span and PR, as in `timeline`.
 
