@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 from contextlib import chdir, redirect_stderr, redirect_stdout
@@ -1464,6 +1465,32 @@ def test_checklist_edit_is_judged_with_the_merge_base_copy(tmp_path):
     assert report["code_owners"]["source"]["kind"] == "merge-base"
     assert report["code_owners"]["unmapped"] == ["app.py"]
     assert not state_file.exists()
+
+
+def test_review_tool_runs_git_where_opsec_shim_can_list_commands(tmp_path, monkeypatch):
+    """Defect class: the review tool runs Git with an environment under which the OPSEC shim cannot list Git's commands."""
+    from lu_machinery.orchestration.fleet_repos import FleetRepo
+    from lu_machinery.review import target_resolution
+
+    repo = _init_repo(tmp_path)
+    _commit_judge_inputs(repo)
+    _git(repo, "remote", "add", "origin", "https://github.com/example/checklist.git")
+    head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    catalog = {"checklist-fixture": FleetRepo("checklist-fixture", "example/checklist", "checklist", "public-labs")}
+    monkeypatch.setattr(target_resolution, "load_fleet_repos", lambda: catalog)
+    shim_dir = Path(__file__).resolve().parents[2] / "lu_machinery" / "agent_runtime" / "shims"
+    monkeypatch.setenv("PATH", str(shim_dir), prepend=os.pathsep)
+
+    result = _run_cli(
+        tmp_path / "state.json", "checklist", "--base", "trunk", "--head", head,
+        "--repo-root", str(repo), "--repo", "checklist-fixture",
+    )
+
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["head"] == head
+    assert report["checklist_source"]["commit"] == head
+    assert report["checklist_items"] == 1
 
 
 def test_checklist_sees_a_gitlink_the_head_gitmodules_ignores(tmp_path):
