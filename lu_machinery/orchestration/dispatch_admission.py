@@ -2928,9 +2928,9 @@ def _read_release_hold(path: Path, now: float) -> dict[str, Any] | None:
     if len(data) > _RELEASE_HOLD_MAX_BYTES:
         raise ValueError(f"larger than {_RELEASE_HOLD_MAX_BYTES} bytes")
     try:
-        record = json.loads(data.decode("utf-8"), parse_constant=_reject_json_constant,
-                            object_pairs_hook=_no_duplicate_object_pairs)
-    except ValueError:
+        record = json_depth.loads(data.decode("utf-8"), max_depth=4, parse_constant=_reject_json_constant,
+                                  object_pairs_hook=_no_duplicate_object_pairs)
+    except (ValueError, RecursionError):
         raise ValueError("not a JSON object") from None
     if not isinstance(record, dict) or record.get("schema") != RELEASE_HOLD_SCHEMA:
         raise ValueError(f"not a {RELEASE_HOLD_SCHEMA} record")
