@@ -899,8 +899,9 @@ def read_pace_config(path: Path | None = None) -> dict[str, Any]:
     if (not isinstance(data, dict) or data.get("schema_version") != PACE_CONFIG_SCHEMA
             or data.keys() - {"schema_version", "subscription_pools", "credit_pools"}):
         raise PaceConfigError("pace_config_invalid")
-    subscriptions_raw = data.get("subscription_pools") or {}
-    credits_raw = data.get("credit_pools") or {}
+    # An absent or empty (null) section is an empty map; any other non-mapping value is invalid.
+    subscriptions_raw = {} if data.get("subscription_pools") is None else data["subscription_pools"]
+    credits_raw = {} if data.get("credit_pools") is None else data["credit_pools"]
     if not isinstance(subscriptions_raw, dict) or not isinstance(credits_raw, dict):
         raise PaceConfigError("pace_config_invalid")
     return {
@@ -929,18 +930,21 @@ class PaceReadings:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        # pool -> (used percent, reset, read time, detected window start or None, first read of this window)
-        self._windows: dict[str, tuple[float, datetime, datetime, datetime | None, datetime]] = {}
+        # pool -> (used percent, reset, read time, early reset (its read time and used percent) or None,
+        #          first read of this window)
+        self._windows: dict[str, tuple[float, datetime, datetime, tuple[datetime, float] | None, datetime]] = {}
         # pool -> (baseline balance, baseline time, last balance, last time)
         self._credits: dict[str, tuple[float, datetime, float, datetime]] = {}
 
     def window_start(
         self, pool: str, used: float, reset: datetime, read_at: datetime, window: timedelta,
-    ) -> tuple[datetime, str]:
-        """A fixed-anchor window's start and its source (:data:`WINDOW_START_SOURCES`).
+    ) -> tuple[datetime, str, float | None]:
+        """A fixed-anchor window's start, its source (:data:`WINDOW_START_SOURCES`) and its baseline.
 
         The anchor's window, or a later early reset seen on the meter. A window this process
-        did not watch from its start keeps the anchor's start as ``anchor_fallback``.
+        did not watch from its start keeps the anchor's start as ``anchor_fallback``. The baseline
+        is the used percent the meter showed at an early reset (``None`` otherwise): use since
+        that reset is the rise above it, never the level itself.
         """
         derived = reset - window
         with self._lock:
@@ -949,13 +953,13 @@ class PaceReadings:
             if last is not None and abs((reset - last[1]).total_seconds()) <= _RESET_JITTER_S:
                 started, first_seen = last[3], min(last[4], read_at)
                 if read_at > last[2] and used <= last[0] - _EARLY_RESET_DROP_PCT:
-                    started = read_at
+                    started = (read_at, used)
             if last is None or read_at >= last[2]:
                 self._windows[pool] = (used, reset, read_at, started, first_seen)
-        if started is not None and derived < started < reset:
-            return started, "early_reset"
+        if started is not None and derived < started[0] < reset:
+            return started[0], "early_reset", started[1]
         watched = (first_seen - derived).total_seconds() <= _WATCHED_FROM_START_S
-        return derived, "meter" if watched else "anchor_fallback"
+        return derived, "meter" if watched else "anchor_fallback", None
 
     def credit_burn(self, pool: str, balance: float, read_at: datetime) -> float | None:
         """Units per hour spent since the baseline; ``None`` until the baseline is old enough."""
@@ -1004,8 +1008,10 @@ def _credit_renewal(plan: Mapping[str, Any], anchor: str | None, now: datetime) 
     moment = None
     if isinstance(renews, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", renews):
         try:
-            moment = datetime.fromisoformat(renews).replace(tzinfo=UTC)
-        except ValueError:
+            # A plan renewal date covers its whole UTC day (plan facts count it as 0 days away):
+            # the cycle ends at the first instant after it.
+            moment = datetime.fromisoformat(renews).replace(tzinfo=UTC) + timedelta(days=1)
+        except (ValueError, OverflowError):
             moment = None
     if moment is None and anchor is not None:
         moment = _moment(anchor)
@@ -1171,14 +1177,14 @@ def pool_status(
     reset = _moment(weekly.get("resets_at"))
     used = _window_used_pct(weekly)
     read_at = _moment(reading.get("read_at"))
-    window_start = model_target = start_source = None
+    window_start = model_target = start_source = reset_used = None
     if model is not None and reset is not None and reset > now:
         window = timedelta(hours=model["window_hours"])
         # A rolling window's meter reports every reset itself; only a fixed anchor can hide one.
         window_start, start_source = reset - window, "meter" if model["reset_model"] == "rolling" else "anchor_fallback"
         if (model["reset_model"] == "fixed_anchor" and readings is not None and pool is not None
                 and used is not None and read_at is not None and reading.get("status") == "fresh"):
-            window_start, start_source = readings.window_start(pool, used, reset, read_at, window)
+            window_start, start_source, reset_used = readings.window_start(pool, used, reset, read_at, window)
         model_target = _model_target(model, reset, window_start, now)
     target, target_reason, conserve, reserve = _pool_target(pool, reset, plans or {}, now, model_target)
     targeted = target_reason == "plan" or (target is not None and target != reset)
@@ -1229,9 +1235,12 @@ def pool_status(
     if burn is None:
         return result
     meter_start = reset - timedelta(minutes=window_minutes or _WEEKLY_MINUTES)
-    if window_start is not None and window_start > meter_start and read_at > window_start:
-        # An early reset seen on the meter: the use so far belongs to the window since then.
-        burn = used * 3600.0 / (read_at - window_start).total_seconds()
+    if start_source == "early_reset" and window_start is not None and reset_used is not None:
+        # Since an early reset the burn is the rise above the level the meter showed at it; at the
+        # reset reading itself no time has passed, so the current burn is not yet measured.
+        if read_at <= window_start:
+            return result
+        burn = max(0.0, used - reset_used) * 3600.0 / (read_at - window_start).total_seconds()
     runout_at = _moment(pace.get("runs_out_at"))
     if runout_at is not None and runout_at > read_at:
         burn = left * 3600.0 / (runout_at - read_at).total_seconds()
