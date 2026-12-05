@@ -3,28 +3,28 @@
 from __future__ import annotations
 
 import json
-import time
-from contextlib import contextmanager
 import os
 import sqlite3
+import time
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from lu_machinery.api.fleet_workers_collect import UNATTRIBUTED_HOST_ID, reset_workers_payload_cache
-from lu_machinery.api.main import app
 from lu_machinery.api import fleet_workers_router
-from lu_machinery.api.observer_presence import PresenceRequest, reset_observer_presence, upsert_presence
+from lu_machinery.api.fleet_workers_collect import UNATTRIBUTED_HOST_ID, workers_payload
+from lu_machinery.api.monitor_context import fixture_context
+from lu_machinery.api.observer_presence import PresenceRequest, upsert_presence
 from lu_machinery.api.occupancy_local import write_marker
-from lu_machinery.api.project_state_router import reset_local_document_cache
-from lu_machinery.api.project_state_store import reset_project_state_store
+from lu_machinery.api.project_state_store import upsert_report
+
 
 @contextmanager
-def _snapshot_client(ctx=None):
+def _snapshot_client(ctx):
     snapshot_app = FastAPI()
-    snapshot_app.state.ctx = ctx or app.state.ctx
+    snapshot_app.state.ctx = ctx
     snapshot_app.include_router(fleet_workers_router.router, prefix="/api/fleet")
     with TestClient(snapshot_app) as running:
         deadline = time.monotonic() + 5
@@ -39,8 +39,8 @@ def _snapshot_client(ctx=None):
         yield running
 
 
-def _workers_get(path):
-    with _snapshot_client() as running:
+def _workers_get(path, ctx):
+    with _snapshot_client(ctx) as running:
         return running.get(path)
 
 
@@ -55,13 +55,9 @@ def _host_by_id(payload: dict, host_id: str) -> dict:
 
 def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch) -> None:
     """Exercise real adapters on fixture stores without monkeypatching the collector."""
-    reset_project_state_store()
-    reset_observer_presence()
-    reset_local_document_cache()
-    reset_workers_payload_cache()
-
-    tasks = tmp_path / "tasks"
-    tasks.mkdir()
+    ctx = fixture_context(tmp_path)
+    tasks = ctx.roots.batch_state_dir / "tasks"
+    tasks.mkdir(parents=True)
     started = datetime.now(UTC).isoformat()
     (tasks / "live-task.json").write_text(
         json.dumps(
@@ -81,28 +77,66 @@ def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch)
     markers = tmp_path / "markers"
     write_marker(kind="service", task_id="svc-1", host_id="host-worker", agent="codex", path=markers)
 
-    upsert_presence(PresenceRequest(agent="cursor", task_id="observe-1", status="working"))
-
-    monkeypatch.setenv("MONITOR_OCCUPANCY_HOST_IDS", "teach-box=host-teacher,worker-box=host-worker")
+    monkeypatch.setenv("MONITOR_OCCUPANCY_HOST_IDS", "fixture-a=host-teacher,fixture-b=host-worker")
     monkeypatch.setenv("LU_MONITOR_HOST_ID", "host-worker")
     monkeypatch.setenv("MONITOR_OCCUPANCY_MARKERS", str(markers))
-    monkeypatch.setattr("lu_machinery.api.delegate_router._tasks_dir", lambda ctx=None: tasks)
+    upsert_presence(PresenceRequest(agent="cursor", task_id="observe-1", status="working"), store=ctx.stores.presence_store)
+    upsert_presence(
+        PresenceRequest(agent="claude", task_id="review-1", status="working", host_id="host-teacher"),
+        store=ctx.stores.presence_store,
+    )
+    upsert_report({
+        "host_id": "host-teacher", "collected_at": started.replace("+00:00", "Z"),
+        "workers": [{"kind": "job", "agent": "codex", "id": "remote-job", "state": "live", "age_s": 2}],
+    }, store=ctx.stores.report_store)
+    _seed_local_driver_lease(ctx.roots.session_streams_db_path)
+    with sqlite3.connect(ctx.roots.session_streams_db_path) as db:
+        db.execute(
+            "UPDATE stream_leases SET holder_harness = ?, holder_agent = ?, holder_task_id = ?, holder_instance_id = ?",
+            ("dispatch-turn", "cursor", "live-task", "probe-nonce-1234"),
+        )
+        db.execute("INSERT INTO sessions VALUES ('epic:7300', 'sess-other', 'open')")
+        db.execute(
+            """INSERT INTO stream_leases
+               SELECT 'epic:7300', 'sess-other', state, 'claude', 'claude-code',
+                      'inst-other', 'task-other', 'unmapped-fixture', heartbeat_at, expires_at
+               FROM stream_leases""",
+        )
 
-    response = _workers_get("/api/fleet/workers/v1?host_id=host-worker")
+    response = _workers_get("/api/fleet/workers/v1?host_id=host-worker", ctx)
     assert response.status_code == 200
     payload = response.json()
     assert payload["schema"] == "monitor-fleet-workers.v1"
     assert isinstance(payload["hosts"], list)
     host = _host_by_id(payload, "host-worker")
     assert host["workers_status"] == "reported"
+    assert host["worker_freshness"] == "fresh"
     kinds = {row["kind"] for row in host["workers"]}
     assert "delegate" in kinds
     delegate = next(row for row in host["workers"] if row["kind"] == "delegate")
     assert delegate["state"] == "live"
     assert delegate["harness"] is None and delegate["epic"] is None
+    driver = next(row for row in host["workers"] if row["kind"] == "driver")
+    assert driver["id"] == f"turn-{delegate['run_id']}"
+    assert driver["task_id"] == "live-task"
+    assert driver["represented_by_dispatch"] is True
+    assert "probe-nonce-1234" not in response.text
+    local = workers_payload(
+        host_id="host-worker", tasks_dir=tasks, session_db=ctx.roots.session_streams_db_path, markers_root=markers,
+    )
+    assert local["counts"]["live"] == 2  # One dispatch and one marker.
 
-    observer = _host_by_id(_workers_get("/api/fleet/workers/v1?host_id=cloud-observer").json(), "cloud-observer")
-    assert any(row["kind"] == "observer" for row in observer["workers"])
+    combined = _workers_get("/api/fleet/workers/v1", ctx).json()
+    assert UNATTRIBUTED_HOST_ID not in {host["host_id"] for host in combined["hosts"]}
+    assert [row["task_id"] for row in combined["unmapped_workers"]] == ["task-other"]
+    assert "unmapped-fixture" not in json.dumps(combined)
+    observer = _host_by_id(combined, "cloud-observer")
+    assert [row["task_id"] for row in observer["workers"]] == ["observe-1"]
+    remote = _host_by_id(combined, "host-teacher")
+    assert remote["freshness"] == "fresh"
+    assert {(row["kind"], row["task_id"]) for row in remote["workers"]} == {
+        ("observer", "review-1"), ("job", "remote-job"),
+    }
 
     print(
         "UNMOCKED_WORKERS_PROBE_OK",
@@ -153,18 +187,12 @@ def _seed_local_driver_lease(db_path: Path) -> None:
 
 def test_unmocked_local_host_driver_lease_in_unattributed_bucket(tmp_path: Path, monkeypatch) -> None:
     """Driver lease with holder_host_id local must surface under unattributed, not vanish."""
-    reset_project_state_store()
-    reset_observer_presence()
-    reset_local_document_cache()
-    reset_workers_payload_cache()
-
-    db = tmp_path / "session_streams.db"
-    _seed_local_driver_lease(db)
-    monkeypatch.setattr(app.state, "ctx", app.state.ctx.with_roots(session_streams_db_path=db))
-    monkeypatch.setenv("MONITOR_OCCUPANCY_HOST_IDS", "teach-box=host-teacher,worker-box=host-worker")
+    ctx = fixture_context(tmp_path)
+    _seed_local_driver_lease(ctx.roots.session_streams_db_path)
+    monkeypatch.setenv("MONITOR_OCCUPANCY_HOST_IDS", "fixture-a=host-teacher,fixture-b=host-worker")
     monkeypatch.setenv("LU_MONITOR_HOST_ID", "host-teacher")
 
-    response = _workers_get("/api/fleet/workers/v1")
+    response = _workers_get("/api/fleet/workers/v1", ctx)
     assert response.status_code == 200
     payload = response.json()
     unattributed = _host_by_id(payload, UNATTRIBUTED_HOST_ID)
@@ -172,7 +200,7 @@ def test_unmocked_local_host_driver_lease_in_unattributed_bucket(tmp_path: Path,
     worker_ids = {row["id"] for row in unattributed["workers"]}
     assert worker_ids == {"inst-local-7265"}
     assert unattributed["freshness"] == "unknown"
-    filtered_response = _workers_get("/api/fleet/workers/v1?host_id=unattributed")
+    filtered_response = _workers_get("/api/fleet/workers/v1?host_id=unattributed", ctx)
     assert filtered_response.status_code == 200
     filtered = filtered_response.json()
     assert [host["host_id"] for host in filtered["hosts"]] == [UNATTRIBUTED_HOST_ID]
@@ -196,8 +224,6 @@ def test_unmocked_local_host_driver_lease_in_unattributed_bucket(tmp_path: Path,
 def test_workers_snapshot_never_collects_on_requests(tmp_path, monkeypatch):
     """First and expired filtered GETs must not collect workers or local reports."""
     from lu_machinery.api import fleet_workers_collect, occupancy_local, state_helpers
-    from lu_machinery.api.monitor_context import fixture_context
-
     ctx = fixture_context(tmp_path)
     tasks = ctx.roots.batch_state_dir / "tasks"
     tasks.mkdir(parents=True)

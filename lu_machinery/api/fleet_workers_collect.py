@@ -9,6 +9,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -26,8 +27,8 @@ from lu_machinery.api.fleet_workers_models import (
     worker_row_dict,
 )
 from lu_machinery.api.fleet_workers_sanitize import validate_worker_row_dict
-from lu_machinery.api.observer_presence import list_live
-from lu_machinery.api.occupancy import DEFAULT_HOST_IDS, QUERYABLE_DEFAULT_HOST_IDS, parse_host_id_map
+from lu_machinery.api.observer_presence import ObserverPresence, list_live
+from lu_machinery.api.occupancy import DEFAULT_HOST_IDS, MAC_OPERATOR_HOST_ID, parse_host_id_map
 from lu_machinery.api.occupancy_local import (
     DEFAULT_MARKER_TTL_S,
     OccupancyRead,
@@ -42,11 +43,7 @@ from lu_machinery.api.occupancy_local import (
 )
 from lu_machinery.api.occupancy_sanitize import CLOUD_OBSERVER_HOST_ID, opaque_host_id, safe_field
 from lu_machinery.api.product_contribution import atlas_provider
-from lu_machinery.api.project_state_store import (
-    freshness_from_age,
-    get_live_report,
-    workers_status_from_document,
-)
+from lu_machinery.api.project_state_store import freshness_from_age, get_live_report
 from lu_machinery.common.task_store_paths import TASK_RECORD_CACHE_MAX_ENTRIES
 from lu_machinery.control_plane import storage
 from lu_machinery.lib.readonly_sqlite import open_readonly
@@ -56,6 +53,7 @@ from lu_machinery.orchestration.dispatch_admission import (
 )
 from lu_machinery.orchestration.task_record_store import iter_task_records
 from lu_machinery.session_streams.model import parse_timestamp
+from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
 
 WORKERS_SCHEMA = "monitor-fleet-workers.v1"
 UNATTRIBUTED_HOST_ID = "unattributed"
@@ -114,6 +112,8 @@ class CollectedWorker:
     identity: WorkerIdentity
     instance_id: str | None = None
     task_id: str | None = None
+    dispatch_nonce: str | None = None
+    represented_by_dispatch: bool = False
     related: list[dict[str, str]] = field(default_factory=list)
 
 
@@ -275,16 +275,15 @@ def collect_delegate_workers(
     *,
     now: datetime | None = None,
     tally: SkipTally | None = None,
+    on_error: Callable[[Path, OSError], None] | None = None,
 ) -> list[CollectedWorker]:
     clock = now or datetime.now(UTC)
     rows: list[CollectedWorker] = []
-    if not tasks_dir.is_dir():
-        return rows
     try:
         tasks_root = os.path.realpath(tasks_dir)
     except OSError:
         tasks_root = None
-    for entry in iter_task_records(tasks_dir, include_archive=False):
+    for entry in iter_task_records(tasks_dir, include_archive=False, on_error=on_error):
         if tasks_root is not None:
             try:
                 info = entry.stat()
@@ -307,7 +306,9 @@ def collect_delegate_workers(
         agent = _agent_token(task.get("agent"))
         if task_id is None or agent is None:
             continue
-        run_id = compute_run_id(task.get("run_nonce"))
+        nonce = task.get("run_nonce")
+        nonce = nonce if isinstance(nonce, str) else None
+        run_id = compute_run_id(nonce)
         row = _make_worker_row(
             tally,
             kind="delegate",
@@ -328,6 +329,7 @@ def collect_delegate_workers(
                 host_id=None,
                 identity=WorkerIdentity("delegate", "delegate", task_id, run_id),
                 task_id=task_id,
+                dispatch_nonce=nonce,
             )
         )
     return rows
@@ -394,7 +396,11 @@ def collect_driver_workers(
     unattributed: list[CollectedWorker] = []
     leases, _availability = _read_driver_leases(db_path=db_path, now=clock)
     for lease in leases:
-        instance_id = _worker_id_token(lease.get("holder_instance_id"), tally=tally)
+        harness = _harness_token(lease.get("holder_harness"))
+        raw_instance = lease.get("holder_instance_id")
+        dispatch_nonce = raw_instance if harness == TURN_HOLDER_HARNESS and isinstance(raw_instance, str) else None
+        run_id = compute_run_id(dispatch_nonce)
+        instance_id = f"turn-{run_id}" if run_id else _worker_id_token(raw_instance, tally=tally)
         agent = _agent_token(lease.get("holder_agent"))
         if instance_id is None or agent is None:
             continue
@@ -407,9 +413,9 @@ def collect_driver_workers(
             tally,
             kind="driver",
             agent=agent,
-            harness=_harness_token(lease.get("holder_harness")),
+            harness=harness,
             id=instance_id,
-            run_id=None,
+            run_id=run_id,
             epic=epic,
             state="live",
             age_s=_age_seconds(str(lease.get("heartbeat_at")), now=clock),
@@ -423,6 +429,7 @@ def collect_driver_workers(
             identity=WorkerIdentity("driver", "driver", instance_id),
             instance_id=instance_id,
             task_id=task_id,
+            dispatch_nonce=dispatch_nonce,
         )
         if collected.host_id:
             attributed.append(collected)
@@ -436,9 +443,14 @@ def collect_observer_workers(
     now_mono: float | None = None,
     tally: SkipTally | None = None,
     presence_store: Any = None,
+    presence_rows: list[ObserverPresence] | None = None,
+    now: datetime | None = None,
 ) -> list[CollectedWorker]:
+    clock = now or datetime.now(UTC)
+    if presence_rows is None:
+        presence_rows = list_live(now_mono=now_mono, store=presence_store)
     rows: list[CollectedWorker] = []
-    for presence in list_live(now_mono=now_mono, store=presence_store):
+    for presence in presence_rows:
         agent = _agent_token(presence.agent)
         if agent is None:
             continue
@@ -452,7 +464,7 @@ def collect_observer_workers(
             run_id=None,
             epic=_epic_token(presence.epic),
             state="live",
-            age_s=_age_seconds(presence.updated_at, now=datetime.now(UTC)),
+            age_s=_age_seconds(presence.updated_at, now=clock),
             seat_model="single",
         )
         if row is None:
@@ -461,7 +473,7 @@ def collect_observer_workers(
             CollectedWorker(
                 source="observer",
                 row=row,
-                host_id=CLOUD_OBSERVER_HOST_ID,
+                host_id=presence.host_id,
                 identity=WorkerIdentity("observer", "observer", agent),
                 task_id=task_id,
             )
@@ -472,12 +484,12 @@ def collect_observer_workers(
 def collect_job_workers(
     *,
     canonical_host: str | None,
+    local_only: bool = False,
     now: datetime | None = None,
     tally: SkipTally | None = None,
 ) -> tuple[list[CollectedWorker], dict[str, Any] | None]:
     clock = now or datetime.now(UTC)
     rows: list[CollectedWorker] = []
-    burn: dict[str, Any] | None = None
     atlas = atlas_provider()
     try:
         if atlas is None:
@@ -488,11 +500,17 @@ def collect_job_workers(
     for item in registry:
         if not isinstance(item, dict):
             continue
-        if canonical_host is not None and atlas.canonical_host(item.get("host")) != canonical_host:
-            continue
         state = str(item.get("state") or "")
         mapped = _job_state(state)
         if mapped is None:
+            continue
+        raw_host = item.get("host")
+        if not isinstance(raw_host, str) or not raw_host:
+            continue
+        canonical = atlas.canonical_host(raw_host)
+        if canonical_host is not None and canonical != canonical_host:
+            continue
+        if local_only and not atlas.is_self_host(canonical):
             continue
         job_id = _worker_id_token(item.get("id"), tally=tally)
         plan = item.get("plan") if isinstance(item.get("plan"), dict) else {}
@@ -521,7 +539,7 @@ def collect_job_workers(
                 task_id=job_id,
             )
         )
-    return rows, burn
+    return rows, None
 
 
 def collect_marker_workers(
@@ -633,27 +651,11 @@ def _related_links(workers: list[CollectedWorker], *, host_id: str) -> None:
 def _shape_worker(worker: CollectedWorker) -> dict[str, Any]:
     payload = worker_row_dict(worker.row)
     payload["source"] = worker.source
+    payload["task_id"] = worker.task_id
     payload["related"] = list(worker.related)
+    if worker.represented_by_dispatch:
+        payload["represented_by_dispatch"] = True
     return payload
-
-
-def _selected_host_ids(host_id: str | None) -> list[str]:
-    mapping = parse_host_id_map()
-    reverse = {opaque: canonical for canonical, opaque in mapping.items()}
-    if host_id is not None:
-        if host_id in reverse or host_id in QUERYABLE_DEFAULT_HOST_IDS or host_id == CLOUD_OBSERVER_HOST_ID:
-            return [host_id]
-        return []
-    selected: list[str] = []
-    for default_id in DEFAULT_HOST_IDS:
-        if default_id not in selected:
-            selected.append(default_id)
-    for opaque in sorted(reverse):
-        if opaque not in selected:
-            selected.append(opaque)
-    if CLOUD_OBSERVER_HOST_ID not in selected:
-        selected.append(CLOUD_OBSERVER_HOST_ID)
-    return selected
 
 
 def _self_host_ids() -> set[str]:
@@ -665,66 +667,19 @@ def _self_host_ids() -> set[str]:
     return ids
 
 
-def _host_freshness(
-    host_id: str,
-    *,
-    now_mono: float,
-    presence_store: Any = None,
-    report_store: Any = None,
-) -> str:
-    if host_id in _self_host_ids():
-        return "fresh"
-    if host_id == CLOUD_OBSERVER_HOST_ID:
-        return "fresh" if list_live(now_mono=now_mono, store=presence_store) else "unknown"
-    stored = get_live_report(host_id, now_mono=now_mono, store=report_store)
-    if stored is None:
-        return "unknown"
-    age_s = now_mono - stored.received_at_mono
-    return freshness_from_age(age_s)
-
-
-def _host_age_s(
-    host_id: str,
-    *,
-    now_mono: float,
-    presence_store: Any = None,
-    report_store: Any = None,
-) -> float | None:
-    """Observation age for one host, or ``None`` when no observation exists.
-
-    Self hosts report their age through the local-document snapshot. A missing
-    or expired report is unknown age, never zero. The cloud observer's age is
-    the newest heartbeat, not the host report clock.
-    """
-    if host_id in _self_host_ids():
-        return None
-    if host_id == CLOUD_OBSERVER_HOST_ID:
-        live = list_live(now_mono=now_mono, store=presence_store)
-        if not live:
-            return None
-        newest = max(item.updated_at_mono for item in live)
-        return round(max(0.0, now_mono - newest), 3)
-    stored = get_live_report(host_id, now_mono=now_mono, store=report_store)
-    if stored is None:
-        return None
-    return round(max(0.0, now_mono - stored.received_at_mono), 3)
-
-
 def _reported_workers(
     host_id: str,
     *,
     now_mono: float,
     tally: SkipTally | None = None,
     report_store: Any = None,
-) -> tuple[str, list[CollectedWorker]]:
-    if host_id in _self_host_ids():
-        return "reported", []
+) -> tuple[float | None, str, list[CollectedWorker]]:
     stored = get_live_report(host_id, now_mono=now_mono, store=report_store)
     if stored is None:
-        return "unreported", []
-    status = workers_status_from_document(stored.document)
-    if status != "reported":
-        return "unreported", []
+        return None, "unreported", []
+    age_s = round(max(0.0, now_mono - stored.received_at_mono), 3)
+    if stored.workers_status != "reported":
+        return age_s, "unreported", []
     rows: list[CollectedWorker] = []
     workers = stored.document.get("workers")
     if isinstance(workers, list):
@@ -735,7 +690,7 @@ def _reported_workers(
             if collected is not None:
                 collected.host_id = host_id
                 rows.append(collected)
-    return status, rows
+    return age_s, "reported", rows
 
 
 def collect_local_workers_for_reporter(
@@ -753,7 +708,7 @@ def reconcile_worker_counts(payload: dict[str, Any]) -> None:
     hosts = payload["hosts"]
     payload["counts"].update(
         live=sum(
-            row["state"] == "live"
+            row["state"] == "live" and not row.get("represented_by_dispatch")
             for host in hosts
             if host["host_id"] != UNATTRIBUTED_HOST_ID
             and host["freshness"] == "fresh"
@@ -780,10 +735,21 @@ def _build_workers_payload(
     clock = datetime.now(UTC)
     mapping = parse_host_id_map()
     reverse = {opaque: canonical for canonical, opaque in mapping.items()}
-    selected = _selected_host_ids(host_id)
+    local_hosts = _self_host_ids() - {UNATTRIBUTED_HOST_ID}
+    presence = list_live(now_mono=stamp, store=presence_store)
+    observer_hosts: tuple[str, ...] = (CLOUD_OBSERVER_HOST_ID,)
+    if any(item.host_id == MAC_OPERATOR_HOST_ID for item in presence):
+        observer_hosts += (MAC_OPERATOR_HOST_ID,)
+    known_hosts = list(dict.fromkeys((*DEFAULT_HOST_IDS, *sorted(reverse.keys() | local_hosts), *observer_hosts)))
+    selected = known_hosts if host_id is None else [host_id] if host_id in known_hosts else []
     hosts: list[dict[str, Any]] = []
     attention: list[str] = []
     tally = SkipTally()
+    task_scan_failed = False
+
+    def mark_task_scan_failed(_path: Path, _error: OSError) -> None:
+        nonlocal task_scan_failed
+        task_scan_failed = True
 
     all_unattributed: list[CollectedWorker] = []
     driver_attributed, driver_unattributed = collect_driver_workers(
@@ -791,8 +757,26 @@ def _build_workers_payload(
         now=clock,
         tally=tally,
     )
-    all_unattributed.extend(driver_unattributed)
     driver_skipped = tally.count
+    dispatch_tally = SkipTally()
+    delegates = []
+    if local_hosts.intersection(selected) or (local_hosts and host_id == UNATTRIBUTED_HOST_ID):
+        delegates = collect_delegate_workers(
+            tasks_dir or delegate_router._tasks_dir(), now=clock, tally=dispatch_tally, on_error=mark_task_scan_failed,
+        )
+    if len(local_hosts) == 1:
+        local_turns = {
+            (worker.task_id, worker.dispatch_nonce, worker.row.agent)
+            for worker in delegates
+            if worker.dispatch_nonce and worker.row.state in {"live", "starting"}
+        }
+        for driver in driver_unattributed:
+            if (driver.task_id, driver.dispatch_nonce, driver.row.agent) in local_turns:
+                driver.host_id = next(iter(local_hosts))
+                driver.represented_by_dispatch = True
+                driver_attributed.append(driver)
+    all_unattributed.extend(worker for worker in driver_unattributed if worker.host_id is None)
+    unmapped = [worker for worker in driver_attributed if worker.host_id not in known_hosts]
     host_skipped: dict[str, int] = {}
     filtered_driver_readable: dict[str, bool] = {}
     unknown_driver = {"state": "unknown", "count": 0, "reason": "session stream store unreadable"}
@@ -801,35 +785,30 @@ def _build_workers_payload(
         if opaque == UNATTRIBUTED_HOST_ID:
             continue
         skipped_before = tally.count
-        freshness = _host_freshness(
-            opaque,
-            now_mono=stamp,
-            presence_store=presence_store,
-            report_store=report_store,
-        )
-        age_s = _host_age_s(
-            opaque,
-            now_mono=stamp,
-            presence_store=presence_store,
-            report_store=report_store,
-        )
-        workers_status, reported = _reported_workers(opaque, now_mono=stamp, tally=tally, report_store=report_store)
-        host_workers: list[CollectedWorker] = []
+        canonical = reverse.get(opaque)
+        host_presence = [item for item in presence if item.host_id == opaque]
+        host_workers = [worker for worker in driver_attributed if worker.host_id == opaque]
+        if canonical is not None or (opaque in local_hosts and len(local_hosts) == 1):
+            job_workers, _ = collect_job_workers(
+                canonical_host=canonical, local_only=canonical is None, now=clock, tally=tally,
+            )
+            host_workers.extend(job_workers)
+        host_workers.extend(collect_observer_workers(presence_rows=host_presence, now=clock, tally=tally))
+        age_s: float | None = None
         unattributed_burn: dict[str, Any] = {}
         reason: str | None = None
 
-        if opaque in _self_host_ids():
-            workers_status = "reported"
-            canonical = reverse.get(opaque)
-            host_workers.extend(
-                collect_delegate_workers(tasks_dir or delegate_router._tasks_dir(), now=clock, tally=tally)
-            )
-            host_workers.extend(item for item in driver_attributed if item.host_id == opaque)
-            if canonical is not None:
-                job_rows, _ = collect_job_workers(canonical_host=canonical, now=clock, tally=tally)
-                host_workers.extend(job_rows)
+        if opaque in local_hosts:
+            # Each selected host gets its own relationship links.
+            host_workers.extend(copy.deepcopy(delegates) if len(local_hosts) > 1 else delegates)
+            tally.bump(dispatch_tally.count)
+            workers_status = "unreported" if task_scan_failed else "reported"
+            if task_scan_failed:
+                reason = "dispatch store unreadable"
+            else:
+                age_s = 0.0
             host_workers.extend(collect_marker_workers(host_id=opaque, root=markers_root, now=clock, tally=tally))
-            selected_map = {item: reverse.get(item) for item in selected if item != CLOUD_OBSERVER_HOST_ID}
+            selected_map = {item: reverse.get(item) for item in selected if item not in observer_hosts or item in local_hosts}
             driver_read: OccupancyRead = read_session_streams(
                 host_id=opaque,
                 mapping=mapping,
@@ -849,21 +828,25 @@ def _build_workers_payload(
                     filtered_driver_readable[opaque] = read_session_streams(
                         host_id=opaque, mapping=mapping, selected=single_host, db_path=session_db, now=clock,
                     ).readable
-        elif opaque == CLOUD_OBSERVER_HOST_ID:
+        elif opaque in observer_hosts and opaque not in reverse:
             workers_status = "reported"
-            host_workers.extend(collect_observer_workers(now_mono=stamp, tally=tally, presence_store=presence_store))
+            if host_presence:
+                age_s = round(max(0.0, stamp - max(item.updated_at_mono for item in host_presence)), 3)
         else:
-            if workers_status == "unreported":
-                attention.append(f"unreported:{opaque}")
-                reason = "workers block unreported"
+            age_s, workers_status, reported = _reported_workers(
+                opaque, now_mono=stamp, tally=tally, report_store=report_store,
+            )
             host_workers.extend(reported)
 
+        if workers_status == "unreported":
+            attention.append(f"unreported:{opaque}")
+            reason = reason or "workers block unreported"
         _related_links(host_workers, host_id=opaque)
         shaped = [_shape_worker(item) for item in host_workers]
         hosts.append(
             {
                 "host_id": opaque,
-                "freshness": freshness,
+                "freshness": "unknown" if age_s is None else freshness_from_age(age_s),
                 "age_s": age_s,
                 "workers_status": workers_status,
                 "workers": shaped,
@@ -897,6 +880,7 @@ def _build_workers_payload(
         },
         "attention": attention,
         "hosts": hosts,
+        "unmapped_workers": [_shape_worker(worker) for worker in unmapped] if host_id is None else [],
     }
     reconcile_worker_counts(payload)
     if host_payloads is not None:
@@ -906,6 +890,7 @@ def _build_workers_payload(
         for selected_id in [*selected, UNATTRIBUTED_HOST_ID, ""]:
             filtered = copy.deepcopy(payload)
             filtered["hosts"] = [host for host in filtered["hosts"] if host["host_id"] == selected_id]
+            filtered["unmapped_workers"] = []
             if selected_id in filtered_driver_readable:
                 burn = filtered["hosts"][0]["unattributed_burn"]
                 burn.pop("driver", None)

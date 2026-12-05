@@ -937,7 +937,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "attention list, seats (with queued counts linking to /comms), Fleet Comms store/queue/failure metrics, "
         "a seven-day token summary, legacy delivery-filter forwarding to /comms, and an on-demand loopback-only "
         "reader for ACP discussions with best-effort secrets-and-paths redaction.",
-        "GET /api/delegate/active, /api/delegate/recent, /api/comms/v1/metrics, /api/fleet/seats, "
+        "GET /api/fleet/workers/v1, /api/delegate/active, /api/delegate/recent, /api/comms/v1/metrics, /api/fleet/seats, "
         "/api/fleet/model-stats?window=7d&view=tokens, optional /api/git/pull-requests, "
         "and on-demand /api/fleet/acp/conversations and /api/runtime/acp/conversations/{conversation_id}/transcript.",
         "HTTP reads every 30 seconds for live panels. Load and polling make zero transcript requests. "
