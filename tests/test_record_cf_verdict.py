@@ -960,8 +960,9 @@ def test_non_review_heads_on_a_reused_branch_counted_as_review_rounds(monkeypatc
     assert recorder.dispatch_budget_check(REPOSITORY, number=42, branch=BRANCH, head=SHA, task_root=tasks) is None
 
     write_task(
-        tasks, task_id="branch-review", schema_version=2, mode="read-only", review_branch=BRANCH,
-        pinned_head=staging[0], worktree_base_sha=staging[0], require_review_verdict=True,
+        tasks, task_id="branch-review", schema_version=2, mode="read-only", status="running",
+        review_branch=BRANCH, pinned_head=staging[0], worktree_base_sha=staging[0],
+        review_profile="code", review_author_model="claude-opus-5-5", review_risk="high", reply="",
     )
     assert recorder.budget_check(REPOSITORY, 42, task_root=tasks)["unrecorded_rounds"] == [
         {"head": staging[0], "tasks": ["branch-review"]},

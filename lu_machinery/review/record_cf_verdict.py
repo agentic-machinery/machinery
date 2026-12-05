@@ -3052,9 +3052,9 @@ class _Charging:
 def _budget_review_records(task_root: Path, repository: str) -> list[tuple[Path, dict[str, Any]]]:
     """Keep dispatch records that can reserve a review round before a verdict is recorded.
 
-    Branch pins and review routing metadata are also used by editorial calls.
-    A branch-only record needs an explicit verdict contract or a formal review mode.
-    A trusted verdict on the PR counts independently of its dispatch record.
+    The lineage reader selects review tasks. Match the modes accepted by the
+    recorder, including its default for older and branch-only dispatches.
+    Editorial calls may use the same routing metadata with another mode.
     """
     from lu_machinery.review.review_lineage import review_records
 
@@ -3062,13 +3062,7 @@ def _budget_review_records(task_root: Path, repository: str) -> list[tuple[Path,
         (path, record)
         for path, record in review_records(task_root, repository=repository)
         if record.get("mode") != "workspace-write"
-        and (
-            record.get("pr") is not None
-            or record.get("require_review_verdict") is True
-            or record.get("review_attempt")
-            or record.get("review_mode") in {"cross_family", "red_team"}
-            or record.get("type") == "review"
-        )
+        and record.get("review_mode", "cross_family") in {"cross_family", "red_team"}
     ]
 
 
