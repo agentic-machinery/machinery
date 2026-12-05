@@ -33,12 +33,60 @@ DISPATCH_MIN_METER_LAUNCH_INTERVAL_S = 30.0
 DISPATCH_MIN_MEM_AVAILABLE_GIB = 8.5
 # 1-minute load average divided by os.cpu_count(); refused above this.
 DISPATCH_MAX_LOAD_PER_CPU = 1.0
-# Shared lu.slice pool (#9975, #2107): a worker of any mode is refused when the
-# pool's committed memory plus this per-worker reserve, in GiB, would exceed
-# lu.slice memory.high. Committed is the pool's non-reclaimable use
-# (memory.current minus file cache) plus, for each live worker of any mode, the
-# part of this reserve it does not use yet. Skipped when the cgroup files are missing.
+# Shared lu.slice pool (#9975, #2107, #2121): a worker of any mode is refused
+# when the pool's committed memory plus the incoming worker's reserve, in GiB,
+# would exceed lu.slice memory.high. Committed is the pool's non-reclaimable
+# use (memory.current minus file cache) plus, for each live worker of any mode,
+# the part of its effective reserve it does not use yet. Unknown providers,
+# unknown modes, malformed orchestrator metadata, and unmeasured workers fail
+# closed to DISPATCH_WORKER_MEM_RESERVE_GIB. Skipped when the cgroup files are
+# missing.
 DISPATCH_WORKER_MEM_RESERVE_GIB = 2.5
+# Calibrated per-(provider, mode) initial reserves in GiB (#2121), derived from
+# measured scope non-cache peaks with a safety margin. Keys are
+# "<provider>:<mode>" where mode is one of read-only, orchestrator,
+# workspace-write, or danger. Override individual entries or add providers via
+# DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB (JSON object) in the deployment env
+# file; any missing key fails closed to DISPATCH_WORKER_MEM_RESERVE_GIB.
+DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB: dict[str, float] = {
+    "agy:read-only": 0.6,
+    "gemini:read-only": 0.6,
+    "codex:read-only": 0.6,
+    "claude:read-only": 0.75,
+    "cursor:read-only": 0.75,
+    "grok:read-only": 0.75,
+    "opencode:read-only": 0.75,
+    "agy:orchestrator": 0.75,
+    "gemini:orchestrator": 0.75,
+    "codex:orchestrator": 0.75,
+    "claude:orchestrator": 0.85,
+    "cursor:orchestrator": 0.85,
+    "grok:orchestrator": 0.85,
+    "opencode:orchestrator": 0.85,
+    "agy:workspace-write": 2.0,
+    "gemini:workspace-write": 2.0,
+    "codex:workspace-write": 2.5,
+    "claude:workspace-write": 2.5,
+    "cursor:workspace-write": 2.0,
+    "grok:workspace-write": 2.0,
+    "opencode:workspace-write": 2.0,
+    "agy:danger": 2.0,
+    "gemini:danger": 2.0,
+    "codex:danger": 2.5,
+    "claude:danger": 2.5,
+    "cursor:danger": 2.0,
+    "grok:danger": 2.0,
+    "opencode:danger": 2.0,
+}
+# Warm-worker reserve decay (#2121): once a scoped worker of a known
+# (provider, mode) class has run at least DISPATCH_WORKER_MEM_WARMUP_S seconds
+# with readable cgroup memory.current, memory.stat, and memory.peak, its
+# reserve decays from its initial class reserve to
+# min(initial, max(measured_peak * margin, floor)). Missing cgroup data never
+# decays and fails closed.
+DISPATCH_WORKER_MEM_WARMUP_S = 60.0
+DISPATCH_WORKER_MEM_DECAY_MARGIN = 1.25
+DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB = 0.25
 # Host test-slot pool (#10662): refused while more test runs than this wait for
 # slots (scripts/common/test_slots.py). Skipped when the pool is disabled.
 DISPATCH_MAX_TEST_SLOT_QUEUE = 4

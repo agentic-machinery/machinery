@@ -477,8 +477,9 @@ def test_full_shared_pool_refuses_a_write_worker(admission_dispatch, tmp_path, m
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
     assert admission_dispatch.dispatch() == 3
     assert ("lu.slice committed memory 20.5 GiB (non-cache use 20.5 GiB plus 0.0 GiB of reserves not yet used by "
-            "0 live worker(s) of every mode, each counted at least 2.5 GiB) plus a 2.5 GiB worker reserve exceeds "
-            "MemoryHigh 21.0 GiB (DISPATCH_WORKER_MEM_RESERVE_GIB=2.5)") in capsys.readouterr().err
+            "0 live worker(s) of every mode; 0 unmeasured, 0 decayed) plus a 2.5 GiB worker reserve "
+            "(codex:workspace-write) exceeds MemoryHigh 21.0 GiB "
+            "(DISPATCH_WORKER_MEM_RESERVE_GIB=2.5)") in capsys.readouterr().err
     assert not admission_dispatch.spawned
     assert not (admission_dispatch.box.repo / ".worktrees").exists()
     _assert_pre_start_refusal(_admission_refusal("adm-worker"), "admission_capacity")

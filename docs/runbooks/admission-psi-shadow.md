@@ -77,3 +77,45 @@ for a dispatch-only comparison, and retain that limitation when reading older da
 The Infra driver owns the live one-day comparison and subsequent calibration judgment.
 Injected calendar-day tests verify the reporter but do not replace that measured trace.
 An enforcement change requires a separate approved delivery.
+
+## Calibrated `lu.slice` worker memory reserves (#2121)
+
+The shared `lu.slice` pool check (#9975, #2107) prevents bursts of any mode (read-only,
+orchestrator, or write-capable) from over-committing `lu.slice` `memory.high` (`memory.max`
+when `high` is unset). Instead of charging one flat reserve to every live worker forever,
+`dispatch_admission` books each worker from a configurable `(provider, mode)` reserve matrix
+and decays warm, measured scopes toward their observed `memory.peak`:
+
+- **Fallback reserve (`DISPATCH_WORKER_MEM_RESERVE_GIB`, default `2.5` GiB):** Fail-closed
+  reserve used for unknown providers, unknown modes, malformed `orchestrator` metadata, and
+  any launched or running worker whose scope cgroup cannot be read (including `popen-fallback`
+  and missing or unreadable `memory.current`/`memory.stat`).
+- **Per-`(provider, mode)` reserve matrix (`DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB`):** JSON
+  object overriding or extending `lu_machinery.config.DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB`
+  in the deployment env file (`dispatch-admission.env`) or environment. Keys must match
+  `<provider>:<mode>` where `<mode>` is `read-only`, `orchestrator`, `workspace-write`, or
+  `danger`. Built-in defaults reflect measured scope non-cache peaks plus safety margin:
+  `read-only` cloud workers `0.6–0.75` GiB (`agy`/`gemini`/`codex` `0.6`, `claude`/`cursor`/`grok`/`opencode` `0.75`),
+  `orchestrator` turns `0.75–0.85` GiB, and `workspace-write`/`danger` workers `2.0–2.5` GiB.
+  Malformed JSON, duplicate keys, non-finite numbers, negative values, or invalid key formats
+  raise `ValueError` (fail closed, exit 2).
+- **Warm-worker decay (`DISPATCH_WORKER_MEM_WARMUP_S` default `60`,
+  `DISPATCH_WORKER_MEM_DECAY_MARGIN` default `1.25`,
+  `DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB` default `0.25`):** Once a scoped worker of a known
+  `(provider, mode)` class has been running for at least `warmup_s` seconds and exposes
+  readable `memory.current`, `memory.stat`, and `memory.peak`, its effective reserve decays
+  to `min(initial_class_reserve, max(ceil(max(peak, nonreclaimable) * margin), floor))`.
+  Capping at `initial_class_reserve` keeps page-cache spikes in `memory.peak` from inflating
+  a read-only worker's reserve, while write workers that have burst retain their full write
+  reserve. Missing `memory.peak`, young age (`< warmup_s`), or missing/future `started_at`
+  never decays.
+- **Pre-launch admission holds:** A pid-less `spawning` hold with no launch fields reserves
+  its full un-decayed `(provider, mode)` class reserve (or the fallback reserve when its
+  provider or mode is unknown) until its scope exists, so a rapid fan-out burst is counted
+  immediately and refused before `memory.high` is exceeded.
+- **Admission snapshot telemetry:** `AdmissionDecision.to_record()` records
+  `worker_mem_reserve_class`, `worker_mem_reserve_gib` (the incoming worker's reserve),
+  `pool_committed_gib`, `pool_pending_gib`, `pool_measured_worker_bytes`,
+  `pool_unmeasured_workers`, and `pool_decayed_workers`. Disk, subscription meter,
+  `MemAvailable`, load, test-slot queue, `memory.high`, and release-pause hard stops are
+  unchanged.
