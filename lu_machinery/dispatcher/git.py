@@ -2,6 +2,7 @@
 
 import contextvars
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -449,7 +450,7 @@ def worktree_plan(repo: Path, agent: str, task_id: str, base: str, cwd=None, wor
         return path, branch, base
     if not cwd and base in {"origin/main", "refs/remotes/origin/main"}:
         # Fetch the explicit ref even in a clone with a narrow fetch mapping.
-        with worktree_lock(repo):
+        with fetch_lock(repo):
             try:
                 remote = verification_origin(repo)
                 _verification_git(repo, "fetch", "--no-tags", "--no-prune", "--no-prune-tags", "--refmap=",
@@ -466,17 +467,28 @@ def worktree_plan(repo: Path, agent: str, task_id: str, base: str, cwd=None, wor
     return path, branch, sha
 
 
-_HELD_WORKTREE_LOCKS = contextvars.ContextVar("held_dispatch_worktree_locks", default=frozenset())
+_HELD_WORKTREE_LOCKS: contextvars.ContextVar[frozenset[tuple[int, str]]] = contextvars.ContextVar(
+    "held_dispatch_worktree_locks", default=frozenset()
+)
 
 
 @contextmanager
-def worktree_lock(repo: Path, *, timeout: float | None = None):
-    """Serialize worktree creation, attachment (--cwd) and removal in one repository."""
-    key = (os.getpid(), str(repo.resolve()))
+def _file_lock(
+    lock_file: Path,
+    *,
+    busy_message: str,
+    timeout: float | None = None,
+    create_parent: bool = False,
+) -> Iterator[None]:
+    """Acquire an exclusive flock on ``lock_file`` with same-context reentrancy."""
+    if create_parent:
+        lock_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    resolved = str(lock_file.parent.resolve() / lock_file.name)
+    key = (os.getpid(), resolved)
     if key in _HELD_WORKTREE_LOCKS.get():
         yield
         return
-    fd = os.open(repo / ".git" / "dispatch-worktree.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(lock_file, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
     with os.fdopen(fd, "rb") as lock:
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
@@ -484,8 +496,8 @@ def worktree_lock(repo: Path, *, timeout: float | None = None):
                 fcntl.flock(lock, fcntl.LOCK_EX | (0 if deadline is None else fcntl.LOCK_NB))
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("dispatcher worktree attachment lock busy") from None
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError(busy_message) from None
                 time.sleep(0.05)
         token = _HELD_WORKTREE_LOCKS.set(_HELD_WORKTREE_LOCKS.get() | {key})
         try:
@@ -494,20 +506,76 @@ def worktree_lock(repo: Path, *, timeout: float | None = None):
             _HELD_WORKTREE_LOCKS.reset(token)
 
 
+@contextmanager
+def worktree_lock(repo: Path, *, timeout: float | None = None) -> Iterator[None]:
+    """Short repository metadata lock for shared ``.git`` config and worktree registration."""
+    with _file_lock(
+        repo / ".git" / "dispatch-worktree.lock",
+        busy_message="dispatcher worktree attachment lock busy",
+        timeout=timeout,
+    ):
+        yield
+
+
+@contextmanager
+def fetch_lock(repo: Path, *, timeout: float | None = None) -> Iterator[None]:
+    """Serialize origin/main fetches without blocking worktree creation, attachment, or removal."""
+    with _file_lock(
+        repo / ".git" / "dispatch-fetch.lock",
+        busy_message="dispatcher fetch lock busy",
+        timeout=timeout,
+    ):
+        yield
+
+
+@contextmanager
+def review_budget_lock(
+    repo_slug: str,
+    *,
+    tasks_root: Path | None = None,
+    timeout: float | None = None,
+) -> Iterator[None]:
+    """Serialize review-budget check through task-record publication per repository."""
+    root = tasks_dir() if tasks_root is None else tasks_root
+    key = hashlib.sha256(repo_slug.encode("utf-8")).hexdigest()[:32]
+    lock_file = root.parent / "locks" / "review-budget" / f"{key}.lock"
+    with _file_lock(
+        lock_file,
+        busy_message="dispatcher review budget lock busy",
+        timeout=timeout,
+        create_parent=True,
+    ):
+        yield
+
+
+def worktree_path_lock(repo: Path, path: Path, *, timeout: float | None = None):
+    """Hold the canonical per-worktree lock shared with ``worktree_claims`` removers."""
+    from lu_machinery.orchestration import worktree_claims
+
+    return worktree_claims.worktree_lock(
+        path,
+        lock_dir=worktree_claims.repository_lock_dir(worktree_claims.control_plane_root(repo)),
+        timeout_s=timeout,
+    )
+
+
 def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_checkout=False, sparse_include=(),
                     exact=False, registration: dict | None = None, creator_actor: str | None = None,
                     on_reserved=None, deploy_agents: bool = False) -> None:
     """Create a task worktree; ``registration`` (see register_worktree) also keeps its registry entry true.
 
     ``deploy_agents`` (write tasks) applies the checkout's agent deployment (``deploy_agent_extensions``) under
-    the same locks, so an attachment waits for it. A deployment that refuses raises, so the task never
-    launches; the tree it leaves stays attributed like any other failed creation's.
+    the per-worktree lock, so an attachment waits for it without blocking other worktrees. A deployment that
+    refuses raises, so the task never launches; the tree it leaves stays attributed like any other failed
+    creation's.
 
-    The entry is written before the tree exists and confirmed after, all under the worktree lock that
+    The entry is written before the tree exists and confirmed after, all under the per-worktree lock that
     settlement removes (and archives) under, so a later dispatch to the same path cannot interleave.
-    With ``on_reserved``, an absent path is attributed under the same locks before the exclusive ``mkdir``
-    reserves it. Thus even a death immediately after ``mkdir`` leaves attribution. A failure removes the
-    reservation only while it is still empty; attribution must survive until the tree is verifiably gone.
+    Only shared ``.git`` metadata mutation (``config`` + ``worktree add --no-checkout``) holds the short
+    repository lock. With ``on_reserved``, an absent path is attributed under the same per-worktree lock
+    before the exclusive ``mkdir`` reserves it. Thus even a death immediately after ``mkdir`` leaves
+    attribution. A failure removes the reservation only while it is still empty; attribution must survive
+    until the tree is verifiably gone.
     """
     excluded = sparse_excludes(sparse_include)
     # A published start is checked out as that exact object, not a shared replacement.
@@ -515,25 +583,23 @@ def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_check
 
     def run_git(where, *args):
         return _git(where, *no_replace, *args, isolate=True)
-    from lu_machinery.orchestration import worktree_claims
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Serialize config enablement and keep sparse settings local to the new worktree.
-    with worktree_lock(repo), worktree_claims.worktree_lock(
-        path, lock_dir=worktree_claims.repository_lock_dir(worktree_claims.control_plane_root(repo)),
-    ):
+    # Hold the per-worktree lock across creation; take the short repository lock only for shared .git metadata.
+    with worktree_path_lock(repo, path):
         if registration:
             register_worktree(path=path, branch=branch, sha=sha, **registration)
         reserved = False
         try:
-            run_git(repo, "config", "--local", "extensions.worktreeConfig", "true")
-            if on_reserved is not None:
-                if os.path.lexists(path):
-                    raise FileExistsError(f"worktree path already exists: {path}")
-                on_reserved()
-                path.mkdir()
-                reserved = True
-            run_git(repo, "worktree", "add", "--no-checkout", "--no-track", "-b", branch, str(path), sha)
+            with worktree_lock(repo):
+                run_git(repo, "config", "--local", "extensions.worktreeConfig", "true")
+                if on_reserved is not None:
+                    if os.path.lexists(path):
+                        raise FileExistsError(f"worktree path already exists: {path}")
+                    on_reserved()
+                    path.mkdir()
+                    reserved = True
+                run_git(repo, "worktree", "add", "--no-checkout", "--no-track", "-b", branch, str(path), sha)
             if full_checkout:
                 run_git(path, "sparse-checkout", "disable")
             else:
@@ -1987,20 +2053,25 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
             return moved or (salvage and _salvage_hold(path, repo, now_untracked) is not None)
         return None
 
-    with worktree_lock(repo):
-        if borrowed():
-            return disposition("retained", "borrowed_by_live_task")
-        # Untracked files and salvaged edits block a plain removal; the forced one runs only after the dirty
-        # probe, which salvage always runs so its HEAD, content and holds are checked again under the lock.
-        removal = worktree_claims.remove_unclaimed_worktree(
-            tree, repo_root=repo, reason="dispatch settlement", owner_task_id=record["task_id"],
-            force=bool(untracked or changed or salvage), dirty_probe=changed_since_inventory, tasks_dir=tasks_dir(),
-            task_record=record, preserve_files=untracked or None,
-        )
-        # Archived under the lock the removal held, before any later dispatch can register this path again.
-        if removal.action == "removed" and (note := _archive_removed(repo, tree, record, head)) is not None:
+    def _not_borrowed() -> tuple[bool, str]:
+        return (False, "borrowed_by_live_task") if borrowed() else (True, "")
+
+    def _on_removed() -> None:
+        # Archived under the per-worktree lock the removal held, before any later dispatch can register this path again.
+        if (note := _archive_removed(repo, tree, record, head)) is not None:
             registry_note.append(note)
+
+    # Untracked files and salvaged edits block a plain removal; the forced one runs only after the dirty
+    # probe, which salvage always runs so its HEAD, content and holds are checked again under the per-worktree lock.
+    removal = worktree_claims.remove_unclaimed_worktree(
+        tree, repo_root=repo, reason="dispatch settlement", owner_task_id=record["task_id"],
+        releasable=_not_borrowed,
+        force=bool(untracked or changed or salvage), dirty_probe=changed_since_inventory, tasks_dir=tasks_dir(),
+        task_record=record, preserve_files=untracked or None, after_removed=_on_removed,
+    )
     if removal.action == "skipped":
+        if removal.reason == "borrowed_by_live_task":
+            return disposition("retained", "borrowed_by_live_task")
         return disposition("retained", "removal_refused", removal.reason)
     if removal.action != "removed":
         if _code_load_failure(removal.error):

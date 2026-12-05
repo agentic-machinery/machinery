@@ -3043,16 +3043,6 @@
       "message": "Unsupported operand types for >= (\"float\" and \"None\")"
     },
     {
-      "path": "lu_machinery/dispatcher/git.py",
-      "code": "operator",
-      "message": "Unsupported operand types for >= (\"float\" and \"None\")"
-    },
-    {
-      "path": "lu_machinery/dispatcher/git.py",
-      "code": "var-annotated",
-      "message": "Need type annotation for \"_HELD_WORKTREE_LOCKS\""
-    },
-    {
       "path": "lu_machinery/dispatcher/headroom.py",
       "code": "arg-type",
       "message": "Argument 1 to \"resolve_claude_budget_usd\" has incompatible type \"None | str\"; expected \"str\""
@@ -3991,11 +3981,6 @@
       "path": "lu_machinery/fleet/ignored_task_output.py",
       "code": "operator",
       "message": "Unsupported left operand type for + (\"None\")"
-    },
-    {
-      "path": "lu_machinery/fleet/ignored_task_output.py",
-      "code": "return-value",
-      "message": "Incompatible return value type (got \"list[tuple[Path, None | dict[Any, Any] | dict[str, Any]]]\", expected \"list[tuple[Path, dict[str, Any]]]\")"
     },
     {
       "path": "lu_machinery/fleet/ignored_task_output.py",

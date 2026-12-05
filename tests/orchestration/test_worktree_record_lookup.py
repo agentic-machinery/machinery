@@ -453,7 +453,8 @@ def test_read_only_lookup_never_publishes(store, monkeypatch, cache_state):
     "tree_owner,tasks_owner,publishes",
     [
         ("public", "public", True),
-        ("sibling", "public", False),
+        ("sibling", "public", True),
+        ("unregistered", "public", False),
         ("public", "sibling", False),
         ("sibling", "sibling", False),
         ("public", "foreign", False),
@@ -464,7 +465,7 @@ def test_read_only_lookup_never_publishes(store, monkeypatch, cache_state):
 def test_preservation_decides_publication_from_actual_ownership(
     tmp_path, monkeypatch, tree_owner, tasks_owner, publishes
 ):
-    from tests.orchestration.test_worktree_claims_cli import _fleet, _linked
+    from tests.orchestration.test_worktree_claims_cli import _fleet, _linked, _primary
 
     public, sibling = _fleet(tmp_path, monkeypatch)
     monkeypatch.setenv("LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", str(public))
@@ -482,6 +483,11 @@ def test_preservation_decides_publication_from_actual_ownership(
     if tree_owner == "unknown":
         tree = tmp_path / "unknown"
         tree.mkdir()
+    elif tree_owner == "unregistered":
+        unregistered_parent = tmp_path / "unregistered-parent"
+        unregistered_parent.mkdir()
+        unregistered = _primary(unregistered_parent)
+        tree = _linked(unregistered, "codex/cache-proof")
     else:
         tree = _linked(public if tree_owner == "public" else sibling, "codex/cache-proof")
     save(tasks, "match.json", {"task_id": "match", "worktree_path": str(tree), "status": "done"})

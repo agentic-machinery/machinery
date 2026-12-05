@@ -126,3 +126,87 @@ def test_worktree_inventory_follows_an_archive_move_without_restarting(tmp_path,
 
     assert output.matching_worktree_records(tree, tasks, repo_root=tmp_path, publish_cache=False) == [(archived, state)]
     assert "retrying complete inventory" not in capsys.readouterr().err
+
+
+def test_preserve_single_inventory_scan(tmp_path, monkeypatch):
+    """Defect class: repeated full-store scans."""
+    from lu_machinery.orchestration import task_record_store, worktree_claims
+    from tests.orchestration.test_worktree_claims_cli import _linked, _primary
+
+    primary = _primary(tmp_path)
+    monkeypatch.setattr(worktree_claims, "public_primary_root", lambda: primary)
+    monkeypatch.setattr(output, "preservation_root", lambda _root: primary)
+    monkeypatch.setenv("LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", str(primary))
+    tasks = primary / "batch_state" / "tasks"
+    archive = tasks / "archive"
+    archive.mkdir(parents=True)
+
+    tree_a = _linked(primary, "codex/single-scan-a")
+    tree_b = _linked(primary, "codex/single-scan-b")
+    archived_unrelated: list[Path] = []
+    for index in range(5):
+        rec_path = archive / f"old-{index}.json"
+        rec_path.write_text(
+            json.dumps({"task_id": f"old-{index}", "status": "done", "worktree_path": str(tmp_path / f"gone-{index}")}),
+            encoding="utf-8",
+        )
+        archived_unrelated.append(rec_path)
+    for index in range(3):
+        (tasks / f"hot-{index}.json").write_text(
+            json.dumps({"task_id": f"hot-{index}", "status": "done", "worktree_path": str(tmp_path / f"hot-gone-{index}")}),
+            encoding="utf-8",
+        )
+    (tasks / "task-a.json").write_text(
+        json.dumps({"task_id": "task-a", "status": "done", "worktree_path": str(tree_a)}),
+        encoding="utf-8",
+    )
+    (tasks / "task-b.json").write_text(
+        json.dumps({"task_id": "task-b", "status": "done", "worktree_path": str(tree_b)}),
+        encoding="utf-8",
+    )
+
+    scans = 0
+    real_scan = output._matching_worktree_records_once
+
+    def spy_scan(*args, **kwargs):
+        nonlocal scans
+        scans += 1
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(output, "_matching_worktree_records_once", spy_scan)
+
+    # Cold cache: preserve_worktree_artifacts must perform exactly one inventory scan and publish stat keys.
+    ok, refusal, metadata = output.preserve_worktree_artifacts(
+        tree_a, primary=primary, task_id="task-a", tasks_dir=tasks, repo_root=primary
+    )
+    assert (ok, refusal, metadata) == (True, "", None)
+    assert scans == 1
+    cache_entries = output._read_identity_cache(output._identity_cache_path(tasks))
+    assert "stat" in cache_entries["archive/old-0.json"]
+
+    # Warm cache: second removal performs one scan and skips reading/hashing unchanged archive records.
+    scans = 0
+    read_paths: list[Path] = []
+    real_read = task_record_store.read_regular_bytes
+
+    def spy_read(path: Path) -> bytes:
+        read_paths.append(path)
+        return real_read(path)
+
+    monkeypatch.setattr(task_record_store, "read_regular_bytes", spy_read)
+    ok, refusal, metadata = output.preserve_worktree_artifacts(
+        tree_b, primary=primary, task_id="task-b", tasks_dir=tasks, repo_root=primary
+    )
+    assert (ok, refusal, metadata) == (True, "", None)
+    assert scans == 1
+    assert not any(path in read_paths for path in archived_unrelated)
+
+    # Mutating an archived file invalidates its stat cache entry and triggers a fresh read.
+    read_paths.clear()
+    archived_unrelated[0].write_text(
+        json.dumps({"task_id": "old-0", "status": "done", "worktree_path": str(tmp_path / "gone-0-updated")}),
+        encoding="utf-8",
+    )
+    output.matching_worktree_records(tree_b, tasks, repo_root=primary, publish_cache=True)
+    assert archived_unrelated[0] in read_paths
+    assert not any(path in read_paths for path in archived_unrelated[1:])

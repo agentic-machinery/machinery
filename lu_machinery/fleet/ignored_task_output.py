@@ -273,15 +273,18 @@ def _write_identity_cache(path: Path, entries: dict[str, Any]) -> None:
     temporary = None
     try:
         encoded = json.dumps(entries, sort_keys=True).encode()
-        cache = {
-            "schema": _IDENTITY_CACHE_SCHEMA,
-            "decoder": _identity_decoder_context(),
-            "entries": entries,
-            "sha256": hashlib.sha256(encoded).hexdigest(),
-        }
+        header = json.dumps(
+            {
+                "schema": _IDENTITY_CACHE_SCHEMA,
+                "decoder": _identity_decoder_context(),
+                "sha256": hashlib.sha256(encoded).hexdigest(),
+            },
+            sort_keys=True,
+        ).encode()
+        payload = header[:-1] + b',"entries":' + encoded + b"}"
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".record-identities-", delete=False) as stream:
             temporary = Path(stream.name)
-            stream.write(json.dumps(cache).encode())
+            stream.write(payload)
         os.replace(temporary, path)
     except (OSError, ValueError, TypeError, RecursionError):
         pass
@@ -412,7 +415,98 @@ def _matching_worktree_records_once(
         for prefix, path in inventory
     ):
         raise _InventoryReadError(missing_path, missing=True)
-    for _, path in inventory:
+    for prefix, path in inventory:
+        archive_stat_key: list[int] | None = None
+        if prefix == "archive/":
+            try:
+                st = path.lstat()
+            except OSError as exc:
+                raise _InventoryReadError(path, missing=isinstance(exc, FileNotFoundError)) from None
+            archive_name = f"archive/{path.name}"
+            if archive_name in identities:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                archive_stat_key = [st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size]
+                entry = cached.get(archive_name)
+                cached_stat = entry.get("stat") if isinstance(entry, dict) else None
+                if (
+                    isinstance(entry, dict)
+                    and isinstance(cached_stat, list)
+                    and len(cached_stat) == len(archive_stat_key)
+                    and all(type(value) is int for value in cached_stat)
+                    and cached_stat == archive_stat_key
+                    and isinstance(entry.get("source_sha256"), str)
+                    and isinstance(entry.get("identity"), dict)
+                    and set(entry["identity"]) == set(_IDENTITY_KEYS)
+                ):
+                    record = entry["identity"]
+                    identities[archive_name] = entry
+                    if resolved_worktree is not None and _record_matches_worktree(
+                        record,
+                        worktree,
+                        repo_root=repo_root,
+                        resolved_worktree=resolved_worktree,
+                        claim_paths=claim_paths,
+                    ):
+                        try:
+                            resolved_path, raw = read_task_record_bytes(path, tasks_dir=tasks_dir)
+                        except OSError as exc:
+                            raise _InventoryReadError(path, missing=isinstance(exc, FileNotFoundError)) from None
+                        try:
+                            full_record = parse_task_record(resolved_path, raw)
+                        except ValueError:
+                            if record_may_claim_worktree(raw, needles) or b'"keep_worktree"' in raw:
+                                raise _InventoryReadError(resolved_path) from None
+                            identities.pop(archive_name, None)
+                            changed = True
+                            continue
+                        if full_record is None:
+                            identities.pop(archive_name, None)
+                            changed = True
+                            continue
+                        digest = hashlib.sha256(raw).hexdigest()
+                        resolved_name = resolved_path.relative_to(tasks_dir).as_posix()
+                        if resolved_name != archive_name or digest != entry["source_sha256"]:
+                            identities.pop(archive_name, None)
+                            updated_identity = (
+                                {key: full_record.get(key) for key in _IDENTITY_KEYS}
+                                if isinstance(full_record, dict)
+                                else dict.fromkeys(_IDENTITY_KEYS)
+                            )
+                            refreshed_entry: dict[str, Any] = {
+                                "source_sha256": digest,
+                                "identity": updated_identity,
+                            }
+                            if resolved_name.startswith("archive/"):
+                                refreshed_entry["stat"] = archive_stat_key
+                            identities[resolved_name] = refreshed_entry
+                            changed = True
+                            if not (
+                                isinstance(full_record, dict)
+                                and _record_matches_worktree(
+                                    full_record,
+                                    worktree,
+                                    repo_root=repo_root,
+                                    resolved_worktree=resolved_worktree,
+                                    claim_paths=claim_paths,
+                                )
+                            ):
+                                continue
+                        if isinstance(full_record, dict):
+                            matches.append((resolved_path, full_record))
+                    elif (
+                        resolved_worktree is not None
+                        and record.get("keep_worktree")
+                        and _record_matches_worktree(
+                            {"cwd": record.get("cwd")},
+                            worktree,
+                            repo_root=repo_root,
+                            resolved_worktree=resolved_worktree,
+                            claim_paths=claim_paths,
+                        )
+                    ):
+                        raise ValueError("ambiguous retention task binding")
+                    continue
         try:
             path, raw = read_task_record_bytes(path, tasks_dir=tasks_dir)
         except OSError as exc:
@@ -444,8 +538,13 @@ def _matching_worktree_records_once(
             if isinstance(record, dict)
             else dict.fromkeys(_IDENTITY_KEYS)
         )
-        identities[name] = {"source_sha256": digest, "identity": identity}
-        changed |= not hit
+        new_entry: dict[str, Any] = {"source_sha256": digest, "identity": identity}
+        if archive_stat_key is not None and name.startswith("archive/"):
+            new_entry["stat"] = archive_stat_key
+        identities[name] = new_entry
+        changed |= (not hit) or (
+            "stat" in new_entry and (not isinstance(entry, dict) or entry.get("stat") != archive_stat_key)
+        )
         if isinstance(record, dict):
             if resolved_worktree is not None and _record_matches_worktree(
                 record, worktree, repo_root=repo_root, resolved_worktree=resolved_worktree, claim_paths=claim_paths
@@ -522,14 +621,22 @@ def reused_worktree_creator(
 
 
 def resolve_worktree_record(
-    worktree: Path, tasks_dir: Path, *, repo_root: Path, publish_cache: bool = True
+    worktree: Path,
+    tasks_dir: Path,
+    *,
+    repo_root: Path,
+    publish_cache: bool = True,
+    matches: list[tuple[Path, dict[str, Any]]] | None = None,
 ) -> tuple[Path | None, dict[str, Any]]:
     """Resolve the creator; multiple retention claims require a proven reuse cohort."""
     from lu_machinery.orchestration.worktree_claims import is_superseded_record
 
-    matches = _current_reuse_records(
-        matching_worktree_records(worktree, tasks_dir, repo_root=repo_root, publish_cache=publish_cache), tasks_dir
+    raw_matches = (
+        matching_worktree_records(worktree, tasks_dir, repo_root=repo_root, publish_cache=publish_cache)
+        if matches is None
+        else matches
     )
+    matches = _current_reuse_records(raw_matches, tasks_dir)
     if len(matches) > 1:
         kept = [match for match in matches if match[1].get("keep_worktree")]
         if kept:
@@ -1757,7 +1864,12 @@ def preserve_worktree_artifacts(
     try:
         worktree = worktree.resolve(strict=True)
         primary = preservation_root(primary).resolve(strict=True)
-        matches = matching_worktree_records(worktree, tasks_dir, repo_root=repo_root, publish_cache=False)
+        matches = matching_worktree_records(
+            worktree,
+            tasks_dir,
+            repo_root=repo_root,
+            publish_cache=identity_cache_publication_allowed(worktree, tasks_dir),
+        )
         # Task creators keep their existing attribution and retention rules.
         # Only a cohort consisting entirely of borrowers may use helper custody.
         if matches and not any(_created_worktree(member) for _, member in matches) and (worktree / ".git").is_file():
@@ -1786,7 +1898,8 @@ def preserve_worktree_artifacts(
                     worktree,
                     tasks_dir,
                     repo_root=repo_root,
-                    publish_cache=identity_cache_publication_allowed(worktree, tasks_dir),
+                    publish_cache=False,
+                    matches=matches,
                 )
                 if record_path is None and any(member.get("worktree_reap_proof") for _, member in matches):
                     # Zero creators resolve to no owner rather than raising.
@@ -1803,7 +1916,6 @@ def preserve_worktree_artifacts(
                 _switched_branch_structural_cohort,
             )
 
-            matches = matching_worktree_records(worktree, tasks_dir, repo_root=repo_root, publish_cache=False)
             structural = _switched_branch_structural_cohort(matches, worktree, repo_root=repo_root, tasks_dir=tasks_dir)
             if structural is not None:
                 cohort = _current_reuse_records(matches, tasks_dir)
@@ -1821,7 +1933,7 @@ def preserve_worktree_artifacts(
         if merged_preservation:
             disposition = "merged"
             disposition_members = matches
-        members = matching_worktree_records(worktree, tasks_dir, repo_root=repo_root, publish_cache=False)
+        members = matches
         merged_abandon = disposition == "abandon" and "merged_pr" in record["worktree_abandon"]
         kept = any(member.get("keep_worktree") for _, member in members) and not merged_abandon
 
