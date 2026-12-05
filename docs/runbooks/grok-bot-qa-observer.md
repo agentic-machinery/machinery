@@ -25,17 +25,14 @@ It must never:
 
 It is not a second Grok orchestrator and not a substitute for cross-family PR review.
 
-## Not a dispatch agent
+## Grok dispatch and Eggbot
 
-Grok 4.7 coding and code/infra review go through the Cursor seat:
+Grok 4.7 coding uses xAI's Grok CLI. Run `dispatch --agent grok --model grok-4.7 --effort high`.
+Formal Grok review stays off while `review_scheduler.endpoints.grok.formal_review_eligible` is false.
+See [Grok review routing](grok-formal-cf-isolation.md) for eligibility and attestation.
+Grok 4.6 and 4.5 are retired.
 
-```bash
-.venv/bin/python lu_machinery/dispatch.py dispatch --agent cursor --model grok-4.7-high
-```
-
-`dispatch.py` rejects `--agent grok`. Grok 4.6 and 4.5 are retired. The attested Cursor pin joins the code and infra review rotation at every risk, including critical and security paths. Grok has no driver, Ukrainian or advisory seat.
-
-Eggbot stays a separate tasked seat:
+Eggbot uses the tasked observer workflow below.
 
 - Do **not** add `--agent grok-bot`
 - Do **not** add `ask-grok-bot`
@@ -43,7 +40,7 @@ Eggbot stays a separate tasked seat:
 
 ## Presence
 
-`POST /api/observer/presence` remains the occupancy heartbeat. Agents `grok-bot` and `qa-engineer` are allowed, and the Cursor driver seat uses the same route with agent `cursor`. Occupancy cannot infer this seat from a RAM lease. The route is not a dispatch seat. Do not send a pid or a reserved-memory field.
+`POST /api/observer/presence` remains the occupancy heartbeat. Agents `grok-bot` and `qa-engineer` are allowed, and Cursor presence uses the same route with agent `cursor`. Occupancy cannot infer this seat from a RAM lease. The route is not a dispatch seat. Do not send a pid or a reserved-memory field.
 
 ## How a result enters the fleet
 

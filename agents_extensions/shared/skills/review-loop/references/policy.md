@@ -49,8 +49,9 @@ APPROVE and the other merge gates. The Low budget remains 2 rounds.
 The reviewer's risk is the `--risk` passed to the resolver: `high` or `critical` for a High-tier
 change. Seat order and eligibility follow the review rotation in
 [model-assignment](../../../rules/model-assignment.md). The rotation includes Sol, Opus, native
-AGY Neon and attested Cursor `grok-4.7-high` at every risk, including critical and security
-sign-off (operator 2026-11-28). For `code` and `infra` reviews the
+AGY Neon at every risk, including critical and security sign-off. Attested native
+Grok joins that rotation when `review_scheduler.endpoints.grok.formal_review_eligible` is enabled.
+The switch is currently false (#2133). For `code` and `infra` reviews the
 security-path classifier (`lu_machinery/review/security_paths.py`) is a floor: a change touching
 one of its paths, either name of a rename or a deletion included, is reviewed at `critical`
 whatever risk was passed. Nothing lowers that floor.

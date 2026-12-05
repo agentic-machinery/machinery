@@ -28,8 +28,7 @@ learner contracts stated in the brief. The author identifies those contracts fro
   Resolve it with `--review-profile ukrainian --first-seat-model <model>`.
 - A reply too long for one answer is split into chunks of at most 250 answer rows, never splitting an activity. The seat's verdict is the union of its chunks. Further chunks of a head that was already dispatched open no new budget round.
 - When the brief declares an item denominator, build each chunk with `split_item_chunks` and `build_item_packet` (`lu_machinery.review.review_contract`) and put the output of `render_item_packet` in the brief. The packet supplies the frozen item text, character offsets, pointers, state counts and coverage set. The recorder stores coverage and the denominator with each verdict. Only a Ukrainian-profile chunk adds coverage toward a seat. The gate approves the head only when every required seat's recorded APPROVE coverage equals the denominator and no non-void rejection is recorded at that head.
-- Grok is not a language seat. Native Grok dispatch is retired. Cursor `grok-4.7-high`
-  stays off language seats.
+- The Ukrainian profile excludes Grok and Cursor.
 - Use `closeout_cli resolve-reviewer --review-profile ukrainian` to select an eligible seat. The table sets the approval count.
   Dispatch each seat with `--review-profile ukrainian` and record each verdict.
   `freeze --review-profile ukrainian` only stores a behavior-proof carrier.

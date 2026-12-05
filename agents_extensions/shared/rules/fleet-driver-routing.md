@@ -52,14 +52,17 @@ Do **not** use an advisory seat on lockfiles, pointer publishes, rsync gates, or
 
 ### 1b. Free-lane utilization (operator 2026-08-08 / #6468; capacity-first 2026-08-12 / #4707)
 
-**Cursor (operator 2026-09-22; Auto scope operator decision 2026-09-30):** pass an explicit
-`--model`. `auto` is allowed only for a well-defined coding task — a dispatch typed
-`--research-role implementation` in a write-capable mode with `--owned-path` and a PASS DoR issue
-card. The legacy Cursor Auto DoR admission gate is retired; dispatch v2 does not enforce it. Cursor coding and code/infra review use native Cursor dispatch pinned to `grok-4.7-high` (C-5307). An omitted-model Cursor ACP ask runs `grok-4.7` with `fast=true` and records that executed ID and flag in provenance. Every other Cursor model is refused. The driver seat, design, recon and
-unclear work do not use Grok. A review runs the concrete model the reviewer
-resolver selects. A review of Grok-authored work runs the reviewer resolver's non-xAI pick
-(native Claude, Codex or another eligible seat the resolver returns); no Claude model reviews
-through Cursor (D-129, #10464), and the Other Models pool never carries a review. DeepSeek V4.1 Flash coding through opencode is allowed; review-of-record and Ukrainian work need measured evidence first; `deepseek-v4.1-flash` remains active in the catalog, and Pro is retired.
+**Cursor Auto (operator decision 2026-09-30).** Use Auto only for a well-defined
+coding task. The dispatch must be write-capable and typed
+`--research-role implementation`, with `--owned-path` and a PASS DoR issue
+card. The driver checks these conditions. Use `cursor-agent` only on the
+designated primary host.
+
+**Grok 4.7 (#2133).** Use xAI's Grok CLI. Run `dispatch --agent grok --model grok-4.7 --effort high`.
+The receipt attests the model and binds the requested high effort. Formal Grok review
+stays off while `review_scheduler.endpoints.grok.formal_review_eligible` is false. For code and
+infra review, use the reviewer resolver's pick. For xAI-authored code, it excludes
+xAI reviewers.
 
 **Use active catalog seats with headroom.** Live check:
 `.venv/bin/python -m lu_machinery.fleet.capacity_pick` (preferred) +
@@ -90,7 +93,8 @@ stampede one hot lane.
 
 | Free / behind seat | Prefer for | Pin |
 | --- | --- | --- |
-| **Cursor, included pool** | coding and code/infra review | `grok-4.7-high` (C-5307); not a driver |
+| **Grok** | coding, including security code when admitted | `dispatch --agent grok --model grok-4.7 --effort high` |
+| **Cursor, included pool** | approved coding dispatch | Use only the designated primary host. |
 | **Cursor, Other Models** | named third-party model, non-review work only; never a review (D-129, #10464) | Pin only an approved concrete slug from § Cursor pools. Draws the API pool. A review goes to the `resolve-reviewer` pick instead. |
 | **DeepSeek V4.1 Flash** | Latest `deepseek-v4.1-flash` coding through opencode | Direct DeepSeek API or OpenRouter with a named US provider allow-list; never private-repository content or secrets. Pro and older are retired. Review-of-record and Ukrainian work need measured evidence first. `lu_machinery/ai_agent_bridge/routing_guard.py` still refuses `openrouter/deepseek` until a named US provider allow-list exists. `ask-deepseek` remains consult-only for non-language work. |
 | **Kimi** | retired (OO-58, #11327) | do not dispatch; every Kimi id is refused |
@@ -106,9 +110,8 @@ still bind. An observed rate-limit cluster (`runtime.headroom_blocked`) excludes
 the lane at selection time. A run-time `rate_limited` outcome ends the review
 without an automatic fallback dispatch.
 
-**Codex writer near_cap / timed pause / deficit:** shed mechanical CI to another admitted lane;
-Cursor coding and code/infra review use `grok-4.7-high` (C-5307). Code/infra review goes to the
-`resolve-reviewer` pick. A valid operator reset
+**Codex writer near_cap / timed pause / deficit.** Shed mechanical CI to another
+admitted lane. Use the `resolve-reviewer` pick for code and infra review. A valid operator reset
 reserve can temporarily admit Codex Sol despite a hot or near-cap pace signal. It never overrides
 an exhausted or unknown weekly allotment, runtime blockage, stale usage, or unhealthy route.
 
@@ -140,9 +143,7 @@ operator must confirm and refresh the count and expiry; no agent infers them fro
 
 ### Cursor pools (checked 2026-09-22)
 
-Source: [cursor.com/docs/models-and-pricing](https://cursor.com/docs/models-and-pricing). Prices are USD per million tokens. Pass the CLI slug with `--model`. Do not send a previous-generation slug. An omitted-model Cursor ACP ask runs `grok-4.7` with `fast=true`; that flag is not another model slug. Send `auto` only for a well-defined coding dispatch (owned paths, PASS DoR card; operator decision 2026-09-30); it spends the Auto allocation.
-
-**Cursor Models pool.** More included usage. The pin is `grok-4.7-high` (C-5307) for coding and code/infra review. grok-4.6 and grok-4.5 stay retired. Grok is not a driver.
+Source: [cursor.com/docs/models-and-pricing](https://cursor.com/docs/models-and-pricing). Prices are USD per million tokens. Pass the CLI slug with `--model`. Do not send a previous-generation slug. Send `auto` only for a well-defined coding dispatch (owned paths, PASS DoR card; operator decision 2026-09-30); it spends the Auto allocation.
 
 **Other Models pool.** Included on Pro, Pro Plus, and Ultra, then on-demand at the same API price. Start does not include this pool. It serves non-review third-party work only: no Claude model reviews through Cursor (D-129, #10464), so a reviewer comes from the reviewer resolver, not from this pool. The Claude rows below are price facts about the pool.
 

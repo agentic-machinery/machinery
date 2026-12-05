@@ -8,9 +8,9 @@ review or advise; the rows below are behaviour, not the roster, and never restat
 row follows the shared playbook; each driver turn still ends on a merge, a hygiene action, a
 disposition of the next issue or a §2c code, never on "review or CI pending".
 
-Cursor runs Grok reviews inside the read-only dispatch boundary; a brief may request shell
-commands, interpreter probes, scripts and named tests under the
-[review-loop capability rules](../../review-loop/references/brief.md#commands-a-read-only-reviewer-can-run).
+Native Grok read-only dispatch runs inside the dispatch boundary. Formal Grok
+review stays off while `review_scheduler.endpoints.grok.formal_review_eligible` is false.
+For eligible reviews, follow the [review brief capability rules](../../review-loop/references/brief.md#commands-a-read-only-reviewer-can-run).
 
 | Seat | Delta |
 | --- | --- |

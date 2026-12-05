@@ -45,7 +45,7 @@ Run one ratchet at a time in each worktree because runs share `.mypy_cache`.
 
 ## Routes
 
-`worker.supervise` launches every write route (`claude`, `codex`, `cursor`, `agy` and `opencode`,
+`worker.supervise` launches every write route (`claude`, `codex`, `cursor`, `grok`, `agy` and `opencode`,
 both its direct and OpenRouter upstreams) directly, with no wrapper and no copied or bound credential.
 `muse` refuses `workspace-write` before launch. A write-mode Claude run takes the Sources server from
 the product checkout's `.mcp.json`; the other providers use their own configuration. The native
@@ -59,7 +59,7 @@ refuses Ukrainian-content write tasks in that case with `cursor_sources_mcp_unav
 
 ## Read-only review dispatches
 
-Read-only native Claude, Codex, Cursor and OpenCode also run through `write_boundary.launcher`. The worktree and Git metadata
+Read-only native Claude, Codex, Cursor, Grok and OpenCode also run through `write_boundary.launcher`. The worktree and Git metadata
 are read-only mounts, with no branch import. Codex uses these mounts
 as its filesystem sandbox: its inner sandbox cannot start under `--disable-userns`. Its dispatch keeps
 the private scratch lease. Other native providers keep their read-only permission profiles.
@@ -68,7 +68,7 @@ provider's selected credential.
 Muse retains its existing self-contained filesystem sandbox.
 Read-only AGY retains its existing filesystem boundary and uses
 the same GitHub domain and address refusal rules, without nesting two boundaries.
-An [upstream Cursor defect](https://forum.cursor.com/t/cli-allowlist-cannot-auto-approve-deletetoolcall-or-webfetch-skipapproval-stays-false-print-mode-user-rejected/172763/7) blocks headless WebFetch. Cursor reviews and workers use auto-accepted web search to satisfy #24 AC-02c. The read-only profile retains `WebFetch(*)` so it takes effect when Cursor ships the fix.
+An [upstream Cursor defect](https://forum.cursor.com/t/cli-allowlist-cannot-auto-approve-deletetoolcall-or-webfetch-skipapproval-stays-false-print-mode-user-rejected/172763/7) blocks headless WebFetch. Cursor workers use auto-accepted web search to satisfy #24 AC-02c. The read-only profile retains `WebFetch(*)` so it takes effect when Cursor ships the fix.
 
 The launcher links the project virtual environment at the review worktree's `.venv` and removes the
 link during cleanup when it created it. Governed pytest can use `.venv/bin/python` and queue against
@@ -422,8 +422,10 @@ canonical receipt using `contract_canary.record`:
 | --- | --- | --- |
 | Codex | `gpt-6.2-sol` | `sub` (account a) |
 | Claude | `claude-sonnet-5-5` | `b` |
-| Cursor | `grok-4.7-high` | Existing host binding |
 | AGY | `gemini-4-neon-high` | Existing host binding |
+
+Native Grok is absent from the canary plan while `review_scheduler.endpoints.grok.formal_review_eligible`
+is false. See [Grok review routing](grok-formal-cf-isolation.md).
 
 The per-route deadline defaults to 1200 seconds; change it with
 `--hard-timeout <positive-seconds>`. A changed catalog route set refuses the run
