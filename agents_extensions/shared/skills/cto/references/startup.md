@@ -39,6 +39,10 @@ Owner replies come through the Jean channel and Fleet Comms.
 
 ## 2a. Read the journal, firing alerts and owner promises
 
+SessionStart (on `startup` and `compact`) puts the Monitor steering snapshot in context; a
+`MONITOR SNAPSHOT: unknown(reason=...)` line there, or a gate stop line, is read and acted on
+first. The snapshot only points: the reads below are the evidence.
+
 Before any dispatch, read what happened and what is owed. A read that fails, returns
 `availability` other than `available` or `status` other than `ok`, or shows `heartbeat: false`
 is unknown, never empty or "nothing firing".

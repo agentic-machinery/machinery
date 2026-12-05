@@ -359,6 +359,16 @@ def _graphql_result(monkeypatch, returncode: int, stdout: str) -> None:
     )
 
 
+# The three-project registry's active slugs, in query alias order (r0, r1, r2).
+_THREE_SLUGS = ("new-owner/machinery", "old-owner/product.pages", "other-owner/private-infra")
+
+
+def _canonical(repos: dict) -> dict:
+    """GitHub's canonical ``nameWithOwner`` on each aliased repository, as a real reading carries it (#2119)."""
+    return {alias: {"nameWithOwner": _THREE_SLUGS[int(alias[1:])], **row} if isinstance(row, dict) else row
+            for alias, row in repos.items()}
+
+
 def _three_repo_registry(monkeypatch) -> dict:
     """The test's own three-project registry and an empty unknown-since memory."""
     catalog = {
@@ -409,7 +419,7 @@ def test_pull_requests_route_hides_private_repo_titles_and_branches(monkeypatch,
         assert "pyproject" not in args[-1]
         assert 'r1: repository(owner: "old-owner", name: "product.pages")' in args[-1]
         assert 'r2: repository(owner: "other-owner", name: "private-infra")' in args[-1]
-        return SimpleNamespace(returncode=0, stdout=json.dumps({"data": repos}))
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"data": _canonical(repos)}))
 
     monkeypatch.setattr(git_hygiene_router.github_client, "run", github_run)
     payload = git_hygiene_router.compute_pull_requests(tmp_path)
@@ -616,7 +626,8 @@ def test_pull_requests_route_reports_unknown_when_github_fails(monkeypatch, tmp_
     # GitHub's nullable commit nodes and contexts read as "no CI yet", never an exception.
     node = {**_open_pr("codex/one", 1), "commits": {"nodes": [None]}}
     nulls = {**_open_pr("codex/two", 2), "commits": {"nodes": [{"commit": {"statusCheckRollup": None, "status": None}}]}}
-    repos = {f"r{i}": {"isPrivate": False, "pullRequests": {"totalCount": 2, "nodes": [node, nulls]}} for i in range(3)}
+    repos = _canonical(
+        {f"r{i}": {"isPrivate": False, "pullRequests": {"totalCount": 2, "nodes": [node, nulls]}} for i in range(3)})
     _graphql_result(monkeypatch, 0, json.dumps({"data": repos}))
     rows = git_hygiene_router.compute_pull_requests(tmp_path)["repositories"][0]["pull_requests"]
     assert [(row["number"], row["ci"], row["review"]) for row in rows] == [(1, None, None), (2, None, None)]
@@ -700,6 +711,7 @@ def test_pull_requests_route_reports_unknown_when_github_fails(monkeypatch, tmp_
     repos["r0"] = {"isPrivate": False, "pullRequests": {"totalCount": 1, "nodes": [_open_pr("codex/x", 3)]}}
     repos["r1"] = {"isPrivate": False, "pullRequests": {"totalCount": 1, "nodes": [_open_pr("codex/y", 4)]}, "pin": uv_lock}
     repos["r2"] = {"isPrivate": False, "pullRequests": {"totalCount": 1, "nodes": [_open_pr("codex/z", 5)]}, "pin": uv_lock}
+    repos = _canonical(repos)
     _graphql_result(monkeypatch, 0, json.dumps({"data": repos}))
     assert [row["pin"] for row in git_hygiene_router.compute_pull_requests(tmp_path)["repositories"]] == [
         {"state": "self", "version": None}, {"state": "pinned", "version": "0.1.70"},
@@ -830,7 +842,7 @@ def test_identifier_routes_keep_a_recorded_task_id(tmp_path, monkeypatch):
         "r1": {"isPrivate": True, "pullRequests": {"totalCount": 1, "nodes": private}},
         "r2": {"isPrivate": False, "pullRequests": {"totalCount": 0, "nodes": []}},
     }
-    client, tasks = _identifier_client(tmp_path, monkeypatch, json.dumps({"data": repos}), payload)
+    client, tasks = _identifier_client(tmp_path, monkeypatch, json.dumps({"data": _canonical(repos)}), payload)
     _write_task_record(tasks, _KEPT, repository="New-Owner/MACHINERY")  # slugs compare casefolded
     _write_task_record(tasks, _KEPT_LONG)
     _write_task_record(tasks / "archive", _KEPT_ARCHIVED)

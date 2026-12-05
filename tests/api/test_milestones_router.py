@@ -11,12 +11,19 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from lu_machinery.api import git_hygiene_router, state_helpers
 from lu_machinery.api import milestones_router as milestones
-from lu_machinery.api import state_helpers
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.common import git_credentials, github_client
 from lu_machinery.github_rest_cache import GitHubRestCache
 from lu_machinery.orchestration.fleet_repos import FleetRepo
+
+
+def _observed_now() -> str:
+    """A PR reading taken now: public evidence is fresh only by its own observation time."""
+    from datetime import UTC, datetime
+
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 @pytest.mark.parametrize("active", ["learn-ukrainian/machinery", "agentic-machinery/machinery"])
@@ -90,6 +97,7 @@ def test_milestone_percent_and_private_counts_only(tmp_path, monkeypatch, public
     )
     monkeypatch.setattr(milestones, "shared_cache", lambda: cache)
     monkeypatch.setattr(milestones, "load_fleet_repos", lambda: repos)
+    monkeypatch.setattr(git_hygiene_router, "load_fleet_repos", lambda: repos)
     monkeypatch.setattr(milestones, "schedule_cache_refresh",
                         lambda key, ttl, compute: state_helpers.cache_set(key, compute()))
     app = FastAPI()
@@ -97,10 +105,10 @@ def test_milestone_percent_and_private_counts_only(tmp_path, monkeypatch, public
     app.state.ctx = ctx
     pr_key = state_helpers.ctx_scoped_ttl_key(ctx, "git", "pull-requests", (ctx.roots.batch_state_dir / "tasks").resolve())
     state_helpers.cache_set(pr_key, {
-        "status": "ok",
+        "status": "ok", "observed_at": _observed_now(),
         "repositories": [
-            {"key": "public", "status": "ok", "private": False},
-            {"key": "private", "status": "ok", "private": True},
+            {"key": "public", "status": "ok", "private": False, "repository": public_slug},
+            {"key": "private", "status": "ok", "private": True, "repository": "fixture/private"},
         ],
     })
     app.include_router(milestones.router, prefix="/api/milestones")
@@ -148,7 +156,7 @@ def test_milestone_percent_and_private_counts_only(tmp_path, monkeypatch, public
         assert len(calls) == 5  # Warm page polls never reach GitHub.
 
     # The same representative artifact proves validators are reused on the next collection.
-    assert milestones.collect_milestones(pr_privacy=({"public": False, "private": True}, False))["status"] == "ok"
+    assert milestones.collect_milestones(confirmed=frozenset({("public", public_slug)}))["status"] == "ok"
     assert len(calls) == 8
     assert all(etag == '"fixture"' for _, etag in calls[5:])
 
@@ -1190,6 +1198,7 @@ def test_private_repository_titles_or_numbers_do_not_leak_into_history_key(tmp_p
     )
     monkeypatch.setattr(milestones, "shared_cache", lambda: cache)
     monkeypatch.setattr(milestones, "load_fleet_repos", lambda: repos)
+    monkeypatch.setattr(git_hygiene_router, "load_fleet_repos", lambda: repos)
     monkeypatch.setattr(milestones, "HISTORY_MAX_PAGES", 2)
     monkeypatch.setattr(
         milestones,
@@ -1205,12 +1214,12 @@ def test_private_repository_titles_or_numbers_do_not_leak_into_history_key(tmp_p
     # - errored-privacy: role starts with public-, but PR snapshot errored (status=unknown, private=None) -> must fail closed as private!
     pr_key = state_helpers.ctx_scoped_ttl_key(ctx, "git", "pull-requests", (ctx.roots.batch_state_dir / "tasks").resolve())
     state_helpers.cache_set(pr_key, {
-        "status": "ok",
+        "status": "ok", "observed_at": _observed_now(),
         "repositories": [
-            {"key": "public", "status": "ok", "private": False},
-            {"key": "infra-private", "status": "ok", "private": True},
-            {"key": "flipped", "status": "ok", "private": True},
-            {"key": "errored-privacy", "status": "unknown", "private": None},
+            {"key": "public", "status": "ok", "private": False, "repository": "fixture/public"},
+            {"key": "infra-private", "status": "ok", "private": True, "repository": "fixture/secret-infra"},
+            {"key": "flipped", "status": "ok", "private": True, "repository": "fixture/flipped-private"},
+            {"key": "errored-privacy", "status": "unknown", "private": None, "repository": "fixture/err-privacy"},
         ],
     })
 
@@ -1288,12 +1297,12 @@ def test_private_repository_titles_or_numbers_do_not_leak_into_history_key(tmp_p
         # Serve-time privacy redaction: if public flips to private in PR snapshot while history is cached,
         # public's landed_recently is redacted immediately without waiting for the hourly refresh.
         state_helpers.cache_set(pr_key, {
-            "status": "ok",
+            "status": "ok", "observed_at": _observed_now(),
             "repositories": [
-                {"key": "public", "status": "ok", "private": True},
-                {"key": "infra-private", "status": "ok", "private": True},
-                {"key": "flipped", "status": "ok", "private": True},
-                {"key": "errored-privacy", "status": "unknown", "private": None},
+                {"key": "public", "status": "ok", "private": True, "repository": "fixture/public"},
+                {"key": "infra-private", "status": "ok", "private": True, "repository": "fixture/secret-infra"},
+                {"key": "flipped", "status": "ok", "private": True, "repository": "fixture/flipped-private"},
+                {"key": "errored-privacy", "status": "unknown", "private": None, "repository": "fixture/err-privacy"},
             ],
         })
         flipped_resp = client.get("/api/milestones")
@@ -1319,12 +1328,12 @@ def test_private_repository_titles_or_numbers_do_not_leak_into_history_key(tmp_p
 
         # Restore public visibility and verify UTC day rollover triggers history refresh + page-cap truncation marks days unknown.
         state_helpers.cache_set(pr_key, {
-            "status": "ok",
+            "status": "ok", "observed_at": _observed_now(),
             "repositories": [
-                {"key": "public", "status": "ok", "private": False},
-                {"key": "infra-private", "status": "ok", "private": True},
-                {"key": "flipped", "status": "ok", "private": True},
-                {"key": "errored-privacy", "status": "unknown", "private": None},
+                {"key": "public", "status": "ok", "private": False, "repository": "fixture/public"},
+                {"key": "infra-private", "status": "ok", "private": True, "repository": "fixture/secret-infra"},
+                {"key": "flipped", "status": "ok", "private": True, "repository": "fixture/flipped-private"},
+                {"key": "errored-privacy", "status": "unknown", "private": None, "repository": "fixture/err-privacy"},
             ],
         })
         truncate_public[0] = True
@@ -1366,8 +1375,8 @@ def test_private_repository_titles_or_numbers_do_not_leak_into_history_key(tmp_p
             cold_ctx, "git", "pull-requests", (cold_ctx.roots.batch_state_dir / "tasks").resolve()
         )
         state_helpers.cache_set(cold_pr_key, {
-            "status": "ok",
-            "repositories": [{"key": "public", "status": "ok", "private": False}],
+            "status": "ok", "observed_at": _observed_now(),
+            "repositories": [{"key": "public", "status": "ok", "private": False, "repository": "fixture/public"}],
         })
         cold_client.get("/api/milestones")  # triggers one-shot refresh for newly confirmed public repo
         warmed_pub = next(r for r in cold_client.get("/api/milestones").json()["history"]["repositories"] if r["key"] == "public")
@@ -1380,7 +1389,7 @@ def test_private_repository_titles_or_numbers_do_not_leak_into_history_key(tmp_p
     loop_tasks = loop_ctx.roots.batch_state_dir / "tasks"
     loop_tasks.parent.mkdir(parents=True, exist_ok=True)
     loop_tasks.symlink_to(loop_tasks)
-    assert milestones._pr_snapshot_privacy(loop_ctx) == ({}, True)
+    assert milestones._confirmed(loop_ctx) == frozenset()
 
     # F2: PR rows whose pull_request omits merged_at OR has pull_request: null must fail closed (never covered zeros).
     for malformed_row in (
@@ -1400,7 +1409,8 @@ def test_private_repository_titles_or_numbers_do_not_leak_into_history_key(tmp_p
         )
         monkeypatch.setattr(milestones, "shared_cache", lambda c=malformed_cache: c)
         monkeypatch.setattr(milestones, "load_fleet_repos", lambda: {"public": repos["public"]})
-        malformed_hist = milestones.collect_history(pr_privacy=({"public": False}, False))["repositories"][0]
+        malformed_hist = milestones.collect_history(
+            confirmed=frozenset({("public", "fixture/public")}))["repositories"][0]
         assert malformed_hist["status"] == "unknown"
         assert malformed_hist["reason"] == "invalid_history_source"
         assert malformed_hist["covered"] is False

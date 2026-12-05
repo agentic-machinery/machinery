@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 
 from lu_machinery.api import panel_values
 from lu_machinery.api.runtime_router import local_body_read_refusal_response
+from lu_machinery.api.state_helpers import cache_get_or_compute, cache_get_stored, ctx_scoped_ttl_key
 from lu_machinery.common import json_depth
 from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, load_fleet_repos
 
@@ -572,11 +573,11 @@ def _parse_owner_wait_payload(
     return _isoformat_z(as_of), [{**item, "since": _isoformat_z(item["since"])} for item in items]
 
 
-def _owner_waits_response(
+def _owner_waits_payload(
     availability: str, observed_at: str, as_of: str | None, items: list[dict[str, Any]]
-) -> JSONResponse:
+) -> dict[str, Any]:
     unavailable = availability != "available"
-    payload = {
+    return {
         "response_schema_version": OWNER_WAITS_SCHEMA_VERSION,
         "availability": availability,
         "observed_at": observed_at,
@@ -584,10 +585,6 @@ def _owner_waits_response(
         "total": None if unavailable else len(items),
         "items": [] if unavailable else items,
     }
-    headers = panel_values.snapshot_headers(
-        None if unavailable else 0.0, JOURNAL_FRESHNESS_BOUND_S, unavailable=unavailable
-    )
-    return JSONResponse(content=payload, headers=headers)
 
 
 @owner_waits_router.get("")
@@ -596,10 +593,35 @@ def get_owner_waits(request: Request) -> JSONResponse:
     refusal = local_body_read_refusal_response(request)
     if refusal is not None:
         return refusal
+    payload = owner_waits_reading()
+    unavailable = payload["availability"] != "available"
+    headers = panel_values.snapshot_headers(
+        None if unavailable else 0.0, JOURNAL_FRESHNESS_BOUND_S, unavailable=unavailable
+    )
+    return JSONResponse(content=payload, headers=headers)
+
+
+# The steering warmer keeps this reading current; the route always reads the CLI itself.
+OWNER_WAITS_TTL_S = 30.0
+
+
+def warm_owner_waits(ctx: Any) -> None:
+    """Keep the owner-wait reading current without a page open: one CLI read per TTL at most."""
+    cache_get_or_compute(ctx_scoped_ttl_key(ctx, "journal", "owner-waits"), OWNER_WAITS_TTL_S, owner_waits_reading)
+
+
+def stored_owner_waits(ctx: Any) -> dict[str, Any] | None:
+    """The last owner-wait reading, never a new one; None before the first."""
+    stored = cache_get_stored(ctx_scoped_ttl_key(ctx, "journal", "owner-waits"))
+    return stored[0] if stored is not None and isinstance(stored[0], dict) else None
+
+
+def owner_waits_reading() -> dict[str, Any]:
+    """One read of the open owner waits through the driver-state CLI; a failure is typed, never zero."""
     observed_at = _isoformat_z(datetime.now(UTC))
     cli = _resolve_cli()
     if cli is None:
-        return _owner_waits_response("cli_unavailable", observed_at, None, [])
+        return _owner_waits_payload("cli_unavailable", observed_at, None, [])
     try:
         completed = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             [cli, "owner-wait", "list", "--json"],
@@ -610,17 +632,17 @@ def get_owner_waits(request: Request) -> JSONResponse:
             check=False,
         )
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return _owner_waits_response("cli_unavailable", observed_at, None, [])
+        return _owner_waits_payload("cli_unavailable", observed_at, None, [])
     if completed.returncode == 3:
-        return _owner_waits_response("db_unavailable", observed_at, None, [])
+        return _owner_waits_payload("db_unavailable", observed_at, None, [])
     if completed.returncode != 0:
-        return _owner_waits_response("cli_unavailable", observed_at, None, [])
+        return _owner_waits_payload("cli_unavailable", observed_at, None, [])
     try:
         repos: dict[str, FleetRepo] | None = load_fleet_repos()
     except FleetRepoError:
         repos = None
     parsed = _parse_owner_wait_payload(completed.stdout, repos)
     if parsed is None:
-        return _owner_waits_response("invalid_payload", observed_at, None, [])
+        return _owner_waits_payload("invalid_payload", observed_at, None, [])
     as_of, items = parsed
-    return _owner_waits_response("available", observed_at, as_of, items)
+    return _owner_waits_payload("available", observed_at, as_of, items)

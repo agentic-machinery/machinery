@@ -28,7 +28,12 @@ from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.task_store_paths import read_cached_task_record
 from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
-from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos, resolve_active_fleet_repo
+from lu_machinery.orchestration.fleet_repos import (
+    FleetRepo,
+    FleetRepoError,
+    load_fleet_repos,
+    resolve_active_fleet_repo,
+)
 from lu_machinery.orchestration.task_record_store import (
     candidate_task_record_names,
     locate_task_record,
@@ -653,7 +658,11 @@ def _pull_requests_query(repositories: list[tuple[str, str, bool] | None]) -> st
         tip = "defaultBranchRef { target { ... on Commit { statusCheckRollup { state } } } }"
         # The machinery repository's own lock is never fetched: its pin reads "self".
         pin = "" if own else f'pin: object(expression: "HEAD:{PIN_FILE}") {{ ... on Blob {{ isTruncated text }} }}'
-        blocks.append(f"{header} {{ isPrivate {tip} {pin} {pulls} {{ totalCount nodes {{ {_PR_FIELDS} }} }} }}")
+        # nameWithOwner is GitHub's canonical slug: a renamed or transferred repository answers the
+        # old slug too, so only a canonical slug equal to the requested one confirms the row public.
+        blocks.append(
+            f"{header} {{ nameWithOwner isPrivate {tip} {pin} {pulls} {{ totalCount nodes {{ {_PR_FIELDS} }} }} }}"
+        )
     return "query { " + " ".join(blocks) + " }"
 
 
@@ -982,15 +991,18 @@ def compute_pull_requests(project_root: Path, *, tasks_dir: Path | None = None) 
         # An error on the repository or anywhere in its PRs leaves them unread (GitHub nulls the
         # failed field and keeps its parent), never an empty queue or a PR with no CI.
         if (not isinstance(repo, dict) or not isinstance(repo.get("pullRequests"), dict)
-                or failed - {"isPrivate", "defaultBranchRef", "pin"}):
+                or failed - {"nameWithOwner", "isPrivate", "defaultBranchRef", "pin"}):
             rows.append(_unreadable_row(entry, "not_readable", observed_at))
             continue
-        # Fail closed: anything but an explicit public repository, or a registry role that is not
-        # public, is private.
-        # An error on isPrivate makes it private too: GitHub nulls a failed field, so a value beside
-        # the error is no reading.
+        # Fail closed: anything but an explicit public repository, a registry row that is not public,
+        # or a canonical slug other than the one requested (a rename or transfer GitHub followed) is
+        # private. An error on either field makes it private too: GitHub nulls a failed field, so a
+        # value beside the error is no reading.
+        canonical = repo.get("nameWithOwner")
         private = (repo.get("isPrivate") is not False or "isPrivate" in failed
-                   or not catalog[index].role.startswith("public-"))
+                   or "nameWithOwner" in failed or not isinstance(canonical, str) or not canonical.isascii()
+                   or canonical.lower() != f"{owner}/{name}".lower()
+                   or not registry_public(catalog[index]))
         nodes = repo["pullRequests"].get("nodes")
         total = repo["pullRequests"].get("totalCount")
         # A missing or null PR node would silently read as fewer open PRs, and a count that is not an
@@ -1022,12 +1034,22 @@ def compute_pull_requests(project_root: Path, *, tasks_dir: Path | None = None) 
     return {"status": "ok", "reason": None, "observed_at": observed_at, "repositories": rows}
 
 
-def _live_workers(ctx: MonitorContext) -> dict[str, int] | None:
-    """Live workers by claimed repository from the delegate panel's snapshot, or None when it is not live."""
-    try:
-        payload, age = active_snapshot(ctx).read()
-    except HTTPException:  # snapshot not ready
-        return None
+def _live_workers(ctx: MonitorContext, *, cache_only: bool = False) -> dict[str, int] | None:
+    """Live workers by claimed repository from the delegate panel's snapshot, or None when it is not live.
+
+    ``cache_only`` never waits on a dormant writer: it wakes it and reads the stored observation.
+    """
+    snapshot = active_snapshot(ctx)
+    if cache_only:
+        stored = snapshot.read_stored(wake=True)
+        if stored is None:
+            return None
+        payload, age = stored
+    else:
+        try:
+            payload, age = snapshot.read()
+        except HTTPException:  # snapshot not ready
+            return None
     counts = payload.get("live_by_repository") if isinstance(payload, dict) else None
     if age > LIVE_WORKERS_MAX_AGE_S or not isinstance(counts, dict):
         return None
@@ -1070,6 +1092,95 @@ def _with_live_workers(payload: dict[str, Any], counts: dict[str, int] | None) -
 
 def _pull_requests_cache_key(ctx: MonitorContext) -> str:
     return ctx_scoped_ttl_key(ctx, "git", "pull-requests", (ctx.roots.batch_state_dir / "tasks").resolve())
+
+
+def registry_public(repo: FleetRepo) -> bool:
+    """The registry's half of public evidence: a public role and no non-public visibility."""
+    return repo.role.startswith("public-") and repo.visibility in (None, "public")
+
+
+def confirmed_public_by_key(ctx: MonitorContext) -> frozenset[tuple[str, str]]:
+    """The one public-visibility authority: ``(registry key, active slug lowercased)`` pairs.
+
+    A pair is confirmed only while all hold now: the current registry row is public
+    (:func:`registry_public`) and resolves to that active slug; the stored PR reading is at most
+    ``PULL_REQUESTS_FRESHNESS_BOUND_S`` old by both its cache age and its ``observed_at``; and that
+    reading has an ``ok`` row for the key, read at exactly that slug, that GitHub reported public.
+    Any error is an empty set: nothing is confirmed.
+    """
+    try:
+        registry = load_fleet_repos()
+        stored = cache_get_stored(_pull_requests_cache_key(ctx))
+    except (FleetRepoError, OSError, RuntimeError):
+        return frozenset()
+    if stored is None or not isinstance(stored[0], dict):
+        return frozenset()
+    payload, cache_age = stored
+    observed_age = panel_values.observation_age_s(payload.get("observed_at"))
+    if observed_age is None or max(cache_age, observed_age) > PULL_REQUESTS_FRESHNESS_BOUND_S:
+        return frozenset()
+    rows = payload.get("repositories")
+    confirmed: set[tuple[str, str]] = set()
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict) or row.get("status") != "ok" or row.get("private") is not False:
+            continue
+        key, slug = row.get("key"), row.get("repository")
+        repo = registry.get(key) if isinstance(key, str) else None
+        if repo is None or not isinstance(slug, str) or not slug.isascii() or not registry_public(repo):
+            continue
+        try:
+            active = resolve_active_fleet_repo(repo.key, repos=registry).active_github
+        except FleetRepoError:
+            continue
+        if active.isascii() and slug.lower() == active.lower():
+            confirmed.add((repo.key, active.lower()))
+    return frozenset(confirmed)
+
+
+def _withhold_repository_row(row: dict[str, Any]) -> dict[str, Any]:
+    """A row without current public confirmation: counts and states only, as a private project shows."""
+    return {
+        **row, "private": True, "pin": {"state": "withheld", "version": None},
+        "pull_requests": [
+            {**pr, "number": None, "title": None, "url": None, "task_reference": None, "created_at": None}
+            if isinstance(pr, dict) else pr
+            for pr in (row.get("pull_requests") or [])
+        ],
+    }
+
+
+def redact_unconfirmed(payload: dict[str, Any], confirmed: frozenset[tuple[str, str]]) -> dict[str, Any]:
+    """Withhold the public fields of every row whose ``(key, repository)`` is not confirmed now."""
+    rows = payload.get("repositories")
+    if not isinstance(rows, list):
+        return payload
+    out = []
+    for row in rows:
+        if isinstance(row, dict) and row.get("private") is False:
+            key, slug = row.get("key"), row.get("repository")
+            if not (isinstance(key, str) and isinstance(slug, str) and (key, slug.lower()) in confirmed):
+                row = _withhold_repository_row(row)
+        out.append(row)
+    return {**payload, "repositories": out}
+
+
+def stored_pull_requests(ctx: MonitorContext, *, schedule_refresh: bool = True) -> tuple[dict[str, Any], float] | None:
+    """The stored PR reading, redacted at serving time by :func:`confirmed_public_by_key`, and its cache age.
+
+    None when nothing is stored. ``schedule_refresh`` starts the single background read when the
+    reading has expired; a cache-only reader passes False and never causes a GitHub read.
+    """
+    key = _pull_requests_cache_key(ctx)
+    stored = cache_get_stored(key)
+    if stored is None:
+        return None
+    value, age = stored
+    if schedule_refresh and age >= PULL_REQUESTS_TTL_S:
+        project_root, records = ctx.roots.project_root, ctx.roots.batch_state_dir / "tasks"
+        schedule_cache_refresh(key, PULL_REQUESTS_TTL_S, lambda: compute_pull_requests(project_root, tasks_dir=records))
+    payload = value if isinstance(value, dict) else _unknown_pull_requests(
+        "cache_invalid", datetime.now(UTC).isoformat().replace("+00:00", "Z"))
+    return redact_unconfirmed(payload, confirmed_public_by_key(ctx)), age
 
 
 def warm_pull_requests(ctx: MonitorContext) -> None:
@@ -1124,15 +1235,12 @@ async def pull_requests(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     def compute() -> dict[str, Any]:
         return compute_pull_requests(project_root, tasks_dir=ctx.roots.batch_state_dir / "tasks")
 
-    stored = cache_get_stored(key)
-    if stored is None:
-        payload = await cache_get_or_compute_async(key, PULL_REQUESTS_TTL_S, compute)
-        age = 0.0
-    else:
-        value, age = stored
-        payload = value if isinstance(value, dict) else _unknown_pull_requests("cache_invalid", datetime.now(UTC).isoformat().replace("+00:00", "Z"))
-        if age >= PULL_REQUESTS_TTL_S:
-            schedule_cache_refresh(key, PULL_REQUESTS_TTL_S, compute)
+    if cache_get_stored(key) is None:
+        await cache_get_or_compute_async(key, PULL_REQUESTS_TTL_S, compute)
+    # Public fields are served only for rows confirmed public now, exactly as the steering view reads them.
+    stored = await asyncio.to_thread(stored_pull_requests, ctx)
+    payload = stored[0] if stored is not None else _unknown_pull_requests(
+        "cache_invalid", datetime.now(UTC).isoformat().replace("+00:00", "Z"))
     # A loaded repository is a row the panel can show. An unknown row is a gap
     # in that reading, not an empty panel, so it must not discard the other age.
     counts = await asyncio.to_thread(_live_workers, ctx)

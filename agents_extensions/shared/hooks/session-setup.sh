@@ -3,7 +3,100 @@
 # Validates environment and reports project state.
 # Skips in headless/pipeline mode to avoid adding latency.
 
-SESSION_START_STARTED_SECONDS=$SECONDS
+# One real-time deadline for every subprocess. $EPOCHREALTIME is read in pure
+# bash (its decimal separator follows the locale: "." or ","); without it,
+# $SECONDS is used with a one-second margin for its whole-second steps.
+_ss_now_ms() {
+  if [[ "${EPOCHREALTIME:-}" =~ ^([0-9]+)[.,]([0-9]+)$ ]]; then
+    # A leading 1 keeps a zero-led fraction ("050") decimal.
+    local whole="${BASH_REMATCH[1]}" fraction="${BASH_REMATCH[2]}000"
+    fraction="1${fraction:0:3}"
+    _SS_NOW_MS=$(( whole * 1000 + fraction - 1000 ))
+  else
+    _SS_NOW_MS=$(( SECONDS * 1000 ))
+  fi
+}
+_ss_now_ms
+_SS_START_MS=$_SS_NOW_MS
+_SS_CLOCK_MARGIN_MS=0
+[[ "${EPOCHREALTIME:-}" =~ ^[0-9]+[.,][0-9]+$ ]] || _SS_CLOCK_MARGIN_MS=1000
+
+# Who this is, from the raw environment only, so even the earliest failure can
+# answer. A dispatched worker (or a write-boundary child) is never a seat.
+if [ -n "${SESSION_HANDOFF_AGENT:-}" ]; then
+  HANDOFF_AGENT="$SESSION_HANDOFF_AGENT"
+elif [[ "${0:-}" == *"/.codex/"* ]]; then
+  HANDOFF_AGENT="codex"
+elif [[ "${0:-}" == *"/.gemini/"* ]]; then
+  HANDOFF_AGENT="gemini"
+elif [ -n "${CODEX_THREAD_ID:-}${CODEX_SESSION_ID:-}" ]; then
+  HANDOFF_AGENT="codex"
+else
+  HANDOFF_AGENT="claude"
+fi
+_SS_CLAUDE_SEAT=""
+case "$HANDOFF_AGENT" in
+  claude|claude-*)
+    if [ -n "${SESSION_EPIC:-}" ] && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ] \
+      && [ -z "${LU_WRITE_BOUNDARY_BROKER:-}" ] && [ -z "${CLAUDE_NON_INTERACTIVE:-}" ] \
+      && [ -z "${LEARN_UKRAINIAN_PIPELINE:-}" ] && [ -z "${GEMINI_SESSION:-}" ]; then
+      if [ "${SESSION_SEAT:-}" = cto ]; then _SS_CLAUDE_SEAT=cto; else _SS_CLAUDE_SEAT=driver; fi
+    fi
+    ;;
+esac
+
+# Claude Code ends a SessionStart hook at 10 s and discards its output: every
+# command finishes by 8.5 s and the one JSON write by 9.5 s. The setting may
+# lower that ceiling, never raise it. Codex keeps its own 12 s default.
+SESSION_START_BUDGET_SECONDS="${SESSION_START_BUDGET_SECONDS:-12}"
+if ! [[ "$SESSION_START_BUDGET_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]]; then
+  SESSION_START_BUDGET_SECONDS=12
+fi
+_SS_CMD_BUDGET_MS=$(( SESSION_START_BUDGET_SECONDS * 1000 ))
+_SS_TOTAL_MS=$(( _SS_CMD_BUDGET_MS + 1000 ))
+case "$HANDOFF_AGENT" in
+  claude|claude-*)
+    (( _SS_CMD_BUDGET_MS > 8500 )) && _SS_CMD_BUDGET_MS=8500
+    _SS_TOTAL_MS=9500
+    ;;
+esac
+_SS_CMD_DEADLINE_MS=$(( _SS_START_MS + _SS_CMD_BUDGET_MS - _SS_CLOCK_MARGIN_MS ))
+_SS_END_MS=$(( _SS_START_MS + _SS_TOTAL_MS - _SS_CLOCK_MARGIN_MS ))
+
+# A bound in seconds ("3" or "2.250") clamped to what is left before the
+# deadline in effect (_SS_CMD_DEADLINE_MS, which the emitter rebinds), as
+# fractional seconds in _SS_TIMEOUT. Returns 124 when nothing is left.
+_ss_clamp() {
+  local requested="$1" whole fraction ms left
+  if [[ "$requested" =~ ^([1-9][0-9]*|0)(\.([0-9]+))?$ ]]; then
+    whole="${BASH_REMATCH[1]}" fraction="${BASH_REMATCH[3]}000"
+    fraction="1${fraction:0:3}"
+    ms=$(( whole * 1000 + fraction - 1000 ))
+  else
+    ms=0
+  fi
+  _ss_now_ms
+  left=$(( _SS_CMD_DEADLINE_MS - _SS_NOW_MS ))
+  (( left < ms )) && ms=$left
+  (( ms > 0 )) || return 124
+  printf -v _SS_TIMEOUT '%d.%03d' $(( ms / 1000 )) $(( ms % 1000 ))
+}
+
+# Claude SessionStart adds context and cannot block, so an early failure must
+# still say what did not run. Any non-zero exit before the one JSON write
+# answers for a Claude CTO or lane-driver seat (raw environment), in pure bash.
+_SESSION_START_EMITTED=0
+_SESSION_START_FAIL_REASON=""
+# shellcheck disable=SC2329 # Invoked by the EXIT trap below.
+_session_start_on_exit() {
+  local rc="$1" reason
+  [ "$rc" -ne 0 ] && [ "$_SESSION_START_EMITTED" = 0 ] && [ -n "$_SS_CLAUDE_SEAT" ] || return 0
+  reason="${_SESSION_START_FAIL_REASON:-early_exit_rc_$rc}"
+  printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s\\n%s"}}\n' \
+    "ERROR: SESSION GATE DID NOT RUN (reason=$reason, rc=$rc) — stop; lease state UNKNOWN; do NOT force-release." \
+    "MONITOR SNAPSHOT: unknown(reason=$reason)"
+}
+trap '_session_start_on_exit $?' EXIT
 
 # Deadline wrapper for subprocesses that are not yet on run_bounded (git, find,
 # stdin cat, jq). Prefer a coreutils timeout binary by absolute path so a
@@ -33,8 +126,12 @@ fi
 _hook_deadline() {
   local seconds="$1"
   shift
+  if ! _ss_clamp "$seconds"; then
+    echo "WARNING: SessionStart deadline reached; skipped: $1" >&2
+    return 124
+  fi
   if [ -n "$_HOOK_TIMEOUT_BIN" ]; then
-    "$_HOOK_TIMEOUT_BIN" -s KILL "$seconds" "$@"
+    "$_HOOK_TIMEOUT_BIN" -s KILL "$_SS_TIMEOUT" "$@"
   else
     echo "WARNING: no timeout binary; SessionStart subprocess has no deadline: $1" >&2
     "$@"
@@ -81,9 +178,12 @@ fi
 #
 # The installed hook-root rule selects the product, never this file's location.
 # shellcheck source=agents_extensions/shared/hooks/context-rollover-lib.sh
+_SESSION_START_FAIL_REASON=rollover_lib_missing
 source "$(dirname "${BASH_SOURCE[0]}")/context-rollover-lib.sh" \
   || { echo "session-setup.sh: context-rollover-lib.sh is missing beside this hook" >&2; exit 1; }
+_SESSION_START_FAIL_REASON=machinery_bootstrap_failed
 context_machinery_bootstrap "${LU_PRODUCT_ROOT:-${CLAUDE_PROJECT_DIR:-}}" || exit 1
+_SESSION_START_FAIL_REASON=""
 
 WORKSPACE_PROJECT=""
 if context_outside_checkouts "${CLAUDE_PROJECT_DIR:-$PROJECT_DIR}"; then
@@ -159,11 +259,13 @@ fi
 ISSUES=()
 INFO=()
 
+_SESSION_START_FAIL_REASON=canonical_root_unresolved
 CANONICAL_ROOT=$(context_canonical_root "$PROJECT_DIR" git_common_dir) || exit 1
 PRIMARY_CHECKOUT=""
 if [ -n "$WORKSPACE_PROJECT" ]; then
   PRIMARY_CHECKOUT="$LU_PRIMARY_REPO_ROOT"
 elif [ -n "${PROJECT_HOOK_STATE_ROOT:-}" ]; then
+  _SESSION_START_FAIL_REASON=checkout_root_unresolved
   PRIMARY_CHECKOUT=$(context_checkout_root "$PROJECT_DIR" git_common_dir) || exit 1
 fi
 
@@ -172,25 +274,17 @@ fi
 # refuse, with the reason on stderr, rather than run code from anywhere else.
 SHARED_PYTHON="$CONTEXT_PROJECT_PYTHON"
 BOUNDED_PYTHON="$SHARED_PYTHON"
+_SESSION_START_FAIL_REASON=project_interpreter_unavailable
 project_python_command "$BOUNDED_PYTHON" || exit 1
+_SESSION_START_FAIL_REASON=""
 BOUNDED_RUNNER_DEFAULT="$MACHINERY_DIR/lu_machinery/agent_runtime/bounded_command.py"
 BOUNDED_RUNNER="${SESSION_BOUNDED_RUNNER:-$BOUNDED_RUNNER_DEFAULT}"
-SESSION_START_BUDGET_SECONDS="${SESSION_START_BUDGET_SECONDS:-12}"
-if ! [[ "$SESSION_START_BUDGET_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
-  SESSION_START_BUDGET_SECONDS=12
-fi
 clamp_bounded_timeout() {
-  local requested_timeout="$1"
-  local elapsed_seconds=$((SECONDS - SESSION_START_STARTED_SECONDS))
-  local remaining_seconds=$((SESSION_START_BUDGET_SECONDS - elapsed_seconds))
-  if [ "$remaining_seconds" -le 0 ]; then
-    echo "SessionStart aggregate ${SESSION_START_BUDGET_SECONDS}s command budget exhausted." >&2
+  if ! _ss_clamp "$1"; then
+    echo "SessionStart aggregate ${_SS_CMD_BUDGET_MS} ms command budget exhausted." >&2
     return 124
   fi
-  CLAMPED_BOUNDED_TIMEOUT_SECONDS="$requested_timeout"
-  if [ "$CLAMPED_BOUNDED_TIMEOUT_SECONDS" -gt "$remaining_seconds" ]; then
-    CLAMPED_BOUNDED_TIMEOUT_SECONDS="$remaining_seconds"
-  fi
+  CLAMPED_BOUNDED_TIMEOUT_SECONDS="$_SS_TIMEOUT"
 }
 run_bounded() {
   local requested_timeout="$1"
@@ -217,18 +311,7 @@ export LEARN_UKRAINIAN_LOCK_TIMEOUT_SECONDS=1
 export THREAD_ROLLOVER_COMMAND_RUNNER="$BOUNDED_RUNNER"
 export THREAD_ROLLOVER_COMMAND_TIMEOUT_SECONDS=3
 
-if [ -n "${SESSION_HANDOFF_AGENT:-}" ]; then
-  HANDOFF_AGENT="$SESSION_HANDOFF_AGENT"
-elif [[ "${0:-}" == *"/.codex/"* ]]; then
-  HANDOFF_AGENT="codex"
-elif [[ "${0:-}" == *"/.gemini/"* ]]; then
-  HANDOFF_AGENT="gemini"
-elif [ -n "${CODEX_THREAD_ID:-}${CODEX_SESSION_ID:-}" ]; then
-  HANDOFF_AGENT="codex"
-else
-  HANDOFF_AGENT="claude"
-fi
-
+# HANDOFF_AGENT was classified from the raw environment at the top of this hook.
 IS_CODEX_SESSION=0
 case "$HANDOFF_AGENT" in
   codex|codex-*) IS_CODEX_SESSION=1 ;;
@@ -256,6 +339,7 @@ PROFILE_RESOLVER_DEFAULT="$MACHINERY_DIR/lu_machinery/lib/profile_resolver.sh"
 PROFILE_RESOLVER_SH="${CLAUDE_PROFILE_RESOLVER_SH:-$PROFILE_RESOLVER_DEFAULT}"
 if [ ! -f "$PROFILE_RESOLVER_SH" ]; then
   echo "Error: context-profile resolver not found." >&2
+  _SESSION_START_FAIL_REASON=profile_resolver_missing
   exit 1
 fi
 # shellcheck disable=SC1090
@@ -264,6 +348,7 @@ source "$PROFILE_RESOLVER_SH"
 if ! CLAUDE_PROFILE_RESOLVER_PY="$MACHINERY_DIR/lu_machinery/lib/context_profiles.py" \
   resolve_context_profile "$REQUESTED_PROFILE_ID" "$OBSERVED_MODEL"; then
   echo "Error: main-session context-profile resolution failed." >&2
+  _SESSION_START_FAIL_REASON=profile_resolution_failed
   exit 1
 fi
 if [ "$LEARN_UKRAINIAN_TRUSTED" != "1" ]; then
@@ -840,9 +925,14 @@ if [ -n "$ROLLOVER_BUNDLE_STREAM" ]; then
 fi
 
 GATE_RC=0
+# The gate runs before any optional read and may use the whole remaining
+# budget but 300 ms, which its JSON still needs for parsing afterwards.
+_SS_GATE_SAVED_DEADLINE_MS=$_SS_CMD_DEADLINE_MS
+_SS_CMD_DEADLINE_MS=$(( _SS_CMD_DEADLINE_MS - 300 ))
 GATE_JSON=$(run_bounded 9 "${PROJECT_PYTHON_COMMAND[@]}" \
   -m lu_machinery.hooks.session_start_gate "${GATE_ARGS[@]}" 2>/dev/null) || GATE_RC=$?
-unset GATE_ARGS
+_SS_CMD_DEADLINE_MS=$_SS_GATE_SAVED_DEADLINE_MS
+unset GATE_ARGS _SS_GATE_SAVED_DEADLINE_MS
 
 GATE_FIELDS=()
 if [ "$GATE_RC" -eq 0 ] && [ -n "$GATE_JSON" ]; then
@@ -867,9 +957,12 @@ if [ "$GATE_RC" -ne 0 ] || [ ${#GATE_FIELDS[@]} -lt 13 ]; then
   case "$HANDOFF_AGENT" in
     claude|claude-*)
       if [ -z "$HANDOFF_CONTEXT" ]; then
+        # The raw output is bounded; the stop line above it is never cut.
+        GATE_OUTPUT="${GATE_JSON:0:512}"
         HANDOFF_CONTEXT="ERROR: SESSION GATE COULD NOT RUN (timeout/budget/runner missing) — stop; lease state UNKNOWN; do NOT force-release.
-Output:
-${GATE_JSON:-no output}"
+Output (first 512 characters):
+${GATE_OUTPUT:-no output}"
+        unset GATE_OUTPUT
       fi
       ;;
   esac
@@ -1188,23 +1281,119 @@ $SETUP_CHECK_BULLET$info"
 fi
 unset SETUP_CHECK_HEADER SETUP_CHECK_BULLET
 
-_emit_session_start_json() {
-  local msg="$1"
-  if command -v jq >/dev/null 2>&1; then
-    if _hook_deadline 2 jq -n --arg msg "$msg" \
-      '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":$msg}}'; then
-      return 0
-    fi
-    echo "WARNING: jq failed emitting SessionStart JSON; trying project interpreter fallback." >&2
-  fi
-  if [ -x "${BOUNDED_PYTHON:-}" ]; then
-    printf '%s' "$msg" | _hook_deadline 2 "$BOUNDED_PYTHON" -I -c \
-      'import json,sys; print(json.dumps({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":sys.stdin.read()}}))'
-    return $?
-  fi
-  echo "WARNING: SessionStart context not emitted (jq and project interpreter unavailable)." >&2
-  return 1
+# UTF-8 byte length of $1, in pure bash.
+_ss_bytes() {
+  local LC_ALL=C
+  _SS_BYTES=${#1}
 }
 
+# The Monitor steering snapshot for a Claude CTO or lane-driver seat (machinery
+# #2119): the last command, so it never takes time from the gate, and the only
+# one whose failure is shown as "unknown" instead of dropping the session's text.
+# Budgets are UTF-8 bytes. The snapshot add-on (its blank-line separator
+# included) is at most 3000 (CTO) or 1500 (driver), and the whole context at
+# most 6000 or 4500 (LU_SESSION_START_MAX_BYTES may lower it) whenever the
+# existing text leaves the 64-byte fallback reserve. Existing gate and
+# hydration text is never cut: past that allowance only the fallback line is
+# added, and past 8000 bytes it goes first with the gate's stop line, inside
+# Claude's 2000-character preview.
+_session_start_add_snapshot() {
+  local seat="$1" combined addon allowance cap text="" rc=0 stop=""
+  if [ "$seat" = cto ]; then combined=6000 addon=3000; else combined=4500 addon=1500; fi
+  if [[ "${LU_SESSION_START_MAX_BYTES:-}" =~ ^[1-9][0-9]{0,5}$ ]] && (( LU_SESSION_START_MAX_BYTES < combined )); then
+    combined=$LU_SESSION_START_MAX_BYTES
+    (( addon > combined )) && addon=$combined
+  fi
+  allowance=$(( combined - 64 ))
+  _ss_bytes "$CONTEXT"
+  if (( _SS_BYTES > allowance )); then
+    text="MONITOR SNAPSHOT: unknown(reason=context_over_budget)"
+    if (( _SS_BYTES > 8000 )); then
+      [[ "${HANDOFF_CONTEXT:-}" == ERROR:* ]] && stop="${HANDOFF_CONTEXT%%$'\n'*}
+"
+      CONTEXT="$stop$text
+
+$CONTEXT"
+    else
+      CONTEXT="$CONTEXT
+
+$text"
+    fi
+    return 0
+  fi
+  cap=$(( combined - _SS_BYTES ))
+  (( cap > addon )) && cap=$addon
+  cap=$(( cap - 2 ))
+  # At most 1.5 s, and never started with under 150 ms left.
+  if ! _ss_clamp 1.5 || [[ "$_SS_TIMEOUT" == 0.0[0-9][0-9] || "$_SS_TIMEOUT" == 0.1[0-4][0-9] ]]; then
+    text="MONITOR SNAPSHOT: unknown(reason=budget_exhausted)"
+  elif [ -z "$_HOOK_TIMEOUT_BIN" ]; then
+    text="MONITOR SNAPSHOT: unknown(reason=no_timeout_binary)"
+  else
+    # The command's own HTTP timeout ends 100 ms before the kill, so it can still print its typed line.
+    local kill_whole="${_SS_TIMEOUT%%.*}" kill_fraction="1${_SS_TIMEOUT#*.}" kill_ms http
+    kill_ms=$(( kill_whole * 1000 + kill_fraction - 1000 ))
+    printf -v http '%d.%03d' $(( (kill_ms - 100) / 1000 )) $(( (kill_ms - 100) % 1000 ))
+    text=$("$_HOOK_TIMEOUT_BIN" -s KILL "$_SS_TIMEOUT" "${PROJECT_PYTHON_COMMAND[@]}" \
+      -m lu_machinery.api.orient_steering --seat "$seat" --max-bytes "$cap" --timeout "$http" 2>/dev/null) || rc=$?
+    _ss_bytes "$text"
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+      text="MONITOR SNAPSHOT: unknown(reason=timeout)"
+    elif [ "$rc" -ne 0 ] || [ -z "$text" ]; then
+      text="MONITOR SNAPSHOT: unknown(reason=snapshot_command_failed)"
+    elif (( _SS_BYTES > cap )); then
+      text="MONITOR SNAPSHOT: unknown(reason=over_budget)"
+    fi
+  fi
+  CONTEXT="$CONTEXT
+
+$text"
+}
+
+# JSON string body for $1 in pure bash, no subprocess: escapes backslash,
+# quote, newline, carriage return and tab, and drops other control bytes.
+_json_escape_bash() {
+  local LC_ALL=C value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  value="${value//$'\n'/\\n}"
+  value="${value//$'\r'/\\r}"
+  value="${value//$'\t'/\\t}"
+  value="${value//[$'\x01'-$'\x1f']/}"
+  _JSON_ESCAPED="$value"
+}
+
+# One SessionStart JSON write. Each serializer's output is held in a variable
+# and stdout is written exactly once, so a serializer killed half-way can never
+# leave a partial object in front of the next. jq first, then the project
+# interpreter, then pure bash, which cannot fail and keeps the whole message,
+# its gate stop text included. The emit owns one shared 1 s reserve, ending by
+# 9.5 s after the hook started.
+_emit_session_start_json() {
+  local msg="$1" out="" emit_deadline
+  _ss_now_ms
+  emit_deadline=$(( _SS_NOW_MS + 1000 ))
+  (( emit_deadline > _SS_END_MS )) && emit_deadline=$_SS_END_MS
+  local _SS_CMD_DEADLINE_MS="$emit_deadline"
+  if command -v jq >/dev/null 2>&1 && _ss_clamp 0.5 && [[ "$_SS_TIMEOUT" != 0.0[0-4][0-9] ]]; then
+    out=$(_hook_deadline "$_SS_TIMEOUT" jq -c -n --arg msg "$msg" \
+      '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":$msg}}' 2>/dev/null) || out=""
+    [ -n "$out" ] || echo "WARNING: jq failed emitting SessionStart JSON; trying the next serializer." >&2
+  fi
+  if [ -z "$out" ] && [ -x "${BOUNDED_PYTHON:-}" ] && _ss_clamp 1 && [[ "$_SS_TIMEOUT" != 0.[01][0-9][0-9] ]]; then
+    out=$(printf '%s' "$msg" | _hook_deadline "$_SS_TIMEOUT" "$BOUNDED_PYTHON" -I -c \
+      'import json,sys; print(json.dumps({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":sys.stdin.read()}}))' \
+      2>/dev/null) || out=""
+  fi
+  if [ -z "$out" ]; then
+    _json_escape_bash "$msg"
+    out='{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"'"$_JSON_ESCAPED"'"}}'
+  fi
+  printf '%s\n' "$out" && _SESSION_START_EMITTED=1
+}
+
+if [ -n "$_SS_CLAUDE_SEAT" ] && [ "${SESSION_EPIC_VALID:-0}" = "1" ]; then
+  _session_start_add_snapshot "$_SS_CLAUDE_SEAT"
+fi
 _emit_session_start_json "$CONTEXT"
 exit 0

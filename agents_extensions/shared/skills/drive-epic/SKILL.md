@@ -67,7 +67,9 @@ needs evidence, dropped needs an operator reference): [handoff](references/hando
    plane status commands in [orient](references/orient.md); read your lane with `lu-driver-state render --lane <lane>` and
    `lu-driver-state check --lane <lane>` (a launcher-provisioned wrapper, not part of the
    release). The launcher holds your lease; never claim it. The lean orient call is
-   `curl -sS "http://127.0.0.1:8765/api/orient?lean=true"`.
+   `curl -sS "http://127.0.0.1:8765/api/orient?lean=true"`. A Claude driver's SessionStart (and
+   every compaction) also injects the Monitor steering snapshot; re-read it with
+   `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.api.orient_steering --seat driver`.
 2. **§0a Inbox drain.** A CTO demand (an URGENT order or blocker-report request) outranks all
    lane work. Answer within its deadline (default 10 minutes), one blocker line per named
    deliverable ([lane-report](references/lane-report.md)). Then work the named deliverables and

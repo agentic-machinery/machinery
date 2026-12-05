@@ -2358,14 +2358,17 @@ def _refresh_off_loop(key: str, compute: Callable[[], dict[str, Any]]) -> None:
     threading.Thread(target=run, name="model-stats-refresh", daemon=True).start()
 
 
-def cached_snapshot(ctx: MonitorContext, *, public_only: bool = False) -> tuple[dict[str, Any], float] | None:
+def cached_snapshot(
+    ctx: MonitorContext, *, public_only: bool = False, schedule_refresh: bool = True,
+) -> tuple[dict[str, Any], float] | None:
     """The stored snapshot and its age; starts the single-flight refresh when absent or older than 300 s.
 
     ``public_only`` reads the separate public-scope snapshot that ``/metrics`` shows.
+    ``schedule_refresh`` False is a cache-only read: it never starts a collection.
     """
     key = ctx_scoped_ttl_key(ctx, "model-stats-public", SCHEMA_VERSION) if public_only else _cache_key(ctx)
     stored = cache_get_stored(key)
-    if stored is None or stored[1] >= REFRESH_SECONDS:
+    if schedule_refresh and (stored is None or stored[1] >= REFRESH_SECONDS):
         _refresh_off_loop(key, _compute(ctx, public_only=public_only))
     return None if stored is None else (cast(dict[str, Any], stored[0]), stored[1])
 
@@ -2459,10 +2462,18 @@ async def model_stats(
 
 @router.get("/planning")
 def model_planning(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
-    """Planning data is independent of the selected model-statistics window."""
-    snapshot = cached_snapshot(ctx)
+    """Planning data is independent of the selected model-statistics window.
+
+    Issue references are public only while GitHub confirms their exact repository public now.
+    """
+    return JSONResponse(stored_planning(ctx), headers={"Cache-Control": "no-store"})
+
+
+def stored_planning(ctx: MonitorContext, *, cache_only: bool = False) -> dict[str, Any]:
+    """The planning payload the route serves; ``cache_only`` starts no collection and never waits."""
+    snapshot = cached_snapshot(ctx, schedule_refresh=False) if cache_only else cached_snapshot(ctx)
     rates = snapshot[0].get("worker_allowance", {}) if snapshot and snapshot[1] <= FRESHNESS_BOUND_SECONDS else {}
-    return JSONResponse(planning.payload(ctx, rates), headers={"Cache-Control": "no-store"})
+    return planning.stored_payload(ctx, rates, cache_only=cache_only)
 
 
 # Grafana's contract (docs/runbooks/model-stats.md): names and label sets change only with that runbook.

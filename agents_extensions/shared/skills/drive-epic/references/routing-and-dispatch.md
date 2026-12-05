@@ -109,6 +109,9 @@ the worker runs `full-send` to MERGED and never arms auto-merge) and the evidenc
 claim, its deterministic tool and quoted raw evidence). Pass the research flags
 (`--research-role`, `--research-task-family`, `--research-track`) and repeatable `--owned-path`
 for write dispatches. Workers commit and push their own work; dispatch v2 has no auto-finalize.
+A brief whose work needs fleet state names the Monitor read that answers it
+([Monitor reads](../../cto/references/recipes.md#which-monitor-read-answers-which-question)), so
+the worker does not measure it with hand-run `gh`.
 Stagger same-lane spawns by about 10 seconds.
 
 **Security-code briefs (#10665).** An author brief for security code (hooks, launchers,

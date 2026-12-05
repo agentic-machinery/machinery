@@ -19,10 +19,16 @@ only a pointer ([handoff](handoff.md)).
 ```bash
 .venv/bin/python -m lu_machinery.fleet_comms cold-start-board   # cold-start first action
 curl -sS --max-time 2 "http://127.0.0.1:8765/api/orient?lean=true" || true
+"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.api.orient_steering --seat driver  # Monitor steering snapshot
 curl -sS --max-time 2 "http://127.0.0.1:8765/api/work/v1/projection?stream=<your-stream>" || true  # best-effort: degraded or absent sources are normal
 curl -sS --max-time 2 "http://127.0.0.1:8765/api/work/v1/next?stream=<your-stream>" || true  # stream-scoped pick list
 .venv/bin/python -m lu_machinery.fleet_comms plane-status        # message-plane mode/parity
 ```
+
+The steering snapshot is a pointer, not evidence: each section says `fresh`, `stale` or
+`unknown`, and the question-to-route table in the CTO
+[recipes](../../cto/references/recipes.md#which-monitor-read-answers-which-question) names where
+to read the detail; run `gh` by hand only for what no Monitor read covers.
 
 `cold-start-board` probes fleet, plane and stream state so you orient from live data. Query the
 plane mode fresh; never hard-code it. The projection returns your lane's issues, PRs, dispatch

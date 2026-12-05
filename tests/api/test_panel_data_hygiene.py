@@ -115,8 +115,8 @@ def _inputs(monkeypatch, ctx, dirty):
             "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"},
                                               "status": {"context": {"state": "SUCCESS"}}}}]}}
     monkeypatch.setattr(git_hygiene_router.github_client, "run", lambda *_args, **_kwargs: SimpleNamespace(
-        returncode=0, stdout=json.dumps({"data": {f"r{i}": {"isPrivate": False,
-                   "pullRequests": {"totalCount": 1, "nodes": [node]}} for i in range(3)}})))
+        returncode=0, stdout=json.dumps({"data": {f"r{i}": {"nameWithOwner": f"example-owner/{key}", "isPrivate": False,
+                   "pullRequests": {"totalCount": 1, "nodes": [node]}} for i, key in enumerate(catalog)}})))
     raw_alerts = [{"labels": {"alertname": dirty, "severity": dirty, "owner_lane": dirty, "repo": dirty,
                               "instance": dirty, "job": dirty}, "annotations": {"summary": dirty, "action": dirty},
                    "startsAt": dirty, "status": {"state": "active"}, "generatorURL": dirty}]

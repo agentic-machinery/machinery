@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -518,3 +519,99 @@ def test_workspace_session_reads_its_account_memory_and_writes_state_to_the_stat
     assert deploy_issues() == [
         "- DEPLOY DRIFT: 1 file(s) differ in this workspace's deployment. " + workspace_hint
     ]
+
+
+def _hook_functions(*names: str) -> str:
+    source = _HOOK.read_text()
+    blocks = []
+    for name in names:
+        match = re.search(rf"^{re.escape(name)}\(\) \{{\n.*?^\}}\n", source, re.M | re.S)
+        assert match, name
+        blocks.append(match[0])
+    return "\n".join(blocks)
+
+
+def _emit(tmp_path: Path, *, jq: str | None, python: str | None, msg: str) -> tuple[subprocess.CompletedProcess[str], float]:
+    """Run the hook's emitter alone with fake serializers; return the run and its wall time."""
+    fakes = tmp_path / f"fakes-{jq is None}-{python is None}-{len(list(tmp_path.iterdir()))}"
+    fakes.mkdir()
+    if jq is not None:
+        (fakes / "jq").write_text("#!/bin/bash\n" + jq)
+        (fakes / "jq").chmod(0o755)
+    py = fakes / "python"
+    py.write_text("#!/bin/bash\n" + (python or "exit 1\n"))
+    py.chmod(0o755)
+    program = "\n".join([
+        _hook_functions("_ss_now_ms", "_ss_clamp", "_hook_deadline", "_json_escape_bash", "_emit_session_start_json"),
+        "_ss_now_ms; _SS_END_MS=$(( _SS_NOW_MS + 9500 )); _SS_CMD_DEADLINE_MS=$_SS_END_MS",
+        "_HOOK_TIMEOUT_BIN=$(command -v timeout)", f"BOUNDED_PYTHON={py}", "_SESSION_START_EMITTED=0",
+        '_emit_session_start_json "$MSG"; echo "emitted=$_SESSION_START_EMITTED" >&2',
+    ])
+    path = f"{fakes}:/usr/bin:/bin" if jq is not None else "/nonexistent-bin-dir:/usr/bin:/bin"
+    started = time.monotonic()
+    done = subprocess.run(["bash", "-c", program], capture_output=True, text=True, timeout=30, check=False,
+                          env={"PATH": path, "MSG": msg, "LC_ALL": "C.UTF-8"})
+    return done, time.monotonic() - started
+
+
+def test_session_setup_exit_trap_realtime_deadline_and_gate_stop_preservation(tmp_path: Path, host_layout) -> None:
+    """Defect class: a silent early exit that omits "session gate did not run; lease state UNKNOWN" for a Claude seat,
+    $SECONDS quantization or a jq-then-Python emit overrunning Claude's 10 s hook limit, partial serializer output
+    in front of the fallback, or a fallback that drops the HANDOFF_CONTEXT lease-unknown stop text."""
+    home = tmp_path / "home"
+    home.mkdir()
+    base = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "LU_PYTHON": str(tmp_path / "missing"),
+            "SESSION_EPIC": "cto", "SESSION_SEAT": "cto"}
+    for source in ("startup", "compact"):
+        payload = json.dumps({"session_id": "trap-probe", "source": source, "model": "claude-opus-5-5"})
+        early = _invoke_session_setup(_HOOK, cwd=tmp_path, env=base, payload=payload)
+        assert early.returncode == 1
+        assert early.stdout.count("\n") == 1, early.stdout  # exactly one JSON object
+        context = json.loads(early.stdout)["hookSpecificOutput"]["additionalContext"]
+        assert context.splitlines() == [
+            "ERROR: SESSION GATE DID NOT RUN (reason=machinery_bootstrap_failed, rc=1) — stop; lease state UNKNOWN;"
+            " do NOT force-release.",
+            "MONITOR SNAPSHOT: unknown(reason=machinery_bootstrap_failed)",
+        ]
+    # Workers, unassigned sessions and Codex keep their old silence on the same failure.
+    for extra in ({"LEARN_UKRAINIAN_DISPATCH_TASK_ID": "t"}, {"SESSION_EPIC": ""}, {"CODEX_THREAD_ID": "c"}):
+        quiet = _invoke_session_setup(_HOOK, cwd=tmp_path, env={**base, **extra})
+        assert quiet.returncode == 1 and quiet.stdout == "", extra
+
+    # The real-time clock parser takes either decimal separator.
+    for stamp in ("1700000000.250000", "1700000000,250000"):
+        parsed = subprocess.run(
+            ["bash", "-c", _hook_functions("_ss_now_ms") + f"\nunset EPOCHREALTIME; EPOCHREALTIME={stamp}; _ss_now_ms;"
+             ' echo "$_SS_NOW_MS"'], capture_output=True, text=True, timeout=30, check=True)
+        assert parsed.stdout.strip() == "1700000000250"
+
+    # The emitter writes stdout once: hung or half-written serializers never precede the fallback, the whole
+    # message (stop text included) survives, and the emit ends inside its one-second reserve.
+    msg = 'ERROR: SESSION GATE COULD NOT RUN — stop; lease state UNKNOWN; do NOT force-release.\nOutput: "x"\t\\'
+    # A hung serializer is one process (jq and Python do not fork), so the fakes exec their sleep.
+    for jq, python in (('printf \'{"partial\'; exec sleep 5\n', 'printf \'{"half\'; exec sleep 5\n'),
+                       ('printf \'{"partial\'; exit 1\n', 'printf \'{"half\'; exit 1\n'),
+                       (None, None)):
+        done, elapsed = _emit(tmp_path, jq=jq, python=python, msg=msg)
+        assert elapsed < 1.6, elapsed
+        assert done.stdout.count("\n") == 1, done.stdout
+        assert json.loads(done.stdout) == {"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                                                  "additionalContext": msg}}
+        assert "emitted=1" in done.stderr
+
+    # A whole hook whose every bounded command hangs still answers inside Claude's 10 s limit, with the stop text.
+    runner = tmp_path / "hanging_runner.py"
+    runner.write_text("import sys, time\ntime.sleep(float(sys.argv[sys.argv.index('--timeout') + 1]))\nsys.exit(124)\n")
+    project = _scratch_project(tmp_path)
+    _bind_product(host_layout, project)
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home), **host_layout.env,
+           "LU_PYTHON": str(host_layout.python), "SESSION_START_BUDGET_SECONDS": "60",
+           "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS": "1", "CLAUDE_PROJECT_DIR": str(project),
+           "SESSION_BOUNDED_RUNNER": str(runner), "SESSION_EPIC": "cto", "SESSION_SEAT": "cto"}
+    started = time.monotonic()
+    slow = _invoke_session_setup(_HOOK, cwd=project, env=env)
+    elapsed = time.monotonic() - started
+    assert slow.returncode == 0, slow.stderr
+    assert elapsed < 9.8, elapsed  # the budget cannot be raised past 8.5 s + the 1 s emit reserve
+    context = json.loads(slow.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert "SESSION GATE COULD NOT RUN" in context and "lease state UNKNOWN" in context
