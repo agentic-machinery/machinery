@@ -1294,6 +1294,8 @@ def preferred_claude_account(rows: Mapping[str, Mapping[str, Any]]) -> str | Non
 
     ``None`` unless every registered row is ``ok`` with a known weekly leftover
     and one is strictly larger: an unknown account cannot be ranked against.
+    Dispatch does not read this hint. An unpinned dispatch takes the account
+    furthest behind its pace target (:mod:`lu_machinery.dispatcher.pool_pace`).
     """
     leftovers: dict[str, float] = {}
     for label in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS:

@@ -659,3 +659,93 @@ def bind_api_key_label(binding, config_dir, label="kk"):
     data["accounts"][label] = {"config_dir": str(config_dir)}
     _private_json(binding, data)
     return config_dir
+
+
+def _weekly_row(now, used, *, started_hours_ago, window_hours=168):
+    """A fresh account row ``started_hours_ago`` into its weekly window with ``used`` percent used."""
+    reset = now + timedelta(hours=window_hours - started_hours_ago)
+    stamp = lambda moment: moment.isoformat().replace("+00:00", "Z")  # noqa: E731
+    expected = 100.0 * started_hours_ago / window_hours
+    return {
+        "reading": {"status": "fresh", "read_at": stamp(now)},
+        "weekly": {"status": "ok", "used_pct": used, "used_pct_exact": used, "left_pct": 100 - used,
+                   "resets_at": stamp(reset), "reset_passed": False, "window_minutes": window_hours * 60},
+        "pace": {"status": "ok", "state": "on_pace", "headroom_pct": round(expected - used, 1),
+                 "expected_used_pct": round(expected, 1), "lasts_to_reset": True, "runs_out_at": None,
+                 "runs_out_in_s": None},
+    }
+
+
+def test_unpinned_dispatch_goes_to_the_pool_behind_pace_not_one_ahead_of_it(monkeypatch):
+    """Defect class: an unpinned dispatch goes to a pool ahead of pace while another is behind.
+
+    Both Claude accounts are two days into their week. Account a, the default, has used 60
+    percent and burns ahead of its target; account b has used 10 percent and is behind. Monitor's
+    pool verdicts (with the pace file's reset models) and the published routing budget feed the
+    dispatcher, which must put the unpinned dispatch on b and record every candidate's deficit.
+    A pin still wins and records its reason.
+    """
+    from lu_machinery.api import state_router, subscriptions
+    from lu_machinery.dispatcher import pool_selector
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    rows = [{"account": "Claude a", **_weekly_row(now, 60.0, started_hours_ago=48)},
+            {"account": "Claude b", **_weekly_row(now, 10.0, started_hours_ago=48)}]
+    snapshot = {"sources": {"usage_cache": {"status": "ok"}}, "providers": [{"provider": "claude", "accounts": rows}]}
+    monkeypatch.setattr(subscriptions, "subscriptions_snapshot", lambda now=None: snapshot)
+    monkeypatch.setattr(subscriptions, "READINGS", subscriptions.PaceReadings())
+    monkeypatch.delenv(subscriptions.DRAIN_PLAN_ENV, raising=False)
+    pool_pace = state_router._pool_pace(now)
+    budget = state_router._public_routing_budget({
+        "generated_at": now.isoformat(), "pools": state_router._pool_view(pool_pace, {"claude:a": 3, "claude:b": 1}),
+        "credit_pools": pool_pace["credit_pools"],
+    })
+    monkeypatch.setattr(pool_selector, "read_budget", lambda: budget)
+    monkeypatch.setattr(admission, "default_account", lambda agent: ("a", "builtin"))
+    monkeypatch.setattr(admission, "account_refusal", lambda agent, model, label, record: None)
+
+    args = cli.build_parser().parse_args(["dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--prompt", "x"])
+    record = cli.choose_account(args, "claude")
+
+    assert (record["chosen"], record["source"], record["reason"], args.claude_account) == ("b", "pace", "largest_deficit", "b")
+    deficits = {label: candidate["deficit_pct_per_hour"] for label, candidate in record["candidates"].items()}
+    assert deficits["a"] < 0 < deficits["b"]
+    assert budget["pools"]["claude:b"]["extra_workers"] >= 1 and budget["pools"]["claude:a"]["extra_workers"] == 0
+    # The week is used within 84 hours of its start: the target is 36 hours away, not the reset.
+    target = datetime.fromisoformat(budget["pools"]["claude:b"]["target_at"].replace("Z", "+00:00"))
+    assert target == now + timedelta(hours=36)
+
+    pinned = cli.build_parser().parse_args(["dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5",
+                                            "--prompt", "x", "--claude-account", "a", "--account-reason", "owner order"])
+    assert cli.choose_account(pinned, "claude") | {"schema": None} == {
+        "schema": None, "agent": "claude", "chosen": "a", "source": "explicit", "reason": "owner order"}
+
+
+def test_unknown_pace_is_never_treated_as_a_preference():
+    """Defect class: unknown pace treated as a preference.
+
+    Account b is far behind pace, but the default account a has no current pace (a stale
+    reading, or a Monitor that applied no reset model). An unread or old snapshot is unknown too.
+    Each keeps the default and records why; none of them moves the dispatch to b.
+    """
+    from lu_machinery.dispatcher import pool_pace
+
+    now = datetime(2026, 12, 5, 20, 0, tzinfo=UTC)
+
+    def pool(account, **row):
+        return {"route": {"agent": "claude", "account": account}, "status": "cool", "target_model": "fixed_anchor",
+                "required_burn_pct_per_hour": 2.0, "burn_pct_per_hour": 0.5, "pace_deficit_pct_per_hour": 1.5, **row}
+
+    def budget(a, generated=now):
+        return {"generated_at": generated.isoformat(), "pools": {"claude:a": a, "claude:b": pool("b")}}
+
+    def choose(snapshot):
+        return pool_pace.choose("claude", "a", snapshot, lambda label: None, now=now)
+
+    for a in (pool("a", status="unknown", pace_deficit_pct_per_hour=None),
+              pool("a", target_model=None, pace_deficit_pct_per_hour=0.1)):
+        record = choose(budget(a))
+        assert (record["chosen"], record["source"], record["reason"]) == ("a", "default", "pace_unknown:a")
+        assert record["candidates"]["b"]["deficit_pct_per_hour"] == 1.5
+    for snapshot, reason in ((None, "budget_unreadable"), (budget(pool("a"), now - timedelta(hours=1)), "budget_stale")):
+        assert (choose(snapshot)["chosen"], choose(snapshot)["reason"]) == ("a", reason)

@@ -120,4 +120,46 @@ def test_unknown_or_unbound_codex_account_never_falls_back(tmp_path, monkeypatch
     refused("codex_account_home_unavailable")
 
 
+
+def test_ineligible_pool_is_never_chosen_for_its_deficit():
+    """Defect class: ineligible pool chosen for its deficit.
+
+    Codex b is furthest behind pace, but its route is refused at admission (no login); an API
+    credit pool is further behind still but can never pay for agent CLI work; and Codex a's
+    weekly window is used up. Only Codex a's plan credits are eligible, so the unpinned dispatch
+    runs on sub. With those credits used up too, no route is eligible and the default stays.
+    """
+    from datetime import UTC, datetime
+
+    from lu_machinery.dispatcher import pool_pace
+
+    now = datetime(2026, 12, 5, 20, 0, tzinfo=UTC)
+    pace = {"status": "cool", "target_model": "rolling", "required_burn_pct_per_hour": 4.0, "burn_pct_per_hour": 1.0}
+    budget = {
+        "generated_at": now.isoformat(),
+        "pools": {
+            "codex:a": {"route": {"agent": "codex", "account": "sub"}, "status": "near_cap", "target_model": "rolling",
+                        "pace_deficit_pct_per_hour": None},
+            "codex:b": {"route": {"agent": "codex", "account": "b-sub"}, **pace, "pace_deficit_pct_per_hour": 3.0},
+        },
+        "credit_pools": {
+            "codex:b:api_credit": {"use": "api_batch", "route": None, **pace, "pace_deficit_pct_per_hour": 9.0},
+            "codex:a:credits": {"use": "dispatch", "route": {"agent": "codex", "account": "sub"}, **pace,
+                                "pace_deficit_pct_per_hour": 0.5},
+        },
+    }
+    refusals = {"b-sub": "CodexAccountRefused: CODEX_ACCOUNT_REFUSED: codex_account_not_logged_in"}
+
+    record = pool_pace.choose("codex", "sub", budget, refusals.get, now=now)
+    assert (record["chosen"], record["source"]) == ("sub", "pace")
+    assert record["candidates"]["b-sub"]["excluded"] == "refused: " + refusals["b-sub"]
+    assert record["candidates"]["sub"]["deficit_pct_per_hour"] == 0.5
+    assert all("api_credit" not in pool for candidate in record["candidates"].values() for pool in candidate["pools"])
+
+    budget["credit_pools"]["codex:a:credits"].update(status="near_cap", pace_deficit_pct_per_hour=None)
+    record = pool_pace.choose("codex", "sub", budget, refusals.get, now=now)
+    assert (record["chosen"], record["source"], record["reason"]) == ("sub", "default", "none_behind_pace")
+    assert record["candidates"]["sub"]["excluded"] == "no_capacity"
+
+
 pytestmark = pytest.mark.usefixtures("configured_roots")

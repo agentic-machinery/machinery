@@ -649,7 +649,9 @@ _ROUTING_METER_DEFERS = {
     "cap": "the pool's write-worker cap was reached",
     "cadence": "another write had just started on this pool (launches are spaced out)",
 }
-_ROUTING_CLAUDE_ACCOUNT_SOURCES = {"explicit": "helper", "default-file": "saved_default", "builtin": "builtin_default"}
+_ROUTING_CLAUDE_ACCOUNT_SOURCES = {
+    "explicit": "helper", "default-file": "saved_default", "builtin": "builtin_default", "pace": "pace",
+}
 
 
 class _RoutingMalformed(ValueError):
@@ -744,8 +746,16 @@ def _routing_admission_check(record: Mapping[str, Any]) -> dict[str, list[str]]:
 
 
 def _routing_account_by(record: Mapping[str, Any], pool: str | None) -> str | None:
-    """Who chose the account: the dispatch's explicit account (the account helper), a default, or the only account."""
+    """Who chose the account: the dispatch's explicit account (the account helper), the pace choice, a default,
+    or the only account."""
     agent = record.get("agent")
+    choice = record.get("account_choice")
+    if agent in ("claude", "codex") and isinstance(choice, Mapping):
+        # Dispatch records its account choice (lu_machinery.dispatcher.pool_pace) since the pace selector.
+        source = choice.get("source")
+        if source == "default":
+            source = choice.get("default_source")
+        return _ROUTING_CLAUDE_ACCOUNT_SOURCES.get(source) if isinstance(source, str) else None
     if agent == "claude":
         source = record.get("claude_account_source")
         return _ROUTING_CLAUDE_ACCOUNT_SOURCES.get(source) if isinstance(source, str) else None

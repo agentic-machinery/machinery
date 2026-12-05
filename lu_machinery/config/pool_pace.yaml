@@ -1,7 +1,8 @@
 # Pool pace models: how each paid pool resets and when it should be used up (owner order 2026-12-05).
 # Read by lu_machinery/api/subscriptions.py: Monitor's pool verdicts, the routing-budget `pools`
-# and `credit_pools`, and the monitor_subscription_pool_* and monitor_credit_pool_* gauges.
-# Nothing here consumes a reset or a credit.
+# and `credit_pools`, and the monitor_subscription_pool_* and monitor_credit_pool_* gauges. The
+# dispatcher's account choice (lu_machinery/dispatcher/pool_pace.py) reads each pool's route and
+# deficit from that routing budget. Nothing here consumes a reset or a credit.
 #
 # Each pool should be used up at its target. A pool's deficit is the percent still to use
 # divided by the hours to the target, minus the current burn per hour; above zero the pool is
