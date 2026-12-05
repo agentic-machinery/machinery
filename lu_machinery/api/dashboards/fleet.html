@@ -78,7 +78,7 @@
 "use strict";
 const {
   escapeHtml, fetchJson, span, utc, relative, table, td, text, unknown, chip,
-  ciLabel, prLink, prSnapshotFresh, createPanelRunner,
+  ciLabel, prLink, prSnapshotFresh, panelAgeSeconds, panelBoundSeconds, DEFAULT_OPTIONAL, createPanelRunner,
 } = Machinery;
 
 const ACTIVE = new Set(["spawning", "running", "settling", "needs_finalize"]);
@@ -86,6 +86,7 @@ const CLAUDE_ACCOUNTS = {a: "Claude a", b: "Claude b"};
 const CODEX_ACCOUNTS = {sub: "Codex a", "b-sub": "Codex b", api: "Codex API", "b-api": "Codex b API"};
 
 let latestPrsReading = null;
+let latestWorkerInputs = null;
 
 function currentPrs(now = Date.now()) {
   return latestPrsReading && prSnapshotFresh(latestPrsReading, now) ? latestPrsReading.data : null;
@@ -139,17 +140,63 @@ function doing(task) {
     .filter(Boolean).join(" · ");
 }
 
-function renderWorkers(active, prs = currentPrs()) {
-  const tasks = Array.isArray(active.tasks) ? active.tasks : [];
+function workerSnapshotState(reading, now = Date.now()) {
+  const age = panelAgeSeconds(reading, now);
+  const bound = panelBoundSeconds(reading);
+  if (age === null || bound === null || reading.state === "unavailable") return "unknown";
+  return age > bound || reading.state === "stale" ? "stale" : "fresh";
+}
+
+function observedAgents(host) {
+  const workers = Array.isArray(host.workers) ? host.workers : [];
+  const dispatches = new Map(
+    workers.filter(worker => worker.source === "delegate" && worker.state === "live")
+      .map(worker => [worker.id, worker]),
+  );
+  return workers.filter(worker => {
+    if (worker.state !== "live" && worker.state !== "starting") return false;
+    if (worker.source !== "driver" || worker.harness !== "dispatch-turn" || !worker.run_id) return true;
+    const dispatch = dispatches.get(worker.task_id);
+    return !dispatch || dispatch.run_id !== worker.run_id || dispatch.agent !== worker.agent;
+  });
+}
+
+function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
+  if (!Array.isArray(fleet?.hosts)) return unknown("server observations unavailable");
+  const taskDetails = new Map((Array.isArray(active?.tasks) ? active.tasks : []).map(task => [task.task_id, task]));
   const index = prIndex(prs);
-  return table(["Task", "Model", "Account", "Running", "Doing", "PR"], tasks.map(task => [
-    text(task.task_id),
-    text(modelOf(task) || task.agent),
-    text(account(task)),
-    text(span(task.age_s), task.age_s > 3 * 3600 ? "num bad" : task.age_s > 2 * 3600 ? "num warn" : "num"),
-    text(doing(task)),
-    taskPrCell(task, index),
-  ]));
+  const summaries = [];
+  const rows = [];
+  for (const host of fleet.hosts) {
+    const server = host.host_id === "unattributed" ? "Unknown" : host.host_id;
+    const freshness = host.freshness === "fresh" && snapshotState !== "fresh" ? snapshotState : host.freshness;
+    const workers = observedAgents(host);
+    if (server !== "Unknown") {
+      const reported = host.workers_status === "reported";
+      const countKnown = freshness === "fresh" && reported
+        && Array.isArray(host.workers) && !Object.keys(host.unattributed_burn || {}).length;
+      const count = countKnown ? workers.filter(worker => worker.state === "live").length : "Unknown";
+      const label = reported && freshness === "fresh" ? "Fresh" : reported && freshness === "stale" ? "Stale" : "Unknown";
+      summaries.push([text(server), text(count, "num"), text(label)]);
+    }
+    for (const worker of workers) {
+      // Only local dispatch rows can join the local task details endpoint.
+      const task = worker.source === "delegate" ? taskDetails.get(worker.id) : null;
+      const doingNow = task ? doing(task) : `${worker.kind} · ${worker.state}`;
+      rows.push([
+        text(worker.task_id || worker.epic || worker.id),
+        text(worker.agent),
+        text(server),
+        text(task && modelOf(task)),
+        text(task && account(task)),
+        text(span(worker.age_s), worker.age_s > 3 * 3600 ? "num bad" : worker.age_s > 2 * 3600 ? "num warn" : "num"),
+        text(doingNow),
+        taskPrCell(task || (worker.source === "delegate" ? {task_id: worker.id} : {}), index),
+      ]);
+    }
+  }
+  return table(["Server", "Live agents", "Freshness"], summaries, true)
+    + table(["Task or seat", "Agent", "Server", "Model", "Account", "Running", "Doing", "PR"], rows, true);
 }
 
 const OUTCOME_CLASS = {
@@ -347,7 +394,13 @@ function renderChips(latest) {
     const waiting = waitingSeats(latest.seats);
     out.push(chip("#seats", waiting === null ? "?" : waiting, "seats waiting", waiting === null || waiting > 0 ? "warn" : ""));
   }
-  if (latest.workers) out.push(chip("#fleet", (latest.workers.tasks || []).length, "live workers"));
+  if (latest.workers) {
+    const fresh = workerSnapshotState(latestWorkerInputs?.reading) === "fresh";
+    const hosts = Array.isArray(latest.workers.hosts) ? latest.workers.hosts : [];
+    const live = hosts.filter(host => host.freshness === "fresh")
+      .flatMap(observedAgents).filter(worker => worker.state === "live").length;
+    out.push(chip("#fleet", fresh ? live : "?", "observed live agents"));
+  }
   return out.join("");
 }
 
@@ -355,9 +408,10 @@ function renderChips(latest) {
 // Clears enrichment and repaints workers whenever the optional fetch fails or returns an expired/unusable snapshot.
 let prsInFlight = false;
 function repaintWorkers(now = Date.now()) {
-  if (!runner.latest.workers) return;
+  if (!latestWorkerInputs) return;
+  const {fleet, active, reading} = latestWorkerInputs;
   const box = document.getElementById("workers-content");
-  if (box) box.innerHTML = renderWorkers(runner.latest.workers, currentPrs(now));
+  if (box) box.innerHTML = renderWorkers(fleet, active, workerSnapshotState(reading, now), currentPrs(now));
 }
 
 function enrichWorkerPrs() {
@@ -375,11 +429,15 @@ function enrichWorkerPrs() {
   });
 }
 
-function expireWorkerPrsIfStale(_panel, _latest, _updateChips, now = Date.now()) {
-  if (latestPrsReading && !prSnapshotFresh(latestPrsReading, now)) {
-    latestPrsReading = null;
-    repaintWorkers(now);
-  }
+function expireWorkerReadings(_panel, _latest, updateChips, now = Date.now()) {
+  if (!latestWorkerInputs) return;
+  const state = workerSnapshotState(latestWorkerInputs.reading, now);
+  const changed = state !== latestWorkerInputs.state;
+  latestWorkerInputs.state = state;
+  const prExpired = latestPrsReading && !prSnapshotFresh(latestPrsReading, now);
+  if (prExpired) latestPrsReading = null;
+  if (changed || prExpired) repaintWorkers(now);
+  if (changed) updateChips();
 }
 
 function renderTokenUse(payload) {
@@ -395,7 +453,15 @@ function renderTokenUse(payload) {
 }
 
 const PANELS = [
-  {id: "workers", label: "Agent fleet", urls: ["/api/delegate/active"], render: renderWorkers, onData: () => enrichWorkerPrs(), onTick: expireWorkerPrsIfStale, onError: () => { latestPrsReading = null; }},
+  {id: "workers", label: "Agent fleet", urls: ["/api/fleet/workers/v1", "/api/delegate/active"],
+    sourceLabels: ["Servers", "Dispatch details"], withReadings: true,
+    render: (fleet, active, [reading], now) => renderWorkers(fleet, active, workerSnapshotState(reading, now)),
+    onData: ([fleet, active], _latest, [reading], now) => {
+      latestWorkerInputs = {fleet, active, reading, state: workerSnapshotState(reading, now)};
+      enrichWorkerPrs();
+    },
+    onTick: expireWorkerReadings,
+    onError: () => { latestPrsReading = null; latestWorkerInputs = null; }},
   {id: "recent", label: "Recently finished", urls: ["/api/delegate/recent"], render: renderRecent},
   {id: "decisions", label: "Keep/close decisions", urls: ["/api/delegate/recent"], render: renderDecisions},
   {id: "comms", label: "Fleet Comms", urls: ["/api/comms/v1/metrics"], render: renderComms},
@@ -404,7 +470,9 @@ const PANELS = [
     render: renderTokenUse, retry: (payload) => payload?.status === "pending"},
 ];
 
-const runner = createPanelRunner({panels: PANELS, renderChips});
+const runner = createPanelRunner({
+  panels: PANELS, renderChips, optionalUrls: new Set([...DEFAULT_OPTIONAL, "/api/delegate/active"]),
+});
 
 const DISCUSSIONS_LIST_URL = "/api/fleet/acp/conversations";
 const ACP_TRANSCRIPT_PREFIX = "/api/runtime/acp/conversations";

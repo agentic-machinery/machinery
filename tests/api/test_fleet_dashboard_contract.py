@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+from pathlib import Path
+
 from fastapi import FastAPI
 
 from lu_machinery.api.fleet_router import router as fleet_router
 from lu_machinery.api.monitor_context import production_context
 from lu_machinery.api.route_contracts import contract_for_route
+
+_DASHBOARDS = Path(__file__).resolve().parents[2] / "lu_machinery" / "api" / "dashboards"
 
 
 def test_fleet_routes_are_registered_get_only_and_contracted() -> None:
@@ -38,3 +44,48 @@ def test_fleet_routes_are_registered_get_only_and_contracted() -> None:
     operations_contract = contract_for_route("/api/fleet/operations", "http")
     assert operations_contract is not None
     assert operations_contract.pattern == "/api/fleet/operations"
+
+
+def _render_worker_panel(*hosts: dict, snapshot_state: str = "fresh") -> str:
+    return subprocess.run(
+        ["node", "-e", """
+const fs = require("node:fs");
+const machinery = require("./machinery.js");
+const html = fs.readFileSync("fleet.html", "utf8");
+const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1];
+const render = new Function("Machinery", script.split("const OUTCOME_CLASS")[0] + "return renderWorkers;");
+const {hosts, snapshotState} = JSON.parse(fs.readFileSync(0, "utf8"));
+process.stdout.write(render(machinery)({hosts}, null, snapshotState));
+"""],
+        cwd=_DASHBOARDS,
+        input=json.dumps({"hosts": hosts, "snapshotState": snapshot_state}),
+        check=True, capture_output=True, text=True, timeout=10,
+    ).stdout
+
+
+def test_live_worker_shown_without_its_server() -> None:
+    html = _render_worker_panel(
+        {"host_id": "host-secondary", "freshness": "fresh", "workers_status": "reported", "workers": [{
+            "id": "review-task", "agent": "codex", "kind": "delegate", "source": "project_state",
+            "state": "live", "age_s": 12,
+        }]},
+        {"host_id": "host-primary", "freshness": "fresh", "workers_status": "reported", "workers": [
+            {"id": "turn-task", "agent": "codex", "source": "delegate", "state": "live", "run_id": "abc123de"},
+            {"id": "turn-abc123de", "task_id": "turn-task", "agent": "codex", "source": "driver",
+             "harness": "dispatch-turn", "state": "live", "run_id": "abc123de"},
+        ]},
+    )
+    assert '<td>review-task</td><td data-label="Agent">codex</td><td data-label="Server">host-secondary</td>' in html
+    assert '<td>host-secondary</td><td data-label="Live agents" class="num">1</td>' in html
+    assert '<td>host-primary</td><td data-label="Live agents" class="num">1</td>' in html
+    assert html.count('<td>turn-task</td>') == 1
+
+
+def test_unobservable_server_rendered_as_zero_agents() -> None:
+    reported_empty = {"host_id": "host-a", "freshness": "fresh", "workers_status": "reported", "workers": []}
+    unreported = {"host_id": "host-b", "freshness": "unknown", "workers_status": "unreported", "workers": []}
+    html = _render_worker_panel(reported_empty, unreported)
+    assert '<td>host-a</td><td data-label="Live agents" class="num">0</td><td data-label="Freshness">Fresh</td>' in html
+    assert '<td>host-b</td><td data-label="Live agents" class="num">Unknown</td><td data-label="Freshness">Unknown</td>' in html
+    stale = _render_worker_panel(reported_empty, snapshot_state="stale")
+    assert '<td>host-a</td><td data-label="Live agents" class="num">Unknown</td><td data-label="Freshness">Stale</td>' in stale

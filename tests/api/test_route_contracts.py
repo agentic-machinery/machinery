@@ -398,6 +398,7 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
             "/api/runtime/logins",
         },
         "fleet.html": {
+            "/api/fleet/workers/v1",
             "/api/delegate/active",
             "/api/delegate/recent",
             "/api/comms/v1/metrics",
@@ -566,6 +567,16 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
       return elements.get(id);
     },
   };
+  const fleetWorkersResponse = () => ({
+    ok: true, status: 200,
+    headers: {get: name => ({'X-Snapshot-Age-S': '1', 'X-Snapshot-Stale-After-S': '30'})[name] ?? null},
+    text: async () => JSON.stringify({
+      hosts: [{
+        host_id: 'host-a', freshness: 'fresh', workers_status: 'reported',
+        workers: [{id: 't1', agent: 'codex', source: 'delegate', kind: 'delegate', state: 'live', age_s: 10}],
+      }],
+    }),
+  });
   let mode = 'fresh_partial';
   globalThis.fetch = async (url) => {
     if (String(url).includes('/api/git/pull-requests')) {
@@ -596,6 +607,7 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
         text: async () => JSON.stringify({status: 'ok', observed_at: observedAt, repositories: repos}),
       };
     }
+    if (url === '/api/fleet/workers/v1') return fleetWorkersResponse();
     return {
       ok: true,
       status: 200,
@@ -903,6 +915,7 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
   performance.now = () => monoNow;
   try {
     globalThis.fetch = async (url) => {
+      if (url === '/api/fleet/workers/v1') return fleetWorkersResponse();
       if (String(url).includes('/api/git/pull-requests')) {
         prFetchCount += 1;
         const observedAt = new Date(fakeNow - (customAgeS + customOffsetS) * 1000).toISOString();

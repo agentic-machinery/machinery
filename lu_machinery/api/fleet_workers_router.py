@@ -9,38 +9,28 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
 
+from lu_machinery.api import delegate_router, panel_values
 from lu_machinery.api import fleet_workers_collect as workers_collect
 from lu_machinery.api.fleet_workers_collect import WORKERS_SCHEMA
 from lu_machinery.api.fleet_workers_collect import workers_payload as workers_payload
 from lu_machinery.api.monitor_context import MonitorContext, get_ctx
-from lu_machinery.api.project_state_router import LocalDocumentSnapshot, get_cached_local_document
 from lu_machinery.api.state_helpers import SWR_DORMANT_READ_WAIT_S, PeriodicSnapshot
 
 # Each refresh stats every hot task record; 2 s made this informational panel
 # a standing share of the Monitor's background CPU while it was open (#1965).
 WORKERS_SNAPSHOT_REFRESH_S = 5.0
+WORKERS_SNAPSHOT_STALE_AFTER_S = 30.0
 
 
 def _collect_snapshots(ctx: MonitorContext) -> dict[str | None, dict[str, Any]]:
     payloads: dict[str | None, dict[str, Any]] = {}
     workers_collect._build_workers_payload(
-        tasks_dir=workers_collect.delegate_router._tasks_dir(ctx),
+        tasks_dir=delegate_router._tasks_dir(ctx),
         session_db=ctx.roots.session_streams_db_path,
         presence_store=ctx.stores.presence_store,
         report_store=ctx.stores.report_store,
         host_payloads=payloads,
     )
-    self_report_ids = workers_collect._self_host_ids() - {workers_collect.UNATTRIBUTED_HOST_ID}
-    self_reports: dict[str, LocalDocumentSnapshot] = {
-        opaque: get_cached_local_document(opaque) for opaque in self_report_ids
-    }
-    for payload in payloads.values():
-        for host in payload.get("hosts", []):
-            snapshot = self_reports.get(host.get("host_id"))
-            if snapshot is not None:
-                host["freshness"] = snapshot.freshness
-                host["age_s"] = snapshot.age_s
-        workers_collect.reconcile_worker_counts(payload)
     return payloads
 
 
@@ -74,5 +64,8 @@ def get_workers(
     payload = copy.deepcopy(snapshots.get(host_id, snapshots[""]))
     return JSONResponse(
         content=payload,
-        headers={"Cache-Control": "no-store", "X-Workers-Schema": WORKERS_SCHEMA, "X-Snapshot-Age-S": f"{age:.3f}"},
+        headers={
+            **panel_values.snapshot_headers(age, WORKERS_SNAPSHOT_STALE_AFTER_S),
+            "X-Workers-Schema": WORKERS_SCHEMA,
+        },
     )

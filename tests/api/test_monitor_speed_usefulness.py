@@ -457,7 +457,7 @@ def test_refused_panels_stay_unavailable_and_do_not_fail_refresh():
 globalThis.document = document;
 const realSetTimeout = setTimeout;
 globalThis.setTimeout = (fn, ms, ...args) => ms === 1500 || ms === 3000 ? 0 : realSetTimeout(fn, ms, ...args);
-const REFUSED = ['/api/delegate/active', '/api/delegate/recent', '/api/git/pull-requests'];
+const REFUSED = ['/api/fleet/workers/v1', '/api/delegate/active', '/api/delegate/recent', '/api/git/pull-requests'];
 globalThis.fetch = async (url) => {
   const refused = REFUSED.some(item => String(url).includes(item));
   return {ok: !refused, status: refused ? 403 : 200, headers: {get: name => ({'X-Snapshot-Age-S': '2', 'X-Snapshot-Stale-After-S': '60', 'X-Snapshot-State': 'fresh'}[name] ?? null)}, text: async () => JSON.stringify({
