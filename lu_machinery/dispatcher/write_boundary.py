@@ -389,7 +389,8 @@ def _same_shape(before: object, after: object) -> bool:
             before[key] == after[key] if key in _LOGIN_IDENTITY_FIELDS else _same_shape(before[key], after[key])
             for key in before)
     if isinstance(before, list):
-        return isinstance(after, list) and len(before) == len(after) and all(map(_same_shape, before, after))
+        return isinstance(after, list) and len(before) == len(after) and all(
+            _same_shape(item, other) for item, other in zip(before, after, strict=True))
     if isinstance(before, str):
         return isinstance(after, str) and (bool(after) or not before)
     return type(before) is type(after)
