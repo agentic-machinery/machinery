@@ -287,6 +287,7 @@ parsing.
 ```bash
 "$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut cut --dry-run --x-agent claude/claude-opus-5-5
 "$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut post-release --x-agent claude/claude-opus-5-5
+"$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut dispatch-review --repo infra-private --pr 42
 ```
 
 `cut --dry-run` runs the same pre-tag steps as a live cut up to publication,
@@ -604,19 +605,47 @@ does these steps in order:
     snapshot from step 8 (if configured), changes the wheel pin in
     `pyproject.toml`, runs `uv lock --upgrade-package lu-machinery` to refresh
     `uv.lock`, and verifies that the lock pins the downloaded published wheel's
-    SHA-256. Product CI runs on drafts. The merge-queue keeper refuses drafts.
+    SHA-256. It records coordinator decision custody (`claude-cto`) in
+    `pr_ownership` at creation without dispatching a review while the PR is
+    still a draft. Product CI runs on drafts. The merge-queue keeper refuses
+    drafts.
 11. **Promote.** `release-edit --no-prerelease --latest` writes the final
     Acceptance notes and sets the full release as Latest. The cut marks the
     adopt PR ready for review only after GitHub's `releases/latest` returns
-    the new tag.
+    the new tag, and immediately starts its resolver-picked review of record
+    in parallel with CI (using the host's persistent machinery runtime, never
+    the ephemeral `$WORK/accept` venv).
 12. **Post-release PR.** One machinery PR, titled
     `chore(release): record $V and start <next>`, records the changelog
     section, moves the version files to the next patch version, and updates
     `.github/workflows/product-consumer.pin` to the tested product base (unless
     main moved the pin during the cut). It refreshes `uv.lock` offline so the
-    updated project version passes locked CI.
-13. **Notice.** One Fleet message tells `claude-cto` that both PRs are open.
-    Each still needs a review of record and a green CI Gate.
+    updated project version passes locked CI, then records `claude-cto`
+    decision custody in `pr_ownership` and immediately starts its
+    resolver-picked review of record in parallel with CI.
+13. **Notice.** One Fleet message tells `claude-cto` that both PRs are open,
+    reporting each PR's custody and review dispatch task (or any dispatch
+    refusal so `claude-cto` can intervene). Automated dispatch grants no
+    landing authority: landing still requires recorded exact-head approval and
+    a green CI Gate.
+
+`dispatch-review` exposes the same owner-custody and review-dispatch path for
+rehearsal-pin PRs (`infra-private`), retries, and moved heads across all three
+release PR kinds (`adopt`, `post-release`, `rehearsal-pin`):
+
+```bash
+"$PRIMARY/.venv/bin/python" -I -m lu_machinery.release_cut dispatch-review \
+  --repo infra-private --pr 42
+```
+
+It fails closed on closed, draft, fork or unreadable PRs, budget refusals,
+resolver failures, and unexpected invocation flags; never passes
+`--force-admission` or modifies review tiers or landing gates; deduplicates
+per immutable head (re-invoking on an unchanged head with an active or
+completed review dispatches nothing); and starts a fresh review with updated
+custody when the PR head moves. Without `--x-agent`, it derives the author
+model from the PR's committed branch facts. It prints one JSON receipt on
+stdout and exits 0 on success or 1 on refusal.
 
 If a step fails before the tag push, nothing is published. If a step fails
 after the tag push, the command first reads what GitHub holds: the tag, the
