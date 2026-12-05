@@ -9,6 +9,45 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.97"></a>
+## [0.1.97] - 2026-12-05
+
+### Added
+
+- Routing rows name the work by its card (#1663) ([#2096](https://github.com/agentic-machinery/machinery/pull/2096))
+- Report nightly task-store retention ([#2095](https://github.com/agentic-machinery/machinery/pull/2095))
+- Prove completed batch lineage across turns ([#2126](https://github.com/agentic-machinery/machinery/pull/2126))
+- Return a task's events, metrics, logs and traces in one trace (#1712) ([#2127](https://github.com/agentic-machinery/machinery/pull/2127))
+- Agents start from one bounded Monitor steering snapshot (#2119) ([#2131](https://github.com/agentic-machinery/machinery/pull/2131))
+
+### Changed
+
+- Restore six pytest shards on merge_group (#2044 trial rollback) ([#2084](https://github.com/agentic-machinery/machinery/pull/2084))
+- Full-stop steward mode, Trivial-tier readiness, pre-PR pointer ([#2090](https://github.com/agentic-machinery/machinery/pull/2090))
+- State the Trivial-tier waiver in the merge policy ([#2101](https://github.com/agentic-machinery/machinery/pull/2101))
+- Pass --claude-account to resolve-reviewer ([#2106](https://github.com/agentic-machinery/machinery/pull/2106))
+- Time the superlinear scan check on process CPU ([#2110](https://github.com/agentic-machinery/machinery/pull/2110))
+- Prefilter claims, single-scan stat cache, narrow repo lock ([#2125](https://github.com/agentic-machinery/machinery/pull/2125))
+
+### Fixed
+
+- Run deferred importers in PR shards ([#2087](https://github.com/agentic-machinery/machinery/pull/2087))
+- Project Cursor grok_bot window in routing budget (#1810) ([#2093](https://github.com/agentic-machinery/machinery/pull/2093))
+- Let an outside reviewer cover shared commits ([#2094](https://github.com/agentic-machinery/machinery/pull/2094))
+- Judge the contract canary before tagging and publishing ([#2092](https://github.com/agentic-machinery/machinery/pull/2092))
+- Human ages, 44px header buttons, favicon 204, API version label ([#2097](https://github.com/agentic-machinery/machinery/pull/2097))
+- Flag actionable driver state ([#2099](https://github.com/agentic-machinery/machinery/pull/2099))
+- Judge Claude seats on the account the review runs on ([#2103](https://github.com/agentic-machinery/machinery/pull/2103))
+- Scope Ukrainian learner-content quorum to learn-ukrainian (#2100) ([#2104](https://github.com/agentic-machinery/machinery/pull/2104))
+- Keep the task binding in the Codex exec shell ([#2112](https://github.com/agentic-machinery/machinery/pull/2112))
+- Count every live worker against the memory pool (#2107) ([#2108](https://github.com/agentic-machinery/machinery/pull/2108))
+- Resolve the session temp directory in the primary write guard (#2111) ([#2113](https://github.com/agentic-machinery/machinery/pull/2113))
+- Tell Codex workers the forced-rm rule at launch (#2115) ([#2117](https://github.com/agentic-machinery/machinery/pull/2117))
+- Bind Cursor's login directory so a token refresh saves (#2114) ([#2116](https://github.com/agentic-machinery/machinery/pull/2116))
+- Planning meters, card parsing and self-host state read live data (#2118) ([#2122](https://github.com/agentic-machinery/machinery/pull/2122))
+- Calibrate lu.slice worker memory reserves by provider and mode (#2121) ([#2129](https://github.com/agentic-machinery/machinery/pull/2129))
+- Record a --cwd attach lock timeout as a setup refusal ([#2130](https://github.com/agentic-machinery/machinery/pull/2130))
+
 <a id="v0.1.96"></a>
 ## [0.1.96] - 2026-12-04
 
@@ -2361,7 +2400,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.96...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.97...HEAD
+[0.1.97]: https://github.com/agentic-machinery/machinery/compare/v0.1.96...v0.1.97
 [0.1.96]: https://github.com/agentic-machinery/machinery/compare/v0.1.95...v0.1.96
 [0.1.95]: https://github.com/agentic-machinery/machinery/compare/v0.1.94...v0.1.95
 [0.1.94]: https://github.com/agentic-machinery/machinery/compare/v0.1.92...v0.1.94
