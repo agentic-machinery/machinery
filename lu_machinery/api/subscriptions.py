@@ -1187,7 +1187,10 @@ def pool_status(
             window_start, start_source, reset_used = readings.window_start(pool, used, reset, read_at, window)
         model_target = _model_target(model, reset, window_start, now)
     target, target_reason, conserve, reserve = _pool_target(pool, reset, plans or {}, now, model_target)
-    targeted = target_reason == "plan" or (target is not None and target != reset)
+    # After an early reset the meter's own pace still covers the whole anchor window, so this window's
+    # schedule, burn and run-out are computed here from the level the meter showed at the reset.
+    early = start_source == "early_reset" and window_start is not None and reset_used is not None
+    targeted = early or target_reason == "plan" or (target is not None and target != reset)
     own_target = model_target or reset
     target_source = (None if target is None else "plan" if target_reason == "plan" and target != own_target
                      else "model" if model_target is not None else "reset")
@@ -1228,20 +1231,26 @@ def pool_status(
         return result
 
     window_minutes = weekly.get("window_minutes")
-    sampled = compute_usage_pace(used, reset.isoformat(), window_minutes=window_minutes, now=read_at)
-    if sampled is None or not pace_is_visible(sampled):
-        return result
-    burn = _number(sampled["burn_pct_per_hour"])
-    if burn is None:
-        return result
     meter_start = reset - timedelta(minutes=window_minutes or _WEEKLY_MINUTES)
-    if start_source == "early_reset" and window_start is not None and reset_used is not None:
-        # Since an early reset the burn is the rise above the level the meter showed at it; at the
-        # reset reading itself no time has passed, so the current burn is not yet measured.
+    base_used = 0.0
+    if early and window_start is not None and reset_used is not None:
+        # Since an early reset the burn is the rise above the level the meter showed at it, and the
+        # run-out follows from that burn. At the reset reading itself no time has passed, so the
+        # current burn is not yet measured.
         if read_at <= window_start:
             return result
+        base_used = reset_used
         burn = max(0.0, used - reset_used) * 3600.0 / (read_at - window_start).total_seconds()
-    runout_at = _moment(pace.get("runs_out_at"))
+        runout_at = None
+    else:
+        sampled = compute_usage_pace(used, reset.isoformat(), window_minutes=window_minutes, now=read_at)
+        if sampled is None or not pace_is_visible(sampled):
+            return result
+        sampled_burn = _number(sampled["burn_pct_per_hour"])
+        if sampled_burn is None:
+            return result
+        burn = sampled_burn
+        runout_at = _moment(pace.get("runs_out_at"))
     if runout_at is not None and runout_at > read_at:
         burn = left * 3600.0 / (runout_at - read_at).total_seconds()
     elif burn > 0:
@@ -1257,7 +1266,8 @@ def pool_status(
         elapsed_s = (read_at - start).total_seconds()
         target_window_s = (target - start).total_seconds()
         if target_window_s > 0:
-            expected = min(100.0, 100.0 * elapsed_s / target_window_s)
+            # The schedule spends what the window started with (all of it, or what an early reset left).
+            expected = min(100.0, base_used + (100.0 - base_used) * elapsed_s / target_window_s)
             result.update(target_used_pct=round(expected, 1), headroom_pct=round(expected - used, 1))
         if runout_at is not None and (target - runout_at).total_seconds() > _EARLY_RUNOUT_TOLERANCE_S:
             result.update(pace_reason="runs_out_before_target", runs_out_at=_iso(runout_at),
