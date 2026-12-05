@@ -3679,3 +3679,36 @@ def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypat
     assert live_status == "live_owner_present"
     assert pr_ownership.pr_key(machinery_repo, 100) not in pr_ownership.load(ownership_path)["handoffs"]
 
+    # 4. Round-1 F1 & siblings: LineageRefused / TaskRecordError (RuntimeError subclasses) translate to
+    #    CutError, never abort _dispatch_cut_pr_review, and return exit 1 from dispatch-review CLI.
+    broken_tasks = tmp_path / "broken-tasks"
+    broken_tasks.mkdir()
+    (broken_tasks / "worker-broken.json").write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(CutError, match="RELEASE_REVIEW_LINEAGE_REFUSED"):
+        release_cut._existing_head_review(
+            broken_tasks, repository=machinery_repo, pr_number=99,
+            branch="release/start-0.1.99", head=head_sha,
+        )
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(broken_tasks))
+    with pytest.raises(CutError, match="RELEASE_CUSTODY_REFUSED"):
+        release_cut.record_release_pr_custody(
+            machinery_repo, 101, pr={**pr_payload, "number": 101},
+            reason="release-cut post-release PR awaiting review", ownership_path=ownership_path,
+        )
+
+    # _dispatch_cut_pr_review records a FAILED outcome without raising when lineage/runtime errors occur.
+    monkeypatch.setattr(cut, "_pr_head_approved", lambda *_a, **_k: False)
+    monkeypatch.setattr(release_cut, "record_release_pr_custody", lambda *_a, **_k: "recorded")
+    cut._dispatch_cut_pr_review(repo_spec="machinery", pr_number=99, kind="post-release")
+    assert isinstance(cut.review_outcomes["post-release"], str)
+    assert "RELEASE_REVIEW_LINEAGE_REFUSED" in cut.review_outcomes["post-release"]
+
+    # Standalone dispatch-review CLI exits 1 cleanly instead of raising a traceback.
+    monkeypatch.setattr(release_cut, "_bound_interpreters", lambda: (Path(sys.executable), Path(sys.executable)))
+    monkeypatch.setattr("lu_machinery.common.repo_root.primary_root", lambda: repo_root)
+    monkeypatch.setattr(Cut, "run", lambda self, argv_in, **kwargs: fake_run(argv_in, **kwargs))
+    monkeypatch.setattr(Cut, "_pr_head_approved", lambda self, *_a, **_k: False)
+    assert main(["dispatch-review", "--repo", "machinery", "--pr", "99"]) == 1
+
+

@@ -202,7 +202,7 @@ def _resolve_release_review_repo(repo_spec: str) -> tuple[str, str, Path]:
         row = resolve_fleet_repo_by_slug(spec, repos=repos)
         active = resolve_active_fleet_repo(row.key, repos=repos)
         repo_root, _ = resolve_repo(active.repo.key)
-    except (FleetRepoError, KeyError, OSError, ValueError) as exc:
+    except (FleetRepoError, KeyError, OSError, RuntimeError, ValueError) as exc:
         raise CutError(f"RELEASE_REVIEW_REPO_REFUSED: cannot resolve repository {repo_spec!r}: {exc}") from None
     return active.repo.key, active.active_github, repo_root
 
@@ -266,16 +266,20 @@ def _existing_head_review(
 ) -> tuple[tuple[str, str, str | None, str | None, str | None] | None, int]:
     """Return ``(existing_active_or_done_run, prior_attempts_at_head)`` for one immutable PR head."""
     from lu_machinery.orchestration.task_record_store import task_archive_lock
-    from lu_machinery.review.review_lineage import lineage_runs, review_records
+    from lu_machinery.review.record_cf_verdict import RecordError
+    from lu_machinery.review.review_lineage import LineageRefused, lineage_runs, review_records
 
     head_norm = head.lower()
     if not _SHA40.fullmatch(head_norm):
         raise CutError(f"RELEASE_REVIEW_HEAD_UNREADABLE: invalid head SHA {head!r}")
     if not task_root.is_dir():
         return None, 0
-    with task_archive_lock(task_root):
-        records = review_records(task_root, repository=repository)
-        runs = lineage_runs(task_root, repository=repository, number=pr_number, branch=branch, records=records)
+    try:
+        with task_archive_lock(task_root):
+            records = review_records(task_root, repository=repository)
+            runs = lineage_runs(task_root, repository=repository, number=pr_number, branch=branch, records=records)
+    except (LineageRefused, RecordError, OSError, RuntimeError, ValueError) as exc:
+        raise CutError(f"RELEASE_REVIEW_LINEAGE_REFUSED: {exc}") from None
     matching = [run for run in runs if str(run.record.get("pinned_head") or "").lower() == head_norm]
     for run in matching:
         if run.record.get("status") in {"spawning", "running"}:
@@ -472,7 +476,7 @@ def _resolve_pr_author_model(
             authorship_exclude_sha=exclude,
         )
         require_resolved_branch_authors(facts)
-    except (BranchFactsError, RecordError, OSError, subprocess.SubprocessError) as exc:
+    except (BranchFactsError, RecordError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         raise CutError(f"RELEASE_REVIEW_AUTHOR_REFUSED: {exc}") from None
     models = [model for commit in facts.commits for model in commit.author_models if model]
     if not models:
@@ -509,8 +513,8 @@ def record_release_pr_custody(
     head = pr.get("headRefOid")
     if not isinstance(head, str) or not _SHA40.fullmatch(head.lower()):
         raise CutError(f"RELEASE_CUSTODY_REFUSED: PR {repository}#{pr_number} head SHA is unreadable")
-    path = ownership_path or pr_ownership.state_path()
     try:
+        path = ownership_path or pr_ownership.state_path()
         loaded_repos = repos if repos is not None else load_fleet_repos()
         records = task_records if task_records is not None else store.list_tasks(strict=True)
         with pr_ownership.locked(path) as data:
@@ -542,7 +546,7 @@ def record_release_pr_custody(
                 if str(exc) == "a live owner already has this PR":
                     return "live_owner_present"
                 raise CutError(f"RELEASE_CUSTODY_REFUSED: {exc}") from None
-    except (pr_ownership.OwnershipError, OSError, ValueError) as exc:
+    except (pr_ownership.OwnershipError, OSError, RuntimeError, ValueError) as exc:
         raise CutError(f"RELEASE_CUSTODY_REFUSED: {exc}") from None
     return "recorded"
 
@@ -2375,7 +2379,7 @@ class Cut:
                 decision_owner=decision_owner,
             )
             self.say(f"{kind} PR {repository}#{pr_number} owner custody ({decision_owner}): {status}")
-        except (CutError, OSError, ValueError) as exc:
+        except (CutError, OSError, RuntimeError, ValueError) as exc:
             self.say(f"{kind} PR {repository}#{pr_number} owner custody FAILED: {exc}")
 
     def _pr_head_approved(
@@ -2388,7 +2392,7 @@ class Cut:
             adapter = GitHubAdapter(repo_root)
             login = adapter.identity()
             comments = adapter.comments(repository, pr_number)
-        except (SweepError, OSError, ValueError) as exc:
+        except (SweepError, OSError, RuntimeError, ValueError) as exc:
             raise CutError(f"RELEASE_REVIEW_VERDICT_LOOKUP_FAILED: {exc}") from None
         verdict = lookup_verdict(
             comments, head_sha, login, low_tier=(tier == "low"), repository=repository,
@@ -2504,7 +2508,10 @@ class Cut:
                 custody_status=custody_status, review_status="already_approved",
             )
 
-        resolved_task_root = task_root or tasks_dir()
+        try:
+            resolved_task_root = task_root or tasks_dir()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise CutError(f"RELEASE_REVIEW_STATE_REFUSED: {exc}") from None
         existing, prior_attempts = _existing_head_review(
             resolved_task_root, repository=repository, pr_number=pr_number, branch=branch, head=head_sha,
         )
@@ -2710,7 +2717,7 @@ class Cut:
                     f"{outcome.kind} PR {outcome.repository}#{outcome.pr}@{outcome.head[:12]}: "
                     f"review {outcome.review_status} (custody={outcome.custody_status})"
                 )
-        except (CutError, OSError, subprocess.SubprocessError, ValueError) as exc:
+        except (CutError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
             detail = (str(exc) or type(exc).__name__).splitlines()[0][:240]
             self.review_outcomes[kind] = f"FAILED: {detail}"
             self.say(f"automatic review dispatch for {kind} PR {repo_spec}#{pr_number} FAILED: {detail}")
@@ -3326,7 +3333,7 @@ def _dispatch_review(args: argparse.Namespace) -> int:
         bound = _bound_interpreters()
         host_python, runtime_python = bound if bound is not None else (project_interpreter(), None)
         primary = primary_root()
-    except (CutError, OSError, ValueError) as exc:
+    except (CutError, OSError, RuntimeError, ValueError) as exc:
         print(f"dispatch-review failed: {exc}", file=sys.stderr)
         return 1
 
@@ -3354,7 +3361,7 @@ def _dispatch_review(args: argparse.Namespace) -> int:
                 review_profile=args.review_profile,
                 reason=args.reason,
             )
-        except (CutError, OSError, subprocess.SubprocessError, ValueError) as exc:
+        except (CutError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
             print(f"dispatch-review failed: {exc}", file=sys.stderr)
             return 1
         print(json.dumps(asdict(outcome), sort_keys=True))
