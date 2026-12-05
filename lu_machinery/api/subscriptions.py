@@ -872,8 +872,8 @@ def _subscription_model(pool: Any, raw: Any) -> dict[str, Any]:
 
 def _credit_model(pool: Any, raw: Any) -> dict[str, Any]:
     keys = {"account", "use", "route", "enabled", "amount", "unit", "reading", "renewal_anchor"}
-    if (not is_credit_pool_id(pool) or not isinstance(raw, dict) or raw.keys() != keys or raw["account"] not in POOL_IDS
-            or raw["use"] not in CREDIT_USES or type(raw["enabled"]) is not bool or raw["unit"] not in CREDIT_UNITS
+    if (not is_credit_pool_id(pool) or not isinstance(raw, dict) or raw.keys() != keys
+            or not isinstance(raw["account"], str) or raw["account"] not in POOL_IDS or raw["use"] not in CREDIT_USES or type(raw["enabled"]) is not bool or raw["unit"] not in CREDIT_UNITS
             or (raw["reading"] is not None and raw["reading"] not in CREDIT_READINGS)):
         raise PaceConfigError("pace_config_invalid")
     route = _config_route(raw["route"])
