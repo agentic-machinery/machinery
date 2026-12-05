@@ -5,9 +5,10 @@ A frozen set for measuring recall on known defects and false alarms on clean con
 `lu_machinery/bakeoff/review_eval.py` runs it. Paid runs start only after the CTO approves the
 frozen criteria below.
 
-The 2026-11-18 protocol replaces Carbon with a fixed Neon High seat. It requires fresh run
-approval. Give the new protocol its own output directory and run label. Its AGY planning figures
-carry over from the previous protocol and need measurement in the canary.
+The 2026-12-05 protocol moves Grok to the native CLI. Give this protocol its own output directory
+and run label and get fresh run approval. The AGY and Grok planning figures carry over from earlier
+protocols and need measurement in the canary. Live formal Grok runs also require the catalog's
+`review_scheduler.endpoints.grok.formal_review_eligible` switch.
 
 | File | Content |
 | --- | --- |
@@ -53,8 +54,8 @@ carry over from the previous protocol and need measurement in the canary.
 - **Semantic success.** A review counts only when its reply holds a findings object that is valid
   against `lu_machinery/schemas/code-review-findings.v1.schema.json` and conclusive (`correct` or
   `incorrect`), the dispatch task settled `done`, and the task attests the seat's
-  `attested_model`. Cursor and AGY tasks must carry a known stream-reported model, with
-  Cursor's display name mapped by `canonical_cursor_model`; other routes record the requested
+  `attested_model`. AGY and Grok tasks must carry a known stream-reported model. Grok must show
+  a native model-usage report and records effort as requested. Other seats record the requested
   model. A BLOCKED reply, or a task that failed after replying, is a failed review. A seat finds a defect when a judge from another family maps one of the seat's
   returned findings to that answer key: same root cause, same faulty behaviour, at or near the
   same code. Each finding counts for at most one defect. A control raises a false alarm when the

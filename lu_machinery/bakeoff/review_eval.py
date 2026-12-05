@@ -42,12 +42,13 @@ import yaml
 from jsonschema import Draft202012Validator
 
 from lu_machinery.common import github_client, json_depth
+from lu_machinery.dispatcher.providers import grok
 from lu_machinery.model_families import canonical_cursor_model
 
 SPLITS = ("tune", "test")
 BLOCKING = frozenset({"P0", "P1", "P2"})
 # Routes whose task record carries the model the provider's own stream reported.
-STREAM_ATTESTED_AGENTS = frozenset({"cursor", "agy"})
+STREAM_ATTESTED_AGENTS = frozenset({"cursor", "agy", "grok"})
 FINDINGS_SCHEMA = "lu_machinery/schemas/code-review-findings.v1.schema.json"
 
 Judge = Callable[[dict[str, Any], dict[str, Any], list[dict[str, Any]]], dict[str, str | None]]
@@ -557,9 +558,9 @@ def _rows(path: Path) -> list[dict[str, Any]]:
 def attested(seat: dict[str, Any], record: dict[str, Any]) -> bool:
     """Whether the task ran the seat's model.
 
-    Cursor and AGY records carry the model their stream reported; it must be known and, after
-    the catalog's Cursor display-name mapping (``Grok 4.7 256K High`` is ``grok-4.7``), equal the
-    seat's ``attested_model``. Other routes run the requested model, recorded as ``model``.
+    Cursor, AGY, and Grok records carry the model their stream reported. Map Cursor display
+    names to catalog IDs and require Grok's native model-usage report. Other routes record the
+    requested model as ``model``.
     """
     if seat["agent"] in STREAM_ATTESTED_AGENTS:
         if record.get("resolved_model_known") is not True:
@@ -567,6 +568,8 @@ def attested(seat: dict[str, Any], record: dict[str, Any]) -> bool:
         reported = record.get("resolved_model")
         if seat["agent"] == "cursor":
             reported = canonical_cursor_model(reported)
+        if seat["agent"] == "grok" and record.get("resolved_model_source") != grok.MODEL_SOURCE:
+            return False
         return bool(reported == seat["attested_model"])
     return bool(record.get("model") == seat["attested_model"])
 
@@ -683,6 +686,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.out is None:
         print("[review-eval] refused: --out is required without --dry-run", file=sys.stderr)
         return 2
+    selected_seats = (evalset.protocol["seats"][name] for name in plans)
+    if any(seat["agent"] == "grok" and seat["review_role"] for seat in selected_seats) and not grok.formal_review_admitted():
+        refusals.append("grok_formal_review_off: the catalog does not admit native Grok to formal review")
     if refusals:
         print("[review-eval] refused:\n  " + "\n  ".join(refusals), file=sys.stderr)
         return 1

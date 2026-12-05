@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.bakeoff import review_eval
+from lu_machinery.dispatcher.providers import grok
+from lu_machinery.review import planted_defects
 from tests.helpers import current_sol
 
 CURRENT_SOL = current_sol()
@@ -105,3 +107,34 @@ def test_dry_run_prints_the_plan_and_dispatches_nothing(monkeypatch, capsys) -> 
     assert f"lu_machinery.dispatch dispatch --agent codex --model {CURRENT_SOL}" in out
     assert "--agent agy --model gemini-4-neon-high" in out
     assert '"reviews": 33' in out
+
+
+def test_evaluation_consumer_routes_grok_through_cursor_after_the_native_route_landed(monkeypatch, capsys, tmp_path) -> None:
+    """Defect class: evaluation consumer routes Grok through Cursor after the native route landed."""
+    monkeypatch.setattr(grok, "formal_review_admitted", lambda: False)
+
+    assert planted_defects.main(["--seat", "grok", "--effort", "high", "--dry-run"]) == 0
+    planted_plan = json.loads(capsys.readouterr().out)
+    assert planted_plan["seat"]["attested_model"] == "grok-4.7-build"
+    assert all("--agent grok --model grok-4.7 --effort high" in row["command"] for row in planted_plan["planned"])
+
+    args = ["--seat", "grok", "--set-dir", str(SET_DIR)]
+    assert review_eval.main([*args, "--dry-run"]) == 0
+    bakeoff_plan = capsys.readouterr().out
+    assert "--agent grok --model grok-4.7 --effort high" in bakeoff_plan
+    assert "--agent cursor" not in bakeoff_plan
+
+    cases, digest = planted_defects.load_cases()
+    out = tmp_path / "run"
+    with pytest.raises(planted_defects.PlantedDefectError, match="grok_formal_review_off"):
+        planted_defects.run_seat(planted_defects.resolve_seat("grok"), cases, cases_sha256=digest, out_dir=out, run_label="t")
+    assert review_eval.main([*args, "--out", str(out)]) == 1
+    assert "grok_formal_review_off" in capsys.readouterr().err
+    assert not out.exists()
+
+    seat = review_eval.load_set(SET_DIR).protocol["seats"]["grok"]
+    report = {"model": "grok-4.7", "resolved_model": "grok-4.7-build", "resolved_model_known": True,
+              "resolved_model_source": "grok-model-usage"}
+    assert review_eval.attested(seat, report)
+    assert not review_eval.attested(seat, {**report, "resolved_model_source": "cursor-stream-json"})
+    assert not review_eval.attested(seat, {**report, "resolved_model": "grok-4.7"})

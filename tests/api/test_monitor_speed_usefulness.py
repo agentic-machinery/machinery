@@ -628,16 +628,18 @@ for (const name of ['Pool Stale', 'Pool Missing', 'Pool Passed']) {
 assert.match(renderWorkingNow({total: 0, tasks: []}), /No agents working right now\./);
 assert.match(renderWorkingNow(null), /Unknown: active tasks unavailable\./);
 const workingHtml = renderWorkingNow({
-  total: 3,
+  total: 4,
   tasks: [
     {task_id: 'cto-c3e4-overview-neon', agent: 'agy', model: 'gemini-4-neon', repo: 'machinery', age_s: 125},
     {task_id: 'cto-c3e4-aud3944-sol', agent: 'codex', observed_model: 'gpt-6.2-sol', codex_account: 'b-sub', repo: 'learn-ukrainian', age_s: 3700},
     {task_id: 'rev-123-r1', agent: 'claude', model: 'claude-opus-5-5', claude_account: 'a', repo: null, age_s: 60},
+    {task_id: 'native-grok-review', agent: 'grok', model: 'grok-4.7', observed_model: 'grok-4.7-build', repo: 'machinery', age_s: 60},
   ],
 });
 assert.match(workingHtml, /<td>agy<\/td>.*gemini-4-neon.*AGY Gemini.*machinery.*2m.*cto-c3e4-overview-neon/);
 assert.match(workingHtml, /<td>codex<\/td>.*gpt-6\.2-sol.*Codex b.*learn-ukrainian.*1h 1m.*cto-c3e4-aud3944-sol/);
 assert.match(workingHtml, /<td>claude<\/td>.*claude-opus-5-5.*Claude a.*—.*1m.*rev-123-r1/);
+assert.match(workingHtml, /<td>grok<\/td><td data-label="Model">grok-4\.7-build<\/td><td data-label="Account \/ pool">Grok\+Cursor<\/td>.*native-grok-review/);
 assert.match(renderChips({working: {total: 1, tasks: [{task_id: 't1'}]}}), /<b>1<\/b> agent working/);
 assert.match(renderChips({working: {total: 0, tasks: []}}), /<b>0<\/b> agents working/);
 """
