@@ -491,3 +491,40 @@ def test_a_deployment_that_cannot_be_applied_refuses_the_launch_with_its_reason(
                 if entry.get("requested_task_id") == "attached"]
     assert [(entry["status"], entry["never_started_reason"]) for entry in refusals] == [("failed", "setup_refusal")]
     assert not (sandbox.tasks / "attached.json").exists() and not (tree / ".claude").exists()
+
+
+def test_cwd_attach_lock_timeout_is_a_typed_setup_refusal(sandbox, monkeypatch, capsys):
+    """Defect class: lock timeout escapes the typed refusal record.
+
+    A --cwd attach whose per-worktree lock times out must leave a SETUP refusal
+    record. An untyped WorktreeLockTimeout is the defect.
+    """
+    from lu_machinery.dispatcher import cli, git, site_deps, store, worker
+    from lu_machinery.orchestration.worktree_claims import WorktreeLockTimeout
+    from tests.dispatcher.conftest import in_process_repo, prior_worktree
+
+    in_process_repo(sandbox, monkeypatch)
+    # The host toolchain probe execs a Cursor install path, which the test tripwire refuses.
+    monkeypatch.setattr(site_deps, "resolve_toolchain_dir", lambda *_args, **_kwargs: None)
+    tree = prior_worktree(sandbox)
+    started = []
+    monkeypatch.setattr(worker, "start", lambda *_args, **_kwargs: started.append(True))
+
+    def timed_out(*_args, **_kwargs):
+        raise WorktreeLockTimeout("worktree lock for fixture still held by another process after 30s")
+
+    monkeypatch.setattr(git, "worktree_path_lock", timed_out)
+    assert cli.main([
+        "dispatch", "--agent", "sol", "--model", "echo", "--prompt", "attach",
+        "--cwd", str(tree), "--task-id", "cwd-lock-timeout",
+    ]) == 2
+    assert capsys.readouterr().err.splitlines()[-1] == (
+        "dispatcher: worktree lock for fixture still held by another process after 30s"
+    )
+    assert started == []
+    assert store.read("cwd-lock-timeout", missing_ok=True) is None
+    [refusal] = [record for record in store.list_tasks() if record.get("requested_task_id") == "cwd-lock-timeout"]
+    assert (refusal["status"], refusal["never_started_reason"], refusal["pid"], refusal["usage"]) == (
+        "failed", "setup_refusal", None, None)
+    assert "admission_hold" not in refusal
+    assert refusal["error"].startswith("setup_refusal: worktree lock for fixture still held")
