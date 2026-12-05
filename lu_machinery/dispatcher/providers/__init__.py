@@ -309,7 +309,9 @@ def load(name: str) -> ModuleType:
     elif name == "cursor":
         from lu_machinery.dispatcher.providers import cursor as module
     elif name == "grok":
-        from lu_machinery.dispatcher.providers import grok as module
+        from lu_machinery.dispatcher.providers import grok
+
+        return grok  # its own name: one more ``module`` binding is a mypy no-redef the ratchet refuses
     elif name == "agy":
         from lu_machinery.dispatcher.providers import agy as module
     elif name == "muse":
