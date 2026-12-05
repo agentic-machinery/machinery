@@ -408,7 +408,12 @@ provider calls it checks the candidate dispatcher's head, clean bytes and
 read-only mount attestation.
 
 All routes run at once, each in its own `systemd-run --user` unit with explicit
-`PATH`, primary/product roots and configured state/interpreter context. The
+`PATH`, primary/product roots and configured state/interpreter context. A live
+run acquires a bounded, self-expiring [release hold](../release.md#cut-a-release)
+(`DISPATCH_RELEASE_HOLD_S`, default 900 s, max 3600 s) carrying a per-run nonce
+(`LU_RELEASE_HOLD_NONCE`) so new non-release launches wait while running workers
+finish and free reserves; the canary's own route units pass that nonce and retry
+positively identified pre-launch admission refusals until the hold expires. The
 candidate's `dispatcher.cli.main` dispatches a read-only, receipt-bound task
 pinned to the same commit, waits for its terminal status and records its
 canonical receipt using `contract_canary.record`:
