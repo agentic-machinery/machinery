@@ -203,6 +203,7 @@ SINGLE_FAMILY_HARNESSES = {"kimi": "moonshot"}
 # The ``unattested-harness`` / ``pending`` / ``unknown`` fallbacks and any other
 # value are not runtime reports, so a receipt carrying them proves no model.
 RUNTIME_REPORTED_MODEL_SOURCES = frozenset({"cursor-stream-json", "cursor-transcript", "cursor-stderr-json"})
+HISTORICAL_CURSOR_GROK_MODEL = "grok-4.7"
 # Kimi never reviews. Native Grok requires its own runtime attestation (#9769).
 NATIVE_NON_REVIEWER_FAMILIES = frozenset({"xai", "moonshot"})
 # Review rounds per PR lineage, counted on the reviewed heads of the current PR.
@@ -3355,11 +3356,13 @@ def _require_formal_reviewer(
         raise RecordError(f"reviewer model refused: {refusal}")
 
 
-def reviewer_identity(task: Mapping[str, Any], *, historical_second_review: bool = False) -> tuple[str, str]:
+def reviewer_identity(
+    task: Mapping[str, Any], *, historical_second_review: bool = False, published_model: str | None = None,
+) -> tuple[str, str]:
     """The attested reviewer model and family of a review task record, or a refusal.
 
-    The recorder publishes a verdict only for this identity; the approval
-    carry-over applies the same rule to every run in a PR's review lineage.
+    Only readers of a bound, trusted publication may pass its model. A published
+    Cursor-Grok verdict keeps its identity after the seat moved to native Grok.
     """
     if any(task.get(key) for key in ("trial_label", "trial_role", "trial_qualified_task")):
         raise RecordError("MODEL_ROLE_TRIAL_REFUSED: a trial never supplies review of record")
@@ -3388,6 +3391,8 @@ def reviewer_identity(task: Mapping[str, Any], *, historical_second_review: bool
     family = resolve_family(model)
     if family in UNRESOLVED_AUTHOR_FAMILIES or family == "unknown":
         raise RecordError("reviewer family unknown")
+    if cursor and reported != model and model == published_model == HISTORICAL_CURSOR_GROK_MODEL:
+        return published_model, family
     # A historical second-review receipt still names its model. That model is not a reviewer of record.
     if not (historical_second_review and is_second_review_only(model)):
         _require_formal_reviewer(
@@ -3745,6 +3750,35 @@ def _normalized_started(record: Mapping[str, Any]) -> str | None:
         return None
 
 
+def _published_cursor_grok_model(
+    task_id: str, started: str, publications: Sequence[Mapping[str, Any]],
+) -> str:
+    """Read the trusted marker for this run. The local publication ledger omits model and family."""
+    from lu_machinery.common.github_client import GitHubRateLimited
+
+    repository, number = publications[0]["repository"], publications[0]["pr"]
+    adapter = GitHubAdapter(Path.cwd())
+    try:
+        login = adapter.identity()
+        comments = adapter.comments(_review_github(repository).active, number)
+    except (SweepError, GitHubRateLimited) as exc:
+        raise RecordError(f"historical Cursor-Grok verdict lookup failed: {type(exc).__name__}") from exc
+    ledger_keys = {(entry["head"], entry["verdict"], entry["published_at"]) for entry in publications}
+    identities: set[tuple[str, str]] = {
+        (marker["model"], marker["family"])
+        for index, marker in _trusted_markers(comments, login)
+        if marker["task"] == task_id and marker["started"] == started
+        and not marker.get("void") and not is_second_review(marker)
+        and isinstance(created := comments[index].get("created_at"), str)
+        and created == comments[index].get("updated_at")
+        and (marker["sha"], marker["verdict"], created) in ledger_keys
+    }
+    if identities != {(HISTORICAL_CURSOR_GROK_MODEL, "xai")}:
+        raise RecordError(f"no matching trusted historical Cursor-Grok verdict of review {task_id} on PR {number}")
+    (model, _), = identities
+    return model
+
+
 def record_finding_outcome(
     task_id: str, *, pr_number: int, finding_id: str | None, label: str, evidence: str | None,
     task_root: Path | None = None, now: datetime | None = None,
@@ -3818,7 +3852,11 @@ def record_finding_outcome(
         if finding_id is None:
             entry = model_stats_rows.verdict_outcome(**fields, label=label, evidence=evidence, recorded_by=recorded_by)
         else:
-            attested_model, _ = reviewer_identity(task)
+            published_model = None
+            if (task.get("agent") == "cursor"
+                    and canonical_cursor_model(task.get("resolved_model")) == HISTORICAL_CURSOR_GROK_MODEL):
+                published_model = _published_cursor_grok_model(task_id, started, published)
+            attested_model, _ = reviewer_identity(task, published_model=published_model)
             reviewer_model = model_stats_rows.model_id(attested_model)
             if reviewer_model == "unknown":
                 raise RecordError("reviewer model unknown")
