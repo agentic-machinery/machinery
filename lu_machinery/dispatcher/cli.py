@@ -1157,6 +1157,9 @@ def _dispatch(args) -> int:
         with record_refusal(args, agent, StartRefusal.SETUP, task_id=task_id, hold=hold):
             if binding:
                 store.check_review_attempt(binding)  # the supervisor claims it (review_attempt.run)
+            # Per-worktree lock failures are RuntimeError. record_refusal records ValueError.
+            from lu_machinery.orchestration.worktree_claims import WorktreeLockError
+
             if not args.cwd:
                 # A repository that declares a worktree registry has the tree registered before it exists.
                 registry = git.registry_path(repo, info)
@@ -1166,10 +1169,15 @@ def _dispatch(args) -> int:
                 # The hold names the reserved path before git fills it, so a dispatcher that dies at any later step
                 # leaves the tree attributed to this task (worktree_claims remove --owner-task-id).
                 attribution = store.worktree_attribution(spec, info, branch, sha)
-                git.create_worktree(repo, worktree, branch, sha, full_checkout=args.full_checkout,
-                                    sparse_include=git.SPARSE_EXCLUDE_DEFAULT - set(excluded), registration=registration,
-                                    **exact_start, deploy_agents=args.mode == "workspace-write",
-                                    on_reserved=None if hold is None else lambda: store.attribute_hold(hold, attribution))
+                # Creation takes the same per-worktree lock. Re-raise its timeout as ValueError
+                # so the SETUP refusal above records it.
+                try:
+                    git.create_worktree(repo, worktree, branch, sha, full_checkout=args.full_checkout,
+                                        sparse_include=git.SPARSE_EXCLUDE_DEFAULT - set(excluded), registration=registration,
+                                        **exact_start, deploy_agents=args.mode == "workspace-write",
+                                        on_reserved=None if hold is None else lambda: store.attribute_hold(hold, attribution))
+                except WorktreeLockError as exc:
+                    raise ValueError(str(exc)) from exc
             record = store.new_record(spec, info, branch, sha, vars(args), binding=binding, admission_hold=hold)
             # A task dispatched from inside another task's run names that run, whose settlement then names it while
             # it still runs (worker._running_children, #12156).
@@ -1193,8 +1201,16 @@ def _dispatch(args) -> int:
         try:
             # Attach to a borrowed worktree under the per-worktree lock its settlement removes it under,
             # so an active record names it before any removal can start without blocking other worktrees.
-            with git.worktree_path_lock(repo, worktree) if args.cwd else contextlib.nullcontext():
+            # The lock is taken inside the SETUP refusal. WorktreeLockError is a RuntimeError, which
+            # record_refusal does not record, so it is re-raised as ValueError. The ExitStack holds the
+            # lock through worker.start and releases it before the launch-refusal handler.
+            with contextlib.ExitStack() as attach_lock:
                 with record_refusal(args, agent, StartRefusal.SETUP, task_id=task_id, hold=hold):
+                    if args.cwd:
+                        try:
+                            attach_lock.enter_context(git.worktree_path_lock(repo, worktree))
+                        except WorktreeLockError as exc:
+                            raise ValueError(str(exc)) from exc
                     if args.cwd and not worktree.is_dir():
                         raise ValueError("cwd worktree was removed before the task started")
                     # An orchestrator turn's tree is judged unchanged at its settlement: no other task may write it.

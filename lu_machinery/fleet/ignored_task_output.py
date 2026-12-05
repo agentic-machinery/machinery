@@ -382,8 +382,11 @@ def _matching_worktree_records_once(
     Inspect hot and archived records: a different filename, renamed tree, or
     optional task argument cannot hide a retention claim. Ambiguity fails closed.
     A sole force-new archived creator may bind a same-task canonical reused run.
-    A content-verified cache bounds JSON decoding to changed/candidate records;
-    all source files are still read, and filesystem aliases are resolved anew.
+    A content-verified cache bounds JSON decoding to changed or candidate records.
+    Archive hits are stat-keyed (device, inode, mtime, ctime, size): a matching
+    regular archive file reuses its cached identity and is not read unless that
+    identity can claim this worktree, in which case the file is read and checked.
+    Other records are still read, and filesystem aliases are resolved on each read.
     ``publish_cache=False`` keeps cache reads but never creates or updates it.
     """
     from lu_machinery.orchestration.worktree_claims import (
