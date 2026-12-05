@@ -54,7 +54,9 @@ def _routes(agent: str, budget: Mapping[str, Any]) -> dict[str, list[tuple[str, 
     for kind, key in (("subscription", "pools"), ("credit", "credit_pools")):
         rows = budget.get(key)
         for pool, row in (rows.items() if isinstance(rows, Mapping) else ()):
-            route = row.get("route") if isinstance(row, Mapping) else None
+            if not isinstance(pool, str) or not isinstance(row, Mapping):
+                continue  # a malformed row names no route
+            route = row.get("route")
             if kind == "credit" and row.get("use") != "dispatch":
                 continue  # API credits never pay for agent CLI work
             if isinstance(route, Mapping) and route.get("agent") == agent and isinstance(route.get("account"), str):
