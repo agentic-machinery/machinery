@@ -931,6 +931,49 @@ def setup_record(monkeypatch, tmp_path, **kwargs):
     return result
 
 
+def test_non_review_heads_on_a_reused_branch_counted_as_review_rounds(monkeypatch, tmp_path, capsys):
+    from dataclasses import replace
+
+    from tests.review.record_support import BRANCH, REPOSITORY, recorded_verdict
+
+    tasks, comments, _ = setup_record(monkeypatch, tmp_path)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setattr(recorder, "_pr_files_and_tier", lambda *_: ([], "high"))
+    staging = tuple(f"{index:040x}" for index in range(1, 5))
+    facts = recorder.pr_review_facts(REPOSITORY, 42, head_sha=SHA)
+    monkeypatch.setattr(recorder, "pr_review_facts", lambda *_a, **_kw: replace(
+        facts, commits=tuple(replace(facts.commits[0], sha=head) for head in (*staging, SHA)),
+    ))
+    for index, head in enumerate(staging):
+        write_task(tasks, task_id=f"staging-{index}", mode="workspace-write", worktree_base_sha=head)
+        write_task(
+            tasks, task_id=f"editorial-{index}", schema_version=2, mode="read-only",
+            review_branch=BRANCH, pinned_head=head, worktree_base_sha=head, review_profile="code",
+            research_role="review", review_mode="editorial", reply="The examples and source citations are accurate.",
+        )
+
+    args = ["--repository", REPOSITORY, "--pr", "42"]
+    status = recorder.budget_check_main(args)
+    result = json.loads(capsys.readouterr().out)
+    assert status == 0, result
+    assert (result["budget"], result["reviewed_heads"], result["unrecorded_rounds"]) == (3, 0, [])
+    assert recorder.dispatch_budget_check(REPOSITORY, number=42, branch=BRANCH, head=SHA, task_root=tasks) is None
+
+    write_task(
+        tasks, task_id="branch-review", schema_version=2, mode="read-only", review_branch=BRANCH,
+        pinned_head=staging[0], worktree_base_sha=staging[0], require_review_verdict=True,
+    )
+    assert recorder.budget_check(REPOSITORY, 42, task_root=tasks)["unrecorded_rounds"] == [
+        {"head": staging[0], "tasks": ["branch-review"]},
+    ]
+
+    for index, head in enumerate(staging[:3]):
+        comments.append(recorded_verdict(head, "CHANGES_REQUESTED", task_id=f"review-{index}"))
+    assert recorder.budget_check_main(args) == 1
+    refusal = json.loads(capsys.readouterr().out)["refusal"]
+    assert "REVIEW_BUDGET_EXHAUSTED: PR #42 already has verdicts at 3 heads" in refusal
+
+
 @pytest.mark.parametrize(
     ("status", "reply", "digest", "error", "admitted"),
     [

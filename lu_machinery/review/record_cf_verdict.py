@@ -3049,6 +3049,29 @@ class _Charging:
     crash_recovery: ProviderCrashRecovery | None = None
 
 
+def _budget_review_records(task_root: Path, repository: str) -> list[tuple[Path, dict[str, Any]]]:
+    """Keep dispatch records that can reserve a review round before a verdict is recorded.
+
+    Branch pins and review routing metadata are also used by editorial calls.
+    A branch-only record needs an explicit verdict contract or a formal review mode.
+    A trusted verdict on the PR counts independently of its dispatch record.
+    """
+    from lu_machinery.review.review_lineage import review_records
+
+    return [
+        (path, record)
+        for path, record in review_records(task_root, repository=repository)
+        if record.get("mode") != "workspace-write"
+        and (
+            record.get("pr") is not None
+            or record.get("require_review_verdict") is True
+            or record.get("review_attempt")
+            or record.get("review_mode") in {"cross_family", "red_team"}
+            or record.get("type") == "review"
+        )
+    ]
+
+
 def _charging(
     *,
     task_root: Path,
@@ -3074,7 +3097,9 @@ def _charging(
         provider_crash_recovery,
     )
 
-    runs = lineage_runs(task_root, repository=repository, number=number, branch=branch)
+    with task_archive_lock(task_root):
+        records = _budget_review_records(task_root, repository)
+        runs = lineage_runs(task_root, repository=repository, number=number, branch=branch, records=records)
     key = capability_exemption(runs=runs, comments=comments, login=login)
     exemption = None
     if key is not None:
@@ -5140,11 +5165,10 @@ def dispatch_budget_check(
         dispatched_rounds,
         lineage_runs,
         provider_crash_recovery,
-        review_records,
     )
 
     with task_archive_lock(task_root):
-        records = review_records(task_root, repository=repository)
+        records = _budget_review_records(task_root, repository)
         if records and number is None and branch is not None:
             number = _open_pr_number(_review_github(repository).active, branch)
         elif records and number is not None and branch is None:
