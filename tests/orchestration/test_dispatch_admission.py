@@ -1206,12 +1206,12 @@ def test_readonly_cloud_worker_uses_mode_reserve(tmp_path, probe, monkeypatch):
     """Defect class: flat-reserve over-booking of read-only cloud workers and settled scopes (#2121)."""
     now = datetime(2026, 12, 4, 23, 0, tzinfo=UTC)
     pool = _fake_pool(tmp_path / "lu.slice", current=6 * _GIB, file_cache=0, high=24 * _GIB)
-    # Warm scoped AGY reader (age 180 s, nonrec 0.25 GiB, peak 0.30 GiB -> decays to 0.375 GiB, pending 0.125 GiB).
+    # Warm scoped AGY reader (age 180 s, nonrec 0.25 GiB -> decays to 0.3125 GiB, pending 0.0625 GiB).
     _fake_pool(
         pool / "lu-dispatch.slice" / "warm-agy.scope",
         current=int(0.25 * _GIB), file_cache=0, peak=int(0.30 * _GIB),
     )
-    # Warm scoped Codex reader with file-cache-inflated peak (2.6 GiB) -> capped at class reserve 0.6 GiB (pending 0.4 GiB).
+    # Warm scoped Codex reader with 1.2 GiB file cache & 2.6 GiB page-cache peak (nonrec 0.20 GiB -> decays to floor 0.25 GiB, pending 0.05 GiB).
     _fake_pool(
         pool / "lu-dispatch.slice" / "cache-codex.scope",
         current=int(1.40 * _GIB), file_cache=int(1.20 * _GIB), peak=int(2.60 * _GIB),
@@ -1244,14 +1244,14 @@ def test_readonly_cloud_worker_uses_mode_reserve(tmp_path, probe, monkeypatch):
     record = decision.to_record()
     assert record["worker_mem_reserve_class"] == "agy:read-only"
     assert record["worker_mem_reserve_gib"] == 0.6
-    assert record["pool_decayed_workers"] == 1
+    assert record["pool_decayed_workers"] == 2
     assert record["pool_unmeasured_workers"] == 0
     assert record["pool_measured_worker_bytes"] == (
         int(0.25 * _GIB) + (int(1.40 * _GIB) - int(1.20 * _GIB)) + int(0.30 * _GIB)
     )
-    # Pending = 0.125 + 0.40 + 0.45 = 0.975 GiB; committed = 6.975 GiB (vs 12.75 GiB under flat 2.5 GiB).
-    assert record["pool_pending_gib"] == pytest.approx(0.98, abs=0.02)
-    assert record["pool_committed_gib"] == pytest.approx(6.98, abs=0.02)
+    # Pending = 0.0625 + 0.05 + 0.45 = 0.5625 GiB; committed = 6.5625 GiB (vs 12.75 GiB under flat 2.5 GiB).
+    assert record["pool_pending_gib"] == pytest.approx(0.56, abs=0.02)
+    assert record["pool_committed_gib"] == pytest.approx(6.56, abs=0.02)
 
     # Reserve matrix and decay settings come from configuration/env, not hardcoded host constants.
     custom = adm.load_thresholds({
@@ -1274,17 +1274,19 @@ def test_unmeasured_worker_keeps_full_reserve(tmp_path, probe, monkeypatch):
     """Defect class: fail-open when cgroup data is missing or worker metadata is unknown (#2121)."""
     now = datetime(2026, 12, 4, 23, 0, tzinfo=UTC)
     pool = _fake_pool(tmp_path / "lu.slice", current=10 * _GIB, file_cache=0, high=24 * _GIB)
-    # Scoped worker with readable memory.current/stat (0.25 GiB) but NO memory.peak -> must not decay.
-    _fake_pool(pool / "lu-dispatch.slice" / "no-peak.scope", current=int(0.25 * _GIB), file_cache=0)
-    # Scoped worker with readable peak, but future started_at -> must not decay.
+    # Scoped worker with unreadable memory.stat -> unmeasured, fails closed to full 2.5 GiB reserve.
+    broken_scope = pool / "lu-dispatch.slice" / "broken-stat.scope"
+    broken_scope.mkdir(parents=True, exist_ok=True)
+    (broken_scope / "memory.current").write_text(f"{int(0.25 * _GIB)}\n", encoding="ascii")
+    # Scoped worker with future started_at -> must not decay (keeps full 0.6 GiB class reserve).
     _fake_pool(
         pool / "lu-dispatch.slice" / "future-start.scope",
-        current=int(0.25 * _GIB), file_cache=0, peak=int(0.26 * _GIB),
+        current=int(0.25 * _GIB), file_cache=0,
     )
-    # Scoped worker with readable peak, but malformed orchestrator field -> fails closed to full reserve.
+    # Scoped worker with malformed orchestrator field -> fails closed to full 2.5 GiB fallback reserve.
     _fake_pool(
         pool / "lu-dispatch.slice" / "bad-orch.scope",
-        current=int(0.25 * _GIB), file_cache=0, peak=int(0.26 * _GIB),
+        current=int(0.25 * _GIB), file_cache=0,
     )
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
     tasks = tmp_path / "tasks"
@@ -1299,10 +1301,10 @@ def test_unmeasured_worker_keeps_full_reserve(tmp_path, probe, monkeypatch):
         tasks, "plain-fallback", pid=12, mode="read-only", agent="agy", launch_mode="popen-fallback",
         started_at=old_ts,
     )
-    # Scoped worker without memory.peak -> keeps full class reserve 0.6 GiB (pending 0.35 GiB), never decays.
+    # Scoped worker missing memory.stat -> unmeasured -> full fallback reserve 2.5 GiB.
     _record(
-        tasks, "no-peak", pid=13, mode="read-only", agent="agy", launch_mode="scope",
-        launch_unit="no-peak", started_at=old_ts,
+        tasks, "broken-stat", pid=13, mode="read-only", agent="agy", launch_mode="scope",
+        launch_unit="broken-stat", started_at=old_ts,
     )
     # Scoped worker with future started_at -> keeps full class reserve 0.6 GiB (pending 0.35 GiB).
     _record(
@@ -1321,36 +1323,36 @@ def test_unmeasured_worker_keeps_full_reserve(tmp_path, probe, monkeypatch):
         pool,
         now=now,
     )
-    by_class = [entry.pending_bytes for entry in summary.workers]
+    pending_list = [entry.pending_bytes for entry in summary.workers]
     assert summary.decayed_workers == 0
-    assert summary.unmeasured_workers == 2
-    # Expected pending: bad-orch 2.25 + future-start 0.35 + missing-cgroup 2.5 + no-peak 0.35 + plain-fallback 2.5 = 7.95 GiB.
-    assert summary.pending_bytes / _GIB == pytest.approx(7.95, abs=0.02)
-    assert by_class.count(int(2.5 * _GIB)) == 2
+    assert summary.unmeasured_workers == 3
+    # Expected pending: bad-orch 2.25 + broken-stat 2.5 + future-start 0.35 + missing-cgroup 2.5 + plain-fallback 2.5 = 10.10 GiB.
+    assert summary.pending_bytes / _GIB == pytest.approx(10.10, abs=0.02)
+    assert pending_list.count(int(2.5 * _GIB)) == 3
 
     # Unknown provider for the incoming worker also fails closed to worker_mem_reserve_gib (2.5 GiB).
     decision = adm.evaluate(
         "read-only", tasks, pid_alive=lambda _pid: True, thresholds=_LIMITS, now=now, agent="unknown-local",
     )
-    assert decision.admitted  # 10 + 7.95 + 2.5 = 20.45 <= 24.0
+    assert decision.admitted  # 10 + 10.10 + 2.5 = 22.60 <= 24.0
     record = decision.to_record()
     assert record["worker_mem_reserve_class"] == "default"
     assert record["worker_mem_reserve_gib"] == 2.5
-    assert record["pool_unmeasured_workers"] == 2
+    assert record["pool_unmeasured_workers"] == 3
     assert record["pool_decayed_workers"] == 0
 
 
 def test_write_worker_burst_still_refuses_above_memory_high(tmp_path, probe, monkeypatch):
     """Defect class: OOM guard loosened for write-worker bursts above memory.high (#2121)."""
     now = datetime(2026, 12, 4, 23, 0, tzinfo=UTC)
-    pool = _fake_pool(tmp_path / "lu.slice", current=12 * _GIB, file_cache=0, high=24 * _GIB)
-    # Two warm write workers that already burst to 3.0 GiB earlier (now at 0.4 GiB) keep full 2.5 GiB reserve.
+    pool = _fake_pool(tmp_path / "lu.slice", current=15 * _GIB, file_cache=0, high=24 * _GIB)
+    # Two warm write workers actively bursting at 2.0 GiB non-cache each (2.0 * 1.25 = 2.5 GiB -> pending 0.5 GiB each).
     for idx in range(2):
         _fake_pool(
             pool / "lu-dispatch.slice" / f"burst-writer-{idx}.scope",
-            current=int(0.4 * _GIB), file_cache=0, peak=int(3.0 * _GIB),
+            current=int(2.0 * _GIB), file_cache=0, peak=int(3.0 * _GIB),
         )
-    # Two young write workers (age 10 s) keep full 2.5 GiB reserve (currently 0.3 GiB each).
+    # Two young write workers (age 10 s) keep full 2.5 GiB reserve (currently 0.3 GiB each -> pending 2.2 GiB each).
     for idx in range(2):
         _fake_pool(
             pool / "lu-dispatch.slice" / f"young-writer-{idx}.scope",
@@ -1376,23 +1378,23 @@ def test_write_worker_burst_still_refuses_above_memory_high(tmp_path, probe, mon
     )
     limits = replace(_LIMITS, max_live_write_workers=10)
 
-    # Pending: 2*(2.5-0.4) + 2*(2.5-0.3) + 2.5 = 4.2 + 4.4 + 2.5 = 11.1 GiB; committed = 23.1 GiB.
-    # Incoming claude:workspace-write (+2.5 GiB) -> 25.6 GiB > 24.0 GiB MemoryHigh -> REFUSED.
+    # Pending: 2*0.5 + 2*2.2 + 2.5 = 7.9 GiB; committed = 15.0 + 7.9 = 22.9 GiB.
+    # Incoming claude:workspace-write (+2.5 GiB) -> 25.4 GiB > 24.0 GiB MemoryHigh -> REFUSED.
     decision = adm.evaluate(
         "workspace-write", tasks, pid_alive=lambda _pid: True, thresholds=limits, now=now, agent="claude",
     )
 
     assert not decision.admitted
     [failure] = decision.failures
-    assert "lu.slice committed memory 23.1 GiB" in failure
+    assert "lu.slice committed memory 22.9 GiB" in failure
     assert "plus a 2.5 GiB worker reserve (claude:workspace-write) exceeds MemoryHigh 24.0 GiB" in failure
     record = decision.to_record()
     assert record["pool_decayed_workers"] == 0
-    assert record["pool_committed_gib"] == pytest.approx(23.1, abs=0.05)
+    assert record["pool_committed_gib"] == pytest.approx(22.9, abs=0.05)
 
 
 def test_replay_2026_12_04_admits_review_and_refuses_56_batch_fanout(tmp_path, probe, monkeypatch):
-    """Defect class: incident regression — 22:38-23:21Z review starvation and 56-batch fan-out (#2121)."""
+    """Defect class: incident regression — 22:38-23:21Z review starvation, 0.1.97 canary, and 56-batch fan-out (#2121)."""
     now = datetime(2026, 12, 4, 23, 5, tzinfo=UTC)
     settled_ts = (now - timedelta(seconds=600)).isoformat()
     young_ts = (now - timedelta(seconds=15)).isoformat()
@@ -1404,13 +1406,13 @@ def test_replay_2026_12_04_admits_review_and_refuses_56_batch_fanout(tmp_path, p
     )
     tasks_a = tmp_path / "replay-a" / "tasks"
     mix = [
-        *[("read-only", "agy", 0.28, 0.34, settled_ts, False) for _ in range(6)],
-        *[("read-only", "codex", 0.30, 0.38, settled_ts, False) for _ in range(4)],
-        *[("read-only", "claude", 0.38, 0.46, settled_ts, False) for _ in range(2)],
-        ("workspace-write", "claude", 0.35, 0.45, settled_ts, True),
-        ("workspace-write", "codex", 0.32, 0.42, settled_ts, True),
-        *[("workspace-write", "claude", 0.42, 0.70, settled_ts, False) for _ in range(2)],
-        ("workspace-write", "agy", 0.35, 0.55, settled_ts, False),
+        *[("read-only", "agy", 0.28, 1.50, settled_ts, False) for _ in range(6)],
+        *[("read-only", "codex", 0.30, 1.80, settled_ts, False) for _ in range(4)],
+        *[("read-only", "claude", 0.38, 2.60, settled_ts, False) for _ in range(2)],
+        ("workspace-write", "claude", 0.35, 1.65, settled_ts, True),
+        ("workspace-write", "codex", 0.32, 1.40, settled_ts, True),
+        *[("workspace-write", "claude", 0.42, 4.00, settled_ts, False) for _ in range(2)],
+        ("workspace-write", "agy", 0.35, 3.00, settled_ts, False),
         ("workspace-write", "codex", 0.30, 0.35, young_ts, False),
     ]
     for idx, (wmode, wagent, nonrec_gib, peak_gib, started_at, is_orch) in enumerate(mix):
@@ -1425,12 +1427,12 @@ def test_replay_2026_12_04_admits_review_and_refuses_56_batch_fanout(tmp_path, p
             launch_mode="scope", launch_unit=unit, started_at=started_at, **extra,
         )
 
-    # Confirm the legacy flat 2.0 GiB reserve model starved the review (committed ~38.4 GiB >> 24 GiB).
+    # Confirm the legacy flat 2.0 GiB reserve model starved the review (committed > 35 GiB >> 24 GiB).
     live_workers_a = adm.scan_task_records(tasks_a, pid_alive=lambda _pid: True, now=now).live_workers
     legacy_pending_gib = adm.pool_pending_bytes(live_workers_a, int(2.0 * _GIB), pool_a) / _GIB
     assert 8.5 + legacy_pending_gib > 35.0
 
-    # Under the calibrated model, the critical review (claude read-only, 0.75 GiB) is admitted well below 24 GiB.
+    # Under the calibrated model, even with page-cache-inflated memory.peak values, the critical review is admitted.
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool_a))
     review_decision = adm.evaluate(
         "read-only", tasks_a, pid_alive=lambda _pid: True, thresholds=_LIMITS, now=now, agent="claude",
@@ -1478,20 +1480,20 @@ def test_replay_2026_12_04_admits_review_and_refuses_56_batch_fanout(tmp_path, p
     assert refused_count == 29
     assert base_nonrec_gib + admitted_count * 0.6 <= memory_high_gib
 
-    # --- Part C: 0.1.97 contract-canary shape (22 live workers, 9.4 GiB non-cache vs 24 GiB MemoryHigh) ---
+    # --- Part C: 0.1.97 contract-canary shape (22 live workers, 9.4 GiB non-cache, realistic high page-cache peaks) ---
     pool_c = _fake_pool(
         tmp_path / "replay-c" / "lu.slice",
         current=int(15.4 * _GIB), file_cache=int(6.0 * _GIB), high=24 * _GIB,
     )
     tasks_c = tmp_path / "replay-c" / "tasks"
     mix_c = [
-        *[("read-only", "agy", 0.28, 0.34, settled_ts, False) for _ in range(8)],
-        *[("read-only", "codex", 0.30, 0.38, settled_ts, False) for _ in range(5)],
-        *[("read-only", "claude", 0.38, 0.46, settled_ts, False) for _ in range(2)],
-        ("workspace-write", "claude", 0.35, 0.45, settled_ts, True),
-        ("workspace-write", "codex", 0.32, 0.42, settled_ts, True),
-        *[("workspace-write", "claude", 0.40, 0.70, settled_ts, False) for _ in range(2)],
-        *[("workspace-write", "agy", 0.35, 0.55, settled_ts, False) for _ in range(2)],
+        *[("read-only", "agy", 0.28, 1.45, settled_ts, False) for _ in range(8)],
+        *[("read-only", "codex", 0.30, 1.75, settled_ts, False) for _ in range(5)],
+        *[("read-only", "claude", 0.38, 2.60, settled_ts, False) for _ in range(2)],
+        ("workspace-write", "claude", 0.35, 1.63, settled_ts, True),
+        ("workspace-write", "codex", 0.32, 1.50, settled_ts, True),
+        *[("workspace-write", "claude", 0.40, 9.68, settled_ts, False) for _ in range(2)],
+        *[("workspace-write", "agy", 0.35, 3.40, settled_ts, False) for _ in range(2)],
         ("workspace-write", "codex", 0.30, 0.35, young_ts, False),
     ]
     assert len(mix_c) == 22
@@ -1519,6 +1521,7 @@ def test_replay_2026_12_04_admits_review_and_refuses_56_batch_fanout(tmp_path, p
         assert canary_decision.admitted, canary_agent
         canary_rec = canary_decision.to_record()
         assert canary_rec["live_workers"] == 22
+        assert canary_rec["pool_committed_gib"] < 15.0
         assert canary_rec["pool_committed_gib"] + canary_rec["worker_mem_reserve_gib"] <= 24.0
 
 

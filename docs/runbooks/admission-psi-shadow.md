@@ -84,7 +84,7 @@ The shared `lu.slice` pool check (#9975, #2107) prevents bursts of any mode (rea
 orchestrator, or write-capable) from over-committing `lu.slice` `memory.high` (`memory.max`
 when `high` is unset). Instead of charging one flat reserve to every live worker forever,
 `dispatch_admission` books each worker from a configurable `(provider, mode)` reserve matrix
-and decays warm, measured scopes toward their observed `memory.peak`:
+and decays warm, measured scopes toward their observed non-reclaimable use:
 
 - **Fallback reserve (`DISPATCH_WORKER_MEM_RESERVE_GIB`, default `2.5` GiB):** Fail-closed
   reserve used for unknown providers, unknown modes, malformed `orchestrator` metadata, and
@@ -103,12 +103,12 @@ and decays warm, measured scopes toward their observed `memory.peak`:
   `DISPATCH_WORKER_MEM_DECAY_MARGIN` default `1.25`,
   `DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB` default `0.25`):** Once a scoped worker of a known
   `(provider, mode)` class has been running for at least `warmup_s` seconds and exposes
-  readable `memory.current`, `memory.stat`, and `memory.peak`, its effective reserve decays
-  to `min(initial_class_reserve, max(ceil(max(peak, nonreclaimable) * margin), floor))`.
-  Capping at `initial_class_reserve` keeps page-cache spikes in `memory.peak` from inflating
-  a read-only worker's reserve, while write workers that have burst retain their full write
-  reserve. Missing `memory.peak`, young age (`< warmup_s`), or missing/future `started_at`
-  never decays.
+  readable `memory.current` and `memory.stat`, its effective reserve decays to
+  `min(initial_class_reserve, max(ceil(nonreclaimable * margin), floor))`. Linux cgroup v2
+  `memory.peak` is intentionally not used because it latches reclaimable file page cache
+  (`active_file + inactive_file`) across the scope's lifetime, inflating apparent peaks by
+  5–24× over actual non-reclaimable memory and reproducing flat-reserve starvation. Young
+  scopes (`< warmup_s`), unknown classes, or missing/future `started_at` never decay.
 - **Pre-launch admission holds:** A pid-less `spawning` hold with no launch fields reserves
   its full un-decayed `(provider, mode)` class reserve (or the fallback reserve when its
   provider or mode is unknown) until its scope exists, so a rapid fan-out burst is counted

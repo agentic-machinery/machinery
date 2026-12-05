@@ -39,14 +39,15 @@ fills the same memory pool.
   (orchestrator turns and admission holds included), the part of its effective
   reserve it does not use yet. Initial reserves come from the configurable
   ``(provider, mode)`` matrix (:data:`ENV_WORKER_MEM_RESERVE_MATRIX_GIB`,
-  calibrated from measured scope peaks with a safety margin); once a scoped
-  worker of a known class has run at least :data:`ENV_WORKER_MEM_WARMUP_S`
-  seconds with readable ``memory.peak``, its reserve decays toward
-  ``max(peak * margin, floor)`` (capped at its initial class reserve). Unknown
-  providers or modes, malformed orchestrator metadata, and launched workers
-  whose scope cgroup cannot be read fail closed to the full fallback reserve
-  (:data:`ENV_WORKER_MEM_RESERVE_GIB`). Missing pool cgroup files (CI, macOS)
-  skip this check; the reason is logged and recorded
+  calibrated from measured scope non-cache peaks with a safety margin); once a
+  scoped worker of a known class has run at least :data:`ENV_WORKER_MEM_WARMUP_S`
+  seconds with readable non-cache cgroup memory, its reserve decays toward
+  ``max(nonreclaimable * margin, floor)`` (capped at its initial class reserve;
+  raw cgroup ``memory.peak`` includes reclaimable page cache and is not used).
+  Unknown providers or modes, malformed orchestrator metadata, and launched
+  workers whose scope cgroup cannot be read fail closed to the full fallback
+  reserve (:data:`ENV_WORKER_MEM_RESERVE_GIB`). Missing pool cgroup files (CI,
+  macOS) skip this check; the reason is logged and recorded
   (:mod:`scripts.orchestration.pool_headroom`).
 * **Host test-slot queue (#10662).** Worker pytest runs and the pre-push gate
   wait in one FIFO queue for host test slots (:mod:`scripts.common.test_slots`).
@@ -1090,14 +1091,6 @@ _SCOPE_UNIT_RE = re.compile(r"[A-Za-z0-9:_-][A-Za-z0-9:_.-]{0,248}")
 
 
 @dataclass(frozen=True)
-class WorkerMemorySample:
-    """Measured cgroup memory counters for one scoped worker, in bytes (#2121)."""
-
-    nonreclaimable: int
-    peak: int | None = None
-
-
-@dataclass(frozen=True)
 class WorkerReserveAccounting:
     """Calibrated reserve accounting for one live worker (#2121)."""
 
@@ -1105,7 +1098,6 @@ class WorkerReserveAccounting:
     initial_reserve_bytes: int
     effective_reserve_bytes: int
     measured_nonreclaimable_bytes: int | None
-    measured_peak_bytes: int | None
     pending_bytes: int
     decayed: bool
     unmeasured: bool
@@ -1122,21 +1114,8 @@ class PoolPendingSummary:
     workers: tuple[WorkerReserveAccounting, ...] = ()
 
 
-def _read_scope_memory_peak(scope_dir: Path) -> int | None:
-    """Read cgroup v2 ``memory.peak`` in bytes, or ``None`` when absent, unreadable, or malformed."""
-    try:
-        raw = (scope_dir / "memory.peak").read_text(encoding="ascii").strip()
-    except (OSError, UnicodeDecodeError):
-        return None
-    try:
-        value = int(raw)
-    except ValueError:
-        return None
-    return value if value >= 0 else None
-
-
-def worker_memory_sample(state: Mapping[str, Any], pool_dir: Path) -> WorkerMemorySample | None:
-    """A live worker's measured cgroup memory (non-cache and optional peak), or ``None`` when unmeasured (#2107, #2121).
+def worker_nonreclaimable_bytes(state: Mapping[str, Any], pool_dir: Path) -> int | None:
+    """A live worker's measured non-cache memory, or ``None`` when it cannot be measured (#2107).
 
     Only a scope launch names its own cgroup: ``launch_unit`` under ``lu-dispatch.slice`` in the pool. A pid-less
     hold, a plain-process fallback, a malformed unit name or an unreadable cgroup is unmeasured.
@@ -1144,17 +1123,8 @@ def worker_memory_sample(state: Mapping[str, Any], pool_dir: Path) -> WorkerMemo
     unit = state.get("launch_unit")
     if state.get("launch_mode") != "scope" or not isinstance(unit, str) or not _SCOPE_UNIT_RE.fullmatch(unit):
         return None
-    scope_dir = pool_dir / SLICE_UNIT / f"{unit}.scope"
-    sample = pool_headroom.read_slice_memory(scope_dir)
-    if isinstance(sample, str):
-        return None
-    return WorkerMemorySample(nonreclaimable=sample.nonreclaimable, peak=_read_scope_memory_peak(scope_dir))
-
-
-def worker_nonreclaimable_bytes(state: Mapping[str, Any], pool_dir: Path) -> int | None:
-    """A live worker's measured non-cache memory, or ``None`` when it cannot be measured (#2107)."""
-    sample = worker_memory_sample(state, pool_dir)
-    return None if sample is None else sample.nonreclaimable
+    sample = pool_headroom.read_slice_memory(pool_dir / SLICE_UNIT / f"{unit}.scope")
+    return None if isinstance(sample, str) else sample.nonreclaimable
 
 
 def worker_reserve_for(
@@ -1209,9 +1179,9 @@ def account_live_worker(
     - A launched/running worker whose scope cgroup cannot be read (e.g. ``popen-fallback`` or missing cgroup files)
       is unmeasured and fails closed to ``max(worker_mem_reserve_gib, class_reserve)``.
     - A scoped worker of a known class with readable ``memory.current``/``memory.stat`` starts at its class reserve
-      and decays to ``min(class_reserve, max(ceil(peak * margin), floor))`` once it has run at least ``warmup_s``
-      seconds and exposes a valid ``memory.peak``. Missing ``memory.peak``, young age, or future/missing
-      ``started_at`` never decays.
+      and decays to ``min(class_reserve, max(ceil(nonreclaimable * margin), floor))`` once it has run at least
+      ``warmup_s`` seconds. Raw cgroup ``memory.peak`` includes reclaimable page cache and is not used here.
+      Young age or future/missing ``started_at`` never decays.
     """
     reserve_class, initial_gib = worker_state_reserve_class(state, limits)
     initial_bytes = int(initial_gib * _GIB)
@@ -1220,28 +1190,25 @@ def account_live_worker(
         state.get("status") == "spawning"
         and all(state.get(field) is None for field in NEVER_STARTED_LAUNCH_FIELDS)
     )
-    sample = worker_memory_sample(state, pool_dir)
-    if sample is None:
+    measured = worker_nonreclaimable_bytes(state, pool_dir)
+    if measured is None:
         effective = initial_bytes if is_prelaunch_hold else fallback_bytes
         return WorkerReserveAccounting(
             reserve_class=reserve_class if is_prelaunch_hold else "unmeasured",
             initial_reserve_bytes=initial_bytes,
             effective_reserve_bytes=effective,
             measured_nonreclaimable_bytes=None,
-            measured_peak_bytes=None,
             pending_bytes=effective,
             decayed=False,
             unmeasured=True,
         )
-    measured = sample.nonreclaimable
     effective = initial_bytes
     decayed = False
-    if reserve_class != "default" and sample.peak is not None:
+    if reserve_class != "default":
         age_s = _age_s(state.get("started_at"), now)
         if age_s is not None and age_s >= limits.worker_mem_warmup_s:
-            peak_bytes = max(sample.peak, measured)
             floor_bytes = int(limits.worker_mem_decay_floor_gib * _GIB)
-            decayed_bytes = max(math.ceil(peak_bytes * limits.worker_mem_decay_margin), floor_bytes)
+            decayed_bytes = max(math.ceil(measured * limits.worker_mem_decay_margin), floor_bytes)
             if decayed_bytes < initial_bytes:
                 effective = decayed_bytes
                 decayed = True
@@ -1250,7 +1217,6 @@ def account_live_worker(
         initial_reserve_bytes=initial_bytes,
         effective_reserve_bytes=effective,
         measured_nonreclaimable_bytes=measured,
-        measured_peak_bytes=sample.peak,
         pending_bytes=max(effective - measured, 0),
         decayed=decayed,
         unmeasured=False,

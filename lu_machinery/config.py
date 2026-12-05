@@ -80,10 +80,11 @@ DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB: dict[str, float] = {
 }
 # Warm-worker reserve decay (#2121): once a scoped worker of a known
 # (provider, mode) class has run at least DISPATCH_WORKER_MEM_WARMUP_S seconds
-# with readable cgroup memory.current, memory.stat, and memory.peak, its
-# reserve decays from its initial class reserve to
-# min(initial, max(measured_peak * margin, floor)). Missing cgroup data never
-# decays and fails closed.
+# with readable cgroup memory.current and memory.stat, its reserve decays from
+# its initial class reserve to
+# min(initial, max(measured_nonreclaimable * margin, floor)). Raw cgroup
+# memory.peak includes reclaimable file page cache and is not used here.
+# Missing cgroup data never decays and fails closed.
 DISPATCH_WORKER_MEM_WARMUP_S = 60.0
 DISPATCH_WORKER_MEM_DECAY_MARGIN = 1.25
 DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB = 0.25
