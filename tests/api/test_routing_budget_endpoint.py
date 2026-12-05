@@ -277,6 +277,8 @@ _ROUTING_BUDGET_TOP_LEVEL_KEYS = frozenset(
         # One pool view (#1754): per-pool verdict, pace, resets and per-account in-flight.
         "pools",
         "unattributed_in_flight",
+        # Prepaid credit pools of the pace file: reported and alerted, routed only by a dispatch-use route.
+        "credit_pools",
     }
 )
 _ROUTING_BUDGET_RECOMMENDATION_KEYS = frozenset(

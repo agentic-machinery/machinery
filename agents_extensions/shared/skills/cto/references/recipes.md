@@ -187,6 +187,11 @@ Run Claude-account dispatches from the seat as `env -u CLAUDE_CONFIG_DIR "$LEARN
 while that ambient value is set (`claude_account_ambient_conflict`).
 CTO dispatches omit `--claude-account` unless a current order names an exception: the saved
 dispatch default account carries the active account order, and an explicit account overrides it.
+Read pace from routing-budget `pools` before choosing an account or a provider. A row's
+`pace_deficit_pct_per_hour` above 0 means the pool is behind its target, and `extra_workers` is
+how many more workers it can take. `target_source` and `window_start_source` say where its target
+and window start come from (reset models in `lu_machinery/config/pool_pace.yaml`). `credit_pools`
+lists the prepaid credits; API credits there are reported only, never routed to agent dispatches.
 Before any read of `origin/main` below, fetch and pin it: `git fetch origin`, then
 `BASE_SHA="$(git rev-parse origin/main)"`. Use `$BASE_SHA` for git log and diffs.
 `--base` stays `origin/main`: a commit SHA is refused.

@@ -832,15 +832,20 @@ _POOL_OVERRIDABLE = frozenset({None, "unknown", "pre_launch", "cool", "warm", "h
 
 
 def _pool_pace(current_time: datetime) -> dict[str, Any]:
-    """Evaluate the same meter and plan inputs as the collector."""
+    """Evaluate the same meter, plan and pace-file inputs as the collector."""
     plans = subscriptions.read_drain_plans()
+    config = subscriptions.pace_config_or_none()
+    readings = subscriptions.READINGS
     try:
         snapshot = subscriptions.subscriptions_snapshot(now=current_time)
     except Exception as exc:  # the page reader must never break routing
         logging.getLogger("state_router").warning("pool pace unreadable: %s", type(exc).__name__)
-        return {"source": "unreadable", "pools": subscriptions.pool_statuses({}, plans=plans, now=current_time)}
+        return {"source": "unreadable", "pools": subscriptions.pool_statuses({}, plans=plans, now=current_time),
+                "credit_pools": subscriptions.credit_pool_statuses({}, config, now=current_time)}
     return {"source": snapshot["sources"]["usage_cache"]["status"],
-            "pools": subscriptions.pool_statuses(snapshot, plans=plans, now=current_time),
+            "pools": subscriptions.pool_statuses(snapshot, plans=plans, now=current_time, config=config,
+                                                 readings=readings),
+            "credit_pools": subscriptions.credit_pool_statuses(snapshot, config, now=current_time, readings=readings),
             "subscriptions": {**snapshot, "_drain_plans": plans}}
 
 
@@ -906,6 +911,9 @@ def _pool_view(pool_pace: Mapping[str, Any], in_flight_by_pool: Mapping[str, int
     ``target_used_pct`` the share an even burn would have used by now; ``session`` is the
     five-hour window. ``in_flight`` counts active tasks on that account (None when active
     work is not observable); tasks with no recorded account are ``unattributed_in_flight``.
+    ``extra_workers`` is how many more workers the pool takes before it is on pace: its
+    ``pace_deficit_pct_per_hour`` over the burn one in-flight worker adds now (0 when it is not
+    behind, None when the deficit, the burn or the in-flight count is unknown or zero).
     """
     snapshot = panel_values.mapping(pool_pace.get("subscriptions"))
     rows = {
@@ -929,7 +937,22 @@ def _pool_view(pool_pace: Mapping[str, Any], in_flight_by_pool: Mapping[str, int
             },
             "in_flight": None if in_flight_by_pool is None else in_flight_by_pool.get(pool, 0),
         }
+        pools[pool]["extra_workers"] = _extra_workers(pools[pool])
     return pools
+
+
+def _extra_workers(row: Mapping[str, Any]) -> int | None:
+    """Workers a behind-pace pool can still take at the current per-worker burn (see :func:`_pool_view`)."""
+    deficit = panel_values.number(row.get("pace_deficit_pct_per_hour"))
+    burn = panel_values.number(row.get("burn_pct_per_hour"))
+    in_flight = row.get("in_flight")
+    if deficit is None:
+        return None
+    if deficit <= 0:
+        return 0
+    if burn is None or burn <= 0 or not isinstance(in_flight, int) or isinstance(in_flight, bool) or in_flight <= 0:
+        return None
+    return math.floor(deficit * in_flight / burn)
 
 
 def _overlay_notebook_lane_usage(
@@ -1287,6 +1310,7 @@ def _compute_dispatch_routing_budget(
             "reset_reserve": load_reset_reserve(now=current_time),
             **({"subscriptions": pool_pace.get("subscriptions")} if include_subscriptions else {}),
             "pools": _pool_view(pool_pace, pool_flight),
+            "credit_pools": pool_pace.get("credit_pools") or {},
             "unattributed_in_flight": unattributed_in_flight,
             "api_accounts": api_accounts,
             "codex_api_credit": codex_api_credit,
@@ -1985,6 +2009,7 @@ def _compute_dispatch_routing_budget(
         "reset_reserve": reset_reserve,
         **({"subscriptions": pool_pace.get("subscriptions")} if include_subscriptions else {}),
         "pools": _pool_view(pool_pace, pool_flight),
+        "credit_pools": pool_pace.get("credit_pools") or {},
         "unattributed_in_flight": unattributed_in_flight,
         "api_accounts": api_accounts,
         "codex_api_credit": codex_api_credit,
@@ -2728,7 +2753,7 @@ _ROUTING_NUMBERS = frozenset({
     "plan_remaining_pct", "near_cap_remaining_pct", "rate_limited_count", "rate_limit_window_s",
     "hours_to_natural_reset", "free_resets_available", "hold_hours", "account_remaining_usd", "runs_out_in_s",
     "target_used_pct", "unattributed_in_flight", "required_burn_pct_per_hour", "projected_left_at_target_pct",
-    "burn_pct_per_hour", "cto_reserve_pct",
+    "burn_pct_per_hour", "cto_reserve_pct", "pace_deficit_pct_per_hour", "extra_workers", "balance", "amount",
     "reference_budget_usd", "estimated_remaining_usd", "unpriced_runs", "unreadable_records",
     "formal_review_consecutive_failures",
 })
@@ -2744,7 +2769,7 @@ _ROUTING_TIMES = frozenset({
     "generated_at", "window_start", "starts_on", "resets_at", "weekly_resets_at", "fetched_at",
     "last_failure_at", "last_outcome_at", "last_rate_limited_at", "limit_reset", "observed_at", "updated",
     "confirmed_at", "expires_at", "natural_reset_at", "credit_fetched_at", "rate_limits_checked_at", "runs_out_at",
-    "target_at", "price_table_date",
+    "target_at", "price_table_date", "window_started_at",
 })
 _ROUTING_CONTAINERS = frozenset({
     "agents", "api_accounts", "codex_accounts", "codex_api_credit", "in_flight", "diagnostics", "recommendation",
@@ -2797,7 +2822,36 @@ _ROUTING_ENUMS = {
     "pace_reason": subscriptions.POOL_PACE_REASONS,
     "target_reason": set(subscriptions.POOL_TARGET_REASONS),
     "target_verdict": set(subscriptions.POOL_TARGET_VERDICTS),
+    "target_model": set(subscriptions.RESET_MODELS),
+    "window_start_source": set(subscriptions.WINDOW_START_SOURCES),
+    "target_source": set(subscriptions.TARGET_SOURCES),
 }
+# Account labels a pool's dispatch route may name: Claude subscriptions and the Codex routes.
+_ROUTE_ACCOUNTS = frozenset({"a", "b", "sub", "b-sub", "api", "b-api"})
+
+
+def _public_route(raw: object) -> dict[str, str | None] | None:
+    """A pool's dispatch route (agent and account label) from the pace file, or ``None``."""
+    if not isinstance(raw, dict):
+        return None
+    return {"agent": panel_values.choice(raw.get("agent"), panel_values.AGENTS),
+            "account": panel_values.choice(raw.get("account"), _ROUTE_ACCOUNTS)}
+
+
+def _public_credit_pool(raw: object) -> dict[str, Any]:
+    """One ``credit_pools`` row (:func:`subscriptions.credit_pool_status`), fields by allowlist."""
+    row = panel_values.mapping(raw)
+    out = panel_values.scalars(row, numbers=_ROUTING_NUMBERS, times=_ROUTING_TIMES)
+    out["status"] = panel_values.choice(row.get("status"), set(subscriptions.POOL_STATUSES), "unknown")
+    out["pace_reason"] = panel_values.choice(row.get("pace_reason"), subscriptions.POOL_PACE_REASONS)
+    out["account"] = panel_values.choice(row.get("account"), set(subscriptions.POOL_IDS))
+    out["use"] = panel_values.choice(row.get("use"), set(subscriptions.CREDIT_USES))
+    out["unit"] = panel_values.choice(row.get("unit"), set(subscriptions.CREDIT_UNITS))
+    out["route"] = _public_route(row.get("route"))
+    missing = row.get("unmeasured")
+    out["unmeasured"] = [what for what in subscriptions.CREDIT_UNMEASURED
+                         if isinstance(missing, list) and what in missing]
+    return out
 
 
 def _public_routing_budget(raw: object, *, subscription_age_s: float | None = None, _depth: int = 0) -> dict[str, Any]:
@@ -2813,6 +2867,11 @@ def _public_routing_budget(raw: object, *, subscription_age_s: float | None = No
             out[key] = _public_routing_budget(row[key], _depth=_depth + 1)
         elif key in row and key in panel_values.AGENTS | {"codex:a", "codex:b"}:
             out[key] = panel_values.number(row[key])
+    if _depth > 0 and "route" in row and "target_model" in row:
+        out["route"] = _public_route(row["route"])  # a subscription pool row
+    if _depth == 0 and isinstance(row.get("credit_pools"), dict):
+        out["credit_pools"] = {key: _public_credit_pool(value) for key, value in list(row["credit_pools"].items())[:32]
+                               if isinstance(key, str) and subscriptions.is_credit_pool_id(key)}
     if "ranked_by_headroom" in row:
         out["ranked_by_headroom"] = [_public_routing_budget(item, _depth=_depth + 1)
                                      for item in panel_values.rows(row["ranked_by_headroom"], 32)]

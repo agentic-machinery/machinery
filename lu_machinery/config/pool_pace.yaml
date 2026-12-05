@@ -1,0 +1,112 @@
+# Pool pace models: how each paid pool resets and when it should be used up (owner order 2026-12-05).
+# Read by lu_machinery/api/subscriptions.py: Monitor's pool verdicts, the routing-budget `pools`
+# and `credit_pools`, and the monitor_subscription_pool_* and monitor_credit_pool_* gauges.
+# Nothing here consumes a reset or a credit.
+#
+# Each pool should be used up at its target. A pool's deficit is the percent still to use
+# divided by the hours to the target, minus the current burn per hour; above zero the pool is
+# behind pace. A fresh meter reading always outranks this file: reset times come from the
+# reading, never from here.
+#
+# If this file cannot be read or validated, every pool keeps its meter reset as the target (the
+# pace shown before this file existed) and reports no route.
+schema_version: pool-pace.v1
+
+# Weekly subscription windows, keyed by routing pool id (subscriptions.POOL_IDS).
+#   route            the dispatch that draws on the pool: agent and account label.
+#   reset_model      fixed_anchor: the provider resets on a fixed weekly anchor that does not move
+#                    (the meter's resets_at). The window starts window_hours before the anchor,
+#                    or at an early reset seen on the meter (the used percent drops while the
+#                    anchor stays), whichever is later.
+#                    rolling: a reset starts a new window_hours window from the moment it happens,
+#                    and the meter then reports the next reset (actual reset + window_hours).
+#   window_hours     the window length in hours.
+#   deplete_within_hours (optional) use the whole window within this many hours of its start;
+#                    after that moment the target is the reset itself, and any leftover is used
+#                    until then. Absent: the target is the reset.
+subscription_pools:
+  "claude:a":
+    route: {agent: claude, account: a}
+    reset_model: fixed_anchor
+    window_hours: 168
+    # Twice the even rate from the reset: the allowance is used 3.5 days after each reset.
+    deplete_within_hours: 84
+  "claude:b":
+    route: {agent: claude, account: b}
+    reset_model: fixed_anchor
+    window_hours: 168
+    deplete_within_hours: 84
+  "codex:a":
+    route: {agent: codex, account: sub}
+    reset_model: rolling
+    window_hours: 168
+  "codex:b":
+    route: {agent: codex, account: b-sub}
+    reset_model: rolling
+    window_hours: 168
+
+# Prepaid credit pools. Each renews at its account's monthly plan renewal (use it or lose it):
+# a fresh amount each cycle, and the unused rest of the last cycle is lost.
+#   account          the subscriptions account row whose plan renewal (next_renewal_on) ends the
+#                    cycle. renewal_anchor (an ISO time of any past or future renewal) is used
+#                    only when that row has no renewal date; the pool then renews monthly from it.
+#   use              dispatch: the agent CLI route in `route` spends this credit, so it extends that
+#                    route's capacity. api_batch: only API or batch jobs (scripts, evals, Agent SDK
+#                    jobs) can spend it. Provider terms exclude agent CLI work, so it has no
+#                    dispatch route and appears only in the pace report and gauges.
+#   route            the dispatch route of a `use: dispatch` pool; null for api_batch.
+#   enabled          false keeps a slot configured but out of routing, the report and alerts.
+#   amount, unit     the credit granted each cycle (null when only the measured balance is known).
+#   reading          the measured balance. plan_credits is the account row's `credits` block
+#                    (CodexBar credits.remaining, in credits). null means no balance is measured:
+#                    the pool reports `unmeasured` and its alert gauge fires.
+# A pool without a renewal date reports an unmeasured target and its alert gauge fires.
+credit_pools:
+  "claude:a:api_credit":
+    account: Claude a
+    use: api_batch
+    route: null
+    enabled: true
+    # $100 on a Max plan, $200 on Ultra: the owner's figure for this account.
+    amount: 200
+    unit: USD
+    reading: null
+    renewal_anchor: null
+  "claude:b:api_credit":
+    account: Claude b
+    use: api_batch
+    route: null
+    enabled: true
+    amount: 200
+    unit: USD
+    reading: null
+    renewal_anchor: null
+  "codex:a:api_credit":
+    account: Codex a
+    use: api_batch
+    route: null
+    enabled: true
+    amount: 200
+    unit: USD
+    reading: null
+    renewal_anchor: null
+  "codex:b:api_credit":
+    account: Codex b
+    use: api_batch
+    route: null
+    enabled: true
+    amount: 200
+    unit: USD
+    reading: null
+    renewal_anchor: null
+  # Codex plan credits on account a. Codex spends them once the weekly window is used up, so
+  # they extend codex:a.
+  "codex:a:credits":
+    account: Codex a
+    use: dispatch
+    route: {agent: codex, account: sub}
+    enabled: true
+    amount: null
+    unit: credits
+    reading: plan_credits
+    renewal_anchor: null
