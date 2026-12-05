@@ -397,14 +397,15 @@ def _ready_text(ready: Mapping[str, Any]) -> str:
 
 
 def _lines(packet: Mapping[str, Any], *, detail: int, profile: str) -> list[str]:
-    """Text lines at a detail level: 2 full, 1 short lists, 0 the compact digest."""
+    """Text lines at a detail level: 2 full, 1 short lists, 0 the compact digest (top entry of each list)."""
     sections = _map(packet.get("sections"))
 
     def get(name: str) -> Mapping[str, Any]:
         value = sections.get(name)
         return value if isinstance(value, Mapping) else {"state": "unknown", "reason": "missing"}
 
-    keep = {2: 10 if profile == "cto" else 5, 1: 3, 0: 0}[detail]
+    # The digest still names the top entry of each list: the first screen always shows the top blocker.
+    keep = {2: 10 if profile == "cto" else 5, 1: 3, 0: 1}[detail]
     stale = [name for name in packet.get("stale") or [] if _token(name)]
     unknown = [name for name in packet.get("unknown") or [] if _token(name)]
     lines = [f"MONITOR SNAPSHOT as_of={_stamp(packet.get('as_of')) or '?'} seat={profile} ({POINTER})",
