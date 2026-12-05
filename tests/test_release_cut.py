@@ -9,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -285,7 +286,9 @@ def test_resolvable_x_agent_reaches_release_runner(monkeypatch):
 
 
 def _git(repo, *args):
-    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True,
+    ).stdout.strip()
 
 
 def _init_repo(path):
@@ -411,7 +414,11 @@ def test_created_commit_message_declares_x_agent_and_x_verified(tmp_path, monkey
         json.dumps({"name": "lu-machinery-acp", "version": "0.1.22", "packages": {"": {"version": "0.1.22"}}}, indent=2) + "\n",
         encoding="utf-8",
     )
-    _git(machinery_seed, "add", "CHANGELOG.md", "pyproject.toml", "package.json", "package-lock.json", "uv.lock")
+    pin_name = ".github/workflows/product-consumer.pin"
+    pin = machinery_seed / pin_name
+    pin.parent.mkdir(parents=True)
+    pin.write_text(f"commit {HEAD}\ntest tests/test_hooks.py\n", encoding="utf-8")
+    _git(machinery_seed, "add", ".")
     _git(machinery_seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "version files")
 
     product_seed = tmp_path / "product-seed"
@@ -468,7 +475,15 @@ def test_created_commit_message_declares_x_agent_and_x_verified(tmp_path, monkey
     cut.run = run
     cut.release_duplicate_conflicts = lambda *_args: []
     cut.publisher = lambda *_args: "https://github.com/learn-ukrainian/machinery/pull/633\n"
-    assert cut.post_release("### Changed\n\n- Note\n") == 633
+    cut.head = _git(machinery, "rev-parse", "HEAD")
+    product_main = _git(product, "rev-parse", "HEAD")
+    _git(product, "switch", "-c", "accepted-adoption")
+    cut.git(product, *cut.committer(), "-c", "core.hooksPath=/dev/null",
+            "commit", "--allow-empty", "-m", "Accepted adoption")
+    assert cut.post_release("### Changed\n\n- Note\n", product=product) == 633
+    assert cut.git(machinery, "show", f"HEAD:{pin_name}") == f"commit {product_main}\ntest tests/test_hooks.py"
+    assert product_main != _git(product, "rev-parse", "HEAD")
+    _git(product, "switch", "main")
     post = subprocess.run(
         ["git", "-C", str(machinery), "log", "-1", "--format=%B"], check=True, capture_output=True, text=True,
     ).stdout
@@ -1164,6 +1179,72 @@ def test_selected_history_tests_can_read_ancestors_of_the_shallow_product_clone(
     assert test_runs == [ordinary_test, history_test]
 
 
+def test_consumer_selection_catches_changed_and_deleted_wheel_dependencies(tmp_path, capsys):
+    """Defect class: a wheel change bypasses its product test, including the #2125 consumer regression."""
+    machinery, product = tmp_path / "machinery", tmp_path / "product"
+    _init_repo(machinery)
+    _init_repo(product)
+    package = machinery / "lu_machinery/fleet"
+    package.mkdir(parents=True)
+    changed = package / "ignored_task_output.py"
+    deleted = package / "old.py"
+    config = package / "policy.json"
+    changed.write_text("SCAN_COUNT = 3\n", encoding="utf-8")
+    deleted.write_text("VALUE = 1\n", encoding="utf-8")
+    config.write_text("{}\n", encoding="utf-8")
+    _git(machinery, "add", ".")
+    _git(machinery, "commit", "-m", "Released files")
+    base = _git(machinery, "rev-parse", "HEAD")
+    (machinery / "README.md").write_text("Unrelated\n", encoding="utf-8")
+    _git(machinery, "add", ".")
+    _git(machinery, "commit", "-m", "Unrelated change")
+    unrelated = _git(machinery, "rev-parse", "HEAD")
+    changed.write_text("SCAN_COUNT = 1\n", encoding="utf-8")
+    config.write_text('{"updated": true}\n', encoding="utf-8")
+    _git(machinery, "rm", str(deleted))
+    _git(machinery, "commit", "-am", "Change wheel contents")
+    head = _git(machinery, "rev-parse", "HEAD")
+
+    regression = "tests/test_ignored_task_output.py"
+    history = "tests/test_history.py"
+    reader = "tests/test_policy.py"
+    sources = {
+        regression: "from lu_machinery.fleet import ignored_task_output\n",
+        history: "from lu_machinery.fleet import old\n",
+        reader: 'EXPECTED_FILES = ["lu_machinery/fleet/policy.json"]\n',
+        "tests/test_unrelated.py": "def test_ok(): pass\n",
+        "scripts/ci/history-tests.txt": history + "\n",
+    }
+    for path, source in sources.items():
+        dest = product / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(source, encoding="utf-8")
+    _git(product, "add", ".")
+    _git(product, "commit", "-m", "Pinned consumer")
+
+    wheel = tmp_path / "candidate.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        for path in (changed, config):
+            archive.write(path, path.relative_to(machinery).as_posix())
+    argv = ["consumer-selection", "--machinery", str(machinery), "--product", str(product),
+            "--wheel", str(wheel), "--base", base, "--head"]
+    assert main([*argv, head]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["tests"] == [history, regression, reader]
+    assert plan["needs_history"] is True
+    assert (plan["targets"], plan["imports"], plan["reads"]) == (3, 2, 1)
+
+    assert main([*argv, unrelated]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["tests"] == []
+    assert plan["needs_history"] is False
+    assert plan["targets"] == 0
+
+    (product / history).write_text("def broken syntax", encoding="utf-8")
+    assert main([*argv, head]) == 1
+    assert "cannot select affected tests from invalid Python sources" in capsys.readouterr().err
+
+
 def _simulate_consumer_adoption(monkeypatch, tmp_path, failing_check=None):
     """Run the cut's PR lifecycle against a fixture checkout and recorded external calls."""
     _host(monkeypatch, tmp_path, Path(sys.executable))
@@ -1565,7 +1646,7 @@ def test_success_reaps_only_rebuildable_scratch_and_failure_preserves_it(monkeyp
         monkeypatch.setattr(cut, "affected_product_tests", lambda *_a: "1 file(s), 1 case(s) passed with the candidate")
         monkeypatch.setattr(cut, "consumer_collection", lambda *_a, **_k: "1 test collected")
         monkeypatch.setattr(cut, "contract_canary", lambda: subprocess.CompletedProcess([], 0, "code: PASS", ""))
-        monkeypatch.setattr(cut, "post_release", lambda *_: 1)
+        monkeypatch.setattr(cut, "post_release", lambda *_a, **_k: 1)
 
         def fail(*_):
             raise CutError("fixture failure")
@@ -1576,7 +1657,7 @@ def test_success_reaps_only_rebuildable_scratch_and_failure_preserves_it(monkeyp
         if scenario == "acceptance failure":
             monkeypatch.setattr(cut, "resources", fail)
         elif scenario == "post-release failure":
-            monkeypatch.setattr(cut, "post_release", fail)
+            monkeypatch.setattr(cut, "post_release", lambda *_a, **_k: fail())
         elif scenario == "interrupted":
             monkeypatch.setattr(cut, "resources", interrupt)
         if "failure" in scenario:
@@ -1645,7 +1726,7 @@ def test_release_is_not_published_before_its_contract_canary_passes(monkeypatch,
         monkeypatch.setattr(cut, step, lambda *_a: None)
     for step in ("publish", "open_adopt_pr", "consumer_collection"):
         monkeypatch.setattr(cut, step, lambda *_a, _s=step, **_k: order.append(_s) or "1 test collected")
-    monkeypatch.setattr(cut, "post_release", lambda *_: 1)
+    monkeypatch.setattr(cut, "post_release", lambda *_a, **_k: 1)
 
     def contract_canary():
         if isinstance(canary, BaseException):
