@@ -375,17 +375,18 @@ class _PRSnapshot:
                 observed_at=(datetime.fromisoformat(observed_at) - timedelta(seconds=age)).isoformat(),
             )
         except Exception as exc:
-            # Never expose exception text (which may include transport details).
+            # Never expose exception text (which may include transport details). The retained
+            # observation keeps its age and carries why it was not replaced.
             with self._lock:
                 if isinstance(exc, github_rest.GitHubRestError) and exc.status == 429:
                     self._reason = "github_rate_limited"
-                    if self._snapshot is not None:
-                        self._snapshot.status = "stale"
-                        self._snapshot.reason = self._reason
-                    return
-                self._reason = (
-                    "gh_pr_list_timeout" if isinstance(exc, github_rest.GitHubRestTimeout) else "gh_pr_refresh_failed"
-                )
+                elif isinstance(exc, github_rest.GitHubRestTimeout):
+                    self._reason = "gh_pr_list_timeout"
+                else:
+                    self._reason = "gh_pr_refresh_failed"
+                if self._snapshot is not None:
+                    self._snapshot.status = "stale"
+                    self._snapshot.reason = self._reason
             return
         with self._lock:
             self._snapshot = result

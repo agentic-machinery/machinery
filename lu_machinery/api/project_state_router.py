@@ -304,15 +304,15 @@ def _payload_for_host(
 ) -> dict[str, Any]:
     if host_id in _self_host_ids():
         document = _live_local_document(host_id)
-        if document is None:
-            return unknown_host_payload(host_id)
-        age_s, freshness = _local_document_metadata(host_id, document)
-        return shape_host_payload(
-            document,
-            age_s=age_s,
-            freshness=freshness,
-            collected_at=document["collected_at"],
-        )
+        if document is not None:
+            age_s, freshness = _local_document_metadata(host_id, document)
+            return shape_host_payload(
+                document,
+                age_s=age_s,
+                freshness=freshness,
+                collected_at=document["collected_at"],
+            )
+        # In-process collection failed: serve the reporter unit's last report, with its own age.
 
     stored = get_live_report(host_id, now_mono=now_mono, store=store)
     if stored is None:
