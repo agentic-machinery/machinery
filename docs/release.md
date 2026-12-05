@@ -508,10 +508,13 @@ does these steps in order:
      dispatcher exits 3 with its admission refusal line and no task record
      holds the route's task id. That combination is a refusal before
      launch. Any other outcome is handled as before; this includes a
-     missing completion record, which may mean a run started. A route still
-     refused when the hold ends fails with
-     `admission_wait_timed_out`, not `route completion unknown`. The
-     canary removes its own hold when it returns. If the cut dies, admission
+     missing completion record, which may mean a run started. No retry
+     starts at or after the hold's expiry. A route still refused then fails
+     with `admission_wait_timed_out`, not `route completion unknown`. Each
+     route's refusal reasons reach the cut log, including for a route that
+     later passes. The cut gives the canary 2400 s plus
+     `DISPATCH_RELEASE_HOLD_S` before it stops it. The canary removes its
+     own hold when it returns. If the cut dies, admission
      ignores the hold once `min(expires_at, created_at + DISPATCH_RELEASE_HOLD_S)`
      passes. An unreadable hold file refuses launches
      (`release_hold_unreadable`) only until it is that old. A second canary

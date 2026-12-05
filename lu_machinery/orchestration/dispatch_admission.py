@@ -2992,29 +2992,35 @@ def release_hold_refusal(
     )
 
 
-def write_release_hold(tasks_dir: Path, *, nonce: str, head: str, expires_at: float, now: float | None = None) -> None:
+def write_release_hold(
+    tasks_dir: Path, *, nonce: str, head: str, expires_at: float, window_s: float, now: float | None = None,
+) -> None:
     """Publish this run's release hold under the admission lock.
 
-    Raises ``ReleaseHoldBusy`` while another run's hold is active, and ``ValueError`` for an invalid nonce, head or
-    an expiry outside (now, now + the setting's ceiling]. An expired or unusable record is replaced.
+    ``window_s`` is the resolved ``DISPATCH_RELEASE_HOLD_S``: another run's hold is judged active exactly as
+    admission judges it (:func:`release_hold_refusal`), so a record admission ignores never blocks the next cut.
+    Raises ``ReleaseHoldBusy`` while another run's hold is active, and ``ValueError`` for an invalid nonce, head,
+    window, or an expiry outside (now, now + window]. An expired or unusable record is replaced.
     """
     clock = time.time() if now is None else now
     if not _RELEASE_HOLD_NONCE_RE.match(nonce) or not _RELEASE_HOLD_HEAD_RE.match(head):
         raise ValueError("a release hold needs a 32-hex nonce and a 40-hex head")
+    if (isinstance(window_s, bool) or not isinstance(window_s, int | float) or not math.isfinite(window_s)
+            or not 0 < window_s <= _MAX_RELEASE_HOLD_S):
+        raise ValueError(f"{ENV_RELEASE_HOLD_S}={window_s!r} must be above 0 and at most {_MAX_RELEASE_HOLD_S:g} seconds")
     if (isinstance(expires_at, bool) or not isinstance(expires_at, int | float) or not math.isfinite(expires_at)
-            or not clock < expires_at <= clock + _MAX_RELEASE_HOLD_S):
-        raise ValueError(f"a release hold must expire within {_MAX_RELEASE_HOLD_S:g}s")
+            or not clock < expires_at <= clock + window_s):
+        raise ValueError(f"a release hold must expire within its {window_s:g}s window")
     path = release_hold_path(tasks_dir)
     with admission_lock(tasks_dir):
         try:
             current = _read_release_hold(path, clock)
         except ValueError:
             current = None
-        if (current is not None and current["nonce"] != nonce
-                and clock < _release_hold_end(current, _MAX_RELEASE_HOLD_S)):
+        if current is not None and current["nonce"] != nonce and clock < (end := _release_hold_end(current, window_s)):
             raise ReleaseHoldBusy(
                 f"{RELEASE_HOLD_ACTIVE}: another release hold for {current['head'][:12]} is active for "
-                f"{_release_hold_end(current, _MAX_RELEASE_HOLD_S) - clock:.0f}s more; one release canary runs at a time"
+                f"{end - clock:.0f}s more; one release canary runs at a time"
             )
         record = {"schema": RELEASE_HOLD_SCHEMA, "nonce": nonce, "head": head, "pid": os.getpid(),
                   "created_at": clock, "expires_at": float(expires_at)}

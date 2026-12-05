@@ -352,10 +352,11 @@ def dispatch_when_admitted(
 ) -> tuple[int, str]:
     """Run one route's ``dispatch`` and return its exit code and standard output.
 
-    Only a positively identified pre-launch admission refusal is retried, with backoff, until ``admit_by``: exit 3
-    with the dispatcher's admission refusal line while no record holds the requested task id. Any other outcome,
-    an ambiguous one included, returns as it is, so a route is never launched twice. ``AdmissionWaitTimeout``
-    when the deadline passes with the route still refused.
+    Only a positively identified pre-launch admission refusal is retried, with backoff, and only while the retry
+    still starts before ``admit_by``: exit 3 with the dispatcher's admission refusal line while no record holds the
+    requested task id. Any other outcome, an ambiguous one included, returns as it is, so a route is never launched
+    twice. ``AdmissionWaitTimeout`` when the next retry would start at or after the deadline with the route still
+    refused; no dispatch ever starts after it.
     """
     argv = list(argv)
     task_id = argv[argv.index("--task-id") + 1]
@@ -367,13 +368,12 @@ def dispatch_when_admitted(
         sys.stderr.write(errors.getvalue())
         if not _admission_refused(code, errors.getvalue()) or task_exists(task_id):
             return code, output.getvalue()
-        wait = min(delay, admit_by - clock())
-        if wait <= 0:
+        if clock() + delay >= admit_by:
             raise AdmissionWaitTimeout(f"{ADMISSION_TIMEOUT_REASON}: dispatch admission still refused {task_id} "
                                        "at the end of the release hold; no task started")
-        print(f"{task_id}: dispatch admission refused before launch; retrying in {wait:.0f}s", file=sys.stderr,
+        print(f"{task_id}: dispatch admission refused before launch; retrying in {delay:.0f}s", file=sys.stderr,
               flush=True)
-        sleep(wait)
+        sleep(delay)
         delay = min(2 * delay, _ADMISSION_RETRY_MAX_S)
 
 
@@ -698,7 +698,8 @@ def run(args: argparse.Namespace) -> int:
     try:
         # Hold new non-release launches from now: running workers free capacity while the image is built (#2132).
         try:
-            dispatch_admission.write_release_hold(tasks, nonce=hold_nonce, head=head, expires_at=admit_by)
+            dispatch_admission.write_release_hold(tasks, nonce=hold_nonce, head=head, expires_at=admit_by,
+                                                  window_s=window)
         except (dispatch_admission.ReleaseHoldBusy, dispatch_admission.AdmissionLockTimeout) as exc:
             raise CanaryError(str(exc)) from None
         hold_written = True
@@ -738,7 +739,8 @@ def run(args: argparse.Namespace) -> int:
                 print(f"{route}: {'FAIL' if result.returncode else 'PASS'} (exit {result.returncode})", flush=True)
                 if result.returncode:
                     print(result.stdout, end="")
-                    print(result.stderr, end="", file=sys.stderr)
+                # Every route's log, a passing one included, keeps the admission refusals it waited through.
+                print(result.stderr, end="", file=sys.stderr)
         result = _invoke(check, cwd=work, env=env, check=False)
         print(result.stdout, end="")
         print(result.stderr, end="", file=sys.stderr)

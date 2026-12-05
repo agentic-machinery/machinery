@@ -2832,7 +2832,7 @@ def test_a_release_hold_holds_only_new_non_release_launches_and_ends_on_its_own(
     start = datetime(2026, 12, 5, 4, 0, tzinfo=UTC)
     limits = replace(_LIMITS, max_live_write_workers=5, release_hold_s=600.0)
     adm.write_release_hold(tasks, nonce=_HOLD_NONCE, head=_HOLD_HEAD, expires_at=start.timestamp() + 600,
-                           now=start.timestamp())
+                           window_s=600.0, now=start.timestamp())
     assert not list(tasks.glob(".release-hold*"))  # nothing left beside the record
 
     def decide(mode, at, nonce=None):
@@ -2873,7 +2873,8 @@ def test_a_release_hold_holds_only_new_non_release_launches_and_ends_on_its_own(
 
 
 def test_concurrent_release_holds_never_replace_each_other(tmp_path):
-    """Defect class: two cuts' canaries race and one silently replaces or removes the other's hold."""
+    """Defect class: two cuts' canaries race and one silently replaces or removes the other's hold, or the next
+    cut is refused by a hold admission already ignores."""
     import threading
 
     tasks = tmp_path / "tasks"
@@ -2884,7 +2885,7 @@ def test_concurrent_release_holds_never_replace_each_other(tmp_path):
     def claim(nonce: str) -> None:
         barrier.wait()
         try:
-            adm.write_release_hold(tasks, nonce=nonce, head=_HOLD_HEAD, expires_at=now + 600, now=now)
+            adm.write_release_hold(tasks, nonce=nonce, head=_HOLD_HEAD, expires_at=now + 600, window_s=600.0, now=now)
             outcomes[nonce] = "held"
         except adm.ReleaseHoldBusy as exc:
             outcomes[nonce] = str(exc)
@@ -2905,6 +2906,14 @@ def test_concurrent_release_holds_never_replace_each_other(tmp_path):
     assert adm.remove_release_hold(tasks, winner) is True
     assert not adm.release_hold_path(tasks).exists()
     # An expired hold no longer blocks the next run.
-    adm.write_release_hold(tasks, nonce=winner, head=_HOLD_HEAD, expires_at=now + 60, now=now)
-    adm.write_release_hold(tasks, nonce=loser, head=_HOLD_HEAD, expires_at=now + 660, now=now + 60)
+    adm.write_release_hold(tasks, nonce=winner, head=_HOLD_HEAD, expires_at=now + 60, window_s=600.0, now=now)
+    adm.write_release_hold(tasks, nonce=loser, head=_HOLD_HEAD, expires_at=now + 660, window_s=600.0, now=now + 60)
     assert json.loads(adm.release_hold_path(tasks).read_text())["nonce"] == loser
+    # After the setting shrinks, the writer and admission agree on when the old hold ended.
+    limits = replace(_LIMITS, release_hold_s=60.0)
+    assert adm.release_hold_refusal(tasks, limits, now=now + 121, holder_nonce=None) is None
+    adm.write_release_hold(tasks, nonce=winner, head=_HOLD_HEAD, expires_at=now + 181, window_s=60.0, now=now + 121)
+    assert json.loads(adm.release_hold_path(tasks).read_text())["nonce"] == winner
+    with pytest.raises(ValueError, match="within its 60s window"):
+        adm.write_release_hold(tasks, nonce=winner, head=_HOLD_HEAD, expires_at=now + 300, window_s=60.0,
+                               now=now + 121)
