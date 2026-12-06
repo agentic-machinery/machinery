@@ -106,9 +106,18 @@ def _cleanup_fixture(tmp_path: Path, monkeypatch) -> Path:
     monkeypatch.setenv("LU_TASKS_DIR", str(batch_state / "tasks"))
     _write(
         batch_state / "tasks" / "1526-item2-anchor-parity.json",
-        json.dumps({"task_id": "1526-item2-anchor-parity", "status": "running",
-                    "worktree_branch": "codex/active-dispatch-merged", "ticket": f"{_PUBLIC_SLUG}#1526"}),
+        json.dumps({"task_id": "1526-item2-anchor-parity", "status": "running", "repo": "public",
+                    "repository": _PUBLIC_SLUG, "worktree_branch": "codex/active-dispatch-merged",
+                    "ticket": f"{_PUBLIC_SLUG}#1526"}),
     )
+    # Another repository's task on a branch of the same name, and a task of this repository whose ticket
+    # comes from a private record: neither may show its id or ticket on this repository's report.
+    _write(batch_state / "tasks" / "merged-stale.json", json.dumps({
+        "task_id": "merged-stale", "status": "done", "repo": "elsewhere", "repository": "other-owner/other-repo",
+        "worktree_branch": "codex/merged-stale", "ticket": "other-owner/other-repo#5"}))
+    _write(batch_state / "tasks" / "removable-merged.json", json.dumps({
+        "task_id": "removable-merged", "status": "done", "repo": "public", "repository": _PUBLIC_SLUG,
+        "worktree_branch": "codex/removable-merged", "ticket": f"{_PUBLIC_SLUG}#9", "ticket_source_private": True}))
 
     # The /cleanup route serves ctx.roots.live_repo_root (#7269 step 8) —
     # without swapping the app context, endpoint tests scan the REAL
@@ -244,11 +253,13 @@ def test_stale_branch_merged_to_main(tmp_path: Path, monkeypatch) -> None:
     assert counts["no_pr_local_older_than_7_days"] == 0 and counts["worktrees_idle_over_24_hours"] == 0
     assert counts["local_branches"] == {
         "protected": 2, "running task": 1, "open PR": 1, "merged": 1, "closed": 1, "no-PR": 1, "unknown": 0}
-    # No issue link: the open, merged and no-PR local branches (the closed PR closes issue 77), the merged
-    # and stray remote ones; protected and running-task entries are never counted.
-    assert counts["no_issue_link"]["local_branches"] == 3 and counts["no_issue_link"]["remote_branches"] == 2
+    # No issue link: the open and merged local branches (the closed PR closes issue 77, and the no-PR one's
+    # task names issue 9 from a withheld ticket), the merged and stray remote ones; protected and
+    # running-task entries are never counted, and another repository's task ticket is no link.
+    assert counts["no_issue_link"]["local_branches"] == 2 and counts["no_issue_link"]["remote_branches"] == 2
     assert counts["no_issue_link"]["worktrees"] == sum(
-        row["class"] in {"open PR", "merged", "closed", "no-PR"} and row["issue"] is None for row in body["worktrees"])
+        row["class"] in {"open PR", "merged", "closed", "no-PR"} and row["issue"] is None
+        and not (row["task"] and row["task"]["issue_ticket"]) for row in body["worktrees"])
     assert (counts["open_pull_requests"], counts["open_issues"]) == (1, 5)
 
 
@@ -269,7 +280,7 @@ def test_checked_out_branch_not_stale(tmp_path: Path, monkeypatch) -> None:
     assert all(row["name"] is None and row["tip_sha"] is None and row["last_commit_at"] is None
                for row in hidden["local_branches"])
     assert {row["pr"]["number"] for row in hidden["local_branches"] if row["pr"]} == {None}
-    assert [(row["task"]["id"], row["task"]["ticket"]) for row in hidden["worktrees"] if row["task"]] == [(None, None)]
+    assert {(row["task"]["id"], row["task"]["ticket"]) for row in hidden["worktrees"] if row["task"]} == {(None, None)}
 
 
 def test_clean_merged_worktree_is_removable(tmp_path: Path, monkeypatch) -> None:
@@ -308,11 +319,16 @@ def test_active_dispatch_worktree_is_protected(tmp_path: Path, monkeypatch) -> N
     # The same branch on the live remote is the same running task, not a remote leftover.
     assert _rows(body, "remote_branches")["codex/active-dispatch-merged"]["class"] == "running task"
     # Each entry the task record names carries its task and ticket; an entry no record names has none.
-    task = {"id": "1526-item2-anchor-parity", "status": "running", "ticket": f"{_PUBLIC_SLUG}#1526"}
+    task = {"id": "1526-item2-anchor-parity", "status": "running", "ticket": f"{_PUBLIC_SLUG}#1526",
+            "issue_ticket": True}
     assert _rows(body, "local_branches")["codex/active-dispatch-merged"]["task"] == task
     assert _rows(body, "remote_branches")["codex/active-dispatch-merged"]["task"] == task
     assert _rows(body, "worktrees", "branch")["codex/active-dispatch-merged"]["task"] == task
+    # Another repository's record never names this repository's branch; a record that is not public
+    # (its ticket comes from a private record) keeps its id and ticket back.
     assert _rows(body, "local_branches")["codex/merged-stale"]["task"] is None
+    assert _rows(body, "local_branches")["codex/removable-merged"]["task"] == {
+        "id": None, "status": "done", "ticket": None, "issue_ticket": True}
     assert "codex/active-dispatch-merged" not in {worktree.branch for worktree in result.removable_worktrees}
 
 

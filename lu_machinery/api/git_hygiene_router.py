@@ -47,6 +47,7 @@ from lu_machinery.orchestration.task_record_store import (
     locate_task_record,
     task_record_path,
 )
+from lu_machinery.telemetry import emit
 
 from . import panel_values
 from .delegate_router import _authoritative_task_repository, active_snapshot
@@ -421,11 +422,15 @@ def _clean_and_size(path: Path) -> tuple[bool, int | None]:
     return clean, (_disk_bytes(path) if clean else None)
 
 
-def _task_run(path: Path, tasks_dir: Path) -> dict[str, Any] | None:
-    """The fields of one task record the reports use, or None when it cannot be read."""
+def _task_run(path: Path, tasks_dir: Path, repos: dict[str, FleetRepo] | None = None) -> dict[str, Any] | None:
+    """The fields of one task record the reports use, or None when it cannot be read.
+
+    ``repository`` is the record's authoritative repository (None when missing or conflicting); ``public``
+    is the telemetry visibility rule (:func:`emit.record_visibility`) against ``repos``, False without them.
+    """
     try:
         payload = read_cached_task_record(path, tasks_dir=tasks_dir)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(payload, dict):
         return None
@@ -436,9 +441,11 @@ def _task_run(path: Path, tasks_dir: Path) -> dict[str, Any] | None:
         return value if isinstance(value, str) and value else None
 
     return {"stem": path.stem, "task_id": task_id if isinstance(task_id, str) and task_id else None,
-            "status": text("status"), "ticket": text("ticket"),
+            "status": text("status"), "ticket": emit.ticket_reference(payload.get("ticket")),
             "branches": {branch for branch in (text("worktree_branch"), text("publish_branch")) if branch},
-            "worktree_path": text("worktree_path")}
+            "worktree_path": text("worktree_path"),
+            "repository": _authoritative_task_repository(payload),
+            "public": repos is not None and emit.record_visibility(payload, repos) == emit.PUBLIC}
 
 
 def _task_record_names(tasks_dir: Path) -> list[str] | None:
@@ -449,7 +456,9 @@ def _task_record_names(tasks_dir: Path) -> list[str] | None:
         return None
 
 
-def _task_runs(tasks_dir: Path, candidates: set[str], names: list[str] | None = None) -> dict[str, list[dict[str, Any]]]:
+def _task_runs(
+    tasks_dir: Path, candidates: set[str], names: list[str] | None = None, repos: dict[str, FleetRepo] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
     """The hot-store records (:func:`_task_run`) of each of the ``candidates`` that has any, oldest name first.
 
     Dispatch writes a task's record as ``<id>.json`` (``task_record_path``), and a
@@ -475,7 +484,7 @@ def _task_runs(tasks_dir: Path, candidates: set[str], names: list[str] | None = 
             last += 1
         located = candidate_task_record_names(task_id, names[first:last])
         # A record names the candidate by its file name or its embedded id.
-        found = [run for name in located if (run := _task_run(tasks_dir / name, tasks_dir)) is not None
+        found = [run for name in located if (run := _task_run(tasks_dir / name, tasks_dir, repos)) is not None
                  and task_id in (run["stem"], run["task_id"])]
         if found:
             runs[task_id] = found
@@ -492,17 +501,24 @@ def _active_task_ids(tasks_dir: Path, candidates: set[str], names: list[str] | N
     return _running(_task_runs(tasks_dir, candidates, names))
 
 
-def _attributed_task(runs: dict[str, list[dict[str, Any]]], ids: set[str], *, branch: str | None,
-                     path: str | None = None) -> dict[str, Any] | None:
-    """The task whose record names this entry: its ``worktree_branch`` or ``publish_branch`` is ``branch``, or
-    its ``worktree_path`` is ``path``. Among the ``ids`` to look at, the hot record (``<id>.json``) wins over an
-    archived one. None when no record names the entry."""
+def _attributed_task(runs: dict[str, list[dict[str, Any]]], ids: set[str], *, slugs: frozenset[str],
+                     branch: str | None, path: str | None = None) -> dict[str, Any] | None:
+    """The task whose record names this entry: its authoritative repository is one of ``slugs`` (casefolded)
+    and its ``worktree_branch`` or ``publish_branch`` is ``branch``, or its ``worktree_path`` is ``path``.
+    Among the ``ids`` to look at, the hot record (``<id>.json``) wins over an archived one. None when no
+    record names the entry.
+
+    The id and ticket are shown only for a record public by :func:`emit.record_visibility` (the rule the
+    routing view applies); ``issue_ticket`` says whether the record names an issue, so a withheld ticket
+    still counts as a link."""
     matches = [run for task_id in sorted(ids) for run in runs.get(task_id, ())
-               if (branch is not None and branch in run["branches"]) or (path is not None and path == run["worktree_path"])]
+               if run["repository"] is not None and run["repository"].casefold() in slugs
+               and ((branch is not None and branch in run["branches"]) or (path is not None and path == run["worktree_path"]))]
     if not matches:
         return None
     run = max(matches, key=lambda item: (item["stem"] == item["task_id"], item["stem"]))
-    return {"id": run["task_id"] or run["stem"], "status": run["status"], "ticket": run["ticket"]}
+    return {"id": (run["task_id"] or run["stem"]) if run["public"] else None, "status": run["status"],
+            "ticket": run["ticket"] if run["public"] else None, "issue_ticket": run["ticket"] not in (None, "none")}
 
 
 def _dispatch_task_ids(path: Path) -> set[str]:
@@ -1130,7 +1146,8 @@ def compute_repo_leftovers(
     for record in worktrees or []:
         if record.get("path"):
             candidates |= _dispatch_task_ids(Path(record["path"]))
-    runs = _task_runs(records, candidates, record_names) if tasks_failure is None else {}
+    runs = _task_runs(records, candidates, record_names, registry) if tasks_failure is None else {}
+    slugs = frozenset(item.casefold() for item in repo.slugs if item.isascii())
     running_ids = _running(runs)
     # A branch's class needs both reads: which worktrees hold which branches, and which tasks are running.
     decidable = tasks_failure is None and worktrees is not None
@@ -1154,7 +1171,7 @@ def compute_repo_leftovers(
             row = _leftover_row(name=name, tip=branch["_full_sha"], committed_at=branch["last_commit_date"] or None,
                                 protected=protected, running=is_running(name), view=view, decidable=decidable)
             local_rows.append({"name": _json_text(name), "worktree": name in checked_out if worktrees is not None else None,
-                               **row, "task": _attributed_task(runs, task_ids(name), branch=name)})
+                               **row, "task": _attributed_task(runs, task_ids(name), slugs=slugs, branch=name)})
     remote_rows: list[dict[str, Any]] | None = None
     if remote is not None:
         remote_rows = [
@@ -1162,7 +1179,7 @@ def compute_repo_leftovers(
              **_leftover_row(name=head["name"], tip=head["tip"], committed_at=head["committed_at"],
                              protected=head["name"] in protected_names, running=is_running(head["name"]),
                              view=view, decidable=decidable),
-             "task": _attributed_task(runs, task_ids(head["name"]), branch=head["name"])}
+             "task": _attributed_task(runs, task_ids(head["name"]), slugs=slugs, branch=head["name"])}
             for head in remote
         ]
     worktree_rows: list[dict[str, Any]] | None = None
@@ -1186,7 +1203,7 @@ def compute_repo_leftovers(
             worktree_rows.append({"path": _json_text(shown), "branch": _json_text(record["branch"]) if record.get("branch") else None,
                                   "primary": index == 0, "locked": bool(record.get("locked")),
                                   "prunable": bool(record.get("prunable")), **row,
-                                  "task": _attributed_task(runs, ids, branch=record.get("branch"), path=raw)})
+                                  "task": _attributed_task(runs, ids, slugs=slugs, branch=record.get("branch"), path=raw)})
 
     sections = {
         "local_branches": _section(local_failure),
@@ -1280,7 +1297,7 @@ def _leftover_counts(
 def _ticketed(row: dict[str, Any]) -> bool:
     """Whether the task record that names the entry carries an issue reference (not ``none``, not unparsed)."""
     task = row.get("task")
-    return bool(task and task["ticket"] and task["ticket"] != "none")
+    return bool(task and task["issue_ticket"])
 
 
 def withhold_leftovers(report: dict[str, Any]) -> dict[str, Any]:

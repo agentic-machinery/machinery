@@ -140,8 +140,9 @@ function entryRow(kind, row, withheld) {
     text(kind.replaceAll("_", " ")),
     link(kind === "worktrees" ? row.path : row.name, withheld),
     text(row.class),
-    task ? text(`${withheld ? "withheld" : task.id} · ${status}`) : link(null),
-    task ? link(task.ticket, withheld) : link(null),
+    // The report withholds a task id and ticket whose record is not public; a withheld ticket still links an issue.
+    task ? text(`${withheld || task.id === null ? "withheld" : task.id} · ${status}`) : link(null),
+    task ? link(task.ticket, withheld || (task.ticket === null && task.issue_ticket === true)) : link(null),
     pr ? text(`${withheld ? "withheld" : `#${pr.number}`} ${pr.state} (by ${pr.matched_by})`) : link(null),
     issue ? text(`${withheld ? "withheld" : issues} (${source})`) : link(null),
   ];

@@ -354,7 +354,7 @@ its rows. The direct loopback scrape carries every repository.
 | --- | --- |
 | `lu_fleet_git_report_age_seconds{repo}` | Age of the stored report the repository's series come from. |
 | `lu_fleet_git_entries{repo,kind,class}` | Entries by kind (`worktrees` in the host checkout, `local_branches`, `remote_branches`) and the report's class: `protected`, `running_task`, `open_pr`, `merged`, `closed`, `no_pr`, `unknown` (a row a failed read left without a class). A branch belongs to a PR whose head it is or whose head branch it names. |
-| `lu_fleet_git_entries_without_issue{repo,kind}` | Entries held by an open, merged or closed PR or by no PR that tie to no issue: the PR closes none and the branch name starts with no issue number. Protected and running-task entries are not counted. A `#N` in a PR title is no link, because squash-merged titles end with the PR's own number. |
+| `lu_fleet_git_entries_without_issue{repo,kind}` | Entries held by an open, merged or closed PR or by no PR that tie to no issue: the PR closes none, the branch name starts with no issue number and the task record that names the entry (same repository) has no issue ticket. Protected and running-task entries are not counted. A `#N` in a PR title is no link, because squash-merged titles end with the PR's own number. |
 | `lu_fleet_git_tip_at_merged_or_closed_pr_head{repo}` | Local and remote branches whose tip is a merged or closed PR's head. |
 | `lu_fleet_git_remote_leftovers{repo}` | Remote branches that are not an open PR's, protected or a running task's. |
 | `lu_fleet_git_no_pr_local_older_than_7_days{repo}` | Local branches with no PR, last committed over 7 days ago. |
