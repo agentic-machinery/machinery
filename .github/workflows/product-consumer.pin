@@ -12,9 +12,10 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-05: product main 5319f7b9 (product PR #13708 selects the installed
-# xAI reviewer in the language-lane tests). Product merge-group CI passed in run 47515318588.
-commit 5319f7b92864665e7bcf145f894fc80270d12dc1
+# Pinned 2026-12-06: product main 1363d516 (product PR #13735 makes the two consumer
+# tests compatible with LU #13731's narrowed cited-fact triggers and decision-record
+# metadata exemptions). Product merge-group CI passed in run 47638303076.
+commit 1363d516625fefcf5c8e68d9264359c394ca5038
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py
