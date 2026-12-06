@@ -191,6 +191,10 @@ never fine.
    Weekly, and before choosing an author model for a task family, read
    `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.review.first_pass_report --days 30` (`--by-reviewer` per seat;
    `docs/runbooks/review-verdicts.md`).
+   At each weekly retro, and when a retro decision lands, read
+   `curl -sS "http://127.0.0.1:8765/api/cto/retros"` (one retro with its decisions table:
+   `/api/cto/retros/<YYYY-MM-DD>`; Monitor page `/retros` for people) and bring that retro's
+   `decisions.yaml` status up to date.
    Before restarting a lane or ordering an item, check its latest state and linked PR or
    issue state. Honor stops; send stale-open items with merged PRs to the tracker owner.
 9. **Chase delivery.** Lanes deliver; the CTO does not take over their work. For each
