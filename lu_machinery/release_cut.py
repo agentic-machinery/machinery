@@ -3121,12 +3121,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         "  .venv/bin/python -I -m lu_machinery.release_cut dispatch-review --repo infra-private --pr 42\n"
         "  accept/bin/python -I -m lu_machinery.release_cut consumer-collection --python accept/bin/python \\\n"
         "      --product product --product-python product-venv/bin/python --version 0.1.24\n"
+        "  accept/bin/python -I -m lu_machinery.release_cut adopt-snapshot --python accept/bin/python \\\n"
+        "      --product product --product-python product-venv/bin/python --version 0.1.24 \\\n"
+        "      --wheelhouse wheelhouse --consumer-lock consumer.lock\n"
         "  .venv/bin/python -m lu_machinery.release_cut check-changelog\n"
         "Outputs: step lines on stdout. Successful default cuts and post-release runs archive cut.log in XDG\n"
         "state and remove work. Failed and interrupted default runs keep work under the configured state root\n"
         "until scheduled scratch recovery expires it. Use --work to keep caller-managed outputs.\n"
-        "Exit codes: 0 released, skipped as unchanged, dry run passed, consumer collection passed or changelog\n"
-        "check passed; 1 refused or failed (cut and post-release alert claude-cto); 2 invalid input.\n"
+        "Exit codes: 0 released, skipped as unchanged, dry run passed, consumer collection passed, adoption\n"
+        "snapshot refreshed or not configured, or changelog check passed; 1 refused or failed (cut and\n"
+        "post-release alert claude-cto); 2 invalid input.\n"
         "Related: docs/release.md#cut-a-release.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -3154,6 +3158,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     collect.add_argument("--version", required=True, help="lu-machinery version the candidate must resolve to")
     collect.add_argument("--work", type=Path,
                          help="Empty directory to keep, e.g. ./collection (default: temporary directory removed on exit)")
+    snapshot_text = ("Run the cut's adoption snapshot refresh alone: measure the product's configured snapshot with "
+                     "the candidate and write it to the checkout (CI Gate)")
+    snapshot = sub.add_parser("adopt-snapshot", help=snapshot_text, description=snapshot_text)
+    snapshot.add_argument("--python", type=Path, required=True,
+                          help="Verified candidate environment (the cut's work/accept); never run or changed")
+    snapshot.add_argument("--product", type=Path, required=True,
+                          help="Clean product checkout whose configured snapshot output is rewritten")
+    snapshot.add_argument("--product-python", type=Path, required=True,
+                          help="Product environment's interpreter; builds the overlay and follows the candidate")
+    snapshot.add_argument("--version", required=True, help="lu-machinery version the candidate must resolve to")
+    snapshot.add_argument("--wheelhouse", type=Path, required=True,
+                          help="Hash-locked wheelhouse holding the candidate wheel, e.g. ./wheelhouse")
+    snapshot.add_argument("--consumer-lock", type=Path, required=True,
+                          help="Consumer requirements with hashes, including the candidate, e.g. ./consumer.lock")
+    snapshot.add_argument("--work", type=Path,
+                          help="Empty directory to keep, e.g. ./adopt-snapshot (default: temporary directory removed on exit)")
     select_text = "Select the pinned product tests affected by a wheel over a machinery commit range"
     select = sub.add_parser("consumer-selection", help=select_text, description=select_text)
     select.add_argument("--machinery", type=Path, required=True, help="Machinery Git checkout")
@@ -3200,6 +3220,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "consumer-collection":
             return _consumer_collection(args)
+        if args.command == "adopt-snapshot":
+            return _adopt_snapshot(args)
         return _locked_run(args)
     finally:
         os.umask(previous_umask)
@@ -3401,6 +3423,40 @@ def _collect_in(args: argparse.Namespace, work: Path) -> int:
     except (CutError, OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
         cut.say(f"FAILED at {cut.step}: {exc}")
         return 1
+    return 0
+
+
+def _adopt_snapshot(args: argparse.Namespace) -> int:
+    """The cut's refresh_adopt_snapshot, unchanged, for CI: the candidate snapshot before consumer tests."""
+    if args.work is not None:
+        return _adopt_snapshot_in(args, args.work.absolute())
+    with tempfile.TemporaryDirectory(prefix="lu-adopt-snapshot-") as temporary:
+        return _adopt_snapshot_in(args, Path(temporary))
+
+
+def _adopt_snapshot_in(args: argparse.Namespace, work: Path) -> int:
+    work.mkdir(parents=True, exist_ok=True)
+    if any(work.iterdir()):
+        print(f"--work {work} must be empty", file=sys.stderr)
+        return 2
+    for name in ("home", "tmp"):
+        (work / name).mkdir()
+    # The cut installs its overlay from work/wheelhouse; link the caller's wheelhouse into that layout.
+    (work / "wheelhouse").symlink_to(args.wheelhouse.absolute(), target_is_directory=True)
+    product = args.product.absolute()
+    # Not resolved: a venv interpreter is a symlink, and resolving it leaves the venv.
+    cut = Cut(work=work, dry_run=True, machinery_remote="", product_remote="", machinery_repo="", product_repo="",
+              host_python=args.product_python.absolute(), primary=product, alert=False, x_agent="",
+              built=args.version)
+    cut.publisher_python = args.python.absolute()
+    cut._consumer_lock = args.consumer_lock.absolute()
+    try:
+        output = cut.refresh_adopt_snapshot(product)
+    except (CutError, OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
+        cut.say(f"FAILED at {cut.step}: {exc}")
+        return 1
+    if output is None:
+        cut.say("the product configures no adoption snapshot; nothing refreshed")
     return 0
 
 

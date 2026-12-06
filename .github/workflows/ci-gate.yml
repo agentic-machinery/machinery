@@ -1198,8 +1198,9 @@ jobs:
               | tee -a "$GITHUB_STEP_SUMMARY"
           done
 
-      # Product consumer check: the release cut's consumer test collection, then
-      # the pinned key tests, at the product commit in product-consumer.pin,
+      # Product consumer check: the release cut's adoption snapshot refresh and
+      # consumer test collection, then the pinned key tests (and, on PRs, the
+      # affected consumer tests), at the product commit in product-consumer.pin,
       # with this wheel first. Build both environments with the product pin's
       # exact Python so the overlay matches the release cut's ABI and runtime.
       - name: Read the product consumer pin
@@ -1317,6 +1318,29 @@ jobs:
           product-consumer/.venv/bin/python -I -m pip install --disable-pip-version-check --no-input \
             --no-index --find-links wheelhouse --require-hashes --requirement consumer.lock
           product-consumer/.venv/bin/python -I -m pip check --disable-pip-version-check
+
+      # The cut measures the product's configured adoption snapshot from the
+      # candidate before consumer acceptance (docs/release.md step 8). Do the
+      # same here, so the product tests read the snapshot this wheel's adoption
+      # would commit, not the one frozen at the pinned product commit.
+      - name: Refresh the product adoption snapshot with the candidate
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/installed-wheel"
+          product="$GITHUB_WORKSPACE/product"
+          candidate="$work/product-consumer/.venv/bin/python"
+          version="$(python -I -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["project"]["version"])' "$work/src/pyproject.toml")"
+          # The cut's own step, from the installed candidate (release_cut adopt-snapshot).
+          if ! "$candidate" -I -m lu_machinery.release_cut adopt-snapshot --python "$candidate" \
+              --product "$product" --product-python "$work/product-venv/bin/python" --version "$version" \
+              --wheelhouse "$work/wheelhouse" --consumer-lock "$work/consumer.lock" \
+              --work "$work/adopt-snapshot" | tee -a "$GITHUB_STEP_SUMMARY"; then
+            if [ -f "$work/adopt-snapshot/cut.log" ]; then
+              tail -n 100 "$work/adopt-snapshot/cut.log"
+            fi
+            exit 1
+          fi
+          git -C "$product" diff --stat
 
       - name: Collect the product's tests with the candidate first
         run: |
