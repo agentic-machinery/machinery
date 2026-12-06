@@ -419,6 +419,7 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
         "model-stats.html": {"/api/fleet/model-stats", "/api/fleet/model-stats/planning", "/api/state/routing-budget"},
         "journal.html": {"/api/journal"},
         "retros.html": {"/api/cto/retros"},
+        "fleet-hygiene.html": {"/api/git/pull-requests", "/api/git/cleanup"},
         "telemetry.html": {
             "/api/telemetry/v1/tasks",
             "/api/telemetry/v1/trace",

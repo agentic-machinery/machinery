@@ -743,8 +743,8 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "http",
         "Git cleanup dry-run and open pull-request reporting.",
         "Local git branches, worktrees, and batch_state task metadata.",
-        "/api/git/cleanup is served stale-while-revalidate (state_helpers.swr_route): the last value at once with its true age in X-Snapshot-Age-S, refreshed after 60 s (computed_at names the report time) and reusing git cherry answers for unchanged branch and main tips; other routes read git and the filesystem live.",
-        ("agents", "docs"),
+        "/api/git/cleanup is served stale-while-revalidate (state_helpers.swr_route): the last value at once with its true age in X-Snapshot-Age-S, refreshed after 60 s (computed_at names the report time) and reusing git cherry answers for unchanged branch and main tips; ?repo=<key> reports refresh after 120 s and their stored counts feed the lu_fleet_git_* Prometheus series without a new read; other routes read git and the filesystem live.",
+        ("fleet-hygiene.html", "agents", "docs"),
         "Complements /api/worktrees.",
         "low/medium",
         "keep read-only cleanup planning",
@@ -1080,6 +1080,23 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "low; loopback-only API, read-only display with plain-text cells",
         "keep",
         label="Retros",
+    ),
+    PageContract(
+        "fleet-hygiene.html",
+        "/fleet-hygiene",
+        "Fleet hygiene: per fleet repository, worktrees, local and remote branches by class (protected, running "
+        "task, open PR, merged or closed PR leftover, no PR, unknown), how many tie to no issue, the leftovers "
+        "report's cleanup measures and the open pull request and issue counts, with a link to each repository's "
+        "leftover list.",
+        "GET /api/git/pull-requests (the repository list) and GET /api/git/cleanup?repo=<key> per repository.",
+        "HTTP reads on load and every 30 seconds; each report is served stale-while-revalidate (refreshed after "
+        "120 s) and shows when it was taken. A count a failed read left unknown shows as unknown, never 0.",
+        ("humans", "operators", "claude-cto"),
+        "Dedicated page for the fleet's branch and worktree chaos; the same counts are exported to Prometheus as "
+        "lu_fleet_git_* and lu_fleet_github_*.",
+        "low; read-only display, a repository not confirmed public shows counts only",
+        "keep",
+        label="Fleet hygiene",
     ),
     PageContract(
         "telemetry.html",
