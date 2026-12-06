@@ -167,6 +167,18 @@ def git_backed_state_root(*repo_roots: Path) -> Path | None:
     return state
 
 
+def settlement_owner() -> Path:
+    """The one repository whose sweep runs the dispatcher's store-wide settlement retry.
+
+    The state root when it is a Git checkout. A detached plane keeps its state root apart from
+    every checkout, so there the configured product checkout, which every default and fleet sweep
+    visits, owns it; without that fallback no swept repository matches and the retry never runs.
+    Raises :class:`MachineryConfigError` when neither is configured.
+    """
+    state = state_root()
+    return state if (state / ".git").exists() else default_public_repo()
+
+
 def default_state_dir() -> Path:
     return Path.home() / ".codex" / "worktree-cleanup"
 
@@ -1201,9 +1213,9 @@ SAFETY_STOP_REASONS = frozenset({"salvage_failed", "salvage_unverified", "large_
 def settle_terminal_worktrees(repo_root: Path, *, apply: bool, github: GitHubReads) -> dict[str, Any] | None:
     """Run the dispatcher's settlement retry with salvage, then list every finished task's tree still on disk.
 
-    Only the control plane whose task records the dispatcher itself reads runs it (``None``
-    otherwise), so a sibling repository or another checkout never settles that tree set; a
-    dry run only lists. Settlement keeps every tree whose work it cannot prove is on the
+    Only the settlement owner (:func:`settlement_owner`) runs it (``None`` for every other
+    repository), so one sweep settles the store's tree set once; a dry run only lists. An
+    unconfigured owner raises, so the caller records the failure instead of skipping the retry. Settlement keeps every tree whose work it cannot prove is on the
     canonical remote, and a GitHub read it was refused degrades ``github``. A borrowed tree
     is its creator's and is not listed twice. ``complete`` is false when the retry failed or
     a task record (or the record directory) could not be read, so a consumer must not read
@@ -1215,7 +1227,7 @@ def settle_terminal_worktrees(repo_root: Path, *, apply: bool, github: GitHubRea
 
     try:
         root = tasks_dir()
-        if repo_root.resolve() != state_root().resolve():
+        if repo_root.resolve() != settlement_owner().resolve():
             return None
     except (OSError, RuntimeError):
         return None
