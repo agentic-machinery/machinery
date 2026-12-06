@@ -602,7 +602,7 @@ def test_ukrainian_code_review_prose_and_decision_records_pass_while_invented_gl
     events = captured_sources_events(relay_trace, trusted_relay=True)
     clean_summary = (
         "Branch agy/a1-20-p3 cites V-219 and matches p3 under the validation rule. "
-        "Ran --not-checked-when-unavailable vesum; checked dictionary forms, git tags, and plan-schema §2b."
+        "Ran --not-checked-when-unavailable vesum and --skip=puls; checked dictionary forms, git tags, and plan-schema §2b."
     )
     clean_reply = (
         "VERDICT: APPROVE\n```json\n"
@@ -615,15 +615,15 @@ def test_ukrainian_code_review_prose_and_decision_records_pass_while_invented_gl
     _, clean_result = validate_ukrainian_reply_claims(clean_reply, tool_events=events)
     assert clean_result.claims_unsupported == 0
 
-    # Long hyphenated Cyrillic text without gloss syntax scans in linear time (no ReDoS).
-    long_compound = "а-" * 5000 + "а"
-    long_reply = (
-        "VERDICT: APPROVE\n```json\n"
-        + json.dumps({"summary": long_compound, "sources": "Found: 1/1"}, ensure_ascii=False)
-        + "\n```\n"
-    )
-    _, long_result = validate_ukrainian_reply_claims(long_reply, tool_events=events)
-    assert long_result.claims_unsupported == 0
+    # Long hyphenated Cyrillic and CLI-flag-like runs scan in linear time (no ReDoS).
+    for long_summary in ("а\u0301-" * 5000 + "а\u0301", "--a-" * 5000 + "b", "--" * 5000):
+        long_reply = (
+            "VERDICT: APPROVE\n```json\n"
+            + json.dumps({"summary": long_summary, "sources": "Found: 1/1"}, ensure_ascii=False)
+            + "\n```\n"
+        )
+        _, long_result = validate_ukrainian_reply_claims(long_reply, tool_events=events)
+        assert long_result.claims_unsupported == 0
 
     # Rewritten JSON spacing must not match compact-only relay structuredContent.
     spaced_reply = (
@@ -639,11 +639,15 @@ def test_ukrainian_code_review_prose_and_decision_records_pass_while_invented_gl
         "Looks good. викладач means 'driver' in this lesson.",
         "Looks good. викладач ('driver') fits the lesson.",
         "Looks good. викладач (водій) fits the lesson.",
+        "Looks good. викладач (воді\u0301й) fits the lesson.",
+        "Looks good. виклада\u0301ч (воді\u0301й) fits the lesson.",
         "Looks good. викладач — 'driver' is appropriate.",
         "Looks good. викладач — водій is appropriate.",
-        "Looks good. The gloss of викладач is 'driver'.",
+        "Looks good. виклада\u0301ч — воді\u0301й is appropriate.",
+        "Looks good. The gloss of виклада\u0301ч is 'driver'.",
         "Looks good. викладач означає 'водій'.",
         "Looks good. vesum confirms викладач is a noun.",
+        "Looks good. --flag VESUM confirms викладач.",
         "Looks good. puls lists дизайнер at A2.",
     ):
         bad_reply = (

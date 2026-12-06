@@ -1425,28 +1425,69 @@ def _cited_fact() -> re.Pattern[str]:
 
 
 # Linear-time Ukrainian gloss scanner (LU #13731): find each maximal Cyrillic token once
+# (including combining stress marks U+0300/U+0301 and typographic hyphens U+2010/U+2011)
 # and inspect only bounded context around its edges, avoiding quadratic backtracking.
-_UKR_TOKEN_RE = re.compile(r"[\u0400-\u04ff]+(?:['’ʼ-][\u0400-\u04ff]+)*")
+_UKR_LETTER = r"[\u0400-\u04ff][\u0300\u0301]*"
+_UKR_TOKEN_RE = re.compile(rf"(?:{_UKR_LETTER})+(?:['’ʼ\-\u2010\u2011](?:{_UKR_LETTER})+)*")
 _GLOSS_BEFORE_RE = re.compile(
     r"\b(?:gloss(?:ed|es)?|translation|meaning|definition|значенн\w*|переклад\w*)\b[^.!?;,\n]*\Z",
     re.IGNORECASE,
 )
 _GLOSS_AFTER_RE = re.compile(
-    r"\A(?:(?:[^.!?;,\n]{0,20}|,\s*which)\s+"
+    r"\A(?:(?:(?:[^.!?;,\n]{0,19}[^.!?;,\n\s])?|,\s*which)\s+"
     r"(?:means|mean|(?:is\s+)?glossed\s+as|translates?\s+(?:as|to|into)|(?:is\s+)?defined\s+as|означає|перекладається)\b|"
     r"[\"'»”’`*_]*\s*(?:"
-    r"\(\s*(?:['\"«„‘][^'\"»”’\n]{1,60}['\"»”’]|[A-Za-z][a-z][A-Za-z ,'-]{0,40}|[\u0400-\u04ff][\u0400-\u04ff ,’ʼ'-]{0,40})\s*\)|"
+    r"\(\s*(?:"
+    r"['\"«„‘][^'\"»”’\n]{1,60}['\"»”’]\s*|"
+    r"[A-Za-z][a-z][A-Za-z ,'-]{0,40}|"
+    r"[\u0400-\u04ff][\u0400-\u04ff\u0300\u0301 ,’ʼ'\-\u2010\u2011]{0,48}"
+    r")\)|"
     r"[—–=:]\s*['\"«„‘][^'\"»”’\n]{1,60}['\"»”’]|"
-    r"[—–=]\s*(?:[A-Za-z][a-z][A-Za-z ,'-]{0,40}|[\u0400-\u04ff][\u0400-\u04ff ,’ʼ'-]{0,40})))",
+    r"[—–=]\s*(?:[A-Za-z][a-z][A-Za-z ,'-]{0,40}|[\u0400-\u04ff][\u0400-\u04ff\u0300\u0301 ,’ʼ'\-\u2010\u2011]{0,48})))",
     re.IGNORECASE,
 )
 _GLOSS_LEFT_WINDOW = 40
 _GLOSS_RIGHT_WINDOW = 80
 # Lowercase authority names passed as a CLI flag value (e.g. ``--not-checked-when-unavailable vesum``)
 # are command arguments, not source citations; explicit attribution in prose stays case-insensitive.
-_CLI_FLAG_AUTHORITY_RE = re.compile(
-    r"(?<!\w)--[a-z0-9][a-z0-9-]*(?:=|[ \t]+)(?:vesum|ulif|puls|esum|grac|cefr)\b"
-)
+# Matched in a single non-overlapping linear pass so repeated hyphen runs cannot backtrack quadratically.
+_CLI_FLAG_TOKEN_RE = re.compile(r"--[a-z0-9][a-z0-9-]*")
+_CLI_FLAG_AUTHORITY_VALUES = ("vesum", "ulif", "puls", "esum", "grac", "cefr")
+_WORD_CHAR_RE = re.compile(r"\w")
+
+
+def _scrub_cli_flag_authorities(text: str) -> str:
+    """Replace ``--flag vesum`` / ``--flag=vesum`` CLI arguments with a space in linear time."""
+    length = len(text)
+    parts: list[str] = []
+    last_end = 0
+    for match in _CLI_FLAG_TOKEN_RE.finditer(text):
+        start, end = match.span()
+        if start < last_end:
+            continue
+        if start > 0 and (text[start - 1] == "-" or _WORD_CHAR_RE.match(text[start - 1])):
+            continue
+        pos = end
+        if pos < length and text[pos] == "=":
+            pos += 1
+        elif pos < length and text[pos] in " \t":
+            while pos < length and text[pos] in " \t":
+                pos += 1
+        else:
+            continue
+        for name in _CLI_FLAG_AUTHORITY_VALUES:
+            name_end = pos + len(name)
+            if text.startswith(name, pos) and (
+                name_end == length or not _WORD_CHAR_RE.match(text[name_end])
+            ):
+                parts.append(text[last_end:start])
+                parts.append(" ")
+                last_end = name_end
+                break
+    if last_end == 0:
+        return text
+    parts.append(text[last_end:])
+    return "".join(parts)
 
 
 def _has_ukrainian_gloss(text: str) -> bool:
@@ -1463,7 +1504,7 @@ def _has_ukrainian_gloss(text: str) -> bool:
 
 def _has_cited_fact(text: str) -> bool:
     """Whether ``text`` names a source authority/tool/citation or pairs a Ukrainian word with a gloss."""
-    scrubbed = _CLI_FLAG_AUTHORITY_RE.sub(" ", text)
+    scrubbed = _scrub_cli_flag_authorities(text)
     return bool(_cited_fact().search(scrubbed)) or _has_ukrainian_gloss(text)
 
 
