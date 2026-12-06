@@ -611,11 +611,13 @@ def _head_sha_reason(
     pull request by name), and only when the tip equals the head SHA of a pull request in this
     run's bulk read. ``(None, None, None)`` means no pull request has this head.
 
-    The tip of an OPEN pull request, a protected branch and a branch a running task names are
-    kept. The exact head of a MERGED pull request is deleted. The exact head of a CLOSED pull
-    request is deleted only while ``refs/pull/<N>/head`` is still that commit and either every
-    closing issue reference is CLOSED or a later MERGED pull request supersedes it (same head
-    branch, or a shared closing issue); ``closed_pr`` then names it for the pre-delete re-read.
+    A cross-repository (fork) pull request is never proof: its author chooses its head SHA, name,
+    closing references and closure. The tip of an OPEN pull request from any repository, a
+    protected branch and a branch a running task names are kept. The exact head of a MERGED pull
+    request is deleted. The exact head of a CLOSED pull request is deleted only while
+    ``refs/pull/<N>/head`` is still that commit and either every closing issue reference is
+    CLOSED or a later MERGED pull request supersedes it (same head branch, or a shared closing
+    issue); ``closed_pr`` then names it for the pre-delete re-read.
     A tip with commits beyond every pull request head never matches, so unpushed work stays.
     """
     index, _error = github.pull_index(repo_root)
@@ -625,6 +627,9 @@ def _head_sha_reason(
     open_pull = next((pull for pull in pulls if pull.state == "OPEN"), None)
     if open_pull is not None:
         return None, f"{kind} but tip is the head of OPEN PR #{open_pull.number}", None
+    pulls = [pull for pull in pulls if not pull.cross_repository]
+    if not pulls:
+        return None, None, None
     protected, error = github.protected_branches(repo_root)
     if protected is None:
         return None, f"{kind} but protected-branch state unknown ({error}); head-SHA rule not applied", None
@@ -841,7 +846,7 @@ _PULLS_QUERY = """query($owner:String!, $name:String!, $cursor:String) {
     pullRequests(first:100, after:$cursor, orderBy:{field:CREATED_AT, direction:ASC}) {
       totalCount
       nodes {
-        number state headRefName headRefOid
+        number state headRefName headRefOid isCrossRepository
         closingIssuesReferences(first:10) { totalCount nodes { number state repository { nameWithOwner } } }
       }
       pageInfo { hasNextPage endCursor }
@@ -857,7 +862,12 @@ _HEAD_SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 
 @dataclass(frozen=True)
 class PullRecord:
-    """One pull request from the bulk read. ``issues`` are its closing references as (repository, number, state)."""
+    """One pull request from the bulk read. ``issues`` are its closing references as (repository, number, state).
+
+    ``cross_repository`` marks a pull request whose head lives in another repository (a fork). Its
+    author controls its head SHA, head branch name, closing references and closure, so it is never
+    deletion proof; an OPEN one still vetoes the head-SHA rule.
+    """
 
     number: int
     state: str
@@ -865,6 +875,7 @@ class PullRecord:
     head_sha: str | None
     issues: tuple[tuple[str, int, str], ...]
     issues_complete: bool
+    cross_repository: bool
 
     def view(self, repository: str) -> worktree_git.PullRequestState:
         return worktree_git.PullRequestState(
@@ -875,9 +886,9 @@ class PullRecord:
 class PullIndex:
     """Every pull request of one repository, from one complete bulk read, by head branch, number or head SHA.
 
-    The head-branch answer includes pull requests from every head repository, a superset of the
-    per-branch REST read (``head=<owner>:<branch>``): an OPEN one still vetoes, and every deletion
-    proof stays a head-SHA equality.
+    The head-branch answer, like the per-branch REST read it replaces (``head=<owner>:<branch>``),
+    holds only pull requests whose head is in this repository. The head-SHA answer holds every
+    pull request; callers take deletion proof only from same-repository ones.
     """
 
     def __init__(self, repository: str, pulls: list[PullRecord]) -> None:
@@ -887,7 +898,8 @@ class PullIndex:
         self._by_sha: dict[str, list[PullRecord]] = {}
         self._by_number = {pull.number: pull for pull in self.pulls}
         for pull in self.pulls:
-            self._by_ref.setdefault(pull.head_ref, []).append(pull)
+            if not pull.cross_repository:
+                self._by_ref.setdefault(pull.head_ref, []).append(pull)
             if pull.head_sha:
                 self._by_sha.setdefault(pull.head_sha, []).append(pull)
 
@@ -905,10 +917,10 @@ class PullIndex:
         return list(self._by_sha.get(head_sha, []))
 
     def superseding_merged(self, closed: PullRecord) -> PullRecord | None:
-        """A later MERGED pull request from the same head branch, or one sharing a closing issue reference."""
+        """A later same-repository MERGED pull request from the same head branch, or sharing a closing issue."""
         issues = {(repository, number) for repository, number, _state in closed.issues}
         for pull in self.pulls:
-            if pull.state != "MERGED" or pull.number <= closed.number:
+            if pull.state != "MERGED" or pull.cross_repository or pull.number <= closed.number:
                 continue
             if pull.head_ref == closed.head_ref or issues & {(repo, number) for repo, number, _s in pull.issues}:
                 return pull
@@ -918,8 +930,9 @@ class PullIndex:
 def _pull_record(node: Any) -> PullRecord:
     """One validated node of the bulk read; anything unreadable raises ``ValueError``."""
     number, state, ref, sha = node["number"], node["state"], node["headRefName"], node["headRefOid"]
-    if type(number) is not int or number <= 0 or state not in _PULL_STATES:
-        raise ValueError("unusable pull request number or state")
+    cross_repository = node["isCrossRepository"]
+    if type(number) is not int or number <= 0 or state not in _PULL_STATES or type(cross_repository) is not bool:
+        raise ValueError("unusable pull request number, state or head repository")
     if not isinstance(ref, str) or not ref or (sha is not None and (not isinstance(sha, str) or not _HEAD_SHA_RE.fullmatch(sha))):
         raise ValueError("unusable pull request head")
     references = node["closingIssuesReferences"]
@@ -935,7 +948,7 @@ def _pull_record(node: Any) -> PullRecord:
             complete = False  # an issue this read cannot see stays unknown, never closed
             continue
         issues.append((repository.casefold(), issue, issue_state))
-    return PullRecord(number, state, ref, sha, tuple(issues), complete)
+    return PullRecord(number, state, ref, sha, tuple(issues), complete, cross_repository)
 
 
 def _read_pull_index(repo_root: Path) -> tuple[PullIndex | None, str | None]:
@@ -944,7 +957,7 @@ def _read_pull_index(repo_root: Path) -> tuple[PullIndex | None, str | None]:
     The walk is accepted only whole: every page full except the last, an advancing cursor, no
     repeated number, and at least the first page's ``totalCount`` records. A refusal by the shared
     client's admission raises :class:`github_client.GitHubRateLimited`; every other failure is
-    ``(None, error)`` and authorizes nothing.
+    ``(None, error)`` and authorizes nothing, including a transport timeout or spawn failure.
     """
     slug = worktree_git._github_owner_repo(repo_root)
     if slug is None:
@@ -957,16 +970,17 @@ def _read_pull_index(repo_root: Path) -> tuple[PullIndex | None, str | None]:
     total: int | None = None
     repository = expected
     for _page in range(_PULL_PAGE_LIMIT):
-        result = client.request(
-            "POST", "graphql", payload={"query": _PULLS_QUERY, "variables": {"owner": owner, "name": name, "cursor": cursor}},
-            fresh=True,
-        )
         try:
+            result = client.request(
+                "POST", "graphql",
+                payload={"query": _PULLS_QUERY, "variables": {"owner": owner, "name": name, "cursor": cursor}},
+                fresh=True,
+            )
             response = result.require_fresh()
         except github_client.GitHubRateLimited:
             raise
-        except RuntimeError as exc:
-            return None, f"bulk PR read failed: {exc}"
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            return None, f"bulk PR read failed: {type(exc).__name__}: {exc}"
         try:
             if not isinstance(response, dict) or response.get("errors"):
                 return None, "bulk PR read failed: partial GraphQL answer"

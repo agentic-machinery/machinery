@@ -1163,7 +1163,7 @@ def test_closed_pr_exact_head_with_matching_pull_ref_is_deleted(
         lambda _repo, candidate: ([_closed_pr(88, head_sha)], None) if candidate == branch else ([], None),
     )
     # The closed pull request's one linked issue is closed (the retro rule's delete condition).
-    closed = cleanup.PullRecord(88, "CLOSED", branch, head_sha, (("o/r", 5, "CLOSED"),), True)
+    closed = cleanup.PullRecord(88, "CLOSED", branch, head_sha, (("o/r", 5, "CLOSED"),), True, False)
     monkeypatch.setattr(_PerBranchPullIndex, "record", lambda _self, number: closed if number == 88 else None)
 
     applied = cleanup.cleanup_stale_origin_branches(repo, apply=True)

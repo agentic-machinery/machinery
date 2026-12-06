@@ -66,9 +66,11 @@ def _commit(repo: Path, branch: str, *, start: str = "main", days: int = 0) -> s
     return sha
 
 
-def _node(number: int, state: str, ref: str, sha: str, issues: tuple[tuple[int, str], ...] = ()) -> dict:
+def _node(
+    number: int, state: str, ref: str, sha: str, issues: tuple[tuple[int, str], ...] = (), *, fork: bool = False
+) -> dict:
     return {
-        "number": number, "state": state, "headRefName": ref, "headRefOid": sha,
+        "number": number, "state": state, "headRefName": ref, "headRefOid": sha, "isCrossRepository": fork,
         "closingIssuesReferences": {
             "totalCount": len(issues),
             "nodes": [{"number": n, "state": s, "repository": {"nameWithOwner": "o/r"}} for n, s in issues],
@@ -106,7 +108,7 @@ def _github(
             }}})
 
     by_ref: dict[str, list[cleanup.worktree_git.PullRequestState]] = {}
-    for node in nodes:
+    for node in (node for node in nodes if not node["isCrossRepository"]):  # head=<owner>:<branch>
         by_ref.setdefault(node["headRefName"], []).append(
             cleanup.worktree_git.PullRequestState(node["number"], node["state"], node["headRefOid"])
         )
@@ -116,7 +118,8 @@ def _github(
     monkeypatch.setattr(cleanup.worktree_git, "_query_pr_states", lambda _root, branch: (by_ref.get(branch, []), None))
     monkeypatch.setattr(
         cleanup, "_query_pr_by_number",
-        lambda _root, number: ([s for states in by_ref.values() for s in states if s.number == number], None),
+        lambda _root, number: ([cleanup.worktree_git.PullRequestState(n["number"], n["state"], n["headRefOid"])
+                                for n in nodes if n["number"] == number], None),
     )
     monkeypatch.setattr(cleanup, "_query_protected_branches", lambda _root: (protected | branch_sweep.PROTECTED, None))
     monkeypatch.setattr(cleanup.branch_sweep, "_active_tasks", lambda _root: set(running))
@@ -247,3 +250,74 @@ def test_expired_no_pr_branch_is_archived_and_a_pr_head_is_not(repo: Path, monke
     assert _git(repo, "rev-parse", "claude/kept-copy") == closed
     bundles = list((repo / branch_sweep.ARCHIVE_DIR).glob("*.bundle"))
     assert len(bundles) == 1
+
+
+def test_fork_closed_pr_at_branch_tip_never_proves_deletion(repo: Path, monkeypatch) -> None:
+    """Defect class: a cross-repository (fork) pull request accepted as deletion proof.
+
+    A fork author chooses the head SHA, head branch name, closing references and closure of their
+    pull request. Here two fork PRs reuse the branch name and its tip: one is closed with a closed
+    issue, one is merged and shares the branch's issue; the branch's own closed PR still has an
+    open issue. None of them may prove the deletion by name, by head SHA or by supersession.
+    """
+    head = _commit(repo, "codex/unmerged")
+    _git(repo, "push", "origin", "codex/unmerged")
+    _git(repo, "branch", "-D", "codex/unmerged")
+    for number in (20, 21):
+        _git(repo, "push", "origin", f"{head}:refs/pull/{number}/head")
+    _github(monkeypatch, [
+        _node(20, "CLOSED", "codex/unmerged", head, ((904, "OPEN"),)),
+        _node(21, "CLOSED", "codex/unmerged", head, ((905, "CLOSED"),), fork=True),
+        _node(22, "MERGED", "codex/unmerged", head, ((904, "CLOSED"),), fork=True),
+    ])
+
+    origin = cleanup.cleanup_stale_origin_branches(repo, apply=True, github=cleanup.GitHubReads())
+
+    row = _row(origin, "codex/unmerged")
+    assert (row["action"], row["reason"]) == (
+        "skipped",
+        "origin head but head SHA of CLOSED PR #20 kept: a linked issue is open and no merged PR supersedes it",
+    )
+    assert "codex/unmerged" in _git(repo.parent / "origin.git", "branch", "--format=%(refname:short)")
+
+
+def test_bulk_read_timeout_fails_only_that_repository(repo: Path, monkeypatch) -> None:
+    """Defect class: a transport exception from the bulk pull-request read aborting the whole run.
+
+    The first repository's GraphQL page times out; it keeps its merged-head branch and records the
+    error, and the run still sweeps the second repository (o/s, a clone of the same scratch origin).
+    """
+    second = (repo.parent / "second").resolve()
+    _git(repo.parent, "clone", "-q", "-b", "main", str(repo.parent / "origin.git"), str(second))
+    _git(second, "config", "user.email", "test@example.invalid")
+    _git(second, "config", "user.name", "Test User")
+    heads = {root: _commit(root, "codex/done") for root in (repo, second)}
+    for root in (repo, second):
+        _git(root, "branch", "claude/done-review-r1", heads[root])
+    _github(monkeypatch, [_node(31, "MERGED", "codex/done", heads[repo]), _node(32, "MERGED", "codex/done", heads[second])])
+    served = cleanup.github_client.GitHubClient
+
+    class Client(served):
+        def __init__(self, *, cwd, **kwargs) -> None:
+            super().__init__(cwd=cwd, **kwargs)
+            self.cwd = Path(cwd)
+
+        def request(self, method, endpoint, *, payload, fresh):
+            if self.cwd == repo.resolve():
+                raise subprocess.TimeoutExpired(["gh", "api", "graphql"], 30)
+            result = super().request(method, endpoint, payload=payload, fresh=fresh)
+            result.value["data"]["repository"]["nameWithOwner"] = "o/s"
+            return result
+
+    monkeypatch.setattr(cleanup.github_client, "GitHubClient", Client)
+    monkeypatch.setattr(
+        cleanup.worktree_git, "_github_owner_repo", lambda root: ("o", "s") if Path(root).resolve() == second else ("o", "r")
+    )
+
+    receipt = cleanup.build_receipt([repo, second], apply=True, observed_at="2026-12-06T12:00:00Z")
+
+    first, other = receipt["repositories"]
+    assert _row(first["branches"], "claude/done-review-r1")["action"] == "error"
+    assert first["archive"]["error"].startswith("bulk PR read failed: TimeoutExpired")
+    assert _git(repo, "rev-parse", "claude/done-review-r1") == heads[repo]
+    assert _row(other["branches"], "claude/done-review-r1")["action"] == "deleted"

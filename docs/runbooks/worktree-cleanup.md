@@ -558,9 +558,16 @@ repository that has a checkout on the host: the product checkout, then
 receipt lists registry keys without a checkout under `fleet_repos_without_checkout`.
 
 Pull-request state comes from one paginated GraphQL read per repository per run
-(number, state, head branch, head SHA and closing issue references). The walk is
-accepted only whole; a failed read deletes nothing that needs a pull-request answer.
+(number, state, head branch, head SHA, whether the head is in a fork, and closing
+issue references). The walk is accepted only whole; a failed read, a timeout
+included, deletes nothing that needs a pull-request answer in that repository, and
+the run goes on to the next one.
 The check immediately before an origin deletion stays a fresh per-branch read.
+
+A pull request from a fork never proves a deletion: its author chooses its head
+commit, branch name, linked issues and closure. Lookups by branch name and
+supersession use same-repository pull requests only; an OPEN fork pull request at
+the tip still keeps the ref.
 
 A ref the name-based rules keep is then matched by its tip, whatever the branch is
 called, so review, rescue and renamed copies are found too:
