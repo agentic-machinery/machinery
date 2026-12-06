@@ -1429,3 +1429,16 @@ def test_r3_census_a_cancel_during_upload_stops_the_next_request(world: World, s
         pl.upload(world.hands, world.h, {"prompt": b"p" * 200}, settings, world.clock,
                   cancelled=world.run.cancel_marked)
     assert puts == [0]
+
+
+def test_r3_census_a_cancelled_quiet_launch_without_a_seal_ends_cancelled_not_seal_missing(world: World) -> None:
+    """r3 census (F3 class): the durable mark is read before the seal is required, so a cancelled run whose unit
+    left no seal ends ``-15`` and ``cancelled``, never as a raised ``seal_missing`` failure."""
+    world.hands.fail_seal = True
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    world.hands.stop = lambda h, *, linger=False: None  # type: ignore[method-assign]  # the unit already ended
+    assert world.run.cancel("client-1") == "cancel_marked"
+    assert child.stopped is False and child.wait(timeout=3) == -15
+    assert world.run.commit(world.final) == "cancelled"
+    assert (world.record()["status"], world.record()["error"]) == ("cancelled", None)

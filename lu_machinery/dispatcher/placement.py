@@ -1043,10 +1043,8 @@ class PlacementRun:
         task_file = staged / "task.json"
         receipt_path = write_boundary.receipt_file(task_file)
         os.replace(staged / RECEIPT_BLOB, receipt_path)
-        try:
-            _, refusal = write_boundary.verify(task_file, record["task_id"], record["mode"])
-        except RecursionError:
-            refusal = "write_boundary_unproven: the boundary receipt is nested too deeply"
+        # The pre-check above already bounded the receipt's depth, so the verifier never meets a deep document.
+        _, refusal = write_boundary.verify(task_file, record["task_id"], record["mode"])
         if refusal is not None:
             raise PlacementImportRefused("receipt", refusal)
         os.replace(receipt_path, staged / RECEIPT_BLOB)
