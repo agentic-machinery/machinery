@@ -904,7 +904,10 @@ class RemoteChild:
             return None
         self._unreachable_since = None
         state = reply.launches.get(self.n)
-        if state is None or not state.quiet:
+        if state is None:
+            # The server no longer knows a started launch: no evidence can ever arrive, so end typed.
+            raise PlacementImportRefused("launch_missing")
+        if not state.quiet:
             return None
         if self.stopped:
             # A fenced stop discards the run: nothing is imported.

@@ -469,6 +469,15 @@ def test_sol11_3_collected_unit_without_seal_is_a_typed_failure(world: World) ->
     assert world.hands.count("get") == 0
 
 
+def test_sol11_3_started_launch_unknown_to_the_server_is_a_typed_failure(world: World) -> None:
+    """sol-11.3 (same class as the missing seal): a launch the server lost must end typed, not wait forever."""
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    del world.hands.runs[world.h].units[1]
+    with pytest.raises(pl.PlacementImportRefused, match="launch_missing"):
+        child.wait(timeout=3)
+
+
 def test_sol11_3_slow_transfer_after_exit_has_its_own_budget(world: World, clock: FakeClock) -> None:
     """sol-11.3: a slow ``get`` after the unit exited must not spend the provider's wait budget (own deadline)."""
     world.hands.get_delay_s = 2.0  # each chunk takes longer than the whole wait timeout below
@@ -675,6 +684,7 @@ def test_r5_one_publication_from_main_after_import(world: World) -> None:
     delivered = world.record()["final_delivery"]
     assert (delivered["state"], delivered["message_id"]) == ("published", "msg-1")
     assert world.run.commit(world.final) == "done" and len(world.fleet.messages) == 1
+    assert world.record()["final_delivery"] == delivered  # a settled run's publication is never reopened
 
 
 def test_r5a_kill_before_publishing_abandons_with_zero_messages(world: World) -> None:
