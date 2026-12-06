@@ -82,6 +82,7 @@ from .state_helpers import (
 from .subscription_usage import (
     _api_account_cache_ttl_s,
     compute_usage_pace,
+    suppress_on_demand_refresh,
 )
 from .telemetry.response import add_json_telemetry, session_id_from_request
 
@@ -3078,11 +3079,15 @@ def _run_state_scan_warmup(
     global _routing_budget_startup
     try:
         # First: a dispatch launch right after a restart reads this key (#12512).
-        cache_get_or_compute(
-            _ctx_cache_key(ctx, "routing-budget", "dispatch", 0),
-            ROUTING_BUDGET_TTL_S,
-            _routing_budget_compute(ctx, "dispatch", False),
-        )
+        # Read cached/LKG provider state without starting on-demand probes;
+        # _lifespan starts the periodic scheduler right after this first budget
+        # finishes, so Cursor/CodexBar refreshes never run twice concurrently.
+        with suppress_on_demand_refresh():
+            cache_get_or_compute(
+                _ctx_cache_key(ctx, "routing-budget", "dispatch", 0),
+                ROUTING_BUDGET_TTL_S,
+                _routing_budget_compute(ctx, "dispatch", False),
+            )
     except Exception as exc:
         logging.getLogger("state_router").warning("Routing-budget warmup failed: %s", exc)
     finally:

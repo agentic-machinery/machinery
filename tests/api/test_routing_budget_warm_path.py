@@ -366,6 +366,98 @@ def test_monitor_startup_serves_measured_routing_budget_on_first_read(monkeypatc
     asyncio.run(scenario())
 
 
+def test_monitor_startup_warms_routing_budget_before_contending_background_warmers(monkeypatch, tmp_path):
+    """Defect class: a Monitor route breaks under the installed release layout when startup warmers
+    (work projection holding _TASK_SCAN_LOCK and steering/model-stats refresh saturating the GIL)
+    launch before the first routing-budget snapshot finishes warming, leaving
+    GET /api/state/routing-budget in 503 past the install smoke readiness deadline."""
+    from lu_machinery.api import delegate_router, main
+    from lu_machinery.api.product_contribution import EMPTY
+
+    events: list[str] = []
+    lock_acquired_by_projection = threading.Event()
+    release_projection = threading.Event()
+    projection_thread: list[threading.Thread] = []
+
+    def noop(*_args, **_kwargs):
+        pass
+
+    async def idle(*_args, **_kwargs):
+        pass
+
+    def contending_projection(*_args, **_kwargs):
+        events.append("warm_projection_cache")
+
+        def hold_scan_lock():
+            with delegate_router._TASK_SCAN_LOCK:
+                lock_acquired_by_projection.set()
+                release_projection.wait(5)
+
+        t = threading.Thread(target=hold_scan_lock, daemon=True)
+        projection_thread.append(t)
+        t.start()
+        assert lock_acquired_by_projection.wait(5)
+
+    async def contending_steering(*_args, **_kwargs):
+        events.append("steering_refresh")
+
+    def contending_codexbar():
+        events.append("start_periodic_refresh")
+
+    for name in ("preload_all", "install_signal_logging", "seed_manifest_inventory",
+                 "warm_panel_metrics", "warm_pull_requests", "stop_periodic_refresh"):
+        monkeypatch.setattr(main, name, noop)
+    for name in ("refresh_projection_cache_periodically", "refresh_panel_metrics_periodically",
+                 "refresh_pull_requests_periodically", "refresh_orient_periodically"):
+        monkeypatch.setattr(main, name, idle)
+    monkeypatch.setattr(main.isa, "schedule_refresh", noop)
+    monkeypatch.setattr(main, "warm_projection_cache", contending_projection)
+    monkeypatch.setattr(main, "refresh_steering_caches_periodically", contending_steering)
+    monkeypatch.setattr(main, "start_periodic_refresh", contending_codexbar)
+    # Keep the startup wait short so a lock convoy surfaces immediately as 503.
+    monkeypatch.setattr(state_router, "_routing_budget_running_cold_wait_s", lambda: 0.25)
+    monkeypatch.setattr(state_router, "ROUTING_BUDGET_STARTUP_COLD_WAIT_S", 0.05)
+    # Exercise cold-boot Cursor cache miss with on-demand refreshes enabled:
+    # startup warmup must not kick a second Cursor probe before start_periodic_refresh().
+    monkeypatch.setenv("CODEXBAR_ON_DEMAND_REFRESH", "1")
+    subscription_usage._reset_cursor_usage_state_for_tests()
+    cursor_kicks: list[str] = []
+    monkeypatch.setattr(subscription_usage, "trigger_cursor_background_refresh", lambda: cursor_kicks.append("cursor"))
+
+    def compute(**kwargs):
+        with delegate_router._TASK_SCAN_LOCK:
+            events.append("routing_budget_computed")
+        subscription_usage.get_cursor_lane_usage()
+        kwargs["task_generation"].append(state_router._tasks_content_token(kwargs["tasks_dir"]))
+        return {
+            "agents": {"codex": {"in_flight": 1}},
+            "pools": {},
+            "diagnostics": {"data_age_s": 0, "stale": False, "stale_threshold_s": 900},
+        }
+
+    monkeypatch.setattr(state_router, "compute_routing_budget", compute)
+    app = main.create_app(fixture_context(tmp_path), product=EMPTY)
+
+    async def scenario():
+        try:
+            async with main._lifespan(app):
+                transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                    response = await client.get("/api/state/routing-budget")
+        finally:
+            release_projection.set()
+            for t in projection_thread:
+                t.join(5)
+        assert response.status_code == 200, response.text
+        assert isinstance(response.json().get("pools"), dict)
+        assert events[0] == "routing_budget_computed", f"background warmers raced routing-budget: {events}"
+        assert set(events[1:]) >= {"warm_projection_cache", "steering_refresh", "start_periodic_refresh"}
+        assert cursor_kicks == [], f"startup warmup launched duplicate on-demand Cursor refresh: {cursor_kicks}"
+        assert subscription_usage._on_demand_refresh_enabled() is True
+
+    asyncio.run(scenario())
+
+
 def test_handler_timeout_error_before_the_deadline_is_a_500_not_a_504(monkeypatch, tmp_path):
     """Defect class: the request middleware mapped ANY TimeoutError from the handler to the
     504 "Request exceeded 10.0s", so a computation's own TimeoutError (socket.timeout is

@@ -19,7 +19,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -328,8 +328,24 @@ def _periodic_refresh_enabled() -> bool:
     return os.environ.get("PYTEST_CURRENT_TEST") is None
 
 
+_suppress_on_demand_refresh = threading.local()
+
+
+@contextlib.contextmanager
+def suppress_on_demand_refresh() -> Iterator[None]:
+    """Read provider caches without starting on-demand refresh threads in this thread."""
+    depth = getattr(_suppress_on_demand_refresh, "depth", 0)
+    _suppress_on_demand_refresh.depth = depth + 1
+    try:
+        yield
+    finally:
+        _suppress_on_demand_refresh.depth = depth
+
+
 def _on_demand_refresh_enabled() -> bool:
     """Whether a cache miss may start a one-shot background CLI fan-out."""
+    if getattr(_suppress_on_demand_refresh, "depth", 0) > 0:
+        return False
     raw = os.environ.get("CODEXBAR_ON_DEMAND_REFRESH")
     if raw is not None:
         return raw.strip().lower() not in {"0", "false", "off", "no"}
