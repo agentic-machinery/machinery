@@ -1916,8 +1916,8 @@ def archive_expired_branches(repo_root: Path, *, apply: bool, github: GitHubRead
     index, error = github.pull_index(repo_root)
     try:
         tips = _ref_tips(repo_root) if index is not None else {}
-    except RuntimeError as exc:
-        index, error = None, str(exc)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        index, error = None, f"cannot list branch tips ({type(exc).__name__}: {exc})"
     if index is None:
         return {"ok": error == GITHUB_DEFERRED, "action": "deferred" if error == GITHUB_DEFERRED else "error",
                 "error": error, "classes": {}, "archived": [], "would_archive": []}
@@ -2527,7 +2527,7 @@ def main(argv: list[str] | None = None) -> int:
             # batch_state/ and .agent/ live under the state root, which a detached plane keeps apart
             # from the product checkout.
         state_roots = [state_root()]
-    except (MachineryConfigError, FleetRepoError) as exc:
+    except (MachineryConfigError, FleetRepoError, OSError) as exc:
         parser.error(str(exc))
     receipt = build_receipt(repo_roots, apply=bool(args.apply), **({"git_maintenance": True} if args.git_maintenance else {}))
     if fleet_missing is not None:
