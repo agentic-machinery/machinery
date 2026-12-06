@@ -585,6 +585,13 @@ METADATA_ONLY_RELEASE_MANIFESTS = frozenset(
         # SHA-256 digests from scripts/audit/curriculum_manifest_canary.py.
         # No learner-visible text; the manifest only checks artifact integrity.
         "curriculum/l2-uk-en/curriculum_manifest.sha256.json",
+        # Generated per-level English decision records from
+        # scripts/curriculum/arc/generate_decisions.py (docs/epics/ excerpts
+        # and SHA-256 digests). No learner-visible page renders them (LU #13731).
+        "curriculum/l2-uk-en/lesson-plans/a1/_decisions.yaml",
+        "curriculum/l2-uk-en/lesson-plans/a2/_decisions.yaml",
+        "curriculum/l2-uk-en/lesson-plans/b1/_decisions.yaml",
+        "curriculum/l2-uk-en/lesson-plans/b2/_decisions.yaml",
         # Storage classification sidecar: base and generator Git hashes, table
         # SHA-256, and row/byte counts per class. No learner-visible text (#12750).
         "registry/artifacts/classification-v1.meta.json",

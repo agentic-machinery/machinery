@@ -3843,7 +3843,7 @@ _FORMATTED_OUTPUTS = {
     "string-spacing": json.dumps({"word": "щодня", "v": "1. 0"}, indent=2),
     "literal-markers": "ESUM: (*dьnь), (*sъ dьnь)",
     "detached-mark": "VESUM: за ́мок",
-    "word-inside": "VESUM: stage",
+    "word-inside": "VESUM: xCEFRx",
 }
 
 
@@ -3916,7 +3916,7 @@ def test_ukrainian_excerpt_copied_across_formatting_supports_approval(monkeypatc
     ("string-spacing", '"v": "1.0"'),
     ("literal-markers", "ESUM: (dьnь), (sъ dьnь)"),
     ("detached-mark", "VESUM: за́мок"),
-    ("word-inside", "tag"),
+    ("word-inside", "CEFR"),
     ("number", '"best_confidence": 0'),
     ("number", '"best_confidence": 0.80'),
     ("number", "8"),
