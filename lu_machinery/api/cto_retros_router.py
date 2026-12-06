@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+import unicodedata
 from collections.abc import Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -67,6 +68,9 @@ _DECISION_KEYS = frozenset(
     {"id", "change", "repo", "milestone", "issues", "owner", "status", "status_reason", "evidence", "updated"}
 )
 _NO_STORE_HEADERS = {"Cache-Control": "no-store"}
+# Controls, format (bidi), surrogate, private-use and unassigned code points: a surrogate cannot be
+# encoded in the JSON response, and the others hide or reorder what the page shows.
+_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn"})
 
 
 class _Invalid(ValueError):
@@ -93,13 +97,16 @@ def _retros_dir() -> tuple[Path | None, str | None]:
         root = resolve_work_private_root(resolve_primary_repo_root(default_collection_root()))
     except (ValueError, OSError):
         return None, "infra_root_unconfigured"
-    path = root.joinpath(*RETROS_REL)
-    try:
-        mode = path.lstat().st_mode
-    except OSError:
-        return None, "retros_dir_missing"
-    if not stat.S_ISDIR(mode):
-        return None, "retros_dir_not_directory"
+    # Each of docs/, docs/cto/ and docs/cto/retros/ must be a real directory, never a symlink.
+    path = root
+    for part in RETROS_REL:
+        path = path / part
+        try:
+            mode = path.lstat().st_mode
+        except OSError:
+            return None, "retros_dir_missing"
+        if not stat.S_ISDIR(mode):
+            return None, "retros_dir_not_directory"
     return path, None
 
 
@@ -138,6 +145,14 @@ def _plain(value: str) -> str:
     return "".join(parts)
 
 
+def _visible(value: str, where: str) -> str:
+    """``value`` as one line, or ``_Invalid`` when it holds a character the response or page cannot show as is."""
+    line = " ".join(value.split())
+    if any(unicodedata.category(character) in _HIDDEN_CATEGORIES for character in line):
+        raise _Invalid(f"{where}: has a control, format, surrogate or unassigned character")
+    return line
+
+
 def _text(raw: dict[str, Any], key: str, where: str, *, required: bool = True, nullable: bool = False) -> str | None:
     value = raw.get(key)
     if value is None and nullable:
@@ -146,7 +161,7 @@ def _text(raw: dict[str, Any], key: str, where: str, *, required: bool = True, n
         raise _Invalid(f"{where}.{key}: must be a string")
     if len(value) > _MAX_TEXT:
         raise _Invalid(f"{where}.{key}: longer than {_MAX_TEXT} characters")
-    text = _plain(value)
+    text = _plain(_visible(value, f"{where}.{key}"))
     if required and not text:
         raise _Invalid(f"{where}.{key}: must not be empty")
     return text
@@ -170,7 +185,7 @@ def _string_list(raw: dict[str, Any], key: str, where: str) -> list[str]:
     for index, item in enumerate(value):
         if not isinstance(item, str) or not item.strip() or len(item) > _MAX_TEXT:
             raise _Invalid(f"{where}.{key}[{index}]: must be a non-empty string of at most {_MAX_TEXT} characters")
-    return value
+    return [_visible(item, f"{where}.{key}[{index}]") for index, item in enumerate(value)]
 
 
 def _decision(raw: Any, index: int, retro: date, seen: set[str]) -> dict[str, Any]:
@@ -201,14 +216,14 @@ def _decision(raw: Any, index: int, retro: date, seen: set[str]) -> dict[str, An
             raise _Invalid(f"{where}.issues[{item_index}]: must be owner/name#number")
         issues.append({"ref": item, "url": f"https://github.com/{issue.group(1)}/issues/{issue.group(2)}"})
     evidence: list[dict[str, str | None]] = []
+    # Items arrive as one visible line each (``_string_list``).
     for item in _string_list(raw, "evidence", where):
-        stripped = item.strip()
-        prefix = stripped[:-40]
-        if _COMMIT_URL_RE.fullmatch(stripped) and not scan_text(stripped) and redact_text(prefix) == prefix:
-            evidence.append({"text": stripped, "url": stripped})
+        prefix = item[:-40]
+        if _COMMIT_URL_RE.fullmatch(item) and not scan_text(item) and redact_text(prefix) == prefix:
+            evidence.append({"text": item, "url": item})
             continue
         line = _plain(item)
-        url = stripped if _HTTPS_URL_RE.fullmatch(stripped) and line == stripped else None
+        url = item if _HTTPS_URL_RE.fullmatch(item) and line == item else None
         evidence.append({"text": line, "url": url})
     return {
         "id": decision_id,
