@@ -11,8 +11,9 @@ stand-in for the remote half, so the fault cases can be proven without a second 
   remote release.
 * ``PlacementRun``: the main-side placement record. One durable ``starting`` row per launch before ``start``,
   which is sent once; cancellation is a durable mark that needs no PID; ``RemoteChild`` opens the import barrier
-  only when the unit is collected, its cgroup is gone and its seal is present; ``commit`` is the single locked
-  decision that promotes the result and opens the one Fleet publication.
+  only when the unit is collected, its cgroup is gone and its seal is present; ``prepare`` refuses a checkout the
+  boundary would refuse before any start; ``commit`` is the single locked decision, durably claimed before the
+  verified result becomes visible, that promotes it and opens the one Fleet publication.
 * ``reconcile``: index-first charge recovery, run with no lock held during remote calls.
 
 Nothing here is wired into ``worker.py`` or admission yet; ``PlacementSettings.enabled`` is false by default and no
@@ -108,7 +109,7 @@ class PlacementSettings:
     import_seconds: float = 600.0
     unreachable_grace_s: float = 120.0
     retry_interval_s: float = 1.0
-    final_delivery_max_bytes: int = 256 * 1024
+    seal_max_bytes: int = 256 * 1024
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object] | None) -> PlacementSettings:
@@ -146,9 +147,25 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
+def _mkdir_durable(directory: Path) -> None:
+    """Create ``directory`` and any missing ancestors, syncing each new entry's parent so the path survives a crash."""
+    missing = []
+    cursor = directory
+    while not cursor.is_dir():
+        missing.append(cursor)
+        cursor = cursor.parent
+    for path in reversed(missing):
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            if not path.is_dir():
+                raise
+        _fsync_dir(path.parent)
+
+
 def _write_json(path: Path, doc: Mapping[str, object], *, exclusive: bool = False) -> None:
     """Write beside the target, fsync the file, rename (or link when exclusive), then fsync the directory."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _mkdir_durable(path.parent)
     staged = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         with open(staged, "x", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as stream:
@@ -236,7 +253,8 @@ class Hands(Protocol):
 
     def prepare(self, h: str, task_id: str, nonce: str, spec: Mapping[str, str]) -> Mapping[str, object]: ...
 
-    def put(self, h: str, name: str, sha256: str, total: int, offset: int, chunk: bytes) -> int: ...
+    def put(self, h: str, name: str, sha256: str, total: int, offset: int, chunk: bytes, *,
+            timeout: float) -> int: ...
 
     def start(self, h: str, n: int, launch_digest: str) -> str: ...
 
@@ -244,7 +262,7 @@ class Hands(Protocol):
 
     def stop(self, h: str, *, linger: bool = False) -> None: ...
 
-    def get(self, h: str, n: int, name: str, offset: int, limit: int) -> bytes: ...
+    def get(self, h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes: ...
 
     def release(self, h: str) -> None: ...
 
@@ -298,7 +316,9 @@ def place(
     """Choose where one task runs. Off by default: no snapshot (no SSH) is read and main is returned.
 
     A missing, stale or unhealthy snapshot makes that server ineligible with its reason; unknown state is never
-    read as spare capacity. Ties go to main.
+    read as spare capacity. A server must fit the class's reserves before its weight ranks it: weights order
+    eligible servers and never change what a task needs. An explicit ``server`` (main included) is honoured or
+    refused, never replaced. Ties go to main.
     """
     if not settings.enabled:
         if canary or server not in (None, MAIN):
@@ -306,21 +326,23 @@ def place(
         return Decision(MAIN, "placement: off")
     if canary and not canary_override:
         raise PlacementError("placement_canary_refused", "the canary needs the operator-local override")
+    if server == MAIN:
+        return Decision(MAIN, "--server main")
     taken = snapshots()
     scores: dict[str, float] = {}
     refused: dict[str, str] = {}
 
-    def score(snap: Snapshot) -> float:
-        fit = min(snap.free_memory / task_class.memory, snap.free_cpu / task_class.cpu)
-        weight = WEIGHTS.get(snap.weight)
-        if weight is None:
+    def fit(snap: Snapshot) -> float:
+        return min(snap.free_memory / task_class.memory, snap.free_cpu / task_class.cpu)
+
+    def weight(snap: Snapshot) -> float:
+        value = WEIGHTS.get(snap.weight)
+        if value is None:
             raise PlacementError("placement_weight_invalid", f"{snap.server}: {snap.weight!r}")
-        if snap.weight == "manual_only" and server == snap.server:
-            weight = 1.0
-        return weight * fit
+        return value
 
     main_snap = taken.get(MAIN)
-    scores[MAIN] = score(main_snap) if main_snap is not None else 0.0
+    scores[MAIN] = weight(main_snap) * fit(main_snap) if main_snap is not None else 0.0
     for name, snap in sorted(taken.items()):
         if name == MAIN:
             continue
@@ -336,13 +358,17 @@ def place(
             refused[name] = "class_not_placeable"
         elif open_charges(name) >= snap.worker_limit:
             refused[name] = "worker_limit"
-        else:
-            value = score(snap)
-            if value < 1.0:
-                refused[name] = "does_not_fit"
+        elif fit(snap) < 1.0:
+            refused[name] = "does_not_fit"
+        elif snap.weight == "manual_only":
+            if server == name:
+                scores[name] = fit(snap)
             else:
-                scores[name] = value
-    if server is not None and server != MAIN:
+                weight(snap)
+                refused[name] = "manual_only"
+        else:
+            scores[name] = weight(snap) * fit(snap)
+    if server is not None:
         if server not in scores:
             raise PlacementError("placement_server_ineligible", f"{server}: {refused.get(server, 'unknown')}")
         return Decision(server, "--server", scores, refused)
@@ -351,6 +377,9 @@ def place(
 
 
 # ------------------------------------------------------------------------------------------------ charges
+
+# A reachability quarantine clears after a clean reconciliation; these need an operator.
+_STICKY_QUARANTINE = frozenset({"stray", "inventory_invalid"})
 
 
 @dataclass(frozen=True)
@@ -393,13 +422,23 @@ class ChargeIndex:
         return self._charge(server, doc, path)
 
     def entries(self, server: str) -> list[Charge]:
+        """Every open charge. An entry released between the listing and its read is skipped; an unreadable or
+        corrupt one raises, so it can never be counted as free capacity."""
         directory = self.root / server
         try:
             names = sorted(directory.iterdir())
         except FileNotFoundError:
             return []
-        return [self._charge(server, _read_json(path), path) for path in names
-                if path.suffix == ".json" and not path.name.startswith(".")]
+        charges = []
+        for path in names:
+            if path.suffix != ".json" or path.name.startswith("."):
+                continue
+            try:
+                doc = _read_json(path)
+            except FileNotFoundError:
+                continue
+            charges.append(self._charge(server, doc, path))
+        return charges
 
     def servers(self) -> list[str]:
         try:
@@ -414,10 +453,20 @@ class ChargeIndex:
         _unlink_durable(self._path(server, task_id, nonce))
 
     def quarantine(self, server: str, reason: str) -> None:
+        """Quarantine a server; a reachability reason never replaces one that needs an operator."""
+        if self.quarantine_reason(server) in _STICKY_QUARANTINE and reason not in _STICKY_QUARANTINE:
+            return
         _write_json(self.root / server / ".quarantine", {"reason": reason, "at": time.time()})
 
+    def quarantine_reason(self, server: str) -> str | None:
+        try:
+            doc = _read_json(self.root / server / ".quarantine")
+        except FileNotFoundError:
+            return None
+        return str(doc.get("reason"))
+
     def quarantined(self, server: str) -> bool:
-        return (self.root / server / ".quarantine").exists()
+        return self.quarantine_reason(server) is not None
 
     def clear_quarantine(self, server: str) -> None:
         _unlink_durable(self.root / server / ".quarantine")
@@ -455,43 +504,16 @@ def launch_digest(task_id: str, nonce: str, server: str, n: int, inputs_sha256: 
     return _sha256(text.encode())
 
 
-def check_prepare(report: Mapping[str, object], expected: Mapping[str, str]) -> None:
+def check_prepare(report: object, expected: Mapping[str, str]) -> None:
     """Refuse a checkout the read-only boundary would refuse (linked worktree, branch, registered origin, pins)."""
-    for key in ("linked_worktree",):
-        if report.get(key) is not True:
-            raise PlacementError(f"placement_prepare_mismatch:{key}")
+    if not isinstance(report, Mapping):
+        raise PlacementError("placement_prepare_mismatch:report")
+    if report.get("linked_worktree") is not True:
+        raise PlacementError("placement_prepare_mismatch:linked_worktree")
     for key in ("branch", "origin_url", "head", "base"):
         value = report.get(key)
         if not isinstance(value, str) or not value or value != expected.get(key):
             raise PlacementError(f"placement_prepare_mismatch:{key}")
-
-
-def upload(hands: Hands, h: str, blobs: Mapping[str, bytes], settings: PlacementSettings) -> None:
-    """Send input blobs; the run's aggregate is checked before the first byte, and a cut transfer resumes."""
-    for name in blobs:
-        if not _BLOB.fullmatch(name):
-            raise PlacementError("placement_upload_refused:name", repr(name))
-    total = sum(len(data) for data in blobs.values())
-    if total > settings.upload_budget_bytes:
-        raise PlacementError("placement_upload_refused:budget", f"{total} > {settings.upload_budget_bytes}")
-    for name, data in blobs.items():
-        digest = _sha256(data)
-        offset = 0
-        attempts = 0
-        while True:
-            chunk = data[offset:offset + settings.chunk_bytes]
-            try:
-                offset = hands.put(h, name, digest, len(data), offset, chunk)
-            except HandsReplyLost:
-                # A resend at the same offset is idempotent: the server answers with the length it committed.
-                attempts += 1
-                if attempts > 3:
-                    raise PlacementError("placement_upload_refused:interrupted", name) from None
-                continue
-            except HandsRefused as exc:
-                raise PlacementError(f"placement_upload_refused:{exc.code}", name) from None
-            if offset >= len(data):
-                break
 
 
 @dataclass
@@ -503,32 +525,95 @@ class Clock:
     sleep: Callable[[float], None] = time.sleep
 
 
+def upload(hands: Hands, h: str, blobs: Mapping[str, bytes], settings: PlacementSettings,
+           clock: Clock | None = None) -> None:
+    """Send input blobs; the run's aggregate is checked before the first byte, and a cut transfer resumes.
+
+    The whole upload has the transfer budget (``import_seconds``); each request carries what is left of it, and a
+    reply that arrives after it is not accepted. The server's committed offset must lie within the blob.
+    """
+    clock = clock or Clock()
+    for name in blobs:
+        if not _BLOB.fullmatch(name):
+            raise PlacementError("placement_upload_refused:name", repr(name))
+    total = sum(len(data) for data in blobs.values())
+    if total > settings.upload_budget_bytes:
+        raise PlacementError("placement_upload_refused:budget", f"{total} > {settings.upload_budget_bytes}")
+    deadline = clock.now() + settings.import_seconds
+    for name, data in blobs.items():
+        digest = _sha256(data)
+        offset = 0
+        attempts = 0
+        while True:
+            remaining = deadline - clock.now()
+            if remaining <= 0:
+                raise PlacementError("placement_upload_refused:deadline", name)
+            chunk = data[offset:offset + settings.chunk_bytes]
+            try:
+                committed = hands.put(h, name, digest, len(data), offset, chunk, timeout=remaining)
+            except HandsReplyLost:
+                # A resend at the same offset is idempotent: the server answers with the length it committed.
+                attempts += 1
+                if attempts > 3:
+                    raise PlacementError("placement_upload_refused:interrupted", name) from None
+                continue
+            except HandsRefused as exc:
+                raise PlacementError(f"placement_upload_refused:{exc.code}", name) from None
+            if clock.now() > deadline:
+                raise PlacementError("placement_upload_refused:deadline", name)
+            if isinstance(committed, bool) or not isinstance(committed, int) or not offset <= committed <= len(data):
+                raise PlacementError("placement_upload_refused:offset_invalid", name)
+            offset = committed
+            if offset == len(data):
+                break
+
+
 class Publisher(Protocol):
     def publish(self, key: str, channel: str, sender: str, recipient: str, body: str) -> str: ...
 
 
-def validate_final_delivery(doc: object, *, key: str, sender: str, settings: PlacementSettings) -> dict[str, str]:
-    """Re-check the deferred Fleet request on main before it may be published."""
-    if not isinstance(doc, dict):
-        raise PlacementImportRefused("delivery_invalid", "not an object")
-    values = {name: doc.get(name) for name in ("key", "channel", "sender", "recipient", "body")}
-    if not all(isinstance(value, str) and value for value in values.values()):
-        raise PlacementImportRefused("delivery_invalid", "a field is missing or empty")
-    checked = {name: str(value) for name, value in values.items()}
-    if checked["key"] != key:
+_DELIVERY_FIELDS = frozenset({"key", "channel", "sender", "recipient", "body"})
+
+
+def validate_final_delivery(doc: object, *, key: str, sender: str, recipient: str | None) -> dict[str, str]:
+    """Re-check the deferred Fleet request on main with the launcher broker's own rules.
+
+    ``recipient`` is main's binding from the task record (``write_boundary._final_delivery``); the remote host
+    never chooses it. A run without a binding has no delivery target, so any request is refused.
+    """
+    if recipient is None:
+        raise PlacementImportRefused("delivery_invalid", "this run binds no final delivery target")
+    if not isinstance(doc, dict) or set(doc) != _DELIVERY_FIELDS or not all(
+            isinstance(value, str) for value in doc.values()):
+        raise PlacementImportRefused("delivery_invalid", "takes key, channel, sender, recipient and body strings")
+    if doc["key"] != key:
         raise PlacementImportRefused("delivery_invalid", "another run's key")
-    if checked["sender"] != sender:
-        raise PlacementImportRefused("delivery_invalid", "another sender")
-    if len(checked["body"].encode()) > settings.final_delivery_max_bytes:
-        raise PlacementImportRefused("delivery_invalid", "body too large")
-    return checked
+    if doc["sender"] != sender or doc["recipient"] != recipient:
+        raise PlacementImportRefused("delivery_invalid", "the sender must be this task and the recipient its dispatcher")
+    if not write_boundary._FLEET_CHANNEL.fullmatch(doc["channel"]):
+        raise PlacementImportRefused("delivery_invalid", "channel is malformed")
+    try:
+        encoded = doc["body"].encode("utf-8") if doc["body"].strip() else b""
+    except UnicodeEncodeError:
+        encoded = b""
+    if not 0 < len(encoded) <= write_boundary._MAX_FINAL_BODY:
+        raise PlacementImportRefused("delivery_invalid", "body must be non-empty UTF-8 text within the limit")
+    return {name: str(value) for name, value in doc.items()}
+
+
+def _load_json(data: bytes, code: str) -> object:
+    """Remote bytes to JSON; every decode failure (encoding, syntax, depth) is the typed refusal ``code``."""
+    try:
+        return json_depth.loads(data.decode("utf-8"), max_depth=_JSON_MAX_DEPTH)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise PlacementImportRefused(code) from None
 
 
 class PlacementRun:
     """The main-side placement record of one run and every transition on it.
 
     Every transition reads and writes the record under ``task_state_lock``; no ``Hands`` call is made with that
-    lock held.
+    lock held. The durable cancel mark governs every transition that can end the run.
     """
 
     def __init__(self, path: Path, hands: Hands, settings: PlacementSettings, *, clock: Clock | None = None,
@@ -542,19 +627,22 @@ class PlacementRun:
     # -- record
 
     @classmethod
-    def create(cls, state_dir: Path, *, task_id: str, nonce: str, server: str, mode: str, sender: str,
-               hard_deadline: float, hands: Hands, settings: PlacementSettings, clock: Clock | None = None,
-               publisher: Publisher | None = None) -> PlacementRun:
+    def create(cls, state_dir: Path, *, task_record: Mapping[str, object], task_id: str, nonce: str, server: str,
+               mode: str, hard_deadline: float, hands: Hands, settings: PlacementSettings,
+               clock: Clock | None = None, publisher: Publisher | None = None) -> PlacementRun:
+        """``task_record`` is the dispatcher's record; its final-delivery recipient is bound here, once."""
         _check_identity(task_id, nonce)
         if not settings.enabled:
             raise PlacementError("placement_disabled")
         if server == MAIN or hands.server != server:
             raise PlacementError("placement_server_invalid", repr(server))
+        target = write_boundary._final_delivery(dict(task_record), task_id, nonce)
         path = state_dir / f"{task_id}.{nonce}.placement.json"
         _write_json(path, {
             "task_id": task_id, "nonce": nonce, "server": server, "h": run_hash(task_id, nonce), "mode": mode,
-            "sender": sender, "status": "running", "error": None, "launches": {}, "client_cancel_nonce": None,
-            "committed": False, "final_delivery": None, "result": None, "hard_deadline": hard_deadline,
+            "sender": task_id, "recipient": target[0] if target else None, "status": "running", "error": None,
+            "prepared": None, "launches": {}, "client_cancel_nonce": None, "committed": False, "commit": None,
+            "final_delivery": None, "result": None, "hard_deadline": hard_deadline,
         }, exclusive=True)
         return cls(path, hands, settings, clock=clock, publisher=publisher)
 
@@ -572,19 +660,65 @@ class PlacementRun:
     def import_root(self) -> Path:
         return self.path.with_name(self.path.name.removesuffix(".placement.json") + ".import")
 
-    def _settle(self, record: dict[str, Any], status: str, error: str | None) -> None:
+    @staticmethod
+    def _settle(record: dict[str, Any], status: str, error: str | None) -> None:
         if record["status"] in TERMINAL:
             return
         record["status"] = status
         record["error"] = error
 
-    # -- start
+    @staticmethod
+    def _end(record: dict[str, Any], error: str) -> None:
+        """End an uncommitted run: an accepted cancel wins over any failure reason."""
+        if record["committed"]:
+            return
+        if record["client_cancel_nonce"] is not None:
+            PlacementRun._settle(record, "cancelled", None)
+        else:
+            PlacementRun._settle(record, "failed", error)
+
+    def fail(self, error: str) -> str:
+        """Settle a typed failure (or ``cancelled`` when the mark is set); a committed run is left to commit."""
+        with self._locked() as record:
+            self._end(record, error)
+            return str(record["status"])
+
+    def _quarantine(self) -> None:
+        ChargeIndex(self.path.parent).quarantine(self.hands.server, "placement_unreachable")
+
+    # -- prepare and start
+
+    def prepare(self, spec: Mapping[str, str]) -> bool:
+        """Ask the server for the run's checkout and refuse it before any start unless the boundary would accept it.
+
+        ``spec`` names the branch, registered origin, head and base the run is pinned to.
+        """
+        record = self.read()
+        try:
+            report = self.hands.prepare(record["h"], record["task_id"], record["nonce"], spec)
+        except HandsRefused as exc:
+            self.fail(f"placement_prepare_refused:{exc.code}")
+            return False
+        except (HandsUnreachable, HandsReplyLost):
+            self._quarantine()
+            self.fail("placement_unreachable")
+            return False
+        try:
+            check_prepare(report, spec)
+        except PlacementError as exc:
+            self.fail(exc.code)
+            return False
+        with self._locked() as record:
+            if record["status"] in TERMINAL:
+                return False
+            record["prepared"] = {"head": spec["head"], "base": spec["base"]}
+        return True
 
     def start(self, n: int, inputs_sha256: str) -> RemoteChild | None:
         """Start launch ``n`` once. ``None`` means the run settled without a provider run on this server.
 
         Nothing returned here authorizes a run elsewhere: a refusal, a lost reply and an unreachable server all
-        settle ``failed`` and the CTO re-dispatches as a new task.
+        settle ``failed`` (``cancelled`` when the mark is set) and the CTO re-dispatches as a new task.
         """
         with self._locked() as record:
             if record["status"] in TERMINAL:
@@ -592,6 +726,8 @@ class PlacementRun:
             if record["client_cancel_nonce"] is not None:
                 self._settle(record, "cancelled", None)
                 return None
+            if not record["prepared"]:
+                raise PlacementError("placement_not_prepared")
             if str(n) in record["launches"]:
                 # A launch number is used once; a restart that finds it never sends a second start.
                 raise PlacementError("placement_launch_exists", str(n))
@@ -602,15 +738,13 @@ class PlacementRun:
                 "launch_id": f"{record['task_id']}:{record['nonce']}:{n}", "state": "starting",
                 "invocation_id": None,
             }
+            record["current_launch"] = n
         try:
             invocation = self.hands.start(h, n, digest)
         except HandsRefused as exc:
             self._start_failed(n, f"placement_start_refused:{exc.code}")
             return None
-        except (HandsReplyLost, TimeoutError, ValueError):
-            self._start_failed(n, "placement_start_unknown")
-            return None
-        except HandsUnreachable:
+        except (HandsReplyLost, HandsUnreachable, TimeoutError, ValueError):
             self._start_failed(n, "placement_start_unknown")
             return None
         if not isinstance(invocation, str) or not invocation:
@@ -623,20 +757,21 @@ class PlacementRun:
         return RemoteChild(self, n)
 
     def _start_failed(self, n: int, error: str) -> None:
-        """Fenced stop, then check: a quiet server settles ``error``; no answer settles ``placement_unreachable``."""
+        """Fenced stop, then check: a quiet server settles ``error`` (``cancelled`` when marked); no proof of
+        quiet settles ``placement_unreachable`` and quarantines the server."""
         h = self.read()["h"]
         try:
             self.hands.stop(h)
             reply = self.hands.check(h)
-            quiet = reply.fence and all(state.quiet for state in reply.launches.values())
+            quiet = _check_reply_valid(reply) and reply.fence and all(
+                state.quiet for state in reply.launches.values())
         except (HandsUnreachable, HandsReplyLost):
             quiet = False
         with self._locked() as record:
             record["launches"][str(n)]["state"] = "stopped" if quiet else "unknown"
-            self._settle(record, "failed", error if quiet else "placement_unreachable")
+            self._end(record, error if quiet else "placement_unreachable")
         if not quiet:
-            ChargeIndex(self.path.parent).quarantine(self.hands.server, "placement_unreachable")
-        return None
+            self._quarantine()
 
     def recover_starting(self) -> None:
         """After a supervisor restart: a launch left at ``starting`` is never re-sent; it is fenced and settled."""
@@ -661,7 +796,7 @@ class PlacementRun:
             try:
                 self.hands.stop(h)
             except (HandsUnreachable, HandsReplyLost):
-                ChargeIndex(self.path.parent).quarantine(self.hands.server, "placement_unreachable")
+                self._quarantine()
         return "cancel_marked"
 
     def cancel_marked(self) -> bool:
@@ -670,39 +805,55 @@ class PlacementRun:
     # -- commit and publish
 
     def commit(self, final_dest: Path | None) -> str:
-        """The single locked decision: cancellation and the publish deadline are read here, and only a run that
-        passes them promotes its result and opens its one Fleet publication. Returns the record status."""
-        imported = self._imported()
-        n, staged = imported if imported is not None else (None, None)
+        """The single locked decision for the run's current launch.
+
+        Cancellation and the publish deadline are read here. A run that passes them records its commit claim
+        durably, then promotes the verified bytes of exactly that launch and opens its one Fleet publication.
+        Re-entry observes the claim and never promotes or publishes again. Returns the record status.
+        """
         delivery: dict[str, str] | None = None
-        if staged is not None and (staged / DELIVERY_BLOB).exists():
-            record = self.read()
-            doc = json_depth.loads((staged / DELIVERY_BLOB).read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
-            delivery = validate_final_delivery(doc, key=self.delivery_key(record), sender=record["sender"],
-                                               settings=self.settings)
         with self._locked() as record:
-            if record["status"] in TERMINAL:
+            if record["status"] in TERMINAL or record["committed"]:
                 return str(record["status"])
+            n = record.get("current_launch")
+            found = record["launches"].get(str(n)) if n is not None else None
+            launch: dict[str, Any] = found if isinstance(found, dict) else {}
+            staged = self.import_root / str(n)
+            imported = launch.get("state") == "imported"
+            has_delivery = imported and DELIVERY_BLOB in launch.get("files", {})
             publish_by = float(record["hard_deadline"]) + self.settings.import_seconds
             if record["client_cancel_nonce"] is not None:
-                record["final_delivery"] = {"state": "abandoned", "reason": "cancelled"} if delivery else None
+                record["final_delivery"] = {"state": "abandoned", "reason": "cancelled"} if has_delivery else None
                 self._settle(record, "cancelled", None)
-            elif staged is None:
+            elif not imported:
                 self._settle(record, "failed", "placement_not_imported")
             elif self.clock.wall() > publish_by:
-                record["final_delivery"] = {"state": "abandoned", "reason": "expired"} if delivery else None
+                record["final_delivery"] = {"state": "abandoned", "reason": "expired"} if has_delivery else None
                 self._settle(record, "timeout", "placement_publish_expired")
             else:
-                if final_dest is not None and (staged / "final").exists():
-                    _install(staged / "final", final_dest)
-                    record["result"] = {"state": "promoted", "launch": n, "path": str(final_dest)}
-                record["committed"] = True
-                record["final_delivery"] = (
-                    {"state": "publishing", "key": delivery["key"], "channel": delivery["channel"],
-                     "body_sha256": _sha256(delivery["body"].encode())}
-                    if delivery else {"state": "none"})
+                try:
+                    delivery = self._verified_delivery(record, launch, staged)
+                    promote = final_dest is not None and "final" in launch["files"]
+                    if promote:
+                        _verify_file(staged / "final", launch["files"]["final"])
+                except PlacementError as exc:
+                    self._settle(record, "failed", exc.code)
+                else:
+                    record["committed"] = True
+                    record["commit"] = {"launch": n}
+                    record["result"] = {"state": "promoting", "launch": n, "path": str(final_dest)} if promote else None
+                    record["final_delivery"] = (
+                        {"state": "publishing", "key": delivery["key"], "channel": delivery["channel"],
+                         "body_sha256": _sha256(delivery["body"].encode())}
+                        if delivery else {"state": "none"})
+                    _write_json(self.path, record)  # the claim is durable before anything becomes visible
+                    if promote:
+                        assert final_dest is not None
+                        _install(staged / "final", final_dest)
+                        record["result"]["state"] = "promoted"
             status = str(record["status"])
-        if status in TERMINAL:
+            committed = bool(record["committed"])
+        if not committed:
             shutil.rmtree(self.import_root, ignore_errors=True)
             return status
         if delivery is None:
@@ -710,6 +861,14 @@ class PlacementRun:
                 self._settle(record, "done", None)
             return "done"
         return self._publish(delivery)
+
+    def _verified_delivery(self, record: Mapping[str, Any], launch: Mapping[str, Any],
+                           staged: Path) -> dict[str, str] | None:
+        if DELIVERY_BLOB not in launch["files"]:
+            return None
+        data = _verify_file(staged / DELIVERY_BLOB, launch["files"][DELIVERY_BLOB])
+        return validate_final_delivery(_load_json(data, "delivery_invalid"), key=self.delivery_key(record),
+                                       sender=record["sender"], recipient=record["recipient"])
 
     def _publish(self, delivery: Mapping[str, str]) -> str:
         if self.publisher is None:
@@ -728,49 +887,61 @@ class PlacementRun:
         return "done"
 
     def recover_after_supervisor_death(self) -> str:
-        """Called only once the supervisor's death is proven. Never re-sends: an open publication is ``unknown``."""
+        """Called only once the supervisor's death is proven. Never re-sends: an open publication is ``unknown``.
+
+        A committed run finishes promoting its verified result (the claim already made it final); an uncommitted
+        one is ``cancelled`` when marked, else ``crashed`` with its delivery abandoned.
+        """
         with self._locked() as record:
             if record["status"] in TERMINAL:
                 return str(record["status"])
-            delivery = record["final_delivery"]
-            if isinstance(delivery, dict) and delivery.get("state") == "publishing":
-                record["final_delivery"] = {**delivery, "state": "unknown", "reason": "crashed"}
-            elif not record["committed"]:
+            if record["committed"]:
+                result = record["result"]
+                if isinstance(result, dict) and result.get("state") == "promoting":
+                    launch = record["launches"][str(result["launch"])]
+                    staged = self.import_root / str(result["launch"])
+                    _verify_file(staged / "final", launch["files"]["final"])
+                    _install(staged / "final", Path(result["path"]))
+                    result["state"] = "promoted"
+                delivery = record["final_delivery"]
+                if isinstance(delivery, dict) and delivery.get("state") == "publishing":
+                    record["final_delivery"] = {**delivery, "state": "unknown", "reason": "crashed"}
+                self._settle(record, "crashed", None)
+            elif record["client_cancel_nonce"] is not None:
+                self._settle(record, "cancelled", None)
+            else:
                 record["final_delivery"] = {"state": "abandoned", "reason": "crashed"}
-            self._settle(record, "crashed", None)
-            return "crashed"
+                self._settle(record, "crashed", None)
+            return str(record["status"])
 
     @staticmethod
     def delivery_key(record: Mapping[str, Any]) -> str:
         return f"dispatch-final:{record['task_id']}:{record['nonce']}"
 
-    def _imported(self) -> tuple[int, Path] | None:
-        record = self.read()
-        done = [int(key) for key, launch in record["launches"].items() if launch.get("state") == "imported"]
-        if not done:
-            return None
-        n = max(done)
-        return n, self.import_root / str(n)
-
     # -- import
 
-    def import_launch(self, n: int) -> int:
-        """Fetch, verify and stage launch ``n``'s sealed files privately; returns the sealed exit status.
+    def import_launch(self, n: int) -> int | None:
+        """Fetch, verify and stage launch ``n``'s sealed files privately; returns the sealed exit status, or
+        ``None`` when the durable cancel mark wins (nothing is kept).
 
         Runs as its own phase with its own budget (``import_seconds``): a slow transfer never counts against the
-        provider's deadline, and the result is not installed until ``commit``.
+        provider's deadline. Files land in ``<n>.partial`` and become the immutable ``<n>`` only after the receipt
+        and the deferred delivery pass; the result is not installed until ``commit``.
         """
         record = self.read()
-        h = record["h"]
         launch = record["launches"][str(n)]
+        if launch["state"] == "imported":
+            return int(launch["exit_status"])
+        if record["client_cancel_nonce"] is not None:
+            return None
+        h = record["h"]
         deadline = self.clock.now() + self.settings.import_seconds
-        staged = self.import_root / str(n)
-        staged.mkdir(parents=True, exist_ok=True, mode=0o700)
-        seal_bytes = self._get_all(h, n, "seal", None, self.settings.final_delivery_max_bytes, deadline)
-        try:
-            seal = json_depth.loads(seal_bytes.decode("utf-8"), max_depth=_JSON_MAX_DEPTH)
-        except (UnicodeDecodeError, ValueError):
-            raise PlacementImportRefused("seal_invalid") from None
+        verified = self.import_root / str(n)
+        shutil.rmtree(verified, ignore_errors=True)  # never marked imported, so never verified
+        staged = self.import_root / f"{n}.partial"
+        _mkdir_durable(staged)
+        seal_bytes = self._get_all(h, n, "seal", None, self.settings.seal_max_bytes, deadline)
+        seal = _load_json(seal_bytes, "seal_invalid")
         if not isinstance(seal, dict):
             raise PlacementImportRefused("seal_invalid")
         if seal.get("launch_digest") != launch["launch_digest"]:
@@ -784,9 +955,10 @@ class PlacementRun:
             raise PlacementImportRefused("too_many_files")
         total = 0
         for name, entry in files.items():
-            if (not isinstance(name, str) or not _BLOB.fullmatch(name) or name in ("seal",)
-                    or not isinstance(entry, dict) or not isinstance(entry.get("size"), int)
-                    or isinstance(entry.get("size"), bool) or entry["size"] < 0
+            if (not isinstance(name, str) or not _BLOB.fullmatch(name) or name.endswith(".part")
+                    or name == "task.json" or not isinstance(entry, dict)
+                    or isinstance(entry.get("size"), bool) or not isinstance(entry.get("size"), int)
+                    or entry["size"] < 0
                     or not isinstance(entry.get("sha256"), str) or not _SHA256.fullmatch(entry["sha256"])):
                 raise PlacementImportRefused("seal_invalid", repr(name))
             if name in PARSER_INPUTS and entry["size"] > self.settings.parser_input_bytes:
@@ -804,36 +976,53 @@ class PlacementRun:
             self._get_all(h, n, name, entry, entry["size"], deadline, staged=staged)
         # The fetched receipt is checked first, before anything is parsed, corrected or continued.
         task_file = staged / "task.json"
-        receipt = staged / RECEIPT_BLOB
-        os.replace(receipt, write_boundary.receipt_file(task_file))
-        _, refusal = write_boundary.verify(task_file, record["task_id"], record["mode"])
+        receipt_path = write_boundary.receipt_file(task_file)
+        os.replace(staged / RECEIPT_BLOB, receipt_path)
         try:
-            bound = json_depth.loads(write_boundary.receipt_file(task_file).read_text(encoding="utf-8"),
-                                     max_depth=512)
-        except ValueError:
-            bound = None
+            _, refusal = write_boundary.verify(task_file, record["task_id"], record["mode"])
+        except RecursionError:
+            refusal = "write_boundary_unproven: the boundary receipt is nested too deeply"
         if refusal is not None:
             raise PlacementImportRefused("receipt", refusal)
+        bound = _load_json(receipt_path.read_bytes(), "receipt")
         if not isinstance(bound, dict) or bound.get("launch_id") != launch["launch_id"]:
             raise PlacementImportRefused("receipt", "the receipt names another launch")
-        _write_json(staged / ".import.done", {"launch": n, "seal_sha256": _sha256(seal_bytes)})
+        os.replace(receipt_path, staged / RECEIPT_BLOB)
+        if DELIVERY_BLOB in files:
+            validate_final_delivery(_load_json((staged / DELIVERY_BLOB).read_bytes(), "delivery_invalid"),
+                                    key=self.delivery_key(record), sender=record["sender"],
+                                    recipient=record["recipient"])
+        os.replace(staged, verified)
+        _fsync_dir(self.import_root)
         with self._locked() as current:
-            current["launches"][str(n)]["state"] = "imported"
-            current["launches"][str(n)]["exit_status"] = exit_status
+            cancelled = current["client_cancel_nonce"] is not None
+            if not cancelled:
+                current["launches"][str(n)].update(
+                    state="imported", exit_status=exit_status,
+                    files={name: {"size": entry["size"], "sha256": entry["sha256"]}
+                           for name, entry in files.items() if name in (*PARSER_INPUTS, DELIVERY_BLOB)})
+        if cancelled:
+            shutil.rmtree(verified, ignore_errors=True)
+            return None
         return exit_status
 
     def _get_all(self, h: str, n: int, name: str, entry: Mapping[str, Any] | None, limit: int, deadline: float,
                  *, staged: Path | None = None) -> bytes:
-        """Fetch one blob in chunks; ``.part`` keeps progress so a cut transfer resumes where it stopped."""
+        """Fetch one blob in chunks; ``.part`` keeps progress so a cut transfer resumes where it stopped.
+
+        Each request carries what is left of the transfer budget, and a reply that arrives after it is refused
+        rather than accepted.
+        """
         part = staged / f"{name}.part" if staged is not None else None
         if part is not None:
             os.close(os.open(part, os.O_CREAT | os.O_WRONLY, 0o600))
         data = bytearray(part.read_bytes() if part is not None else b"")
         while True:
-            if self.clock.now() > deadline:
+            remaining = deadline - self.clock.now()
+            if remaining <= 0:
                 raise PlacementImportRefused("import_deadline", name)
             try:
-                chunk = self.hands.get(h, n, name, len(data), self.settings.chunk_bytes)
+                chunk = self.hands.get(h, n, name, len(data), self.settings.chunk_bytes, timeout=remaining)
             except HandsRefused as exc:
                 if name == "seal" and exc.code == "absent":
                     raise PlacementImportRefused("seal_missing") from None
@@ -841,6 +1030,10 @@ class PlacementRun:
             except (HandsReplyLost, HandsUnreachable):
                 self.clock.sleep(self.settings.retry_interval_s)
                 continue
+            if self.clock.now() > deadline:
+                raise PlacementImportRefused("import_deadline", name)
+            if not isinstance(chunk, bytes) or len(chunk) > self.settings.chunk_bytes:
+                raise PlacementImportRefused("get_invalid", name)
             if len(data) + len(chunk) > limit:
                 raise PlacementImportRefused("oversize", name)
             data += chunk
@@ -862,8 +1055,19 @@ class PlacementRun:
         return bytes(data)
 
 
+def _verify_file(path: Path, entry: Mapping[str, Any]) -> bytes:
+    """The verified import's bytes, re-checked against the sealed digest the record holds."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        raise PlacementError("placement_import_changed", path.name) from None
+    if len(data) != entry["size"] or _sha256(data) != entry["sha256"]:
+        raise PlacementError("placement_import_changed", path.name)
+    return data
+
+
 def _install(source: Path, dest: Path) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir_durable(dest.parent)
     staged = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
     shutil.copyfile(source, staged)
     with open(staged, "rb+") as stream:
@@ -872,12 +1076,27 @@ def _install(source: Path, dest: Path) -> None:
     _fsync_dir(dest.parent)
 
 
+def _check_reply_valid(reply: object) -> bool:
+    """A ``check`` reply main can act on: the right types all the way down."""
+    if not isinstance(reply, CheckReply) or not isinstance(reply.fence, bool) or not isinstance(
+            reply.launches, Mapping):
+        return False
+    return all(isinstance(n, int) and not isinstance(n, bool) and _launch_state_valid(state)
+               for n, state in reply.launches.items())
+
+
+def _launch_state_valid(state: object) -> bool:
+    return (isinstance(state, LaunchState) and isinstance(state.loaded, bool)
+            and isinstance(state.cgroup_present, bool) and state.gate in (None, "passed", "refused")
+            and isinstance(state.seal_present, bool))
+
+
 class RemoteChild:
     """The supervisor's child handle for a placed launch (``subprocess.Popen``'s wait/poll/terminate shape).
 
-    ``wait`` raises ``TimeoutExpired`` until the unit is collected, its cgroup is gone and its seal is
-    present, then runs the import before returning, so no exit status exists before the verified files do. A
-    collected unit with no seal is a typed failure, not an endless wait.
+    ``wait`` raises ``TimeoutExpired`` until the unit is collected, its cgroup is gone and its seal is present,
+    then runs the import before returning, so no exit status exists before the verified files do. Every typed
+    failure settles the record before it is raised; a durable cancel mark ends the wait with no import.
     """
 
     pid: int | None = None
@@ -892,6 +1111,13 @@ class RemoteChild:
     def poll(self) -> int | None:
         if self.returncode is not None:
             return self.returncode
+        try:
+            return self._poll()
+        except PlacementError as exc:
+            self.run.fail(exc.code)
+            raise
+
+    def _poll(self) -> int | None:
         record = self.run.read()
         try:
             reply = self.run.hands.check(record["h"])
@@ -899,23 +1125,26 @@ class RemoteChild:
             now = self.run.clock.now()
             self._unreachable_since = self._unreachable_since if self._unreachable_since is not None else now
             if now - self._unreachable_since > self.run.settings.unreachable_grace_s:
-                ChargeIndex(self.run.path.parent).quarantine(self.run.hands.server, "placement_unreachable")
+                self.run._quarantine()
                 raise PlacementError("placement_unreachable") from None
             return None
         self._unreachable_since = None
+        if not _check_reply_valid(reply):
+            raise PlacementImportRefused("check_invalid")
         state = reply.launches.get(self.n)
         if state is None:
             # The server no longer knows a started launch: no evidence can ever arrive, so end typed.
             raise PlacementImportRefused("launch_missing")
         if not state.quiet:
             return None
-        if self.stopped:
-            # A fenced stop discards the run: nothing is imported.
+        if self.stopped or record["client_cancel_nonce"] is not None:
+            # A fenced stop or an accepted cancel discards the run: nothing is imported.
             self.returncode = -15
             return self.returncode
         if not state.seal_present:
             raise PlacementImportRefused("seal_missing")
-        self.returncode = self.run.import_launch(self.n)
+        code = self.run.import_launch(self.n)
+        self.returncode = -15 if code is None else code
         return self.returncode
 
     def wait(self, timeout: float | None = None) -> int:
@@ -951,6 +1180,7 @@ class ReconcileReport:
     released: list[str] = field(default_factory=list)
     kept: list[str] = field(default_factory=list)
     strays: list[str] = field(default_factory=list)
+    unknown: list[str] = field(default_factory=list)
     quarantined: list[str] = field(default_factory=list)
 
 
@@ -958,7 +1188,7 @@ def _quiesce_and_release(hands: Hands, h: str) -> bool:
     """Fenced stop (so a delayed start or prepare meets the fence), check, release. True only when confirmed."""
     hands.stop(h)
     reply = hands.check(h)
-    if not all(state.quiet for state in reply.launches.values()):
+    if not _check_reply_valid(reply) or not all(state.quiet for state in reply.launches.values()):
         return False
     hands.release(h)
     return h not in hands.list()
@@ -972,12 +1202,14 @@ def _reconcile_charge(
     creator_alive: Callable[[Charge], bool],
     supervisor_alive: Callable[[Mapping[str, Any]], bool],
 ) -> bool:
-    """One index entry; True once the server confirmed the run's objects gone and the entry is deleted."""
+    """One index entry; True once the server confirmed the run's objects gone and the entry is deleted.
+
+    A live creator (still handing a spawning hold to its supervisor) or a live supervisor keeps the charge.
+    """
     record = read_record(charge.task_id, charge.nonce)
-    if record is None:
-        if creator_alive(charge):
-            return False
-    elif record.get("status") not in TERMINAL and supervisor_alive(record):
+    if creator_alive(charge):
+        return False
+    if record is not None and record.get("status") not in TERMINAL and supervisor_alive(record):
         return False
     try:
         inventory = hands.list().get(charge.h)
@@ -993,6 +1225,18 @@ def _reconcile_charge(
     return released
 
 
+def _inventory_identity(h: str, inventory: object) -> tuple[str, str] | None:
+    """The ``(task, nonce)`` a remote inventory row proves, or None when it cannot prove one."""
+    if not isinstance(inventory, Inventory):
+        return None
+    task_id, nonce = inventory.task_id, inventory.nonce
+    if not isinstance(task_id, str) or not isinstance(nonce, str):
+        return None
+    if not _ID.fullmatch(task_id) or not _NONCE.fullmatch(nonce) or run_hash(task_id, nonce) != h:
+        return None
+    return task_id, nonce
+
+
 def reconcile(
     index: ChargeIndex,
     hands_by_server: Mapping[str, Hands],
@@ -1003,8 +1247,10 @@ def reconcile(
 ) -> ReconcileReport:
     """Index first, then remote inventory. Records are read without locks; no lock is held during a remote call.
 
-    A charge is deleted only after the server confirms the run's objects are gone. A remote run with no charge is a
-    stray only after a fresh exact lookup still finds no charge for its ``(server, task, nonce)``.
+    A charge is deleted only after the server confirms the run's objects are gone. A remote run is a stray only
+    when its inventory proves its ``(task, nonce)`` and a fresh exact lookup still finds no charge; inventory that
+    proves no identity is reported and quarantines the server, and nothing is stopped on its word. A server that
+    answered every call has its reachability quarantine cleared.
     """
     report = ReconcileReport()
     for server in sorted(set(index.servers()) | set(hands_by_server)):
@@ -1024,19 +1270,24 @@ def reconcile(
             for h, inventory in sorted(hands.list().items()):
                 if h in known:
                     continue
-                if (_ID.fullmatch(inventory.task_id) and _NONCE.fullmatch(inventory.nonce)
-                        and run_hash(inventory.task_id, inventory.nonce) == h
-                        and index.lookup(server, inventory.task_id, inventory.nonce) is not None):
+                identity = _inventory_identity(h, inventory)
+                if identity is None:
+                    report.unknown.append(f"{server}/{h}")
+                    index.quarantine(server, "inventory_invalid")
+                    continue
+                if index.lookup(server, *identity) is not None:
                     continue  # admitted after the scan: a live run, not a stray
                 hands.stop(h)
                 report.strays.append(f"{server}/{h}")
-                if server not in report.quarantined:
-                    index.quarantine(server, "stray")
-                    report.quarantined.append(server)
+                index.quarantine(server, "stray")
         except HandsUnreachable:
-            if server not in report.quarantined:
-                index.quarantine(server, "placement_unreachable")
-                report.quarantined.append(server)
+            index.quarantine(server, "placement_unreachable")
+            report.quarantined.append(server)
+            continue
+        if index.quarantine_reason(server) == "placement_unreachable":
+            index.clear_quarantine(server)
+        if index.quarantined(server):
+            report.quarantined.append(server)
     return report
 
 
@@ -1058,7 +1309,7 @@ class _Unit:
     digest: str
     invocation_id: str
     provider: FakeProvider
-    state: str = "pending"  # pending → running → exited → collected
+    state: str = "pending"  # pending → running → collected
     gate: str | None = None
     cgroup: bool = True
     seal: bytes | None = None
@@ -1082,9 +1333,10 @@ class InProcessHands:
     """An in-memory remote host implementing ``Hands`` with the server-side rules of design v10 §2.
 
     Fault switches: ``reachable``, ``lose_start_reply``, ``refuse_start``, ``fail_seal``, ``interrupt_get_after``,
-    ``interrupt_put_after``, ``lose_release_reply``, ``get_delay_s``. Every verb is appended to ``audit``;
-    ``provider_execs`` counts provider runs past the gate. ``forbidden_locks`` are lock files that must be free
-    during every call; a held one is recorded in ``lock_violations``.
+    ``interrupt_put_after``, ``lose_release_reply``, ``get_delay_s``, ``honor_timeout``, ``prepare_report``.
+    Every verb is appended to ``audit``; ``provider_execs`` counts provider runs past the gate; ``get_timeouts``
+    records the budget each ``get`` carried. ``forbidden_locks`` are lock files that must be free during every
+    call; a held one is recorded in ``lock_violations``.
     """
 
     def __init__(self, server: str = "server2", *, provider: Callable[[str, int], FakeProvider] | None = None,
@@ -1100,6 +1352,7 @@ class InProcessHands:
         self.audit: list[tuple[str, str, int | None]] = []
         self.provider_execs = 0
         self.lock_violations: list[str] = []
+        self.get_timeouts: list[float] = []
         self.reachable = True
         self.lose_start_reply = False
         self.refuse_start: str | None = None
@@ -1108,6 +1361,8 @@ class InProcessHands:
         self.interrupt_put_after: int | None = None
         self.lose_release_reply = False
         self.get_delay_s = 0.0
+        self.honor_timeout = True
+        self.prepare_report: dict[str, object] = {}
 
     # -- helpers
 
@@ -1180,9 +1435,10 @@ class InProcessHands:
         run = self.runs.setdefault(h, _Run(task_id, nonce))
         if run.fence:
             raise HandsRefused("fenced")
-        return {"linked_worktree": True, **spec}
+        return {"linked_worktree": True, **spec, **self.prepare_report}
 
-    def put(self, h: str, name: str, sha256: str, total: int, offset: int, chunk: bytes) -> int:
+    def put(self, h: str, name: str, sha256: str, total: int, offset: int, chunk: bytes, *,
+            timeout: float) -> int:
         self._enter("put", h)
         run = self.runs.get(h)
         if run is None or h in self.tombstones:
@@ -1248,9 +1504,13 @@ class InProcessHands:
                     unit.provider = FakeProvider({}, -15, hold_cgroup=unit.provider.hold_cgroup)
                 self._finish(unit, "success" if linger else "signal")
 
-    def get(self, h: str, n: int, name: str, offset: int, limit: int) -> bytes:
+    def get(self, h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
         self._enter("get", h, n)
+        self.get_timeouts.append(timeout)
         if self.clock is not None and self.get_delay_s:
+            if self.honor_timeout and self.get_delay_s > timeout:
+                self.clock.sleep(timeout)
+                raise HandsReplyLost("get")  # the request's own timeout ended it
             self.clock.sleep(self.get_delay_s)
         unit = self.runs[h].units[n]
         if unit.state != "collected" or unit.cgroup:

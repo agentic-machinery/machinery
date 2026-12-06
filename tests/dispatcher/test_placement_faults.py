@@ -6,6 +6,7 @@ server, SSH or real provider runs: ``InProcessHands`` stands in for the remote s
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import stat
@@ -20,7 +21,10 @@ TASK = "cto-test-run"
 NONCE = "0123456789abcdef0123456789abcdef"
 SERVER = "server2"
 SENDER = TASK
+RECIPIENT = "claude-cto"
+TASK_RECORD = {"parent_task_id": RECIPIENT}
 KEY = f"dispatch-final:{TASK}:{NONCE}"
+SPEC = {"branch": "review/x", "origin_url": "https://github.com/org/repo.git", "head": "a" * 40, "base": "b" * 40}
 
 
 class FakeClock(pl.Clock):
@@ -59,7 +63,7 @@ def receipt(n: int = 1, *, task: str = TASK, nonce: str = NONCE) -> bytes:
 
 
 def delivery(*, key: str = KEY) -> bytes:
-    return json.dumps({"key": key, "channel": "cto", "sender": SENDER, "recipient": "claude-cto",
+    return json.dumps({"key": key, "channel": "cto", "sender": SENDER, "recipient": RECIPIENT,
                        "body": "review verdict"}).encode()
 
 
@@ -83,7 +87,8 @@ def settings() -> pl.PlacementSettings:
 
 class World:
     def __init__(self, tmp_path: Path, clock: FakeClock, settings: pl.PlacementSettings,
-                 provider: pl.FakeProvider | None = None) -> None:
+                 provider: pl.FakeProvider | None = None, *, prepare: bool = True,
+                 task_record: dict | None = None) -> None:
         self.state = tmp_path / "tasks"
         self.state.mkdir()
         self.clock = clock
@@ -96,10 +101,12 @@ class World:
         self.index = pl.ChargeIndex(self.state)
         self.h = self.hands.add_run(TASK, NONCE)
         self.run = pl.PlacementRun.create(
-            self.state, task_id=TASK, nonce=NONCE, server=SERVER, mode="read-only", sender=SENDER,
-            hard_deadline=clock.wall() + 3600, hands=self.hands, settings=settings, clock=clock,
-            publisher=self.fleet)
+            self.state, task_record=TASK_RECORD if task_record is None else task_record, task_id=TASK, nonce=NONCE,
+            server=SERVER, mode="read-only", hard_deadline=clock.wall() + 3600, hands=self.hands, settings=settings,
+            clock=clock, publisher=self.fleet)
         self.final = tmp_path / "out" / "final.json"
+        if prepare:
+            assert self.run.prepare(SPEC) is True
 
     def record(self) -> dict:
         return self.run.read()
@@ -128,8 +135,8 @@ def test_sol9_r0_disabled_setting_reads_no_snapshot_and_refuses_placed_runs(tmp_
                         open_charges=lambda s: 0, quarantined=lambda s: False, now=0.0)
     assert (decision.server, decision.reason, calls) == ("main", "placement: off", [])
     with pytest.raises(pl.PlacementError, match="placement_disabled"):
-        pl.PlacementRun.create(tmp_path, task_id=TASK, nonce=NONCE, server=SERVER, mode="read-only",
-                               sender=SENDER, hard_deadline=0.0, hands=pl.InProcessHands(SERVER), settings=off)
+        pl.PlacementRun.create(tmp_path, task_record=TASK_RECORD, task_id=TASK, nonce=NONCE, server=SERVER,
+                               mode="read-only", hard_deadline=0.0, hands=pl.InProcessHands(SERVER), settings=off)
 
 
 def test_sol9_r0_canary_without_override_refused_before_any_snapshot(settings: pl.PlacementSettings) -> None:
@@ -380,8 +387,7 @@ def test_sol7_2_cancel_after_start_stops_by_name_and_imports_nothing(world: Worl
     world.provider = pl.FakeProvider(outputs(), linger=True)
     child = world.run.start(1, "inputs")
     assert child is not None and child.pid is None
-    assert world.run.cancel("client-1") == "cancel_marked"
-    child.stopped = True  # the supervisor's signal handler
+    assert world.run.cancel("client-1") == "cancel_marked"  # the mark alone; no signal flag is set
     assert child.wait(timeout=5) == -15
     assert world.run.commit(world.final) == "cancelled"
     assert world.hands.count("get") == 0 and world.fleet.messages == [] and not world.final.exists()
@@ -393,11 +399,11 @@ def test_sol11_2_cancel_during_transfer_leaves_no_result_and_no_message(world: W
     original = world.hands.get
     fired: list[bool] = []
 
-    def get(h: str, n: int, name: str, offset: int, limit: int) -> bytes:
+    def get(h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
         if name == "final" and not fired:
             fired.append(True)
             assert world.run.cancel("client-1") == "cancel_marked"
-        return original(h, n, name, offset, limit)
+        return original(h, n, name, offset, limit, timeout=timeout)
 
     world.hands.get = get  # type: ignore[method-assign]
     finish(world)
@@ -539,9 +545,10 @@ def test_r8a_receipt_of_another_launch_or_task_is_refused_before_parse(
     world = World(tmp_path, clock, settings, pl.FakeProvider(files))
     with pytest.raises(pl.PlacementImportRefused, match=match):
         finish(world)
-    assert world.record()["launches"]["1"]["state"] == "started"
+    record = world.record()
+    assert record["launches"]["1"]["state"] == "started"
+    assert (record["status"], record["error"]) == ("failed", "placement_import_refused:receipt")
     assert world.run.commit(world.final) == "failed"  # no promotion path exists for an unimported launch
-    assert world.record()["error"] == "placement_not_imported"
     assert not world.final.exists() and world.fleet.messages == []
 
 
@@ -549,9 +556,9 @@ def test_r8a_seal_of_another_launch_is_refused(world: World) -> None:
     """sol-9 transport: a seal whose launch digest or InvocationID differs from the record must be refused."""
     original = world.hands.get
 
-    def get(h: str, n: int, name: str, offset: int, limit: int) -> bytes:
-        data = original(h, n, name, offset, limit)
-        return data.replace(b'"invocation_id": "', b'"invocation_id": "x') if name == "seal" else data
+    def get(h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
+        data = original(h, n, name, offset, limit, timeout=timeout)
+        return data.replace(b'"invocation_id": "', b'"invocation_id":"x') if name == "seal" else data
 
     world.hands.get = get  # type: ignore[method-assign]
     with pytest.raises(pl.PlacementImportRefused, match="seal_invocation_mismatch"):
@@ -562,8 +569,8 @@ def test_r8a_tampered_blob_is_refused_by_its_sealed_digest(world: World) -> None
     """R8a: a blob whose bytes differ from its sealed SHA-256 must refuse the import."""
     original = world.hands.get
 
-    def get(h: str, n: int, name: str, offset: int, limit: int) -> bytes:
-        data = original(h, n, name, offset, limit)
+    def get(h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
+        data = original(h, n, name, offset, limit, timeout=timeout)
         return data.replace(b"APPROVE", b"REJECTS") if name == "final" else data
 
     world.hands.get = get  # type: ignore[method-assign]
@@ -585,11 +592,11 @@ def test_r8a_get_cut_by_a_supervisor_restart_resumes_from_the_part_file(world: W
     original = world.hands.get
     seen: list[tuple[str, int]] = []
 
-    def get(h: str, n: int, name: str, offset: int, limit: int) -> bytes:
+    def get(h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
         seen.append((name, offset))
         if (name, offset) == ("stdout", 128) and seen.count(("stdout", 128)) == 1:
             raise Killed
-        return original(h, n, name, offset, limit)
+        return original(h, n, name, offset, limit, timeout=timeout)
 
     world.hands.get = get  # type: ignore[method-assign]
     child = world.run.start(1, "inputs")
@@ -612,8 +619,8 @@ def test_sol11_5_aggregate_over_main_import_budget_is_refused_before_any_blob_wr
     world = World(tmp_path, clock, tight, pl.FakeProvider(files))
     with pytest.raises(pl.PlacementImportRefused, match="import_budget"):
         finish(world)
-    staged = world.run.import_root / "1"
-    assert sorted(path.name for path in staged.iterdir()) == []  # not one blob byte reached main's disk
+    written = [path for path in world.run.import_root.rglob("*") if path.is_file()]
+    assert written == []  # not one blob byte reached main's disk
 
 
 def test_sol11_5_parser_input_over_its_limit_is_refused(tmp_path: Path, clock: FakeClock) -> None:
@@ -661,14 +668,28 @@ def test_r8a_server_quota_counts_partial_uploads(world: World, settings: pl.Plac
     ({"origin_url": "/srv/cache/repo.git"}, "origin_url"),
     ({"head": "f" * 40}, "head"),
 ])
-def test_sol11_1_clone_style_checkout_is_refused_before_start(world: World, change: dict, field: str) -> None:
-    """sol-11.1: a standalone clone, detached HEAD or cache origin the boundary would refuse must stop at prepare."""
-    expected = {"branch": "review/x", "origin_url": "https://github.com/org/repo.git", "head": "a" * 40,
-                "base": "b" * 40}
-    report = {**world.hands.prepare(world.h, TASK, NONCE, expected), **change}
-    with pytest.raises(pl.PlacementError, match=f"placement_prepare_mismatch:{field}"):
-        pl.check_prepare(report, expected)
-    pl.check_prepare(world.hands.prepare(world.h, TASK, NONCE, expected), expected)
+def test_sol11_1_clone_style_checkout_is_refused_before_start(tmp_path: Path, clock: FakeClock,
+                                                             settings: pl.PlacementSettings, change: dict,
+                                                             field: str) -> None:
+    """sol-11.1 / r1 F11: a clone, detached HEAD or cache origin the boundary would refuse must end the run at
+    prepare, through the normal workflow, with zero starts."""
+    world = World(tmp_path, clock, settings, prepare=False)
+    with pytest.raises(pl.PlacementError, match="placement_not_prepared"):
+        world.run.start(1, "inputs")  # no start without an accepted checkout
+    world.hands.prepare_report = change
+    assert world.run.prepare(SPEC) is False
+    record = world.record()
+    assert (record["status"], record["error"]) == ("failed", f"placement_prepare_mismatch:{field}")
+    assert world.run.start(1, "inputs") is None
+    assert world.hands.count("start") == 0 and world.hands.provider_execs == 0
+
+
+def test_sol11_1_matching_checkout_report_allows_the_start(tmp_path: Path, clock: FakeClock,
+                                                          settings: pl.PlacementSettings) -> None:
+    """sol-11.1 positive control: the same workflow with a matching report must reach exactly one start."""
+    world = World(tmp_path, clock, settings, prepare=False)
+    assert world.run.prepare(SPEC) is True
+    assert finish(world) == 0 and world.hands.count("start") == 1
 
 
 # ---------------------------------------------------------------------------------------------- Fleet
@@ -728,10 +749,10 @@ def test_sol9_b4_delivery_for_another_run_key_is_refused(tmp_path: Path, clock: 
     """sol-9 B4: a deferred request naming another run's key must not be published under this run."""
     world = World(tmp_path, clock, settings, pl.FakeProvider(outputs(**{
         pl.DELIVERY_BLOB: delivery(key=f"dispatch-final:other-task:{NONCE}")})))
-    finish(world)
     with pytest.raises(pl.PlacementImportRefused, match="delivery_invalid"):
-        world.run.commit(world.final)
-    assert world.fleet.messages == []
+        finish(world)
+    assert world.record()["error"] == "placement_import_refused:delivery_invalid"
+    assert world.run.commit(world.final) == "failed" and world.fleet.messages == []
 
 
 def test_sol9_b4_definitive_refusal_is_a_typed_failure(world: World) -> None:
@@ -760,5 +781,267 @@ def test_sol9_b2_record_and_charge_writes_sync_the_parent_directory(world: World
 
     monkeypatch.setattr(os, "fsync", fsync)
     assert world.run.cancel("client-1") == "cancel_marked"
+    assert not world.index.root.exists()
     world.index.open(pl.Charge(SERVER, "other-task", NONCE, "h", 1, "x"))
-    assert world.state in synced and world.index.root / SERVER in synced
+    # r1 F12: the new index directories are reachable after a crash: each new entry's parent is synced too.
+    assert {world.state, world.index.root, world.index.root / SERVER} <= set(synced)
+
+
+# ------------------------------------------------------------------------------- review round 1 (Sol, r1)
+
+
+@pytest.mark.parametrize(("change", "task_record"), [
+    ({"recipient": "someone-else"}, None),
+    ({"channel": "Bad Channel"}, None),
+    ({"body": "   "}, None),
+    ({"extra": "field"}, None),
+    ({}, {}),  # the task record binds no recipient, so the run has no delivery target at all
+])
+def test_r1_f1_deferred_delivery_outside_mains_binding_is_refused(
+        tmp_path: Path, clock: FakeClock, settings: pl.PlacementSettings, change: dict,
+        task_record: dict | None) -> None:
+    """r1 F1: the remote host must not choose the recipient, channel or body rules of the run's one publication."""
+    doc = {**json.loads(delivery()), **change}
+    world = World(tmp_path, clock, settings, pl.FakeProvider(outputs(**{pl.DELIVERY_BLOB: json.dumps(doc).encode()})),
+                  task_record=task_record)
+    with pytest.raises(pl.PlacementImportRefused, match="delivery_invalid"):
+        finish(world)
+    assert world.run.commit(world.final) == "failed"
+    assert world.fleet.messages == [] and not world.final.exists()
+
+
+def test_r1_f2_commit_claim_is_durable_before_the_result_is_visible(world: World,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """r1 F2: a crash right after the result became visible must find the commit claimed, so a later cancel is
+    too late and recovery finishes the promotion instead of leaving an installed result behind a cancel."""
+    real = pl._install
+
+    def install_then_die(source: Path, dest: Path) -> None:
+        real(source, dest)
+        raise Killed
+
+    finish(world)
+    monkeypatch.setattr(pl, "_install", install_then_die)
+    with pytest.raises(Killed):
+        world.run.commit(world.final)
+    monkeypatch.setattr(pl, "_install", real)
+    record = world.record()
+    assert record["committed"] is True and record["result"]["state"] == "promoting"
+    assert world.run.cancel("client-1") == "cancel_too_late"
+    assert world.run.recover_after_supervisor_death() == "crashed"
+    record = world.record()
+    assert record["result"]["state"] == "promoted" and world.final.exists()
+    assert record["final_delivery"]["state"] == "unknown" and world.fleet.messages == []
+
+
+def test_r1_f2_reentrant_commit_during_publication_never_publishes_twice(world: World) -> None:
+    """r1 F2: a second commit while the first is publishing must observe the claim, not promote or publish."""
+    inner: list[str] = []
+    original = world.fleet.publish
+
+    def publish(key: str, channel: str, sender: str, recipient: str, body: str) -> str:
+        inner.append(world.run.commit(world.final))
+        return original(key, channel, sender, recipient, body)
+
+    world.fleet.publish = publish  # type: ignore[method-assign]
+    finish(world)
+    assert world.run.commit(world.final) == "done"
+    assert inner == ["running"] and len(world.fleet.messages) == 1
+
+
+def test_r1_f3_cancel_while_start_is_in_flight_settles_cancelled(world: World) -> None:
+    """r1 F3: a cancel that fences a start in flight must settle ``cancelled``, not ``failed``."""
+    original = world.hands.start
+
+    def start(h: str, n: int, digest: str) -> str:
+        assert world.run.cancel("client-1") == "cancel_marked"
+        return original(h, n, digest)
+
+    world.hands.start = start  # type: ignore[method-assign]
+    assert world.run.start(1, "inputs") is None
+    assert (world.record()["status"], world.record()["error"]) == ("cancelled", None)
+    assert world.hands.provider_execs == 0
+
+
+def test_r1_f3_cancel_after_collection_skips_the_import_without_a_signal(world: World) -> None:
+    """r1 F3: a durable mark that lands after the unit was collected must stop the import; no signal is sent."""
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    assert world.run.cancel("client-1") == "cancel_marked"
+    assert child.stopped is False and child.wait(timeout=3) == -15
+    assert world.hands.count("get") == 0 and world.record()["launches"]["1"]["state"] == "started"
+    assert world.run.commit(world.final) == "cancelled" and not world.final.exists()
+
+
+def test_r1_f4_a_correction_launch_never_promotes_the_previous_import(world: World) -> None:
+    """r1 F4: once launch 2 starts, commit must bind to launch 2; launch 1's import is never promoted."""
+    assert finish(world) == 0
+    world.provider = pl.FakeProvider(outputs(2), linger=True)
+    assert world.run.start(2, "inputs") is not None
+    assert world.run.commit(world.final) == "failed"
+    assert world.record()["error"] == "placement_not_imported"
+    assert not world.final.exists() and world.fleet.messages == []
+
+
+def test_r1_f4_a_verified_import_is_immutable_and_rechecked_at_commit(world: World) -> None:
+    """r1 F4: bytes changed after verification must not be promoted, and an imported launch is never refetched."""
+    assert finish(world) == 0
+    gets = world.hands.count("get")
+    restarted = pl.PlacementRun(world.run.path, world.hands, world.settings, clock=world.clock,
+                                publisher=world.fleet)
+    assert pl.RemoteChild(restarted, 1).wait(timeout=3) == 0 and world.hands.count("get") == gets
+    (world.run.import_root / "1" / "final").write_bytes(b'{"verdict": "REJECT!"}')
+    assert world.run.commit(world.final) == "failed"
+    assert world.record()["error"] == "placement_import_changed"
+    assert not world.final.exists() and world.fleet.messages == []
+
+
+def test_r1_f5_inventory_without_a_provable_identity_is_never_stopped(world: World) -> None:
+    """r1 F5: a remote row whose task and nonce do not hash to its name must be reported, never stopped."""
+    world.hands.runs[world.h].task_id = "someone-else"
+    report = _reconcile(world, record=None)
+    assert report.unknown == [f"{SERVER}/{world.h}"] and report.strays == []
+    assert ("stop", world.h, None) not in world.hands.audit
+    assert world.index.quarantine_reason(SERVER) == "inventory_invalid"
+
+
+def _deep(depth: int) -> bytes:
+    return b"[" * depth + b"]" * depth
+
+
+@pytest.mark.parametrize(("fault", "error"), [
+    ("seal", "placement_import_refused:seal_invalid"),
+    ("receipt", "placement_import_refused:receipt"),
+    ("delivery", "placement_import_refused:delivery_invalid"),
+    ("check", "placement_import_refused:check_invalid"),
+])
+def test_r1_f6_malformed_remote_replies_are_typed_settled_failures(world: World, fault: str, error: str) -> None:
+    """r1 F6: over-deep JSON, bad encoding or a malformed check reply must end typed and settle the record."""
+    if fault == "receipt":
+        world.provider = pl.FakeProvider(outputs(receipt=_deep(600)))
+    elif fault == "delivery":
+        world.provider = pl.FakeProvider(outputs(**{pl.DELIVERY_BLOB: b"\xff\xfe"}))
+    original_get, original_check = world.hands.get, world.hands.check
+
+    def get(h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
+        if fault == "seal" and name == "seal":
+            return _deep(80)[offset:offset + limit]
+        return original_get(h, n, name, offset, limit, timeout=timeout)
+
+    def check(h: str) -> pl.CheckReply:
+        reply = original_check(h)
+        return pl.CheckReply(reply.fence, {1: "collected"}) if fault == "check" else reply  # type: ignore[dict-item]
+
+    world.hands.get = get  # type: ignore[method-assign]
+    world.hands.check = check  # type: ignore[method-assign]
+    with pytest.raises(pl.PlacementImportRefused):
+        finish(world)
+    assert (world.record()["status"], world.record()["error"]) == ("failed", error)
+
+
+def test_r1_f7_a_late_final_reply_is_refused_after_the_transfer_budget(tmp_path: Path, clock: FakeClock) -> None:
+    """r1 F7: the last chunk arriving after the budget must be refused, not accepted because the loop ended."""
+    tight = pl.PlacementSettings(enabled=True, chunk_bytes=1 << 20, import_free_floor_bytes=1, import_seconds=10.0)
+    world = World(tmp_path, clock, tight)
+    original = world.hands.get
+
+    def get(h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
+        if name == "stdout":  # the last blob in sorted order; this server ignores the request timeout
+            clock.t += 11
+        return original(h, n, name, offset, limit, timeout=timeout)
+
+    world.hands.get = get  # type: ignore[method-assign]
+    with pytest.raises(pl.PlacementImportRefused, match="import_deadline"):
+        finish(world)
+
+
+def test_r1_f7_each_get_carries_what_is_left_of_the_budget(world: World, clock: FakeClock) -> None:
+    """r1 F7: a blocked request must be bounded by the remaining transfer budget, not a fresh full one."""
+    world.hands.get_delay_s = 2.0
+    assert finish(world) == 0
+    timeouts = world.hands.get_timeouts
+    assert timeouts[0] == world.settings.import_seconds
+    assert all(later < earlier for earlier, later in itertools.pairwise(timeouts))
+
+
+def test_r1_f8_spawning_hold_with_a_live_creator_keeps_its_charge(world: World) -> None:
+    """r1 F8: a PID-less spawning hold whose creator lives must keep its charge and its remote run."""
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, os.getpid(), "live"))
+    report = _reconcile(world, record={"status": "spawning"}, creator_alive=True)
+    assert report.kept and world.index.entries(SERVER) != []
+    assert world.hands.count("release") == 0 and world.h not in world.hands.tombstones
+
+
+def test_r1_f9_reconnect_clears_only_the_reachability_quarantine(world: World,
+                                                                 settings: pl.PlacementSettings) -> None:
+    """r1 F9 / R2a: a server back after an outage must become placeable again; a stray quarantine must stay."""
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, 4242, "boot"))
+    world.hands.reachable = False
+    assert _reconcile(world, record={"status": "failed"}).quarantined == [SERVER]
+    world.hands.reachable = True
+    report = _reconcile(world, record={"status": "failed"})
+    assert report.released and not world.index.quarantined(SERVER)
+    snaps = {"main": _snap("main", weight="normal"), SERVER: _snap(SERVER)}
+    assert pl.place(settings, task_class=pl.ClassReserve("review", 1, 1.0), snapshots=lambda: snaps,
+                    open_charges=world.index.count, quarantined=world.index.quarantined, now=100.0).server == SERVER
+    world.index.quarantine(SERVER, "stray")
+    world.index.quarantine(SERVER, "placement_unreachable")  # never downgrades an operator quarantine
+    _reconcile(world, record=None)
+    assert world.index.quarantine_reason(SERVER) == "stray"
+
+
+def test_r1_f10_weights_rank_only_servers_that_fit_and_explicit_choices_hold(
+        settings: pl.PlacementSettings) -> None:
+    """r1 F10: a weight must never admit a server short of reserves, refuse one that fits, or override --server."""
+    cls = pl.ClassReserve("review", 10, 10.0)
+
+    def decide(snaps: dict, server: str | None = None) -> pl.Decision:
+        return pl.place(settings, task_class=cls, snapshots=lambda: snaps, open_charges=lambda s: 0,
+                        quarantined=lambda s: False, now=100.0, server=server)
+
+    main = _snap("main", mem=1, cpu=1.0, weight="normal")
+    assert decide({"main": main, SERVER: _snap(SERVER, mem=8, cpu=8.0, weight="prefer")}).refused[SERVER] == \
+        "does_not_fit"
+    assert decide({"main": main, SERVER: _snap(SERVER, mem=15, cpu=15.0, weight="less_often")}).server == SERVER
+    manual = {"main": main, SERVER: _snap(SERVER, mem=20, cpu=20.0, weight="manual_only")}
+    assert decide(manual).refused[SERVER] == "manual_only" and decide(manual).server == "main"
+    assert decide(manual, server=SERVER).server == SERVER
+    roomy = {"main": main, SERVER: _snap(SERVER, mem=50, cpu=50.0, weight="prefer")}
+    assert decide(roomy, server="main").server == "main"
+
+
+def test_r1_f13_charge_scan_skips_an_entry_released_mid_scan(world: World,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """r1 F13: a charge released between the listing and its read must not abort the scan of the others."""
+    world.index.open(pl.Charge(SERVER, "a-task", NONCE, "h1", 1, "x"))
+    world.index.open(pl.Charge(SERVER, "b-task", NONCE, "h2", 1, "x"))
+    real = pl._read_json
+
+    def read(path: Path) -> dict:
+        if path.name.startswith("a-task."):
+            world.index.remove(SERVER, "a-task", NONCE)  # released by a concurrent cleanup
+        return real(path)
+
+    monkeypatch.setattr(pl, "_read_json", read)
+    assert [charge.task_id for charge in world.index.entries(SERVER)] == ["b-task"]
+
+
+def test_r1_census_upload_refuses_an_offset_outside_the_blob(world: World, settings: pl.PlacementSettings) -> None:
+    """r1 census (remote value trusted): a server offset beyond the blob must not end the upload as complete."""
+    world.hands.put = lambda *args, **kwargs: 10**9  # type: ignore[method-assign]
+    with pytest.raises(pl.PlacementError, match="placement_upload_refused:offset_invalid"):
+        pl.upload(world.hands, world.h, {"prompt": b"p" * 20}, settings, world.clock)
+
+
+def test_r1_census_upload_reply_after_its_budget_is_refused(world: World, settings: pl.PlacementSettings,
+                                                           clock: FakeClock) -> None:
+    """r1 census (deadline only before an operation): a put reply after the transfer budget must be refused."""
+    original = world.hands.put
+
+    def put(*args: object, timeout: float) -> int:
+        clock.t += settings.import_seconds + 1
+        return original(*args, timeout=timeout)  # type: ignore[arg-type]
+
+    world.hands.put = put  # type: ignore[method-assign]
+    with pytest.raises(pl.PlacementError, match="placement_upload_refused:deadline"):
+        pl.upload(world.hands, world.h, {"prompt": b"p" * 20}, settings, clock)
