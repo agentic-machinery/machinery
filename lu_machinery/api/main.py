@@ -2192,7 +2192,7 @@ class PrometheusMetricsMiddleware:
             (self._errors, True),
             (self._latency, True),
             (subscriptions.PoolPaceCollector(), False),
-            (self._fleet_git, False),
+            (self._fleet_git, True),
         )
         if (goatcounter := GoatCounterCollector.from_env()) is not None:
             self._collectors += ((goatcounter, True),)

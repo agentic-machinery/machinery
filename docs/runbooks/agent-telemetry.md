@@ -349,14 +349,14 @@ directly over loopback to see the private ones.
 
 | Metric | Meaning |
 | --- | --- |
-| `lu_fleet_git_entries{repo,kind,class}` | Entries by kind (`worktrees` in the host checkout, `local_branches`, `remote_branches`) and class: `main` (protected: the default branch, the primary checkout's and interactive sessions'), `running_task`, `open_pr`, `merged_pr_leftover`, `closed_pr_leftover`, `unknown` (no PR and no running task), `undecided` (a failed read left the row without a class). A branch belongs to a PR whose head it is or whose head branch it names. |
+| `lu_fleet_git_entries{repo,kind,class}` | Entries by kind (`worktrees` in the host checkout, `local_branches`, `remote_branches`) and class: `main` (protected: the default branch, the primary checkout's and interactive sessions'), `running_task`, `open_pr`, `merged_pr_leftover`, `closed_pr_leftover`, `unknown` (no PR and no running task), `undecided` (rows a failed read left without a class: while any read the classes need has failed, the kind's whole count is `undecided` and no other class is exported). A branch belongs to a PR whose head it is or whose head branch it names. |
 | `lu_fleet_git_entries_without_issue{repo,kind}` | Entries other than `main` with no linked issue: no PR, or a PR that neither closes an issue nor names one (`#N`) in its title. |
 | `lu_fleet_git_branches_at_closed_pr_head{repo}` | Local and remote branches whose tip is a merged or closed PR's head. |
 | `lu_fleet_git_leftovers{repo}` | Branches that are not an open PR's, `main` or a running task's, plus worktrees that are neither `main` nor a running task's. The growth alert watches it. |
 | `lu_fleet_github_open_pull_requests{repo}`, `lu_fleet_github_open_issues{repo}` | Open pull requests and open issues on GitHub. |
 | `lu_fleet_github_open_issues_stale{repo}` | Open issues not updated in 14 days. |
 | `lu_fleet_git_collection_success{repo,source}` | 1 when the last read of `source` (`git` or `github`) succeeded in full, else 0. |
-| `lu_fleet_git_last_error{repo,source,reason}` | 1 with the failed sections when a read failed. `source="registry"` with an empty `repo` when the fleet registry was unreadable. |
+| `lu_fleet_git_last_error{repo,source,reason}` | 1 with the failed sections when a read failed. `source="registry"` with an empty `repo` when the fleet registry was unreadable. `repository_identity_mismatch` when GitHub answered for another repository (renamed or transferred). |
 | `lu_fleet_git_snapshot_age_seconds` | Age of the stored reading. Absent before the first one. |
 
 A count that a failed read left unknown is absent, never 0. The first reading after a Monitor restart has the

@@ -55,7 +55,7 @@ CLASS_LABELS = {
 }
 _COUNTS_QUERY = (
     "query($owner: String!, $name: String!, $stale: String!) { repository(owner: $owner, name: $name) {"
-    " isPrivate pullRequests(states: [OPEN]) { totalCount } issues(states: [OPEN]) { totalCount } }"
+    " nameWithOwner isPrivate pullRequests(states: [OPEN]) { totalCount } issues(states: [OPEN]) { totalCount } }"
     " search(type: ISSUE, query: $stale, first: 0) { issueCount } }"
 )
 
@@ -75,9 +75,13 @@ def _github_counts(cwd: Path, slug: str, now: datetime) -> tuple[dict[str, int],
         }
     except (KeyError, TypeError):
         raise _ReadFailed("github_invalid_response") from None
-    private = repository.get("isPrivate")  # type: ignore[union-attr]
+    private, name_with_owner = repository.get("isPrivate"), repository.get("nameWithOwner")  # type: ignore[union-attr]
     if type(private) is not bool or not all(type(value) is int and value >= 0 for value in counts.values()):
         raise _ReadFailed("github_invalid_response")
+    # A renamed or transferred repository answers for its new name while the stale-issue search does not:
+    # counts for any other repository than the one asked for are refused.
+    if not isinstance(name_with_owner, str) or name_with_owner.lower() != slug.lower():
+        raise _ReadFailed("repository_identity_mismatch")
     return counts, private
 
 
@@ -192,8 +196,17 @@ class FleetGitCollector:
                 success.add_metric([repo, source], int(error is None))
                 if error is not None:
                     last_error.add_metric([repo, source, error], 1)
+            # Classes are decided only when every read they need succeeded (the report then has its
+            # ``no_issue_link`` measure); otherwise the kind's whole count is ``undecided``, never a 0 per class.
+            classified = counts.get("no_issue_link") is not None
             for kind in KINDS:
-                for name, count in (counts.get(kind) or {}).items():
+                by_class = counts.get(kind)
+                if not isinstance(by_class, dict):
+                    continue
+                if not classified:
+                    entries.add_metric([repo, kind, CLASS_LABELS[CLASS_UNKNOWN]], sum(by_class.values()))
+                    continue
+                for name, count in by_class.items():
                     if name in CLASS_LABELS:
                         entries.add_metric([repo, kind, CLASS_LABELS[name]], count)
                 unlinked = (counts.get("no_issue_link") or {}).get(kind)

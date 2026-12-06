@@ -1293,7 +1293,8 @@ def test_fleet_git_exporter_omits_unknown_counts_and_never_reads_live_state_from
         for kind in git_prometheus.KINDS
     } | {"tip_at_merged_or_closed_pr_head": 4, "leftovers": 6,
          "no_issue_link": {"worktrees": 1, "local_branches": 2, "remote_branches": 3}}
-    blind_counts = {"worktrees": None, "local_branches": dict.fromkeys(git_hygiene_router.CLASSES, 0) | {"unknown": 5},
+    blind_counts = {"worktrees": None,
+                    "local_branches": dict.fromkeys(git_hygiene_router.CLASSES, 0) | {"protected": 1, "unknown": 5},
                     "remote_branches": None, "tip_at_merged_or_closed_pr_head": None, "leftovers": None,
                     "no_issue_link": None}
     state_helpers.cache_set(collector._key(), {"error": None, "repositories": {
@@ -1313,13 +1314,12 @@ def test_fleet_git_exporter_omits_unknown_counts_and_never_reads_live_state_from
     assert value("lu_fleet_git_leftovers", repo="good") == 6
     assert value("lu_fleet_github_open_issues", repo="good") == 9
     assert value("lu_fleet_git_collection_success", repo="good", source="git") == 1
-    # The failed reads: absent, never 0, and each says why.
-    assert value("lu_fleet_git_entries", repo="blind", kind="local_branches", **{"class": "undecided"}) == 5
+    # The failed reads: absent, never 0, and each says why. Unclassified rows are one undecided total.
+    assert value("lu_fleet_git_entries", repo="blind", kind="local_branches", **{"class": "undecided"}) == 6
     blind = {name for (name, labels) in got if ("repo", "blind") in labels}
     assert blind == {"lu_fleet_git_entries", "lu_fleet_git_collection_success", "lu_fleet_git_last_error"}
-    assert {labels for (name, labels) in got if name == "lu_fleet_git_entries" and ("repo", "blind") in labels} == {
-        tuple(sorted({"repo": "blind", "kind": "local_branches", "class": label}.items()))
-        for label in git_prometheus.CLASS_LABELS.values()}
+    assert [labels for (name, labels) in got if name == "lu_fleet_git_entries" and ("repo", "blind") in labels] == [
+        tuple(sorted({"repo": "blind", "kind": "local_branches", "class": "undecided"}.items()))]
     assert value("lu_fleet_git_collection_success", repo="blind", source="github") == 0
     assert value("lu_fleet_git_last_error", repo="blind", source="github", reason="github_rate_limited") == 1
     assert value("lu_fleet_git_last_error", repo="blind", source="git", reason="worktrees:git_worktrees_unreadable") == 1
