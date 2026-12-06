@@ -1089,8 +1089,8 @@ def _sqlite_overview_snapshot(plane_root: Path) -> dict[str, Any] | None:
 
     try:
         raw_mode: str = message_plane.resolve_plane_mode()
-    except ValueError:
-        logger.warning("invalid FLEET_COMMS_MESSAGE_PLANE value; reporting mode=invalid")
+    except ValueError as exc:
+        logger.warning(message_plane.plane_mode_failure(exc))
         raw_mode = "invalid"
 
     mode = _safe_text(raw_mode, fallback="invalid")
