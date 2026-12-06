@@ -197,6 +197,51 @@ def test_contexts_must_be_a_json_boolean(contexts):
         )
 
 
+DEPLOY_PAGES_SETTLE = """\
+'on':
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        default: deploy
+        options: [deploy, settle]
+      run_id:
+        type: string
+        default: ''
+      run_attempt:
+        type: string
+        default: ''
+"""
+
+
+@pytest.mark.parametrize("name", ["run_id", "run_attempt"])
+@pytest.mark.parametrize("value", ["0", "01", "12a", "1" * 21])
+def test_deploy_pages_settle_inputs_admit_only_positive_decimals(name, value, tmp_path, monkeypatch, synthetic_opsec):
+    """Defect class: untyped workflow input value admitted (deploy-pages run_id/run_attempt)."""
+    workflows = tmp_path / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    (workflows / "deploy-pages.yml").write_text(DEPLOY_PAGES_SETTLE, encoding="utf-8")
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(tmp_path))
+    calls = []
+
+    def sender(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    valid = {"mode": "settle", "run_id": "1" * 20, "run_attempt": "1"}
+    with pytest.raises(gate.PublishBlocked, match=r"^OPSEC: invalid publisher field inputs\.$"):
+        pub.publish(
+            "workflow-run", repo="unit/public", workflow="deploy-pages.yml", ref="main",
+            inputs={**valid, name: value}, runner=sender,
+        )
+    assert calls == []
+    pub.publish("workflow-run", repo="unit/public", workflow="deploy-pages.yml", ref="main", inputs=valid, runner=sender)
+    assert calls == [[
+        "gh", "workflow", "run", "deploy-pages.yml", "--repo", "unit/public", "--ref=main",
+        "--raw-field=mode=settle", "--raw-field=run_id=" + "1" * 20, "--raw-field=run_attempt=1",
+    ]]
+
+
 @pytest.fixture()
 def fake_catalog(monkeypatch):
     monkeypatch.setattr(gate, "catalog", lambda: CATALOG)
