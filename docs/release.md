@@ -565,6 +565,14 @@ does these steps in order:
      The cut writes that stdout to the tracked output before consumer acceptance
      and commits those exact verified bytes with the pin in step 10. A failure
      stops the cut before any tag or adoption commit.
+
+     The `Installed wheel` job of CI Gate runs the same refresh, through
+     `release_cut adopt-snapshot` with the wheel built from
+     the tested head, before its consumer collection, key tests and affected
+     consumer tests. Its overlay comes from the job's wheelhouse and consumer
+     lock. So a change that adds or removes a Monitor route reaches the product
+     tests with the snapshot its adoption would commit, not the one frozen at
+     the product pin, and a snapshot defect the refresh cannot fix still fails.
    - **Consumer test collection** from the scratch product checkout.
      During a release cut, the command installs the candidate wheelhouse into a
      fresh disposable environment under `$WORK/tmp/collection-*` (`$C` is its
