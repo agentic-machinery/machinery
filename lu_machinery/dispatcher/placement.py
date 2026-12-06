@@ -28,13 +28,13 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from subprocess import TimeoutExpired
 from typing import Any, Protocol
 
 from lu_machinery.common import json_depth
@@ -151,7 +151,7 @@ def _write_json(path: Path, doc: Mapping[str, object], *, exclusive: bool = Fals
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     staged = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        with open(staged, "x", opener=lambda p, f: os.open(p, f, 0o600)) as stream:
+        with open(staged, "x", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as stream:
             stream.write(json.dumps(doc, sort_keys=True, allow_nan=False))
             stream.flush()
             os.fsync(stream.fileno())
@@ -875,7 +875,7 @@ def _install(source: Path, dest: Path) -> None:
 class RemoteChild:
     """The supervisor's child handle for a placed launch (``subprocess.Popen``'s wait/poll/terminate shape).
 
-    ``wait`` raises ``subprocess.TimeoutExpired`` until the unit is collected, its cgroup is gone and its seal is
+    ``wait`` raises ``TimeoutExpired`` until the unit is collected, its cgroup is gone and its seal is
     present, then runs the import before returning, so no exit status exists before the verified files do. A
     collected unit with no seal is a typed failure, not an endless wait.
     """
@@ -926,7 +926,7 @@ class RemoteChild:
             if code is not None:
                 return code
             if end is not None and clock.now() + self.run.settings.retry_interval_s > end:
-                raise subprocess.TimeoutExpired(unit_name(self.run.read()["h"], self.n), timeout or 0.0)
+                raise TimeoutExpired(unit_name(self.run.read()["h"], self.n), timeout or 0.0)
             clock.sleep(self.run.settings.retry_interval_s)
 
     def terminate(self) -> None:
@@ -1072,6 +1072,10 @@ class _Run:
     puts: dict[str, tuple[str, int, bytearray]] = field(default_factory=dict)
 
 
+def _default_provider(h: str, n: int) -> FakeProvider:
+    return FakeProvider()
+
+
 class InProcessHands:
     """An in-memory remote host implementing ``Hands`` with the server-side rules of design v10 §2.
 
@@ -1085,7 +1089,7 @@ class InProcessHands:
                  clock: Clock | None = None, put_quota_bytes: int = 64 * 1024 * 1024,
                  forbidden_locks: Iterable[Path] = ()) -> None:
         self.server = server
-        self.provider = provider or (lambda h, n: FakeProvider())
+        self.provider = provider or _default_provider
         self.clock = clock
         self.put_quota_bytes = put_quota_bytes
         self.forbidden_locks = list(forbidden_locks)
