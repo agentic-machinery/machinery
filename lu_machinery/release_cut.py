@@ -1587,11 +1587,36 @@ class Cut:
                        else "routing budget stale")
             self.say("contract canary allowance: "
                      + (f"{unknown}; the canary decides" if unknown else "no window it needs reads a fresh 0%"))
+            self.canary_admission(plan)
         if decision.action == "cut":
             self.verify_ci_receipt(clone, run_rows)
         if proceeds:
             self.prepare_uv(manifests["pyproject.toml"])
         return decision, titles, versions["pyproject.toml"]
+
+    def canary_admission(self, plan: Mapping[str, object] | None) -> None:
+        """Refuse before any build when dispatch admission cannot start every canary route together now.
+
+        The routes run read-only through this host's dispatch admission; one that is refused for the whole release
+        hold fails the cut after the product tests (admission-reserve-fix). An unreadable plan, task store or
+        admission setting refuses nothing: the canary itself still decides.
+        """
+        from lu_machinery.common.repo_root import StateRootError
+        from lu_machinery.common.task_store_paths import tasks_dir
+        from lu_machinery.orchestration import dispatch_admission
+
+        if not plan:
+            self.say("contract canary admission: candidate route plan unreadable; the canary decides")
+            return
+        try:
+            refused, status = dispatch_admission.read_only_routes_admission(tasks_dir(), plan)
+        except (StateRootError, OSError, ValueError) as exc:
+            self.say(f"contract canary admission: unread ({type(exc).__name__}); the canary decides")
+            return
+        if refused is not None:
+            raise CutError(f"contract canary cannot be admitted: {refused}; cut when the shared pool has room "
+                           "(nothing built or published)")
+        self.say(f"contract canary admission: {status}")
 
     def verify_ci_receipt(self, clone: Path, run_rows: Sequence[Mapping[str, object]]) -> None:
         """Read only the newest successful main push's attempt-specific artifact."""
