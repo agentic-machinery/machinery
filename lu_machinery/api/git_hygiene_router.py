@@ -718,9 +718,10 @@ _ISSUE_IN_BRANCH = re.compile(r"(?:issue-)?([0-9]{1,7})(?:-|$)", re.ASCII)
 _ORIGIN_PREFIXES = ("https://github.com/", "ssh://git@github.com/", "git@github.com:")
 
 _PR_QUERY = (
-    "query($owner: String!, $name: String!, $after: String) { repository(owner: $owner, name: $name) {"
+    "query($owner: String!, $name: String!, $after: String, $field: IssueOrderField!, $direction: OrderDirection!) {"
+    " repository(owner: $owner, name: $name) {"
     f" pullRequests(states: [OPEN, MERGED, CLOSED], first: {_PAGE_SIZE}, after: $after,"
-    " orderBy: {field: UPDATED_AT, direction: DESC}) { totalCount pageInfo { hasNextPage endCursor }"
+    " orderBy: {field: $field, direction: $direction}) { totalCount pageInfo { hasNextPage endCursor }"
     " nodes { number state headRefName headRefOid updatedAt closingIssuesReferences(first: 10) { nodes { number } } } } } }"
 )
 _REFS_QUERY = (
@@ -844,10 +845,12 @@ _pr_indexes_lock = threading.Lock()
 
 
 def _read_pr_pages(cwd: Path, owner: str, name: str, *, since: str | None) -> tuple[list[dict[str, Any]], int]:
-    """The PR records read newest-updated first, until a page ends before ``since`` (all when ``None``), and GitHub's count."""
+    """Read all PRs in creation order, or the overlapping updates newest first, with GitHub's count."""
     rows: list[dict[str, Any]] = []
     total = 0
-    for _repository, connection in _pages(cwd, _PR_QUERY, "pullRequests", owner, name):
+    # Updates can move a PR across the cursor while a long full read is in flight.
+    field, direction = ("CREATED_AT", "ASC") if since is None else ("UPDATED_AT", "DESC")
+    for _repository, connection in _pages(cwd, _PR_QUERY, "pullRequests", owner, name, field=field, direction=direction):
         total = connection["totalCount"]
         page = [_pull_request_record(node) for node in connection["nodes"]]
         rows.extend(page)

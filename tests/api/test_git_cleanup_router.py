@@ -167,9 +167,10 @@ def _leftovers(tmp_path: Path, monkeypatch, *, warm: bool = True, public: bool =
              # pushed by the running dispatch whose task id is not the branch's last segment
              "codex/active-dispatch-merged": tip("codex/active-dispatch-merged")}
 
-    def graphql(_cwd, query, **_variables):
+    def graphql(_cwd, query, **variables):
         page = {"hasNextPage": False, "endCursor": None}
         if "refs(" not in query:
+            assert (variables["field"], variables["direction"]) == ("CREATED_AT", "ASC")
             return {"repository": {"pullRequests": {"totalCount": len(nodes), "pageInfo": page, "nodes": nodes}}}
         refs = [{"name": name, "target": {"oid": oid, "committedDate": stamp}} for name, oid in heads.items()]
         return {"repository": {"defaultBranchRef": {"name": "main"}, "pullRequests": {"totalCount": 1},
