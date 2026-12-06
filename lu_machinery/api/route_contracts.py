@@ -517,6 +517,18 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "keep best-effort",
     ),
     RouteContract(
+        "/api/issues/upkeep",
+        "exact",
+        "http",
+        "Daily issue-upkeep report (#2205): likely duplicates, already-fixed, no-stream-epic and stale open issues across the fleet, each row with its evidence.",
+        "Newest batch_state/reports/issue-upkeep-<UTC date>.json written by lu_machinery.hygiene.issue_upkeep (last ExecStart of the daily issue-quality-report unit); carries private-repository issue text, so only a caller the shared local guard accepts may read it.",
+        "Daily at 07:00 UTC; every response reports age_s and report_outdated (older than 26 hours). Never calls GitHub.",
+        ("claude-cto", "issue hygiene"),
+        "Adds per-issue evidence to /api/issues/streams (membership) and the counts-only issue-quality report.",
+        "low — a missed timer run shows as report_outdated, a failed read as incomplete coverage codes",
+        "keep canonical for issue triage",
+    ),
+    RouteContract(
         "/api/rules",
         "exact",
         "http",

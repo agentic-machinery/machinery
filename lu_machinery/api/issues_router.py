@@ -4,6 +4,8 @@ Mounted at /api/issues in main.py.
 
 Endpoints:
     GET /api/issues/map         Open issues grouped by label category
+    GET /api/issues/streams     Issue-stream hygiene report
+    GET /api/issues/upkeep      Newest daily issue-upkeep report (#2205), local callers only
 
 Why this exists (Codex-6 / #1313): ``/api/orient.issues`` returns a
 flat list of 10. `/api/state/issues` is about curriculum content
@@ -30,6 +32,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query, Request
 
 from lu_machinery.common import github_client, json_depth
+from lu_machinery.hygiene import issue_upkeep
 from lu_machinery.orchestration import issue_stream_audit as audit
 from lu_machinery.orchestration.fleet_repos import parse_ascii_positive_int
 
@@ -288,3 +291,18 @@ def _strip_private_index(report: dict[str, Any]) -> dict[str, Any]:
     untouched.
     """
     return {k: v for k, v in report.items() if k not in audit.PRIVATE_CACHE_KEYS}
+
+
+@router.get("/upkeep")
+async def issues_upkeep(request: Request, ctx: MonitorContext = Depends(get_ctx)):
+    """Newest daily issue-upkeep report (#2205): duplicates, already-fixed, no-stream-epic and stale issues.
+
+    Serves ``batch_state/reports/issue-upkeep-<UTC date>.json`` written by
+    ``lu_machinery.hygiene.issue_upkeep`` (daily, from the issue-quality-report unit), with ``age_s`` and
+    ``report_outdated`` (older than 26 hours). The report carries private-repository issue text, so only a caller
+    the shared local guard accepts may read it; any other caller gets that guard's 403. Never calls GitHub.
+    """
+    if (refusal := local_body_read_refusal_response(request)) is not None:
+        return refusal
+    reports = resolve_context(ctx).roots.batch_state_dir / "reports"
+    return await asyncio.to_thread(issue_upkeep.read_latest, reports)

@@ -1,5 +1,5 @@
 [Unit]
-Description=Learn Ukrainian daily counts-only issue readiness report
+Description=Learn Ukrainian daily issue readiness counts, error digest and issue-upkeep report
 
 [Service]
 Type=oneshot
@@ -9,6 +9,7 @@ Environment="LU_PRODUCT_ROOT=@REPO_ROOT@"
 Environment="LU_DRIVER_STATE_CLI=%h/.local/bin/lu-driver-state"
 ExecStart="@PYTHON@" -I -m lu_machinery.orchestration.issue_quality_report --publish --sender devops
 ExecStart="@PYTHON@" -I -m lu_machinery.ops.error_digest --publish --sender devops
+ExecStart="@PYTHON@" -I -m lu_machinery.hygiene.issue_upkeep
 TimeoutStartSec=1800
 Nice=15
 IOSchedulingClass=idle
