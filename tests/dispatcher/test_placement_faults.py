@@ -6,11 +6,13 @@ server, SSH or real provider runs: ``InProcessHands`` stands in for the remote s
 
 from __future__ import annotations
 
+import fcntl
 import itertools
 import json
 import os
 import stat
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -104,7 +106,7 @@ class World:
             self.state, task_record=TASK_RECORD if task_record is None else task_record, task_id=TASK, nonce=NONCE,
             server=SERVER, mode="read-only", hard_deadline=clock.wall() + 3600, hands=self.hands, settings=settings,
             clock=clock, publisher=self.fleet)
-        self.final = tmp_path / "out" / "final.json"
+        self.final = self.state / f"{TASK}.out" / "final.json"
         if prepare:
             assert self.run.prepare(SPEC) is True
 
@@ -537,7 +539,7 @@ def test_sol10_2_terminate_is_a_fenced_stop_by_name_never_a_local_pid(world: Wor
 @pytest.mark.parametrize(("files", "match"), [
     (outputs(receipt=receipt(0)), "another launch"),
     (outputs(receipt=receipt(1, task="other-task")), "another run"),
-    (outputs(receipt=b'{"schema": 1'), "no boundary receipt"),
+    (outputs(receipt=b'{"schema": 1'), "placement_import_refused:receipt$"),  # r2 F6: refused before verify
 ])
 def test_r8a_receipt_of_another_launch_or_task_is_refused_before_parse(
         tmp_path: Path, clock: FakeClock, settings: pl.PlacementSettings, files: dict, match: str) -> None:
@@ -815,23 +817,51 @@ def test_r1_f2_commit_claim_is_durable_before_the_result_is_visible(world: World
     """r1 F2: a crash right after the result became visible must find the commit claimed, so a later cancel is
     too late and recovery finishes the promotion instead of leaving an installed result behind a cancel."""
     real = pl._install
+    installs: list[Path] = []
 
-    def install_then_die(source: Path, dest: Path) -> None:
-        real(source, dest)
+    def install_then_die(source: Path, dest: Path, root: Path) -> None:
+        real(source, dest, root)
         raise Killed
+
+    def counted(source: Path, dest: Path, root: Path) -> None:
+        installs.append(dest)
+        real(source, dest, root)
 
     finish(world)
     monkeypatch.setattr(pl, "_install", install_then_die)
     with pytest.raises(Killed):
         world.run.commit(world.final)
-    monkeypatch.setattr(pl, "_install", real)
+    monkeypatch.setattr(pl, "_install", counted)
     record = world.record()
     assert record["committed"] is True and record["result"]["state"] == "promoting"
+    visible = world.final.stat().st_ino
     assert world.run.cancel("client-1") == "cancel_too_late"
     assert world.run.recover_after_supervisor_death() == "crashed"
     record = world.record()
     assert record["result"]["state"] == "promoted" and world.final.exists()
     assert record["final_delivery"]["state"] == "unknown" and world.fleet.messages == []
+    # r2 F2: the crash came after the rename, so the visible result is final: recovery never replaces it.
+    assert installs == [] and world.final.stat().st_ino == visible
+
+
+def test_r2_f2_recovery_installs_a_claimed_result_the_crash_left_unrenamed(
+        world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """r2 F2: a crash after the claim and before the rename leaves no result; recovery installs it exactly once."""
+
+    real = pl._install
+
+    def die(source: Path, dest: Path, root: Path) -> None:
+        raise Killed
+
+    finish(world)
+    monkeypatch.setattr(pl, "_install", die)
+    with pytest.raises(Killed):
+        world.run.commit(world.final)
+    monkeypatch.setattr(pl, "_install", real)
+    assert not world.final.exists()
+    assert world.run.recover_after_supervisor_death() == "crashed"
+    assert world.record()["result"]["state"] == "promoted"
+    assert world.final.read_bytes() == outputs()["final"]
 
 
 def test_r1_f2_reentrant_commit_during_publication_never_publishes_twice(world: World) -> None:
@@ -1045,3 +1075,218 @@ def test_r1_census_upload_reply_after_its_budget_is_refused(world: World, settin
     world.hands.put = put  # type: ignore[method-assign]
     with pytest.raises(pl.PlacementError, match="placement_upload_refused:deadline"):
         pl.upload(world.hands, world.h, {"prompt": b"p" * 20}, settings, clock)
+
+
+# ------------------------------------------------------------------------------- review round 2 (Sol, r2)
+
+
+def test_r2_f8_creator_death_is_proven_before_the_record_is_read(world: World) -> None:
+    """r2 F8: a record read before the creator's death can predate its handoff; the live run must keep its charge."""
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, 4242, "boot"))
+    handed: list[bool] = []
+
+    def creator_alive(charge: pl.Charge) -> bool:
+        handed.append(True)  # the creator hands the hold to its supervisor, then exits
+        return False
+
+    report = pl.reconcile(world.index, {SERVER: world.hands},
+                          read_record=lambda t, n: {"status": "running" if handed else "spawning"},
+                          creator_alive=creator_alive, supervisor_alive=lambda r: r["status"] == "running")
+    assert report.kept and world.index.entries(SERVER) != []
+    assert world.hands.count("stop") == 0 and world.hands.count("release") == 0
+
+
+def test_r2_f9_a_lost_cleanup_reply_keeps_the_reachability_quarantine(world: World) -> None:
+    """r2 F9: a pass with an unanswered call is not a clean pass; the reachability quarantine must stay."""
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, 4242, "boot"))
+    world.index.quarantine(SERVER, "placement_unreachable")
+    world.hands.lose_release_reply = True
+    report = _reconcile(world, record={"status": "failed"})
+    assert report.kept and world.index.quarantine_reason(SERVER) == "placement_unreachable"
+
+
+def test_r2_f9_a_clear_never_removes_a_marker_written_during_the_pass(world: World) -> None:
+    """r2 F9: only the marker read before the pass may be cleared; a newer one written meanwhile must stay."""
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, os.getpid(), "live"))
+    world.index.quarantine(SERVER, "placement_unreachable")
+    original = world.hands.list
+
+    def list_() -> Mapping[str, pl.Inventory]:
+        world.index.quarantine(SERVER, "placement_unreachable")  # another path saw the link drop again
+        return original()
+
+    world.hands.list = list_  # type: ignore[method-assign]
+    _reconcile(world, record=None, creator_alive=True)  # every call answered: a clean pass
+    assert world.index.quarantine_reason(SERVER) == "placement_unreachable"
+
+
+@pytest.mark.parametrize("when", ["before_cleanup", "after_release", "after_absent_release"])
+def test_r2_f5_a_malformed_list_reply_is_never_read_as_absence(world: World, when: str) -> None:
+    """r2 F5: a wrong-shaped ``list`` reply must keep the charge and quarantine the server, never prove "gone"."""
+    task = "other-task" if when == "after_absent_release" else TASK  # no remote row: released without a stop
+    world.index.open(pl.Charge(SERVER, task, NONCE, pl.run_hash(task, NONCE), 4242, "boot"))
+    original = world.hands.list
+    calls: list[int] = []
+
+    def list_() -> object:
+        calls.append(1)
+        return original() if when != "before_cleanup" and len(calls) == 1 else []
+
+    world.hands.list = list_  # type: ignore[method-assign]
+    report = _reconcile(world, record={"status": "failed"})
+    assert world.index.entries(SERVER) != [] and report.released == []
+    assert report.unknown == [f"{SERVER}/list"] and world.index.quarantine_reason(SERVER) == "inventory_invalid"
+    if when == "before_cleanup":
+        assert world.hands.count("release") == 0 and world.hands.count("stop") == 0
+
+
+@pytest.mark.parametrize("name", [pl.RECEIPT_BLOB, pl.DELIVERY_BLOB])
+def test_r2_f6_an_oversized_control_document_is_refused_before_its_fetch(
+        tmp_path: Path, clock: FakeClock, name: str) -> None:
+    """r2 F6: a receipt or delivery advertised above its own limit must be refused before a byte of it is fetched."""
+    tight = pl.PlacementSettings(enabled=True, chunk_bytes=64, import_free_floor_bytes=1, control_doc_bytes=4096)
+    padded = outputs()[name] + b" " * 5000  # still valid JSON: only its size is wrong
+    world = World(tmp_path, clock, tight, pl.FakeProvider(outputs(**{name: padded})))
+    with pytest.raises(pl.PlacementImportRefused, match="control_doc_too_large"):
+        finish(world)
+    assert not [entry for entry in world.hands.audit if entry[0] == "get" and name in entry[1:]]
+
+
+def test_r2_f6_the_receipt_identity_is_read_before_the_broker_verifier(
+        tmp_path: Path, clock: FakeClock, settings: pl.PlacementSettings, monkeypatch: pytest.MonkeyPatch) -> None:
+    """r2 F6: a receipt naming another run must be refused before ``write_boundary.verify`` compacts anything."""
+    world = World(tmp_path, clock, settings, pl.FakeProvider(outputs(receipt=receipt(1, task="other-task"))))
+    verified: list[Path] = []
+    monkeypatch.setattr(pl.write_boundary, "verify", lambda path, *args: verified.append(path) or ({}, None))
+    with pytest.raises(pl.PlacementImportRefused, match="receipt"):
+        finish(world)
+    assert verified == []
+
+
+def test_r2_f3_a_cancel_during_check_fetches_nothing(world: World) -> None:
+    """r2 F3: a cancel accepted while ``check`` is in flight must stop the import before any blob is fetched."""
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    original = world.hands.check
+
+    def check(h: str) -> pl.CheckReply:
+        reply = original(h)
+        if reply.launches.get(1) is not None and reply.launches[1].quiet:
+            world.run.cancel("client-1")  # durable while the reply is on its way back
+        return reply
+
+    world.hands.check = check  # type: ignore[method-assign]
+    assert child.wait(timeout=5) == -15
+    assert world.hands.count("get") == 0
+
+
+def test_r2_f3_a_cancel_mid_transfer_stops_before_the_next_blob(world: World) -> None:
+    """r2 F3: a cancel accepted during one blob's transfer must stop the transfer, not only its result."""
+    original = world.hands.get
+    names: list[str] = []
+
+    def get(h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
+        if name != "seal" and not names:
+            assert world.run.cancel("client-1") == "cancel_marked"
+        if name != "seal":
+            names.append(name)
+        return original(h, n, name, offset, limit, timeout=timeout)
+
+    world.hands.get = get  # type: ignore[method-assign]
+    assert finish(world) == -15
+    assert len(set(names)) == 1 and not world.run.import_root.joinpath("1.partial").exists()
+
+
+def test_r2_f14_verification_that_crosses_the_cutoff_never_publishes(
+        world: World, clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """r2 F14: a commit whose verification ends after ``publish_by`` must expire, not claim and publish."""
+    assert finish(world) == 0
+    publish_by = world.record()["hard_deadline"] + world.settings.import_seconds
+    clock.t += publish_by - clock.wall() - 0.5
+    real = pl._verify_file
+
+    def slow(path: Path, entry: Mapping[str, object]) -> bytes:
+        clock.t += 1.0
+        return real(path, entry)
+
+    monkeypatch.setattr(pl, "_verify_file", slow)
+    assert world.run.commit(world.final) == "timeout"
+    assert world.fleet.messages == [] and not world.final.exists()
+    assert world.record()["final_delivery"] == {"state": "abandoned", "reason": "expired"}
+
+
+def test_r2_f10_explicit_main_reads_no_remote_state(settings: pl.PlacementSettings) -> None:
+    """r2 F10: ``--server main`` must not fail because a remote snapshot, charge or quarantine read fails."""
+
+    def unavailable(*args: object) -> object:
+        raise pl.HandsUnreachable("capacity")
+
+    decision = pl.place(settings, task_class=pl.ClassReserve("review", 1, 1.0), snapshots=unavailable,
+                        open_charges=unavailable, quarantined=unavailable, now=100.0, server="main")
+    assert decision.server == "main"
+
+
+def test_r2_f7_an_upload_acknowledgement_that_never_advances_is_refused(
+        world: World, settings: pl.PlacementSettings) -> None:
+    """r2 F7: a reply that accepts a chunk without committing it must end the upload, not resend it forever."""
+    original = world.hands.put
+    world.hands.put = lambda h, name, sha, total, offset, chunk, *, timeout: offset  # type: ignore[method-assign]
+    with pytest.raises(pl.PlacementError, match="placement_upload_refused:no_progress"):
+        pl.upload(world.hands, world.h, {"prompt": b"p" * 20}, settings, world.clock)
+    world.hands.put = original  # type: ignore[method-assign]
+    pl.upload(world.hands, world.h, {"empty": b""}, settings, world.clock)  # an empty blob completes at offset 0
+
+
+def test_r2_f12_a_directory_another_writer_created_is_synced_again(world: World,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """r2 F12: a shared index directory created (not yet synced) by another writer must still be synced."""
+    (world.index.root / SERVER).mkdir(parents=True)  # the other writer paused before its parent fsync
+    synced: list[Path] = []
+    real = os.fsync
+
+    def fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            synced.append(Path(os.readlink(f"/proc/self/fd/{fd}")))
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    world.index.open(pl.Charge(SERVER, "other-task", NONCE, "h", 1, "x"))
+    assert {world.state, world.index.root, world.index.root / SERVER} <= set(synced)
+
+
+def test_r2_f9_marker_check_and_change_hold_the_marker_lock(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """r2 F9: deciding on the current marker and changing it must be one step, or a stale decision erases a newer
+    operator quarantine. A held flock refuses a second non-blocking one, even from this process."""
+    unlocked: list[str] = []
+    lock = world.index.root / SERVER / ".quarantine.lock"
+
+    def probe(action: str) -> None:
+        fd = os.open(lock, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        else:
+            unlocked.append(action)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    real_write, real_unlink = pl._write_json, pl._unlink_durable
+
+    def write(path: Path, doc: Mapping[str, object], **kwargs: object) -> None:
+        if path.name == ".quarantine":
+            probe("write")
+        real_write(path, doc, **kwargs)  # type: ignore[arg-type]
+
+    def unlink(path: Path) -> None:
+        if path.name == ".quarantine":
+            probe("clear")
+        real_unlink(path)
+
+    monkeypatch.setattr(pl, "_write_json", write)
+    monkeypatch.setattr(pl, "_unlink_durable", unlink)
+    world.index.quarantine(SERVER, "placement_unreachable")
+    observed = world.index.quarantine_marker(SERVER)
+    assert observed is not None and world.index.clear_quarantine_if(SERVER, observed)
+    assert unlocked == []

@@ -110,6 +110,7 @@ class PlacementSettings:
     unreachable_grace_s: float = 120.0
     retry_interval_s: float = 1.0
     seal_max_bytes: int = 256 * 1024
+    control_doc_bytes: int = 1024 * 1024  # each of the receipt and the deferred delivery, before any decode
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object] | None) -> PlacementSettings:
@@ -147,25 +148,30 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
-def _mkdir_durable(directory: Path) -> None:
-    """Create ``directory`` and any missing ancestors, syncing each new entry's parent so the path survives a crash."""
-    missing = []
-    cursor = directory
-    while not cursor.is_dir():
-        missing.append(cursor)
-        cursor = cursor.parent
-    for path in reversed(missing):
+def _mkdir_durable(directory: Path, root: Path) -> None:
+    """Make every level of ``directory`` below the durable ``root`` exist and survive a crash.
+
+    Each level's parent is synced whether this call created it or found it: another writer may have created a
+    shared directory and not yet synced its parent, and its name alone proves nothing after a power loss.
+    """
+    try:
+        levels = directory.relative_to(root).parts
+    except ValueError:
+        raise PlacementError("placement_path_invalid", f"{directory} is outside {root}") from None
+    cursor = root
+    for part in levels:
+        cursor = cursor / part
         try:
-            path.mkdir(mode=0o700)
+            cursor.mkdir(mode=0o700)
         except FileExistsError:
-            if not path.is_dir():
+            if not cursor.is_dir():
                 raise
-        _fsync_dir(path.parent)
+        _fsync_dir(cursor.parent)
 
 
-def _write_json(path: Path, doc: Mapping[str, object], *, exclusive: bool = False) -> None:
+def _write_json(path: Path, doc: Mapping[str, object], *, root: Path, exclusive: bool = False) -> None:
     """Write beside the target, fsync the file, rename (or link when exclusive), then fsync the directory."""
-    _mkdir_durable(path.parent)
+    _mkdir_durable(path.parent, root)
     staged = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         with open(staged, "x", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as stream:
@@ -326,6 +332,9 @@ def place(
         return Decision(MAIN, "placement: off")
     if canary and not canary_override:
         raise PlacementError("placement_canary_refused", "the canary needs the operator-local override")
+    if server == MAIN:
+        # Explicit main never depends on another server's state: no snapshot, charge or quarantine is read.
+        return Decision(MAIN, "--server")
     taken = snapshots()
     scores: dict[str, float] = {}
     refused: dict[str, str] = {}
@@ -394,6 +403,7 @@ class ChargeIndex:
     """``<root>/placement_charges/<server>/<task>.<nonce>.json``: the only record of an open placement charge."""
 
     def __init__(self, root: Path) -> None:
+        self.durable_root = root
         self.root = root / "placement_charges"
 
     def _path(self, server: str, task_id: str, nonce: str) -> Path:
@@ -407,7 +417,7 @@ class ChargeIndex:
         _write_json(path, {
             "h": charge.h, "task_id": charge.task_id, "nonce": charge.nonce, "opened_at": time.time(),
             "creator": {"pid": charge.creator_pid, "start": charge.creator_start},
-        }, exclusive=True)
+        }, root=self.durable_root, exclusive=True)
         return path
 
     def lookup(self, server: str, task_id: str, nonce: str) -> Charge | None:
@@ -450,24 +460,45 @@ class ChargeIndex:
     def remove(self, server: str, task_id: str, nonce: str) -> None:
         _unlink_durable(self._path(server, task_id, nonce))
 
-    def quarantine(self, server: str, reason: str) -> None:
-        """Quarantine a server; a reachability reason never replaces one that needs an operator."""
-        if self.quarantine_reason(server) in _STICKY_QUARANTINE and reason not in _STICKY_QUARANTINE:
-            return
-        _write_json(self.root / server / ".quarantine", {"reason": reason, "at": time.time()})
+    def _marker(self, server: str) -> Path:
+        if not _ID.fullmatch(server) or server == MAIN:
+            raise PlacementError("placement_server_invalid", repr(server))
+        return self.root / server / ".quarantine"
 
-    def quarantine_reason(self, server: str) -> str | None:
+    def quarantine(self, server: str, reason: str) -> None:
+        """Quarantine a server; a reachability reason never replaces one that needs an operator.
+
+        The check and the write are one step under the marker's lock, so no writer acts on a stale reason.
+        """
+        marker = self._marker(server)
+        _mkdir_durable(marker.parent, self.durable_root)
+        with task_state_lock(marker):
+            if self.quarantine_reason(server) in _STICKY_QUARANTINE and reason not in _STICKY_QUARANTINE:
+                return
+            _write_json(marker, {"reason": reason, "at": time.time(), "id": uuid.uuid4().hex},
+                        root=self.durable_root)
+
+    def quarantine_marker(self, server: str) -> dict[str, Any] | None:
         try:
-            doc = _read_json(self.root / server / ".quarantine")
+            return _read_json(self._marker(server))
         except FileNotFoundError:
             return None
-        return str(doc.get("reason"))
+
+    def quarantine_reason(self, server: str) -> str | None:
+        doc = self.quarantine_marker(server)
+        return None if doc is None else str(doc.get("reason"))
 
     def quarantined(self, server: str) -> bool:
         return self.quarantine_reason(server) is not None
 
-    def clear_quarantine(self, server: str) -> None:
-        _unlink_durable(self.root / server / ".quarantine")
+    def clear_quarantine_if(self, server: str, observed: Mapping[str, Any]) -> bool:
+        """Remove the marker only if it is still exactly ``observed``; a newer marker stays. True when removed."""
+        marker = self._marker(server)
+        with task_state_lock(marker):
+            if self.quarantine_marker(server) != observed:
+                return False
+            _unlink_durable(marker)
+            return True
 
     @staticmethod
     def _charge(server: str, doc: Mapping[str, Any], path: Path) -> Charge:
@@ -561,6 +592,9 @@ def upload(hands: Hands, h: str, blobs: Mapping[str, bytes], settings: Placement
                 raise PlacementError("placement_upload_refused:deadline", name)
             if isinstance(committed, bool) or not isinstance(committed, int) or not offset <= committed <= len(data):
                 raise PlacementError("placement_upload_refused:offset_invalid", name)
+            if chunk and committed == offset:
+                # A reply that accepts bytes must commit some; one that never advances would resend forever.
+                raise PlacementError("placement_upload_refused:no_progress", name)
             offset = committed
             if offset == len(data):
                 break
@@ -639,7 +673,7 @@ class PlacementRun:
             "sender": task_id, "recipient": target[0] if target else None, "status": "running", "error": None,
             "prepared": None, "launches": {}, "client_cancel_nonce": None, "committed": False, "commit": None,
             "final_delivery": None, "result": None, "hard_deadline": hard_deadline,
-        }, exclusive=True)
+        }, root=state_dir, exclusive=True)
         return cls(path, hands, settings, clock=clock, publisher=publisher)
 
     def read(self) -> dict[str, Any]:
@@ -650,7 +684,7 @@ class PlacementRun:
         with task_state_lock(self.path):
             record = self.read()
             yield record
-            _write_json(self.path, record)
+            _write_json(self.path, record, root=self.path.parent)
 
     @property
     def import_root(self) -> Path:
@@ -823,17 +857,24 @@ class PlacementRun:
                 self._settle(record, "cancelled", None)
             elif not imported:
                 self._settle(record, "failed", "placement_not_imported")
-            elif self.clock.wall() > publish_by:
-                record["final_delivery"] = {"state": "abandoned", "reason": "expired"} if has_delivery else None
-                self._settle(record, "timeout", "placement_publish_expired")
             else:
                 try:
                     delivery = self._verified_delivery(record, launch, staged)
                     promote = final_dest is not None and "final" in launch["files"]
                     if promote:
+                        assert final_dest is not None
+                        _check_within(final_dest.parent, self.path.parent)
                         _verify_file(staged / "final", launch["files"]["final"])
                 except PlacementError as exc:
                     self._settle(record, "failed", exc.code)
+                    delivery = None
+                # The cutoff is read after verification, immediately before the claim: verifying takes time.
+                if record["status"] in TERMINAL:
+                    pass
+                elif self.clock.wall() > publish_by:
+                    record["final_delivery"] = {"state": "abandoned", "reason": "expired"} if has_delivery else None
+                    self._settle(record, "timeout", "placement_publish_expired")
+                    delivery = None
                 else:
                     record["committed"] = True
                     record["commit"] = {"launch": n}
@@ -842,10 +883,10 @@ class PlacementRun:
                         {"state": "publishing", "key": delivery["key"], "channel": delivery["channel"],
                          "body_sha256": _sha256(delivery["body"].encode())}
                         if delivery else {"state": "none"})
-                    _write_json(self.path, record)  # the claim is durable before anything becomes visible
+                    _write_json(self.path, record, root=self.path.parent)  # durable before anything is visible
                     if promote:
                         assert final_dest is not None
-                        _install(staged / "final", final_dest)
+                        _install(staged / "final", final_dest, self.path.parent)
                         record["result"]["state"] = "promoted"
             status = str(record["status"])
             committed = bool(record["committed"])
@@ -894,10 +935,13 @@ class PlacementRun:
             if record["committed"]:
                 result = record["result"]
                 if isinstance(result, dict) and result.get("state") == "promoting":
-                    launch = record["launches"][str(result["launch"])]
-                    staged = self.import_root / str(result["launch"])
-                    _verify_file(staged / "final", launch["files"]["final"])
-                    _install(staged / "final", Path(result["path"]))
+                    entry = record["launches"][str(result["launch"])]["files"]["final"]
+                    dest = Path(result["path"])
+                    try:
+                        _verify_file(dest, entry)  # the crash came after the rename: the result is already final
+                    except PlacementError:
+                        _verify_file(self.import_root / str(result["launch"]) / "final", entry)
+                        _install(self.import_root / str(result["launch"]) / "final", dest, self.path.parent)
                     result["state"] = "promoted"
                 delivery = record["final_delivery"]
                 if isinstance(delivery, dict) and delivery.get("state") == "publishing":
@@ -918,8 +962,7 @@ class PlacementRun:
 
     def import_launch(self, n: int) -> int | None:
         """Fetch, verify and stage launch ``n``'s sealed files privately; returns the sealed exit status, or
-        ``None`` when a durable cancel mark landed during the transfer (nothing is kept). ``RemoteChild.poll``
-        reads the mark before calling it.
+        ``None`` when a durable cancel mark is read on entry, before a blob or at the end (nothing is kept).
 
         Runs as its own phase with its own budget (``import_seconds``): a slow transfer never counts against the
         provider's deadline. Files land in ``<n>.partial`` and become the immutable ``<n>`` only after the receipt
@@ -929,12 +972,14 @@ class PlacementRun:
         launch = record["launches"][str(n)]
         if launch["state"] == "imported":
             return int(launch["exit_status"])
+        if record["client_cancel_nonce"] is not None:
+            return None  # the caller's snapshot may predate the cancel: nothing is fetched
         h = record["h"]
         deadline = self.clock.now() + self.settings.import_seconds
         verified = self.import_root / str(n)
         shutil.rmtree(verified, ignore_errors=True)  # never marked imported, so never verified
         staged = self.import_root / f"{n}.partial"
-        _mkdir_durable(staged)
+        _mkdir_durable(staged, self.path.parent)
         seal_bytes = self._get_all(h, n, "seal", None, self.settings.seal_max_bytes, deadline)
         seal = _load_json(seal_bytes, "seal_invalid")
         if not isinstance(seal, dict):
@@ -958,6 +1003,8 @@ class PlacementRun:
                 raise PlacementImportRefused("seal_invalid", repr(name))
             if name in PARSER_INPUTS and entry["size"] > self.settings.parser_input_bytes:
                 raise PlacementImportRefused("parser_input_too_large", name)
+            if name in (RECEIPT_BLOB, DELIVERY_BLOB) and entry["size"] > self.settings.control_doc_bytes:
+                raise PlacementImportRefused("control_doc_too_large", name)
             total += entry["size"]
         # Main's own budget, checked before the first blob byte is written.
         if total > self.settings.import_budget_bytes:
@@ -968,8 +1015,18 @@ class PlacementRun:
         if isinstance(exit_status, bool) or not isinstance(exit_status, int):
             raise PlacementImportRefused("seal_invalid", "exit_status")
         for name, entry in sorted(files.items()):
+            if self.cancel_marked():
+                shutil.rmtree(staged, ignore_errors=True)
+                return None  # a cancel accepted mid-transfer stops the transfer, not only its result
             self._get_all(h, n, name, entry, entry["size"], deadline, staged=staged)
-        # The fetched receipt is checked first, before anything is parsed, corrected or continued.
+        # The fetched receipt is checked first, before anything is parsed, corrected or continued. Its identity
+        # is read here, before the broker's verifier compacts anything it lists.
+        bound = _load_json((staged / RECEIPT_BLOB).read_bytes(), "receipt")
+        if (not isinstance(bound, dict) or bound.get("schema") != write_boundary.SCHEMA
+                or bound.get("task_id") != record["task_id"] or bound.get("mode") != record["mode"]):
+            raise PlacementImportRefused("receipt", "the receipt names another run or mode")
+        if bound.get("launch_id") != launch["launch_id"]:
+            raise PlacementImportRefused("receipt", "the receipt names another launch")
         task_file = staged / "task.json"
         receipt_path = write_boundary.receipt_file(task_file)
         os.replace(staged / RECEIPT_BLOB, receipt_path)
@@ -979,9 +1036,6 @@ class PlacementRun:
             refusal = "write_boundary_unproven: the boundary receipt is nested too deeply"
         if refusal is not None:
             raise PlacementImportRefused("receipt", refusal)
-        bound = _load_json(receipt_path.read_bytes(), "receipt")
-        if not isinstance(bound, dict) or bound.get("launch_id") != launch["launch_id"]:
-            raise PlacementImportRefused("receipt", "the receipt names another launch")
         os.replace(receipt_path, staged / RECEIPT_BLOB)
         if DELIVERY_BLOB in files:
             validate_final_delivery(_load_json((staged / DELIVERY_BLOB).read_bytes(), "delivery_invalid"),
@@ -1061,8 +1115,14 @@ def _verify_file(path: Path, entry: Mapping[str, Any]) -> bytes:
     return data
 
 
-def _install(source: Path, dest: Path) -> None:
-    _mkdir_durable(dest.parent)
+def _check_within(directory: Path, root: Path) -> None:
+    """Main installs only under its own task state directory, whose durability it owns."""
+    if not directory.is_relative_to(root):
+        raise PlacementError("placement_path_invalid", f"{directory} is outside {root}")
+
+
+def _install(source: Path, dest: Path, root: Path) -> None:
+    _mkdir_durable(dest.parent, root)
     staged = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
     shutil.copyfile(source, staged)
     with open(staged, "rb+") as stream:
@@ -1179,6 +1239,27 @@ class ReconcileReport:
     quarantined: list[str] = field(default_factory=list)
 
 
+class _InventoryInvalid(Exception):
+    """A ``list`` reply main cannot act on; it is never read as absence."""
+
+
+_H = re.compile(r"[0-9a-f]{24}")
+
+
+def _inventory(hands: Hands) -> Mapping[str, Inventory]:
+    """``hands.list()`` with every row's shape checked before any lookup, absence test or cleanup reads it."""
+    reply = hands.list()
+    if not isinstance(reply, Mapping):
+        raise _InventoryInvalid("list")
+    for h, row in reply.items():
+        if (not isinstance(h, str) or not _H.fullmatch(h) or not isinstance(row, Inventory)
+                or not isinstance(row.units, tuple)
+                or not all(isinstance(n, int) and not isinstance(n, bool) for n in row.units)
+                or not isinstance(row.run_dir, bool) or not isinstance(row.fence, bool)):
+            raise _InventoryInvalid(repr(h))
+    return reply
+
+
 def _quiesce_and_release(hands: Hands, h: str) -> bool:
     """Fenced stop (so a delayed start or prepare meets the fence), check, release. True only when confirmed."""
     hands.stop(h)
@@ -1186,7 +1267,7 @@ def _quiesce_and_release(hands: Hands, h: str) -> bool:
     if not _check_reply_valid(reply) or not all(state.quiet for state in reply.launches.values()):
         return False
     hands.release(h)
-    return h not in hands.list()
+    return h not in _inventory(hands)
 
 
 def _reconcile_charge(
@@ -1196,34 +1277,35 @@ def _reconcile_charge(
     read_record: Callable[[str, str], Mapping[str, Any] | None],
     creator_alive: Callable[[Charge], bool],
     supervisor_alive: Callable[[Mapping[str, Any]], bool],
-) -> bool:
-    """One index entry; True once the server confirmed the run's objects gone and the entry is deleted.
+) -> str:
+    """One index entry: ``released`` once the server confirmed the run's objects gone and the entry is deleted,
+    ``kept`` on an answered pass that must keep it, ``incomplete`` when a remote call went unanswered.
 
-    A live creator (still handing a spawning hold to its supervisor) or a live supervisor keeps the charge.
+    A live creator (still handing a spawning hold to its supervisor) or a live supervisor keeps the charge. The
+    creator is asked first and the record read only after its death: a handoff completed before that death is
+    then visible.
     """
-    record = read_record(charge.task_id, charge.nonce)
     if creator_alive(charge):
-        return False
+        return "kept"
+    record = read_record(charge.task_id, charge.nonce)
     if record is not None and record.get("status") not in TERMINAL and supervisor_alive(record):
-        return False
+        return "kept"
     try:
-        inventory = hands.list().get(charge.h)
+        inventory = _inventory(hands).get(charge.h)
         if inventory is None or inventory.empty:
             hands.release(charge.h)
-            released = charge.h not in hands.list()
+            released = charge.h not in _inventory(hands)
         else:
             released = _quiesce_and_release(hands, charge.h)
     except (HandsReplyLost, HandsRefused):
-        return False  # the next cycle asks again; "gone" counts as released
+        return "incomplete"  # the next cycle asks again; "gone" counts as released
     if released:
         index.remove(charge.server, charge.task_id, charge.nonce)
-    return released
+    return "released" if released else "kept"
 
 
-def _inventory_identity(h: str, inventory: object) -> tuple[str, str] | None:
+def _inventory_identity(h: str, inventory: Inventory) -> tuple[str, str] | None:
     """The ``(task, nonce)`` a remote inventory row proves, or None when it cannot prove one."""
-    if not isinstance(inventory, Inventory):
-        return None
     task_id, nonce = inventory.task_id, inventory.nonce
     if not isinstance(task_id, str) or not isinstance(nonce, str):
         return None
@@ -1244,8 +1326,9 @@ def reconcile(
 
     A charge is deleted only after the server confirms the run's objects are gone. A remote run is a stray only
     when its inventory proves its ``(task, nonce)`` and a fresh exact lookup still finds no charge; inventory that
-    proves no identity is reported and quarantines the server, and nothing is stopped on its word. A server that
-    answered every call has its reachability quarantine cleared.
+    proves no identity, or a ``list`` reply of the wrong shape, is reported and quarantines the server, and nothing
+    is stopped or released on its word. Only a pass in which the server answered every call clears a reachability
+    quarantine, and only the exact marker read before that pass began.
     """
     report = ReconcileReport()
     for server in sorted(set(index.servers()) | set(hands_by_server)):
@@ -1254,15 +1337,17 @@ def reconcile(
         if hands is None:
             report.kept.extend(f"{server}/{charge.task_id}" for charge in scanned)
             continue
+        observed = index.quarantine_marker(server)
+        complete = True
+        pending = [f"{server}/{charge.task_id}.{charge.nonce}" for charge in scanned]
         try:
             for charge in scanned:
-                label = f"{server}/{charge.task_id}.{charge.nonce}"
-                if not _reconcile_charge(index, hands, charge, read_record, creator_alive, supervisor_alive):
-                    report.kept.append(label)
-                else:
-                    report.released.append(label)
+                outcome = _reconcile_charge(index, hands, charge, read_record, creator_alive, supervisor_alive)
+                label = pending.pop(0)
+                complete = complete and outcome != "incomplete"
+                (report.released if outcome == "released" else report.kept).append(label)
             known = {charge.h for charge in scanned}
-            for h, inventory in sorted(hands.list().items()):
+            for h, inventory in sorted(_inventory(hands).items()):
                 if h in known:
                     continue
                 identity = _inventory_identity(h, inventory)
@@ -1277,10 +1362,20 @@ def reconcile(
                 index.quarantine(server, "stray")
         except HandsUnreachable:
             index.quarantine(server, "placement_unreachable")
+            report.kept.extend(pending)
             report.quarantined.append(server)
             continue
-        if index.quarantine_reason(server) == "placement_unreachable":
-            index.clear_quarantine(server)
+        except _InventoryInvalid:
+            index.quarantine(server, "inventory_invalid")
+            report.kept.extend(pending)
+            report.unknown.append(f"{server}/list")
+            report.quarantined.append(server)
+            continue
+        except (HandsReplyLost, HandsRefused):
+            complete = False  # an unanswered inventory or stray stop: the next pass asks again
+            report.kept.extend(pending)
+        if complete and observed is not None and observed.get("reason") == "placement_unreachable":
+            index.clear_quarantine_if(server, observed)
         if index.quarantined(server):
             report.quarantined.append(server)
     return report
