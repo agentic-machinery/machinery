@@ -1,0 +1,754 @@
+"""Step 0a fault harness for the placement protocol (design v10), on an in-process remote host.
+
+Each test names the advisor finding it proves (``sol-<round>.<n>``) and the defect class it catches. No second
+server, SSH or real provider runs: ``InProcessHands`` stands in for the remote side and a fake clock for time.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from lu_machinery.dispatcher import placement as pl
+
+TASK = "cto-test-run"
+NONCE = "0123456789abcdef0123456789abcdef"
+SERVER = "server2"
+SENDER = TASK
+KEY = f"dispatch-final:{TASK}:{NONCE}"
+
+
+class FakeClock(pl.Clock):
+    def __init__(self) -> None:
+        self.t = 1000.0
+        super().__init__(now=lambda: self.t, wall=lambda: 1_700_000_000.0 + self.t, sleep=self._sleep)
+
+    def _sleep(self, seconds: float) -> None:
+        self.t += seconds
+
+
+class Killed(BaseException):
+    """The supervisor dies here (SIGKILL stand-in): nothing after this line runs."""
+
+
+class FakeFleet:
+    def __init__(self, mode: str = "ok") -> None:
+        self.mode = mode
+        self.messages: list[tuple[str, str, str]] = []
+
+    def publish(self, key: str, channel: str, sender: str, recipient: str, body: str) -> str:
+        if self.mode == "kill_before_commit":
+            raise Killed
+        if self.mode == "refuse":
+            raise pl.PublishRefused("recipient_unknown")
+        self.messages.append((key, channel, body))
+        if self.mode == "kill_after_commit":
+            raise Killed
+        return f"msg-{len(self.messages)}"
+
+
+def receipt(n: int = 1, *, task: str = TASK, nonce: str = NONCE) -> bytes:
+    return json.dumps({
+        "schema": 1, "task_id": task, "mode": "read-only", "status": "ran", "canary": {"passed": True},
+        "import": {"status": "unchanged"}, "launch_id": f"{task}:{nonce}:{n}"}).encode()
+
+
+def delivery(*, key: str = KEY) -> bytes:
+    return json.dumps({"key": key, "channel": "cto", "sender": SENDER, "recipient": "claude-cto",
+                       "body": "review verdict"}).encode()
+
+
+def outputs(n: int = 1, **overrides: bytes) -> dict[str, bytes]:
+    files = {"stdout": b"provider stdout\n" * 20, "stderr": b"", "final": b'{"verdict": "APPROVE"}',
+             pl.RECEIPT_BLOB: receipt(n), pl.DELIVERY_BLOB: delivery()}
+    files.update(overrides)
+    return files
+
+
+@pytest.fixture
+def clock() -> FakeClock:
+    return FakeClock()
+
+
+@pytest.fixture
+def settings() -> pl.PlacementSettings:
+    return pl.PlacementSettings(enabled=True, chunk_bytes=64, import_free_floor_bytes=1, import_seconds=600.0,
+                                retry_interval_s=1.0, unreachable_grace_s=10.0)
+
+
+class World:
+    def __init__(self, tmp_path: Path, clock: FakeClock, settings: pl.PlacementSettings,
+                 provider: pl.FakeProvider | None = None) -> None:
+        self.state = tmp_path / "tasks"
+        self.state.mkdir()
+        self.clock = clock
+        self.settings = settings
+        self.provider = provider or pl.FakeProvider(outputs())
+        self.record_lock = self.state / f"{TASK}.{NONCE}.placement.json.lock"
+        self.hands = pl.InProcessHands(SERVER, provider=lambda h, n: self.provider, clock=clock,
+                                       forbidden_locks=[self.record_lock])
+        self.fleet = FakeFleet()
+        self.index = pl.ChargeIndex(self.state)
+        self.h = self.hands.add_run(TASK, NONCE)
+        self.run = pl.PlacementRun.create(
+            self.state, task_id=TASK, nonce=NONCE, server=SERVER, mode="read-only", sender=SENDER,
+            hard_deadline=clock.wall() + 3600, hands=self.hands, settings=settings, clock=clock,
+            publisher=self.fleet)
+        self.final = tmp_path / "out" / "final.json"
+
+    def record(self) -> dict:
+        return self.run.read()
+
+
+@pytest.fixture
+def world(tmp_path: Path, clock: FakeClock, settings: pl.PlacementSettings) -> World:
+    return World(tmp_path, clock, settings)
+
+
+def finish(world: World, n: int = 1) -> int:
+    child = world.run.start(n, "inputs")
+    assert child is not None
+    return child.wait(timeout=5)
+
+
+# ------------------------------------------------------------------------------------------- R0, settings
+
+
+def test_sol9_r0_disabled_setting_reads_no_snapshot_and_refuses_placed_runs(tmp_path: Path) -> None:
+    """sol-9 R0–R2: a packaged default must not reach remote execution (no snapshot = no SSH session)."""
+    calls: list[int] = []
+    off = pl.PlacementSettings()
+    assert off.enabled is False
+    decision = pl.place(off, task_class=pl.ClassReserve("review", 1, 1.0), snapshots=lambda: calls.append(1) or {},
+                        open_charges=lambda s: 0, quarantined=lambda s: False, now=0.0)
+    assert (decision.server, decision.reason, calls) == ("main", "placement: off", [])
+    with pytest.raises(pl.PlacementError, match="placement_disabled"):
+        pl.PlacementRun.create(tmp_path, task_id=TASK, nonce=NONCE, server=SERVER, mode="read-only",
+                               sender=SENDER, hard_deadline=0.0, hands=pl.InProcessHands(SERVER), settings=off)
+
+
+def test_sol9_r0_canary_without_override_refused_before_any_snapshot(settings: pl.PlacementSettings) -> None:
+    """sol-9 R0–R2: an unapproved canary request must be refused with zero snapshot (SSH) calls."""
+    calls: list[int] = []
+    for config in (pl.PlacementSettings(), settings):
+        with pytest.raises(pl.PlacementError, match=r"placement_(disabled|canary_refused)"):
+            pl.place(config, task_class=pl.ClassReserve("review", 1, 1.0),
+                     snapshots=lambda: calls.append(1) or {}, open_charges=lambda s: 0,
+                     quarantined=lambda s: False, now=0.0, canary=True)
+    assert calls == []
+
+
+def test_settings_unknown_key_or_wrong_type_is_refused_not_ignored() -> None:
+    """Design charter rule 7 (fail closed): a typo or a string "true" must not silently keep or flip placement."""
+    for raw in ({"enabeld": True}, {"enabled": "true"}, {"chunk_bytes": 0}, {"chunk_bytes": 1.5}):
+        with pytest.raises(pl.PlacementError, match="placement_settings_invalid"):
+            pl.PlacementSettings.from_mapping(raw)
+    assert pl.PlacementSettings.from_mapping(None).enabled is False
+
+
+# ---------------------------------------------------------------------------------------- balancer, charges
+
+
+def _snap(server: str, *, at: float = 100.0, mem: int = 8, cpu: float = 8.0, weight: str = "prefer",
+          limit: int = 2, hello: bool = True) -> pl.Snapshot:
+    return pl.Snapshot(server, at, hello, mem, cpu, weight, limit, frozenset({"review"}))
+
+
+def test_sol7_1_missing_or_stale_snapshot_is_ineligible_not_spare_capacity(settings: pl.PlacementSettings) -> None:
+    """sol-7.1: unknown inventory or stale telemetry must refuse placement, never read as free capacity."""
+    cls = pl.ClassReserve("review", 1, 1.0)
+    snaps = {"main": _snap("main", mem=2, cpu=2.0, weight="normal"), "server2": _snap("server2", at=10.0),
+             "server3": None, "server4": _snap("server4", hello=False)}
+    decision = pl.place(settings, task_class=cls, snapshots=lambda: snaps, open_charges=lambda s: 0,
+                        quarantined=lambda s: False, now=100.0)
+    assert decision.server == "main"
+    assert decision.refused == {"server2": "snapshot_stale", "server3": "snapshot_missing",
+                                "server4": "hello_mismatch"}
+    fresh = {**snaps, "server2": _snap("server2", at=95.0)}
+    assert pl.place(settings, task_class=cls, snapshots=lambda: fresh, open_charges=lambda s: 0,
+                    quarantined=lambda s: False, now=100.0).server == "server2"
+
+
+def test_sol9_b1_open_charges_count_against_limit_even_for_terminal_records(
+        world: World, settings: pl.PlacementSettings) -> None:
+    """sol-9 B1 / sol-10.3: a charge kept open by a terminal or unreachable record must still fill the server."""
+    world.index.open(pl.Charge(SERVER, "other-task", NONCE, pl.run_hash("other-task", NONCE), 1, "x"))
+    cls = pl.ClassReserve("review", 1, 1.0)
+    snaps = {"main": _snap("main", weight="normal"), SERVER: _snap(SERVER, limit=1)}
+    decision = pl.place(settings, task_class=cls, snapshots=lambda: snaps, open_charges=world.index.count,
+                        quarantined=world.index.quarantined, now=100.0)
+    assert decision.server == "main" and decision.refused[SERVER] == "worker_limit"
+    world.index.quarantine(SERVER, "test")
+    roomy = {**snaps, SERVER: _snap(SERVER, limit=5)}
+    decision = pl.place(settings, task_class=cls, snapshots=lambda: roomy, open_charges=world.index.count,
+                        quarantined=world.index.quarantined, now=100.0)
+    assert decision.refused[SERVER] == "quarantined"
+
+
+def test_sol10_3_failed_hold_write_removes_the_charge(world: World) -> None:
+    """sol-10.3: a charge written before a hold that then fails must not stay open with no release path."""
+    charge = pl.Charge(SERVER, TASK, NONCE, world.h, os.getpid(), "start")
+
+    def hold() -> None:
+        raise OSError("disk full")
+
+    with pytest.raises(OSError):
+        pl.reserve_charge(world.index, charge, hold)
+    assert world.index.entries(SERVER) == []
+
+
+def _reconcile(world: World, *, record: dict | None, creator_alive: bool = False,
+               supervisor_alive: bool = False) -> pl.ReconcileReport:
+    return pl.reconcile(world.index, {SERVER: world.hands}, read_record=lambda t, n: record,
+                        creator_alive=lambda c: creator_alive, supervisor_alive=lambda r: supervisor_alive)
+
+
+def test_sol10_3_crash_after_index_write_is_released_once_creator_is_dead(world: World) -> None:
+    """sol-10.3: an index entry with no record and no remote object must be reconciled from the index side."""
+    world.hands.runs.clear()
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, 4242, "boot"))
+    assert _reconcile(world, record=None, creator_alive=True).kept == [f"{SERVER}/{TASK}.{NONCE}"]
+    assert world.index.entries(SERVER) != []
+    report = _reconcile(world, record=None, creator_alive=False)
+    assert report.released == [f"{SERVER}/{TASK}.{NONCE}"] and world.index.entries(SERVER) == []
+    assert world.hands.lock_violations == []
+
+
+@pytest.mark.parametrize("leftover", ["run_dir", "fence"])
+def test_sol11_4_recordless_charge_with_directory_or_fence_only_is_released(world: World, leftover: str) -> None:
+    """sol-11.4: a run directory or a fence alone (no unit) must not strand the charge of a recordless run."""
+    run = world.hands.runs[world.h]
+    run.run_dir = leftover == "run_dir"
+    run.fence = leftover == "fence"
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, 4242, "boot"))
+    report = _reconcile(world, record=None)
+    assert report.released and world.index.entries(SERVER) == [] and world.h not in world.hands.runs
+
+
+def test_sol9_b1_terminal_record_with_live_unit_is_stopped_then_released_not_a_stray(world: World) -> None:
+    """sol-9 B1: a unit of a terminal run awaiting cleanup must be stopped and released, never reported a stray."""
+    world.provider = pl.FakeProvider(outputs(), linger=True)
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, 4242, "boot"))
+    assert world.run.start(1, "inputs") is not None
+    report = _reconcile(world, record={"status": "failed"})
+    assert report.released and report.strays == [] and world.index.entries(SERVER) == []
+    assert ("stop", world.h, None) in world.hands.audit
+
+
+def test_sol11_4_charge_deleted_only_after_confirmed_release_and_lost_reply_resumes(world: World) -> None:
+    """sol-9 transport / sol-11.4: a lost release reply must keep the charge; the next cycle completes cleanup."""
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, 4242, "boot"))
+    world.hands.lose_release_reply = True
+    first = _reconcile(world, record={"status": "done"})
+    assert first.kept and world.index.entries(SERVER) != []
+    second = _reconcile(world, record={"status": "done"})
+    assert second.released and world.index.entries(SERVER) == []
+
+
+def test_sol11_4_run_admitted_after_the_scan_is_not_stopped_as_a_stray(world: World) -> None:
+    """sol-11.4: a charge created after the index scan must be found by a fresh exact lookup before any stop."""
+    index = world.index
+    original = index.entries
+
+    def entries_then_admit(server: str) -> list[pl.Charge]:
+        scanned = original(server)  # the scan sees nothing; admission lands right after it
+        index.open(pl.Charge(SERVER, TASK, NONCE, world.h, os.getpid(), "live"))
+        return scanned
+
+    index.entries = entries_then_admit  # type: ignore[method-assign]
+    report = _reconcile(world, record=None, creator_alive=True)
+    assert report.strays == [] and ("stop", world.h, None) not in world.hands.audit
+    assert not index.quarantined(SERVER)
+
+
+def test_sol10_3_true_stray_is_fenced_and_server_quarantined(world: World) -> None:
+    """design v10 §3(e): a remote run with no charge at all must be stopped and the server quarantined."""
+    report = _reconcile(world, record=None)
+    assert report.strays == [f"{SERVER}/{world.h}"] and world.hands.runs[world.h].fence
+    assert world.index.quarantined(SERVER)
+
+
+def test_sol10_3_unreachable_server_keeps_charge_and_quarantines(world: World) -> None:
+    """sol-10.3 / P3: no connection must keep the charge (no release on silence) and quarantine the server."""
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, 4242, "boot"))
+    world.hands.reachable = False
+    report = _reconcile(world, record={"status": "failed"})
+    assert report.quarantined == [SERVER] and world.index.entries(SERVER) != []
+
+
+def test_sol11_4_release_fences_out_delayed_start_and_prepare(world: World) -> None:
+    """sol-11.4: a start or prepare delayed past release must be refused, not recreate the run on server 2."""
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, 4242, "boot"))
+    assert _reconcile(world, record={"status": "failed"}).released
+    with pytest.raises(pl.HandsRefused, match="released"):
+        world.hands.start(world.h, 1, "digest")
+    with pytest.raises(pl.HandsRefused, match="released"):
+        world.hands.prepare(world.h, TASK, NONCE, {})
+    assert world.h not in world.hands.runs and world.hands.provider_execs == 0
+
+
+# ----------------------------------------------------------------------------------------- start, cancel
+
+
+def test_sol10_3_launch_is_durable_at_starting_before_start_is_sent(world: World) -> None:
+    """sol-10.3: the launch identity must be on disk before ``start`` leaves main, or a crash loses it."""
+    seen: list[dict] = []
+    original = world.hands.start
+
+    def start(h: str, n: int, digest: str) -> str:
+        seen.append(world.run.read()["launches"][str(n)])
+        return original(h, n, digest)
+
+    world.hands.start = start  # type: ignore[method-assign]
+    assert finish(world) == 0
+    assert seen[0]["state"] == "starting" and seen[0]["unit"] == pl.unit_name(world.h, 1)
+    assert seen[0]["launch_digest"] == world.record()["launches"]["1"]["launch_digest"]
+
+
+def test_sol7_2_cancel_before_start_needs_no_pid_and_sends_zero_starts(world: World) -> None:
+    """sol-7.2 / R3a: a PID-less run must be cancellable, and a mark before ``starting`` means zero starts."""
+    assert world.record().get("pid") is None
+    assert world.run.cancel("client-1") == "cancel_marked"
+    assert world.run.start(1, "inputs") is None
+    assert world.record()["status"] == "cancelled"
+    assert world.hands.count("start") == 0 and world.hands.provider_execs == 0
+
+
+def test_sol9_b2_lost_start_reply_fences_the_pending_unit_and_never_falls_back(world: World) -> None:
+    """sol-9 B2 / R3a: a lost reply after systemd accepted the unit must end typed, with the gate refusing."""
+    world.hands.lose_start_reply = True
+    assert world.run.start(1, "inputs") is None
+    record = world.record()
+    assert (record["status"], record["error"]) == ("failed", "placement_start_unknown")
+    assert world.hands.runs[world.h].units[1].gate == "refused"
+    assert world.hands.provider_execs == 0 and world.hands.count("start") == 1
+    assert world.hands.lock_violations == []
+
+
+def test_sol10_1_lost_reply_after_the_provider_ran_never_authorizes_another_run(world: World) -> None:
+    """sol-10.1: a start whose provider already ran and was collected must still fail, never re-admit or retry."""
+    original = world.hands.start
+
+    def start(h: str, n: int, digest: str) -> str:
+        original(h, n, digest)  # the unit runs to collection on server 2
+        raise pl.HandsReplyLost("start")
+
+    world.hands.start = start  # type: ignore[method-assign]
+    assert world.run.start(1, "inputs") is None
+    record = world.record()
+    assert (record["status"], record["error"]) == ("failed", "placement_start_unknown")
+    assert world.hands.count("start") == 1 and world.hands.count("get") == 0
+    assert world.run.start(2, "inputs") is None and world.hands.count("start") == 1
+
+
+def test_sol7_3_restart_with_a_starting_launch_never_resends_start(world: World) -> None:
+    """sol-7 proof 3 (power loss): a launch left at ``starting`` must be settled, never started a second time."""
+    original = world.hands.start
+
+    def start(h: str, n: int, digest: str) -> str:
+        original(h, n, digest)
+        raise Killed
+
+    world.hands.start = start  # type: ignore[method-assign]
+    with pytest.raises(Killed):
+        world.run.start(1, "inputs")
+    world.hands.start = original  # type: ignore[method-assign]
+    restarted = pl.PlacementRun(world.run.path, world.hands, world.settings, clock=world.clock)
+    with pytest.raises(pl.PlacementError, match="placement_launch_exists"):
+        restarted.start(1, "inputs")
+    restarted.recover_starting()
+    assert world.hands.count("start") == 1
+    assert (world.record()["status"], world.record()["error"]) == ("failed", "placement_start_unknown")
+
+
+def test_sol9_3_unreachable_start_settles_failed_placement_unreachable_and_quarantines(world: World) -> None:
+    """sol-9.3: no connection must settle a supported terminal status with a typed reason and quarantine."""
+    world.hands.reachable = False
+    assert world.run.start(1, "inputs") is None
+    record = world.record()
+    assert (record["status"], record["error"]) == ("failed", "placement_unreachable")
+    assert record["status"] in pl.TERMINAL and world.index.quarantined(SERVER)
+
+
+def test_sol7_2_cancel_after_start_stops_by_name_and_imports_nothing(world: World) -> None:
+    """sol-7.2 / R3a: cancel after ``started`` must stop the exact unit by name; zero imports, zero messages."""
+    world.provider = pl.FakeProvider(outputs(), linger=True)
+    child = world.run.start(1, "inputs")
+    assert child is not None and child.pid is None
+    assert world.run.cancel("client-1") == "cancel_marked"
+    child.stopped = True  # the supervisor's signal handler
+    assert child.wait(timeout=5) == -15
+    assert world.run.commit(world.final) == "cancelled"
+    assert world.hands.count("get") == 0 and world.fleet.messages == [] and not world.final.exists()
+    assert world.hands.lock_violations == []
+
+
+def test_sol11_2_cancel_during_transfer_leaves_no_result_and_no_message(world: World) -> None:
+    """sol-11.2: a cancel that lands while blobs are transferring must leave no installed result or message."""
+    original = world.hands.get
+    fired: list[bool] = []
+
+    def get(h: str, n: int, name: str, offset: int, limit: int) -> bytes:
+        if name == "final" and not fired:
+            fired.append(True)
+            assert world.run.cancel("client-1") == "cancel_marked"
+        return original(h, n, name, offset, limit)
+
+    world.hands.get = get  # type: ignore[method-assign]
+    finish(world)
+    assert world.run.commit(world.final) == "cancelled"
+    assert not world.final.exists() and world.fleet.messages == [] and not world.run.import_root.exists()
+
+
+def test_sol10_1_durable_mark_after_verification_wins_without_the_signal(world: World) -> None:
+    """sol-10.1 / sol-11.2: the locked commit must read the durable mark, not a signal flag that never arrived."""
+    finish(world)
+    assert world.final.exists() is False  # sol-11.2: verified output stays private until commit
+    assert world.run.cancel("client-1") == "cancel_marked"  # mark only; no signal reaches the supervisor
+    assert world.run.commit(world.final) == "cancelled"
+    assert not world.final.exists() and world.fleet.messages == []
+    assert world.record()["final_delivery"] == {"state": "abandoned", "reason": "cancelled"}
+
+
+def test_r5a_cancel_after_commit_is_too_late(world: World) -> None:
+    """R5a: once the commit opened the publication, cancel must answer ``cancel_too_late``, not half-cancel."""
+    finish(world)
+    assert world.run.commit(world.final) == "done"
+    assert world.run.cancel("client-1") == "cancel_too_late"
+    assert len(world.fleet.messages) == 1 and world.record()["status"] == "done"
+
+
+def test_sol11_2_run_without_fleet_request_also_has_a_locked_cutoff(tmp_path: Path, clock: FakeClock,
+                                                                   settings: pl.PlacementSettings) -> None:
+    """sol-11.2: a run with no Fleet request must still promote only through the locked commit."""
+    files = outputs()
+    del files[pl.DELIVERY_BLOB]
+    world = World(tmp_path, clock, settings, pl.FakeProvider(files))
+    finish(world)
+    assert world.run.cancel("client-1") == "cancel_marked"
+    assert world.run.commit(world.final) == "cancelled" and not world.final.exists()
+
+
+# ------------------------------------------------------------------------------------------ import barrier
+
+
+def test_sol10_2_wait_raises_until_collected_cgroup_gone_and_seal_present(world: World) -> None:
+    """sol-10.2: ``wait`` must not report an exit (opening parse) while the unit runs; no ``get`` meanwhile."""
+    world.provider = pl.FakeProvider(outputs(), linger=True)
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    with pytest.raises(subprocess.TimeoutExpired):
+        child.wait(timeout=3)
+    assert child.poll() is None and world.hands.count("get") == 0
+
+
+def test_r8a_held_cgroup_blocks_every_get_until_empty(world: World) -> None:
+    """R8a: a double-forked child holding the cgroup must keep the barrier shut; no ``get`` until it is empty."""
+    world.provider = pl.FakeProvider(outputs(), hold_cgroup=True)
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    with pytest.raises(subprocess.TimeoutExpired):
+        child.wait(timeout=3)
+    assert world.hands.count("get") == 0
+    world.hands.release_cgroup(world.h, 1)
+    assert child.wait(timeout=3) == 0
+
+
+def test_sol11_3_collected_unit_without_seal_is_a_typed_failure(world: World) -> None:
+    """sol-11.3: a failed ``ExecStopPost`` (no seal) must end typed, not as an endless wait under deadlines."""
+    world.hands.fail_seal = True
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    with pytest.raises(pl.PlacementImportRefused, match="seal_missing"):
+        child.wait(timeout=3)
+    assert world.hands.count("get") == 0
+
+
+def test_sol11_3_slow_transfer_after_exit_has_its_own_budget(world: World, clock: FakeClock) -> None:
+    """sol-11.3: a slow ``get`` after the unit exited must not spend the provider's wait budget (own deadline)."""
+    world.hands.get_delay_s = 2.0  # each chunk takes longer than the whole wait timeout below
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    assert child.wait(timeout=1) == 0
+    assert clock.t - 1000.0 > 1
+
+
+def test_sol11_3_transfer_past_the_import_budget_is_a_typed_failure(world: World) -> None:
+    """sol-11.3: a transfer that never finishes must stop at the import budget with a typed failure."""
+    world.hands.get_delay_s = 100.0
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    with pytest.raises(pl.PlacementImportRefused, match="import_deadline"):
+        child.wait(timeout=1)
+
+
+def test_sol10_2_linger_stop_imports_through_the_same_verified_path(world: World) -> None:
+    """sol-10.2 / sol-11.3: ending a lingering provider must stop by name and import only verified files."""
+    world.provider = pl.FakeProvider(outputs(), linger=True)
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    child.end_lingering()
+    assert ("stop", world.h, None) in world.hands.audit and not world.hands.runs[world.h].fence
+    assert child.wait(timeout=3) == 0
+    assert world.record()["launches"]["1"]["state"] == "imported"
+
+
+def test_sol10_2_linger_with_a_bad_receipt_is_refused(tmp_path: Path, clock: FakeClock,
+                                                     settings: pl.PlacementSettings) -> None:
+    """sol-10.2: the linger path must not skip receipt verification (another launch's receipt is refused)."""
+    world = World(tmp_path, clock, settings, pl.FakeProvider(outputs(receipt=receipt(2)), linger=True))
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    child.end_lingering()
+    with pytest.raises(pl.PlacementImportRefused, match="another launch"):
+        child.wait(timeout=3)
+
+
+def test_sol10_2_terminate_is_a_fenced_stop_by_name_never_a_local_pid(world: World) -> None:
+    """sol-10.2: placed ``terminate`` must fence and stop the unit on server 2 and import nothing."""
+    world.provider = pl.FakeProvider(outputs(), linger=True)
+    child = world.run.start(1, "inputs")
+    assert child is not None and child.pid is None
+    child.terminate()
+    assert world.hands.runs[world.h].fence and child.wait(timeout=3) == -15
+    assert world.hands.count("get") == 0
+
+
+@pytest.mark.parametrize(("files", "match"), [
+    (outputs(receipt=receipt(0)), "another launch"),
+    (outputs(receipt=receipt(1, task="other-task")), "another run"),
+    (outputs(receipt=b'{"schema": 1'), "no boundary receipt"),
+])
+def test_r8a_receipt_of_another_launch_or_task_is_refused_before_parse(
+        tmp_path: Path, clock: FakeClock, settings: pl.PlacementSettings, files: dict, match: str) -> None:
+    """sol-9 transport / R8a: a receipt of launch n−1, another task or a truncated one must refuse the import."""
+    world = World(tmp_path, clock, settings, pl.FakeProvider(files))
+    with pytest.raises(pl.PlacementImportRefused, match=match):
+        finish(world)
+    assert world.record()["launches"]["1"]["state"] == "started"
+    assert world.run.commit(world.final) == "failed"  # no promotion path exists for an unimported launch
+    assert world.record()["error"] == "placement_not_imported"
+    assert not world.final.exists() and world.fleet.messages == []
+
+
+def test_r8a_seal_of_another_launch_is_refused(world: World) -> None:
+    """sol-9 transport: a seal whose launch digest or InvocationID differs from the record must be refused."""
+    original = world.hands.get
+
+    def get(h: str, n: int, name: str, offset: int, limit: int) -> bytes:
+        data = original(h, n, name, offset, limit)
+        return data.replace(b'"invocation_id": "', b'"invocation_id": "x') if name == "seal" else data
+
+    world.hands.get = get  # type: ignore[method-assign]
+    with pytest.raises(pl.PlacementImportRefused, match="seal_invocation_mismatch"):
+        finish(world)
+
+
+def test_r8a_tampered_blob_is_refused_by_its_sealed_digest(world: World) -> None:
+    """R8a: a blob whose bytes differ from its sealed SHA-256 must refuse the import."""
+    original = world.hands.get
+
+    def get(h: str, n: int, name: str, offset: int, limit: int) -> bytes:
+        data = original(h, n, name, offset, limit)
+        return data.replace(b"APPROVE", b"REJECTS") if name == "final" else data
+
+    world.hands.get = get  # type: ignore[method-assign]
+    with pytest.raises(pl.PlacementImportRefused, match="digest_mismatch"):
+        finish(world)
+
+
+def test_sol7_6_interrupted_get_resumes_and_a_multi_frame_result_succeeds(world: World) -> None:
+    """sol-7 proof 6 / R8a: a result larger than one frame, cut mid-transfer, must resume and pass."""
+    world.hands.interrupt_get_after = 200
+    assert finish(world) == 0
+    staged = world.run.import_root / "1"
+    assert (staged / "stdout").read_bytes() == b"provider stdout\n" * 20
+    assert not list(staged.glob("*.part"))
+
+
+def test_r8a_get_cut_by_a_supervisor_restart_resumes_from_the_part_file(world: World) -> None:
+    """R8a: after a restart mid-blob, the import must resume at the bytes already on disk, not start over."""
+    original = world.hands.get
+    seen: list[tuple[str, int]] = []
+
+    def get(h: str, n: int, name: str, offset: int, limit: int) -> bytes:
+        seen.append((name, offset))
+        if (name, offset) == ("stdout", 128) and seen.count(("stdout", 128)) == 1:
+            raise Killed
+        return original(h, n, name, offset, limit)
+
+    world.hands.get = get  # type: ignore[method-assign]
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    with pytest.raises(Killed):
+        child.wait(timeout=3)
+    restarted = pl.PlacementRun(world.run.path, world.hands, world.settings, clock=world.clock)
+    assert pl.RemoteChild(restarted, 1).wait(timeout=3) == 0
+    after = [offset for name, offset in seen[seen.index(("stdout", 128)) + 1:] if name == "stdout"]
+    assert after[0] == 128
+    assert (world.run.import_root / "1" / "stdout").read_bytes() == b"provider stdout\n" * 20
+
+
+def test_sol11_5_aggregate_over_main_import_budget_is_refused_before_any_blob_write(
+        tmp_path: Path, clock: FakeClock) -> None:
+    """sol-11.5: individually valid files over main's aggregate budget must be refused before the first byte."""
+    tight = pl.PlacementSettings(enabled=True, chunk_bytes=64, import_free_floor_bytes=1,
+                                 import_budget_bytes=400, parser_input_bytes=1000)
+    files = outputs(**{f"result-{i}": b"r" * 90 for i in range(4)})
+    world = World(tmp_path, clock, tight, pl.FakeProvider(files))
+    with pytest.raises(pl.PlacementImportRefused, match="import_budget"):
+        finish(world)
+    staged = world.run.import_root / "1"
+    assert sorted(path.name for path in staged.iterdir()) == []  # not one blob byte reached main's disk
+
+
+def test_sol11_5_parser_input_over_its_limit_is_refused(tmp_path: Path, clock: FakeClock) -> None:
+    """sol-11.5: stdout, stderr or the final file beyond the parser limit must be refused before transfer."""
+    tight = pl.PlacementSettings(enabled=True, import_free_floor_bytes=1, parser_input_bytes=10)
+    world = World(tmp_path, clock, tight)
+    with pytest.raises(pl.PlacementImportRefused, match="parser_input_too_large"):
+        finish(world)
+
+
+# -------------------------------------------------------------------------------------------- upload
+
+
+def test_sol11_5_upload_aggregate_over_budget_is_refused_before_the_first_byte(world: World) -> None:
+    """sol-10.5 / sol-11.5: the run's input total must be checked before any ``put`` writes a byte."""
+    tight = pl.PlacementSettings(enabled=True, upload_budget_bytes=100)
+    with pytest.raises(pl.PlacementError, match="placement_upload_refused:budget"):
+        pl.upload(world.hands, world.h, {"prompt": b"p" * 60, "schema": b"s" * 60}, tight)
+    assert world.hands.count("put") == 0
+
+
+def test_r8a_interrupted_put_resumes_and_succeeds(world: World) -> None:
+    """R8a: a ``put`` whose reply is lost mid-blob must resume at the server's offset and complete."""
+    world.hands.interrupt_put_after = 10
+    pl.upload(world.hands, world.h, {"prompt": b"0123456789abcdefghij"},
+              pl.PlacementSettings(enabled=True, chunk_bytes=7))
+    assert bytes(world.hands.runs[world.h].puts["prompt"][2]) == b"0123456789abcdefghij"
+
+
+def test_r8a_server_quota_counts_partial_uploads(world: World, settings: pl.PlacementSettings) -> None:
+    """sol-11.5: the server's reservation must include partial uploads, refused before the blob's first byte."""
+    world.hands.put_quota_bytes = 30
+    world.hands.runs[world.h].puts["first"] = ("0" * 64, 20, bytearray(b"half"))
+    with pytest.raises(pl.PlacementError, match="placement_upload_refused:quota"):
+        pl.upload(world.hands, world.h, {"second": b"x" * 20}, settings)
+    assert "second" not in world.hands.runs[world.h].puts
+
+
+# ------------------------------------------------------------------------------------------- prepare
+
+
+@pytest.mark.parametrize(("change", "field"), [
+    ({"linked_worktree": False}, "linked_worktree"),
+    ({"branch": ""}, "branch"),
+    ({"origin_url": "/srv/cache/repo.git"}, "origin_url"),
+    ({"head": "f" * 40}, "head"),
+])
+def test_sol11_1_clone_style_checkout_is_refused_before_start(world: World, change: dict, field: str) -> None:
+    """sol-11.1: a standalone clone, detached HEAD or cache origin the boundary would refuse must stop at prepare."""
+    expected = {"branch": "review/x", "origin_url": "https://github.com/org/repo.git", "head": "a" * 40,
+                "base": "b" * 40}
+    report = {**world.hands.prepare(world.h, TASK, NONCE, expected), **change}
+    with pytest.raises(pl.PlacementError, match=f"placement_prepare_mismatch:{field}"):
+        pl.check_prepare(report, expected)
+    pl.check_prepare(world.hands.prepare(world.h, TASK, NONCE, expected), expected)
+
+
+# ---------------------------------------------------------------------------------------------- Fleet
+
+
+def test_r5_one_publication_from_main_after_import(world: World) -> None:
+    """R5 / design §3(d): exactly one message, published by main under the run key, after the verified import."""
+    finish(world)
+    assert world.fleet.messages == []
+    assert world.run.commit(world.final) == "done"
+    assert world.fleet.messages == [(KEY, "cto", "review verdict")]
+    assert world.final.read_bytes() == b'{"verdict": "APPROVE"}'
+    delivered = world.record()["final_delivery"]
+    assert (delivered["state"], delivered["message_id"]) == ("published", "msg-1")
+    assert world.run.commit(world.final) == "done" and len(world.fleet.messages) == 1
+
+
+def test_r5a_kill_before_publishing_abandons_with_zero_messages(world: World) -> None:
+    """R5a: a supervisor killed before the commit must leave ``abandoned`` and never publish."""
+    finish(world)
+    assert world.run.recover_after_supervisor_death() == "crashed"
+    assert world.record()["final_delivery"] == {"state": "abandoned", "reason": "crashed"}
+    assert world.run.commit(world.final) == "crashed" and world.fleet.messages == []
+
+
+@pytest.mark.parametrize(("mode", "messages"), [("kill_before_commit", 0), ("kill_after_commit", 1)])
+def test_sol10_4_kill_inside_publication_is_unknown_and_never_resent(world: World, mode: str,
+                                                                    messages: int) -> None:
+    """sol-10.4 / R5a: death inside the publish transaction must settle ``unknown`` with no automatic resend."""
+    world.fleet.mode = mode
+    finish(world)
+    with pytest.raises(Killed):
+        world.run.commit(world.final)
+    assert world.run.recover_after_supervisor_death() == "crashed"
+    delivered = world.record()["final_delivery"]
+    assert (delivered["state"], delivered["reason"]) == ("unknown", "crashed")
+    world.fleet.mode = "ok"
+    assert world.run.commit(world.final) == "crashed"
+    assert len(world.fleet.messages) == messages
+
+
+def test_sol10_4_past_publish_by_is_abandoned_expired_and_never_published_later(world: World,
+                                                                               clock: FakeClock) -> None:
+    """sol-10.4 / R5a: a request past ``publish_by`` must be ``abandoned:expired``; still zero messages later."""
+    finish(world)
+    clock.t += 3600 + world.settings.import_seconds + 1
+    assert world.run.commit(world.final) == "timeout"
+    assert world.record()["final_delivery"] == {"state": "abandoned", "reason": "expired"}
+    clock.t += 3600
+    assert world.run.commit(world.final) == "timeout"
+    assert world.fleet.messages == [] and not world.final.exists()
+
+
+def test_sol9_b4_delivery_for_another_run_key_is_refused(tmp_path: Path, clock: FakeClock,
+                                                         settings: pl.PlacementSettings) -> None:
+    """sol-9 B4: a deferred request naming another run's key must not be published under this run."""
+    world = World(tmp_path, clock, settings, pl.FakeProvider(outputs(**{
+        pl.DELIVERY_BLOB: delivery(key=f"dispatch-final:other-task:{NONCE}")})))
+    finish(world)
+    with pytest.raises(pl.PlacementImportRefused, match="delivery_invalid"):
+        world.run.commit(world.final)
+    assert world.fleet.messages == []
+
+
+def test_sol9_b4_definitive_refusal_is_a_typed_failure(world: World) -> None:
+    """sol-9 B4: Fleet's definitive refusal must settle ``failed`` with its code, never retried."""
+    world.fleet.mode = "refuse"
+    finish(world)
+    assert world.run.commit(world.final) == "failed"
+    record = world.record()
+    assert record["error"] == "placement_publish_refused:recipient_unknown"
+    assert record["final_delivery"]["state"] == "refused"
+
+
+# ------------------------------------------------------------------------------------------ durability
+
+
+def test_sol9_b2_record_and_charge_writes_sync_the_parent_directory(world: World,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """sol-9 B2 / sol-7.1: a rename without a directory fsync can vanish on power loss."""
+    synced: list[Path] = []
+    real = os.fsync
+
+    def fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            synced.append(Path(os.readlink(f"/proc/self/fd/{fd}")))
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    assert world.run.cancel("client-1") == "cancel_marked"
+    world.index.open(pl.Charge(SERVER, "other-task", NONCE, "h", 1, "x"))
+    assert world.state in synced and world.index.root / SERVER in synced
