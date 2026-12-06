@@ -926,7 +926,9 @@ class RemoteChild:
             if code is not None:
                 return code
             if end is not None and clock.now() + self.run.settings.retry_interval_s > end:
-                raise TimeoutExpired(unit_name(self.run.read()["h"], self.n), timeout or 0.0)
+                # Only the exception is built (the watchdog's wait contract); no process is spawned.
+                unit = unit_name(self.run.read()["h"], self.n)
+                raise TimeoutExpired(unit, timeout or 0.0)  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             clock.sleep(self.run.settings.retry_interval_s)
 
     def terminate(self) -> None:
