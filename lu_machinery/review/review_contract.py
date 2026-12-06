@@ -1424,6 +1424,90 @@ def _cited_fact() -> re.Pattern[str]:
     return _cited_fact_for(*sources_tool_sets())
 
 
+# Linear-time Ukrainian gloss scanner (LU #13731): find each maximal Cyrillic token once
+# (including combining stress marks U+0300/U+0301 and typographic hyphens U+2010/U+2011)
+# and inspect only bounded context around its edges, avoiding quadratic backtracking.
+_UKR_LETTER = r"[\u0400-\u04ff][\u0300\u0301]*"
+_UKR_TOKEN_RE = re.compile(rf"(?:{_UKR_LETTER})+(?:['’ʼ\-\u2010\u2011](?:{_UKR_LETTER})+)*")
+_GLOSS_BEFORE_RE = re.compile(
+    r"\b(?:gloss(?:ed|es)?|translation|meaning|definition|значенн\w*|переклад\w*)\b[^.!?;,\n]*\Z",
+    re.IGNORECASE,
+)
+_GLOSS_AFTER_RE = re.compile(
+    r"\A(?:(?:(?:[^.!?;,\n]{0,19}[^.!?;,\n\s])?|,\s*which)\s+"
+    r"(?:means|mean|(?:is\s+)?glossed\s+as|translates?\s+(?:as|to|into)|(?:is\s+)?defined\s+as|означає|перекладається)\b|"
+    r"[\"'»”’`*_]*\s*(?:"
+    r"\(\s*(?:"
+    r"['\"«„‘][^'\"»”’\n]{1,60}['\"»”’]\s*|"
+    r"[A-Za-z][a-z][A-Za-z ,'-]{0,40}|"
+    r"[\u0400-\u04ff][\u0400-\u04ff\u0300\u0301 ,’ʼ'\-\u2010\u2011]{0,48}"
+    r")\)|"
+    r"[—–=:]\s*['\"«„‘][^'\"»”’\n]{1,60}['\"»”’]|"
+    r"[—–=]\s*(?:[A-Za-z][a-z][A-Za-z ,'-]{0,40}|[\u0400-\u04ff][\u0400-\u04ff\u0300\u0301 ,’ʼ'\-\u2010\u2011]{0,48})))",
+    re.IGNORECASE,
+)
+_GLOSS_LEFT_WINDOW = 40
+_GLOSS_RIGHT_WINDOW = 80
+# Lowercase authority names passed as a CLI flag value (e.g. ``--not-checked-when-unavailable vesum``)
+# are command arguments, not source citations; explicit attribution in prose stays case-insensitive.
+# Matched in a single non-overlapping linear pass so repeated hyphen runs cannot backtrack quadratically.
+_CLI_FLAG_TOKEN_RE = re.compile(r"--[a-z0-9][a-z0-9-]*")
+_CLI_FLAG_AUTHORITY_VALUES = ("vesum", "ulif", "puls", "esum", "grac", "cefr")
+_WORD_CHAR_RE = re.compile(r"\w")
+
+
+def _scrub_cli_flag_authorities(text: str) -> str:
+    """Replace ``--flag vesum`` / ``--flag=vesum`` CLI arguments with a space in linear time."""
+    length = len(text)
+    parts: list[str] = []
+    last_end = 0
+    for match in _CLI_FLAG_TOKEN_RE.finditer(text):
+        start, end = match.span()
+        if start < last_end:
+            continue
+        if start > 0 and (text[start - 1] == "-" or _WORD_CHAR_RE.match(text[start - 1])):
+            continue
+        pos = end
+        if pos < length and text[pos] == "=":
+            pos += 1
+        elif pos < length and text[pos] in " \t":
+            while pos < length and text[pos] in " \t":
+                pos += 1
+        else:
+            continue
+        for name in _CLI_FLAG_AUTHORITY_VALUES:
+            name_end = pos + len(name)
+            if text.startswith(name, pos) and (
+                name_end == length or not _WORD_CHAR_RE.match(text[name_end])
+            ):
+                parts.append(text[last_end:start])
+                parts.append(" ")
+                last_end = name_end
+                break
+    if last_end == 0:
+        return text
+    parts.append(text[last_end:])
+    return "".join(parts)
+
+
+def _has_ukrainian_gloss(text: str) -> bool:
+    """Whether ``text`` pairs a Cyrillic word with a gloss within a bounded local window."""
+    length = len(text)
+    for match in _UKR_TOKEN_RE.finditer(text):
+        start, end = match.span()
+        if _GLOSS_BEFORE_RE.search(text[max(0, start - _GLOSS_LEFT_WINDOW) : start]):
+            return True
+        if _GLOSS_AFTER_RE.search(text[end : min(length, end + _GLOSS_RIGHT_WINDOW)]):
+            return True
+    return False
+
+
+def _has_cited_fact(text: str) -> bool:
+    """Whether ``text`` names a source authority/tool/citation or pairs a Ukrainian word with a gloss."""
+    scrubbed = _scrub_cli_flag_authorities(text)
+    return bool(_cited_fact().search(scrubbed)) or _has_ukrainian_gloss(text)
+
+
 @lru_cache(maxsize=1)
 def _cited_fact_for(readers: tuple[str, ...], writers: tuple[str, ...]) -> re.Pattern[str]:
     """Compile once per tool partition, so a different server gives its own pattern."""
@@ -1431,12 +1515,12 @@ def _cited_fact_for(readers: tuple[str, ...], writers: tuple[str, ...]) -> re.Pa
     if not tools:
         raise ValueError("sources_tool_names_empty")
     return re.compile(
-        r"\b(?:VESUM|ULIF|PULS|SUM-20|Pravopys|Zabolotnyi|Bolshakova|Prystinska|"
-        r"Antonenko|Grinchenko|ESUM|GRAC|CEFR|Wikipedia|dictionar\w*|slovnyk|"
-        r"(?:" + "|".join(map(re.escape, tools)) + r")(?:_\w*)?|rules?|tags?|paradigms?|according to|cites?|"
+        r"\b(?:VESUM|ULIF|PULS|SUM-\d+|ESUM|GRAC|CEFR|Pravopys|Zabolotnyi|Bolshakova|Prystinska|"
+        r"Antonenko|Grinchenko|Wikipedia|slovnyk|"
+        r"(?:" + "|".join(map(re.escape, tools)) + r")(?:_\w*)?|rule\s+\d+|"
         r"(?:noun|adj|verb|adv|numr|pron|prep|conj|part|intj|predic|insert|onomat|noninfl)(?::\w+)+|"
-        r"(?:sources?|citations?|references?)\s*[:=]\s*\S|mcp\w*sources\w*|pages?\s*\d+|"
-        r"soft[ -]group|hard[ -]group|(?!(?-i:P[0-3])\b)pp?\.?\s*\d+)\b|§|"
+        r"(?:sources?|citations?|references?)\s*[:=]\s*\S|mcp\w*sources\w*|pages?\s+\d+|"
+        r"soft[ -]group|hard[ -]group)\b|(?<![\w/-])pp?\.\s*\d+\b|§\s*\d+\b|"
         r"\b(?:правопис\w*|ВЕСУМ|УЛІФ|(?-i:СУМ)(?:-\d+)?|сум-\d+|ЕСУМ|ВТС|Вікіпеді\w*|"
         r"Грінченк\w*|Антоненк\w*|Заболотн\w*|Большаков\w*|Пристінськ\w*|"
         r"Горох\w*|Караванськ\w*|словник\w*|сторінк\w*|правил(?:о|а|у|і|ом|ам|ах|ами)?|тег\w*|(?:с|стор)\.\s*\d+)\b",
@@ -1449,7 +1533,7 @@ def _cited_fact_clauses(text: str, *, sources: bool) -> list[str]:
     return [
         clause.strip() for clause in text.split(";")
         if clause.strip().casefold() not in {"", "none", "n/a", "no sources"}
-        and (sources or _cited_fact().search(clause))
+        and (sources or _has_cited_fact(clause))
     ]
 
 
@@ -1474,12 +1558,12 @@ class _ClaimMatcher:
         return self._folded[text]
 
     def __call__(self, claim: str, output: str, *, always_bounded: bool = True) -> bool:
-        cited = always_bounded or bool(_cited_fact().search(claim))
+        cited = always_bounded or _has_cited_fact(claim)
         for needle, haystack in ((claim, output), (_LINE_BREAK.sub(" ", claim), self._fold(output))):
             if not needle.strip():
                 continue
             pattern = re.escape(needle)
-            if cited or _cited_fact().search(needle):
+            if cited or _has_cited_fact(needle):
                 pattern = r"(?<!\w)" + pattern + r"(?!\w)"
             if needle[0].isdigit():
                 pattern = r"(?<!\d)(?<!\d[.,])" + pattern
@@ -1567,6 +1651,7 @@ def _captured_relay_sources_events(trace: str) -> tuple[dict[str, Any], ...]:
                     candidates.extend(_json_text_block_values(text))
             structured = result.get("structuredContent")
             if isinstance(structured, dict):
+                candidates.append(json.dumps(structured, ensure_ascii=False, separators=(",", ":")))
                 candidates.extend(text for text in _structured_source_texts(structured) if text.strip())
             texts = tuple(dict.fromkeys(candidates))
         captured.append({
