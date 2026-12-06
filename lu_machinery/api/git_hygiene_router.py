@@ -661,13 +661,14 @@ _PR_REFILL_RETRY_S = 900.0
 _PR_STATES = {"OPEN": "open", "MERGED": "merged", "CLOSED": "closed"}
 _SHA = re.compile(r"[0-9a-f]{40}", re.ASCII)
 _ISSUE_IN_BRANCH = re.compile(r"(?:issue-)?([0-9]{1,7})(?:-|$)", re.ASCII)
+_ISSUE_IN_TITLE = re.compile(r"#([0-9]{1,7})(?![0-9])", re.ASCII)
 _ORIGIN_PREFIXES = ("https://github.com/", "ssh://git@github.com/", "git@github.com:")
 
 _PR_QUERY = (
     "query($owner: String!, $name: String!, $after: String) { repository(owner: $owner, name: $name) {"
     f" pullRequests(states: [OPEN, MERGED, CLOSED], first: {_PAGE_SIZE}, after: $after,"
     " orderBy: {field: UPDATED_AT, direction: DESC}) { totalCount pageInfo { hasNextPage endCursor }"
-    " nodes { number state headRefName headRefOid updatedAt closingIssuesReferences(first: 10) { nodes { number } } } } } }"
+    " nodes { number state title headRefName headRefOid updatedAt closingIssuesReferences(first: 10) { nodes { number } } } } } }"
 )
 _REFS_QUERY = (
     "query($owner: String!, $name: String!, $after: String) { repository(owner: $owner, name: $name) {"
@@ -741,17 +742,18 @@ def _pull_request_record(node: object) -> dict[str, Any]:
     """The fields of one PR node the report needs, or ``_ReadFailed`` for a node that lacks them."""
     if not isinstance(node, dict):
         raise _ReadFailed("github_invalid_response")
-    number, head, oid = node.get("number"), node.get("headRefName"), node.get("headRefOid")
+    number, head, oid, title = node.get("number"), node.get("headRefName"), node.get("headRefOid"), node.get("title")
     state, updated = _PR_STATES.get(node.get("state")), node.get("updatedAt")  # type: ignore[arg-type]
     closing = node.get("closingIssuesReferences")
     closing_nodes = closing.get("nodes") if isinstance(closing, dict) else None
-    if (type(number) is not int or number < 1 or state is None or not isinstance(head, str)
+    if (type(number) is not int or number < 1 or state is None or not isinstance(head, str) or not isinstance(title, str)
             or not (oid is None or (isinstance(oid, str) and _SHA.fullmatch(oid))) or not isinstance(updated, str)
             or not isinstance(closing_nodes, list)
             or not all(isinstance(item, dict) and type(item.get("number")) is int for item in closing_nodes)):
         raise _ReadFailed("github_invalid_response")
     return {"number": number, "state": state, "head_ref": head, "head_sha": oid, "updated_at": updated,
-            "issues": sorted(item["number"] for item in closing_nodes)}
+            "issues": sorted(item["number"] for item in closing_nodes),
+            "title_issues": sorted({int(number) for number in _ISSUE_IN_TITLE.findall(title)})}
 
 
 @dataclass
@@ -973,6 +975,8 @@ def _leftover_row(
                      "tip_is_pr_head": bool(tip) and tip == pr["head_sha"]}
         if pr["issues"]:
             row["issue"] = {"numbers": pr["issues"], "source": "closing_reference"}
+        elif pr["title_issues"]:
+            row["issue"] = {"numbers": pr["title_issues"], "source": "pr_title"}
     if row["issue"] is None and (numbers := _issue_from_branch(name)):
         row["issue"] = {"numbers": numbers, "source": "branch_name"}
     return row
@@ -1176,7 +1180,7 @@ def _leftover_counts(
         age = _age_s(row["last_commit_at"], now)
         return age is not None and age > seconds
 
-    measures: dict[str, int | None] = {
+    measures: dict[str, Any] = {
         # Branches, local or remote, whose tip is a merged or closed PR's head: safe to delete.
         "tip_at_merged_or_closed_pr_head": None,
         # Remote branches that are not an open PR's, protected or a running task's.
@@ -1185,6 +1189,12 @@ def _leftover_counts(
         "no_pr_local_older_than_7_days": None,
         # Worktrees with no running task, last committed over a day ago (the commit date is the age).
         "worktrees_idle_over_24_hours": None,
+        # Branches, local and remote, that are not an open PR's, protected or a running task's, plus
+        # worktrees that are neither protected nor a running task's (orphaned): the growth-alert count.
+        "leftovers": None,
+        # Per kind, entries other than protected ones with no linked issue: no PR, or a PR that neither
+        # closes an issue nor names one (#N) in its title. An issue number in the branch name is no link.
+        "no_issue_link": None,
     }
     if classified:
         if local is not None and remote is not None:
@@ -1199,6 +1209,16 @@ def _leftover_counts(
             measures["worktrees_idle_over_24_hours"] = sum(
                 row["class"] not in {CLASS_PROTECTED, CLASS_RUNNING} and age_over(row, WORKTREE_IDLE_HOURS * 3600)
                 for row in worktrees)
+        if local is not None and remote is not None and worktrees is not None:
+            measures["leftovers"] = sum(
+                row["class"] not in {CLASS_OPEN, CLASS_PROTECTED, CLASS_RUNNING} for row in [*local, *remote]
+            ) + sum(row["class"] not in {CLASS_PROTECTED, CLASS_RUNNING} for row in worktrees)
+        measures["no_issue_link"] = {
+            name: None if rows is None else sum(
+                row["class"] != CLASS_PROTECTED and (row["issue"] is None or row["issue"]["source"] == "branch_name")
+                for row in rows)
+            for name, rows in (("local_branches", local), ("remote_branches", remote), ("worktrees", worktrees))
+        }
     return {
         "local_branches": by_class(local), "remote_branches": by_class(remote), "worktrees": by_class(worktrees),
         **measures,
