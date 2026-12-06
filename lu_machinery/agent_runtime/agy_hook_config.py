@@ -1,4 +1,27 @@
-"""Validate AGY guard registration without executing hook commands."""
+"""Validate AGY guard registration and run the native hook entry.
+
+Hook context contract (every session, including an interactive AGY desktop
+session that has no launcher environment):
+
+- Roots come only from the protected ``machinery.host.v1`` binding
+  (``host_context.load_hook_context``): the machinery primary checkout, the
+  product checkout, the state root and the interpreter. Legacy root variables
+  such as ``LEARN_UKRAINIAN_PRIMARY_REPO_ROOT`` are optional assertions: unset
+  resolves from the binding, a disagreeing value refuses (``legacy_conflict``).
+- No root comes from the invocation directory or from worktree metadata a worker
+  can write (#100). The invocation checkout is only checked for valid metadata.
+- When the binding cannot be validated, a hook refuses in its event's native
+  shape and runs nothing that needs a root: guards and PreToolUse deny,
+  PreInvocation denies, Claude SessionStart and UserPromptSubmit stop.
+- Stop hooks are the exception: a refusal that keeps the turn going (AGY
+  ``continue``, Claude ``block``, a Codex Stop exit 2) is a continuation nothing
+  can satisfy, so it re-enters Stop forever (#2191). Only a driver session, with
+  both ``LU_DRIVER_STATE_FILE`` and ``SESSION_HANDOFF_AGENT`` set as the
+  launcher exports them, keeps that continuation. Any other session ends the
+  turn with the one-line diagnostic, the same stop a working hook gives it: AGY
+  ``allow`` with a reason, Claude a ``systemMessage``. The Codex goal-driver Stop
+  hook never blocks, so its refusal is a non-blocking exit 1 in every session.
+"""
 
 from __future__ import annotations
 
@@ -80,9 +103,27 @@ _HOOK_REFUSALS: dict[str, tuple[str, str | bool, str]] = {
     "claude-stop-hook": ("decision", "block", "reason"),
     "claude-hook": ("continue", False, "stopReason"),
 }
+# Outside a driver session a Stop refusal ends the turn with its diagnostic (module docstring).
+_STOP_RELEASES: dict[str, tuple[str, str | None]] = {
+    "agy-stop-hook": ("reason", "allow"),
+    "claude-stop-hook": ("systemMessage", None),
+}
+# Stop hooks that never block: their refusal is a non-blocking error exit in every session.
+_NON_BLOCKING_STOP_MODES = frozenset({"codex-goal-driver-stop"})
+# Set together by the launcher for a driver session (launcher_core.sh); the shell entry
+# driver_state_inject.sh tests the same pair.
+DRIVER_SESSION_ENV = ("LU_DRIVER_STATE_FILE", "SESSION_HANDOFF_AGENT")
 
 
-def _hook_refusal(mode: str, diagnostic: str) -> dict[str, str | bool] | None:
+def driver_session_active() -> bool:
+    """True when the launcher's driver-session pair is set in this process."""
+    return all(os.environ.get(name) for name in DRIVER_SESSION_ENV)
+
+
+def _hook_refusal(mode: str, diagnostic: str, *, driver_session: bool = True) -> dict[str, str | bool] | None:
+    if not driver_session and mode in _STOP_RELEASES:
+        key, decision = _STOP_RELEASES[mode]
+        return {key: diagnostic} if decision is None else {"decision": decision, key: diagnostic}
     default = ("decision", "deny", "reason") if mode.startswith("agy-") else None
     refusal = _HOOK_REFUSALS.get(mode, default)
     if refusal is None:
@@ -94,9 +135,9 @@ def _hook_refusal(mode: str, diagnostic: str) -> dict[str, str | bool] | None:
 def _refuse_hook(mode: str, code: str, message: str) -> int:
     diagnostic = f"HOOK-BOOTSTRAP-FAILED: [{code}] {message}"
     print(diagnostic, file=sys.stderr)
-    answer = _hook_refusal(mode, diagnostic)
+    answer = _hook_refusal(mode, diagnostic, driver_session=driver_session_active())
     if answer is None:
-        return 2
+        return 1 if mode in _NON_BLOCKING_STOP_MODES else 2
     print(json.dumps(answer))
     return 0
 
@@ -298,10 +339,15 @@ def native_hook_command(mode: str, *, python: Path | None = None) -> str:
     # An interpreter that cannot start cannot format the provider's refusal itself.
     diagnostic = "HOOK-BOOTSTRAP-FAILED: [hook_exec_failed] machinery interpreter could not run the hook"
     refusal = _hook_refusal(mode, diagnostic)
-    if refusal is not None:
-        report = shlex.join(["printf", "%s\n", json.dumps(refusal)])
-        return f"({command}) || {report}"
-    return f"({command}) || exit 2"
+    if refusal is None:
+        return f"({command}) || exit {1 if mode in _NON_BLOCKING_STOP_MODES else 2}"
+    report = shlex.join(["printf", "%s\n", json.dumps(refusal)])
+    if mode in _STOP_RELEASES:
+        # The shell applies driver_session_active() itself: no interpreter runs here.
+        driver = " && ".join(f'[ -n "${{{name}:-}}" ]' for name in DRIVER_SESSION_ENV)
+        release = shlex.join(["printf", "%s\n", json.dumps(_hook_refusal(mode, diagnostic, driver_session=False))])
+        return f"({command}) || if {driver}; then {report}; else {release}; fi"
+    return f"({command}) || {report}"
 
 
 def _check_file(path: Path, command: str) -> None:

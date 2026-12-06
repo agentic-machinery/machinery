@@ -104,9 +104,12 @@ lookups run concurrently; `--auto` branch-protection verification follows only
 after those results identify the exact base.
 
 The entry point resolves the exact tool worktree from structured hook input.
-Hook bootstrap requires an explicitly configured
-`LEARN_UKRAINIAN_PRIMARY_REPO_ROOT`; Git metadata cannot select the execution
-anchor. Python policies use one
+Hook bootstrap takes every root from the protected `machinery.host.v1` binding,
+never from Git or worktree metadata; `LEARN_UKRAINIAN_PRIMARY_REPO_ROOT` may be
+unset and refuses only when it disagrees. A Stop hook whose bootstrap fails keeps
+the turn going only in a driver session (`LU_DRIVER_STATE_FILE` and
+`SESSION_HANDOFF_AGENT` set) and otherwise ends it, with the goal-driver Stop
+exiting `1` (contract: `lu_machinery/agent_runtime/agy_hook_config.py`). Python policies use one
 interpreter: `LEARN_UKRAINIAN_PYTHON` when that variable is an absolute path to
 an executable file, with no fallback when it is set but invalid; otherwise the
 canonical checkout's `.venv/bin/python`. A linked worktree does not need its
