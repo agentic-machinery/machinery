@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Retros — Machinery</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/machinery.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to main content</a>
+<header>
+  <div class="header-top">
+    <div class="title">
+      <h1>Retros</h1>
+      <p class="purpose">Each weekly CTO retro, its documents, and how its decisions were delivered.</p>
+    </div>
+    <div class="header-utils">
+      <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
+      <button type="button" class="theme-toggle" id="theme-toggle">Theme: Auto</button>
+      <div class="refresh">
+        <span class="muted" id="last-refresh">Loading…</span>
+        <button type="button" class="retry" id="refresh-retry" hidden aria-label="Retry refresh">Retry</button>
+      </div>
+    </div>
+  </div>
+  <div class="header-nav">
+    <nav class="pages" id="machinery-nav" aria-label="Pages">__MACHINERY_NAV__</nav>
+    <div class="chips" id="chips"></div>
+  </div>
+</header>
+<main id="main" tabindex="-1">
+  <section class="wide" id="retros">
+    <h2>Weekly retros <span class="age" id="retros-age">Loading…</span></h2>
+    <p id="retros-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="retros-content">Loading…</div>
+  </section>
+</main>
+<script src="/machinery.js"></script>
+<script>
+"use strict";
+const {escapeHtml, safeHttpUrl, table, td, text, unknown, fetchJson, createPanelRunner} = Machinery;
+
+const RETROS_URL = "/api/cto/retros";
+const STATUS_LABELS = {
+  not_started: "not started",
+  slotted: "slotted",
+  in_progress: "in progress",
+  done: "done",
+  rejected: "rejected",
+  carried_over: "carried over",
+};
+const STATUS_CLASSES = {done: "ok", not_started: "warn", carried_over: "warn", rejected: "muted"};
+
+function statusList(data) {
+  return Array.isArray(data?.statuses) ? data.statuses.filter(name => typeof name === "string") : Object.keys(STATUS_LABELS);
+}
+
+function statusLabel(name) {
+  return STATUS_LABELS[name] || String(name).replaceAll("_", " ");
+}
+
+function reasonText(value) {
+  return String(value || "no reason given").replaceAll("_", " ");
+}
+
+function requestedDate() {
+  if (typeof location !== "object" || !location || typeof location.search !== "string") return null;
+  return new URLSearchParams(location.search).get("date");
+}
+
+// One reading: the list, then the selected retro (the requested date, else the newest).
+async function fetchRetros(url) {
+  const list = await fetchJson(url);
+  const retros = Array.isArray(list.data.retros) ? list.data.retros : [];
+  const selected = requestedDate() || (retros[0] && typeof retros[0].date === "string" ? retros[0].date : null);
+  let detail = null;
+  let detailError = null;
+  if (list.data.status === "ok" && selected) {
+    try {
+      detail = (await fetchJson(`${url}/${encodeURIComponent(selected)}`)).data;
+    } catch (error) {
+      const message = String(error?.message || error);
+      detailError = /HTTP 404$/.test(message) ? "there is no retro folder for that date"
+        : /HTTP 422$/.test(message) ? "the date must be YYYY-MM-DD"
+          : /HTTP 403$/.test(message) ? "the Monitor refused this read (open the page on the Monitor host)"
+            : "the retro could not be read";
+    }
+  }
+  return {...list, data: {...list.data, selected, detail, detailError}};
+}
+
+// Absent ledger, invalid ledger and unreadable ledger each say so; none reads as an empty list.
+function ledgerState(decisions) {
+  if (decisions?.reason === "decisions_missing") return "no decision ledger yet";
+  if (decisions?.reason === "decisions_invalid") return "invalid";
+  return `unavailable (${reasonText(decisions?.reason)})`;
+}
+
+function decisionsCell(decisions) {
+  if (decisions?.status === "ok") return text(`${decisions.total} decision${decisions.total === 1 ? "" : "s"}`);
+  return text(ledgerState(decisions), "warn");
+}
+
+function countCells(decisions, statuses) {
+  return statuses.map(name => decisions?.status === "ok" && decisions.summary && Number.isSafeInteger(decisions.summary[name])
+    ? text(String(decisions.summary[name]), "num")
+    : text(null, "muted"));
+}
+
+function renderOverview(data, statuses) {
+  const rows = data.retros.map(retro => {
+    const date = escapeHtml(retro.date);
+    const link = `<a href="?date=${encodeURIComponent(retro.date)}"${retro.date === data.selected ? ' aria-current="true"' : ""}>${date}</a>`;
+    const documents = Array.isArray(retro.documents) ? retro.documents.length : 0;
+    return [td(link), text(String(documents), "num"), decisionsCell(retro.decisions), ...countCells(retro.decisions, statuses)];
+  });
+  return table(["Retro", "Documents", "Decisions", ...statuses.map(statusLabel)], rows);
+}
+
+function linkOrText(label, url) {
+  const safe = safeHttpUrl(url);
+  return safe ? `<a href="${escapeHtml(safe)}">${escapeHtml(label)}</a>` : escapeHtml(label);
+}
+
+function renderDocuments(retro) {
+  const documents = Array.isArray(retro.documents) ? retro.documents : [];
+  if (!documents.length) return '<p class="muted">No documents in this retro folder.</p>';
+  const items = documents.map(doc => `<li>${linkOrText(doc.name, doc.url)}</li>`).join("");
+  const more = retro.documents_truncated ? '<p class="warn">More documents exist than are listed.</p>' : "";
+  return `<h4>Documents</h4><ul>${items}</ul>${more}`;
+}
+
+function renderSummary(decisions, statuses) {
+  const parts = statuses.map(name => `${decisions.summary?.[name] ?? "?"} ${escapeHtml(statusLabel(name))}`);
+  return `<p><strong>${escapeHtml(String(decisions.total))} decision${decisions.total === 1 ? "" : "s"}</strong>: ${parts.join(", ")}.</p>`;
+}
+
+function renderDecisions(decisions, statuses) {
+  if (decisions?.status !== "ok") {
+    if (decisions?.reason === "decisions_missing") {
+      return '<p class="warn">No decision ledger yet. Delivery status is unknown, not empty.</p>';
+    }
+    const detail = decisions?.detail ? `: ${escapeHtml(decisions.detail)}` : "";
+    return `<p class="warn">Decision ledger ${escapeHtml(ledgerState(decisions))}${detail}. Delivery status is unknown, not empty.</p>`;
+  }
+  const rows = (Array.isArray(decisions.rows) ? decisions.rows : []).map(row => [
+    text(row.id),
+    text(row.change),
+    text(row.repo),
+    text(row.milestone, row.milestone ? "" : "muted"),
+    td((Array.isArray(row.issues) ? row.issues : []).map(issue => linkOrText(issue.ref, issue.url)).join(", ") || "—"),
+    text(row.owner),
+    text(statusLabel(row.status), STATUS_CLASSES[row.status] || ""),
+    text(row.status_reason, row.status_reason ? "" : "muted"),
+    td((Array.isArray(row.evidence) ? row.evidence : []).map(item => linkOrText(item.text, item.url)).join("<br>") || "—"),
+    text(row.updated, "num"),
+  ]);
+  const body = rows.length
+    ? table(["ID", "Change", "Repository", "Milestone", "Issues", "Owner", "Status", "Reason", "Evidence", "Updated"], rows, true)
+    : '<p class="muted">This retro recorded no decisions.</p>';
+  return renderSummary(decisions, statuses) + body;
+}
+
+function renderDetail(data, statuses) {
+  if (!data.selected) return "";
+  const heading = `<h3 id="retro">Retro ${escapeHtml(data.selected)}</h3>`;
+  if (data.detailError) return heading + `<p class="warn">Retro unavailable: ${escapeHtml(data.detailError)}.</p>`;
+  const retro = data.detail?.retro;
+  if (data.detail?.status !== "ok" || !retro) return heading + unknown(data.detail?.reason);
+  return heading + renderDocuments(retro) + "<h4>Decisions</h4>" + renderDecisions(retro.decisions, statuses);
+}
+
+function renderRetros(data) {
+  if (data?.status !== "ok" || !Array.isArray(data.retros)) {
+    return `<p class="warn">Retros unavailable: ${escapeHtml(reasonText(data?.reason))}.</p>`;
+  }
+  if (!data.retros.length) return '<p class="muted">No retro folders are recorded yet.</p>';
+  const statuses = statusList(data);
+  const truncated = data.truncated ? '<p class="warn">Older retros exist than are listed.</p>' : "";
+  return renderOverview(data, statuses) + truncated + renderDetail(data, statuses);
+}
+
+const PANELS = [
+  {
+    id: "retros",
+    label: "Retros",
+    urls: [RETROS_URL],
+    render: data => renderRetros(data),
+  },
+];
+
+const runner = createPanelRunner({panels: PANELS, fetchJson: fetchRetros});
+runner.start();
+</script>
+</body>
+</html>

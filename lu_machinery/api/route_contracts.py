@@ -621,6 +621,24 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         response_schema_version="journal.v1",
     ),
     RouteContract(
+        "/api/cto/retros",
+        "prefix",
+        "http",
+        "Weekly CTO retros, newest first, with their documents and each decision's delivery status: GET "
+        "/api/cto/retros lists every retro with a count by status; GET /api/cto/retros/{YYYY-MM-DD} adds the "
+        "decisions table.",
+        "Read-only files in the private infra checkout (docs/cto/retros/<date>/, decisions.yaml schema "
+        "retro-decisions.v1), resolved like the Monitor's other private-infra reads (resolve_work_private_root).",
+        "Read per request (Cache-Control: no-store). A missing, unreadable or invalid decisions.yaml reads as "
+        "unavailable with a typed reason, never as empty or done; a date that is not YYYY-MM-DD is refused with 422.",
+        ("retros.html", "claude-cto", "operators"),
+        "The retro record itself; the journal and milestones pages show other delivery views.",
+        "low; uses the shared local body-read guard, read-only, never returns host paths, and redacts OPSEC scanner "
+        "findings in free text",
+        "keep as the retro decision delivery reading",
+        response_schema_version="cto-retros.v1",
+    ),
+    RouteContract(
         "/api/state/owner-waits/v1",
         "exact",
         "http",
@@ -1036,6 +1054,20 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "low; loopback-only API, read-only display with plain-text bodies",
         "keep",
         label="Journal",
+    ),
+    PageContract(
+        "retros.html",
+        "/retros",
+        "Retros: each weekly CTO retro with its documents, a count of its decisions by status, and the decisions "
+        "table (change, repository, milestone, issues, owner, status, reason, evidence, updated).",
+        "GET /api/cto/retros and GET /api/cto/retros/{YYYY-MM-DD}.",
+        "HTTP reads on load and every 30 seconds (Cache-Control: no-store). A retro whose decisions.yaml is missing "
+        "or invalid shows as unavailable with the reason, never as an empty or finished list.",
+        ("humans", "operators", "claude-cto"),
+        "Dedicated page for looking back at how retro decisions were delivered.",
+        "low; loopback-only API, read-only display with plain-text cells",
+        "keep",
+        label="Retros",
     ),
     PageContract(
         "telemetry.html",
