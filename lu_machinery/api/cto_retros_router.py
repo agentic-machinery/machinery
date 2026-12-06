@@ -34,6 +34,7 @@ from lu_machinery.api.project_state_collect import (
 )
 from lu_machinery.api.runtime_router import local_body_read_refusal_response
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, resolve_active_fleet_repo
+from lu_machinery.secret_redactor import redact_text
 
 router = APIRouter()
 
@@ -57,6 +58,10 @@ _ID_RE = re.compile(r"R([0-9]{8})-([1-9][0-9]{0,5})", re.ASCII)
 _REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}", re.ASCII)
 _ISSUE_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100})#([1-9][0-9]{0,9})", re.ASCII)
 _HTTPS_URL_RE = re.compile(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[^\s]*)?", re.ASCII)
+# The secret redactor reads a commit SHA as an opaque token; an exact commit URL is kept as a link.
+_COMMIT_URL_RE = re.compile(
+    r"https://github\.com/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}/commit/[0-9a-f]{40}", re.ASCII
+)
 _TOP_KEYS = frozenset({"schema", "retro_date", "decisions"})
 _DECISION_KEYS = frozenset(
     {"id", "change", "repo", "milestone", "issues", "owner", "status", "status_reason", "evidence", "updated"}
@@ -108,9 +113,19 @@ def _document_url_base() -> str | None:
     return f"https://github.com/{slug}/blob/main/{'/'.join(RETROS_REL)}"
 
 
+class _NoAliasLoader(yaml.SafeLoader):
+    """A safe loader that refuses aliases, so a small file cannot expand into a large object graph."""
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.AliasEvent):
+            event = self.get_event()
+            raise yaml.composer.ComposerError(None, None, "aliases are not allowed", event.start_mark)
+        return super().compose_node(parent, index)
+
+
 def _plain(value: str) -> str:
-    """One line of text with every OPSEC scanner finding replaced."""
-    line = " ".join(value.split())
+    """One line of text with secrets and every OPSEC scanner finding replaced."""
+    line = redact_text(" ".join(value.split())) or ""
     findings = sorted(scan_text(line), key=lambda finding: finding.start)
     parts: list[str] = []
     position = 0
@@ -185,10 +200,14 @@ def _decision(raw: Any, index: int, retro: date, seen: set[str]) -> dict[str, An
         if issue is None:
             raise _Invalid(f"{where}.issues[{item_index}]: must be owner/name#number")
         issues.append({"ref": item, "url": f"https://github.com/{issue.group(1)}/issues/{issue.group(2)}"})
-    evidence = []
+    evidence: list[dict[str, str | None]] = []
     for item in _string_list(raw, "evidence", where):
+        stripped = item.strip()
+        if _COMMIT_URL_RE.fullmatch(stripped) and not scan_text(stripped):
+            evidence.append({"text": stripped, "url": stripped})
+            continue
         line = _plain(item)
-        url = item.strip() if _HTTPS_URL_RE.fullmatch(item.strip()) and line == item.strip() else None
+        url = stripped if _HTTPS_URL_RE.fullmatch(stripped) and line == stripped else None
         evidence.append({"text": line, "url": url})
     return {
         "id": decision_id,
@@ -232,9 +251,15 @@ def read_decisions(folder: Path, retro: date) -> dict[str, Any]:
     except OSError:
         return _unavailable("decisions_unreadable", "decisions.yaml could not be read as a regular file")
     try:
-        loaded = yaml.safe_load(data.decode("utf-8"))
+        loader = _NoAliasLoader(data.decode("utf-8"))
+        try:
+            loaded = loader.get_single_data()
+        finally:
+            loader.dispose()
     except (UnicodeDecodeError, yaml.YAMLError):
-        return _unavailable("decisions_invalid", "decisions.yaml is not valid UTF-8 YAML")
+        return _unavailable("decisions_invalid", "decisions.yaml is not valid UTF-8 YAML without aliases")
+    except RecursionError:
+        return _unavailable("decisions_invalid", "decisions.yaml nests too deeply")
     try:
         if not isinstance(loaded, dict):
             raise _Invalid("top level: must be a mapping")
@@ -267,7 +292,8 @@ def _documents(folder: Path, url_base: str | None, retro: str) -> tuple[list[dic
     except OSError:
         return [], False
     for entry in entries:
-        if not _DOCUMENT_NAME_RE.fullmatch(entry.name):
+        # A name the OPSEC scanner or the secret redactor would flag is not listed at all.
+        if not _DOCUMENT_NAME_RE.fullmatch(entry.name) or scan_text(entry.name) or redact_text(entry.name) != entry.name:
             continue
         try:
             info = entry.stat(follow_symlinks=False)
