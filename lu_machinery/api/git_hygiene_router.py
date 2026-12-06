@@ -432,7 +432,15 @@ def _running_ids_in_record(path: Path, tasks_dir: Path) -> tuple[str, ...]:
     return (path.stem, task_id) if isinstance(task_id, str) and task_id else (path.stem,)
 
 
-def _active_task_ids(tasks_dir: Path, candidates: set[str]) -> set[str]:
+def _task_record_names(tasks_dir: Path) -> list[str] | None:
+    """The sorted ``*.json`` names in the task store, or ``None`` when it cannot be listed."""
+    try:
+        return sorted(name for name in os.listdir(tasks_dir) if name.endswith(".json"))
+    except OSError:
+        return None
+
+
+def _active_task_ids(tasks_dir: Path, candidates: set[str], names: list[str] | None = None) -> set[str]:
     """The ``candidates`` that a running task record in the hot store names.
 
     Dispatch writes a task's record as ``<id>.json`` (``task_record_path``), and a
@@ -444,9 +452,8 @@ def _active_task_ids(tasks_dir: Path, candidates: set[str]) -> set[str]:
     """
     if not candidates:
         return set()
-    try:
-        names = sorted(name for name in os.listdir(tasks_dir) if name.endswith(".json"))
-    except OSError:
+    names = names if names is not None else _task_record_names(tasks_dir)
+    if names is None:
         return set()
     active: set[str] = set()
     for task_id in candidates:
@@ -650,6 +657,7 @@ _PAGE_LIMIT = 1000
 _PR_REFRESH_OVERLAP_S = 300
 _PR_REFRESH_MIN_INTERVAL_S = 60.0
 _PR_FILL_RETRY_S = 120.0
+_PR_REFILL_RETRY_S = 900.0
 _PR_STATES = {"OPEN": "open", "MERGED": "merged", "CLOSED": "closed"}
 _SHA = re.compile(r"[0-9a-f]{40}", re.ASCII)
 _ISSUE_IN_BRANCH = re.compile(r"(?:issue-)?([0-9]{1,7})(?:-|$)", re.ASCII)
@@ -750,7 +758,11 @@ def _pull_request_record(node: object) -> dict[str, Any]:
 class _PrIndex:
     """Every PR of one repository by number: the facts that decide a branch's class never change once
     a PR is closed, so the index is read in full once per process and then kept current by reading only
-    the PRs updated since (newest first), not the whole history on every report."""
+    the PRs updated since (newest first), not the whole history on every report.
+
+    The published fields (everything but ``lock``) change together under ``state``, and ``rows`` is replaced
+    whole, never edited in place, so a report reads one consistent snapshot while a fill or refresh runs.
+    """
 
     rows: dict[int, dict[str, Any]] = dataclasses.field(default_factory=dict)
     ready: bool = False  # a full read finished
@@ -761,8 +773,10 @@ class _PrIndex:
     refreshed_at: float = 0.0
     filling: bool = False
     failure: str | None = None
-    retry_at: float = 0.0
-    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    retry_at: float = 0.0  # the next fill of an index that never became ready
+    refill_at: float = 0.0  # the next full re-read of an index that is ready but not complete
+    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)  # held while reading GitHub
+    state: threading.Lock = dataclasses.field(default_factory=threading.Lock)  # guards the published fields
 
 
 # slug (lowercased) -> index. In-process, like ``_merged_memo``.
@@ -783,82 +797,99 @@ def _read_pr_pages(cwd: Path, owner: str, name: str, *, since: str | None) -> tu
     return rows, total
 
 
-def _store_pr_rows(index: _PrIndex, rows: list[dict[str, Any]], total: int) -> None:
-    for row in rows:
-        index.rows[row["number"]] = row
-    index.newest = max((row["updated_at"] for row in index.rows.values()), default="")
-    index.total = total
-    index.complete = len(index.rows) == total
-    index.ready = True
-    index.failure = None if index.complete else "pr_index_incomplete"
-    index.as_of = _isoformat_z(datetime.now(UTC))
-    index.refreshed_at = time.monotonic()
+def _store_pr_rows(index: _PrIndex, rows: list[dict[str, Any]], total: int, *, replace: bool) -> None:
+    """Publish the read: the rows replace the index's (a full read) or fold into them (a refresh)."""
+    merged = {} if replace else dict(index.rows)
+    merged.update({row["number"]: row for row in rows})
+    complete = len(merged) == total
+    newest = max((row["updated_at"] for row in merged.values()), default="")
+    now = time.monotonic()
+    with index.state:
+        index.rows, index.newest, index.total, index.complete = merged, newest, total, complete
+        index.failure = None if complete else "pr_index_incomplete"
+        index.as_of = _isoformat_z(datetime.now(UTC))
+        index.refreshed_at = now
+        # An index that is not exactly GitHub's count is read in full again, but not at every report.
+        index.refill_at = 0.0 if complete else now + _PR_REFILL_RETRY_S
+        index.ready = True
 
 
 def fill_pr_index(slug: str, cwd: Path) -> None:
-    """Read the whole PR history of ``slug`` into its index (the one slow read of a process)."""
+    """Read the whole PR history of ``slug`` into its index (the one slow read of a process; also the
+    re-read of an index whose rows are not GitHub's count, for example after a PR was deleted)."""
     owner, _, name = slug.partition("/")
     with _pr_indexes_lock:
         index = _pr_indexes.setdefault(slug.lower(), _PrIndex())
     with index.lock:
-        index.filling = True
+        with index.state:
+            index.filling = True
         try:
             rows, total = _read_pr_pages(cwd, owner, name, since=None)
-            index.rows = {}
-            _store_pr_rows(index, rows, total)
+            _store_pr_rows(index, rows, total, replace=True)
         except _ReadFailed as exc:
-            index.failure = exc.reason
-            index.retry_at = time.monotonic() + _PR_FILL_RETRY_S
+            now = time.monotonic()
+            with index.state:
+                if not index.ready:
+                    index.failure = exc.reason
+                index.retry_at, index.refill_at = now + _PR_FILL_RETRY_S, now + _PR_REFILL_RETRY_S
         finally:
-            index.filling = False
+            with index.state:
+                index.filling = False
 
 
 def _refresh_pr_index(index: _PrIndex, slug: str, cwd: Path) -> None:
     """Fold the PRs updated since the index's newest one (less an overlap) into it; a failure leaves it stale."""
     owner, _, name = slug.partition("/")
-    since = _isoformat_z(datetime.fromisoformat(index.newest.replace("Z", "+00:00")) - timedelta(seconds=_PR_REFRESH_OVERLAP_S)) if index.newest else None
+    newest = datetime.fromisoformat(index.newest.replace("Z", "+00:00")) if index.newest else None
+    since = _isoformat_z(newest - timedelta(seconds=_PR_REFRESH_OVERLAP_S)) if newest else None
     try:
         rows, total = _read_pr_pages(cwd, owner, name, since=since)
-        _store_pr_rows(index, rows, total)
+        _store_pr_rows(index, rows, total, replace=False)
     except _ReadFailed as exc:
-        index.failure = f"pr_refresh_failed:{exc.reason}"
-        index.refreshed_at = time.monotonic()
+        with index.state:
+            index.failure = f"pr_refresh_failed:{exc.reason}"
+            index.refreshed_at = time.monotonic()
 
 
 def _pr_view(slug: str, cwd: Path) -> dict[str, Any]:
     """The PR index as the report reads it: ``status`` ok or unavailable (with ``reason``), and lookups by tip and name.
 
     The first read of a repository starts the full fill in the background and answers ``warming``; a ready
-    index is refreshed with one cheap read at most every :data:`_PR_REFRESH_MIN_INTERVAL_S`.
+    index is refreshed with one cheap read at most every :data:`_PR_REFRESH_MIN_INTERVAL_S`, and one that is
+    not exactly GitHub's count is read in full again in the background.
     """
     key = slug.lower()
     with _pr_indexes_lock:
-        index = _pr_indexes.get(key)
-        start_fill = index is None or (not index.ready and not index.filling and time.monotonic() >= index.retry_at)
-        if index is None:
-            index = _pr_indexes[key] = _PrIndex()
+        index = _pr_indexes.setdefault(key, _PrIndex())
+    now = time.monotonic()
+    with index.state:
+        start_fill = not index.filling and (
+            (not index.ready and now >= index.retry_at) or (index.ready and not index.complete and now >= index.refill_at))
         if start_fill:
             index.filling = True
+        refresh_due = index.ready and not index.filling and now - index.refreshed_at >= _PR_REFRESH_MIN_INTERVAL_S
     if start_fill:
         threading.Thread(target=fill_pr_index, args=(slug, cwd), name="git-pr-index-fill", daemon=True).start()
-    due = index.ready and not index.filling and time.monotonic() - index.refreshed_at >= _PR_REFRESH_MIN_INTERVAL_S
-    if due and index.lock.acquire(blocking=False):
+    if refresh_due and index.lock.acquire(blocking=False):
         try:
             _refresh_pr_index(index, slug, cwd)
         finally:
             index.lock.release()
-    if not index.ready:
-        return {"status": "unavailable", "reason": index.failure or "warming", "indexed": 0, "total": index.total,
-                "as_of": index.as_of, "by_sha": {}, "by_name": {}}
+    with index.state:
+        ready, complete, failure, total, as_of, rows = (
+            index.ready, index.complete, index.failure, index.total, index.as_of, index.rows)
+    if not ready:
+        return {"status": "unavailable", "reason": failure or "warming", "indexed": 0, "total": total,
+                "as_of": as_of, "by_sha": {}, "by_name": {}}
     by_sha: dict[str, list[dict[str, Any]]] = {}
     by_name: dict[str, list[dict[str, Any]]] = {}
-    for row in list(index.rows.values()):
+    for row in rows.values():
         if row["head_sha"]:
             by_sha.setdefault(row["head_sha"], []).append(row)
         by_name.setdefault(row["head_ref"], []).append(row)
-    usable = index.complete and not (index.failure or "").startswith("pr_refresh_failed")
-    return {"status": "ok" if usable else "unavailable", "reason": None if usable else index.failure,
-            "indexed": len(index.rows), "total": index.total, "as_of": index.as_of, "by_sha": by_sha, "by_name": by_name}
+    usable = complete and failure is None
+    return {"status": "ok" if usable else "unavailable", "reason": None if usable else failure or "pr_index_incomplete",
+            "indexed": len(rows), "total": total, "as_of": as_of, "by_sha": by_sha, "by_name": by_name}
 
 
 def _read_remote_heads(cwd: Path, slug: str) -> tuple[list[dict[str, Any]], str | None]:
@@ -1026,7 +1057,8 @@ def compute_repo_leftovers(
     times = _worktree_commit_times(worktrees, checkout) if worktrees else {}
     if worktrees is not None and times is None:
         worktree_failure = "git_worktree_commits_unreadable"
-    tasks_failure = None if records.is_dir() else "task_store_unreadable"
+    record_names = _task_record_names(records)
+    tasks_failure = None if record_names is not None else "task_store_unreadable"
 
     protected_names = {"main", "master", *([default_branch] if default_branch else [])}
     # The primary checkout's branch and every branch checked out in an interactive session stay protected.
@@ -1042,24 +1074,27 @@ def compute_repo_leftovers(
     for record in worktrees or []:
         if record.get("path"):
             candidates |= _dispatch_task_ids(Path(record["path"]))
-    running_ids = _active_task_ids(records, candidates) if tasks_failure is None else set()
-    decidable = tasks_failure is None
+    running_ids = _active_task_ids(records, candidates, record_names) if tasks_failure is None else set()
+    # A branch's class needs both reads: which worktrees hold which branches, and which tasks are running.
+    decidable = tasks_failure is None and worktrees is not None
+    checked_out = {record["branch"]: record for record in worktrees or [] if record.get("branch")}
 
     def is_running(name: str) -> bool:
-        return name.rsplit("/", 1)[-1] in running_ids
+        """A task is running that this branch's last segment names, or whose dispatch worktree holds it."""
+        held = checked_out.get(name)
+        return name.rsplit("/", 1)[-1] in running_ids or (
+            held is not None and bool(_dispatch_task_ids(Path(held.get("path", ""))) & running_ids))
 
-    checked_out = {record["branch"]: record for record in worktrees or [] if record.get("branch")}
     local_rows: list[dict[str, Any]] | None = None
     if branches is not None:
         local_rows = []
         for branch in branches:
             name = branch["name"]
             protected = name in protected_names
-            running = is_running(name) or (
-                name in checked_out and bool(_dispatch_task_ids(Path(checked_out[name].get("path", ""))) & running_ids))
             row = _leftover_row(name=name, tip=branch["_full_sha"], committed_at=branch["last_commit_date"] or None,
-                                protected=protected, running=running, view=view, decidable=decidable)
-            local_rows.append({"name": _json_text(name), "worktree": name in checked_out, **row})
+                                protected=protected, running=is_running(name), view=view, decidable=decidable)
+            local_rows.append({"name": _json_text(name), "worktree": name in checked_out if worktrees is not None else None,
+                               **row})
     remote_rows: list[dict[str, Any]] | None = None
     if remote is not None:
         remote_rows = [
@@ -1094,7 +1129,7 @@ def compute_repo_leftovers(
         "local_branches": _section(local_failure),
         "remote_branches": _section(remote_failure, source="github_heads"),
         "worktrees": _section(worktree_failure),
-        "pull_requests": _section(view["reason"] if view["status"] != "ok" else None,
+        "pull_requests": _section(view["reason"] or "pull_requests_unavailable" if view["status"] != "ok" else None,
                                   indexed=view["indexed"], total=view["total"], as_of=view["as_of"]),
         "running_tasks": _section(tasks_failure),
     }
@@ -1170,7 +1205,7 @@ def withhold_leftovers(report: dict[str, Any]) -> dict[str, Any]:
     commits, PR or issue numbers (the rule ``/pull-requests`` applies to such a row)."""
 
     def hide(row: dict[str, Any]) -> dict[str, Any]:
-        hidden = {**row, "tip_sha": None}
+        hidden = {**row, "tip_sha": None, "last_commit_at": None}
         for field_name in ("name", "path", "branch"):
             if field_name in hidden:
                 hidden[field_name] = None
