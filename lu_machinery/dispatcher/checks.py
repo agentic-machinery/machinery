@@ -442,32 +442,79 @@ def check_review_family(author_model: str | None, reviewer_model: str, *, review
         raise ValueError("review independence requires two known, different model families")
 
 
-_LESSON_SLUG_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+_LESSON_SLUG_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
 
 
-def _bound_lesson_writer(args, repo: Path, head_sha: str) -> tuple[str, str | None] | None:
-    """Resolve the writer family and optional task id of a bound lesson review from ``head_sha``.
+def _is_lesson_slug(value: object) -> bool:
+    """Whether ``value`` is a lowercase hyphen-separated ASCII slug (``[a-z0-9]+(?:-[a-z0-9]+)*``)."""
+    if not isinstance(value, str) or not value:
+        return False
+    return all(part and _LESSON_SLUG_CHARS.issuperset(part) for part in value.split("-"))
 
-    Returns ``None`` for non-bound reviews and bound manifests whose ``kind`` is not ``lesson``.
-    Fails closed when a bound lesson manifest is malformed or its committed ``lesson-<n>.writer.yaml``
-    is missing, not a regular file, unreadable, or names no concrete model family.
+
+def _is_canary_lesson_path(path: str, level: str, slug: str, lesson: int) -> bool:
+    """Whether ``path`` matches the product's anonymized canary draft layout (``canary_state_dir``)."""
+    prefix = f"curriculum/l2-uk-en/evidence/{level}/_state/{slug}/canary/"
+    suffix = f"/site/{lesson}.mdx"
+    if not path.startswith(prefix) or not path.endswith(suffix):
+        return False
+    labels = path[len(prefix):-len(suffix)].split("/")
+    return len(labels) == 2 and all(_is_lesson_slug(label) for label in labels)
+
+
+def _bound_lesson_writer(
+    args,
+    repo: Path,
+    head_sha: str,
+    *,
+    manifest_bytes: bytes | None = None,
+    manifest_sha256: str | None = None,
+) -> tuple[str, str | None] | None:
+    """Resolve the writer family and optional task id of a canonical bound lesson review from ``head_sha``.
+
+    Returns ``None`` for non-bound reviews, bound manifests whose ``kind`` is not ``lesson``, and
+    anonymized writer-canary manifests (whose writer record stays outside the review checkout).
+    Verifies ``manifest_bytes`` against ``manifest_sha256`` when supplied so the writer lookup uses
+    the exact manifest snapshot bound to the attempt, and fails closed when a bound lesson manifest
+    is malformed or its committed ``lesson-<n>.writer.yaml`` is missing, not a regular file,
+    unreadable, or names no concrete model family.
     """
     manifest_arg = getattr(args, "review_attempt", None)
     if not manifest_arg or getattr(args, "branch", None) or getattr(args, "pr", None):
         return None
     try:
-        manifest = yaml.safe_load(Path(manifest_arg).read_bytes())
-    except (OSError, yaml.YAMLError) as exc:
+        raw_manifest = manifest_bytes if manifest_bytes is not None else Path(manifest_arg).read_bytes()
+    except OSError as exc:
         raise ValueError(f"review independence: bound attempt manifest unreadable ({exc})") from None
-    if not isinstance(manifest, dict) or manifest.get("kind") != "lesson":
+    if manifest_sha256 is not None and store.digest(raw_manifest) != manifest_sha256:
+        raise ValueError("review independence: attempt_manifest_hash_mismatch: the manifest changed after admission")
+    try:
+        manifest = yaml.safe_load(raw_manifest)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"review independence: bound attempt manifest unreadable ({exc})") from None
+    if not isinstance(manifest, dict):
+        raise ValueError("review independence: bound attempt manifest is not a mapping")
+    if manifest.get("kind") != "lesson":
         return None
     level, slug, lesson = manifest.get("level"), manifest.get("slug"), manifest.get("lesson")
     if (
-        not isinstance(level, str) or not _LESSON_SLUG_RE.fullmatch(level)
-        or not isinstance(slug, str) or not _LESSON_SLUG_RE.fullmatch(slug)
+        not isinstance(level, str) or not _is_lesson_slug(level)
+        or not isinstance(slug, str) or not _is_lesson_slug(slug)
         or type(lesson) is not int or lesson < 1
     ):
         raise ValueError("review independence: bound lesson manifest names no valid level, slug or lesson")
+    inputs = manifest.get("inputs")
+    lesson_entry = inputs.get("lesson") if isinstance(inputs, dict) else None
+    lesson_path = lesson_entry.get("path") if isinstance(lesson_entry, dict) else None
+    if not isinstance(lesson_path, str):
+        raise ValueError("review independence: bound lesson manifest names no inputs.lesson.path")
+    if _is_canary_lesson_path(lesson_path, level, slug, lesson):
+        return None
+    canonical_lesson_path = f"site/src/content/docs/{level}/{slug}/{lesson}.mdx"
+    if lesson_path != canonical_lesson_path:
+        raise ValueError(
+            f"review independence: bound lesson manifest lesson path {lesson_path!r} is not canonical or canary"
+        )
     rel = f"curriculum/l2-uk-en/evidence/{level}/_state/{slug}/lesson-{lesson}.writer.yaml"
     try:
         listing = git._git(
@@ -512,14 +559,22 @@ def _bound_lesson_writer(args, repo: Path, head_sha: str) -> tuple[str, str | No
 
 
 def check_branch_author_families(
-    args, repo: Path, repository: dict, head_sha: str, reviewer_model: str, low_tier: bool = False,
+    args,
+    repo: Path,
+    repository: dict,
+    head_sha: str,
+    reviewer_model: str,
+    low_tier: bool = False,
+    manifest_bytes: bytes | None = None,
+    manifest_sha256: str | None = None,
 ) -> str | None:
     """Keep a branch review outside every author family committed on the branch (FR-23, C-2902).
 
-    For a bound lesson review (``--review-attempt`` naming a ``kind: lesson`` manifest),
-    independence is judged against that lesson attempt's writer family from
-    ``lesson-<n>.writer.yaml`` at ``head_sha`` (matching the recorder's ``same_family_review``
-    rule), rather than every commit author on ``origin/main..head_sha``.
+    For a canonical bound lesson review (``--review-attempt`` naming a ``kind: lesson`` manifest
+    whose ``inputs.lesson.path`` is the canonical lesson page), independence is judged against that
+    lesson attempt's writer family from ``lesson-<n>.writer.yaml`` at ``head_sha`` (matching the
+    recorder's ``same_family_review`` rule), rather than every commit author on
+    ``origin/main..head_sha``. Anonymized writer-canary lesson manifests keep branch-author checks.
 
     Families are derived from the branch itself, read with the facts the
     verdict recorder accepts, whether or not ``--review-author-model`` is
@@ -546,7 +601,9 @@ def check_branch_author_families(
     from lu_machinery.review.reviewer_resolver import review_task_id_comparison_keys
     from lu_machinery.review.security_paths import is_security_sensitive_change
 
-    lesson_writer = _bound_lesson_writer(args, repo, head_sha)
+    lesson_writer = _bound_lesson_writer(
+        args, repo, head_sha, manifest_bytes=manifest_bytes, manifest_sha256=manifest_sha256,
+    )
     if lesson_writer is not None:
         from lu_machinery.dispatcher.cli import ALIASES
         from lu_machinery.review import second_seat

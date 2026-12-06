@@ -591,37 +591,54 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
     run("remote", "add", "origin", str(origin))
     run("fetch", "-q", "origin")
 
+    def lesson_manifest(lesson_n: int, *, lesson_path: str | None = None) -> str:
+        path = lesson_path or f"site/src/content/docs/a1/introduction-to-ukrainian/{lesson_n}.mdx"
+        return (
+            f"kind: lesson\nlevel: a1\nslug: introduction-to-ukrainian\nlesson: {lesson_n}\n"
+            f"inputs:\n  lesson:\n    path: {path}\n"
+        )
+
     state = repo / "curriculum" / "l2-uk-en" / "evidence" / "a1" / "_state" / "introduction-to-ukrainian"
     state.mkdir(parents=True)
     # Branch history carries both anthropic and google commits (mirroring #13700).
     (state / "lesson-1.writer.yaml").write_text(
         f"writer: sol\nmodel: {CURRENT_SOL}\ntask_id: write-a1-intro-1\n", encoding="utf-8",
     )
-    (state / "lesson-1.manifest.yaml").write_text(
-        "kind: lesson\nlevel: a1\nslug: introduction-to-ukrainian\nlesson: 1\n", encoding="utf-8",
-    )
+    (state / "lesson-1.manifest.yaml").write_text(lesson_manifest(1), encoding="utf-8")
     run("add", "curriculum")
     run("commit", "-q", "-m", "plan work\n\nX-Agent: claude/claude-opus-5-5")
 
     (state / "lesson-2.writer.yaml").write_text(
         "writer: claude\nmodel: claude-opus-5-5\ntask_id: write-a1-intro-2\n", encoding="utf-8",
     )
-    (state / "lesson-2.manifest.yaml").write_text(
-        "kind: lesson\nlevel: a1\nslug: introduction-to-ukrainian\nlesson: 2\n", encoding="utf-8",
-    )
+    (state / "lesson-2.manifest.yaml").write_text(lesson_manifest(2), encoding="utf-8")
     (state / "lesson-4.writer.yaml").write_text("writer: unknown\nmodel: unknown\n", encoding="utf-8")
-    (state / "lesson-4.manifest.yaml").write_text(
-        "kind: lesson\nlevel: a1\nslug: introduction-to-ukrainian\nlesson: 4\n", encoding="utf-8",
-    )
+    (state / "lesson-4.manifest.yaml").write_text(lesson_manifest(4), encoding="utf-8")
     (state / "lesson-5.writer.yaml").symlink_to("lesson-1.writer.yaml")
-    (state / "lesson-5.manifest.yaml").write_text(
-        "kind: lesson\nlevel: a1\nslug: introduction-to-ukrainian\nlesson: 5\n", encoding="utf-8",
+    (state / "lesson-5.manifest.yaml").write_text(lesson_manifest(5), encoding="utf-8")
+    (state / "lesson-3.manifest.yaml").write_text(lesson_manifest(3), encoding="utf-8")
+    canary_l1 = tmp_path / "canary-lesson-1.manifest.yaml"
+    canary_l1.write_text(
+        lesson_manifest(
+            1,
+            lesson_path="curriculum/l2-uk-en/evidence/a1/_state/introduction-to-ukrainian/canary/camp-1/draft-a/site/1.mdx",
+        ),
+        encoding="utf-8",
     )
-    (state / "lesson-3.manifest.yaml").write_text(
-        "kind: lesson\nlevel: a1\nslug: introduction-to-ukrainian\nlesson: 3\n", encoding="utf-8",
+    canary_l3 = tmp_path / "canary-lesson-3.manifest.yaml"
+    canary_l3.write_text(
+        lesson_manifest(
+            3,
+            lesson_path="curriculum/l2-uk-en/evidence/a1/_state/introduction-to-ukrainian/canary/camp-1/draft-b/site/3.mdx",
+        ),
+        encoding="utf-8",
     )
     bad_manifest = tmp_path / "bad-lesson.manifest.yaml"
     bad_manifest.write_text("kind: lesson\nlevel: a1\nslug: ../escape\nlesson: 1\n", encoding="utf-8")
+    bad_path_manifest = tmp_path / "bad-path-lesson.manifest.yaml"
+    bad_path_manifest.write_text(lesson_manifest(1, lesson_path="other/1.mdx"), encoding="utf-8")
+    non_map_manifest = tmp_path / "non-map.manifest.yaml"
+    non_map_manifest.write_text("- not-a-mapping\n", encoding="utf-8")
     run("add", "curriculum")
     run("commit", "-q", "-m", "lesson build\n\nX-Agent: agy/gemini-4-neon-high")
     head = run("rev-parse", "HEAD")
@@ -629,6 +646,7 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
     monkeypatch.setattr(git, "resolve_repo", lambda _: (repo, dict(key="public", github="example/public")))
     monkeypatch.setattr(git, "review_branch_start", lambda *a, **k: head)
     monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path, "claude/review", head))
+    real_admit = review_attempt.admit
     monkeypatch.setattr(checks, "check_branch_author_families", BRANCH_AUTHOR_FAMILIES)
     monkeypatch.setattr(review_attempt, "admit", lambda *a: {})
 
@@ -664,12 +682,57 @@ def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(di
     ]) == 0
     capsys.readouterr()
 
-    # Fail closed: missing, unresolvable, symlinked writer records and malformed lesson identifiers refuse.
+    # F2: Writer-canary manifests keep branch-author checks (never read or fail on canonical writer records).
+    dispatch(
+        *bound(canary_l1, "c1-opus"),
+        agent="claude", model="claude-opus-5-5", expected=2, refusal="review_setup_refusal",
+    )
+    assert "['anthropic', 'google']" in capsys.readouterr().err
+    for canary_file, attempt_id in ((canary_l1, "c1-sol"), (canary_l3, "c3-sol")):
+        assert cli.main([
+            "dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--task-id", f"dry-{attempt_id}",
+            "--prompt", "Review", *bound(canary_file, attempt_id, "--dry-run"),
+        ]) == 0
+        capsys.readouterr()
+
+    # F1: Swapping the manifest file on disk after binding cannot substitute another lesson's writer.
+    mutable_manifest = tmp_path / "mutable-lesson.manifest.yaml"
+    mutable_manifest.write_text(lesson_manifest(2), encoding="utf-8")
+
+    def swap_during_admit(*_args):
+        mutable_manifest.write_text(lesson_manifest(1), encoding="utf-8")
+        return {}
+
+    monkeypatch.setattr(review_attempt, "admit", swap_during_admit)
+    dispatch(
+        *bound(mutable_manifest, "a2-swap"),
+        agent="claude", model="claude-opus-5-5", expected=2, refusal="review_setup_refusal",
+    )
+    assert "lesson writer's family ['anthropic']" in capsys.readouterr().err
+    monkeypatch.setattr(review_attempt, "admit", lambda *a: {})
+    with pytest.raises(ValueError, match="attempt_manifest_hash_mismatch"):
+        real_admit(
+            SimpleNamespace(review_access="isolated", full_checkout=False, output_schema=None, codex_account=None,
+                            prompt_file=str(tmp_path / "p.md"), review_attempt=str(state / "lesson-1.manifest.yaml")),
+            b"prompt", dict(review_id="rev-a1", attempt_id="a-sha", manifest_sha256="0" * 64), repo, head, b"tampered",
+        )
+    with pytest.raises(ValueError, match="attempt_manifest_hash_mismatch"):
+        BRANCH_AUTHOR_FAMILIES(
+            SimpleNamespace(agent="claude", task_id="check-sha", review_attempt=str(state / "lesson-1.manifest.yaml"),
+                            branch=None, pr=None, review_mode=None, review_profile="ukrainian", trial_role=None,
+                            risk=None, review_author_model=None, language_lane=None, owned_path=[]),
+            repo, dict(key="public", github="example/public"), head, "claude-opus-5-5",
+            manifest_bytes=b"tampered", manifest_sha256="0" * 64,
+        )
+
+    # Fail closed: missing, unresolvable, symlinked writer records and malformed manifests refuse.
     for manifest, attempt_id, expected_err in (
         (state / "lesson-3.manifest.yaml", "a3-missing", "missing at"),
         (state / "lesson-4.manifest.yaml", "a4-unknown", "resolves to a family"),
         (state / "lesson-5.manifest.yaml", "a5-symlink", "not a regular file"),
         (bad_manifest, "a6-bad", "no valid level, slug or lesson"),
+        (bad_path_manifest, "a7-bad-path", "not canonical or canary"),
+        (non_map_manifest, "a8-non-map", "not a mapping"),
     ):
         dispatch(
             *bound(manifest, attempt_id),
