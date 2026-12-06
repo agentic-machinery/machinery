@@ -152,7 +152,8 @@ def _leftovers(tmp_path: Path, monkeypatch, *, warm: bool = True, public: bool =
     other, stray = "f" * 40, "e" * 40
 
     def node(number, state, branch, oid, issues=()):
-        return {"number": number, "state": state, "headRefName": branch, "headRefOid": oid, "updatedAt": stamp,
+        return {"number": number, "state": state, "title": f"PR {number}", "headRefName": branch, "headRefOid": oid,
+                "updatedAt": stamp,
                 "closingIssuesReferences": {"nodes": [{"number": n} for n in issues]}}
 
     nodes = [
@@ -242,6 +243,10 @@ def test_stale_branch_merged_to_main(tmp_path: Path, monkeypatch) -> None:
     assert counts["no_pr_local_older_than_7_days"] == 0 and counts["worktrees_idle_over_24_hours"] == 0
     assert counts["local_branches"] == {
         "protected": 2, "running task": 1, "open PR": 1, "merged": 1, "closed": 1, "no-PR": 1, "unknown": 0}
+    # The growth-alert count: local merged, closed and no-PR, the remote leftovers, and every worktree
+    # that is neither protected nor a running task's.
+    orphaned = sum(count for name, count in counts["worktrees"].items() if name not in {"protected", "running task"})
+    assert counts["leftovers"] == 3 + counts["remote_leftovers"] + orphaned
 
 
 def test_checked_out_branch_not_stale(tmp_path: Path, monkeypatch) -> None:
@@ -336,6 +341,7 @@ def test_git_read_failure_is_unavailable_never_an_empty_list(tmp_path: Path, mon
     assert {row["class"] for row in blind["local_branches"]} <= {"unknown", "protected"}
     assert {row["worktree"] for row in blind["local_branches"]} == {None}
     assert blind["counts"]["remote_leftovers"] is None and blind["counts"]["worktrees"] is None
+    assert blind["counts"]["leftovers"] is None
     monkeypatch.setattr(git_hygiene_router, "_run_git", real_run_git)
     monkeypatch.setattr(git_hygiene_router, "_task_record_names", lambda _dir: None)
     tasks = client.get("/api/git/cleanup?repo=public").json()
@@ -1262,3 +1268,72 @@ def test_pull_requests_periodic_refresher_renews_cache_before_freshness_bound(mo
     assert started.is_set()
     assert cancelled is True
     state_helpers.cache_invalidate()
+
+
+def test_fleet_git_exporter_omits_unknown_counts_and_never_reads_live_state_from_a_fixture(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Defect class: fail-open exporter. A count that a failed read left unknown is exported as a number
+    instead of being absent with ``collection_success`` 0 and its reason, a repository not confirmed public
+    reaches the public scrape, or a fixture context reads the live fleet and GitHub."""
+    from prometheus_client.core import Metric
+
+    from lu_machinery.api import git_prometheus
+
+    def samples(collector: git_prometheus.FleetGitCollector) -> dict[tuple[str, tuple], float]:
+        families: list[Metric] = list(collector.collect())
+        return {(sample.name, tuple(sorted(sample.labels.items()))): sample.value
+                for family in families for sample in family.samples}
+
+    roots = SimpleNamespace(project_root=tmp_path, batch_state_dir=tmp_path / "batch_state")
+    context = SimpleNamespace(root=None, roots=roots)
+    collector = git_prometheus.FleetGitCollector(context, scope="all")  # type: ignore[arg-type]
+    good_counts = {
+        kind: dict.fromkeys(git_hygiene_router.CLASSES, 0) | {"merged": 2, "protected": 1}
+        for kind in git_prometheus.KINDS
+    } | {"tip_at_merged_or_closed_pr_head": 4, "leftovers": 6,
+         "no_issue_link": {"worktrees": 1, "local_branches": 2, "remote_branches": 3}}
+    blind_counts = {"worktrees": None, "local_branches": dict.fromkeys(git_hygiene_router.CLASSES, 0) | {"unknown": 5},
+                    "remote_branches": None, "tip_at_merged_or_closed_pr_head": None, "leftovers": None,
+                    "no_issue_link": None}
+    state_helpers.cache_set(collector._key(), {"error": None, "repositories": {
+        "good": {"public": True, "git": good_counts, "git_error": None,
+                 "github": {"open_pull_requests": 1, "open_issues": 9, "open_issues_stale": 2}, "github_error": None},
+        "blind": {"public": False, "git": blind_counts, "git_error": "worktrees:git_worktrees_unreadable",
+                  "github": None, "github_error": "github_rate_limited"},
+    }})
+    got = samples(collector)
+
+    def value(name: str, **labels: str) -> float | None:
+        return got.get((name, tuple(sorted(labels.items()))))
+
+    assert value("lu_fleet_git_entries", repo="good", kind="remote_branches", **{"class": "merged_pr_leftover"}) == 2
+    assert value("lu_fleet_git_entries", repo="good", kind="worktrees", **{"class": "main"}) == 1
+    assert value("lu_fleet_git_entries_without_issue", repo="good", kind="remote_branches") == 3
+    assert value("lu_fleet_git_leftovers", repo="good") == 6
+    assert value("lu_fleet_github_open_issues", repo="good") == 9
+    assert value("lu_fleet_git_collection_success", repo="good", source="git") == 1
+    # The failed reads: absent, never 0, and each says why.
+    assert value("lu_fleet_git_entries", repo="blind", kind="local_branches", **{"class": "undecided"}) == 5
+    blind = {name for (name, labels) in got if ("repo", "blind") in labels}
+    assert blind == {"lu_fleet_git_entries", "lu_fleet_git_collection_success", "lu_fleet_git_last_error"}
+    assert {labels for (name, labels) in got if name == "lu_fleet_git_entries" and ("repo", "blind") in labels} == {
+        tuple(sorted({"repo": "blind", "kind": "local_branches", "class": label}.items()))
+        for label in git_prometheus.CLASS_LABELS.values()}
+    assert value("lu_fleet_git_collection_success", repo="blind", source="github") == 0
+    assert value("lu_fleet_git_last_error", repo="blind", source="github", reason="github_rate_limited") == 1
+    assert value("lu_fleet_git_last_error", repo="blind", source="git", reason="worktrees:git_worktrees_unreadable") == 1
+
+    # The public scrape: the same rows of the public repository, none of the other.
+    public = samples(git_prometheus.FleetGitCollector(context))  # type: ignore[arg-type]
+    age = ("lu_fleet_git_snapshot_age_seconds", ())
+    assert age in public and {key: got[key] for key in public if key != age} == {
+        key: count for key, count in public.items() if key != age}
+    assert {key for key in got if key not in public} == {key for key in got if ("repo", "blind") in key[1]}
+
+    # A fixture context exports nothing and starts no read, even with nothing stored.
+    fixture = git_prometheus.FleetGitCollector(fixture_context(tmp_path / "fixture"))
+    state_helpers.cache_invalidate()
+    started: list[tuple] = []
+    monkeypatch.setattr(git_prometheus, "schedule_cache_refresh", lambda *args, **_kwargs: started.append(args))
+    assert samples(fixture) == {} and started == []
