@@ -242,11 +242,13 @@ def test_issues_upkeep_refuses_remote_caller_and_serves_newest_report_with_age(m
 
     remote = TestClient(app, base_url="http://monitor.example:8765", client=("203.0.113.9", 50000))
     refused = remote.get("/api/issues/upkeep")
-    assert refused.status_code == 403
+    assert refused.status_code == 403 and refused.headers["cache-control"] == "no-store"
     assert "stale" not in refused.json()
 
     local = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
-    body = local.get("/api/issues/upkeep").json()
+    served = local.get("/api/issues/upkeep")
+    assert served.headers["cache-control"] == "no-store"
+    body = served.json()
     assert body["status"] == "ok"
     assert body["generated_at"] == "2026-12-05T07:00:00Z"
     assert body["age_s"] > 0

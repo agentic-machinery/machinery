@@ -75,9 +75,11 @@ _TIMELINE_QUERY = (
     "query($owner: String!, $name: String!, $number: Int!, $timeline: String) {"
     f" repository(owner: $owner, name: $name) {{ issue(number: $number) {{ {_TIMELINE} }} }} }}"
 )
+# Issue bodies are untrusted text. ``[ \t]*:?[ \t]*`` would be quadratic on a long blank run (the
+# optional colon does not anchor the split); ``[ \t]*(?::[ \t]*)?`` is the same language and linear.
 _DUPLICATE_STATEMENT = re.compile(
-    r"(?ai:\bduplicate[sd]?(?:[ \t]+of)?|\bdup(?:e)?[ \t]+of|\bsame[ \t]+root[ \t]+cause[ \t]+as)"
-    r"[ \t]*:?[ \t]*(?:([A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}))?#([0-9]{1,7})(?![0-9A-Za-z_])"
+    r"(?ai:\bduplicate[sd]?(?:[ \t]+of\b)?|\bdup(?:e)?[ \t]+of\b|\bsame[ \t]+root[ \t]+cause[ \t]+as\b)"
+    r"[ \t]*(?::[ \t]*)?(?:([A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}))?#([0-9]{1,7})(?![0-9A-Za-z_])"
 )
 _NEGATION = re.compile(r"(?ai:\b(?:not|no|never|isn't|is not)[ \t]+(?:an?[ \t]+)?)$")
 _WORD = re.compile(r"[^\w]+")
@@ -102,6 +104,8 @@ def _graphql(query: str, **variables: str | int) -> dict[str, Any]:
         raise ReadFailed("rate_limited") from None
     except (subprocess.TimeoutExpired, OSError):
         raise ReadFailed("forge_unavailable") from None
+    if github_client.refusal_of(proc) is not None:  # the shared budget refused: a result, not an exception
+        raise ReadFailed("rate_limited")
     try:
         document = json_depth.loads(proc.stdout or "", max_depth=512)
     except (ValueError, RecursionError):
@@ -372,9 +376,11 @@ def build_report(
             listed = read_open_issues(repo.github)
         except fleet_repos.FleetRepoError:
             codes.append("repository_resolution_failed")
+            audits_complete = False  # its issues and roots are missing from every inherited chain
             continue
         except ReadFailed as exc:
             codes.append(exc.code)
+            audits_complete = False
             continue
         coverage[key]["open_total"] = len(listed)
         for issue in listed:
@@ -403,7 +409,7 @@ def build_report(
         found = problems[key]
         if found == {} and slug not in roots_by_repo:
             # No roots of its own: membership is inherited through native parents from an audited stream,
-            # which every audit must have read.
+            # so every repository must have been read and every audit complete.
             if not audits_complete or not members:
                 coverage[key]["incomplete_codes"].append("membership_audit_incomplete")
                 continue

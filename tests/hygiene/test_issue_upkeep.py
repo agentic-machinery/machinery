@@ -74,10 +74,11 @@ def _ref(number, *, merged, closes=False, merged_at="2026-11-20T00:00:00Z", repo
 
 
 def _fleet(monkeypatch, tmp_path, pages, audits):
-    """Two fleet repositories behind the GitHub transport: ``o/a`` (default, own stream roots) and ``o/b``."""
+    """Three fleet repositories behind the GitHub transport: ``o/a`` (default, own stream roots), ``o/b`` and ``o/c``."""
     catalog = {
         "a": fleet_repos.FleetRepo(key="a", github="o/a", local_name="a", role="public-monorepo", default=True),
         "b": fleet_repos.FleetRepo(key="b", github="o/b", local_name="b", role="sibling"),
+        "c": fleet_repos.FleetRepo(key="c", github="o/c", local_name="c", role="sibling"),
     }
     monkeypatch.setattr(fleet_repos, "load_fleet_repos", lambda *a, **k: catalog)
     monkeypatch.setattr(fleet_repos, "default_repo_key", lambda _repos: "a")
@@ -97,6 +98,8 @@ def _fleet(monkeypatch, tmp_path, pages, audits):
         calls.append(fields)
         slug = f"{fields['owner']}/{fields['name']}"
         answer = pages(slug, fields)
+        if isinstance(answer, SimpleNamespace):  # a transport result the case builds itself
+            return answer
         if answer is None:
             return SimpleNamespace(returncode=1, stdout="", stderr="")
         return SimpleNamespace(returncode=0, stdout=json.dumps({"data": answer}), stderr="")
@@ -125,7 +128,7 @@ def test_already_fixed_classifies_closing_merged_and_unmerged_references_across_
     ]
 
     def pages(slug, fields):
-        if slug == "o/b":
+        if slug in ("o/b", "o/c"):
             return _listing([])
         if "number" in fields:  # the second timeline page of issue 3
             assert (fields["number"], fields["timeline"]) == ("3", "c1")
@@ -152,28 +155,35 @@ def test_failed_reads_mark_coverage_incomplete_and_never_list_unread_issues_as_o
     """Defect class: fail-open coverage, where a failed issue read or membership audit reports a repository
     clean, or lists every issue as having no stream epic, and the run still exits 0."""
     old = "2026-10-01T00:00:00Z"
-    incomplete = {"repository": "o/a", "membership_complete": False, "incomplete_nodes": [1], "orphans": [],
-                  "multi_homed": [], "effective_membership": {}}
+    complete = {"repository": "o/a", "membership_complete": True, "incomplete_nodes": [], "orphans": [],
+                "multi_homed": [], "effective_membership": {"2": {"unique_stream": True}}}
+    refused = SimpleNamespace(returncode=75, stdout="", stderr="", github_result=upkeep.github_client.Result(
+        status=403, error="github_rate_limited", reason="budget"))
 
     def pages(slug, fields):
-        if slug == "o/b":
-            return _listing([_node(7, updated=old, parent=None), _node(8, updated=old)])
-        return None  # o/a: the GitHub read fails
+        if slug == "o/a":
+            return _listing([_node(2)])
+        if slug == "o/b":  # 7 hangs under an o/c issue; 8 has no parent
+            return _listing([_node(7, updated=old, parent={"number": 40, "repository": {"nameWithOwner": "o/c"}}),
+                             _node(8, updated=old)])
+        return refused  # o/c: the shared budget refuses the read (a result, not an exception)
 
-    _fleet(monkeypatch, tmp_path, pages, lambda slug: incomplete)
+    _fleet(monkeypatch, tmp_path, pages, lambda slug: complete)
     assert upkeep.main([]) == 1
     summary = json.loads(capsys.readouterr().out)
     assert summary["coverage"] == "incomplete"
-    assert summary["incomplete"] == {"a": ["forge_unavailable"], "b": ["membership_audit_incomplete"]}
+    assert summary["incomplete"] == {"b": ["membership_audit_incomplete"], "c": ["rate_limited"]}
     report = upkeep.read_latest(tmp_path / "batch_state" / "reports", now=NOW)
-    assert report["status"] == "ok" and report["repositories"]["a"]["open_total"] is None
-    assert report["no_stream_epic"] == []  # o/b membership is inherited from o/a, which was never read
+    assert report["status"] == "ok" and report["repositories"]["c"]["open_total"] is None
+    assert report["no_stream_epic"] == []  # o/b chains run through o/c, which was never read
     assert [row["number"] for row in report["stale"]] == [7, 8]  # o/b was read; its staleness is evidence
 
-    # Once o/a reads but its membership audit is incomplete, still no membership rows anywhere.
+    # Once every repository reads but the rooted audit is incomplete, still no membership rows anywhere.
+    incomplete = {**complete, "membership_complete": False, "incomplete_nodes": [1], "effective_membership": {}}
+    monkeypatch.setattr(checker, "live_audit", lambda slug, registry, root=None: incomplete)
     monkeypatch.setattr(upkeep.github_client, "run", lambda args, **k: SimpleNamespace(
         returncode=0, stdout=json.dumps({"data": _listing([_node(2)])}), stderr=""))
     report = upkeep.build_report(now=NOW)
-    assert report["repositories"]["a"]["incomplete_codes"] == ["membership_audit_incomplete"]
-    assert report["repositories"]["b"]["incomplete_codes"] == ["membership_audit_incomplete"]
+    assert {key: entry["incomplete_codes"] for key, entry in report["repositories"].items()} == {
+        "a": ["membership_audit_incomplete"], "b": ["membership_audit_incomplete"], "c": ["membership_audit_incomplete"]}
     assert report["no_stream_epic"] == []

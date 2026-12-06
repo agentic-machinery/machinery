@@ -30,6 +30,7 @@ import subprocess
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import JSONResponse
 
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.hygiene import issue_upkeep
@@ -305,4 +306,6 @@ async def issues_upkeep(request: Request, ctx: MonitorContext = Depends(get_ctx)
     if (refusal := local_body_read_refusal_response(request)) is not None:
         return refusal
     reports = resolve_context(ctx).roots.batch_state_dir / "reports"
-    return await asyncio.to_thread(issue_upkeep.read_latest, reports)
+    report = await asyncio.to_thread(issue_upkeep.read_latest, reports)
+    # Private issue text: no browser or proxy keeps a copy, as for the other guarded body reads.
+    return JSONResponse(content=report, headers={"Cache-Control": "no-store"})
