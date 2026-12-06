@@ -178,8 +178,6 @@ async def _lifespan(_app: FastAPI):
         assert_component_supported(StoreId.FLEET_COMMS, "authority_service")
         preload_all(product.preload, product.preload_optional)
         install_signal_logging()
-        warm_panel_metrics(ctx)
-        warm_pull_requests(ctx)
         _initialize_epics_store(ctx.stores.epics_store)
         seed_manifest_inventory(
             ctx.roots.project_root,
@@ -187,6 +185,16 @@ async def _lifespan(_app: FastAPI):
             handoff_root=ctx.roots.live_repo_root,
             ctx=ctx,
         )
+        # Warm the first routing-budget snapshot before launching background
+        # warmers (work projection, steering/model-stats, CodexBar) so they
+        # cannot hold _TASK_SCAN_LOCK or starve the GIL during startup.
+        try:
+            schedule_state_scan_warmup(ctx, product.warmup)
+        except Exception as exc:
+            logger.warning("State scan warmup schedule on startup failed: %s", exc)
+        await wait_for_routing_budget_startup(ctx)
+        warm_panel_metrics(ctx)
+        warm_pull_requests(ctx)
         try:
             isa.schedule_refresh(force=False)
         except Exception as exc:
@@ -195,10 +203,6 @@ async def _lifespan(_app: FastAPI):
             warm_projection_cache(ctx=ctx)
         except Exception as exc:
             logger.warning("Work projection warmup schedule on startup failed: %s", exc)
-        try:
-            schedule_state_scan_warmup(ctx, product.warmup)
-        except Exception as exc:
-            logger.warning("State scan warmup schedule on startup failed: %s", exc)
         projection_refresh_task = asyncio.create_task(
             refresh_projection_cache_periodically(ctx), name="work-projection-refresh"
         )
@@ -211,7 +215,6 @@ async def _lifespan(_app: FastAPI):
             refresh_steering_caches_periodically(ctx), name="steering-refresh"
         )
         start_periodic_refresh()
-        await wait_for_routing_budget_startup(ctx)
         yield
     finally:
         if steering_refresh_task is not None:
