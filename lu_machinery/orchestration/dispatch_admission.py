@@ -46,7 +46,8 @@ fills the same memory pool.
   (``workspace-write``, ``danger``) decay only while the host test-slot pool
   attributes their test bursts: samples taken while they hold test slots stay
   out of their high-water mark, and the bursts they gave up are booked once, as
-  ``min(free slots * DISPATCH_TEST_SLOT_MEM_GIB, reserve given up)``. Once a
+  ``min(slots * DISPATCH_TEST_SLOT_MEM_GIB - burst already measured, reserve given
+  up)``. Once a
   scoped worker of a known class has run at least :data:`ENV_WORKER_MEM_WARMUP_S`
   seconds since ``provider_started_at`` with readable non-cache cgroup memory,
   its reserve decays toward ``max(nonreclaimable_hwm * margin, floor)`` using a
@@ -485,14 +486,17 @@ class SlotQueueProbe:
     skipped: str | None = None
     holders: tuple[dict[str, Any], ...] = ()
     queued: tuple[dict[str, Any], ...] = ()
-    # Pool accounting (admission-reserve-fix): free slots and every holder's task id, or None when unknown.
-    slots_free: int | None = None
+    # Pool accounting (admission-reserve-fix): every holder's task id, or None when unknown.
     holder_task_ids: frozenset[str] | None = None
 
     @property
     def burst_accounting(self) -> bool:
-        """The pool attributes test bursts: write workers may decay and share one burst pool."""
-        return self.skipped is None and self.slots_free is not None and self.holder_task_ids is not None
+        """The pool's size and holders are known: write workers may decay and share one burst pool."""
+        return (
+            self.skipped is None
+            and isinstance(self.pool_size, int) and not isinstance(self.pool_size, bool) and self.pool_size >= 0
+            and self.holder_task_ids is not None
+        )
 
 
 @dataclass(frozen=True)
@@ -1187,7 +1191,8 @@ class WorkerReserveAccounting:
     pending_bytes: int
     decayed: bool
     unmeasured: bool
-    # A write-capable worker whose decayed reserve leaves its test bursts to the shared burst pool.
+    # A decayed write-capable worker: the pending reserve its decay gave up (un-decayed minus decayed pending),
+    # which the shared burst pool may book instead (admission-reserve-fix).
     burst_released_bytes: int = 0
 
 
@@ -1206,7 +1211,6 @@ class PoolPendingSummary:
     workers: tuple[WorkerReserveAccounting, ...] = ()
     burst_pool_bytes: int = 0
     decayed_write_workers: int = 0
-    burst_free_slots: int | None = None
 
 
 def _worker_hwm_key(state: Mapping[str, Any]) -> str | None:
@@ -1504,7 +1508,8 @@ def account_live_worker(
     - With ``burst_accounting`` a scoped write-capable worker decays the same way (admission-reserve-fix). While it
       holds test slots (``in_test_burst``) its current sample stays out of its high-water mark, so a test burst
       does not become its standing reserve; with no sample outside a test burst it keeps its class reserve. The
-      reserve a decayed write worker gives up is reported as ``burst_released_bytes`` for the shared burst pool.
+      pending reserve a decayed write worker gives up, ``max(initial - measured, 0) - pending``, is reported as
+      ``burst_released_bytes`` for the shared burst pool.
     """
     reserve_class, initial_gib = worker_state_reserve_class(state, limits)
     initial_bytes = int(initial_gib * _GIB)
@@ -1551,7 +1556,10 @@ def account_live_worker(
         pending_bytes=max(effective - current_measured, 0),
         decayed=decayed,
         unmeasured=False,
-        burst_released_bytes=initial_bytes - effective if decayed and _reserve_class_write(reserve_class) else 0,
+        burst_released_bytes=(
+            max(initial_bytes - current_measured, 0) - max(effective - current_measured, 0)
+            if decayed and _reserve_class_write(reserve_class) else 0
+        ),
     )
 
 
@@ -1568,10 +1576,12 @@ def summarize_pool_pending(
     """Summarize calibrated reserves and pending bytes across all live workers (#2121).
 
     With ``slots`` that attribute test bursts (:attr:`SlotQueueProbe.burst_accounting`), warm write workers decay
-    toward their high-water mark outside test bursts, and ONE shared burst pool books their test bursts:
-    ``min(free test slots * test_slot_mem_gib, reserve the decayed write workers gave up)``. It never books more
-    than the class reserves it replaces, and slots in use are already in the pool's measured use
-    (admission-reserve-fix). Without such ``slots`` write workers keep their full class reserve.
+    toward their high-water mark outside test bursts, and ONE shared burst pool books their test bursts
+    (admission-reserve-fix): ``pool_size * test_slot_mem_gib``, less the burst memory the decayed write workers
+    already use above their decayed reserves (measured, so already in the pool's use), and never more than the
+    pending reserve their decay gave up. Committed memory therefore never drops when slots are taken before
+    memory grows, and never exceeds the un-decayed booking. Without such ``slots`` write workers keep their
+    full class reserve.
     """
     clock = now or datetime.now(UTC)
     worker_list = tuple(workers)
@@ -1617,11 +1627,16 @@ def summarize_pool_pending(
         )
         for idx, state in enumerate(worker_list)
     )
-    released = sum(entry.burst_released_bytes for entry in entries)
-    free_slots = slots.slots_free if burst_accounting and slots is not None else None
-    burst_pool = (
-        min(int((free_slots or 0) * limits.test_slot_mem_gib * _GIB), released) if burst_accounting else 0
-    )
+    decayed_writes = [entry for entry in entries if entry.decayed and _reserve_class_write(entry.reserve_class)]
+    burst_pool = 0
+    if burst_accounting and slots is not None and slots.pool_size is not None:
+        released = sum(entry.burst_released_bytes for entry in decayed_writes)
+        bursting = sum(
+            max((entry.measured_nonreclaimable_bytes or 0) - entry.effective_reserve_bytes, 0)
+            for entry in decayed_writes
+        )
+        budget = int(slots.pool_size * limits.test_slot_mem_gib * _GIB)
+        burst_pool = min(max(budget - bursting, 0), released)
     return PoolPendingSummary(
         pending_bytes=sum(entry.pending_bytes for entry in entries) + burst_pool,
         measured_nonreclaimable_bytes=sum(
@@ -1631,8 +1646,7 @@ def summarize_pool_pending(
         decayed_workers=sum(1 for entry in entries if entry.decayed),
         workers=entries,
         burst_pool_bytes=burst_pool,
-        decayed_write_workers=sum(1 for entry in entries if entry.burst_released_bytes > 0),
-        burst_free_slots=free_slots,
+        decayed_write_workers=len(decayed_writes),
     )
 
 
@@ -1674,13 +1688,8 @@ def probe_test_slots() -> SlotQueueProbe:
         depth=int(report["queue_depth"]), pool_size=int(report["pool_size"]),  # type: ignore[call-overload]
         holders=tuple(holders[:admission_shadow.MAX_ATTRIBUTED]),  # type: ignore[index, arg-type]
         queued=tuple(report["queue"][:admission_shadow.MAX_ATTRIBUTED]),  # type: ignore[index, arg-type]
-        slots_free=_slot_count(report.get("slots_free")),
         holder_task_ids=_holder_task_ids(holders),
     )
-
-
-def _slot_count(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
 def _holder_task_ids(holders: object) -> frozenset[str] | None:
@@ -3552,7 +3561,7 @@ def _pool_check(
         return outcome
     burst = (
         f"; {summary.burst_pool_bytes / _GIB:.1f} GiB of it a shared test-burst pool for "
-        f"{summary.decayed_write_workers} warm write worker(s), {summary.burst_free_slots} free test slot(s)"
+        f"{summary.decayed_write_workers} warm write worker(s)"
         if summary.burst_pool_bytes else ""
     )
     ceiling = f"{memory.limit_name} {memory.limit / _GIB:.1f} GiB"

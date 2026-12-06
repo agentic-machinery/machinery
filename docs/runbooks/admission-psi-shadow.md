@@ -130,9 +130,12 @@ and decays warm, measured scopes toward a per-worker monotone non-cache high-wat
     starvation.
 - **Shared test-burst pool (`DISPATCH_TEST_SLOT_MEM_GIB`, default `0.5`):** The test
   bursts that decayed write workers gave up are booked once, as
-  `min(free test slots x DISPATCH_TEST_SLOT_MEM_GIB, sum of their class reserve minus decayed
-  reserve)`. It never books more than the class reserves it replaces, and slots in use are
-  already in the pool's measured non-cache use. Basis (2026-12-06): a governed pytest run of
+  `min(max(test slots x DISPATCH_TEST_SLOT_MEM_GIB - burst already measured, 0), pending
+  reserve given up)`. The burst already measured is each decayed write worker's non-cache use
+  above its decayed reserve; it is in the pool's measured use, so committed memory does not
+  drop when slots are taken before memory grows. The pending reserve given up is each decayed
+  write worker's un-decayed pending reserve minus its decayed one, so the model never books
+  more than the un-decayed booking. Basis (2026-12-06): a governed pytest run of
   the admission and release-cut tests raised its scope's non-cache memory by 275 MiB at
   `-n 2` and 462 MiB at `-n 4` (0.12-0.14 GiB per slot, controller included).
 - **Read-only headroom (`DISPATCH_WRITE_ADMISSION_HEADROOM_GIB`, default `3.5`):** A

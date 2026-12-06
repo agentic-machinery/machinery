@@ -1468,9 +1468,9 @@ def test_write_worker_burst_still_refuses_above_memory_high(tmp_path, probe, mon
     assert burst_decision.to_record()["pool_committed_gib"] == pytest.approx(23.1, abs=0.05)
 
 
-def _burst_slots(*holders: str, free: int = 8) -> adm.SlotQueueProbe:
-    """A readable eight-slot test pool whose holders are ``holders`` and ``free`` slots are free."""
-    return adm.SlotQueueProbe(depth=0, pool_size=8, slots_free=free, holder_task_ids=frozenset(holders))
+def _burst_slots(*holders: str) -> adm.SlotQueueProbe:
+    """A readable eight-slot test pool whose holders are ``holders``."""
+    return adm.SlotQueueProbe(depth=0, pool_size=8, holder_task_ids=frozenset(holders))
 
 
 # A modelled 21-worker mix shaped like the 2026-12-06 load: per-scope non-cache GiB of 16 writers and 5 readers.
@@ -1520,8 +1520,8 @@ def test_replay_2026_12_06_warm_writers_leave_room_for_canaries_and_reviews(tmp_
     )
     assert summary.decayed_workers == 21
     assert summary.decayed_write_workers == 16
-    # Each warm worker books max(ceil(hwm * 1.25), 0.25 GiB); the burst pool books min(8 free slots * 0.5 GiB,
-    # reserve given up by the 16 writers) = 4 GiB once, instead of up to 2.5 GiB per idle writer.
+    # Each warm worker books max(ceil(hwm * 1.25), 0.25 GiB); the burst pool books min(8 slots * 0.5 GiB - 0 GiB
+    # already bursting, reserve given up by the 16 writers) = 4 GiB once, instead of up to 2.5 GiB per idle writer.
     worker_pending = sum(
         max(max(math.ceil(int(gib * _GIB) * 1.25), int(0.25 * _GIB)) - int(gib * _GIB), 0)
         for _mode, _agent, gib in _LIVE_2026_12_06
@@ -1567,15 +1567,25 @@ def test_write_worker_test_burst_stays_out_of_its_high_water_mark(tmp_path, prob
     steady = account(_burst_slots())
     [entry] = steady.workers
     assert entry.decayed and entry.effective_reserve_bytes == math.ceil(int(0.4 * _GIB) * 1.25)
-    # One decayed writer gave up 2.5 - 0.5 GiB: the burst pool books that, not 8 free slots * 0.5 GiB.
+    # One decayed writer gave up (2.5 - 0.4) - (0.5 - 0.4) = 2.0 GiB of pending reserve: the burst pool books that,
+    # not 8 slots * 0.5 GiB.
     assert steady.burst_pool_bytes == entry.burst_released_bytes == int(2.5 * _GIB) - entry.effective_reserve_bytes
 
+    # Slots taken before the test's memory grows change nothing: the burst pool is not sized from free slots.
+    taken = account(_burst_slots("writer"))
+    assert taken.burst_pool_bytes == steady.burst_pool_bytes
+    assert taken.pending_bytes == steady.pending_bytes
+
     _fake_pool(scope, current=int(2.2 * _GIB), file_cache=0)
-    burst = account(_burst_slots("writer", free=4))
+    burst = account(_burst_slots("writer"))
     [entry] = burst.workers
     assert entry.decayed and entry.measured_hwm_bytes == int(0.4 * _GIB)
     assert entry.pending_bytes == 0
-    assert burst.burst_pool_bytes == 2 * _GIB  # min(4 free slots * 0.5 GiB, 2.0 GiB given up)
+    # Un-decayed it would owe 2.5 - 2.2 = 0.3 GiB; decayed it owes 0, so it gave up 0.3 GiB. Its 1.7 GiB above the
+    # decayed reserve is measured use, so the budget is 4.0 - 1.7 = 2.3 GiB, and the pool books min(2.3, 0.3).
+    assert entry.burst_released_bytes == int(2.5 * _GIB) - int(2.2 * _GIB)
+    assert burst.burst_pool_bytes == entry.burst_released_bytes
+    assert burst.pending_bytes == int(2.5 * _GIB) - int(2.2 * _GIB)  # never above the un-decayed booking
     stored = json.loads((tasks / adm.POOL_HWM_STATE_NAME).read_text(encoding="utf-8"))
     assert stored == {"writer:nonce-writer": int(0.4 * _GIB)}
 
@@ -1587,7 +1597,7 @@ def test_write_worker_test_burst_stays_out_of_its_high_water_mark(tmp_path, prob
     _fake_pool(pool / "lu-dispatch.slice" / "new-writer.scope", current=int(2.0 * _GIB), file_cache=0)
     _record(tasks, "new-writer", pid=12, mode="workspace-write", agent="codex", launch_mode="scope",
             launch_unit="new-writer", started_at=settled, provider_started_at=settled)
-    mixed = account(_burst_slots("new-writer", free=6))
+    mixed = account(_burst_slots("new-writer"))
     by_unit = {entry.measured_nonreclaimable_bytes: entry for entry in mixed.workers}
     newcomer = by_unit[int(2.0 * _GIB)]
     assert not newcomer.decayed and newcomer.effective_reserve_bytes == int(2.5 * _GIB)
@@ -1608,7 +1618,7 @@ def test_concurrent_test_bursts_refuse_new_writers_before_memavailable_floor(tmp
     assert limits.min_mem_available_gib == 8.5
     tasks = tmp_path / "tasks"
     bursting = {f"w{idx:02d}" for idx in range(4)}
-    monkeypatch.setattr(adm, "probe_test_slots", lambda: _burst_slots(*bursting, free=0))
+    monkeypatch.setattr(adm, "probe_test_slots", lambda: _burst_slots(*bursting))
     pool = tmp_path / "lu.slice"
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
     for idx in range(3):
@@ -1642,8 +1652,9 @@ def test_concurrent_test_bursts_refuse_new_writers_before_memavailable_floor(tmp
             break
     assert refused_at is not None
     count, mem_available_gib, decision = refused_at
-    # At 15 writers: used 3 + 4 * 2.4 + 11 * 0.4 = 17.0 GiB; committed 17.0 + 11 * 0.1 (warm margins) + 0 (no
-    # free slot) = 18.1 GiB; + 2.5 GiB = 20.6 GiB > 24 - 3.5 GiB. 14 writers fit at 20.1 GiB.
+    # At 15 writers: used 3 + 4 * 2.4 + 11 * 0.4 = 17.0 GiB; committed 17.0 + 11 * 0.1 (warm margins) + 0 (the four
+    # bursting writers already use 4 * 1.9 GiB above their decayed reserves, more than the 8 * 0.5 GiB burst budget)
+    # = 18.1 GiB; + 2.5 GiB = 20.6 GiB > 24 - 3.5 GiB. 14 writers fit at 20.1 GiB.
     assert count == 15
     [failure] = decision.failures
     assert failure.startswith("lu.slice committed memory 18.1 GiB")
@@ -1702,7 +1713,7 @@ def test_write_admission_keeps_read_only_headroom_and_fails_closed_without_slot_
     for unknown in (
         None,
         adm.SlotQueueProbe(skipped="pool_unavailable: the pool could not be read (OSError)"),
-        adm.SlotQueueProbe(depth=0, pool_size=8),  # holders or free slots not reported
+        adm.SlotQueueProbe(depth=0, pool_size=8),  # holders not reported
     ):
         closed = adm.summarize_pool_pending(workers, limits, pool, now=now, tasks_dir=tasks, record_hwm=True,
                                             slots=unknown)

@@ -97,10 +97,11 @@ DISPATCH_WORKER_MEM_WARMUP_S = 60.0
 DISPATCH_WORKER_MEM_DECAY_MARGIN = 1.25
 DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB = 0.25
 # Shared test-burst pool (admission-reserve-fix): non-cache memory booked per
-# free host test slot (scripts/common/test_slots.py) for the test runs of warm
-# write workers. The pool books free slots times this figure, never more than
-# the class reserves the decayed write workers gave up; slots in use are already
-# in the pool's measured use. Basis (2026-12-06): a governed pytest run of the
+# host test slot (scripts/common/test_slots.py) for the test runs of warm write
+# workers. The pool books the slot count times this figure, less the burst the
+# decayed write workers already use above their decayed reserves (already in the
+# pool's measured use), and never more than the pending reserve their decay gave
+# up. Basis (2026-12-06): a governed pytest run of the
 # admission and release-cut tests raised its worker scope's non-cache memory by
 # 275 MiB at -n 2 and 462 MiB at -n 4 (0.12-0.14 GiB per slot, controller
 # included); 0.5 GiB leaves about 3.6x for heavier suites.
