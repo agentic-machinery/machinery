@@ -384,7 +384,7 @@ def place(
 # ------------------------------------------------------------------------------------------------ charges
 
 # A reachability quarantine clears after a clean reconciliation; these need an operator.
-_STICKY_QUARANTINE = frozenset({"stray", "inventory_invalid", "check_invalid"})
+_STICKY_QUARANTINE = frozenset({"stray", "inventory_invalid", "check_invalid", "remote_refused"})
 
 
 @dataclass(frozen=True)
@@ -553,7 +553,7 @@ class Clock:
 
 
 def upload(hands: Hands, h: str, blobs: Mapping[str, bytes], settings: PlacementSettings,
-           clock: Clock | None = None, *, cancelled: Callable[[], bool] = lambda: False) -> None:
+           clock: Clock | None = None, *, cancelled: Callable[[], bool]) -> None:
     """Send input blobs; the run's aggregate is checked before the first byte, and a cut transfer resumes.
 
     ``cancelled`` (the run's durable mark, e.g. ``PlacementRun.cancel_marked``) is read before every request, so
@@ -716,8 +716,9 @@ class PlacementRun:
             self._end(record, error)
             return str(record["status"])
 
-    def _quarantine(self) -> None:
-        ChargeIndex(self.path.parent).quarantine(self.hands.server, "placement_unreachable")
+    def _quarantine(self, reason: str = "placement_unreachable") -> None:
+        """No reply clears on a clean reconcile; an answer that refuses or proves nothing needs an operator."""
+        ChargeIndex(self.path.parent).quarantine(self.hands.server, reason)
 
     # -- prepare and start
 
@@ -793,18 +794,22 @@ class PlacementRun:
         """Fenced stop, then check: a quiet server settles ``error`` (``cancelled`` when marked); no proof of
         quiet settles ``placement_unreachable`` and quarantines the server."""
         h = self.read()["h"]
+        unproven, reason = "placement_unreachable", "placement_unreachable"
         try:
             self.hands.stop(h)
             reply = self.hands.check(h)
             quiet = _check_reply_valid(reply) and reply.fence and all(
                 state.quiet for state in reply.launches.values())
-        except (HandsUnreachable, HandsReplyLost, HandsRefused):
-            quiet = False  # a refusal proves nothing about the start that may have run
+        except (HandsUnreachable, HandsReplyLost):
+            quiet = False
+        except HandsRefused:
+            # A refusal proves nothing about the start that may have run, and it is an answer: an operator decides.
+            quiet, unproven, reason = False, "placement_stop_refused", "remote_refused"
         with self._locked() as record:
             record["launches"][str(n)]["state"] = "stopped" if quiet else "unknown"
-            self._end(record, error if quiet else "placement_unreachable")
+            self._end(record, error if quiet else unproven)
         if not quiet:
-            self._quarantine()
+            self._quarantine(reason)
 
     def recover_starting(self) -> None:
         """After a supervisor restart: a launch left at ``starting`` is never re-sent; it is fenced and settled."""
@@ -828,8 +833,10 @@ class PlacementRun:
         if launched:
             try:
                 self.hands.stop(h)
-            except (HandsUnreachable, HandsReplyLost, HandsRefused):
+            except (HandsUnreachable, HandsReplyLost):
                 self._quarantine()
+            except HandsRefused:
+                self._quarantine("remote_refused")
         return "cancel_marked"
 
     def cancel_marked(self) -> bool:
@@ -1178,6 +1185,7 @@ class RemoteChild:
         self.n = n
         self.returncode: int | None = None
         self.stopped = False
+        self._stop_unproven: str | None = None
         self._unreachable_since: float | None = None
 
     def poll(self) -> int | None:
@@ -1186,16 +1194,24 @@ class RemoteChild:
         try:
             return self._poll()
         except PlacementError as exc:
-            self.run.fail(exc.code)
+            # The durable mark decides the outcome under the lock: a cancel that landed while a reply was in flight
+            # ends the wait as cancelled, with the private staging removed, never as the failure.
+            if self.run.fail(exc.code) == "cancelled":
+                shutil.rmtree(self.run.import_root / f"{self.n}.partial", ignore_errors=True)
+                self.returncode = -15
+                return self.returncode
             raise
 
     def _poll(self) -> int | None:
+        if self._stop_unproven is not None:
+            # A stop this child sent was refused or unanswered: no later reply can prove the unit ended on our word.
+            raise PlacementError(self._stop_unproven)
         record = self.run.read()
         try:
             reply = self.run.hands.check(record["h"])
         except HandsRefused as exc:
             # The server answered without proving the launch's state: end typed and keep new work off it.
-            self.run._quarantine()
+            self.run._quarantine("remote_refused")
             raise PlacementError(f"placement_check_refused:{exc.code}") from None
         except (HandsUnreachable, HandsReplyLost):
             now = self.run.clock.now()
@@ -1206,6 +1222,7 @@ class RemoteChild:
             return None
         self._unreachable_since = None
         if not _check_reply_valid(reply):
+            self.run._quarantine("check_invalid")  # the same evidence reconciliation treats as invalid
             raise PlacementImportRefused("check_invalid")
         state = reply.launches.get(self.n)
         if state is None:
@@ -1217,6 +1234,9 @@ class RemoteChild:
             # A fenced stop or an accepted cancel discards the run: nothing is imported.
             self.returncode = -15
             return self.returncode
+        if state.gate != "passed":
+            # The gate is the launch's authorization; a quiet launch without a passed gate never ran on our word.
+            raise PlacementImportRefused("gate_not_passed")
         if not state.seal_present:
             raise PlacementImportRefused("seal_missing")
         code = self.run.import_launch(self.n)
@@ -1250,8 +1270,12 @@ class RemoteChild:
     def _stop(self, *, linger: bool) -> None:
         try:
             self.run.hands.stop(self.run.read()["h"], linger=linger)
-        except (HandsUnreachable, HandsReplyLost, HandsRefused):
+        except (HandsUnreachable, HandsReplyLost):
             self.run._quarantine()
+            self._stop_unproven = "placement_stop_unproven"
+        except HandsRefused:
+            self.run._quarantine("remote_refused")
+            self._stop_unproven = "placement_stop_refused"
 
 
 # ---------------------------------------------------------------------------------------------- reconciler
@@ -1387,9 +1411,10 @@ def reconcile(
                     continue
                 if index.lookup(server, inventory.task_id, inventory.nonce) is not None:
                     continue  # admitted after the scan: a live run, not a stray
-                hands.stop(h)
+                # The stray is established here; its record and quarantine never wait on the stop's reply.
                 report.strays.append(f"{server}/{h}")
                 index.quarantine(server, "stray")
+                hands.stop(h)
         except HandsUnreachable:
             index.quarantine(server, "placement_unreachable")
             report.kept.extend(pending)

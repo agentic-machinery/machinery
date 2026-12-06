@@ -642,7 +642,7 @@ def test_sol11_5_upload_aggregate_over_budget_is_refused_before_the_first_byte(w
     """sol-10.5 / sol-11.5: the run's input total must be checked before any ``put`` writes a byte."""
     tight = pl.PlacementSettings(enabled=True, upload_budget_bytes=100)
     with pytest.raises(pl.PlacementError, match="placement_upload_refused:budget"):
-        pl.upload(world.hands, world.h, {"prompt": b"p" * 60, "schema": b"s" * 60}, tight)
+        pl.upload(world.hands, world.h, {"prompt": b"p" * 60, "schema": b"s" * 60}, tight, cancelled=world.run.cancel_marked)
     assert world.hands.count("put") == 0
 
 
@@ -650,7 +650,7 @@ def test_r8a_interrupted_put_resumes_and_succeeds(world: World) -> None:
     """R8a: a ``put`` whose reply is lost mid-blob must resume at the server's offset and complete."""
     world.hands.interrupt_put_after = 10
     pl.upload(world.hands, world.h, {"prompt": b"0123456789abcdefghij"},
-              pl.PlacementSettings(enabled=True, chunk_bytes=7))
+              pl.PlacementSettings(enabled=True, chunk_bytes=7), cancelled=world.run.cancel_marked)
     assert bytes(world.hands.runs[world.h].puts["prompt"][2]) == b"0123456789abcdefghij"
 
 
@@ -659,7 +659,7 @@ def test_r8a_server_quota_counts_partial_uploads(world: World, settings: pl.Plac
     world.hands.put_quota_bytes = 30
     world.hands.runs[world.h].puts["first"] = ("0" * 64, 20, bytearray(b"half"))
     with pytest.raises(pl.PlacementError, match="placement_upload_refused:quota"):
-        pl.upload(world.hands, world.h, {"second": b"x" * 20}, settings)
+        pl.upload(world.hands, world.h, {"second": b"x" * 20}, settings, cancelled=world.run.cancel_marked)
     assert "second" not in world.hands.runs[world.h].puts
 
 
@@ -1074,7 +1074,7 @@ def test_r1_census_upload_refuses_an_offset_outside_the_blob(world: World, setti
     """r1 census (remote value trusted): a server offset beyond the blob must not end the upload as complete."""
     world.hands.put = lambda *args, **kwargs: 10**9  # type: ignore[method-assign]
     with pytest.raises(pl.PlacementError, match="placement_upload_refused:offset_invalid"):
-        pl.upload(world.hands, world.h, {"prompt": b"p" * 20}, settings, world.clock)
+        pl.upload(world.hands, world.h, {"prompt": b"p" * 20}, settings, world.clock, cancelled=world.run.cancel_marked)
 
 
 def test_r1_census_upload_reply_after_its_budget_is_refused(world: World, settings: pl.PlacementSettings,
@@ -1088,7 +1088,7 @@ def test_r1_census_upload_reply_after_its_budget_is_refused(world: World, settin
 
     world.hands.put = put  # type: ignore[method-assign]
     with pytest.raises(pl.PlacementError, match="placement_upload_refused:deadline"):
-        pl.upload(world.hands, world.h, {"prompt": b"p" * 20}, settings, clock)
+        pl.upload(world.hands, world.h, {"prompt": b"p" * 20}, settings, clock, cancelled=world.run.cancel_marked)
 
 
 # ------------------------------------------------------------------------------- review round 2 (Sol, r2)
@@ -1248,9 +1248,9 @@ def test_r2_f7_an_upload_acknowledgement_that_never_advances_is_refused(
     original = world.hands.put
     world.hands.put = lambda h, name, sha, total, offset, chunk, *, timeout: offset  # type: ignore[method-assign]
     with pytest.raises(pl.PlacementError, match="placement_upload_refused:no_progress"):
-        pl.upload(world.hands, world.h, {"prompt": b"p" * 20}, settings, world.clock)
+        pl.upload(world.hands, world.h, {"prompt": b"p" * 20}, settings, world.clock, cancelled=world.run.cancel_marked)
     world.hands.put = original  # type: ignore[method-assign]
-    pl.upload(world.hands, world.h, {"empty": b""}, settings, world.clock)  # an empty blob completes at offset 0
+    pl.upload(world.hands, world.h, {"empty": b""}, settings, world.clock, cancelled=world.run.cancel_marked)  # an empty blob completes at offset 0
 
 
 def test_r2_f12_a_directory_another_writer_created_is_synced_again(world: World,
@@ -1347,9 +1347,10 @@ def test_r3_f15_a_refused_cleanup_after_an_ambiguous_start_settles_and_quarantin
     world.hands.stop = _refuse  # type: ignore[method-assign]
     assert world.run.start(1, "inputs") is None
     record = world.record()
-    assert (record["status"], record["error"]) == ("failed", "placement_unreachable")
+    assert (record["status"], record["error"]) == ("failed", "placement_stop_refused")
     assert record["launches"]["1"]["state"] == "unknown"
-    assert world.index.quarantine_reason(SERVER) == "placement_unreachable"
+    # s1 F9: an answer that refuses is not a lost link; a clean list pass must not lift it.
+    assert world.index.quarantine_reason(SERVER) == "remote_refused"
 
 
 @pytest.mark.parametrize("site", ["cancel", "check", "terminate"])
@@ -1369,7 +1370,11 @@ def test_r3_census_a_refused_reply_on_a_stop_or_check_path_is_typed_and_quaranti
     else:
         world.hands.stop = _refuse  # type: ignore[method-assign]
         child.terminate()
-    assert world.index.quarantine_reason(SERVER) == "placement_unreachable"
+        # s1 F15: the unit may still run; the wait must end typed rather than poll a live unit forever.
+        with pytest.raises(pl.PlacementError, match="placement_stop_refused"):
+            child.wait()
+        assert (world.record()["status"], world.record()["error"]) == ("failed", "placement_stop_refused")
+    assert world.index.quarantine_reason(SERVER) == "remote_refused"
 
 
 def test_r3_f9_a_malformed_cleanup_check_reply_is_not_a_clean_pass(world: World) -> None:
@@ -1442,3 +1447,91 @@ def test_r3_census_a_cancelled_quiet_launch_without_a_seal_ends_cancelled_not_se
     assert child.stopped is False and child.wait(timeout=3) == -15
     assert world.run.commit(world.final) == "cancelled"
     assert (world.record()["status"], world.record()["error"]) == ("cancelled", None)
+
+
+# ------------------------------------------------------------------- successor PR, review round 1 (Sol, s1)
+
+
+def test_s1_f15_a_stray_is_recorded_and_quarantined_even_when_its_stop_is_refused(world: World) -> None:
+    """s1 F15: the stray is established before the stop; a refused or lost stop must not undo its quarantine."""
+    world.hands.stop = _refuse  # type: ignore[method-assign]
+    report = _reconcile(world, record=None)
+    assert report.strays == [f"{SERVER}/{world.h}"]
+    assert world.index.quarantine_reason(SERVER) == "stray"
+
+
+def test_s1_f9_a_refused_cancel_stop_keeps_its_quarantine_through_a_clean_pass(world: World) -> None:
+    """s1 F9: a list reply proves the link, not that the refused stop took effect on a run the pass skipped."""
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, 4242, "boot"))
+    original = world.hands.stop
+    world.hands.stop = _refuse  # type: ignore[method-assign]
+    assert world.run.cancel("client-1") == "cancel_marked"
+    world.hands.stop = original  # type: ignore[method-assign]
+    _reconcile(world, record={"status": "running"}, supervisor_alive=True)
+    assert world.index.quarantine_reason(SERVER) == "remote_refused"
+
+
+def test_s1_f9_a_malformed_check_while_waiting_sets_the_same_sticky_quarantine(world: World) -> None:
+    """s1 F9: invalid check evidence keeps the server out of placement on the wait path as on the cleanup path."""
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    world.hands.check = lambda h: pl.CheckReply(False, {1: "quiet"})  # type: ignore[method-assign,dict-item]
+    with pytest.raises(pl.PlacementImportRefused, match="check_invalid"):
+        child.wait(timeout=3)
+    assert world.index.quarantine_reason(SERVER) == "check_invalid"
+
+
+@pytest.mark.parametrize("gate", ["refused", None])
+def test_s1_f16_a_quiet_sealed_launch_without_a_passed_gate_is_never_imported(world: World, gate: object) -> None:
+    """s1 F16: the gate is the launch's authorization; a seal next to a refused or missing gate is contradictory
+    evidence and must end typed with nothing fetched."""
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    original = world.hands.check
+
+    def check(h: str) -> pl.CheckReply:
+        reply = original(h)
+        state = reply.launches[1]
+        return pl.CheckReply(reply.fence, {1: pl.LaunchState(state.loaded, state.cgroup_present, gate, True)})
+
+    world.hands.check = check  # type: ignore[method-assign]
+    with pytest.raises(pl.PlacementImportRefused, match="gate_not_passed"):
+        child.wait(timeout=3)
+    assert world.hands.count("get") == 0 and world.record()["error"] == "placement_import_refused:gate_not_passed"
+
+
+def test_s1_f3_a_cancel_during_a_sealless_check_ends_cancelled_not_seal_missing(world: World) -> None:
+    """s1 F3: a cancel that lands while ``check`` is in flight must win the caller-visible outcome too."""
+    world.hands.fail_seal = True
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    original = world.hands.check
+
+    def check(h: str) -> pl.CheckReply:
+        reply = original(h)
+        if reply.launches[1].quiet and not world.run.cancel_marked():
+            world.run.cancel("client-1")
+        return reply
+
+    world.hands.check = check  # type: ignore[method-assign]
+    assert child.wait(timeout=3) == -15
+    assert (world.record()["status"], world.record()["error"]) == ("cancelled", None)
+
+
+def test_s1_f3_a_late_reply_after_a_cancel_leaves_no_private_staging(world: World, clock: FakeClock) -> None:
+    """s1 F3: a cancel accepted while a GET is in flight whose reply then misses the budget must end cancelled and
+    remove the partial import, not raise ``import_deadline`` and leave it behind."""
+    original = world.hands.get
+
+    def get(h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
+        if name == "final" and not world.run.cancel_marked():
+            world.run.cancel("client-1")
+            clock.t += world.settings.import_seconds + 1  # this reply arrives after the transfer budget
+        return original(h, n, name, offset, limit, timeout=timeout)
+
+    world.hands.get = get  # type: ignore[method-assign]
+    assert finish(world) == -15
+    assert world.record()["status"] == "cancelled"
+    assert not world.run.import_root.joinpath("1.partial").exists()
