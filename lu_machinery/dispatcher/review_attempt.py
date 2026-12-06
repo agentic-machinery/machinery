@@ -23,6 +23,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,14 @@ from lu_machinery.dispatcher import store
 from lu_machinery.dispatcher.types import StartRefusal
 
 
-def admit(args: Any, prompt: bytes, binding: dict, repo: Path, sha: str) -> dict:
+def admit(
+    args: Any,
+    prompt: bytes,
+    binding: dict,
+    repo: Path,
+    sha: str,
+    manifest_bytes: bytes | None = None,
+) -> dict:
     """Refuse a bound launch whose prompt, tools or pinned inputs do not match; return its review contract."""
     from lu_machinery.agent_runtime.review_mcp import check_review_contract, check_review_tool_requirements
     from lu_machinery.orchestration.worktree_claims import required_review_input_root
@@ -54,42 +62,58 @@ def admit(args: Any, prompt: bytes, binding: dict, repo: Path, sha: str) -> dict
         raise ValueError(f"review_attempt_account_unsupported: codex account {args.codex_account!r}")
     if args.prompt_file in (None, "-"):
         raise ValueError("review_attempt_prompt_file_required: a bound attempt's prompt is a rendered --prompt-file")
+    try:
+        raw_manifest = manifest_bytes if manifest_bytes is not None else Path(args.review_attempt).read_bytes()
+    except OSError as exc:
+        raise ValueError(f"attempt_manifest_hash_mismatch: could not read manifest ({exc})") from None
+    expected_sha = binding.get("manifest_sha256")
+    if expected_sha is not None and store.digest(raw_manifest) != expected_sha:
+        raise ValueError("attempt_manifest_hash_mismatch: the manifest changed after admission")
     text = prompt.decode("utf-8")
     ids = dict(review_id=binding["review_id"], attempt_id=binding["attempt_id"])
-    try:
-        contract = check_review_contract(Path(args.prompt_file), text, **ids)
-        checked = attempt_hooks().check_prompt(
-            text,
-            Path(args.review_attempt),
-            repo_root=Path(required_review_input_root(contract)),
-            prompts_dir=Path(contract["server_checkout"]) / "scripts/review/prompts",
-            recorded_prompts_dir=Path(contract["render_checkout"]) / "scripts/review/prompts",
-            files_read=contract["recorded_files_read"],
-            template_sha256=contract["recorded_template_sha256"],
-            recorded_templates=contract["recorded_templates"],
-            review_access=access,
-            machinery_dependencies=contract["machinery_dependencies"],
-            **ids,
-        )
-    except ReviewContractError as exc:
-        raise ValueError(str(exc)) from None
+    with tempfile.TemporaryDirectory(prefix="lu-review-manifest-") as snapshot_dir:
+        snapshot_path = Path(snapshot_dir) / (Path(args.review_attempt).name or "manifest.yaml")
+        snapshot_path.write_bytes(raw_manifest)
+        try:
+            contract = check_review_contract(Path(args.prompt_file), text, **ids)
+            checked = attempt_hooks().check_prompt(
+                text,
+                snapshot_path,
+                repo_root=Path(required_review_input_root(contract)),
+                prompts_dir=Path(contract["server_checkout"]) / "scripts/review/prompts",
+                recorded_prompts_dir=Path(contract["render_checkout"]) / "scripts/review/prompts",
+                files_read=contract["recorded_files_read"],
+                template_sha256=contract["recorded_template_sha256"],
+                recorded_templates=contract["recorded_templates"],
+                review_access=access,
+                machinery_dependencies=contract["machinery_dependencies"],
+                **ids,
+            )
+        except ReviewContractError as exc:
+            raise ValueError(str(exc)) from None
     if not checked.passed:
         raise ValueError("prompt_render_invalid: " + "; ".join(checked.errors))
-    manifest = yaml.safe_load(Path(args.review_attempt).read_bytes())
+    try:
+        manifest = yaml.safe_load(raw_manifest)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"attempt_manifest_invalid: {exc}") from None
+    if not isinstance(manifest, dict):
+        raise ValueError("attempt_manifest_invalid: manifest must be a YAML mapping")
     if manifest.get("kind") == "lexical" and (
         args.review_profile != "ukrainian" or not args.review_author_model or args.effort != "high"
     ):
         raise ValueError("lexical_review_identity_required: use Ukrainian profile, author model and high effort")
     check_review_tool_requirements(text, access)
-    _check_pins_at_commit(repo, sha, Path(args.review_attempt))
+    _check_pins_at_commit(repo, sha, manifest)
     return contract
 
 
-def _check_pins_at_commit(repo: Path, sha: str, manifest_path: Path) -> None:
+def _check_pins_at_commit(repo: Path, sha: str, manifest_source: Path | dict[str, Any]) -> None:
     """Every manifest pin must hold the dispatch commit's bytes, before a worktree or record exists."""
     from lu_machinery.review.product_hooks import attempt_hooks
 
-    for _, entry in attempt_hooks().pinned_entries(yaml.safe_load(manifest_path.read_bytes())):
+    manifest = manifest_source if isinstance(manifest_source, dict) else yaml.safe_load(manifest_source.read_bytes())
+    for _, entry in attempt_hooks().pinned_entries(manifest):
         shown = subprocess.run(
             ["git", "-C", str(repo), "cat-file", "blob", f"{sha}:{entry['path']}"],
             capture_output=True, timeout=60, check=False,

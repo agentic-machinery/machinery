@@ -700,6 +700,7 @@ def _dispatch(args) -> int:
         with record_refusal(args, entry_agent, StartRefusal.ELIGIBILITY):
             orchestrator = _orchestrator_entry(args, entry_agent, requested=orchestrator_requested)
             turn_runtime_s, turn_ttl_s = host_admission.turn_timing(args.hard_timeout)
+    manifest_bytes: bytes | None = None
     if binding := store.review_binding(vars(args)):
         # Bound attempts have their own accounting; PR selectors would also charge their records to a PR budget.
         if args.branch is not None or args.pr is not None:
@@ -710,6 +711,12 @@ def _dispatch(args) -> int:
         store.check_review_attempt(binding)
         # The supervisor re-reads the manifest from another working directory.
         args.review_attempt = str(Path(args.review_attempt).resolve())
+        try:
+            manifest_bytes = Path(args.review_attempt).read_bytes()
+        except OSError as exc:
+            raise ValueError(f"attempt_manifest_hash_mismatch: could not read manifest ({exc})") from None
+        if store.digest(manifest_bytes) != binding["manifest_sha256"]:
+            raise ValueError("attempt_manifest_hash_mismatch: the manifest changed during admission")
     if args.require_review_verdict and args.mode != "read-only":
         raise ValueError("--require-review-verdict requires --mode read-only")
     from lu_machinery.guardrails.delegate_ownership import owned_path_matcher
@@ -1079,7 +1086,11 @@ def _dispatch(args) -> int:
     # A bound attempt is admitted before anything exists: its prompt is the exact render of its manifest
     # with these ids, its tools are granted and its pins are the commit's bytes (#12114).
     with record_refusal(args, agent, StartRefusal.REVIEW_SETUP):
-        review_contract = review_attempt.admit(args, prompt, binding, repo, sha) if binding and not args.dry_run else None
+        review_contract = (
+            review_attempt.admit(args, prompt, binding, repo, sha, manifest_bytes)
+            if binding and not args.dry_run
+            else None
+        )
         low_tier = False
         if review_pr is not None:
             if review_pr.get("headRefOid") != sha or (args.pinned_head and args.pinned_head != sha):
@@ -1108,7 +1119,10 @@ def _dispatch(args) -> int:
         or any((args.risk, args.review_mode, args.language_lane, args.subject_seat, args.subject_family, args.branch))
     ):
         with record_refusal(args, agent, StartRefusal.REVIEW_SETUP):
-            author_task_id = checks.check_branch_author_families(args, repo, info, sha, args.model, low_tier)
+            author_task_id = checks.check_branch_author_families(
+                args, repo, info, sha, args.model, low_tier,
+                manifest_bytes, binding["manifest_sha256"] if binding else None,
+            )
             gate_fields.update(_review_ticket(author_task_id, info["key"]))
     review = any((args.review_profile, args.language_lane, args.review_author_model, args.risk,
                   args.review_mode, args.pr, args.require_review_verdict, args.subject_seat,
