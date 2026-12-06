@@ -307,8 +307,10 @@ The Monitor page at `/telemetry` (`lu_machinery/api/dashboards/telemetry.html`) 
 
 ## Shared scrape
 
-`/metrics` stays public-scope only: `lu_telemetry_public_*` and `lu_build_info{revision}` (the serving commit,
-cached for a minute; absent when unknown). Private numbers are never exported there.
+`/metrics` serves the public scope to every caller: `lu_telemetry_public_*` and `lu_build_info{revision}` (the
+serving commit, cached for a minute; absent when unknown). Private numbers are never exported there. Only a
+direct loopback scrape also gets the process totals and the fleet hygiene series of repositories not confirmed
+public (see Fleet hygiene metrics below).
 
 Related: [model-stats](model-stats.md), [ci-gate](ci-gate.md), [flake-quarantine](flake-quarantine.md).
 
@@ -335,3 +337,26 @@ On HTTP 429 it also applies the API's numeric `X-Rate-Limit-Reset` delay, capped
 | `lu_goatcounter_collection_errors_total{reason}` | Failed attempts since process start. The fixed reasons are `rate_limited` for HTTP 429, `upstream` for other HTTP or connection failures, and `missing_data` for absent or invalid counts. |
 
 Both traffic gauges are absent when the exporter has no current counts.
+
+## Fleet hygiene metrics
+
+`lu_machinery/api/git_prometheus.py` exports, for every fleet repository (`repo` is the registry key), the
+`counts` of the leftovers report that `GET /api/git/cleanup?repo=<key>` last stored. The scrape only reads
+that stored report: it never computes one and never reads GitHub. A repository whose report has not been
+read since the Monitor started has no series. Reading `/fleet-hygiene` (or the route) refreshes a report
+older than 120 seconds. The route stores only reports whose every section was read, and a count that a
+failed read left unknown is absent, never 0.
+
+The public scrape carries a repository only while it is confirmed public now, the rule the route applies to
+its rows. The direct loopback scrape carries every repository.
+
+| Metric | Meaning |
+| --- | --- |
+| `lu_fleet_git_report_age_seconds{repo}` | Age of the stored report the repository's series come from. |
+| `lu_fleet_git_entries{repo,kind,class}` | Entries by kind (`worktrees` in the host checkout, `local_branches`, `remote_branches`) and the report's class: `protected`, `running_task`, `open_pr`, `merged`, `closed`, `no_pr`, `unknown` (a row a failed read left without a class). A branch belongs to a PR whose head it is or whose head branch it names. |
+| `lu_fleet_git_entries_without_issue{repo,kind}` | Entries held by an open, merged or closed PR or by no PR that tie to no issue: the PR closes none and the branch name starts with no issue number. Protected and running-task entries are not counted. A `#N` in a PR title is no link, because squash-merged titles end with the PR's own number. |
+| `lu_fleet_git_tip_at_merged_or_closed_pr_head{repo}` | Local and remote branches whose tip is a merged or closed PR's head. |
+| `lu_fleet_git_remote_leftovers{repo}` | Remote branches that are not an open PR's, protected or a running task's. |
+| `lu_fleet_git_no_pr_local_older_than_7_days{repo}` | Local branches with no PR, last committed over 7 days ago. |
+| `lu_fleet_git_worktrees_idle_over_24_hours{repo}` | Worktrees with no running task, last committed over 24 hours ago. |
+| `lu_fleet_github_open_pull_requests{repo}`, `lu_fleet_github_open_issues{repo}` | GitHub's open pull request and open issue counts, read in the same GraphQL call as the remote branches. |

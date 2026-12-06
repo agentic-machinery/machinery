@@ -593,31 +593,44 @@ def swr_route(
             if param.name != "ctx" and param.name not in vary
         }
 
+        def scope_name(ctx: MonitorContext) -> str:
+            # Every root, not just the project root: two contexts never share a value.
+            return f"swr-key-scope:{name}:{ctx.roots!r}"
+
+        def make_scope(ctx: MonitorContext) -> str:
+            return ctx_scoped_ttl_key(ctx, "swr", name, repr(ctx.roots))
+
+        def cache_key(scope: str, kwargs: dict[str, Any]) -> str:
+            return ":".join((scope, *(f"{param}={kwargs.get(param)!r}" for param in vary)))
+
         @functools.wraps(handler)
         async def wrapper(*, _swr_response: Response, **kwargs: Any) -> T:
             if any(kwargs.get(param) != default for param, default in defaults.items()):
                 return await asyncio.to_thread(functools.partial(handler, **kwargs))
             ctx = kwargs["ctx"]
-            # Every root, not just the project root: two contexts never share a value.
-            roots = repr(ctx.roots)
-            scope_name = f"swr-key-scope:{name}:{roots}"
-            scope = ctx.runtime._derived.get(scope_name)
+            scope = ctx.runtime._derived.get(scope_name(ctx))
             if scope is None:
-                scope = await asyncio.to_thread(
-                    ctx.runtime.get_or_create_derived, scope_name,
-                    lambda: ctx_scoped_ttl_key(ctx, "swr", name, roots),
-                )
-            key = ":".join((scope, *(f"{param}={kwargs.get(param)!r}" for param in vary)))
+                scope = await asyncio.to_thread(ctx.runtime.get_or_create_derived, scope_name(ctx), lambda: make_scope(ctx))
+            key = cache_key(scope, kwargs)
             value, age, stored = await cache_read_swr(
                 key, ttl, functools.partial(handler, **kwargs), storable=lambda value: not reports_failure(value),
             )
             _swr_response.headers.update(snapshot_headers(age, ttl, unavailable=not stored))
             return value
 
+        def stored(ctx: MonitorContext, **kwargs: Any) -> tuple[object, float] | None:
+            """The value the route last stored for these ``vary`` values and its age, or None; never computes.
+
+            Blocking (it may resolve the project root once): call it off the event loop.
+            """
+            scope = ctx.runtime.get_or_create_derived(scope_name(ctx), lambda: make_scope(ctx))
+            return cache_get_stored(cache_key(scope, kwargs))
+
         response_param = inspect.Parameter("_swr_response", inspect.Parameter.KEYWORD_ONLY, annotation=Response)
         wrapper.__signature__ = signature.replace(  # type: ignore[attr-defined]
             parameters=[*signature.parameters.values(), response_param],
         )
+        wrapper.stored = stored  # type: ignore[attr-defined]
         return wrapper
 
     return decorate

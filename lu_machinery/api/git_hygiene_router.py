@@ -421,15 +421,24 @@ def _clean_and_size(path: Path) -> tuple[bool, int | None]:
     return clean, (_disk_bytes(path) if clean else None)
 
 
-def _running_ids_in_record(path: Path, tasks_dir: Path) -> tuple[str, ...]:
+def _task_run(path: Path, tasks_dir: Path) -> dict[str, Any] | None:
+    """The fields of one task record the reports use, or None when it cannot be read."""
     try:
         payload = read_cached_task_record(path, tasks_dir=tasks_dir)
     except (OSError, ValueError):
-        return ()
-    if not isinstance(payload, dict) or payload.get("status") != "running":
-        return ()
+        return None
+    if not isinstance(payload, dict):
+        return None
     task_id = payload.get("task_id")
-    return (path.stem, task_id) if isinstance(task_id, str) and task_id else (path.stem,)
+
+    def text(name: str) -> str | None:
+        value = payload.get(name)
+        return value if isinstance(value, str) and value else None
+
+    return {"stem": path.stem, "task_id": task_id if isinstance(task_id, str) and task_id else None,
+            "status": text("status"), "ticket": text("ticket"),
+            "branches": {branch for branch in (text("worktree_branch"), text("publish_branch")) if branch},
+            "worktree_path": text("worktree_path")}
 
 
 def _task_record_names(tasks_dir: Path) -> list[str] | None:
@@ -440,8 +449,8 @@ def _task_record_names(tasks_dir: Path) -> list[str] | None:
         return None
 
 
-def _active_task_ids(tasks_dir: Path, candidates: set[str], names: list[str] | None = None) -> set[str]:
-    """The ``candidates`` that a running task record in the hot store names.
+def _task_runs(tasks_dir: Path, candidates: set[str], names: list[str] | None = None) -> dict[str, list[dict[str, Any]]]:
+    """The hot-store records (:func:`_task_run`) of each of the ``candidates`` that has any, oldest name first.
 
     Dispatch writes a task's record as ``<id>.json`` (``task_record_path``), and a
     re-dispatch archives the old one beside it, so a task's own record is found by
@@ -451,11 +460,11 @@ def _active_task_ids(tasks_dir: Path, candidates: set[str], names: list[str] | N
     of cached record reads instead.
     """
     if not candidates:
-        return set()
+        return {}
     names = names if names is not None else _task_record_names(tasks_dir)
     if names is None:
-        return set()
-    active: set[str] = set()
+        return {}
+    runs: dict[str, list[dict[str, Any]]] = {}
     for task_id in candidates:
         prefix = task_record_path(Path(), task_id).stem
         # The sorted names that start with the prefix are one run; a scan of every name per candidate
@@ -465,9 +474,35 @@ def _active_task_ids(tasks_dir: Path, candidates: set[str], names: list[str] | N
         while last < len(names) and names[last].startswith(prefix):
             last += 1
         located = candidate_task_record_names(task_id, names[first:last])
-        if any(task_id in _running_ids_in_record(tasks_dir / name, tasks_dir) for name in located):
-            active.add(task_id)
-    return active
+        # A record names the candidate by its file name or its embedded id.
+        found = [run for name in located if (run := _task_run(tasks_dir / name, tasks_dir)) is not None
+                 and task_id in (run["stem"], run["task_id"])]
+        if found:
+            runs[task_id] = found
+    return runs
+
+
+def _running(runs: dict[str, list[dict[str, Any]]]) -> set[str]:
+    """The task ids of ``runs`` that a running record names."""
+    return {task_id for task_id, found in runs.items() if any(run["status"] == "running" for run in found)}
+
+
+def _active_task_ids(tasks_dir: Path, candidates: set[str], names: list[str] | None = None) -> set[str]:
+    """The ``candidates`` that a running task record in the hot store names (see :func:`_task_runs`)."""
+    return _running(_task_runs(tasks_dir, candidates, names))
+
+
+def _attributed_task(runs: dict[str, list[dict[str, Any]]], ids: set[str], *, branch: str | None,
+                     path: str | None = None) -> dict[str, Any] | None:
+    """The task whose record names this entry: its ``worktree_branch`` or ``publish_branch`` is ``branch``, or
+    its ``worktree_path`` is ``path``. Among the ``ids`` to look at, the hot record (``<id>.json``) wins over an
+    archived one. None when no record names the entry."""
+    matches = [run for task_id in sorted(ids) for run in runs.get(task_id, ())
+               if (branch is not None and branch in run["branches"]) or (path is not None and path == run["worktree_path"])]
+    if not matches:
+        return None
+    run = max(matches, key=lambda item: (item["stem"] == item["task_id"], item["stem"]))
+    return {"id": run["task_id"] or run["stem"], "status": run["status"], "ticket": run["ticket"]}
 
 
 def _dispatch_task_ids(path: Path) -> set[str]:
@@ -647,6 +682,8 @@ CLASS_NO_PR = "no-PR"
 # A row whose class a failed read leaves undecided; it is never counted as a leftover or as clean.
 CLASS_UNKNOWN = "unknown"
 CLASSES = (CLASS_PROTECTED, CLASS_RUNNING, CLASS_OPEN, CLASS_MERGED, CLASS_CLOSED, CLASS_NO_PR, CLASS_UNKNOWN)
+# The classes whose entries the ``no_issue_link`` count looks at.
+_LINKABLE = frozenset({CLASS_OPEN, CLASS_MERGED, CLASS_CLOSED, CLASS_NO_PR})
 NO_PR_STALE_DAYS = 7
 WORKTREE_IDLE_HOURS = 24
 _GRAPHQL_TIMEOUT_S = 30.0
@@ -671,7 +708,8 @@ _PR_QUERY = (
 )
 _REFS_QUERY = (
     "query($owner: String!, $name: String!, $after: String) { repository(owner: $owner, name: $name) {"
-    f" defaultBranchRef {{ name }} refs(refPrefix: \"refs/heads/\", first: {_PAGE_SIZE}, after: $after) {{"
+    " defaultBranchRef { name } pullRequests(states: [OPEN]) { totalCount } issues(states: [OPEN]) { totalCount }"
+    f" refs(refPrefix: \"refs/heads/\", first: {_PAGE_SIZE}, after: $after) {{"
     " totalCount pageInfo { hasNextPage endCursor } nodes { name target { oid ... on Commit { committedDate } } } } } }"
 )
 
@@ -897,16 +935,29 @@ def _pr_view(slug: str, cwd: Path) -> dict[str, Any]:
             "indexed": len(rows), "total": total, "as_of": as_of, "by_sha": by_sha, "by_name": by_name}
 
 
-def _read_remote_heads(cwd: Path, slug: str) -> tuple[list[dict[str, Any]], str | None]:
-    """``(live branches of the repository on GitHub, its default branch)``; ``_ReadFailed`` unless every branch was read."""
+def _open_total(repository: dict[str, Any], name: str) -> int:
+    """GitHub's count of the repository's open ``pullRequests`` or ``issues``; ``_ReadFailed`` when it is no count."""
+    connection = repository.get(name)
+    total = connection.get("totalCount") if isinstance(connection, dict) else None
+    if type(total) is not int or total < 0:
+        raise _ReadFailed("github_invalid_response")
+    return total
+
+
+def _read_remote_heads(cwd: Path, slug: str) -> tuple[list[dict[str, Any]], str | None, dict[str, int]]:
+    """``(live branches of the repository on GitHub, its default branch, its open PR and issue counts)``;
+    ``_ReadFailed`` unless every branch and both counts were read. The counts come from the last page read."""
     owner, _, name = slug.partition("/")
     heads: list[dict[str, Any]] = []
     total = 0
     default: str | None = None
+    open_counts: dict[str, int] = {}
     for repository, connection in _pages(cwd, _REFS_QUERY, "refs", owner, name):
         total = connection["totalCount"]
         ref = repository.get("defaultBranchRef")
         default = ref.get("name") if isinstance(ref, dict) and isinstance(ref.get("name"), str) else default
+        open_counts = {"open_pull_requests": _open_total(repository, "pullRequests"),
+                       "open_issues": _open_total(repository, "issues")}
         for node in connection["nodes"]:
             target = node.get("target") if isinstance(node, dict) else None
             oid = target.get("oid") if isinstance(target, dict) else None
@@ -917,7 +968,7 @@ def _read_remote_heads(cwd: Path, slug: str) -> tuple[list[dict[str, Any]], str 
             heads.append({"name": node["name"], "tip": oid, "committed_at": committed if isinstance(committed, str) else None})
     if len(heads) != total:
         raise _ReadFailed("remote_heads_incomplete")
-    return heads, default
+    return heads, default, open_counts
 
 
 def _origin_matches(checkout: Path, repo: FleetRepo) -> bool:
@@ -1042,7 +1093,7 @@ def compute_repo_leftovers(
         # The Monitor may be served from another repository's checkout: never answer for it.
         return _unavailable_leftovers(key, slug, "checkout_identity_mismatch")
 
-    def read_remote() -> tuple[list[dict[str, Any]], str | None]:
+    def read_remote() -> tuple[list[dict[str, Any]], str | None, dict[str, int]]:
         return _read_remote_heads(checkout, slug)
 
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -1052,10 +1103,10 @@ def compute_repo_leftovers(
         worktrees = worktree_future.result()
         view = _pr_view(slug, checkout)
         try:
-            remote, default_branch = remote_future.result()
+            remote, default_branch, open_counts = remote_future.result()
             remote_failure = None
         except _ReadFailed as exc:
-            remote, default_branch, remote_failure = None, None, exc.reason
+            remote, default_branch, open_counts, remote_failure = None, None, None, exc.reason
 
     local_failure = "git_branches_unreadable" if branches is None else None
     worktree_failure = "git_worktrees_unreadable" if worktrees is None else None
@@ -1079,16 +1130,20 @@ def compute_repo_leftovers(
     for record in worktrees or []:
         if record.get("path"):
             candidates |= _dispatch_task_ids(Path(record["path"]))
-    running_ids = _active_task_ids(records, candidates, record_names) if tasks_failure is None else set()
+    runs = _task_runs(records, candidates, record_names) if tasks_failure is None else {}
+    running_ids = _running(runs)
     # A branch's class needs both reads: which worktrees hold which branches, and which tasks are running.
     decidable = tasks_failure is None and worktrees is not None
     checked_out = {record["branch"]: record for record in worktrees or [] if record.get("branch")}
 
+    def task_ids(name: str) -> set[str]:
+        """The task ids a branch can belong to: its last segment, and those of the dispatch worktree holding it."""
+        held = checked_out.get(name)
+        return {name.rsplit("/", 1)[-1]} | (_dispatch_task_ids(Path(held.get("path", ""))) if held is not None else set())
+
     def is_running(name: str) -> bool:
         """A task is running that this branch's last segment names, or whose dispatch worktree holds it."""
-        held = checked_out.get(name)
-        return name.rsplit("/", 1)[-1] in running_ids or (
-            held is not None and bool(_dispatch_task_ids(Path(held.get("path", ""))) & running_ids))
+        return bool(task_ids(name) & running_ids)
 
     local_rows: list[dict[str, Any]] | None = None
     if branches is not None:
@@ -1099,14 +1154,15 @@ def compute_repo_leftovers(
             row = _leftover_row(name=name, tip=branch["_full_sha"], committed_at=branch["last_commit_date"] or None,
                                 protected=protected, running=is_running(name), view=view, decidable=decidable)
             local_rows.append({"name": _json_text(name), "worktree": name in checked_out if worktrees is not None else None,
-                               **row})
+                               **row, "task": _attributed_task(runs, task_ids(name), branch=name)})
     remote_rows: list[dict[str, Any]] | None = None
     if remote is not None:
         remote_rows = [
             {"name": _json_text(head["name"]),
              **_leftover_row(name=head["name"], tip=head["tip"], committed_at=head["committed_at"],
                              protected=head["name"] in protected_names, running=is_running(head["name"]),
-                             view=view, decidable=decidable)}
+                             view=view, decidable=decidable),
+             "task": _attributed_task(runs, task_ids(head["name"]), branch=head["name"])}
             for head in remote
         ]
     worktree_rows: list[dict[str, Any]] | None = None
@@ -1126,9 +1182,11 @@ def compute_repo_leftovers(
                 shown = path.relative_to(checkout).as_posix() if index else "."
             except ValueError:
                 shown = path.name
+            ids = _dispatch_task_ids(path) | ({record["branch"].rsplit("/", 1)[-1]} if record.get("branch") else set())
             worktree_rows.append({"path": _json_text(shown), "branch": _json_text(record["branch"]) if record.get("branch") else None,
                                   "primary": index == 0, "locked": bool(record.get("locked")),
-                                  "prunable": bool(record.get("prunable")), **row})
+                                  "prunable": bool(record.get("prunable")), **row,
+                                  "task": _attributed_task(runs, ids, branch=record.get("branch"), path=raw)})
 
     sections = {
         "local_branches": _section(local_failure),
@@ -1140,6 +1198,9 @@ def compute_repo_leftovers(
     }
     classified = view["status"] == "ok" and decidable
     counts = _leftover_counts(local_rows, remote_rows, worktree_rows, classified, now)
+    # Read with the remote heads: unknown (None), never 0, when that read failed.
+    counts["open_pull_requests"] = open_counts["open_pull_requests"] if open_counts else None
+    counts["open_issues"] = open_counts["open_issues"] if open_counts else None
     failures = [f"{name}:{section['reason']}" for name, section in sections.items() if section["status"] != "ok"]
     return {
         "repo": key,
@@ -1161,7 +1222,8 @@ def _leftover_counts(
     local: list[dict[str, Any]] | None, remote: list[dict[str, Any]] | None,
     worktrees: list[dict[str, Any]] | None, classified: bool, now: datetime,
 ) -> dict[str, Any]:
-    """Per-class totals and the plan's four success measures; each is ``None`` when a read it needs failed."""
+    """Per-class totals, the plan's four success measures and the entries with no issue link; each is ``None``
+    when a read it needs failed."""
 
     def by_class(rows: list[dict[str, Any]] | None) -> dict[str, int] | None:
         if rows is None:
@@ -1176,7 +1238,7 @@ def _leftover_counts(
         age = _age_s(row["last_commit_at"], now)
         return age is not None and age > seconds
 
-    measures: dict[str, int | None] = {
+    measures: dict[str, Any] = {
         # Branches, local or remote, whose tip is a merged or closed PR's head: safe to delete.
         "tip_at_merged_or_closed_pr_head": None,
         # Remote branches that are not an open PR's, protected or a running task's.
@@ -1185,6 +1247,11 @@ def _leftover_counts(
         "no_pr_local_older_than_7_days": None,
         # Worktrees with no running task, last committed over a day ago (the commit date is the age).
         "worktrees_idle_over_24_hours": None,
+        # Per kind, entries an open, merged or closed PR or no PR holds that tie to no issue: the PR closes
+        # none, the branch name starts with no issue number and the task record that names the entry has no
+        # issue ticket. Protected and running-task entries are left out. A ``#N`` in a PR title is no link:
+        # squash-merged titles end with the PR's own number.
+        "no_issue_link": None,
     }
     if classified:
         if local is not None and remote is not None:
@@ -1199,15 +1266,26 @@ def _leftover_counts(
             measures["worktrees_idle_over_24_hours"] = sum(
                 row["class"] not in {CLASS_PROTECTED, CLASS_RUNNING} and age_over(row, WORKTREE_IDLE_HOURS * 3600)
                 for row in worktrees)
+        measures["no_issue_link"] = {
+            name: None if rows is None else sum(row["class"] in _LINKABLE and row["issue"] is None
+                                                and not _ticketed(row) for row in rows)
+            for name, rows in (("local_branches", local), ("remote_branches", remote), ("worktrees", worktrees))
+        }
     return {
         "local_branches": by_class(local), "remote_branches": by_class(remote), "worktrees": by_class(worktrees),
         **measures,
     }
 
 
+def _ticketed(row: dict[str, Any]) -> bool:
+    """Whether the task record that names the entry carries an issue reference (not ``none``, not unparsed)."""
+    task = row.get("task")
+    return bool(task and task["ticket"] and task["ticket"] != "none")
+
+
 def withhold_leftovers(report: dict[str, Any]) -> dict[str, Any]:
     """The report of a repository not confirmed public now: classes and counts only, no names, paths,
-    commits, PR or issue numbers (the rule ``/pull-requests`` applies to such a row)."""
+    commits, PR or issue numbers, task ids or tickets (the rule ``/pull-requests`` applies to such a row)."""
 
     def hide(row: dict[str, Any]) -> dict[str, Any]:
         hidden = {**row, "tip_sha": None, "last_commit_at": None}
@@ -1218,6 +1296,8 @@ def withhold_leftovers(report: dict[str, Any]) -> dict[str, Any]:
             hidden["pr"] = {**hidden["pr"], "number": None}
         if hidden.get("issue"):
             hidden["issue"] = {**hidden["issue"], "numbers": []}
+        if hidden.get("task"):
+            hidden["task"] = {**hidden["task"], "id": None, "ticket": None}
         return hidden
 
     out = {**report, "public": False, "default_branch": None}
@@ -1890,6 +1970,12 @@ _default_cleanup_swr = swr_route("git-cleanup", GIT_CLEANUP_TTL_S)(_default_clea
 _repo_leftovers_swr = swr_route("git-leftovers", LEFTOVERS_TTL_S, vary=("repo",))(_repo_leftovers)
 
 
+def stored_repo_leftovers(ctx: MonitorContext, repo: str) -> tuple[object, float] | None:
+    """The report ``/cleanup?repo=`` last stored for ``repo`` (unredacted) and its age; never computes one."""
+    stored: tuple[object, float] | None = _repo_leftovers_swr.stored(ctx, repo=repo)  # type: ignore[attr-defined]
+    return stored
+
+
 @router.get("/cleanup", response_model=CleanupReport, response_model_exclude_none=True)
 async def git_cleanup(response: Response, repo: str | None = None, ctx: MonitorContext = Depends(get_ctx)) -> Any:
     """Classify stale branches and removable worktrees without changing git state.
@@ -1902,7 +1988,8 @@ async def git_cleanup(response: Response, repo: str | None = None, ctx: MonitorC
     ``?repo=<fleet repository key>`` answers instead with the leftovers of that repository
     (see :func:`compute_repo_leftovers`): its local branches, live remote branches and worktrees, each with a
     ``class`` (open PR, running task, merged, closed, no-PR, protected; ``unknown`` while a read it needs
-    failed), the PR and issue it belongs to, and counts for the hygiene success measures. An unknown key is a
+    failed), the PR and issue it belongs to, and counts for the hygiene success measures, the entries with no
+    issue link and GitHub's open pull request and issue counts. An unknown key is a
     404. ``availability`` is ``ok``, ``partial`` or ``unavailable`` with ``error`` naming each failed section;
     the first read of a repository answers ``pull_requests: warming`` while its PR history loads. A repository
     not confirmed public now keeps classes and counts only.
