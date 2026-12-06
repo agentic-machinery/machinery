@@ -45,6 +45,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from operator import attrgetter
 from pathlib import Path
 from typing import Any
 
@@ -881,7 +882,7 @@ class PullIndex:
 
     def __init__(self, repository: str, pulls: list[PullRecord]) -> None:
         self.repository = repository
-        self.pulls = sorted(pulls, key=lambda pull: pull.number)
+        self.pulls = sorted(pulls, key=attrgetter("number"))
         self._by_ref: dict[str, list[PullRecord]] = {}
         self._by_sha: dict[str, list[PullRecord]] = {}
         self._by_number = {pull.number: pull for pull in self.pulls}
