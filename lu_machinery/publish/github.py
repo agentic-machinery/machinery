@@ -193,7 +193,7 @@ SCHEMAS = {
 # Workflows this publisher may start. Product workflow_dispatch input names,
 # required flags, booleans and choice options are read from each workflow file.
 # There is no second copy of that schema. A string input is admitted only when its
-# name is a PATTERNS key (coverage-ref's sha). Any other declared input makes
+# name is a PATTERNS key (coverage-ref's sha, deploy-pages' run_id and run_attempt). Any other declared input makes
 # that workflow refuse every dispatch.
 WORKFLOWS = frozenset({
     "ci.yml",
@@ -250,6 +250,9 @@ PATTERNS = {
     "endpoint": r"[a-z0-9][a-z0-9-]*|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",
     # A GitHub login: letters, digits and single inner hyphens.
     "login": r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*",
+    # deploy-pages.yml settle inputs: a workflow run id and attempt, positive decimals.
+    "run_id": r"[1-9][0-9]{0,19}",
+    "run_attempt": r"[1-9][0-9]{0,19}",
 }
 
 
