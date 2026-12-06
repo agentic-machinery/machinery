@@ -579,10 +579,8 @@ def validate_final_delivery(doc: object, *, key: str, sender: str, recipient: st
     """Re-check the deferred Fleet request on main with the launcher broker's own rules.
 
     ``recipient`` is main's binding from the task record (``write_boundary._final_delivery``); the remote host
-    never chooses it. A run without a binding has no delivery target, so any request is refused.
+    never chooses it. A run without a binding (``None``) matches no request, so any request is refused.
     """
-    if recipient is None:
-        raise PlacementImportRefused("delivery_invalid", "this run binds no final delivery target")
     if not isinstance(doc, dict) or set(doc) != _DELIVERY_FIELDS or not all(
             isinstance(value, str) for value in doc.values()):
         raise PlacementImportRefused("delivery_invalid", "takes key, channel, sender, recipient and body strings")
@@ -922,7 +920,8 @@ class PlacementRun:
 
     def import_launch(self, n: int) -> int | None:
         """Fetch, verify and stage launch ``n``'s sealed files privately; returns the sealed exit status, or
-        ``None`` when the durable cancel mark wins (nothing is kept).
+        ``None`` when a durable cancel mark landed during the transfer (nothing is kept). ``RemoteChild.poll``
+        reads the mark before calling it.
 
         Runs as its own phase with its own budget (``import_seconds``): a slow transfer never counts against the
         provider's deadline. Files land in ``<n>.partial`` and become the immutable ``<n>`` only after the receipt
@@ -932,8 +931,6 @@ class PlacementRun:
         launch = record["launches"][str(n)]
         if launch["state"] == "imported":
             return int(launch["exit_status"])
-        if record["client_cancel_nonce"] is not None:
-            return None
         h = record["h"]
         deadline = self.clock.now() + self.settings.import_seconds
         verified = self.import_root / str(n)
