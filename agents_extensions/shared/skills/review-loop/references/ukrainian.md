@@ -49,8 +49,13 @@ each id in the packet's coverage set. Each row has four string fields.
 - `id` is the exact id from the packet.
 - `verdict` is `APPROVE`, `REQUEST_CHANGES`, `BLOCKED` or `UNKNOWN`. An `UNKNOWN` row adds no coverage.
 - `finding` states the finding, or `none` when there is none. A semicolon-separated
-  `finding` clause naming a source term such as CEFR, a dictionary, a rule, a tag, a paradigm
-  or a Sources tool must be a literal excerpt of captured output. Put source excerpts in `sources`.
+  `finding` clause naming a source term — uppercase acronyms (`VESUM`, `ULIF`, `PULS`, `SUM-<N>`,
+  `ESUM`, `GRAC`, `CEFR`), named authorities (`Pravopys`, `Zabolotnyi`, `Bolshakova`, `Prystinska`,
+  `Antonenko`, `Grinchenko`, `Wikipedia`, `slovnyk`, or Cyrillic equivalents), a Sources tool name,
+  structured POS tags (`noun:anim:...`), `rule <N>`, `§ <N>`, page citations (`page <N>`, `p. <N>`,
+  `pp. <N>`, `с. <N>`, `стор. <N>`), `soft-group`/`hard-group`, `source:`/`citation:`/`reference:`
+  markers, Cyrillic dictionary/rule/tag terms, or a Ukrainian word paired with a gloss — must be a
+  literal excerpt of captured output. Put source excerpts in `sources`.
 - `sources` contains semicolon-separated excerpts, or `none`. Keep words, punctuation, quote marks,
   Markdown emphasis marks and backticks as captured. For an approval, each excerpt must be literal
   captured Sources output.
@@ -63,7 +68,7 @@ example `"lemma": "щодня", "pos": "adv"` from indented output.
 
 Two edge rules apply to the excerpt. First, a `sources` clause, a source-naming clause, and a `quote`
 or `expected` that names a source term cannot have a Unicode alphanumeric character or underscore
-beside it in the output: `tag` does not match inside `stage`. Second, when the excerpt starts or ends
+beside it in the output: `CEFR` does not match inside `xCEFRx`. Second, when the excerpt starts or ends
 with a digit character (Python `str.isdigit()`, which includes superscript digits), the output cannot
 have a decimal digit next to that end, directly or across one point or comma: `0` and `8` do not
 match inside `0.8`. The recorder parses neither signs nor exponents and applies only these adjacency
@@ -93,8 +98,10 @@ repository-relative citations, or the reason the review is blocked, in the `summ
 Put literal captured Sources excerpts, separated by semicolons, in the `sources` string.
 Use `none` for that string when the reply makes no source claim. Keep source excerpts in
 `sources` and retain their punctuation. Any semicolon-separated clause in `summary`
-that names a source term such as CEFR, a dictionary, a rule, a tag, a paradigm or
-a Sources tool must also occur literally in captured output, compared as for item-packet excerpts above.
+that names a source term from the trigger list above (uppercase acronyms, named authorities,
+Sources tool names, structured POS tags, `rule <N>`, `§ <N>`, page citations, `soft-group`/`hard-group`,
+`source:`/`citation:`/`reference:` markers, Cyrillic dictionary/rule/tag terms, or a Ukrainian word
+paired with a gloss) must also occur literally in captured output, compared as for item-packet excerpts above.
 A bound attempt can cite the captured receipt in an `evidence` array. Each entry contains
 `receipt_id` and a literal `quote` from that receipt's output.
 The verdict line and this object are the entire reply.

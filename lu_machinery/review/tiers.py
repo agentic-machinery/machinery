@@ -153,15 +153,17 @@ def classify_pr_files(
         # Release version files whose patch changes only their version: (version pair, path tier).
         bumps: list[tuple[tuple[tuple[int, ...], tuple[int, ...]], ReviewTier]] = []
         from lu_machinery.orchestration.integration_sweep import (
+            METADATA_ONLY_RELEASE_MANIFESTS,
             _repository_ukrainian_quorum_applies,
             changes_learner_content,
         )
 
         ukrainian_repo = _repository_ukrainian_quorum_applies(repository)
+        non_content_order: tuple[ReviewTier, ...] = tuple(
+            tier for tier in _MATCH_ORDER if tier != "ukrainian-content"
+        )
         match_order: tuple[ReviewTier, ...] = (
-            tuple(tier for tier in _MATCH_ORDER if tier != "ukrainian-content")
-            if ukrainian_repo is False
-            else _MATCH_ORDER
+            non_content_order if ukrainian_repo is False else _MATCH_ORDER
         )
         # pr_file_paths validated the shape; every status must also be explicit.
         assert isinstance(rows, list)
@@ -170,8 +172,9 @@ def classify_pr_files(
             if not isinstance(status, str) or status not in _STATUSES:
                 return "high"
             for path in pr_file_paths([row]):
+                path_order = non_content_order if path in METADATA_ONLY_RELEASE_MANIFESTS else match_order
                 tier: ReviewTier = next(
-                    (tier for tier in match_order if any(fnmatchcase(path, pattern) for pattern in tiers[tier])),
+                    (tier for tier in path_order if any(fnmatchcase(path, pattern) for pattern in tiers[tier])),
                     "medium",
                 )
                 if status == "removed" and tier == "medium":

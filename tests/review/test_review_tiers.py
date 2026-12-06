@@ -17,6 +17,7 @@ from lu_machinery.publish import github as publisher
 from lu_machinery.review import record_cf_verdict as recorder
 from lu_machinery.review.reviewer_resolver import resolve_reviewer
 from lu_machinery.review.tiers import classify_pr_files, main
+from tests.agent_runtime.product_roots import agent_runtime_roots  # noqa: F401
 from tests.claude_route_accounts import HOST_ACCOUNT
 from tests.helpers import current_sol, product_tree
 from tests.review.record_support import APPROVAL_REPLY
@@ -544,3 +545,85 @@ def test_version_downgrade_or_missing_patch_is_not_trivial():
     assert classify_pr_files([_modified("pyproject.toml")]) == "high"
     added = [{"filename": "requirements-machinery.lock", "status": "added", "patch": LOCK_BUMP}]
     assert classify_pr_files(added) != "trivial"
+
+
+@pytest.mark.usefixtures("configured_roots", "agent_runtime_roots")
+def test_ukrainian_code_review_prose_and_decision_records_pass_while_invented_gloss_refused():
+    """Defect class (LU #13731): ordinary English review prose and metadata-only curriculum records
+    trigger Ukrainian-claim refusals or Ukrainian-content tiering, while an invented Ukrainian gloss
+    in the summary escapes the cited-fact scan.
+    """
+    from lu_machinery.ci.deploy_paths import decide_auto_deploy
+    from lu_machinery.orchestration.integration_sweep import changes_learner_content
+    from lu_machinery.review.review_contract import (
+        captured_sources_events,
+        validate_ukrainian_reply_claims,
+    )
+
+    product_repo = "learn-ukrainian/learn-ukrainian.github.io"
+    metadata_paths = [
+        "curriculum/l2-uk-en/curriculum_manifest.sha256.json",
+        "curriculum/l2-uk-en/lesson-plans/a1/_decisions.yaml",
+        "curriculum/l2-uk-en/lesson-plans/a2/_decisions.yaml",
+        "curriculum/l2-uk-en/lesson-plans/b1/_decisions.yaml",
+        "curriculum/l2-uk-en/lesson-plans/b2/_decisions.yaml",
+    ]
+    metadata_rows = [_modified(path) for path in metadata_paths]
+    assert classify_pr_files(metadata_rows, repository=product_repo) == "medium"
+    assert changes_learner_content(metadata_paths, repository=product_repo) is False
+    assert decide_auto_deploy(metadata_paths).reason == "content_drift"
+    # Adding a real learner plan or renaming from one keeps ukrainian-content tier and quorum.
+    learner = "curriculum/l2-uk-en/lesson-plans/a1/who-am-i.yaml"
+    assert classify_pr_files([*metadata_rows, _modified(learner)], repository=product_repo) == "ukrainian-content"
+    assert changes_learner_content([*metadata_paths, learner], repository=product_repo) is True
+    rename_row = {
+        "filename": metadata_paths[1],
+        "previous_filename": learner,
+        "status": "renamed",
+    }
+    assert classify_pr_files([rename_row], repository=product_repo) == "ukrainian-content"
+
+    # Captured relay trace with compact structuredContent JSON as Claude Code displays it.
+    relay_trace = json.dumps(
+        {
+            "tool": "verify_words",
+            "arguments": {"words": ["викладач"]},
+            "result": {
+                "content": [{"type": "text", "text": "Found: 1/1\n- **викладач** — FOUND"}],
+                "structuredContent": {"result": {"found": 1, "total": 1, "matches": {"викладач": [{"lemma": "викладач"}]}}},
+                "isError": False,
+            },
+        },
+        ensure_ascii=False,
+    ) + "\n"
+    events = captured_sources_events(relay_trace, trusted_relay=True)
+    clean_summary = (
+        "Branch agy/a1-20-p3 cites V-219 and matches p3 under the validation rule. "
+        "Ran --not-checked-when-unavailable vesum; checked dictionary forms, git tags, and plan-schema §2b."
+    )
+    clean_reply = (
+        "VERDICT: APPROVE\n```json\n"
+        + json.dumps(
+            {"summary": clean_summary, "sources": '"found":1,"total":1; Found: 1/1'},
+            ensure_ascii=False,
+        )
+        + "\n```\n"
+    )
+    _, clean_result = validate_ukrainian_reply_claims(clean_reply, tool_events=events)
+    assert clean_result.claims_unsupported == 0
+
+    for bad_summary in (
+        "Looks good. викладач means 'driver' in this lesson.",
+        "Looks good. викладач ('driver') fits the lesson.",
+        "Looks good. викладач — 'driver' is appropriate.",
+        "Looks good. The gloss of викладач is 'driver'.",
+        "Looks good. викладач означає 'водій'.",
+    ):
+        bad_reply = (
+            "VERDICT: APPROVE\n```json\n"
+            + json.dumps({"summary": bad_summary, "sources": "Found: 1/1"}, ensure_ascii=False)
+            + "\n```\n"
+        )
+        _, bad_result = validate_ukrainian_reply_claims(bad_reply, tool_events=events)
+        assert bad_result.claims_unsupported >= 1, bad_summary
+        assert bad_result.dropped_claims[0]["reason"] == "claim_not_in_captured_output"

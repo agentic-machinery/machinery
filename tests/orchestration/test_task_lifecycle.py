@@ -3406,6 +3406,10 @@ def test_runtime_release_metadata_accepts_infra_proof_without_exempting_learner_
         fingerprint,
         "registry/artifacts/classification-v1.meta.json",
         "curriculum/l2-uk-en/curriculum_manifest.sha256.json",
+        "curriculum/l2-uk-en/lesson-plans/a1/_decisions.yaml",
+        "curriculum/l2-uk-en/lesson-plans/a2/_decisions.yaml",
+        "curriculum/l2-uk-en/lesson-plans/b1/_decisions.yaml",
+        "curriculum/l2-uk-en/lesson-plans/b2/_decisions.yaml",
     }) == METADATA_ONLY_RELEASE_MANIFESTS
     payload = "curriculum/l2-uk-en/a2/liudyna-i-stosunky.mdx"
     lookalike = "registry/lexicon/atlas-runtime-release.jsonl"

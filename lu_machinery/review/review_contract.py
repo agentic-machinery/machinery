@@ -1424,6 +1424,19 @@ def _cited_fact() -> re.Pattern[str]:
     return _cited_fact_for(*sources_tool_sets())
 
 
+# A Ukrainian word paired with an English/Ukrainian gloss in free prose (LU #13731).
+_UKR_WORD = r"\b[\u0400-\u04ff](?:['’ʼ-]?[\u0400-\u04ff])*\b"
+_UKR_GLOSS = (
+    rf"{_UKR_WORD}(?:[^.!?;,\n]{{0,20}}|,\s*which)\s+"
+    r"(?:means|mean|(?:is\s+)?glossed\s+as|translates?\s+(?:as|to|into)|(?:is\s+)?defined\s+as|означає|перекладається)\b|"
+    rf"\b(?:gloss(?:ed|es)?|translation|meaning|definition|значенн\w*|переклад\w*)\b[^.!?;,\n]{{0,30}}{_UKR_WORD}|"
+    rf"{_UKR_WORD}[\"'»”’`*_]*\s*(?:"
+    r"\(\s*(?:['\"«„‘][^'\"»”’\n]{1,60}['\"»”’]|[A-Za-z][a-z][A-Za-z ,'-]{0,40})\s*\)|"
+    r"[—–=:]\s*['\"«„‘][^'\"»”’\n]{1,60}['\"»”’]|"
+    r"[—–=]\s*[A-Za-z][a-z][A-Za-z ,'-]{0,40})"
+)
+
+
 @lru_cache(maxsize=1)
 def _cited_fact_for(readers: tuple[str, ...], writers: tuple[str, ...]) -> re.Pattern[str]:
     """Compile once per tool partition, so a different server gives its own pattern."""
@@ -1431,15 +1444,16 @@ def _cited_fact_for(readers: tuple[str, ...], writers: tuple[str, ...]) -> re.Pa
     if not tools:
         raise ValueError("sources_tool_names_empty")
     return re.compile(
-        r"\b(?:VESUM|ULIF|PULS|SUM-20|Pravopys|Zabolotnyi|Bolshakova|Prystinska|"
-        r"Antonenko|Grinchenko|ESUM|GRAC|CEFR|Wikipedia|dictionar\w*|slovnyk|"
-        r"(?:" + "|".join(map(re.escape, tools)) + r")(?:_\w*)?|rules?|tags?|paradigms?|according to|cites?|"
+        r"\b(?:(?-i:VESUM|ULIF|PULS|SUM-\d+|ESUM|GRAC|CEFR)|Pravopys|Zabolotnyi|Bolshakova|Prystinska|"
+        r"Antonenko|Grinchenko|Wikipedia|slovnyk|"
+        r"(?:" + "|".join(map(re.escape, tools)) + r")(?:_\w*)?|rule\s+\d+|"
         r"(?:noun|adj|verb|adv|numr|pron|prep|conj|part|intj|predic|insert|onomat|noninfl)(?::\w+)+|"
-        r"(?:sources?|citations?|references?)\s*[:=]\s*\S|mcp\w*sources\w*|pages?\s*\d+|"
-        r"soft[ -]group|hard[ -]group|(?!(?-i:P[0-3])\b)pp?\.?\s*\d+)\b|§|"
-        r"\b(?:правопис\w*|ВЕСУМ|УЛІФ|(?-i:СУМ)(?:-\d+)?|сум-\d+|ЕСУМ|ВТС|Вікіпеді\w*|"
+        r"(?:sources?|citations?|references?)\s*[:=]\s*\S|mcp\w*sources\w*|pages?\s+\d+|"
+        r"soft[ -]group|hard[ -]group)\b|(?<![\w/-])pp?\.\s*\d+\b|§\s*\d+\b|"
+        r"\b(?:правопис\w*|(?-i:ВЕСУМ|УЛІФ|СУМ|ЕСУМ|ВТС)(?:-\d+)?|сум-\d+|Вікіпеді\w*|"
         r"Грінченк\w*|Антоненк\w*|Заболотн\w*|Большаков\w*|Пристінськ\w*|"
-        r"Горох\w*|Караванськ\w*|словник\w*|сторінк\w*|правил(?:о|а|у|і|ом|ам|ах|ами)?|тег\w*|(?:с|стор)\.\s*\d+)\b",
+        r"Горох\w*|Караванськ\w*|словник\w*|сторінк\w*|правил(?:о|а|у|і|ом|ам|ах|ами)?|тег\w*|(?:с|стор)\.\s*\d+)\b|"
+        + _UKR_GLOSS,
         re.IGNORECASE,
     )
 
@@ -1567,6 +1581,8 @@ def _captured_relay_sources_events(trace: str) -> tuple[dict[str, Any], ...]:
                     candidates.extend(_json_text_block_values(text))
             structured = result.get("structuredContent")
             if isinstance(structured, dict):
+                candidates.append(json.dumps(structured, ensure_ascii=False, separators=(",", ":")))
+                candidates.append(json.dumps(structured, ensure_ascii=False))
                 candidates.extend(text for text in _structured_source_texts(structured) if text.strip())
             texts = tuple(dict.fromkeys(candidates))
         captured.append({
