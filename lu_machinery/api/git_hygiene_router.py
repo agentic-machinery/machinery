@@ -110,6 +110,10 @@ class CleanupReport(BaseModel):
     total_reclaimable_bytes: int
     computed_at: str
     performance_ms: float
+    # Set only when git could not list the branches or worktrees: the lists are then empty because the
+    # read failed, not because nothing is stale.
+    availability: str | None = None
+    error: str | None = None
 
 
 def _git_dir_options(cwd: Path) -> list[str]:
@@ -523,7 +527,8 @@ def _worktree_reason(upstream_gone: bool, fully_merged_to_main: bool, clean: boo
 
 
 def compute_git_cleanup(project_root: Path | None = None, *, tasks_dir: Path | None = None) -> CleanupReport:
-    """Raises :class:`GitReadError` when git cannot list the branches or worktrees."""
+    """The stale branches and removable worktrees; ``availability`` is ``unavailable`` (with ``error``) and the
+    lists are empty when git could not list the branches or worktrees."""
     if project_root is None:
         project_root = resolve_context().roots.live_repo_root
     records = tasks_dir if tasks_dir is not None else default_tasks_dir()
@@ -539,7 +544,10 @@ def compute_git_cleanup(project_root: Path | None = None, *, tasks_dir: Path | N
         merged = _branches_merged_to_main(branches, project_root, main_sha) if branches is not None else {}
         worktrees, active_task_ids = worktree_future.result()
     if branches is None or worktrees is None:
-        raise GitReadError("git could not list the branches or worktrees")
+        return CleanupReport(
+            stale_branches=[], removable_worktrees=[], protected_worktrees=[], total_reclaimable_bytes=0,
+            computed_at=computed_at, performance_ms=round((time.perf_counter() - started) * 1000, 2),
+            availability="unavailable", error="git_unreadable")
     checked_out_branches = {
         record["branch"]
         for record in worktrees
@@ -658,10 +666,6 @@ _REFS_QUERY = (
     f" defaultBranchRef {{ name }} refs(refPrefix: \"refs/heads/\", first: {_PAGE_SIZE}, after: $after) {{"
     " totalCount pageInfo { hasNextPage endCursor } nodes { name target { oid ... on Commit { committedDate } } } } } }"
 )
-
-
-class GitReadError(RuntimeError):
-    """A git read failed, so a report built from it would show a failure as an empty list."""
 
 
 class _ReadFailed(Exception):
@@ -1831,11 +1835,10 @@ async def pull_requests(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     ))
 
 
-def _default_cleanup(ctx: MonitorContext) -> CleanupReport:
-    try:
-        return compute_git_cleanup(ctx.roots.live_repo_root, tasks_dir=ctx.roots.batch_state_dir / "tasks")
-    except GitReadError:
-        raise HTTPException(status_code=503, detail="git_unavailable") from None
+def _default_cleanup(ctx: MonitorContext) -> CleanupReport | dict[str, Any]:
+    report = compute_git_cleanup(ctx.roots.live_repo_root, tasks_dir=ctx.roots.batch_state_dir / "tasks")
+    # A report that names its own failure is a dict, which the cache refuses to keep (``reports_failure``).
+    return report if report.error is None else report.model_dump(mode="json")
 
 
 def _repo_leftovers(ctx: MonitorContext, repo: str) -> dict[str, Any]:
@@ -1853,7 +1856,8 @@ async def git_cleanup(response: Response, repo: str | None = None, ctx: MonitorC
 
     Served from the last report with its true age (``X-Snapshot-Age-S``);
     ``computed_at`` names when that report was taken. Git that cannot list the
-    branches or worktrees is a 503, never an empty report.
+    branches or worktrees answers 200 with ``availability: unavailable`` and an ``error``
+    (the lists are empty because the read failed), and that answer is never kept.
 
     ``?repo=<fleet repository key>`` answers instead with the leftovers of that repository
     (see :func:`compute_repo_leftovers`): its local branches, live remote branches and worktrees, each with a

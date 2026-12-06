@@ -300,7 +300,9 @@ def test_git_read_failure_is_unavailable_never_an_empty_list(tmp_path: Path, mon
     assert body["counts"]["no_pr_local_older_than_7_days"] is None
     assert body["counts"]["tip_at_merged_or_closed_pr_head"] is None
     assert body["remote_branches"], "a read that did succeed stays visible"
-    assert client.get("/api/git/cleanup").status_code == 503  # the plain report fails too, not an empty one
+    plain = client.get("/api/git/cleanup")  # the plain report names the failed read too
+    assert plain.status_code == 200 and plain.json()["availability"] == "unavailable"
+    assert plain.json()["error"] == "git_unreadable" and plain.headers["x-snapshot-state"] == "unavailable"
     monkeypatch.setattr(git_hygiene_router, "_run_git", real_run_git)
     # The failed report was not kept: the next read is a fresh, complete one.
     assert client.get("/api/git/cleanup?repo=public").json()["availability"] == "ok"
