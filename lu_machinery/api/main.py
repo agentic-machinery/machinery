@@ -80,6 +80,7 @@ from .fleet_router import router as fleet_router
 from .fleet_workers_router import router as fleet_workers_router
 from .git_hygiene_router import refresh_pull_requests_periodically, warm_pull_requests
 from .git_hygiene_router import router as git_hygiene_router
+from .git_prometheus import FleetGitCollector
 from .goatcounter_prometheus import GoatCounterCollector
 from .issues_router import router as issues_router
 from .journal_router import owner_waits_router, warm_owner_waits
@@ -2143,8 +2144,8 @@ class _CollectedMetrics:
 class _MetricsSnapshot(NamedTuple):
     public_body: bytes
     public_registry: CollectorRegistry
-    process_body: bytes
-    process_registry: CollectorRegistry
+    local_body: bytes
+    local_registry: CollectorRegistry
 
 
 class PrometheusMetricsMiddleware:
@@ -2179,6 +2180,9 @@ class PrometheusMetricsMiddleware:
             labelnames=("method", "route", "status"),
             registry=None,
         )
+        # Fleet hygiene rows of repositories not confirmed public go only to the direct loopback scrape.
+        self._fleet_git = FleetGitCollector(context)
+        self._local_fleet_git = FleetGitCollector(context, scope="all")
         # Preserve exposition order and which collectors the registry indexes for name[].
         self._collectors: tuple[tuple[Collector, bool], ...] = (
             (CommsCollector(context), False),
@@ -2188,6 +2192,7 @@ class PrometheusMetricsMiddleware:
             (self._errors, True),
             (self._latency, True),
             (subscriptions.PoolPaceCollector(), False),
+            (self._fleet_git, True),
         )
         if (goatcounter := GoatCounterCollector.from_env()) is not None:
             self._collectors += ((goatcounter, True),)
@@ -2195,14 +2200,19 @@ class PrometheusMetricsMiddleware:
 
     def _collect_snapshot(self) -> _MetricsSnapshot:
         registry = CollectorRegistry()
+        local_registry = CollectorRegistry()
         for collector, indexed in self._collectors:
-            registry.register(_CollectedMetrics(tuple(collector.collect()), indexed))
+            collected = _CollectedMetrics(tuple(collector.collect()), indexed)
+            registry.register(collected)
+            if collector is self._fleet_git:
+                # The direct loopback scrape has every fleet repository, in the same families.
+                collected = _CollectedMetrics(tuple(self._local_fleet_git.collect()), indexed)
+            local_registry.register(collected)
         # Process totals can reflect work on private stores. Add them only to
         # the direct loopback scrape, using the same snapshot timestamp.
         process_metrics = tuple(metric for metric in _PROCESS_COLLECTOR.collect() if metric.name in _PROCESS_METRICS)
-        process_registry = CollectorRegistry()
-        process_registry.register(_CollectedMetrics(process_metrics, True))
-        return _MetricsSnapshot(generate_latest(registry), registry, generate_latest(process_registry), process_registry)
+        local_registry.register(_CollectedMetrics(process_metrics, True))
+        return _MetricsSnapshot(generate_latest(registry), registry, generate_latest(local_registry), local_registry)
 
     def _scrape(self, scope: Scope) -> Response:
         try:
@@ -2210,14 +2220,11 @@ class PrometheusMetricsMiddleware:
         except HTTPException as exc:
             return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
         query = scope.get("query_string", b"")
-        body = snapshot.public_body
         local = runtime_api.local_body_read_access_refusal(Request(scope)) is None
+        registry, body = (snapshot.local_registry, snapshot.local_body) if local else (
+            snapshot.public_registry, snapshot.public_body)
         if query and (names := parse_qs(query.decode("utf-8")).get("name[]")):
-            body = generate_latest(snapshot.public_registry.restricted_registry(names))
-            if local:
-                body += generate_latest(snapshot.process_registry.restricted_registry(names))
-        elif local:
-            body += snapshot.process_body
+            body = generate_latest(registry.restricted_registry(names))
         return Response(body, headers={
             "Content-Type": CONTENT_TYPE_PLAIN_0_0_4,
             "X-Snapshot-Age-S": f"{age:.3f}",
