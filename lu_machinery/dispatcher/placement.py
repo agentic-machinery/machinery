@@ -384,7 +384,7 @@ def place(
 # ------------------------------------------------------------------------------------------------ charges
 
 # A reachability quarantine clears after a clean reconciliation; these need an operator.
-_STICKY_QUARANTINE = frozenset({"stray", "inventory_invalid"})
+_STICKY_QUARANTINE = frozenset({"stray", "inventory_invalid", "check_invalid"})
 
 
 @dataclass(frozen=True)
@@ -553,8 +553,11 @@ class Clock:
 
 
 def upload(hands: Hands, h: str, blobs: Mapping[str, bytes], settings: PlacementSettings,
-           clock: Clock | None = None) -> None:
+           clock: Clock | None = None, *, cancelled: Callable[[], bool] = lambda: False) -> None:
     """Send input blobs; the run's aggregate is checked before the first byte, and a cut transfer resumes.
+
+    ``cancelled`` (the run's durable mark, e.g. ``PlacementRun.cancel_marked``) is read before every request, so
+    a cancelled run stops sending.
 
     The whole upload has the transfer budget (``import_seconds``); each request carries what is left of it, and a
     reply that arrives after it is not accepted. The server's committed offset must lie within the blob.
@@ -572,6 +575,8 @@ def upload(hands: Hands, h: str, blobs: Mapping[str, bytes], settings: Placement
         offset = 0
         attempts = 0
         while True:
+            if cancelled():
+                raise PlacementError("placement_upload_cancelled", name)
             remaining = deadline - clock.now()
             if remaining <= 0:
                 raise PlacementError("placement_upload_refused:deadline", name)
@@ -793,8 +798,8 @@ class PlacementRun:
             reply = self.hands.check(h)
             quiet = _check_reply_valid(reply) and reply.fence and all(
                 state.quiet for state in reply.launches.values())
-        except (HandsUnreachable, HandsReplyLost):
-            quiet = False
+        except (HandsUnreachable, HandsReplyLost, HandsRefused):
+            quiet = False  # a refusal proves nothing about the start that may have run
         with self._locked() as record:
             record["launches"][str(n)]["state"] = "stopped" if quiet else "unknown"
             self._end(record, error if quiet else "placement_unreachable")
@@ -823,7 +828,7 @@ class PlacementRun:
         if launched:
             try:
                 self.hands.stop(h)
-            except (HandsUnreachable, HandsReplyLost):
+            except (HandsUnreachable, HandsReplyLost, HandsRefused):
                 self._quarantine()
         return "cancel_marked"
 
@@ -936,7 +941,9 @@ class PlacementRun:
                     entry = record["launches"][str(result["launch"])]["files"]["final"]
                     dest = Path(result["path"])
                     try:
-                        _verify_file(dest, entry)  # the crash came after the rename: the result is already final
+                        _verify_file(dest, entry)  # the crash came after the rename: the bytes are visible
+                        _mkdir_durable(dest.parent, self.path.parent)  # its directories survive a power loss,
+                        _fsync_dir(dest.parent)  # and so does the renamed entry itself
                     except PlacementError:
                         _verify_file(self.import_root / str(result["launch"]) / "final", entry)
                         _install(self.import_root / str(result["launch"]) / "final", dest, self.path.parent)
@@ -960,7 +967,8 @@ class PlacementRun:
 
     def import_launch(self, n: int) -> int | None:
         """Fetch, verify and stage launch ``n``'s sealed files privately; returns the sealed exit status, or
-        ``None`` when a durable cancel mark is read on entry, before a blob or at the end (nothing is kept).
+        ``None`` when a durable cancel mark is read before any chunk request or retry, or at the end (nothing is
+        kept).
 
         Runs as its own phase with its own budget (``import_seconds``): a slow transfer never counts against the
         provider's deadline. Files land in ``<n>.partial`` and become the immutable ``<n>`` only after the receipt
@@ -970,14 +978,20 @@ class PlacementRun:
         launch = record["launches"][str(n)]
         if launch["state"] == "imported":
             return int(launch["exit_status"])
-        if record["client_cancel_nonce"] is not None:
-            return None  # the caller's snapshot may predate the cancel: nothing is fetched
-        h = record["h"]
         deadline = self.clock.now() + self.settings.import_seconds
         verified = self.import_root / str(n)
         shutil.rmtree(verified, ignore_errors=True)  # never marked imported, so never verified
         staged = self.import_root / f"{n}.partial"
         _mkdir_durable(staged, self.path.parent)
+        try:
+            return self._import(record, launch, n, staged, verified, deadline)
+        except _ImportCancelled:
+            shutil.rmtree(staged, ignore_errors=True)  # a cancel accepted mid-transfer stops the transfer
+            return None
+
+    def _import(self, record: Mapping[str, Any], launch: Mapping[str, Any], n: int, staged: Path, verified: Path,
+                deadline: float) -> int | None:
+        h = record["h"]
         seal_bytes = self._get_all(h, n, "seal", None, self.settings.seal_max_bytes, deadline)
         seal = _load_json(seal_bytes, "seal_invalid")
         if not isinstance(seal, dict):
@@ -1013,9 +1027,6 @@ class PlacementRun:
         if isinstance(exit_status, bool) or not isinstance(exit_status, int):
             raise PlacementImportRefused("seal_invalid", "exit_status")
         for name, entry in sorted(files.items()):
-            if self.cancel_marked():
-                shutil.rmtree(staged, ignore_errors=True)
-                return None  # a cancel accepted mid-transfer stops the transfer, not only its result
             self._get_all(h, n, name, entry, entry["size"], deadline, staged=staged)
         # The fetched receipt is checked first, before anything is parsed, corrected or continued. Its identity
         # is read here, before the broker's verifier compacts anything it lists.
@@ -1025,6 +1036,10 @@ class PlacementRun:
             raise PlacementImportRefused("receipt", "the receipt names another run or mode")
         if bound.get("launch_id") != launch["launch_id"]:
             raise PlacementImportRefused("receipt", "the receipt names another launch")
+        imported = bound.get("import")
+        if record["mode"] != "workspace-write" and isinstance(imported, dict) and "paths" in imported:
+            # Only a write run drafts files; the verifier would write this list to disk before refusing it.
+            raise PlacementImportRefused("receipt", "a read-only receipt lists draft paths")
         task_file = staged / "task.json"
         receipt_path = write_boundary.receipt_file(task_file)
         os.replace(staged / RECEIPT_BLOB, receipt_path)
@@ -1065,6 +1080,8 @@ class PlacementRun:
             os.close(os.open(part, os.O_CREAT | os.O_WRONLY, 0o600))
         data = bytearray(part.read_bytes() if part is not None else b"")
         while True:
+            if self.cancel_marked():
+                raise _ImportCancelled
             remaining = deadline - self.clock.now()
             if remaining <= 0:
                 raise PlacementImportRefused("import_deadline", name)
@@ -1100,6 +1117,10 @@ class PlacementRun:
             os.replace(part, staged / name)
             _fsync_dir(staged)
         return bytes(data)
+
+
+class _ImportCancelled(Exception):
+    """The durable cancel mark was read during the transfer."""
 
 
 def _verify_file(path: Path, entry: Mapping[str, Any]) -> bytes:
@@ -1174,6 +1195,10 @@ class RemoteChild:
         record = self.run.read()
         try:
             reply = self.run.hands.check(record["h"])
+        except HandsRefused as exc:
+            # The server answered without proving the launch's state: end typed and keep new work off it.
+            self.run._quarantine()
+            raise PlacementError(f"placement_check_refused:{exc.code}") from None
         except (HandsUnreachable, HandsReplyLost):
             now = self.run.clock.now()
             self._unreachable_since = self._unreachable_since if self._unreachable_since is not None else now
@@ -1214,15 +1239,21 @@ class RemoteChild:
             clock.sleep(self.run.settings.retry_interval_s)
 
     def terminate(self) -> None:
-        """Fenced stop by unit name; never a local PID."""
+        """Fenced stop by unit name; never a local PID. An unproven stop quarantines the server; ``wait`` decides."""
         self.stopped = True
-        self.run.hands.stop(self.run.read()["h"])
+        self._stop(linger=False)
 
     kill = terminate
 
     def end_lingering(self) -> None:
         """The provider delivered and lingers: stop without a fence, then import through ``wait`` as usual."""
-        self.run.hands.stop(self.run.read()["h"], linger=True)
+        self._stop(linger=True)
+
+    def _stop(self, *, linger: bool) -> None:
+        try:
+            self.run.hands.stop(self.run.read()["h"], linger=linger)
+        except (HandsUnreachable, HandsReplyLost, HandsRefused):
+            self.run._quarantine()
 
 
 # ---------------------------------------------------------------------------------------------- reconciler
@@ -1237,24 +1268,30 @@ class ReconcileReport:
     quarantined: list[str] = field(default_factory=list)
 
 
-class _InventoryInvalid(Exception):
-    """A ``list`` reply main cannot act on; it is never read as absence."""
+class _ReplyInvalid(Exception):
+    """A ``list`` or ``check`` reply main cannot act on: never read as absence, quiet or a clean pass."""
+
+    def __init__(self, verb: str) -> None:
+        super().__init__(verb)
+        self.verb = verb
 
 
 _H = re.compile(r"[0-9a-f]{24}")
 
 
 def _inventory(hands: Hands) -> Mapping[str, Inventory]:
-    """``hands.list()`` with every row's shape checked before any lookup, absence test or cleanup reads it."""
+    """``hands.list()`` with every row's shape and identity checked before any lookup, absence test or cleanup
+    reads it: each row's task and nonce must hash to its key, or the whole reply is unusable."""
     reply = hands.list()
     if not isinstance(reply, Mapping):
-        raise _InventoryInvalid("list")
+        raise _ReplyInvalid("list")
     for h, row in reply.items():
         if (not isinstance(h, str) or not _H.fullmatch(h) or not isinstance(row, Inventory)
                 or not isinstance(row.units, tuple)
                 or not all(isinstance(n, int) and not isinstance(n, bool) for n in row.units)
-                or not isinstance(row.run_dir, bool) or not isinstance(row.fence, bool)):
-            raise _InventoryInvalid(repr(h))
+                or not isinstance(row.run_dir, bool) or not isinstance(row.fence, bool)
+                or _inventory_identity(h, row) is None):
+            raise _ReplyInvalid("list")
     return reply
 
 
@@ -1262,7 +1299,9 @@ def _quiesce_and_release(hands: Hands, h: str) -> bool:
     """Fenced stop (so a delayed start or prepare meets the fence), check, release. True only when confirmed."""
     hands.stop(h)
     reply = hands.check(h)
-    if not _check_reply_valid(reply) or not all(state.quiet for state in reply.launches.values()):
+    if not _check_reply_valid(reply):
+        raise _ReplyInvalid("check")
+    if not all(state.quiet for state in reply.launches.values()):
         return False
     hands.release(h)
     return h not in _inventory(hands)
@@ -1348,12 +1387,7 @@ def reconcile(
             for h, inventory in sorted(_inventory(hands).items()):
                 if h in known:
                     continue
-                identity = _inventory_identity(h, inventory)
-                if identity is None:
-                    report.unknown.append(f"{server}/{h}")
-                    index.quarantine(server, "inventory_invalid")
-                    continue
-                if index.lookup(server, *identity) is not None:
+                if index.lookup(server, inventory.task_id, inventory.nonce) is not None:
                     continue  # admitted after the scan: a live run, not a stray
                 hands.stop(h)
                 report.strays.append(f"{server}/{h}")
@@ -1363,10 +1397,10 @@ def reconcile(
             report.kept.extend(pending)
             report.quarantined.append(server)
             continue
-        except _InventoryInvalid:
-            index.quarantine(server, "inventory_invalid")
+        except _ReplyInvalid as exc:
+            index.quarantine(server, "inventory_invalid" if exc.verb == "list" else "check_invalid")
             report.kept.extend(pending)
-            report.unknown.append(f"{server}/list")
+            report.unknown.append(f"{server}/{exc.verb}")
             report.quarantined.append(server)
             continue
         except (HandsReplyLost, HandsRefused):

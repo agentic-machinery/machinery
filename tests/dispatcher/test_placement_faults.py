@@ -540,6 +540,8 @@ def test_sol10_2_terminate_is_a_fenced_stop_by_name_never_a_local_pid(world: Wor
     (outputs(receipt=receipt(0)), "another launch"),
     (outputs(receipt=receipt(1, task="other-task")), "another run"),
     (outputs(receipt=b'{"schema": 1'), "placement_import_refused:receipt$"),  # r2 F6: refused before verify
+    # Right run, mode and launch, so only the broker's verifier can refuse it: its refusal must end the import.
+    (outputs(receipt=receipt(1).replace(b'"passed": true', b'"passed": false')), "write_boundary_refused"),
 ])
 def test_r8a_receipt_of_another_launch_or_task_is_refused_before_parse(
         tmp_path: Path, clock: FakeClock, settings: pl.PlacementSettings, files: dict, match: str) -> None:
@@ -836,7 +838,18 @@ def test_r1_f2_commit_claim_is_durable_before_the_result_is_visible(world: World
     assert record["committed"] is True and record["result"]["state"] == "promoting"
     visible = world.final.stat().st_ino
     assert world.run.cancel("client-1") == "cancel_too_late"
+    synced: list[Path] = []
+    real_fsync = os.fsync
+
+    def fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            synced.append(Path(os.readlink(f"/proc/self/fd/{fd}")))
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
     assert world.run.recover_after_supervisor_death() == "crashed"
+    # r3 F2: the crash may have come before the rename's directory sync; recovery makes the entry durable.
+    assert world.final.parent in synced
     record = world.record()
     assert record["result"]["state"] == "promoted" and world.final.exists()
     assert record["final_delivery"]["state"] == "unknown" and world.fleet.messages == []
@@ -930,7 +943,8 @@ def test_r1_f5_inventory_without_a_provable_identity_is_never_stopped(world: Wor
     """r1 F5: a remote row whose task and nonce do not hash to its name must be reported, never stopped."""
     world.hands.runs[world.h].task_id = "someone-else"
     report = _reconcile(world, record=None)
-    assert report.unknown == [f"{SERVER}/{world.h}"] and report.strays == []
+    # r3 F5: one row that proves no identity makes the whole reply unusable, so nothing acts on any of it.
+    assert report.unknown == [f"{SERVER}/list"] and report.strays == []
     assert ("stop", world.h, None) not in world.hands.audit
     assert world.index.quarantine_reason(SERVER) == "inventory_invalid"
 
@@ -1183,18 +1197,20 @@ def test_r2_f3_a_cancel_during_check_fetches_nothing(world: World) -> None:
 def test_r2_f3_a_cancel_mid_transfer_stops_before_the_next_blob(world: World) -> None:
     """r2 F3: a cancel accepted during one blob's transfer must stop the transfer, not only its result."""
     original = world.hands.get
-    names: list[str] = []
+    after: list[tuple[str, int]] = []
+    cancelled: list[bool] = []
 
     def get(h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
-        if name != "seal" and not names:
-            assert world.run.cancel("client-1") == "cancel_marked"
-        if name != "seal":
-            names.append(name)
+        if cancelled:
+            after.append((name, offset))
+        if name == "stdout" and not cancelled:  # a multi-chunk blob: the cancel lands during its first chunk
+            cancelled.append(world.run.cancel("client-1") == "cancel_marked")
         return original(h, n, name, offset, limit, timeout=timeout)
 
     world.hands.get = get  # type: ignore[method-assign]
     assert finish(world) == -15
-    assert len(set(names)) == 1 and not world.run.import_root.joinpath("1.partial").exists()
+    # r3 F3: not the next blob and not the next chunk of this one.
+    assert cancelled == [True] and after == [] and not world.run.import_root.joinpath("1.partial").exists()
 
 
 def test_r2_f14_verification_that_crosses_the_cutoff_never_publishes(
@@ -1315,3 +1331,101 @@ def test_r2_census_a_result_path_that_climbs_out_of_the_state_directory_is_refus
     assert world.run.commit(escape) == "failed"
     assert world.record()["error"] == "placement_path_invalid"
     assert not (tmp_path / "escaped").exists() and world.fleet.messages == []
+
+
+# ------------------------------------------------------------------------------- review round 3 (Sol, r3)
+
+
+def _refuse(*args: object, **kwargs: object) -> None:
+    raise pl.HandsRefused("busy")
+
+
+def test_r3_f15_a_refused_cleanup_after_an_ambiguous_start_settles_and_quarantines(world: World) -> None:
+    """r3 F15: after a lost start reply the start may have run; a refused fence proves nothing, so the run must
+    settle typed and the server leave placement instead of the launch staying ``starting``."""
+    world.hands.lose_start_reply = True
+    world.hands.stop = _refuse  # type: ignore[method-assign]
+    assert world.run.start(1, "inputs") is None
+    record = world.record()
+    assert (record["status"], record["error"]) == ("failed", "placement_unreachable")
+    assert record["launches"]["1"]["state"] == "unknown"
+    assert world.index.quarantine_reason(SERVER) == "placement_unreachable"
+
+
+@pytest.mark.parametrize("site", ["cancel", "check", "terminate"])
+def test_r3_census_a_refused_reply_on_a_stop_or_check_path_is_typed_and_quarantines(world: World, site: str) -> None:
+    """r3 census (F15 class): every stop or check whose refusal leaves remote state unproven quarantines the
+    server, and a refused ``check`` settles a typed failure instead of escaping untyped."""
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    if site == "cancel":
+        world.hands.stop = _refuse  # type: ignore[method-assign]
+        assert world.run.cancel("client-1") == "cancel_marked"
+    elif site == "check":
+        world.hands.check = _refuse  # type: ignore[method-assign]
+        with pytest.raises(pl.PlacementError, match="placement_check_refused:busy"):
+            child.wait(timeout=3)
+        assert (world.record()["status"], world.record()["error"]) == ("failed", "placement_check_refused:busy")
+    else:
+        world.hands.stop = _refuse  # type: ignore[method-assign]
+        child.terminate()
+    assert world.index.quarantine_reason(SERVER) == "placement_unreachable"
+
+
+def test_r3_f9_a_malformed_cleanup_check_reply_is_not_a_clean_pass(world: World) -> None:
+    """r3 F9: an invalid ``check`` reply during cleanup is not "busy": it must not let the pass clear quarantine."""
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, 4242, "boot"))
+    world.index.quarantine(SERVER, "placement_unreachable")
+    world.hands.check = lambda h: "quiet"  # type: ignore[method-assign,assignment,return-value]
+    report = _reconcile(world, record={"status": "failed"})
+    assert world.index.entries(SERVER) != [] and report.unknown == [f"{SERVER}/check"]
+    assert world.index.quarantine_reason(SERVER) == "check_invalid"
+
+
+def test_r3_f5_an_identity_invalid_row_after_release_is_not_evidence_of_absence(world: World) -> None:
+    """r3 F5: a post-release ``list`` whose rows do not prove their identity must not authorize deleting a charge."""
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, 4242, "boot"))
+    original = world.hands.list
+    calls: list[int] = []
+
+    def list_() -> Mapping[str, pl.Inventory]:
+        calls.append(1)
+        if len(calls) == 1:
+            return original()
+        return {pl.run_hash("other-task", NONCE): pl.Inventory("not-the-hashed-task", NONCE, (1,))}
+
+    world.hands.list = list_  # type: ignore[method-assign]
+    report = _reconcile(world, record={"status": "failed"})
+    assert world.index.entries(SERVER) != [] and report.released == []
+    assert world.index.quarantine_reason(SERVER) == "inventory_invalid"
+
+
+def test_r3_f6_a_read_only_receipt_listing_draft_paths_is_refused_before_the_verifier(
+        tmp_path: Path, clock: FakeClock, settings: pl.PlacementSettings, monkeypatch: pytest.MonkeyPatch) -> None:
+    """r3 F6: only a write run drafts files; the verifier would write a remote path list to disk before refusing."""
+    doc = json.loads(receipt(1))
+    doc["import"]["paths"] = [{"path": "x" * 50}] * 100
+    world = World(tmp_path, clock, settings, pl.FakeProvider(outputs(receipt=json.dumps(doc).encode())))
+    verified: list[Path] = []
+    monkeypatch.setattr(pl.write_boundary, "verify", lambda path, *args: verified.append(path) or ({}, None))
+    with pytest.raises(pl.PlacementImportRefused, match="receipt"):
+        finish(world)
+    assert verified == []
+
+
+def test_r3_census_a_cancel_during_upload_stops_the_next_request(world: World, settings: pl.PlacementSettings) -> None:
+    """r3 census (F3 class): a cancel accepted while inputs upload must stop the next chunk request."""
+    original = world.hands.put
+    puts: list[int] = []
+
+    def put(h: str, name: str, sha256: str, total: int, offset: int, chunk: bytes, *, timeout: float) -> int:
+        puts.append(offset)
+        if len(puts) == 1:
+            assert world.run.cancel("client-1") == "cancel_marked"
+        return original(h, name, sha256, total, offset, chunk, timeout=timeout)
+
+    world.hands.put = put  # type: ignore[method-assign]
+    with pytest.raises(pl.PlacementError, match="placement_upload_cancelled"):
+        pl.upload(world.hands, world.h, {"prompt": b"p" * 200}, settings, world.clock,
+                  cancelled=world.run.cancel_marked)
+    assert puts == [0]
