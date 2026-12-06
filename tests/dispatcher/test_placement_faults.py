@@ -1290,3 +1290,28 @@ def test_r2_f9_marker_check_and_change_hold_the_marker_lock(world: World, monkey
     observed = world.index.quarantine_marker(SERVER)
     assert observed is not None and world.index.clear_quarantine_if(SERVER, observed)
     assert unlocked == []
+
+
+@pytest.mark.parametrize("invocation", ["", "x" * 200, "../unit", 7])
+def test_r2_census_a_start_reply_that_names_no_valid_invocation_is_refused(world: World, invocation: object) -> None:
+    """r2 census (remote value trusted): the invocation id is stored and matched against the seal, so it must be a
+    bounded identifier; any other reply is an unknown start, fenced and settled typed."""
+    original = world.hands.start
+
+    def start(h: str, n: int, digest: str) -> str:
+        original(h, n, digest)
+        return invocation  # type: ignore[return-value]
+
+    world.hands.start = start  # type: ignore[method-assign]
+    assert world.run.start(1, "inputs") is None
+    assert (world.record()["status"], world.record()["error"]) == ("failed", "placement_start_unknown")
+
+
+def test_r2_census_a_result_path_that_climbs_out_of_the_state_directory_is_refused(world: World,
+                                                                                    tmp_path: Path) -> None:
+    """r2 census (durable root): the containment test is lexical, so a ``..`` segment must not reach outside it."""
+    assert finish(world) == 0
+    escape = world.state / ".." / "escaped" / "final.json"
+    assert world.run.commit(escape) == "failed"
+    assert world.record()["error"] == "placement_path_invalid"
+    assert not (tmp_path / "escaped").exists() and world.fleet.messages == []

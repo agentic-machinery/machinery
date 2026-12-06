@@ -154,11 +154,9 @@ def _mkdir_durable(directory: Path, root: Path) -> None:
     Each level's parent is synced whether this call created it or found it: another writer may have created a
     shared directory and not yet synced its parent, and its name alone proves nothing after a power loss.
     """
-    try:
-        levels = directory.relative_to(root).parts
-    except ValueError:
-        raise PlacementError("placement_path_invalid", f"{directory} is outside {root}") from None
+    _check_within(directory, root)
     cursor = root
+    levels = directory.relative_to(root).parts
     for part in levels:
         cursor = cursor / part
         try:
@@ -777,7 +775,7 @@ class PlacementRun:
         except (HandsReplyLost, HandsUnreachable, TimeoutError, ValueError):
             self._start_failed(n, "placement_start_unknown")
             return None
-        if not isinstance(invocation, str) or not invocation:
+        if not isinstance(invocation, str) or not _ID.fullmatch(invocation):
             self._start_failed(n, "placement_start_unknown")
             return None
         with self._locked() as record:
@@ -1116,8 +1114,8 @@ def _verify_file(path: Path, entry: Mapping[str, Any]) -> bytes:
 
 
 def _check_within(directory: Path, root: Path) -> None:
-    """Main installs only under its own task state directory, whose durability it owns."""
-    if not directory.is_relative_to(root):
+    """Main writes only below a root whose durability it owns; the test is lexical, so ``..`` is refused."""
+    if not directory.is_relative_to(root) or ".." in directory.relative_to(root).parts:
         raise PlacementError("placement_path_invalid", f"{directory} is outside {root}")
 
 
