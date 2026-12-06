@@ -1311,17 +1311,19 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/installed-wheel"
-          product-venv/bin/python -I -m venv product-consumer
-          product-consumer/bin/python -I -m pip install --disable-pip-version-check --no-input \
+          # Name the venv .venv to match release_cut.py and the host so pinned
+          # product tests asserting /.venv/bin/python pass.
+          product-venv/bin/python -I -m venv product-consumer/.venv
+          product-consumer/.venv/bin/python -I -m pip install --disable-pip-version-check --no-input \
             --no-index --find-links wheelhouse --require-hashes --requirement consumer.lock
-          product-consumer/bin/python -I -m pip check --disable-pip-version-check
+          product-consumer/.venv/bin/python -I -m pip check --disable-pip-version-check
 
       - name: Collect the product's tests with the candidate first
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/installed-wheel"
           product="$GITHUB_WORKSPACE/product"
-          candidate="$work/product-consumer/bin/python"
+          candidate="$work/product-consumer/.venv/bin/python"
           wheel="$(find "$work/dist" -maxdepth 1 -name 'lu_machinery-*-py3-none-any.whl')"
           version="$(python -I -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["project"]["version"])' "$work/src/pyproject.toml")"
           commit="$(git -C "$product" rev-parse HEAD)"
@@ -1343,7 +1345,7 @@ jobs:
           set -euo pipefail
           work="$RUNNER_TEMP/installed-wheel"
           product="$GITHUB_WORKSPACE/product"
-          candidate="$work/product-consumer/bin/python"
+          candidate="$work/product-consumer/.venv/bin/python"
           state="$(mktemp -d "$work/key-state.XXXXXX")"
           mapfile -t tests < "$work/key-tests.txt"
           cd "$product"
@@ -1361,7 +1363,7 @@ jobs:
           set -euo pipefail
           work="$RUNNER_TEMP/installed-wheel"
           product="$GITHUB_WORKSPACE/product"
-          candidate="$work/product-consumer/bin/python"
+          candidate="$work/product-consumer/.venv/bin/python"
           plan="$work/affected-product.json"
           jq -j '.tests[] + "\u0000"' "$plan" > "$work/affected-tests"
           mapfile -d '' -t tests < "$work/affected-tests"
