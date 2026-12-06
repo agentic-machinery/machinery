@@ -9,6 +9,48 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.98"></a>
+## [0.1.98] - 2026-12-06
+
+### Added
+
+- Native Grok route with verified login save-back and its own pool (#2133, supersedes #2151) ([#2155](https://github.com/agentic-machinery/machinery/pull/2155))
+- Auto-dispatch review and record custody for release PRs (#2140) ([#2160](https://github.com/agentic-machinery/machinery/pull/2160))
+- Show and filter the emitting server ([#2172](https://github.com/agentic-machinery/machinery/pull/2172))
+- Show the server for each live agent ([#2171](https://github.com/agentic-machinery/machinery/pull/2171))
+- Pace every paid pool against its owner reset model ([#2173](https://github.com/agentic-machinery/machinery/pull/2173))
+- Run unpinned dispatches on the account furthest behind pace ([#2174](https://github.com/agentic-machinery/machinery/pull/2174))
+- Per-repo git leftovers report at /api/git/cleanup?repo= ([#2189](https://github.com/agentic-machinery/machinery/pull/2189))
+- Sweep every fleet repo and prove branch safety by PR head SHA ([#2190](https://github.com/agentic-machinery/machinery/pull/2190))
+
+### Changed
+
+- Run affected product tests against machinery PR wheels ([#2142](https://github.com/agentic-machinery/machinery/pull/2142))
+- Bump filelock to 4.3.2 to close security alerts ([#2144](https://github.com/agentic-machinery/machinery/pull/2144))
+- Register overflow root #2145 for the machinery epics stream ([#2150](https://github.com/agentic-machinery/machinery/pull/2150))
+- Grant a path when approving a step that writes it ([#2148](https://github.com/agentic-machinery/machinery/pull/2148))
+- Document native Grok dispatch (#2158) ([#2162](https://github.com/agentic-machinery/machinery/pull/2162))
+
+### Fixed
+
+- Credit an unchanged landing of the dispatch branch ([#2149](https://github.com/agentic-machinery/machinery/pull/2149))
+- Hold new launches while the release contract canary runs (#2132) ([#2143](https://github.com/agentic-machinery/machinery/pull/2143))
+- Stop charging base-branch content in a merge to the worker (#2153) ([#2154](https://github.com/agentic-machinery/machinery/pull/2154))
+- Run consumer acceptance before tagging and make dry run opt-in (#2138) ([#2156](https://github.com/agentic-machinery/machinery/pull/2156))
+- Exclude editorial calls from PR round budgets ([#2157](https://github.com/agentic-machinery/machinery/pull/2157))
+- Use the native Grok route for evaluations ([#2161](https://github.com/agentic-machinery/machinery/pull/2161))
+- Preserve published Cursor Grok verdicts ([#2167](https://github.com/agentic-machinery/machinery/pull/2167))
+- Clean up release cut work directories ([#2168](https://github.com/agentic-machinery/machinery/pull/2168))
+- Preserve the checkout when checklist takes --repo ([#2166](https://github.com/agentic-machinery/machinery/pull/2166))
+- Disable inline TruffleHog suppressions ([#2169](https://github.com/agentic-machinery/machinery/pull/2169))
+- Build installed-wheel product-consumer venv in a .venv directory ([#2176](https://github.com/agentic-machinery/machinery/pull/2176))
+- Warm routing-budget before contending startup warmers ([#2175](https://github.com/agentic-machinery/machinery/pull/2175))
+- Judge bound lesson review independence by lesson writer ([#2179](https://github.com/agentic-machinery/machinery/pull/2179))
+- Refresh the product adoption snapshot with the candidate wheel before consumer tests ([#2187](https://github.com/agentic-machinery/machinery/pull/2187))
+- End ordinary turns when a Stop hook cannot bootstrap ([#2194](https://github.com/agentic-machinery/machinery/pull/2194))
+- Book warm write workers at steady use plus one shared test-burst pool ([#2193](https://github.com/agentic-machinery/machinery/pull/2193))
+- Narrow Ukrainian cited-fact triggers and refuse whitespace-wrapped parenthetical glosses ([#2195](https://github.com/agentic-machinery/machinery/pull/2195))
+
 <a id="v0.1.97"></a>
 ## [0.1.97] - 2026-12-05
 
@@ -2400,7 +2442,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.97...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.98...HEAD
+[0.1.98]: https://github.com/agentic-machinery/machinery/compare/v0.1.97...v0.1.98
 [0.1.97]: https://github.com/agentic-machinery/machinery/compare/v0.1.96...v0.1.97
 [0.1.96]: https://github.com/agentic-machinery/machinery/compare/v0.1.95...v0.1.96
 [0.1.95]: https://github.com/agentic-machinery/machinery/compare/v0.1.94...v0.1.95
