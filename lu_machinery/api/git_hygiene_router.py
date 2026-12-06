@@ -809,8 +809,13 @@ def _store_pr_rows(index: _PrIndex, rows: list[dict[str, Any]], total: int, *, r
         index.failure = None if complete else "pr_index_incomplete"
         index.as_of = _isoformat_z(datetime.now(UTC))
         index.refreshed_at = now
-        # An index that is not exactly GitHub's count is read in full again, but not at every report.
-        index.refill_at = 0.0 if complete else now + _PR_REFILL_RETRY_S
+        # An index that is not exactly GitHub's count is read in full again, but not at every report: a full
+        # read that is still not complete waits before the next one. A refresh never moves that time, or its
+        # reads (every minute) would keep postponing the full one.
+        if complete:
+            index.refill_at = 0.0
+        elif replace:
+            index.refill_at = now + _PR_REFILL_RETRY_S
         index.ready = True
 
 

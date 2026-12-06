@@ -211,8 +211,12 @@ def test_stale_branch_upstream_gone(tmp_path: Path, monkeypatch) -> None:
     index.complete, index.failure, index.refill_at = False, "pr_index_incomplete", time.monotonic() + 1000
     view = git_hygiene_router._pr_view(_PUBLIC_SLUG, tmp_path / "repo")
     assert (view["status"], view["reason"]) == ("unavailable", "pr_index_incomplete")
+    # A refresh that finds the index still incomplete leaves the time of the next full read alone.
+    index.refill_at = 5.0
+    git_hygiene_router._store_pr_rows(index, [], len(index.rows) - 1, replace=False)
+    assert index.refill_at == 5.0 and not index.complete
     git_hygiene_router.fill_pr_index(_PUBLIC_SLUG, tmp_path / "repo")
-    assert 99 not in index.rows and index.complete and index.failure is None
+    assert 99 not in index.rows and index.complete and index.failure is None and index.refill_at == 0.0
     warming = _leftovers(tmp_path / "again", monkeypatch, warm=False).json()
     assert warming["availability"] == "partial" and "pull_requests:warming" in warming["error"]
     assert {row["class"] for row in warming["local_branches"]} <= {"unknown", "protected", "running task"}
