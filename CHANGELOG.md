@@ -9,6 +9,20 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.99"></a>
+## [0.1.99] - 2026-12-06
+
+### Added
+
+- Show weekly CTO retros and how their decisions were delivered ([#2183](https://github.com/agentic-machinery/machinery/pull/2183))
+- Daily read-only issue-upkeep report across the fleet ([#2207](https://github.com/agentic-machinery/machinery/pull/2207))
+- Fleet hygiene page and metrics from the leftovers report ([#2209](https://github.com/agentic-machinery/machinery/pull/2209))
+
+### Fixed
+
+- Admit typed run_id and run_attempt workflow inputs ([#2198](https://github.com/agentic-machinery/machinery/pull/2198))
+- Name the real cause when the message plane mode cannot be resolved ([#2203](https://github.com/agentic-machinery/machinery/pull/2203))
+
 <a id="v0.1.98"></a>
 ## [0.1.98] - 2026-12-06
 
@@ -2442,7 +2456,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.98...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.99...HEAD
+[0.1.99]: https://github.com/agentic-machinery/machinery/compare/v0.1.98...v0.1.99
 [0.1.98]: https://github.com/agentic-machinery/machinery/compare/v0.1.97...v0.1.98
 [0.1.97]: https://github.com/agentic-machinery/machinery/compare/v0.1.96...v0.1.97
 [0.1.96]: https://github.com/agentic-machinery/machinery/compare/v0.1.95...v0.1.96
