@@ -868,6 +868,97 @@ def test_hook_driver_without_tmpdir_uses_the_system_temporary_directory(release,
     assert result.stderr == ""
 
 
+# Every bootstrap layer a Stop hook passes: the deployed wrapper whose interpreter cannot start,
+# the native entry with a refused binding, the AGY/Claude shell entry and driver_state run directly.
+_STOP_BOOTSTRAP_LAYERS = [
+    *((mode, layer) for mode in ("agy-stop-hook", "claude-stop-hook")
+      for layer in ("wrapper", "entry", "shell", "driver-state")),
+    *(("codex-goal-driver-stop", layer) for layer in ("wrapper", "entry")),
+]
+# (decision key, decision, diagnostic key) of each Stop refusal by session.
+_STOP_REFUSALS = {
+    ("agy-stop-hook", "ordinary"): ("decision", "allow", "reason"),
+    ("agy-stop-hook", "driver"): ("decision", "continue", "reason"),
+    ("claude-stop-hook", "ordinary"): (None, None, "systemMessage"),
+    ("claude-stop-hook", "driver"): ("decision", "block", "reason"),
+}
+
+
+@pytest.mark.parametrize("session", ["ordinary", "driver"])
+@pytest.mark.parametrize(("mode", "layer"), _STOP_BOOTSTRAP_LAYERS)
+def test_stop_hook_bootstrap_failure_ends_ordinary_turns_keeps_driver_continuation(
+    release, tmp_path, binding, mode, layer, session,
+):
+    """Defect class: a Stop hook that answers continue, block or exit 2 on a bootstrap failure
+    outside a driver session re-enters Stop forever (#2191: the AGY desktop loop; Codex treats a
+    Stop exit 2 as continue, and the native wrapper turned goal-driver-stop's exit 1 into 2)."""
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), **binding.env,
+           "LU_HOST_CONTEXT": str(tmp_path / "absent-host.json")}
+    if session == "driver":
+        env.update(LU_DRIVER_STATE_FILE=str(tmp_path / "driver-state"), SESSION_HANDOFF_AGENT="driver")
+    if layer == "wrapper":
+        argv = ["/bin/sh", "-c", native_hook_command(mode, python=tmp_path / "absent-python")]
+    elif layer == "entry":
+        argv = ["/bin/sh", "-c", native_hook_command(mode, python=binding.python)]
+    elif layer == "shell":
+        env["LU_PYTHON"] = str(tmp_path / "absent-python")
+        argv = ["bash", str(release / "lu_machinery/agy_hooks/driver_state_inject.sh"), mode]
+    else:
+        argv = [str(binding.python), "-I", "-B", "-m", "lu_machinery.driver_state", mode]
+    result = subprocess.run(argv, check=False, input="{}", text=True, capture_output=True,
+                            cwd=tmp_path, env=env, timeout=60)
+    if mode == "codex-goal-driver-stop":
+        # Codex reads a Stop exit 2 as a continuation; this hook never blocks, in any session.
+        assert result.returncode == 1 and result.stdout == "", (result.returncode, result.stdout, result.stderr)
+        return
+    assert result.returncode == 0, result.stderr
+    answer = json.loads(result.stdout)
+    key, decision, diagnostic = _STOP_REFUSALS[mode, session]
+    assert set(answer) == {diagnostic, *([key] if key else [])}, answer
+    assert key is None or answer[key] == decision, answer
+    assert answer[diagnostic].startswith("HOOK-BOOTSTRAP-FAILED"), answer
+
+
+def test_interactive_hook_takes_roots_only_from_the_binding(release, product, tmp_path, binding):
+    """Defect class: hook roots derived from env or worktree metadata instead of the protected
+    binding (#100). An interactive desktop session has no launcher roots: with
+    LEARN_UKRAINIAN_PRIMARY_REPO_ROOT unset the AGY hooks resolve from the binding, and a value
+    naming a primary planted in a worktree's gitfile refuses before its interpreter can run."""
+    desktop = tmp_path / "desktop"
+    desktop.mkdir()
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), **binding.env}
+
+    def run(mode, cwd, **extra):
+        return subprocess.run(["/bin/sh", "-c", native_hook_command(mode, python=binding.python)],
+                              check=False, input=json.dumps({"workspacePaths": [str(cwd)]}), text=True,
+                              capture_output=True, cwd=cwd, env={**env, **extra}, timeout=60)
+
+    for mode in ("agy-stop-hook", "agy-pretool-hook"):
+        resolved = run(mode, desktop)
+        assert resolved.returncode == 0, resolved.stderr
+        assert json.loads(resolved.stdout) == {"decision": "allow"}, resolved.stderr
+
+    planted = tmp_path / "planted"
+    worktree = product / ".worktrees/dispatch/worker/task"
+    subprocess.run(["git", "-C", str(product), "worktree", "add", "-q", str(worktree), "topic"],
+                   check=True, capture_output=True, env=_git_env())
+    admin = planted / ".git/worktrees/task"
+    admin.mkdir(parents=True)
+    (admin / "gitdir").write_text(f"{worktree}/.git\n")
+    (worktree / ".git").write_text(f"gitdir: {admin}\n")
+    marker = tmp_path / "planted-interpreter-ran"
+    interpreter = planted / ".venv/bin/python"
+    interpreter.parent.mkdir(parents=True)
+    interpreter.write_text(f"#!/bin/sh\nprintf ran > {shlex.quote(str(marker))}\nexit 1\n")
+    interpreter.chmod(0o755)
+    for mode, decision in (("agy-stop-hook", "allow"), ("agy-pretool-hook", "deny")):
+        refused = run(mode, worktree, LEARN_UKRAINIAN_PRIMARY_REPO_ROOT=str(planted))
+        assert refused.returncode == 0, refused.stderr
+        answer = json.loads(refused.stdout)
+        assert answer["decision"] == decision and "[legacy_conflict]" in answer["reason"], answer
+    assert not marker.exists()
+
+
 def test_workspace_session_audits_the_configured_primary_and_names_its_interpreter(release, product, tmp_path, binding):
     """Defect class: a guard silently skipping the protected checkouts a non-Git project directory
     (the CTO workspace) can reach, or failing before its diagnostic. With LU_PRODUCT_ROOT unset and a

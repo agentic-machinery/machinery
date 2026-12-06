@@ -4,10 +4,14 @@
 # The product, shared-state anchor and interpreter come from the one hook rule,
 # project_host_context (lib/project_interpreter.sh), before any directory
 # change or Python start; never from this script's location. Without that
-# context the hook answers in its mode's native refusal shape: AGY Stop
-# continues, other AGY entries deny, Claude Stop blocks and Claude
-# SessionStart/UserPromptSubmit stops. With it, an ordinary session and a
-# driver-hook failure keep the fail-open fallback: a JSON object and exit 0.
+# context the hook answers in its mode's native refusal shape: other AGY
+# entries deny and Claude SessionStart/UserPromptSubmit stops. A Stop refusal
+# keeps the turn going (AGY continue, Claude block) only in a driver session;
+# any other session ends the turn with the diagnostic, since a continuation
+# nothing can satisfy re-enters Stop forever (#2191; the contract is in
+# lu_machinery/agent_runtime/agy_hook_config.py). With the context, an
+# ordinary session and a driver-hook failure keep the fail-open fallback: a
+# JSON object and exit 0.
 mode="${1:-agy-hook}"
 case "$mode" in
   agy-hook|agy-stop-hook|agy-pretool-hook|claude-hook|claude-stop-hook) ;;
@@ -17,11 +21,24 @@ case "$mode" in
   agy-stop-hook|agy-pretool-hook) fallback='{"decision": "allow"}' ;;
   *) fallback='{}' ;;
 esac
+# The launcher exports both for a driver session (agy_hook_config.DRIVER_SESSION_ENV).
+driver_session() { [ -n "${LU_DRIVER_STATE_FILE:-}" ] && [ -n "${SESSION_HANDOFF_AGENT:-}" ]; }
+reason='HOOK-BOOTSTRAP-FAILED: hook context unavailable.'
 case "$mode" in
-  agy-stop-hook) refusal='{"decision":"continue","reason":"HOOK-BOOTSTRAP-FAILED: hook context unavailable."}' ;;
-  agy-*) refusal='{"decision":"deny","reason":"HOOK-BOOTSTRAP-FAILED: hook context unavailable."}' ;;
-  claude-stop-hook) refusal='{"decision":"block","reason":"HOOK-BOOTSTRAP-FAILED: hook context unavailable."}' ;;
-  *) refusal='{"continue":false,"stopReason":"HOOK-BOOTSTRAP-FAILED: hook context unavailable."}' ;;
+  agy-stop-hook)
+    if driver_session; then
+      refusal='{"decision":"continue","reason":"'"$reason"'"}'
+    else
+      refusal='{"decision":"allow","reason":"'"$reason"'"}'
+    fi ;;
+  agy-*) refusal='{"decision":"deny","reason":"'"$reason"'"}' ;;
+  claude-stop-hook)
+    if driver_session; then
+      refusal='{"decision":"block","reason":"'"$reason"'"}'
+    else
+      refusal='{"systemMessage":"'"$reason"'"}'
+    fi ;;
+  *) refusal='{"continue":false,"stopReason":"'"$reason"'"}' ;;
 esac
 bootstrap_failed() {
   cat >/dev/null 2>&1
@@ -37,7 +54,7 @@ source "$code/lu_machinery/lib/project_interpreter.sh" || bootstrap_failed "inst
 project_host_context || bootstrap_failed
 py="$LU_PYTHON"
 # Ordinary sessions have no driver gate and need no temporary files.
-if [ -z "${LU_DRIVER_STATE_FILE:-}" ] || [ -z "${SESSION_HANDOFF_AGENT:-}" ]; then
+if ! driver_session; then
   cat >/dev/null
   echo "$fallback"
   exit 0
