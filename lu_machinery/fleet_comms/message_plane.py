@@ -95,6 +95,21 @@ class AuthorityCutoverRefusedError(ControlPlaneError):
         self.reason_code = reason_code
 
 
+class InvalidPlaneModeError(ValueError):
+    """An explicit or ``FLEET_COMMS_MESSAGE_PLANE`` mode value that names no plane mode."""
+
+
+def plane_mode_failure(exc: ValueError) -> str:
+    """Log line for a :func:`resolve_plane_mode` failure, naming its cause but never the value.
+
+    Only :class:`InvalidPlaneModeError` means the mode value is wrong; any other
+    ``ValueError`` comes from locating the configured default (``machinery_path``).
+    """
+    if isinstance(exc, InvalidPlaneModeError):
+        return "invalid FLEET_COMMS_MESSAGE_PLANE value; reporting mode=invalid"
+    return f"message plane default mode config unavailable ({type(exc).__name__}); reporting mode=invalid"
+
+
 def _configured_default_plane_mode() -> PlaneMode:
     """Read message_plane.default_mode from fleet_communications.yaml (fail-open off).
 
@@ -148,7 +163,7 @@ def resolve_plane_mode(raw: str | None = None) -> PlaneMode:
         return value  # type: ignore[return-value]
     if value in {"dual-write", "dualwrite"}:
         return "dual_write"
-    raise ValueError(
+    raise InvalidPlaneModeError(
         f"invalid FLEET_COMMS_MESSAGE_PLANE={value!r} "
         "(use off|shadow|dual_write|authority)"
     )
@@ -756,11 +771,9 @@ def read_plane_status(
     mode_error: str | None = None
     try:
         mode: PlaneMode | str = resolve_plane_mode()
-    except ValueError:
+    except ValueError as exc:
         # Opaque code — do not echo exception / env value to HTTP clients.
-        logger.warning(
-            "invalid FLEET_COMMS_MESSAGE_PLANE value; reporting mode=invalid"
-        )
+        logger.warning(plane_mode_failure(exc))
         mode = "invalid"
         mode_error = "invalid_mode"
 
