@@ -417,10 +417,17 @@ def test_monitor_startup_warms_routing_budget_before_contending_background_warme
     # Keep the startup wait short so a lock convoy surfaces immediately as 503.
     monkeypatch.setattr(state_router, "_routing_budget_running_cold_wait_s", lambda: 0.25)
     monkeypatch.setattr(state_router, "ROUTING_BUDGET_STARTUP_COLD_WAIT_S", 0.05)
+    # Exercise cold-boot Cursor cache miss with on-demand refreshes enabled:
+    # startup warmup must not kick a second Cursor probe before start_periodic_refresh().
+    monkeypatch.setenv("CODEXBAR_ON_DEMAND_REFRESH", "1")
+    subscription_usage._reset_cursor_usage_state_for_tests()
+    cursor_kicks: list[str] = []
+    monkeypatch.setattr(subscription_usage, "trigger_cursor_background_refresh", lambda: cursor_kicks.append("cursor"))
 
     def compute(**kwargs):
         with delegate_router._TASK_SCAN_LOCK:
             events.append("routing_budget_computed")
+        subscription_usage.get_cursor_lane_usage()
         kwargs["task_generation"].append(state_router._tasks_content_token(kwargs["tasks_dir"]))
         return {
             "agents": {"codex": {"in_flight": 1}},
@@ -445,6 +452,8 @@ def test_monitor_startup_warms_routing_budget_before_contending_background_warme
         assert isinstance(response.json().get("pools"), dict)
         assert events[0] == "routing_budget_computed", f"background warmers raced routing-budget: {events}"
         assert set(events[1:]) >= {"warm_projection_cache", "steering_refresh", "start_periodic_refresh"}
+        assert cursor_kicks == [], f"startup warmup launched duplicate on-demand Cursor refresh: {cursor_kicks}"
+        assert subscription_usage._on_demand_refresh_enabled() is True
 
     asyncio.run(scenario())
 
