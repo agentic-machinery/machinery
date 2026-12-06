@@ -1,0 +1,7 @@
+{
+  "dispositions": [
+    "tests/security/fixtures/s0b-redaction/fs|s0b-fixture-gpl-pkg|GPL-3.0-only",
+    "tests/security/fixtures/s0b-redaction/fs|s0b-fixture-gpl-pkg|GPL-3.0",
+    "tests/security/fixtures/s0b-redaction/fs|s0b-fixture-stale-pkg|MPL-2.0"
+  ]
+}

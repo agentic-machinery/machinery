@@ -1,15 +1,12 @@
 name: Security
 
+# DRAFT FIXTURE ONLY (#1428 S0b, AC-02). Never merged: points every fleet
+# security family at the synthetic fixtures in tests/security/fixtures/s0b-redaction
+# so one public-visibility run proves redacted logs, summaries and receipts.
 on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened]
-  merge_group:
-    branches: [main]
-    types: [checks_requested]
-  schedule:
-    - cron: "43 21 * * *"
-  workflow_dispatch:
 
 permissions: {}
 
@@ -19,26 +16,35 @@ jobs:
       contents: read
     uses: ./.github/workflows/fleet-security.yml # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
     with:
-      run-actionlint: true
-      run-shellcheck: true
-      shellcheck-paths: |
-        .github
-        .githooks|error
-        lu_machinery|error
-        packaging|error
-        agents_extensions|error
-      shellcheck-severity: style
       run-zizmor: true
       zizmor-paths: |
-        .github/workflows
-        .github/actions
+        tests/security/fixtures/s0b-redaction/workflows
       run-secret-scan: true
       require-trufflehog-ignore: true
       secret-scan-required-extensions: .py
       run-trivy-fs: true
       trivy-fs-targets: |
-        package-lock.json
-        uv.lock
-      trivy-scanners: vuln,license
+        tests/security/fixtures/s0b-redaction/fs
+      trivy-fs-pip-lock-files: |
+        tests/security/fixtures/s0b-redaction/requirements-lock.txt
+      trivy-scanners: vuln,license,misconfig
       trivy-severity: HIGH,CRITICAL
       trivy-include-dev-deps: true
+      trivy-license-policy-file: tests/security/fixtures/s0b-redaction/license-policy.json
+      run-trivy-iac: true
+      trivy-iac-scanners: dockerfile
+      trivy-iac-targets: tests/security/fixtures/s0b-redaction/fs/Dockerfile
+      run-trivy-image: true
+      trivy-image-scanners: vuln,license
+      trivy-image-targets: build|tests/security/fixtures/s0b-redaction/fs/Dockerfile|tests/security/fixtures/s0b-redaction/fs
+
+  receipt-probe:
+    name: Print the reusable receipt output
+    needs: [fleet-security]
+    if: always()
+    runs-on: ubuntu-26.04
+    permissions: {}
+    steps:
+      - env:
+          RECEIPT: ${{ needs.fleet-security.outputs.receipt }}
+        run: printf 'reusable receipt: %s\n' "$RECEIPT"

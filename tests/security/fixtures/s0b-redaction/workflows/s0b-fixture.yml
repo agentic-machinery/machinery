@@ -1,0 +1,11 @@
+# Synthetic zizmor fixture (never run): template injection from an issue title.
+name: S0b redaction fixture
+on:
+  issues:
+    types: [opened]
+permissions: {}
+jobs:
+  fixture:
+    runs-on: ubuntu-26.04
+    steps:
+      - run: echo "${{ github.event.issue.title }}"
