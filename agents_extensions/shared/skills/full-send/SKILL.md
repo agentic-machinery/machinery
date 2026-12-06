@@ -234,6 +234,19 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
 
     Require exit 0 and a residue-free receipt. `merge_closeout` checks worktree and branch
     residue and removes no worktree.
+
+    **Leftovers read** — each pass of a driver, custodian or steward (never a dispatched worker),
+    read the repository's leftovers report once:
+    `curl -s "http://127.0.0.1:8765/api/git/cleanup?repo=<fleet repository key>"`. Act only on
+    HTTP 200 with `availability: ok` and `public: true`. Anything else (a 504 on a cold first
+    read, `partial`, `unavailable`, `public: false`) is unknown, never "nothing left over":
+    report it to `claude-cto`. For each distinct PR number that is `merged` on a branch row, a
+    driver or custodian runs `merge_closeout` (above) once. It removes only that PR's own head
+    branch, so a review or rescue branch at the same tip stays; a read-only steward reports the
+    PR numbers instead. Report every row that remains, every worktree row (`merge_closeout`
+    removes none; see `workflow.md` § Post-merge cleanup), and every `closed`, `no-PR` or
+    `unknown` row to `claude-cto`, with the `counts` above zero. Delete nothing by hand; the
+    cleanup timer deletes.
 11. **Dispose of the linked issues.** The worker reports the evidence it has on the merged
     SHA before it exits. The driver or custodian closes each named issue as completed once
     it has the step-10 receipt and the remaining acceptance evidence. If evidence is

@@ -4,23 +4,30 @@ Mounted at /api/git in main.py.
 
 Endpoints:
     GET /api/git/cleanup        Stale branches and removable worktrees
+    GET /api/git/cleanup?repo=<fleet repository key>
+                                Every branch and worktree of one fleet repository, each with a class
     GET /api/git/pull-requests  Open PRs and merge-queue state per fleet repository
 """
 
 from __future__ import annotations
 
 import asyncio
+import bisect
+import dataclasses
 import os
 import re
 import subprocess
+import threading
 import time
 import tomllib
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, TypeGuard
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import JSONResponse
 from pydantic import AfterValidator, BaseModel
 
@@ -33,6 +40,7 @@ from lu_machinery.orchestration.fleet_repos import (
     FleetRepoError,
     load_fleet_repos,
     resolve_active_fleet_repo,
+    resolve_fleet_repo,
 )
 from lu_machinery.orchestration.task_record_store import (
     candidate_task_record_names,
@@ -166,10 +174,11 @@ _BRANCH_FIELDS = "%00".join((
 ))
 
 
-def _list_local_branches(cwd: Path) -> list[dict[str, Any]]:
+def _list_local_branches(cwd: Path) -> list[dict[str, Any]] | None:
+    """The local branches, or ``None`` when git cannot list them (never an empty list for a failed read)."""
     code, stdout, _stderr = _run_git(["for-each-ref", f"--format={_BRANCH_FIELDS}", "refs/heads"], cwd=cwd)
     if code != 0:
-        return []
+        return None
 
     branches: list[dict[str, Any]] = []
     # ``split("\n")``, not ``splitlines()``: a name may hold a character that one splits on (U+2028, U+0085).
@@ -194,9 +203,10 @@ def _list_local_branches(cwd: Path) -> list[dict[str, Any]]:
     return branches
 
 
-def _list_worktrees(cwd: Path) -> list[dict[str, Any]]:
+def _list_worktrees(cwd: Path) -> list[dict[str, Any]] | None:
+    """The worktrees, or ``None`` when git cannot list them (never an empty list for a failed read)."""
     code, stdout, _stderr = _run_git(["worktree", "list", "--porcelain"], cwd=cwd)
-    return parse_worktree_list(stdout) if code == 0 else []
+    return parse_worktree_list(stdout) if code == 0 else None
 
 
 # Parallel git processes for the per-branch and per-worktree probes.
@@ -431,13 +441,19 @@ def _active_task_ids(tasks_dir: Path, candidates: set[str]) -> set[str]:
     if not candidates:
         return set()
     try:
-        names = [name for name in os.listdir(tasks_dir) if name.endswith(".json")]
+        names = sorted(name for name in os.listdir(tasks_dir) if name.endswith(".json"))
     except OSError:
         return set()
     active: set[str] = set()
     for task_id in candidates:
         prefix = task_record_path(Path(), task_id).stem
-        located = candidate_task_record_names(task_id, [name for name in names if name.startswith(prefix)])
+        # The sorted names that start with the prefix are one run; a scan of every name per candidate
+        # costs seconds on a store of 15,000 records when a report asks about a thousand branches.
+        first = bisect.bisect_left(names, prefix)
+        last = first
+        while last < len(names) and names[last].startswith(prefix):
+            last += 1
+        located = candidate_task_record_names(task_id, names[first:last])
         if any(task_id in _running_ids_in_record(tasks_dir / name, tasks_dir) for name in located):
             active.add(task_id)
     return active
@@ -453,10 +469,10 @@ def _dispatch_task_ids(path: Path) -> set[str]:
     return ids
 
 
-def _list_worktrees_and_active_ids(project_root: Path, tasks_dir: Path) -> tuple[list[dict[str, Any]], set[str]]:
+def _list_worktrees_and_active_ids(project_root: Path, tasks_dir: Path) -> tuple[list[dict[str, Any]] | None, set[str]]:
     worktrees = _list_worktrees(project_root)
     dispatch_ids: set[str] = set()
-    for record in worktrees:
+    for record in worktrees or []:
         if record.get("path"):
             dispatch_ids |= _dispatch_task_ids(Path(record["path"]))
     return worktrees, _active_task_ids(tasks_dir, dispatch_ids)
@@ -507,6 +523,7 @@ def _worktree_reason(upstream_gone: bool, fully_merged_to_main: bool, clean: boo
 
 
 def compute_git_cleanup(project_root: Path | None = None, *, tasks_dir: Path | None = None) -> CleanupReport:
+    """Raises :class:`GitReadError` when git cannot list the branches or worktrees."""
     if project_root is None:
         project_root = resolve_context().roots.live_repo_root
     records = tasks_dir if tasks_dir is not None else default_tasks_dir()
@@ -518,8 +535,11 @@ def compute_git_cleanup(project_root: Path | None = None, *, tasks_dir: Path | N
         worktree_future = pool.submit(_list_worktrees_and_active_ids, project_root, records)
         main_future = pool.submit(_resolve_main, project_root)
         branches = _list_local_branches(project_root)
-        merged = _branches_merged_to_main(branches, project_root, main_future.result())
+        main_sha = main_future.result()
+        merged = _branches_merged_to_main(branches, project_root, main_sha) if branches is not None else {}
         worktrees, active_task_ids = worktree_future.result()
+    if branches is None or worktrees is None:
+        raise GitReadError("git could not list the branches or worktrees")
     checked_out_branches = {
         record["branch"]
         for record in worktrees
@@ -594,21 +614,573 @@ def compute_git_cleanup(project_root: Path | None = None, *, tasks_dir: Path | N
     )
 
 
+# --- Per-repository leftovers (GET /api/git/cleanup?repo=<fleet repository key>) ---------------------
+#
+# Lists a fleet repository's local branches, live remote branches and worktrees with one class each, so
+# the PR steward can see what a merged PR left behind. Reads only: git for the local state, GitHub for the
+# pull requests and the remote heads. A PR is matched to a branch by its tip (the PR's head commit) first
+# and by the branch name second; the issue is derived from the PR's closing references or the branch name
+# and never stored. A read that fails is reported as unavailable, never as an empty list or a zero.
+
+LEFTOVERS_TTL_S = 120.0
+CLASS_PROTECTED = "protected"
+CLASS_RUNNING = "running task"
+CLASS_OPEN = "open PR"
+CLASS_MERGED = "merged"
+CLASS_CLOSED = "closed"
+CLASS_NO_PR = "no-PR"
+# A row whose class a failed read leaves undecided; it is never counted as a leftover or as clean.
+CLASS_UNKNOWN = "unknown"
+CLASSES = (CLASS_PROTECTED, CLASS_RUNNING, CLASS_OPEN, CLASS_MERGED, CLASS_CLOSED, CLASS_NO_PR, CLASS_UNKNOWN)
+NO_PR_STALE_DAYS = 7
+WORKTREE_IDLE_HOURS = 24
+_GRAPHQL_TIMEOUT_S = 30.0
+_PAGE_SIZE = 100
+# 100,000 pull requests or branches: past this the read is refused, never cut short.
+_PAGE_LIMIT = 1000
+# A refresh of the index re-reads pull requests updated this long before the newest one it holds.
+_PR_REFRESH_OVERLAP_S = 300
+_PR_REFRESH_MIN_INTERVAL_S = 60.0
+_PR_FILL_RETRY_S = 120.0
+_PR_STATES = {"OPEN": "open", "MERGED": "merged", "CLOSED": "closed"}
+_SHA = re.compile(r"[0-9a-f]{40}", re.ASCII)
+_ISSUE_IN_BRANCH = re.compile(r"(?:issue-)?([0-9]{1,7})(?:-|$)", re.ASCII)
+_ORIGIN_PREFIXES = ("https://github.com/", "ssh://git@github.com/", "git@github.com:")
+
+_PR_QUERY = (
+    "query($owner: String!, $name: String!, $after: String) { repository(owner: $owner, name: $name) {"
+    f" pullRequests(states: [OPEN, MERGED, CLOSED], first: {_PAGE_SIZE}, after: $after,"
+    " orderBy: {field: UPDATED_AT, direction: DESC}) { totalCount pageInfo { hasNextPage endCursor }"
+    " nodes { number state headRefName headRefOid updatedAt closingIssuesReferences(first: 10) { nodes { number } } } } } }"
+)
+_REFS_QUERY = (
+    "query($owner: String!, $name: String!, $after: String) { repository(owner: $owner, name: $name) {"
+    f" defaultBranchRef {{ name }} refs(refPrefix: \"refs/heads/\", first: {_PAGE_SIZE}, after: $after) {{"
+    " totalCount pageInfo { hasNextPage endCursor } nodes { name target { oid ... on Commit { committedDate } } } } } }"
+)
 
 
+class GitReadError(RuntimeError):
+    """A git read failed, so a report built from it would show a failure as an empty list."""
 
 
+class _ReadFailed(Exception):
+    """A GitHub read failed; ``reason`` is a stable code."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
+def _graphql(cwd: Path, query: str, **variables: str) -> dict[str, Any]:
+    """One GitHub GraphQL read; ``data`` of the answer, or ``_ReadFailed``."""
+    args = ["gh", "api", "graphql", "-f", f"query={query}"]
+    for name, value in variables.items():
+        args += ["-f", f"{name}={value}"]
+    try:
+        proc = github_client.run(args, cwd=cwd, capture_output=True, text=True, timeout=_GRAPHQL_TIMEOUT_S, check=False)
+    except subprocess.TimeoutExpired:
+        raise _ReadFailed("github_timeout") from None
+    except github_client.GitHubRateLimited:
+        raise _ReadFailed("github_rate_limited") from None
+    except OSError:
+        raise _ReadFailed("github_unavailable") from None
+    try:
+        document = json_depth.loads(proc.stdout or "", max_depth=512)
+    except (ValueError, RecursionError):
+        raise _ReadFailed("github_unavailable" if proc.returncode != 0 else "github_invalid_response") from None
+    data = document.get("data") if isinstance(document, dict) else None
+    if proc.returncode != 0 or not isinstance(data, dict) or document.get("errors"):
+        raise _ReadFailed("github_unavailable" if proc.returncode != 0 else "github_invalid_response")
+    return data
 
 
+def _connection(data: dict[str, Any], name: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``(repository, repository.<name> connection)`` of an answer, or ``_ReadFailed``."""
+    repository = data.get("repository")
+    connection = repository.get(name) if isinstance(repository, dict) else None
+    if not isinstance(repository, dict) or not isinstance(connection, dict):
+        raise _ReadFailed("github_invalid_response")
+    info = connection.get("pageInfo")
+    if (not isinstance(info, dict) or type(info.get("hasNextPage")) is not bool
+            or not isinstance(connection.get("nodes"), list) or type(connection.get("totalCount")) is not int):
+        raise _ReadFailed("github_invalid_response")
+    return repository, connection
 
 
+def _pages(cwd: Path, query: str, connection_name: str, owner: str, name: str) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+    """Each page's ``(repository, connection)``, in GitHub's order, up to the page limit."""
+    after: str | None = None
+    for _ in range(_PAGE_LIMIT):
+        variables = {"owner": owner, "name": name}
+        if after:
+            variables["after"] = after
+        repository, connection = _connection(_graphql(cwd, query, **variables), connection_name)
+        yield repository, connection
+        after = connection["pageInfo"].get("endCursor")
+        if not connection["pageInfo"]["hasNextPage"]:
+            return
+        if not isinstance(after, str) or not after:
+            raise _ReadFailed("github_invalid_response")
+    raise _ReadFailed("page_limit")
 
 
+def _pull_request_record(node: object) -> dict[str, Any]:
+    """The fields of one PR node the report needs, or ``_ReadFailed`` for a node that lacks them."""
+    if not isinstance(node, dict):
+        raise _ReadFailed("github_invalid_response")
+    number, head, oid = node.get("number"), node.get("headRefName"), node.get("headRefOid")
+    state, updated = _PR_STATES.get(node.get("state")), node.get("updatedAt")  # type: ignore[arg-type]
+    closing = node.get("closingIssuesReferences")
+    closing_nodes = closing.get("nodes") if isinstance(closing, dict) else None
+    if (type(number) is not int or number < 1 or state is None or not isinstance(head, str)
+            or not (oid is None or (isinstance(oid, str) and _SHA.fullmatch(oid))) or not isinstance(updated, str)
+            or not isinstance(closing_nodes, list)
+            or not all(isinstance(item, dict) and type(item.get("number")) is int for item in closing_nodes)):
+        raise _ReadFailed("github_invalid_response")
+    return {"number": number, "state": state, "head_ref": head, "head_sha": oid, "updated_at": updated,
+            "issues": sorted(item["number"] for item in closing_nodes)}
 
 
+@dataclass
+class _PrIndex:
+    """Every PR of one repository by number: the facts that decide a branch's class never change once
+    a PR is closed, so the index is read in full once per process and then kept current by reading only
+    the PRs updated since (newest first), not the whole history on every report."""
 
+    rows: dict[int, dict[str, Any]] = dataclasses.field(default_factory=dict)
+    ready: bool = False  # a full read finished
+    complete: bool = False  # the rows are exactly GitHub's count of PRs
+    total: int | None = None
+    newest: str = ""
+    as_of: str | None = None
+    refreshed_at: float = 0.0
+    filling: bool = False
+    failure: str | None = None
+    retry_at: float = 0.0
+    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+
+
+# slug (lowercased) -> index. In-process, like ``_merged_memo``.
+_pr_indexes: dict[str, _PrIndex] = {}
+_pr_indexes_lock = threading.Lock()
+
+
+def _read_pr_pages(cwd: Path, owner: str, name: str, *, since: str | None) -> tuple[list[dict[str, Any]], int]:
+    """The PR records read newest-updated first, until a page ends before ``since`` (all when ``None``), and GitHub's count."""
+    rows: list[dict[str, Any]] = []
+    total = 0
+    for _repository, connection in _pages(cwd, _PR_QUERY, "pullRequests", owner, name):
+        total = connection["totalCount"]
+        page = [_pull_request_record(node) for node in connection["nodes"]]
+        rows.extend(page)
+        if since is not None and page and page[-1]["updated_at"] < since:
+            break
+    return rows, total
+
+
+def _store_pr_rows(index: _PrIndex, rows: list[dict[str, Any]], total: int) -> None:
+    for row in rows:
+        index.rows[row["number"]] = row
+    index.newest = max((row["updated_at"] for row in index.rows.values()), default="")
+    index.total = total
+    index.complete = len(index.rows) == total
+    index.ready = True
+    index.failure = None if index.complete else "pr_index_incomplete"
+    index.as_of = _isoformat_z(datetime.now(UTC))
+    index.refreshed_at = time.monotonic()
+
+
+def fill_pr_index(slug: str, cwd: Path) -> None:
+    """Read the whole PR history of ``slug`` into its index (the one slow read of a process)."""
+    owner, _, name = slug.partition("/")
+    with _pr_indexes_lock:
+        index = _pr_indexes.setdefault(slug.lower(), _PrIndex())
+    with index.lock:
+        index.filling = True
+        try:
+            rows, total = _read_pr_pages(cwd, owner, name, since=None)
+            index.rows = {}
+            _store_pr_rows(index, rows, total)
+        except _ReadFailed as exc:
+            index.failure = exc.reason
+            index.retry_at = time.monotonic() + _PR_FILL_RETRY_S
+        finally:
+            index.filling = False
+
+
+def _refresh_pr_index(index: _PrIndex, slug: str, cwd: Path) -> None:
+    """Fold the PRs updated since the index's newest one (less an overlap) into it; a failure leaves it stale."""
+    owner, _, name = slug.partition("/")
+    since = _isoformat_z(datetime.fromisoformat(index.newest.replace("Z", "+00:00")) - timedelta(seconds=_PR_REFRESH_OVERLAP_S)) if index.newest else None
+    try:
+        rows, total = _read_pr_pages(cwd, owner, name, since=since)
+        _store_pr_rows(index, rows, total)
+    except _ReadFailed as exc:
+        index.failure = f"pr_refresh_failed:{exc.reason}"
+        index.refreshed_at = time.monotonic()
+
+
+def _pr_view(slug: str, cwd: Path) -> dict[str, Any]:
+    """The PR index as the report reads it: ``status`` ok or unavailable (with ``reason``), and lookups by tip and name.
+
+    The first read of a repository starts the full fill in the background and answers ``warming``; a ready
+    index is refreshed with one cheap read at most every :data:`_PR_REFRESH_MIN_INTERVAL_S`.
+    """
+    key = slug.lower()
+    with _pr_indexes_lock:
+        index = _pr_indexes.get(key)
+        start_fill = index is None or (not index.ready and not index.filling and time.monotonic() >= index.retry_at)
+        if index is None:
+            index = _pr_indexes[key] = _PrIndex()
+        if start_fill:
+            index.filling = True
+    if start_fill:
+        threading.Thread(target=fill_pr_index, args=(slug, cwd), name="git-pr-index-fill", daemon=True).start()
+    due = index.ready and not index.filling and time.monotonic() - index.refreshed_at >= _PR_REFRESH_MIN_INTERVAL_S
+    if due and index.lock.acquire(blocking=False):
+        try:
+            _refresh_pr_index(index, slug, cwd)
+        finally:
+            index.lock.release()
+    if not index.ready:
+        return {"status": "unavailable", "reason": index.failure or "warming", "indexed": 0, "total": index.total,
+                "as_of": index.as_of, "by_sha": {}, "by_name": {}}
+    by_sha: dict[str, list[dict[str, Any]]] = {}
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    for row in list(index.rows.values()):
+        if row["head_sha"]:
+            by_sha.setdefault(row["head_sha"], []).append(row)
+        by_name.setdefault(row["head_ref"], []).append(row)
+    usable = index.complete and not (index.failure or "").startswith("pr_refresh_failed")
+    return {"status": "ok" if usable else "unavailable", "reason": None if usable else index.failure,
+            "indexed": len(index.rows), "total": index.total, "as_of": index.as_of, "by_sha": by_sha, "by_name": by_name}
+
+
+def _read_remote_heads(cwd: Path, slug: str) -> tuple[list[dict[str, Any]], str | None]:
+    """``(live branches of the repository on GitHub, its default branch)``; ``_ReadFailed`` unless every branch was read."""
+    owner, _, name = slug.partition("/")
+    heads: list[dict[str, Any]] = []
+    total = 0
+    default: str | None = None
+    for repository, connection in _pages(cwd, _REFS_QUERY, "refs", owner, name):
+        total = connection["totalCount"]
+        ref = repository.get("defaultBranchRef")
+        default = ref.get("name") if isinstance(ref, dict) and isinstance(ref.get("name"), str) else default
+        for node in connection["nodes"]:
+            target = node.get("target") if isinstance(node, dict) else None
+            oid = target.get("oid") if isinstance(target, dict) else None
+            if (not isinstance(node, dict) or not isinstance(target, dict) or not isinstance(node.get("name"), str)
+                    or not (isinstance(oid, str) and _SHA.fullmatch(oid))):
+                raise _ReadFailed("github_invalid_response")
+            committed = target.get("committedDate")
+            heads.append({"name": node["name"], "tip": oid, "committed_at": committed if isinstance(committed, str) else None})
+    if len(heads) != total:
+        raise _ReadFailed("remote_heads_incomplete")
+    return heads, default
+
+
+def _origin_matches(checkout: Path, repo: FleetRepo) -> bool:
+    """Whether the checkout's ``origin`` is one of the registry row's slugs (https or ssh, case-insensitive)."""
+    code, stdout, _stderr = _run_git(["config", "--get", "remote.origin.url"], cwd=checkout)
+    url = stdout.strip().lower()
+    return code == 0 and any(
+        url == f"{prefix}{slug.lower()}{suffix}"
+        for slug in repo.slugs for prefix in _ORIGIN_PREFIXES for suffix in ("", ".git")
+    )
+
+
+def _issue_from_branch(name: str | None) -> list[int]:
+    """The issue number a branch's last path segment starts with (``1526-fix-x``, ``issue-1526``), if any."""
+    match = _ISSUE_IN_BRANCH.match(name.rsplit("/", 1)[-1]) if name else None
+    return [int(match.group(1))] if match else []
+
+
+def _best_pull_request(name: str | None, tip: str | None, view: dict[str, Any]) -> tuple[dict[str, Any], str] | None:
+    """The PR a branch belongs to, and how it matched (``tip`` or ``name``).
+
+    Open beats closed, a tip match beats a name match, and the newest PR number breaks a tie.
+    """
+    found: dict[int, tuple[dict[str, Any], str]] = {}
+    for row in view["by_name"].get(name, []) if name else []:
+        found[row["number"]] = (row, "name")
+    for row in view["by_sha"].get(tip, []) if tip else []:
+        found[row["number"]] = (row, "tip")
+    return max(found.values(), key=lambda item: (item[0]["state"] == "open", item[1] == "tip", item[0]["number"]),
+               default=None)
+
+
+def _leftover_row(
+    *, name: str | None, tip: str | None, committed_at: str | None, protected: bool, running: bool, view: dict[str, Any],
+    decidable: bool,
+) -> dict[str, Any]:
+    """One branch or worktree: its class, and the PR and issue it belongs to."""
+    match = _best_pull_request(name, tip, view) if view["status"] == "ok" else None
+    row: dict[str, Any] = {"tip_sha": tip, "last_commit_at": committed_at, "pr": None, "issue": None}
+    if protected:
+        row["class"] = CLASS_PROTECTED
+    elif not decidable:
+        row["class"] = CLASS_UNKNOWN
+    elif running:
+        row["class"] = CLASS_RUNNING
+    elif view["status"] != "ok":
+        row["class"] = CLASS_UNKNOWN
+    else:
+        row["class"] = {"open": CLASS_OPEN, "merged": CLASS_MERGED, "closed": CLASS_CLOSED}[match[0]["state"]] if match else CLASS_NO_PR
+    if match:
+        pr, matched_by = match
+        row["pr"] = {"number": pr["number"], "state": pr["state"], "matched_by": matched_by,
+                     "tip_is_pr_head": bool(tip) and tip == pr["head_sha"]}
+        if pr["issues"]:
+            row["issue"] = {"numbers": pr["issues"], "source": "closing_reference"}
+    if row["issue"] is None and (numbers := _issue_from_branch(name)):
+        row["issue"] = {"numbers": numbers, "source": "branch_name"}
+    return row
+
+
+def _age_s(timestamp: str | None, now: datetime) -> float | None:
+    if not timestamp:
+        return None
+    try:
+        return (now - datetime.fromisoformat(timestamp.replace("Z", "+00:00"))).total_seconds()
+    except ValueError:
+        return None
+
+
+def _section(failure: str | None, **extra: Any) -> dict[str, Any]:
+    return {"status": "ok" if failure is None else "unavailable", "reason": failure, **extra}
+
+
+def _unavailable_leftovers(key: str, slug: str | None, reason: str) -> dict[str, Any]:
+    """A report of a repository that could not be read at all: no rows and no counts, never an empty list."""
+    return {"repo": key, "repository": slug, "availability": "unavailable", "error": reason,
+            "computed_at": _isoformat_z(datetime.now(UTC)), "sections": {}, "counts": None,
+            "local_branches": None, "remote_branches": None, "worktrees": None}
+
+
+def _worktree_commit_times(records: list[dict[str, Any]], cwd: Path) -> dict[str, str] | None:
+    """Commit time (ISO, UTC) by commit for every worktree HEAD; ``None`` when git cannot say."""
+    heads = sorted({record["head"] for record in records if record.get("head") and set(record["head"]) != {"0"}})
+    if not heads:
+        return {}
+    code, stdout, _stderr = _run_git(["log", "--no-walk=unsorted", "--format=%H %ct", *heads], cwd=cwd)
+    if code != 0:
+        return None
+    times: dict[str, str] = {}
+    for line in stdout.split("\n"):
+        sha, _, stamp = line.partition(" ")
+        if sha and stamp.isdigit():
+            times[sha] = _isoformat_z(datetime.fromtimestamp(int(stamp), UTC))
+    return times if set(heads) <= set(times) else None
+
+
+def compute_repo_leftovers(
+    project_root: Path, key: str, *, tasks_dir: Path | None = None, repos: dict[str, FleetRepo] | None = None,
+) -> dict[str, Any]:
+    """The leftovers report of one fleet repository.
+
+    ``availability`` is ``ok`` only when every section was read; ``partial`` when some failed (``error`` names
+    them and the rows they feed stay ``unknown`` and uncounted); ``unavailable`` when the repository itself
+    could not be read. A count is ``None`` when a section it depends on was not read, never 0.
+    """
+    records = tasks_dir if tasks_dir is not None else default_tasks_dir()
+    started = time.perf_counter()
+    now = datetime.now(UTC)
+    try:
+        registry = repos if repos is not None else load_fleet_repos()
+        repo = registry[key]
+        slug = resolve_active_fleet_repo(key, repos=registry).active_github
+    except (FleetRepoError, KeyError):
+        return _unavailable_leftovers(key, None, "repository_resolution_failed")
+    if not _REPOSITORY_SLUG.fullmatch(slug):
+        return _unavailable_leftovers(key, None, "invalid_repository")
+    try:
+        _repo, checkout = resolve_fleet_repo(key, primary_root=project_root, repos=registry)
+    except FleetRepoError:
+        return _unavailable_leftovers(key, slug, "checkout_unavailable")
+    if not _origin_matches(checkout, repo):
+        # The Monitor may be served from another repository's checkout: never answer for it.
+        return _unavailable_leftovers(key, slug, "checkout_identity_mismatch")
+
+    def read_remote() -> tuple[list[dict[str, Any]], str | None]:
+        return _read_remote_heads(checkout, slug)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        remote_future = pool.submit(read_remote)
+        worktree_future = pool.submit(_list_worktrees, checkout)
+        branches = _list_local_branches(checkout)
+        worktrees = worktree_future.result()
+        view = _pr_view(slug, checkout)
+        try:
+            remote, default_branch = remote_future.result()
+            remote_failure = None
+        except _ReadFailed as exc:
+            remote, default_branch, remote_failure = None, None, exc.reason
+
+    local_failure = "git_branches_unreadable" if branches is None else None
+    worktree_failure = "git_worktrees_unreadable" if worktrees is None else None
+    times = _worktree_commit_times(worktrees, checkout) if worktrees else {}
+    if worktrees is not None and times is None:
+        worktree_failure = "git_worktree_commits_unreadable"
+    tasks_failure = None if records.is_dir() else "task_store_unreadable"
+
+    protected_names = {"main", "master", *([default_branch] if default_branch else [])}
+    # The primary checkout's branch and every branch checked out in an interactive session stay protected.
+    for index, record in enumerate(worktrees or []):
+        if record.get("branch") and (index == 0 or "interactive" in str(record.get("path"))):
+            protected_names.add(record["branch"])
+    # Task ids a branch or a worktree path can belong to, for the one read of the running tasks.
+    candidates: set[str] = set()
+    for branch in branches or []:
+        candidates.add(branch["name"].rsplit("/", 1)[-1])
+    for head in remote or []:
+        candidates.add(head["name"].rsplit("/", 1)[-1])
+    for record in worktrees or []:
+        if record.get("path"):
+            candidates |= _dispatch_task_ids(Path(record["path"]))
+    running_ids = _active_task_ids(records, candidates) if tasks_failure is None else set()
+    decidable = tasks_failure is None
+
+    def is_running(name: str) -> bool:
+        return name.rsplit("/", 1)[-1] in running_ids
+
+    checked_out = {record["branch"]: record for record in worktrees or [] if record.get("branch")}
+    local_rows: list[dict[str, Any]] | None = None
+    if branches is not None:
+        local_rows = []
+        for branch in branches:
+            name = branch["name"]
+            protected = name in protected_names
+            running = is_running(name) or (
+                name in checked_out and bool(_dispatch_task_ids(Path(checked_out[name].get("path", ""))) & running_ids))
+            row = _leftover_row(name=name, tip=branch["_full_sha"], committed_at=branch["last_commit_date"] or None,
+                                protected=protected, running=running, view=view, decidable=decidable)
+            local_rows.append({"name": _json_text(name), "worktree": name in checked_out, **row})
+    remote_rows: list[dict[str, Any]] | None = None
+    if remote is not None:
+        remote_rows = [
+            {"name": _json_text(head["name"]),
+             **_leftover_row(name=head["name"], tip=head["tip"], committed_at=head["committed_at"],
+                             protected=head["name"] in protected_names, running=is_running(head["name"]),
+                             view=view, decidable=decidable)}
+            for head in remote
+        ]
+    worktree_rows: list[dict[str, Any]] | None = None
+    if worktrees is not None and times is not None and worktree_failure is None:
+        worktree_rows = []
+        for index, record in enumerate(worktrees):
+            raw = record.get("path")
+            if not raw:
+                continue
+            path = Path(raw)
+            commit = record.get("head") or None
+            interactive = "interactive" in path.as_posix()
+            running = bool(_dispatch_task_ids(path) & running_ids)
+            row = _leftover_row(name=record.get("branch"), tip=commit, committed_at=times.get(commit or ""),
+                                protected=index == 0 or interactive, running=running, view=view, decidable=decidable)
+            try:
+                shown = path.relative_to(checkout).as_posix() if index else "."
+            except ValueError:
+                shown = path.name
+            worktree_rows.append({"path": _json_text(shown), "branch": _json_text(record["branch"]) if record.get("branch") else None,
+                                  "primary": index == 0, "locked": bool(record.get("locked")),
+                                  "prunable": bool(record.get("prunable")), **row})
+
+    sections = {
+        "local_branches": _section(local_failure),
+        "remote_branches": _section(remote_failure, source="github_heads"),
+        "worktrees": _section(worktree_failure),
+        "pull_requests": _section(view["reason"] if view["status"] != "ok" else None,
+                                  indexed=view["indexed"], total=view["total"], as_of=view["as_of"]),
+        "running_tasks": _section(tasks_failure),
+    }
+    classified = view["status"] == "ok" and decidable
+    counts = _leftover_counts(local_rows, remote_rows, worktree_rows, classified, now)
+    failures = [f"{name}:{section['reason']}" for name, section in sections.items() if section["status"] != "ok"]
+    return {
+        "repo": key,
+        "repository": slug,
+        "availability": "ok" if not failures else "partial" if len(failures) < len(sections) else "unavailable",
+        "error": ",".join(failures) or None,
+        "computed_at": _isoformat_z(now),
+        "performance_ms": round((time.perf_counter() - started) * 1000, 2),
+        "default_branch": default_branch,
+        "sections": sections,
+        "counts": counts,
+        "local_branches": local_rows,
+        "remote_branches": remote_rows,
+        "worktrees": worktree_rows,
+    }
+
+
+def _leftover_counts(
+    local: list[dict[str, Any]] | None, remote: list[dict[str, Any]] | None,
+    worktrees: list[dict[str, Any]] | None, classified: bool, now: datetime,
+) -> dict[str, Any]:
+    """Per-class totals and the plan's four success measures; each is ``None`` when a read it needs failed."""
+
+    def by_class(rows: list[dict[str, Any]] | None) -> dict[str, int] | None:
+        if rows is None:
+            return None
+        return {name: sum(1 for row in rows if row["class"] == name) for name in CLASSES}
+
+    def tip_is_closed_head(row: dict[str, Any]) -> bool:
+        pr = row["pr"]
+        return row["class"] in {CLASS_MERGED, CLASS_CLOSED} and bool(pr and pr["tip_is_pr_head"])
+
+    def age_over(row: dict[str, Any], seconds: float) -> bool:
+        age = _age_s(row["last_commit_at"], now)
+        return age is not None and age > seconds
+
+    measures: dict[str, int | None] = {
+        # Branches, local or remote, whose tip is a merged or closed PR's head: safe to delete.
+        "tip_at_merged_or_closed_pr_head": None,
+        # Remote branches that are not an open PR's, protected or a running task's.
+        "remote_leftovers": None,
+        # Local branches with no PR, last committed over a week ago.
+        "no_pr_local_older_than_7_days": None,
+        # Worktrees with no running task, last committed over a day ago (the commit date is the age).
+        "worktrees_idle_over_24_hours": None,
+    }
+    if classified:
+        if local is not None and remote is not None:
+            measures["tip_at_merged_or_closed_pr_head"] = sum(tip_is_closed_head(row) for row in [*local, *remote])
+        if remote is not None:
+            measures["remote_leftovers"] = sum(
+                row["class"] not in {CLASS_OPEN, CLASS_PROTECTED, CLASS_RUNNING} for row in remote)
+        if local is not None:
+            measures["no_pr_local_older_than_7_days"] = sum(
+                row["class"] == CLASS_NO_PR and age_over(row, NO_PR_STALE_DAYS * 86400) for row in local)
+        if worktrees is not None:
+            measures["worktrees_idle_over_24_hours"] = sum(
+                row["class"] not in {CLASS_PROTECTED, CLASS_RUNNING} and age_over(row, WORKTREE_IDLE_HOURS * 3600)
+                for row in worktrees)
+    return {
+        "local_branches": by_class(local), "remote_branches": by_class(remote), "worktrees": by_class(worktrees),
+        **measures,
+    }
+
+
+def withhold_leftovers(report: dict[str, Any]) -> dict[str, Any]:
+    """The report of a repository not confirmed public now: classes and counts only, no names, paths,
+    commits, PR or issue numbers (the rule ``/pull-requests`` applies to such a row)."""
+
+    def hide(row: dict[str, Any]) -> dict[str, Any]:
+        hidden = {**row, "tip_sha": None}
+        for field_name in ("name", "path", "branch"):
+            if field_name in hidden:
+                hidden[field_name] = None
+        if hidden.get("pr"):
+            hidden["pr"] = {**hidden["pr"], "number": None}
+        if hidden.get("issue"):
+            hidden["issue"] = {**hidden["issue"], "numbers": []}
+        return hidden
+
+    out = {**report, "public": False, "default_branch": None}
+    for name in ("local_branches", "remote_branches", "worktrees"):
+        if isinstance(report.get(name), list):
+            out[name] = [hide(row) for row in report[name]]
+    return out
 
 
 # Open pull requests, default-branch CI and the lu-machinery pin for every project in the fleet
@@ -1259,13 +1831,51 @@ async def pull_requests(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     ))
 
 
+def _default_cleanup(ctx: MonitorContext) -> CleanupReport:
+    try:
+        return compute_git_cleanup(ctx.roots.live_repo_root, tasks_dir=ctx.roots.batch_state_dir / "tasks")
+    except GitReadError:
+        raise HTTPException(status_code=503, detail="git_unavailable") from None
+
+
+def _repo_leftovers(ctx: MonitorContext, repo: str) -> dict[str, Any]:
+    return compute_repo_leftovers(ctx.roots.project_root, repo, tasks_dir=ctx.roots.batch_state_dir / "tasks")
+
+
+_default_cleanup_swr = swr_route("git-cleanup", GIT_CLEANUP_TTL_S)(_default_cleanup)
+# ``repo`` is checked against the registry before it reaches the cache, so the key set stays bounded.
+_repo_leftovers_swr = swr_route("git-leftovers", LEFTOVERS_TTL_S, vary=("repo",))(_repo_leftovers)
+
 
 @router.get("/cleanup", response_model=CleanupReport, response_model_exclude_none=True)
-@swr_route("git-cleanup", GIT_CLEANUP_TTL_S)
-def git_cleanup(ctx: MonitorContext = Depends(get_ctx)) -> CleanupReport:
+async def git_cleanup(response: Response, repo: str | None = None, ctx: MonitorContext = Depends(get_ctx)) -> Any:
     """Classify stale branches and removable worktrees without changing git state.
 
     Served from the last report with its true age (``X-Snapshot-Age-S``);
-    ``computed_at`` names when that report was taken.
+    ``computed_at`` names when that report was taken. Git that cannot list the
+    branches or worktrees is a 503, never an empty report.
+
+    ``?repo=<fleet repository key>`` answers instead with the leftovers of that repository
+    (see :func:`compute_repo_leftovers`): its local branches, live remote branches and worktrees, each with a
+    ``class`` (open PR, running task, merged, closed, no-PR, protected; ``unknown`` while a read it needs
+    failed), the PR and issue it belongs to, and counts for the hygiene success measures. An unknown key is a
+    404. ``availability`` is ``ok``, ``partial`` or ``unavailable`` with ``error`` naming each failed section;
+    the first read of a repository answers ``pull_requests: warming`` while its PR history loads. A repository
+    not confirmed public now keeps classes and counts only.
     """
-    return compute_git_cleanup(ctx.roots.live_repo_root, tasks_dir=ctx.roots.batch_state_dir / "tasks")
+    if repo is None:
+        return await _default_cleanup_swr(ctx=ctx, _swr_response=response)
+    try:
+        registry = await asyncio.to_thread(load_fleet_repos)
+    except FleetRepoError:
+        raise HTTPException(status_code=503, detail="registry_unavailable") from None
+    if repo not in registry:
+        raise HTTPException(status_code=404, detail="unknown_repository")
+    freshness = Response()
+    report = await _repo_leftovers_swr(ctx=ctx, repo=repo, _swr_response=freshness)
+    confirmed = await asyncio.to_thread(confirmed_public_by_key, ctx)
+    public = (repo, str(report.get("repository")).lower()) in confirmed
+    payload = {**report, "public": True} if public else withhold_leftovers(report)
+    # Only the freshness headers: the stand-in response's own length and type would describe an empty body.
+    headers = {name: value for name, value in freshness.headers.items() if name.lower().startswith(("x-snapshot-", "cache-control"))}
+    return JSONResponse(content=payload, headers=headers)
