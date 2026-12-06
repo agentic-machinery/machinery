@@ -47,4 +47,5 @@ jobs:
     steps:
       - env:
           RECEIPT: ${{ needs.fleet-security.outputs.receipt }}
-        run: printf 'reusable receipt: %s\n' "$RECEIPT"
+        run: |
+          printf 'reusable receipt: %s\n' "$RECEIPT"
