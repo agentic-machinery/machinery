@@ -442,10 +442,84 @@ def check_review_family(author_model: str | None, reviewer_model: str, *, review
         raise ValueError("review independence requires two known, different model families")
 
 
+_LESSON_SLUG_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+
+
+def _bound_lesson_writer(args, repo: Path, head_sha: str) -> tuple[str, str | None] | None:
+    """Resolve the writer family and optional task id of a bound lesson review from ``head_sha``.
+
+    Returns ``None`` for non-bound reviews and bound manifests whose ``kind`` is not ``lesson``.
+    Fails closed when a bound lesson manifest is malformed or its committed ``lesson-<n>.writer.yaml``
+    is missing, not a regular file, unreadable, or names no concrete model family.
+    """
+    manifest_arg = getattr(args, "review_attempt", None)
+    if not manifest_arg or getattr(args, "branch", None) or getattr(args, "pr", None):
+        return None
+    try:
+        manifest = yaml.safe_load(Path(manifest_arg).read_bytes())
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError(f"review independence: bound attempt manifest unreadable ({exc})") from None
+    if not isinstance(manifest, dict) or manifest.get("kind") != "lesson":
+        return None
+    level, slug, lesson = manifest.get("level"), manifest.get("slug"), manifest.get("lesson")
+    if (
+        not isinstance(level, str) or not _LESSON_SLUG_RE.fullmatch(level)
+        or not isinstance(slug, str) or not _LESSON_SLUG_RE.fullmatch(slug)
+        or type(lesson) is not int or lesson < 1
+    ):
+        raise ValueError("review independence: bound lesson manifest names no valid level, slug or lesson")
+    rel = f"curriculum/l2-uk-en/evidence/{level}/_state/{slug}/lesson-{lesson}.writer.yaml"
+    try:
+        listing = git._git(
+            repo, "--no-replace-objects", "ls-tree", "-z", "--full-tree", f"{head_sha}^{{tree}}", "--", rel,
+            isolate=True, strip=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"review independence: bound lesson writer record unavailable ({exc})") from None
+    entries = [entry for entry in listing.split("\0") if entry]
+    if len(entries) != 1 or "\t" not in entries[0]:
+        raise ValueError(f"review independence: bound lesson writer record {rel} is missing at {head_sha}")
+    header, entry_path = entries[0].split("\t", 1)
+    parts = header.split()
+    if len(parts) != 3 or entry_path != rel or parts[1] != "blob" or parts[0] not in ("100644", "100755"):
+        raise ValueError(f"review independence: bound lesson writer record {rel} is not a regular file at {head_sha}")
+    try:
+        raw = git._git(repo, "--no-replace-objects", "cat-file", "blob", parts[2], isolate=True, strip=False)
+        meta = yaml.safe_load(raw)
+    except (OSError, subprocess.SubprocessError, yaml.YAMLError) as exc:
+        raise ValueError(f"review independence: bound lesson writer record {rel} is unreadable ({exc})") from None
+    if not isinstance(meta, dict):
+        raise ValueError(f"review independence: bound lesson writer record {rel} is not a mapping")
+    from lu_machinery.review import second_seat
+
+    writer = None
+    for key in ("model", "writer"):
+        raw_id = meta.get(key)
+        if not isinstance(raw_id, str):
+            continue
+        try:
+            writer = second_seat.concrete_family(raw_id, what=f"lesson-{lesson}.writer.yaml {key}")
+            break
+        except second_seat.IdentityError:
+            continue
+    if writer is None:
+        raise ValueError(
+            f"review independence: lesson-{lesson}.writer.yaml names no writer model or seat that resolves to a family"
+        )
+    task_id = meta.get("task_id")
+    writer_task_id = task_id.strip() if isinstance(task_id, str) and task_id.strip() else None
+    return writer, writer_task_id
+
+
 def check_branch_author_families(
     args, repo: Path, repository: dict, head_sha: str, reviewer_model: str, low_tier: bool = False,
 ) -> str | None:
     """Keep a branch review outside every author family committed on the branch (FR-23, C-2902).
+
+    For a bound lesson review (``--review-attempt`` naming a ``kind: lesson`` manifest),
+    independence is judged against that lesson attempt's writer family from
+    ``lesson-<n>.writer.yaml`` at ``head_sha`` (matching the recorder's ``same_family_review``
+    rule), rather than every commit author on ``origin/main..head_sha``.
 
     Families are derived from the branch itself, read with the facts the
     verdict recorder accepts, whether or not ``--review-author-model`` is
@@ -471,6 +545,30 @@ def check_branch_author_families(
     )
     from lu_machinery.review.reviewer_resolver import review_task_id_comparison_keys
     from lu_machinery.review.security_paths import is_security_sensitive_change
+
+    lesson_writer = _bound_lesson_writer(args, repo, head_sha)
+    if lesson_writer is not None:
+        from lu_machinery.dispatcher.cli import ALIASES
+        from lu_machinery.review import second_seat
+
+        writer_family, writer_task_id = lesson_writer
+        resolved_agent = ALIASES.get(args.agent, args.agent)
+        try:
+            reviewer = second_seat.concrete_family(
+                _normalize_native_claude_alias(resolved_agent, reviewer_model), what="reviewer",
+            )
+        except (ValueError, second_seat.IdentityError):
+            reviewer = None
+        if writer_task_id:
+            reviewer_ids = review_task_id_comparison_keys(args.task_id or "", agent=resolved_agent)
+            if reviewer_ids & review_task_id_comparison_keys(writer_task_id):
+                raise ValueError("SELF_REVIEW_DETECTED: reviewer task equals the lesson writer task")
+        if not reviewer or reviewer == writer_family:
+            raise ValueError(
+                f"review independence: reviewer family {reviewer or 'unknown'} is not outside the lesson writer's "
+                f"family {[writer_family]}; choose a reviewer from another family"
+            )
+        return writer_task_id
 
     red_team = (args.review_mode or "").strip().casefold() == "red_team"
     try:
