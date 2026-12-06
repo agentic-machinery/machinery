@@ -234,6 +234,7 @@ tests/api/test_codexbar_usage.py
 tests/api/test_comms_metrics_switch.py
 tests/api/test_comms_plane_status_api.py
 tests/api/test_context_cost.py
+tests/api/test_cto_retros_router.py
 tests/api/test_delegate_api.py
 tests/api/test_delegate_router_cache.py
 tests/api/test_epics_registry_seed.py
