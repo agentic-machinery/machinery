@@ -988,3 +988,25 @@ def test_write_records_store_start_refs_or_none_and_never_guess(monkeypatch, cas
     else:
         assert record["task_start_remote_refs"] == expected[case]
         assert calls == ([] if case == "no-remote" else [("writer", "https://github.com/org/repo.git")])
+
+
+@pytest.mark.parametrize("damage", ["empty", "unreadable"])
+def test_worktrees_listing_refuses_an_empty_or_unreadable_store(tmp_path, monkeypatch, capsys, damage):
+    """Defect class: an empty (wrongly bound) or unreadable task store lists every tree as having no task
+    record, instead of failing (#2210)."""
+    from lu_machinery.dispatcher import git
+    from lu_machinery.orchestration import worktree_claims
+
+    primary, tasks = tmp_path / "primary", tmp_path / "tasks"
+    tasks.mkdir()
+    if damage == "unreadable":
+        (tasks / "writer.json").write_text("{not json")
+    monkeypatch.setattr(store, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(git, "resolve_repo", lambda _key: (primary, None))
+    monkeypatch.setattr(worktree_claims, "repository_registration",
+                        lambda _root: (primary, {primary, primary / ".worktrees/dispatch/claude/writer"}))
+
+    assert cli.main(["worktrees"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert ("holds no task record" if damage == "empty" else "task store unreadable") in captured.err

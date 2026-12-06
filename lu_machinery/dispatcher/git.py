@@ -2026,8 +2026,9 @@ def settle_worktree(record: dict, borrowed=lambda: False, salvage: bool = False,
         hold = _salvage_hold(tree, repo, untracked) if salvage else None
     except GitHubRefused:
         return disposition("retained", "github_deferred")
-    except (OSError, ValueError, KeyError, RecursionError, subprocess.SubprocessError):
-        return disposition("retained", "unknown")
+    except (OSError, ValueError, KeyError, RecursionError, subprocess.SubprocessError) as exc:
+        # The scheduled cleanup retries it (worker.RETRY_REASONS); the detail says what this attempt hit.
+        return disposition("retained", "unknown", f"{type(exc).__name__}: {exc}")
     published = head == remote or merged
     unpublished = not changed and record["mode"] != "read-only" and committed and not published
     if unpublished and not salvage:

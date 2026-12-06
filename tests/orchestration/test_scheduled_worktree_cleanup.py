@@ -76,6 +76,23 @@ def _per_branch_pull_reads(monkeypatch) -> None:
     monkeypatch.setattr(cleanup, "_read_pull_index", lambda repo: (_PerBranchPullIndex(repo), None))
 
 
+def test_detached_state_root_settles_from_the_product_checkout(configured_roots, monkeypatch) -> None:
+    """Defect class: the store-wide settlement retry is gated on an owner that no swept repository matches
+    (a state root that is no Git checkout), so it silently never runs (#2210)."""
+    from lu_machinery.dispatcher import worker
+
+    calls: list[bool] = []
+    monkeypatch.setattr(worker, "settle_left_worktrees", lambda salvage=False: calls.append(salvage))
+    assert not (cleanup.state_root() / ".git").exists()
+    owner = cleanup.default_public_repo()
+
+    assert cleanup.settle_terminal_worktrees(configured_roots.primary, apply=True, github=cleanup.GitHubReads()) is None
+    assert calls == []
+    report = cleanup.settle_terminal_worktrees(owner, apply=True, github=cleanup.GitHubReads())
+    assert calls == [True]
+    assert report is not None and report["error"] is None
+
+
 def test_default_repositories_come_from_configured_roots(tmp_path: Path, monkeypatch, capsys, configured_roots) -> None:
     """Defect class: a default repository taken from the state root or guessed as a sibling of another checkout.
 

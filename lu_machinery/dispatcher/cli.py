@@ -368,7 +368,7 @@ def build_parser() -> argparse.ArgumentParser:
         f"  .venv/bin/python {_DISPATCH} worktrees --repo public --all\n"
         "Outputs: JSON list; per tree: path, task_id, borrowers, status, worktree_disposition,\n"
         "  worktree_disposition_reason, age_s, size_bytes and no_task_record (no record names it).\n"
-        "Exit codes: 0 listed, 2 repository or records unavailable.\n"
+        "Exit codes: 0 listed, 2 repository unavailable, or the task store empty or unreadable.\n"
         "Related: docs/design/dispatch-v2.md.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -422,8 +422,15 @@ def _worktrees(repo_key: str | None, include_archive: bool) -> list[dict]:
     from lu_machinery.orchestration.worktree_claims import repository_registration
 
     main_root, registered = repository_registration(git.resolve_repo(repo_key)[0])
+    # An unread record or an empty (wrongly bound) store would list every tree as having no record: refuse instead.
+    try:
+        records = store.list_tasks(include_archive=include_archive, strict=True)
+    except ValueError as exc:
+        raise ValueError(f"task store unreadable ({str(exc).partition(';')[0]}); no tree is listed") from None
+    if not records:
+        raise ValueError(f"task store {store.tasks_dir()} holds no task record; no tree is listed")
     named: dict[str, list[dict]] = {}
-    for record in store.list_tasks(include_archive=include_archive):
+    for record in records:
         if isinstance(path := record.get("worktree_path"), str) and path:
             named.setdefault(os.path.realpath(path), []).append(record)
     rows = []
