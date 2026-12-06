@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -119,12 +120,71 @@ def _cleanup_fixture(tmp_path: Path, monkeypatch) -> Path:
         "ctx",
         app.state.ctx.with_roots(live_repo_root=repo, project_root=repo, batch_state_dir=batch_state),
     )
+    # The leftovers report answers only for a checkout whose origin is its registry row's: the fetch URL is
+    # the product's slug, and pushes still reach the bare remote.
+    _git(repo, "config", "remote.origin.pushurl", str(remote))
+    _git(repo, "remote", "set-url", "origin", f"https://github.com/{_PUBLIC_SLUG}.git")
     return repo
+
+
+_PUBLIC_SLUG = "learn-ukrainian/learn-ukrainian.github.io"
 
 
 def _report(tmp_path: Path, monkeypatch):
     repo = _cleanup_fixture(tmp_path, monkeypatch)
     return git_hygiene_router.compute_git_cleanup(repo)
+
+
+def _leftovers(tmp_path: Path, monkeypatch, *, warm: bool = True, public: bool = True, key: str = "public",
+               request: bool = True):
+    """``GET /api/git/cleanup?repo=<key>`` for the fixture repository (built under ``tmp_path`` unless a
+    test already built it), with GitHub answered from the fixture.
+
+    Pull requests: #11 merged at ``codex/merged-stale``'s tip, #12 closed at ``codex/upstream-gone``'s tip and
+    closing issue 77, #13 open for the name ``codex/dirty-gone`` (its head is another commit). The live remote
+    holds ``main``, ``codex/merged-stale``, ``codex/stray`` and the running dispatch's branch. With ``warm`` False the PR history is still loading;
+    with ``request`` False only the fixture and the stubs are set up.
+    """
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    repo = tmp_path / "repo" if (tmp_path / "repo").exists() else _cleanup_fixture(tmp_path, monkeypatch)
+    tip = lambda branch: _git(repo, "rev-parse", branch).strip()  # noqa: E731
+    stamp = "2026-12-06T00:00:00Z"
+    other, stray = "f" * 40, "e" * 40
+
+    def node(number, state, branch, oid, issues=()):
+        return {"number": number, "state": state, "headRefName": branch, "headRefOid": oid, "updatedAt": stamp,
+                "closingIssuesReferences": {"nodes": [{"number": n} for n in issues]}}
+
+    nodes = [
+        node(13, "OPEN", "codex/dirty-gone", other),
+        node(12, "CLOSED", "codex/upstream-gone", tip("codex/upstream-gone"), (77,)),
+        node(11, "MERGED", "codex/merged-stale", tip("codex/merged-stale")),
+    ]
+    heads = {"main": tip("main"), "codex/merged-stale": tip("codex/merged-stale"), "codex/stray": stray,
+             # pushed by the running dispatch whose task id is not the branch's last segment
+             "codex/active-dispatch-merged": tip("codex/active-dispatch-merged")}
+
+    def graphql(_cwd, query, **_variables):
+        page = {"hasNextPage": False, "endCursor": None}
+        if "pullRequests" in query:
+            return {"repository": {"pullRequests": {"totalCount": len(nodes), "pageInfo": page, "nodes": nodes}}}
+        refs = [{"name": name, "target": {"oid": oid, "committedDate": stamp}} for name, oid in heads.items()]
+        return {"repository": {"defaultBranchRef": {"name": "main"},
+                               "refs": {"totalCount": len(refs), "pageInfo": page, "nodes": refs}}}
+
+    monkeypatch.setattr(git_hygiene_router, "_graphql", graphql)
+    monkeypatch.setattr(git_hygiene_router, "_pr_indexes", {})
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key",
+                        lambda _ctx: frozenset({("public", _PUBLIC_SLUG)} if public else ()))
+    if warm:
+        git_hygiene_router.fill_pr_index(_PUBLIC_SLUG, repo)
+    else:  # the background fill never finishes: the history is still loading
+        monkeypatch.setattr(git_hygiene_router, "fill_pr_index", lambda *_args: None)
+    return TestClient(app).get(f"/api/git/cleanup?repo={key}") if request else None
+
+
+def _rows(body: dict, section: str, key: str = "name") -> dict:
+    return {row[key]: row for row in body[section]}
 
 
 def test_stale_branch_upstream_gone(tmp_path: Path, monkeypatch) -> None:
@@ -133,12 +193,55 @@ def test_stale_branch_upstream_gone(tmp_path: Path, monkeypatch) -> None:
     stale = {branch.name: branch for branch in result.stale_branches}
     assert stale["codex/upstream-gone"].upstream_gone is True
 
+    # The per-repository report: a closed PR at the tip, its issue from the PR's closing reference (never
+    # stored), an unknown key refused before anything is cached, and a PR history still loading is
+    # "unknown" with its reason, never "no-PR".
+    response = _leftovers(tmp_path, monkeypatch)
+    body = response.json()
+    assert response.status_code == 200 and body["availability"] == "ok" and body["error"] is None
+    gone = _rows(body, "local_branches")["codex/upstream-gone"]
+    assert gone["class"] == "closed"
+    assert gone["pr"] == {"number": 12, "state": "closed", "matched_by": "tip", "tip_is_pr_head": True}
+    assert gone["issue"] == {"numbers": [77], "source": "closing_reference"}
+    assert TestClient(app).get("/api/git/cleanup?repo=nope").status_code == 404
+    # A PR deleted on GitHub leaves the index larger than GitHub's count: that reads as unavailable with a
+    # reason (never a missing one), and a full read replaces the rows instead of keeping the stale one.
+    index = git_hygiene_router._pr_indexes[_PUBLIC_SLUG.lower()]
+    index.rows[99] = {**index.rows[11], "number": 99}
+    index.complete, index.failure, index.refill_at = False, "pr_index_incomplete", time.monotonic() + 1000
+    view = git_hygiene_router._pr_view(_PUBLIC_SLUG, tmp_path / "repo")
+    assert (view["status"], view["reason"]) == ("unavailable", "pr_index_incomplete")
+    # A refresh that finds the index still incomplete leaves the time of the next full read alone.
+    index.refill_at = 5.0
+    git_hygiene_router._store_pr_rows(index, [], len(index.rows) - 1, replace=False)
+    assert index.refill_at == 5.0 and not index.complete
+    git_hygiene_router.fill_pr_index(_PUBLIC_SLUG, tmp_path / "repo")
+    assert 99 not in index.rows and index.complete and index.failure is None and index.refill_at == 0.0
+    warming = _leftovers(tmp_path / "again", monkeypatch, warm=False).json()
+    assert warming["availability"] == "partial" and "pull_requests:warming" in warming["error"]
+    assert {row["class"] for row in warming["local_branches"]} <= {"unknown", "protected", "running task"}
+    assert warming["counts"]["tip_at_merged_or_closed_pr_head"] is None
+
 
 def test_stale_branch_merged_to_main(tmp_path: Path, monkeypatch) -> None:
     result = _report(tmp_path, monkeypatch)
 
     stale = {branch.name: branch for branch in result.stale_branches}
     assert stale["codex/merged-stale"].fully_merged_to_main is True
+
+    # Class column and the plan's success measures, from the live remote heads and the merged PR's head.
+    body = _leftovers(tmp_path, monkeypatch).json()
+    local, remote = _rows(body, "local_branches"), _rows(body, "remote_branches")
+    assert local["codex/merged-stale"]["class"] == "merged" and remote["codex/merged-stale"]["class"] == "merged"
+    assert local["codex/merged-stale"]["pr"]["tip_is_pr_head"] is True
+    assert remote["codex/stray"]["class"] == "no-PR" and remote["main"]["class"] == "protected"
+    assert local["codex/removable-merged"]["class"] == "no-PR"
+    counts = body["counts"]
+    assert counts["tip_at_merged_or_closed_pr_head"] == 3  # merged-stale local and remote, upstream-gone local
+    assert counts["remote_leftovers"] == 2  # merged-stale and stray; main is protected
+    assert counts["no_pr_local_older_than_7_days"] == 0 and counts["worktrees_idle_over_24_hours"] == 0
+    assert counts["local_branches"] == {
+        "protected": 2, "running task": 1, "open PR": 1, "merged": 1, "closed": 1, "no-PR": 1, "unknown": 0}
 
 
 def test_checked_out_branch_not_stale(tmp_path: Path, monkeypatch) -> None:
@@ -147,6 +250,17 @@ def test_checked_out_branch_not_stale(tmp_path: Path, monkeypatch) -> None:
     stale_names = {branch.name for branch in result.stale_branches}
     assert "codex/removable-merged" not in stale_names
     assert "codex/dirty-gone" not in stale_names
+
+    # A name match with another tip is an open PR whose branch moved; a repository not confirmed public keeps
+    # classes and counts only, with no names, commits or PR numbers.
+    body = _leftovers(tmp_path, monkeypatch).json()
+    moved = _rows(body, "local_branches")["codex/dirty-gone"]
+    assert moved["class"] == "open PR" and moved["pr"]["matched_by"] == "name" and moved["pr"]["tip_is_pr_head"] is False
+    hidden = _leftovers(tmp_path, monkeypatch, public=False).json()
+    assert hidden["public"] is False and hidden["counts"] == body["counts"]
+    assert all(row["name"] is None and row["tip_sha"] is None and row["last_commit_at"] is None
+               for row in hidden["local_branches"])
+    assert {row["pr"]["number"] for row in hidden["local_branches"] if row["pr"]} == {None}
 
 
 def test_clean_merged_worktree_is_removable(tmp_path: Path, monkeypatch) -> None:
@@ -168,6 +282,9 @@ def test_interactive_worktree_is_protected(tmp_path: Path, monkeypatch) -> None:
 
     protected = {worktree.branch: worktree for worktree in result.protected_worktrees}
     assert protected["codex/interactive-merged"].reason == "interactive session (contains 'interactive' in path)"
+    body = _leftovers(tmp_path, monkeypatch).json()
+    assert _rows(body, "worktrees", "branch")["codex/interactive-merged"]["class"] == "protected"
+    assert _rows(body, "worktrees", "branch")["main"]["primary"] is True
     assert "codex/interactive-merged" not in {worktree.branch for worktree in result.removable_worktrees}
 
 
@@ -176,7 +293,54 @@ def test_active_dispatch_worktree_is_protected(tmp_path: Path, monkeypatch) -> N
 
     protected = {worktree.branch: worktree for worktree in result.protected_worktrees}
     assert protected["codex/active-dispatch-merged"].reason == "active dispatch (matches .worktrees/dispatch/**)"
+    body = _leftovers(tmp_path, monkeypatch).json()
+    assert _rows(body, "worktrees", "branch")["codex/active-dispatch-merged"]["class"] == "running task"
+    assert _rows(body, "local_branches")["codex/active-dispatch-merged"]["class"] == "running task"
+    # The same branch on the live remote is the same running task, not a remote leftover.
+    assert _rows(body, "remote_branches")["codex/active-dispatch-merged"]["class"] == "running task"
     assert "codex/active-dispatch-merged" not in {worktree.branch for worktree in result.removable_worktrees}
+
+
+def test_git_read_failure_is_unavailable_never_an_empty_list(tmp_path: Path, monkeypatch) -> None:
+    """Defect class: git that cannot list the branches must not read as a repository with none (an empty
+    list a steward would take for "nothing left over", and a count of 0 for "clean")."""
+    _leftovers(tmp_path, monkeypatch, request=False)  # fixture, warm PR index, GitHub answers
+    real_run_git = git_hygiene_router._run_git
+
+    def failing(args, **kwargs):
+        return (128, "", "fatal: broken") if "for-each-ref" in args else real_run_git(args, **kwargs)
+
+    monkeypatch.setattr(git_hygiene_router, "_run_git", failing)
+    client = TestClient(app)
+    body = client.get("/api/git/cleanup?repo=public").json()
+    assert body["availability"] == "partial" and "local_branches:git_branches_unreadable" in body["error"]
+    assert body["local_branches"] is None and body["sections"]["local_branches"]["status"] == "unavailable"
+    assert body["counts"]["local_branches"] is None
+    assert body["counts"]["no_pr_local_older_than_7_days"] is None
+    assert body["counts"]["tip_at_merged_or_closed_pr_head"] is None
+    assert body["remote_branches"], "a read that did succeed stays visible"
+    plain = client.get("/api/git/cleanup")  # the plain report names the failed read too
+    assert plain.status_code == 200 and plain.json()["availability"] == "unavailable"
+    assert plain.json()["error"] == "git_unreadable" and plain.headers["x-snapshot-state"] == "unavailable"
+    monkeypatch.setattr(git_hygiene_router, "_run_git", real_run_git)
+    # The failed report was not kept: the next read is a fresh, complete one.
+    assert client.get("/api/git/cleanup?repo=public").json()["availability"] == "ok"
+
+    # Branch classes also need the worktree list and the task store: an unreadable one leaves the rows
+    # "unknown" and the counts null, never a class or a zero worked out from an empty list.
+    monkeypatch.setattr(git_hygiene_router, "_run_git",
+                        lambda args, **kwargs: (128, "", "") if "worktree" in args else real_run_git(args, **kwargs))
+    state_helpers.cache_invalidate()  # the complete report above is cached for its TTL
+    blind = client.get("/api/git/cleanup?repo=public").json()
+    assert "worktrees:git_worktrees_unreadable" in blind["error"] and blind["worktrees"] is None
+    assert {row["class"] for row in blind["local_branches"]} <= {"unknown", "protected"}
+    assert {row["worktree"] for row in blind["local_branches"]} == {None}
+    assert blind["counts"]["remote_leftovers"] is None and blind["counts"]["worktrees"] is None
+    monkeypatch.setattr(git_hygiene_router, "_run_git", real_run_git)
+    monkeypatch.setattr(git_hygiene_router, "_task_record_names", lambda _dir: None)
+    tasks = client.get("/api/git/cleanup?repo=public").json()
+    assert "running_tasks:task_store_unreadable" in tasks["error"]
+    assert tasks["counts"]["tip_at_merged_or_closed_pr_head"] is None
 
 
 def test_git_cleanup_reuses_cherry_answers_until_a_tip_moves(tmp_path: Path, monkeypatch) -> None:
