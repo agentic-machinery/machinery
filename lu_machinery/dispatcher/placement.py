@@ -326,8 +326,6 @@ def place(
         return Decision(MAIN, "placement: off")
     if canary and not canary_override:
         raise PlacementError("placement_canary_refused", "the canary needs the operator-local override")
-    if server == MAIN:
-        return Decision(MAIN, "--server main")
     taken = snapshots()
     scores: dict[str, float] = {}
     refused: dict[str, str] = {}
