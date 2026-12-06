@@ -550,6 +550,49 @@ driver owns assessment of this residual window before live use.
 The scheduled job removes no worktree. Unregistered directories with broken
 `.git` pointers are reported as orphans and are never deleted automatically.
 
+### Branch rules of the scheduled job
+
+With `--fleet-repos` the job sweeps every `lu_machinery/config/fleet_repos.yaml`
+repository that has a checkout on the host: the product checkout, then
+`<repositories root>/<local_name>`, plus a Git-backed state root. The private
+receipt lists registry keys without a checkout under `fleet_repos_without_checkout`.
+
+Pull-request state comes from one paginated GraphQL read per repository per run
+(number, state, head branch, head SHA, whether the head is in a fork, and closing
+issue references). The walk is accepted only whole; a failed read, a timeout
+included, deletes nothing that needs a pull-request answer in that repository, and
+the run goes on to the next one.
+The check immediately before an origin deletion stays a fresh per-branch read.
+
+A pull request from a fork never proves a deletion: its author chooses its head
+commit, branch name, linked issues and closure. Lookups by branch name and
+supersession use same-repository pull requests only; an OPEN fork pull request at
+the tip still keeps the ref.
+
+A ref the name-based rules keep is then matched by its tip, whatever the branch is
+called, so review, rescue and renamed copies are found too:
+
+- The tip of an OPEN pull request is kept. So are protected branches (GitHub's
+  protected list and the fixed names) and branches an unreleased dispatch task
+  names; an unreadable list keeps the ref.
+- The exact head of a MERGED pull request is deleted.
+- The exact head of a CLOSED, unmerged pull request is deleted only while
+  `refs/pull/<N>/head` is still that commit and either every closing issue
+  reference is CLOSED or a later MERGED pull request supersedes it (same head
+  branch, or a shared closing issue). Otherwise it is listed and kept. The same
+  condition now also applies when the closed pull request is found by branch name.
+- A tip with commits beyond every pull request head never matches, so unpushed
+  work stays.
+
+After those deletions the job runs `branch_sweep` in archive-only mode on each
+repository, from the same pull-request read: an agent branch with no pull request
+(by name or by tip), worktree or live task, at least seven days old, is bundled and
+receipted, then only its local ref is removed. `branch_sweep`'s own `delete-*`
+verdicts are listed in the receipt, never applied by the timer. Each repository's
+receipt carries `classes` (row counts as `origin:` or `local:` plus
+`<action>/<proof or refusal>`) and `archive` (counts by verdict, archived and
+would-archive branches).
+
 ### Aggregate-only public reporting
 
 `scheduled_worktree_cleanup.py` prints one JSON summary (`build_public_summary`) with **zero host path dumps**: per repository, the counts of orphans reported, errors, rescue candidates and branches deleted; overall branch, review-temp and task-scratch counts; the session-scratch and batch-state retention summaries; and the receipt id. Full diagnostic receipts containing individual filesystem paths are written only to private local storage (`~/.codex/worktree-cleanup/receipts/v2/`) with strict owner-only permissions (`0600`/`0700`) for recovery.
@@ -802,7 +845,8 @@ Apply:
 .venv/bin/python lu_machinery/orchestration/scheduled_worktree_cleanup.py --apply
 ```
 
-Each run performs the following in both repository roots:
+Each run performs the following in every repository it sweeps (`--repo-root`, or with
+`--fleet-repos` every fleet repository checked out on the host):
 
 1. fetches `origin` and prunes deleted remote refs, with automatic
    maintenance disabled on that command (`maintenance.auto=false` and
@@ -813,8 +857,10 @@ Each run performs the following in both repository roots:
    candidates; report only, clean published trees are not listed);
 4. deletes origin heads that are not checked out, have no open PR, and are not
    `salvage/` refs, only when the tip is proven contained: the GitHub PR is
-   MERGED or CLOSED at the exact live origin SHA (`ls-remote` +
-   `--force-with-lease`), the tip is contained in a MERGED PR and is not an
+   MERGED at the exact live origin SHA, or CLOSED there under the closed-PR
+   condition in "Branch rules of the scheduled job" (`ls-remote` +
+   `--force-with-lease`), the tip is the head of a pull request under those
+   rules whatever the branch is called, the tip is contained in a MERGED PR and is not an
    ancestor of `origin/main`, or the tip is already an ancestor of
    `origin/main`. Names `*/review-*`, `rescue/*`, and `pr-*` are not that
    proof. They only widen the set of refs examined, because `gh pr list --head`
@@ -824,10 +870,12 @@ Each run performs the following in both repository roots:
    containment, and an unproven scratch ref is kept;
 5. deletes local branches whose upstream is gone, or that were never tracked,
    on the same containment evidence (`salvage/` refs are preserved);
-6. preserves and reports unproven gone branches and orphaned worktree
+6. archives expired no-PR agent branches through `branch_sweep` (bundle first,
+   local ref only);
+7. preserves and reports unproven gone branches and orphaned worktree
    directories;
-7. records Git maintenance as `scheduled_separately`;
-8. writes an immutable JSON receipt.
+8. records Git maintenance as `scheduled_separately`;
+9. writes an immutable JSON receipt.
 
 It removes no worktree. Open PRs, checked-out branches, and unmerged branch heads
 remain untouched.
@@ -886,8 +934,10 @@ Standard output carries the path-free public summary described under
 
 ## Linux systemd default
 
-The collector sweeps both repository roots. Before installing the service
-template, replace both `@REPO_ROOT@` and `@PRIVATE_ROOT@`.
+The collector sweeps every fleet repository checked out on the host
+(`--fleet-repos`); no repository path is written into the unit. Before
+installing the service template, replace `@REPO_ROOT@` with the product
+checkout, from which the wrapper resolves its interpreter.
 
 The shipped `packaging/systemd/learn-ukrainian-worktree-gc.service` passes
 `--apply`, the same as macOS launchd. Its timer fires hourly

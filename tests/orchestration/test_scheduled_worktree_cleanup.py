@@ -41,6 +41,41 @@ def _isolated_task_scratch_root(tmp_path_factory, monkeypatch) -> Path:
     return root
 
 
+class _PerBranchPullIndex:
+    """The run's bulk pull-request read, answered by the per-branch fakes these tests install.
+
+    It looks each branch and number up through ``_query_pr_states`` / ``_query_pr_by_number`` at
+    call time, matches no head SHA and holds no closed pull request's issue links, so these tests
+    keep proving the name-based rules. The bulk read, the closed-PR issue gate and the head-SHA
+    rule are proven in ``test_worktree_gc_sha_rule.py``.
+    """
+
+    repository = None
+
+    def __init__(self, repo: Path) -> None:
+        self.repo = repo
+
+    def branch_states(self, branch: str):
+        return cleanup.worktree_git._query_pr_states(self.repo, branch)
+
+    def number_states(self, number: int):
+        return cleanup._query_pr_by_number(self.repo, number)
+
+    def record(self, _number: int) -> None:
+        return None
+
+    def head_pulls(self, _sha: str) -> list:
+        return []
+
+    def superseding_merged(self, _closed):
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _per_branch_pull_reads(monkeypatch) -> None:
+    monkeypatch.setattr(cleanup, "_read_pull_index", lambda repo: (_PerBranchPullIndex(repo), None))
+
+
 def test_default_repositories_come_from_configured_roots(tmp_path: Path, monkeypatch, capsys, configured_roots) -> None:
     """Defect class: a default repository taken from the state root or guessed as a sibling of another checkout.
 
@@ -642,6 +677,7 @@ def test_receipt_aggregates_both_repositories(tmp_path: Path, monkeypatch) -> No
             "orphans": [{"path": "orphan"}] if repo_root == private else [],
             "errors": [],
             "apply": apply,
+            "archive": {"archived": [{"branch": "a"}, {"branch": "b"}]} if repo_root == private else None,
         }
 
     monkeypatch.setattr(cleanup, "_repo_result", fake_repo_result)
@@ -668,6 +704,7 @@ def test_receipt_aggregates_both_repositories(tmp_path: Path, monkeypatch) -> No
         "retained_complete": False,
         "github_degraded": False,
         "branches_deferred": 0,
+        "branches_archived": 2,
     }
     assert receipt["mode"] == "apply"
 
@@ -1125,12 +1162,15 @@ def test_closed_pr_exact_head_with_matching_pull_ref_is_deleted(
         "_query_pr_states",
         lambda _repo, candidate: ([_closed_pr(88, head_sha)], None) if candidate == branch else ([], None),
     )
+    # The closed pull request's one linked issue is closed (the retro rule's delete condition).
+    closed = cleanup.PullRecord(88, "CLOSED", branch, head_sha, (("o/r", 5, "CLOSED"),), True, False)
+    monkeypatch.setattr(_PerBranchPullIndex, "record", lambda _self, number: closed if number == 88 else None)
 
     applied = cleanup.cleanup_stale_origin_branches(repo, apply=True)
 
     row = next(item for item in applied if item["branch"] == branch)
     assert row["action"] == "deleted"
-    assert row["reason"] == "origin head; exact head of CLOSED PR #88"
+    assert row["reason"] == "origin head; exact head of CLOSED PR #88, its linked issues are closed"
     remote_heads = _git(tmp_path / "origin.git", "for-each-ref", "--format=%(refname:short)")
     assert branch not in remote_heads.splitlines()
 
@@ -2120,7 +2160,11 @@ def test_caller_reports_without_delegate_script(rescue_repo, monkeypatch, mode: 
 
 
 def test_systemd_timer_does_not_leave_both_root_cleanup_on_four_hour_cadence() -> None:
-    """A slow or randomized timer leaves eligible resources past the hourly sweep."""
+    """A slow or randomized timer leaves eligible resources past the hourly sweep.
+
+    The repository list comes from the fleet registry (``--fleet-repos``), never a hard-coded
+    second checkout; ``--repo-root`` names only the checkout the wrapper resolves its interpreter from.
+    """
     import configparser
 
     packaging = Path(__file__).resolve().parents[2] / "packaging" / "systemd"
@@ -2138,7 +2182,7 @@ def test_systemd_timer_does_not_leave_both_root_cleanup_on_four_hour_cadence() -
         "@REPO_ROOT@/.venv/bin/python -c 'import os,sys; from importlib.resources import files; "
         'os.execvp("bash", ["bash", str(files("lu_machinery.orchestration")'
         '.joinpath("run_scheduled_worktree_cleanup.sh")), *sys.argv[1:]])\''
-        " --repo-root @REPO_ROOT@ --repo-root @PRIVATE_ROOT@ --apply"
+        " --repo-root @REPO_ROOT@ --fleet-repos --apply"
     )
 
 

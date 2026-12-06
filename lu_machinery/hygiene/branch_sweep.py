@@ -1136,7 +1136,14 @@ def sweep(
     protected_lookup: Callable[[Path], set[str]] = remote_protected_branches,
     issue_lookup: IssueLookup | None = None,
     archive_after_days: int | None = None,
+    archive_only: bool = False,
 ) -> list[Decision]:
+    """Classify every branch; with ``apply``, delete proved-safe branches and archive expired ones.
+
+    ``archive_only`` keeps every ``delete-*`` verdict as a listed decision and applies only the
+    expired-branch archive (bundle, receipt, then local compare-and-delete); remote refs and the
+    tracking refs stay untouched, so no closing fetch runs.
+    """
     decisions: list[Decision] = []
     evidence_cache = _EvidenceCache()
     issues = issue_lookup or _query_issue_closure
@@ -1183,7 +1190,7 @@ def sweep(
                 archive_after_days=days,
                 recent_tasks=recent,
             )
-            if apply and verdict.classification.startswith("delete-"):
+            if apply and not archive_only and verdict.classification.startswith("delete-"):
                 # Recheck all volatile guards before each destructive call. In particular,
                 # stale origin tracking refs cannot authorize deletion of a moved head.
                 current_worktrees = _occupied_worktrees(repo)
@@ -1215,7 +1222,7 @@ def sweep(
                 classification_snapshot=archive_snapshot,
             )
         decisions.extend(_review_bundle_decisions(repo))
-        if apply:
+        if apply and not archive_only:
             _checked(repo, "fetch", "--prune", "origin")
     except Exception as exc:
         raise SweepError(str(exc), decisions) from exc

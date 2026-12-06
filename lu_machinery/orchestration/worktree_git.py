@@ -62,47 +62,6 @@ class PullRequestState:
     repository: str | None = None
 
 
-class PullRequestLookupMemo:
-    """Successful pull-request reads for one cleanup run.
-
-    Keyed by repository and branch, or by repository and pull-request number.
-    An error or a deferred read is not stored: a failed lookup must not become
-    permission to delete, and it must not hide a later successful one. The
-    caller that is about to delete does not consult this.
-    """
-
-    def __init__(self) -> None:
-        self._branches: dict[tuple[str, str], list[PullRequestState]] = {}
-        self._numbers: dict[tuple[str, int], list[PullRequestState]] = {}
-
-    def repository_key(self, repo_root: Path) -> str:
-        slug = _github_owner_repo(repo_root)
-        if slug is not None:
-            return f"{slug[0]}/{slug[1]}"
-        try:
-            return str(repo_root.resolve())
-        except (OSError, RuntimeError):
-            return str(repo_root)
-
-    def branch_states(self, repo_root: Path, branch: str) -> tuple[list[PullRequestState], None] | None:
-        states = self._branches.get((self.repository_key(repo_root), branch))
-        if states is None:
-            return None
-        return list(states), None
-
-    def store_branch(self, repo_root: Path, branch: str, states: list[PullRequestState]) -> None:
-        self._branches[(self.repository_key(repo_root), branch)] = list(states)
-
-    def number_states(self, repo_root: Path, number: int) -> tuple[list[PullRequestState], None] | None:
-        states = self._numbers.get((self.repository_key(repo_root), number))
-        if states is None:
-            return None
-        return list(states), None
-
-    def store_number(self, repo_root: Path, number: int, states: list[PullRequestState]) -> None:
-        self._numbers[(self.repository_key(repo_root), number)] = list(states)
-
-
 def git_proven_ref_outcome(
     *,
     kind: str,

@@ -567,6 +567,7 @@ tests/orchestration/test_worker_leftovers.py
 tests/orchestration/test_worktree_artifacts.py
 tests/orchestration/test_worktree_claims_cli.py
 tests/orchestration/test_worktree_claims_cli_ported.py
+tests/orchestration/test_worktree_gc_sha_rule.py
 tests/orchestration/test_worktree_git.py
 tests/orchestration/test_worktree_output_chokepoint.py
 tests/orchestration/test_worktree_record_lookup.py

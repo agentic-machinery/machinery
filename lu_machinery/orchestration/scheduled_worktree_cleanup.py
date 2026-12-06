@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run fail-closed Git hygiene for an explicit repository set.
+"""Run fail-closed Git hygiene for an explicit repository set, or every fleet repository checked out here.
 
 The scheduled runner prunes remote refs and stale worktree registrations,
 deletes origin and local branches only with
@@ -7,8 +7,15 @@ exact merged-PR, a closed PR whose head GitHub still publishes at
 ``refs/pull/<N>/head``, origin/main-ancestry, or (scratch names only)
 another-origin-ref proof re-verified against the live remote with
 ``git ls-remote``, and writes an immutable
-JSON receipt. When this run's ``fetch --prune`` fails, every deletion that
-relies on remote containment is skipped as ``fetch_failed_no_remote_proof``.
+JSON receipt. Pull requests come from one bulk read per repository per run;
+whatever its name, a ref whose tip is a MERGED pull request's head is deleted,
+and one whose tip is a CLOSED pull request's head only while
+``refs/pull/<N>/head`` still holds it and its linked issues are closed or a
+later merged pull request supersedes it (never an OPEN head, a protected
+branch, or a branch a running task names). Expired agent branches with no pull
+request are then archived by ``branch_sweep`` (bundle first, local ref only).
+When this run's ``fetch --prune`` fails, every deletion that relies on
+remote containment is skipped as ``fetch_failed_no_remote_proof``.
 Orphaned ``.worktrees/**`` directories are reported but never deleted. Finished
 tasks' worktrees go only through the dispatcher's settlement retry, which this
 run invokes with salvage for the control plane whose records the dispatcher
@@ -35,7 +42,10 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from operator import attrgetter
 from pathlib import Path
 from typing import Any
 
@@ -55,12 +65,18 @@ from lu_machinery.common.repo_root import (
 from lu_machinery.common.scratch import resolve_scratch_root
 from lu_machinery.common.task_scratch import recover_orphans as recover_task_scratch
 from lu_machinery.dispatcher.store import retention_hold_disposition
-from lu_machinery.hygiene import fetch_refspecs, home_session_retention_check
+from lu_machinery.hygiene import branch_sweep, fetch_refspecs, home_session_retention_check
 from lu_machinery.maintenance.claude_session_scratch import sweep_sessions
 from lu_machinery.orchestration import backup_failure_alert, disk_watermark_alert, worktree_git
 from lu_machinery.orchestration.execution_safe_git import GIT
 from lu_machinery.orchestration.execution_safe_git import run_git as safe_git
-from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos, parse_ascii_positive_int
+from lu_machinery.orchestration.fleet_repos import (
+    FleetRepoError,
+    canonical_repository,
+    load_fleet_repos,
+    parse_ascii_positive_int,
+    same_repository,
+)
 from lu_machinery.orchestration.pool_headroom import _read_limit
 from lu_machinery.orchestration.task_record_store import iter_task_records, task_archive_lock
 from lu_machinery.orchestration.task_record_store import read_listed_task_record as read_task_record
@@ -99,6 +115,44 @@ def default_private_repo() -> Path:
     if repo is None or not re.fullmatch(r"[A-Za-z0-9_-]+", repo.local_name):
         raise FleetRepoError("fleet registry must give infra-private a checkout name")
     return repos_root() / repo.local_name
+
+
+def fleet_repo_roots() -> tuple[list[Path], list[str]]:
+    """Every ``fleet_repos.yaml`` repository checked out on this host, and the keys of those that are not.
+
+    The registry's default (product) entry is the configured product checkout; every other entry is
+    ``<repositories root>/<local_name>``. A checkout counts when its ``.git`` exists. Registry order
+    is kept, the product first.
+
+    Raises :class:`FleetRepoError` for an unreadable registry or an unsafe ``local_name`` and
+    :class:`MachineryConfigError` when the product or repositories root is not configured.
+    """
+    roots: list[Path] = []
+    missing: list[str] = []
+    for key, repo in sorted(load_fleet_repos().items(), key=lambda item: not item[1].default):
+        if repo.default:
+            path = default_public_repo()
+        else:
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", repo.local_name):
+                raise FleetRepoError(f"fleet registry gives {key} an unsafe checkout name")
+            path = repos_root() / repo.local_name
+        if (path / ".git").exists():
+            roots.append(path)
+        else:
+            missing.append(key)
+    return roots, missing
+
+
+def _unique_roots(roots: list[Path]) -> list[Path]:
+    """``roots`` without a second spelling of an already listed checkout, first spelling kept."""
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for root in roots:
+        resolved = root.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append(root)
+    return unique
 
 
 def git_backed_state_root(*repo_roots: Path) -> Path | None:
@@ -450,6 +504,7 @@ def _stale_ref_delete_reason(
     head_sha: str,
     kind: str,
     fetch_ok: bool = True,
+    closed_gate: Callable[[int], tuple[str | None, str]],
 ) -> tuple[str | None, str | None]:
     """Return ``(delete_reason, skip_reason)`` for a candidate stale ref.
 
@@ -457,7 +512,9 @@ def _stale_ref_delete_reason(
     its tip is an exact merged-PR head, an ancestor of ``origin/main``,
     contained in a merged PR head, or reachable from some other origin ref.
     A closed PR head is proof only while ``refs/pull/<N>/head`` is still that
-    commit.
+    commit and ``closed_gate(N)`` gives a delete detail (its linked issues are
+    closed, or a later merged pull request supersedes it); otherwise the gate's
+    keep detail is the refusal, unless a later proof deletes the ref.
 
     ``fetch_ok=False`` means this run's ``fetch --prune`` failed, so every
     local ``refs/remotes/origin/*`` ref is a suspect cache: origin/main
@@ -484,10 +541,15 @@ def _stale_ref_delete_reason(
         None,
     )
     closed_not_durable = False
+    closed_kept: str | None = None
     if exact_closed is not None and exact_closed.number is not None:
         if _closed_pr_head_is_durable(repo_root, exact_closed.number, head_sha):
-            return f"{kind}; exact head of CLOSED PR #{exact_closed.number}", None
-        closed_not_durable = True
+            settled, kept = closed_gate(exact_closed.number)
+            if settled is not None:
+                return f"{kind}; exact head of CLOSED PR #{exact_closed.number}, {settled}", None
+            closed_kept = f"{kind} but exact head of CLOSED PR #{exact_closed.number} kept: {kept}"
+        else:
+            closed_not_durable = True
     if _is_agent_scratch_branch(branch):
         if fetch_ok and _tip_on_other_origin_ref(repo_root, head_sha, branch):
             return f"{kind}; agent scratch ref; tip is contained in a remote ref", None
@@ -500,6 +562,8 @@ def _stale_ref_delete_reason(
             f"{kind} but no exact merged/closed PR or origin/main ancestry evidence; "
             "agent scratch ref; tip not contained in main, a merged PR, or a remote ref"
         )
+    if closed_kept is not None:
+        return None, closed_kept
     if closed_not_durable and exact_closed is not None and exact_closed.number is not None:
         return None, (
             f"{kind} but CLOSED PR #{exact_closed.number} head is not durably on refs/pull/{exact_closed.number}/head"
@@ -509,6 +573,117 @@ def _stale_ref_delete_reason(
             f"{kind} but fetch_failed_no_remote_proof; origin/main ancestry and remote-ref containment are unverified"
         )
     return None, (f"{kind} but no exact merged/closed PR or origin/main ancestry evidence")
+
+
+def _closed_disposition(index: PullIndex | None, number: int) -> tuple[str | None, str]:
+    """``(delete_detail, keep_detail)`` for a CLOSED, unmerged pull request whose head is durable.
+
+    It may go once every closing issue reference is CLOSED or a later MERGED pull request
+    supersedes it (same head branch, or a shared closing issue). With no linked issue, an open
+    one, or references this run could not read, it is kept and listed.
+    """
+    closed = index.record(number) if index is not None else None
+    if closed is None:
+        return None, "its pull request record is not in this run's bulk read"
+    superseding = index.superseding_merged(closed) if index is not None else None
+    if superseding is not None:
+        return f"superseded by MERGED PR #{superseding.number}", ""
+    if closed.issues and closed.issues_complete and all(state == "CLOSED" for _r, _n, state in closed.issues):
+        return "its linked issues are closed", ""
+    if any(state == "OPEN" for _r, _n, state in closed.issues):
+        return None, "a linked issue is open and no merged PR supersedes it"
+    if not closed.issues_complete:
+        return None, "its linked issues are unreadable and no merged PR supersedes it"
+    return None, "it has no linked issue and no merged PR supersedes it"
+
+
+def _head_sha_reason(
+    repo_root: Path,
+    *,
+    branch: str,
+    head_sha: str,
+    kind: str,
+    github: GitHubReads,
+) -> tuple[str | None, str | None, int | None]:
+    """The head-SHA rule for a ref the name-based rules kept: ``(delete_reason, skip_reason, closed_pr)``.
+
+    It applies whatever the branch is called (review, rescue and renamed branches never match a
+    pull request by name), and only when the tip equals the head SHA of a pull request in this
+    run's bulk read. ``(None, None, None)`` means no pull request has this head.
+
+    A cross-repository (fork) pull request is never proof: its author chooses its head SHA, name,
+    closing references and closure. The tip of an OPEN pull request from any repository, a
+    protected branch and a branch a running task names are kept. The exact head of a MERGED pull
+    request is deleted. The exact head of a CLOSED pull request is deleted only while
+    ``refs/pull/<N>/head`` is still that commit and either every closing issue reference is
+    CLOSED or a later MERGED pull request supersedes it (same head branch, or a shared closing
+    issue); ``closed_pr`` then names it for the pre-delete re-read.
+    A tip with commits beyond every pull request head never matches, so unpushed work stays.
+    """
+    index, _error = github.pull_index(repo_root)
+    pulls = index.head_pulls(head_sha) if index is not None else []
+    if not pulls:
+        return None, None, None
+    open_pull = next((pull for pull in pulls if pull.state == "OPEN"), None)
+    if open_pull is not None:
+        return None, f"{kind} but tip is the head of OPEN PR #{open_pull.number}", None
+    pulls = [pull for pull in pulls if not pull.cross_repository]
+    if not pulls:
+        return None, None, None
+    protected, error = github.protected_branches(repo_root)
+    if protected is None:
+        return None, f"{kind} but protected-branch state unknown ({error}); head-SHA rule not applied", None
+    if branch in protected or _is_protected_local_branch(branch):
+        return None, f"{kind} but branch is protected; head-SHA rule not applied", None
+    running, error = github.running_task_branches(repo_root)
+    if running is None:
+        return None, f"{kind} but {error}; head-SHA rule not applied", None
+    if branch in running:
+        return None, f"{kind} but a running task names this branch; head-SHA rule not applied", None
+    merged = next((pull for pull in pulls if pull.state == "MERGED"), None)
+    if merged is not None:
+        return f"{kind}; head SHA of MERGED PR #{merged.number}", None, None
+    kept: list[str] = []
+    for closed in (pull for pull in pulls if pull.state == "CLOSED"):
+        if not _closed_pr_head_is_durable(repo_root, closed.number, head_sha):
+            kept.append(f"head SHA of CLOSED PR #{closed.number} is not durably on refs/pull/{closed.number}/head")
+            continue
+        settled, why = _closed_disposition(index, closed.number)
+        if settled is not None:
+            return f"{kind}; head SHA of CLOSED PR #{closed.number}, {settled}", None, closed.number
+        kept.append(f"head SHA of CLOSED PR #{closed.number} kept: {why}")
+    return None, f"{kind} but " + "; ".join(kept), None
+
+
+def _ref_delete_reason(
+    repo_root: Path,
+    *,
+    branch: str,
+    prs: list[worktree_git.PullRequestState],
+    head_sha: str,
+    kind: str,
+    fetch_ok: bool,
+    github: GitHubReads,
+) -> tuple[str | None, str | None, int | None]:
+    """The name-based rules (:func:`_stale_ref_delete_reason`), then the head-SHA rule for what they kept.
+
+    An OPEN pull request from this branch name ends the decision there. When a pull request has
+    this tip, the head-SHA rule's answer replaces the name-based refusal. A CLOSED, unmerged pull
+    request is proof under either rule only through :func:`_closed_disposition`.
+    """
+    index, _error = github.pull_index(repo_root)
+    reason, skip_reason = _stale_ref_delete_reason(
+        repo_root, branch=branch, prs=prs, head_sha=head_sha, kind=kind, fetch_ok=fetch_ok,
+        closed_gate=lambda number: _closed_disposition(index, number),
+    )
+    if reason is not None or any(pr.state == "OPEN" for pr in prs):
+        return reason, skip_reason, None
+    sha_reason, sha_skip, closed_pr = _head_sha_reason(
+        repo_root, branch=branch, head_sha=head_sha, kind=kind, github=github,
+    )
+    if sha_reason is None and sha_skip is None:
+        return reason, skip_reason, None
+    return sha_reason, sha_skip, closed_pr
 
 
 def _origin_heads(repo_root: Path) -> list[tuple[str, str]]:
@@ -663,9 +838,245 @@ def report_terminal_worktrees(repo_root: Path) -> dict[str, Any]:
 
 GITHUB_DEFERRED = "github admission refused; pull-request-dependent deletion deferred"
 
+# One paginated read of every pull request of a repository. Creation order keeps the pages stable
+# while the walk runs: a pull request opened meanwhile is appended after the last page read.
+_PULLS_QUERY = """query($owner:String!, $name:String!, $cursor:String) {
+  repository(owner:$owner, name:$name) {
+    nameWithOwner
+    pullRequests(first:100, after:$cursor, orderBy:{field:CREATED_AT, direction:ASC}) {
+      totalCount
+      nodes {
+        number state headRefName headRefOid isCrossRepository
+        closingIssuesReferences(first:10) { totalCount nodes { number state repository { nameWithOwner } } }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}"""
+_PULL_PAGE_SIZE = 100
+_PULL_PAGE_LIMIT = 1000
+_PULL_STATES = frozenset({"OPEN", "CLOSED", "MERGED"})
+_ISSUE_STATES = frozenset({"OPEN", "CLOSED"})
+_HEAD_SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
+
+
+@dataclass(frozen=True)
+class PullRecord:
+    """One pull request from the bulk read. ``issues`` are its closing references as (repository, number, state).
+
+    ``cross_repository`` marks a pull request whose head lives in another repository (a fork). Its
+    author controls its head SHA, head branch name, closing references and closure, so it is never
+    deletion proof; an OPEN one still vetoes the head-SHA rule.
+    """
+
+    number: int
+    state: str
+    head_ref: str
+    head_sha: str | None
+    issues: tuple[tuple[str, int, str], ...]
+    issues_complete: bool
+    cross_repository: bool
+
+    def view(self, repository: str) -> worktree_git.PullRequestState:
+        return worktree_git.PullRequestState(
+            number=self.number, state=self.state, head_sha=self.head_sha, repository=repository,
+        )
+
+
+class PullIndex:
+    """Every pull request of one repository, from one complete bulk read, by head branch, number or head SHA.
+
+    The head-branch answer, like the per-branch REST read it replaces (``head=<owner>:<branch>``),
+    holds only pull requests whose head is in this repository. The head-SHA answer holds every
+    pull request; callers take deletion proof only from same-repository ones.
+    """
+
+    def __init__(self, repository: str, pulls: list[PullRecord]) -> None:
+        self.repository = repository
+        self.pulls = sorted(pulls, key=attrgetter("number"))
+        self._by_ref: dict[str, list[PullRecord]] = {}
+        self._by_sha: dict[str, list[PullRecord]] = {}
+        self._by_number = {pull.number: pull for pull in self.pulls}
+        for pull in self.pulls:
+            if not pull.cross_repository:
+                self._by_ref.setdefault(pull.head_ref, []).append(pull)
+            if pull.head_sha:
+                self._by_sha.setdefault(pull.head_sha, []).append(pull)
+
+    def branch_states(self, branch: str) -> tuple[list[worktree_git.PullRequestState], str | None]:
+        return [pull.view(self.repository) for pull in self._by_ref.get(branch, [])], None
+
+    def number_states(self, number: int) -> tuple[list[worktree_git.PullRequestState], str | None]:
+        pull = self._by_number.get(number)
+        return ([pull.view(self.repository)] if pull is not None else []), None
+
+    def record(self, number: int) -> PullRecord | None:
+        return self._by_number.get(number)
+
+    def head_pulls(self, head_sha: str) -> list[PullRecord]:
+        return list(self._by_sha.get(head_sha, []))
+
+    def superseding_merged(self, closed: PullRecord) -> PullRecord | None:
+        """A later same-repository MERGED pull request from the same head branch, or sharing a closing issue."""
+        issues = {(repository, number) for repository, number, _state in closed.issues}
+        for pull in self.pulls:
+            if pull.state != "MERGED" or pull.cross_repository or pull.number <= closed.number:
+                continue
+            if pull.head_ref == closed.head_ref or issues & {(repo, number) for repo, number, _s in pull.issues}:
+                return pull
+        return None
+
+
+def _pull_record(node: Any) -> PullRecord:
+    """One validated node of the bulk read; anything unreadable raises ``ValueError``."""
+    number, state, ref, sha = node["number"], node["state"], node["headRefName"], node["headRefOid"]
+    cross_repository = node["isCrossRepository"]
+    if type(number) is not int or number <= 0 or state not in _PULL_STATES or type(cross_repository) is not bool:
+        raise ValueError("unusable pull request number, state or head repository")
+    if not isinstance(ref, str) or not ref or (sha is not None and (not isinstance(sha, str) or not _HEAD_SHA_RE.fullmatch(sha))):
+        raise ValueError("unusable pull request head")
+    references = node["closingIssuesReferences"]
+    total, rows = references["totalCount"], references["nodes"]
+    if type(total) is not int or total < 0 or not isinstance(rows, list):
+        raise ValueError("unusable closing issue references")
+    issues: list[tuple[str, int, str]] = []
+    complete = total == len(rows)
+    for row in rows:
+        repository = (row.get("repository") or {}).get("nameWithOwner") if isinstance(row, dict) else None
+        issue, issue_state = (row.get("number"), row.get("state")) if isinstance(row, dict) else (None, None)
+        if not isinstance(repository, str) or type(issue) is not int or issue <= 0 or issue_state not in _ISSUE_STATES:
+            complete = False  # an issue this read cannot see stays unknown, never closed
+            continue
+        issues.append((repository.casefold(), issue, issue_state))
+    return PullRecord(number, state, ref, sha, tuple(issues), complete, cross_repository)
+
+
+def _read_pull_index(repo_root: Path) -> tuple[PullIndex | None, str | None]:
+    """Read every pull request of the origin repository in one paginated GraphQL walk.
+
+    The walk is accepted only whole: every page full except the last, an advancing cursor, no
+    repeated number, and at least the first page's ``totalCount`` records. A refusal by the shared
+    client's admission raises :class:`github_client.GitHubRateLimited`; every other failure is
+    ``(None, error)`` and authorizes nothing, including a transport timeout or spawn failure.
+    """
+    slug = worktree_git._github_owner_repo(repo_root)
+    if slug is None:
+        return None, "bulk PR read failed: origin owner/repo could not be determined"
+    owner, name = slug
+    expected = f"{owner}/{name}"
+    client = github_client.GitHubClient(cwd=repo_root, env=worktree_git.sanitized_git_env())
+    pulls: dict[int, PullRecord] = {}
+    cursor: str | None = None
+    total: int | None = None
+    repository = expected
+    for _page in range(_PULL_PAGE_LIMIT):
+        try:
+            result = client.request(
+                "POST", "graphql",
+                payload={"query": _PULLS_QUERY, "variables": {"owner": owner, "name": name, "cursor": cursor}},
+                fresh=True,
+            )
+            response = result.require_fresh()
+        except github_client.GitHubRateLimited:
+            raise
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            return None, f"bulk PR read failed: {type(exc).__name__}: {exc}"
+        try:
+            if not isinstance(response, dict) or response.get("errors"):
+                return None, "bulk PR read failed: partial GraphQL answer"
+            target = response["data"]["repository"]
+            observed = target["nameWithOwner"]
+            if not isinstance(observed, str) or not (
+                observed.casefold() == expected.casefold() or same_repository(observed, expected)
+            ):
+                return None, "bulk PR read failed: answer names another repository"
+            repository = canonical_repository(observed)
+            connection = target["pullRequests"]
+            count, nodes, info = connection["totalCount"], connection["nodes"], connection["pageInfo"]
+            more, following = info["hasNextPage"], info["endCursor"]
+            if type(count) is not int or count < 0 or not isinstance(nodes, list) or type(more) is not bool:
+                return None, "bulk PR read failed: malformed page"
+            if len(nodes) > _PULL_PAGE_SIZE or (
+                more and (len(nodes) != _PULL_PAGE_SIZE or not isinstance(following, str) or following == cursor)
+            ):
+                return None, "bulk PR read failed: incomplete page"
+            total = count if total is None else total
+            for node in nodes:
+                record = _pull_record(node)
+                if record.number in pulls:
+                    return None, "bulk PR read failed: repeated pull request"
+                pulls[record.number] = record
+        except (KeyError, TypeError, AttributeError, ValueError) as exc:
+            return None, f"bulk PR read failed: malformed page ({type(exc).__name__})"
+        if not more:
+            break
+        cursor = following
+    else:
+        return None, "bulk PR read failed: page limit reached"
+    if total is None or len(pulls) < total:
+        return None, "bulk PR read failed: fewer pull requests than the repository reports"
+    return PullIndex(repository, list(pulls.values())), None
+
+
+def _query_protected_branches(repo_root: Path) -> tuple[frozenset[str] | None, str | None]:
+    """Names GitHub reports as protected, plus the fixed protected names; ``(None, error)`` when unreadable."""
+    slug = worktree_git._github_owner_repo(repo_root)
+    if slug is None:
+        return None, "protected-branch read failed: origin owner/repo could not be determined"
+    owner, name = slug
+    try:
+        proc = worktree_git._run_gh(
+            ["gh", "api", "--paginate", "--slurp", "-X", "GET",
+             f"repos/{owner}/{name}/branches?protected=true&per_page=100"],
+            cwd=repo_root,
+            timeout=30,
+        )
+    except (FileNotFoundError, subprocess.SubprocessError) as exc:
+        return None, f"protected-branch read failed: {exc}"
+    observation = getattr(proc, "github_result", None)
+    if observation is not None and observation.error == "github_rate_limited":
+        raise github_client.GitHubRateLimited(observation.reset_at)
+    if proc.returncode != 0 or not proc.stdout:
+        return None, f"protected-branch read failed: {worktree_git._format_failure(proc)}"
+    try:
+        pages = json_depth.loads(proc.stdout, max_depth=512)
+    except json.JSONDecodeError as exc:
+        return None, f"protected-branch read failed: invalid JSON ({exc})"
+    if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+        return None, "protected-branch read failed: malformed pages"
+    names: set[str] = set(branch_sweep.PROTECTED)
+    for item in (item for page in pages for item in page):
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str) or item.get("protected") is not True:
+            return None, "protected-branch read failed: malformed branch row"
+        names.add(item["name"])
+    return frozenset(names), None
+
+
+def _running_task_branches(repo_root: Path) -> tuple[frozenset[str] | None, str | None]:
+    """Branch names an unreleased dispatch task record names; ``(None, error)`` when a record is unreadable."""
+    try:
+        return frozenset(branch_sweep._active_tasks(repo_root)), None
+    except Exception as exc:  # any unreadable task state refuses the head-SHA rule
+        return None, f"running-task check unavailable ({type(exc).__name__})"
+
+
+def _repository_key(repo_root: Path) -> str:
+    """The origin's owner/name, else the resolved checkout path: one key per repository for a run's memos."""
+    slug = worktree_git._github_owner_repo(repo_root)
+    if slug is not None:
+        return f"{slug[0]}/{slug[1]}"
+    try:
+        return str(repo_root.resolve())
+    except (OSError, RuntimeError):
+        return str(repo_root)
+
 
 class GitHubReads:
-    """The run's pull-request reads and its one degraded mode, shared by every repository it sweeps.
+    """The run's GitHub reads and its one degraded mode, shared by every repository it sweeps.
+
+    Screening reads come from one bulk pull-request read per repository (:meth:`pull_index`),
+    reused for the whole run; the check immediately before an origin deletion stays a fresh
+    per-branch read (:meth:`pr_states_authoritative`).
 
     The first read the shared GitHub client refuses (its reserve or hold admission, which
     serializes the refusal as ``github_rate_limited``) degrades the run: no later read is sent,
@@ -679,7 +1090,9 @@ class GitHubReads:
     def __init__(self) -> None:
         self.refusal: str | None = None
         self._seen = github_client._LAST_REFUSAL.get()
-        self._lookups = worktree_git.PullRequestLookupMemo()
+        self._indexes: dict[str, tuple[PullIndex | None, str | None]] = {}
+        self._protected: dict[str, tuple[frozenset[str] | None, str | None]] = {}
+        self._running: dict[str, tuple[frozenset[str] | None, str | None]] = {}
 
     def degraded(self, error: str | None = None) -> bool:
         """Whether the run is degraded, entering it on a refusal recorded since the start or named in ``error``."""
@@ -690,7 +1103,7 @@ class GitHubReads:
             self.refusal = error
         return self.refusal is not None
 
-    def _read(self, query) -> tuple[list[worktree_git.PullRequestState] | None, str | None]:
+    def _read(self, query) -> tuple[Any, str | None]:
         if not self.degraded():
             try:
                 states, error = query()
@@ -700,46 +1113,78 @@ class GitHubReads:
                 return states, error
         return None, GITHUB_DEFERRED
 
-    def pr_states(self, repo_root: Path, branch: str) -> tuple[list[worktree_git.PullRequestState] | None, str | None]:
-        """``worktree_git._query_pr_states``; ``(None, GITHUB_DEFERRED)`` once the run is degraded.
+    def pull_index(self, repo_root: Path) -> tuple[PullIndex | None, str | None]:
+        """The repository's one bulk pull-request read for this run; ``(None, GITHUB_DEFERRED)`` once degraded.
 
-        A successful read is reused for the rest of this run. An error or a
-        deferred read is not. The check immediately before deletion uses
-        :meth:`pr_states_authoritative` and does not see this memo.
+        A failed read is kept for the run too: it authorizes nothing, and repeating a whole walk
+        for every branch would spend the read budget the bulk read exists to save.
         """
-        cached = self._lookups.branch_states(repo_root, branch)
-        if cached is not None:
-            return cached
-        states, error = self._read(lambda: worktree_git._query_pr_states(repo_root, branch))
-        if states is not None and error is None:
-            self._lookups.store_branch(repo_root, branch, states)
-        return states, error
+        key = _repository_key(repo_root)
+        if key not in self._indexes:
+            index, error = self._read(lambda: _read_pull_index(repo_root))
+            if error == GITHUB_DEFERRED:
+                return None, GITHUB_DEFERRED
+            self._indexes[key] = (index, error)
+        return self._indexes[key]
+
+    def pr_states(self, repo_root: Path, branch: str) -> tuple[list[worktree_git.PullRequestState] | None, str | None]:
+        """Pull requests whose head branch is ``branch``, from :meth:`pull_index`.
+
+        ``(None, GITHUB_DEFERRED)`` once the run is degraded; ``([], error)`` when the bulk read
+        failed. The check immediately before deletion uses :meth:`pr_states_authoritative`.
+        """
+        index, error = self.pull_index(repo_root)
+        if error == GITHUB_DEFERRED:
+            return None, GITHUB_DEFERRED
+        if index is None:
+            return [], error
+        return index.branch_states(branch)
 
     def pr_states_authoritative(
         self, repo_root: Path, branch: str,
     ) -> tuple[list[worktree_git.PullRequestState] | None, str | None]:
         """A fresh pull-request read for the check immediately before deletion.
 
-        This neither reads nor writes the per-run memo, so a screening result
-        cannot authorize the delete. A later local pass may reuse this run's
-        screening read. It still requires the branch HEAD to be unchanged and
-        the branch not to be checked out.
+        This does not use the bulk read, so a screening result cannot authorize the delete. A
+        later local pass may reuse this run's screening read. It still requires the branch HEAD
+        to be unchanged and the branch not to be checked out.
         """
         return self._read(lambda: worktree_git._query_pr_states(repo_root, branch))
 
     def pr_by_number(self, repo_root: Path, number: int) -> tuple[list[worktree_git.PullRequestState] | None, str | None]:
-        """``_query_pr_by_number``; ``(None, GITHUB_DEFERRED)`` once the run is degraded.
+        """The pull request numbered ``number``, from :meth:`pull_index`; ``(None, GITHUB_DEFERRED)`` once degraded.
 
-        A successful read of the same number is reused. The local delete still
-        checks that the branch HEAD is unchanged and that it is not checked out.
+        The local delete still checks that the branch HEAD is unchanged and that it is not checked out.
         """
-        cached = self._lookups.number_states(repo_root, number)
-        if cached is not None:
-            return cached
-        states, error = self._read(lambda: _query_pr_by_number(repo_root, number))
-        if states is not None and error is None:
-            self._lookups.store_number(repo_root, number, states)
-        return states, error
+        index, error = self.pull_index(repo_root)
+        if error == GITHUB_DEFERRED:
+            return None, GITHUB_DEFERRED
+        if index is None:
+            return [], error
+        return index.number_states(number)
+
+    def pr_by_number_authoritative(
+        self, repo_root: Path, number: int,
+    ) -> tuple[list[worktree_git.PullRequestState] | None, str | None]:
+        """A fresh read of one pull request for the check immediately before an origin deletion."""
+        return self._read(lambda: _query_pr_by_number(repo_root, number))
+
+    def protected_branches(self, repo_root: Path) -> tuple[frozenset[str] | None, str | None]:
+        """Protected branch names for the head-SHA rule, read once per repository per run."""
+        key = _repository_key(repo_root)
+        if key not in self._protected:
+            names, error = self._read(lambda: _query_protected_branches(repo_root))
+            if error == GITHUB_DEFERRED:
+                return None, GITHUB_DEFERRED
+            self._protected[key] = (names, error)
+        return self._protected[key]
+
+    def running_task_branches(self, repo_root: Path) -> tuple[frozenset[str] | None, str | None]:
+        """Branches unreleased dispatch tasks name, read once per repository per run (no GitHub read)."""
+        key = _repository_key(repo_root)
+        if key not in self._running:
+            self._running[key] = _running_task_branches(repo_root)
+        return self._running[key]
 
 
 def _deferred(branch: str, head_sha: str) -> dict[str, Any]:
@@ -907,16 +1352,17 @@ def cleanup_stale_origin_branches(
                     }
                 )
                 continue
-            reason, skip_reason = _stale_ref_delete_reason(
+            reason, skip_reason, closed_pr = _ref_delete_reason(
                 repo_root,
                 branch=branch,
                 prs=prs,
                 head_sha=head_sha,
                 kind="origin head",
                 fetch_ok=fetch_ok,
+                github=github,
             )
         else:
-            reason, skip_reason = git_reason, None
+            reason, skip_reason, closed_pr = git_reason, None, None
         if skip_reason is not None:
             results.append(
                 {
@@ -964,6 +1410,24 @@ def cleanup_stale_origin_branches(
                 }
             )
             continue
+        if closed_pr is not None:
+            # The bulk read may be minutes old: a reopened pull request must not lose its head.
+            closed_now, closed_error = github.pr_by_number_authoritative(repo_root, closed_pr)
+            if closed_now is None:
+                results.append(_deferred(branch, head_sha))
+                continue
+            if closed_error is not None or not any(
+                pr.state == "CLOSED" and pr.head_sha == head_sha for pr in closed_now
+            ):
+                results.append(
+                    {
+                        "action": "skipped",
+                        "branch": branch,
+                        "head_sha": head_sha,
+                        "reason": f"origin head but CLOSED PR #{closed_pr} could not be re-verified as CLOSED at this head",
+                    }
+                )
+                continue
         error = _delete_origin_branch(
             repo_root,
             branch=branch,
@@ -1057,13 +1521,14 @@ def cleanup_gone_local_branches(
                 }
             )
             continue
-        reason, skip_reason = _stale_ref_delete_reason(
+        reason, skip_reason, _closed_pr = _ref_delete_reason(
             repo_root,
             branch=branch,
             prs=prs,
             head_sha=head_sha,
             kind="upstream gone",
             fetch_ok=fetch_ok,
+            github=github,
         )
         if skip_reason is not None:
             results.append(
@@ -1226,13 +1691,14 @@ def cleanup_untracked_local_branches(
                 )
                 continue
             prs = [*prs, *extra]
-        reason, skip_reason = _stale_ref_delete_reason(
+        reason, skip_reason, _closed_pr = _ref_delete_reason(
             repo_root,
             branch=branch,
             prs=prs,
             head_sha=head_sha,
             kind="untracked local",
             fetch_ok=fetch_ok,
+            github=github,
         )
         if skip_reason is not None:
             results.append(
@@ -1435,6 +1901,123 @@ def find_orphaned_worktree_directories(repo_root: Path) -> list[dict[str, Any]]:
     return sorted(orphans, key=lambda item: item["path"])
 
 
+def _ref_tips(repo_root: Path) -> dict[str, set[str]]:
+    """Local and origin tips by branch name, so the archive's pull-request answer includes head-SHA matches."""
+    proc = _run_git(repo_root, "for-each-ref", "--format=%(refname)%09%(objectname)", "refs/heads", "refs/remotes/origin")
+    if proc.returncode != 0:
+        raise RuntimeError(f"cannot list branch tips: {_failure(proc)}")
+    tips: dict[str, set[str]] = {}
+    for line in (proc.stdout or "").splitlines():
+        ref, _tab, sha = line.partition("\t")
+        name = ref.removeprefix("refs/heads/") if ref.startswith("refs/heads/") else ref.removeprefix("refs/remotes/origin/")
+        tips.setdefault(name, set()).add(sha)
+    return tips
+
+
+# Archive outcomes the shared Git state refuses for a while (an operation in progress in some
+# worktree). They are reported, never counted as errors.
+_ARCHIVE_TRANSIENT = "occupation evidence: in-progress operation"
+
+
+def archive_expired_branches(repo_root: Path, *, apply: bool, github: GitHubReads) -> dict[str, Any]:
+    """Run branch_sweep's expired-branch archive on one repository, from this run's bulk pull-request read.
+
+    Only the archive applies: an agent branch with no pull request, worktree or live task whose
+    local ref is at least the archive age old is bundled, receipted and then removed locally.
+    Every other branch_sweep verdict, its ``delete-*`` classes included, is listed only. A branch
+    whose tip is any pull request's head counts as having that pull request, so it is never
+    archived as a no-PR branch. Issue-timeline evidence reads stop once the run is degraded.
+    """
+    index, error = github.pull_index(repo_root)
+    try:
+        tips = _ref_tips(repo_root) if index is not None else {}
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        index, error = None, f"cannot list branch tips ({type(exc).__name__}: {exc})"
+    if index is None:
+        return {"ok": error == GITHUB_DEFERRED, "action": "deferred" if error == GITHUB_DEFERRED else "error",
+                "error": error, "classes": {}, "archived": [], "would_archive": []}
+
+    def pr_lookup(_repo: Path, name: str) -> tuple[list[worktree_git.PullRequestState], str | None]:
+        states, _none = index.branch_states(name)
+        known = {state.number for state in states}
+        for sha in sorted(tips.get(name, ())):
+            for pull in index.head_pulls(sha):
+                if pull.number not in known:
+                    known.add(pull.number)
+                    states.append(pull.view(index.repository))
+        return states, None
+
+    def protected_lookup(repo: Path) -> set[str]:
+        names, protected_error = github.protected_branches(repo)
+        if names is None:
+            raise RuntimeError(protected_error or "protected-branch state unknown")
+        return set(names)
+
+    def issue_lookup(repo: Path, issue: int) -> tuple[branch_sweep.IssueClosure | None, str | None]:
+        if github.degraded():
+            return None, GITHUB_DEFERRED
+        return branch_sweep._query_issue_closure(repo, issue)
+
+    try:
+        decisions = branch_sweep.sweep(
+            repo_root, apply=apply, pr_lookup=pr_lookup, protected_lookup=protected_lookup,
+            issue_lookup=issue_lookup, archive_only=True,
+        )
+        failure = None
+    except branch_sweep.SweepError as exc:
+        decisions, failure = exc.decisions, str(exc)
+    archived = [
+        {"branch": item.branch, "local_sha": item.local_sha, "reason": item.reason}
+        for item in decisions if item.classification == "archive-expired" and item.local_deleted
+    ]
+    would_archive = [
+        {"branch": item.branch, "local_sha": item.local_sha, "reason": item.reason}
+        for item in decisions if item.classification == "archive-expired" and not item.local_deleted
+    ]
+    transient = failure is not None and failure.startswith(_ARCHIVE_TRANSIENT)
+    return {
+        "ok": failure is None or transient,
+        "action": "error" if failure is not None and not transient else ("deferred" if transient else ("applied" if apply else "dry_run")),
+        "error": failure,
+        "classes": dict(Counter(item.classification for item in decisions)),
+        "archived": archived,
+        "would_archive": would_archive,
+    }
+
+
+# Receipt-only labels for branch rows, in match order; deletion never reads them.
+_ROW_CLASSES = (
+    ("head SHA of MERGED PR", "merged_pr_head_sha"),
+    ("is not durably on refs/pull", "closed_pr_not_durable"),
+    ("head SHA of CLOSED PR", "closed_pr_head_sha"),
+    ("exact head of MERGED PR", "merged_pr_by_name"),
+    ("exact head of CLOSED PR", "closed_pr_by_name"),
+    ("ancestor of origin/main", "main_ancestor"),
+    ("contained in MERGED PR", "merged_pr_contains_tip"),
+    ("tip is contained in a remote ref", "scratch_contained"),
+    ("head of OPEN PR", "open_pr"),
+    ("is OPEN", "open_pr"),
+    ("checked out", "checked_out"),
+    ("state unknown", "guard_unknown"),
+    ("running-task check unavailable", "guard_unknown"),
+    ("running task", "running_task"),
+    ("protected", "protected"),
+    ("fetch_failed_no_remote_proof", "fetch_failed"),
+    ("no exact merged/closed PR", "no_proof"),
+)
+
+
+def _row_class(row: dict[str, Any]) -> str:
+    """``<action>/<class>`` for a branch row: the proof of a deletion, or the refusal that kept it."""
+    action = str(row.get("action", "unknown"))
+    if action in {"deferred", "error"}:
+        return action
+    reason = str(row.get("reason") or "")
+    if action == "skipped":
+        reason = reason.partition(" but ")[2] or reason
+    return f"{action}/" + next((label for phrase, label in _ROW_CLASSES if phrase in reason), "other")
+
+
 def _empty_repo_result(repo_root: Path) -> dict[str, Any]:
     return {
         "repo_root": str(repo_root),
@@ -1451,6 +2034,8 @@ def _empty_repo_result(repo_root: Path) -> dict[str, Any]:
         "retained": None,
         "unrecorded": [],
         "github_degraded": None,
+        "classes": {},
+        "archive": None,
     }
 
 
@@ -1527,9 +2112,17 @@ def _repo_result_unlocked(repo_root: Path, *, apply: bool, github: GitHubReads |
             branches = cleanup_gone_local_branches(repo_root, apply=apply, fetch_ok=fetch_ok, github=github) + (
                 cleanup_untracked_local_branches(repo_root, apply=apply, fetch_ok=fetch_ok, github=github)
             )
+            # After the proven deletions, so an archive never bundles a branch they already removed.
+            result["archive"] = archive_expired_branches(repo_root, apply=apply, github=github)
+            if not result["archive"]["ok"]:
+                result["errors"].append(f"branch archive failed: {result['archive']['error']}")
         result["github_degraded"] = github.refusal
         result["origin_branches"] = origin_branches
         result["branches"] = branches
+        result["classes"] = dict(
+            Counter(f"origin:{_row_class(row)}" for row in origin_branches)
+            + Counter(f"local:{_row_class(row)}" for row in branches)
+        )
         result["errors"].extend(
             f"origin/{row['branch']}: {row.get('error') or row['reason']}"
             for row in origin_branches
@@ -1679,6 +2272,9 @@ def build_receipt(
                 for repository in repositories
                 for row in (*repository.get("branches", []), *repository.get("origin_branches", []))
             ),
+            "branches_archived": sum(
+                len((repository.get("archive") or {}).get("archived") or []) for repository in repositories
+            ),
         },
         "repositories": repositories,
     }
@@ -1743,10 +2339,14 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=f"""Examples:
   .venv/bin/python {_PACKAGE_DIR}/scheduled_worktree_cleanup.py
   .venv/bin/python {_PACKAGE_DIR}/scheduled_worktree_cleanup.py --repo-root . --apply
+  .venv/bin/python {_PACKAGE_DIR}/scheduled_worktree_cleanup.py --fleet-repos --receipt-dir <receipts-dir>
   .venv/bin/python {_PACKAGE_DIR}/scheduled_worktree_cleanup.py --git-maintenance --apply
 Outputs:
   Private JSON receipt and aggregate JSON on stdout. Dry-run is the default.
   --apply deletes proven-merged branches and refs, snapshots and proven-ended Claude scratch.
+  A branch whose tip is a merged pull request's head is deleted whatever its name; a closed one's
+  only while refs/pull/<N>/head holds it and its issues are closed or a merged PR supersedes it.
+  Expired no-PR agent branches are archived as bundles (branch_sweep), never plainly deleted.
   Large batch_state files are reported for their owners; they are never auto-deleted.
   --git-maintenance runs only GC under verified cgroup limits and validation admission.
 Exit codes:
@@ -1764,6 +2364,15 @@ Related:
             "Repository root to sweep. Repeatable; default: the product checkout (LU_PRODUCT_ROOT) and the "
             "fleet registry's infra-private checkout under the repositories root (LU_REPOS_ROOT), with the "
             "batch_state and rollover sweeps on the state root in place of the product checkout. Example: ."
+        ),
+    )
+    parser.add_argument(
+        "--fleet-repos",
+        action="store_true",
+        help=(
+            "Also sweep every fleet_repos.yaml repository with a checkout on this host (the product checkout, "
+            "then <repositories root>/<local_name>), plus a Git-backed state root. Default: only --repo-root, "
+            "or the built-in default set. Example: --repo-root <product checkout> --fleet-repos --apply"
         ),
     )
     parser.add_argument(
@@ -1824,6 +2433,7 @@ def build_public_summary(
                 sum(1 for row in repo_dict.get("branches", []) if row.get("action") == "deleted")
                 + sum(1 for row in repo_dict.get("origin_branches", []) if row.get("action") == "deleted")
             ),
+            "branches_archived": len((repo_dict.get("archive") or {}).get("archived") or []),
         }
 
     public_payload: dict[str, Any] = {
@@ -1846,6 +2456,7 @@ def build_public_summary(
             "retained_complete": summary.get("retained_complete", False),
             "github_degraded": summary.get("github_degraded", False),
             "branches_deferred": summary.get("branches_deferred", 0),
+            "branches_archived": summary.get("branches_archived", 0),
         },
         "repositories": repos_summary,
     }
@@ -1914,8 +2525,14 @@ def disk_watermark_alert_report(state_dir: Path) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    fleet_missing: list[str] | None = None
     try:
-        if args.repo_root:
+        if args.fleet_repos:
+            fleet, fleet_missing = fleet_repo_roots()
+            listed = _unique_roots([*(args.repo_root or []), *fleet])
+            state = git_backed_state_root(*listed)
+            repo_roots = [*listed[:1], *([state] if state is not None else []), *listed[1:]]
+        elif args.repo_root:
             repo_roots = args.repo_root
         else:
             public = default_public_repo()
@@ -1925,9 +2542,11 @@ def main(argv: list[str] | None = None) -> int:
             # batch_state/ and .agent/ live under the state root, which a detached plane keeps apart
             # from the product checkout.
         state_roots = [state_root()]
-    except (MachineryConfigError, FleetRepoError) as exc:
+    except (MachineryConfigError, FleetRepoError, OSError) as exc:
         parser.error(str(exc))
     receipt = build_receipt(repo_roots, apply=bool(args.apply), **({"git_maintenance": True} if args.git_maintenance else {}))
+    if fleet_missing is not None:
+        receipt["fleet_repos_without_checkout"] = fleet_missing
     if args.git_maintenance:
         receipt_path = write_receipt(receipt, args.receipt_dir.expanduser().resolve())
         print(json.dumps(build_public_summary(receipt, receipt_path), ensure_ascii=False, sort_keys=True))
