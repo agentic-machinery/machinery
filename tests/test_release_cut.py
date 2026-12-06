@@ -965,6 +965,61 @@ def test_a_stale_zero_allowance_reading_does_not_refuse_the_cut(tmp_path, monkey
     assert (cut.work / "product" / "pyproject.toml").is_file()
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_preflight_refuses_when_canary_routes_cannot_be_admitted(tmp_path, monkeypatch, capsys, dry_run):
+    """Defect class: a doomed cut runs ~30 min of builds and product tests before the canary's admission wait fails.
+
+    On 2026-12-06 a cut reached its contract canary twice and every route was refused for the whole release hold
+    (admission-reserve-fix). Preflight must refuse before any build when dispatch
+    admission cannot start the candidate's read-only canary routes together, and proceed when they fit.
+    """
+    from lu_machinery.common import task_store_paths
+    from lu_machinery.fleet import credit_lane
+
+    plan = ('_RUN_MODELS = {\n    "codex": ("gpt-6.2-sol", "--codex-account", "sub"),\n'
+            '    "claude": ("claude-sonnet-5-5", "--claude-account", "b"),\n    "agy": ("gemini-4-neon-high",),\n}\n')
+    cut = _released_history(tmp_path, monkeypatch, [
+        ("seed versions", "0.1.21", "v0.1.21"),
+        ("fix(release): refuse a cut whose canary cannot be admitted", "0.1.22", None),
+    ], releases={"v0.1.21": False}, files={"lu_machinery/review/contract_canary.py": plan})
+    cut.dry_run = dry_run
+    monkeypatch.setattr(credit_lane, "read_routing_budget", lambda **_k: None)
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setattr(task_store_paths, "tasks_dir", lambda: tasks)
+    gib = 1024**3
+    pool = tmp_path / "lu.slice"
+    pool.mkdir()
+    for name, value in (("memory.current", 22 * gib), ("memory.high", 24 * gib), ("memory.max", 26 * gib)):
+        (pool / name).write_text(f"{value}\n", encoding="ascii")
+    (pool / "memory.stat").write_text("active_file 0\ninactive_file 0\n", encoding="ascii")
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    for step in ("build", "publish", "verify_ci_receipt", "prepare_uv"):
+        monkeypatch.setattr(cut, step, lambda *_a, _s=step: pytest.fail(f"{_s} ran with an unadmittable canary"))
+    with pytest.raises(CutError, match=(
+        r"contract canary cannot be admitted: read-only routes cannot be admitted together now: lu\.slice committed "
+        r"22\.0 GiB of MemoryHigh 24\.0 GiB \(0 live worker\(s\)\); the routes need 2\.7 GiB "
+        r"\(agy:read-only 0\.6, claude:read-only 1\.5, codex:read-only 0\.6\)"
+    )):
+        release_cut.execute(cut)
+    assert cut.step == "preflight"
+    assert sorted(path.name for path in cut.work.iterdir()) == ["cut.log", "machinery"]
+
+    # 20 + 2.7 GiB fits under MemoryHigh: preflight goes on and says so.
+    (pool / "memory.current").write_text(f"{20 * gib}\n", encoding="ascii")
+    (tmp_path / "roomy").mkdir()
+    cut = _released_history(tmp_path / "roomy", monkeypatch, [
+        ("seed versions", "0.1.21", "v0.1.21"),
+        ("fix(release): refuse a cut whose canary cannot be admitted", "0.1.22", None),
+    ], releases={"v0.1.21": False}, files={"lu_machinery/review/contract_canary.py": plan})
+    capsys.readouterr()
+    decision, _, _ = cut.preflight()
+    assert decision.action == "cut"
+    assert ("contract canary admission: lu.slice committed 20.0 GiB of MemoryHigh 24.0 GiB (0 live worker(s)); "
+            "the routes need 2.7 GiB (agy:read-only 0.6, claude:read-only 1.5, codex:read-only 0.6)"
+            ) in capsys.readouterr().out
+
+
 def test_consumer_collection_names_the_candidate_interpreter(monkeypatch, tmp_path):
     """Defect class: collection inherits the caller's LEARN_UKRAINIAN_PYTHON; unset, 43 product modules fail to import."""
     monkeypatch.delenv("LEARN_UKRAINIAN_PYTHON", raising=False)

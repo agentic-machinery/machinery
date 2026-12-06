@@ -99,10 +99,14 @@ and decays warm, measured scopes toward a per-worker monotone non-cache high-wat
 - **Warm-worker decay (`DISPATCH_WORKER_MEM_WARMUP_S` default `60`,
   `DISPATCH_WORKER_MEM_DECAY_MARGIN` default `1.25`,
   `DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB` default `0.25`):**
-  - Applies **only** to steady API-bound classes (`read-only` and `orchestrator`).
-    Write-capable classes (`workspace-write`, `danger`) **never decay** and always retain
-    their full configured class reserve so local `pytest`/`mypy`/build bursts between
-    admission samples cannot over-commit `lu.slice`.
+  - Read-only and orchestrator classes always decay. Write-capable classes (`workspace-write`,
+    `danger`) decay only while the host test-slot pool (`lu_machinery/common/test_slots.py`)
+    is readable and reports its free slots and every holder's task id (admission-reserve-fix).
+    Their high-water mark leaves out every sample taken while the worker holds test slots, so
+    a test burst never becomes its standing reserve. A write worker never sampled outside a
+    test burst keeps its full class reserve. A disabled, unreadable or unattributed pool
+    keeps every write worker at its full class reserve and books no burst pool; its stored
+    high-water mark is kept, not pruned, for the next readable cycle.
   - Warm-up age is measured strictly from `provider_started_at` (written when the provider
     process starts), never from `started_at` (admission time, which includes worktree/setup
     delay). Missing, unparsable, or future `provider_started_at` never decays.
@@ -124,6 +128,32 @@ and decays warm, measured scopes toward a per-worker monotone non-cache high-wat
     file page cache (`active_file + inactive_file`) across the scope's lifetime, inflating
     apparent peaks by 5–24× over non-reclaimable memory and reproducing flat-reserve
     starvation.
+- **Shared test-burst pool (`DISPATCH_TEST_SLOT_MEM_GIB`, default `0.5`):** The test
+  bursts that decayed write workers gave up are booked once, as
+  `min(max(test slots x DISPATCH_TEST_SLOT_MEM_GIB - burst already measured, 0), pending
+  reserve given up)`. The burst already measured is each decayed write worker's non-cache use
+  above its decayed reserve; it is in the pool's measured use, so committed memory does not
+  drop when slots are taken before memory grows. The pending reserve given up is each decayed
+  write worker's un-decayed pending reserve minus its decayed one, so the model never books
+  more than the un-decayed booking. Basis (2026-12-06): a governed pytest run of
+  the admission and release-cut tests raised its scope's non-cache memory by 275 MiB at
+  `-n 2` and 462 MiB at `-n 4` (0.12-0.14 GiB per slot, controller included).
+- **Read-only headroom (`DISPATCH_WRITE_ADMISSION_HEADROOM_GIB`, default `3.5`):** A
+  write-capable dispatch (a write worker or an orchestrator turn) is refused once committed
+  memory plus its reserve would exceed `memory.high` minus this headroom. Read-only workers
+  are checked against the full `memory.high`, so reviews and the release contract canary's
+  three read-only routes (`0.6 + 0.6 + 1.5 = 2.7` GiB by default) still fit when write
+  workers fill the pool. The refusal names the headroom.
+- **Write-cap feasibility warning:** When `DISPATCH_MAX_LIVE_WRITE_WORKERS` times the largest
+  cold write reserve (any write class, or the fallback) exceeds `memory.high` minus the
+  headroom, a write admission logs a `config warning` line, adds it to the admitted or refused
+  line and records it as `pool_feasibility_warning`. It warns only: pool memory, not the
+  cap, then bounds cold write workers until earlier ones warm.
+- **Release-cut preflight:** `release_cut` checks before any build that dispatch admission
+  can start the candidate canary's read-only routes together now (release pause, release
+  hold, and the shared pool with every route's read-only reserve at once), and refuses the
+  cut with the committed figure and each route's reserve when it cannot. An unreadable plan,
+  task store, setting or pool refuses nothing; the canary still decides.
 - **Pre-launch admission holds:** A pid-less `spawning` hold with no launch fields reserves
   its full un-decayed `(provider, mode)` class reserve (or the fallback reserve when its
   provider or mode is unknown) until its scope exists, so a rapid fan-out burst is counted
@@ -131,7 +161,9 @@ and decays warm, measured scopes toward a per-worker monotone non-cache high-wat
 - **Admission snapshot telemetry:** `AdmissionDecision.to_record()` records
   `worker_mem_reserve_class`, `worker_mem_reserve_gib` (the incoming worker's reserve),
   `pool_committed_gib`, `pool_pending_gib`, `pool_measured_worker_bytes`,
-  `pool_unmeasured_workers`, and `pool_decayed_workers`. Disk, subscription meter,
+  `pool_unmeasured_workers`, `pool_decayed_workers`, `pool_burst_gib`,
+  `pool_decayed_write_workers`, `pool_admission_limit_gib`, `write_admission_headroom_gib`
+  and `pool_feasibility_warning`. Disk, subscription meter,
   `MemAvailable`, load, test-slot queue, `memory.high`, and release-pause hard stops are
   unchanged.
 

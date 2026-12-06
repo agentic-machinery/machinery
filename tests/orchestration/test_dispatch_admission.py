@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import urllib.error
 from dataclasses import replace
@@ -1082,7 +1083,8 @@ def test_full_shared_pool_refuses_a_write_worker(tmp_path, probe, monkeypatch):
     assert failure == (
         "lu.slice committed memory 20.5 GiB (non-cache use 20.5 GiB plus 0.0 GiB of reserves not yet used by "
         "0 live worker(s) of every mode; 0 unmeasured, 0 decayed) plus a 2.5 GiB worker reserve (default) exceeds "
-        "MemoryHigh 21.0 GiB (DISPATCH_WORKER_MEM_RESERVE_GIB=2.5)"
+        "MemoryHigh 21.0 GiB less 3.5 GiB read-only headroom "
+        "(DISPATCH_WRITE_ADMISSION_HEADROOM_GIB=3.5, DISPATCH_WORKER_MEM_RESERVE_GIB=2.5)"
     )
     record = decision.to_record()
     assert record["pool_nonreclaimable_gib"] == 20.5
@@ -1104,7 +1106,8 @@ def test_file_cache_does_not_count_against_the_pool(tmp_path, probe, monkeypatch
 
 
 def test_worker_reserve_env_override_changes_the_pool_decision(tmp_path, probe, monkeypatch):
-    pool = _fake_pool(tmp_path / "lu.slice", current=17 * _GIB, file_cache=0)
+    # 15 + 2.5 fits the 21 - 3.5 GiB write ceiling exactly; 15 + 5.5 does not.
+    pool = _fake_pool(tmp_path / "lu.slice", current=15 * _GIB, file_cache=0)
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
     tasks = tmp_path / "tasks"
 
@@ -1403,8 +1406,9 @@ def test_write_worker_burst_still_refuses_above_memory_high(tmp_path, probe, mon
     """Defect class: OOM guard loosened for write-worker bursts and idle dips above memory.high (#2121)."""
     now = datetime(2026, 12, 4, 23, 0, tzinfo=UTC)
     pool = _fake_pool(tmp_path / "lu.slice", current=12 * _GIB, file_cache=0, high=24 * _GIB)
-    # Two warm write workers sampled while IDLE first (0.4 GiB non-cache, no prior burst observed):
-    # write-capable classes NEVER decay, so both keep their full 2.5 GiB class reserve (pending 2.1 GiB each).
+    # Two warm write workers sampled while IDLE first (0.4 GiB non-cache, no prior burst observed): with no
+    # test-slot burst accounting (the healthy test host skips the slot pool) write-capable classes do not decay,
+    # so both keep their full 2.5 GiB class reserve (pending 2.1 GiB each).
     for idx in range(2):
         _fake_pool(
             pool / "lu-dispatch.slice" / f"burst-writer-{idx}.scope",
@@ -1462,6 +1466,261 @@ def test_write_worker_burst_still_refuses_above_memory_high(tmp_path, probe, mon
     assert not burst_decision.admitted
     assert burst_decision.to_record()["pool_decayed_workers"] == 0
     assert burst_decision.to_record()["pool_committed_gib"] == pytest.approx(23.1, abs=0.05)
+
+
+def _burst_slots(*holders: str) -> adm.SlotQueueProbe:
+    """A readable eight-slot test pool whose holders are ``holders``."""
+    return adm.SlotQueueProbe(depth=0, pool_size=8, holder_task_ids=frozenset(holders))
+
+
+# A modelled 21-worker mix shaped like the 2026-12-06 load: per-scope non-cache GiB of 16 writers and 5 readers.
+_LIVE_2026_12_06 = [
+    *[("workspace-write", agent, gib) for agent, gib in (
+        ("claude", 0.25), ("claude", 0.60), ("codex", 0.32), ("claude", 0.24), ("agy", 0.27), ("agy", 0.24),
+        ("codex", 0.27), ("claude", 0.31), ("claude", 0.53), ("codex", 0.23), ("claude", 0.39), ("claude", 1.74),
+        ("codex", 0.27), ("claude", 0.20), ("agy", 0.32), ("codex", 0.17),
+    )],
+    *[("read-only", agent, gib) for agent, gib in (
+        ("agy", 0.43), ("codex", 0.18), ("claude", 0.14), ("agy", 0.32), ("codex", 0.32),
+    )],
+]
+
+
+def test_replay_2026_12_06_warm_writers_leave_room_for_canaries_and_reviews(tmp_path, probe, monkeypatch):
+    """Defect class: every idle write worker booking its peak test burst (AC-1, admission-reserve-fix).
+
+    On 2026-12-06 committed memory read about four times real use because each write worker kept its full burst
+    reserve for life; reviews and the release canary were refused. Warm writers must book near their high-water mark
+    plus ONE shared burst pool, leaving room under MemoryHigh for the canary's three routes and two reviews.
+    """
+    now = datetime(2026, 12, 6, 11, 23, tzinfo=UTC)
+    settled = (now - timedelta(seconds=600)).isoformat()
+    pool = _fake_pool(tmp_path / "lu.slice", current=int(17 * _GIB), file_cache=int(6 * _GIB), high=24 * _GIB)
+    tasks = tmp_path / "tasks"
+    for idx, (wmode, wagent, gib) in enumerate(_LIVE_2026_12_06):
+        unit = f"live-{idx:02d}"
+        _fake_pool(pool / "lu-dispatch.slice" / f"{unit}.scope", current=int(gib * _GIB), file_cache=0)
+        _record(tasks, unit, pid=100 + idx, mode=wmode, agent=wagent, launch_mode="scope", launch_unit=unit,
+                started_at=settled, provider_started_at=settled)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    limits = replace(adm.config_defaults(), max_live_write_workers=24, min_mem_available_gib=3.5)
+    alive = lambda _pid: True  # noqa: E731
+
+    # The old booking (write classes never decay: no test-slot burst accounting) reproduces the incident.
+    monkeypatch.setattr(adm, "probe_test_slots", lambda: adm.SlotQueueProbe(skipped="pool disabled"))
+    legacy = adm.evaluate("read-only", tasks, pid_alive=alive, thresholds=limits, now=now, agent="claude",
+                          record_shadow=False)
+    assert not legacy.admitted
+    assert legacy.to_record()["pool_committed_gib"] > 42.0
+
+    monkeypatch.setattr(adm, "probe_test_slots", lambda: _burst_slots())
+    summary = adm.summarize_pool_pending(
+        adm.scan_task_records(tasks, pid_alive=alive, now=now).live_workers, limits, pool, now=now,
+        slots=_burst_slots(),
+    )
+    assert summary.decayed_workers == 21
+    assert summary.decayed_write_workers == 16
+    # Each warm worker books max(ceil(hwm * 1.25), 0.25 GiB); the burst pool books min(8 slots * 0.5 GiB - 0 GiB
+    # already bursting, reserve given up by the 16 writers) = 4 GiB once, instead of up to 2.5 GiB per idle writer.
+    worker_pending = sum(
+        max(max(math.ceil(int(gib * _GIB) * 1.25), int(0.25 * _GIB)) - int(gib * _GIB), 0)
+        for _mode, _agent, gib in _LIVE_2026_12_06
+    )
+    assert summary.burst_pool_bytes == 4 * _GIB
+    assert summary.pending_bytes == worker_pending + 4 * _GIB
+    committed = 11 * _GIB + summary.pending_bytes
+    assert committed / _GIB == pytest.approx(17.07, abs=0.01)
+
+    # The canary's three routes and two Claude reviews are admitted one after another through the code path.
+    for idx, agent in enumerate(("agy", "codex", "claude", "claude", "claude")):
+        decision = adm.evaluate("read-only", tasks, pid_alive=alive, thresholds=limits, now=now, agent=agent)
+        assert decision.admitted, (agent, decision.failures)
+        _record(tasks, f"canary-or-review-{idx}", pid=None, status="spawning", mode="read-only", agent=agent,
+                started_at=now.isoformat())
+    # 17.07 + 0.6 + 0.6 + 1.5 + 1.5 + 1.5 = 22.77 GiB <= 24 GiB MemoryHigh.
+    assert decision.pool_committed_bytes is not None
+    assert (decision.pool_committed_bytes + int(1.5 * _GIB)) / _GIB == pytest.approx(22.77, abs=0.01)
+
+
+def test_write_worker_test_burst_stays_out_of_its_high_water_mark(tmp_path, probe, monkeypatch):
+    """Defect class: a sampled test burst becoming a warm write worker's standing reserve (admission-reserve-fix).
+
+    A write worker sampled while it holds test slots must keep its steady high-water mark, or every writer that ran
+    tests books its burst again and the over-commit returns. The shared burst pool never books more than the class
+    reserves the decayed writers gave up, and a writer never sampled outside a test burst keeps its class reserve.
+    """
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    settled = (now - timedelta(seconds=600)).isoformat()
+    pool = _fake_pool(tmp_path / "lu.slice", current=6 * _GIB, file_cache=0, high=24 * _GIB)
+    scope = pool / "lu-dispatch.slice" / "writer.scope"
+    _fake_pool(scope, current=int(0.4 * _GIB), file_cache=0)
+    tasks = tmp_path / "tasks"
+    _record(tasks, "writer", pid=11, mode="workspace-write", agent="claude", launch_mode="scope",
+            launch_unit="writer", started_at=settled, provider_started_at=settled)
+    limits = adm.config_defaults()
+
+    def account(slots: adm.SlotQueueProbe, *, record: bool = True) -> adm.PoolPendingSummary:
+        workers = adm.scan_task_records(tasks, pid_alive=lambda _pid: True, now=now).live_workers
+        return adm.summarize_pool_pending(workers, limits, pool, now=now, tasks_dir=tasks, record_hwm=record,
+                                          slots=slots)
+
+    steady = account(_burst_slots())
+    [entry] = steady.workers
+    assert entry.decayed and entry.effective_reserve_bytes == math.ceil(int(0.4 * _GIB) * 1.25)
+    # One decayed writer gave up (2.5 - 0.4) - (0.5 - 0.4) = 2.0 GiB of pending reserve: the burst pool books that,
+    # not 8 slots * 0.5 GiB.
+    assert steady.burst_pool_bytes == entry.burst_released_bytes == int(2.5 * _GIB) - entry.effective_reserve_bytes
+
+    # Slots taken before the test's memory grows change nothing: the burst pool is not sized from free slots.
+    taken = account(_burst_slots("writer"))
+    assert taken.burst_pool_bytes == steady.burst_pool_bytes
+    assert taken.pending_bytes == steady.pending_bytes
+
+    _fake_pool(scope, current=int(2.2 * _GIB), file_cache=0)
+    burst = account(_burst_slots("writer"))
+    [entry] = burst.workers
+    assert entry.decayed and entry.measured_hwm_bytes == int(0.4 * _GIB)
+    assert entry.pending_bytes == 0
+    # Un-decayed it would owe 2.5 - 2.2 = 0.3 GiB; decayed it owes 0, so it gave up 0.3 GiB. Its 1.7 GiB above the
+    # decayed reserve is measured use, so the budget is 4.0 - 1.7 = 2.3 GiB, and the pool books min(2.3, 0.3).
+    assert entry.burst_released_bytes == int(2.5 * _GIB) - int(2.2 * _GIB)
+    assert burst.burst_pool_bytes == entry.burst_released_bytes
+    assert burst.pending_bytes == int(2.5 * _GIB) - int(2.2 * _GIB)  # never above the un-decayed booking
+    stored = json.loads((tasks / adm.POOL_HWM_STATE_NAME).read_text(encoding="utf-8"))
+    assert stored == {"writer:nonce-writer": int(0.4 * _GIB)}
+
+    _fake_pool(scope, current=int(0.4 * _GIB), file_cache=0)
+    after = account(_burst_slots())
+    assert after.workers[0].effective_reserve_bytes == math.ceil(int(0.4 * _GIB) * 1.25)
+
+    # A writer first seen inside a test burst has no steady sample yet: it keeps its full class reserve.
+    _fake_pool(pool / "lu-dispatch.slice" / "new-writer.scope", current=int(2.0 * _GIB), file_cache=0)
+    _record(tasks, "new-writer", pid=12, mode="workspace-write", agent="codex", launch_mode="scope",
+            launch_unit="new-writer", started_at=settled, provider_started_at=settled)
+    mixed = account(_burst_slots("new-writer"))
+    by_unit = {entry.measured_nonreclaimable_bytes: entry for entry in mixed.workers}
+    newcomer = by_unit[int(2.0 * _GIB)]
+    assert not newcomer.decayed and newcomer.effective_reserve_bytes == int(2.5 * _GIB)
+    assert newcomer.burst_released_bytes == 0
+
+
+def test_concurrent_test_bursts_refuse_new_writers_before_memavailable_floor(tmp_path, probe, monkeypatch):
+    """Defect class: write decay loosening the OOM guard during a multi-worker test burst (AC-2).
+
+    Every test slot is in use by four writers bursting 2 GiB above their steady use (far above the measured
+    0.12-0.14 GiB per slot). New writers must be refused by the pool while the host's MemAvailable is still above
+    its floor; a read-only review still fits in the read-only headroom.
+    """
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    settled = (now - timedelta(seconds=600)).isoformat()
+    model_ram_gib, outside_lu_gib, drivers_gib = 32.0, 2.0, 3.0
+    limits = replace(adm.config_defaults(), max_live_write_workers=32)
+    assert limits.min_mem_available_gib == 8.5
+    tasks = tmp_path / "tasks"
+    bursting = {f"w{idx:02d}" for idx in range(4)}
+    monkeypatch.setattr(adm, "probe_test_slots", lambda: _burst_slots(*bursting))
+    pool = tmp_path / "lu.slice"
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    for idx in range(3):
+        _record(tasks, f"w{idx:02d}", pid=100 + idx, mode="workspace-write", agent="claude", launch_mode="scope",
+                launch_unit=f"w{idx:02d}", started_at=settled, provider_started_at=settled)
+    refused_at = None
+    for count in range(4, 30):
+        unit = f"w{count - 1:02d}"
+        _record(tasks, unit, pid=100 + count, mode="workspace-write", agent="claude", launch_mode="scope",
+                launch_unit=unit, started_at=settled, provider_started_at=settled)
+        workers_gib = 0.0
+        for idx in range(count):
+            gib = 2.4 if f"w{idx:02d}" in bursting else 0.4
+            _fake_pool(pool / "lu-dispatch.slice" / f"w{idx:02d}.scope", current=int(gib * _GIB), file_cache=0)
+            workers_gib += gib
+        nonrec_gib = drivers_gib + workers_gib
+        _fake_pool(pool, current=int(nonrec_gib * _GIB), file_cache=0, high=24 * _GIB)
+        mem_available_gib = model_ram_gib - outside_lu_gib - nonrec_gib
+        probe["probe"] = adm.HostProbe(int(mem_available_gib * _GIB), 1.0, 16, True)
+        if count == 4:  # seed every writer's steady high-water mark before its burst
+            for idx in range(4):
+                _fake_pool(pool / "lu-dispatch.slice" / f"w{idx:02d}.scope", current=int(0.4 * _GIB), file_cache=0)
+            adm.summarize_pool_pending(adm.scan_task_records(tasks, pid_alive=lambda _p: True, now=now).live_workers,
+                                       limits, pool, now=now, tasks_dir=tasks, record_hwm=True, slots=_burst_slots())
+            for idx in range(4):
+                _fake_pool(pool / "lu-dispatch.slice" / f"w{idx:02d}.scope", current=int(2.4 * _GIB), file_cache=0)
+        decision = adm.evaluate("workspace-write", tasks, pid_alive=lambda _p: True, thresholds=limits, now=now,
+                                agent="claude")
+        if not decision.admitted:
+            refused_at = (count, mem_available_gib, decision)
+            break
+    assert refused_at is not None
+    count, mem_available_gib, decision = refused_at
+    # At 15 writers: used 3 + 4 * 2.4 + 11 * 0.4 = 17.0 GiB; committed 17.0 + 11 * 0.1 (warm margins) + 0 (the four
+    # bursting writers already use 4 * 1.9 GiB above their decayed reserves, more than the 8 * 0.5 GiB burst budget)
+    # = 18.1 GiB; + 2.5 GiB = 20.6 GiB > 24 - 3.5 GiB. 14 writers fit at 20.1 GiB.
+    assert count == 15
+    [failure] = decision.failures
+    assert failure.startswith("lu.slice committed memory 18.1 GiB")
+    assert "less 3.5 GiB read-only headroom" in failure
+    assert mem_available_gib == pytest.approx(13.0) and mem_available_gib > limits.min_mem_available_gib
+    review = adm.evaluate("read-only", tasks, pid_alive=lambda _p: True, thresholds=limits, now=now, agent="claude")
+    assert review.admitted, review.failures
+
+
+def test_write_admission_keeps_read_only_headroom_and_fails_closed_without_slot_pool(tmp_path, probe, monkeypatch, caplog):
+    """Defect classes: writers taking the last headroom reviews and the canary need; write decay failing open
+    when the test-slot pool is unreadable; an infeasible write cap passing silently (admission-reserve-fix).
+    """
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    settled = (now - timedelta(seconds=600)).isoformat()
+    pool = _fake_pool(tmp_path / "lu.slice", current=int(19.8 * _GIB), file_cache=0, high=24 * _GIB)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    tasks = tmp_path / "tasks"
+    limits = replace(adm.config_defaults(), max_live_write_workers=16)
+
+    # 19.8 + 0.6 fits under 24 for a reader, but 19.8 + 0.85 (an orchestrator turn) or + 2.5 (a writer) does not
+    # fit under 24 - 3.5 = 20.5.
+    reader = adm.evaluate("read-only", tasks, thresholds=limits, now=now, agent="agy")
+    assert reader.admitted
+    assert reader.to_record()["pool_admission_limit_gib"] == 24.0
+    with caplog.at_level("WARNING", logger=adm.__name__):
+        writer = adm.evaluate("workspace-write", tasks, thresholds=limits, now=now, agent="claude")
+    assert not writer.admitted
+    record = writer.to_record()
+    assert record["pool_admission_limit_gib"] == 20.5
+    assert record["write_admission_headroom_gib"] == 3.5
+    warning = ("config warning: DISPATCH_MAX_LIVE_WRITE_WORKERS=16 write workers x 2.5 GiB cold write reserve = "
+               "40 GiB exceeds the 20.5 GiB write ceiling (lu.slice memory.high 24.0 GiB less "
+               "DISPATCH_WRITE_ADMISSION_HEADROOM_GIB=3.5); pool memory, not the cap, bounds cold write workers")
+    assert record["pool_feasibility_warning"] == warning
+    assert warning in writer.summary()
+    assert warning in caplog.text
+    feasible = adm.evaluate("workspace-write", tasks, thresholds=replace(limits, max_live_write_workers=8), now=now,
+                            agent="claude")
+    assert feasible.pool_feasibility_warning is None
+    turn = adm.evaluate("workspace-write", tasks, thresholds=limits, now=now, agent="claude", orchestrator=True)
+    assert not turn.admitted
+    assert any("plus a 0.85 GiB worker reserve" in f and "less 3.5 GiB read-only headroom" in f for f in turn.failures)
+    assert turn.pool_feasibility_warning is None
+
+    # Unreadable or unattributed test-slot pool: warm writers keep their full class reserve and no burst pool is
+    # booked; a stored high-water mark survives the unreadable cycle.
+    _fake_pool(pool, current=6 * _GIB, file_cache=0, high=24 * _GIB)
+    _fake_pool(pool / "lu-dispatch.slice" / "writer.scope", current=int(0.4 * _GIB), file_cache=0)
+    _record(tasks, "writer", pid=11, mode="workspace-write", agent="claude", launch_mode="scope",
+            launch_unit="writer", started_at=settled, provider_started_at=settled)
+    workers = adm.scan_task_records(tasks, pid_alive=lambda _pid: True, now=now).live_workers
+    warm = adm.summarize_pool_pending(workers, limits, pool, now=now, tasks_dir=tasks, record_hwm=True,
+                                      slots=_burst_slots())
+    assert warm.decayed_write_workers == 1
+    for unknown in (
+        None,
+        adm.SlotQueueProbe(skipped="pool_unavailable: the pool could not be read (OSError)"),
+        adm.SlotQueueProbe(depth=0, pool_size=8),  # holders not reported
+    ):
+        closed = adm.summarize_pool_pending(workers, limits, pool, now=now, tasks_dir=tasks, record_hwm=True,
+                                            slots=unknown)
+        assert closed.decayed_write_workers == 0 and closed.burst_pool_bytes == 0
+        assert closed.pending_bytes == int(2.5 * _GIB) - int(0.4 * _GIB)
+    stored = json.loads((tasks / adm.POOL_HWM_STATE_NAME).read_text(encoding="utf-8"))
+    assert stored == {"writer:nonce-writer": int(0.4 * _GIB)}
 
 
 def test_replay_2026_12_04_admits_review_and_refuses_56_batch_fanout(tmp_path, probe, monkeypatch):

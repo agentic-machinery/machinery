@@ -33,16 +33,22 @@ fills the same memory pool.
   the limit.
 * **Shared pool headroom (#9975, #2107, #2121).** ``lu.slice`` is the capped
   pool drivers and workers share. Its committed memory plus the incoming
-  worker's calibrated reserve must stay at or below its ``memory.high``.
+  worker's calibrated reserve must stay at or below its ``memory.high``; a
+  write-capable dispatch (write worker or orchestrator turn) must also leave
+  :data:`ENV_WRITE_ADMISSION_HEADROOM_GIB` free for read-only work.
   Committed is the pool's non-reclaimable use (``memory.current`` minus file
   cache from ``memory.stat``) plus, for every live worker of any mode
   (orchestrator turns and admission holds included), the part of its effective
-  reserve it does not use yet. Initial reserves come from the configurable
-  ``(provider, mode)`` matrix (:data:`ENV_WORKER_MEM_RESERVE_MATRIX_GIB`,
-  calibrated from measured scope non-cache peaks with a safety margin). Write-
-  capable classes (``workspace-write``, ``danger``) never decay and always keep
-  their full class reserve. Once a scoped ``read-only`` or ``orchestrator``
-  worker of a known class has run at least :data:`ENV_WORKER_MEM_WARMUP_S`
+  reserve it does not use yet, plus one shared test-burst pool. Initial reserves
+  come from the configurable ``(provider, mode)`` matrix
+  (:data:`ENV_WORKER_MEM_RESERVE_MATRIX_GIB`, calibrated from measured scope
+  non-cache peaks with a safety margin). Write-capable classes
+  (``workspace-write``, ``danger``) decay only while the host test-slot pool
+  attributes their test bursts: samples taken while they hold test slots stay
+  out of their high-water mark, and the bursts they gave up are booked once, as
+  ``min(slots * DISPATCH_TEST_SLOT_MEM_GIB - burst already measured, reserve given
+  up)``. Once a
+  scoped worker of a known class has run at least :data:`ENV_WORKER_MEM_WARMUP_S`
   seconds since ``provider_started_at`` with readable non-cache cgroup memory,
   its reserve decays toward ``max(nonreclaimable_hwm * margin, floor)`` using a
   per-worker monotone non-cache high-water mark stored atomically in
@@ -219,6 +225,8 @@ ENV_WORKER_MEM_RESERVE_MATRIX_GIB = "DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB"
 ENV_WORKER_MEM_WARMUP_S = "DISPATCH_WORKER_MEM_WARMUP_S"
 ENV_WORKER_MEM_DECAY_MARGIN = "DISPATCH_WORKER_MEM_DECAY_MARGIN"
 ENV_WORKER_MEM_DECAY_FLOOR_GIB = "DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB"
+ENV_TEST_SLOT_MEM_GIB = "DISPATCH_TEST_SLOT_MEM_GIB"
+ENV_WRITE_ADMISSION_HEADROOM_GIB = "DISPATCH_WRITE_ADMISSION_HEADROOM_GIB"
 ENV_MAX_TEST_SLOT_QUEUE = "DISPATCH_MAX_TEST_SLOT_QUEUE"
 ENV_DISK_REAP_USED_PERCENT = "DISPATCH_DISK_REAP_USED_PERCENT"
 ENV_DISK_REFUSE_USED_PERCENT = "DISPATCH_DISK_REFUSE_USED_PERCENT"
@@ -230,6 +238,8 @@ ENV_RELEASE_HOLD_NONCE = "LU_RELEASE_HOLD_NONCE"
 _DEFAULT_WORKER_MEM_RESERVE_GIB = 2.5
 _RESERVE_MODES = frozenset({"read-only", "orchestrator", "workspace-write", "danger"})
 _DECAYABLE_RESERVE_MODES = frozenset({"read-only", "orchestrator"})
+# Write-capable classes decay only while the test-slot pool attributes their test bursts (admission-reserve-fix).
+_BURST_DECAYABLE_RESERVE_MODES = frozenset({"workspace-write", "danger"})
 _RESERVE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}:(?:read-only|orchestrator|workspace-write|danger)$")
 _DEFAULT_WORKER_MEM_RESERVE_MATRIX_GIB: tuple[tuple[str, float], ...] = tuple(
     sorted((key, float(value)) for key, value in config.DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB.items())
@@ -285,6 +295,8 @@ _THRESHOLD_ENV_NAMES = (
     ENV_WORKER_MEM_WARMUP_S,
     ENV_WORKER_MEM_DECAY_MARGIN,
     ENV_WORKER_MEM_DECAY_FLOOR_GIB,
+    ENV_TEST_SLOT_MEM_GIB,
+    ENV_WRITE_ADMISSION_HEADROOM_GIB,
     ENV_MAX_TEST_SLOT_QUEUE,
     ENV_DISK_REAP_USED_PERCENT,
     ENV_DISK_REFUSE_USED_PERCENT,
@@ -349,6 +361,8 @@ class Thresholds:
     worker_mem_decay_margin: float = config.DISPATCH_WORKER_MEM_DECAY_MARGIN
     worker_mem_decay_floor_gib: float = config.DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB
     release_hold_s: float = _DEFAULT_RELEASE_HOLD_S
+    test_slot_mem_gib: float = config.DISPATCH_TEST_SLOT_MEM_GIB
+    write_admission_headroom_gib: float = config.DISPATCH_WRITE_ADMISSION_HEADROOM_GIB
 
     def __post_init__(self) -> None:
         unknown_cap = self.max_live_write_workers_per_meter_unknown
@@ -367,6 +381,8 @@ class Thresholds:
             (ENV_WORKER_MEM_WARMUP_S, self.worker_mem_warmup_s, 0.0),
             (ENV_WORKER_MEM_DECAY_MARGIN, self.worker_mem_decay_margin, 1.0),
             (ENV_WORKER_MEM_DECAY_FLOOR_GIB, self.worker_mem_decay_floor_gib, 0.0),
+            (ENV_TEST_SLOT_MEM_GIB, self.test_slot_mem_gib, 0.0),
+            (ENV_WRITE_ADMISSION_HEADROOM_GIB, self.write_admission_headroom_gib, 0.0),
         ):
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < minimum:
                 raise ValueError(f"{env_name}={val!r} must be a finite number >= {minimum:g}")
@@ -470,6 +486,17 @@ class SlotQueueProbe:
     skipped: str | None = None
     holders: tuple[dict[str, Any], ...] = ()
     queued: tuple[dict[str, Any], ...] = ()
+    # Pool accounting (admission-reserve-fix): every holder's task id, or None when unknown.
+    holder_task_ids: frozenset[str] | None = None
+
+    @property
+    def burst_accounting(self) -> bool:
+        """The pool's size and holders are known: write workers may decay and share one burst pool."""
+        return (
+            self.skipped is None
+            and isinstance(self.pool_size, int) and not isinstance(self.pool_size, bool) and self.pool_size >= 0
+            and self.holder_task_ids is not None
+        )
 
 
 @dataclass(frozen=True)
@@ -519,6 +546,11 @@ class AdmissionDecision:
     pool_measured_worker_bytes: int | None = None
     pool_unmeasured_workers: int | None = None
     pool_decayed_workers: int | None = None
+    # The shared test-burst pool, warm write workers, the limit checked and a config warning (admission-reserve-fix).
+    pool_burst_bytes: int | None = None
+    pool_decayed_write_workers: int | None = None
+    pool_admission_limit_bytes: int | None = None
+    pool_feasibility_warning: str | None = None
 
     @property
     def live_write_workers(self) -> int:
@@ -536,10 +568,19 @@ class AdmissionDecision:
         committed = self.pool_committed_bytes
         if committed is None or self.pool_pending_bytes is None:
             return None
+        burst = (
+            f", {self.pool_burst_bytes / _GIB:.1f} GiB of it a shared test-burst pool for "
+            f"{self.pool_decayed_write_workers} warm write worker(s)"
+            if self.pool_burst_bytes else ""
+        )
+        limit = (
+            f", admission limit {self.pool_admission_limit_bytes / _GIB:.1f} GiB"
+            if self.pool_admission_limit_bytes is not None else ""
+        )
         return (
             f"{pool_headroom.POOL_SLICE} committed {committed / _GIB:.1f} GiB "
             f"({len(self.live_worker_ids)} live worker(s) of every mode, "
-            f"{self.pool_pending_bytes / _GIB:.1f} GiB of their reserves not yet used)"
+            f"{self.pool_pending_bytes / _GIB:.1f} GiB of their reserves not yet used{burst}{limit})"
         )
 
     def _dead_records_text(self) -> str:
@@ -605,6 +646,8 @@ class AdmissionDecision:
             parts.append(self.pool.clause())
         if (commitment := self.pool_commitment_clause()) is not None:
             parts.append(commitment)
+        if self.pool_feasibility_warning is not None:
+            parts.append(self.pool_feasibility_warning)
         if self.slots is not None:
             parts.append(
                 f"test-slot queue check skipped ({self.slots.skipped})"
@@ -733,6 +776,15 @@ class AdmissionDecision:
             "pool_measured_worker_bytes": self.pool_measured_worker_bytes,
             "pool_unmeasured_workers": self.pool_unmeasured_workers,
             "pool_decayed_workers": self.pool_decayed_workers,
+            "pool_burst_gib": round(self.pool_burst_bytes / _GIB, 2) if self.pool_burst_bytes is not None else None,
+            "pool_decayed_write_workers": self.pool_decayed_write_workers,
+            "pool_admission_limit_gib": (
+                round(self.pool_admission_limit_bytes / _GIB, 2) if self.pool_admission_limit_bytes is not None else None
+            ),
+            "write_admission_headroom_gib": (
+                limits.write_admission_headroom_gib if limits and self.mode in WRITE_CAPABLE_MODES else None
+            ),
+            "pool_feasibility_warning": self.pool_feasibility_warning,
             "pool_check_skipped": pool.skipped if pool else None,
             "test_slot_queue_depth": self.slots.depth if self.slots else None,
             "max_test_slot_queue": limits.max_test_slot_queue if limits else None,
@@ -822,6 +874,8 @@ def config_defaults() -> Thresholds:
         worker_mem_warmup_s=float(config.DISPATCH_WORKER_MEM_WARMUP_S),
         worker_mem_decay_margin=float(config.DISPATCH_WORKER_MEM_DECAY_MARGIN),
         worker_mem_decay_floor_gib=float(config.DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB),
+        test_slot_mem_gib=float(config.DISPATCH_TEST_SLOT_MEM_GIB),
+        write_admission_headroom_gib=float(config.DISPATCH_WRITE_ADMISSION_HEADROOM_GIB),
     )
 
 
@@ -1012,6 +1066,10 @@ def load_thresholds(environ: Mapping[str, str] | None = None) -> Thresholds:
             env, ENV_WORKER_MEM_DECAY_FLOOR_GIB, defaults.worker_mem_decay_floor_gib, integer=False
         ),
         release_hold_s=_env_number(env, ENV_RELEASE_HOLD_S, defaults.release_hold_s, integer=False),
+        test_slot_mem_gib=_env_number(env, ENV_TEST_SLOT_MEM_GIB, defaults.test_slot_mem_gib, integer=False),
+        write_admission_headroom_gib=_env_number(
+            env, ENV_WRITE_ADMISSION_HEADROOM_GIB, defaults.write_admission_headroom_gib, integer=False
+        ),
     )
     validate_disk_watermarks(limits)
     return limits
@@ -1133,17 +1191,26 @@ class WorkerReserveAccounting:
     pending_bytes: int
     decayed: bool
     unmeasured: bool
+    # A decayed write-capable worker: the pending reserve its decay gave up (un-decayed minus decayed pending),
+    # which the shared burst pool may book instead (admission-reserve-fix).
+    burst_released_bytes: int = 0
 
 
 @dataclass(frozen=True)
 class PoolPendingSummary:
-    """Aggregate reserve accounting across every live worker in ``lu.slice`` (#2121)."""
+    """Aggregate reserve accounting across every live worker in ``lu.slice`` (#2121).
+
+    ``pending_bytes`` includes ``burst_pool_bytes``: the shared test-burst pool booked once for every warm write
+    worker (admission-reserve-fix).
+    """
 
     pending_bytes: int
     measured_nonreclaimable_bytes: int
     unmeasured_workers: int
     decayed_workers: int
     workers: tuple[WorkerReserveAccounting, ...] = ()
+    burst_pool_bytes: int = 0
+    decayed_write_workers: int = 0
 
 
 def _worker_hwm_key(state: Mapping[str, Any]) -> str | None:
@@ -1183,10 +1250,21 @@ def _read_hwm_map(descriptor: int) -> dict[str, int] | None:
     return out
 
 
-def _reserve_class_decayable(reserve_class: str) -> bool:
-    """True only for steady API-bound classes (``read-only``, ``orchestrator``); write classes never decay (#2121)."""
+def _reserve_class_decayable(reserve_class: str, *, burst_accounting: bool = False) -> bool:
+    """Steady API-bound classes (``read-only``, ``orchestrator``) always decay (#2121).
+
+    Write-capable classes (``workspace-write``, ``danger``) decay only with ``burst_accounting``: the host test-slot
+    pool attributes their test bursts, which the shared burst pool books instead (admission-reserve-fix).
+    """
     _, sep, mode = reserve_class.partition(":")
-    return bool(sep) and mode in _DECAYABLE_RESERVE_MODES
+    if not sep:
+        return False
+    return mode in _DECAYABLE_RESERVE_MODES or (burst_accounting and mode in _BURST_DECAYABLE_RESERVE_MODES)
+
+
+def _reserve_class_write(reserve_class: str) -> bool:
+    _, sep, mode = reserve_class.partition(":")
+    return bool(sep) and mode in _BURST_DECAYABLE_RESERVE_MODES
 
 
 def _read_hwm_state_file(state_path: Path) -> tuple[dict[str, int] | None, str | None]:
@@ -1411,6 +1489,8 @@ def account_live_worker(
     measured: int | None = None,
     measured_provided: bool = False,
     hwm_by_key: Mapping[str, int] | None = None,
+    burst_accounting: bool = False,
+    in_test_burst: bool = False,
 ) -> WorkerReserveAccounting:
     """Compute effective reserve and pending bytes for one live worker (#2121).
 
@@ -1418,12 +1498,18 @@ def account_live_worker(
       (or the full fallback reserve when its provider/mode is unknown).
     - A launched/running worker whose scope cgroup cannot be read (e.g. ``popen-fallback`` or missing cgroup files)
       is unmeasured and fails closed to ``max(worker_mem_reserve_gib, class_reserve)``.
-    - Write-capable classes (``workspace-write``, ``danger``) never decay and always retain their full class reserve.
+    - Write-capable classes (``workspace-write``, ``danger``) keep their full class reserve without
+      ``burst_accounting``.
     - A scoped ``read-only`` or ``orchestrator`` worker of a known class with readable ``memory.current``/``memory.stat``
       starts at its class reserve and decays to ``min(class_reserve, max(ceil(hwm * margin), floor))`` once it has run
       at least ``warmup_s`` seconds since ``provider_started_at`` (never ``started_at``, which is admission time),
       using its monotone non-cache high-water mark from ``hwm_by_key``. Missing/future ``provider_started_at``,
       missing run identity, or an unavailable HWM store (``hwm_by_key is None``) never decays.
+    - With ``burst_accounting`` a scoped write-capable worker decays the same way (admission-reserve-fix). While it
+      holds test slots (``in_test_burst``) its current sample stays out of its high-water mark, so a test burst
+      does not become its standing reserve; with no sample outside a test burst it keeps its class reserve. The
+      pending reserve a decayed write worker gives up, ``max(initial - measured, 0) - pending``, is reported as
+      ``burst_released_bytes`` for the shared burst pool.
     """
     reserve_class, initial_gib = worker_state_reserve_class(state, limits)
     initial_bytes = int(initial_gib * _GIB)
@@ -1448,12 +1534,12 @@ def account_live_worker(
     hwm_key = _worker_hwm_key(state)
     hwm_bytes: int | None = None
     if hwm_by_key is not None and hwm_key is not None:
-        prior = hwm_by_key.get(hwm_key, 0)
-        if not isinstance(prior, bool) and isinstance(prior, int) and prior >= 0:
-            hwm_bytes = max(prior, current_measured)
+        prior = hwm_by_key.get(hwm_key, None if in_test_burst else 0)
+        if prior is not None and not isinstance(prior, bool) and isinstance(prior, int) and prior >= 0:
+            hwm_bytes = prior if in_test_burst else max(prior, current_measured)
     effective = initial_bytes
     decayed = False
-    if _reserve_class_decayable(reserve_class) and hwm_bytes is not None:
+    if _reserve_class_decayable(reserve_class, burst_accounting=burst_accounting) and hwm_bytes is not None:
         age_s = _age_s(state.get("provider_started_at"), now)
         if age_s is not None and age_s >= limits.worker_mem_warmup_s:
             floor_bytes = int(limits.worker_mem_decay_floor_gib * _GIB)
@@ -1470,6 +1556,10 @@ def account_live_worker(
         pending_bytes=max(effective - current_measured, 0),
         decayed=decayed,
         unmeasured=False,
+        burst_released_bytes=(
+            max(initial_bytes - current_measured, 0) - max(effective - current_measured, 0)
+            if decayed and _reserve_class_write(reserve_class) else 0
+        ),
     )
 
 
@@ -1481,24 +1571,46 @@ def summarize_pool_pending(
     now: datetime | None = None,
     tasks_dir: Path | None = None,
     record_hwm: bool = False,
+    slots: SlotQueueProbe | None = None,
 ) -> PoolPendingSummary:
-    """Summarize calibrated reserves and pending bytes across all live workers (#2121)."""
+    """Summarize calibrated reserves and pending bytes across all live workers (#2121).
+
+    With ``slots`` that attribute test bursts (:attr:`SlotQueueProbe.burst_accounting`), warm write workers decay
+    toward their high-water mark outside test bursts, and ONE shared burst pool books their test bursts
+    (admission-reserve-fix): ``pool_size * test_slot_mem_gib``, less the burst memory the decayed write workers
+    already use above their decayed reserves (measured, so already in the pool's use), and never more than the
+    pending reserve their decay gave up. Committed memory therefore never drops when slots are taken before
+    memory grows, and never exceeds the un-decayed booking. Without such ``slots`` write workers keep their
+    full class reserve.
+    """
     clock = now or datetime.now(UTC)
     worker_list = tuple(workers)
+    burst_accounting = slots is not None and slots.burst_accounting
+    holders = slots.holder_task_ids if burst_accounting and slots is not None else frozenset()
     measured_by_index: dict[int, int] = {}
     for idx, state in enumerate(worker_list):
         sample = worker_nonreclaimable_bytes(state, pool_dir)
         if sample is not None:
             measured_by_index[idx] = sample
-    decayable_workers = tuple(
-        state for state in worker_list if _reserve_class_decayable(worker_state_reserve_class(state, limits)[0])
-    )
+    classes = [worker_state_reserve_class(state, limits)[0] for state in worker_list]
+    in_burst = [
+        _reserve_class_write(reserve_class) and str(state.get("task_id")) in (holders or frozenset())
+        for state, reserve_class in zip(worker_list, classes, strict=True)
+    ]
+    # Write workers stay in the store while burst accounting is unknown, so one unreadable slot pool does not
+    # prune their high-water marks; only their samples are left out then.
+    tracked_index = [
+        idx for idx, reserve_class in enumerate(classes)
+        if _reserve_class_decayable(reserve_class, burst_accounting=True)
+    ]
+    decayable_workers = tuple(worker_list[idx] for idx in tracked_index)
+    # A write worker's sample during its test burst, or with bursts unattributed, never enters its high-water mark.
     decayable_measured = {
         new_idx: measured_by_index[orig_idx]
-        for new_idx, orig_idx in enumerate(
-            i for i, s in enumerate(worker_list) if _reserve_class_decayable(worker_state_reserve_class(s, limits)[0])
-        )
+        for new_idx, orig_idx in enumerate(tracked_index)
         if orig_idx in measured_by_index
+        and not in_burst[orig_idx]
+        and (burst_accounting or not _reserve_class_write(classes[orig_idx]))
     }
     hwm_by_key = _load_and_update_pool_hwm(tasks_dir, decayable_workers, decayable_measured, write=record_hwm)
     entries = tuple(
@@ -1510,17 +1622,31 @@ def summarize_pool_pending(
             measured=measured_by_index.get(idx),
             measured_provided=True,
             hwm_by_key=hwm_by_key,
+            burst_accounting=burst_accounting,
+            in_test_burst=in_burst[idx],
         )
         for idx, state in enumerate(worker_list)
     )
+    decayed_writes = [entry for entry in entries if entry.decayed and _reserve_class_write(entry.reserve_class)]
+    burst_pool = 0
+    if burst_accounting and slots is not None and slots.pool_size is not None:
+        released = sum(entry.burst_released_bytes for entry in decayed_writes)
+        bursting = sum(
+            max((entry.measured_nonreclaimable_bytes or 0) - entry.effective_reserve_bytes, 0)
+            for entry in decayed_writes
+        )
+        budget = int(slots.pool_size * limits.test_slot_mem_gib * _GIB)
+        burst_pool = min(max(budget - bursting, 0), released)
     return PoolPendingSummary(
-        pending_bytes=sum(entry.pending_bytes for entry in entries),
+        pending_bytes=sum(entry.pending_bytes for entry in entries) + burst_pool,
         measured_nonreclaimable_bytes=sum(
             entry.measured_nonreclaimable_bytes for entry in entries if entry.measured_nonreclaimable_bytes is not None
         ),
         unmeasured_workers=sum(1 for entry in entries if entry.unmeasured),
         decayed_workers=sum(1 for entry in entries if entry.decayed),
         workers=entries,
+        burst_pool_bytes=burst_pool,
+        decayed_write_workers=len(decayed_writes),
     )
 
 
@@ -1557,11 +1683,25 @@ def probe_test_slots() -> SlotQueueProbe:
         return SlotQueueProbe(skipped=f"{error['reason']}: {error['detail']}")  # type: ignore[index]
     if not report["enabled"]:
         return SlotQueueProbe(skipped="pool disabled")
+    holders = report["holders"]
     return SlotQueueProbe(
         depth=int(report["queue_depth"]), pool_size=int(report["pool_size"]),  # type: ignore[call-overload]
-        holders=tuple(report["holders"][:admission_shadow.MAX_ATTRIBUTED]),  # type: ignore[index, arg-type]
+        holders=tuple(holders[:admission_shadow.MAX_ATTRIBUTED]),  # type: ignore[index, arg-type]
         queued=tuple(report["queue"][:admission_shadow.MAX_ATTRIBUTED]),  # type: ignore[index, arg-type]
+        holder_task_ids=_holder_task_ids(holders),
     )
+
+
+def _holder_task_ids(holders: object) -> frozenset[str] | None:
+    """Every slot holder's task id; ``None`` when the list is malformed. ``unknown`` labels attribute no worker."""
+    if not isinstance(holders, list):
+        return None
+    ids: set[str] = set()
+    for holder in holders:
+        if not isinstance(holder, Mapping) or not isinstance(task_id := holder.get("task_id"), str):
+            return None
+        ids.add(task_id)
+    return frozenset(ids)
 
 
 def primary_checkout() -> Path:
@@ -3133,7 +3273,7 @@ def evaluate(
     if hold_failure is not None:
         failures.append(hold_failure)
     if not writer:
-        pool, pending_summary, reserve_class, incoming_reserve_gib, pool_failure = _pool_check(
+        outcome = _pool_check(
             limits,
             scan.live_workers,
             mode=mode,
@@ -3142,9 +3282,10 @@ def evaluate(
             now=clock,
             tasks_dir=tasks_dir,
             record_hwm=record_shadow,
+            slots=probe_test_slots,
         )
-        if pool_failure is not None:
-            failures.append(pool_failure)
+        if outcome.failure is not None:
+            failures.append(outcome.failure)
         return AdmissionDecision(
             mode=mode,
             admitted=not failures,
@@ -3153,16 +3294,8 @@ def evaluate(
             dead_task_ids=tuple(task_id for task_id, _path, _state in dead_ids),
             swept_task_ids=tuple(swept_ids),
             failures=tuple(failures),
-            pool=pool,
             live_worker_ids=_worker_ids(scan.live_workers),
-            pool_pending_bytes=pending_summary.pending_bytes if pending_summary is not None else None,
-            pool_reserve_class=reserve_class,
-            pool_incoming_reserve_gib=incoming_reserve_gib,
-            pool_measured_worker_bytes=(
-                pending_summary.measured_nonreclaimable_bytes if pending_summary is not None else None
-            ),
-            pool_unmeasured_workers=pending_summary.unmeasured_workers if pending_summary is not None else None,
-            pool_decayed_workers=pending_summary.decayed_workers if pending_summary is not None else None,
+            **_pool_fields(outcome),
         )
     probe = probe_host()
     live = len(scan.live_task_ids)
@@ -3210,7 +3343,8 @@ def evaluate(
         if defer is not None:
             failures.append(meter_check.clause())
     failures.extend(host_failures(probe, limits))
-    pool, pending_summary, reserve_class, incoming_reserve_gib, pool_failure = _pool_check(
+    slots = probe_test_slots()
+    outcome = _pool_check(
         limits,
         scan.live_workers,
         mode=mode,
@@ -3219,10 +3353,10 @@ def evaluate(
         now=clock,
         tasks_dir=tasks_dir,
         record_hwm=record_shadow,
+        slots=lambda: slots,
     )
-    if pool_failure is not None:
-        failures.append(pool_failure)
-    slots = probe_test_slots()
+    if outcome.failure is not None:
+        failures.append(outcome.failure)
     if slots.depth is not None and slots.depth > limits.max_test_slot_queue:
         failures.append(
             f"test-slot queue {slots.depth} is longer than {limits.max_test_slot_queue} waiting runs "
@@ -3247,7 +3381,6 @@ def evaluate(
         dead_task_ids=tuple(task_id for task_id, _path, _state in dead_ids),
         swept_task_ids=tuple(swept_ids),
         failures=tuple(failures),
-        pool=pool,
         slots=slots,
         disk=disk,
         meter=meter_check,
@@ -3255,14 +3388,7 @@ def evaluate(
         orchestrator_cap_refused=orchestrator_cap_refused,
         release_pause_refused=release_pause_refused,
         live_worker_ids=_worker_ids(scan.live_workers),
-        pool_pending_bytes=pending_summary.pending_bytes if pending_summary is not None else None,
-        pool_reserve_class=reserve_class,
-        pool_incoming_reserve_gib=incoming_reserve_gib,
-        pool_measured_worker_bytes=(
-            pending_summary.measured_nonreclaimable_bytes if pending_summary is not None else None
-        ),
-        pool_unmeasured_workers=pending_summary.unmeasured_workers if pending_summary is not None else None,
-        pool_decayed_workers=pending_summary.decayed_workers if pending_summary is not None else None,
+        **_pool_fields(outcome),
     )
     return replace(
         decision,
@@ -3270,8 +3396,111 @@ def evaluate(
     )
 
 
+def read_only_routes_admission(
+    tasks_dir: Path,
+    agents: Iterable[str],
+    *,
+    thresholds: Thresholds | None = None,
+    now: datetime | None = None,
+) -> tuple[str | None, str]:
+    """``(refusal, status)``: whether read-only workers of ``agents`` can all be admitted together now.
+
+    Report-only (admission-reserve-fix, release-cut preflight): it neither sweeps, records HWM state nor writes
+    anything. A release pause or an active release hold refuses, as the routes' own admission would; so does a
+    shared pool that cannot fit every route's read-only reserve at once. A skipped or unmeasured pool refuses
+    nothing (``status`` says why) and the routes' own admission still decides.
+    """
+    limits = thresholds or load_thresholds()
+    clock = now or datetime.now(UTC)
+    agent_list = sorted(agents)
+    if (pause := release_pause_refusal(tasks_dir)) is not None:
+        return pause, "release pause active"
+    if (hold := release_hold_refusal(tasks_dir, limits, now=clock.timestamp(), holder_nonce=None)) is not None:
+        return hold, "release hold active"
+    reserves = [worker_reserve_for("read-only", agent, limits) for agent in agent_list]
+    total = sum(gib for _class, gib in reserves)
+    scan = scan_task_records(tasks_dir, now=clock)
+    outcome = _pool_check(
+        limits, scan.live_workers, mode="read-only", now=clock, tasks_dir=tasks_dir, record_hwm=False,
+        slots=probe_test_slots, incoming_reserve_gib=total,
+    )
+    memory = outcome.pool.memory
+    if outcome.summary is None or memory is None or memory.limit is None:
+        return None, f"shared pool not measured ({outcome.pool.skipped or 'no memory.high'})"
+    committed = memory.nonreclaimable + outcome.summary.pending_bytes
+    need = ", ".join(f"{reserve_class} {gib:g}" for reserve_class, gib in reserves)
+    status = (
+        f"{pool_headroom.POOL_SLICE} committed {committed / _GIB:.1f} GiB of {memory.limit_name} "
+        f"{memory.limit / _GIB:.1f} GiB ({len(scan.live_workers)} live worker(s)); "
+        f"the routes need {total:g} GiB ({need})"
+    )
+    if outcome.failure is None:
+        return None, status
+    return f"read-only routes cannot be admitted together now: {status}", status
+
+
 def _worker_ids(workers: Iterable[Mapping[str, Any]]) -> tuple[str, ...]:
     return tuple(str(state.get("task_id")) for state in workers)
+
+
+def _pool_fields(outcome: PoolOutcome) -> dict[str, Any]:
+    """The :class:`AdmissionDecision` fields one pool check fills."""
+    summary = outcome.summary
+    return {
+        "pool": outcome.pool,
+        "pool_pending_bytes": summary.pending_bytes if summary is not None else None,
+        "pool_reserve_class": outcome.reserve_class,
+        "pool_incoming_reserve_gib": outcome.incoming_reserve_gib,
+        "pool_measured_worker_bytes": summary.measured_nonreclaimable_bytes if summary is not None else None,
+        "pool_unmeasured_workers": summary.unmeasured_workers if summary is not None else None,
+        "pool_decayed_workers": summary.decayed_workers if summary is not None else None,
+        "pool_burst_bytes": summary.burst_pool_bytes if summary is not None else None,
+        "pool_decayed_write_workers": summary.decayed_write_workers if summary is not None else None,
+        "pool_admission_limit_bytes": outcome.admission_limit_bytes,
+        "pool_feasibility_warning": outcome.feasibility_warning,
+    }
+
+
+@dataclass(frozen=True)
+class PoolOutcome:
+    """One shared-pool check: the sample, the accounting, the incoming reserve and any refusal or warning."""
+
+    pool: pool_headroom.PoolCheck
+    summary: PoolPendingSummary | None
+    reserve_class: str
+    incoming_reserve_gib: float
+    failure: str | None = None
+    # The limit this dispatch was checked against: memory.high, less the read-only headroom for a writer.
+    admission_limit_bytes: int | None = None
+    feasibility_warning: str | None = None
+
+
+def max_write_class_reserve_gib(limits: Thresholds) -> float:
+    """The largest cold reserve a new write-capable worker can book: any write class, or the fallback."""
+    return max(
+        [limits.worker_mem_reserve_gib]
+        + [gib for key, gib in limits.worker_mem_reserve_matrix_gib if _reserve_class_write(key)]
+    )
+
+
+def write_cap_feasibility_warning(limits: Thresholds, memory_limit_bytes: int) -> str | None:
+    """Why ``DISPATCH_MAX_LIVE_WRITE_WORKERS`` cannot all start cold under this pool, or ``None``.
+
+    Warn-only (admission-reserve-fix): the pool check still decides. A cap this pool cannot hold means new
+    write workers are bounded by pool memory, not by the cap, until earlier workers warm and decay.
+    """
+    ceiling = memory_limit_bytes - int(limits.write_admission_headroom_gib * _GIB)
+    reserve = max_write_class_reserve_gib(limits)
+    booked = limits.max_live_write_workers * reserve
+    if booked * _GIB <= ceiling:
+        return None
+    return (
+        f"config warning: {ENV_MAX_LIVE_WRITE_WORKERS}={limits.max_live_write_workers} write workers x "
+        f"{reserve:g} GiB cold write reserve = {booked:g} GiB exceeds the {max(ceiling, 0) / _GIB:.1f} GiB "
+        f"write ceiling ({pool_headroom.POOL_SLICE} memory.high {memory_limit_bytes / _GIB:.1f} GiB less "
+        f"{ENV_WRITE_ADMISSION_HEADROOM_GIB}={limits.write_admission_headroom_gib:g}); "
+        "pool memory, not the cap, bounds cold write workers"
+    )
 
 
 def _pool_check(
@@ -3284,12 +3513,19 @@ def _pool_check(
     now: datetime | None = None,
     tasks_dir: Path | None = None,
     record_hwm: bool = False,
-) -> tuple[pool_headroom.PoolCheck, PoolPendingSummary | None, str, float, str | None]:
+    slots: Callable[[], SlotQueueProbe] | None = None,
+    incoming_reserve_gib: float | None = None,
+) -> PoolOutcome:
     """The pool sample, calibrated pending reserve summary, reserve class, incoming reserve, and refusal if over limit.
 
-    The pending summary is ``None`` when the pool check is skipped. An uncapped pool always fits.
+    The pending summary is ``None`` when the pool check is skipped. An uncapped pool always fits. ``slots`` is
+    read only when the pool is measured. A write-capable dispatch (write worker or orchestrator turn) must also
+    leave ``write_admission_headroom_gib`` of ``memory.high`` free for read-only work (admission-reserve-fix).
+    ``incoming_reserve_gib`` replaces the incoming worker's class reserve (several routes checked together).
     """
-    reserve_class, incoming_reserve_gib = worker_reserve_for(mode, agent, limits, orchestrator=orchestrator)
+    reserve_class, class_reserve_gib = worker_reserve_for(mode, agent, limits, orchestrator=orchestrator)
+    if incoming_reserve_gib is None:
+        incoming_reserve_gib = class_reserve_gib
     pool = probe_pool(incoming_reserve_gib)
     memory = pool.memory
     if pool.skipped is not None or memory is None:
@@ -3298,7 +3534,7 @@ def _pool_check(
         # carries the reason through summary().
         log = _logger.debug if pool.skipped == TEST_HOST_POOL_SKIP else _logger.warning
         log("dispatch admission: shared pool check skipped: %s", pool.skipped)
-        return pool, None, reserve_class, incoming_reserve_gib, None
+        return PoolOutcome(pool, None, reserve_class, incoming_reserve_gib)
     summary = summarize_pool_pending(
         workers,
         limits,
@@ -3306,19 +3542,40 @@ def _pool_check(
         now=now,
         tasks_dir=tasks_dir,
         record_hwm=record_hwm,
+        slots=slots() if slots is not None and any(_reserve_class_write(
+            worker_state_reserve_class(state, limits)[0]) for state in workers) else None,
     )
     pending = summary.pending_bytes
-    if memory.limit is None or memory.nonreclaimable + pending + pool.reserve_bytes <= memory.limit:
-        return pool, summary, reserve_class, incoming_reserve_gib, None
-    return pool, summary, reserve_class, incoming_reserve_gib, (
+    if memory.limit is None:
+        return PoolOutcome(pool, summary, reserve_class, incoming_reserve_gib)
+    writer = orchestrator or mode in WRITE_CAPABLE_MODES
+    headroom = int(limits.write_admission_headroom_gib * _GIB) if writer else 0
+    limit = memory.limit - headroom
+    warning = write_cap_feasibility_warning(limits, memory.limit) if writer and not orchestrator else None
+    if warning is not None:
+        _logger.warning("dispatch admission: %s", warning)
+    outcome = PoolOutcome(
+        pool, summary, reserve_class, incoming_reserve_gib, admission_limit_bytes=limit, feasibility_warning=warning,
+    )
+    if memory.nonreclaimable + pending + pool.reserve_bytes <= limit:
+        return outcome
+    burst = (
+        f"; {summary.burst_pool_bytes / _GIB:.1f} GiB of it a shared test-burst pool for "
+        f"{summary.decayed_write_workers} warm write worker(s)"
+        if summary.burst_pool_bytes else ""
+    )
+    ceiling = f"{memory.limit_name} {memory.limit / _GIB:.1f} GiB"
+    settings = f"{ENV_WORKER_MEM_RESERVE_GIB}={limits.worker_mem_reserve_gib:g}"
+    if headroom:
+        ceiling += f" less {limits.write_admission_headroom_gib:g} GiB read-only headroom"
+        settings = f"{ENV_WRITE_ADMISSION_HEADROOM_GIB}={limits.write_admission_headroom_gib:g}, {settings}"
+    return replace(outcome, failure=(
         f"{pool_headroom.POOL_SLICE} committed memory {(memory.nonreclaimable + pending) / _GIB:.1f} GiB "
         f"(non-cache use {memory.nonreclaimable / _GIB:.1f} GiB plus {pending / _GIB:.1f} GiB of reserves "
         f"not yet used by {len(workers)} live worker(s) of every mode; "
-        f"{summary.unmeasured_workers} unmeasured, {summary.decayed_workers} decayed) "
-        f"plus a {incoming_reserve_gib:g} GiB worker reserve ({reserve_class}) exceeds {memory.limit_name} "
-        f"{memory.limit / _GIB:.1f} GiB "
-        f"({ENV_WORKER_MEM_RESERVE_GIB}={limits.worker_mem_reserve_gib:g})"
-    )
+        f"{summary.unmeasured_workers} unmeasured, {summary.decayed_workers} decayed{burst}) "
+        f"plus a {incoming_reserve_gib:g} GiB worker reserve ({reserve_class}) exceeds {ceiling} ({settings})"
+    ))
 
 
 @contextlib.contextmanager

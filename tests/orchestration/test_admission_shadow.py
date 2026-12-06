@@ -14,7 +14,8 @@ from lu_machinery.orchestration import dispatch_admission as adm
 from lu_machinery.orchestration.pool_headroom import PoolCheck, SliceMemory
 
 NOW = datetime(2026, 10, 20, tzinfo=UTC)
-LIMITS = adm.Thresholds(2, 3.5, 1.5)
+# The fake pools below are byte-sized; the read-only headroom (GiB) is not what these PSI tests pin.
+LIMITS = adm.Thresholds(2, 3.5, 1.5, write_admission_headroom_gib=0.0)
 
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
