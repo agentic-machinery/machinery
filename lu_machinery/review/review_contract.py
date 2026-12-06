@@ -1437,11 +1437,14 @@ _GLOSS_AFTER_RE = re.compile(
     r"\A(?:(?:(?:[^.!?;,\n]{0,19}[^.!?;,\n\s])?|,\s*which)\s+"
     r"(?:means|mean|(?:is\s+)?glossed\s+as|translates?\s+(?:as|to|into)|(?:is\s+)?defined\s+as|означає|перекладається)\b|"
     r"[\"'»”’`*_]*\s*(?:"
+    # Each parenthetical body ends on a non-whitespace character, so the single ``\s*`` before
+    # ``)`` owns every trailing space, tab, newline or no-break space without overlapping it.
     r"\(\s*(?:"
-    r"['\"«„‘][^'\"»”’\n]{1,60}['\"»”’]\s*|"
-    r"[A-Za-z][a-z][A-Za-z ,'-]{0,40}|"
-    r"[\u0400-\u04ff][\u0400-\u04ff\u0300\u0301 ,’ʼ'\-\u2010\u2011]{0,48}"
-    r")\)|"
+    r"['\"«„‘][^'\"»”’\n]{1,60}['\"»”’]|"
+    r"[A-Za-z][a-z](?:[A-Za-z ,'-]{0,39}[A-Za-z,'-])?|"
+    r"[\u0400-\u04ff](?:[\u0400-\u04ff\u0300\u0301 ,’ʼ'\-\u2010\u2011]{0,47}"
+    r"[\u0400-\u04ff\u0300\u0301,’ʼ'\-\u2010\u2011])?"
+    r")\s*\)|"
     r"[—–=:]\s*['\"«„‘][^'\"»”’\n]{1,60}['\"»”’]|"
     r"[—–=]\s*(?:[A-Za-z][a-z][A-Za-z ,'-]{0,40}|[\u0400-\u04ff][\u0400-\u04ff\u0300\u0301 ,’ʼ'\-\u2010\u2011]{0,48})))",
     re.IGNORECASE,
