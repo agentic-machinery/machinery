@@ -203,7 +203,8 @@ def _decision(raw: Any, index: int, retro: date, seen: set[str]) -> dict[str, An
     evidence: list[dict[str, str | None]] = []
     for item in _string_list(raw, "evidence", where):
         stripped = item.strip()
-        if _COMMIT_URL_RE.fullmatch(stripped) and not scan_text(stripped):
+        prefix = stripped[:-40]
+        if _COMMIT_URL_RE.fullmatch(stripped) and not scan_text(stripped) and redact_text(prefix) == prefix:
             evidence.append({"text": stripped, "url": stripped})
             continue
         line = _plain(item)
@@ -256,10 +257,12 @@ def read_decisions(folder: Path, retro: date) -> dict[str, Any]:
             loaded = loader.get_single_data()
         finally:
             loader.dispose()
-    except (UnicodeDecodeError, yaml.YAMLError):
-        return _unavailable("decisions_invalid", "decisions.yaml is not valid UTF-8 YAML without aliases")
     except RecursionError:
         return _unavailable("decisions_invalid", "decisions.yaml nests too deeply")
+    # PyYAML's constructors raise plain ValueError, KeyError, OverflowError and others, not only
+    # YAMLError (an unquoted 2026-11-31 is one). Any failure to build the document is an invalid ledger.
+    except Exception:
+        return _unavailable("decisions_invalid", "decisions.yaml is not valid UTF-8 YAML without aliases")
     try:
         if not isinstance(loaded, dict):
             raise _Invalid("top level: must be a mapping")
