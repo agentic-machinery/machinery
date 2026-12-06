@@ -172,7 +172,11 @@ def classify_pr_files(
             if not isinstance(status, str) or status not in _STATUSES:
                 return "high"
             for path in pr_file_paths([row]):
-                path_order = non_content_order if path in METADATA_ONLY_RELEASE_MANIFESTS else match_order
+                path_order = (
+                    non_content_order
+                    if ukrainian_repo is True and path in METADATA_ONLY_RELEASE_MANIFESTS
+                    else match_order
+                )
                 tier: ReviewTier = next(
                     (tier for tier in path_order if any(fnmatchcase(path, pattern) for pattern in tiers[tier])),
                     "medium",

@@ -49,8 +49,9 @@ each id in the packet's coverage set. Each row has four string fields.
 - `id` is the exact id from the packet.
 - `verdict` is `APPROVE`, `REQUEST_CHANGES`, `BLOCKED` or `UNKNOWN`. An `UNKNOWN` row adds no coverage.
 - `finding` states the finding, or `none` when there is none. A semicolon-separated
-  `finding` clause naming a source term — uppercase acronyms (`VESUM`, `ULIF`, `PULS`, `SUM-<N>`,
-  `ESUM`, `GRAC`, `CEFR`), named authorities (`Pravopys`, `Zabolotnyi`, `Bolshakova`, `Prystinska`,
+  `finding` clause naming a source term — source acronyms (`VESUM`, `ULIF`, `PULS`, `SUM-<N>`,
+  `ESUM`, `GRAC`, `CEFR`, matched case-insensitively outside lowercase CLI flag arguments),
+  named authorities (`Pravopys`, `Zabolotnyi`, `Bolshakova`, `Prystinska`,
   `Antonenko`, `Grinchenko`, `Wikipedia`, `slovnyk`, or Cyrillic equivalents), a Sources tool name,
   structured POS tags (`noun:anim:...`), `rule <N>`, `§ <N>`, page citations (`page <N>`, `p. <N>`,
   `pp. <N>`, `с. <N>`, `стор. <N>`), `soft-group`/`hard-group`, `source:`/`citation:`/`reference:`
@@ -98,10 +99,11 @@ repository-relative citations, or the reason the review is blocked, in the `summ
 Put literal captured Sources excerpts, separated by semicolons, in the `sources` string.
 Use `none` for that string when the reply makes no source claim. Keep source excerpts in
 `sources` and retain their punctuation. Any semicolon-separated clause in `summary`
-that names a source term from the trigger list above (uppercase acronyms, named authorities,
-Sources tool names, structured POS tags, `rule <N>`, `§ <N>`, page citations, `soft-group`/`hard-group`,
-`source:`/`citation:`/`reference:` markers, Cyrillic dictionary/rule/tag terms, or a Ukrainian word
-paired with a gloss) must also occur literally in captured output, compared as for item-packet excerpts above.
+that names a source term from the trigger list above (source acronyms outside lowercase CLI flag
+arguments, named authorities, Sources tool names, structured POS tags, `rule <N>`, `§ <N>`, page
+citations, `soft-group`/`hard-group`, `source:`/`citation:`/`reference:` markers, Cyrillic
+dictionary/rule/tag terms, or a Ukrainian word paired with a gloss) must also occur literally in
+captured output, compared as for item-packet excerpts above.
 A bound attempt can cite the captured receipt in an `evidence` array. Each entry contains
 `receipt_id` and a literal `quote` from that receipt's output.
 The verdict line and this object are the entire reply.

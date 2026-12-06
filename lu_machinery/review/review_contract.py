@@ -1424,17 +1424,47 @@ def _cited_fact() -> re.Pattern[str]:
     return _cited_fact_for(*sources_tool_sets())
 
 
-# A Ukrainian word paired with an English/Ukrainian gloss in free prose (LU #13731).
-_UKR_WORD = r"\b[\u0400-\u04ff](?:['’ʼ-]?[\u0400-\u04ff])*\b"
-_UKR_GLOSS = (
-    rf"{_UKR_WORD}(?:[^.!?;,\n]{{0,20}}|,\s*which)\s+"
-    r"(?:means|mean|(?:is\s+)?glossed\s+as|translates?\s+(?:as|to|into)|(?:is\s+)?defined\s+as|означає|перекладається)\b|"
-    rf"\b(?:gloss(?:ed|es)?|translation|meaning|definition|значенн\w*|переклад\w*)\b[^.!?;,\n]{{0,30}}{_UKR_WORD}|"
-    rf"{_UKR_WORD}[\"'»”’`*_]*\s*(?:"
-    r"\(\s*(?:['\"«„‘][^'\"»”’\n]{1,60}['\"»”’]|[A-Za-z][a-z][A-Za-z ,'-]{0,40})\s*\)|"
-    r"[—–=:]\s*['\"«„‘][^'\"»”’\n]{1,60}['\"»”’]|"
-    r"[—–=]\s*[A-Za-z][a-z][A-Za-z ,'-]{0,40})"
+# Linear-time Ukrainian gloss scanner (LU #13731): find each maximal Cyrillic token once
+# and inspect only bounded context around its edges, avoiding quadratic backtracking.
+_UKR_TOKEN_RE = re.compile(r"[\u0400-\u04ff]+(?:['’ʼ-][\u0400-\u04ff]+)*")
+_GLOSS_BEFORE_RE = re.compile(
+    r"\b(?:gloss(?:ed|es)?|translation|meaning|definition|значенн\w*|переклад\w*)\b[^.!?;,\n]*\Z",
+    re.IGNORECASE,
 )
+_GLOSS_AFTER_RE = re.compile(
+    r"\A(?:(?:[^.!?;,\n]{0,20}|,\s*which)\s+"
+    r"(?:means|mean|(?:is\s+)?glossed\s+as|translates?\s+(?:as|to|into)|(?:is\s+)?defined\s+as|означає|перекладається)\b|"
+    r"[\"'»”’`*_]*\s*(?:"
+    r"\(\s*(?:['\"«„‘][^'\"»”’\n]{1,60}['\"»”’]|[A-Za-z][a-z][A-Za-z ,'-]{0,40}|[\u0400-\u04ff][\u0400-\u04ff ,’ʼ'-]{0,40})\s*\)|"
+    r"[—–=:]\s*['\"«„‘][^'\"»”’\n]{1,60}['\"»”’]|"
+    r"[—–=]\s*(?:[A-Za-z][a-z][A-Za-z ,'-]{0,40}|[\u0400-\u04ff][\u0400-\u04ff ,’ʼ'-]{0,40})))",
+    re.IGNORECASE,
+)
+_GLOSS_LEFT_WINDOW = 40
+_GLOSS_RIGHT_WINDOW = 80
+# Lowercase authority names passed as a CLI flag value (e.g. ``--not-checked-when-unavailable vesum``)
+# are command arguments, not source citations; explicit attribution in prose stays case-insensitive.
+_CLI_FLAG_AUTHORITY_RE = re.compile(
+    r"(?<!\w)--[a-z0-9][a-z0-9-]*(?:=|[ \t]+)(?:vesum|ulif|puls|esum|grac|cefr)\b"
+)
+
+
+def _has_ukrainian_gloss(text: str) -> bool:
+    """Whether ``text`` pairs a Cyrillic word with a gloss within a bounded local window."""
+    length = len(text)
+    for match in _UKR_TOKEN_RE.finditer(text):
+        start, end = match.span()
+        if _GLOSS_BEFORE_RE.search(text[max(0, start - _GLOSS_LEFT_WINDOW) : start]):
+            return True
+        if _GLOSS_AFTER_RE.search(text[end : min(length, end + _GLOSS_RIGHT_WINDOW)]):
+            return True
+    return False
+
+
+def _has_cited_fact(text: str) -> bool:
+    """Whether ``text`` names a source authority/tool/citation or pairs a Ukrainian word with a gloss."""
+    scrubbed = _CLI_FLAG_AUTHORITY_RE.sub(" ", text)
+    return bool(_cited_fact().search(scrubbed)) or _has_ukrainian_gloss(text)
 
 
 @lru_cache(maxsize=1)
@@ -1444,16 +1474,15 @@ def _cited_fact_for(readers: tuple[str, ...], writers: tuple[str, ...]) -> re.Pa
     if not tools:
         raise ValueError("sources_tool_names_empty")
     return re.compile(
-        r"\b(?:(?-i:VESUM|ULIF|PULS|SUM-\d+|ESUM|GRAC|CEFR)|Pravopys|Zabolotnyi|Bolshakova|Prystinska|"
+        r"\b(?:VESUM|ULIF|PULS|SUM-\d+|ESUM|GRAC|CEFR|Pravopys|Zabolotnyi|Bolshakova|Prystinska|"
         r"Antonenko|Grinchenko|Wikipedia|slovnyk|"
         r"(?:" + "|".join(map(re.escape, tools)) + r")(?:_\w*)?|rule\s+\d+|"
         r"(?:noun|adj|verb|adv|numr|pron|prep|conj|part|intj|predic|insert|onomat|noninfl)(?::\w+)+|"
         r"(?:sources?|citations?|references?)\s*[:=]\s*\S|mcp\w*sources\w*|pages?\s+\d+|"
         r"soft[ -]group|hard[ -]group)\b|(?<![\w/-])pp?\.\s*\d+\b|§\s*\d+\b|"
-        r"\b(?:правопис\w*|(?-i:ВЕСУМ|УЛІФ|СУМ|ЕСУМ|ВТС)(?:-\d+)?|сум-\d+|Вікіпеді\w*|"
+        r"\b(?:правопис\w*|ВЕСУМ|УЛІФ|(?-i:СУМ)(?:-\d+)?|сум-\d+|ЕСУМ|ВТС|Вікіпеді\w*|"
         r"Грінченк\w*|Антоненк\w*|Заболотн\w*|Большаков\w*|Пристінськ\w*|"
-        r"Горох\w*|Караванськ\w*|словник\w*|сторінк\w*|правил(?:о|а|у|і|ом|ам|ах|ами)?|тег\w*|(?:с|стор)\.\s*\d+)\b|"
-        + _UKR_GLOSS,
+        r"Горох\w*|Караванськ\w*|словник\w*|сторінк\w*|правил(?:о|а|у|і|ом|ам|ах|ами)?|тег\w*|(?:с|стор)\.\s*\d+)\b",
         re.IGNORECASE,
     )
 
@@ -1463,7 +1492,7 @@ def _cited_fact_clauses(text: str, *, sources: bool) -> list[str]:
     return [
         clause.strip() for clause in text.split(";")
         if clause.strip().casefold() not in {"", "none", "n/a", "no sources"}
-        and (sources or _cited_fact().search(clause))
+        and (sources or _has_cited_fact(clause))
     ]
 
 
@@ -1488,12 +1517,12 @@ class _ClaimMatcher:
         return self._folded[text]
 
     def __call__(self, claim: str, output: str, *, always_bounded: bool = True) -> bool:
-        cited = always_bounded or bool(_cited_fact().search(claim))
+        cited = always_bounded or _has_cited_fact(claim)
         for needle, haystack in ((claim, output), (_LINE_BREAK.sub(" ", claim), self._fold(output))):
             if not needle.strip():
                 continue
             pattern = re.escape(needle)
-            if cited or _cited_fact().search(needle):
+            if cited or _has_cited_fact(needle):
                 pattern = r"(?<!\w)" + pattern + r"(?!\w)"
             if needle[0].isdigit():
                 pattern = r"(?<!\d)(?<!\d[.,])" + pattern
@@ -1582,7 +1611,6 @@ def _captured_relay_sources_events(trace: str) -> tuple[dict[str, Any], ...]:
             structured = result.get("structuredContent")
             if isinstance(structured, dict):
                 candidates.append(json.dumps(structured, ensure_ascii=False, separators=(",", ":")))
-                candidates.append(json.dumps(structured, ensure_ascii=False))
                 candidates.extend(text for text in _structured_source_texts(structured) if text.strip())
             texts = tuple(dict.fromkeys(candidates))
         captured.append({

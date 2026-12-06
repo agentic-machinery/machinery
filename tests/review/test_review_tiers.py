@@ -572,6 +572,9 @@ def test_ukrainian_code_review_prose_and_decision_records_pass_while_invented_gl
     assert classify_pr_files(metadata_rows, repository=product_repo) == "medium"
     assert changes_learner_content(metadata_paths, repository=product_repo) is False
     assert decide_auto_deploy(metadata_paths).reason == "content_drift"
+    # Unresolved or unregistered repositories stay conservative (ukrainian-content).
+    assert classify_pr_files(metadata_rows, repository=None) == "ukrainian-content"
+    assert classify_pr_files(metadata_rows, repository="unknown/repo") == "ukrainian-content"
     # Adding a real learner plan or renaming from one keeps ukrainian-content tier and quorum.
     learner = "curriculum/l2-uk-en/lesson-plans/a1/who-am-i.yaml"
     assert classify_pr_files([*metadata_rows, _modified(learner)], repository=product_repo) == "ukrainian-content"
@@ -612,12 +615,36 @@ def test_ukrainian_code_review_prose_and_decision_records_pass_while_invented_gl
     _, clean_result = validate_ukrainian_reply_claims(clean_reply, tool_events=events)
     assert clean_result.claims_unsupported == 0
 
+    # Long hyphenated Cyrillic text without gloss syntax scans in linear time (no ReDoS).
+    long_compound = "а-" * 5000 + "а"
+    long_reply = (
+        "VERDICT: APPROVE\n```json\n"
+        + json.dumps({"summary": long_compound, "sources": "Found: 1/1"}, ensure_ascii=False)
+        + "\n```\n"
+    )
+    _, long_result = validate_ukrainian_reply_claims(long_reply, tool_events=events)
+    assert long_result.claims_unsupported == 0
+
+    # Rewritten JSON spacing must not match compact-only relay structuredContent.
+    spaced_reply = (
+        "VERDICT: APPROVE\n```json\n"
+        + json.dumps({"summary": "Looks good.", "sources": '"found": 1, "total": 1'}, ensure_ascii=False)
+        + "\n```\n"
+    )
+    _, spaced_result = validate_ukrainian_reply_claims(spaced_reply, tool_events=events)
+    assert spaced_result.claims_unsupported == 1
+    assert spaced_result.dropped_claims[0]["reason"] == "claim_not_in_captured_output"
+
     for bad_summary in (
         "Looks good. викладач means 'driver' in this lesson.",
         "Looks good. викладач ('driver') fits the lesson.",
+        "Looks good. викладач (водій) fits the lesson.",
         "Looks good. викладач — 'driver' is appropriate.",
+        "Looks good. викладач — водій is appropriate.",
         "Looks good. The gloss of викладач is 'driver'.",
         "Looks good. викладач означає 'водій'.",
+        "Looks good. vesum confirms викладач is a noun.",
+        "Looks good. puls lists дизайнер at A2.",
     ):
         bad_reply = (
             "VERDICT: APPROVE\n```json\n"
