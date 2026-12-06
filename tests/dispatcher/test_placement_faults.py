@@ -1535,3 +1535,13 @@ def test_s1_f3_a_late_reply_after_a_cancel_leaves_no_private_staging(world: Worl
     assert finish(world) == -15
     assert world.record()["status"] == "cancelled"
     assert not world.run.import_root.joinpath("1.partial").exists()
+
+
+def test_s1_census_a_refused_cleanup_stop_quarantines_the_server(world: World) -> None:
+    """s1 census (F9/F15 class): a server that refuses to stop a run main must clean up keeps the charge and
+    leaves placement until an operator decides."""
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, 4242, "boot"))
+    world.hands.stop = _refuse  # type: ignore[method-assign]
+    report = _reconcile(world, record={"status": "failed"})
+    assert report.kept and world.index.entries(SERVER) != []
+    assert world.index.quarantine_reason(SERVER) == "remote_refused"

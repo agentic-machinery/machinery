@@ -464,14 +464,14 @@ class ChargeIndex:
         return self.root / server / ".quarantine"
 
     def quarantine(self, server: str, reason: str) -> None:
-        """Quarantine a server; a reachability reason never replaces one that needs an operator.
+        """Quarantine a server; nothing replaces a reason that needs an operator, so the first one stands.
 
         The check and the write are one step under the marker's lock, so no writer acts on a stale reason.
         """
         marker = self._marker(server)
         _mkdir_durable(marker.parent, self.durable_root)
         with task_state_lock(marker):
-            if self.quarantine_reason(server) in _STICKY_QUARANTINE and reason not in _STICKY_QUARANTINE:
+            if self.quarantine_reason(server) in _STICKY_QUARANTINE:
                 return
             _write_json(marker, {"reason": reason, "at": time.time(), "id": uuid.uuid4().hex},
                         root=self.durable_root)
@@ -1356,8 +1356,11 @@ def _reconcile_charge(
             released = charge.h not in _inventory(hands)
         else:
             released = _quiesce_and_release(hands, charge.h)
-    except (HandsReplyLost, HandsRefused):
+    except HandsReplyLost:
         return "incomplete"  # the next cycle asks again; "gone" counts as released
+    except HandsRefused:
+        index.quarantine(charge.server, "remote_refused")  # an answer that refuses cleanup: an operator decides
+        return "incomplete"
     if released:
         index.remove(charge.server, charge.task_id, charge.nonce)
     return "released" if released else "kept"
@@ -1426,8 +1429,10 @@ def reconcile(
             report.unknown.append(f"{server}/{exc.verb}")
             report.quarantined.append(server)
             continue
-        except (HandsReplyLost, HandsRefused):
-            complete = False  # an unanswered inventory or stray stop: the next pass asks again
+        except (HandsReplyLost, HandsRefused) as exc:
+            complete = False  # an unanswered or refused inventory or stray stop: the next pass asks again
+            if isinstance(exc, HandsRefused):
+                index.quarantine(server, "remote_refused")
             report.kept.extend(pending)
         if complete and observed is not None and observed.get("reason") == "placement_unreachable":
             index.clear_quarantine_if(server, observed)
