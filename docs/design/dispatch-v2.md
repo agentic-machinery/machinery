@@ -1,5 +1,59 @@
 # Dispatch v2
 
+## Reusing a task id whose run never started
+
+A task id is used up once a run of it could have spawned a worker. A second
+`dispatch --task-id` for that id refuses with `task id already exists`.
+
+There is one exception: a finished run that never handed itself to a worker.
+Two kinds of run qualify:
+
+- An admission hold whose dispatcher died before the spawn: `crashed` with
+  `dispatch_died_after_admission`. A hold that still says `spawning` is first
+  marked crashed, as the next admission sweep would mark it. That happens only
+  when its dispatcher is proven gone.
+- A setup refusal that was kept under its own id because its reserved tree
+  might still exist: `failed` with a `never_started_reason`.
+
+The run's record must also have no `prompt_file`, which only `store.create`
+writes, no launch fields (`pid`, `process_start`, `provider_pgid`, the launch
+unit, cgroup and mode), no provider start or output times, and no orchestrator
+turn or lease.
+
+A dry run shows such a run as `relaunch_of`. A real dispatch first does
+everything else it normally does before admission: eligibility, capacity,
+headroom and the origin check. Then it settles the earlier run's tree through
+the scheduled cleanup's own retry, which removes a clean tree and its branch.
+Under the record lock it checks that the same run is still the id's record and
+that its tree is gone. It also checks that no `<agent>/<id>` branch of that
+run is left. A tree removed by hand leaves that branch behind. The hold names
+the branch before git creates it, so the name proves no ownership: it may
+hold someone else's work. The relaunch never deletes it and never advises
+deleting it. It refuses until the caller chooses a new id, or until a person
+who has checked that the branch holds no work deletes it. Then it moves the
+record aside to `<id>.<stamp>.archived.json`, under the archive lock that
+strict inventory scans share. Record readers already treat that name as
+superseded history that claims no worktree. Admission then publishes the new
+run's hold exclusively, exactly as for a new id, so two concurrent relaunches
+produce one winner.
+
+Between the move and the new hold, the id has no record. If admission then
+refuses the relaunch, the id stays without one. A reader that already saw the
+old run reports that run as it ended
+(`dispatch_admission.moved_aside_run`). This covers `dispatch wait` with or
+without a run nonce, and the observer's reread after it heals a hold. A wait
+without a run nonce that finds the new run active waits on that run.
+
+A tree that settlement keeps refuses the relaunch with its disposition. Kept
+trees include a dirty, half-created or retained tree. Choose a new id, or have
+a person who has checked that the tree holds no work remove it with the guarded
+`worktree_claims remove <path> --owner-task-id <id>`. Its branch then refuses
+in the same way. The
+staged `<id>.inputs` directory stays in place for the new run. The id stays
+used up for any run that published its launch record, including
+`spawn_setup_failed` and placement refusals, and for a record that has already
+moved to the long-term archive.
+
 ## Proving a completed batch across orchestrator turns
 
 A consumer that already has the batch reply and its expected bindings can call

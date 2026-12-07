@@ -625,6 +625,38 @@ def create(record: dict, prompt: bytes) -> Path:
     return path
 
 
+def archive_superseded(path: Path) -> Path:
+    """Move a finished run's hot record aside as its task id's history, so the id can be dispatched again (#2252).
+
+    ``<id>.<stamp>[.<pid>].archived.json`` beside it is the name readers already know as a superseded run that
+    claims nothing (``worktree_claims.is_superseded_record``, ``task_record_store.candidate_task_record_names``).
+    The caller holds the record's lock; the move also holds the archive lock, so a strict inventory scan never
+    sees the hot name vanish mid-scan. A link that never overwrites comes first, so the record is never lost;
+    a record that is not in the hot directory raises ``FileNotFoundError``.
+    """
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    with task_archive_lock(path.parent, moving=True):
+        for name in (f"{path.stem}.{stamp}.archived{path.suffix}",
+                     f"{path.stem}.{stamp}.{os.getpid()}.archived{path.suffix}"):
+            dest = path.with_name(name)
+            try:
+                os.link(path, dest, follow_symlinks=False)
+            except FileExistsError:
+                continue
+            try:
+                os.unlink(path)
+            except OSError:
+                dest.unlink(missing_ok=True)
+                raise
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            return dest
+    raise FileExistsError(f"no free superseded-record name for {path.name}")
+
+
 _MAX_REFUSAL_ERROR_CHARS = 500
 
 
@@ -693,7 +725,7 @@ def record_admission_refusal(
                           worktree_reserved_at=current.get("worktree_reserved_at"))
             elapsed = datetime.fromisoformat(when) - datetime.fromisoformat(hold["started_at"])
             record["duration_s"] = max(0, elapsed.total_seconds())
-            if _worktree_may_exist(current.get("worktree_path")):
+            if worktree_may_exist(current.get("worktree_path")):
                 current.update(record, task_id=task_id, run_nonce=hold["run_nonce"], repo=current["repo"])
                 _write(path, current)  # Its worktree can still need cleanup under the original id.
                 return
@@ -714,7 +746,7 @@ def _refusal_trace(trace: dict | None, hold: dict | None) -> dict:
     return emit.mint_trace()
 
 
-def _worktree_may_exist(path: str | None) -> bool:
+def worktree_may_exist(path: str | None) -> bool:
     if not path:
         return False
     try:

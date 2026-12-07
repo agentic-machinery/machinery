@@ -2491,6 +2491,53 @@ def _dispatcher_owner(record: dict[str, Any]) -> dict[str, Any] | None:
     return hold if isinstance(hold, dict) else None
 
 
+def is_unspawned_terminal_record(record: Mapping[str, Any]) -> bool:
+    """True for a finished run of a task id that never handed itself to a worker, so the id may be dispatched again.
+
+    That run is an admission hold whose dispatcher died (``crashed``, :data:`ORPHANED_HOLD_REASON`) or a setup
+    refusal kept under its own id because its reserved tree may exist (``failed`` with a ``never_started_reason``).
+    ``store.create`` is the only writer of ``prompt_file`` and a supervisor starts only after it, so a record
+    without one, with no launch evidence or provider time and no orchestrator lease, never ran a worker.
+    """
+    status = record.get("status")
+    if status == "crashed":
+        reason_ok = record.get("returncode_reason") == ORPHANED_HOLD_REASON
+    elif status == "failed":
+        reason_ok = (_is_valid_run_identity(record.get("never_started_reason"))
+                     and record.get("requested_task_id") == record.get("task_id"))
+    else:
+        reason_ok = False
+    return (
+        reason_ok
+        and record.get("schema_version") == 2
+        and isinstance(record.get("run_nonce"), str)
+        and "pid" in record
+        and "prompt_file" not in record
+        and ADMISSION_HOLD_KEY not in record
+        and "worktree_prep" not in record
+        and ORCHESTRATOR_KEY not in record
+        and "turn_lease" not in record
+        and all(record.get(name) is None for name in (
+            *NEVER_STARTED_LAUNCH_FIELDS, "provider_started_at", "first_output_at", "last_output_at"))
+    )
+
+
+def moved_aside_run(seen: Mapping[str, Any]) -> dict[str, Any] | None:
+    """How a run a reader saw ended once a same-id relaunch moved its record aside (#2252); None if it cannot have.
+
+    Only a finished run that never spawned (:func:`is_unspawned_terminal_record`) is moved aside, and only once
+    an active admission hold is marked crashed with :data:`ORPHANED_HOLD_REASON`, the hold released by that
+    terminal write. A finished run seen is that run; a hold seen ended so. A dry run judges a hold the same way.
+    """
+    if is_unspawned_terminal_record(seen):
+        return dict(seen)
+    if seen.get("status") not in ACTIVE_STATUSES or not is_admission_hold_record(seen):
+        return None
+    ended = {key: value for key, value in seen.items() if key != ADMISSION_HOLD_KEY}
+    ended.update(status="crashed", returncode_reason=ORPHANED_HOLD_REASON)
+    return ended if is_unspawned_terminal_record(ended) else None
+
+
 def is_orphaned_pidless_record(record: dict[str, Any]) -> bool:
     """True when a pid-less worktree reservation or admission hold has lost its dispatcher."""
     return worktree_prep.is_orphaned_prep_record(record) or is_orphaned_admission_hold(record)

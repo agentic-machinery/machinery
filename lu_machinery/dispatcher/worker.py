@@ -288,7 +288,7 @@ def _observe(record: dict) -> dict:
         from lu_machinery.dispatcher.host_admission import heal_dead
 
         heal_dead(store.record_path(record["task_id"]), record)
-        healed = store.read(record["task_id"], record["run_nonce"])
+        healed = _reread_run(record["task_id"], record["run_nonce"], record)
         if isinstance(healed, dict):
             if "orchestrator" not in healed and _finished(healed):
                 _release_parent_stream_if_settled(healed)
@@ -2363,6 +2363,71 @@ def _settle_left(record: dict, salvage: bool, borrower_paths: _BorrowerPaths | N
         _release_parent_stream_if_settled(reaped)
 
 
+def retire_unspawned_run(observed: dict) -> None:
+    """Free a task id whose finished run never spawned a worker, so dispatch can reuse it (#2252).
+
+    The run's reserved tree is settled by the scheduled cleanup's own retry (``_settle_left``), which removes a
+    clean tree and its branch. Then, under the record lock, the same run must still be the id's record, and its
+    tree must be gone. The record is then moved aside as the id's superseded history (``store.archive_superseded``).
+    A tree that settlement keeps refuses with its disposition: removing it is a person's decision.
+    """
+    from lu_machinery.orchestration.dispatch_admission import is_unspawned_terminal_record
+
+    task_id = observed["task_id"]
+    path = store.record_path(task_id)
+    with contextlib.suppress(FileNotFoundError):  # a concurrent relaunch moved it aside: reserve() picks one winner
+        _settle_left(observed, salvage=False)
+    with store.task_state_lock(path):
+        current = store.read(task_id, missing_ok=True)
+        if current is None:
+            return
+        if current.get("run_nonce") != observed.get("run_nonce") or not is_unspawned_terminal_record(current):
+            raise ValueError("task id already exists; choose a new task id")
+        tree = current.get("worktree_path")
+        if tree is not None and (not isinstance(tree, str) or not tree or store.worktree_may_exist(tree)):
+            raise ValueError(
+                f"task_id_relaunch_refused: the never-spawned run {current['run_nonce']} still has its worktree "
+                f"{tree} (worktree_disposition={current.get('worktree_disposition')!r}, "
+                f"reason={current.get('worktree_disposition_reason')!r}); choose a new task id, or have a person "
+                f"who checked that it holds no work remove it with the guarded worktree_claims remove {tree} "
+                f"--owner-task-id {task_id} (its branch then refuses reuse the same way)")
+        if (refusal := _unspawned_branch_refusal(current)) is not None:
+            raise ValueError(refusal)
+        try:
+            store.archive_superseded(path)
+        except FileNotFoundError:  # only the long-term archive holds it: that id stays spent
+            raise ValueError("task id already exists; choose a new task id") from None
+        except OSError as exc:
+            raise ValueError(f"task_id_relaunch_refused: could not move the never-spawned run's record aside: "
+                             f"{type(exc).__name__}") from None
+
+
+def _unspawned_branch_refusal(record: dict) -> str | None:
+    """Why the never-spawned run's task branch blocks reusing its id, or None once no such branch exists.
+
+    The hold names ``<agent>/<id>`` before ``git worktree add -b`` creates it, so a branch of that name proves no
+    ownership by this run and is never deleted here: settlement deletes the branch of a tree it removes, and a
+    branch left by a hand removal (or by anything else) is a person's to delete. Only a proven absence passes.
+    """
+    branch = record.get("worktree_branch")
+    if branch is None:
+        return None
+    refusal = f"task_id_relaunch_refused: the never-spawned run's branch {branch!r}"
+    if not (isinstance(branch, str) and branch):
+        return f"{refusal} is malformed"
+    ref = f"refs/heads/{branch}"
+    try:
+        repo = git.resolve_repo(record.get("repo"))[0]
+        listed = git._git(repo, "for-each-ref", "--format=%(refname)", ref, isolate=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return f"{refusal} could not be checked: {type(exc).__name__}"
+    if ref in listed.splitlines():
+        # Its name was recorded before git created it, so it may hold someone else's work: no deletion is advised.
+        return (f"{refusal} still exists and is not proven to be this run's; choose a new task id, or have a person "
+                f"who checked that it holds no work of its own delete it")
+    return None
+
+
 def _mark_running(record: dict, **fields: object) -> None:
     """Switch the record to ``running``; ``running_at`` keeps the first switch, so a relaunch never moves it."""
     record.update(status="running", **fields)
@@ -3543,6 +3608,30 @@ def _bound_attempt_reply(record: dict, caller: str, parent_id: str, nonce: str |
         return {"result_unavailable": f"result_unreadable: {type(exc).__name__}"}
 
 
+def _reread_run(task_id: str, nonce: str | None, seen: dict) -> dict:
+    """Read ``task_id`` again after this reader saw ``seen``; a run moved aside reads as it ended (#2252).
+
+    A same-id relaunch moves a never-spawned run's record aside before its own hold exists, so the id can read as
+    missing, or as another run for a nonce. When ``seen`` is such a run, the read returns how it ended
+    (``dispatch_admission.moved_aside_run``). Any other missing record or nonce mismatch still raises.
+    """
+    from lu_machinery.orchestration.dispatch_admission import moved_aside_run
+
+    refusal = ValueError("task not found")
+    try:
+        current = store.read(task_id, nonce)
+    except ValueError as exc:  # store.read's typed refusals for a missing record and for another run
+        if str(exc) not in {"task not found", "run nonce mismatch"}:
+            raise
+        current, refusal = None, exc
+    if current is not None:
+        return current
+    ended = moved_aside_run(seen)
+    if ended is None:
+        raise refusal
+    return ended
+
+
 def wait(task_id: str, nonce: str | None = None, timeout: float = 0, poll_interval: float = 1, *,
          reply: bool = False, keepalive_interval: float = 0) -> tuple[dict, int]:
     started = time.monotonic()
@@ -3551,13 +3640,19 @@ def wait(task_id: str, nonce: str | None = None, timeout: float = 0, poll_interv
     # Inside a write boundary (#423) the task store is read-only and host processes are in another PID namespace,
     # so a waiter there only reads: settling a crashed supervisor stays with the host's own observers.
     inside = bool(os.environ.get(write_boundary.BROKER_ENV))
+    seen: dict | None = None
     while True:
-        record = _read_only(store.read(task_id, nonce)) if inside else _observe(store.read(task_id, nonce))
+        current = store.read(task_id, nonce) if seen is None else _reread_run(task_id, nonce, seen)
+        record = seen = _read_only(current) if inside else _observe(current)
         if record["status"] not in store.ACTIVE:
             if record.get("schema_version") == 2 and not inside:
                 # Crash recovery settles a terminal task under this lock; report it only after that ends.
                 with store.task_state_lock(store.record_path(task_id)):
-                    record = store.read(task_id, nonce)
+                    current = _reread_run(task_id, nonce, record)
+                if current["status"] in store.ACTIVE:
+                    seen = current
+                    continue  # without a nonce the wait follows the id to a same-id relaunch (#2252)
+                record = current
             if _text(record.get("delivery_pr")) and not isinstance(record.get("closeout"), dict):
                 reason = None
                 if record.get("worktree_disposition") != "removed":
