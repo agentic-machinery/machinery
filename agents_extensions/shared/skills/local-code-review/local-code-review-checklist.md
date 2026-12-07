@@ -283,14 +283,16 @@ A capability note is not a verdict: the reviewer still gives a verdict.
 Material findings and missing approval still block.
 
 **Tests in the diff (`docs/best-practices/test-quality.md`).** A new test must
-name the defect class it can fail for, in its name or docstring. Report these
-as review diagnostics (reported, not blocking):
-
-- a test that only asserts a mock call;
-- an elapsed-time comparison used as a speed claim (a bounded-liveness or stall
-  guard is not one);
-- an assertion that a value equals itself (`x == x`);
-- duplicate parametrize ids or values.
+name the defect class it can fail for, in its name or docstring. A new or
+changed test in a [test-prune category](../test-prune/references/categories.md)
+is a finding the author fixes or drops before review; the reviewer raises it
+under [policy §3 rule 6](../review-loop/references/policy.md#3-findings), which
+names each category with an example. A test that only asserts a mock call is
+`mock-tautology`; duplicate parametrize values are `duplicate-parametrization`;
+an elapsed-time comparison used as a speed claim is `timing-flaky` (a
+bounded-liveness or stall guard is not one). One other pattern is a review
+diagnostic (reported, not blocking): an assertion that a value equals itself
+(`x == x`).
 
 Before calling a test mock-only, recognise `pytest.raises` bodies, helper
 assertions, validator assertions, awaited assertions and `assert_not_called`
