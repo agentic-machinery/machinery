@@ -3056,6 +3056,37 @@ def test_crashed_child_does_not_block_turn_release_or_mask_handoff_receipt(
     assert monitor.client.stream(STREAM)["lease"]["state"] == "released"
     assert store.read("turn-sibling-retry")["turn_lease_disposition"] == "released"
 
+    # 4. Pre-deploy turn records lacking lease timing never get fabricated held_at or released_at=None on rewrite
+    # (PR2239-F1): rewriting a legacy released turn leaves both absent, and releasing a legacy held turn records only
+    # the real turn_lease_released_at without inventing turn_lease_held_at.
+    legacy_released_path = store.record_path("turn-legacy-released")
+    legacy_released = _orchestrator_record(
+        "turn-legacy-released", status="done", launch_mode="scope", launch_unit="lu-worker-turn-legacy-released",
+        started_at="2026-12-01T08:00:00+00:00", finished_at="2026-12-01T09:00:00+00:00",
+        turn_lease={"monitor": monitor.base, "lease": {"stream_id": STREAM}},
+        turn_lease_disposition="released", turn_lease_disposition_reason="settled",
+    )
+    legacy_released_path.write_text(json.dumps(legacy_released), encoding="utf-8")
+    store.replace({**legacy_released, "worktree_disposition": "removed"}, legacy_released_path)
+    rewritten_legacy = store.read("turn-legacy-released")
+    assert "turn_lease_held_at" not in rewritten_legacy
+    assert "turn_lease_released_at" not in rewritten_legacy
+
+    legacy_held_hold = _reserve("turn-legacy-held", launch={"started": True})
+    legacy_held_path = store.record_path("turn-legacy-held")
+    legacy_held = {k: v for k, v in store.read("turn-legacy-held").items()
+                   if k not in ("turn_lease_held_at", "turn_lease_released_at")}
+    legacy_held.update(status="done", launch_mode="scope", launch_unit="lu-worker-turn-legacy-held",
+                       provider_pgid=None, finished_at="2026-12-01T09:00:00+00:00", error=None,
+                       turn_lease_disposition="held", turn_lease_disposition_reason="children_unsettled: live=c")
+    legacy_held_path.write_text(json.dumps(legacy_held), encoding="utf-8")
+    worker._release_stream(legacy_held, evidence_lost=False)
+    released_legacy = store.read("turn-legacy-held")
+    assert released_legacy["turn_lease_disposition"] == "released"
+    assert "turn_lease_held_at" not in released_legacy
+    assert isinstance(released_legacy["turn_lease_released_at"], str)
+    assert legacy_held_hold["run_nonce"] == released_legacy["run_nonce"]
+
 
 def _release(box, task_id):
     (box.tasks / f"{task_id}.release").write_text("go")

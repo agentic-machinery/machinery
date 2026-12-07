@@ -1154,18 +1154,8 @@ def _record_turn_lease_disposition(
     when = store.now()
     record["turn_lease_disposition"] = disposition
     record["turn_lease_disposition_reason"] = cleaned
-    if not isinstance(record.get("turn_lease_held_at"), str):
-        held_fallback = (
-            record["started_at"]
-            if disposition == "released" and isinstance(record.get("started_at"), str)
-            else when
-        )
-        record["turn_lease_held_at"] = held_fallback
-    if disposition == "released":
-        if not isinstance(record.get("turn_lease_released_at"), str):
-            record["turn_lease_released_at"] = when
-    else:
-        record.setdefault("turn_lease_released_at", None)
+    if disposition == "released" and not isinstance(record.get("turn_lease_released_at"), str):
+        record["turn_lease_released_at"] = when
     if child_scan is not None:
         record["child_tasks"] = child_scan["children"]
         record["first_child_dispatched_at"] = _first_child_dispatched_at(child_scan["children"])
@@ -1179,17 +1169,13 @@ def _record_turn_lease_disposition(
                 return
             current["turn_lease_disposition"] = disposition
             current["turn_lease_disposition_reason"] = cleaned
-            if not isinstance(current.get("turn_lease_held_at"), str):
-                current["turn_lease_held_at"] = record["turn_lease_held_at"]
-            else:
+            if isinstance(current.get("turn_lease_held_at"), str):
                 record["turn_lease_held_at"] = current["turn_lease_held_at"]
             if disposition == "released":
                 if not isinstance(current.get("turn_lease_released_at"), str):
                     current["turn_lease_released_at"] = record["turn_lease_released_at"]
                 else:
                     record["turn_lease_released_at"] = current["turn_lease_released_at"]
-            else:
-                current.setdefault("turn_lease_released_at", None)
             if child_scan is not None:
                 current["child_tasks"] = child_scan["children"]
                 current["first_child_dispatched_at"] = _first_child_dispatched_at(child_scan["children"])

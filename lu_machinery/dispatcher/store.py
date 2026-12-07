@@ -530,7 +530,11 @@ def _write(path: Path, record: dict, exclusive: bool = False, *, grant: dict | N
         if exclusive:
             for name in DISPATCH_START_TIMES:
                 record.setdefault(name, None)
-        if "orchestrator" in record and isinstance(record.get("turn_lease"), dict):
+        adding_lease = (
+            isinstance(record.get("turn_lease"), dict)
+            and (current is None or not isinstance(current.get("turn_lease"), dict))
+        )
+        if "orchestrator" in record and adding_lease and record.get("turn_lease_disposition") != "released":
             if not isinstance(record.get("turn_lease_held_at"), str):
                 record["turn_lease_held_at"] = now()
             record.setdefault("turn_lease_released_at", None)
