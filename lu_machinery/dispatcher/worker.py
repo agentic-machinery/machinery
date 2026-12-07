@@ -18,6 +18,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 import psutil
@@ -2115,9 +2116,10 @@ def _reap_settled(record: dict, patience: float = 0, salvage: bool = False, *,
     if record.get("mode") == "workspace-write" and "orchestrator" not in record and "opened_prs" not in record:
         _record_opened_prs(record)
     # The merged lookup reads the tree's own origin, so a tree whose lookup GitHub refused stays for the sweep's reap.
-    _reap_worktree(record, patience=patience, salvage=salvage, borrower_paths=borrower_paths,
-                   verified_merged_head=record.get("head_sha") if merged else None,
-                   keep_reason="github_deferred" if not merged and _merged_proof_deferred(record) else None)
+    reap_worktree = _reap_worktree if borrower_paths is None else partial(_reap_worktree, borrower_paths=borrower_paths)
+    reap_worktree(record, patience=patience, salvage=salvage,
+                  verified_merged_head=record.get("head_sha") if merged else None,
+                  keep_reason="github_deferred" if not merged and _merged_proof_deferred(record) else None)
     if record.get("worktree_disposition") == "removed":
         if merged:
             _close_out(record, merged)
@@ -2288,17 +2290,18 @@ def _settle_left(record: dict, salvage: bool, borrower_paths: _BorrowerPaths | N
         if (not isinstance(current, dict) or current.get("task_id") != record["task_id"]
                 or current.get("run_nonce") != record.get("run_nonce")):
             return
-        before = current.copy()
         if _tree_needs_retry(current):
             _reap_settled(current, salvage=salvage, borrower_paths=borrower_paths)
+            store.replace(current, path, require_existing=True, settlement_retry=True)
         else:
             # A task settled without a worktree, or by an earlier pass, still sheds its caches and scratch.
+            before = current.copy()
             if _holds_task_caches(current):
                 _clear_task_caches(current)
             if scratch.pending(current):
                 _settle_task_scratch(current)
-        if current != before:
-            store.replace(current, path, require_existing=True, settlement_retry=True)
+            if current != before:
+                store.replace(current, path, require_existing=True, settlement_retry=True)
 
 
 def _mark_running(record: dict, **fields: object) -> None:
