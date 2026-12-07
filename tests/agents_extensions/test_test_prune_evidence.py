@@ -57,10 +57,20 @@ def test_empty_coverage_test_is_never_a_deletion_candidate(tmp_path):
         subset: {(-1, 1), (1, 2)},
     })
     # The worker saw two starts: a measured Python child (pid 11) and git (pid 12), which is not.
+    python, git = "/opt/python/bin/python3.14", "/usr/bin/git"
     processes = tmp_path / "processes.jsonl"
     processes.write_text(
-        json.dumps({"pid": 10, "test": None, "spawns": [[child, 11, "python"], [child, 12, "git"]]}) + "\n"
-        + json.dumps({"pid": 11, "test": child, "spawns": []}) + "\n",
+        json.dumps(
+            {
+                "pid": 10,
+                "test": None,
+                "executable": python,
+                "spawns": [[child, 11, "python", python], [child, 12, "git", git]],
+            }
+        )
+        + "\n"
+        + json.dumps({"pid": 11, "test": child, "executable": python, "spawns": []})
+        + "\n",
         encoding="utf-8",
     )
     junit = _junit(tmp_path / "pytest.xml", [full, no_arc, child, subset])

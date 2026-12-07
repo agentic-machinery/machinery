@@ -21,8 +21,10 @@ that venv calls the plugin's `child_startup` at start, `python -I` and `env -i` 
 scrub their children's environment, so the test is found without one: the worker writes its
 current node id and, per child it starts, a spawn record keyed by the child's pid; the new
 process walks its pid and ancestors through `/proc` to the first spawn record (whose spawner must
-be that process's parent) or worker file. It records under that node id as a static context and
-saves at `atexit`, `os._exit` and before an `exec`; a process made by `os.fork` starts its own
+be that process's parent) or worker file. It records under that node id as a static context, only
+while its worker still runs that test (a process that outlives its test, such as a multiprocessing
+forkserver or a server, would credit it with later tests' work), and saves at `atexit`, `os._exit`
+and before an `exec` (a failed exec is undone); a process made by `os.fork` starts its own
 measurement, as coverage's `patch = fork` does. The hook changes nothing the program can observe
 beyond the measurement itself: it installs no signal handler (code under test checks its signal
 dispositions), never writes to the child's output, and leaves alone a process that measures
@@ -31,10 +33,15 @@ measurement later writes no record).
 
 Every measuring process (worker or child) also records the children it started
 (`_posixsubprocess.fork_exec`, `os.fork`/`forkpty`, `posix_spawn`, `os.system`, `os.execv`/`execve`)
-with their pids. A test's coverage is complete only when every child it started, at any depth,
-was measured: a non-Python program (git, bash, node), another interpreter, a sandbox that hides
+with their pids and the real path of the program each start runs first: the executable, the
+absolute interpreter of a `#!` script, or the absolute COMMAND of `env [-i] [-u NAME]
+[NAME=VALUE]... COMMAND`. A start is answered only by a measured process of the same test, pid and
+interpreter, so a Python image that replaced another program (a shell that ran git, then exec'd
+Python) does not answer the shell's start. A test's coverage is complete only when every child it
+started, at any depth, was measured: a non-Python program (git, bash, node), another interpreter, a sandbox that hides
 the record directory, `os.system` (no pid), a process ended by a signal or otherwise before it
-saved, or one displaced by its own coverage leaves the test `unknown_unmeasured_child`. A Python process under an unmeasured program (a hook under git) is
+saved, one that outlived its test, or one displaced by its own coverage leaves the test
+`unknown_unmeasured_child`. A Python process under an unmeasured program (a hook under git) is
 still measured and attributed, but the program between them is not, so the test stays unknown.
 
 `redundancy.json` gives, per node id:

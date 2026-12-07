@@ -68,11 +68,14 @@ counted as kills or as covered);
   kill on an unsampled line is possible. Dominance by a kept test bounds the risk for coverage candidates; category deletions
   without dominance carry it and say so in the PR.
 - Child processes are attributed only when every one is a measured Python process of the test
-  venv. Non-Python children (git, bash, node), other interpreters, sandboxes that hide the
-  record directory and processes killed before they save keep their tests unknown; the report
-  names the programs. A child started by a background thread at a test boundary can be
-  attributed to the next test; its own test then shows the start unanswered (unknown), so the
-  error never makes a test look covered by its own children.
+  venv, matched by pid and program image. Non-Python children (git, bash, node), other
+  interpreters, `#!/usr/bin/env` scripts, sandboxes that hide the record directory, processes
+  ended by a signal and processes that outlive their test keep their tests unknown; the report
+  names the programs.
+- A test that uses a process another test started (a session-scoped server, a multiprocessing
+  forkserver an earlier test started) is not seen to start a child: that process's work for it
+  is attributed to neither test, as before child measurement. The starting test stays unknown
+  (its process outlived it). Owner: claude-cto (follow-up to #2254).
 - A child placed through a pid: a pid reused within one shard could place an unrelated process,
   which the spawner check (the record's spawner must be the process's parent) rejects in all
   but contrived cases.
