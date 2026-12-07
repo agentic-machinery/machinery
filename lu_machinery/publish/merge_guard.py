@@ -18,6 +18,7 @@ from lu_machinery.github_check_rollup import (
     rollup_timestamp,
 )
 from lu_machinery.opsec.prepublish import PublishBlocked
+from lu_machinery.publish.recovery import _is_valid_timestamp
 
 _FAIL_BUCKETS = {"fail", "failure", "error", "cancel", "canceled", "cancelled", "timed_out", "action_required"}
 _PENDING_BUCKETS = {"pending", "queued", "in_progress", "waiting", "expected"}
@@ -85,26 +86,17 @@ def _rollup_result(row: dict) -> str | None:
     return "SUCCESS" if result in _ROLLUP_PASS else None
 
 
-def _latest_rollup_rows(rows: list[dict]) -> list[dict] | None:
-    """Use the shared reducer; surviving versions that disagree remain unknown.
-
-    Start times have one-second resolution, so a push run and a pull_request run of
-    one workflow (both fired by a branch update) can tie as the latest version of a
-    job. Tied versions that all reach the same result give that result, and every
-    one of them is still judged; versions that disagree cannot be ordered.
-    """
-    latest = collapse_status_rollup([
-        {**row, "workflowName": row.get("workflowName") or row.get("workflow")} for row in rows
-    ])
-    if any(_rollup_name(row) is None for row in latest):
-        return None
-    versions: dict[tuple, list[str | None]] = {}
-    for row in latest:
-        identity = rollup_identity(row) or ("unresolved", _rollup_name(row))
-        versions.setdefault(identity, []).append(_rollup_result(row))
-    if any(len(found) > 1 and (None in found or len(set(found)) > 1) for found in versions.values()):
-        return None
-    return latest
+def _incoherent_check_success(row: dict) -> bool:
+    completed_at = row.get("completedAt")
+    return (
+        row.get("__typename") == "CheckRun"
+        and row.get("state") in (None, "")
+        and _rollup_value(row.get("status")) == "IN_PROGRESS"
+        and _rollup_value(row.get("conclusion")) == "SUCCESS"
+        # gh can serialize an absent completion time as Go's zero time.
+        and completed_at != "0001-01-01T00:00:00Z"
+        and _is_valid_timestamp(completed_at)
+    )
 
 
 _PAGE_SIZE = 100
@@ -155,7 +147,9 @@ def _parse_status_rollup_rows(rows: object) -> tuple[list[str], list[str]] | Non
     return None if judged is None else (judged[0], judged[1])
 
 
-def _judge_status_rollup_rows(rows: object) -> tuple[list[str], list[str], int] | None:
+def _judge_status_rollup_rows(
+    rows: object, *, on_review_incoherence: Callable[[str], None] | None = None,
+) -> tuple[list[str], list[str], int] | None:
     """``(failing, pending, judged)``: ``judged`` counts the blocking checks, whatever their result.
 
     Unexpanded matrix parents are not judged, so a head carrying only those has
@@ -178,16 +172,24 @@ def _judge_status_rollup_rows(rows: object) -> tuple[list[str], list[str], int] 
         # executed job and cannot be superseded by the differently named shards.
         if "${{" not in name:
             named.append(row)
-    latest = _latest_rollup_rows(named)
-    if latest is None:
-        return None
+    latest = collapse_status_rollup([
+        {**row, "workflowName": row.get("workflowName") or row.get("workflow")} for row in named
+    ])
     failing: list[str] = []
     pending: list[str] = []
+    versions: dict[tuple, str] = {}
     for row in latest:
         name = _rollup_name(row)
         assert name is not None
         result = _rollup_result(row)
+        if result is None and on_review_incoherence is not None and _incoherent_check_success(row):
+            on_review_incoherence(name)
+            result = "SUCCESS"
         if result is None:
+            return None
+        # Two runs can tie at the latest timestamp. Disagreement remains unverifiable.
+        identity = rollup_identity(row) or ("unresolved", name)
+        if versions.setdefault(identity, result) != result:
             return None
         if result == "FAILURE":
             failing.append(name)
@@ -205,13 +207,18 @@ def bound_rollup_states(
 
 
 def bound_rollup_judgment(
-    bound: object, head: object, repo: object, get_json: Callable[[str], object]
+    bound: object, head: object, repo: object, get_json: Callable[[str], object], *,
+    on_review_incoherence: Callable[[str], None] | None = None,
 ) -> tuple[list[str], list[str], int] | None:
     """Judge a ``headRefOid,statusCheckRollup`` read whose own head is the judged ``head``.
 
     The rollup and its head arrive in one response, so the judged rows and the judged
     PR head are one commit. A missing, malformed or different head (the PR moved
     since its metadata was read) is unverifiable, never proof.
+
+    Review admission can collect the names of stale in-progress rows with terminal
+    success evidence and require the rest of the rollup to pass. Merge callers use
+    the strict default.
     """
     if (
         not isinstance(bound, dict)
@@ -257,7 +264,7 @@ def bound_rollup_judgment(
             if len(matches) != 1:
                 return None
         rows = project_check_runs(runs) + [row for row in rows if row.get("__typename") != "CheckRun"]
-    return _judge_status_rollup_rows(rows)
+    return _judge_status_rollup_rows(rows, on_review_incoherence=on_review_incoherence)
 
 
 def _repository_urls(repo, path):

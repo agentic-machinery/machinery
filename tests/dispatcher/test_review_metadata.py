@@ -541,6 +541,8 @@ def test_review_dispatch_refuses_failed_required_check_and_allows_pending(dispat
              "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-12-02T14:00:00Z"},
             {"__typename": "CheckRun", "name": "CI Gate", "workflowName": "CI Gate",
              "status": "IN_PROGRESS", "conclusion": "", "startedAt": "2026-12-02T14:00:01Z"},
+            {"__typename": "CheckRun", "name": "Fleet security gate", "status": "IN_PROGRESS",
+             "conclusion": "SUCCESS", "completedAt": "2026-12-02T14:00:02Z"},
         ],
     })
     dispatch(*review, expected=2, refusal="review_setup_refusal")
@@ -569,6 +571,48 @@ def test_review_dispatch_refuses_failed_required_check_and_allows_pending(dispat
     })
     record = dispatch(*review)
     assert (record["pr"], record["pinned_head"]) == (42, head)
+
+
+@pytest.fixture
+def review_with_incoherent_check(dispatch, monkeypatch):
+    head = "a" * 40
+    branch = "review/target"
+    monkeypatch.setattr(cf, "_pr", lambda *_a, **_k: dict(headRefName=branch, headRefOid=head, state="OPEN"))
+
+    def run(other_check, **kwargs):
+        monkeypatch.setattr(cf, "_run_json", Mock(return_value={
+            "headRefOid": head,
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "Fleet security / Fleet security gate",
+                 "status": "IN_PROGRESS", "conclusion": "SUCCESS",
+                 "startedAt": "2026-12-07T15:47:13Z", "completedAt": "2026-12-07T15:47:16Z"},
+                {"__typename": "CheckRun", "name": "CI Gate", **other_check},
+            ],
+        }))
+        return dispatch(
+            "--mode", "read-only", "--repo", "public", "--branch", branch, "--pr", "42",
+            "--pinned-head", head, "--risk", "medium", "--review-profile", "code",
+            "--review-author-model", "claude-opus-5-5", "--review-mode", "cross_family", "--require-review-verdict",
+            **kwargs,
+        )
+
+    return run
+
+
+def test_review_dispatch_admits_incoherent_success_on_all_green_head(review_with_incoherent_check, capsys):
+    """Defect class: a stale in-progress status deadlocks review of a completed success."""
+    record = review_with_incoherent_check({"status": "COMPLETED", "conclusion": "SUCCESS"})
+    assert (record["pr"], record["pinned_head"]) == (42, "a" * 40)
+    err = capsys.readouterr().err
+    assert "REVIEW_CHECK_INCOHERENT" in err and "Fleet security / Fleet security gate" in err
+
+
+def test_review_dispatch_refuses_incoherent_exception_with_pending_check(review_with_incoherent_check, capsys):
+    """Defect class: the all-green exception admits review with a genuinely in-progress check."""
+    review_with_incoherent_check({"status": "IN_PROGRESS", "conclusion": ""},
+                                expected=2, refusal="review_setup_refusal")
+    err = capsys.readouterr().err
+    assert "REVIEW_REQUIRED_CHECK_UNVERIFIABLE" in err and "other checks still running" in err
 
 
 def test_bound_lesson_review_judges_independence_by_writer_not_branch_commits(dispatch, monkeypatch, tmp_path, capsys):

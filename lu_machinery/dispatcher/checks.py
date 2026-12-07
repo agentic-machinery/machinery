@@ -3,6 +3,7 @@
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -862,6 +863,7 @@ def check_review_required_checks(repository: str, number: int, head_sha: str) ->
 
     Pending checks and a head whose checks have not yet reported are allowed so review can
     start in parallel with CI. Unreadable, malformed, or head-mismatched check state fails closed.
+    An incoherent success can admit review only when the rest of the rollup passes (#2251).
     """
     from lu_machinery.fleet_comms.review_publication import DEFAULT_STATUS_CONTEXT
     from lu_machinery.publish.merge_guard import bound_rollup_judgment
@@ -895,19 +897,29 @@ def check_review_required_checks(repository: str, number: int, head_sha: str) ->
         except (RecordError, OSError, subprocess.SubprocessError):
             return None
 
-    judged = bound_rollup_judgment(bound, head_sha, repository, get_json)
+    incoherent: set[str] = set()
+    judged = bound_rollup_judgment(bound, head_sha, repository, get_json, on_review_incoherence=incoherent.add)
     if judged is None:
         raise ValueError(
             f"REVIEW_REQUIRED_CHECK_UNVERIFIABLE: check state for {repository}#{number} "
             f"at {head_sha[:12]} is missing, malformed, or head moved"
         )
-    failing, _pending, _count = judged
+    failing, pending, _count = judged
     if failing:
         names = ", ".join(sorted(set(failing)))
         raise ValueError(
             f"REVIEW_REQUIRED_CHECK_FAILED: {repository}#{number} head {head_sha[:12]} "
             f"has failed required checks: {names}; fix the failure and push a new head before review"
         )
+    if incoherent:
+        names = ", ".join(repr(name) for name in sorted(incoherent))
+        detail = (
+            f"{repository}#{number} head {head_sha[:12]} has incoherent check rows "
+            f"(IN_PROGRESS with SUCCESS and completedAt): {names}"
+        )
+        if pending:
+            raise ValueError(f"REVIEW_REQUIRED_CHECK_UNVERIFIABLE: {detail}; other checks still running")
+        print(f"dispatcher: REVIEW_CHECK_INCOHERENT: {detail}; admitting review only", file=sys.stderr)
 
 
 def check_review_budget(args, repository: dict, head_sha: str) -> None:
