@@ -57,6 +57,7 @@ is unknown, never empty or "nothing firing".
    and the same with `type=note` (paged the same way). A line that promises the owner something
    ("next:", "for owner review", "decisions I need from you") needs its delivery found, or an
    owner and a date.
+   Before listing owner waits, check each item live with a command, file read, or API read and close any wait already satisfied. List all candidates in the relevant source before claiming an item is missing.
 
 Each `incident` entry kind, daily error digest (whatever its entry `type`, `incident` or `note`;
 all parts of one day are one kind), firing alert and undelivered owner promise that no open

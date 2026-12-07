@@ -8,6 +8,7 @@ file only points there and adds what the CTO seat learned on top.
 Read fleet state from the Monitor; run `gh` by hand only for what no row below covers (one PR's
 diff or checks, an issue's comments). Every route is on the loopback Monitor
 (`http://127.0.0.1:8765`); an `unknown` or `stale` answer is unknown, never zero.
+Before listing owner waits, check each item live with a command, file read, or API read and close any wait already satisfied. List all candidates in the relevant source before claiming an item is missing.
 
 | Question | Read |
 | --- | --- |
