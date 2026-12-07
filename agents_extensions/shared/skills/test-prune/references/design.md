@@ -83,6 +83,11 @@ counted as kills or as covered);
   records were then written could answer for it.
 - A thread a test leaves running in the worker (pytest_xdist worker) that starts a child during a
   later test credits that start to the later test, as in-process dynamic contexts already do.
+- As with coverage.py itself, some code is not measured. Owner: claude-cto.
+  - Code that runs after the at-exit save while the interpreter finalizes, such as object
+    finalizers (`readonly_sqlite`'s `__del__`) and module teardown.
+  - A Python signal handler that runs between the save and the exit or exec.
+  - Code in threads started with `_thread` directly, which are never traced.
 - A test that uses a process another test started (a session-scoped server, a multiprocessing
   forkserver an earlier test started) is not seen to start a child: that process's work for it
   is attributed to neither test, as before child measurement. The starting test stays unknown

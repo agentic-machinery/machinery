@@ -25,11 +25,16 @@ A placed child writes a ``started`` record before any of its program's code runs
 itself and saves at exit (``atexit``, ``os._exit`` or before an ``exec``), and writes a ``finished``
 record for the same image instance. Nothing is undone or resumed: after a failed exec the image
 goes on unmeasured. It installs no signal handler, which would change the code under test. A
-process made by ``os.fork`` (a worker's or a child's) is a new image: it drops the inherited
-measurement and starts its own under the same node id, as coverage's ``patch = fork`` does. A
-process that measures itself with coverage.py is left alone: one already measuring at start-up
-is not measured, and once another measurement starts (coverage pauses ours) the hook never
-touches its coverage again. Every such image is started and never finished.
+process made by ``os.fork`` (a worker's or a child's, ``subprocess``'s ``preexec_fn`` child
+included) is a new image: an ``os.register_at_fork`` callback, registered before the program's
+code runs and so before any of the program's callbacks, drops the inherited measurement and
+starts its own under the same node id, as coverage's ``patch = fork`` does. The at-exit save is
+registered then too, so the program's ``atexit`` handlers, inherited ones included, run before
+it. A process that measures itself with coverage.py is left alone: one already measuring at
+start-up is not measured, and once another measurement starts (coverage pauses ours) the hook
+never touches its coverage again. A child never finishes while another thread is alive or
+after an audit hook was added: their code could run after the save. Every such image is started
+and never finished.
 
 Every record is ``<prefix>.process.<pid>.<random>.json``. A ``finished`` record gives the image
 instance, its pid, its test (null for a worker), its binary (``/proc/self/exe``), a digest of its
@@ -96,6 +101,9 @@ _MAX_ANCESTORS = 32
 _process: list[_Process] = []
 # Processes whose start-up hook already ran (site can process one directory's .pth files twice).
 _hooked: list[int] = []
+# Set once per interpreter by _install_process_hooks; and once any audit hook is added after it.
+_installed: list[bool] = []
+_audit_hooks: list[bool] = []
 
 
 def _write_atomic(path: str, text: str) -> None:
@@ -118,14 +126,19 @@ def _bytes(value: Any) -> bytes | None:
     if kind is str:
         return os.fsencode(value)
     pathlib = sys.modules.get("pathlib")
-    if pathlib is not None and kind in (pathlib.PurePath, pathlib.PurePosixPath, pathlib.Path, pathlib.PosixPath):
+    if pathlib is not None and _one_of(kind, pathlib.PurePath, pathlib.PurePosixPath, pathlib.Path, pathlib.PosixPath):
         return os.fsencode(str(value))
     return None
 
 
+def _one_of(kind: type, *classes: type) -> bool:
+    """``kind`` is one of ``classes`` by identity: ``in`` and ``==`` would run a metaclass's ``__eq__``."""
+    return any(kind is cls for cls in classes)
+
+
 def _words(argv: Any) -> list[bytes] | None:
     """``argv`` as bytes when it is exactly a ``list`` or ``tuple`` of such values; else None."""
-    if type(argv) not in (list, tuple):
+    if not _one_of(type(argv), list, tuple):
         return None
     words = [_bytes(word) for word in argv]
     return None if any(word is None for word in words) else words  # type: ignore[return-value]
@@ -133,7 +146,7 @@ def _words(argv: Any) -> list[bytes] | None:
 
 def _program(value: Any) -> str:
     """Base name of the program a spawn call runs (argv[0] or the path), for the report only."""
-    if type(value) in (list, tuple):
+    if _one_of(type(value), list, tuple):
         value = value[0] if value else None
     name = _bytes(value)
     return os.fsdecode(os.path.basename(name)) if name else "?"
@@ -219,6 +232,12 @@ def _resolve(name: bytes) -> bytes | None:
     return None
 
 
+def _other_threads() -> bool:
+    """Another ``threading`` thread is alive (threading forgets the parent's threads after a fork)."""
+    threading = sys.modules.get("threading")
+    return threading is not None and threading.active_count() > 1
+
+
 def _write_record(prefix: str, pid: int, record: dict[str, Any]) -> str:
     """Write one process record, ``<prefix>.process.<pid>.<random>.json``, whole or not at all."""
     import json
@@ -297,6 +316,12 @@ class _Process:
         cov.set_option("run:core", "ctrace")
         cov.set_option("run:disable_warnings", _QUIET_WARNINGS)
         cov.start()
+        # Coverage registers an atexit stop for every instance it starts. Ours would run before
+        # _finish_all (registered earlier), so _finish_all, which saves while ours is still
+        # current, is our instance's only exit handler.
+        import atexit
+
+        atexit.unregister(cov._atexit)
 
     def _measuring(self) -> bool:
         """Our coverage is ours to save: not displaced, on top, its test still running."""
@@ -407,12 +432,14 @@ class _Process:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(os.path.join(self.directory, "worker", str(pid)))
             return
-        # A child never raises or prints here (an atexit error would reach its stderr). An image it
-        # may not measure, whose save fails, or with a start in progress on another thread writes
-        # no finished record: its test stays unknown. Coverage is saved without being stopped: a
-        # stop races another thread's Coverage.start (coverage prints when ours is not on top).
+        # A child never raises or prints here (an atexit error would reach its stderr). It writes no
+        # finished record, so its test stays unknown, when it may not measure, its save fails, a
+        # start is in progress, an audit hook was added, or another thread is alive: code that
+        # other threads or audit hooks run after the check or during the save is not measured (and
+        # another thread could start a coverage that pauses ours). Coverage is saved without being
+        # stopped: a stop would race such a thread's Coverage.start (coverage prints to stdout).
         try:
-            if self.launches or not self._measuring():
+            if self.launches or _audit_hooks or _other_threads() or not self._measuring():
                 return
             self.cov.save()
             self._write_finished(pid)
@@ -460,7 +487,7 @@ def _install_spawn_recorder(process: _Process) -> None:
                 cwd = args[4] if len(args) > 4 else None
                 candidates = args[1] if len(args) > 1 else None
                 base = os.getcwdb() if cwd is None else _bytes(cwd)
-                if type(candidates) not in (list, tuple) or base is None:
+                if not _one_of(type(candidates), list, tuple) or base is None:
                     return "", ""
                 for candidate in cast("list[Any]", candidates):
                     name = _bytes(candidate)
@@ -481,12 +508,9 @@ def _install_spawn_recorder(process: _Process) -> None:
         try:
             result = original(*args, **kwargs)
             pid = result[0] if type(result) is tuple else result
+            # The child restarted itself in the at-fork callback (_after_fork_in_child).
             if pid:
                 process.spawned(pid, lambda: "fork", lambda: (process.executable, process.argv))
-            else:
-                # A failure leaves the child started and never finished, which keeps its test unknown.
-                with contextlib.suppress(Exception):
-                    process.restart_in_forked_child()
             return result
         finally:
             process.launched(token)
@@ -553,17 +577,54 @@ def _install_spawn_recorder(process: _Process) -> None:
         _wrap(os, name, exec_)
 
 
+def _finish_all() -> None:
+    for process in list(_process):
+        process.finish()
+
+
+def _after_fork_in_child() -> None:
+    """``os.register_at_fork`` callback: a forked child of a measuring process is a new image.
+
+    Registered before the program's code runs, so it runs before any callback the program
+    registers; it also runs in a ``subprocess`` child before ``preexec_fn``, whose image then
+    execs without finishing (unknown). It never raises (the interpreter would print the error).
+    """
+    for process in list(_process):
+        with contextlib.suppress(Exception):
+            process.restart_in_forked_child()
+
+
+def _add_audit_hook(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    # An audit hook runs during and after a child's save (the save's own file events, os.exec):
+    # code it runs then is not measured, so no child image of this process can finish.
+    _audit_hooks.append(True)
+    return original(*args, **kwargs)
+
+
+def _install_process_hooks() -> None:
+    """Once per interpreter, before the program's code runs (the ``.pth`` hook in every process
+    of the evidence run; ``pytest_configure`` without it): the at-exit save, the at-fork restart
+    and the audit-hook watch.
+    Each is first in its order, so the program's own callbacks run while a measurement is current:
+    at-fork children run callbacks in registration order, ``atexit`` in reverse."""
+    if _installed:
+        return
+    _installed.append(True)
+    import atexit
+
+    atexit.register(_finish_all)
+    os.register_at_fork(after_in_child=_after_fork_in_child)
+    _wrap(sys, "addaudithook", _add_audit_hook)
+
+
 def _install_exit_hooks(process: _Process) -> None:
-    """Save a measured child at its ways out: normal exit and ``os._exit`` (exec: the spawn recorder).
+    """Save a measured child at ``os._exit`` too (normal exit: ``_finish_all``; exec: the spawn
+    recorder).
 
     No signal handler: a program checks its signal dispositions (pytest_scratch arms its SIGTERM
     cleanup only over SIG_DFL), so a handler here would change the code under test. A child ended
     by a signal leaves no record, and its test stays unknown.
     """
-    import atexit
-
-    # Registered after coverage's own handler, so it runs first, while coverage still measures.
-    atexit.register(process.finish)
 
     def exit_(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         for measured in _process:
@@ -638,6 +699,7 @@ def child_startup(directory: str) -> None:
         if _process or os.getpid() in _hooked or not os.path.isdir(directory):
             return
         _hooked.append(os.getpid())
+        _install_process_hooks()
         placed = _place_this_process(directory)
         if placed is None:
             return
@@ -706,6 +768,7 @@ def pytest_configure(config: pytest.Config) -> None:
         for part in ("worker", "spawn"):
             os.makedirs(os.path.join(directory, part), exist_ok=True)
         _write_atomic(os.path.join(directory, "settings.json"), json.dumps({"data": prefix, "sources": sources}))
+    _install_process_hooks()
     process = _Process(prefix, sources, directory, "", False, os.getpid())
     process.start_coverage()
     _process.append(process)
