@@ -65,6 +65,8 @@ Practices used:
   Read each pool's CodexBar pace line, used minus expected. A pool is short only when
   it will not last to reset; reset credits cover a deficit. Use capacity before reset,
   restricting only when a pool runs out before reset. Use Claude account a, then b.
+  Read the count and expiry of each free reset in the steering snapshot's `free_resets` field
+  or the Monitor pools table's **Free resets** column.
   Claude weeks have a fixed reset: burn each Claude account to zero by the middle of its week
   so the owner can apply a limit reset, whereas a Codex reset starts a new 7-day window
   (`ML-01F8-SKIPC8637`). Fill authorized targets with eligible reserve-pool work instead of

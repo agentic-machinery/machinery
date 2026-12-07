@@ -2315,7 +2315,17 @@ def test_home_usage_fresh_reading_shows_left_pace_and_reset(monkeypatch):
     from lu_machinery.api import runtime_router
     from lu_machinery.review.model_catalog import ModelCatalogError
 
-    snapshot = {**_home_subs(), 'catalog_models': ['arbitrary-cache-label']}
+    snapshot = {**_home_subs(
+        {'provider': 'codex', 'accounts': [
+            _home_account('Codex a', banked_resets={'status': 'ok', 'source': 'provider', 'count': 2, 'items': [
+                {'expires_on': '2030-01-03T08:13:52Z'}, {'expires_on': '2030-01-03T15:43:02Z'},
+            ]}),
+            _home_account('Codex b', banked_resets={'status': 'ok', 'source': 'provider', 'count': 0, 'items': []}),
+        ]},
+        {'provider': 'claude', 'accounts': [_home_account('Claude a', banked_resets={
+            'status': 'ok', 'source': 'plan_facts', 'count': 9, 'items': [],
+        })]},
+    ), 'catalog_models': ['arbitrary-cache-label']}
     monkeypatch.setattr(runtime_router.subscriptions, 'subscriptions_snapshot', lambda: snapshot)
     catalog = runtime_router.load_model_catalog()
     monkeypatch.setattr(runtime_router, 'load_model_catalog', Mock(side_effect=[ModelCatalogError('unreadable'), catalog]))
@@ -2330,6 +2340,13 @@ def test_home_usage_fresh_reading_shows_left_pace_and_reset(monkeypatch):
     assert 'class="warn">runs out 2030-01-02 00:00Z (in 12h 0m)' in row
     assert '<strong>in 1d 12h</strong>' in row and '2030-01-03 00:00Z' in row
     assert 'fresh, &lt; 1 min old' in row
+    pools = {pool: {'status': 'cool'} for pool in ('codex:a', 'codex:b', 'claude:a')}
+    pool_table = _render_home_usage(payload, {'pools': pools}).split('</table>', 1)[0]
+    assert '2 · expires 2030-01-03T08:13:52Z · expires 2030-01-03T15:43:02Z' in _home_row(pool_table, 'Codex a')
+    assert 'data-label="Free resets">0</td>' in _home_row(pool_table, 'Codex b')
+    assert 'unknown · meter has no reset credit inventory' in _home_row(pool_table, 'Claude a')
+    stale = _render_home_usage(payload, {'pools': pools, 'diagnostics': {'stale': True}}).split('</table>', 1)[0]
+    assert 'unknown · stale meter reading' in _home_row(stale, 'Codex a') and '08:13:52Z' not in stale
 
 
 @pytest.mark.parametrize('invalid', [None, 'bad', '', True, [], {}, '42', -1, 101],

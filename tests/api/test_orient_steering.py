@@ -102,6 +102,17 @@ def test_steering_freshness_coverage_and_ready_now_gaps(tmp_path, monkeypatch, c
 
     # Owner waits: the CLI's as_of decides, not when this process stored the reading.
     ctx = fixture_context(tmp_path)
+    meter = tmp_path / "meter.json"
+    resets = {"availableCount": 2, "credits": [
+        {"status": "available", "expires_at": "2026-12-12T08:13:52Z"},
+        {"status": "available", "expires_at": "2026-12-12T15:43:02Z"},
+        {"status": "used", "expires_at": "2026-12-13T04:30:09Z"},
+    ]}
+    meter.write_text(json.dumps({"pools": {
+        "Codex a": {"read_at": recent, "usage": {"usage": {"codexResetCredits": resets}}},
+        "Codex b": {"read_at": _z(_NOW - timedelta(minutes=20)), "usage": {"usage": {"codexResetCredits": 1}}},
+    }}))
+    monkeypatch.setenv("LU_USAGE_CACHE_FILE", str(meter))
     monkeypatch.setattr(journal_router, "stored_owner_waits", lambda _ctx: {
         "availability": "available", "observed_at": _z(_NOW), "as_of": old, "total": 1,
         "items": [{"id": "C-1234", "lane": "infra", "what": "x", "since": old, "blocks": {}}]})
@@ -109,6 +120,16 @@ def test_steering_freshness_coverage_and_ready_now_gaps(tmp_path, monkeypatch, c
     assert packet["sections"]["owner_waits"]["state"] == "stale"
     assert "owner_waits" in packet["stale"]
     assert set(packet["unknown"]) >= {"planning", "milestones", "pull_requests", "alerts", "telemetry"}
+    pools = {row["pool"]: row for row in packet["sections"]["pools"]["pools"]}
+    assert pools["codex:a"]["left_pct"] is None
+    assert pools["codex:a"]["free_resets"] == {
+        "count": 2, "expires_at": ["2026-12-12T08:13:52Z", "2026-12-12T15:43:02Z"], "reason": None,
+    }
+    assert pools["codex:b"]["free_resets"] == {"count": None, "expires_at": [], "reason": "stale_meter_reading"}
+    assert pools["claude:a"]["free_resets"] == {"count": None, "expires_at": [], "reason": "no_meter_inventory"}
+    rendered = orient_steering.render_steering_text(packet, profile="cto", max_bytes=3000)
+    assert "free_resets=2(2026-12-12T08:13:52Z,2026-12-12T15:43:02Z)" in rendered
+    assert "free_resets=unknown(stale_meter_reading)" in rendered and "free_resets=unknown(no_meter_inventory)" in rendered
 
     # A delegate store read only in part is no proof that a path is free.
     claims = {"planning_claims": [], "live_by_repository": None}
@@ -194,6 +215,13 @@ def test_steering_combined_budget_upfront_reserve_and_preview_order(tmp_path):
         assert len(rendered.encode()) <= budget
     assert orient_steering.render_steering_text(packet, profile="cto", max_bytes=100) == (
         "MONITOR SNAPSHOT: unknown(reason=over_budget)")
+    packet["sections"]["pools"] = {"state": "fresh", "pools": [
+        {"pool": pool, "left_pct": 40.0, "free_resets": {"count": None, "reason": "no_meter_inventory"}}
+        for pool in ("claude:a", "claude:b", "codex:a", "codex:b", "agy:gemini", "agy:claude_gpt", "grok")
+    ]}
+    tight = orient_steering.render_steering_text(packet, profile="driver", max_bytes=790)
+    assert len(tight.encode()) <= 790
+    assert "own/pub#1 blocks 1" in tight and "codex:a=40.0%" in tight and "free_resets=" not in tight
     assert all(len(orient_steering.fallback_line(reason).encode()) + 2 <= orient_steering.FALLBACK_RESERVE_BYTES
                for reason in ("non_loopback_monitor_url", "snapshot_command_failed", "context_over_budget"))
 
@@ -382,10 +410,15 @@ def test_steering_free_text_exclusion_and_control_sanitization(tmp_path, monkeyp
                                                               "gaps": {hostile[2]: 1}}},
         alerts={"state": hostile[0], "alerts": [{"name": hostile[3], "severity": hostile[1]}]},
         owner_waits={"state": "fresh", "observed_at": _z(_NOW), "lanes": {hostile[1]: 3}, "total": 1},
+        pools={"state": "fresh", "pools": [
+            {"pool": "codex:a", "free_resets": {"count": 1, "expires_at": [hostile[1]]}},
+            {"pool": "codex:b", "free_resets": {"count": None, "reason": hostile[3]}},
+        ]},
     )
     forged["stale"] = [hostile[0]]
     rendered = orient_steering.render_steering_text(forged, profile="cto", max_bytes=3000)
     assert all(value not in rendered for value in hostile)
+    assert "free_resets=1(expiry_unknown)" in rendered and "free_resets=unknown(meter_reading_unavailable)" in rendered
     assert rendered.isascii() and all(char.isprintable() or char == "\n" for char in rendered)
 
 
