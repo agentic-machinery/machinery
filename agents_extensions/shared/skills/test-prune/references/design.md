@@ -68,10 +68,21 @@ counted as kills or as covered);
   kill on an unsampled line is possible. Dominance by a kept test bounds the risk for coverage candidates; category deletions
   without dominance carry it and say so in the PR.
 - Child processes are attributed only when every one is a measured Python process of the test
-  venv, matched by pid and program image. Non-Python children (git, bash, node), other
-  interpreters, `#!/usr/bin/env` scripts, sandboxes that hide the record directory, processes
-  ended by a signal and processes that outlive their test keep their tests unknown; the report
-  names the programs.
+  venv, matched by pid, program image and argv, and every image placed under the test finished.
+  Non-Python children (git, bash, node), other interpreters, `#!/usr/bin/env` scripts, sandboxes
+  that hide the record directory, processes ended by a signal and processes that outlive their
+  test keep their tests unknown; the report names the programs.
+- An image the hook never runs in cannot leave a started record. A Python image outside the test
+  venv that shares its binary (the base interpreter the venv links to) is unmeasured, and if it
+  re-executes the venv interpreter with the very same argv under a changed `PATH` or working
+  directory (so the new image finds the venv), the new image answers the start. Telling the two
+  apart would need the kernel's exec path of each image (`AT_EXECFN`); no test in the denominator
+  is known to do this. Owner: claude-cto.
+- The records are the evidence: a started record that cannot be written (a full disk) leaves the
+  image unmeasured and unrecorded, and only a following same-identity image whose own data and
+  records were then written could answer for it.
+- A thread a test leaves running in the worker (pytest_xdist worker) that starts a child during a
+  later test credits that start to the later test, as in-process dynamic contexts already do.
 - A test that uses a process another test started (a session-scoped server, a multiprocessing
   forkserver an earlier test started) is not seen to start a child: that process's work for it
   is attributed to neither test, as before child measurement. The starting test stays unknown

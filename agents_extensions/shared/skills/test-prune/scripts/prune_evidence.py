@@ -141,63 +141,96 @@ def _json_lines(paths: list[Path]) -> Iterator[tuple[str, Any]]:
                     raise EvidenceError(f"process_record_unreadable: {path}:{number}: {exc}") from exc
 
 
+_START_FIELDS = {"state", "instance", "pid", "test", "executable", "argv"}
+
+
+def _valid_record(record: Any) -> bool:
+    """A plugin process record: ``started`` (a child image, before its code ran) or ``finished``."""
+    if not isinstance(record, dict) or not isinstance(record.get("instance"), str):
+        return False
+    pid, test, executable, argv = (record.get(k) for k in ("pid", "test", "executable", "argv"))
+    if not (isinstance(pid, int) and isinstance(executable, str) and isinstance(argv, str)):
+        return False
+    if record.get("state") == "started":
+        return set(record) == _START_FIELDS and isinstance(test, str) and bool(test)
+    spawns = record.get("spawns")
+    return (
+        record.get("state") == "finished"
+        and set(record) == _START_FIELDS | {"spawns"}
+        and (test is None or isinstance(test, str))
+        and isinstance(spawns, list)
+        and all(
+            isinstance(s, list)
+            and len(s) == 5
+            and isinstance(s[0], str)
+            and (s[1] is None or isinstance(s[1], int))
+            and all(isinstance(field, str) for field in s[2:])
+            for s in spawns
+        )
+    )
+
+
+def children_complete(row: dict[str, Any]) -> bool:
+    """Every child start of the test answered and every image placed under it finished."""
+    return bool(row["measured_children"] == row["child_processes"] and row["unfinished_images"] == 0)
+
+
 def child_processes(process_files: list[Path]) -> dict[str, dict[str, Any]]:
-    """Per test: child processes started, starts answered by a measurement, measured processes, and
-    the programs of unanswered starts.
+    """Per test: child processes started, starts answered by a measurement, measured images,
+    images that started but never finished, and the programs of unanswered starts.
 
     Every measuring process (pytest worker or measured child) records the children it started as
     ``[node id, pid or null, program, image, argv]``: the real path of the first program image the
-    start runs and a digest of the argv that image receives ("" when unknown). A measured child
-    records its pid, node id, binary and argv digest after its coverage is saved. A start is
-    answered only by a measured process of the same test, pid, image and argv, so a Python image
-    that replaced another program (a shell that ran git, or a Python started with -S, then an exec
-    of Python) cannot answer that program's start; an instrumented ``exec`` adds one more start of
-    the same pid, which the new image must answer. Anything else (a non-Python
-    program, another interpreter, a sandbox, a process ended before it saved, ``os.system``) is
-    unmeasured, so the test's coverage is incomplete. ``processes`` also counts measured
-    descendants of an unmeasured program (a Python hook under git or bash): their arcs are
-    attributed to the test, but the program between them was not measured.
+    start runs and a digest of the argv that image receives ("" when unknown). A child image
+    placed under a test writes a ``started`` record before its code runs and a ``finished`` one
+    (same ``instance``) after its coverage is saved, with its pid, node id, binary and argv
+    digest. A start is answered only by a finished image of the same test, pid, image and argv, so
+    a Python image that replaced another program (a shell that ran git, or a Python started with
+    -S, then an exec of Python) cannot answer that program's start; an instrumented ``exec`` adds
+    one more start of the same pid, which the new image must answer. An image started and not
+    finished ran code that was not measured (it was killed, displaced, outlived its test, failed to
+    save or lost a start), so its test is incomplete even when a later image of the same pid
+    answers the start. Anything else (a non-Python program, another interpreter, a sandbox,
+    ``os.system``) is unanswered, so the test's coverage is incomplete. ``processes`` also counts
+    measured descendants of an unmeasured program (a Python hook under git or bash): their arcs
+    are attributed to the test, but the program between them was not measured.
     """
     starts: dict[tuple[str, int | None, str, str], int] = defaultdict(int)
     programs: dict[tuple[str, int | None, str, str], list[str]] = defaultdict(list)
-    measured: dict[tuple[str, int, str, str], int] = defaultdict(int)
+    # Finished images by instance: an image counts once however many records it wrote.
+    measured: dict[tuple[str, int, str, str], set[str]] = defaultdict(set)
+    started: dict[str, set[str]] = defaultdict(set)
+    finished: set[str] = set()
     for path, record in _json_lines(process_files):
-        if not isinstance(record, dict):
+        if not _valid_record(record):
             raise EvidenceError(f"process_record_invalid: {path}")
-        spawns, test, pid, executable, argv = (record.get(k) for k in ("spawns", "test", "pid", "executable", "argv"))
-        if (
-            not isinstance(spawns, list)
-            or not isinstance(pid, int)
-            or not (test is None or isinstance(test, str))
-            or not isinstance(executable, str)
-            or not isinstance(argv, str)
-            or not all(
-                isinstance(s, list)
-                and len(s) == 5
-                and isinstance(s[0], str)
-                and (s[1] is None or isinstance(s[1], int))
-                and all(isinstance(field, str) for field in s[2:])
-                for s in spawns
-            )
-        ):
-            raise EvidenceError(f"process_record_invalid: {path}")
+        test, instance = record["test"], record["instance"]
+        if record["state"] == "started":
+            started[test].add(instance)
+            continue
+        finished.add(instance)
         if test:
-            measured[(test, pid, executable, argv)] += 1
-        for started_by, child, program, image, image_argv in spawns:
+            measured[(test, record["pid"], record["executable"], record["argv"])].add(instance)
+        for started_by, child, program, image, image_argv in record["spawns"]:
             starts[(started_by, child, image, image_argv)] += 1
             programs[(started_by, child, image, image_argv)].append(program)
     tests: dict[str, dict[str, Any]] = {}
 
     def row_of(test: str) -> dict[str, Any]:
-        return tests.setdefault(test, {"started": 0, "measured": 0, "processes": 0, "unmeasured_programs": []})
+        return tests.setdefault(
+            test, {"started": 0, "measured": 0, "processes": 0, "unfinished": 0, "unmeasured_programs": []}
+        )
 
-    for (test, *_), count in measured.items():
-        row_of(test)["processes"] += count
+    for (test, *_), instances in measured.items():
+        row_of(test)["processes"] += len(instances)
+    for test, instances in started.items():
+        row_of(test)["unfinished"] += len(instances - finished)
     for key, count in starts.items():
         test, child, image, image_argv = key
         row = row_of(test)
-        known = child is not None and image and image_argv
-        answered = min(count, measured.get((test, child, image, image_argv), 0)) if known else 0
+        answered = 0
+        if child is not None and image and image_argv:
+            answered = min(count, len(measured.get((test, child, image, image_argv), ())))
         row["started"] += count
         row["measured"] += answered
         # Which start of a pid went unanswered is unknowable; report the programs of the later ones.
@@ -269,14 +302,18 @@ def redundancy(
 
     def row_of(name: str, arcs: int, unique: int) -> dict[str, Any]:
         outcome, seconds = outcomes.get(name, ("unknown", 0.0))
-        started = children.get(name, {"started": 0, "measured": 0, "processes": 0, "unmeasured_programs": []})
+        started = children.get(
+            name, {"started": 0, "measured": 0, "processes": 0, "unfinished": 0, "unmeasured_programs": []}
+        )
         return {
             "arcs": arcs,
             "unique_arcs": unique,
-            "spawned_child": started["started"] > 0,
+            # A child placed under the test without a recorded start still makes it a child test.
+            "spawned_child": started["started"] + started["processes"] + started["unfinished"] > 0,
             "child_processes": started["started"],
             "measured_children": started["measured"],
             "measured_processes": started["processes"],
+            "unfinished_images": started["unfinished"],
             "unmeasured_programs": started["unmeasured_programs"],
             "outcome": outcome,
             "seconds": round(seconds, 3),
@@ -292,7 +329,7 @@ def redundancy(
             tests[name] = row_of(name, 0, 0)
 
     for row in tests.values():
-        complete = row["measured_children"] == row["child_processes"]
+        complete = children_complete(row)
         row["coverage_candidate"] = (
             row["outcome"] == "passed" and row["arcs"] > 0 and complete and row["unique_arcs"] == 0
         )
@@ -362,7 +399,9 @@ def redundancy(
             # id (attributed) and those whose every child was measured (complete: evidence can be measured).
             "child_starting": len(starters),
             "child_attributed": sum(row["measured_processes"] > 0 for row in starters),
-            "child_complete": sum(row["measured_children"] == row["child_processes"] for row in starters),
+            "child_complete": sum(children_complete(row) for row in starters),
+            # Placed images that started but never finished (killed, displaced, outlived, lost a start).
+            "child_unfinished_images": sum(row["unfinished_images"] for row in starters),
             "child_starting_seconds": round(sum(row["seconds"] for row in starters), 1),
             # [program, starts] pairs, most starts first (a list: the report is written with sorted keys).
             "unmeasured_child_programs": [
@@ -1018,7 +1057,8 @@ def summary(directory: Path) -> str:
         lines.append(
             f"- child processes: {starting} tests start one ({s['child_starting_seconds']} s); "
             f"child coverage attributed to the test: {share(s['child_attributed'])}; "
-            f"every child measured: {share(s['child_complete'])}"
+            f"every child measured: {share(s['child_complete'])}; "
+            f"images started but never finished: {s['child_unfinished_images']}"
         )
         programs = ", ".join(f"`{name}` {count}" for name, count in s["unmeasured_child_programs"])
         lines.append(f"- unmeasured child programs (starts): {programs or 'none'}")

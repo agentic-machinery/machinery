@@ -21,31 +21,40 @@ current node id to ``<dir>/worker/<pid>`` and, for every child it starts, the no
 first worker file names its worker (or the test, when no spawn record placed it). The process is
 measured, under that node id as a static context, only while its worker still runs that test.
 
-It saves at exit (``atexit``, ``os._exit`` or before an ``exec``; a failed exec is undone). It
-installs no signal handler, which would change the code under test. A process made by
-``os.fork`` (a worker's or a child's) drops the inherited measurement and starts its own under
-the same node id, as coverage's ``patch = fork`` does. A process that measures itself with
-coverage.py is left alone: one already measuring at start-up is not measured, and once another
-measurement starts (coverage pauses ours) the hook never touches its coverage again.
+A placed child writes a ``started`` record before any of its program's code runs, then measures
+itself and saves at exit (``atexit``, ``os._exit`` or before an ``exec``), and writes a ``finished``
+record for the same image instance. Nothing is undone or resumed: after a failed exec the image
+goes on unmeasured. It installs no signal handler, which would change the code under test. A
+process made by ``os.fork`` (a worker's or a child's) is a new image: it drops the inherited
+measurement and starts its own under the same node id, as coverage's ``patch = fork`` does. A
+process that measures itself with coverage.py is left alone: one already measuring at start-up
+is not measured, and once another measurement starts (coverage pauses ours) the hook never
+touches its coverage again. Every such image is started and never finished.
 
-Every measuring process writes ``<prefix>.process.<pid>.<random>.json``: its pid, its test (null
-for a worker), its binary (``/proc/self/exe``), a digest of its ``sys.orig_argv`` and the children
-it started, as ``[node id, child pid or null, program, image, argv]``. ``image`` and ``argv`` name
-the first program image the start runs and a digest of the argv it receives: the executable, the
-absolute interpreter of a ``#!`` script (with the argv the kernel builds), or the absolute
-COMMAND of ``env [-i] [-u NAME] [NAME=VALUE]... COMMAND``; "" when it cannot be told. A child writes its record after
-its data is saved; a worker writes it before, so a lost worker save leaves tests without arcs
-(unknown) rather than with arcs and no spawn record.
+Every record is ``<prefix>.process.<pid>.<random>.json``. A ``finished`` record gives the image
+instance, its pid, its test (null for a worker), its binary (``/proc/self/exe``), a digest of its
+``sys.orig_argv`` and the children it started, as ``[node id, child pid or null, program, image,
+argv]``. ``image`` and ``argv`` name the first program image the start runs and a digest of the
+argv it receives: the executable, the absolute interpreter of a ``#!`` script (with the argv the
+kernel builds), or the absolute COMMAND of ``env [-i] [-u NAME] [NAME=VALUE]... COMMAND``; ""
+when it cannot be told. A child writes it after its data is saved; a worker writes it before, so a
+lost worker save leaves tests without arcs (unknown) rather than with arcs and no spawn record. A
+start in progress on another thread when a child finishes, or begun after, cannot be listed: the
+first stops the finished record, the second writes a started record that is never finished.
 
-``prune_evidence.py redundancy`` answers a start only with a measured process of the same test,
+``prune_evidence.py redundancy`` answers a start only with a finished image of the same test,
 pid, image and argv, so a later Python image cannot answer the start of a program that ran before
-it (a shell that runs git, or a Python started with -S, then an exec of Python). A test whose every start
-is answered has complete coverage; any other child (a non-Python program such as git or bash,
-another interpreter, a sandbox, a process ended by a signal or otherwise before it saved, one
-that outlived its test or ran its own coverage) leaves the test's evidence unknown. Spawns are
-seen through ``_posixsubprocess.fork_exec`` (subprocess, asyncio, multiprocessing),
-``os.fork``/``forkpty``, ``os.posix_spawn``/``posix_spawnp``, ``os.system`` (no pid: never
-answered) and ``os.execv``/``execve``, which every other ``os.exec*`` calls.
+it (a shell that runs git, or a Python started with -S, then an exec of Python), and a test with
+any image started but not finished is unknown, so no image that ran unmeasured can be followed by
+one that answers for it. A test whose every start is answered and every image finished has
+complete coverage; any other child (a non-Python program such as git or bash, another
+interpreter, a sandbox, a process ended by a signal or otherwise before it saved, one that outlived
+its test or ran its own coverage) leaves the test's evidence unknown. Spawns are seen through
+``_posixsubprocess.fork_exec`` (subprocess, asyncio, multiprocessing), ``os.fork``/``forkpty``,
+``os.posix_spawn``/``posix_spawnp``, ``os.system`` (no pid: never answered) and
+``os.execv``/``execve``, which every other ``os.exec*`` calls. Arguments are inspected only when
+their type is exactly ``str``, ``bytes``, a standard ``pathlib`` path class or a ``list``/``tuple``
+of them (any subclass could run code on conversion); any other start is never answered.
 
 Nothing here may raise into the code under test or write to a child's stdout or stderr: a
 failure to record or measure only leaves the test unknown.
@@ -59,7 +68,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sys
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     import pytest
@@ -85,6 +94,8 @@ _EXEC_FUNCTIONS = ("execv", "execve")
 _MAX_ANCESTORS = 32
 
 _process: list[_Process] = []
+# Processes whose start-up hook already ran (site can process one directory's .pth files twice).
+_hooked: list[int] = []
 
 
 def _write_atomic(path: str, text: str) -> None:
@@ -95,28 +106,34 @@ def _write_atomic(path: str, text: str) -> None:
 
 
 def _bytes(value: Any) -> bytes | None:
-    """``value`` as bytes when it is ``str``, ``bytes`` or a standard ``pathlib`` path; else None.
+    """``value`` as bytes when its type is exactly ``bytes``, ``str`` or a standard ``pathlib``
+    path class; else None.
 
-    Never calls a caller's own ``__fspath__``: converting its object again could change what it
-    sees. A ``pathlib`` path whose ``__fspath__`` is the standard library's is pure.
+    Exact types only: any subclass may override what conversion calls (``encode``, ``__str__``,
+    ``__fspath__``), and running a caller's code again could change what it sees.
     """
-    if isinstance(value, bytes):
-        return value
-    if isinstance(value, str):
+    kind = type(value)
+    if kind is bytes:
+        return bytes(value)
+    if kind is str:
         return os.fsencode(value)
     pathlib = sys.modules.get("pathlib")
-    if (
-        pathlib is not None
-        and isinstance(value, pathlib.PurePath)
-        and getattr(type(value), "__fspath__", None) is pathlib.PurePath.__fspath__
-    ):
-        return os.fsencode(os.fspath(value))
+    if pathlib is not None and kind in (pathlib.PurePath, pathlib.PurePosixPath, pathlib.Path, pathlib.PosixPath):
+        return os.fsencode(str(value))
     return None
+
+
+def _words(argv: Any) -> list[bytes] | None:
+    """``argv`` as bytes when it is exactly a ``list`` or ``tuple`` of such values; else None."""
+    if type(argv) not in (list, tuple):
+        return None
+    words = [_bytes(word) for word in argv]
+    return None if any(word is None for word in words) else words  # type: ignore[return-value]
 
 
 def _program(value: Any) -> str:
     """Base name of the program a spawn call runs (argv[0] or the path), for the report only."""
-    if isinstance(value, (list, tuple)):
+    if type(value) in (list, tuple):
         value = value[0] if value else None
     name = _bytes(value)
     return os.fsdecode(os.path.basename(name)) if name else "?"
@@ -160,10 +177,9 @@ def _launch(path: Any, argv: Any, cwd: Any = None, depth: int = 0) -> tuple[str,
     """
     import stat
 
-    name, words = _bytes(path), [_bytes(word) for word in argv or ()]
-    if name is None or not words or any(word is None for word in words) or depth > 2:
+    name, words_ = _bytes(path), _words(argv)
+    if name is None or not words_ or depth > 2:
         return "", ""
-    words_ = [word for word in words if word is not None]
     if not os.path.isabs(name):
         base = os.getcwdb() if cwd is None else _bytes(cwd)
         if base is None:
@@ -203,8 +219,28 @@ def _resolve(name: bytes) -> bytes | None:
     return None
 
 
+def _write_record(prefix: str, pid: int, record: dict[str, Any]) -> str:
+    """Write one process record, ``<prefix>.process.<pid>.<random>.json``, whole or not at all."""
+    import json
+
+    stem = f"{prefix}.process.{pid}.{os.urandom(6).hex()}"
+    temporary = f"{prefix}.partial.{pid}.{os.urandom(6).hex()}.json"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\n")
+    os.replace(temporary, f"{stem}.json")
+    return f"{stem}.json"
+
+
 class _Process:
-    """This process's coverage, its current test and every child process it started."""
+    """This process's coverage, its current test and every child process it started.
+
+    A child (a process image placed under a test) writes a ``started`` record before any of its
+    program's code runs and a ``finished`` record, with the same ``instance``, after its coverage
+    is saved. A started image with no finished record (it was killed, displaced by another
+    coverage, outlived its test, failed to save, re-executed after declining to measure, or
+    started a child it could not publish) leaves its test unknown, whatever image answers the
+    start that placed it.
+    """
 
     def __init__(self, prefix: str, sources: list[str], directory: str, test: str, child: bool, worker: int) -> None:
         self.prefix = prefix
@@ -217,17 +253,32 @@ class _Process:
         # This image as a start would name it: the binary the kernel runs and the argv it was given.
         self.executable = os.path.realpath("/proc/self/exe")
         self.argv = _argv_digest([os.fsencode(word) for word in sys.orig_argv])
+        self.instance = os.urandom(8).hex()
         self.spawns: list[list[Any]] = []
-        self.reported = self._reported_before = 0
+        # One token per start in progress on any thread (list append and remove are atomic).
+        self.launches: list[object] = []
         self.finished_pid = 0
+        # A start after this image's finished record was written: one started record marks it.
+        self.late = False
         # Set once another coverage.py measurement starts in this process: coverage keeps a stack of
         # collectors and pauses ours, so what we hold is incomplete, and touching ours while another
-        # is on top makes coverage print to stdout. Abandoned: this process is not measured.
+        # is on top makes coverage print to stdout. Abandoned: this image is no longer measured.
         self.displaced = False
         self.abandoned = False
-        self._start_coverage()
 
-    def _start_coverage(self) -> None:
+    def write_started(self, instance: str | None = None) -> None:
+        """Child only, before measuring: this image's started record (raises when it cannot)."""
+        record = {
+            "state": "started",
+            "instance": instance or self.instance,
+            "pid": os.getpid(),
+            "test": self.test,
+            "executable": self.executable,
+            "argv": self.argv,
+        }
+        _write_record(self.prefix, os.getpid(), record)
+
+    def start_coverage(self) -> None:
         import coverage
 
         if self.child:
@@ -248,7 +299,7 @@ class _Process:
         cov.start()
 
     def _measuring(self) -> bool:
-        """Our coverage is ours to stop and save: not displaced, on top, its test still running."""
+        """Our coverage is ours to save: not displaced, on top, its test still running."""
         import coverage
 
         if self.abandoned or self.displaced or coverage.Coverage.current() is not self.cov:
@@ -274,16 +325,39 @@ class _Process:
                 with contextlib.suppress(OSError):
                     os.unlink(path)
 
-    def spawned(self, pid: int | None, program: str, launch: Any, *, exec_: bool = False) -> list[Any] | None:
+    def launching(self) -> object:
+        """Claim a start before it happens (never raises); ``launched`` releases the claim.
+
+        A child's finished record lists the starts made before it. A start on another thread that
+        is still in progress when the record is written, or that begins after it, cannot be listed:
+        the first keeps the record from being written, the second writes a started record that is
+        never finished (before the start), so either way the test stays unknown.
+        """
+        token = object()
+        self.launches.append(token)
+        if self.child and self.finished_pid == os.getpid() and not self.late:
+            with contextlib.suppress(Exception):
+                self.write_started(os.urandom(8).hex())
+                self.late = True
+        return token
+
+    def launched(self, token: object) -> None:
+        with contextlib.suppress(ValueError):
+            self.launches.remove(token)
+
+    def spawned(self, pid: int | None, program: Any, launch: Any, *, exec_: bool = False) -> None:
         """Record one start (never raises: a start that cannot be published stays unanswered).
 
-        ``launch`` returns the (image, argv digest) of the first program image the start runs.
+        ``program`` returns the program's name for the report; ``launch`` the (image, argv
+        digest) of the first program image the start runs. Both inspect the caller's arguments,
+        so they run only here, inside the guard.
         """
         if not self.test:
-            return None
-        start = [self.test, pid, program, "", ""]
+            return
+        start = [self.test, pid, "?", "", ""]
         self.spawns.append(start)
         try:
+            start[2] = program()
             start[3], start[4] = launch()
             # After an exec the new image finds its test through the record that placed this process.
             if pid and self.directory and not exec_:
@@ -293,91 +367,69 @@ class _Process:
                 _write_atomic(os.path.join(self.directory, "spawn", str(pid)), record)
         except Exception:
             # The start stays unanswered, which keeps its test unknown.
-            return start
-        return start
+            return
 
     def restart_in_forked_child(self) -> None:
         """After ``os.fork`` in the child: measure this process on its own, as coverage's
         ``patch = fork`` does. The inherited coverage holds the parent's data and its open data
-        file, which a forked process must not write; the parent's spawns are the parent's to report."""
+        file, which a forked process must not write; the parent's spawns are the parent's to report.
+        This is a new image of the test: a started record first, and on any failure it stays
+        abandoned (started, never finished)."""
         self.spawns = []
-        self.reported = 0
+        self.launches = []
         self.finished_pid = 0
+        self.late = False
         if not self.test:
             return
-        if not self._measuring():
-            self.abandoned = True
+        measuring = self._measuring()
+        self.abandoned = True
+        self.instance = os.urandom(8).hex()
+        self.write_started()
+        if not measuring:
             return
         self.cov.stop()
         self.child = True
-        self._start_coverage()
+        self.start_coverage()
         _install_exit_hooks(self)
+        self.abandoned = False
 
-    def finish(self) -> str | None:
-        """Save coverage and write the process record, once per process; the record's path."""
+    def finish(self) -> None:
+        """Save coverage and write the process record, once per image."""
         pid = os.getpid()
         if self.finished_pid == pid:
-            return None
+            return
         self.finished_pid = pid
         if not self.child:
-            self._write_record(pid)
+            self._write_finished(pid)
             self.cov.stop()
             self.cov.save()
             if self.directory:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(os.path.join(self.directory, "worker", str(pid)))
-            return None
-        # A child never raises or prints here (an atexit error would reach its stderr). A process
-        # it may not measure, or whose save fails, leaves no record: its test stays unknown.
+            return
+        # A child never raises or prints here (an atexit error would reach its stderr). An image it
+        # may not measure, whose save fails, or with a start in progress on another thread writes
+        # no finished record: its test stays unknown. Coverage is saved without being stopped: a
+        # stop races another thread's Coverage.start (coverage prints when ours is not on top).
         try:
-            if not self._measuring():
-                return None
-            self.cov.stop()
+            if self.launches or not self._measuring():
+                return
             self.cov.save()
-            return self._write_record(pid)
+            self._write_finished(pid)
         except Exception:
-            return None
+            return
 
-    def undo_exec(self, start: list[Any] | None, record: str | None) -> None:
-        """The exec failed and this image goes on: as if it had not been tried. The measurement
-        resumes only if no other collector started meanwhile (an audit hook on the exec could);
-        otherwise this process is no longer measured."""
-        import coverage
-
-        with contextlib.suppress(Exception):
-            if record:
-                os.unlink(record)
-                self.reported = self._reported_before
-                self.finished_pid = 0
-                if self.displaced or coverage.Coverage.current() is not None:
-                    self.abandoned = True
-                else:
-                    self.cov.start()
-            # By identity: an equal start earlier in the list may already be reported.
-            for index in range(len(self.spawns) - 1, -1, -1):
-                if self.spawns[index] is start:
-                    del self.spawns[index]
-                    break
-
-    def _write_record(self, pid: int) -> str:
-        import json
-
-        spawns = self.spawns[self.reported :]
+    def _write_finished(self, pid: int) -> None:
         record = {
+            "state": "finished",
+            "instance": self.instance,
             "pid": pid,
             "test": self.test if self.child else None,
             "executable": self.executable,
             "argv": self.argv,
-            "spawns": spawns,
+            "spawns": list(self.spawns),
         }
-        stem = f"{self.prefix}.process.{pid}.{os.urandom(6).hex()}"
-        temporary = f"{self.prefix}.partial.{pid}.{os.urandom(6).hex()}.json"
-        with open(temporary, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(record) + "\n")
-        os.replace(temporary, f"{stem}.json")
-        # Each record reports the starts since the previous one (a failed exec keeps the image going).
-        self._reported_before, self.reported = self.reported, len(self.spawns)
-        return f"{stem}.json"
+        _write_record(self.prefix, pid, record)
 
 
 def _wrap(owner: Any, name: str, after: Any) -> None:
@@ -396,70 +448,96 @@ def _install_spawn_recorder(process: _Process) -> None:
     import _posixsubprocess
     import subprocess
 
-    # Every wrapper calls the native function first and inspects its arguments only inside
-    # spawned()'s guard, never through __fspath__: recording must not change the launch.
+    # Every wrapper claims the start, calls the native function, and inspects its arguments only
+    # inside spawned()'s guard, exact types only: recording must not change the launch.
     def fork_exec(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-        pid = original(*args, **kwargs)
+        token = process.launching()
+        try:
+            pid = original(*args, **kwargs)
 
-        def launch() -> tuple[str, str]:
-            # The C code execs the first candidate that runs, resolved from the child's cwd.
-            cwd = args[4] if len(args) > 4 else None
-            for candidate in args[1] if len(args) > 1 and args[1] else ():
-                name = _bytes(candidate)
+            def launch() -> tuple[str, str]:
+                # The C code execs the first candidate that runs, resolved from the child's cwd.
+                cwd = args[4] if len(args) > 4 else None
+                candidates = args[1] if len(args) > 1 else None
                 base = os.getcwdb() if cwd is None else _bytes(cwd)
-                if name is None or base is None:
+                if type(candidates) not in (list, tuple) or base is None:
                     return "", ""
-                at = os.path.join(base, name)
-                if os.path.isfile(at) and os.access(at, os.X_OK):
-                    return _launch(name, args[0], cwd)
-            return "", ""
+                for candidate in cast("list[Any]", candidates):
+                    name = _bytes(candidate)
+                    if name is None:
+                        return "", ""
+                    at = os.path.join(base, name)
+                    if os.path.isfile(at) and os.access(at, os.X_OK):
+                        return _launch(name, args[0], cwd)
+                return "", ""
 
-        process.spawned(pid, _program(args[0] if args else None), launch)
-        return pid
+            process.spawned(pid, lambda: _program(args[0] if args else None), launch)
+            return pid
+        finally:
+            process.launched(token)
 
     def fork(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-        result = original(*args, **kwargs)
-        pid = result[0] if isinstance(result, tuple) else result
-        if pid:
-            process.spawned(pid, "fork", lambda: (process.executable, process.argv))
-        else:
-            # A failure leaves the child unmeasured (no record), which keeps its test unknown.
-            with contextlib.suppress(Exception):
-                process.restart_in_forked_child()
-        return result
+        token = process.launching()
+        try:
+            result = original(*args, **kwargs)
+            pid = result[0] if type(result) is tuple else result
+            if pid:
+                process.spawned(pid, lambda: "fork", lambda: (process.executable, process.argv))
+            else:
+                # A failure leaves the child started and never finished, which keeps its test unknown.
+                with contextlib.suppress(Exception):
+                    process.restart_in_forked_child()
+            return result
+        finally:
+            process.launched(token)
 
     def posix_spawn_with(search: bool) -> Any:
         def posix_spawn(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-            pid = original(*args, **kwargs)
-            path = args[0] if args else kwargs.get("path")
-            argv = args[1] if len(args) > 1 else kwargs.get("argv")
+            token = process.launching()
+            try:
+                pid = original(*args, **kwargs)
+                path = args[0] if args else kwargs.get("path")
+                argv = args[1] if len(args) > 1 else kwargs.get("argv")
 
-            def launch() -> tuple[str, str]:
-                name = _bytes(path)
-                found = (_resolve(name) if search else name) if name is not None else None
-                return _launch(found, argv) if found is not None else ("", "")
+                def launch() -> tuple[str, str]:
+                    name = _bytes(path)
+                    found = (_resolve(name) if search else name) if name is not None else None
+                    return _launch(found, argv) if found is not None else ("", "")
 
-            process.spawned(pid, _program(path), launch)
-            return pid
+                process.spawned(pid, lambda: _program(path), launch)
+                return pid
+            finally:
+                process.launched(token)
 
         return posix_spawn
 
     def system(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         # os.system reports no pid: its shell can never be matched to a measurement.
-        process.spawned(None, "sh", lambda: ("", ""))
-        return original(*args, **kwargs)
+        token = process.launching()
+        try:
+            process.spawned(None, lambda: "sh", lambda: ("", ""))
+            return original(*args, **kwargs)
+        finally:
+            process.launched(token)
 
     def exec_(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         # The process becomes another program: save what this image measured, and require the
         # new image (same pid) to be measured too.
         path = args[0] if args else kwargs.get("path")
         argv = args[1] if len(args) > 1 else kwargs.get("argv")
-        start = process.spawned(os.getpid(), _program(path), lambda: _launch(path, argv), exec_=True)
-        record = process.finish() if process.child else None
+        token = process.launching()
+        try:
+            process.spawned(os.getpid(), lambda: _program(path), lambda: _launch(path, argv), exec_=True)
+        finally:
+            process.launched(token)
+        if process.child:
+            process.finish()
         try:
             return original(*args, **kwargs)
         except BaseException:
-            process.undo_exec(start, record)
+            # Nothing is undone: the finished record lists this exec, which no image answers, so
+            # the test stays unknown; this image goes on unmeasured (os.execvp tries each PATH entry).
+            process.abandoned = True
             raise
 
     _wrap(_posixsubprocess, "fork_exec", fork_exec)
@@ -557,8 +635,9 @@ def child_startup(directory: str) -> None:
     its test's evidence unknown.
     """
     try:
-        if _process or not os.path.isdir(directory):
+        if _process or os.getpid() in _hooked or not os.path.isdir(directory):
             return
+        _hooked.append(os.getpid())
         placed = _place_this_process(directory)
         if placed is None:
             return
@@ -566,11 +645,14 @@ def child_startup(directory: str) -> None:
 
         import coverage
 
-        # The process measures itself (coverage's own .pth started it): leave it alone.
-        if coverage.Coverage.current() is not None:
-            return
         settings = json.loads(_read(os.path.join(directory, "settings.json")) or "{}")
         process = _Process(settings["data"], settings["sources"], directory, placed[0], True, placed[1])
+        # Placed: from here on this image must finish, or its test stays unknown.
+        process.write_started()
+        # The process measures itself (coverage's own .pth started it): leave it alone, unfinished.
+        if coverage.Coverage.current() is not None:
+            return
+        process.start_coverage()
         _process.append(process)
         _install_spawn_recorder(process)
         _install_exit_hooks(process)
@@ -625,6 +707,7 @@ def pytest_configure(config: pytest.Config) -> None:
             os.makedirs(os.path.join(directory, part), exist_ok=True)
         _write_atomic(os.path.join(directory, "settings.json"), json.dumps({"data": prefix, "sources": sources}))
     process = _Process(prefix, sources, directory, "", False, os.getpid())
+    process.start_coverage()
     _process.append(process)
     _install_spawn_recorder(process)
     config.pluginmanager.register(_Recorder(process), "prune-recorder")

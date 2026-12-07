@@ -23,29 +23,35 @@ current node id and, per child it starts, a spawn record keyed by the child's pi
 process walks its pid and ancestors through `/proc` to the first spawn record (whose spawner must
 be that process's parent) or worker file. It records under that node id as a static context, only
 while its worker still runs that test (a process that outlives its test, such as a multiprocessing
-forkserver or a server, would credit it with later tests' work), and saves at `atexit`, `os._exit`
-and before an `exec` (a failed exec is undone); a process made by `os.fork` starts its own
-measurement, as coverage's `patch = fork` does. The hook changes nothing the program can observe
+forkserver or a server, would credit it with later tests' work). Each placed image writes a
+`started` record before its program's code runs and, after saving at `atexit`, `os._exit` or
+before an `exec`, a `finished` record for the same image instance; nothing is undone or resumed
+(after a failed exec the image goes on unmeasured). A process made by `os.fork` is a new image
+that starts its own measurement, as coverage's `patch = fork` does. The hook changes nothing the program can observe
 beyond the measurement itself: it installs no signal handler (code under test checks its signal
 dispositions), never writes to the child's output, and leaves alone a process that measures
 itself with coverage.py (one already measuring at start is not measured; one that starts its own
-measurement later writes no record).
+measurement later is not saved): both stay started and never finished.
 
 Every measuring process (worker or child) also records the children it started
 (`_posixsubprocess.fork_exec`, `os.fork`/`forkpty`, `posix_spawn`, `os.system`, `os.execv`/`execve`)
 with their pids, the real path of the program image each start runs first and a digest of the
 argv that image receives: the executable, the absolute interpreter of a `#!` script (with the argv
 the kernel builds), or the absolute COMMAND of `env [-i] [-u NAME] [NAME=VALUE]... COMMAND`. A
-measured process records its binary (`/proc/self/exe`) and a digest of `sys.orig_argv`. A start
-is answered only by a measured process of the same test, pid, image and argv, so a Python image
+measured image records its binary (`/proc/self/exe`) and a digest of `sys.orig_argv`. A start
+is answered only by a finished image of the same test, pid, image and argv, so a Python image
 that replaced another program (a shell that ran git, or a Python started with `-S`, then an exec
-of Python) does not answer that program's start. Inspecting a start never changes it: arguments
-are read only as `str`, `bytes` or standard `pathlib` paths, and only regular files are read,
-without blocking. A test's coverage is complete only when every child it
-started, at any depth, was measured: a non-Python program (git, bash, node), another interpreter, a sandbox that hides
-the record directory, `os.system` (no pid), a process ended by a signal or otherwise before it
-saved, one that outlived its test, or one displaced by its own coverage leaves the test
-`unknown_unmeasured_child`. A Python process under an unmeasured program (a hook under git) is
+of Python) does not answer that program's start. A start still in progress on another thread when
+a child image finishes, or begun after, keeps that image from finishing. Inspecting a start never
+changes it: arguments are read only when their type is exactly `str`, `bytes`, a standard
+`pathlib` path class or a `list`/`tuple` of them (a subclass could run code on conversion; any
+other start stays unanswered), and only regular files are read, without blocking. A test's
+coverage is complete only when every child start, at any depth, was answered and every image
+placed under the test finished: a non-Python program (git, bash, node), another interpreter, a
+sandbox that hides the record directory, `os.system` (no pid), a process ended by a signal or
+otherwise before it saved, one that outlived its test, or one displaced by its own coverage
+leaves the test `unknown_unmeasured_child`, even when a later image of the same pid answers its
+start. A Python process under an unmeasured program (a hook under git) is
 still measured and attributed, but the program between them is not, so the test stays unknown.
 
 `redundancy.json` gives, per node id:
@@ -57,14 +63,16 @@ still measured and attributed, but the program between them is not, so the test 
 | `dominated_by` | one passing test whose arcs are a superset (same file preferred), or null |
 | `child_processes`, `measured_children` | children the test started (any depth), and how many of those starts a measured process answered (by pid) |
 | `measured_processes`, `unmeasured_programs` | measured child processes recorded under the test (descendants of unmeasured programs included); programs of the unanswered starts |
+| `unfinished_images` | child images placed under the test that started and never finished (any makes the test unknown) |
 | `removable_by_coverage` | dominated, and its dominator is not itself chosen for removal (slowest first) |
 | `coverage_evidence` | `measured`, or why it is unknown: `unknown_unmeasured_child`, `unknown_no_measured_arc`, `unknown_not_passed` |
 | `outcome`, `seconds` | from the same run's JUnit |
 
 The summary gives the child-process denominator and the attributed share: `child_starting`
 (tests that started a child), `child_attributed` (with at least one measured child process),
-`child_complete` (every child measured, so their evidence can be `measured`) and the programs that
-most often went unmeasured (`unmeasured_child_programs`).
+`child_complete` (every child measured and every image finished, so their evidence can be
+`measured`), `child_unfinished_images` and the programs that most often went unmeasured
+(`unmeasured_child_programs`).
 
 Coverage alone never justifies a deletion: coverage-based minimization loses fault-detection
 power ([research](research.md#coverage-is-not-enough)). It nominates; mutation confirms.
