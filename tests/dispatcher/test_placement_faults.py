@@ -1545,3 +1545,41 @@ def test_s1_census_a_refused_cleanup_stop_quarantines_the_server(world: World) -
     report = _reconcile(world, record={"status": "failed"})
     assert report.kept and world.index.entries(SERVER) != []
     assert world.index.quarantine_reason(SERVER) == "remote_refused"
+
+
+def _lose_stop(h: str, *, linger: bool = False) -> None:
+    raise pl.HandsReplyLost("stop")
+
+
+def test_s1_f15_an_unanswered_child_stop_ends_the_wait_typed_instead_of_trusting_a_later_reply(world: World) -> None:
+    """s1 F15 (defect class: a stop whose effect is unproven still lets the wait settle on a later reply): a lost
+    stop reply leaves the unit possibly running, so the next poll must end typed, never import or wait on."""
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    world.hands.stop = _lose_stop  # type: ignore[method-assign]
+    child.terminate()
+    with pytest.raises(pl.PlacementError, match="placement_stop_unproven"):
+        child.wait()
+    assert (world.record()["status"], world.record()["error"]) == ("failed", "placement_stop_unproven")
+    assert world.index.quarantine_reason(SERVER) == "placement_unreachable"
+
+
+@pytest.mark.parametrize("reason", ["stray", "inventory_invalid", "check_invalid", "remote_refused"])
+def test_s1_f9_an_operator_quarantine_survives_a_later_reachability_reason_and_a_clean_pass(
+        world: World, reason: str) -> None:
+    """s1 F9 (defect class: an operator reason demoted to a reachability reason, which a clean pass then lifts):
+    every reason that needs an operator outlives a later link drop and the clean pass after it."""
+    world.index.quarantine(SERVER, reason)
+    world.index.quarantine(SERVER, "placement_unreachable")
+    world.hands.runs.clear()
+    _reconcile(world, record=None)
+    assert world.index.quarantine_reason(SERVER) == reason
+
+
+def test_s1_f9_a_refused_inventory_list_quarantines_the_server(world: World) -> None:
+    """s1 F9 (defect class: a refusal on a reconcile call read as a lost reply): a server that refuses to list its
+    runs answered without proving them, so it leaves placement until an operator decides."""
+    world.hands.list = _refuse  # type: ignore[method-assign,assignment]
+    report = _reconcile(world, record=None)
+    assert report.strays == [] and report.quarantined == [SERVER]
+    assert world.index.quarantine_reason(SERVER) == "remote_refused"
