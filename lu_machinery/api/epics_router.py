@@ -14,13 +14,13 @@ from typing import Any
 
 import yaml
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from lu_machinery.api.monitor_context import MonitorContext, get_ctx, resolve_context
 from lu_machinery.api.observer_presence import _direct_loopback_peer
 from lu_machinery.api.occupancy_sanitize import opaque_host_id, safe_field
 from lu_machinery.api.runtime_router import local_body_read_refusal_response
-from lu_machinery.api.state_helpers import cache_get_or_compute_async, cache_retain, ctx_scoped_ttl_key
+from lu_machinery.api.state_helpers import cache_get_or_compute, cache_retain, ctx_scoped_ttl_key
 from lu_machinery.orchestration import issue_stream_audit as audit
 from lu_machinery.session_streams.inventory import resolve_streams_yaml, streams_yaml_sha256
 from lu_machinery.session_streams.model import (
@@ -628,22 +628,26 @@ def _safe_latest_entry(entry: Any) -> dict[str, Any] | None:
 
 
 @router.get("/v1")
-async def remote_epic_list(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+def remote_epic_list(request: Request) -> Response:
+    # One request worker handles the generation check, optional load and
+    # serialization. Background collectors use the asyncio default executor.
+    ctx = get_ctx(request)
     try:
         store = _store(ctx)
-        prefix = await asyncio.to_thread(ctx_scoped_ttl_key, ctx, "epics-v1", str(store.database.path))
-        generation = await asyncio.to_thread(_sqlite_generation, store.database.path)
+        prefix = ctx_scoped_ttl_key(ctx, "epics-v1", str(store.database.path))
+        generation = _sqlite_generation(store.database.path)
         cache_key = f"{prefix}:{generation}"
         cache_retain(f"{prefix}:", cache_key)
-        payload = await cache_get_or_compute_async(
+        body = cache_get_or_compute(
             cache_key,
             _EPIC_LIST_TTL_S,
-            lambda: _build_remote_epic_list(ctx),
+            lambda: JSONResponse(_build_remote_epic_list(ctx)).body,
         )
     except Exception:
         return _server_error()
-    return JSONResponse(
-        content=payload,
+    return Response(
+        content=body,
+        media_type="application/json",
         headers={"Cache-Control": "no-store"},
     )
 

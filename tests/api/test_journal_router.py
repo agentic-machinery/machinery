@@ -982,16 +982,14 @@ def test_owner_waits_outage_or_refusal_is_never_an_empty_feed(tmp_path: Path, mo
         "cli_unavailable": _make_fake_cli(tmp_path, returncode=2, name="old-cli"),
         "invalid_payload": _make_fake_cli(tmp_path, stdout=json.dumps({**good, "items": [bad_row]}), name="bad-row"),
     }
-    for expected, cli in cases.items():
-        monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(cli))
-        with _owner_waits_client() as client:
-            body = client.get("/api/state/owner-waits/v1").json()
-        assert (expected, body["total"], body["items"]) == (body["availability"], None, [])
-
     monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(_make_fake_cli(tmp_path, stdout=json.dumps(good), name="empty")))
     with _owner_waits_client() as client:
         body = client.get("/api/state/owner-waits/v1").json()
-    assert (body["availability"], body["total"], body["items"]) == ("available", 0, [])
+        assert (body["availability"], body["total"], body["items"]) == ("available", 0, [])
+        for expected, cli in cases.items():
+            monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(cli))
+            body = client.get("/api/state/owner-waits/v1").json()
+            assert (body["availability"], body["total"], body["items"]) == (expected, None, [])
 
     with _owner_waits_client(client=("203.0.113.9", 50000)) as client:
         refused = client.get("/api/state/owner-waits/v1")

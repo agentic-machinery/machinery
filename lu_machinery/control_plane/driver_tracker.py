@@ -16,9 +16,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
-import yaml
-
-from lu_machinery.api.opsec_scan import scan_text
 from lu_machinery.common import json_depth
 
 if TYPE_CHECKING:
@@ -554,6 +551,8 @@ def render_all(items: list[dict], lane: str) -> str:
 
 def _registry_keys() -> set[str]:
     """Repository keys from the packaged fleet registry, never a checkout path."""
+    import yaml
+
     try:
         resource = files("lu_machinery").joinpath("config", "fleet_repos.yaml")
         registry = yaml.safe_load(resource.read_text(encoding="utf-8"))
@@ -586,6 +585,9 @@ def owner_wait_summary(summary: str) -> str:
         raise argparse.ArgumentTypeError("--summary must be one line of printable text")
     if _QUOTE_MARKS.intersection(summary):
         raise argparse.ArgumentTypeError("--summary must not quote anyone; describe the ask in your own words")
+
+    from lu_machinery.api.opsec_scan import scan_text
+
     if findings := scan_text(summary, field_path="summary"):
         kinds = ", ".join(sorted({finding.kind for finding in findings}))
         raise argparse.ArgumentTypeError(f"--summary contains deployment detail ({kinds})")
