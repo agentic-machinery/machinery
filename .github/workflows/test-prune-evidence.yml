@@ -7,8 +7,8 @@
 # the label on their own PR).
 #
 # - coverage (six shards, the tests.yml split): the [run] files of
-#   tests/machinery_tests.txt at the BASE commit (the pull request's base, or
-#   the dispatched ref), against the wheel built from that base, with the skill's
+#   tests/machinery_tests.txt at the BASE commit (the first parent of the pull
+#   request's merge commit, or the dispatched ref), against the wheel built from that base, with the skill's
 #   prune_pytest_plugin.py recording per-test coverage contexts (C tracer,
 #   branch arcs over lu_machinery and agents_extensions) and every test that
 #   starts a child process. Test failures do not fail the job: the outcome is
@@ -69,7 +69,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+
+      # On a pull request, github.sha is the merge commit and its first parent is exactly the base it
+      # merges onto (the event's base.sha can lag a moving main). Measure that parent.
+      - name: Check out the base the pull request merges onto
+        if: github.event_name == 'pull_request'
+        run: git checkout --quiet --detach HEAD^1 && git log -1 --format='base %H'
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -142,7 +149,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+
+      # On a pull request, github.sha is the merge commit and its first parent is exactly the base it
+      # merges onto (the event's base.sha can lag a moving main). Measure that parent.
+      - name: Check out the base the pull request merges onto
+        if: github.event_name == 'pull_request'
+        run: git checkout --quiet --detach HEAD^1 && git log -1 --format='base %H'
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
