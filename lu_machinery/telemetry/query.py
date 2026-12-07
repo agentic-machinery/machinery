@@ -116,9 +116,16 @@ def _parse_ts(value: str) -> datetime:
     return datetime.fromisoformat(value).astimezone(UTC)
 
 
+def _event_timestamp(event: Mapping[str, Any]) -> str:
+    emitted_at: str = event["ts"]
+    if event["event_type"] == emit.SETTLEMENT_EVENT:
+        finished_at: str | None = event.get("finished_at")
+        return finished_at or emitted_at
+    return emitted_at
+
+
 def _event_time(event: Mapping[str, Any]) -> datetime:
-    """Events order by their parsed UTC time, never by the string."""
-    return _parse_ts(event["ts"])
+    return _parse_ts(_event_timestamp(event))
 
 
 class _Read:
@@ -168,8 +175,9 @@ class _Read:
             except OSError as exc:
                 raise Unavailable(f"telemetry scope {scope} is unreadable") from exc
             self.counters[scope] = reader.scope_counters(self.batch_state, scope)
-        events = _dedupe(found if until is None else (event for event in found if _event_time(event) <= until))
-        events.sort(key=_event_time)
+        # A snapshot's visibility cutoff and log freshness use emission time.
+        events = _dedupe(found if until is None else (event for event in found if _parse_ts(event["ts"]) <= until))
+        events.sort(key=lambda event: _parse_ts(event["ts"]))
         return events
 
     def envelope(self, query: str, result: dict[str, Any], *, window: tuple[datetime, datetime] | None = None,
@@ -225,10 +233,12 @@ def _key(event: Mapping[str, Any]) -> tuple[Any, ...]:
 
 
 def _dedupe(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The last event per identity wins (the store and the CI joins re-emit on every update), except that a CI or
-    merge-group refresh without an exact binding never replaces an exact record of the same attempt."""
+    """Keep the latest event per identity, breaking equal finish times by emission time.
+
+    An unbound CI or merge-group refresh cannot replace an exact record of the same attempt.
+    """
     latest: dict[tuple[Any, ...], dict[str, Any]] = {}
-    for event in sorted(events, key=_event_time):
+    for event in sorted(events, key=lambda event: (_event_time(event), _parse_ts(event["ts"]))):
         key = _key(event)
         kept = latest.get(key)
         if (kept is not None and event["event_type"] in {emit.CI_EVENT, emit.MERGE_GROUP_EVENT}
@@ -378,8 +388,9 @@ def _run_stages(event: Mapping[str, Any]) -> tuple[dict[str, float | None], str 
 
 
 def _entry(event: Mapping[str, Any]) -> dict[str, Any]:
-    entry = {"ts": event.get("merged_at", event["ts"]), "stage": _stage(event), "event_type": event["event_type"],
-             "outcome": _outcome(event), "visibility": event["visibility"], "host_id": reader.event_host_id(event)}
+    entry = {"ts": event.get("merged_at", _event_timestamp(event)), "stage": _stage(event),
+             "event_type": event["event_type"], "outcome": _outcome(event), "visibility": event["visibility"],
+             "host_id": reader.event_host_id(event)}
     if "task_id" in event:
         entry["task_id"] = event["task_id"]
         entry["run_nonce"] = event["run_nonce"]
@@ -1158,6 +1169,7 @@ def errors(read: _Read, *, since: str | None = None, hours: int | None = None,
     events = read.in_window(window)
     entries = [_entry(event) for event in events]
     failures = [entry for entry in entries if entry["outcome"] == "failed"]
+    failures.sort(key=_event_time)
     by_stage = Counter(entry["stage"] for entry in failures)
     codes = Counter(f"{entry['stage']}:{entry['failure_code']}" for entry in failures)
     unknown = Counter(entry["stage"] for entry in entries if entry["outcome"] == "unknown")
@@ -1394,9 +1406,9 @@ def deploy_check(read: _Read, *, deployed_at: str, live_revision: str | Callable
     baseline_window = (start - (until - start), start)
     service = {emit.SETTLEMENT_EVENT, emit.CI_EVENT, emit.MERGE_GROUP_EVENT}  # review verdicts are not health
     after = [event for event in read.in_window(after_window)
-             if event["event_type"] in service and _parse_ts(event["ts"]) > start]
+             if event["event_type"] in service and _event_time(event) > start]
     before = [event for event in read.in_window(baseline_window)
-              if event["event_type"] in service and _parse_ts(event["ts"]) < start]
+              if event["event_type"] in service and _event_time(event) < start]
     after_rate, base_rate = _rate(after), _rate(before)
     live = live_revision() if callable(live_revision) else live_revision
     revision = live if isinstance(live, str) and emit._SHA.match(live) else None
