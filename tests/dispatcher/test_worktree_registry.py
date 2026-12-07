@@ -528,3 +528,241 @@ def test_cwd_attach_lock_timeout_is_a_typed_setup_refusal(sandbox, monkeypatch, 
         "failed", "setup_refusal", None, None)
     assert "admission_hold" not in refusal
     assert refusal["error"].startswith("setup_refusal: worktree lock for fixture still held")
+
+
+def _registered_primary(configured_roots, monkeypatch):
+    """A self-contained primary repository with a worktree registry and its own task store."""
+    primary = configured_roots.primary
+    tasks = primary / "batch_state" / "tasks"
+    tasks.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("LU_STATE_ROOT", str(primary))
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    registry = primary / REGISTRY
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    registry.write_text(json.dumps({"worktrees": {}, "artifacts": {}}))
+    return primary, registry
+
+
+def test_stuck_settlement_wait_is_bounded_retains_worktree_and_leaves_repo_lock_free(configured_roots, monkeypatch):
+    """Defect class: a settlement wait holds the repository worktree lock without bound or leaves no disposition (#2152)."""
+    import threading
+
+    from lu_machinery.dispatcher import git, worker
+
+    primary, registry = _registered_primary(configured_roots, monkeypatch)
+    sha = run_git(primary, "rev-parse", "HEAD")
+    tree = primary / ".worktrees/dispatch/codex/stuck-wait"
+    second_tree = primary / ".worktrees/dispatch/codex/concurrent-peer"
+    git.create_worktree(
+        primary, tree, "codex/stuck-wait", sha,
+        registration=dict(registry=registry, agent="codex", task_id="stuck-wait", initiator=None, purpose="p"),
+    )
+    entered = threading.Event()
+    monkeypatch.setattr(worker, "_end_own_scope", lambda _record: None)
+
+    def never_clears(_record):
+        entered.set()
+        return True
+
+    monkeypatch.setattr(worker, "_provider_alive", never_clears)
+    monkeypatch.setattr(worker, "_clear_task_caches", lambda _record: False)
+    record = {
+        "task_id": "stuck-wait",
+        "repo": "declared",
+        "worktree_path": str(tree),
+        "worktree_branch": "codex/stuck-wait",
+        "worktree_base_sha": sha,
+        "mode": "read-only",
+        "options": {},
+    }
+    errors: list[BaseException] = []
+
+    def run_reap():
+        try:
+            worker._reap_worktree(record, patience=0.25)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    thread = threading.Thread(target=run_reap)
+    thread.start()
+    try:
+        assert entered.wait(timeout=5.0), "settlement did not enter the liveness wait"
+        # While the first task is stuck in its bounded settlement wait, another task can acquire the repo lock
+        # and create its own worktree without blocking.
+        with git.worktree_lock(primary, timeout=0.1):
+            pass
+        git.create_worktree(primary, second_tree, "codex/concurrent-peer", sha)
+        assert second_tree.is_dir()
+    finally:
+        thread.join(timeout=5.0)
+    assert not thread.is_alive(), "settlement wait exceeded its bounded patience"
+    assert not errors
+    assert (record["worktree_disposition"], record["worktree_disposition_reason"]) == (
+        "retained",
+        "provider_processes_alive",
+    )
+    assert tree.is_dir()
+
+
+def test_archive_worktree_timeout_does_not_stall_settlement_removal(configured_roots, monkeypatch):
+    """Defect class: unbounded lock wait in archive_worktree stalls settlement while holding the worktree lock (#2152)."""
+    import fcntl
+    import threading
+
+    from lu_machinery.dispatcher import git, store
+
+    primary, registry = _registered_primary(configured_roots, monkeypatch)
+    monkeypatch.setattr(git, "resolve_repo", lambda _key=None: (primary, dict(worktree_registry=REGISTRY)))
+    sha = run_git(primary, "rev-parse", "HEAD")
+    tree = primary / ".worktrees/dispatch/codex/archive-bound"
+    git.create_worktree(
+        primary, tree, "codex/archive-bound", sha,
+        registration=dict(registry=registry, agent="codex", task_id="archive-bound", initiator=None, purpose="p"),
+    )
+    record = {
+        "schema_version": 2,
+        "task_id": "archive-bound",
+        "run_nonce": "nonce-archive-bound",
+        "status": "done",
+        "repo": "declared",
+        "worktree_path": str(tree),
+        "worktree_branch": "codex/archive-bound",
+        "worktree_base_sha": sha,
+        "worktree_start_sha": sha,
+        "mode": "read-only",
+        "options": {},
+        "provider_pgid": None,
+    }
+    store.replace(record)
+    monkeypatch.setattr(git, "REFRESH_LOCK_WAIT", 0.2)
+
+    outcome_box: list[dict] = []
+    errors: list[BaseException] = []
+
+    def settle():
+        try:
+            outcome_box.append(git.settle_worktree(record))
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    with open(registry.with_name(registry.name + ".lock"), "ab") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        thread = threading.Thread(target=settle)
+        thread.start()
+        thread.join(timeout=3.0)
+        stalled = thread.is_alive()
+    if stalled:
+        thread.join(timeout=3.0)
+    assert not stalled, "archive_worktree stalled settlement behind a held registry lock"
+    assert not errors
+    [outcome] = outcome_box
+    assert (outcome["worktree_disposition"], outcome["worktree_disposition_reason"]) == ("removed", "clean")
+    assert outcome["worktree_registry"].startswith("failed: TimeoutError")
+    assert not tree.exists()
+    # Both repository and per-worktree locks are released once settlement finishes.
+    with git.worktree_lock(primary, timeout=0.1), git.worktree_path_lock(primary, tree, timeout=0.1):
+        pass
+
+
+def test_create_worktree_repo_lock_timeout_fails_closed(configured_roots, monkeypatch):
+    """Defect class: unbounded repository lock wait in create_worktree hangs worktree creation (#2152)."""
+    import fcntl
+    import os
+    import threading
+
+    from lu_machinery.dispatcher import git
+
+    primary, _ = _registered_primary(configured_roots, monkeypatch)
+    sha = run_git(primary, "rev-parse", "HEAD")
+    tree = primary / ".worktrees/dispatch/codex/create-timeout"
+    monkeypatch.setattr(git, "WORKTREE_LOCK_TIMEOUT", 0.2, raising=False)
+
+    errors: list[BaseException] = []
+
+    def attempt_create():
+        try:
+            git.create_worktree(primary, tree, "codex/create-timeout", sha)
+        except BaseException as exc:
+            errors.append(exc)
+
+    fd = os.open(primary / ".git" / "dispatch-worktree.lock", os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "rb") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        thread = threading.Thread(target=attempt_create)
+        thread.start()
+        thread.join(timeout=3.0)
+        stalled = thread.is_alive()
+    if stalled:
+        thread.join(timeout=3.0)
+    assert not stalled, "create_worktree blocked indefinitely on a held repository worktree lock"
+    assert len(errors) == 1 and isinstance(errors[0], TimeoutError)
+    assert "dispatcher worktree attachment lock busy" in str(errors[0])
+    assert not tree.exists()
+
+
+def test_venv_worktree_settlement_validates_lock_once_and_leaves_repo_lock_free(configured_roots, monkeypatch):
+    """Defect class: per-file uncached venv rebuildability check stalls settlement under settlement locks (#2152)."""
+    import fcntl
+    import os
+
+    from lu_machinery.dispatcher import git, store
+    from lu_machinery.fleet import regenerable_output
+
+    primary, registry = _registered_primary(configured_roots, monkeypatch)
+    (primary / ".gitignore").write_text(".venv/\n")
+    (primary / "uv.lock").write_text("version = 1\n")
+    run_git(primary, "add", ".gitignore", "uv.lock")
+    run_git(primary, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "track uv.lock")
+    monkeypatch.setattr(git, "resolve_repo", lambda _key=None: (primary, dict(worktree_registry=REGISTRY)))
+    sha = run_git(primary, "rev-parse", "HEAD")
+    tree = primary / ".worktrees/dispatch/codex/venv-settle"
+    git.create_worktree(
+        primary, tree, "codex/venv-settle", sha,
+        registration=dict(registry=registry, agent="codex", task_id="venv-settle", initiator=None, purpose="p"),
+    )
+    venv_lib = tree / ".venv/lib/python3.14/site-packages"
+    venv_lib.mkdir(parents=True)
+    (tree / ".venv/pyvenv.cfg").write_text("home = /usr/bin\n")
+    for index in range(6):
+        (venv_lib / f"mod_{index}.py").write_text(f"VALUE = {index}\n")
+
+    record = {
+        "schema_version": 2,
+        "task_id": "venv-settle",
+        "run_nonce": "nonce-venv-settle",
+        "status": "done",
+        "repo": "declared",
+        "worktree_path": str(tree),
+        "worktree_branch": "codex/venv-settle",
+        "worktree_base_sha": sha,
+        "worktree_start_sha": sha,
+        "mode": "read-only",
+        "options": {},
+        "provider_pgid": None,
+    }
+    store.replace(record)
+
+    calls: list[str] = []
+    repo_lock_free_during_settlement: list[bool] = []
+    original = regenerable_output._venv_is_rebuildable
+
+    def tracked_rebuildable(worktree, prefix, tracked):
+        calls.append(prefix.as_posix())
+        # Probe the repository lock via a fresh descriptor (bypassing same-process reentrancy) to prove
+        # settlement never holds .git/dispatch-worktree.lock while inspecting the worktree.
+        fd = os.open(primary / ".git" / "dispatch-worktree.lock", os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            repo_lock_free_during_settlement.append(True)
+        except BlockingIOError:
+            repo_lock_free_during_settlement.append(False)
+        finally:
+            os.close(fd)
+        return original(worktree, prefix, tracked)
+
+    monkeypatch.setattr(regenerable_output, "_venv_is_rebuildable", tracked_rebuildable)
+    outcome = git.settle_worktree(record)
+    assert (outcome["worktree_disposition"], outcome["worktree_disposition_reason"]) == ("removed", "clean")
+    assert not tree.exists()
+    assert calls == [".venv"], f"expected one .venv rebuildability validation per inventory, got {len(calls)}"
+    assert repo_lock_free_during_settlement == [True]

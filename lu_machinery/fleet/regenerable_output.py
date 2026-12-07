@@ -563,9 +563,10 @@ def is_regenerable_ignored_path(
     A lockfile must be tracked, parseable and a local regular file. Environment contents
     without that proof remain output, including caches inside those environments.
 
-    ``dependency_locks`` is one inventory's verdict per lock file (``True`` or a refusal), so
-    every file below a dependency directory reuses a single read and parse of its lock. The
-    caller owns the dict and discards it with the inventory; ``None`` validates on every call.
+    ``dependency_locks`` is one inventory's verdict per lock file or ``.venv`` directory
+    (``True`` or a refusal), so every file below a dependency or environment directory reuses
+    a single read and parse of its lock. The caller owns the dict and discards it with the
+    inventory; ``None`` validates on every call.
     """
     relative = Path(path)
     if relative.is_absolute() or ".." in relative.parts or ".git" in relative.parts or not relative.parts:
@@ -617,7 +618,14 @@ def _matches_regenerable_pattern(
 
         prefix = Path(*relative.parts[:venv_index + 1])
         try:
-            if not _venv_is_rebuildable(worktree, prefix, tracked):
+            if dependency_locks is None:
+                rebuildable = _venv_is_rebuildable(worktree, prefix, tracked)
+            else:
+                venv_key = prefix.as_posix()
+                if venv_key not in dependency_locks:
+                    dependency_locks[venv_key] = _venv_is_rebuildable(worktree, prefix, tracked)
+                rebuildable = dependency_locks[venv_key]
+            if not rebuildable:
                 return False
             root_fd = artifacts._open_trusted_root(worktree)
             try:

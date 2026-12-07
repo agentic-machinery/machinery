@@ -506,6 +506,10 @@ def _file_lock(
             _HELD_WORKTREE_LOCKS.reset(token)
 
 
+# Bounds creation's wait on the short shared .git metadata lock, matching worktree_claims.DEFAULT_LOCK_TIMEOUT_S.
+WORKTREE_LOCK_TIMEOUT = 30.0
+
+
 @contextmanager
 def worktree_lock(repo: Path, *, timeout: float | None = None) -> Iterator[None]:
     """Short repository metadata lock for shared ``.git`` config and worktree registration."""
@@ -591,7 +595,7 @@ def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_check
             register_worktree(path=path, branch=branch, sha=sha, **registration)
         reserved = False
         try:
-            with worktree_lock(repo):
+            with worktree_lock(repo, timeout=WORKTREE_LOCK_TIMEOUT):
                 run_git(repo, "config", "--local", "extensions.worktreeConfig", "true")
                 if on_reserved is not None:
                     if os.path.lexists(path):
@@ -805,16 +809,18 @@ def register_worktree(registry: Path, path: Path, *, agent: str, task_id: str, i
         next_action="the dispatcher archives this record when settlement removes the worktree", pr=None))
 
 
-def confirm_worktree(registry: Path, path: Path) -> None:
+def confirm_worktree(registry: Path, path: Path, *, timeout: float | None = None) -> None:
     """Replace the intended branch and head by what Git reports for the created worktree."""
     branch, head = _git(path, "symbolic-ref", "--short", "HEAD"), _git(path, "rev-parse", "HEAD")
-    registry_update(registry, _key(path), lambda old: {**(old or {}), "branch": branch, "head": head})
+    registry_update(registry, _key(path), lambda old: {**(old or {}), "branch": branch, "head": head}, timeout=timeout)
 
 
-def archive_worktree(registry: Path, path: Path, reason: str, head: str | None = None) -> bool:
+def archive_worktree(registry: Path, path: Path, reason: str, head: str | None = None, *,
+                     timeout: float | None = None) -> bool:
     """Mark a registered worktree archived with the reason; False when it has no entry (none is invented)."""
+    wait = REFRESH_LOCK_WAIT if timeout is None else timeout
     entry = registry_update(registry, _key(path), lambda old: None if old is None else {
-        **old, "state": "archived", "next_action": reason, **({"head": head} if head else {})})
+        **old, "state": "archived", "next_action": reason, **({"head": head} if head else {})}, timeout=wait)
     return entry is not None
 
 
@@ -824,7 +830,7 @@ def _reconcile_failed_creation(repo: Path, registry: Path, path: Path, error: st
         listing = _git(repo, "worktree", "list", "--porcelain", isolate=True)
         live = any(line == f"worktree {_key(path)}" for line in listing.splitlines())
         if live:
-            confirm_worktree(registry, path)
+            confirm_worktree(registry, path, timeout=REFRESH_LOCK_WAIT)
         else:
             archive_worktree(registry, path, f"worktree was not created ({error})")
     except (OSError, ValueError, subprocess.SubprocessError):
