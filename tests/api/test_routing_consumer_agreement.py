@@ -617,7 +617,7 @@ def test_planned_pool_behind_its_target_is_not_demoted_or_skipped(monkeypatch, t
         assert lane["pool_pace"]["pool"] == pool
         assert (lane["status"], lane["pool_pace"]["target_verdict"]) == ("cool", "behind")
         assert reviewer_resolver.normalize_routing_snapshot(bound)["claude"] == "healthy"
-        seat = capacity.review_capacity(lane, bound["diagnostics"])
+        seat = capacity.review_capacity(lane, bound["diagnostics"], lane="claude")
         assert seat.pressure == 0 and not seat.near_cap and seat.hard_reason is None
         rows = capacity_pick.build_lane_rows(dict(bound), lanes=("claude",), now=now)
         claude = next(item for item in rows if item["lane"] == "claude")

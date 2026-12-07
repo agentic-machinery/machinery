@@ -1,0 +1,75 @@
+# Claude account routing: near cap and drain plans
+
+How automatic routing decides which Claude account (a or b) takes work, and how a
+bound drain plan says "use this account up" or "this account is closed" (#2216).
+
+## One near-cap value
+
+A Claude plan allowance is `near_cap` at **99% used (1% remaining)**:
+`credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT` and its complement
+`credit_lane.SUBSCRIPTION_NEAR_CAP_REMAINING_PCT`. Every automatic Claude decision reads it
+from there:
+
+| Decision point | Code | Refuses the account when |
+| --- | --- | --- |
+| Reviewer resolver and review admission | `review/capacity.py` `review_capacity(..., lane="claude")`, `review_capacity_action` | at or below 1% remaining, or the pool is closed |
+| Unpinned dispatch account pick | `dispatcher/pool_pace.py` `choose` on routing-budget `pools` | the pool verdict is `near_cap` (used up, closed, or at the CTO reserve) |
+| Dispatch admission meter | `orchestration/dispatch_admission.py` `_meter_defer` | below 1% remaining (`near_cap`), at the CTO reserve (`cto_reserve`), or closed (`conserve`) |
+| Routing-budget pool verdict | `api/subscriptions.py` `pool_status` | the weekly window is used up, the plan closes the pool, or the CTO reserve is reached |
+| Capacity class (`capacity_pick`, `capacity_verdict`) | `fleet/credit_lane.py` `_capacity_class` | at or below 1% remaining, closed, or at the CTO reserve |
+
+Coding admission refuses strictly below 1% (operator decision 2026-11-23). The other
+decision points treat exactly 1% as near cap, the `>= 99%` used rule.
+
+The `near_cap_remaining_pct` value in `lu_machinery/config/credit_lanes.yaml` is the Codex
+credit-period trigger. It applies only to the lanes that file configures and never sets a
+Claude account's near cap.
+
+When the native plan probe has no weekly reading, the Claude lane's displayed status falls
+back to the dollar ledger (`state_router._status_from_burn`). That is a different meter. The
+resolver, the account pick and admission do not read it.
+
+## Drain plans
+
+Monitor reads the drain plan file named by `CTO_CODEX_DRAIN_FILE`: one entry per pool id
+(`claude:a`, `claude:b`, `codex:a`, ...). Bind each entry to the window it plans with the
+Monitor's `weekly_resets_at` for that pool (`window_resets_at`; a difference up to
+`CTO_DRAIN_RESET_TOLERANCE_S`, default 300 seconds, still binds).
+
+Use account a up before its reset and close account b:
+
+```json
+{
+  "claude:a": {"window_resets_at": "<claude:a weekly_resets_at>", "deadline": "<time before that reset>"},
+  "claude:b": {"window_resets_at": "<claude:b weekly_resets_at>", "conserve": true}
+}
+```
+
+- **Burn**: a `deadline` before the reset makes the pool's target the deadline. A pool
+  behind that target has a positive `pace_deficit_pct_per_hour`, and the unpinned pick
+  takes the account furthest behind. The account stays usable down to the 1% floor.
+- **Close**: `conserve: true` makes the pool's verdict `near_cap` with `pace_reason`
+  `conserve` until its window resets. No automatic Claude work goes to it: the resolver
+  excludes its Claude seats ("pool closed by its bound plan (conserve)"), the pick skips it,
+  admission defers new dispatches on it (`subscription_meter_defer=conserve`), and the
+  capacity class is `avoid`. Running tasks are not affected. A closure needs no `deadline`.
+  Leave the deadline out, because a deadline in the past invalidates the entry and reopens the pool.
+- **Reopen**: remove `conserve` from the entry. A closure also ends when the window it is
+  bound to resets (the entry reads `plan_stale`).
+- **Expired or invalid entry**: a deadline in the past, a malformed entry or a bad tolerance
+  setting reads `target_reason: plan_invalid` (`spend_allowed` false). The pool keeps its
+  own reset target; an invalid entry closes nothing. Refresh the file before its deadlines pass.
+
+## Reading the routing view
+
+`GET /api/state/routing-budget`:
+
+- `pools.<pool>`: `status`, `pace_reason` (`conserve`, `cto_reserve`, `behind_target`, ...),
+  `target_reason` (`plan`, `plan_stale`, `plan_invalid`, `reset`) and `conserve`.
+- `preferred_claude_account`: the account an unpinned Claude dispatch takes now
+  (`dispatcher.pool_pace.choose` on the served pools), or null.
+- `preferred_claude_account_reason`: why. `largest_deficit` names the account furthest
+  behind its target. `none_behind_pace`, `pace_unknown` and `no_paced_route` mean the
+  dispatcher keeps its default account, and no account is named. `budget_stale` and
+  `budget_malformed` mean the snapshot cannot be routed on; `default_account_refused` means
+  the default account could not be resolved.

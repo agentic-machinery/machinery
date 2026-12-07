@@ -540,7 +540,8 @@ def test_used_up_agy_claude_gpt_session_window_shows_the_sub_pool_exhausted(monk
         ("rollover", "plan_stale", "cool", "behind", False),
         ("stale", "plan", "unknown", "unknown", False),
         ("missing", "plan_stale", "unknown", "unknown", False),
-        ("conserve", "plan", "cool", "behind", False),
+        # A bound plan's conserve closes the pool (#2216): near_cap, the status every automatic route refuses.
+        ("conserve", "plan", "near_cap", "unknown", False),
         ("close_eta", "plan", "cool", "on_target", True),
         ("burning_early", "plan", "cool", "on_target", True),
         ("weekly_used_up", "plan", "near_cap", "exhausted", False),
@@ -607,7 +608,7 @@ def test_plan_keeps_early_exhaustion_and_unknown_meters_visible(
         assert verdict["required_burn_pct_per_hour"] is None
         assert verdict["projected_left_at_target_pct"] is None
     if case == "conserve":
-        assert verdict["conserve"] is True
+        assert (verdict["conserve"], verdict["pace_reason"]) == (True, "conserve")
     families = {family.name: family.samples for family in subscriptions.PoolPaceCollector(lambda: snapshot).collect()}
     runout = {s.labels["pool"]: s.value for s in families["monitor_subscription_pool_runs_out_seconds"]}
     if case in {"close_eta", "conserve", "stale", "missing", "ran_out_before_reset"}:
@@ -660,7 +661,7 @@ def test_hot_pool_with_headroom_is_never_refused_spend(monkeypatch) -> None:
     assert {lane: record["status"] for lane, record in agents.items()} == {"grok": "cool", "gemini": "cool"}
     assert not warnings
     assert reviewer_resolver.normalize_routing_snapshot({"agents": agents}) == {"grok": "healthy", "gemini": "healthy"}
-    seat = capacity.review_capacity(agents["grok"])
+    seat = capacity.review_capacity(agents["grok"], lane="grok")
     assert seat.pressure == 0 and seat.hard_reason is None
     assert credit_lane.pace_deficit_state("grok", agents["grok"])["uncovered"] is False
 
@@ -721,17 +722,17 @@ def test_claude_pool_below_the_cto_reserve_refuses_worker_spend(monkeypatch, tmp
     state_router._apply_pool_pace(agents, pool_pace, warnings)
     assert agents["claude"]["status"] == "near_cap"
     assert any("CTO seat reserve" in warning for warning in warnings)
-    seat = capacity.review_capacity(agents["claude"])
+    seat = capacity.review_capacity(agents["claude"], lane="claude")
     assert seat.hard_reason is not None and "CTO seat reserve" in seat.hard_reason
     assert capacity.review_capacity_action("claude", agents["claude"], None, "claude-opus-5-5")[0] is True
     # A reading newer than Monitor's sample (claude:b now 14% left) holds before Monitor re-samples,
     # and a newer 40% reading on the held claude:a is spendable again. The five-hour window is not
     # the weekly floor.
     newer = {"status": "cool", "codexbar": {"weekly_remaining_pct": 14.0}, "pool_pace": {"pool": "claude:b", **free}}
-    assert "CTO seat reserve" in (capacity.review_capacity(newer).hard_reason or "")
+    assert "CTO seat reserve" in (capacity.review_capacity(newer, lane="claude").hard_reason or "")
     refilled = {"status": "cool", "codexbar": {"weekly_remaining_pct": 40.0, "primary_remaining_pct": 10.0},
                 "pool_pace": {"pool": "claude:a", **held}}
-    assert not credit_lane.cto_reserve_held(refilled) and capacity.review_capacity(refilled).hard_reason is None
+    assert not credit_lane.cto_reserve_held(refilled) and capacity.review_capacity(refilled, lane="claude").hard_reason is None
     state_router._apply_pool_pace({"claude": refilled}, {"source": "ok", "pools": pool_pace["pools"]}, [])
     assert refilled["status"] == "cool"
     # Without the shared usage cache, a Claude reserve verdict still reaches the lane.
@@ -746,7 +747,7 @@ def test_claude_pool_below_the_cto_reserve_refuses_worker_spend(monkeypatch, tmp
     state_router._apply_pool_pace({"claude": notebook}, {"source": "ok", "pools": {"claude:a": free}}, [])
     assert notebook["status"] == "near_cap"
     public = state_router._public_routing_budget({"agents": {"claude": notebook}})["agents"]["claude"]
-    assert "CTO seat reserve" in (capacity.review_capacity(public).hard_reason or "")
+    assert "CTO seat reserve" in (capacity.review_capacity(public, lane="claude").hard_reason or "")
 
     view = state_router._public_routing_budget({"pools": state_router._pool_view(pool_pace, {})})["pools"]
     assert view["claude:a"]["cto_reserve_pct"] == 15.0

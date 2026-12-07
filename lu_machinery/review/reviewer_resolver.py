@@ -1349,6 +1349,7 @@ def _evaluate_candidate(
         record,
         diagnostics if isinstance(diagnostics, Mapping) else None,
         codex_subscription=candidate.route == "codex",
+        lane=candidate.route,
     )
     usage_status = credit_lane.pool_pace_status(record, str(record.get("status") or "").strip().lower())
     if health not in {"unhealthy", "degraded_telemetry"}:
@@ -2040,7 +2041,7 @@ def resolve_reviewer(
                 info = (_route_record(candidate, inputs.routing_snapshot, prefer_route=True)
                         if candidate.route == "codex" else agents.get(candidate.route, {}))
                 diagnostics = (inputs.routing_snapshot or {}).get("diagnostics")
-                capacity = review_capacity(info, diagnostics)
+                capacity = review_capacity(info, diagnostics, lane=candidate.route)
                 pace_retention_available |= (
                     (candidate.route != "claude" or not capacity.near_cap)
                     and not capacity.hard_reason
