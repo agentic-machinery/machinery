@@ -840,7 +840,16 @@ def _dispatch(args) -> int:
     path = store.record_path(task_id)
     if task_record_store._is_dispatcher_sidecar(path):
         raise ValueError("task_id_refused: --task-id ends like a dispatcher sidecar file name")
-    if store.read(task_id, missing_ok=True) is not None:
+    from lu_machinery.orchestration import dispatch_admission as _dispatch_admission
+
+    # An id is spent once a run of it could have spawned a worker. A finished run that provably never did, like
+    # an admission hold whose dispatcher died, is moved aside just before this run's hold is published (#2252).
+    previous = store.read(task_id, missing_ok=True)
+    if previous is not None and _dispatch_admission.is_orphaned_admission_hold(previous):
+        # Marked crashed exactly as the next admission sweep would, only on proof that its dispatcher is gone.
+        host_admission.heal_dead(path, previous)
+        previous = store.read(task_id, missing_ok=True)
+    if previous is not None and not _dispatch_admission.is_unspawned_terminal_record(previous):
         raise ValueError("task id already exists; choose a new task id")
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         linkage = _parent_linkage(task_id)
@@ -854,7 +863,6 @@ def _dispatch(args) -> int:
         if args.cwd and (linkage.get("parent_stream") is not None or parent.startswith(host_admission.TURN_TASK_PREFIX)):
             raise ValueError("orchestrator_turn_writer_refused: a task an orchestrator turn dispatches cannot borrow "
                              "a tree (--cwd)")
-    from lu_machinery.orchestration import dispatch_admission as _dispatch_admission
     from lu_machinery.orchestration import release_pause as _release_pause
 
     review_flags = any((
@@ -1188,6 +1196,12 @@ def _dispatch(args) -> int:
             plan.update(review_attempt=binding, review_access=args.review_access or "isolated")
         if orchestrator is not None:
             plan["orchestrator"] = orchestrator
+        if previous is not None:
+            # The real run settles this earlier run's tree and moves its record aside before its own hold.
+            plan["relaunch_of"] = dict(
+                run_nonce=previous["run_nonce"], status=previous["status"],
+                reason=previous.get("returncode_reason") or previous.get("never_started_reason"),
+                worktree_path=previous.get("worktree_path"), worktree_disposition=previous.get("worktree_disposition"))
         print(json.dumps(plan, indent=2))
         return 0
     with record_refusal(args, agent, StartRefusal.HEADROOM):
@@ -1204,6 +1218,9 @@ def _dispatch(args) -> int:
             trusted_origin = False
         if not trusted_origin:
             raise ValueError("write task with owned paths refused: origin must match the registered canonical repository URL")
+    if previous is not None:
+        with record_refusal(args, agent, StartRefusal.SETUP):
+            worker.retire_unspawned_run(previous)
     with contextlib.ExitStack() as stack:
         if takeover_grant is not None:
             stack.enter_context(_dispatch_admission.allow_release_pause_takeover(takeover_grant))

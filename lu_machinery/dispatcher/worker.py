@@ -2363,6 +2363,75 @@ def _settle_left(record: dict, salvage: bool, borrower_paths: _BorrowerPaths | N
         _release_parent_stream_if_settled(reaped)
 
 
+def retire_unspawned_run(observed: dict) -> None:
+    """Free a task id whose finished run never spawned a worker, so dispatch can reuse it (#2252).
+
+    The run's reserved tree is settled by the scheduled cleanup's own retry (``_settle_left``), which removes a
+    clean tree and its branch. Then, under the record lock, the same run must still be the id's record, and its
+    tree must be gone. The record is then moved aside as the id's superseded history (``store.archive_superseded``).
+    A tree that settlement keeps refuses with its disposition: removing it is a person's decision.
+    """
+    from lu_machinery.orchestration.dispatch_admission import is_unspawned_terminal_record
+
+    task_id = observed["task_id"]
+    path = store.record_path(task_id)
+    with contextlib.suppress(FileNotFoundError):  # a concurrent relaunch moved it aside: reserve() picks one winner
+        _settle_left(observed, salvage=False)
+    with store.task_state_lock(path):
+        current = store.read(task_id, missing_ok=True)
+        if current is None:
+            return
+        if current.get("run_nonce") != observed.get("run_nonce") or not is_unspawned_terminal_record(current):
+            raise ValueError("task id already exists; choose a new task id")
+        tree = current.get("worktree_path")
+        if tree is not None and (not isinstance(tree, str) or not tree or store.worktree_may_exist(tree)):
+            raise ValueError(
+                f"task_id_relaunch_refused: the never-spawned run {current['run_nonce']} still has its worktree "
+                f"{tree} (worktree_disposition={current.get('worktree_disposition')!r}, "
+                f"reason={current.get('worktree_disposition_reason')!r}); remove it with worktree_claims remove "
+                f"{tree} --owner-task-id {task_id}, or choose a new task id")
+        _drop_unspawned_branch(current)
+        try:
+            store.archive_superseded(path)
+        except FileNotFoundError:  # only the long-term archive holds it: that id stays spent
+            raise ValueError("task id already exists; choose a new task id") from None
+        except OSError as exc:
+            raise ValueError(f"task_id_relaunch_refused: could not move the never-spawned run's record aside: "
+                             f"{type(exc).__name__}") from None
+
+
+def _drop_unspawned_branch(record: dict) -> None:
+    """Delete the never-spawned run's own task branch, left when its tree was removed by hand, at its start commit.
+
+    ``git worktree add -b`` created it at ``worktree_start_sha`` and no worker ever ran, so a branch still there is
+    deleted only while it names that commit (``update-ref`` compares it); a branch that moved, or one that cannot be
+    read, refuses the relaunch.
+    """
+    branch, start = record.get("worktree_branch"), record.get("worktree_start_sha")
+    if branch is None:
+        return
+    refusal = f"task_id_relaunch_refused: the never-spawned run's branch {branch!r}"
+    if not (isinstance(branch, str) and branch and isinstance(start, str) and start):
+        raise ValueError(f"{refusal} has no recorded start commit")
+    ref = f"refs/heads/{branch}"
+    try:
+        repo = git.resolve_repo(record.get("repo"))[0]
+        listed = git._git(repo, "for-each-ref", "--format=%(refname) %(objectname)", ref, isolate=True)
+        tips = [line.split(" ", 1)[1] for line in listed.splitlines() if line.split(" ", 1)[0] == ref]
+        if not tips:
+            return
+        if tips != [start]:
+            raise ValueError(f"{refusal} moved from its start commit {start}; delete or keep it by hand")
+        # Settlement's own branch rule (git.settle_worktree): a write task's branch that is the only ref to its
+        # start commit stays.
+        if record.get("mode") != "read-only" and git._git(
+                repo, "rev-list", "-n1", start, "--not", f"--exclude={ref}", "--all", isolate=True):
+            raise ValueError(f"{refusal} is the only ref to its start commit {start}; delete or keep it by hand")
+        git._git(repo, "update-ref", "-d", ref, start, isolate=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"{refusal} could not be checked or deleted: {type(exc).__name__}") from None
+
+
 def _mark_running(record: dict, **fields: object) -> None:
     """Switch the record to ``running``; ``running_at`` keeps the first switch, so a relaunch never moves it."""
     record.update(status="running", **fields)
