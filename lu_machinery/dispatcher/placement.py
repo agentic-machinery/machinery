@@ -1290,10 +1290,16 @@ class RemoteChild:
                 self.run._quarantine("stop_unconfirmed")
                 raise PlacementError("placement_stop_unconfirmed")
             return None
-        if marked:
-            raise _RunOver  # an accepted cancel discards the run: nothing is imported
+        # A quiet launch of a cancelled or settled run ends through ``_close`` below: the fenced-stop exit and the
+        # import both read ``_over`` under the lock before they record anything.
         if self.stopped:
-            # A fenced stop ends this launch, not the run: commit settles it (nothing was imported).
+            # A fenced stop ends this launch, not the run: commit settles it (nothing was imported). The proven quiet
+            # is recorded under the lock, so a later cancel finds every launch quiet and settles at once; a cancel
+            # or settle that landed first ends this exit through ``_close`` instead.
+            with self.run._locked() as current:
+                if _over(current):
+                    raise _RunOver
+                current["launches"][str(self.n)]["state"] = "stopped"
             self.returncode = -15
             return self.returncode
         if state.gate != "passed":

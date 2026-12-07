@@ -2111,3 +2111,37 @@ def test_w_census_a_run_without_a_fleet_request_expires_at_publish_by(tmp_path: 
     finish(world)
     clock.t += 3600 + world.settings.import_seconds + 1
     assert world.run.commit(world.final) == "timeout" and not world.final.exists()
+
+
+@pytest.mark.parametrize("order", ["cancel_after_the_wait", "cancel_after_the_mark_read"])
+def test_r1_f1_a_fenced_terminate_records_its_quiet_launch_so_a_later_cancel_settles(
+        world: World, order: str) -> None:
+    """PR 2224 r1 F1 (defect class: an exit proves a launch quiet but leaves the run open without recording it, so
+    a later cancel sees a running launch and settles nothing): after a watchdog terminate ends launch 2, a cancel
+    that comes after the wait, or lands while its quiet check is in flight, must settle the run and remove every
+    launch's staging, with no second stop."""
+    assert finish(world) == 0
+    world.provider = pl.FakeProvider(outputs(2), linger=True)
+    child = world.run.start(2, "inputs")
+    assert child is not None
+    child.terminate()
+    stops = world.hands.count("stop")
+    if order == "cancel_after_the_wait":
+        assert child.wait(timeout=3) == -15
+        assert world.record()["launches"]["2"]["state"] == "stopped"
+        assert world.run.cancel("client-1") == "cancel_marked"
+        assert world.hands.count("stop") == stops
+    else:
+        real = world.run.cancel_marked
+
+        def read_then_cancel() -> bool:
+            seen = real()
+            if not seen:
+                world.run.cancel("client-1")  # lands after the child read no mark, before it records the launch
+            return seen
+
+        world.run.cancel_marked = read_then_cancel  # type: ignore[method-assign]
+        assert child.wait(timeout=3) == -15
+        assert world.record()["launches"]["2"]["state"] == "started"  # the cancel won the lock: no stale write
+    assert (world.record()["status"], world.record()["error"]) == ("cancelled", None)
+    assert not world.run.import_root.exists()
