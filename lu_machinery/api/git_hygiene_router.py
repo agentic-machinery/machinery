@@ -55,6 +55,7 @@ from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .opsec_sanitize import sanitize_text
 from .state_helpers import (
     cache_get,
+    cache_get_or_compute,
     cache_get_or_compute_async,
     cache_get_stored,
     ctx_scoped_ttl_key,
@@ -689,6 +690,7 @@ def compute_git_cleanup(project_root: Path | None = None, *, tasks_dir: Path | N
 # and never stored. A read that fails is reported as unavailable, never as an empty list or a zero.
 
 LEFTOVERS_TTL_S = 120.0
+LEFTOVERS_GITHUB_REFRESH_S = 15 * 60.0
 CLASS_PROTECTED = "protected"
 CLASS_RUNNING = "running task"
 CLASS_OPEN = "open PR"
@@ -700,6 +702,8 @@ CLASS_UNKNOWN = "unknown"
 CLASSES = (CLASS_PROTECTED, CLASS_RUNNING, CLASS_OPEN, CLASS_MERGED, CLASS_CLOSED, CLASS_NO_PR, CLASS_UNKNOWN)
 # The classes whose entries the ``no_issue_link`` count looks at.
 _LINKABLE = frozenset({CLASS_OPEN, CLASS_MERGED, CLASS_CLOSED, CLASS_NO_PR})
+_LEFTOVER_CLASSES = (CLASS_MERGED, CLASS_CLOSED, CLASS_NO_PR)
+OPEN_ISSUE_STALE_DAYS = 14
 NO_PR_STALE_DAYS = 7
 WORKTREE_IDLE_HOURS = 24
 _GRAPHQL_TIMEOUT_S = 30.0
@@ -708,23 +712,23 @@ _PAGE_SIZE = 100
 _PAGE_LIMIT = 1000
 # A refresh of the index re-reads pull requests updated this long before the newest one it holds.
 _PR_REFRESH_OVERLAP_S = 300
-_PR_REFRESH_MIN_INTERVAL_S = 60.0
-_PR_FILL_RETRY_S = 120.0
-_PR_REFILL_RETRY_S = 900.0
 _PR_STATES = {"OPEN": "open", "MERGED": "merged", "CLOSED": "closed"}
 _SHA = re.compile(r"[0-9a-f]{40}", re.ASCII)
 _ISSUE_IN_BRANCH = re.compile(r"(?:issue-)?([0-9]{1,7})(?:-|$)", re.ASCII)
 _ORIGIN_PREFIXES = ("https://github.com/", "ssh://git@github.com/", "git@github.com:")
 
 _PR_QUERY = (
-    "query($owner: String!, $name: String!, $after: String) { repository(owner: $owner, name: $name) {"
+    "query($owner: String!, $name: String!, $after: String, $field: IssueOrderField!, $direction: OrderDirection!) {"
+    " repository(owner: $owner, name: $name) {"
     f" pullRequests(states: [OPEN, MERGED, CLOSED], first: {_PAGE_SIZE}, after: $after,"
-    " orderBy: {field: UPDATED_AT, direction: DESC}) { totalCount pageInfo { hasNextPage endCursor }"
+    " orderBy: {field: $field, direction: $direction}) { totalCount pageInfo { hasNextPage endCursor }"
     " nodes { number state headRefName headRefOid updatedAt closingIssuesReferences(first: 10) { nodes { number } } } } } }"
 )
 _REFS_QUERY = (
-    "query($owner: String!, $name: String!, $after: String) { repository(owner: $owner, name: $name) {"
+    "query($owner: String!, $name: String!, $after: String, $issueCutoff: DateTime!) {"
+    " repository(owner: $owner, name: $name) {"
     " defaultBranchRef { name } pullRequests(states: [OPEN]) { totalCount } issues(states: [OPEN]) { totalCount }"
+    " recentlyUpdatedIssues: issues(states: [OPEN], filterBy: {since: $issueCutoff}) { totalCount }"
     f" refs(refPrefix: \"refs/heads/\", first: {_PAGE_SIZE}, after: $after) {{"
     " totalCount pageInfo { hasNextPage endCursor } nodes { name target { oid ... on Commit { committedDate } } } } } }"
 )
@@ -774,11 +778,13 @@ def _connection(data: dict[str, Any], name: str) -> tuple[dict[str, Any], dict[s
     return repository, connection
 
 
-def _pages(cwd: Path, query: str, connection_name: str, owner: str, name: str) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+def _pages(
+    cwd: Path, query: str, connection_name: str, owner: str, name: str, **filters: str,
+) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
     """Each page's ``(repository, connection)``, in GitHub's order, up to the page limit."""
     after: str | None = None
     for _ in range(_PAGE_LIMIT):
-        variables = {"owner": owner, "name": name}
+        variables = {"owner": owner, "name": name, **filters}
         if after:
             variables["after"] = after
         repository, connection = _connection(_graphql(cwd, query, **variables), connection_name)
@@ -839,10 +845,12 @@ _pr_indexes_lock = threading.Lock()
 
 
 def _read_pr_pages(cwd: Path, owner: str, name: str, *, since: str | None) -> tuple[list[dict[str, Any]], int]:
-    """The PR records read newest-updated first, until a page ends before ``since`` (all when ``None``), and GitHub's count."""
+    """Read all PRs in creation order, or the overlapping updates newest first, with GitHub's count."""
     rows: list[dict[str, Any]] = []
     total = 0
-    for _repository, connection in _pages(cwd, _PR_QUERY, "pullRequests", owner, name):
+    # Updates can move a PR across the cursor while a long full read is in flight.
+    field, direction = ("CREATED_AT", "ASC") if since is None else ("UPDATED_AT", "DESC")
+    for _repository, connection in _pages(cwd, _PR_QUERY, "pullRequests", owner, name, field=field, direction=direction):
         total = connection["totalCount"]
         page = [_pull_request_record(node) for node in connection["nodes"]]
         rows.extend(page)
@@ -869,7 +877,7 @@ def _store_pr_rows(index: _PrIndex, rows: list[dict[str, Any]], total: int, *, r
         if complete:
             index.refill_at = 0.0
         elif replace:
-            index.refill_at = now + _PR_REFILL_RETRY_S
+            index.refill_at = now + LEFTOVERS_GITHUB_REFRESH_S
         index.ready = True
 
 
@@ -890,7 +898,8 @@ def fill_pr_index(slug: str, cwd: Path) -> None:
             with index.state:
                 if not index.ready:
                     index.failure = exc.reason
-                index.retry_at, index.refill_at = now + _PR_FILL_RETRY_S, now + _PR_REFILL_RETRY_S
+                index.refreshed_at = now
+                index.retry_at = index.refill_at = now + LEFTOVERS_GITHUB_REFRESH_S
         finally:
             with index.state:
                 index.filling = False
@@ -914,22 +923,24 @@ def _pr_view(slug: str, cwd: Path) -> dict[str, Any]:
     """The PR index as the report reads it: ``status`` ok or unavailable (with ``reason``), and lookups by tip and name.
 
     The first read of a repository starts the full fill in the background and answers ``warming``; a ready
-    index is refreshed with one cheap read at most every :data:`_PR_REFRESH_MIN_INTERVAL_S`, and one that is
+    index is refreshed at most every :data:`LEFTOVERS_GITHUB_REFRESH_S`, and one that is
     not exactly GitHub's count is read in full again in the background.
     """
     key = slug.lower()
     with _pr_indexes_lock:
         index = _pr_indexes.setdefault(key, _PrIndex())
-    now = time.monotonic()
     with index.state:
-        start_fill = not index.filling and (
-            (not index.ready and now >= index.retry_at) or (index.ready and not index.complete and now >= index.refill_at))
+        now = time.monotonic()
+        refresh_due = now - index.refreshed_at >= LEFTOVERS_GITHUB_REFRESH_S
+        start_fill = not index.filling and not index.lock.locked() and (
+            (not index.ready and now >= index.retry_at)
+            or (index.ready and not index.complete and now >= index.refill_at and refresh_due))
         if start_fill:
             index.filling = True
-        refresh_due = index.ready and not index.filling and now - index.refreshed_at >= _PR_REFRESH_MIN_INTERVAL_S
+        refresh = index.ready and not index.filling and refresh_due and index.lock.acquire(blocking=False)
     if start_fill:
         threading.Thread(target=fill_pr_index, args=(slug, cwd), name="git-pr-index-fill", daemon=True).start()
-    if refresh_due and index.lock.acquire(blocking=False):
+    if refresh:
         try:
             _refresh_pr_index(index, slug, cwd)
         finally:
@@ -952,7 +963,7 @@ def _pr_view(slug: str, cwd: Path) -> dict[str, Any]:
 
 
 def _open_total(repository: dict[str, Any], name: str) -> int:
-    """GitHub's count of the repository's open ``pullRequests`` or ``issues``; ``_ReadFailed`` when it is no count."""
+    """Read an open PR, open issue or recently updated open issue count from GitHub."""
     connection = repository.get(name)
     total = connection.get("totalCount") if isinstance(connection, dict) else None
     if type(total) is not int or total < 0:
@@ -964,16 +975,21 @@ def _read_remote_heads(cwd: Path, slug: str) -> tuple[list[dict[str, Any]], str 
     """``(live branches of the repository on GitHub, its default branch, its open PR and issue counts)``;
     ``_ReadFailed`` unless every branch and both counts were read. The counts come from the last page read."""
     owner, _, name = slug.partition("/")
+    cutoff = _isoformat_z(datetime.now(UTC) - timedelta(days=OPEN_ISSUE_STALE_DAYS))
     heads: list[dict[str, Any]] = []
     total = 0
     default: str | None = None
     open_counts: dict[str, int] = {}
-    for repository, connection in _pages(cwd, _REFS_QUERY, "refs", owner, name):
+    for repository, connection in _pages(cwd, _REFS_QUERY, "refs", owner, name, issueCutoff=cutoff):
         total = connection["totalCount"]
         ref = repository.get("defaultBranchRef")
         default = ref.get("name") if isinstance(ref, dict) and isinstance(ref.get("name"), str) else default
-        open_counts = {"open_pull_requests": _open_total(repository, "pullRequests"),
-                       "open_issues": _open_total(repository, "issues")}
+        issues = _open_total(repository, "issues")
+        recent = _open_total(repository, "recentlyUpdatedIssues")
+        if recent > issues:
+            raise _ReadFailed("github_invalid_response")
+        open_counts = {"open_pull_requests": _open_total(repository, "pullRequests"), "open_issues": issues,
+                       "open_issues_stale_14_days": issues - recent}
         for node in connection["nodes"]:
             target = node.get("target") if isinstance(node, dict) else None
             oid = target.get("oid") if isinstance(target, dict) else None
@@ -1109,20 +1125,26 @@ def compute_repo_leftovers(
         # The Monitor may be served from another repository's checkout: never answer for it.
         return _unavailable_leftovers(key, slug, "checkout_identity_mismatch")
 
-    def read_remote() -> tuple[list[dict[str, Any]], str | None, dict[str, int]]:
-        return _read_remote_heads(checkout, slug)
+    def read_remote() -> tuple[list[dict[str, Any]], str | None, dict[str, int]] | _ReadFailed:
+        # Cache failed attempts too. Report retries (including while PR history warms) must share the API budget.
+        try:
+            return _read_remote_heads(checkout, slug)
+        except _ReadFailed as exc:
+            return _ReadFailed(exc.reason)
 
     with ThreadPoolExecutor(max_workers=3) as pool:
-        remote_future = pool.submit(read_remote)
+        remote_future = pool.submit(cache_get_or_compute, f"git-leftovers-remote:{slug.lower()}:{checkout}",
+                                    LEFTOVERS_GITHUB_REFRESH_S, read_remote)
         worktree_future = pool.submit(_list_worktrees, checkout)
         branches = _list_local_branches(checkout)
         worktrees = worktree_future.result()
         view = _pr_view(slug, checkout)
-        try:
-            remote, default_branch, open_counts = remote_future.result()
-            remote_failure = None
-        except _ReadFailed as exc:
-            remote, default_branch, open_counts, remote_failure = None, None, None, exc.reason
+        remote_result = remote_future.result()
+    if isinstance(remote_result, _ReadFailed):
+        remote, default_branch, open_counts, remote_failure = None, None, None, remote_result.reason
+    else:
+        remote, default_branch, open_counts = remote_result
+        remote_failure = None
 
     local_failure = "git_branches_unreadable" if branches is None else None
     worktree_failure = "git_worktrees_unreadable" if worktrees is None else None
@@ -1214,10 +1236,11 @@ def compute_repo_leftovers(
         "running_tasks": _section(tasks_failure),
     }
     classified = view["status"] == "ok" and decidable
-    counts = _leftover_counts(local_rows, remote_rows, worktree_rows, classified, now)
+    counts = _leftover_counts(local_rows, remote_rows, worktree_rows, view, classified, now)
     # Read with the remote heads: unknown (None), never 0, when that read failed.
     counts["open_pull_requests"] = open_counts["open_pull_requests"] if open_counts else None
     counts["open_issues"] = open_counts["open_issues"] if open_counts else None
+    counts["open_issues_stale_14_days"] = open_counts["open_issues_stale_14_days"] if open_counts else None
     failures = [f"{name}:{section['reason']}" for name, section in sections.items() if section["status"] != "ok"]
     return {
         "repo": key,
@@ -1237,7 +1260,7 @@ def compute_repo_leftovers(
 
 def _leftover_counts(
     local: list[dict[str, Any]] | None, remote: list[dict[str, Any]] | None,
-    worktrees: list[dict[str, Any]] | None, classified: bool, now: datetime,
+    worktrees: list[dict[str, Any]] | None, view: dict[str, Any], classified: bool, now: datetime,
 ) -> dict[str, Any]:
     """Per-class totals, the plan's four success measures and the entries with no issue link; each is ``None``
     when a read it needs failed."""
@@ -1247,19 +1270,18 @@ def _leftover_counts(
             return None
         return {name: sum(1 for row in rows if row["class"] == name) for name in CLASSES}
 
-    def tip_is_closed_head(row: dict[str, Any]) -> bool:
-        pr = row["pr"]
-        return row["class"] in {CLASS_MERGED, CLASS_CLOSED} and bool(pr and pr["tip_is_pr_head"])
+    local_counts, remote_counts, worktree_counts = by_class(local), by_class(remote), by_class(worktrees)
 
     def age_over(row: dict[str, Any], seconds: float) -> bool:
         age = _age_s(row["last_commit_at"], now)
         return age is not None and age > seconds
 
     measures: dict[str, Any] = {
-        # Branches, local or remote, whose tip is a merged or closed PR's head: safe to delete.
+        # Branches, local or remote, whose tip is a merged or closed PR's head.
         "tip_at_merged_or_closed_pr_head": None,
         # Remote branches that are not an open PR's, protected or a running task's.
         "remote_leftovers": None,
+        "leftovers": None,
         # Local branches with no PR, last committed over a week ago.
         "no_pr_local_older_than_7_days": None,
         # Worktrees with no running task, last committed over a day ago (the commit date is the age).
@@ -1272,10 +1294,15 @@ def _leftover_counts(
     }
     if classified:
         if local is not None and remote is not None:
-            measures["tip_at_merged_or_closed_pr_head"] = sum(tip_is_closed_head(row) for row in [*local, *remote])
-        if remote is not None:
-            measures["remote_leftovers"] = sum(
-                row["class"] not in {CLASS_OPEN, CLASS_PROTECTED, CLASS_RUNNING} for row in remote)
+            measures["tip_at_merged_or_closed_pr_head"] = sum(
+                any(pr["state"] in {"merged", "closed"} for pr in view["by_sha"].get(row["tip_sha"], []))
+                for rows in (local, remote) for row in rows)
+        if remote_counts is not None:
+            remote_leftovers = sum(remote_counts[name] for name in _LEFTOVER_CLASSES)
+            measures["remote_leftovers"] = remote_leftovers
+            if local_counts is not None and worktree_counts is not None:
+                measures["leftovers"] = remote_leftovers + sum(
+                    counts[name] for counts in (local_counts, worktree_counts) for name in _LEFTOVER_CLASSES)
         if local is not None:
             measures["no_pr_local_older_than_7_days"] = sum(
                 row["class"] == CLASS_NO_PR and age_over(row, NO_PR_STALE_DAYS * 86400) for row in local)
@@ -1289,7 +1316,7 @@ def _leftover_counts(
             for name, rows in (("local_branches", local), ("remote_branches", remote), ("worktrees", worktrees))
         }
     return {
-        "local_branches": by_class(local), "remote_branches": by_class(remote), "worktrees": by_class(worktrees),
+        "local_branches": local_counts, "remote_branches": remote_counts, "worktrees": worktree_counts,
         **measures,
     }
 
@@ -1991,6 +2018,18 @@ def stored_repo_leftovers(ctx: MonitorContext, repo: str) -> tuple[object, float
     """The report ``/cleanup?repo=`` last stored for ``repo`` (unredacted) and its age; never computes one."""
     stored: tuple[object, float] | None = _repo_leftovers_swr.stored(ctx, repo=repo)  # type: ignore[attr-defined]
     return stored
+
+
+async def refresh_repo_leftovers_periodically(ctx: MonitorContext) -> None:
+    """Keep the same reports warm for the dashboard and the cache-only scrape."""
+    while True:
+        try:
+            registry = await asyncio.to_thread(load_fleet_repos)
+        except FleetRepoError:
+            registry = {}
+        for key in registry:
+            await _repo_leftovers_swr(ctx=ctx, repo=key, _swr_response=Response())
+        await asyncio.sleep(LEFTOVERS_TTL_S / 2)
 
 
 @router.get("/cleanup", response_model=CleanupReport, response_model_exclude_none=True)

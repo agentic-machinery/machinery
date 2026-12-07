@@ -743,7 +743,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "http",
         "Git cleanup dry-run and open pull-request reporting.",
         "Local git branches, worktrees, and batch_state task metadata.",
-        "/api/git/cleanup is served stale-while-revalidate (state_helpers.swr_route): the last value at once with its true age in X-Snapshot-Age-S, refreshed after 60 s (computed_at names the report time) and reusing git cherry answers for unchanged branch and main tips; ?repo=<key> reports refresh after 120 s and their stored counts feed the lu_fleet_git_* Prometheus series without a new read; other routes read git and the filesystem live.",
+        "/api/git/cleanup is served stale-while-revalidate (state_helpers.swr_route): the last value at once with its true age in X-Snapshot-Age-S, refreshed after 60 s (computed_at names the report time) and reusing git cherry answers for unchanged branch and main tips. The Monitor refreshes ?repo=<key> reports in the background after 120 s and caches their GitHub reads for 15 minutes. The scrape exports counts from the stored reports without a new read.",
         ("fleet-hygiene.html", "agents", "docs"),
         "Complements /api/worktrees.",
         "low/medium",

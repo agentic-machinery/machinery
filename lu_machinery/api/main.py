@@ -78,7 +78,11 @@ from .epics_router import router as epics_router
 from .epics_router import seed_manifest_inventory
 from .fleet_router import router as fleet_router
 from .fleet_workers_router import router as fleet_workers_router
-from .git_hygiene_router import refresh_pull_requests_periodically, warm_pull_requests
+from .git_hygiene_router import (
+    refresh_pull_requests_periodically,
+    refresh_repo_leftovers_periodically,
+    warm_pull_requests,
+)
 from .git_hygiene_router import router as git_hygiene_router
 from .git_prometheus import FleetGitCollector
 from .goatcounter_prometheus import GoatCounterCollector
@@ -171,6 +175,7 @@ async def _lifespan(_app: FastAPI):
     projection_refresh_task = None
     panel_refresh_task = None
     pull_requests_refresh_task = None
+    repo_leftovers_refresh_task = None
     orient_refresh_task = None
     steering_refresh_task = None
     try:
@@ -212,6 +217,9 @@ async def _lifespan(_app: FastAPI):
         pull_requests_refresh_task = asyncio.create_task(
             refresh_pull_requests_periodically(ctx), name="pull-requests-refresh"
         )
+        repo_leftovers_refresh_task = asyncio.create_task(
+            refresh_repo_leftovers_periodically(ctx), name="repo-leftovers-refresh"
+        )
         orient_refresh_task = asyncio.create_task(refresh_orient_periodically(ctx, product), name="orient-refresh")
         steering_refresh_task = asyncio.create_task(
             refresh_steering_caches_periodically(ctx), name="steering-refresh"
@@ -231,6 +239,10 @@ async def _lifespan(_app: FastAPI):
             pull_requests_refresh_task.cancel()
             with suppress(asyncio.CancelledError):
                 await pull_requests_refresh_task
+        if repo_leftovers_refresh_task is not None:
+            repo_leftovers_refresh_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await repo_leftovers_refresh_task
         if panel_refresh_task is not None:
             panel_refresh_task.cancel()
             with suppress(asyncio.CancelledError):

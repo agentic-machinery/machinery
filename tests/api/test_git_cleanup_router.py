@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from lu_machinery.api import delegate_router, git_hygiene_router, state_helpers
+from lu_machinery.api import delegate_router, git_hygiene_router, git_prometheus, state_helpers
 from lu_machinery.api.main import app
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.common import git_credentials
@@ -57,10 +57,9 @@ def _create_merged_branch(repo: Path, branch: str, filename: str) -> None:
 
 def _create_upstream_gone_branch(repo: Path, branch: str, filename: str) -> None:
     _create_branch(repo, branch, filename)
-    _git(repo, "checkout", branch)
-    _git(repo, "push", "-u", "origin", branch)
-    _git(repo, "checkout", "main")
-    _git(repo, "push", "origin", "--delete", branch)
+    # A configured upstream with no corresponding tracking ref is what Git reports as gone.
+    _git(repo, "config", f"branch.{branch}.remote", "origin")
+    _git(repo, "config", f"branch.{branch}.merge", f"refs/heads/{branch}")
 
 
 def _add_worktree(repo: Path, path: Path, branch: str) -> None:
@@ -70,18 +69,16 @@ def _add_worktree(repo: Path, path: Path, branch: str) -> None:
 
 def _cleanup_fixture(tmp_path: Path, monkeypatch) -> Path:
     repo = tmp_path / "repo"
-    remote = tmp_path / "origin.git"
     repo.mkdir()
-    remote.mkdir()
-    _git(remote, "init", "--bare")
     _git(repo, "init", "-b", "main")
     _git(repo, "config", "user.email", "codex@example.invalid")
     _git(repo, "config", "user.name", "Codex Test")
-    _git(repo, "remote", "add", "origin", str(remote))
+    _git(repo, "remote", "add", "origin", f"https://github.com/{_PUBLIC_SLUG}.git")
     _write(repo / ".gitignore", ".worktrees/\nbatch_state/\n")
     _write(repo / "README.md", "base\n")
     _commit_all(repo, "initial")
-    _git(repo, "push", "-u", "origin", "main")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "main")
+    _git(repo, "branch", "--set-upstream-to=origin/main", "main")
 
     _create_upstream_gone_branch(repo, "codex/upstream-gone", "branches/upstream-gone.txt")
     _create_merged_branch(repo, "codex/merged-stale", "branches/merged-stale.txt")
@@ -130,10 +127,6 @@ def _cleanup_fixture(tmp_path: Path, monkeypatch) -> Path:
         "ctx",
         app.state.ctx.with_roots(live_repo_root=repo, project_root=repo, batch_state_dir=batch_state),
     )
-    # The leftovers report answers only for a checkout whose origin is its registry row's: the fetch URL is
-    # the product's slug, and pushes still reach the bare remote.
-    _git(repo, "config", "remote.origin.pushurl", str(remote))
-    _git(repo, "remote", "set-url", "origin", f"https://github.com/{_PUBLIC_SLUG}.git")
     return repo
 
 
@@ -174,13 +167,15 @@ def _leftovers(tmp_path: Path, monkeypatch, *, warm: bool = True, public: bool =
              # pushed by the running dispatch whose task id is not the branch's last segment
              "codex/active-dispatch-merged": tip("codex/active-dispatch-merged")}
 
-    def graphql(_cwd, query, **_variables):
+    def graphql(_cwd, query, **variables):
         page = {"hasNextPage": False, "endCursor": None}
         if "refs(" not in query:
+            assert (variables["field"], variables["direction"]) == ("CREATED_AT", "ASC")
             return {"repository": {"pullRequests": {"totalCount": len(nodes), "pageInfo": page, "nodes": nodes}}}
         refs = [{"name": name, "target": {"oid": oid, "committedDate": stamp}} for name, oid in heads.items()]
         return {"repository": {"defaultBranchRef": {"name": "main"}, "pullRequests": {"totalCount": 1},
                                "issues": {"totalCount": 5},
+                               "recentlyUpdatedIssues": {"totalCount": 2},
                                "refs": {"totalCount": len(refs), "pageInfo": page, "nodes": refs}}}
 
     monkeypatch.setattr(git_hygiene_router, "_graphql", graphql)
@@ -250,6 +245,7 @@ def test_stale_branch_merged_to_main(tmp_path: Path, monkeypatch) -> None:
     counts = body["counts"]
     assert counts["tip_at_merged_or_closed_pr_head"] == 3  # merged-stale local and remote, upstream-gone local
     assert counts["remote_leftovers"] == 2  # merged-stale and stray; main is protected
+    assert counts["leftovers"] == 6  # three local branches, two remote branches and one worktree
     assert counts["no_pr_local_older_than_7_days"] == 0 and counts["worktrees_idle_over_24_hours"] == 0
     assert counts["local_branches"] == {
         "protected": 2, "running task": 1, "open PR": 1, "merged": 1, "closed": 1, "no-PR": 1, "unknown": 0}
@@ -261,6 +257,27 @@ def test_stale_branch_merged_to_main(tmp_path: Path, monkeypatch) -> None:
         row["class"] in {"open PR", "merged", "closed", "no-PR"} and row["issue"] is None
         and not (row["task"] and row["task"]["issue_ticket"]) for row in body["worktrees"])
     assert (counts["open_pull_requests"], counts["open_issues"]) == (1, 5)
+    assert counts["open_issues_stale_14_days"] == 3
+
+    # The host scrape reads the same snapshot with no census or GitHub call of its own.
+    from prometheus_client import CollectorRegistry, generate_latest
+
+    ctx = app.state.ctx
+    registry = CollectorRegistry()
+    registry.register(git_prometheus.FleetGitCollector(ctx, scope="all"))
+    scrape = generate_latest(registry).decode()
+    assert 'lu_fleet_git_leftovers{repo="public"} 6.0\n' in scrape
+    assert 'lu_fleet_github_open_issues_stale_14_days{repo="public"} 3.0\n' in scrape
+    assert 'lu_fleet_git_entry_count{kind="local_branches",repo="public"} 7.0\n' in scrape
+    assert 'lu_fleet_git_entry_count{kind="remote_branches",repo="public"} 4.0\n' in scrape
+    assert 'lu_fleet_git_entry_count{kind="worktrees",repo="public"} 5.0\n' in scrape
+    stored = git_hygiene_router.stored_repo_leftovers(ctx, "public")
+    monkeypatch.setattr(git_prometheus, "stored_repo_leftovers",
+                        lambda _ctx, key: (stored[0], git_prometheus.REPORT_MAX_AGE_S) if key == "public" else None)
+    stale_scrape = generate_latest(registry).decode()
+    assert 'lu_fleet_git_report_age_seconds{repo="public"}' in stale_scrape
+    assert 'lu_fleet_git_leftovers{repo="public"}' not in stale_scrape
+    assert 'lu_fleet_github_open_issues{repo="public"}' not in stale_scrape
 
 
 def test_checked_out_branch_not_stale(tmp_path: Path, monkeypatch) -> None:
@@ -373,6 +390,24 @@ def test_git_read_failure_is_unavailable_never_an_empty_list(tmp_path: Path, mon
     tasks = client.get("/api/git/cleanup?repo=public").json()
     assert "running_tasks:task_store_unreadable" in tasks["error"]
     assert tasks["counts"]["tip_at_merged_or_closed_pr_head"] is None
+
+    # A failed GitHub refresh still uses the repository's 15-minute refresh budget.
+    state_helpers.cache_invalidate()
+    now = [1000.0]
+    monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: now[0])
+    calls = []
+
+    def remote_timeout(*_args, **_kwargs):
+        calls.append(now[0])
+        raise git_hygiene_router._ReadFailed("github_timeout")
+
+    monkeypatch.setattr(git_hygiene_router, "_read_remote_heads", remote_timeout)
+    for instant in (1000.0, 1899.0, 1900.0):
+        now[0] = instant
+        body = client.get("/api/git/cleanup?repo=public").json()
+        assert body["sections"]["remote_branches"]["reason"] == "github_timeout"
+        assert body["counts"]["open_issues_stale_14_days"] is None
+    assert calls == [1000.0, 1900.0]
 
 
 def test_git_cleanup_reuses_cherry_answers_until_a_tip_moves(tmp_path: Path, monkeypatch) -> None:
