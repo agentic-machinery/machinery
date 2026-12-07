@@ -355,9 +355,10 @@ def redundancy(
             "child_attributed": sum(row["measured_processes"] > 0 for row in starters),
             "child_complete": sum(row["measured_children"] == row["child_processes"] for row in starters),
             "child_starting_seconds": round(sum(row["seconds"] for row in starters), 1),
-            "unmeasured_child_programs": dict(
-                sorted(unmeasured_programs.items(), key=lambda item: (-item[1], item[0]))[:20]
-            ),
+            # [program, starts] pairs, most starts first (a list: the report is written with sorted keys).
+            "unmeasured_child_programs": [
+                [name, count] for name, count in sorted(unmeasured_programs.items(), key=lambda i: (-i[1], i[0]))[:20]
+            ],
             "unknown_unmeasured_child": sum(
                 row["coverage_evidence"] == "unknown_unmeasured_child" for row in tests.values()
             ),
@@ -1010,7 +1011,7 @@ def summary(directory: Path) -> str:
             f"child coverage attributed to the test: {share(s['child_attributed'])}; "
             f"every child measured: {share(s['child_complete'])}"
         )
-        programs = ", ".join(f"`{name}` {count}" for name, count in s["unmeasured_child_programs"].items())
+        programs = ", ".join(f"`{name}` {count}" for name, count in s["unmeasured_child_programs"])
         lines.append(f"- unmeasured child programs (starts): {programs or 'none'}")
     else:
         lines.append("- coverage: no redundancy report")
