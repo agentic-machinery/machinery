@@ -65,9 +65,12 @@ each rule: [research](references/research.md).
    update the test manifest, and fill the [PR evidence table](references/pr-template.md). Add the
    `test-prune-evidence` label: the workflow measures base and the PR's merge commit, reruns the
    same mutants without the deleted tests, and reports unique kills per deleted test.
-6. **Gate on the after-numbers.** The fixed-sample mutation score must not drop; every deleted
-   test must have zero unique kills, or be kept, or be merged into a test that kills them. Any
-   regression: put the test back (or strengthen the merged test) on a new head and measure again.
+6. **Gate on the after-numbers.** The labelled run is a check on the PR head: while it runs
+   or after it fails, GitHub reports the PR `UNSTABLE` and the publisher's merge guard refuses
+   to land it, so wait for the run to finish green on the final head. The fixed-sample mutation
+   score must not drop; every deleted test must have zero unique kills, or be kept, or be merged
+   into a test that kills them. Any regression: put the test back (or strengthen the merged test)
+   on a new head and measure again.
 7. **Land with `full-send`**: review-loop at the resolver's pick, green CI Gate, merge queue,
    `MERGED`, closeout. After merge, record the merge-group pytest wall time and test count from
    that merge-group run.

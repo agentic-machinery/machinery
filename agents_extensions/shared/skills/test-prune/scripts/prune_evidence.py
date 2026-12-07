@@ -448,7 +448,8 @@ class CoverageIndex:
 
     def lines_of(self, tests: Iterable[str]) -> dict[str, set[tuple[str, int]]]:
         """Test -> the (package-relative file, line) pairs its arcs touch."""
-        ids = {i: name for i, name in self.names.items() if name in set(tests)}
+        wanted = set(tests)
+        ids = {i: name for i, name in self.names.items() if name in wanted}
         result: dict[str, set[tuple[str, int]]] = defaultdict(set)
         if not ids:
             return result
