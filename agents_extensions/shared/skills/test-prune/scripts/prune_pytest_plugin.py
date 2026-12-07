@@ -32,9 +32,11 @@ starts its own under the same node id, as coverage's ``patch = fork`` does. The 
 registered then too, so the program's ``atexit`` handlers, inherited ones included, run before
 it. A process that measures itself with coverage.py is left alone: one already measuring at
 start-up is not measured, and once another measurement starts (coverage pauses ours) the hook
-never touches its coverage again. A child never finishes while another thread is alive or
-after an audit hook was added: their code could run after the save. Every such image is started
-and never finished.
+never touches its coverage again. A child never finishes while another thread is alive, while a
+Python signal handler is set, after an audit hook was added, or at an ``os._exit`` or ``exec``
+whose arguments the native call would convert by running program code: that code could run
+after the save. Every such image is started and never finished. Once a program adds an audit
+hook, the recorder does no file I/O in that process (the hook would see it).
 
 Every record is ``<prefix>.process.<pid>.<random>.json``. A ``finished`` record gives the image
 instance, its pid, its test (null for a worker), its binary (``/proc/self/exe``), a digest of its
@@ -238,6 +240,38 @@ def _other_threads() -> bool:
     return threading is not None and threading.active_count() > 1
 
 
+def _signal_handlers() -> bool:
+    """A Python signal handler is set: it could run between a save and the exit or exec."""
+    signal = sys.modules.get("signal")
+    if signal is None:
+        return False
+    for number in signal.valid_signals():
+        handler = signal.getsignal(number)
+        # By identity: a handler object's __eq__ is program code.
+        if not any(handler is plain for plain in (None, signal.SIG_DFL, signal.SIG_IGN, signal.default_int_handler)):
+            return True
+    return False
+
+
+def _plain_exec_args(args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
+    """``os.execv(path, argv)`` / ``os.execve(path, argv, env)`` arguments whose conversion runs no
+    program code: an exact path (or fd), an exact argv, and an exact ``dict`` of exact strings or
+    ``os.environ``/``os.environb`` themselves."""
+    if kwargs or len(args) not in (2, 3):
+        return False
+    path, argv = args[0], args[1]
+    if (_bytes(path) is None and type(path) is not int) or _words(argv) is None:
+        return False
+    if len(args) == 2:
+        return True
+    env = args[2]
+    if env is os.environ or env is os.environb:
+        return True
+    return type(env) is dict and all(
+        _one_of(type(key), str, bytes) and _one_of(type(value), str, bytes) for key, value in env.items()
+    )
+
+
 def _write_record(prefix: str, pid: int, record: dict[str, Any]) -> str:
     """Write one process record, ``<prefix>.process.<pid>.<random>.json``, whole or not at all."""
     import json
@@ -315,13 +349,12 @@ class _Process:
         # earlier test is never recorded for a later one: per-test contexts need the C tracer.
         cov.set_option("run:core", "ctrace")
         cov.set_option("run:disable_warnings", _QUIET_WARNINGS)
+        # Coverage registers its instance's _atexit (a stop) when it starts. Ours would run before
+        # _finish_all (registered earlier) and stop the collector it must save while current. An
+        # instance attribute replaces it before start: atexit.unregister would compare every
+        # registered callback with ==, which runs the program's own __eq__.
+        cov._atexit = _no_exit_stop  # type: ignore[method-assign]
         cov.start()
-        # Coverage registers an atexit stop for every instance it starts. Ours would run before
-        # _finish_all (registered earlier), so _finish_all, which saves while ours is still
-        # current, is our instance's only exit handler.
-        import atexit
-
-        atexit.unregister(cov._atexit)
 
     def _measuring(self) -> bool:
         """Our coverage is ours to save: not displaced, on top, its test still running."""
@@ -341,7 +374,9 @@ class _Process:
         """Worker only: the node id now running ("" between tests)."""
         self.test = test
         self.cov.switch_context(test)
-        if self.directory:
+        # Once a program audit hook exists, the hook would see this write: the file was emptied
+        # before the hook was added (_add_audit_hook), so no child is placed from here on.
+        if self.directory and not _audit_hooks:
             path = os.path.join(self.directory, "worker", str(os.getpid()))
             try:
                 _write_atomic(path, test)
@@ -360,7 +395,7 @@ class _Process:
         """
         token = object()
         self.launches.append(token)
-        if self.child and self.finished_pid == os.getpid() and not self.late:
+        if self.child and self.finished_pid == os.getpid() and not self.late and not _audit_hooks:
             with contextlib.suppress(Exception):
                 self.write_started(os.urandom(8).hex())
                 self.late = True
@@ -383,6 +418,10 @@ class _Process:
         self.spawns.append(start)
         try:
             start[2] = program()
+            # A program audit hook would see the inspection's and the record's file events: the
+            # start stays unanswered (its test unknown) and nothing is read or written.
+            if _audit_hooks:
+                return
             start[3], start[4] = launch()
             # After an exec the new image finds its test through the record that placed this process.
             if pid and self.directory and not exec_:
@@ -423,6 +462,9 @@ class _Process:
         pid = os.getpid()
         if self.finished_pid == pid:
             return
+        if not self.child and pid != self.worker:
+            # A worker's fork child that is not a new image (forked between tests): not a worker.
+            return
         self.finished_pid = pid
         if not self.child:
             self._write_finished(pid)
@@ -434,12 +476,12 @@ class _Process:
             return
         # A child never raises or prints here (an atexit error would reach its stderr). It writes no
         # finished record, so its test stays unknown, when it may not measure, its save fails, a
-        # start is in progress, an audit hook was added, or another thread is alive: code that
-        # other threads or audit hooks run after the check or during the save is not measured (and
+        # start is in progress, an audit hook was added, another thread is alive or a Python signal
+        # handler is set: code that they run after the check or the save is not measured (and
         # another thread could start a coverage that pauses ours). Coverage is saved without being
         # stopped: a stop would race such a thread's Coverage.start (coverage prints to stdout).
         try:
-            if self.launches or _audit_hooks or _other_threads() or not self._measuring():
+            if self.launches or _audit_hooks or _other_threads() or _signal_handlers() or not self._measuring():
                 return
             self.cov.save()
             self._write_finished(pid)
@@ -554,7 +596,10 @@ def _install_spawn_recorder(process: _Process) -> None:
             process.spawned(os.getpid(), lambda: _program(path), lambda: _launch(path, argv), exec_=True)
         finally:
             process.launched(token)
-        if process.child:
+        # The native call converts path, argv and env after the save: only exact standard types
+        # run no program code there (os.environ's mapping is the standard library's). Otherwise
+        # the image stays unfinished.
+        if process.child and _plain_exec_args(args, kwargs):
             process.finish()
         try:
             return original(*args, **kwargs)
@@ -591,14 +636,29 @@ def _after_fork_in_child() -> None:
     """
     for process in list(_process):
         with contextlib.suppress(Exception):
-            process.restart_in_forked_child()
+            if _audit_hooks:
+                # Its file events would reach the program's audit hook (before preexec_fn, too).
+                process.abandoned = True
+            else:
+                process.restart_in_forked_child()
 
 
 def _add_audit_hook(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     # An audit hook runs during and after a child's save (the save's own file events, os.exec):
     # code it runs then is not measured, so no child image of this process can finish.
+    if not _audit_hooks:
+        # The last recorder I/O this process does before the hook can see it: no child is placed
+        # under this worker's test from now on.
+        for process in _process:
+            if not process.child and process.directory and os.getpid() == process.worker:
+                with contextlib.suppress(OSError):
+                    _write_atomic(os.path.join(process.directory, "worker", str(process.worker)), "")
     _audit_hooks.append(True)
     return original(*args, **kwargs)
+
+
+def _no_exit_stop(event: str = "atexit") -> None:
+    """Stands in for coverage's per-instance at-exit stop on our own instance (start_coverage)."""
 
 
 def _install_process_hooks() -> None:
@@ -627,8 +687,12 @@ def _install_exit_hooks(process: _Process) -> None:
     """
 
     def exit_(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-        for measured in _process:
-            measured.finish()
+        # Any other status runs Python in the native call (__index__) after the save, or fails (not
+        # a C int) and the program goes on: no save then (the image stays unfinished, or finishes
+        # at exit).
+        if len(args) == 1 and not kwargs and type(args[0]) is int and -(2**31) <= args[0] < 2**31:
+            for measured in _process:
+                measured.finish()
         return original(*args, **kwargs)
 
     _wrap(os, "_exit", exit_)

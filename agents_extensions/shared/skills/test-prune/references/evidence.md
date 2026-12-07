@@ -31,8 +31,11 @@ before an `exec`, a `finished` record for the same image instance; nothing is un
 `os.register_at_fork` callback, as coverage's `patch = fork` does. That callback and the at-exit
 save are registered before the program's code runs, so the program's fork callbacks and
 `atexit` handlers (inherited ones included) run while a measurement is current. An image does
-not finish while another thread is alive or once an audit hook was added: their code could run
-after the save. The hook changes nothing the program can observe
+not finish while another thread is alive, while a Python signal handler is set, or once an audit
+hook was added: their code could run after the save. It saves before `os._exit` only for an
+exact `int` status and before an `exec` only for exact path, argv and env types, whose native
+conversion runs no program code. Once a program adds an audit hook, the recorder reads and
+writes nothing more in that process (the hook would see it): its starts stay unanswered. The hook changes nothing the program can observe
 beyond the measurement itself: it installs no signal handler (code under test checks its signal
 dispositions), never writes to the child's output, and leaves alone a process that measures
 itself with coverage.py (one already measuring at start is not measured; one that starts its own
