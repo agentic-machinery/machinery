@@ -545,6 +545,8 @@ def _registered_primary(configured_roots, monkeypatch):
 
 def test_stuck_settlement_wait_is_bounded_retains_worktree_and_leaves_repo_lock_free(configured_roots, monkeypatch):
     """Defect class: a settlement wait holds the repository worktree lock without bound or leaves no disposition (#2152)."""
+    import fcntl
+    import os
     import threading
 
     from lu_machinery.dispatcher import git, worker
@@ -558,10 +560,13 @@ def test_stuck_settlement_wait_is_bounded_retains_worktree_and_leaves_repo_lock_
         registration=dict(registry=registry, agent="codex", task_id="stuck-wait", initiator=None, purpose="p"),
     )
     entered = threading.Event()
+    release_probe = threading.Event()
     monkeypatch.setattr(worker, "_end_own_scope", lambda _record: None)
 
     def never_clears(_record):
-        entered.set()
+        if not entered.is_set():
+            entered.set()
+            assert release_probe.wait(timeout=5.0), "peer check did not release paused liveness probe"
         return True
 
     monkeypatch.setattr(worker, "_provider_alive", never_clears)
@@ -587,13 +592,18 @@ def test_stuck_settlement_wait_is_bounded_retains_worktree_and_leaves_repo_lock_
     thread.start()
     try:
         assert entered.wait(timeout=5.0), "settlement did not enter the liveness wait"
-        # While the first task is stuck in its bounded settlement wait, another task can acquire the repo lock
-        # and create its own worktree without blocking.
-        with git.worktree_lock(primary, timeout=0.1):
-            pass
+        # Settlement is deterministically paused inside _liveness_kept; verify an immediate non-blocking
+        # acquisition on a separate descriptor succeeds and a peer can create its own worktree meanwhile.
+        fd = os.open(primary / ".git" / "dispatch-worktree.lock", os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
         git.create_worktree(primary, second_tree, "codex/concurrent-peer", sha)
         assert second_tree.is_dir()
+        assert thread.is_alive(), "settlement exited before peer lock check completed"
     finally:
+        release_probe.set()
         thread.join(timeout=5.0)
     assert not thread.is_alive(), "settlement wait exceeded its bounded patience"
     assert not errors
@@ -605,11 +615,11 @@ def test_stuck_settlement_wait_is_bounded_retains_worktree_and_leaves_repo_lock_
 
 
 def test_archive_worktree_timeout_does_not_stall_settlement_removal(configured_roots, monkeypatch):
-    """Defect class: unbounded lock wait in archive_worktree stalls settlement while holding the worktree lock (#2152)."""
+    """Defect class: unbounded lock wait in archive_worktree stalls settlement or abandons registry archival (#2152)."""
     import fcntl
     import threading
 
-    from lu_machinery.dispatcher import git, store
+    from lu_machinery.dispatcher import git, store, worker
 
     primary, registry = _registered_primary(configured_roots, monkeypatch)
     monkeypatch.setattr(git, "resolve_repo", lambda _key=None: (primary, dict(worktree_registry=REGISTRY)))
@@ -623,6 +633,7 @@ def test_archive_worktree_timeout_does_not_stall_settlement_removal(configured_r
         "schema_version": 2,
         "task_id": "archive-bound",
         "run_nonce": "nonce-archive-bound",
+        "agent": "codex",
         "status": "done",
         "repo": "declared",
         "worktree_path": str(tree),
@@ -657,11 +668,37 @@ def test_archive_worktree_timeout_does_not_stall_settlement_removal(configured_r
     assert not errors
     [outcome] = outcome_box
     assert (outcome["worktree_disposition"], outcome["worktree_disposition_reason"]) == ("removed", "clean")
-    assert outcome["worktree_registry"].startswith("failed: TimeoutError")
+    assert outcome["worktree_registry"].startswith("pending_archive:")
     assert not tree.exists()
     # Both repository and per-worktree locks are released once settlement finishes.
     with git.worktree_lock(primary, timeout=0.1), git.worktree_path_lock(primary, tree, timeout=0.1):
         pass
+
+    # Persist the pending-archive disposition and verify scheduled settlement finishes archival once the lock clears.
+    record.update(outcome)
+    store.replace(record)
+    worker.settle_left_worktrees()
+    retried = store.read("archive-bound")
+    assert retried is not None and retried["worktree_registry"] == "archived"
+    entry = json.loads(registry.read_text())["worktrees"][str(tree.resolve())]
+    assert entry["state"] == "archived"
+
+    # A reused path with a recreated checkout must never be archived by an older task's pending retry.
+    git.create_worktree(
+        primary, tree, "codex/reused-path", sha,
+        registration=dict(registry=registry, agent="codex", task_id="reused-path", initiator=None, purpose="new"),
+    )
+    stale = {**retried, "worktree_registry": "pending_archive: transient lock timeout"}
+    assert git.retry_archive_worktree(stale) == "superseded"
+    live_entry = json.loads(registry.read_text())["worktrees"][str(tree.resolve())]
+    assert live_entry["state"] == "active" and live_entry["branch"] == "codex/reused-path"
+
+    # Even when the directory is absent, a registry row owned by another dispatch must stay active.
+    run_git(primary, "worktree", "remove", "--force", str(tree))
+    assert not tree.exists()
+    assert git.retry_archive_worktree(stale) == "superseded"
+    other_entry = json.loads(registry.read_text())["worktrees"][str(tree.resolve())]
+    assert other_entry["state"] == "active" and other_entry["branch"] == "codex/reused-path"
 
 
 def test_create_worktree_repo_lock_timeout_fails_closed(configured_roots, monkeypatch):
