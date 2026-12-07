@@ -397,6 +397,44 @@ def _validate_recordable_reviewer_seat(
     return canonical_model, family
 
 
+def _in_flight_requires_security_signoff(task_root: Path, task_id: str, record: Mapping[str, object]) -> bool:
+    """True when an active review run's dispatch evidence establishes its brief requires ``SECURITY_VERDICT: PASS``."""
+    from lu_machinery.review.record_cf_verdict import SECURITY_ATTESTATION
+
+    prompt_path = task_root / f"{task_id}.prompt"
+    recorded_sha = _opt_str(record.get("prompt_sha256"))
+    recorded_file = _opt_str(record.get("prompt_file"))
+    try:
+        fd = os.open(prompt_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        if recorded_file is not None or recorded_sha is not None:
+            return False
+        run_risk = (_opt_str(record.get("review_risk")) or "").casefold()
+        run_profile = (_opt_str(record.get("review_profile")) or "").casefold()
+        return run_risk == "critical" or run_profile == "security"
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read()
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if recorded_sha is not None and hashlib.sha256(raw).hexdigest() != recorded_sha.lower():
+        return False
+    try:
+        prompt_text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return SECURITY_ATTESTATION in prompt_text
+
+
 def _existing_head_review(
     task_root: Path,
     *,
@@ -461,6 +499,11 @@ def _existing_head_review(
             model = _opt_str(run.record.get("model"))
             if not agent or not model:
                 continue
+            run_branch = _opt_str(run.record.get("review_branch")) or (
+                _opt_str(run.record.get("worktree_branch")) if run.record.get("schema_version") != 2 else None
+            )
+            if run_branch != branch:
+                continue
             run_profile = (_opt_str(run.record.get("review_profile")) or review_profile).casefold()
             effective_risk = _higher_risk(risk, _opt_str(run.record.get("review_risk")))
             seat_profile, seat_risk = ("infra", "critical") if run_profile == "security" else (run_profile, effective_risk)
@@ -483,6 +526,10 @@ def _existing_head_review(
                 continue
             if in_flight_inherited:
                 seat_risk = _higher_risk(seat_risk, "critical")
+            if (
+                seat_risk == "critical" or run_profile == "security" or bool(in_flight_inherited)
+            ) and not _in_flight_requires_security_signoff(task_root, run.task_id, run.record):
+                continue
             run_author = author_model or _opt_str(run.record.get("review_author_model"))
             try:
                 _canonical_model, family = _validate_recordable_reviewer_seat(

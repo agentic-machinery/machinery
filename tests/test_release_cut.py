@@ -4443,19 +4443,51 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
             plain_approval, critical=(risk == "critical"), critical_seat=True, inherited=inherited_list,
         )
 
-    for gh_label, gh_comments, use_signed_reply, expect_status in (
-        ("inherited-withheld-unsigned", [earlier_withheld_comment], False, "dispatched"),
-        ("same-head-rejection", [same_head_rejected_comment], True, "dispatched"),
-        ("inherited-withheld-signed", [earlier_withheld_comment], True, "already_completed"),
+    high_brief_no_signoff = release_cut._render_release_review_brief(
+        kind=kind, repository=slug, pr_number=pr_num, title=f"chore(release): {kind}",
+        branch=branch, base_branch="main", base_sha=base_sha, head_sha=head_sha,
+        tier="high", risk="high", review_profile="infra", author_model="claude-opus-5-5",
+        changed_paths=["pyproject.toml"], round_number=1, budget=3, final_round=False,
+    )
+    signed_brief = release_cut._render_release_review_brief(
+        kind=kind, repository=slug, pr_number=pr_num, title=f"chore(release): {kind}",
+        branch=branch, base_branch="main", base_sha=base_sha, head_sha=head_sha,
+        tier="high", risk="critical", review_profile="infra", author_model="claude-opus-5-5",
+        changed_paths=["pyproject.toml"], round_number=1, budget=3, final_round=False,
+        security_signoff_required=True, inherited_security_reviews=("prior-withheld-task (reply unavailable)",),
+    )
+
+    for gh_label, gh_comments, run_status, use_signed, expect_status in (
+        ("inherited-withheld-unsigned", [earlier_withheld_comment], "done", False, "dispatched"),
+        ("inherited-withheld-in-flight-unsigned-brief", [earlier_withheld_comment], "running", False, "dispatched"),
+        ("inherited-withheld-in-flight-signed-brief", [earlier_withheld_comment], "running", True, "already_in_flight"),
+        ("same-head-rejection", [same_head_rejected_comment], "done", True, "dispatched"),
+        ("inherited-withheld-signed", [earlier_withheld_comment], "done", True, "already_completed"),
     ):
         gh_tasks = tmp_path / f"tasks-{fleet_key}-{gh_label}"
         gh_tasks.mkdir()
-        reply_body = approved_reply if use_signed_reply else plain_approval
-        reply_hash = approved_digest if use_signed_reply else plain_digest
-        (gh_tasks / f"{stale_tid}.json").write_text(
-            json.dumps(_base_record(stale_tid, result_sha256=reply_hash)), encoding="utf-8",
-        )
-        (gh_tasks / f"{stale_tid}.result").write_text(reply_body, encoding="utf-8")
+        if run_status == "done":
+            reply_body = approved_reply if use_signed else plain_approval
+            reply_hash = approved_digest if use_signed else plain_digest
+            (gh_tasks / f"{stale_tid}.json").write_text(
+                json.dumps(_base_record(stale_tid, result_sha256=reply_hash)), encoding="utf-8",
+            )
+            (gh_tasks / f"{stale_tid}.result").write_text(reply_body, encoding="utf-8")
+        else:
+            prompt_body = signed_brief if use_signed else high_brief_no_signoff
+            prompt_path = gh_tasks / f"{stale_tid}.prompt"
+            prompt_path.write_text(prompt_body, encoding="utf-8")
+            (gh_tasks / f"{stale_tid}.json").write_text(
+                json.dumps(_base_record(
+                    stale_tid,
+                    status="running",
+                    result_sha256=None,
+                    review_risk="critical" if use_signed else "high",
+                    prompt_file=str(prompt_path),
+                    prompt_sha256=hashlib.sha256(prompt_body.encode("utf-8")).hexdigest(),
+                )),
+                encoding="utf-8",
+            )
 
         class _FakeAdapter:
             def __init__(self, _root, *, _comments=gh_comments):
@@ -4528,9 +4560,9 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
             )
         assert gh_outcome.review_status == expect_status, f"{kind}/{gh_label}: got {gh_outcome}"
         assert len(gh_dispatches) == (1 if expect_status == "dispatched" else 0)
-        if gh_label == "inherited-withheld-unsigned":
+        if gh_label in {"inherited-withheld-unsigned", "inherited-withheld-in-flight-unsigned-brief"}:
             # Defect class (PR2225-R3-F1): an inherited security sign-off not carried into the
-            # replacement review brief and risk floor produces another unrecordable approval.
+            # replacement review brief, active-run check, and risk floor produces another unrecordable approval.
             assert gh_resolver_risks == ["critical"]
             assert gh_outcome.risk == "critical"
             assert gh_dispatches[0][gh_dispatches[0].index("--risk") + 1] == "critical"
