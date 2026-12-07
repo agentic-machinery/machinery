@@ -20,6 +20,8 @@ evidence each needs is in [evidence](evidence.md#decision-rules); the sources in
 
 Review rule: a new or changed test in any of these categories is a review finding the author
 fixes or drops ([review policy §3, rule 6](../../review-loop/references/policy.md#3-findings)).
+PR review judges from the diff and the checkout; the evidence in
+[evidence](evidence.md#decision-rules) governs deleting existing tests.
 
 ## Protected
 
