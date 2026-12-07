@@ -64,6 +64,7 @@ def test_empty_coverage_test_is_never_a_deletion_candidate(tmp_path):
         json.dumps(
             {
                 "state": "finished",
+                "complete": True,
                 "instance": "worker",
                 "pid": 10,
                 "test": None,
@@ -75,7 +76,7 @@ def test_empty_coverage_test_is_never_a_deletion_candidate(tmp_path):
         + "\n"
         + json.dumps({"state": "started", "instance": "child", **image})
         + "\n"
-        + json.dumps({"state": "finished", "instance": "child", **image, "spawns": []})
+        + json.dumps({"state": "finished", "complete": True, "instance": "child", **image, "spawns": []})
         + "\n",
         encoding="utf-8",
     )

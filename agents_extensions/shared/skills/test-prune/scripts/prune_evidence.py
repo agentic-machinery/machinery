@@ -157,7 +157,8 @@ def _valid_record(record: Any) -> bool:
     spawns = record.get("spawns")
     return (
         record.get("state") == "finished"
-        and set(record) == _START_FIELDS | {"spawns"}
+        and set(record) == _START_FIELDS | {"spawns", "complete"}
+        and isinstance(record.get("complete"), bool)
         and (test is None or isinstance(test, str))
         and isinstance(spawns, list)
         and all(
@@ -185,15 +186,18 @@ def child_processes(process_files: list[Path]) -> dict[str, dict[str, Any]]:
     start runs and a digest of the argv that image receives ("" when unknown). A child image
     placed under a test writes a ``started`` record before its code runs and a ``finished`` one
     (same ``instance``) after its coverage is saved, with its pid, node id, binary and argv
-    digest. A start is answered only by a finished image of the same test, pid, image and argv, so
+    digest, and whether it is ``complete`` (nothing could run after its snapshot: no other thread,
+    signal handler or audit hook, a start in progress, or a way out that runs program code). A
+    start is answered only by a complete image of the same test, pid, image and argv, so
     a Python image that replaced another program (a shell that ran git, or a Python started with
     -S, then an exec of Python) cannot answer that program's start; an instrumented ``exec`` adds
     one more start of the same pid, which the new image must answer. An image started and not
-    finished ran code that was not measured (it was killed, displaced, outlived its test, failed to
+    finished completely ran code that was not measured (it was killed, displaced, outlived its test, failed to
     save or lost a start), so its test is incomplete even when a later image of the same pid
     answers the start. Anything else (a non-Python program, another interpreter, a sandbox,
-    ``os.system``) is unanswered, so the test's coverage is incomplete. ``processes`` also counts
-    measured descendants of an unmeasured program (a Python hook under git or bash): their arcs
+    ``os.system``) is unanswered, so the test's coverage is incomplete. ``processes`` counts every
+    image saved under the test, complete or not (its arcs are attributed), including measured
+    descendants of an unmeasured program (a Python hook under git or bash): their arcs
     are attributed to the test, but the program between them was not measured.
     """
     starts: dict[tuple[str, int | None, str, str], int] = defaultdict(int)
@@ -201,6 +205,7 @@ def child_processes(process_files: list[Path]) -> dict[str, dict[str, Any]]:
     # Finished images by instance: an image counts once however many records it wrote.
     measured: dict[tuple[str, int, str, str], set[str]] = defaultdict(set)
     started: dict[str, set[str]] = defaultdict(set)
+    saved: dict[str, set[str]] = defaultdict(set)
     workers: set[str] = set()
     finished: set[str] = set()
     for path, record in _json_lines(process_files):
@@ -213,9 +218,14 @@ def child_processes(process_files: list[Path]) -> dict[str, dict[str, Any]]:
             else:
                 started[test].add(instance)
             continue
-        finished.add(instance)
         if test:
-            measured[(test, record["pid"], record["executable"], record["argv"])].add(instance)
+            saved[test].add(instance)
+        # Only a complete image (nothing could run after its snapshot) answers a start or finishes
+        # its started record; an incomplete one's arcs are still attributed to its test.
+        if record["complete"]:
+            finished.add(instance)
+            if test:
+                measured[(test, record["pid"], record["executable"], record["argv"])].add(instance)
         for started_by, child, program, image, image_argv in record["spawns"]:
             starts[(started_by, child, image, image_argv)] += 1
             programs[(started_by, child, image, image_argv)].append(program)
@@ -233,7 +243,7 @@ def child_processes(process_files: list[Path]) -> dict[str, dict[str, Any]]:
             test, {"started": 0, "measured": 0, "processes": 0, "unfinished": 0, "unmeasured_programs": []}
         )
 
-    for (test, *_), instances in measured.items():
+    for test, instances in saved.items():
         row_of(test)["processes"] += len(instances)
     for test, instances in started.items():
         row_of(test)["unfinished"] += len(instances - finished)

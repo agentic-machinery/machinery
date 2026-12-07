@@ -30,11 +30,13 @@ before an `exec`, a `finished` record for the same image instance; nothing is un
 `subprocess`'s `preexec_fn` included) is a new image that starts its own measurement in an
 `os.register_at_fork` callback, as coverage's `patch = fork` does. That callback and the at-exit
 save are registered before the program's code runs, so the program's fork callbacks and
-`atexit` handlers (inherited ones included) run while a measurement is current. An image does
-not finish while another thread is alive, while a Python signal handler is set, or once an audit
-hook was added: their code could run after the save. It saves before `os._exit` only for an
-exact `int` status and before an `exec` only for exact path, argv and env types, whose native
-conversion runs no program code. A child whose program adds an audit hook reads and writes
+`atexit` handlers (inherited ones included) run while a measurement is current. Its finished
+record says whether it is complete: not while another thread is alive, a Python signal handler is
+set or an audit hook was added, nor at an `os._exit` without an exact `int` status or an `exec`
+without exact path, argv and env types, since that code could run after the save. An incomplete
+image's arcs are still attributed to its test, but it answers no start. The test suite installs an
+audit hook in many children (the cursor exec tripwire's `sitecustomize`), and those children are
+attributed but not complete. A child whose program adds an audit hook reads and writes
 nothing more for the recorder (the hook would see it). A `subprocess` start with `preexec_fn`, and
 an `os.fork` in a process with an audit hook, are recorded unanswered and their children are not
 restarted, so no recorder file event precedes `preexec_fn` or the fork child's code. Each

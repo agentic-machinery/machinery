@@ -35,7 +35,8 @@ start-up is not measured, and once another measurement starts (coverage pauses o
 never touches its coverage again. A child never finishes while another thread is alive, while a
 Python signal handler is set, after an audit hook was added, or at an ``os._exit`` or ``exec``
 whose arguments the native call would convert by running program code: that code could run
-after the save. Every such image is started and never finished. A child whose program adds an
+after the save. Such an image still saves (its arcs are attributed) but its finished record
+says it is not complete, so it answers no start. A child whose program adds an
 audit hook does no more recorder file I/O (the hook would see it), and no process restarts a
 fork child after an audit hook exists or before ``preexec_fn`` runs: those starts are recorded
 unanswered.
@@ -466,8 +467,9 @@ class _Process:
         _install_exit_hooks(self)
         self.abandoned = False
 
-    def finish(self) -> None:
-        """Save coverage and write the process record, once per image."""
+    def finish(self, plain: bool = True) -> None:
+        """Save coverage and write the process record, once per image. ``plain``: the way out runs
+        no program code after the save (an exact exit status or exec arguments)."""
         pid = os.getpid()
         if self.finished_pid == pid:
             return
@@ -480,28 +482,32 @@ class _Process:
             # analysis refuses the run (its tests' starts, or their in-process arcs, are lost). Not
             # stopped: a stop while a test's own coverage is on top prints and raises.
             self.cov.save()
-            self._write_finished(pid)
+            self._write_finished(pid, True)
             if self.directory:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(os.path.join(self.directory, "worker", str(pid)))
             return
-        # A child never raises or prints here (an atexit error would reach its stderr). It writes no
-        # finished record, so its test stays unknown, when it may not measure, its save fails, a
-        # start is in progress, an audit hook was added, another thread is alive or a Python signal
-        # handler is set: code that they run after the check or the save is not measured (and
-        # another thread could start a coverage that pauses ours). Coverage is saved without being
-        # stopped: a stop would race such a thread's Coverage.start (coverage prints to stdout).
+        # A child never raises or prints here (an atexit error would reach its stderr). One it may
+        # not measure (displaced, abandoned, outlived its test) or whose save fails writes no
+        # finished record. Otherwise it saves (its arcs are attributed to its test) and records
+        # whether it is complete: not when a start is in progress, an audit hook was added, another
+        # thread is alive, a Python signal handler is set or the way out converts arguments by
+        # running program code, since code run after the snapshot is not measured. Only a complete
+        # image answers a start or finishes its started record. Coverage is saved without being
+        # stopped: a stop would race another thread's Coverage.start (coverage prints to stdout).
         try:
-            if self.launches or _audit_hooks or _other_threads() or _signal_handlers() or not self._measuring():
+            if not self._measuring():
                 return
+            complete = plain and not (self.launches or _audit_hooks or _other_threads() or _signal_handlers())
             self.cov.save()
-            self._write_finished(pid)
+            self._write_finished(pid, complete)
         except Exception:
             return
 
-    def _write_finished(self, pid: int) -> None:
+    def _write_finished(self, pid: int, complete: bool) -> None:
         record = {
             "state": "finished",
+            "complete": complete,
             "instance": self.instance,
             "pid": pid,
             "test": self.test if self.child else None,
@@ -625,9 +631,9 @@ def _install_spawn_recorder(process: _Process) -> None:
             process.launched(token)
         # The native call converts path, argv and env after the save: only exact standard types
         # run no program code there (os.environ's mapping is the standard library's). Otherwise
-        # the image stays unfinished.
-        if process.child and _plain_exec_args(args, kwargs):
-            process.finish()
+        # the image is not complete.
+        if process.child:
+            process.finish(_plain_exec_args(args, kwargs))
         try:
             return original(*args, **kwargs)
         except BaseException:
@@ -710,9 +716,9 @@ def _install_exit_hooks(process: _Process) -> None:
     """
 
     def exit_(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-        # Any other status runs Python in the native call (__index__) after the save, or fails (not
-        # a C int) and the program goes on: no save then (the image stays unfinished, or finishes
-        # at exit).
+        # Any other status runs Python in the native call (__index__) after a save, or fails (not a
+        # C int) and the program goes on: no save here. If it exits, the image never finishes; if
+        # it goes on, it finishes at its real way out.
         if len(args) == 1 and not kwargs and type(args[0]) is int and -(2**31) <= args[0] < 2**31:
             for measured in _process:
                 measured.finish()
