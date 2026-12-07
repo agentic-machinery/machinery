@@ -136,3 +136,5 @@ external_recipients:
   - dot
   - mac-agent
   - jean
+  # Reserved canary inbox drained only by the daily host verifier (#2040).
+  - host-verify-canary
