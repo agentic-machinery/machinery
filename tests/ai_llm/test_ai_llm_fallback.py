@@ -26,20 +26,9 @@ def isolate_gemini_auth_state(monkeypatch, tmp_path):
     )
 
 
-def test_build_gemini_ladder_keeps_hydrogen_on_agy_only():
-    ladder = build_gemini_ladder(allowed_auth_modes=("api", "oauth"))
-
-    assert [(r.cli, r.model, r.auth_mode) for r in ladder] == [
-        ("agy-cli", AGY_GEMINI_MODEL, None),
-    ]
-    assert [r.index for r in ladder] == [1]
-    assert all(r.total == 1 for r in ladder)
-
-
-def test_build_gemini_ladder_without_api_key_keeps_agy_rung():
-    ladder = build_gemini_ladder(
-        allowed_auth_modes=("oauth",),
-    )
+@pytest.mark.parametrize("auth_modes", [("api", "oauth"), ("oauth",)], ids=["api-oauth", "oauth-only"])
+def test_build_gemini_ladder_keeps_hydrogen_on_agy_only(auth_modes):
+    ladder = build_gemini_ladder(allowed_auth_modes=auth_modes)
 
     assert [(r.cli, r.model, r.auth_mode) for r in ladder] == [
         ("agy-cli", AGY_GEMINI_MODEL, None),

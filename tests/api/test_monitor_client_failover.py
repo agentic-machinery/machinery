@@ -170,25 +170,6 @@ def test_monitor_client_get_all_fail(monkeypatch: pytest.MonkeyPatch) -> None:
         client._get("/api/state/summary")
 
 
-def test_monitor_client_get_http_error_does_not_failover(monkeypatch: pytest.MonkeyPatch) -> None:
-    """HTTP 404 from host A is an application response, not a transport error, so no failover."""
-    calls: list[str] = []
-
-    def fake_urlopen(req: urllib.request.Request, timeout: float = 3.0) -> _FakeResponse:
-        url = req.full_url
-        calls.append(url)
-        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-
-    client = MonitorClient(base_urls=["http://host-a:8765", "http://host-b:8765"])
-    status, _body, _ = client._get("/api/missing")
-
-    assert status == 404
-    assert len(calls) == 1
-    assert calls[0] == "http://host-a:8765/api/missing"
-
-
 @pytest.mark.parametrize("status", [502, 503, 504])
 def test_monitor_client_get_failover_on_ambiguous_transport_statuses(
     monkeypatch: pytest.MonkeyPatch, status: int
@@ -213,11 +194,21 @@ def test_monitor_client_get_failover_on_ambiguous_transport_statuses(
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize("status", [500, 501, 408, 429])
+@pytest.mark.parametrize(
+    ("status", "path"),
+    [
+        (500, "/api/state/summary"),
+        (501, "/api/state/summary"),
+        (408, "/api/state/summary"),
+        (429, "/api/state/summary"),
+        (404, "/api/missing"),
+    ],
+    ids=["500", "501", "408", "429", "404"],
+)
 def test_monitor_client_get_does_not_failover_on_application_statuses(
-    monkeypatch: pytest.MonkeyPatch, status: int
+    monkeypatch: pytest.MonkeyPatch, status: int, path: str
 ) -> None:
-    """500/501/408/429 are always application-origin answers and never trigger a hop."""
+    """404/500/501/408/429 are always application-origin answers and never trigger a hop."""
     calls: list[str] = []
 
     def fake_urlopen(req: urllib.request.Request, timeout: float = 3.0) -> _FakeResponse:
@@ -228,10 +219,11 @@ def test_monitor_client_get_does_not_failover_on_application_statuses(
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
     client = MonitorClient(base_urls=["http://host-a:8765", "http://host-b:8765"])
-    resp_status, _body, _ = client._get("/api/state/summary")
+    resp_status, _body, _ = client._get(path)
 
     assert resp_status == status
     assert len(calls) == 1
+    assert calls[0] == f"http://host-a:8765{path}"
 
 
 def test_monitor_client_get_does_not_failover_on_app_origin_503(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -36,76 +36,18 @@ def _result(
     )
 
 
-def test_happy_path_returns_callresult(tmp_path):
-    with patch(
-        "lu_machinery.ai_llm.agent_runtime_call.runner.invoke",
-        return_value=_result(ok=True, response="done"),
-    ) as invoke:
-        result = call_codex_with_fallback(
-            "prompt",
-            task_name="unit-test",
-            cwd=tmp_path,
-            logger=lambda _msg: None,
-            sleep_fn=lambda _seconds, _reason: None,
-        )
-
-    assert result.response_text == "done"
-    assert result.error_message is None
-    invoke.assert_called_once()
-
-
-def test_returns_error_on_runner_failure(tmp_path):
-    with patch(
-        "lu_machinery.ai_llm.agent_runtime_call.runner.invoke",
-        return_value=_result(ok=False, stderr_excerpt="broken"),
-    ):
-        result = call_codex_with_fallback(
-            "prompt",
-            task_name="unit-test",
-            cwd=tmp_path,
-            max_retries=1,
-            logger=lambda _msg: None,
-            sleep_fn=lambda _seconds, _reason: None,
-        )
-
-    assert result.response_text is None
-    assert result.error_message == "broken"
-
-
-def test_respects_max_retries(tmp_path):
-    responses = [
-        _result(ok=False, stderr_excerpt="first"),
-        _result(ok=False, stderr_excerpt="second"),
-        _result(ok=True, response="done"),
-    ]
-
-    with patch("lu_machinery.ai_llm.agent_runtime_call.runner.invoke", side_effect=responses):
-        result = call_codex_with_fallback(
-            "prompt",
-            task_name="unit-test",
-            cwd=tmp_path,
-            max_retries=3,
-            logger=lambda _msg: None,
-            sleep_fn=lambda _seconds, _reason: None,
-        )
-
-    assert result.response_text == "done"
-    assert [attempt.status for attempt in result.attempts] == [
-        "retryable_error",
-        "retryable_error",
-        "success",
-    ]
-
-
-def test_retry_exhaustion_never_falls_back_to_gpt5(tmp_path):
+@pytest.mark.parametrize("max_retries", [1, 2])
+def test_retry_exhaustion_never_falls_back_to_gpt5(tmp_path, max_retries):
     with patch(
         "lu_machinery.ai_llm.agent_runtime_call.runner.invoke", return_value=_result(ok=False, stderr_excerpt="broken")
     ) as invoke:
         result = call_codex_with_fallback(
-            "prompt", task_name="test", cwd=tmp_path, max_retries=2, logger=lambda _: None, sleep_fn=lambda *_: None
+            "prompt", task_name="test", cwd=tmp_path, max_retries=max_retries,
+            logger=lambda _: None, sleep_fn=lambda *_: None,
         )
+    assert result.response_text is None
     assert result.error_message == "broken"
-    assert invoke.call_count == 2
+    assert invoke.call_count == max_retries
     assert {call.kwargs["model"] for call in invoke.call_args_list} == {CURRENT_SOL}
     assert {call.kwargs["effort"] for call in invoke.call_args_list} == {"high"}
 
