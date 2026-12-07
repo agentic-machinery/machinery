@@ -33,11 +33,15 @@ measurement later writes no record).
 
 Every measuring process (worker or child) also records the children it started
 (`_posixsubprocess.fork_exec`, `os.fork`/`forkpty`, `posix_spawn`, `os.system`, `os.execv`/`execve`)
-with their pids and the real path of the program each start runs first: the executable, the
-absolute interpreter of a `#!` script, or the absolute COMMAND of `env [-i] [-u NAME]
-[NAME=VALUE]... COMMAND`. A start is answered only by a measured process of the same test, pid and
-interpreter, so a Python image that replaced another program (a shell that ran git, then exec'd
-Python) does not answer the shell's start. A test's coverage is complete only when every child it
+with their pids, the real path of the program image each start runs first and a digest of the
+argv that image receives: the executable, the absolute interpreter of a `#!` script (with the argv
+the kernel builds), or the absolute COMMAND of `env [-i] [-u NAME] [NAME=VALUE]... COMMAND`. A
+measured process records its binary (`/proc/self/exe`) and a digest of `sys.orig_argv`. A start
+is answered only by a measured process of the same test, pid, image and argv, so a Python image
+that replaced another program (a shell that ran git, or a Python started with `-S`, then an exec
+of Python) does not answer that program's start. Inspecting a start never changes it: arguments
+are read only as `str`, `bytes` or standard `pathlib` paths, and only regular files are read,
+without blocking. A test's coverage is complete only when every child it
 started, at any depth, was measured: a non-Python program (git, bash, node), another interpreter, a sandbox that hides
 the record directory, `os.system` (no pid), a process ended by a signal or otherwise before it
 saved, one that outlived its test, or one displaced by its own coverage leaves the test

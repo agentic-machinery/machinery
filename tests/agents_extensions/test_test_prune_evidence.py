@@ -57,7 +57,7 @@ def test_empty_coverage_test_is_never_a_deletion_candidate(tmp_path):
         subset: {(-1, 1), (1, 2)},
     })
     # The worker saw two starts: a measured Python child (pid 11) and git (pid 12), which is not.
-    python, git = "/opt/python/bin/python3.14", "/usr/bin/git"
+    python, git, argv = "/opt/python/bin/python3.14", "/usr/bin/git", "sha256-of-the-child-argv"
     processes = tmp_path / "processes.jsonl"
     processes.write_text(
         json.dumps(
@@ -65,11 +65,12 @@ def test_empty_coverage_test_is_never_a_deletion_candidate(tmp_path):
                 "pid": 10,
                 "test": None,
                 "executable": python,
-                "spawns": [[child, 11, "python", python], [child, 12, "git", git]],
+                "argv": "worker",
+                "spawns": [[child, 11, "python", python, argv], [child, 12, "git", git, "git-argv"]],
             }
         )
         + "\n"
-        + json.dumps({"pid": 11, "test": child, "executable": python, "spawns": []})
+        + json.dumps({"pid": 11, "test": child, "executable": python, "argv": argv, "spawns": []})
         + "\n",
         encoding="utf-8",
     )

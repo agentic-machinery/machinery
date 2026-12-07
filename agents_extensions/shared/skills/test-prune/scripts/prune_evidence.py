@@ -146,59 +146,62 @@ def child_processes(process_files: list[Path]) -> dict[str, dict[str, Any]]:
     the programs of unanswered starts.
 
     Every measuring process (pytest worker or measured child) records the children it started as
-    ``[node id, pid or null, program, image]``, ``image`` being the real path of the program the
-    start runs first ("" when unknown); a measured child records its pid, node id and interpreter
-    after its coverage is saved. A start is answered only by a measured process of the same test,
-    pid and interpreter as its image, so a Python image that replaced another program (a shell that
-    ran git, then exec'd Python) cannot answer that program's start; an instrumented ``exec`` adds
-    one more start of the same pid, which the new image must answer. Anything else (a non-Python
+    ``[node id, pid or null, program, image, argv]``: the real path of the first program image the
+    start runs and a digest of the argv that image receives ("" when unknown). A measured child
+    records its pid, node id, binary and argv digest after its coverage is saved. A start is
+    answered only by a measured process of the same test, pid, image and argv, so a Python image
+    that replaced another program (a shell that ran git, or a Python started with -S, then an exec
+    of Python) cannot answer that program's start; an instrumented ``exec`` adds one more start of
+    the same pid, which the new image must answer. Anything else (a non-Python
     program, another interpreter, a sandbox, a process ended before it saved, ``os.system``) is
     unmeasured, so the test's coverage is incomplete. ``processes`` also counts measured
     descendants of an unmeasured program (a Python hook under git or bash): their arcs are
     attributed to the test, but the program between them was not measured.
     """
-    starts: dict[tuple[str, int | None, str], int] = defaultdict(int)
-    programs: dict[tuple[str, int | None, str], list[str]] = defaultdict(list)
-    measured: dict[tuple[str, int, str], int] = defaultdict(int)
+    starts: dict[tuple[str, int | None, str, str], int] = defaultdict(int)
+    programs: dict[tuple[str, int | None, str, str], list[str]] = defaultdict(list)
+    measured: dict[tuple[str, int, str, str], int] = defaultdict(int)
     for path, record in _json_lines(process_files):
         if not isinstance(record, dict):
             raise EvidenceError(f"process_record_invalid: {path}")
-        spawns, test, pid, executable = (record.get(k) for k in ("spawns", "test", "pid", "executable"))
+        spawns, test, pid, executable, argv = (record.get(k) for k in ("spawns", "test", "pid", "executable", "argv"))
         if (
             not isinstance(spawns, list)
             or not isinstance(pid, int)
             or not (test is None or isinstance(test, str))
             or not isinstance(executable, str)
+            or not isinstance(argv, str)
             or not all(
                 isinstance(s, list)
-                and len(s) == 4
+                and len(s) == 5
                 and isinstance(s[0], str)
                 and (s[1] is None or isinstance(s[1], int))
-                and isinstance(s[2], str)
-                and isinstance(s[3], str)
+                and all(isinstance(field, str) for field in s[2:])
                 for s in spawns
             )
         ):
             raise EvidenceError(f"process_record_invalid: {path}")
         if test:
-            measured[(test, pid, executable)] += 1
-        for started_by, child, program, image in spawns:
-            starts[(started_by, child, image)] += 1
-            programs[(started_by, child, image)].append(program)
+            measured[(test, pid, executable, argv)] += 1
+        for started_by, child, program, image, image_argv in spawns:
+            starts[(started_by, child, image, image_argv)] += 1
+            programs[(started_by, child, image, image_argv)].append(program)
     tests: dict[str, dict[str, Any]] = {}
 
     def row_of(test: str) -> dict[str, Any]:
         return tests.setdefault(test, {"started": 0, "measured": 0, "processes": 0, "unmeasured_programs": []})
 
-    for (test, _pid, _executable), count in measured.items():
+    for (test, *_), count in measured.items():
         row_of(test)["processes"] += count
-    for (test, child, image), count in starts.items():
+    for key, count in starts.items():
+        test, child, image, image_argv = key
         row = row_of(test)
-        answered = min(count, measured.get((test, child, image), 0)) if child is not None and image else 0
+        known = child is not None and image and image_argv
+        answered = min(count, measured.get((test, child, image, image_argv), 0)) if known else 0
         row["started"] += count
         row["measured"] += answered
         # Which start of a pid went unanswered is unknowable; report the programs of the later ones.
-        row["unmeasured_programs"].extend(programs[(test, child, image)][answered:])
+        row["unmeasured_programs"].extend(programs[key][answered:])
     for row in tests.values():
         row["unmeasured_programs"].sort()
     return tests

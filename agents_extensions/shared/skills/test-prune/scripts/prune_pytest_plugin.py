@@ -29,16 +29,17 @@ coverage.py is left alone: one already measuring at start-up is not measured, an
 measurement starts (coverage pauses ours) the hook never touches its coverage again.
 
 Every measuring process writes ``<prefix>.process.<pid>.<random>.json``: its pid, its test (null
-for a worker), its interpreter (real path) and the children it started, as ``[node id, child pid
-or null, program, image]``. ``image`` is the real path of the program the start runs: the
-executable, the absolute interpreter of a ``#!`` script, or the absolute COMMAND of ``env [-i]
-[-u NAME] [NAME=VALUE]... COMMAND``; "" when it cannot be told. A child writes its record after
+for a worker), its binary (``/proc/self/exe``), a digest of its ``sys.orig_argv`` and the children
+it started, as ``[node id, child pid or null, program, image, argv]``. ``image`` and ``argv`` name
+the first program image the start runs and a digest of the argv it receives: the executable, the
+absolute interpreter of a ``#!`` script (with the argv the kernel builds), or the absolute
+COMMAND of ``env [-i] [-u NAME] [NAME=VALUE]... COMMAND``; "" when it cannot be told. A child writes its record after
 its data is saved; a worker writes it before, so a lost worker save leaves tests without arcs
 (unknown) rather than with arcs and no spawn record.
 
 ``prune_evidence.py redundancy`` answers a start only with a measured process of the same test,
-pid and interpreter as the start's image, so a later Python image cannot answer the start of a
-program that ran before it (a shell that runs git, then execs Python). A test whose every start
+pid, image and argv, so a later Python image cannot answer the start of a program that ran before
+it (a shell that runs git, or a Python started with -S, then an exec of Python). A test whose every start
 is answered has complete coverage; any other child (a non-Python program such as git or bash,
 another interpreter, a sandbox, a process ended by a signal or otherwise before it saved, one
 that outlived its test or ran its own coverage) leaves the test's evidence unknown. Spawns are
@@ -93,75 +94,113 @@ def _write_atomic(path: str, text: str) -> None:
     os.replace(temporary, path)
 
 
-def _text(value: Any) -> str:
-    return os.fsdecode(value) if isinstance(value, (bytes, str, os.PathLike)) else str(value)
+def _bytes(value: Any) -> bytes | None:
+    """``value`` as bytes when it is ``str``, ``bytes`` or a standard ``pathlib`` path; else None.
+
+    Never calls a caller's own ``__fspath__``: converting its object again could change what it
+    sees. A ``pathlib`` path whose ``__fspath__`` is the standard library's is pure.
+    """
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, str):
+        return os.fsencode(value)
+    pathlib = sys.modules.get("pathlib")
+    if (
+        pathlib is not None
+        and isinstance(value, pathlib.PurePath)
+        and getattr(type(value), "__fspath__", None) is pathlib.PurePath.__fspath__
+    ):
+        return os.fsencode(os.fspath(value))
+    return None
 
 
 def _program(value: Any) -> str:
     """Base name of the program a spawn call runs (argv[0] or the path), for the report only."""
     if isinstance(value, (list, tuple)):
-        value = value[0] if value else ""
-    return os.path.basename(_text(value)) or "?"
+        value = value[0] if value else None
+    name = _bytes(value)
+    return os.fsdecode(os.path.basename(name)) if name else "?"
 
 
-def _image(path: str) -> str:
-    """Real path of the program an exec of ``path`` runs: the file, or the absolute interpreter of
-    its ``#!`` line; "" when the interpreter is looked up on PATH (``#!/usr/bin/env name``)."""
-    real = os.path.realpath(path)
-    try:
-        with open(real, "rb") as handle:
-            head = handle.read(256)
-    except OSError:
-        return real
-    if not head.startswith(b"#!"):
-        return real
-    words = head[2:].split(b"\n", 1)[0].split()
-    if not words or not words[0].startswith(b"/"):
-        return ""
-    interpreter = os.path.realpath(os.fsdecode(words[0]))
-    return "" if os.path.basename(interpreter) == "env" else interpreter
+def _argv_digest(argv: list[bytes]) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    for word in argv:
+        digest.update(len(word).to_bytes(8, "big") + word)
+    return digest.hexdigest()
 
 
-def _env_command(argv: list[str]) -> str:
-    """The absolute COMMAND of ``env [-i] [-u NAME] [NAME=VALUE]... COMMAND [ARG]...``, else ""."""
+def _env_command(argv: list[bytes]) -> int | None:
+    """Index of the absolute COMMAND in ``env [-i] [-u NAME] [NAME=VALUE]... COMMAND [ARG]...``."""
     index = 1
-    while index < len(argv) and argv[index].startswith("-"):
+    while index < len(argv) and argv[index].startswith(b"-"):
         option = argv[index]
-        if option in ("-i", "--ignore-environment") or option.startswith("--unset="):
+        if option in (b"-i", b"--ignore-environment") or option.startswith(b"--unset="):
             index += 1
-        elif option == "-u":
+        elif option == b"-u":
             index += 2
-        elif option == "--":
+        elif option == b"--":
             index += 1
             break
         else:
-            return ""
-    while index < len(argv) and "=" in argv[index]:
+            return None
+    while index < len(argv) and b"=" in argv[index]:
         index += 1
-    return argv[index] if index < len(argv) and argv[index].startswith("/") else ""
+    return index if index < len(argv) and argv[index].startswith(b"/") else None
 
 
-def _started_image(path: str, argv: Any) -> str:
-    """Real path of the program a start of ``path`` with ``argv`` runs first, or "" if unknown.
+def _launch(path: Any, argv: Any, cwd: Any = None, depth: int = 0) -> tuple[str, str]:
+    """(real path, argv digest) of the first program image an exec of ``path`` with ``argv`` runs.
 
-    coreutils ``env`` only replaces itself with COMMAND, so the image is COMMAND's.
+    The image is the file itself; for a ``#!`` script, its absolute interpreter, with the argv the
+    kernel builds (interpreter, optional argument, script path, the script's arguments); for
+    coreutils ``env``, its absolute COMMAND with the tail of argv. ("", "") when it cannot be told,
+    which a measurement never answers. Only regular files are read, without blocking.
     """
-    image = _image(path)
-    if os.path.basename(image) == "env":
-        command = _env_command([_text(word) for word in argv or ()])
-        return _image(command) if command else ""
-    return image
+    import stat
+
+    name, words = _bytes(path), [_bytes(word) for word in argv or ()]
+    if name is None or not words or any(word is None for word in words) or depth > 2:
+        return "", ""
+    words_ = [word for word in words if word is not None]
+    if not os.path.isabs(name):
+        base = os.getcwdb() if cwd is None else _bytes(cwd)
+        if base is None:
+            return "", ""
+        name_at = os.path.join(base, name)
+    else:
+        name_at = name
+    real = os.path.realpath(name_at)
+    if not stat.S_ISREG(os.stat(real).st_mode):
+        return "", ""
+    handle = os.open(real, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        head = os.read(handle, 256)
+    finally:
+        os.close(handle)
+    if head.startswith(b"#!"):
+        # As the kernel reads it: the interpreter, then the rest of the line as one optional argument.
+        parts = head[2:].split(b"\n", 1)[0].strip().split(None, 1)
+        if not parts or not parts[0].startswith(b"/"):
+            return "", ""
+        script = [parts[0], *parts[1:], name, *words_[1:]]
+        return _launch(parts[0], script, cwd, depth + 1)
+    if os.path.basename(real) == b"env":
+        index = _env_command(words_)
+        return ("", "") if index is None else _launch(words_[index], words_[index:], cwd, depth + 1)
+    return os.fsdecode(real), _argv_digest(words_)
 
 
-def _resolve(name: str) -> str:
-    """``name`` as ``posix_spawnp`` finds it on this process's PATH ("" when not found)."""
-    if "/" in name:
+def _resolve(name: bytes) -> bytes | None:
+    """``name`` as ``posix_spawnp`` finds it on this process's PATH (None when not found)."""
+    if b"/" in name:
         return name
-    for directory in os.environ.get("PATH", os.defpath).split(os.pathsep):
-        candidate = os.path.join(directory or ".", name)
+    for directory in os.environb.get(b"PATH", os.fsencode(os.defpath)).split(b":"):
+        candidate = os.path.join(directory or b".", name)
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
-    return ""
+    return None
 
 
 class _Process:
@@ -175,7 +214,9 @@ class _Process:
         self.child = child
         # The pytest worker whose current test this process runs for (its own pid for a worker).
         self.worker = worker
-        self.executable = os.path.realpath(sys.executable)
+        # This image as a start would name it: the binary the kernel runs and the argv it was given.
+        self.executable = os.path.realpath("/proc/self/exe")
+        self.argv = _argv_digest([os.fsencode(word) for word in sys.orig_argv])
         self.spawns: list[list[Any]] = []
         self.reported = self._reported_before = 0
         self.finished_pid = 0
@@ -233,14 +274,17 @@ class _Process:
                 with contextlib.suppress(OSError):
                     os.unlink(path)
 
-    def spawned(self, pid: int | None, program: str, image: Any, *, exec_: bool = False) -> list[Any] | None:
-        """Record one start (never raises: a start that cannot be published stays unanswered)."""
+    def spawned(self, pid: int | None, program: str, launch: Any, *, exec_: bool = False) -> list[Any] | None:
+        """Record one start (never raises: a start that cannot be published stays unanswered).
+
+        ``launch`` returns the (image, argv digest) of the first program image the start runs.
+        """
         if not self.test:
             return None
-        start = [self.test, pid, program, ""]
+        start = [self.test, pid, program, "", ""]
         self.spawns.append(start)
         try:
-            start[3] = image() if callable(image) else image
+            start[3], start[4] = launch()
             # After an exec the new image finds its test through the record that placed this process.
             if pid and self.directory and not exec_:
                 import json
@@ -295,13 +339,20 @@ class _Process:
             return None
 
     def undo_exec(self, start: list[Any] | None, record: str | None) -> None:
-        """The exec failed and this image goes on: as if it had not been tried."""
+        """The exec failed and this image goes on: as if it had not been tried. The measurement
+        resumes only if no other collector started meanwhile (an audit hook on the exec could);
+        otherwise this process is no longer measured."""
+        import coverage
+
         with contextlib.suppress(Exception):
             if record:
                 os.unlink(record)
                 self.reported = self._reported_before
                 self.finished_pid = 0
-                self.cov.start()
+                if self.displaced or coverage.Coverage.current() is not None:
+                    self.abandoned = True
+                else:
+                    self.cov.start()
             # By identity: an equal start earlier in the list may already be reported.
             for index in range(len(self.spawns) - 1, -1, -1):
                 if self.spawns[index] is start:
@@ -316,6 +367,7 @@ class _Process:
             "pid": pid,
             "test": self.test if self.child else None,
             "executable": self.executable,
+            "argv": self.argv,
             "spawns": spawns,
         }
         stem = f"{self.prefix}.process.{pid}.{os.urandom(6).hex()}"
@@ -344,26 +396,32 @@ def _install_spawn_recorder(process: _Process) -> None:
     import _posixsubprocess
     import subprocess
 
+    # Every wrapper calls the native function first and inspects its arguments only inside
+    # spawned()'s guard, never through __fspath__: recording must not change the launch.
     def fork_exec(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         pid = original(*args, **kwargs)
-        argv = args[0] if args else ()
 
-        def image() -> str:
-            # The C code execs the first candidate that runs; the same test picks it here.
+        def launch() -> tuple[str, str]:
+            # The C code execs the first candidate that runs, resolved from the child's cwd.
+            cwd = args[4] if len(args) > 4 else None
             for candidate in args[1] if len(args) > 1 and args[1] else ():
-                path = os.fsdecode(candidate)
-                if os.path.isfile(path) and os.access(path, os.X_OK):
-                    return _started_image(path, argv)
-            return ""
+                name = _bytes(candidate)
+                base = os.getcwdb() if cwd is None else _bytes(cwd)
+                if name is None or base is None:
+                    return "", ""
+                at = os.path.join(base, name)
+                if os.path.isfile(at) and os.access(at, os.X_OK):
+                    return _launch(name, args[0], cwd)
+            return "", ""
 
-        process.spawned(pid, _program(argv), image)
+        process.spawned(pid, _program(args[0] if args else None), launch)
         return pid
 
     def fork(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         result = original(*args, **kwargs)
         pid = result[0] if isinstance(result, tuple) else result
         if pid:
-            process.spawned(pid, "fork", process.executable)
+            process.spawned(pid, "fork", lambda: (process.executable, process.argv))
         else:
             # A failure leaves the child unmeasured (no record), which keeps its test unknown.
             with contextlib.suppress(Exception):
@@ -373,29 +431,30 @@ def _install_spawn_recorder(process: _Process) -> None:
     def posix_spawn_with(search: bool) -> Any:
         def posix_spawn(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
             pid = original(*args, **kwargs)
-            path = _text(args[0] if args else kwargs.get("path", ""))
-            argv = args[1] if len(args) > 1 else kwargs.get("argv", ())
+            path = args[0] if args else kwargs.get("path")
+            argv = args[1] if len(args) > 1 else kwargs.get("argv")
 
-            def image() -> str:
-                found = _resolve(path) if search else path
-                return _started_image(found, argv) if found else ""
+            def launch() -> tuple[str, str]:
+                name = _bytes(path)
+                found = (_resolve(name) if search else name) if name is not None else None
+                return _launch(found, argv) if found is not None else ("", "")
 
-            process.spawned(pid, _program(path), image)
+            process.spawned(pid, _program(path), launch)
             return pid
 
         return posix_spawn
 
     def system(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         # os.system reports no pid: its shell can never be matched to a measurement.
-        process.spawned(None, "sh", "")
+        process.spawned(None, "sh", lambda: ("", ""))
         return original(*args, **kwargs)
 
     def exec_(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         # The process becomes another program: save what this image measured, and require the
         # new image (same pid) to be measured too.
-        path = _text(args[0] if args else "")
-        argv = args[1] if len(args) > 1 else ()
-        start = process.spawned(os.getpid(), _program(path), lambda: _started_image(path, argv), exec_=True)
+        path = args[0] if args else kwargs.get("path")
+        argv = args[1] if len(args) > 1 else kwargs.get("argv")
+        start = process.spawned(os.getpid(), _program(path), lambda: _launch(path, argv), exec_=True)
         record = process.finish() if process.child else None
         try:
             return original(*args, **kwargs)
