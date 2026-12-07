@@ -1,0 +1,247 @@
+# Test-prune evidence (agents_extensions/shared/skills/test-prune, card #2240).
+#
+# Opt-in measurements for the weekly test-prune skill; never a gate (ci-gate.yml
+# is machinery's only required workflow). It runs on workflow_dispatch, or on a
+# pull request that carries the label `test-prune-evidence` (the publisher's
+# workflow-run verb starts only allowlisted workflows, so agents opt in with
+# the label on their own PR).
+#
+# - coverage (six shards, the tests.yml split): the [run] files of
+#   tests/machinery_tests.txt at the BASE commit (the first parent of the pull
+#   request's merge commit, or the dispatched ref), against the wheel built from that base, with the skill's
+#   prune_pytest_plugin.py recording per-test coverage contexts (C tracer,
+#   branch arcs over lu_machinery and agents_extensions) and every test that
+#   starts a child process. Test failures do not fail the job: the outcome is
+#   evidence, and the analysis never counts a failed test as covered.
+# - mutate (eight legs): combines the shards, writes the redundancy report
+#   (leg 1), and runs a seeded mutant sample of the installed lu_machinery
+#   (12 modules x 8 mutants, fixed by the seed and the source only) plus one
+#   mutant on each of the three least-covered lines each deleted test covers. Each
+#   mutant runs only the tests whose arcs touch its line, under the tests.yml
+#   environment. On a pull request whose tests differ, the same mutants run
+#   again against the head's tests (deleted tests excluded, new tests in the
+#   same files added). Source outside tests/ must be identical between base
+#   and head, or the after-score is reported as not comparable.
+#   Tests that need TruffleHog or Semgrep (tests.yml installs them for the
+#   prepublication gate) fail here; they count as not passed, never as evidence.
+# - report: joins the legs, compares before and after, and uploads one
+#   artifact `test-prune-evidence` with the JSON reports; the step summary
+#   gives the numbers the skill's evidence table cites.
+#
+# Permissions are read-only, the checkout keeps no token, and tests run under
+# `env -i` with a temporary HOME and TMPDIR, as in tests.yml.
+name: Test prune evidence
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+permissions: {}
+
+concurrency:
+  group: test-prune-evidence-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# Equal to tests.yml (pins.txt is the record; bump them together).
+env:
+  UV_VERSION: "0.13.9"
+  UV_LINUX_X86_64_SHA256: a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5
+  UV_PYTHON_PREFERENCE: only-managed
+  MANIFEST: tests/machinery_tests.txt
+  LEARN_UKRAINIAN_CP_PG_DSN: postgresql://postgres:postgres@localhost:5432/lu
+  PRUNE_TOOLS: prune-head/agents_extensions/shared/skills/test-prune/scripts
+  PRUNE_SEED: test-prune-v1
+
+jobs:
+  coverage:
+    name: coverage (${{ matrix.shard }})
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'test-prune-evidence')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+
+      # On a pull request, github.sha is the merge commit and its first parent is exactly the base it
+      # merges onto (the event's base.sha can lag a moving main). Measure that parent.
+      - name: Check out the base the pull request merges onto
+        if: github.event_name == 'pull_request'
+        run: git checkout --quiet --detach HEAD^1 && git log -1 --format='base %H'
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          path: prune-head
+          sparse-checkout: agents_extensions/shared/skills/test-prune/scripts
+
+      - name: Restore pinned bubblewrap package
+        id: cache-bubblewrap
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/release-cache/bubblewrap/archive.deb
+          key: ci-bubblewrap-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/pins.txt') }}
+
+      - run: bash lu_machinery/ci/test_env.sh start postgres
+        env:
+          BUBBLEWRAP_CACHE_HIT: ${{ steps.cache-bubblewrap.outputs.cache-hit }}
+
+      - uses: ./.github/actions/uv-python # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
+        id: python
+        with:
+          uv-version: ${{ env.UV_VERSION }}
+          uv-sha256: ${{ env.UV_LINUX_X86_64_SHA256 }}
+
+      - name: Install the test environment and the base-built wheel
+        run: bash "$PRUNE_TOOLS/ci_test_env.sh" install
+
+      - name: Read exact Node and npm pins
+        id: node-pins
+        run: bash "$PRUNE_TOOLS/ci_test_env.sh" node-pins >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ steps.node-pins.outputs.node }}
+          check-latest: false
+          package-manager-cache: false
+
+      - name: Seal the release Node dependencies
+        run: bash "$PRUNE_TOOLS/ci_test_env.sh" node-seal
+
+      - run: bash lu_machinery/ci/test_env.sh wait
+
+      - name: pytest with per-test coverage contexts
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: bash "$PRUNE_TOOLS/ci_test_env.sh" coverage "$SHARD" 6
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prune-coverage-${{ matrix.shard }}
+          path: ${{ runner.temp }}/prune/out
+          if-no-files-found: error
+          retention-days: 14
+
+  mutate:
+    name: mutate (${{ matrix.leg }})
+    needs: [coverage]
+    if: ${{ !cancelled() && needs.coverage.result == 'success' }}
+    runs-on: ubuntu-26.04
+    # ci_test_env.sh keeps one leg's worst case (two passes) at about 145 minutes.
+    timeout-minutes: 200
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+
+      # On a pull request, github.sha is the merge commit and its first parent is exactly the base it
+      # merges onto (the event's base.sha can lag a moving main). Measure that parent.
+      - name: Check out the base the pull request merges onto
+        if: github.event_name == 'pull_request'
+        run: git checkout --quiet --detach HEAD^1 && git log -1 --format='base %H'
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          path: prune-head
+
+      - name: Restore pinned bubblewrap package
+        id: cache-bubblewrap
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/release-cache/bubblewrap/archive.deb
+          key: ci-bubblewrap-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/pins.txt') }}
+
+      - run: bash lu_machinery/ci/test_env.sh start postgres
+        env:
+          BUBBLEWRAP_CACHE_HIT: ${{ steps.cache-bubblewrap.outputs.cache-hit }}
+
+      - uses: ./.github/actions/uv-python # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
+        with:
+          uv-version: ${{ env.UV_VERSION }}
+          uv-sha256: ${{ env.UV_LINUX_X86_64_SHA256 }}
+
+      - name: Install the test environment and the base-built wheel
+        run: bash "$PRUNE_TOOLS/ci_test_env.sh" install
+
+      - name: Read exact Node and npm pins
+        id: node-pins
+        run: bash "$PRUNE_TOOLS/ci_test_env.sh" node-pins >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ steps.node-pins.outputs.node }}
+          check-latest: false
+          package-manager-cache: false
+
+      - name: Seal the release Node dependencies
+        run: bash "$PRUNE_TOOLS/ci_test_env.sh" node-seal
+
+      - run: bash lu_machinery/ci/test_env.sh wait
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: prune-coverage-*
+          path: ${{ runner.temp }}/prune/shards
+
+      - name: Mutants before and after
+        env:
+          LEG: ${{ matrix.leg }}
+        run: bash "$PRUNE_TOOLS/ci_test_env.sh" mutate "$LEG" 8
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prune-mutate-${{ matrix.leg }}
+          path: ${{ runner.temp }}/prune/out
+          if-no-files-found: error
+          retention-days: 14
+
+  report:
+    name: report
+    needs: [mutate]
+    if: ${{ !cancelled() && needs.mutate.result == 'success' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          path: prune-head
+          sparse-checkout: agents_extensions/shared/skills/test-prune/scripts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: prune-mutate-*
+          path: ${{ runner.temp }}/prune/legs
+
+      - name: Join the legs and compare
+        run: bash "$PRUNE_TOOLS/ci_test_env.sh" report
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-prune-evidence
+          path: ${{ runner.temp }}/prune/report
+          if-no-files-found: error
+          retention-days: 30

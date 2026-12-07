@@ -177,6 +177,7 @@ tests/agents_extensions/test_session_streams_cli.py
 tests/agents_extensions/test_session_streams_inventory_receipts.py
 tests/agents_extensions/test_shell_redirects.py
 tests/agents_extensions/test_skill_instruction_routes.py
+tests/agents_extensions/test_test_prune_evidence.py
 tests/agents_extensions/test_tool_timing_hook.py
 tests/ai_agent_bridge/test_ab_discuss_bugs.py
 tests/ai_agent_bridge/test_ab_dispatch_wrappers.py
