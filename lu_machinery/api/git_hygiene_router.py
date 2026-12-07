@@ -541,22 +541,19 @@ def _list_worktrees_and_active_ids(project_root: Path, tasks_dir: Path) -> tuple
 
 
 def _protected_worktree_paths(worktrees: list[dict[str, Any]] | None) -> dict[str, str]:
-    # Git lists the primary checkout first, even when invoked from a linked worktree.
-    if not worktrees or not (primary := worktrees[0].get("path")):
-        return {}
-    # The legacy launcher used this exact location. Git quotes the child path iff it quotes the
-    # primary path, since the appended suffix has no characters that need quoting.
-    suffix = "/.worktrees/codex-interactive"
-    interactive = f'{primary[:-1]}{suffix}"' if primary.startswith('"') else f"{primary.rstrip('/')}{suffix}"
-    return {primary: "primary checkout", interactive: "interactive session (contains 'interactive' in path)"}
+    protected = {}
+    for index, record in enumerate(worktrees or []):
+        if not (path := record.get("path")):
+            continue
+        # Git lists the primary checkout first, even when invoked from a linked worktree.
+        if index == 0:
+            protected[path] = "primary checkout"
+        elif "interactive" in Path(path).name:
+            protected[path] = "interactive session (contains 'interactive' in path)"
+    return protected
 
 
 def _display_worktree_path(path: Path, project_root: Path) -> str:
-    try:
-        if path.resolve() == project_root.resolve():
-            return str(path)
-    except OSError:
-        pass
     try:
         return path.relative_to(project_root).as_posix()
     except ValueError:
@@ -616,15 +613,21 @@ def compute_git_cleanup(project_root: Path | None = None, *, tasks_dir: Path | N
     protected_paths = _protected_worktree_paths(worktrees)
     # (path, display path, branch, upstream gone, fully merged) of each worktree that may be removable.
     candidates: list[tuple[Path, str, str, bool, bool]] = []
-    for record in worktrees:
+    for index, record in enumerate(worktrees):
         raw_path = record.get("path")
         if not raw_path:
             continue
         path = Path(raw_path)
         checked_out = record.get("branch") or "(detached HEAD)"
-        display_path = _display_worktree_path(path, project_root)
+        try:
+            serving = path.resolve() == project_root.resolve()
+        except OSError:
+            serving = False
+        display_path = str(path) if serving else _display_worktree_path(path, project_root)
 
         reason = protected_paths.get(raw_path)
+        if serving and index != 0:
+            reason = "Monitor checkout"
         if reason is None and _dispatch_task_ids(path) & active_task_ids:
             reason = "active dispatch (matches .worktrees/dispatch/**)"
         if reason is not None:

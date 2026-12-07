@@ -309,7 +309,7 @@ def test_clean_merged_worktree_is_removable(tmp_path: Path, monkeypatch) -> None
 
 
 def test_default_cleanup_from_linked_worktree_protects_primary(tmp_path: Path, monkeypatch) -> None:
-    """The primary checkout remains protected when the report runs from a linked checkout."""
+    """The primary and serving checkouts both stay protected when they are different."""
     repo = _cleanup_fixture(tmp_path, monkeypatch)
     linked = repo / ".worktrees" / "removable-merged"
     monkeypatch.setattr(app.state, "ctx", app.state.ctx.with_roots(live_repo_root=linked))
@@ -318,10 +318,12 @@ def test_default_cleanup_from_linked_worktree_protects_primary(tmp_path: Path, m
 
     assert response.status_code == 200
     body = response.json()
-    assert _rows(body, "protected_worktrees", "branch")["main"]["reason"] == "primary checkout"
+    protected = _rows(body, "protected_worktrees", "branch")
+    assert protected["main"]["reason"] == "primary checkout"
+    assert protected["codex/removable-merged"]["reason"] == "Monitor checkout"
     removable = _rows(body, "removable_worktrees", "branch")
     assert "main" not in removable
-    assert removable["codex/removable-merged"]["clean"] is True
+    assert "codex/removable-merged" not in removable
 
 
 def test_dirty_worktree_not_removable(tmp_path: Path, monkeypatch) -> None:
@@ -342,11 +344,11 @@ def test_interactive_worktree_is_protected(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_interactive_path_substrings_do_not_protect_cleanup_rows(tmp_path: Path, monkeypatch) -> None:
-    """An incidental path substring must not protect ordinary worktrees or their branches."""
+    """Interactive names protect their own worktrees without protecting descendants."""
     parent = tmp_path / "interactive"
     parent.mkdir()
     repo = _cleanup_fixture(parent, monkeypatch)
-    _git(repo, "worktree", "move", ".worktrees/removable-merged", ".worktrees/non-interactive")
+    _git(repo, "worktree", "move", ".worktrees/codex-interactive", ".worktrees/my-interactive-tab")
 
     plain = TestClient(app).get("/api/git/cleanup").json()
     assert _rows(plain, "removable_worktrees", "branch")["codex/removable-merged"]["clean"] is True
