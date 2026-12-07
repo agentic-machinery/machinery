@@ -636,7 +636,7 @@ and green CI, or an attributed operator action. Record an operator-authorized
 exception as a separate attributed PR comment naming the exact head, first
 attempt and authorization. The exception comment does not itself unblock the
 tools, erase or reset the shared record, or grant an automatic bypass; any
-exceptional action remains the operator's responsibility. One workflow run per
-PR head can be rerun, and reservations are not refunded after a crash or uncertain
+exceptional action remains the operator's responsibility. One recovery allowance per
+PR head is available (one `startup_failure` batch counts as one), and reservations are not refunded after a crash or uncertain
 transport. The legacy-table edge case fails closed. These limits remain
 documented residuals, not additional recovery paths.
