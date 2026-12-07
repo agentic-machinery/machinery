@@ -5501,7 +5501,7 @@ _PR_THREAD_REPLY_PREFLIGHT_QUERY = (
     "id isResolved viewerCanReply repository{nameWithOwner} pullRequest{number}}}}"
 )
 _PR_THREAD_RESOLVE_PREFLIGHT_QUERY = (
-    "query($id:ID!){node(id:$id){__typename ... on PullRequestReviewThread{"
+    "query($id:ID!){viewer{login} node(id:$id){__typename ... on PullRequestReviewThread{"
     "id isResolved viewerCanResolve repository{nameWithOwner} "
     "pullRequest{number headRefOid commits(first:100){pageInfo{hasNextPage endCursor} nodes{commit{oid}}}} "
     "comments(first:100){pageInfo{hasNextPage endCursor} "
@@ -5534,6 +5534,7 @@ _THREAD_REPLY_ATTRIBUTION_RE = re.compile(
 )
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _BLOCKQUOTE_LINE_RE = re.compile(r"(?m)^[ \t]*>.*$")
+_NON_COMMIT_PERMALINK_RE = re.compile(r"/(?:blob|tree|raw|blame)/[0-9a-fA-F]{7,40}(?![0-9A-Za-z_])", re.IGNORECASE)
 _COMMIT_SHA_TOKEN_RE = re.compile(r"(?<![0-9A-Za-z_])([0-9a-fA-F]{7,40})(?![0-9A-Za-z_])")
 _OWNER_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
@@ -5664,8 +5665,10 @@ def _collect_thread_connection_nodes(
 def _find_reply_commit_sha(
     comments: list[dict[str, object]],
     commit_oids: set[str],
+    *,
+    expected_author: str,
 ) -> tuple[str, str] | None:
-    """Return ``(reply_comment_id, full_commit_sha)`` for the latest non-minimized reply naming a PR commit."""
+    """Return ``(reply_comment_id, full_commit_sha)`` for the latest own non-minimized reply naming a PR commit."""
     if len(comments) < 2:
         return None
     root_id = comments[0].get("id")
@@ -5673,12 +5676,14 @@ def _find_reply_commit_sha(
         raise ValueError("root comment id malformed")
     seen_ids: set[str] = {root_id}
     valid_replies: list[tuple[str, str]] = []
-    # Index 0 is the root review finding; only subsequent threaded replies count.
+    expected_lower = expected_author.casefold()
+    # Index 0 is the root review finding; only subsequent threaded replies by the authenticated viewer count.
     for comment in comments[1:]:
         comment_id = comment.get("id")
         body = comment.get("body")
         is_minimized = comment.get("isMinimized")
         reply_to = comment.get("replyTo")
+        author = comment.get("author")
         if (
             not isinstance(comment_id, str)
             or not comment_id
@@ -5686,14 +5691,27 @@ def _find_reply_commit_sha(
             or type(is_minimized) is not bool
         ):
             raise ValueError("thread comment malformed")
+        if author is None:
+            author_login: str | None = None
+        elif isinstance(author, dict) and isinstance(author.get("login"), str) and author["login"].strip():
+            author_login = author["login"].strip()
+        else:
+            raise ValueError("thread comment author malformed")
         reply_to_id = reply_to.get("id") if isinstance(reply_to, dict) else None
-        if not is_minimized and isinstance(reply_to_id, str) and reply_to_id in seen_ids:
+        if (
+            not is_minimized
+            and isinstance(reply_to_id, str)
+            and reply_to_id in seen_ids
+            and author_login is not None
+            and author_login.casefold() == expected_lower
+        ):
             valid_replies.append((comment_id, body))
         seen_ids.add(comment_id)
     for comment_id, body in reversed(valid_replies):
         visible = _THREAD_REPLY_ATTRIBUTION_RE.sub("", body, count=1)
         visible = _HTML_COMMENT_RE.sub(" ", visible)
         visible = _BLOCKQUOTE_LINE_RE.sub("", visible)
+        visible = _NON_COMMIT_PERMALINK_RE.sub(" ", visible)
         for token in _COMMIT_SHA_TOKEN_RE.findall(visible):
             candidate = token.lower()
             matches = [oid for oid in commit_oids if oid.startswith(candidate)]
@@ -5866,6 +5884,15 @@ def _publish_pr_thread_resolve(
             {"query": _PR_THREAD_RESOLVE_PREFLIGHT_QUERY, "variables": {"id": thread_id}},
             dest=dest, runner=runner, cwd=cwd, environment=environment, temp=temp, filename="thread-resolve-preflight.json",
         )
+        viewer = data.get("viewer")
+        viewer_login = viewer.get("login") if isinstance(viewer, dict) else None
+        if (
+            not isinstance(viewer_login, str)
+            or not viewer_login
+            or not viewer_login.isascii()
+            or any(ch.isspace() for ch in viewer_login)
+        ):
+            raise ValueError("viewer login unreadable")
         thread = _extract_thread_node(data, thread_id=thread_id)
         pr_number = _verify_thread_repository(thread, active_repo)
         is_resolved = thread.get("isResolved")
@@ -5919,15 +5946,15 @@ def _publish_pr_thread_resolve(
         root = comments[0]
         if not isinstance(root.get("id"), str) or not root["id"] or not isinstance(root.get("body"), str):
             raise ValueError("root comment malformed")
-        matched = _find_reply_commit_sha(comments, commit_oids)
+        matched = _find_reply_commit_sha(comments, commit_oids, expected_author=viewer_login)
     except (github_client.GitHubRateLimited, gate.PublishBlocked):
         raise
     except Exception:
         raise gate.PublishBlocked("THREAD_RESOLVE_REFUSED: review thread metadata is unreadable; nothing was sent.") from None
     if matched is None:
         raise gate.PublishBlocked(
-            "THREAD_RESOLVE_REFUSED: review thread requires a prior non-minimized reply naming a fixing commit SHA "
-            "on this pull request; nothing was sent."
+            "THREAD_RESOLVE_REFUSED: review thread requires a prior non-minimized reply by the authenticated account "
+            "naming a fixing commit SHA on this pull request; nothing was sent."
         )
     reply_comment_id, commit_sha = matched
     frozen = temp / "thread-resolve.json"
@@ -6921,9 +6948,9 @@ def _parse_args(argv):
                 "Examples:\n"
                 f"  .venv/bin/python -m {_PUBLISHER} pr-thread-resolve --repo unit/public --thread-id PRRT_kwDOExample\n"
                 "Outputs: verifies the repository is allowlisted in fleet_repos.yaml and matches the live thread,\n"
-                "  verifies the thread is unresolved and has a prior non-minimized reply naming a commit SHA on the PR,\n"
-                "  sends resolveReviewThread, and prints JSON {actor, actor_source, commit_sha, github_actor,\n"
-                "  is_resolved, pull_request, reply_comment_id, repo, resolved_at, thread_id}.\n"
+                "  verifies the thread is unresolved and has a prior non-minimized reply by the authenticated account\n"
+                "  naming a fixing commit SHA on the PR, sends resolveReviewThread, and prints JSON\n"
+                "  {actor, actor_source, commit_sha, github_actor, is_resolved, pull_request, reply_comment_id, repo, resolved_at, thread_id}.\n"
                 "Exit codes: 0 thread resolved and verified; 1 GitHub refused the mutation (nothing resolved);\n"
                 "  2 invalid input, allowlist, already-resolved, missing-commit-reply or preflight refusal (nothing resolved);\n"
                 "  3 UNKNOWN after an ambiguous mutation response (do not retry); 75 rate-limit refusal.\n"

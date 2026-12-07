@@ -1627,6 +1627,7 @@ def _thread_node_payload(
     is_resolved: bool = False,
     can_reply: bool = True,
     can_resolve: bool = True,
+    viewer_login: str = "fleet-actor",
     head_oid: str = _THREAD_SHA_FIX,
     commits: list[str] | None = None,
     comments: list[dict[str, object]] | None = None,
@@ -1656,6 +1657,7 @@ def _thread_node_payload(
     )
     return {
         "data": {
+            "viewer": {"login": viewer_login},
             "node": {
                 "__typename": "PullRequestReviewThread",
                 "id": thread_id,
@@ -1855,6 +1857,36 @@ def test_pr_thread_verbs_refuse_cross_repository_thread_node(
                 {"id": "PRRC_r1", "body": "Fixed in a14e609.", "isMinimized": False, "replyTo": {"id": "PRRC_root"}, "author": {"login": "fleet-actor"}},
             ],
             ["a14e609" + "0" * 33, "a14e609" + "1" * 33],
+        ),
+        (
+            "outsider-reply-with-sha",
+            [
+                {"id": "PRRC_root", "body": "Finding", "isMinimized": False, "replyTo": None, "author": {"login": "codex-bot"}},
+                {"id": "PRRC_r1", "body": f"Not fixed in {_THREAD_SHA_FIX}.", "isMinimized": False, "replyTo": {"id": "PRRC_root"}, "author": {"login": "random-outsider"}},
+            ],
+            [_THREAD_SHA_FIX],
+        ),
+        (
+            "deleted-author-reply-with-sha",
+            [
+                {"id": "PRRC_root", "body": "Finding", "isMinimized": False, "replyTo": None, "author": {"login": "codex-bot"}},
+                {"id": "PRRC_r1", "body": f"Fixed in {_THREAD_SHA_FIX}.", "isMinimized": False, "replyTo": {"id": "PRRC_root"}, "author": None},
+            ],
+            [_THREAD_SHA_FIX],
+        ),
+        (
+            "blob-permalink-only-sha",
+            [
+                {"id": "PRRC_root", "body": "Finding", "isMinimized": False, "replyTo": None, "author": {"login": "codex-bot"}},
+                {
+                    "id": "PRRC_r1",
+                    "body": f"Still reachable at https://github.com/unit/public/blob/{_THREAD_SHA_FIX}/x.py#L10",
+                    "isMinimized": False,
+                    "replyTo": {"id": "PRRC_root"},
+                    "author": {"login": "fleet-actor"},
+                },
+            ],
+            [_THREAD_SHA_FIX],
         ),
     ],
 )
