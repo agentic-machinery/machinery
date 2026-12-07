@@ -848,9 +848,8 @@ def _dispatch(args) -> int:
     if previous is not None and _dispatch_admission.is_orphaned_admission_hold(previous):
         if args.dry_run:
             # A dry run writes nothing (its admission does not sweep either): it judges the hold as the heal below
-            # would leave it, crashed with the hold released by the terminal write.
-            previous = {**{key: value for key, value in previous.items() if key != _dispatch_admission.ADMISSION_HOLD_KEY},
-                        "status": "crashed", "returncode_reason": _dispatch_admission.ORPHANED_HOLD_REASON}
+            # would leave it. A hold that would not be relaunchable then keeps refusing below.
+            previous = _dispatch_admission.moved_aside_run(previous) or previous
         else:
             # Marked crashed exactly as the next admission sweep would, only on proof that its dispatcher is gone.
             host_admission.heal_dead(path, previous)

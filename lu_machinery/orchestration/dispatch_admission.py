@@ -2522,6 +2522,22 @@ def is_unspawned_terminal_record(record: Mapping[str, Any]) -> bool:
     )
 
 
+def moved_aside_run(seen: Mapping[str, Any]) -> dict[str, Any] | None:
+    """How a run a reader saw ended once a same-id relaunch moved its record aside (#2252); None if it cannot have.
+
+    Only a finished run that never spawned (:func:`is_unspawned_terminal_record`) is moved aside, and only once
+    an active admission hold is marked crashed with :data:`ORPHANED_HOLD_REASON`, the hold released by that
+    terminal write. A finished run seen is that run; a hold seen ended so. A dry run judges a hold the same way.
+    """
+    if is_unspawned_terminal_record(seen):
+        return dict(seen)
+    if seen.get("status") not in ACTIVE_STATUSES or not is_admission_hold_record(seen):
+        return None
+    ended = {key: value for key, value in seen.items() if key != ADMISSION_HOLD_KEY}
+    ended.update(status="crashed", returncode_reason=ORPHANED_HOLD_REASON)
+    return ended if is_unspawned_terminal_record(ended) else None
+
+
 def is_orphaned_pidless_record(record: dict[str, Any]) -> bool:
     """True when a pid-less worktree reservation or admission hold has lost its dispatcher."""
     return worktree_prep.is_orphaned_prep_record(record) or is_orphaned_admission_hold(record)
