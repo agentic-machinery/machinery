@@ -281,34 +281,49 @@ def _observe(record: dict) -> dict:
                                returncode_reason="spawn_process_missing", error="spawn never produced a supervisor")
                 store.replace(current, path)
             record = current
-        if _finished(record):
+        if "orchestrator" not in record and _finished(record):
             _release_parent_stream_if_settled(record)
     if (record.get("schema_version") == 2 and record.get("status") in store.ACTIVE
             and record.get("pid") is None and record.get("admission_hold")):
         from lu_machinery.dispatcher.host_admission import heal_dead
 
         heal_dead(store.record_path(record["task_id"]), record)
-        return store.read(record["task_id"], record["run_nonce"])
+        healed = store.read(record["task_id"], record["run_nonce"])
+        if isinstance(healed, dict):
+            if "orchestrator" not in healed and _finished(healed):
+                _release_parent_stream_if_settled(healed)
+            return healed
+        return record
     if (
         record.get("schema_version") == 2
         and record["status"] in store.ACTIVE
         and record.get("pid")
         and _identity(record["pid"]) != record.get("process_start")
     ):
-        current = store.read(record["task_id"], record["run_nonce"])
-        if current["status"] not in store.ACTIVE:
-            # read() is typed dict | None. The index above is the existing unreadable-record path.
-            if current is not None:
-                _release_parent_stream_if_settled(current)
-            return current
-        record.update(status="crashed", finished_at=store.now(), error="supervisor exited without a result")
-        _discard_read_only_scratch(record)  # a killed supervisor never reached its own cleanup
-        record["duration_s"] = (
-            datetime.fromisoformat(record["finished_at"]) - datetime.fromisoformat(record["started_at"])
-        ).total_seconds()
-        record.update(git.snapshot_delivery(_spec(record, {}), record))
-        store.replace(record)
-        _release_parent_stream_if_settled(record)
+        path = store.record_path(record["task_id"])
+        settled: dict | None = None
+        with store.task_state_lock(path):
+            current = store.read(record["task_id"], record["run_nonce"])
+            if current is None:
+                return record
+            if current["status"] not in store.ACTIVE:
+                settled = current
+            else:
+                current.update(status="crashed", finished_at=store.now(), error="supervisor exited without a result")
+                _discard_read_only_scratch(current)  # a killed supervisor never reached its own cleanup
+                current["duration_s"] = (
+                    datetime.fromisoformat(current["finished_at"]) - datetime.fromisoformat(current["started_at"])
+                ).total_seconds()
+                current.update(git.snapshot_delivery(_spec(current, {}), current))
+                store.replace(current, path)
+                if current.get("worktree_disposition_reason") != "task_record_damaged":
+                    _reap_settled(current, patience=0)
+                    store.replace(current, path, require_existing=True)
+                settled = current
+        record.clear()
+        record.update(settled)
+        if "orchestrator" not in record and _finished(record):
+            _release_parent_stream_if_settled(record)
     return record
 
 
@@ -840,7 +855,12 @@ def _terminal_child_unsettled_state(other: dict) -> str | None:
             return "live"
         if alive is None:
             return "unknown"
-    if (other.get("mode") == "workspace-write" and other.get("worktree_path")
+    # Scope launches prove full process-tree exit via _provider_alive(other) is False above, and pre-launch
+    # terminations never started a supervisor; a missing worktree_disposition alone does not leave them unsettled.
+    # Non-scope workspace-write launches still require worktree_disposition because fallback survivors are only
+    # bounded by the supervisor's own settlement sweep.
+    if (not pre_launch_terminated and launch_mode != "scope"
+            and other.get("mode") == "workspace-write" and other.get("worktree_path")
             and other.get("worktree_disposition") is None):
         return "unknown"
     return None
@@ -893,12 +913,16 @@ def _scan_turn_children(record: dict) -> dict:
         child_status = other.get("status")
         valid_nonce = isinstance(child_nonce, str) and _is_valid_run_identity(child_nonce)
         run_key = (child_id, child_nonce, None) if valid_nonce else (child_id, None, fallback_key)
+        child_started = other.get("started_at") if isinstance(other.get("started_at"), str) else None
+        child_finished = other.get("finished_at") if isinstance(other.get("finished_at"), str) else None
         children.setdefault(
             run_key,
             {
                 "task_id": child_id,
                 "run_nonce": child_nonce if valid_nonce else None,
                 "status": child_status if isinstance(child_status, str) else None,
+                "started_at": child_started,
+                "finished_at": child_finished,
             },
         )
         if isinstance(child_status, str) and child_status in store.ACTIVE:
@@ -990,8 +1014,20 @@ def _child_state_refusal(scan: dict) -> str | None:
     return f"orchestrator_orphaned_children: child state blocks completion ({'; '.join(parts)})"
 
 
+def _first_child_dispatched_at(children: list[dict]) -> str | None:
+    """Earliest valid UTC ``started_at`` among scanned child tasks, or None."""
+    earliest: tuple[datetime, str] | None = None
+    for row in children:
+        raw = row.get("started_at")
+        parsed = store.parse_utc_timestamp(raw)
+        if parsed is not None and isinstance(raw, str) and (earliest is None or parsed < earliest[0]):
+            earliest = (parsed, raw)
+    return earliest[1] if earliest is not None else None
+
+
 def _record_turn_children(record: dict, scan: dict) -> None:
     record["child_tasks"] = scan["children"]
+    record["first_child_dispatched_at"] = _first_child_dispatched_at(scan["children"])
     if scan["live"]:
         record["orphaned_child_tasks"] = scan["live"]
     else:
@@ -1108,13 +1144,31 @@ def _turn_lease_child_block_reason(published: dict, scan: dict | None = None) ->
     return f"children_unsettled: {'; '.join(parts)}"
 
 
-def _record_turn_lease_disposition(record: dict, disposition: str, reason: str) -> None:
-    """Persist ``turn_lease_disposition`` and its bounded reason on this exact settled turn's record."""
+def _record_turn_lease_disposition(
+    record: dict, disposition: str, reason: str, *, child_scan: dict | None = None,
+) -> None:
+    """Persist ``turn_lease_disposition``, its bounded reason, and lease timing on this exact settled turn's record."""
     from lu_machinery.dispatcher import host_admission
 
     cleaned = " ".join("".join(ch if ch.isprintable() else " " for ch in reason).split())[:300]
+    when = store.now()
     record["turn_lease_disposition"] = disposition
     record["turn_lease_disposition_reason"] = cleaned
+    if not isinstance(record.get("turn_lease_held_at"), str):
+        held_fallback = (
+            record["started_at"]
+            if disposition == "released" and isinstance(record.get("started_at"), str)
+            else when
+        )
+        record["turn_lease_held_at"] = held_fallback
+    if disposition == "released":
+        if not isinstance(record.get("turn_lease_released_at"), str):
+            record["turn_lease_released_at"] = when
+    else:
+        record.setdefault("turn_lease_released_at", None)
+    if child_scan is not None:
+        record["child_tasks"] = child_scan["children"]
+        record["first_child_dispatched_at"] = _first_child_dispatched_at(child_scan["children"])
     try:
         path = store.record_path(record["task_id"])
         with store.task_state_lock(path):
@@ -1125,6 +1179,20 @@ def _record_turn_lease_disposition(record: dict, disposition: str, reason: str) 
                 return
             current["turn_lease_disposition"] = disposition
             current["turn_lease_disposition_reason"] = cleaned
+            if not isinstance(current.get("turn_lease_held_at"), str):
+                current["turn_lease_held_at"] = record["turn_lease_held_at"]
+            else:
+                record["turn_lease_held_at"] = current["turn_lease_held_at"]
+            if disposition == "released":
+                if not isinstance(current.get("turn_lease_released_at"), str):
+                    current["turn_lease_released_at"] = record["turn_lease_released_at"]
+                else:
+                    record["turn_lease_released_at"] = current["turn_lease_released_at"]
+            else:
+                current.setdefault("turn_lease_released_at", None)
+            if child_scan is not None:
+                current["child_tasks"] = child_scan["children"]
+                current["first_child_dispatched_at"] = _first_child_dispatched_at(child_scan["children"])
             store.replace(current, path, require_existing=True)
     except Exception as exc:  # diagnostic persistence never raises out of settlement
         logging.getLogger(__name__).warning("turn lease disposition not recorded: %s", type(exc).__name__)
@@ -1163,6 +1231,7 @@ def _release_stream(record: dict, *, evidence_lost: bool) -> bool:
         return False
 
     withheld: str | None = None
+    child_scan: dict | None = None
     try:
         if published.get("launch_mode") != "scope":
             withheld = "launch_mode_not_scope"
@@ -1179,7 +1248,7 @@ def _release_stream(record: dict, *, evidence_lost: bool) -> bool:
         withheld = f"proof_check_failed: {type(exc).__name__}"
 
     if withheld is not None:
-        _record_turn_lease_disposition(record, "held", withheld)
+        _record_turn_lease_disposition(record, "held", withheld, child_scan=child_scan)
         return False
     if reason := host_admission.release_turn(published.get(host_admission.TURN_LEASE_KEY), stream=stream,
                                              task_id=published["task_id"], run_nonce=published["run_nonce"]):
@@ -1191,10 +1260,10 @@ def _release_stream(record: dict, *, evidence_lost: bool) -> bool:
                 current = None
             if isinstance(current, dict) and current.get("turn_lease_disposition") == "released":
                 return True
-        _record_turn_lease_disposition(record, "held", reason)
+        _record_turn_lease_disposition(record, "held", reason, child_scan=child_scan)
         print(f"dispatcher: {stream} stays leased: {reason}", file=sys.stderr)
         return False
-    _record_turn_lease_disposition(record, "released", "settled")
+    _record_turn_lease_disposition(record, "released", "settled", child_scan=child_scan)
     return True
 
 
@@ -2284,6 +2353,7 @@ def settle_left_worktrees(salvage: bool = False) -> None:
 def _settle_left(record: dict, salvage: bool, borrower_paths: _BorrowerPaths | None = None) -> None:
     """One finished task's retry: its worktree, else its caches and scratch, under its task-state lock."""
     path = store.record_path(record["task_id"])
+    reaped: dict | None = None
     # wait() takes this lock before it reports a terminal task, so it never returns mid-removal.
     with store.task_state_lock(path):
         current = json_depth.loads(store.read_regular_bytes(path), max_depth=512)
@@ -2293,6 +2363,7 @@ def _settle_left(record: dict, salvage: bool, borrower_paths: _BorrowerPaths | N
         if _tree_needs_retry(current):
             _reap_settled(current, salvage=salvage, borrower_paths=borrower_paths)
             store.replace(current, path, require_existing=True, settlement_retry=True)
+            reaped = current
         else:
             # A task settled without a worktree, or by an earlier pass, still sheds its caches and scratch.
             before = current.copy()
@@ -2302,6 +2373,8 @@ def _settle_left(record: dict, salvage: bool, borrower_paths: _BorrowerPaths | N
                 _settle_task_scratch(current)
             if current != before:
                 store.replace(current, path, require_existing=True, settlement_retry=True)
+    if reaped is not None and "orchestrator" not in reaped and _finished(reaped):
+        _release_parent_stream_if_settled(reaped)
 
 
 def _mark_running(record: dict, **fields: object) -> None:

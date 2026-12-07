@@ -241,6 +241,8 @@ def new_record(
         for name in ("run_nonce", "started_at", "admission", "admission_hold"):
             if name in admission_hold:
                 record[name] = admission_hold[name]
+        if isinstance(admission_hold.get("turn_lease_held_at"), str):
+            record["turn_lease_held_at"] = admission_hold["turn_lease_held_at"]
         record["admitted_at"] = hold_admitted_at(admission_hold)
     return record
 
@@ -505,6 +507,11 @@ def _write(path: Path, record: dict, exclusive: bool = False, *, grant: dict | N
                     record[name] = current[name]
                 elif name in current:
                     record.setdefault(name, None)
+            for name in ("turn_lease_held_at", "turn_lease_released_at"):
+                if isinstance(current.get(name), str):
+                    record[name] = current[name]
+                elif name in current:
+                    record.setdefault(name, None)
             # A hold or malformed hold outranks a stale supervisor copy. False is an
             # intentional clear; absence cannot discard a durable retention refusal.
             hold_error = retention_hold_error(current)
@@ -523,6 +530,10 @@ def _write(path: Path, record: dict, exclusive: bool = False, *, grant: dict | N
         if exclusive:
             for name in DISPATCH_START_TIMES:
                 record.setdefault(name, None)
+        if "orchestrator" in record and isinstance(record.get("turn_lease"), dict):
+            if not isinstance(record.get("turn_lease_held_at"), str):
+                record["turn_lease_held_at"] = now()
+            record.setdefault("turn_lease_released_at", None)
         same_status = current is not None and current.get("status") == record.get("status")
         _write_atomic(path, record, exclusive, emit_settlement=not (settlement_retry and same_status))
 
@@ -991,6 +1002,9 @@ def begin_settlement(record: dict) -> None:
         record["owned_path_grants"] = current.get("owned_path_grants", [])
         if HANDOFF_RECEIPT_KEY in current:
             record[HANDOFF_RECEIPT_KEY] = current[HANDOFF_RECEIPT_KEY]
+        for name in ("turn_lease_held_at", "turn_lease_released_at"):
+            if name in current:
+                record[name] = current[name]
         if CLIENT_CANCEL_NONCE_KEY in current:
             record[CLIENT_CANCEL_NONCE_KEY] = current[CLIENT_CANCEL_NONCE_KEY]
         if current.get("review_attempt"):
