@@ -94,6 +94,13 @@ include agents_extensions/shared/skills/full-stop/SKILL.md
 include agents_extensions/shared/skills/local-code-review/SKILL.md
 include agents_extensions/shared/skills/local-code-review/local-code-review-checklist.md
 include agents_extensions/shared/skills/modernize/SKILL.md
+include agents_extensions/shared/skills/moonshot-code/SKILL.md
+include agents_extensions/shared/skills/moonshot-code/references/code.md
+include agents_extensions/shared/skills/moonshot-code/references/moonshot-core.md
+include agents_extensions/shared/skills/moonshot-it-lessons/SKILL.md
+include agents_extensions/shared/skills/moonshot-it-lessons/references/it.md
+include agents_extensions/shared/skills/moonshot-uk-lessons/SKILL.md
+include agents_extensions/shared/skills/moonshot-uk-lessons/references/ukrainian.md
 include agents_extensions/shared/skills/pr-comments/SKILL.md
 include agents_extensions/shared/skills/pstack-provenance.md
 include agents_extensions/shared/skills/review-loop/SKILL.md
