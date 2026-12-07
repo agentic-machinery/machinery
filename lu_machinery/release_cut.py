@@ -133,6 +133,7 @@ class CutError(Exception):
 DEFAULT_REVIEW_DECISION_OWNER = ALERT_RECIPIENT
 RELEASE_PR_KINDS = ("adopt", "post-release", "rehearsal-pin")
 _RELEASE_REVIEW_PROFILES = ("infra", "code")
+_RISK_ORDER: Mapping[str, int] = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 _DISPATCH_REVIEWER_FLAGS = frozenset({
     "--agent", "--model", "--effort", "--codex-account", "--claude-account", "--provider", "--contributor-mode",
 })
@@ -261,12 +262,260 @@ def _release_review_task_id(fleet_repo: str, pr_number: int, head: str, *, attem
     return f"relrev-{slug}-pr{pr_number}-{head_norm[:8]}{suffix}"
 
 
+def _higher_risk(base_risk: str, candidate_risk: str | None) -> str:
+    """Return the stricter of two catalog risk tiers, failing safe to ``base_risk`` on unknown input."""
+    if candidate_risk is not None and candidate_risk in _RISK_ORDER and _RISK_ORDER[candidate_risk] > _RISK_ORDER[base_risk]:
+        return candidate_risk
+    return base_risk
+
+
+def _validate_recordable_reviewer_seat(
+    *,
+    agent: str,
+    model: str,
+    concrete_model: str | None = None,
+    declared_family: str | None = None,
+    review_profile: str,
+    risk: str,
+    author_model: str | None = None,
+    changed_paths: Sequence[str] = (),
+    repository: str | None = None,
+    claude_account: str | None = None,
+    review_mode: str = "cross_family",
+    low_tier: bool = False,
+) -> tuple[str, str]:
+    """Fail closed unless ``record_cf_verdict`` accepts this reviewer seat on its harness.
+
+    Uses only the existing recorder formal-reviewer check and resolver candidate
+    qualification rules; introduces no second selection rule. Returns
+    ``(canonical_model, family)``.
+    """
+    from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_ACCOUNT_KEY
+    from lu_machinery.fleet.claude_account_lane import account_from_record
+    from lu_machinery.review.model_catalog import resolve_catalog_model_id
+    from lu_machinery.review.record_cf_verdict import (
+        RecordError,
+        _critical_review_seat,
+        _require_formal_reviewer,
+        _review_candidates,
+    )
+    from lu_machinery.review.reviewer_resolver import (
+        UNRESOLVED_AUTHOR_FAMILIES,
+        ResolverInputs,
+        evaluate_candidate,
+        resolve_family,
+    )
+    from lu_machinery.review.security_paths import is_security_sensitive_change
+    from lu_machinery.review.subject_seat import normalize_seat
+
+    agent_norm = agent.strip()
+    model_norm = model.strip()
+    seat = normalize_seat(agent_norm) or ""
+    if not agent_norm or not seat or not model_norm:
+        raise CutError(f"RELEASE_REVIEW_SEAT_UNRECORDABLE: invalid reviewer seat {agent!r}/{model!r}")
+    if risk not in _RISK_ORDER:
+        raise CutError(f"RELEASE_REVIEW_SEAT_UNRECORDABLE: unsupported risk tier {risk!r}")
+    dispatch_canonical = resolve_catalog_model_id(model_norm)
+    if dispatch_canonical is None:
+        raise CutError(
+            f"RELEASE_REVIEW_SEAT_UNRECORDABLE: invocation --model {model_norm!r} is not a known catalog model"
+        )
+    if concrete_model is not None:
+        concrete_canonical = resolve_catalog_model_id(concrete_model)
+        if concrete_canonical is None:
+            raise CutError(
+                f"RELEASE_REVIEW_SEAT_UNRECORDABLE: resolver concrete_model {concrete_model!r} is not a known catalog model"
+            )
+        if concrete_canonical != dispatch_canonical:
+            raise CutError(
+                f"RELEASE_REVIEW_SEAT_UNRECORDABLE: resolver concrete_model {concrete_model!r} "
+                f"conflicts with invocation --model {model_norm!r}"
+            )
+    canonical_model = dispatch_canonical
+    family = resolve_family(canonical_model)
+    if family in UNRESOLVED_AUTHOR_FAMILIES or family == "unknown":
+        raise CutError(f"RELEASE_REVIEW_SEAT_UNRECORDABLE: unresolved reviewer family for {canonical_model!r}")
+    if declared_family and declared_family != family:
+        raise CutError(
+            f"RELEASE_REVIEW_SEAT_UNRECORDABLE: declared family {declared_family!r} "
+            f"conflicts with model family {family!r} for {canonical_model!r}"
+        )
+    cursor = agent_norm == "cursor"
+    native_grok = agent_norm in {"grok", "grok-build"}
+    review_context = {
+        "review_mode": review_mode,
+        "review_profile": review_profile,
+        "author_model": author_model,
+        "transport": "native_codex" if agent_norm == "codex" else agent_norm,
+    }
+    try:
+        _require_formal_reviewer(
+            cursor=cursor,
+            reported="" if cursor else model_norm,
+            model=canonical_model,
+            family=family,
+            native_grok=native_grok,
+            review_context=review_context,
+        )
+    except RecordError as exc:
+        raise CutError(f"RELEASE_REVIEW_SEAT_UNRECORDABLE: {exc}") from None
+
+    task_stub: dict[str, object] = {
+        "agent": agent_norm,
+        "model": model_norm,
+        "review_profile": review_profile,
+        "review_risk": risk,
+        "review_mode": review_mode,
+    }
+    if claude_account:
+        task_stub[CLAUDE_ACCOUNT_KEY] = claude_account
+    candidates = _review_candidates(task_stub, canonical_model)
+    if not candidates:
+        raise CutError(
+            f"RELEASE_REVIEW_SEAT_UNRECORDABLE: {agent_norm}/{canonical_model} is not a catalog review candidate"
+        )
+    inputs = ResolverInputs(
+        author_model="" if (low_tier or not author_model) else author_model,
+        review_profile=review_profile,
+        domain=review_profile,
+        risk=risk,
+        changed_paths=tuple(changed_paths),
+        repository=repository,
+        claude_account=account_from_record(task_stub, agent=seat),
+        structural=True,
+    )
+    results = [evaluate_candidate(candidate, inputs, review_mode=review_mode) for candidate in candidates]
+    if not any(result.status == "eligible" for result in results):
+        reasons = "; ".join(sorted({str(result.reason) for result in results}))
+        raise CutError(f"RELEASE_REVIEW_SEAT_UNRECORDABLE: {agent_norm}/{canonical_model}: {reasons}")
+    if (
+        risk == "critical" or is_security_sensitive_change(changed_paths)
+    ) and not _critical_review_seat(task_stub, canonical_model):
+        raise CutError(
+            f"RELEASE_REVIEW_SEAT_UNRECORDABLE: {agent_norm}/{canonical_model} lacks the catalog critical_review role"
+        )
+    return canonical_model, family
+
+
+_RELEASE_REVIEW_REPLY_CONTRACT_SECTION = "\n## Reply Contract\n\n"
+_RELEASE_REVIEW_REPLY_CONTRACT_BASE = (
+    "- Output format: one JSON object matching `code-review-findings.v1.schema.json`.\n"
+    "- Approval requires `overall.correctness: \"correct\"` and `overall.review_complete: true`.\n"
+    "- Blocking findings use `overall.correctness: \"incorrect\"` with `origin` and `trigger` per policy §3.\n"
+    "- Missing required evidence uses `overall.correctness: \"uncertain\"` with an empty findings list."
+)
+_RELEASE_REVIEW_SIGNOFF_SUFFIX = (
+    ": `overall.explanation` opens with `SECURITY_VERDICT: PASS` "
+    "on its own line when approved, and carries no other `SECURITY_VERDICT` declaration."
+)
+_RELEASE_REVIEW_CRITICAL_SIGNOFF_LINE = f"- Critical risk sign-off{_RELEASE_REVIEW_SIGNOFF_SUFFIX}"
+_RELEASE_REVIEW_LEGACY_CRITICAL_SIGNOFF_LINE = (
+    "- Critical risk sign-off: `overall.explanation` opens with `SECURITY_VERDICT: PASS` "
+    "on its own line when approved."
+)
+_RELEASE_REVIEW_INHERITED_SIGNOFF_PREFIX = "- Security sign-off required (inherited from prior review: "
+_RELEASE_REVIEW_INHERITED_SIGNOFF_SUFFIX = f"){_RELEASE_REVIEW_SIGNOFF_SUFFIX}"
+
+
+def _brief_requires_security_signoff(prompt_text: str) -> bool:
+    """True only when the renderer's own final Reply Contract section carries a security sign-off directive.
+
+    PR-controlled fields (title, branch, changed paths) precede the final ``## Reply Contract``
+    section and cannot satisfy this check.
+    """
+    _, sep, contract = prompt_text.rpartition(_RELEASE_REVIEW_REPLY_CONTRACT_SECTION)
+    if not sep:
+        return False
+    prefix = f"{_RELEASE_REVIEW_REPLY_CONTRACT_BASE}\n"
+    if not contract.startswith(prefix):
+        return False
+    tail = contract[len(prefix):]
+    if not tail.endswith("\n"):
+        return False
+    line = tail[:-1]
+    if "\n" in line or "\r" in line:
+        return False
+    if line in {_RELEASE_REVIEW_CRITICAL_SIGNOFF_LINE, _RELEASE_REVIEW_LEGACY_CRITICAL_SIGNOFF_LINE}:
+        return True
+    if not (
+        line.startswith(_RELEASE_REVIEW_INHERITED_SIGNOFF_PREFIX)
+        and line.endswith(_RELEASE_REVIEW_INHERITED_SIGNOFF_SUFFIX)
+    ):
+        return False
+    label = line[len(_RELEASE_REVIEW_INHERITED_SIGNOFF_PREFIX):-len(_RELEASE_REVIEW_INHERITED_SIGNOFF_SUFFIX)]
+    return bool(label.strip())
+
+
+def _in_flight_requires_security_signoff(task_root: Path, task_id: str, record: Mapping[str, object]) -> bool:
+    """True when an active review run's dispatch evidence establishes its brief requires ``SECURITY_VERDICT: PASS``."""
+    prompt_path = task_root / f"{task_id}.prompt"
+    recorded_sha = _opt_str(record.get("prompt_sha256"))
+    recorded_file = _opt_str(record.get("prompt_file"))
+    try:
+        fd = os.open(prompt_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        if recorded_file is not None or recorded_sha is not None:
+            return False
+        run_risk = (_opt_str(record.get("review_risk")) or "").casefold()
+        run_profile = (_opt_str(record.get("review_profile")) or "").casefold()
+        return run_risk == "critical" or run_profile == "security"
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read()
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if recorded_sha is not None and hashlib.sha256(raw).hexdigest() != recorded_sha.lower():
+        return False
+    try:
+        prompt_text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return _brief_requires_security_signoff(prompt_text)
+
+
 def _existing_head_review(
-    task_root: Path, *, repository: str, pr_number: int, branch: str, head: str,
-) -> tuple[tuple[str, str, str | None, str | None, str | None] | None, int]:
-    """Return ``(existing_active_or_done_run, prior_attempts_at_head)`` for one immutable PR head."""
+    task_root: Path,
+    *,
+    repository: str,
+    pr_number: int,
+    branch: str,
+    head: str,
+    review_profile: str = "infra",
+    risk: str = "high",
+    tier: str = "high",
+    author_model: str | None = None,
+    comments: Sequence[Mapping[str, object]] = (),
+    login: str | None = None,
+) -> tuple[tuple[str, str, str | None, str | None, str | None, str | None] | None, int]:
+    """Return ``(existing_recordable_active_or_done_run, prior_attempts_at_head)`` for one immutable PR head.
+
+    Never reports ``already_completed`` (or ``already_in_flight``) for a review task whose seat or
+    verdict ``record_cf_verdict`` refuses to record.
+    """
+    from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_ACCOUNT_KEY
     from lu_machinery.orchestration.task_record_store import task_archive_lock
-    from lu_machinery.review.record_cf_verdict import RecordError
+    from lu_machinery.review import capability_failure
+    from lu_machinery.review.record_cf_verdict import (
+        RecordError,
+        _completion_refusal,
+        _critical_review_seat,
+        _inherited_security_reviews,
+        _normalized_started,
+        _repair_receipts,
+        _require_security_approval,
+        _task_verdict,
+        require_no_same_head_rejection,
+    )
+    from lu_machinery.review.repair_round import receipt_at, require_repair_verified
     from lu_machinery.review.review_lineage import LineageRefused, lineage_runs, review_records
 
     head_norm = head.lower()
@@ -280,27 +529,173 @@ def _existing_head_review(
             runs = lineage_runs(task_root, repository=repository, number=pr_number, branch=branch, records=records)
     except (LineageRefused, RecordError, OSError, RuntimeError, ValueError) as exc:
         raise CutError(f"RELEASE_REVIEW_LINEAGE_REFUSED: {exc}") from None
-    matching = [run for run in runs if str(run.record.get("pinned_head") or "").lower() == head_norm]
+    matching = [
+        run for run in runs
+        if str(run.record.get("pinned_head") or "").lower() == head_norm
+        or (run.record.get("pinned_head") is None and str(run.record.get("worktree_base_sha") or "").lower() == head_norm)
+    ]
+    low_tier = tier == "low"
     for run in matching:
+        if run.record.get("mode") == "workspace-write":
+            continue
+        run_mode = str(run.record.get("review_mode") or "cross_family")
+        if run_mode not in {"cross_family", "red_team"}:
+            continue
         if run.record.get("status") in {"spawning", "running"}:
+            agent = _opt_str(run.record.get("agent"))
+            model = _opt_str(run.record.get("model"))
+            if not agent or not model:
+                continue
+            run_branch = _opt_str(run.record.get("review_branch")) or (
+                _opt_str(run.record.get("worktree_branch")) if run.record.get("schema_version") != 2 else None
+            )
+            if run_branch != branch:
+                continue
+            run_profile = (_opt_str(run.record.get("review_profile")) or review_profile).casefold()
+            effective_risk = _higher_risk(risk, _opt_str(run.record.get("review_risk")))
+            seat_profile, seat_risk = ("infra", "critical") if run_profile == "security" else (run_profile, effective_risk)
+            if seat_profile not in _RELEASE_REVIEW_PROFILES:
+                continue
+            try:
+                in_flight_inherited = _inherited_security_reviews(
+                    comments if login is not None else (),
+                    login or "",
+                    task_root=task_root,
+                    task_id=run.task_id,
+                    started=_normalized_started(run.record) or "",
+                    repository=repository,
+                    number=pr_number,
+                    branch=branch,
+                )
+            except LineageRefused as exc:
+                raise CutError(f"RELEASE_REVIEW_LINEAGE_REFUSED: {exc}") from None
+            except RecordError:
+                continue
+            if in_flight_inherited:
+                seat_risk = _higher_risk(seat_risk, "critical")
+            if (
+                seat_risk == "critical" or run_profile == "security" or bool(in_flight_inherited)
+            ) and not _in_flight_requires_security_signoff(task_root, run.task_id, run.record):
+                continue
+            run_author = author_model or _opt_str(run.record.get("review_author_model"))
+            try:
+                _canonical_model, family = _validate_recordable_reviewer_seat(
+                    agent=agent,
+                    model=model,
+                    review_profile=seat_profile,
+                    risk=seat_risk,
+                    author_model=run_author,
+                    repository=repository,
+                    claude_account=_opt_str(run.record.get(CLAUDE_ACCOUNT_KEY)),
+                    review_mode=run_mode,
+                    low_tier=low_tier,
+                )
+            except CutError:
+                continue
             return (
                 "already_in_flight",
                 run.task_id,
                 _opt_str(run.record.get("run_nonce")),
-                _opt_str(run.record.get("agent")),
-                _opt_str(run.record.get("model")),
+                agent,
+                model,
+                family,
             ), len(matching)
     for run in matching:
-        if run.record.get("status") == "done" and (
-            bool(run.reply and run.reply.strip()) or bool(run.record.get("result_sha256"))
-        ):
-            return (
-                "already_completed",
-                run.task_id,
-                _opt_str(run.record.get("run_nonce")),
-                _opt_str(run.record.get("agent")),
-                _opt_str(run.record.get("model")),
-            ), len(matching)
+        if run.record.get("mode") == "workspace-write":
+            continue
+        run_mode = str(run.record.get("review_mode") or "cross_family")
+        if run_mode not in {"cross_family", "red_team"}:
+            continue
+        if run.record.get("status") != "done" or not (run.reply and run.reply.strip()):
+            continue
+        agent = _opt_str(run.record.get("agent"))
+        if not agent:
+            continue
+        try:
+            verdict = _task_verdict(dict(run.record), run.reply)
+        except (RecordError, ValueError, TypeError):
+            continue
+        if verdict.sha.lower() != head_norm or verdict.branch != branch:
+            continue
+        run_profile = (_opt_str(run.record.get("review_profile")) or review_profile).casefold()
+        effective_risk = _higher_risk(risk, _opt_str(run.record.get("review_risk")))
+        seat_profile, seat_risk = ("infra", "critical") if run_profile == "security" else (run_profile, effective_risk)
+        if seat_profile not in _RELEASE_REVIEW_PROFILES:
+            continue
+        if login is not None:
+            try:
+                capability_failure.require_unclassified(
+                    comments, login, task=run.task_id, started=verdict.started,
+                )
+            except LineageRefused as exc:
+                raise CutError(f"RELEASE_REVIEW_LINEAGE_REFUSED: {exc}") from None
+            except RecordError:
+                continue
+        inherited: tuple[str, ...] = ()
+        if verdict.verdict == "APPROVED":
+            if (
+                not verdict.ukrainian
+                and _completion_refusal(run.reply, allow_p3_only=True) is not None
+            ):
+                continue
+            try:
+                if login is not None:
+                    require_no_same_head_rejection(comments, head_norm, login, "APPROVED")
+                inherited = _inherited_security_reviews(
+                    comments if login is not None else (),
+                    login or "",
+                    task_root=task_root,
+                    task_id=run.task_id,
+                    started=verdict.started,
+                    repository=repository,
+                    number=pr_number,
+                    branch=branch,
+                )
+                _require_security_approval(
+                    run.reply,
+                    critical=(seat_risk == "critical" or run_profile == "security"),
+                    critical_seat=_critical_review_seat(run.record, verdict.model),
+                    inherited=inherited,
+                )
+                repaired = receipt_at(
+                    _repair_receipts(task_root),
+                    repository=repository,
+                    number=pr_number,
+                    branch=branch,
+                    head=head_norm,
+                )
+                if repaired is not None:
+                    require_repair_verified(run.reply, repaired)
+            except LineageRefused as exc:
+                raise CutError(f"RELEASE_REVIEW_LINEAGE_REFUSED: {exc}") from None
+            except RecordError:
+                continue
+            if inherited:
+                seat_risk = _higher_risk(seat_risk, "critical")
+        run_author = author_model or _opt_str(run.record.get("review_author_model"))
+        try:
+            _validate_recordable_reviewer_seat(
+                agent=agent,
+                model=verdict.model,
+                declared_family=verdict.family,
+                review_profile=seat_profile,
+                risk=seat_risk,
+                author_model=run_author,
+                repository=repository,
+                claude_account=_opt_str(run.record.get(CLAUDE_ACCOUNT_KEY)),
+                review_mode=run_mode,
+                low_tier=low_tier,
+            )
+        except CutError:
+            continue
+        return (
+            "already_completed",
+            run.task_id,
+            _opt_str(run.record.get("run_nonce")),
+            agent,
+            verdict.model,
+            verdict.family,
+        ), len(matching)
     return None, len(matching)
 
 
@@ -322,6 +717,8 @@ def _render_release_review_brief(
     round_number: int,
     budget: int,
     final_round: bool,
+    security_signoff_required: bool = False,
+    inherited_security_reviews: Sequence[str] = (),
 ) -> str:
     """Build a read-only-admitted round-1 formal review brief for a release-tool PR."""
     criteria_by_kind = {
@@ -342,16 +739,34 @@ def _render_release_review_brief(
         ),
     }
     criteria = criteria_by_kind.get(kind, criteria_by_kind["rehearsal-pin"])
-    paths_block = "\n".join(f"- `{path}`" for path in changed_paths) if changed_paths else "- (none listed)"
-    security_line = (
-        "\n- Critical risk sign-off: `overall.explanation` opens with `SECURITY_VERDICT: PASS` on its own line when approved."
-        if risk == "critical"
-        else ""
+    safe_title = re.sub(r"[\r\n]+", " ", title).strip() or f"PR #{pr_number}"
+    safe_paths = [re.sub(r"[\r\n]+", " ", path) for path in changed_paths]
+    paths_block = "\n".join(f"- `{path}`" for path in safe_paths) if safe_paths else "- (none listed)"
+    cleaned_inherited = [
+        cleaned for item in inherited_security_reviews if (cleaned := re.sub(r"[\r\n]+", " ", item).strip())
+    ]
+    security_required = (
+        security_signoff_required
+        or risk == "critical"
+        or review_profile == "security"
+        or bool(cleaned_inherited)
     )
+    if security_required:
+        if cleaned_inherited:
+            inherited_label = ", ".join(cleaned_inherited)
+            security_line = (
+                f"\n{_RELEASE_REVIEW_INHERITED_SIGNOFF_PREFIX}"
+                f"{inherited_label}"
+                f"{_RELEASE_REVIEW_INHERITED_SIGNOFF_SUFFIX}"
+            )
+        else:
+            security_line = f"\n{_RELEASE_REVIEW_CRITICAL_SIGNOFF_LINE}"
+    else:
+        security_line = ""
     return (
         f"# Formal Review of Record — Release PR ({kind})\n\n"
         f"- Repository: `{repository}`\n"
-        f"- PR: `#{pr_number}` — {title}\n"
+        f"- PR: `#{pr_number}` — {safe_title}\n"
         f"- Branch: `{branch}` -> `{base_branch}`\n"
         f"- Merge-base SHA: `{base_sha}`\n"
         f"- Exact head SHA: `{head_sha}`\n"
@@ -375,12 +790,9 @@ def _render_release_review_brief(
         f"`git show {base_sha}:agents_extensions/shared/skills/review-loop/references/policy.md` "
         "(falling back to the installed release when absent from this repository).\n"
         "- CI status: PR CI may still be running in parallel with this review; pending CI is not green CI, "
-        "and missing evidence needed for a material finding yields `uncertain` (`BLOCKED`).\n\n"
-        "## Reply Contract\n\n"
-        "- Output format: one JSON object matching `code-review-findings.v1.schema.json`.\n"
-        "- Approval requires `overall.correctness: \"correct\"` and `overall.review_complete: true`.\n"
-        "- Blocking findings use `overall.correctness: \"incorrect\"` with `origin` and `trigger` per policy §3.\n"
-        "- Missing required evidence uses `overall.correctness: \"uncertain\"` with an empty findings list."
+        "and missing evidence needed for a material finding yields `uncertain` (`BLOCKED`).\n"
+        f"{_RELEASE_REVIEW_REPLY_CONTRACT_SECTION}"
+        f"{_RELEASE_REVIEW_REPLY_CONTRACT_BASE}"
         f"{security_line}\n"
     )
 
@@ -1059,21 +1471,20 @@ def _resolve_site_root(key: str, raw: str) -> Path | None:
     return resolved
 
 
-def _running_publisher_base() -> tuple[list[str | Path], Path | None]:
-    """Command prefix and optional PYTHONPATH for the lu_machinery package running this cut.
+def _running_module_base(module: str) -> tuple[list[str | Path], Path | None]:
+    """Command prefix and optional PYTHONPATH for ``module`` from the running lu_machinery package.
 
-    Used only before ``install()`` builds ``work/accept`` (preflight CI-receipt reads) and in
-    standalone ``post-release``, so publisher calls never fall back to the consumer's stale
-    ``host_python`` when running from a newer venv or source checkout.
+    Used so synchronous machinery CLI calls (publish, tiers, closeout_cli, budget-check) never
+    fall back to a stale host interpreter when running from a newer venv or source checkout.
     """
     import lu_machinery
 
     if not sys.executable:
-        raise CutError("cannot locate the running Python interpreter for lu_machinery.publish")
+        raise CutError(f"cannot locate the running Python interpreter for {module}")
     python = Path(sys.executable).absolute()
     package_file: object = getattr(lu_machinery, "__file__", None)
     if not isinstance(package_file, str) or not package_file:
-        raise CutError("cannot locate the running lu_machinery package for lu_machinery.publish")
+        raise CutError(f"cannot locate the running lu_machinery package for {module}")
     try:
         resolved_package = Path(package_file).resolve(strict=True)
         package_stat = os.stat(resolved_package)
@@ -1091,11 +1502,16 @@ def _running_publisher_base() -> tuple[list[str | Path], Path | None]:
         if resolved is not None:
             site_roots.append(resolved)
     if package_root in site_roots:
-        return [python, "-I", "-m", "lu_machinery.publish"], None
+        return [python, "-I", "-m", module], None
     root_text = str(package_root)
     if os.pathsep in root_text or "\n" in root_text or "\r" in root_text:
         raise CutError(f"unsafe lu_machinery package root for PYTHONPATH: {root_text!r}")
-    return [python, "-P", "-s", "-m", "lu_machinery.publish"], package_root
+    return [python, "-P", "-s", "-m", module], package_root
+
+
+def _running_publisher_base() -> tuple[list[str | Path], Path | None]:
+    """Command prefix and optional PYTHONPATH for ``lu_machinery.publish`` from the running package."""
+    return _running_module_base("lu_machinery.publish")
 
 
 def canary_plan(source: str) -> dict[str, tuple[str, dict[str, str]]] | None:
@@ -1243,6 +1659,9 @@ class Cut:
     runtime_python: Path | None = None
     review_outcomes: dict[str, ReleasePrReviewOutcome | str] = field(default_factory=dict)
     _consumer_lock: Path | None = field(default=None, init=False)
+    _last_pr_verdict_context: tuple[str, int, str, Sequence[Mapping[str, object]]] | None = field(
+        default=None, init=False,
+    )
 
     # Plumbing
 
@@ -1386,16 +1805,20 @@ class Cut:
             cwd=self.primary, stdin=body.encode(), timeout=120,
         )
 
-    def publisher_invocation(self, *args: str) -> tuple[list[str | Path], dict[str, str]]:
-        """Command and environment for ``lu_machinery.publish`` using the release's own code."""
+    def _module_invocation(self, module: str, *args: str | Path) -> tuple[list[str | Path], dict[str, str]]:
+        """Command and environment for a synchronous ``lu_machinery`` CLI using the release's own code."""
         if self.publisher_python is not None:
-            return [self.publisher_python.absolute(), "-I", "-m", "lu_machinery.publish", *args], self.env()
-        base, package_root = _running_publisher_base()
+            return [self.publisher_python.absolute(), "-I", "-m", module, *args], self.env()
+        base, package_root = _running_module_base(module)
         if package_root is None:
             return [*base, *args], self.env()
         env = {key: value for key, value in self.env().items() if not key.startswith("PYTHON")}
         env["PYTHONPATH"] = str(package_root)
         return [*base, *args], env
+
+    def publisher_invocation(self, *args: str) -> tuple[list[str | Path], dict[str, str]]:
+        """Command and environment for ``lu_machinery.publish`` using the release's own code."""
+        return self._module_invocation("lu_machinery.publish", *args)
 
     def publisher(self, *args: str) -> str:
         argv, env = self.publisher_invocation(*args)
@@ -2419,6 +2842,7 @@ class Cut:
             comments = adapter.comments(repository, pr_number)
         except (SweepError, OSError, RuntimeError, ValueError) as exc:
             raise CutError(f"RELEASE_REVIEW_VERDICT_LOOKUP_FAILED: {exc}") from None
+        self._last_pr_verdict_context = (repository, pr_number, login, comments)
         verdict = lookup_verdict(
             comments, head_sha, login, low_tier=(tier == "low"), repository=repository,
         )
@@ -2500,9 +2924,13 @@ class Cut:
         )
 
         runtime_py = self._machinery_runtime()
+        tiers_argv, tiers_env = self._module_invocation(
+            "lu_machinery.review.tiers", "--repository", repository, "--pr", str(pr_number),
+        )
         tiers_out = self.run(
-            [runtime_py, "-I", "-m", "lu_machinery.review.tiers", "--repository", repository, "--pr", str(pr_number)],
+            tiers_argv,
             cwd=self.primary,
+            env=tiers_env,
             timeout=120,
         ).stdout
         try:
@@ -2520,11 +2948,12 @@ class Cut:
                 review_profile=review_profile, decision_owner=decision_owner,
                 custody_status=custody_status, review_status="trivial_skipped",
             )
-        if tier == "ukrainian-content" or risk not in {"low", "medium", "high", "critical"}:
+        if tier == "ukrainian-content" or risk is None or risk not in _RISK_ORDER:
             raise CutError(
                 f"RELEASE_REVIEW_TIER_REFUSED: unsupported tier/risk ({tier!r}/{risk!r}) for {repository}#{pr_number}"
             )
 
+        self._last_pr_verdict_context = None
         if self._pr_head_approved(repository, pr_number, head_sha, tier=tier, repo_root=repo_root):
             return ReleasePrReviewOutcome(
                 repository=repository, fleet_repo=fleet_repo, pr=pr_number, kind=resolved_kind,
@@ -2532,16 +2961,32 @@ class Cut:
                 review_profile=review_profile, decision_owner=decision_owner,
                 custody_status=custody_status, review_status="already_approved",
             )
+        verdict_comments: Sequence[Mapping[str, object]] = ()
+        verdict_login: str | None = None
+        if (
+            self._last_pr_verdict_context is not None
+            and self._last_pr_verdict_context[:2] == (repository, pr_number)
+        ):
+            _, _, verdict_login, verdict_comments = self._last_pr_verdict_context
 
         try:
             resolved_task_root = task_root or tasks_dir()
         except (OSError, RuntimeError, ValueError) as exc:
             raise CutError(f"RELEASE_REVIEW_STATE_REFUSED: {exc}") from None
         existing, prior_attempts = _existing_head_review(
-            resolved_task_root, repository=repository, pr_number=pr_number, branch=branch, head=head_sha,
+            resolved_task_root,
+            repository=repository,
+            pr_number=pr_number,
+            branch=branch,
+            head=head_sha,
+            review_profile=review_profile,
+            risk=risk,
+            tier=tier,
+            comments=verdict_comments,
+            login=verdict_login,
         )
         if existing is not None:
-            status, existing_task, existing_nonce, existing_agent, existing_model = existing
+            status, existing_task, existing_nonce, existing_agent, existing_model, existing_family = existing
             return ReleasePrReviewOutcome(
                 repository=repository, fleet_repo=fleet_repo, pr=pr_number, kind=resolved_kind,
                 branch=branch, head=head_sha, base=base_branch, tier=tier, risk=risk,
@@ -2549,6 +2994,7 @@ class Cut:
                 custody_status=custody_status, review_status=status,
                 task_id=existing_task, run_nonce=existing_nonce,
                 reviewer_agent=existing_agent, reviewer_model=existing_model,
+                reviewer_family=existing_family,
             )
 
         # Keep origin/<base_branch> fresh so closeout_cli target and budget-check see the live default-branch tip.
@@ -2569,12 +3015,14 @@ class Cut:
         if state_file.exists():
             state_file.unlink()
 
+        target_argv, target_env = self._module_invocation(
+            "lu_machinery.review.closeout_cli", "--state-file", state_file,
+            "target", "--mode", "pr", "--pr", str(pr_number), "--repo", fleet_repo,
+        )
         target_out = self.run(
-            [
-                runtime_py, "-I", "-m", "lu_machinery.review.closeout_cli", "--state-file", state_file,
-                "target", "--mode", "pr", "--pr", str(pr_number), "--repo", fleet_repo,
-            ],
+            target_argv,
             cwd=self.primary,
+            env=target_env,
             timeout=180,
         ).stdout
         try:
@@ -2594,12 +3042,14 @@ class Cut:
         raw_paths = target_data.get("changed_paths")
         changed_paths = [str(p) for p in raw_paths] if isinstance(raw_paths, list) else []
 
+        budget_argv, budget_env = self._module_invocation(
+            "lu_machinery.review.record_cf_verdict",
+            "budget-check", "--repository", repository, "--pr", str(pr_number),
+        )
         budget_proc = self.run(
-            [
-                runtime_py, "-I", "-m", "lu_machinery.review.record_cf_verdict",
-                "budget-check", "--repository", repository, "--pr", str(pr_number),
-            ],
+            budget_argv,
             cwd=self.primary,
+            env=budget_env,
             timeout=120,
             check=False,
         )
@@ -2628,17 +3078,47 @@ class Cut:
             task_root=resolved_task_root,
         )
 
+        from lu_machinery.review.record_cf_verdict import RecordError, _inherited_security_reviews
+        from lu_machinery.review.review_lineage import LineageRefused
+        from lu_machinery.review.security_paths import is_security_sensitive_change
+
+        try:
+            inherited_security = _inherited_security_reviews(
+                verdict_comments if verdict_login is not None else (),
+                verdict_login or "",
+                task_root=resolved_task_root,
+                task_id="",
+                started="",
+                repository=repository,
+                number=pr_number,
+                branch=branch,
+            )
+        except (LineageRefused, RecordError, OSError, RuntimeError, ValueError) as exc:
+            raise CutError(f"RELEASE_REVIEW_LINEAGE_REFUSED: {exc}") from None
+        dispatch_risk = (
+            _higher_risk(risk, "critical")
+            if (inherited_security or is_security_sensitive_change(changed_paths))
+            else risk
+        )
+
+        resolver_args: list[str | Path] = [
+            "--state-file", state_file,
+            "resolve-reviewer",
+            "--author-model", author_model,
+            "--repository", repository,
+            "--review-profile", review_profile,
+            "--domain", review_profile,
+            "--risk", dispatch_risk,
+        ]
+        if task_root is not None:
+            resolver_args.extend(["--task-root", resolved_task_root])
+        resolver_argv, resolver_env = self._module_invocation(
+            "lu_machinery.review.closeout_cli", *resolver_args,
+        )
         resolver_proc = self.run(
-            [
-                runtime_py, "-I", "-m", "lu_machinery.review.closeout_cli", "--state-file", state_file,
-                "resolve-reviewer",
-                "--author-model", author_model,
-                "--repository", repository,
-                "--review-profile", review_profile,
-                "--domain", review_profile,
-                "--risk", risk,
-            ],
+            resolver_argv,
             cwd=self.primary,
+            env=resolver_env,
             timeout=120,
             check=False,
         )
@@ -2658,11 +3138,38 @@ class Cut:
             raise CutError(f"RELEASE_REVIEW_RESOLVER_REFUSED: {reason_text}")
         selected = resolved["selected"]
         reviewer_flags = _parse_reviewer_invocation(str(selected.get("invocation") or ""))
-        resolved_risk = _opt_str(resolved.get("resolved_risk")) or risk
+        raw_resolved_risk = _opt_str(resolved.get("resolved_risk"))
+        if raw_resolved_risk is not None:
+            if raw_resolved_risk not in _RISK_ORDER or _RISK_ORDER[raw_resolved_risk] < _RISK_ORDER[dispatch_risk]:
+                raise CutError(
+                    f"RELEASE_REVIEW_RESOLVER_REFUSED: invalid or lowered resolved_risk "
+                    f"{raw_resolved_risk!r} (floor {dispatch_risk!r})"
+                )
+            resolved_risk = raw_resolved_risk
+        else:
+            resolved_risk = dispatch_risk
         requires_silence = bool(selected.get("requires_silence_timeout"))
         reviewer_agent = reviewer_flags[reviewer_flags.index("--agent") + 1]
-        reviewer_model = _opt_str(selected.get("concrete_model")) or reviewer_flags[reviewer_flags.index("--model") + 1]
-        reviewer_family = _opt_str(selected.get("family"))
+        dispatch_model = reviewer_flags[reviewer_flags.index("--model") + 1]
+        claude_account = (
+            reviewer_flags[reviewer_flags.index("--claude-account") + 1]
+            if "--claude-account" in reviewer_flags
+            else None
+        )
+        reviewer_model, reviewer_family = _validate_recordable_reviewer_seat(
+            agent=reviewer_agent,
+            model=dispatch_model,
+            concrete_model=_opt_str(selected.get("concrete_model")),
+            declared_family=_opt_str(selected.get("family")),
+            review_profile=review_profile,
+            risk=resolved_risk,
+            author_model=author_model,
+            changed_paths=changed_paths,
+            repository=repository,
+            claude_account=claude_account,
+            review_mode="cross_family",
+            low_tier=False,
+        )
 
         brief_path = review_dir / f"{task_id}.md"
         brief_path.write_text(
@@ -2683,6 +3190,8 @@ class Cut:
                 round_number=round_number,
                 budget=budget,
                 final_round=final_round,
+                security_signoff_required=(resolved_risk == "critical" or bool(inherited_security)),
+                inherited_security_reviews=inherited_security,
             ),
             encoding="utf-8",
         )
