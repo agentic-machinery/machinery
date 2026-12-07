@@ -610,7 +610,7 @@ def mutate(args: argparse.Namespace) -> dict[str, Any]:
     if args.reuse:
         previous = load_report(Path(args.reuse), "mutate")
         mutants = [
-            {k: v for k, v in m.items() if k not in ("status", "killed_by", "tests", "seconds")}
+            {k: v for k, v in m.items() if k not in ("status", "killed_by", "tests", "seconds", "unreported")}
             for m in previous["mutants"]
         ]
         selection = {m["id"]: m["tests"] for m in previous["mutants"]}
@@ -662,22 +662,8 @@ def mutate(args: argparse.Namespace) -> dict[str, Any]:
     results = []
     with tempfile.TemporaryDirectory(prefix="prune-mutate-") as raw:
         work = Path(raw)
-        all_tests = sorted(
-            {
-                t
-                for m in mutants
-                for t in selection[m["id"]]
-                if t not in excluded and (available is None or t in available)
-            }
-        )
+        # Tests found failing on the unmutated module (kill confirmation below) are never killers.
         baseline_failing: set[str] = set()
-        if all_tests:
-            status, outcomes, seconds = _run_tests(command, all_tests, args.baseline_timeout, work)
-            if status != "ran":
-                raise EvidenceError(f"baseline_{status}: the unmutated selection did not produce a report")
-            baseline_failing = {t for t, o in outcomes.items() if o == "failed"}
-            missing = [t for t in all_tests if t not in outcomes]
-            baseline_failing.update(missing)
         for mutant in mutants:
             tests = [
                 t
@@ -702,6 +688,16 @@ def mutate(args: argparse.Namespace) -> dict[str, Any]:
                     # counting the unreported tests as killers would hide a deleted test's unique kill.
                     status = "partial_report"
                 killed_by = sorted(t for t in tests if outcomes.get(t) == "failed") if status == "ran" else []
+                if killed_by:
+                    # Confirm on the restored module: a test that also fails unmutated did not kill
+                    # this mutant. Only the failing tests rerun, so no run covers a whole leg.
+                    check, unmutated, _ = _run_tests(command, killed_by, args.timeout, work)
+                    if check != "ran" or any(t not in unmutated for t in killed_by):
+                        status, killed_by = "unconfirmed", []
+                    else:
+                        failing_unmutated = {t for t in killed_by if unmutated[t] == "failed"}
+                        baseline_failing |= failing_unmutated
+                        killed_by = [t for t in killed_by if t not in failing_unmutated]
                 row.update(
                     seconds=round(seconds, 2),
                     killed_by=killed_by,
@@ -713,6 +709,8 @@ def mutate(args: argparse.Namespace) -> dict[str, Any]:
                         if status == "no_report"
                         else "killed_partial_report"
                         if status == "partial_report"
+                        else "killed_unconfirmed"
+                        if status == "unconfirmed"
                         else "killed"
                         if killed_by
                         else "survived"
@@ -819,7 +817,7 @@ def focus_attribution(report: dict[str, Any], focus: list[str]) -> dict[str, Any
             rows[test]["mutants"] += 1
             if status != "not_run_budget" and test in mutant.get("tests", []):
                 rows[test]["run"] += 1
-            if status in ("killed_timeout", "killed_no_report", "killed_partial_report"):
+            if status in ("killed_timeout", "killed_no_report", "killed_partial_report", "killed_unconfirmed"):
                 rows[test]["unattributed"] += 1
         killers = set(mutant.get("killed_by", []))
         keepers = killers - wanted
@@ -981,9 +979,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     mut.add_argument("--per-test", type=int, default=3, help="mutants per focus test (default 3)")
     mut.add_argument("--timeout", type=float, default=300.0, help="seconds per mutant run (default 300)")
-    mut.add_argument(
-        "--baseline-timeout", type=float, default=1800.0, help="seconds for the unmutated run (default 1800)"
-    )
     mut.add_argument("--budget", type=float, default=3600.0, help="seconds for all mutants (default 3600)")
     mut.add_argument("--slice", type=int, default=1, help="this leg's slice, 1-based (default 1)")
     mut.add_argument("--of", type=int, default=1, help="number of legs sharing the mutants (default 1)")

@@ -127,7 +127,7 @@ def test_mutant_restores_module_bytes_after_failing_or_timed_out_run(tmp_path, m
 
     code = evidence.main([
         "mutate", "--package-root", str(root), "--package", "pkg", "--coverage", str(data),
-        "--modules", "1", "--per-module", "2", "--timeout", "1", "--baseline-timeout", "30",
+        "--modules", "1", "--per-module", "2", "--timeout", "1",
         "--pytest-command", shlex.join([sys.executable, str(fake), str(module), str(original), mode]),
         "--out", str(out),
     ])
