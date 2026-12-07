@@ -65,6 +65,26 @@ One exact-head cross-family review per change (owner decision C-5345, 2026-11-12
 3. Tag findings New or Pre-existing. An evidenced pre-existing defect outside the frozen obligation becomes an owned follow-up when the PR neither exposes nor worsens it. Style advice stays out of findings. A frozen-scope breach goes to the coordinator for escalation to `claude-cto`. Name the boundary in the explanation, outside the defect list. A demonstrated regression from the same edit still qualifies.
 4. Start the sweep from a demonstrated defect, trace its affected paths and group every evidenced occurrence under one stable ID for its root cause and violated invariant.
 5. Approve when the acceptance criteria are verified and only eligible follow-ups or [final-round carries](#4-convergence) remain. If required evidence is unavailable for a demonstrated path and potentially material consequence, name the evidence gap in a `BLOCKED` reply. A language blocker cites the Sources evidence for a learner-visible error or the applicable binding pedagogy contract and its demonstrated breach.
+6. **Low-signal tests.** A test the PR adds or changes that falls in a
+   [test-prune category](../../test-prune/references/categories.md) is a New P2 finding, in every
+   round and at every tier, Low included. The category is the evidence: rule 1's reachability
+   trace does not apply. Cite the slug and the test. The author drops the test or rewrites it to
+   assert behaviour; it is not carried, even on the final round. A test the PR leaves untouched is
+   out of scope (the weekly test-prune run owns it). The categories, each with an example:
+   - `subsumed-by-coverage`: a test whose code arcs another passing test already runs. Cite that test.
+   - `config-echo`: `assert DEFAULT_TIMEOUT == 30`.
+   - `lint-duplicate`: asserting an import works, a type, or a field the schema already requires.
+   - `prose-pinning`: asserting the exact words, headings or line count of a Markdown file, skill, rule or message.
+   - `mock-tautology`: asserting a fake returns what the test told it to return, or that a mock got the arguments the test passed.
+   - `library-behaviour`: testing that `json.loads` or a pytest feature works.
+   - `structure-pinning`: pinning HTML, JSON key order or snapshot text that no consumer reads.
+   - `duplicate-parametrization`: extra cases that take the same path with no new branch or boundary.
+   - `dead-code`: a test of a symbol no production path calls. Cite the `git grep`.
+   - `slow-duplicate-integration`: a slow end-to-end test whose assertions a unit test already makes. Name that unit test.
+   - `timing-flaky`: a test that depends on a sleep, the wall clock or an ordering race.
+
+   Cite the evidence the category needs (the covering test, the `git grep`, the quoted line). A
+   category you cannot show is not a finding.
 
 ## 4. Convergence
 

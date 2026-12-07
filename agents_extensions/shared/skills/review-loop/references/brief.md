@@ -12,8 +12,10 @@ cap disposition with the predecessor PR, head, open finding IDs, scope and succe
 
 Name the supported invocation, data and who can influence inputs. Include the
 targeted exact-head results or relevant CI excerpts with run IDs and name any
-checks still pending. The Ukrainian brief identifies the binding learner contracts
-and applicable exceptions from the merge-base's Ukrainian rules.
+checks still pending. Name the tests the diff adds or changes, so the reviewer checks each
+against the [low-signal test rule](policy.md#3-findings) (policy §3 rule 6). The Ukrainian
+brief identifies the binding learner contracts and applicable exceptions from the
+merge-base's Ukrainian rules.
 
 ## Judge inputs
 
@@ -42,6 +44,8 @@ from the installed dispatcher release. Set `overall.correctness` to `correct`
 for approval, including a reply with only P3 follow-ups, `incorrect` for blocking
 findings, or `uncertain` for `BLOCKED`.
 Approval requires `overall.review_complete: true` as a JSON boolean.
+A new or changed test in a test-prune category is a New P2 finding that names the category
+slug ([policy §3 rule 6](policy.md#3-findings)); it is not carried.
 Each P0-P2 finding names its `origin` and `trigger` where the bound schema has them; a field without evidence is `null` or omitted, never a placeholder. Under [policy §3](policy.md#3-findings), a location or hand-built value alone does not show reachability for malformed state only our own writers produce, values the upstream API never sends, or a hostile environment no actor can influence (rule 1), and a pre-existing defect outside the frozen obligation that the PR neither exposes nor worsens is an owned follow-up (rule 3). The recorder lists a `pre_existing` finding with `outside_obligation` evidence and a trigger as `would_downgrade` for audit; it does not change which findings block.
 
 For a critical review or an approval after a security finding, a qualified

@@ -18,6 +18,9 @@ evidence each needs is in [evidence](evidence.md#decision-rules); the sources in
 | slow-duplicate-integration | a slow end-to-end test whose assertions a unit test already makes | pays wall time for no extra kill |
 | timing-flaky | depends on sleeps, wall-clock time or ordering races | fails without a defect; erodes trust in red CI |
 
+Review rule: a new or changed test in any of these categories is a review finding the author
+fixes or drops ([review policy §3, rule 6](../../review-loop/references/policy.md#3-findings)).
+
 ## Protected
 
 Never in a category PR without a named stronger replacement and evidence that it kills every
