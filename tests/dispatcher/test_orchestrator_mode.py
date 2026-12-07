@@ -1596,7 +1596,11 @@ def test_a_turn_end_to_end_holds_its_lease_links_children_and_never_shares_its_t
     assert (settled["status"], settled["no_deliverable_reason"].split(":")[0]) == (
         "no_deliverable", "orchestrator_tree_unproven"), settled
     assert settled[store.HANDOFF_RECEIPT_KEY] == receipt
-    assert settled["child_tasks"] == [{"task_id": "child-1", "run_nonce": child[1], "status": "done"}]
+    assert settled["child_tasks"] == [{
+        "task_id": "child-1", "run_nonce": child[1], "status": "done",
+        "started_at": linked["started_at"], "finished_at": linked["finished_at"],
+    }]
+    assert settled["first_child_dispatched_at"] == linked["started_at"]
     late = box.run("dispatch", "--agent", "sol", "--model", "echo", "--task-id", "child-late", "--prompt", "late",
                    task_env="turn-1", expected=2)
     assert "orchestrator_parent_not_running" in late.stderr
@@ -1652,7 +1656,10 @@ def test_live_unknown_or_unreadable_child_blocks_turn_done_keeps_lease_and_recor
     assert (turn["status"], turn["error"]) == ("done", None)
     assert "no_deliverable_reason" not in turn
     assert turn["orphaned_child_tasks"] == ["child-live"]
-    assert turn["child_tasks"] == [{"task_id": "child-live", "run_nonce": full_nonce, "status": "running"}]
+    assert turn["child_tasks"] == [{
+        "task_id": "child-live", "run_nonce": full_nonce, "status": "running",
+        "started_at": None, "finished_at": None,
+    }]
     assert turn["turn_lease_disposition"] == "held"
     assert turn["turn_lease_disposition_reason"] == "children_unsettled: live=child-live"
     assert rel == []
@@ -1734,7 +1741,10 @@ def test_live_unknown_or_unreadable_child_blocks_turn_done_keeps_lease_and_recor
                               launch_unit="lu-worker-child-done", worktree_disposition="removed"))
     )
     assert turn["status"] == "done"
-    assert turn["child_tasks"] == [{"task_id": "child-done", "run_nonce": full_nonce, "status": "done"}]
+    assert turn["child_tasks"] == [{
+        "task_id": "child-done", "run_nonce": full_nonce, "status": "done",
+        "started_at": None, "finished_at": None,
+    }]
     assert turn["turn_lease_disposition"] == "released"
     assert turn["turn_lease_disposition_reason"] == "settled"
     assert len(rel) == 1
@@ -2765,7 +2775,10 @@ def test_scan_turn_children_skips_foreign_json_and_fails_closed_on_damaged_recor
 
     scan_clean = worker._scan_turn_children(turn)
     assert scan_clean == {
-        "children": [{"task_id": "child-settled", "run_nonce": full_nonce, "status": "done"}],
+        "children": [{
+            "task_id": "child-settled", "run_nonce": full_nonce, "status": "done",
+            "started_at": None, "finished_at": None,
+        }],
         "live": [],
         "unknown": [],
         "unreadable": [],
@@ -2822,6 +2835,257 @@ def test_scan_turn_children_skips_foreign_json_and_fails_closed_on_damaged_recor
     ])
     refusal = worker._child_state_refusal(scan_bad)
     assert refusal is not None and refusal.startswith("orchestrator_orphaned_children:")
+
+
+def test_crashed_child_does_not_block_turn_release_or_mask_handoff_receipt(
+    task_store, monitor, tmp_path, monkeypatch,
+):
+    """Defect class: a dead crashed child holds the parent turn's lease or hides its valid hand-off receipt (#2237)."""
+    cli = _fake_driver_state_cli(tmp_path, {
+        "note-done": _fresh_note("note-done"),
+        "note-handoff": _fresh_note("note-handoff"),
+    })
+    monkeypatch.setenv(store.DRIVER_STATE_CLI_ENV, str(cli))
+    monkeypatch.setattr(worker, "_provider_alive", lambda _record: False)
+    monkeypatch.setattr(worker.git, "snapshot_delivery", lambda _spec, _rec: {})
+    monkeypatch.setattr(worker.git, "merged_delivery", lambda _rec: None)
+    monkeypatch.setattr(worker, "_record_opened_prs", lambda _rec: None)
+
+    # 1. Parent turn with 1 running child + 1 workspace-write crashed child whose dead supervisor is observed via
+    # _observe: _observe records worktree_disposition, the crashed child neither masks the valid done receipt nor
+    # blocks release once the running child finishes, and timing fields are recorded on the turn.
+    parent_hold = _reserve("turn-crash-done", launch={"started": True})
+    parent_nonce = parent_hold["run_nonce"]
+    assert isinstance(parent_hold.get("turn_lease_held_at"), str)
+    assert parent_hold.get("turn_lease_released_at") is None
+
+    crashed_wt = tmp_path / "wt-crashed"
+    crashed_wt.mkdir()
+    crashed_nonce = uuid.uuid4().hex
+    running_nonce = uuid.uuid4().hex
+    t_crashed_start = "2026-12-07T08:05:00+00:00"
+    t_running_start = "2026-12-07T08:12:00+00:00"
+    t_running_finish = "2026-12-07T08:45:00+00:00"
+    crashed_child = dict(
+        schema_version=2, task_id="child-crashed-obs", agent="claude", provider="claude",
+        model="claude-sonnet-5-5", effort="high", mode="workspace-write", status="running",
+        run_nonce=crashed_nonce, parent_task_id="turn-crash-done", parent_run_nonce=parent_nonce,
+        parent_stream=STREAM, started_at=t_crashed_start, finished_at=None,
+        pid=_DEAD_PID, process_start="boot:dead-1", launch_mode="scope",
+        launch_unit="lu-worker-child-crashed-obs", worktree_path=str(crashed_wt),
+        prompt_file=str(tmp_path / "p.md"), result_file=str(tmp_path / "r.md"),
+        claude_account=None, options={},
+    )
+    _write(crashed_child)
+    observed = worker._observe(store.read("child-crashed-obs"))
+    assert observed["status"] == "crashed"
+    assert observed.get("worktree_disposition") is not None
+    assert store.read("child-crashed-obs")["worktree_disposition"] == observed["worktree_disposition"]
+
+    # A second dead scope workspace-write child without worktree_disposition (e.g. healed under admission lock)
+    # is cleared by _terminal_child_unsettled_state, while non-scope fallback without disposition still fails closed.
+    healed_nonce = uuid.uuid4().hex
+    t_healed_start = "2026-12-07T08:08:00+00:00"
+    t_healed_finish = "2026-12-07T08:09:00+00:00"
+    healed_child = dict(
+        schema_version=2, task_id="child-crashed-healed", agent="claude", mode="workspace-write",
+        status="crashed", run_nonce=healed_nonce, parent_task_id="turn-crash-done",
+        parent_run_nonce=parent_nonce, parent_stream=STREAM,
+        started_at=t_healed_start, finished_at=t_healed_finish,
+        pid=_DEAD_PID, process_start="boot:dead-2", launch_mode="scope",
+        launch_unit="lu-worker-child-crashed-healed", worktree_path=str(tmp_path / "wt-healed"),
+    )
+    _write(healed_child)
+    assert worker._terminal_child_unsettled_state(healed_child) is None
+    assert worker._terminal_child_unsettled_state({**healed_child, "launch_mode": "popen-fallback",
+                                                  "provider_pgid": None}) == "unknown"
+    with monkeypatch.context() as mp:
+        mp.setattr(worker, "_provider_alive", lambda _rec: True)
+        assert worker._terminal_child_unsettled_state(healed_child) == "live"
+
+    running_child = dict(
+        schema_version=2, task_id="child-still-running", agent="claude", mode="workspace-write",
+        status="running", run_nonce=running_nonce, parent_task_id="turn-crash-done",
+        parent_run_nonce=parent_nonce, parent_stream=STREAM,
+        started_at=t_running_start, finished_at=None, pid=_DEAD_PID, process_start="boot:3",
+    )
+    _write(running_child)
+
+    parent = store.read("turn-crash-done")
+    parent.update(
+        status="done", launch_mode="scope", launch_unit="lu-worker-turn-crash-done",
+        provider_pgid=None, started_at="2026-12-07T08:00:00+00:00", finished_at=store.now(),
+        error=None, commits_ahead=0, worktree_dirty_on_exit=False,
+        worktree_base_sha="a" * 40, worktree_start_sha="a" * 40, head_sha="a" * 40,
+        **{store.HANDOFF_RECEIPT_KEY: dict(
+            schema=store.HANDOFF_RECEIPT_SCHEMA,
+            receipt_id=store.handoff_receipt_id(STREAM, "turn-crash-done", parent_nonce, "note-done", "done"),
+            stream=STREAM, task_id="turn-crash-done", run_nonce=parent_nonce,
+            handoff_ref="note-done", outcome="done", recorded_at=store.now(),
+        )},
+    )
+    worker._enforce_delivery(parent)
+    store.replace(parent)
+    assert parent["status"] == "done"
+    assert "no_deliverable_reason" not in parent
+    assert parent["orphaned_child_tasks"] == ["child-still-running"]
+    assert "unknown_child_tasks" not in parent
+    assert parent["first_child_dispatched_at"] == t_crashed_start
+    by_id = {row["task_id"]: row for row in parent["child_tasks"]}
+    assert by_id["child-crashed-obs"]["started_at"] == t_crashed_start
+    assert isinstance(by_id["child-crashed-obs"]["finished_at"], str)
+    assert by_id["child-crashed-healed"]["started_at"] == t_healed_start
+    assert by_id["child-crashed-healed"]["finished_at"] == t_healed_finish
+    assert by_id["child-still-running"]["started_at"] == t_running_start
+    assert by_id["child-still-running"]["finished_at"] is None
+
+    worker._release_stream(parent, evidence_lost=False)
+    held = store.read("turn-crash-done")
+    assert held["turn_lease_disposition"] == "held"
+    assert held["turn_lease_disposition_reason"] == "children_unsettled: live=child-still-running"
+    assert held["turn_lease_held_at"] == parent_hold["turn_lease_held_at"]
+    assert held["turn_lease_released_at"] is None
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "active"
+
+    # Once the running child settles, the parent stream lease releases and final child timing is recorded.
+    running_done = {
+        **running_child, "status": "done", "finished_at": t_running_finish,
+        "launch_mode": "scope", "launch_unit": "lu-worker-child-still-running",
+        "worktree_disposition": "removed",
+    }
+    _write(running_done)
+    worker._release_parent_stream_if_settled(running_done)
+    released = store.read("turn-crash-done")
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "released"
+    assert released["turn_lease_disposition"] == "released"
+    assert released["turn_lease_disposition_reason"] == "settled"
+    assert released["turn_lease_held_at"] == parent_hold["turn_lease_held_at"]
+    assert isinstance(released["turn_lease_released_at"], str)
+    assert store.parse_utc_timestamp(released["turn_lease_released_at"]) >= store.parse_utc_timestamp(
+        released["turn_lease_held_at"]
+    )
+    released_by_id = {row["task_id"]: row for row in released["child_tasks"]}
+    assert released_by_id["child-still-running"]["finished_at"] == t_running_finish
+    assert released["first_child_dispatched_at"] == t_crashed_start
+
+    # 2. Handoff-outcome turn with a dead crashed workspace-write child (worktree_disposition=None): keeps its
+    # orchestrator_handoff disposition (never masked by orchestrator_orphaned_children) and releases immediately.
+    handoff_hold = _reserve("turn-crash-handoff", launch={"started": True})
+    handoff_nonce = handoff_hold["run_nonce"]
+    _write(dict(
+        schema_version=2, task_id="child-crashed-only", agent="claude", mode="workspace-write",
+        status="crashed", run_nonce=uuid.uuid4().hex, parent_task_id="turn-crash-handoff",
+        parent_run_nonce=handoff_nonce, parent_stream=STREAM,
+        started_at="2026-12-07T09:05:00+00:00", finished_at="2026-12-07T09:06:00+00:00",
+        pid=_DEAD_PID, process_start="boot:dead-3", launch_mode="scope",
+        launch_unit="lu-worker-child-crashed-only", worktree_path=str(tmp_path / "wt-only"),
+    ))
+    handoff_turn = store.read("turn-crash-handoff")
+    handoff_turn.update(
+        status="done", launch_mode="scope", launch_unit="lu-worker-turn-crash-handoff",
+        provider_pgid=None, started_at="2026-12-07T09:00:00+00:00", finished_at=store.now(),
+        error=None, commits_ahead=0, worktree_dirty_on_exit=False,
+        worktree_base_sha="a" * 40, worktree_start_sha="a" * 40, head_sha="a" * 40,
+        **{store.HANDOFF_RECEIPT_KEY: dict(
+            schema=store.HANDOFF_RECEIPT_SCHEMA,
+            receipt_id=store.handoff_receipt_id(STREAM, "turn-crash-handoff", handoff_nonce, "note-handoff", "handoff"),
+            stream=STREAM, task_id="turn-crash-handoff", run_nonce=handoff_nonce,
+            handoff_ref="note-handoff", outcome="handoff", recorded_at=store.now(),
+        )},
+    )
+    worker._enforce_delivery(handoff_turn)
+    store.replace(handoff_turn)
+    assert handoff_turn["status"] == "no_deliverable"
+    assert handoff_turn["no_deliverable_reason"] == "orchestrator_handoff: turn handed off (handoff_ref=note-handoff)"
+    assert handoff_turn["first_child_dispatched_at"] == "2026-12-07T09:05:00+00:00"
+    worker._release_stream(handoff_turn, evidence_lost=False)
+    handoff_final = store.read("turn-crash-handoff")
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "released"
+    assert handoff_final["turn_lease_disposition"] == "released"
+    assert isinstance(handoff_final["turn_lease_held_at"], str)
+    assert isinstance(handoff_final["turn_lease_released_at"], str)
+
+    # 3. Sibling settlement gates: _observe on an orphaned admission-hold child and _settle_left retrying a
+    # provider_processes_alive child both release the parent turn's lease once the child clears.
+    hold_turn = _reserve("turn-sibling-hold", launch={"started": True})
+    hold_nonce = hold_turn["run_nonce"]
+    orphan_nonce = uuid.uuid4().hex
+    dead_hold = dispatch_admission.new_admission_hold(orphan_nonce)
+    dead_hold["owner_pid"] = _DEAD_PID
+    dead_hold["owner_identity"] = {**dead_hold["owner_identity"], "pid": _DEAD_PID}
+    _write(dict(
+        schema_version=2, task_id="child-orphan-hold", agent="claude", mode="workspace-write",
+        status="spawning", pid=None, run_nonce=orphan_nonce, parent_task_id="turn-sibling-hold",
+        parent_run_nonce=hold_nonce, parent_stream=STREAM,
+        started_at="2026-12-07T09:20:00+00:00", finished_at=None,
+        worktree_path=str(tmp_path / "wt-hold"),
+        admission_hold=dead_hold,
+    ))
+    hold_rec = store.read("turn-sibling-hold")
+    hold_rec.update(status="done", launch_mode="scope", launch_unit="lu-worker-turn-sibling-hold",
+                    provider_pgid=None, finished_at=store.now(), error=None,
+                    orphaned_child_tasks=["child-orphan-hold"])
+    store.replace(hold_rec)
+    worker._release_stream(hold_rec, evidence_lost=False)
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "active"
+    healed_orphan = worker._observe(store.read("child-orphan-hold"))
+    assert healed_orphan["status"] == "crashed"
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "released"
+
+    retry_turn = _reserve("turn-sibling-retry", launch={"started": True})
+    retry_nonce = retry_turn["run_nonce"]
+    retry_wt = tmp_path / "wt-retry"
+    retry_wt.mkdir()
+    _write(dict(
+        schema_version=2, task_id="child-retry-live", agent="claude", mode="workspace-write",
+        status="crashed", run_nonce=uuid.uuid4().hex, parent_task_id="turn-sibling-retry",
+        parent_run_nonce=retry_nonce, parent_stream=STREAM,
+        started_at="2026-12-07T09:30:00+00:00", finished_at="2026-12-07T09:31:00+00:00",
+        pid=_DEAD_PID, process_start="boot:dead-4", launch_mode="scope",
+        launch_unit="lu-worker-child-retry-live", worktree_path=str(retry_wt),
+        worktree_disposition="retained", worktree_disposition_reason="provider_processes_alive",
+    ))
+    retry_rec = store.read("turn-sibling-retry")
+    retry_rec.update(status="done", launch_mode="scope", launch_unit="lu-worker-turn-sibling-retry",
+                     provider_pgid=None, finished_at=store.now(), error=None,
+                     orphaned_child_tasks=["child-retry-live"])
+    store.replace(retry_rec)
+    worker._release_stream(retry_rec, evidence_lost=False)
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "active"
+    worker._settle_left(store.read("child-retry-live"), salvage=False)
+    assert monitor.client.stream(STREAM)["lease"]["state"] == "released"
+    assert store.read("turn-sibling-retry")["turn_lease_disposition"] == "released"
+
+    # 4. Pre-deploy turn records lacking lease timing never get fabricated held_at or released_at=None on rewrite
+    # (PR2239-F1): rewriting a legacy released turn leaves both absent, and releasing a legacy held turn records only
+    # the real turn_lease_released_at without inventing turn_lease_held_at.
+    legacy_released_path = store.record_path("turn-legacy-released")
+    legacy_released = _orchestrator_record(
+        "turn-legacy-released", status="done", launch_mode="scope", launch_unit="lu-worker-turn-legacy-released",
+        started_at="2026-12-01T08:00:00+00:00", finished_at="2026-12-01T09:00:00+00:00",
+        turn_lease={"monitor": monitor.base, "lease": {"stream_id": STREAM}},
+        turn_lease_disposition="released", turn_lease_disposition_reason="settled",
+    )
+    legacy_released_path.write_text(json.dumps(legacy_released), encoding="utf-8")
+    store.replace({**legacy_released, "worktree_disposition": "removed"}, legacy_released_path)
+    rewritten_legacy = store.read("turn-legacy-released")
+    assert "turn_lease_held_at" not in rewritten_legacy
+    assert "turn_lease_released_at" not in rewritten_legacy
+
+    legacy_held_hold = _reserve("turn-legacy-held", launch={"started": True})
+    legacy_held_path = store.record_path("turn-legacy-held")
+    legacy_held = {k: v for k, v in store.read("turn-legacy-held").items()
+                   if k not in ("turn_lease_held_at", "turn_lease_released_at")}
+    legacy_held.update(status="done", launch_mode="scope", launch_unit="lu-worker-turn-legacy-held",
+                       provider_pgid=None, finished_at="2026-12-01T09:00:00+00:00", error=None,
+                       turn_lease_disposition="held", turn_lease_disposition_reason="children_unsettled: live=c")
+    legacy_held_path.write_text(json.dumps(legacy_held), encoding="utf-8")
+    worker._release_stream(legacy_held, evidence_lost=False)
+    released_legacy = store.read("turn-legacy-held")
+    assert released_legacy["turn_lease_disposition"] == "released"
+    assert "turn_lease_held_at" not in released_legacy
+    assert isinstance(released_legacy["turn_lease_released_at"], str)
+    assert legacy_held_hold["run_nonce"] == released_legacy["run_nonce"]
 
 
 def _release(box, task_id):
