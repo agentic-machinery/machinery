@@ -4307,6 +4307,7 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
                             "clean_tree": False, "description": f"PR #{pr_num}", "base_ref_name": "main",
                         }), "")
                     if "resolve-reviewer" in cmd:
+                        requested_risk = cmd[cmd.index("--risk") + 1]
                         return subprocess.CompletedProcess(cmd, 0, json.dumps({
                             "selected": {
                                 "name": "gemini-4-neon-high",
@@ -4317,7 +4318,7 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
                                 "invocation": ".venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model gemini-4-neon-high --effort high",
                                 "requires_silence_timeout": True,
                             },
-                            "resolved_risk": risk,
+                            "resolved_risk": requested_risk,
                             "fail_closed_reason": None,
                         }), "")
                 if mod == "lu_machinery.review.record_cf_verdict" and "budget-check" in cmd:
@@ -4467,6 +4468,7 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
                 return list(self._comments)
 
         gh_dispatches: list[list[str]] = []
+        gh_resolver_risks: list[str] = []
         cut = Cut(
             work=work, dry_run=False, machinery_remote="", product_remote="",
             machinery_repo="agentic-machinery/machinery", product_repo="learn-ukrainian/learn-ukrainian.github.io",
@@ -4474,7 +4476,7 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
             primary=checkout, alert=False, x_agent="claude/claude-opus-5-5",
         )
 
-        def gh_run(argv, *, _dispatches=gh_dispatches, **kwargs):
+        def gh_run(argv, *, _dispatches=gh_dispatches, _resolver_risks=gh_resolver_risks, **kwargs):
             cmd = [str(part) for part in argv]
             if cmd[:3] == ["gh", "pr", "view"]:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(pr_payload), "")
@@ -4492,6 +4494,8 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
                             "clean_tree": False, "description": f"PR #{pr_num}", "base_ref_name": "main",
                         }), "")
                     if "resolve-reviewer" in cmd:
+                        requested_risk = cmd[cmd.index("--risk") + 1]
+                        _resolver_risks.append(requested_risk)
                         return subprocess.CompletedProcess(cmd, 0, json.dumps({
                             "selected": {
                                 "name": "gemini-4-neon-high",
@@ -4502,7 +4506,7 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
                                 "invocation": ".venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model gemini-4-neon-high --effort high",
                                 "requires_silence_timeout": True,
                             },
-                            "resolved_risk": risk,
+                            "resolved_risk": requested_risk,
                             "fail_closed_reason": None,
                         }), "")
                 if mod == "lu_machinery.review.record_cf_verdict" and "budget-check" in cmd:
@@ -4524,5 +4528,13 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
             )
         assert gh_outcome.review_status == expect_status, f"{kind}/{gh_label}: got {gh_outcome}"
         assert len(gh_dispatches) == (1 if expect_status == "dispatched" else 0)
-
-
+        if gh_label == "inherited-withheld-unsigned":
+            # Defect class (PR2225-R3-F1): an inherited security sign-off not carried into the
+            # replacement review brief and risk floor produces another unrecordable approval.
+            assert gh_resolver_risks == ["critical"]
+            assert gh_outcome.risk == "critical"
+            assert gh_dispatches[0][gh_dispatches[0].index("--risk") + 1] == "critical"
+            brief_file = Path(gh_dispatches[0][gh_dispatches[0].index("--prompt-file") + 1])
+            brief_content = brief_file.read_text(encoding="utf-8")
+            assert "SECURITY_VERDICT: PASS" in brief_content
+            assert "prior-withheld-task" in brief_content

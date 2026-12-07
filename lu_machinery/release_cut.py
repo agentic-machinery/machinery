@@ -295,6 +295,7 @@ def _validate_recordable_reviewer_seat(
     from lu_machinery.review.model_catalog import resolve_catalog_model_id
     from lu_machinery.review.record_cf_verdict import (
         RecordError,
+        _critical_review_seat,
         _require_formal_reviewer,
         _review_candidates,
     )
@@ -304,6 +305,7 @@ def _validate_recordable_reviewer_seat(
         evaluate_candidate,
         resolve_family,
     )
+    from lu_machinery.review.security_paths import is_security_sensitive_change
     from lu_machinery.review.subject_seat import normalize_seat
 
     agent_norm = agent.strip()
@@ -386,6 +388,12 @@ def _validate_recordable_reviewer_seat(
     if not any(result.status == "eligible" for result in results):
         reasons = "; ".join(sorted({str(result.reason) for result in results}))
         raise CutError(f"RELEASE_REVIEW_SEAT_UNRECORDABLE: {agent_norm}/{canonical_model}: {reasons}")
+    if (
+        risk == "critical" or is_security_sensitive_change(changed_paths)
+    ) and not _critical_review_seat(task_stub, canonical_model):
+        raise CutError(
+            f"RELEASE_REVIEW_SEAT_UNRECORDABLE: {agent_norm}/{canonical_model} lacks the catalog critical_review role"
+        )
     return canonical_model, family
 
 
@@ -416,6 +424,7 @@ def _existing_head_review(
         _completion_refusal,
         _critical_review_seat,
         _inherited_security_reviews,
+        _normalized_started,
         _repair_receipts,
         _require_security_approval,
         _task_verdict,
@@ -457,6 +466,23 @@ def _existing_head_review(
             seat_profile, seat_risk = ("infra", "critical") if run_profile == "security" else (run_profile, effective_risk)
             if seat_profile not in _RELEASE_REVIEW_PROFILES:
                 continue
+            try:
+                in_flight_inherited = _inherited_security_reviews(
+                    comments if login is not None else (),
+                    login or "",
+                    task_root=task_root,
+                    task_id=run.task_id,
+                    started=_normalized_started(run.record) or "",
+                    repository=repository,
+                    number=pr_number,
+                    branch=branch,
+                )
+            except LineageRefused as exc:
+                raise CutError(f"RELEASE_REVIEW_LINEAGE_REFUSED: {exc}") from None
+            except RecordError:
+                continue
+            if in_flight_inherited:
+                seat_risk = _higher_risk(seat_risk, "critical")
             run_author = author_model or _opt_str(run.record.get("review_author_model"))
             try:
                 _canonical_model, family = _validate_recordable_reviewer_seat(
@@ -511,6 +537,7 @@ def _existing_head_review(
                 raise CutError(f"RELEASE_REVIEW_LINEAGE_REFUSED: {exc}") from None
             except RecordError:
                 continue
+        inherited: tuple[str, ...] = ()
         if verdict.verdict == "APPROVED":
             if (
                 not verdict.ukrainian
@@ -549,6 +576,8 @@ def _existing_head_review(
                 raise CutError(f"RELEASE_REVIEW_LINEAGE_REFUSED: {exc}") from None
             except RecordError:
                 continue
+            if inherited:
+                seat_risk = _higher_risk(seat_risk, "critical")
         run_author = author_model or _opt_str(run.record.get("review_author_model"))
         try:
             _validate_recordable_reviewer_seat(
@@ -594,6 +623,8 @@ def _render_release_review_brief(
     round_number: int,
     budget: int,
     final_round: bool,
+    security_signoff_required: bool = False,
+    inherited_security_reviews: Sequence[str] = (),
 ) -> str:
     """Build a read-only-admitted round-1 formal review brief for a release-tool PR."""
     criteria_by_kind = {
@@ -615,11 +646,27 @@ def _render_release_review_brief(
     }
     criteria = criteria_by_kind.get(kind, criteria_by_kind["rehearsal-pin"])
     paths_block = "\n".join(f"- `{path}`" for path in changed_paths) if changed_paths else "- (none listed)"
-    security_line = (
-        "\n- Critical risk sign-off: `overall.explanation` opens with `SECURITY_VERDICT: PASS` on its own line when approved."
-        if risk == "critical"
-        else ""
+    security_required = (
+        security_signoff_required
+        or risk == "critical"
+        or review_profile == "security"
+        or bool(inherited_security_reviews)
     )
+    if security_required:
+        if inherited_security_reviews:
+            inherited_label = ", ".join(inherited_security_reviews)
+            security_line = (
+                f"\n- Security sign-off required (inherited from prior review: {inherited_label}): "
+                "`overall.explanation` opens with `SECURITY_VERDICT: PASS` on its own line when approved, "
+                "and carries no other `SECURITY_VERDICT` declaration."
+            )
+        else:
+            security_line = (
+                "\n- Critical risk sign-off: `overall.explanation` opens with `SECURITY_VERDICT: PASS` "
+                "on its own line when approved, and carries no other `SECURITY_VERDICT` declaration."
+            )
+    else:
+        security_line = ""
     return (
         f"# Formal Review of Record — Release PR ({kind})\n\n"
         f"- Repository: `{repository}`\n"
@@ -2938,6 +2985,29 @@ class Cut:
             task_root=resolved_task_root,
         )
 
+        from lu_machinery.review.record_cf_verdict import RecordError, _inherited_security_reviews
+        from lu_machinery.review.review_lineage import LineageRefused
+        from lu_machinery.review.security_paths import is_security_sensitive_change
+
+        try:
+            inherited_security = _inherited_security_reviews(
+                verdict_comments if verdict_login is not None else (),
+                verdict_login or "",
+                task_root=resolved_task_root,
+                task_id="",
+                started="",
+                repository=repository,
+                number=pr_number,
+                branch=branch,
+            )
+        except (LineageRefused, RecordError, OSError, RuntimeError, ValueError) as exc:
+            raise CutError(f"RELEASE_REVIEW_LINEAGE_REFUSED: {exc}") from None
+        dispatch_risk = (
+            _higher_risk(risk, "critical")
+            if (inherited_security or is_security_sensitive_change(changed_paths))
+            else risk
+        )
+
         resolver_args: list[str | Path] = [
             "--state-file", state_file,
             "resolve-reviewer",
@@ -2945,7 +3015,7 @@ class Cut:
             "--repository", repository,
             "--review-profile", review_profile,
             "--domain", review_profile,
-            "--risk", risk,
+            "--risk", dispatch_risk,
         ]
         if task_root is not None:
             resolver_args.extend(["--task-root", resolved_task_root])
@@ -2977,14 +3047,14 @@ class Cut:
         reviewer_flags = _parse_reviewer_invocation(str(selected.get("invocation") or ""))
         raw_resolved_risk = _opt_str(resolved.get("resolved_risk"))
         if raw_resolved_risk is not None:
-            if raw_resolved_risk not in _RISK_ORDER or _RISK_ORDER[raw_resolved_risk] < _RISK_ORDER[risk]:
+            if raw_resolved_risk not in _RISK_ORDER or _RISK_ORDER[raw_resolved_risk] < _RISK_ORDER[dispatch_risk]:
                 raise CutError(
                     f"RELEASE_REVIEW_RESOLVER_REFUSED: invalid or lowered resolved_risk "
-                    f"{raw_resolved_risk!r} (floor {risk!r})"
+                    f"{raw_resolved_risk!r} (floor {dispatch_risk!r})"
                 )
             resolved_risk = raw_resolved_risk
         else:
-            resolved_risk = risk
+            resolved_risk = dispatch_risk
         requires_silence = bool(selected.get("requires_silence_timeout"))
         reviewer_agent = reviewer_flags[reviewer_flags.index("--agent") + 1]
         dispatch_model = reviewer_flags[reviewer_flags.index("--model") + 1]
@@ -3027,6 +3097,8 @@ class Cut:
                 round_number=round_number,
                 budget=budget,
                 final_round=final_round,
+                security_signoff_required=(resolved_risk == "critical" or bool(inherited_security)),
+                inherited_security_reviews=inherited_security,
             ),
             encoding="utf-8",
         )
