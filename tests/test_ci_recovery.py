@@ -62,6 +62,7 @@ class Transport:
         self.associations = None
         self.proof_login = "driver"
         self.proof_association = "MEMBER"
+        self.sibling_proofs = []
         self.failure = False
         self.moved = False
         self.pull_reads = 0
@@ -73,6 +74,9 @@ class Transport:
         self.candidate_file = None
         self.jobs = None
         self.jobs_pages = None
+        self.run_jobs = {}
+        self.run_pages = None
+        self.runs = {}
         self.workflow_path = ".github/workflows/ci.yml"
         self.artifacts_response = None
         self.merge_queue_enabled = True
@@ -191,11 +195,13 @@ class Transport:
                     "updated_at": "2026-10-09T10:00:01Z",
                 }
                 comments = [approval]
-                if self.proof is not None:
+                for comment_id, proof in enumerate([self.proof, *self.sibling_proofs], start=789):
+                    if proof is None:
+                        continue
                     comments.append(
                         {
-                            "id": 789,
-                            "body": "<!-- ci-recovery-evidence " + json.dumps(self.proof) + " -->",
+                            "id": comment_id,
+                            "body": "<!-- ci-recovery-evidence " + json.dumps(proof) + " -->",
                             "user": {"login": self.proof_login},
                             "author_association": self.proof_association,
                         }
@@ -214,12 +220,19 @@ class Transport:
                         {"event": "committed", "sha": self.head, "committer": {"date": "2099-01-01T00:00:00Z"}}
                     )
             elif endpoint.endswith("/jobs"):
-                if self.jobs_pages is not None:
+                run_id = int(endpoint.split("/")[-2])
+                if run_id in self.run_jobs:
+                    data = self.run_jobs[run_id]
+                elif self.jobs_pages is not None:
                     data = self.jobs_pages
                 else:
                     jobs = self.jobs if self.jobs is not None else [{"id": job, "conclusion": "failure"} for job in self.failed_ids]
                     data = [{"total_count": len(jobs), "jobs": jobs}]
-            elif endpoint.endswith("/runs/123"):
+            elif endpoint.endswith("/actions/runs") and self.run_pages is not None:
+                assert f"{endpoint}?head_sha={self.head}&per_page=100" in argv
+                assert "--paginate" in argv and "--slurp" in argv
+                data = self.run_pages
+            elif endpoint.endswith("/runs/123") and not self.runs:
                 data = {
                     "id": 123,
                     "status": self.status,
@@ -233,6 +246,8 @@ class Transport:
                     if self.associations is not None
                     else ([] if self.event == "merge_group" else [{"number": 42, "head": {"sha": self.head}}]),
                 }
+            elif "/actions/runs/" in endpoint and endpoint.rsplit("/", 1)[-1].isdigit():
+                data = self.runs[int(endpoint.rsplit("/", 1)[-1])]
             elif endpoint.endswith("/actions/runs/123/artifacts"):
                 data = (
                     self.artifacts_response
@@ -551,9 +566,11 @@ def test_cli_uses_the_same_allowance(setup, capsys):
     help_text = " ".join(capsys.readouterr().out.split())
     assert "Actions run ID" in help_text and "not a PR number" in help_text
     assert "/actions/runs/<RUN_ID>" in help_text and "--number 12345678901" in help_text
-    assert "only failed jobs" in help_text and "--failed" in help_text
+    assert "Rerun failed jobs" in help_text and "--failed by default" in help_text
     assert "incoherent check row" in help_text and "omits --failed" in help_text
     assert "coherent all-green run is refused with RECOVERY_RUN_INVALID" in help_text
+    assert "startup_failure PR run" in help_text and "one ci-recovery-evidence record per such run" in help_text
+    assert "job_ids=[]" in help_text and "requests whole reruns for the batch" in help_text
     assert "Outputs:" in help_text and "one PR-head recovery allowance" in help_text
     assert "Exit codes: 0 request accepted, job results unverified" in help_text
     assert "2 invalid input, unknown lookup, policy refusal or transport error" in help_text
@@ -641,6 +658,133 @@ def test_pull_request_run_uses_pr_head_not_tested_merge_sha(setup):
     transport.event = "pull_request"
     recover(setup, "run-rerun")
     assert len(transport.writes) == 1
+
+
+@pytest.fixture
+def startup_failure_batch(setup):
+    _, transport = setup
+    transport.runs = {
+        run_id: {
+            "id": run_id,
+            "event": "pull_request",
+            "status": "completed",
+            "conclusion": "startup_failure",
+            "head_sha": HEAD,
+            "run_attempt": 1,
+            "pull_requests": [{"number": 42, "head": {"sha": HEAD}}],
+        }
+        for run_id in (123, 124, 125, 126, 127, 128)
+    }
+    transport.runs[127]["pull_requests"][0]["number"] = 43
+    transport.runs[128].update(event="push", pull_requests=[])
+    transport.run_pages = [
+        {"total_count": 6, "workflow_runs": [transport.runs[124], transport.runs[126], transport.runs[127]]},
+        {"total_count": 6, "workflow_runs": [transport.runs[123], transport.runs[125], transport.runs[128]]},
+    ]
+    transport.run_jobs = {run_id: [{"total_count": 0, "jobs": []}] for run_id in (123, 124, 125, 127, 128)}
+    transport.run_jobs[126] = [{"total_count": 1, "jobs": [{"id": 456, "conclusion": "failure"}]}]
+    proofs = [
+        {
+            "pr": 42,
+            "head": HEAD,
+            "run_id": run_id,
+            "job_ids": [],
+            "tested_sha": HEAD,
+            "failure_evidence": "GitHub Actions outage. The live job list is empty.",
+            "unrelated_to_diff": "No job could execute the changed code.",
+            "diagnosis": "infrastructure",
+            "undermines_approval": False,
+        }
+        for run_id in (123, 124, 125)
+    ]
+    transport.proof = proofs[0]
+    transport.sibling_proofs = proofs[1:]
+    return setup
+
+
+def test_startup_failure_reruns_zero_job_batch_once(startup_failure_batch):
+    """Recover the whole eligible set once and leave out job-bearing or unrelated runs."""
+    root, transport = startup_failure_batch
+    assert recover(startup_failure_batch, "run-rerun").returncode == 0
+    assert transport.writes == [
+        ["gh", "run", "rerun", "123", "--repo", "unit/public"],
+        ["gh", "run", "rerun", "124", "--repo", "unit/public"],
+        ["gh", "run", "rerun", "125", "--repo", "unit/public"],
+    ]
+    ledger = pub.recovery.ledger_path(root)
+    prior = pub.recovery.first_attempt(ledger, "unit/public", 42, HEAD)
+    assert prior["action"] == "run-rerun"
+    assert [(row["run_id"], row["job_ids"], row["tested_sha"]) for row in prior["startup_failure_runs"]] == [
+        (123, [], HEAD), (124, [], HEAD), (125, [], HEAD),
+    ]
+    with pytest.raises(gate.PublishBlocked, match="RECOVERY_ALLOWANCE_SPENT"):
+        pub.publish("run-rerun", number=124, repo="unit/public", cwd=root, env={}, runner=transport)
+    assert len(transport.writes) == 3
+
+
+@pytest.mark.parametrize(
+    "case, reason",
+    [
+        ("incomplete runs", "RECOVERY_LOOKUP_UNKNOWN"),
+        ("duplicate run", "RECOVERY_LOOKUP_UNKNOWN"),
+        ("unproven empty jobs", "RECOVERY_LOOKUP_UNKNOWN"),
+        ("missing sibling evidence", "RECOVERY_EVIDENCE_MISSING"),
+        ("wrong tested sha", "RECOVERY_EVIDENCE_MISMATCH"),
+        ("failing tests in sibling evidence", "RECOVERY_TEST_FAILURE_FORBIDDEN"),
+        ("job-bearing seed", "RECOVERY_EVIDENCE_MISMATCH"),
+        ("prior sibling attempt", "RECOVERY_ALLOWANCE_SPENT"),
+        ("stale run sha", "RECOVERY_HEAD_MOVED"),
+        ("moved head", "RECOVERY_HEAD_MOVED"),
+        ("missing approval", "RECOVERY_APPROVAL_MISSING"),
+    ],
+)
+def test_startup_failure_batch_refuses_before_writing(startup_failure_batch, case, reason):
+    """Incomplete or invalid proof must refuse before any write or allowance reservation."""
+    root, transport = startup_failure_batch
+    if case == "incomplete runs":
+        transport.run_pages.pop()
+    elif case == "duplicate run":
+        transport.run_pages[1]["workflow_runs"][1] = transport.runs[124]
+    elif case == "unproven empty jobs":
+        transport.run_jobs[124] = [{"jobs": []}]
+    elif case == "missing sibling evidence":
+        transport.sibling_proofs.pop()
+    elif case == "wrong tested sha":
+        transport.sibling_proofs[0]["tested_sha"] = NEW_HEAD
+    elif case == "failing tests in sibling evidence":
+        transport.sibling_proofs[0]["failed_tests"] = ["tests/test_example.py::test_failure"]
+    elif case == "job-bearing seed":
+        transport.run_jobs[123] = transport.run_jobs[126]
+    elif case == "prior sibling attempt":
+        transport.runs[124]["run_attempt"] = 2
+    elif case == "stale run sha":
+        transport.runs[123]["head_sha"] = NEW_HEAD
+    elif case == "moved head":
+        transport.moved = True
+    else:
+        transport.approved = False
+    with pytest.raises(gate.PublishBlocked, match=reason):
+        recover(startup_failure_batch, "run-rerun")
+    assert transport.writes == []
+    assert not pub.recovery.ledger_path(root).exists()
+
+
+def test_startup_failure_batch_transport_failure_keeps_allowance(startup_failure_batch):
+    """A partial batch write must neither refund the allowance nor retry automatically."""
+    root, transport = startup_failure_batch
+
+    def fail_second_rerun(argv, **kwargs):
+        result = transport(argv, **kwargs)
+        if argv[:4] == ["gh", "run", "rerun", "124"]:
+            return subprocess.CompletedProcess(argv, 1, "", "rerun request failed")
+        return result
+
+    result = pub.publish("run-rerun", number=123, repo="unit/public", cwd=root, env={}, runner=fail_second_rerun)
+    assert result.returncode == 1
+    assert [argv[3] for argv in transport.writes] == ["123", "124"]
+    with pytest.raises(gate.PublishBlocked, match="RECOVERY_ALLOWANCE_SPENT"):
+        recover(startup_failure_batch, "run-rerun")
+    assert [argv[3] for argv in transport.writes] == ["123", "124"]
 
 
 def test_malformed_posted_evidence_refuses(setup):

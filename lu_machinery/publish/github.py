@@ -820,6 +820,9 @@ def _configured_verdict_login(dest: str, fallback: str, environment: dict[str, s
     return fallback
 
 
+_STARTUP_FAILURE_RECOVERY_MODE = "zero_job_startup_failure_full_rerun"
+
+
 def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
     """Resolve live PR/run identities and posted evidence before any recovery write."""
     from lu_machinery.gh_merge_queue_status import extract_pr_number
@@ -897,8 +900,8 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
                 capture_output=True,
                 text=True,
                 check=True,
-                paginate=name in {"comments", "timeline", "jobs", "pr-files"},
-                slurp=name in {"comments", "timeline", "jobs", "pr-files"},
+                paginate=name in {"comments", "timeline", "jobs", "pr-files", "head-runs"},
+                slurp=name in {"comments", "timeline", "jobs", "pr-files", "head-runs"},
                 **selectors,
             )
             refusal = github_client.refusal_of(result, injected=runner is not None)
@@ -911,14 +914,15 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
                 if not isinstance(value, list) or not all(isinstance(page, list) for page in value):
                     raise ValueError("PR files pagination incomplete")
                 return pr_file_paths([item for page in value for item in page])
-            if name == "jobs":
+            if name in {"jobs", "head-runs"}:
+                key = "jobs" if name == "jobs" else "workflow_runs"
                 if (
                     not isinstance(value, list)
                     or not value
-                    or not all(isinstance(page, dict) and isinstance(page.get("jobs"), list) for page in value)
+                    or not all(isinstance(page, dict) and isinstance(page.get(key), list) for page in value)
                 ):
-                    raise ValueError("jobs pagination incomplete")
-                collected = [job for page in value for job in page["jobs"]]
+                    raise ValueError(f"{key} pagination incomplete")
+                collected = [row for page in value for row in page[key]]
                 totals = [page["total_count"] for page in value if "total_count" in page]
                 if totals and (
                     len(totals) != len(value)
@@ -926,18 +930,19 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
                     or len(set(totals)) != 1
                     or len(collected) != totals[0]
                 ):
-                    raise ValueError("jobs pagination incomplete")
-                if not all(isinstance(job, dict) for job in collected):
-                    raise gate.PublishBlocked("RECOVERY_RUN_INVALID: malformed job metadata")
-                ids = [job.get("id") for job in collected]
-                if any(type(job_id) is not int or job_id <= 0 for job_id in ids):
-                    raise gate.PublishBlocked("RECOVERY_RUN_INVALID: malformed job metadata")
-                if totals:
-                    if len(set(ids)) != totals[0]:
-                        raise ValueError("jobs pagination duplicate job IDs")
-                    jobs_complete = True
-                else:
-                    jobs_complete = False
+                    raise ValueError(f"{key} pagination incomplete")
+                ids = [row.get("id") if isinstance(row, dict) else None for row in collected]
+                if any(type(identifier) is not int or identifier <= 0 for identifier in ids):
+                    if name == "jobs":
+                        raise gate.PublishBlocked("RECOVERY_RUN_INVALID: malformed job metadata")
+                    raise ValueError("malformed workflow run metadata")
+                if totals and len(set(ids)) != totals[0]:
+                    raise ValueError(f"{key} pagination contains duplicate IDs")
+                if name == "jobs":
+                    jobs_complete = bool(totals)
+                elif not totals or totals[0] >= github_client.INVENTORY_RESULT_CAP:
+                    # The GitHub head_sha search has a 1,000-result cap.
+                    raise ValueError("workflow run listing completeness unknown")
                 return collected
             return value
         except github_client.GitHubRateLimited:
@@ -963,6 +968,7 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
 
     failed_run_conclusions = {"failure", "cancelled", "timed_out", "action_required"}
     incoherent_candidate = False
+    startup_candidate = False
     if verb == "run-rerun":
         run_id = fields["number"]
         run = fetch("run", number=run_id)
@@ -974,8 +980,9 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
             return None
         run_conclusion = run.get("conclusion")
         is_pr_event = isinstance(event, str) and event in recovery.PR_WORKFLOW_EVENTS
+        startup_candidate = is_pr_event and run_conclusion == "startup_failure"
         allowed_initial_conclusions = (
-            failed_run_conclusions | recovery.PASSING_RUN_CONCLUSIONS
+            failed_run_conclusions | recovery.PASSING_RUN_CONCLUSIONS | {"startup_failure"}
             if is_pr_event
             else failed_run_conclusions
         )
@@ -1016,8 +1023,10 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
                 raise gate.PublishBlocked("RECOVERY_RUN_INVALID: malformed PR association head")
             if assoc_sha != head:
                 raise gate.PublishBlocked("RECOVERY_HEAD_MOVED: run belongs to another PR head")
+        if startup_candidate and run.get("head_sha") != head:
+            raise gate.PublishBlocked("RECOVERY_HEAD_MOVED: startup-failed run is not pinned to the current PR head")
         action = "run-rerun"
-        require_infra_diagnosis = False
+        require_infra_diagnosis = startup_candidate
     elif verb == "pr-merge":
         run_id = fields["recovery_run_id"]
         number = fields["number"]
@@ -1108,6 +1117,7 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
             authenticated_login=login,
             run_id=run_id,
             require_infra_diagnosis=require_infra_diagnosis,
+            allow_empty_jobs=startup_candidate,
         )
     except gate.PublishBlocked as exc:
         if (
@@ -1144,9 +1154,10 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
         )
         cancelled_no_artifact = True
     evidence = {key: value for key, value in evidence.items() if key != "recovery_mode"}
-    allowed_conclusions = (
-        recovery.PASSING_RUN_CONCLUSIONS if incoherent_candidate else failed_run_conclusions
-    )
+    if startup_candidate:
+        allowed_conclusions = {"startup_failure"}
+    else:
+        allowed_conclusions = recovery.PASSING_RUN_CONCLUSIONS if incoherent_candidate else failed_run_conclusions
     failed_run_conclusion = failed_run.get("conclusion")
     if (type(failed_run.get("run_attempt")) is not int or failed_run["run_attempt"] < 1
             or failed_run.get("status") != "completed"
@@ -1165,6 +1176,64 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
             raise gate.PublishBlocked("RECOVERY_EVIDENCE_MISMATCH: every incoherent job must be diagnosed")
         rerun_mode = recovery.INCOHERENT_CHECK_RECOVERY_MODE
         evidence = {**evidence, "recovery_mode": rerun_mode}
+    elif startup_candidate:
+        if not jobs_complete:
+            raise gate.PublishBlocked("RECOVERY_LOOKUP_UNKNOWN: complete startup-failed job listing required")
+        if jobs or evidence["job_ids"]:
+            raise gate.PublishBlocked("RECOVERY_EVIDENCE_MISMATCH: startup-failure recovery requires zero jobs")
+        run_evidence = {}
+        for candidate in fetch("head-runs", sha=head):
+            event = candidate.get("event")
+            if not isinstance(event, str) or candidate.get("head_sha") != head:
+                raise gate.PublishBlocked("RECOVERY_LOOKUP_UNKNOWN: invalid workflow run in head listing")
+            if event not in recovery.PR_WORKFLOW_EVENTS or candidate.get("conclusion") != "startup_failure":
+                continue
+            associations = candidate.get("pull_requests")
+            if not isinstance(associations, list) or not all(
+                isinstance(row, dict) and type(row.get("number")) is int and row["number"] > 0
+                for row in associations
+            ):
+                raise gate.PublishBlocked("RECOVERY_PR_UNKNOWN: invalid startup-failed run associations")
+            if not any(row["number"] == number for row in associations):
+                continue
+            if len(associations) != 1 or not isinstance(associations[0].get("head"), dict):
+                raise gate.PublishBlocked("RECOVERY_PR_UNKNOWN: startup-failed run must identify one PR head")
+            if associations[0]["head"].get("sha") != head:
+                raise gate.PublishBlocked("RECOVERY_HEAD_MOVED: startup-failed run belongs to another PR head")
+            if (
+                candidate.get("status") != "completed"
+                or type(candidate.get("run_attempt")) is not int
+                or candidate["run_attempt"] < 1
+            ):
+                raise gate.PublishBlocked("RECOVERY_RUN_INVALID: completed startup-failed run and attempt required")
+            candidate_id = candidate["id"]
+            candidate_jobs = jobs if candidate_id == run_id else fetch("jobs", number=candidate_id)
+            if not jobs_complete:
+                raise gate.PublishBlocked("RECOVERY_LOOKUP_UNKNOWN: complete startup-failed job listing required")
+            if candidate_jobs:
+                continue
+            if candidate["run_attempt"] > 1:
+                raise gate.PublishBlocked("RECOVERY_ALLOWANCE_SPENT: first=prior workflow run attempt")
+            if candidate_id == run_id:
+                run_evidence[run_id] = evidence
+                continue
+            proof = recovery.evidence_from_comments(
+                comments, number, head, authenticated_login=login, run_id=candidate_id,
+                require_infra_diagnosis=True, allow_empty_jobs=True,
+            )
+            if proof["tested_sha"] != head or proof["job_ids"]:
+                raise gate.PublishBlocked(
+                    f"RECOVERY_EVIDENCE_MISMATCH: startup-failed run {candidate_id} needs exact zero-job evidence"
+                )
+            run_evidence[candidate_id] = proof
+        if run_id not in run_evidence:
+            raise gate.PublishBlocked("RECOVERY_LOOKUP_UNKNOWN: startup-failed run missing from current head listing")
+        rerun_mode = _STARTUP_FAILURE_RECOVERY_MODE
+        evidence = {
+            **evidence,
+            "recovery_mode": rerun_mode,
+            "startup_failure_runs": [run_evidence[identifier] for identifier in sorted(run_evidence)],
+        }
     else:
         valid_job_conclusions = failure_conclusions | recovery.PASSING_RUN_CONCLUSIONS | {"stale"}
         failed_ids: set[int] = set()
@@ -1199,12 +1268,15 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
         evidence = {**evidence, "recovery_mode": rerun_mode}
     elif failed_run.get("event") == "merge_group":
         recovery.require_queue_diff(evidence, failed_run, fetch)
-    current = fetch("pull", number=number)
-    current_head = current.get("head") if isinstance(current, dict) else None
-    current_sha = current_head.get("sha") if isinstance(current_head, dict) else None
-    if not isinstance(current, dict) or current.get("state") != "open" or current_sha != head:
-        raise gate.PublishBlocked("RECOVERY_HEAD_MOVED: PR changed during preflight")
-    return path, number, head, action, evidence, rerun_mode
+    def require_current_head():
+        current = fetch("pull", number=number)
+        current_head = current.get("head") if isinstance(current, dict) else None
+        current_sha = current_head.get("sha") if isinstance(current_head, dict) else None
+        if not isinstance(current, dict) or current.get("state") != "open" or current_sha != head:
+            raise gate.PublishBlocked("RECOVERY_HEAD_MOVED: PR changed during preflight")
+
+    require_current_head()
+    return path, number, head, action, evidence, rerun_mode, require_current_head
 
 
 def _refuse_unreadable_criteria(body):
@@ -6627,7 +6699,7 @@ def publish(
         if verb == "run-rerun" or (verb == "pr-merge" and "recovery_run_id" in fields and not already_queued):
             reservation = _prepare_recovery(verb, fields, dest, cwd, environment, readiness_runner)
             if reservation:
-                path, number, head, action, evidence, rerun_mode = reservation
+                path, number, head, action, evidence, rerun_mode, require_current_head = reservation
                 if verb == "run-rerun" and action == "re-enqueue":
                     from lu_machinery.publish.merge_guard import ensure_merge_ready
 
@@ -6723,6 +6795,20 @@ def publish(
                         if jump:
                             result.queue_jump = True
                             print(f"queue-jump: enqueued at the front of the merge queue at {head}", file=sys.stderr)
+                    return result
+                if rerun_mode == _STARTUP_FAILURE_RECOVERY_MODE:
+                    recovery.consume(path, dest, number, head, action, evidence)
+                    for index, run_evidence in enumerate(evidence["startup_failure_runs"]):
+                        if index:
+                            require_current_head()
+                        result = _send(
+                            [*argv[:3], str(run_evidence["run_id"]), *argv[4:]],
+                            environment=environment, runner=runner, cwd=cwd,
+                            capture_output=capture_output, text=text, check=check,
+                            timeout=timeout, stdout=stdout, stderr=stderr,
+                        )
+                        if result.returncode:
+                            return result
                     return result
                 if verb == "run-rerun" and rerun_mode != recovery.INCOHERENT_CHECK_RECOVERY_MODE:
                     argv.append("--failed")
@@ -7015,8 +7101,7 @@ def _parse_args(argv):
             )
         if verb == "run-rerun":
             sub.description = (
-                "Rerun only failed jobs in an existing GitHub Actions run (or the whole run when a\n"
-                "completed all-green PR run has an incoherent check row).\n"
+                "Rerun failed jobs in an existing GitHub Actions run or recover eligible whole PR runs.\n"
                 "Use an Actions run ID, not a PR number. After a base-branch fix, use pr-update-branch instead."
             )
             sub.formatter_class = argparse.RawDescriptionHelpFormatter
@@ -7024,15 +7109,20 @@ def _parse_args(argv):
                 "Examples:\n"
                 f"  .venv/bin/python -m {_PUBLISHER} read run --repo unit/public --number 12345678901\n"
                 f"  .venv/bin/python -m {_PUBLISHER} run-rerun --repo unit/public --number 12345678901\n"
-                "Outputs: requests a GitHub rerun with --failed on the original pinned run, not the latest PR head.\n"
+                "Outputs: requests a GitHub rerun on the original pinned run, with --failed by default.\n"
                 "  PR recovery requires an eligible failed run, current-head approval and posted failure evidence.\n"
                 "  It consumes the one PR-head recovery allowance for reruns before sending the write.\n"
                 "  When a completed all-green PR run has every job and step completed with passing conclusions and\n"
-                "  valid completed_at, and at least one check row is incoherent (non-completed status such as\n"
+                "  valid completed_at, and has at least one incoherent check row (non-completed status such as\n"
                 "  in_progress while conclusion and completed_at are set), and posted evidence names those exact\n"
                 "  incoherent job IDs, run-rerun omits --failed to rerun all jobs on the same head using the same\n"
                 "  one-per-head allowance. Any failing job keeps --failed; a coherent all-green run is refused with\n"
                 "  RECOVERY_RUN_INVALID (nothing to recover).\n"
+                "  For a completed startup_failure PR run pinned to the approved PR head with zero jobs, post\n"
+                "  one ci-recovery-evidence record per such run with job_ids=[], diagnosis=\"infrastructure\" and\n"
+                "  undermines_approval=false. Use any of those run IDs. The publisher checks the complete run\n"
+                "  and jobs listings, spends the allowance once, then requests whole reruns for the batch.\n"
+                "  A failed or partial request leaves the allowance spent. Read back the run attempts.\n"
                 "  A completed cancelled merge_group run of the configured CI workflow with no failing job or step and\n"
                 "  no ci-queue-candidate artifact recovers instead through the same one-per-head allowance by enqueueing\n"
                 "  once at the approved PR head after the merge-readiness gates pass and the posted evidence carries\n"
