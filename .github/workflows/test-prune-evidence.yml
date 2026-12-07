@@ -8,12 +8,12 @@
 #
 # - coverage (six shards, the tests.yml split): the [run] files of
 #   tests/machinery_tests.txt at the BASE commit (the pull request's base, or
-#   the dispatched ref), against the head-built wheel, with the skill's
+#   the dispatched ref), against the wheel built from that base, with the skill's
 #   prune_pytest_plugin.py recording per-test coverage contexts (C tracer,
 #   branch arcs over lu_machinery and agents_extensions) and every test that
 #   starts a child process. Test failures do not fail the job: the outcome is
 #   evidence, and the analysis never counts a failed test as covered.
-# - mutate (four legs): combines the shards, writes the redundancy report
+# - mutate (eight legs): combines the shards, writes the redundancy report
 #   (leg 1), and runs a seeded mutant sample of the installed lu_machinery
 #   (12 modules x 8 mutants, fixed by the seed and the source only) plus up to
 #   three mutants on lines each test the pull request deletes covers. Each
@@ -22,6 +22,8 @@
 #   again against the head's tests (deleted tests excluded, new tests in the
 #   same files added). Source outside tests/ must be identical between base
 #   and head, or the after-score is reported as not comparable.
+#   Tests that need TruffleHog or Semgrep (tests.yml installs them for the
+#   prepublication gate) fail here; they count as not passed, never as evidence.
 # - report: joins the legs, compares before and after, and uploads one
 #   artifact `test-prune-evidence` with the JSON reports; the step summary
 #   gives the numbers the skill's evidence table cites.
@@ -128,13 +130,14 @@ jobs:
     needs: [coverage]
     if: ${{ !cancelled() && needs.coverage.result == 'success' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 150
+    # ci_test_env.sh keeps one leg's worst case (two passes) at about 145 minutes.
+    timeout-minutes: 200
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        leg: [1, 2, 3, 4]
+        leg: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -189,7 +192,7 @@ jobs:
       - name: Mutants before and after
         env:
           LEG: ${{ matrix.leg }}
-        run: bash "$PRUNE_TOOLS/ci_test_env.sh" mutate "$LEG" 4
+        run: bash "$PRUNE_TOOLS/ci_test_env.sh" mutate "$LEG" 8
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

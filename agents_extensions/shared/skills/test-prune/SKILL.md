@@ -58,8 +58,9 @@ each rule: [research](references/research.md).
 4. **Check every proposal against evidence** (frontier seat, you or a dispatched Sol/Opus): a
    test goes into a PR only when it has a category, is not protected or excluded, and meets the
    evidence rule for its category in [evidence](references/evidence.md#decision-rules). Unknown
-   evidence (a test that starts a child process, covers no measured code or did not pass) is
-   never "redundant"; it can leave only on a category rule that does not depend on coverage.
+   evidence is never "redundant" and never "zero unique kills": a test that starts a child
+   process or did not pass stays; a test that runs no measured code can leave only on the
+   prose, config, structure or lint rows.
 5. **Open one PR per category**, largest measured category first. Delete or merge the tests,
    update the test manifest, and fill the [PR evidence table](references/pr-template.md). Add the
    `test-prune-evidence` label: the workflow measures base and the PR's merge commit, reruns the

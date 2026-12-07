@@ -69,6 +69,16 @@ gives median seconds per test. An attempt without staged JUnit is unknown, not g
 A test enters a pull request only when every line of its category's row holds, it is not
 protected or excluded, and the PR's evidence run shows it has no unique kill.
 
+"Zero unique kills" means the test's row in `compare.json` `focus_tests` has `evidence:
+measured` and an empty `unique_kills`. Any other `evidence` value is unknown, never zero:
+`unknown_baseline_failing` (it failed before any mutation), `unknown_not_run` (a focus mutant
+was cut by the budget), `unknown_unattributed_kill` (a focus mutant timed out or left no report,
+so the killer is not known) and `unknown_no_focus_mutant` (no mutable line under its coverage).
+`unknown_no_focus_mutant` is acceptable only for a test whose redundancy row says
+`unknown_no_measured_arc` (it runs no measured code and starts no child) under the prose-pinning,
+config-echo, structure-pinning or lint-duplicate rows. A test that starts a child process
+(`unknown_spawned_child`) is never deleted on this evidence: coverage cannot see what it checks.
+
 | Category | Required evidence (all) |
 | --- | --- |
 | subsumed-by-coverage | `removable_by_coverage` true with `coverage_evidence: measured`; zero unique kills |

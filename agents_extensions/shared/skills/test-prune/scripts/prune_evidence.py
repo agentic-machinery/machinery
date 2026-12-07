@@ -36,6 +36,8 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET  # nosemgrep: python.lang.security.use-defused-xml
+from array import array
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -76,7 +78,7 @@ def read_node_ids(path: Path) -> list[str]:
 # --------------------------------------------------------------------------- JUnit
 
 
-def junit_cases(paths: Iterable[Path]) -> Iterator[tuple[str, str, float]]:
+def junit_cases(paths: Iterable[Path], repo_root: Path = Path(".")) -> Iterator[tuple[str, str, float]]:
     """Yield (node id, outcome, seconds) for every testcase in the JUnit files.
 
     pytest writes classname as dotted path plus class; the node id is rebuilt from it the way
@@ -89,7 +91,7 @@ def junit_cases(paths: Iterable[Path]) -> Iterator[tuple[str, str, float]]:
         for case in root.iter("testcase"):
             classname = case.get("classname", "")
             name = case.get("name", "")
-            node = _node_id(classname, name, case.get("file"))
+            node = _node_id(classname, name, case.get("file"), repo_root)
             outcome = "passed"
             for child in case:
                 if child.tag in ("failure", "error"):
@@ -100,17 +102,23 @@ def junit_cases(paths: Iterable[Path]) -> Iterator[tuple[str, str, float]]:
             yield node, outcome, float(case.get("time") or 0.0)
 
 
-def _node_id(classname: str, name: str, file: str | None) -> str:
+def _node_id(classname: str, name: str, file: str | None, repo_root: Path) -> str:
     parts = classname.split(".")
     if file:
         module_parts = Path(file).with_suffix("").parts
         classes = parts[len(module_parts) :]
         return "::".join([file, *classes, name])
-    # Without a file attribute, take the longest prefix that is an existing .py path.
+    # Without a file attribute, take the longest prefix that is a .py file under the repository root.
     for split in range(len(parts), 0, -1):
         candidate = "/".join(parts[:split]) + ".py"
-        if Path(candidate).is_file():
+        if (repo_root / candidate).is_file():
             return "::".join([candidate, *parts[split:], name])
+    # A file deleted since (or another checkout): the last test-module-shaped segment is the module,
+    # as pytest names modules test_*.py or *_test.py and classes Test*.
+    for split in range(len(parts), 0, -1):
+        segment = parts[split - 1]
+        if segment.startswith("test_") or segment.endswith("_test"):
+            return "::".join(["/".join(parts[:split]) + ".py", *parts[split:], name])
     return "::".join([classname, name])
 
 
@@ -118,59 +126,75 @@ def _node_id(classname: str, name: str, file: str | None) -> str:
 
 
 def redundancy(
-    data: Path, spawned_files: list[Path], junit_files: list[Path], max_dominator_checks: int
+    data: Path,
+    spawned_files: list[Path],
+    junit_files: list[Path],
+    max_dominator_checks: int,
+    repo_root: Path = Path("."),
 ) -> dict[str, Any]:
     if not data.is_file():
         raise EvidenceError(f"coverage_data_missing: {data}")
-    connection = sqlite3.connect(f"file:{data}?mode=ro", uri=True)
-    try:
-        has_arcs = connection.execute("SELECT COUNT(*) FROM arc").fetchone()[0]
-    except sqlite3.DatabaseError as exc:
-        raise EvidenceError(f"coverage_data_unreadable: {exc}") from exc
-    if not has_arcs:
-        raise EvidenceError("coverage_data_has_no_arcs: record with branch=True and per-test contexts")
-    contexts = dict(connection.execute("SELECT id, context FROM context"))
-    files = dict(connection.execute("SELECT id, path FROM file"))
-    # The database is opened read-only: copy the per-test arcs into indexed temp tables.
-    connection.execute(
-        "CREATE TEMP TABLE arcs AS SELECT file_id, context_id, fromno, tono FROM arc "
-        "WHERE context_id IN (SELECT id FROM context WHERE context != '')"
-    )
-    connection.execute("CREATE INDEX temp.arcs_key ON arcs(file_id, fromno, tono)")
-    connection.execute("CREATE INDEX temp.arcs_context ON arcs(context_id)")
-    connection.execute(
-        "CREATE TEMP TABLE arc_count AS SELECT file_id, fromno, tono, COUNT(*) AS c FROM arcs "
-        "GROUP BY file_id, fromno, tono"
-    )
-    connection.execute("CREATE INDEX temp.arc_count_key ON arc_count(file_id, fromno, tono)")
-    totals: dict[int, tuple[int, int]] = {}
-    for context_id, total, unique in connection.execute(
-        "SELECT a.context_id, COUNT(*), SUM(ac.c = 1) FROM arcs a JOIN arc_count ac "
-        "USING (file_id, fromno, tono) GROUP BY a.context_id"
-    ):
-        totals[context_id] = (total, unique or 0)
-
     spawned: set[str] = set()
     for path in spawned_files:
         names = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
             raise EvidenceError(f"spawned_record_invalid: {path} is not a list of node ids")
         spawned.update(names)
+    # Outcomes first: only a passing test's arcs count as coverage for anyone (a failed,
+    # errored or skipped run proves nothing about the code it touched).
     outcomes: dict[str, tuple[str, float]] = {}
-    for node, outcome, seconds in junit_cases(junit_files):
+    for node, outcome, seconds in junit_cases(junit_files, repo_root):
         previous = outcomes.get(node)
         # A node reported twice (setup error plus call) keeps its worst outcome.
         if previous is None or previous[0] == "passed":
             outcomes[node] = (outcome, seconds + (previous[1] if previous else 0.0))
 
+    connection = sqlite3.connect(f"file:{data}?mode=ro", uri=True)
+    try:
+        contexts = dict(connection.execute("SELECT id, context FROM context"))
+        files = dict(connection.execute("SELECT id, path FROM file"))
+        # One pass over the arcs: each distinct (file, from, to) gets an integer id; every test keeps a
+        # sorted array of its arc ids and every arc an array of the tests that ran it. On machinery
+        # (54k test items, 25M arc rows) this runs in about a minute, where per-candidate SQL joins
+        # did not finish.
+        arc_ids: dict[tuple[int, int, int], int] = {}
+        by_test: dict[int, array[int]] = defaultdict(lambda: array("I"))
+        coverers: list[array[int]] = []
+        totals: dict[int, int] = defaultdict(int)
+        passed = {i for i, name in contexts.items() if name and outcomes.get(name, ("unknown",))[0] == "passed"}
+        for context_id, file_id, fromno, tono in connection.execute(
+            "SELECT context_id, file_id, fromno, tono FROM arc"
+        ):
+            if not contexts.get(context_id):
+                continue
+            totals[context_id] += 1
+            if context_id not in passed:
+                continue
+            key = (file_id, fromno, tono)
+            arc = arc_ids.get(key)
+            if arc is None:
+                arc = arc_ids[key] = len(coverers)
+                coverers.append(array("I"))
+            coverers[arc].append(context_id)
+            by_test[context_id].append(arc)
+    except sqlite3.DatabaseError as exc:
+        raise EvidenceError(f"coverage_data_unreadable: {exc}") from exc
+    finally:
+        connection.close()
+    if not coverers:
+        raise EvidenceError("coverage_data_has_no_arcs: record with branch=True and per-test contexts")
+    counts = [len(tests_of_arc) for tests_of_arc in coverers]
+    for context_id, arcs in by_test.items():
+        by_test[context_id] = array("I", sorted(arcs))
+
     tests: dict[str, dict[str, Any]] = {}
     by_name = {name: context_id for context_id, name in contexts.items() if name}
     for name, context_id in by_name.items():
-        total, unique = totals.get(context_id, (0, 0))
+        arcs = by_test.get(context_id, array("I"))
         outcome, seconds = outcomes.get(name, ("unknown", 0.0))
         tests[name] = {
-            "arcs": total,
-            "unique_arcs": unique,
+            "arcs": totals.get(context_id, 0),
+            "unique_arcs": sum(counts[arc] == 1 for arc in arcs),
             "spawned_child": name in spawned,
             "outcome": outcome,
             "seconds": round(seconds, 3),
@@ -204,39 +228,32 @@ def redundancy(
             else "measured"
         )
 
+    def covers(other: int, arc: int) -> bool:
+        arcs = by_test[other]
+        index = bisect_left(arcs, arc)
+        return index < len(arcs) and arcs[index] == arc
+
     checks = 0
     for name, row in sorted(tests.items()):
         if not row["coverage_candidate"]:
             continue
         context_id = by_name[name]
-        rarest = connection.execute(
-            "SELECT a.file_id, a.fromno, a.tono FROM arcs a JOIN arc_count ac USING (file_id, fromno, tono) "
-            "WHERE a.context_id = ? ORDER BY ac.c ASC LIMIT 1",
-            (context_id,),
-        ).fetchone()
-        coverers = [
-            c
-            for (c,) in connection.execute(
-                "SELECT context_id FROM arcs WHERE file_id = ? AND fromno = ? AND tono = ? AND context_id != ?",
-                (*rarest, context_id),
-            )
-        ]
-        same_file = name.split("::", 1)[0]
-        coverers.sort(key=lambda c: (not contexts[c].startswith(same_file + "::"), contexts[c]))
-        for other in coverers[:max_dominator_checks]:
-            other_name = contexts[other]
-            if not other_name or tests.get(other_name, {}).get("outcome") != "passed":
-                continue
+        # Rarest arcs first: the first misses come early and the dominator must run the rarest arc.
+        rarest_first = sorted(by_test[context_id], key=counts.__getitem__)
+        same_file = name.split("::", 1)[0] + "::"
+        options = sorted(
+            (
+                other
+                for other in coverers[rarest_first[0]]
+                if other != context_id and tests.get(contexts[other], {}).get("outcome") == "passed"
+            ),
+            key=lambda other: (not contexts[other].startswith(same_file), contexts[other]),
+        )
+        for other in options[:max_dominator_checks]:
             checks += 1
-            (shared,) = connection.execute(
-                "SELECT COUNT(*) FROM arcs a JOIN arcs b ON a.file_id = b.file_id AND a.fromno = b.fromno "
-                "AND a.tono = b.tono WHERE a.context_id = ? AND b.context_id = ?",
-                (context_id, other),
-            ).fetchone()
-            if shared == row["arcs"]:
-                row["dominated_by"] = other_name
+            if all(covers(other, arc) for arc in rarest_first):
+                row["dominated_by"] = contexts[other]
                 break
-    connection.close()
     # Two tests with equal arcs dominate each other; removing both would lose those arcs. A test
     # joins the removable set only while its dominator stays (slowest first, then by node id).
     removable: set[str] = set()
@@ -410,37 +427,67 @@ def select_sample(package_root: Path, package: str, seed: str, modules: int, per
     return chosen
 
 
-def _coverers(data: Path, package_root: Path) -> dict[tuple[str, int], set[str]]:
-    """(package-relative file, line) -> node ids of the tests whose arcs touch that line."""
-    connection = sqlite3.connect(f"file:{data}?mode=ro", uri=True)
-    result: dict[tuple[str, int], set[str]] = defaultdict(set)
-    root = str(package_root.resolve()) + os.sep
-    query = (
-        "SELECT f.path, c.context, a.fromno, a.tono FROM arc a JOIN file f ON f.id = a.file_id "
-        "JOIN context c ON c.id = a.context_id WHERE c.context != ''"
-    )
-    for path, context, fromno, tono in connection.execute(query):
-        if not path.startswith(root):
-            continue
-        relpath = path[len(root) :].replace(os.sep, "/")
-        for line in (fromno, tono):
-            if line > 0:
-                result[(relpath, line)].add(context)
-    connection.close()
-    return result
+class CoverageIndex:
+    """Targeted reads of a per-test coverage database: only the files and tests a mutant set needs."""
+
+    def __init__(self, data: Path, package_root: Path) -> None:
+        if not data.is_file():
+            raise EvidenceError(f"coverage_data_missing: {data}")
+        self.connection = sqlite3.connect(f"file:{data}?mode=ro", uri=True)
+        root = str(package_root.resolve()) + os.sep
+        try:
+            self.names = {i: name for i, name in self.connection.execute("SELECT id, context FROM context") if name}
+            self.files = {
+                i: path[len(root) :].replace(os.sep, "/")
+                for i, path in self.connection.execute("SELECT id, path FROM file")
+                if path.startswith(root)
+            }
+        except sqlite3.DatabaseError as exc:
+            raise EvidenceError(f"coverage_data_unreadable: {exc}") from exc
+        self.file_ids = {relpath: i for i, relpath in self.files.items()}
+
+    def lines_of(self, tests: Iterable[str]) -> dict[str, set[tuple[str, int]]]:
+        """Test -> the (package-relative file, line) pairs its arcs touch."""
+        ids = {i: name for i, name in self.names.items() if name in set(tests)}
+        result: dict[str, set[tuple[str, int]]] = defaultdict(set)
+        if not ids:
+            return result
+        for context_id, file_id, fromno, tono in self.connection.execute(
+            "SELECT context_id, file_id, fromno, tono FROM arc"
+        ):
+            if context_id in ids and file_id in self.files:
+                for line in (fromno, tono):
+                    if line > 0:
+                        result[ids[context_id]].add((self.files[file_id], line))
+        return result
+
+    def coverers(self, keys: Iterable[tuple[str, int]]) -> dict[tuple[str, int], set[str]]:
+        """(package-relative file, line) -> node ids of the tests whose arcs touch that line."""
+        wanted: dict[str, set[int]] = defaultdict(set)
+        for relpath, line in keys:
+            wanted[relpath].add(line)
+        result: dict[tuple[str, int], set[str]] = defaultdict(set)
+        for relpath, lines in wanted.items():
+            file_id = self.file_ids.get(relpath)
+            if file_id is None:
+                continue
+            for context_id, fromno, tono in self.connection.execute(
+                "SELECT context_id, fromno, tono FROM arc WHERE file_id = ?", (file_id,)
+            ):
+                name = self.names.get(context_id)
+                if name:
+                    for line in {fromno, tono} & lines:
+                        result[(relpath, line)].add(name)
+        return result
 
 
 def _focus_mutants(
-    focus: list[str], coverers: dict[tuple[str, int], set[str]], package_root: Path, seed: str, per_test: int
+    focus: list[str], index: CoverageIndex, package_root: Path, seed: str, per_test: int
 ) -> list[dict[str, Any]]:
-    wanted = set(focus)
-    lines_by_test: dict[str, set[tuple[str, int]]] = defaultdict(set)
-    for key, tests in coverers.items():
-        for test in tests & wanted:
-            lines_by_test[test].add(key)
+    lines_by_test = index.lines_of(focus)
     cache: dict[str, list[dict[str, Any]]] = {}
     chosen: dict[str, dict[str, Any]] = {}
-    for test in sorted(wanted):
+    for test in sorted(set(focus)):
         candidates: list[dict[str, Any]] = []
         for relpath, line in sorted(lines_by_test.get(test, ())):
             if relpath not in cache:
@@ -521,18 +568,19 @@ def mutate(args: argparse.Namespace) -> dict[str, Any]:
     else:
         if not args.coverage:
             raise EvidenceError("coverage_required: a fresh mutant set selects tests from coverage contexts")
-        coverers = _coverers(Path(args.coverage), package_root)
+        index = CoverageIndex(Path(args.coverage), package_root)
         mutants = select_sample(package_root, args.package, args.seed, args.modules, args.per_module)
         for mutant in mutants:
             mutant["sample"] = True
         if args.focus:
             focus = read_node_ids(Path(args.focus))
             known = {m["id"]: m for m in mutants}
-            for mutant in _focus_mutants(focus, coverers, package_root, args.seed, args.per_test):
+            for mutant in _focus_mutants(focus, index, package_root, args.seed, args.per_test):
                 if mutant["id"] in known:
                     known[mutant["id"]]["focus"] = mutant["focus"]
                 else:
                     mutants.append(mutant)
+        coverers = index.coverers((m["file"], m["line"]) for m in mutants)
         selection = {m["id"]: sorted(coverers.get((m["file"], m["line"]), ())) for m in mutants}
     if not 1 <= args.slice <= args.of:
         raise EvidenceError(f"slice_invalid: --slice {args.slice} is not within 1..{args.of}")
@@ -672,36 +720,74 @@ def compare(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
         "focus_before": before["focus"],
         "focus_after": after["focus"],
         "lost_kills": [{"id": i, "killed_by_before": old[i]["killed_by"]} for i in lost],
-        "sample_dropped": (after["sample"]["score"] or 0) < (before["sample"]["score"] or 0),
+        "sample_dropped": _dropped(before["sample"], after["sample"]),
     }
 
 
+def _dropped(before: dict[str, Any], after: dict[str, Any]) -> bool | str:
+    """True or False only when both scores were measured over every mutant; otherwise "unknown"."""
+    if (
+        before["score"] is None
+        or after["score"] is None
+        or before["run"] != before["mutants"]
+        or (after["run"] != after["mutants"])
+    ):
+        return "unknown"
+    return bool(after["score"] < before["score"])
+
+
 def focus_attribution(report: dict[str, Any], focus: list[str]) -> dict[str, Any]:
-    """Per focus test: mutants it kills, and those no non-focus test also kills (unique kills)."""
+    """Per focus (deleted) test: its focus mutants, kills, unique kills and whether that is measured.
+
+    ``evidence`` is ``measured`` only when the test ran against every one of its focus mutants and
+    every kill is attributed to named tests. Otherwise it names why the mutation evidence is
+    unknown; an unknown row never reads as zero unique kills.
+    """
     wanted = set(focus)
-    rows: dict[str, dict[str, Any]] = {t: {"mutants": 0, "kills": 0, "unique_kills": []} for t in focus}
+    baseline_failing = set(report.get("baseline_failing", []))
+    rows: dict[str, dict[str, Any]] = {
+        t: {"mutants": 0, "run": 0, "kills": 0, "unique_kills": [], "unattributed": 0} for t in focus
+    }
     for mutant in report["mutants"]:
+        status = mutant["status"]
         for test in set(mutant.get("focus", [])) & wanted:
             rows[test]["mutants"] += 1
+            if status != "not_run_budget" and test in mutant.get("tests", []):
+                rows[test]["run"] += 1
+            if status in ("killed_timeout", "killed_no_report"):
+                rows[test]["unattributed"] += 1
         killers = set(mutant.get("killed_by", []))
         keepers = killers - wanted
         for test in killers & wanted:
             rows[test]["kills"] += 1
             if not keepers:
                 rows[test]["unique_kills"].append(mutant["id"])
+    for test, row in rows.items():
+        row["evidence"] = (
+            "unknown_baseline_failing"
+            if test in baseline_failing
+            else "unknown_no_focus_mutant"
+            if row["mutants"] == 0
+            else "unknown_not_run"
+            if row["run"] < row["mutants"]
+            else "unknown_unattributed_kill"
+            if row["unattributed"]
+            else "measured"
+        )
     return rows
 
 
 # --------------------------------------------------------------------------- history
 
 
-def history(root: Path) -> dict[str, Any]:
+def history(root: Path, repo_root: Path = Path(".")) -> dict[str, Any]:
     if not root.is_dir():
         raise EvidenceError(f"junit_root_missing: {root}")
     per_test: dict[str, dict[str, Any]] = defaultdict(
         lambda: {"attempts": 0, "failures": 0, "flaky_runs": 0, "seconds": []}
     )
     runs = 0
+    missing: list[str] = []
     for run_dir in sorted(p for p in root.iterdir() if p.is_dir()):
         attempts = sorted((p for p in run_dir.iterdir() if p.is_dir() and p.name.isdigit()), key=lambda p: int(p.name))
         if not attempts:
@@ -709,7 +795,12 @@ def history(root: Path) -> dict[str, Any]:
         runs += 1
         failed_earlier: set[str] = set()
         for attempt in attempts:
-            for node, outcome, seconds in junit_cases(sorted(attempt.glob("*.xml"))):
+            reports = sorted(attempt.glob("*.xml"))
+            if not reports:
+                # Not staged is unknown, never "nothing failed".
+                missing.append(f"{run_dir.name}/{attempt.name}")
+                continue
+            for node, outcome, seconds in junit_cases(reports, repo_root):
                 row = per_test[node]
                 row["attempts"] += 1
                 row["seconds"].append(seconds)
@@ -729,6 +820,7 @@ def history(root: Path) -> dict[str, Any]:
         "kind": "history",
         "root": str(root),
         "runs": runs,
+        "attempts_without_junit": missing,
         "flaky": sorted(n for n, r in tests.items() if r["flaky_runs"]),
         "tests": tests,
     }
@@ -769,10 +861,18 @@ def summary(directory: Path) -> str:
     if after and comparison:
         lines.append(f"- mutation sample after: {after['sample']}; dropped: {comparison['sample_dropped']}")
         lines.append(f"- focus mutants after: {after['focus']}; kills lost: {len(comparison['lost_kills'])}")
-        unique = {t: r for t, r in comparison.get("focus_tests", {}).items() if r["unique_kills"]}
-        lines.append(f"- deleted tests with a unique kill (must be kept or replaced): {len(unique)}")
+        rows = comparison.get("focus_tests", {})
+        unique = {t: r for t, r in rows.items() if r["unique_kills"]}
+        unknown = {t: r for t, r in rows.items() if r["evidence"] != "measured" and not r["unique_kills"]}
+        clear = len(rows) - len(unique) - len(unknown)
+        lines.append(
+            f"- deleted tests: {len(rows)}; measured with zero unique kills: {clear}; "
+            f"with a unique kill (keep or replace): {len(unique)}; mutation evidence unknown: {len(unknown)}"
+        )
         for test, row in sorted(unique.items())[:50]:
-            lines.append(f"  - `{test}`: {len(row['unique_kills'])} unique kill(s)")
+            lines.append(f"  - unique kill: `{test}`: {len(row['unique_kills'])}")
+        for test, row in sorted(unknown.items())[:50]:
+            lines.append(f"  - unknown: `{test}`: {row['evidence']}")
     elif meta and meta["deleted"]:
         lines.append("- after: not measured (see meta.json comparable)")
     return "\n".join(lines) + "\n"
@@ -792,6 +892,7 @@ def main(argv: list[str] | None = None) -> int:
     red.add_argument("--data", required=True, help="combined coverage database")
     red.add_argument("--spawned", nargs="*", default=[], help="plugin spawned-child records")
     red.add_argument("--junit", nargs="*", default=[], help="JUnit reports of the same run")
+    red.add_argument("--repo-root", default=".", help="checkout whose tests/ resolves JUnit class names (default .)")
     red.add_argument("--max-dominator-checks", type=int, default=50, help="tests checked per candidate (default 50)")
     mut = sub.add_parser("mutate", help="seeded mutant sample and per-test kills")
     mut.add_argument("--package-root", required=True, help="directory holding the installed package")
@@ -822,6 +923,7 @@ def main(argv: list[str] | None = None) -> int:
     mrg.add_argument("reports", nargs="+")
     hist = sub.add_parser("history", help="CI JUnit failure history")
     hist.add_argument("--root", required=True, help="<root>/<run_id>/<run_attempt>/*.xml")
+    hist.add_argument("--repo-root", default=".", help="checkout whose tests/ resolves JUnit class names (default .)")
     cmp_ = sub.add_parser("compare", help="mutation score before and after")
     cmp_.add_argument("--before", required=True)
     cmp_.add_argument("--after", required=True)
@@ -841,13 +943,14 @@ def main(argv: list[str] | None = None) -> int:
                 [Path(p) for p in args.spawned],
                 [Path(p) for p in args.junit],
                 args.max_dominator_checks,
+                Path(args.repo_root),
             )
         elif args.command == "mutate":
             report = mutate(args)
         elif args.command == "merge":
             report = merge([load_report(Path(p), "mutate") for p in args.reports])
         elif args.command == "history":
-            report = history(Path(args.root))
+            report = history(Path(args.root), Path(args.repo_root))
         else:
             before = load_report(Path(args.before), "mutate")
             after = load_report(Path(args.after), "mutate")

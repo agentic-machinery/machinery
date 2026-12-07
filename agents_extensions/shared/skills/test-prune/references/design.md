@@ -23,7 +23,7 @@ contexts and mutmut for mutants, read by hand. What was kept and what was ruled 
   only workflows on its allowlist (`lu_machinery/publish/github.py` `WORKFLOWS`), so an agent
   cannot dispatch a new workflow. The workflow keeps `workflow_dispatch` and also runs on a pull
   request labelled `test-prune-evidence`. It is never a required check (ci-gate.yml is
-  machinery's only gate) and adds 11 jobs to the runner-slot inventory only while labelled.
+  machinery's only gate) and adds 15 jobs to the runner-slot inventory only while labelled.
   Owner follow-up: add the workflow to the publisher allowlist.
 
 ## Decisions

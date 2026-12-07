@@ -20,9 +20,9 @@ frontier check directly.
 
 ## Brief
 
-# Read-only classification brief: test-prune batch {BATCH} (card agentic-machinery/machinery#2240)
+# Read-only classification brief: test-prune batch {BATCH} (card {CARD})
 
-Role: read-only classifier. Repository: machinery at origin/main {base SHA}. Write nothing, run no tests,
+Role: read-only classifier. Repository: {REPO} at origin/main {BASE SHA}. Write nothing, run no tests,
 open nothing on GitHub, send no messages. Your only output is the final JSON object (schema bound).
 
 ## Task
@@ -50,8 +50,8 @@ Categories (use the exact slug):
 
 Protected - never propose these; if a test looks low-signal but matches one, skip it (a `#N` that names a feature or design issue is not a bug link):
 security guards (hooks, admission, credentials, sandbox, launchers, write boundary, redaction),
-tests tied to a real bug (docstring, comment, name or nearby text names an issue number, autopsy,
-incident, regression or a bug), data-integrity tests (stores, ledgers, migrations, atomic writes,
+tests tied to a real bug (docstring, comment, name or nearby text names a bug or incident issue, an
+autopsy, a regression or the defect it reproduces), data-integrity tests (stores, ledgers, migrations, atomic writes,
 locking), Ukrainian-correctness tests, and contract tests between systems (API schemas, CLI exit codes
 consumed by other tools, file formats read by another component). Also never propose anything that
 touches OpenRouter, OpenCode, Gemma, DeepSeek or open-model-data.

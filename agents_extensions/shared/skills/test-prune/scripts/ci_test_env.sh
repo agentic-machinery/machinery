@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Steps of .github/workflows/test-prune-evidence.yml (CI runners only; never on a shared host).
 #
-# The environment mirrors .github/workflows/tests.yml: uv.lock dependencies, the head-built wheel
-# installed with --no-deps, the checkout's lu_machinery removed so tests and their children import
+# The environment mirrors .github/workflows/tests.yml: uv.lock dependencies, the wheel built from
+# the base checkout installed with --no-deps, the checkout's lu_machinery removed so tests and their children import
 # the wheel, and pytest under `env -i` with a temporary HOME and TMPDIR.
 #
 # Usage: ci_test_env.sh install | node-pins | node-seal | coverage SHARD SHARDS | mutate LEG LEGS | report
@@ -11,6 +11,12 @@ set -euo pipefail
 
 work="$RUNNER_TEMP/prune"
 venv="$RUNNER_TEMP/test-venv"
+MANIFEST="${MANIFEST:?the workflow sets MANIFEST}"
+# Time limits of one mutate leg. Worst case per pass: baseline + budget + one in-flight mutant
+# (300 s), twice (base and merge commit), plus about 15 minutes of setup and collection: keep the
+# sum under the workflow's mutate timeout-minutes (200): 2 x (15 + 45 + 5) + 15 = 145 minutes.
+MUTATE_BUDGET=2700
+BASELINE_TIMEOUT=900
 tools="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 die() {
@@ -195,7 +201,7 @@ PY
   if [ "$leg" = 1 ]; then
     mapfile -t spawned < <(find "$work/shards" -path '*/cov/coverage.spawned.*.json' | sort)
     mapfile -t junit < <(find "$work/shards" -name pytest.xml | sort)
-    "$venv/bin/python" -I "$tools/prune_evidence.py" redundancy --data "$work/combined" \
+    "$venv/bin/python" -I "$tools/prune_evidence.py" redundancy --data "$work/combined" --repo-root . \
       --spawned "${spawned[@]}" --junit "${junit[@]}" --out "$out/redundancy.json"
   fi
   collect_ids "$MANIFEST" "$work/base-ids.txt"
@@ -214,14 +220,16 @@ PY
   command="$(printf '%q ' "${pytest_env[@]}" "${pytest_cmd[@]}" -q --tb=no -rN)"
   "$venv/bin/python" -I "$tools/prune_evidence.py" mutate --package-root "$site" --package lu_machinery \
     --coverage "$work/combined" --focus "$out/deleted.txt" --available "$work/base-ids.txt" \
-    --seed "$PRUNE_SEED" --slice "$leg" --of "$legs" --budget 5400 --pytest-command "$command" \
+    --seed "$PRUNE_SEED" --slice "$leg" --of "$legs" --budget "$MUTATE_BUDGET" \
+    --baseline-timeout "$BASELINE_TIMEOUT" --pytest-command "$command" \
     --out "$out/before.json"
   if [ "$pr_head" = true ] && [ "$comparable" = true ] && { [ -s "$out/deleted.txt" ] || [ -s "$out/added.txt" ]; }; then
     mv tests "$work/tests.base"
     cp -a prune-head/tests tests
     "$venv/bin/python" -I "$tools/prune_evidence.py" mutate --package-root "$site" --package lu_machinery \
       --reuse "$out/before.json" --exclude "$out/deleted.txt" --available "$work/head-ids.txt" \
-      --added "$out/added.txt" --seed "$PRUNE_SEED" --budget 5400 --pytest-command "$command" \
+      --added "$out/added.txt" --seed "$PRUNE_SEED" --budget "$MUTATE_BUDGET" \
+      --baseline-timeout "$BASELINE_TIMEOUT" --pytest-command "$command" \
       --out "$out/after.json"
     rm -rf tests
     mv "$work/tests.base" tests
@@ -232,23 +240,24 @@ PY
 }
 
 report() {
+  # The report job activates no venv: the runner image's python3 runs this standard-library tool.
   local legs="$work/legs" dest="$work/report"
   mkdir -p "$dest"
   mapfile -t before < <(find "$legs" -name before.json | sort)
   mapfile -t after < <(find "$legs" -name after.json | sort)
   [ "${#before[@]}" -gt 0 ] || die "no leg wrote a before report"
-  python -I "$tools/prune_evidence.py" merge "${before[@]}" --out "$dest/before.json"
+  python3 -I -B "$tools/prune_evidence.py" merge "${before[@]}" --out "$dest/before.json"
   cp "$(find "$legs" -name redundancy.json | head -n 1)" "$dest/redundancy.json"
   cp "$(find "$legs" -name deleted.txt | head -n 1)" "$dest/deleted.txt"
   cp "$(find "$legs" -name added.txt | head -n 1)" "$dest/added.txt"
   cat "$(find "$legs" -name meta.json | sort | head -n 1)" > "$dest/meta.json"
   if [ "${#after[@]}" -gt 0 ]; then
     [ "${#after[@]}" = "${#before[@]}" ] || die "only ${#after[@]} of ${#before[@]} legs wrote an after report"
-    python -I "$tools/prune_evidence.py" merge "${after[@]}" --out "$dest/after.json"
-    python -I "$tools/prune_evidence.py" compare --before "$dest/before.json" --after "$dest/after.json" \
+    python3 -I -B "$tools/prune_evidence.py" merge "${after[@]}" --out "$dest/after.json"
+    python3 -I -B "$tools/prune_evidence.py" compare --before "$dest/before.json" --after "$dest/after.json" \
       --focus "$dest/deleted.txt" --out "$dest/compare.json"
   fi
-  python -I "$tools/prune_evidence.py" summary --dir "$dest" --out "$dest/summary.md"
+  python3 -I -B "$tools/prune_evidence.py" summary --dir "$dest" --out "$dest/summary.md"
   cat "$dest/summary.md" >> "$GITHUB_STEP_SUMMARY"
 }
 
