@@ -1398,18 +1398,16 @@ def _load_and_update_pool_hwm(
                 existing = None
             elif written_at is not None:
                 legacy_bucket = math.floor(written_at / config.DISPATCH_WORKER_MEM_PEAK_WINDOW_S)
-                existing = {
-                    _POOL_HWM_BUCKET: legacy_bucket,
-                    **{f"{legacy_bucket}/{key}": legacy[key] for key in live_keys.values() if key in legacy},
-                }
+                existing = {_POOL_HWM_BUCKET: legacy_bucket}
+                for key in live_keys.values():
+                    if key in legacy:
+                        existing[f"{legacy_bucket}/{key}"] = existing[f"steady/{key}"] = legacy[key]
+        rebuild = existing is None and write and err == "malformed"
         if existing is None:
             _logger.warning("dispatch admission: peak state %s; skipping warm decay", err)
-            if write and err == "malformed":
-                _write_hwm_state_atomic(
-                    tasks_dir, state_path,
-                    {_POOL_HWM_BUCKET: bucket, **{f"{bucket}/{key}": value for key, value in current_samples.items()}},
-                )
-            return None
+            if not rebuild:
+                return None
+            existing = {}
         if existing.get(_POOL_HWM_BUCKET, bucket) > bucket:
             _logger.warning("dispatch admission: peak state is ahead of the clock; skipping warm decay")
             return None
@@ -1424,10 +1422,17 @@ def _load_and_update_pool_hwm(
                 updated[current_key] = max(existing.get(current_key, 0), current_samples.get(key, 0))
             if previous_key in updated or current_key in updated:
                 peaks[key] = max(updated.get(previous_key, 0), updated.get(current_key, 0))
+            # Test-slot holders cannot refresh their steady estimate. Retain the
+            # last estimate for missed samples without renewing an old window.
+            steady_key = f"steady/{key}"
+            if key not in current_samples and steady_key in existing:
+                peaks[key] = max(peaks.get(key, 0), existing[steady_key])
+            if key in peaks:
+                updated[steady_key] = peaks[key]
         if write and not _write_hwm_state_atomic(tasks_dir, state_path, updated):
             _logger.warning("dispatch admission: could not update %s; skipping warm decay", POOL_HWM_STATE_NAME)
             return None
-        return peaks
+        return None if rebuild else peaks
     finally:
         if lock_fd is not None:
             with contextlib.suppress(OSError):
@@ -1512,7 +1517,8 @@ def account_live_worker(
       missing run identity, or an unavailable HWM store (``hwm_by_key is None``) never decays.
     - With ``burst_accounting`` a scoped write-capable worker decays the same way. While it
       holds test slots (``in_test_burst``) its current sample stays out of its recent peak, so a test burst
-      does not become its standing reserve; with no recent sample outside a test burst it keeps its class reserve. The
+      does not become its standing reserve. The last steady estimate stays available until sampling resumes.
+      A worker never sampled outside a test burst keeps its class reserve. The
       pending reserve a decayed write worker gives up, ``max(initial - measured, 0) - pending``, is reported as
       ``burst_released_bytes`` for the shared burst pool.
     """

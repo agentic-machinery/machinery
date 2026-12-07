@@ -1570,9 +1570,9 @@ def test_write_worker_test_burst_stays_out_of_its_high_water_mark(tmp_path, prob
             launch_unit="writer", started_at=settled, provider_started_at=settled)
     limits = adm.config_defaults()
 
-    def account(slots: adm.SlotQueueProbe, *, record: bool = True) -> adm.PoolPendingSummary:
-        workers = adm.scan_task_records(tasks, pid_alive=lambda _pid: True, now=now).live_workers
-        return adm.summarize_pool_pending(workers, limits, pool, now=now, tasks_dir=tasks, record_hwm=record,
+    def account(slots: adm.SlotQueueProbe, *, record: bool = True, clock=now) -> adm.PoolPendingSummary:
+        workers = adm.scan_task_records(tasks, pid_alive=lambda _pid: True, now=clock).live_workers
+        return adm.summarize_pool_pending(workers, limits, pool, now=clock, tasks_dir=tasks, record_hwm=record,
                                           slots=slots)
 
     steady = account(_burst_slots())
@@ -1597,17 +1597,21 @@ def test_write_worker_test_burst_stays_out_of_its_high_water_mark(tmp_path, prob
     assert entry.burst_released_bytes == int(2.5 * _GIB) - int(2.2 * _GIB)
     assert burst.burst_pool_bytes == entry.burst_released_bytes
     assert burst.pending_bytes == int(2.5 * _GIB) - int(2.2 * _GIB)  # never above the un-decayed booking
-    assert account(_burst_slots("writer"), record=False).workers[0].measured_hwm_bytes == int(0.4 * _GIB)
+    # No admission sampled the scope in the intervening windows. The test
+    # still uses its slots, so both preflight and admission use its steady estimate.
+    late = now + timedelta(seconds=3 * adm.config.DISPATCH_WORKER_MEM_PEAK_WINDOW_S)
+    assert account(_burst_slots("writer"), record=False, clock=late) == burst
+    assert account(_burst_slots("writer"), clock=late) == burst
 
-    _fake_pool(scope, current=int(0.4 * _GIB), file_cache=0)
-    after = account(_burst_slots())
-    assert after.workers[0].effective_reserve_bytes == math.ceil(int(0.4 * _GIB) * 1.25)
+    _fake_pool(scope, current=int(0.2 * _GIB), file_cache=0)
+    after = account(_burst_slots(), clock=late)
+    assert after.workers[0].effective_reserve_bytes == int(0.25 * _GIB)
 
     # A writer first seen inside a test burst has no steady sample yet: it keeps its full class reserve.
     _fake_pool(pool / "lu-dispatch.slice" / "new-writer.scope", current=int(2.0 * _GIB), file_cache=0)
     _record(tasks, "new-writer", pid=12, mode="workspace-write", agent="codex", launch_mode="scope",
             launch_unit="new-writer", started_at=settled, provider_started_at=settled)
-    mixed = account(_burst_slots("new-writer"))
+    mixed = account(_burst_slots("new-writer"), clock=late)
     by_unit = {entry.measured_nonreclaimable_bytes: entry for entry in mixed.workers}
     newcomer = by_unit[int(2.0 * _GIB)]
     assert not newcomer.decayed and newcomer.effective_reserve_bytes == int(2.5 * _GIB)

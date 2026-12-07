@@ -102,8 +102,9 @@ and adjusts warm, measured scopes using their recent non-cache memory:
   - All known provider classes use the same formula once their scopes warm. Write-capable
     classes (`workspace-write`, `danger`) also require the test-slot pool to report its size
     and holders. Samples taken during a slot hold contribute to measured pool use but stay
-    out of the worker's steady peak. Without a readable slot pool or any recent sample
-    outside the worker's test burst, those workers keep their full class reserve.
+    out of the worker's steady peak. A slot holder uses its last steady estimate
+    until sampling resumes, even for a test longer than the peak window. Workers
+    without a steady estimate or a readable slot pool keep their full class reserve.
   - Warm-up age is measured strictly from `provider_started_at` (written when the provider
     process starts), never from `started_at` (admission time, which includes worktree/setup
     delay). Missing, unparsable, or future `provider_started_at` never decays.
