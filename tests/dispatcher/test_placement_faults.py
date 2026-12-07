@@ -1564,7 +1564,7 @@ def test_s1_f15_an_unanswered_child_stop_ends_the_wait_typed_instead_of_trusting
     assert world.index.quarantine_reason(SERVER) == "placement_unreachable"
 
 
-@pytest.mark.parametrize("reason", ["stray", "inventory_invalid", "check_invalid", "remote_refused"])
+@pytest.mark.parametrize("reason", ["stray", "inventory_invalid", "check_invalid", "remote_refused", "stop_unconfirmed"])
 def test_s1_f9_an_operator_quarantine_survives_a_later_reachability_reason_and_a_clean_pass(
         world: World, reason: str) -> None:
     """s1 F9 (defect class: an operator reason demoted to a reachability reason, which a clean pass then lifts):
@@ -1668,3 +1668,414 @@ def test_s2_census_a_run_settled_outside_commit_keeps_no_private_staging(world: 
         assert world.run.fail("placement_test_failure") == "failed"
         assert world.run.commit(world.final) == "failed"
     assert not world.run.import_root.exists() and not world.final.exists()
+
+
+# ---------------------------------------------- redesign (#2222): one locked settle-and-discard path, r3 findings
+
+
+@pytest.mark.parametrize("stop", ["cancel", "terminate", "linger", "short_waits"])
+def test_w_f15_a_stopped_unit_that_never_quiesces_ends_the_wait_within_the_grace(
+        world: World, clock: FakeClock, stop: str) -> None:
+    """r3 F15 (defect class: a stop was answered but its effect never shows, so the wait polls forever): a unit
+    whose cgroup a double-forked child holds after a cancel, a fenced terminate or a linger stop must end the wait
+    once ``unreachable_grace_s`` passes since the stop (across short ``wait`` calls too), settled through the one
+    exit, with the charge kept and the server quarantined until an operator decides."""
+    world.provider = pl.FakeProvider(outputs(), linger=True, hold_cgroup=True)
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, 4242, "boot"))
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    began = clock.t
+    if stop in ("cancel", "short_waits"):
+        assert world.run.cancel("client-1") == "cancel_marked"
+        codes: list[int] = []
+        for _ in range(int(world.settings.unreachable_grace_s) + 2 if stop == "short_waits" else 1):
+            try:
+                codes.append(child.wait(timeout=1) if stop == "short_waits" else child.wait())
+            except subprocess.TimeoutExpired:
+                continue
+            break
+        assert codes == [-15]
+        assert (world.record()["status"], world.record()["error"]) == ("cancelled", None)
+    else:
+        child.terminate() if stop == "terminate" else child.end_lingering()
+        with pytest.raises(pl.PlacementError, match="placement_stop_unconfirmed"):
+            child.wait()
+        assert (world.record()["status"], world.record()["error"]) == ("failed", "placement_stop_unconfirmed")
+    assert world.settings.unreachable_grace_s < clock.t - began <= world.settings.unreachable_grace_s + 2
+    assert world.index.entries(SERVER) != [] and world.hands.count("get") == 0
+    assert _reconcile(world, record=world.record()).kept  # still loaded: the charge stays until it quiesces
+    assert world.index.quarantine_reason(SERVER) == "stop_unconfirmed"  # a clean pass does not lift it
+
+
+def test_w_f18_a_start_overtaken_by_a_release_is_refused_released_and_never_left_starting(world: World) -> None:
+    """r3 F18 (defect class: a remote release interleaves with an in-flight start): a cancel whose stop is refused
+    settles the run early and reconciliation releases it while ``start`` is on its way; the start must be refused
+    ``released`` as one step, and the record must show the launch stopped, not ``starting``."""
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, 4242, "boot"))
+    original_stop = world.hands.stop
+
+    def overtaken(h: str, n: int) -> pl.FakeProvider:
+        world.hands.stop = _refuse  # type: ignore[method-assign]
+        assert world.run.cancel("client-1") == "cancel_marked"  # settles at once: the stop is unproven
+        world.hands.stop = original_stop  # type: ignore[method-assign]
+        assert _reconcile(world, record=world.record()).released
+        return pl.FakeProvider(outputs())
+
+    world.hands.provider = overtaken
+    assert world.run.start(1, "inputs") is None
+    record = world.record()
+    assert (record["status"], record["launches"]["1"]["state"]) == ("cancelled", "stopped")
+    assert world.hands.provider_execs == 0 and world.h not in world.hands.runs
+
+
+@pytest.mark.parametrize("path", ["recover_starting", "supervisor_death"])
+def test_w_f18_recovery_fences_a_starting_launch_of_a_run_that_already_settled(world: World, path: str) -> None:
+    """r3 F18 (same class, recovery side): a supervisor that died with a launch at ``starting`` in a run settled
+    meanwhile must still fence and record it after a restart or in death recovery, never leave it ``starting``."""
+    original = world.hands.start
+
+    def start(h: str, n: int, digest: str) -> str:
+        original(h, n, digest)
+        raise Killed
+
+    world.hands.start = start  # type: ignore[method-assign]
+    with pytest.raises(Killed):
+        world.run.start(1, "inputs")
+    assert world.run.fail("placement_test_failure") == "failed"
+    if path == "recover_starting":
+        world.run.recover_starting()
+    else:
+        assert world.run.recover_after_supervisor_death() == "failed"
+    record = world.record()
+    assert record["launches"]["1"]["state"] == "stopped" and world.hands.runs[world.h].fence
+    assert (record["status"], record["error"]) == ("failed", "placement_test_failure")
+
+
+@pytest.mark.parametrize("exit_", ["get_on_time", "quiet_check", "start", "cancel_unproven"])
+def test_w_f3_every_cancelled_exit_removes_every_launch_staging_when_it_returns(
+        world: World, exit_: str) -> None:
+    """r3 F3 (defect class: an exit that ends a run leaves private staging until a later commit): with launch 1
+    imported, each ordinary cancel exit (a GET answered in time, the quiet check, ``start`` reading the mark, a
+    cancel whose stop is unproven) must remove every launch's staging before it returns."""
+    assert finish(world) == 0
+    assert world.run.import_root.joinpath("1").exists()
+    world.provider = pl.FakeProvider(outputs(2))
+    if exit_ == "get_on_time":
+        original = world.hands.get
+
+        def get(h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
+            if n == 2 and name == "final" and not world.run.cancel_marked():
+                world.run.cancel("client-1")
+            return original(h, n, name, offset, limit, timeout=timeout)
+
+        world.hands.get = get  # type: ignore[method-assign]
+        assert finish(world, 2) == -15
+    elif exit_ == "quiet_check":
+        child = world.run.start(2, "inputs")
+        assert child is not None and world.run.cancel("client-1") == "cancel_marked"
+        assert child.wait(timeout=3) == -15
+    elif exit_ == "start":
+        world.provider = pl.FakeProvider(outputs(2), linger=True)
+        assert world.run.start(2, "inputs") is not None
+        assert world.run.cancel("client-1") == "cancel_marked"  # launch 2 is stopped by name; its wait settles
+        assert world.record()["status"] == "running" and world.run.import_root.exists()
+        assert world.run.start(3, "inputs") is None
+    else:
+        world.hands.stop = _lose_stop  # type: ignore[method-assign]
+        assert world.run.cancel("client-1") == "cancel_marked"
+    assert not world.run.import_root.exists()
+    assert world.record()["status"] == "cancelled"
+    assert world.run.commit(world.final) == "cancelled" and world.fleet.messages == []
+
+
+def test_w_census_staging_removed_under_a_running_import_ends_typed(world: World) -> None:
+    """Redesign census (defect class: a concurrent settle removes the staging a transfer is writing): the import's
+    filesystem error must end through the one exit (here ``cancelled``), never escape the wait untyped."""
+    original = world.hands.get
+
+    def get(h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
+        if name == "final" and not world.run.cancel_marked():
+            world.hands.stop = _refuse  # type: ignore[method-assign]
+            world.run.cancel("client-1")  # settles now and removes the staging under this transfer
+        return original(h, n, name, offset, limit, timeout=timeout)
+
+    world.hands.get = get  # type: ignore[method-assign]
+    assert finish(world) == -15
+    assert world.record()["status"] == "cancelled" and not world.run.import_root.exists()
+
+
+def test_w_census_a_delivery_without_a_publisher_fails_before_the_claim(tmp_path: Path, clock: FakeClock,
+                                                                         settings: pl.PlacementSettings) -> None:
+    """Redesign census (defect class: an exit after the durable claim that settles nothing): a run whose delivery
+    cannot be published must fail before it claims, so no promotion or open publication is left behind."""
+    world = World(tmp_path, clock, settings)
+    world.run.publisher = None
+    finish(world)
+    assert world.run.commit(world.final) == "failed"
+    record = world.record()
+    assert (record["error"], record["committed"]) == ("placement_publisher_missing", False)
+    assert not world.final.exists() and not world.run.import_root.exists()
+
+
+def test_w_census_a_publication_that_errors_is_unknown_and_never_resent(world: World) -> None:
+    """Redesign census (defect class: a publication exit that leaves the run open): a publisher error that proves
+    nothing about Fleet must record the publication ``unknown``, settle the run and never publish again."""
+
+    def broken(key: str, channel: str, sender: str, recipient: str, body: str) -> str:
+        raise RuntimeError("connection reset")
+
+    finish(world)
+    world.fleet.publish = broken  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        world.run.commit(world.final)
+    record = world.record()
+    assert (record["status"], record["error"]) == ("failed", "placement_publish_unknown")
+    assert (record["final_delivery"]["state"], record["final_delivery"]["reason"]) == ("unknown", "publish_error")
+    assert world.run.commit(world.final) == "failed" and world.fleet.messages == []
+
+
+def test_w_census_a_failure_during_an_open_publication_never_overrides_it(world: World) -> None:
+    """Redesign census (defect class: a late exit reopens a committed run's outcome): ``fail`` while the one
+    publication is open must leave the run to it, so a published message never sits under a failed record."""
+    inner: list[str] = []
+    original = world.fleet.publish
+
+    def publish(key: str, channel: str, sender: str, recipient: str, body: str) -> str:
+        inner.append(world.run.fail("placement_watchdog"))
+        return original(key, channel, sender, recipient, body)
+
+    world.fleet.publish = publish  # type: ignore[method-assign]
+    finish(world)
+    assert world.run.commit(world.final) == "done"
+    assert inner == ["running"] and len(world.fleet.messages) == 1 and world.record()["error"] is None
+
+
+@pytest.mark.parametrize("exit_", ["commit", "cancel", "start", "prepare", "recover"])
+def test_w_census_a_crash_between_the_settle_and_the_discard_leaves_a_settled_run(
+        world: World, monkeypatch: pytest.MonkeyPatch, exit_: str) -> None:
+    """Consult (defect class: staging removed before the settle is durable): the one exit writes the terminal
+    record first, so a crash before the staging goes finds the run settled, and every later exit that reads the
+    settled record removes it."""
+    assert finish(world) == 0
+    real = pl.shutil.rmtree
+
+    def die(path: object, *args: object, **kwargs: object) -> None:
+        raise Killed
+
+    monkeypatch.setattr(pl.shutil, "rmtree", die)
+    with pytest.raises(Killed):
+        world.run.fail("placement_test_failure")
+    monkeypatch.setattr(pl.shutil, "rmtree", real)
+    assert world.record()["status"] == "failed" and world.run.import_root.exists()
+    if exit_ == "commit":
+        assert world.run.commit(world.final) == "failed"
+    elif exit_ == "cancel":
+        assert world.run.cancel("client-1") == "already_terminal"
+    elif exit_ == "start":
+        assert world.run.start(2, "inputs") is None
+    elif exit_ == "prepare":
+        assert world.run.prepare(SPEC) is False
+    else:
+        assert world.run.recover_after_supervisor_death() == "failed"
+    assert not world.run.import_root.exists() and world.record()["status"] == "failed"
+
+
+def test_w_census_only_the_commit_owner_settles_a_committed_run(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Consult (defect class: another exit decides a committed run): a claim made durable just before its owner
+    died, with no delivery and no promotion pending, must not be settled by ``fail``; death recovery decides it."""
+    files = outputs()
+    del files[pl.DELIVERY_BLOB]
+    world.provider = pl.FakeProvider(files)
+    assert finish(world) == 0
+    real = pl.PlacementRun._close
+
+    def owner_dies(self: pl.PlacementRun, record: dict, status: str, error: str | None, *,
+                   commit_owner: bool = False) -> str:
+        if commit_owner:
+            raise Killed
+        return real(self, record, status, error, commit_owner=commit_owner)
+
+    monkeypatch.setattr(pl.PlacementRun, "_close", owner_dies)
+    with pytest.raises(Killed):
+        world.run.commit(None)
+    monkeypatch.setattr(pl.PlacementRun, "_close", real)
+    assert world.record()["committed"] is True
+    assert world.run.fail("placement_watchdog") == "running"
+    assert world.run.recover_after_supervisor_death() == "crashed"
+
+
+def test_w_census_a_result_path_inside_the_staging_is_refused(world: World) -> None:
+    """Consult (defect class: the one exit's discard removes a delivered result): a promotion destination inside
+    the staging root, which the settle removes, must be refused before the claim."""
+    assert finish(world) == 0
+    assert world.run.commit(world.run.import_root / "final.json") == "failed"
+    record = world.record()
+    assert (record["error"], record["committed"]) == ("placement_path_invalid", False)
+    assert world.fleet.messages == []
+
+
+def test_w_census_the_first_operator_reason_stands_against_a_later_operator_reason(world: World) -> None:
+    """U05 survivor (defect class: a later sticky quarantine reason replaces the first): the reason an operator
+    must read first is never overwritten by a second reason that also needs an operator."""
+    world.index.quarantine(SERVER, "stray")
+    world.index.quarantine(SERVER, "check_invalid")
+    assert world.index.quarantine_reason(SERVER) == "stray"
+
+
+def test_w_f15_an_unanswered_check_after_a_stop_ends_at_the_stop_deadline(world: World, clock: FakeClock) -> None:
+    """Consult (F15 class, unanswered side): a stop answered but followed by silence must end the wait at the
+    stop's own deadline, not restart the clock when the silence begins."""
+    world.provider = pl.FakeProvider(outputs(), linger=True, hold_cgroup=True)
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    original = world.hands.check
+    answered: list[int] = []
+
+    def check(h: str) -> pl.CheckReply:
+        if len(answered) < 8:
+            answered.append(1)
+            return original(h)
+        raise pl.HandsReplyLost("check")
+
+    world.hands.check = check  # type: ignore[method-assign]
+    began = clock.t
+    assert world.run.cancel("client-1") == "cancel_marked"
+    assert child.wait() == -15
+    assert clock.t - began <= world.settings.unreachable_grace_s + 2
+
+
+def test_w_census_a_cancel_after_the_wait_settles_at_once(world: World) -> None:
+    """Consult (defect class: a cancel whose settlement waits on a waiter that already returned): a cancel after
+    the import, before commit, finds every launch quiet and settles there, with no stop and no staging left."""
+    assert finish(world) == 0
+    assert world.run.cancel("client-1") == "cancel_marked"
+    assert world.record()["status"] == "cancelled" and not world.run.import_root.exists()
+    assert world.hands.count("stop") == 0 and world.run.commit(world.final) == "cancelled"
+
+
+def test_w_census_prepare_of_a_settled_run_sends_nothing(tmp_path: Path, clock: FakeClock,
+                                                        settings: pl.PlacementSettings) -> None:
+    """Consult (defect class: a remote call made for a run that is already over): ``prepare`` after a cancel must
+    not reach the server."""
+    world = World(tmp_path, clock, settings, prepare=False)
+    assert world.run.cancel("client-1") == "cancel_marked" and world.record()["status"] == "cancelled"
+    assert world.run.prepare(SPEC) is False and world.hands.count("prepare") == 0
+
+
+def test_w_f18_a_late_start_reply_never_overwrites_a_proven_stop(world: World) -> None:
+    """Consult (F18 class): a start reply that arrives after cleanup proved the launch stopped records its
+    invocation but keeps ``stopped``; the child ends without an import."""
+    original = world.hands.start
+
+    def start(h: str, n: int, digest: str) -> str:
+        invocation = original(h, n, digest)
+        world.run.recover_starting()  # a restarted supervisor fenced and checked it meanwhile
+        return invocation
+
+    world.hands.start = start  # type: ignore[method-assign]
+    child = world.run.start(1, "inputs")
+    record = world.record()
+    assert record["launches"]["1"]["state"] == "stopped" and record["launches"]["1"]["invocation_id"]
+    assert child is not None
+    with pytest.raises(pl.PlacementError, match="placement_settled"):
+        child.wait(timeout=3)
+    assert world.hands.count("get") == 0
+
+
+def test_w_census_a_get_overtaken_by_a_release_is_a_typed_refusal(world: World) -> None:
+    """Consult (defect class: a release interleaves with a delayed remote request): a GET the release overtook must
+    be refused ``released`` by the host and end typed on main, never a lookup error."""
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, 4242, "boot"))
+    original = world.hands.get
+
+    def get(h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
+        if name == "final":
+            assert _reconcile(world, record={"status": "failed"}).released
+        return original(h, n, name, offset, limit, timeout=timeout)
+
+    world.hands.get = get  # type: ignore[method-assign]
+    with pytest.raises(pl.PlacementImportRefused, match="get_released"):
+        finish(world)
+
+
+def test_w_census_an_import_after_the_settle_creates_no_staging(world: World) -> None:
+    """Consult (defect class: staging created after the settle that removes it): an import that begins once the
+    run is over must stop before it creates any staging."""
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    assert world.run.fail("placement_test_failure") == "failed"
+    with pytest.raises(pl.PlacementError, match="placement_run_over"):
+        world.run.import_launch(1)
+    assert not world.run.import_root.exists() and world.hands.count("get") == 0
+
+
+def test_w_census_no_import_runs_while_the_publication_is_open(world: World) -> None:
+    """Consult (defect class: an import proceeds on a run whose outcome another exit owns): a child polled while
+    the one publication is open must stop typed, never re-import or report an exit status."""
+    seen: list[str] = []
+    original = world.fleet.publish
+
+    def publish(key: str, channel: str, sender: str, recipient: str, body: str) -> str:
+        try:
+            pl.RemoteChild(world.run, 1).poll()
+        except pl.PlacementError as exc:
+            seen.append(exc.code)
+        return original(key, channel, sender, recipient, body)
+
+    world.fleet.publish = publish  # type: ignore[method-assign]
+    finish(world)
+    assert world.run.commit(world.final) == "done"
+    assert seen == ["placement_run_over"] and len(world.fleet.messages) == 1
+
+
+def test_w_census_a_cancel_after_the_last_chunk_still_wins_the_import(
+        world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """W08 survivor (defect class: the import's final step trusts a mark read before it): a cancel accepted while
+    the receipt is verified, after every chunk arrived, must keep the launch unimported and end the wait cancelled."""
+    real = pl.write_boundary.verify
+
+    def verify(*args: object) -> object:
+        assert world.run.cancel("client-1") == "cancel_marked"
+        return real(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pl.write_boundary, "verify", verify)
+    assert finish(world) == -15
+    record = world.record()
+    assert (record["status"], record["launches"]["1"]["state"]) == ("cancelled", "started")
+    assert not world.run.import_root.exists()
+
+
+def test_w_census_a_run_settled_mid_transfer_stops_the_next_chunk(world: World) -> None:
+    """W09 survivor (defect class: a transfer reads only the cancel mark, not that the run is over): a run the
+    supervisor settles while the multi-chunk seal transfers must send no further request and end typed."""
+    original = world.hands.get
+    after: list[tuple[str, int]] = []
+    settled: list[str] = []
+
+    def get(h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
+        if settled:
+            after.append((name, offset))
+        if name == "seal" and not settled:
+            settled.append(world.run.fail("placement_watchdog"))
+        return original(h, n, name, offset, limit, timeout=timeout)
+
+    world.hands.get = get  # type: ignore[method-assign]
+    with pytest.raises(pl.PlacementError, match="placement_run_over"):
+        finish(world)
+    assert settled == ["failed"] and after == [] and not world.run.import_root.exists()
+
+
+def test_w_census_no_launch_starts_while_the_publication_is_open(world: World) -> None:
+    """W10 survivor (defect class: a new launch on a run whose outcome another exit owns): ``start`` during the
+    open publication must send nothing and leave the committed launch as the run's only result."""
+    started: list[object] = []
+    original = world.fleet.publish
+
+    def publish(key: str, channel: str, sender: str, recipient: str, body: str) -> str:
+        started.append(world.run.start(2, "inputs"))
+        return original(key, channel, sender, recipient, body)
+
+    world.fleet.publish = publish  # type: ignore[method-assign]
+    finish(world)
+    assert world.run.commit(world.final) == "done"
+    assert started == [None] and world.hands.count("start") == 1 and "2" not in world.record()["launches"]

@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -54,6 +55,10 @@ PARSER_INPUTS = ("stdout", "stderr", "final")
 RECEIPT_BLOB = "receipt"
 DELIVERY_BLOB = "final-delivery"
 _JSON_MAX_DEPTH = 64
+# Why an uncommitted run's imported delivery was never published, by the status it settled with.
+_ABANDONED = {"cancelled": "cancelled", "timeout": "expired", "crashed": "crashed", "failed": "failed"}
+# Launch states main has proven quiet: fenced and checked, or collected and imported.
+_QUIET_LAUNCH = frozenset({"stopped", "imported"})
 
 
 class PlacementError(Exception):
@@ -253,6 +258,10 @@ class Inventory:
 
 
 class Hands(Protocol):
+    """The only remote surface. ``start`` registers and materializes its unit as one step against ``stop`` and
+    ``release`` of the same run: a start a release overtook is refused ``released``, never half-registered. A
+    released (tombstoned) run answers ``check`` as fenced with no launches."""
+
     server: str
 
     def prepare(self, h: str, task_id: str, nonce: str, spec: Mapping[str, str]) -> Mapping[str, object]: ...
@@ -384,7 +393,7 @@ def place(
 # ------------------------------------------------------------------------------------------------ charges
 
 # A reachability quarantine clears after a clean reconciliation; these need an operator.
-_STICKY_QUARANTINE = frozenset({"stray", "inventory_invalid", "check_invalid", "remote_refused"})
+_STICKY_QUARANTINE = frozenset({"stray", "inventory_invalid", "check_invalid", "remote_refused", "stop_unconfirmed"})
 
 
 @dataclass(frozen=True)
@@ -693,33 +702,46 @@ class PlacementRun:
     def import_root(self) -> Path:
         return self.path.with_name(self.path.name.removesuffix(".placement.json") + ".import")
 
-    @staticmethod
-    def _settle(record: dict[str, Any], status: str, error: str | None) -> None:
-        if record["status"] in TERMINAL:
-            return
-        record["status"] = status
-        record["error"] = error
+    def _close(self, record: dict[str, Any], status: str, error: str | None, *, commit_owner: bool = False) -> str:
+        """The one terminal step of a run; every exit calls it inside ``_locked``. Returns the record's status.
 
-    @staticmethod
-    def _end(record: dict[str, Any], error: str) -> None:
-        """End an uncommitted run: an accepted cancel wins over any failure reason."""
-        if record["committed"]:
-            return
-        if record["client_cancel_nonce"] is not None:
-            PlacementRun._settle(record, "cancelled", None)
+        1. A terminal record keeps its outcome: a settled run never reopens.
+        2. A committed run is settled only by its commit owner (``commit``, ``_publish``, and recovery after the
+           supervisor's proven death), after it recorded the promotion and publication outcome; any other exit
+           leaves it to them.
+        3. An uncommitted run with the durable cancel mark settles ``cancelled`` whatever was asked: the mark wins.
+        4. An uncommitted run never publishes: a deferred delivery its current launch imported is ``abandoned``.
+           (A run that imported none keeps ``final_delivery`` empty: there was nothing to abandon.)
+        5. The terminal record is written durably first, then every launch's private staging is removed, so a crash
+           in between finds a settled run whose staging the next exit removes. Local disk only; no remote call.
+
+        It is idempotent, so every exit that reads a terminal record or the mark calls it too and the staging goes at
+        the first exit that sees the run is over.
+        """
+        if record["status"] not in TERMINAL:
+            if record["committed"] and not commit_owner:
+                return str(record["status"])
+            if not record["committed"]:
+                if record["client_cancel_nonce"] is not None:
+                    status, error = "cancelled", None
+                launch = record["launches"].get(str(record.get("current_launch"))) or {}
+                if launch.get("state") == "imported" and DELIVERY_BLOB in launch.get("files", {}):
+                    record["final_delivery"] = {"state": "abandoned", "reason": _ABANDONED[status]}
+            record["status"] = status
+            record["error"] = error
+            _write_json(self.path, record, root=self.path.parent)
+        try:
+            shutil.rmtree(self.import_root)
+        except FileNotFoundError:
+            pass
         else:
-            PlacementRun._settle(record, "failed", error)
-
-    def _discard_uncommitted_staging(self, record: Mapping[str, Any]) -> None:
-        """An uncommitted run's staged launches can never be promoted: every launch's private files go."""
-        if not record["committed"]:
-            shutil.rmtree(self.import_root, ignore_errors=True)
+            _fsync_dir(self.import_root.parent)
+        return str(record["status"])
 
     def fail(self, error: str) -> str:
-        """Settle a typed failure (or ``cancelled`` when the mark is set); a committed run is left to commit."""
+        """Settle a typed failure through ``_close`` (``cancelled`` when the mark is set)."""
         with self._locked() as record:
-            self._end(record, error)
-            return str(record["status"])
+            return self._close(record, "failed", error)
 
     def _quarantine(self, reason: str = "placement_unreachable") -> None:
         """No reply clears on a clean reconcile; an answer that refuses or proves nothing needs an operator."""
@@ -732,7 +754,10 @@ class PlacementRun:
 
         ``spec`` names the branch, registered origin, head and base the run is pinned to.
         """
-        record = self.read()
+        with self._locked() as record:
+            if record["status"] in TERMINAL or record["client_cancel_nonce"] is not None:
+                self._close(record, "failed", "placement_settled")
+                return False
         try:
             report = self.hands.prepare(record["h"], record["task_id"], record["nonce"], spec)
         except HandsRefused as exc:
@@ -748,7 +773,8 @@ class PlacementRun:
             self.fail(exc.code)
             return False
         with self._locked() as record:
-            if record["status"] in TERMINAL:
+            if record["status"] in TERMINAL or record["client_cancel_nonce"] is not None:
+                self._close(record, "failed", "placement_settled")
                 return False
             record["prepared"] = {"head": spec["head"], "base": spec["base"]}
         return True
@@ -760,10 +786,9 @@ class PlacementRun:
         settle ``failed`` (``cancelled`` when the mark is set) and the CTO re-dispatches as a new task.
         """
         with self._locked() as record:
-            if record["status"] in TERMINAL:
-                return None
-            if record["client_cancel_nonce"] is not None:
-                self._settle(record, "cancelled", None)
+            if record["status"] in TERMINAL or record["committed"] or record["client_cancel_nonce"] is not None:
+                # Settled, deciding its publication, or cancelled: never a new launch.
+                self._close(record, "failed", "placement_settled")
                 return None
             if not record["prepared"]:
                 raise PlacementError("placement_not_prepared")
@@ -791,8 +816,11 @@ class PlacementRun:
             return None
         with self._locked() as record:
             launch = record["launches"][str(n)]
-            launch["state"] = "started"
             launch["invocation_id"] = invocation
+            if launch["state"] == "starting":  # a cleanup that already proved it stopped is never overwritten
+                launch["state"] = "started"
+        # A run that settled while the reply was in flight (a cancel whose stop was unproven) still gets its child:
+        # the unit is recorded truthfully and the child's first poll ends the wait through its one exit.
         return RemoteChild(self, n)
 
     def _start_failed(self, n: int, error: str) -> None:
@@ -814,43 +842,52 @@ class PlacementRun:
         except HandsRefused:
             # A refusal proves nothing about the start that may have run, and it is an answer: an operator decides.
             quiet, unproven, reason = False, "placement_stop_refused", "remote_refused"
-        with self._locked() as record:
-            record["launches"][str(n)]["state"] = "stopped" if quiet else "unknown"
-            self._end(record, error if quiet else unproven)
         if not quiet:
             self._quarantine(reason)
+        with self._locked() as record:
+            record["launches"][str(n)]["state"] = "stopped" if quiet else "unknown"
+            self._close(record, "failed", error if quiet else unproven)
 
     def recover_starting(self) -> None:
-        """After a supervisor restart: a launch left at ``starting`` is never re-sent; it is fenced and settled."""
-        record = self.read()
-        for key, launch in record["launches"].items():
-            if launch["state"] == "starting" and record["status"] not in TERMINAL:
+        """After a supervisor restart: a launch left at ``starting`` is never re-sent; it is fenced and settled.
+
+        A run that settled meanwhile (an early cancel) still has its launch fenced and recorded, never left
+        ``starting``.
+        """
+        for key, launch in self.read()["launches"].items():
+            if launch["state"] == "starting":
                 self._start_failed(int(key), "placement_start_unknown")
 
     # -- cancel
 
     def cancel(self, client_nonce: str) -> str:
-        """Mark first (durable, no PID needed), then stop every launch by name outside the lock; a stop that is
-        not proven settles the run ``cancelled`` at once."""
+        """Mark first (durable, no PID needed), then stop every launch by name outside the lock.
+
+        With nothing launched the run settles ``cancelled`` at once. A stop that is not proven settles it too (the
+        mark wins in ``_close``), so no wait polls a unit that may keep running; the charge stays for reconciliation.
+        A proven stop leaves the settlement to the wait, which confirms quiet within ``unreachable_grace_s``.
+        """
         with self._locked() as record:
             if record["committed"]:
                 return "cancel_too_late"
             if record["status"] in TERMINAL:
+                self._close(record, "failed", "placement_settled")
                 return "already_terminal"
             record["client_cancel_nonce"] = client_nonce
             h = record["h"]
-            launched = [key for key, launch in record["launches"].items() if launch["state"] != "stopped"]
-        if launched:
-            # A stop that is refused or unanswered may not have landed: the accepted cancel settles now (the mark wins
-            # in ``_end``), so no wait polls a unit that may keep running; the charge stays for reconciliation.
-            try:
-                self.hands.stop(h)
-            except (HandsUnreachable, HandsReplyLost):
-                self.fail("placement_stop_unproven")
-                self._quarantine()
-            except HandsRefused:
-                self.fail("placement_stop_refused")
-                self._quarantine("remote_refused")
+            if all(launch["state"] in _QUIET_LAUNCH for launch in record["launches"].values()):
+                # Nothing launched, or every launch is proven quiet (fenced, or collected and imported): no stop
+                # is needed and no waiter may remain to read the mark, so the cancel settles here.
+                self._close(record, "cancelled", None)
+                return "cancel_marked"
+        try:
+            self.hands.stop(h)
+        except (HandsUnreachable, HandsReplyLost):
+            self._quarantine()
+            self.fail("placement_stop_unproven")
+        except HandsRefused:
+            self._quarantine("remote_refused")
+            self.fail("placement_stop_refused")
         return "cancel_marked"
 
     def cancel_marked(self) -> bool:
@@ -865,63 +902,50 @@ class PlacementRun:
         durably, then promotes the verified bytes of exactly that launch and opens its one Fleet publication.
         Re-entry observes the claim and never promotes or publishes again. Returns the record status.
         """
-        delivery: dict[str, str] | None = None
         with self._locked() as record:
-            if record["status"] in TERMINAL or record["committed"]:
-                self._discard_uncommitted_staging(record)  # settled elsewhere: no private staging stays
-                return str(record["status"])
+            if record["status"] in TERMINAL:
+                return self._close(record, "failed", "placement_settled")  # keeps the outcome; drops the staging
+            if record["committed"]:
+                return str(record["status"])  # re-entry: the open publication decides this run
+            if record["client_cancel_nonce"] is not None:
+                return self._close(record, "cancelled", None)
             n = record.get("current_launch")
             found = record["launches"].get(str(n)) if n is not None else None
             launch: dict[str, Any] = found if isinstance(found, dict) else {}
+            if launch.get("state") != "imported":
+                return self._close(record, "failed", "placement_not_imported")
             staged = self.import_root / str(n)
-            imported = launch.get("state") == "imported"
-            has_delivery = imported and DELIVERY_BLOB in launch.get("files", {})
-            publish_by = float(record["hard_deadline"]) + self.settings.import_seconds
-            if record["client_cancel_nonce"] is not None:
-                record["final_delivery"] = {"state": "abandoned", "reason": "cancelled"} if has_delivery else None
-                self._settle(record, "cancelled", None)
-            elif not imported:
-                self._settle(record, "failed", "placement_not_imported")
-            else:
-                try:
-                    delivery = self._verified_delivery(record, launch, staged)
-                    promote = final_dest is not None and "final" in launch["files"]
-                    if promote:
-                        assert final_dest is not None
-                        _check_within(final_dest.parent, self.path.parent)
-                        _verify_file(staged / "final", launch["files"]["final"])
-                except PlacementError as exc:
-                    self._settle(record, "failed", exc.code)
-                    delivery = None
-                # The cutoff is read after verification, immediately before the claim: verifying takes time.
-                if record["status"] in TERMINAL:
-                    pass
-                elif self.clock.wall() > publish_by:
-                    record["final_delivery"] = {"state": "abandoned", "reason": "expired"} if has_delivery else None
-                    self._settle(record, "timeout", "placement_publish_expired")
-                    delivery = None
-                else:
-                    record["committed"] = True
-                    record["commit"] = {"launch": n}
-                    record["result"] = {"state": "promoting", "launch": n, "path": str(final_dest)} if promote else None
-                    record["final_delivery"] = (
-                        {"state": "publishing", "key": delivery["key"], "channel": delivery["channel"],
-                         "body_sha256": _sha256(delivery["body"].encode())}
-                        if delivery else {"state": "none"})
-                    _write_json(self.path, record, root=self.path.parent)  # durable before anything is visible
-                    if promote:
-                        assert final_dest is not None
-                        _install(staged / "final", final_dest, self.path.parent)
-                        record["result"]["state"] = "promoted"
-            status = str(record["status"])
-            committed = bool(record["committed"])
-        if not committed:
-            shutil.rmtree(self.import_root, ignore_errors=True)
-            return status
-        if delivery is None:
-            with self._locked() as record:
-                self._settle(record, "done", None)
-            return "done"
+            promote = final_dest is not None and "final" in launch["files"]
+            try:
+                delivery = self._verified_delivery(record, launch, staged)
+                if delivery is not None and self.publisher is None:
+                    raise PlacementError("placement_publisher_missing")
+                if promote:
+                    assert final_dest is not None
+                    _check_within(final_dest.parent, self.path.parent)
+                    if final_dest.is_relative_to(self.import_root):
+                        # The one exit removes the staging root once the run settles; a result there would go too.
+                        raise PlacementError("placement_path_invalid", "the result path is inside the staging")
+                    _verify_file(staged / "final", launch["files"]["final"])
+            except PlacementError as exc:
+                return self._close(record, "failed", exc.code)
+            # The cutoff is read after verification, immediately before the claim: verifying takes time.
+            if self.clock.wall() > float(record["hard_deadline"]) + self.settings.import_seconds:
+                return self._close(record, "timeout", "placement_publish_expired")
+            record["committed"] = True
+            record["commit"] = {"launch": n}
+            record["result"] = {"state": "promoting", "launch": n, "path": str(final_dest)} if promote else None
+            record["final_delivery"] = (
+                {"state": "publishing", "key": delivery["key"], "channel": delivery["channel"],
+                 "body_sha256": _sha256(delivery["body"].encode())}
+                if delivery else {"state": "none"})
+            _write_json(self.path, record, root=self.path.parent)  # durable before anything is visible
+            if promote:
+                assert final_dest is not None
+                _install(staged / "final", final_dest, self.path.parent)
+                record["result"]["state"] = "promoted"
+            if delivery is None:
+                return self._close(record, "done", None, commit_owner=True)
         return self._publish(delivery)
 
     def _verified_delivery(self, record: Mapping[str, Any], launch: Mapping[str, Any],
@@ -933,32 +957,35 @@ class PlacementRun:
                                        sender=record["sender"], recipient=record["recipient"])
 
     def _publish(self, delivery: Mapping[str, str]) -> str:
-        if self.publisher is None:
-            raise PlacementError("placement_publisher_missing")
+        """The run's one publication. Its outcome is recorded first, then ``_close`` settles the run; an error
+        that proves nothing about Fleet leaves the publication ``unknown`` and is never re-sent."""
+        assert self.publisher is not None  # commit refuses a delivery without a publisher before the claim
         try:
             message_id = self.publisher.publish(delivery["key"], delivery["channel"], delivery["sender"],
                                                 delivery["recipient"], delivery["body"])
         except PublishRefused as exc:
             with self._locked() as record:
                 record["final_delivery"] = {**record["final_delivery"], "state": "refused", "code": exc.code}
-                self._settle(record, "failed", f"placement_publish_refused:{exc.code}")
-            return "failed"
+                return self._close(record, "failed", f"placement_publish_refused:{exc.code}", commit_owner=True)
+        except Exception:
+            with self._locked() as record:
+                record["final_delivery"] = {**record["final_delivery"], "state": "unknown", "reason": "publish_error"}
+                self._close(record, "failed", "placement_publish_unknown", commit_owner=True)
+            raise
         with self._locked() as record:
             record["final_delivery"] = {**record["final_delivery"], "state": "published", "message_id": message_id}
-            self._settle(record, "done", None)
-        return "done"
+            return self._close(record, "done", None, commit_owner=True)
 
     def recover_after_supervisor_death(self) -> str:
         """Called only once the supervisor's death is proven. Never re-sends: an open publication is ``unknown``.
 
         A committed run finishes promoting its verified result (the claim already made it final); an uncommitted
-        one is ``cancelled`` when marked, else ``crashed`` with its delivery abandoned.
+        one is ``cancelled`` when marked, else ``crashed`` with its delivery abandoned. A launch the dead supervisor
+        left at ``starting`` is fenced and recorded first (``recover_starting``), outside the lock.
         """
+        self.recover_starting()
         with self._locked() as record:
-            self._discard_uncommitted_staging(record)  # only a committed run's staging may still be promoted
-            if record["status"] in TERMINAL:
-                return str(record["status"])
-            if record["committed"]:
+            if record["committed"] and record["status"] not in TERMINAL:
                 result = record["result"]
                 if isinstance(result, dict) and result.get("state") == "promoting":
                     entry = record["launches"][str(result["launch"])]["files"]["final"]
@@ -974,13 +1001,7 @@ class PlacementRun:
                 delivery = record["final_delivery"]
                 if isinstance(delivery, dict) and delivery.get("state") == "publishing":
                     record["final_delivery"] = {**delivery, "state": "unknown", "reason": "crashed"}
-                self._settle(record, "crashed", None)
-            elif record["client_cancel_nonce"] is not None:
-                self._settle(record, "cancelled", None)
-            else:
-                record["final_delivery"] = {"state": "abandoned", "reason": "crashed"}
-                self._settle(record, "crashed", None)
-            return str(record["status"])
+            return self._close(record, "crashed", None, commit_owner=True)
 
     @staticmethod
     def delivery_key(record: Mapping[str, Any]) -> str:
@@ -988,32 +1009,36 @@ class PlacementRun:
 
     # -- import
 
-    def import_launch(self, n: int) -> int | None:
-        """Fetch, verify and stage launch ``n``'s sealed files privately; returns the sealed exit status, or
-        ``None`` when a durable cancel mark is read before any chunk request or retry, or at the end (nothing is
-        kept).
+    def import_launch(self, n: int) -> int:
+        """Fetch, verify and stage launch ``n``'s sealed files privately; returns the sealed exit status.
+
+        The durable cancel mark is read before every chunk request and retry, and again under the lock at the end;
+        reading it raises ``placement_cancelled``, which the child's one exit settles through ``_close`` (the staging
+        goes there). A concurrent ``_close`` may remove the staging under a running transfer: that filesystem error
+        is the typed ``placement_import_io``, settled the same way.
 
         Runs as its own phase with its own budget (``import_seconds``): a slow transfer never counts against the
         provider's deadline. Files land in ``<n>.partial`` and become the immutable ``<n>`` only after the receipt
         and the deferred delivery pass; the result is not installed until ``commit``.
         """
-        record = self.read()
-        launch = record["launches"][str(n)]
-        if launch["state"] == "imported":
-            return int(launch["exit_status"])
-        deadline = self.clock.now() + self.settings.import_seconds
         verified = self.import_root / str(n)
-        shutil.rmtree(verified, ignore_errors=True)  # never marked imported, so never verified
         staged = self.import_root / f"{n}.partial"
-        _mkdir_durable(staged, self.path.parent)
         try:
-            return self._import(record, launch, n, staged, verified, deadline)
-        except _ImportCancelled:
-            shutil.rmtree(staged, ignore_errors=True)  # a cancel accepted mid-transfer stops the transfer
-            return None
+            with self._locked() as record:
+                # Staging is created under the lock ``_close`` removes it under, so it never outlives a settle.
+                if _over(record):
+                    raise _RunOver
+                launch = record["launches"][str(n)]
+                if launch["state"] == "imported":
+                    return int(launch["exit_status"])
+                shutil.rmtree(verified, ignore_errors=True)  # never marked imported, so never verified
+                _mkdir_durable(staged, self.path.parent)
+            return self._import(record, launch, n, staged, verified, self.clock.now() + self.settings.import_seconds)
+        except OSError as exc:
+            raise PlacementError("placement_import_io", type(exc).__name__) from exc
 
     def _import(self, record: Mapping[str, Any], launch: Mapping[str, Any], n: int, staged: Path, verified: Path,
-                deadline: float) -> int | None:
+                deadline: float) -> int:
         h = record["h"]
         seal_bytes = self._get_all(h, n, "seal", None, self.settings.seal_max_bytes, deadline)
         seal = _load_json(seal_bytes, "seal_invalid")
@@ -1075,18 +1100,15 @@ class PlacementRun:
             validate_final_delivery(_load_json((staged / DELIVERY_BLOB).read_bytes(), "delivery_invalid"),
                                     key=self.delivery_key(record), sender=record["sender"],
                                     recipient=record["recipient"])
-        os.replace(staged, verified)
-        _fsync_dir(self.import_root)
         with self._locked() as current:
-            cancelled = current["client_cancel_nonce"] is not None
-            if not cancelled:
-                current["launches"][str(n)].update(
-                    state="imported", exit_status=exit_status,
-                    files={name: {"size": entry["size"], "sha256": entry["sha256"]}
-                           for name, entry in files.items() if name in (*PARSER_INPUTS, DELIVERY_BLOB)})
-        if cancelled:
-            shutil.rmtree(verified, ignore_errors=True)
-            return None
+            if _over(current):
+                raise _RunOver  # never verified or marked imported; the child's exit settles and discards
+            os.replace(staged, verified)
+            _fsync_dir(self.import_root)
+            current["launches"][str(n)].update(
+                state="imported", exit_status=exit_status,
+                files={name: {"size": entry["size"], "sha256": entry["sha256"]}
+                       for name, entry in files.items() if name in (*PARSER_INPUTS, DELIVERY_BLOB)})
         return exit_status
 
     def _get_all(self, h: str, n: int, name: str, entry: Mapping[str, Any] | None, limit: int, deadline: float,
@@ -1101,8 +1123,8 @@ class PlacementRun:
             os.close(os.open(part, os.O_CREAT | os.O_WRONLY, 0o600))
         data = bytearray(part.read_bytes() if part is not None else b"")
         while True:
-            if self.cancel_marked():
-                raise _ImportCancelled
+            if _over(self.read()):
+                raise _RunOver
             remaining = deadline - self.clock.now()
             if remaining <= 0:
                 raise PlacementImportRefused("import_deadline", name)
@@ -1140,8 +1162,16 @@ class PlacementRun:
         return bytes(data)
 
 
-class _ImportCancelled(Exception):
-    """The durable cancel mark was read during the transfer."""
+class _RunOver(PlacementError):
+    """The transfer read a cancel mark or a settled record: it stops, and the child's exit settles the run."""
+
+    def __init__(self) -> None:
+        super().__init__("placement_run_over")
+
+
+def _over(record: Mapping[str, Any]) -> bool:
+    """No import may start, continue or finish: the run is settled, committed or carries an accepted cancel."""
+    return record["status"] in TERMINAL or record["committed"] or record["client_cancel_nonce"] is not None
 
 
 def _verify_file(path: Path, entry: Mapping[str, Any]) -> bytes:
@@ -1190,8 +1220,9 @@ class RemoteChild:
     """The supervisor's child handle for a placed launch (``subprocess.Popen``'s wait/poll/terminate shape).
 
     ``wait`` raises ``TimeoutExpired`` until the unit is collected, its cgroup is gone and its seal is present,
-    then runs the import before returning, so no exit status exists before the verified files do. Every typed
-    failure settles the record before it is raised; a durable cancel mark ends the wait with no import.
+    then runs the import before returning, so no exit status exists before the verified files do. Every way the wait
+    ends other than an import or an unmarked fenced stop is one ``PlacementError`` handled in ``_exit``, which settles
+    the record through ``_close``: a cancelled run ends ``-15``, any other run raises the typed failure.
     """
 
     pid: int | None = None
@@ -1203,6 +1234,7 @@ class RemoteChild:
         self.stopped = False
         self._stop_unproven: str | None = None
         self._unreachable_since: float | None = None
+        self._stop_since: float | None = None  # when this child stopped the unit or first read the cancel mark
 
     def poll(self) -> int | None:
         if self.returncode is not None:
@@ -1210,13 +1242,14 @@ class RemoteChild:
         try:
             return self._poll()
         except PlacementError as exc:
-            # The durable mark decides the outcome under the lock: a cancel that landed while a reply was in flight
-            # ends the wait as cancelled, with the private staging removed, never as the failure.
-            if self.run.fail(exc.code) == "cancelled":
-                shutil.rmtree(self.run.import_root, ignore_errors=True)  # every launch's staging, not only this one
-                self.returncode = -15
-                return self.returncode
-            raise
+            return self._exit(exc)
+
+    def _exit(self, exc: PlacementError) -> int:
+        """The child's one terminal exit: the locked ``_close`` decides (an accepted cancel wins)."""
+        if self.run.fail(exc.code) == "cancelled":
+            self.returncode = -15
+            return self.returncode
+        raise exc
 
     def _poll(self) -> int | None:
         if self._stop_unproven is not None:
@@ -1235,7 +1268,7 @@ class RemoteChild:
         except (HandsUnreachable, HandsReplyLost):
             now = self.run.clock.now()
             self._unreachable_since = self._unreachable_since if self._unreachable_since is not None else now
-            if now - self._unreachable_since > self.run.settings.unreachable_grace_s:
+            if now - self._unreachable_since > self.run.settings.unreachable_grace_s or self._stop_overdue():
                 self.run._quarantine()
                 raise PlacementError("placement_unreachable") from None
             return None
@@ -1247,10 +1280,20 @@ class RemoteChild:
         if state is None:
             # The server no longer knows a started launch: no evidence can ever arrive, so end typed.
             raise PlacementImportRefused("launch_missing")
+        marked = self.run.cancel_marked()  # read after the reply: a cancel that landed meanwhile counts
         if not state.quiet:
+            if marked:
+                self._stopping()
+            if self._stop_overdue():
+                # A stop was answered but the unit stays loaded (a held cgroup): end the wait typed, keep the charge
+                # for reconciliation, and keep new work off a server whose unit outlived its stop.
+                self.run._quarantine("stop_unconfirmed")
+                raise PlacementError("placement_stop_unconfirmed")
             return None
-        if self.stopped or record["client_cancel_nonce"] is not None:
-            # A fenced stop or an accepted cancel discards the run: nothing is imported.
+        if marked:
+            raise _RunOver  # an accepted cancel discards the run: nothing is imported
+        if self.stopped:
+            # A fenced stop ends this launch, not the run: commit settles it (nothing was imported).
             self.returncode = -15
             return self.returncode
         if state.gate != "passed":
@@ -1258,8 +1301,7 @@ class RemoteChild:
             raise PlacementImportRefused("gate_not_passed")
         if not state.seal_present:
             raise PlacementImportRefused("seal_missing")
-        code = self.run.import_launch(self.n)
-        self.returncode = -15 if code is None else code
+        self.returncode = self.run.import_launch(self.n)
         return self.returncode
 
     def wait(self, timeout: float | None = None) -> int:
@@ -1275,15 +1317,27 @@ class RemoteChild:
                 raise TimeoutExpired(unit, timeout or 0.0)  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             clock.sleep(self.run.settings.retry_interval_s)
 
+    def _stopping(self) -> None:
+        """Start the stop deadline once: at this child's own stop, or the first time it reads the cancel mark."""
+        if self._stop_since is None:
+            self._stop_since = self.run.clock.now()
+
+    def _stop_overdue(self) -> bool:
+        """Quiet must follow a stop within ``unreachable_grace_s``; the deadline spans every ``wait`` call."""
+        return (self._stop_since is not None
+                and self.run.clock.now() - self._stop_since > self.run.settings.unreachable_grace_s)
+
     def terminate(self) -> None:
         """Fenced stop by unit name; never a local PID. An unproven stop quarantines the server; ``wait`` decides."""
         self.stopped = True
+        self._stopping()
         self._stop(linger=False)
 
     kill = terminate
 
     def end_lingering(self) -> None:
         """The provider delivered and lingers: stop without a fence, then import through ``wait`` as usual."""
+        self._stopping()
         self._stop(linger=True)
 
     def _stop(self, *, linger: bool) -> None:
@@ -1535,6 +1589,7 @@ class InProcessHands:
         self.get_delay_s = 0.0
         self.honor_timeout = True
         self.prepare_report: dict[str, object] = {}
+        self._lock = threading.RLock()  # start, stop, check, release and list are one step each per host
 
     # -- helpers
 
@@ -1602,12 +1657,13 @@ class InProcessHands:
 
     def prepare(self, h: str, task_id: str, nonce: str, spec: Mapping[str, str]) -> Mapping[str, object]:
         self._enter("prepare", h)
-        if h in self.tombstones:
-            raise HandsRefused("released")
-        run = self.runs.setdefault(h, _Run(task_id, nonce))
-        if run.fence:
-            raise HandsRefused("fenced")
-        return {"linked_worktree": True, **spec, **self.prepare_report}
+        with self._lock:
+            if h in self.tombstones:
+                raise HandsRefused("released")
+            run = self.runs.setdefault(h, _Run(task_id, nonce))
+            if run.fence:
+                raise HandsRefused("fenced")
+            return {"linked_worktree": True, **spec, **self.prepare_report}
 
     def put(self, h: str, name: str, sha256: str, total: int, offset: int, chunk: bytes, *,
             timeout: float) -> int:
@@ -1636,45 +1692,49 @@ class InProcessHands:
 
     def start(self, h: str, n: int, launch_digest: str) -> str:
         self._enter("start", h, n)
-        run = self.runs.get(h)
-        if run is None or h in self.tombstones:
-            raise HandsRefused("released")
-        if run.fence:
-            raise HandsRefused("fenced")
-        if n in run.units:
-            raise HandsRefused("launch_exists")
-        if self.refuse_start is not None:
-            raise HandsRefused(self.refuse_start)
-        unit = _Unit(launch_digest, uuid.uuid4().hex, self.provider(h, n))
-        run.units[n] = unit
-        if self.lose_start_reply:
-            raise HandsReplyLost("start")  # systemd accepted the unit; main never hears it
-        self.materialize(h, n)
-        return unit.invocation_id
+        provider = self.provider(h, n)  # the request is on its way; another verb may land before it registers
+        with self._lock:
+            run = self.runs.get(h)
+            if run is None or h in self.tombstones:
+                raise HandsRefused("released")
+            if run.fence:
+                raise HandsRefused("fenced")
+            if n in run.units:
+                raise HandsRefused("launch_exists")
+            if self.refuse_start is not None:
+                raise HandsRefused(self.refuse_start)
+            unit = _Unit(launch_digest, uuid.uuid4().hex, provider)
+            run.units[n] = unit
+            if self.lose_start_reply:
+                raise HandsReplyLost("start")  # systemd accepted the unit; main never hears it
+            self.materialize(h, n)
+            return unit.invocation_id
 
     def check(self, h: str) -> CheckReply:
         self._enter("check", h)
-        run = self.runs.get(h)
-        if run is None:
-            return CheckReply(False, {})
-        return CheckReply(run.fence, {
-            n: LaunchState(unit.state != "collected", unit.cgroup, unit.gate, unit.seal is not None)
-            for n, unit in run.units.items()})
+        with self._lock:
+            run = self.runs.get(h)
+            if run is None:
+                return CheckReply(h in self.tombstones, {})  # a tombstone is a permanent fence
+            return CheckReply(run.fence, {
+                n: LaunchState(unit.state != "collected", unit.cgroup, unit.gate, unit.seal is not None)
+                for n, unit in run.units.items()})
 
     def stop(self, h: str, *, linger: bool = False) -> None:
         self._enter("stop", h)
-        run = self.runs.get(h)
-        if run is None:
-            return
-        if not linger:
-            run.fence = True
-        for n, unit in run.units.items():
-            if unit.state == "pending":
-                self.materialize(h, n)  # a pending start meets the fence
-            elif unit.state == "running":
-                if not linger:
-                    unit.provider = FakeProvider({}, -15, hold_cgroup=unit.provider.hold_cgroup)
-                self._finish(unit, "success" if linger else "signal")
+        with self._lock:
+            run = self.runs.get(h)
+            if run is None:
+                return
+            if not linger:
+                run.fence = True
+            for n, unit in run.units.items():
+                if unit.state == "pending":
+                    self.materialize(h, n)  # a pending start meets the fence
+                elif unit.state == "running":
+                    if not linger:
+                        unit.provider = FakeProvider({}, -15, hold_cgroup=unit.provider.hold_cgroup)
+                    self._finish(unit, "success" if linger else "signal")
 
     def get(self, h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
         self._enter("get", h, n)
@@ -1684,17 +1744,23 @@ class InProcessHands:
                 self.clock.sleep(timeout)
                 raise HandsReplyLost("get")  # the request's own timeout ended it
             self.clock.sleep(self.get_delay_s)
-        unit = self.runs[h].units[n]
-        if unit.state != "collected" or unit.cgroup:
-            raise HandsRefused("not_collected")
-        if name == "seal":
-            if unit.seal is None:
-                raise HandsRefused("absent")
-            data = unit.seal
-        elif unit.seal is not None and name in unit.provider.files:
-            data = unit.provider.files[name]
-        else:
-            raise HandsRefused("not_listed")
+        with self._lock:
+            run = self.runs.get(h)
+            if run is None:
+                raise HandsRefused("released")  # a release overtook this request
+            unit = run.units.get(n)
+            if unit is None:
+                raise HandsRefused("not_listed")
+            if unit.state != "collected" or unit.cgroup:
+                raise HandsRefused("not_collected")
+            if name == "seal":
+                if unit.seal is None:
+                    raise HandsRefused("absent")
+                data = unit.seal
+            elif unit.seal is not None and name in unit.provider.files:
+                data = unit.provider.files[name]
+            else:
+                raise HandsRefused("not_listed")
         chunk = data[offset:offset + limit]
         if self.interrupt_get_after is not None and name != "seal" and offset + len(chunk) > self.interrupt_get_after:
             self.interrupt_get_after = None
@@ -1703,17 +1769,19 @@ class InProcessHands:
 
     def release(self, h: str) -> None:
         self._enter("release", h)
-        run = self.runs.get(h)
-        if run is not None:
-            if any(unit.state != "collected" or unit.cgroup for unit in run.units.values()):
-                raise HandsRefused("not_collected")
-            del self.runs[h]
-        self.tombstones.add(h)
+        with self._lock:
+            run = self.runs.get(h)
+            if run is not None:
+                if any(unit.state != "collected" or unit.cgroup for unit in run.units.values()):
+                    raise HandsRefused("not_collected")
+                del self.runs[h]
+            self.tombstones.add(h)
         if self.lose_release_reply:
             self.lose_release_reply = False
             raise HandsReplyLost("release")
 
     def list(self) -> Mapping[str, Inventory]:
         self._enter("list", "*")
-        return {h: Inventory(run.task_id, run.nonce, tuple(sorted(run.units)), run.run_dir, run.fence)
-                for h, run in self.runs.items()}
+        with self._lock:
+            return {h: Inventory(run.task_id, run.nonce, tuple(sorted(run.units)), run.run_dir, run.fence)
+                    for h, run in self.runs.items()}
