@@ -471,8 +471,8 @@ class _Process:
         self.finished_pid = pid
         if not self.child:
             # Saved first: a worker whose save or record fails has no finished record, and the
-            # analysis refuses the run (its tests' starts, or their in-process arcs, are lost).
-            self.cov.stop()
+            # analysis refuses the run (its tests' starts, or their in-process arcs, are lost). Not
+            # stopped: a stop while a test's own coverage is on top prints and raises.
             self.cov.save()
             self._write_finished(pid)
             if self.directory:
