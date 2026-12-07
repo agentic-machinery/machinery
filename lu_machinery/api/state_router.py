@@ -844,13 +844,15 @@ def _pool_pace(current_time: datetime) -> dict[str, Any]:
         snapshot = subscriptions.subscriptions_snapshot(now=current_time)
     except Exception as exc:  # the page reader must never break routing
         logging.getLogger("state_router").warning("pool pace unreadable: %s", type(exc).__name__)
-        return {"source": "unreadable", "pools": subscriptions.pool_statuses({}, plans=plans, now=current_time),
+        return {"source": "unreadable",
+                "pools": subscriptions.pool_statuses({}, plans=plans, now=current_time, config=config),
                 "credit_pools": subscriptions.credit_pool_statuses({}, config, now=current_time)}
     return {"source": snapshot["sources"]["usage_cache"]["status"],
             "pools": subscriptions.pool_statuses(snapshot, plans=plans, now=current_time, config=config,
                                                  readings=readings),
             "credit_pools": subscriptions.credit_pool_statuses(snapshot, config, now=current_time, readings=readings),
-            "subscriptions": {**snapshot, "_drain_plans": plans}}
+            # Aging re-derives the pool view from these same inputs (_age_pool_view), never fewer (#2216).
+            "subscriptions": {**snapshot, "_drain_plans": plans, "_pace_config": config}}
 
 
 def _attach_pool_pace(lane: str, record: dict[str, Any], pool_pace: Mapping[str, Any]) -> None:
@@ -2568,6 +2570,11 @@ def _preferred_claude_account(payload: Mapping[str, Any]) -> tuple[str | None, s
 def _age_pool_view(served: dict[str, Any], age_s: float) -> None:
     """Re-derive the stored pool view from the stored snapshot aged by ``age_s``.
 
+    The re-derivation reads the inputs ``_pool_pace`` computed with: the drain plans, the pace
+    file (each pool's dispatch ``route`` and reset model) and the process's readings. Without
+    the pace file every served pool would lose its route, and the unpinned dispatch pick that
+    reads this view would find no paced account (#2216).
+
     A reading that crosses the stale bound while the snapshot is served becomes a stale
     pool row, as the aged ``subscriptions`` copy in the same response says; each routing
     record's ``pool_pace`` copy takes the same ``stale`` flag. In-flight counts are the
@@ -2580,7 +2587,10 @@ def _age_pool_view(served: dict[str, Any], age_s: float) -> None:
         aged = subscriptions.age_snapshot(snapshot, age_s)
         generated_at = subscriptions._moment(snapshot.get("generated_at") or served.get("generated_at"))
         now = generated_at + timedelta(seconds=age_s) if generated_at else None
-        verdicts = subscriptions.pool_statuses(aged, plans=snapshot.get("_drain_plans", {}), now=now)
+        verdicts = subscriptions.pool_statuses(
+            aged, plans=snapshot.get("_drain_plans", {}), now=now, config=snapshot.get("_pace_config"),
+            readings=subscriptions.READINGS,
+        )
     except Exception as exc:  # a malformed stored snapshot leaves no pool view, never an unaged one
         logging.getLogger("state_router").warning("pool view not aged: %s", type(exc).__name__)
         served["pools"] = _withdrawn_pools(pools)

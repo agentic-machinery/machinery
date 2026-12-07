@@ -1685,8 +1685,9 @@ def test_endpoint_publishes_one_row_per_claude_account(monkeypatch, tmp_path):
     assert row_b["session5h"]["left_pct"] == 70.0
     assert row_b["session5h"]["leftover_pct"] == 40
     # The preferred account is the unpinned dispatch pick (#2216), not the larger leftover:
-    # these rows carry no pool pace, so no account is preferred and the reason says why.
-    assert (data["preferred_claude_account"], data["preferred_claude_account_reason"]) == (None, "no_paced_route")
+    # the served pools keep their dispatch routes, but these rows carry no pace, so no account
+    # is preferred and the reason says why.
+    assert (data["preferred_claude_account"], data["preferred_claude_account_reason"]) == (None, "pace_unknown")
 
 
 def test_endpoint_stays_200_when_one_account_probe_fails(monkeypatch, tmp_path):
