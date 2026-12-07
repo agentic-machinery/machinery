@@ -15,8 +15,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 import psutil
@@ -62,6 +64,7 @@ from lu_machinery.dispatcher.watchdog import (
 )
 from lu_machinery.fleet import claude_account_lane
 from lu_machinery.orchestration.fleet_repos import ascii_repo_slug, same_repository
+from lu_machinery.orchestration.task_record_store import iter_task_records, read_listed_task_record
 from lu_machinery.review.model_catalog import advisory_role_policy
 from lu_machinery.review.product_hooks import attempt_hooks
 
@@ -1518,16 +1521,49 @@ def _same_tree(left: str | None, right: str | None) -> bool:
     return os.path.realpath(left) == os.path.realpath(right)
 
 
-def _borrowed(record: dict) -> bool:
+class _BorrowerPaths:
+    """Reuse unchanged path fields within one sweep. Read matching records fresh for liveness."""
+
+    def __init__(self) -> None:
+        self._paths: dict[Path, tuple[tuple[int, int, int, int, int], str | None]] = {}
+
+    @staticmethod
+    def _version(path: Path) -> tuple[int, int, int, int, int]:
+        info = path.stat()
+        return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
+
+    def matching(self, tree: str) -> Iterator[dict]:
+        root = store.tasks_dir()
+        # Enumerate again under each caller's removal guard so new borrowers cannot be missed.
+        for path in iter_task_records(root, include_archive=False):
+            with contextlib.suppress(OSError, ValueError, RecursionError):
+                version = self._version(path)
+                cached = self._paths.get(path)
+                if cached is not None and cached[0] == version:
+                    if _same_tree(cached[1], tree):
+                        current = read_listed_task_record(path, tasks_dir=root)
+                        if current is not None:
+                            yield current
+                    continue
+                current = read_listed_task_record(path, tasks_dir=root)
+                claimed = _text(current.get("worktree_path")) if current is not None else None
+                if self._version(path) == version:
+                    self._paths[path] = version, claimed
+                if current is not None and _same_tree(claimed, tree):
+                    yield current
+
+
+def _borrowed(record: dict, borrower_paths: _BorrowerPaths | None = None) -> bool:
     """Whether another task may still work in this task's worktree (dispatched there with --cwd).
 
     Liveness outranks status: a terminal borrower (a crashed supervisor) holds the tree until its
     provider is proven gone. A borrower whose supervisor never started (no pid) never ran a provider.
     """
+    others = store.list_tasks() if borrower_paths is None else borrower_paths.matching(record["worktree_path"])
     return any(
         other.get("task_id") != record["task_id"] and _same_tree(other.get("worktree_path"), record.get("worktree_path"))
         and (not _finished(other) or (other.get("pid") is not None and _provider_alive(other) is not False))
-        for other in store.list_tasks())
+        for other in others)
 
 
 def _running_children(record: dict) -> list[str]:
@@ -2057,7 +2093,8 @@ def _closeout_failed(record: dict) -> bool:
     return "closeout" in record and (not isinstance(closeout, dict) or closeout.get("returncode") != 0)
 
 
-def _reap_settled(record: dict, patience: float = 0, salvage: bool = False) -> None:
+def _reap_settled(record: dict, patience: float = 0, salvage: bool = False, *,
+                  borrower_paths: _BorrowerPaths | None = None) -> None:
     """Settle services and the worktree, close out merged delivery, then remove scratch.
 
     Merged proof found here also answers the refusal exit settlement left open for it (_answer_merged_refusal).
@@ -2079,9 +2116,10 @@ def _reap_settled(record: dict, patience: float = 0, salvage: bool = False) -> N
     if record.get("mode") == "workspace-write" and "orchestrator" not in record and "opened_prs" not in record:
         _record_opened_prs(record)
     # The merged lookup reads the tree's own origin, so a tree whose lookup GitHub refused stays for the sweep's reap.
-    _reap_worktree(record, patience=patience, salvage=salvage,
-                   verified_merged_head=record.get("head_sha") if merged else None,
-                   keep_reason="github_deferred" if not merged and _merged_proof_deferred(record) else None)
+    reap_worktree = _reap_worktree if borrower_paths is None else partial(_reap_worktree, borrower_paths=borrower_paths)
+    reap_worktree(record, patience=patience, salvage=salvage,
+                  verified_merged_head=record.get("head_sha") if merged else None,
+                  keep_reason="github_deferred" if not merged and _merged_proof_deferred(record) else None)
     if record.get("worktree_disposition") == "removed":
         if merged:
             _close_out(record, merged)
@@ -2141,7 +2179,8 @@ def _liveness_kept(record: dict, stopped, deadline: float) -> str | None:
 
 
 def _reap_worktree(record: dict, patience: float = 0, salvage: bool = False, *,
-                   verified_merged_head: str | None = None, keep_reason: str | None = None) -> None:
+                   verified_merged_head: str | None = None, keep_reason: str | None = None,
+                   borrower_paths: _BorrowerPaths | None = None) -> None:
     """Record the task worktree's disposition and remove the task's caches.
 
     The worktree goes only once the provider's whole process tree is proven gone; liveness that
@@ -2162,7 +2201,7 @@ def _reap_worktree(record: dict, patience: float = 0, salvage: bool = False, *,
             return
 
         def borrowed() -> bool:
-            return (salvage and _provider_alive(record) is not False) or _borrowed(record)
+            return (salvage and _provider_alive(record) is not False) or _borrowed(record, borrower_paths)
 
         try:
             record.update(git.settle_worktree(record, borrowed=borrowed, salvage=salvage,
@@ -2204,7 +2243,12 @@ def _finished(record: dict) -> bool:
 
 def _unsettled(record: dict) -> bool:
     return _finished(record) and (
-        "worktree_disposition" not in record or _text(record.get("worktree_disposition_reason")) in RETRY_REASONS)
+        record.get("worktree_disposition") is None or _text(record.get("worktree_disposition_reason")) in RETRY_REASONS)
+
+
+def _tree_needs_retry(record: dict) -> bool:
+    worktree = record.get("worktree_path")
+    return _unsettled(record) and isinstance(worktree, str) and bool(worktree) and Path(worktree).is_dir()
 
 
 def settle_left_worktrees(salvage: bool = False) -> None:
@@ -2213,41 +2257,51 @@ def settle_left_worktrees(salvage: bool = False) -> None:
     Admission and worker exit do not call this store-wide sweep. Each worker settles only
     its own task. The hourly hygiene run passes salvage for the trees settlement keeps.
     """
-    records = []
+    undisposed: list[dict] = []
+    retained: list[dict] = []
+    housekeeping: list[dict] = []
     for record in store.list_tasks():
-        if record.get("schema_version") == 2:
-            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        if record.get("schema_version") != 2:
+            continue
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+            if _text(record.get("status")) in store.ACTIVE:
                 record = _observe(record)
-            records.append(record)
-    for record in records:
+            if _tree_needs_retry(record):
+                queue = undisposed if record.get("worktree_disposition") is None else retained
+                queue.append(record)
+            elif _holds_task_caches(record) or scratch.pending(record):
+                housekeeping.append(record)
+
+    # Give every new terminal tree a disposition before attempting salvage on old retained trees or
+    # walking caches and scratch for runs that have no remaining worktree.
+    borrower_paths = _BorrowerPaths()
+    for record in (*undisposed, *retained, *housekeeping):
         # A damaged record is skipped, never allowed to end the sweep for the records after it.
         with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
-            _settle_left(record, salvage)
+            _settle_left(record, salvage, borrower_paths)
 
 
-def _settle_left(record: dict, salvage: bool) -> None:
+def _settle_left(record: dict, salvage: bool, borrower_paths: _BorrowerPaths | None = None) -> None:
     """One finished task's retry: its worktree, else its caches and scratch, under its task-state lock."""
-    worktree = record.get("worktree_path")
-    reap = _unsettled(record) and isinstance(worktree, str) and Path(worktree).is_dir()
-    if not reap and not _holds_task_caches(record) and not scratch.pending(record):
-        return
     path = store.record_path(record["task_id"])
     # wait() takes this lock before it reports a terminal task, so it never returns mid-removal.
     with store.task_state_lock(path):
-        current = json_depth.loads(path.read_text(), max_depth=512)
-        if not isinstance(current, dict):
+        current = json_depth.loads(store.read_regular_bytes(path), max_depth=512)
+        if (not isinstance(current, dict) or current.get("task_id") != record["task_id"]
+                or current.get("run_nonce") != record.get("run_nonce")):
             return
-        if not reap or not _unsettled(current):
+        if _tree_needs_retry(current):
+            _reap_settled(current, salvage=salvage, borrower_paths=borrower_paths)
+            store.replace(current, path, require_existing=True, settlement_retry=True)
+        else:
             # A task settled without a worktree, or by an earlier pass, still sheds its caches and scratch.
-            changed = _holds_task_caches(current) and _clear_task_caches(current)
+            before = current.copy()
+            if _holds_task_caches(current):
+                _clear_task_caches(current)
             if scratch.pending(current):
                 _settle_task_scratch(current)
-                changed = True
-            if changed:
-                store.replace(current, path)
-        else:
-            _reap_settled(current, salvage=salvage)
-            store.replace(current, path)
+            if current != before:
+                store.replace(current, path, require_existing=True, settlement_retry=True)
 
 
 def _mark_running(record: dict, **fields: object) -> None:

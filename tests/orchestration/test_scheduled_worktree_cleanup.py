@@ -76,28 +76,24 @@ def _per_branch_pull_reads(monkeypatch) -> None:
     monkeypatch.setattr(cleanup, "_read_pull_index", lambda repo: (_PerBranchPullIndex(repo), None))
 
 
-def test_detached_state_root_settles_from_the_product_checkout(configured_roots, monkeypatch) -> None:
-    """Defect class: the store-wide settlement retry is gated on an owner that no swept repository matches
-    (a state root that is no Git checkout), so it silently never runs (#2210)."""
+def test_detached_state_root_settles_only_in_apply_mode(monkeypatch) -> None:
+    """A detached task store can be inventoried in dry-run mode and settled in apply mode."""
     from lu_machinery.dispatcher import worker
 
     calls: list[bool] = []
     monkeypatch.setattr(worker, "settle_left_worktrees", lambda salvage=False: calls.append(salvage))
     assert not (cleanup.state_root() / ".git").exists()
-    owner = cleanup.default_public_repo()
-
-    assert cleanup.settle_terminal_worktrees(configured_roots.primary, apply=True, github=cleanup.GitHubReads()) is None
+    cleanup.settle_terminal_worktrees(apply=False, github=cleanup.GitHubReads())
     assert calls == []
-    report = cleanup.settle_terminal_worktrees(owner, apply=True, github=cleanup.GitHubReads())
+    report = cleanup.settle_terminal_worktrees(apply=True, github=cleanup.GitHubReads())
     assert calls == [True]
-    assert report is not None and report["error"] is None
+    assert report["error"] is None
 
 
 def test_default_repositories_come_from_configured_roots(tmp_path: Path, monkeypatch, capsys, configured_roots) -> None:
     """Defect class: a default repository taken from the state root or guessed as a sibling of another checkout.
 
-    The Git-backed state root (here the configured primary) owns the task store, so the default
-    sweep still visits it as a repository: it alone runs retained-worktree settlement.
+    The default sweep still visits the Git-backed state root as a repository.
     """
     repos = tmp_path / "checkouts"
     repos.mkdir()
@@ -266,6 +262,78 @@ def _repo(tmp_path: Path) -> Path:
     _git(repo, "remote", "add", "origin", str(remote))
     _git(repo, "push", "-u", "origin", "main")
     return repo
+
+
+def test_hourly_settlement_covers_terminal_trees_outside_explicit_roots(tmp_path, configured_roots, monkeypatch):
+    """A repo-root selection for Git hygiene must not gate terminal dispatch settlement."""
+    from lu_machinery.dispatcher import git, store
+
+    checkouts = tmp_path / "checkouts"
+    checkouts.mkdir()
+    repo_key = "machinery"
+    repo = checkouts / cleanup.load_fleet_repos()[repo_key].local_name
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Fixture")
+    _git(repo, "config", "user.email", "fixture@example.invalid")
+    (repo / "README.md").write_text("base\n")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "base")
+    monkeypatch.setenv("LU_REPOS_ROOT", str(checkouts))
+    tasks = cleanup.state_root() / "batch_state" / "tasks"
+    tasks.mkdir(parents=True)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setattr(cleanup, "_repo_result", lambda root, **_: cleanup._empty_repo_result(root))
+    monkeypatch.setattr(git, "merged_delivery", lambda _: None)
+    monkeypatch.setattr(git, "_canonical_publication", lambda *_: (None, False))
+
+    def unverified_salvage(record, *_):
+        raise git._Kept("salvage_unverified", f"no remote proof for {record['task_id']}")
+
+    monkeypatch.setattr(git, "_salvage", unverified_salvage)
+    clean = {status: status for status in sorted(store.TERMINAL)}
+    protected = {"dirty": "failed", "unpublished": "no_deliverable", "unverified": "crashed"}
+    trees = {}
+    sha = _git(repo, "rev-parse", "HEAD")
+    for task_id, status in (clean | protected).items():
+        tree = repo / ".worktrees" / "dispatch" / "codex" / task_id
+        branch = f"codex/{task_id}"
+        _git(repo, "worktree", "add", "-b", branch, str(tree), sha)
+        trees[task_id] = tree
+        if task_id in {"dirty", "unverified"}:
+            (tree / "README.md").write_text("unpublished edit\n")
+        if task_id == "unpublished":
+            _git(tree, "commit", "--allow-empty", "-m", "unpublished commit")
+        record = {
+            "schema_version": 2, "task_id": task_id, "run_nonce": "fixture", "status": status,
+            "repo": repo_key, "mode": "read-only" if task_id in clean else "workspace-write",
+            "worktree_path": str(tree), "worktree_base_sha": sha, "worktree_branch": branch,
+            "options": {}, "provider_pgid": None, "opened_prs": [],
+        }
+        if task_id in {"dirty", "unpublished"}:
+            # Driver worktrees never publish via salvage. Their original bytes must stay.
+            record["orchestrator"] = {}
+        if task_id == "cancelled":
+            record["worktree_disposition"] = None
+        (tasks / f"{task_id}.json").write_text(json.dumps(record))
+
+    assert git.resolve_repo(repo_key)[0] == repo
+    receipt = cleanup.build_receipt([configured_roots.primary], apply=True)
+
+    for task_id in clean:
+        assert store.read(task_id)["worktree_disposition"] == "removed", task_id
+        assert not trees[task_id].exists(), task_id
+    assert receipt["summary"]["retained_complete"] is True
+    assert receipt["summary"]["github_degraded"] is False
+    assert {row["task_id"]: row["reason"] for row in receipt["repositories"][0]["retained"]["trees"]} == {
+        "dirty": "dirty", "unpublished": "unpublished", "unverified": "salvage_unverified",
+    }
+    for task_id in protected:
+        assert trees[task_id].is_dir(), task_id
+        assert store.read(task_id)["worktree_disposition"] == "retained", task_id
+    assert _git(trees["unpublished"], "rev-parse", "HEAD") != sha
+    assert (trees["dirty"] / "README.md").read_text() == "unpublished edit\n"
+    assert (trees["unverified"] / "README.md").read_text() == "unpublished edit\n"
 
 
 def test_scheduled_apply_reports_rescue_candidates(tmp_path: Path, monkeypatch) -> None:
@@ -697,7 +765,13 @@ def test_receipt_aggregates_both_repositories(tmp_path: Path, monkeypatch) -> No
             "archive": {"archived": [{"branch": "a"}, {"branch": "b"}]} if repo_root == private else None,
         }
 
+    def settlement_report(*, apply, github):
+        assert apply
+        github.degraded("github_rate_limited during settlement")
+        return {"complete": True, "error": None, "unreadable": [], "trees": []}
+
     monkeypatch.setattr(cleanup, "_repo_result", fake_repo_result)
+    monkeypatch.setattr(cleanup, "settle_terminal_worktrees", settlement_report)
 
     receipt = cleanup.build_receipt(
         [public, private],
@@ -718,8 +792,8 @@ def test_receipt_aggregates_both_repositories(tmp_path: Path, monkeypatch) -> No
         "task_scratch_preserved": 0,
         "retained_count": 0,
         "retained_safety_stops": 0,
-        "retained_complete": False,
-        "github_degraded": False,
+        "retained_complete": True,
+        "github_degraded": True,
         "branches_deferred": 0,
         "branches_archived": 2,
     }

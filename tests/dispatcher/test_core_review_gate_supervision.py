@@ -1041,14 +1041,15 @@ def test_scratch_retry_survives_malformed_record_fields_and_keeps_partial_bytes(
     reached = []
     real_settle_left = worker._settle_left
 
-    def settle_left(record, salvage):
+    def settle_left(record, salvage, borrower_paths):
         reached.append(record.get("task_id"))
-        real_settle_left(record, salvage)
+        real_settle_left(record, salvage, borrower_paths)
 
     damaged_records = [
         {"schema_version": 2, "task_id": "bad-path", "status": "done", "worktree_path": ["bad"]},
         {"schema_version": 2, "status": "done", "task_scratch": identity},
-        {"schema_version": 2, "task_id": "healthy", "status": "running"},
+        {"schema_version": 2, "task_id": "healthy", "status": "done"},
+        {"schema_version": 2, "task_id": "active", "status": "running"},
     ]
     monkeypatch.setattr(worker.store, "list_tasks", lambda: damaged_records)
     monkeypatch.setattr(worker, "_observe", lambda record: record)

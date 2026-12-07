@@ -39,6 +39,76 @@ def admission_readers(root):
     ]
 
 
+def test_terminal_worktree_disposition_does_not_repeat_settlement_event(tmp_path, monkeypatch):
+    """A disposition-only rewrite of a terminal run must not publish a fresh failure."""
+    from lu_machinery.api import model_stats_rows
+    from lu_machinery.telemetry import emit
+
+    path = tmp_path / "tasks" / "terminal.json"
+    path.parent.mkdir()
+    tree = tmp_path / "worktree"
+    tree.mkdir()
+    monkeypatch.setattr(store, "tasks_dir", lambda: path.parent)
+    statuses, summary = [], []
+    monkeypatch.setattr(emit, "emit_settlement", lambda record, _: statuses.append(record["status"]))
+    monkeypatch.setattr(model_stats_rows, "record_settled", lambda _path, record, *_: summary.append(dict(record)))
+    record = {"schema_version": 2, "task_id": "terminal", "run_nonce": "run-1", "status": "running",
+              "worktree_path": str(tree)}
+    store.replace(record, path)
+    record["status"] = "failed"
+    store.replace(record, path)
+    monkeypatch.setattr(worker, "_reap_settled", lambda current, **_: current.update(
+        worktree_disposition="retained", worktree_disposition_reason="dirty"))
+    worker.settle_left_worktrees()
+    assert statuses == ["failed"]
+    assert summary[-1]["worktree_disposition_reason"] == "dirty"
+    assert json.loads(path.read_text())["worktree_disposition"] == "retained"
+
+    # A verified merge can answer an earlier failure during the same retry.
+    monkeypatch.setattr(worker, "_reap_settled", lambda current, **_: current.update(status="done"))
+    worker.settle_left_worktrees()
+    assert statuses == ["failed", "done"]
+
+
+def test_sweep_borrower_checks_reuse_unchanged_unrelated_records(tmp_path, monkeypatch):
+    """Repeated checks must avoid rereading unrelated records and still see new and moved claims."""
+    monkeypatch.setattr(store, "tasks_dir", lambda: tmp_path)
+    owner_tree = tmp_path / "owner"
+    other_tree = tmp_path / "other"
+    owner_tree.mkdir()
+    other_tree.mkdir()
+    owner = {"task_id": "owner", "worktree_path": str(owner_tree)}
+    record = {"schema_version": 2, "task_id": "borrower", "run_nonce": "run", "status": "running",
+              "worktree_path": str(other_tree)}
+    path = tmp_path / "borrower.json"
+    path.write_text(json.dumps(record))
+    reads = []
+    read_record = worker.read_listed_task_record
+
+    def read(candidate, **kwargs):
+        reads.append(candidate.name)
+        return read_record(candidate, **kwargs)
+
+    monkeypatch.setattr(worker, "read_listed_task_record", read)
+    claims = worker._BorrowerPaths()
+    assert worker._borrowed(owner, claims) is False
+    assert worker._borrowed(owner, claims) is False
+    assert reads == ["borrower.json"]
+
+    alias = tmp_path / "alias"
+    alias.symlink_to(owner_tree, target_is_directory=True)
+    record["worktree_path"] = str(alias)
+    path.write_text(json.dumps(record))
+    assert worker._borrowed(owner, claims) is True
+
+    # Equal metadata stamps let us reuse the path, while a symlink can still move.
+    alias.unlink()
+    alias.symlink_to(other_tree, target_is_directory=True)
+    assert worker._borrowed(owner, claims) is False
+    (tmp_path / "new.json").write_text(json.dumps({**record, "task_id": "new", "worktree_path": str(owner_tree)}))
+    assert worker._borrowed(owner, claims) is True
+
+
 def test_strict_attempt_scan_keeps_a_moved_record_and_its_reply_once(tmp_path, monkeypatch):
     """Defect class: archive relocation refuses attempt checks or counts one run twice."""
     monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))

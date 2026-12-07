@@ -1263,7 +1263,7 @@ def test_scheduled_settlement_does_not_retain_regenerable_dependencies_as_unique
     in_process_repo(sandbox, monkeypatch)
     (sandbox.repo / "batch_state").mkdir(exist_ok=True)
     (sandbox.repo / "batch_state/tasks").symlink_to(sandbox.tasks, target_is_directory=True)
-    report = cleanup.settle_terminal_worktrees(sandbox.repo, apply=True, github=cleanup.GitHubReads())
+    report = cleanup.settle_terminal_worktrees(apply=True, github=cleanup.GitHubReads())
     settled = json.loads((sandbox.tasks / f"{record['task_id']}.json").read_text())
     assert report["complete"] and report["error"] is None
     if output == "dependencies":

@@ -360,7 +360,7 @@ def test_retention_hold_blocks_settlement_salvage_and_cleanup(sandbox, monkeypat
     assert tree.is_dir() and run_git(sandbox.remote, "for-each-ref", ref) == ""
     (sandbox.repo / "batch_state").mkdir(exist_ok=True)
     (sandbox.repo / "batch_state/tasks").symlink_to(sandbox.tasks, target_is_directory=True)
-    report = cleanup.settle_terminal_worktrees(sandbox.repo, apply=True, github=cleanup.GitHubReads())
+    report = cleanup.settle_terminal_worktrees(apply=True, github=cleanup.GitHubReads())
     assert report["complete"] and report["error"] is None
     assert tree.is_dir() and run_git(sandbox.remote, "for-each-ref", ref) == ""
     listed = report["trees"][0]

@@ -478,7 +478,7 @@ def _current_record(path: Path) -> dict | None:
 
 
 def _write(path: Path, record: dict, exclusive: bool = False, *, grant: dict | None = None,
-           require_existing: bool = False) -> None:
+           require_existing: bool = False, settlement_retry: bool = False) -> None:
     from lu_machinery.telemetry.emit import DISPATCH_START_TIMES
 
     # Reentrant: settlement, create and grant_paths already hold this same inode lock.
@@ -523,10 +523,11 @@ def _write(path: Path, record: dict, exclusive: bool = False, *, grant: dict | N
         if exclusive:
             for name in DISPATCH_START_TIMES:
                 record.setdefault(name, None)
-        _write_atomic(path, record, exclusive)
+        same_status = current is not None and current.get("status") == record.get("status")
+        _write_atomic(path, record, exclusive, emit_settlement=not (settlement_retry and same_status))
 
 
-def _write_atomic(path: Path, record: dict, exclusive: bool) -> None:
+def _write_atomic(path: Path, record: dict, exclusive: bool, *, emit_settlement: bool = True) -> None:
     # A PID transfers the slot to the supervisor. Every terminal path releases it. The hold's admit time outlives
     # it as the record's admitted_at, whichever writer releases it (a healed orphan hold settles itself).
     if record.get("pid") is not None or record.get("status") not in ACTIVE:
@@ -555,14 +556,15 @@ def _write_atomic(path: Path, record: dict, exclusive: bool) -> None:
         Path(name).unlink(missing_ok=True)
     if record.get("status") not in ACTIVE:
         _record_summary_row(path, record, version)
-        _record_settlement_event(path, record)
+        if emit_settlement:
+            _record_settlement_event(path, record)
 
 
 def _record_settlement_event(path: Path, record: dict) -> None:
     """Append the settled record's ``telemetry-event.v2`` settlement event beside its task store; never raises.
 
-    Every terminal write re-emits it; readers deduplicate by ``(task_id, run_nonce)``. Like the model-stats row,
-    a record written outside a ``tasks`` store gets no event.
+    Ordinary terminal writes re-emit it so later supervisor evidence reaches readers. The hourly retry
+    publishes only a status transition. Like the model-stats row, a record outside a ``tasks`` store gets no event.
     """
     if path.parent.name != "tasks" or record.get("status") not in TERMINAL:
         return
@@ -785,8 +787,11 @@ def read(task_id: str, nonce: str | None = None, *, missing_ok=False, tasks_root
     return record
 
 
-def replace(record: dict, path: Path | None = None, *, require_existing: bool = False) -> None:
-    _write(path or record_path(record["task_id"]), record, require_existing=require_existing)
+def replace(record: dict, path: Path | None = None, *, require_existing: bool = False,
+            settlement_retry: bool = False) -> None:
+    """Publish the record, without a new settlement event for an unchanged status on an hourly retry."""
+    _write(path or record_path(record["task_id"]), record, require_existing=require_existing,
+           settlement_retry=settlement_retry)
 
 
 def clear_non_finite_fields(record: dict) -> str | None:

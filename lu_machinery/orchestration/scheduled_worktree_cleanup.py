@@ -158,25 +158,12 @@ def _unique_roots(roots: list[Path]) -> list[Path]:
 def git_backed_state_root(*repo_roots: Path) -> Path | None:
     """The state root when it is a Git checkout apart from ``repo_roots``, else ``None``.
 
-    Such a checkout owns the task store, so it alone runs retained-worktree settlement and must be
-    swept as a repository too.
+    Such a checkout can have its own branches and worktree registrations to sweep.
     """
     state = state_root()
     if not (state / ".git").exists() or state.resolve() in {root.resolve() for root in repo_roots}:
         return None
     return state
-
-
-def settlement_owner() -> Path:
-    """The one repository whose sweep runs the dispatcher's store-wide settlement retry.
-
-    The state root when it is a Git checkout. A detached plane keeps its state root apart from
-    every checkout, so there the configured product checkout, which every default and fleet sweep
-    visits, owns it; without that fallback no swept repository matches and the retry never runs.
-    Raises :class:`MachineryConfigError` when neither is configured.
-    """
-    state = state_root()
-    return state if (state / ".git").exists() else default_public_repo()
 
 
 def default_state_dir() -> Path:
@@ -1210,12 +1197,11 @@ SAFETY_STOP_REASONS = frozenset({"salvage_failed", "salvage_unverified", "large_
                                  "opsec_refused"})
 
 
-def settle_terminal_worktrees(repo_root: Path, *, apply: bool, github: GitHubReads) -> dict[str, Any] | None:
+def settle_terminal_worktrees(*, apply: bool, github: GitHubReads) -> dict[str, Any]:
     """Run the dispatcher's settlement retry with salvage, then list every finished task's tree still on disk.
 
-    Only the settlement owner (:func:`settlement_owner`) runs it (``None`` for every other
-    repository), so one sweep settles the store's tree set once; a dry run only lists. An
-    unconfigured owner raises, so the caller records the failure instead of skipping the retry. Settlement keeps every tree whose work it cannot prove is on the
+    One scan covers the control plane's records for all fleet repositories. A dry run only lists.
+    Settlement keeps every tree whose work it cannot prove is on the
     canonical remote, and a GitHub read it was refused degrades ``github``. A borrowed tree
     is its creator's and is not listed twice. ``complete`` is false when the retry failed or
     a task record (or the record directory) could not be read, so a consumer must not read
@@ -1223,14 +1209,9 @@ def settle_terminal_worktrees(repo_root: Path, *, apply: bool, github: GitHubRea
     """
     from lu_machinery.common.task_store_paths import tasks_dir
     from lu_machinery.dispatcher import git as dispatcher_git
-    from lu_machinery.dispatcher import store, worker
+    from lu_machinery.dispatcher import worker
 
-    try:
-        root = tasks_dir()
-        if repo_root.resolve() != settlement_owner().resolve():
-            return None
-    except (OSError, RuntimeError):
-        return None
+    root = tasks_dir()
     complete, error = True, None
     try:
         if apply:
@@ -1268,9 +1249,9 @@ def settle_terminal_worktrees(repo_root: Path, *, apply: bool, github: GitHubRea
     # The same record set settlement reads (dispatch v2); legacy records name trees it never settles.
     for record in records:
         path = record.get("worktree_path")
-        if (record.get("schema_version") != 2 or record.get("status") in store.ACTIVE
+        if (record.get("schema_version") != 2 or not worker._finished(record)
                 or (record.get("options") or {}).get("cwd")
-                or not isinstance(path, str) or not Path(path).is_dir()):
+                or not isinstance(path, str) or not path or not Path(path).is_dir()):
             continue
         reason = record.get("worktree_disposition_reason") or "unsettled"
         trees.append({
@@ -2089,13 +2070,6 @@ def _repo_result_unlocked(repo_root: Path, *, apply: bool, github: GitHubReads |
 
     reaper = os.environ.get("LU_REAPER_DISABLED") != "1"
     try:
-        result["retained"] = settle_terminal_worktrees(repo_root, apply=apply and reaper, github=github)
-    except Exception as exc:  # an unreadable record set leaves the list incomplete, never the run stopped
-        result["retained"] = {"complete": False, "error": f"retained worktree scan failed ({type(exc).__name__})",
-                              "unreadable": [], "trees": []}
-    if result["retained"] and result["retained"]["error"]:
-        result["errors"].append(result["retained"]["error"])
-    try:
         result["unrecorded"] = settle_unrecorded_worktrees(repo_root, apply=apply and reaper)
     except Exception as exc:  # the data-tier checkouts are independent of the task trees
         result["unrecorded"] = [{"worktree_path": None, "action": "error", "error": type(exc).__name__}]
@@ -2223,12 +2197,28 @@ def build_receipt(
     git_maintenance: bool = False,
 ) -> dict[str, Any]:
     timestamp = observed_at or utc_now()
+    retained: dict[str, Any] | None = None
+    github: GitHubReads | None = None
     if git_maintenance:
         repositories = [_maintenance_repo_result(path.resolve(), apply=apply) for path in repo_roots]
     else:
         github = GitHubReads()  # one degraded mode for the whole run
+        # A Git operation on one checkout must not gate settlement for the whole fleet.
+        try:
+            retained = settle_terminal_worktrees(apply=apply and os.environ.get("LU_REAPER_DISABLED") != "1",
+                                                 github=github)
+        except Exception as exc:
+            retained = {"complete": False, "error": f"retained worktree scan failed ({type(exc).__name__})",
+                        "unreadable": [], "trees": []}
         repositories = [_repo_result(path.resolve(), apply=apply, github=github) for path in repo_roots]
+        # Keep the existing private receipt shape. The retained rows span the fleet.
+        if repositories:
+            repositories[0]["retained"] = retained
+            if retained["error"]:
+                repositories[0]["errors"].append(retained["error"])
     errors = sum(len(repository["errors"]) for repository in repositories)
+    if not repositories and retained and retained["error"]:
+        errors += 1
     orphans = sum(len(repository["orphans"]) for repository in repositories)
     origin_branches_deleted = sum(
         1 for repository in repositories for row in repository.get("origin_branches", []) if row["action"] == "deleted"
@@ -2257,8 +2247,7 @@ def build_receipt(
         (repository.get("task_scratch_recovery") or {}).get("preserved", 0) for repository in repositories
     )
     # Per-tree reasons stay in this private receipt; the summary carries counts only.
-    retained = [repository["retained"] for repository in repositories if repository.get("retained")]
-    retained_trees = [tree for scan in retained for tree in scan["trees"]]
+    retained_trees = retained["trees"] if retained else []
     return {
         "schema_version": SCHEMA_VERSION,
         "observed_at": timestamp,
@@ -2277,8 +2266,8 @@ def build_receipt(
             "retained_count": len(retained_trees),
             "retained_safety_stops": sum(tree["safety_stop"] for tree in retained_trees),
             # False when no scan ran or one was incomplete: retention history must not be cleared from it.
-            "retained_complete": bool(retained) and all(scan["complete"] for scan in retained),
-            "github_degraded": any(repository.get("github_degraded") for repository in repositories),
+            "retained_complete": bool(retained and retained["complete"]),
+            "github_degraded": bool(github and github.degraded()),
             "branches_deferred": sum(
                 row["action"] == "deferred"
                 for repository in repositories
