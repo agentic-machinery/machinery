@@ -75,8 +75,8 @@ protected or excluded, and the PR's evidence run shows it has no unique kill.
 "Zero unique kills" means the test's row in `compare.json` `focus_tests` has `evidence:
 measured` and an empty `unique_kills`. Any other `evidence` value is unknown, never zero:
 `unknown_baseline_failing` (it failed before any mutation), `unknown_not_run` (a focus mutant
-was cut by the budget), `unknown_unattributed_kill` (a focus mutant timed out or left no report,
-so the killer is not known) and `unknown_no_focus_mutant` (no mutable line under its coverage).
+was cut by the budget), `unknown_unattributed_kill` (a focus mutant timed out, left no report or
+a partial one, so the killer is not known) and `unknown_no_focus_mutant` (no mutable line under its coverage).
 `unknown_no_focus_mutant` is acceptable only for a test whose redundancy row says
 `unknown_no_measured_arc` (it runs no measured code and starts no child) under the prose-pinning,
 config-echo, structure-pinning or lint-duplicate rows. A test that starts a child process

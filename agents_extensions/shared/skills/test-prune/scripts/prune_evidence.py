@@ -39,7 +39,7 @@ import xml.etree.ElementTree as ET  # nosemgrep: python.lang.security.use-defuse
 from array import array
 from bisect import bisect_left
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -408,8 +408,21 @@ def _seeded_order(seed: str, key: str) -> str:
     return hashlib.sha256(f"{seed}\0{key}".encode()).hexdigest()
 
 
-def select_sample(package_root: Path, package: str, seed: str, modules: int, per_module: int) -> list[dict[str, Any]]:
-    """A fixed mutant sample: depends only on the seed and the package source, never on tests."""
+def select_sample(
+    package_root: Path,
+    package: str,
+    seed: str,
+    modules: int,
+    per_module: int,
+    coverer_counts: Callable[[set[tuple[str, int]]], dict[tuple[str, int], int]],
+    max_coverers: int,
+) -> list[dict[str, Any]]:
+    """A fixed mutant sample, chosen once on the base and reused (``--reuse``) for the head.
+
+    Modules are ranked by the seed alone. Within a module, only mutants on lines that at most
+    ``max_coverers`` tests run are eligible (uncovered lines included): a line run by thousands of
+    tests cannot be measured within a mutant's timeout. The choice among eligible mutants is seeded.
+    """
     sources = sorted(p for p in (package_root / package).rglob("*.py") if "__pycache__" not in p.parts)
     ranked = sorted(sources, key=lambda p: _seeded_order(seed, p.relative_to(package_root).as_posix()))
     chosen: list[dict[str, Any]] = []
@@ -419,10 +432,12 @@ def select_sample(package_root: Path, package: str, seed: str, modules: int, per
             break
         relpath = path.relative_to(package_root).as_posix()
         mutants = enumerate_mutants(relpath, path.read_text(encoding="utf-8"))
-        if len(mutants) < per_module:
+        counts = coverer_counts({(relpath, m["line"]) for m in mutants})
+        eligible = [m for m in mutants if counts.get((relpath, m["line"]), 0) <= max_coverers]
+        if len(eligible) < per_module:
             continue
         rng = random.Random(_seeded_order(seed, relpath))
-        chosen.extend(sorted(rng.sample(mutants, per_module), key=lambda m: m["id"]))
+        chosen.extend(sorted(rng.sample(eligible, per_module), key=lambda m: m["id"]))
         taken += 1
     return chosen
 
@@ -603,7 +618,15 @@ def mutate(args: argparse.Namespace) -> dict[str, Any]:
         if not args.coverage:
             raise EvidenceError("coverage_required: a fresh mutant set selects tests from coverage contexts")
         index = CoverageIndex(Path(args.coverage), package_root)
-        mutants = select_sample(package_root, args.package, args.seed, args.modules, args.per_module)
+        mutants = select_sample(
+            package_root,
+            args.package,
+            args.seed,
+            args.modules,
+            args.per_module,
+            index.coverer_counts,
+            args.max_coverers,
+        )
         for mutant in mutants:
             mutant["sample"] = True
         if args.focus:
@@ -673,15 +696,23 @@ def mutate(args: argparse.Namespace) -> dict[str, Any]:
                     status, outcomes, seconds = _run_tests(command, tests, args.timeout, work)
                 finally:
                     _restore(path, original)
-                killed_by = sorted(t for t in tests if outcomes.get(t, "failed") == "failed") if status == "ran" else []
+                missing = [t for t in tests if t not in outcomes] if status == "ran" else []
+                if status == "ran" and missing:
+                    # A crashed session leaves tests unreported: the kill cannot be attributed, and
+                    # counting the unreported tests as killers would hide a deleted test's unique kill.
+                    status = "partial_report"
+                killed_by = sorted(t for t in tests if outcomes.get(t) == "failed") if status == "ran" else []
                 row.update(
                     seconds=round(seconds, 2),
                     killed_by=killed_by,
+                    unreported=len(missing),
                     status=(
                         "killed_timeout"
                         if status == "timeout"
                         else "killed_no_report"
                         if status == "no_report"
+                        else "killed_partial_report"
+                        if status == "partial_report"
                         else "killed"
                         if killed_by
                         else "survived"
@@ -788,7 +819,7 @@ def focus_attribution(report: dict[str, Any], focus: list[str]) -> dict[str, Any
             rows[test]["mutants"] += 1
             if status != "not_run_budget" and test in mutant.get("tests", []):
                 rows[test]["run"] += 1
-            if status in ("killed_timeout", "killed_no_report"):
+            if status in ("killed_timeout", "killed_no_report", "killed_partial_report"):
                 rows[test]["unattributed"] += 1
         killers = set(mutant.get("killed_by", []))
         keepers = killers - wanted
@@ -945,6 +976,9 @@ def main(argv: list[str] | None = None) -> int:
     mut.add_argument("--seed", default="test-prune-v1", help="sample seed (default test-prune-v1)")
     mut.add_argument("--modules", type=int, default=12, help="sampled modules (default 12)")
     mut.add_argument("--per-module", type=int, default=8, help="mutants per sampled module (default 8)")
+    mut.add_argument(
+        "--max-coverers", type=int, default=300, help="sample only lines that at most this many tests run (default 300)"
+    )
     mut.add_argument("--per-test", type=int, default=3, help="mutants per focus test (default 3)")
     mut.add_argument("--timeout", type=float, default=300.0, help="seconds per mutant run (default 300)")
     mut.add_argument(

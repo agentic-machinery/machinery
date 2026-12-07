@@ -155,7 +155,7 @@ collect_ids() {
   : > "$out.raw"
   for shard in 1 2 3 4 5 6; do
     "$venv/bin/python" -I -B -m lu_machinery.ci.split_tests split --shard "$shard" --of 6 \
-      --durations lu_machinery/ci/pytest-file-durations.json --history /dev/null \
+      --durations "$work/durations.json" --history /dev/null \
       < "$work/collect-all" > "$work/collect-slice"
     mapfile -t files < "$work/collect-slice"
     [ "${#files[@]}" -gt 0 ] || continue
@@ -213,6 +213,8 @@ PY
       comparable="false"
     fi
   fi
+  # prepare_tests removes the checkout's lu_machinery: keep the split weights first.
+  cp lu_machinery/ci/pytest-file-durations.json "$work/durations.json"
   prepare_tests
   mapfile -t data < <(find "$work/shards" -path '*/cov/coverage.*' ! -name '*.json' | sort)
   [ "${#data[@]}" -gt 0 ] || die "no coverage data downloaded"
@@ -240,7 +242,9 @@ PY
     comm -13 "$work/base-ids.txt" "$work/head-ids.txt" > "$out/added.txt"
   fi
   local command
-  command="$(printf '%q ' "${pytest_env[@]}" "${pytest_cmd[@]}" -q --tb=no -rN)"
+  # xdist with the plugin's isolated-worker hook (inert without PRUNE_COV_DATA), as in coverage.
+  command="$(printf '%q ' "${pytest_env[@]}" "${pytest_cmd[@]}" -p prune_pytest_plugin -n logical \
+    --max-worker-restart=0 -q --tb=no -rN)"
   "$venv/bin/python" -I "$tools/prune_evidence.py" mutate --package-root "$site" --package lu_machinery \
     --coverage "$work/combined" --focus "$out/deleted.txt" --available "$work/base-ids.txt" \
     --seed "$PRUNE_SEED" --slice "$leg" --of "$legs" --budget "$MUTATE_BUDGET" \
