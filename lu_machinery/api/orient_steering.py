@@ -51,6 +51,7 @@ _TOKEN = re.compile(r"[a-z0-9][a-z0-9_.:-]{0,63}", re.ASCII)
 _ALERT = re.compile(r"[A-Z][A-Za-z0-9]{0,63}", re.ASCII)
 _STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z", re.ASCII)
 _STATES = frozenset({"fresh", "stale", "unknown"})
+_FREE_RESET_REASONS = frozenset({"no_meter_inventory", "stale_meter_reading", "meter_reading_unavailable"})
 # Planning coverage keys that are not per-issue states. Every other key counts as a readiness gap
 # unless it is a settled state below, so a state added later is a gap by default.
 _COVERAGE_TOTALS = frozenset({"repositories_read", "repositories_total", "open_issues", "private_open_issues"})
@@ -156,12 +157,25 @@ def _readers() -> Any:
         model_stats_router,
         ops_router,
         planning,
+        subscriptions,
         telemetry_router,
     )
 
     return SimpleNamespace(delegate=delegate_router, prs=git_hygiene_router, journal=journal_router,
                            milestones=milestones_router, model_stats=model_stats_router, ops=ops_router,
-                           planning=planning, telemetry=telemetry_router)
+                           planning=planning, subscriptions=subscriptions, telemetry=telemetry_router)
+
+
+def _free_resets(account: Mapping[str, Any]) -> dict[str, Any]:
+    banked = _map(account.get("banked_resets"))
+    reading = _map(account.get("reading")).get("status")
+    if banked.get("source") != "provider" or banked.get("status") != "ok":
+        reason = "no_meter_inventory"
+    elif reading != "fresh":
+        reason = "stale_meter_reading" if reading == "stale" else "meter_reading_unavailable"
+    else:
+        return {"count": banked["count"], "expires_at": [item["expires_on"] for item in banked["items"]], "reason": None}
+    return {"count": None, "expires_at": [], "reason": reason}
 
 
 def _planning_section(ctx: Any, now: datetime) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -182,17 +196,21 @@ def _planning_section(ctx: Any, now: datetime) -> tuple[dict[str, Any], dict[str
     section = _section(issues.get("observed_at"), readers.planning.ISSUE_STALE_S, now, reason=reason,
                        status=_token(status) or "unknown", blockers=blockers[:10], blockers_total=len(blockers),
                        private_blockers=private_blockers, ready_now=ready_now_state(issues))
+    capacity = {row["pool"]: row for row in payload.get("capacity") or []
+                if isinstance(row, Mapping) and _token(row.get("pool"))}
+    snapshot = readers.subscriptions.subscriptions_snapshot(now=now)
     pools = []
-    for row in payload.get("capacity") or []:
-        if isinstance(row, Mapping) and (pool := _token(row.get("pool"))):
+    for provider in snapshot["providers"]:
+        for account in provider["accounts"]:
+            pool = readers.subscriptions.POOL_IDS[account["account"]]
+            row = capacity.get(pool, {})
             pools.append({"pool": pool, "left_pct": _pct(row.get("remaining_pct")), "reset_at": _stamp(row.get("reset_at")),
-                          "burn": _pct(row.get("burn_pct_per_hour")),
-                          "sustainable": _pct(row.get("sustainable_pct_per_hour"))})
-    readings = [row for row in pools if row["left_pct"] is not None]
+                          "burn": _pct(row.get("burn_pct_per_hour")), "sustainable": _pct(row.get("sustainable_pct_per_hour")),
+                          "free_resets": _free_resets(account)})
     # The forecast keeps only meter readings within METER_STALE_S, so a reading here is within that bound.
-    pool_section = ({"state": "fresh", "reason": None, "observed_at": None, "bound_s": int(readers.planning.METER_STALE_S),
-                     "pools": readings} if readings
-                    else {"state": "unknown", "reason": "no_pool_reading", "observed_at": None, "pools": []})
+    has_readings = any(row["left_pct"] is not None or row["free_resets"]["count"] is not None for row in pools)
+    pool_section = {"state": "fresh" if has_readings else "unknown", "reason": None if has_readings else "no_pool_reading",
+                    "observed_at": None, "bound_s": int(readers.planning.METER_STALE_S), "pools": pools}
     return section, pool_section
 
 
@@ -396,6 +414,20 @@ def _ready_text(ready: Mapping[str, Any]) -> str:
     return f"ready_now=unknown(planning={planning}, workers={workers}, {gap_text})"
 
 
+def _free_resets_text(row: Mapping[str, Any]) -> str:
+    resets = _map(row.get("free_resets"))
+    count = _count(resets.get("count"))
+    if count is None:
+        reason = _token(resets.get("reason"))
+        return f"unknown({reason if reason in _FREE_RESET_REASONS else 'meter_reading_unavailable'})"
+    raw = resets.get("expires_at")
+    expiries = [stamp for value in raw[:10] if isinstance(value, str) and _STAMP.fullmatch(value)
+                and (stamp := _stamp(value))] if isinstance(raw, list) else []
+    if len(expiries) < count:
+        expiries.append("expiry_unknown")
+    return f"{count}({','.join(expiries)})" if expiries else str(count)
+
+
 def _lines(packet: Mapping[str, Any], *, detail: int, profile: str) -> list[str]:
     """Text lines at a detail level: 2 full, 1 short lists, 0 the compact digest (top entry of each list)."""
     sections = _map(packet.get("sections"))
@@ -458,9 +490,11 @@ def _lines(packet: Mapping[str, Any], *, detail: int, profile: str) -> list[str]
         text = "; ".join(f"{row['pool']} left={row.get('left_pct') if _pct(row.get('left_pct')) is not None else '?'}%"
                          + (f" reset={row['reset_at'][:16]}Z" if _stamp(row.get("reset_at")) else "")
                          + (f" burn={_pct(row.get('burn'))}/h" if _pct(row.get("burn")) is not None else "")
+                         + f" free_resets={_free_resets_text(row)}"
                          for row in rows)
     else:
         text = " ".join(f"{row['pool']}={row.get('left_pct') if _pct(row.get('left_pct')) is not None else '?'}%"
+                        + f" free_resets={_free_resets_text(row)}"
                         for row in rows)
     lines.append(f"pools [{_state(pools)}]: {text or 'none read'}")
 

@@ -263,22 +263,40 @@ function poolSessionCell(session) {
   return text(`${pct(session.used_pct)} used${reset}`, session.used_pct >= 99 ? "bad" : "");
 }
 
-const POOL_HEADERS = ["Pool", "Verdict", "Weekly: actual vs target", "Back at", "5-hour", "In flight"];
+function poolFreeResetsCell(account, staleAfter, snapshotStale) {
+  if (!account) return text("unknown · no account reading", "muted");
+  const banked = account.banked_resets;
+  if (banked?.source !== "provider" || banked.status !== "ok" || !Number.isSafeInteger(banked.count) || banked.count < 0) {
+    return text("unknown · meter has no reset credit inventory", "muted");
+  }
+  const state = readingState(account.reading?.status, account.reading?.age_s, staleAfter);
+  if (snapshotStale || state === "stale") return text("unknown · stale meter reading", "muted");
+  if (state !== "fresh") return text("unknown · meter reading unavailable", "muted");
+  const items = (banked.items || []).map(item => reportedReset(item.expires_on)).filter(Boolean);
+  const expiries = items.map(expiry => `expires ${expiry.toISOString().replace(".000Z", "Z")}`);
+  if (items.length < banked.count) expiries.push("expiry unknown");
+  return text([banked.count, ...expiries].join(" · "), banked.count ? "ok" : "");
+}
 
-function burnPlan(budget) {
+const POOL_HEADERS = ["Pool", "Verdict", "Weekly: actual vs target", "Back at", "5-hour", "Free resets", "In flight"];
+
+function burnPlan(budget, subs) {
   const pools = budget?.pools;
   if (!pools || typeof pools !== "object") return unknown("pool view: the routing budget did not answer");
   // A stale reading or a stale routing snapshot hides its figures, as the account table below does.
   const snapshotStale = budget.diagnostics?.stale === true;
   const hidden = text("hidden (stale reading)", "muted");
+  const accounts = new Map((subs?.providers || []).flatMap(provider => provider.accounts || [])
+    .map(account => [account.account, account]));
   const rows = Object.entries(POOL_LABELS).map(([id, label]) => {
     const pool = pools[id] || {status: "unknown", pace_reason: "no_account_row"};
+    const freeResets = poolFreeResetsCell(accounts.get(label), subs?.stale_after_s, snapshotStale);
     const flight = snapshotStale ? hidden
       : text(typeof pool.in_flight === "number" ? String(pool.in_flight) : "unknown", typeof pool.in_flight === "number" ? "" : "muted");
     if (snapshotStale || pool.stale === true) {
-      return [text(label), text("stale reading · verdict withheld", "warn"), hidden, hidden, hidden, flight];
+      return [text(label), text("stale reading · verdict withheld", "warn"), hidden, hidden, hidden, freeResets, flight];
     }
-    return [text(label), poolVerdictCell(pool), poolPaceCell(pool), poolResetCell(pool), poolSessionCell(pool.session), flight];
+    return [text(label), poolVerdictCell(pool), poolPaceCell(pool), poolResetCell(pool), poolSessionCell(pool.session), freeResets, flight];
   });
   const unattributed = budget.unattributed_in_flight;
   const note = !snapshotStale && typeof unattributed === "number" && unattributed > 0
@@ -313,7 +331,7 @@ function renderUsage(subs, budget, logins) {
     : '<p class="muted">None.</p>';
   const models = subs.catalog_models;
   const catalog = Array.isArray(models) ? escapeHtml(models.join(", ") || "No current models.") : "Catalog unavailable.";
-  return burnPlan(budget) + subsTable + cursorUsage(budget) + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("") + api
+  return burnPlan(budget, subs) + subsTable + cursorUsage(budget) + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("") + api
     + `<p class="muted"><strong>Current catalog models.</strong> ${catalog}</p>`;
 }
 
