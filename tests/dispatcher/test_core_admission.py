@@ -655,8 +655,8 @@ def test_dispatcher_killed_while_provisioning_its_worktree_leaves_it_removable(s
     tree forever.
 
     Defect class (#2252): a task id whose run never spawned a worker is consumed forever, or a relaunch runs over a
-    reserved tree that still exists. The same ``--task-id`` dispatches again once the tree is gone (settled, or
-    removed by hand with the branch left behind), and refuses while a dirty or half-created tree remains."""
+    reserved tree that still exists. The same ``--task-id`` dispatches again once settlement removes the tree and its
+    branch, and refuses while a dirty or half-created tree, or a branch left by a hand removal, remains."""
     from lu_machinery.dispatcher import host_admission as admission
     from lu_machinery.orchestration import dispatch_admission
 
@@ -669,6 +669,8 @@ def test_dispatcher_killed_while_provisioning_its_worktree_leaves_it_removable(s
     # The fault fires only while this file exists, so a later dispatch of the same id can run clean.
     fault = sandbox.repo.parent / "dispatch-fault"
     fault.touch()
+    # The same-id dispatches below follow at once on one write meter; its launch cadence is not under test.
+    sandbox.env["DISPATCH_MIN_METER_LAUNCH_INTERVAL_S"] = "0"
     # The child actually dies. No exception handler or finally can preserve its attribution for it.
     with (sandbox.repo / "lu_machinery/dispatcher/git.py").open("a") as overlay:
         overlay.write(f'''
@@ -759,6 +761,13 @@ site_deps.provision = _provision
         )
         assert removal.returncode == 0, (removal.stdout, removal.stderr)
         assert not tree.exists()
+        # The hand removal leaves the run's branch. Its name was recorded before git created it, so it proves no
+        # ownership: the relaunch refuses, the record stays, and the branch is a person's to delete.
+        refused = relaunch(2)
+        assert "task_id_relaunch_refused" in refused.stderr and "codex/killed" in refused.stderr
+        assert store.read("killed")["run_nonce"] == crashed["run_nonce"] and superseded() == []
+        subprocess.run(["git", "-C", str(sandbox.repo), "branch", "-D", "codex/killed"],
+                       check=True, capture_output=True, timeout=30)
 
     # The id dispatches again, and that run dies at the same stage. The next same-id dispatch marks its hold
     # crashed, settles its tree and branch, and starts a worker.

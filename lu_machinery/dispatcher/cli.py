@@ -846,9 +846,15 @@ def _dispatch(args) -> int:
     # an admission hold whose dispatcher died, is moved aside just before this run's hold is published (#2252).
     previous = store.read(task_id, missing_ok=True)
     if previous is not None and _dispatch_admission.is_orphaned_admission_hold(previous):
-        # Marked crashed exactly as the next admission sweep would, only on proof that its dispatcher is gone.
-        host_admission.heal_dead(path, previous)
-        previous = store.read(task_id, missing_ok=True)
+        if args.dry_run:
+            # A dry run writes nothing (its admission does not sweep either): it judges the hold as the heal below
+            # would leave it, crashed with the hold released by the terminal write.
+            previous = {**{key: value for key, value in previous.items() if key != _dispatch_admission.ADMISSION_HOLD_KEY},
+                        "status": "crashed", "returncode_reason": _dispatch_admission.ORPHANED_HOLD_REASON}
+        else:
+            # Marked crashed exactly as the next admission sweep would, only on proof that its dispatcher is gone.
+            host_admission.heal_dead(path, previous)
+            previous = store.read(task_id, missing_ok=True)
     if previous is not None and not _dispatch_admission.is_unspawned_terminal_record(previous):
         raise ValueError("task id already exists; choose a new task id")
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):

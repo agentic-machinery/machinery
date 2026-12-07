@@ -25,13 +25,15 @@ everything else it normally does before admission: eligibility, capacity,
 headroom and the origin check. Then it settles the earlier run's tree through
 the scheduled cleanup's own retry, which removes a clean tree and its branch.
 Under the record lock it checks that the same run is still the id's record and
-that its tree is gone. A tree removed by hand can leave the run's own
-`<agent>/<id>` branch behind. That branch is deleted only while it still names
-the run's start commit, and by settlement's own rule a write task's branch
-that is the only ref to that commit stays and refuses. Then it moves the
-record aside to
-`<id>.<stamp>.archived.json`. Record readers already treat that name as
-superseded history that claims no worktree. Admission then publishes the new
+that its tree is gone. It also checks that no `<agent>/<id>` branch of that
+run is left. A tree removed by hand leaves that branch behind. The hold names
+the branch before git creates it, so the name proves no ownership. The
+relaunch never deletes it and refuses until a person deletes it or chooses a
+new id. Then it moves the record aside to
+`<id>.<stamp>.archived.json`, under the archive lock that strict inventory
+scans share. Record readers already treat that name as superseded history
+that claims no worktree. A waiter without a run nonce that read the old run
+keeps waiting on the new one. Admission then publishes the new
 run's hold exclusively, exactly as for a new id, so two concurrent relaunches
 produce one winner.
 

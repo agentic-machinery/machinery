@@ -2389,8 +2389,10 @@ def retire_unspawned_run(observed: dict) -> None:
                 f"task_id_relaunch_refused: the never-spawned run {current['run_nonce']} still has its worktree "
                 f"{tree} (worktree_disposition={current.get('worktree_disposition')!r}, "
                 f"reason={current.get('worktree_disposition_reason')!r}); remove it with worktree_claims remove "
-                f"{tree} --owner-task-id {task_id}, or choose a new task id")
-        _drop_unspawned_branch(current)
+                f"{tree} --owner-task-id {task_id} and delete its branch {current.get('worktree_branch')}, "
+                f"or choose a new task id")
+        if (refusal := _unspawned_branch_refusal(current)) is not None:
+            raise ValueError(refusal)
         try:
             store.archive_superseded(path)
         except FileNotFoundError:  # only the long-term archive holds it: that id stays spent
@@ -2400,36 +2402,28 @@ def retire_unspawned_run(observed: dict) -> None:
                              f"{type(exc).__name__}") from None
 
 
-def _drop_unspawned_branch(record: dict) -> None:
-    """Delete the never-spawned run's own task branch, left when its tree was removed by hand, at its start commit.
+def _unspawned_branch_refusal(record: dict) -> str | None:
+    """Why the never-spawned run's task branch blocks reusing its id, or None once no such branch exists.
 
-    ``git worktree add -b`` created it at ``worktree_start_sha`` and no worker ever ran, so a branch still there is
-    deleted only while it names that commit (``update-ref`` compares it); a branch that moved, or one that cannot be
-    read, refuses the relaunch.
+    The hold names ``<agent>/<id>`` before ``git worktree add -b`` creates it, so a branch of that name proves no
+    ownership by this run and is never deleted here: settlement deletes the branch of a tree it removes, and a
+    branch left by a hand removal (or by anything else) is a person's to delete. Only a proven absence passes.
     """
-    branch, start = record.get("worktree_branch"), record.get("worktree_start_sha")
+    branch = record.get("worktree_branch")
     if branch is None:
-        return
+        return None
     refusal = f"task_id_relaunch_refused: the never-spawned run's branch {branch!r}"
-    if not (isinstance(branch, str) and branch and isinstance(start, str) and start):
-        raise ValueError(f"{refusal} has no recorded start commit")
+    if not (isinstance(branch, str) and branch):
+        return f"{refusal} is malformed"
     ref = f"refs/heads/{branch}"
     try:
         repo = git.resolve_repo(record.get("repo"))[0]
-        listed = git._git(repo, "for-each-ref", "--format=%(refname) %(objectname)", ref, isolate=True)
-        tips = [line.split(" ", 1)[1] for line in listed.splitlines() if line.split(" ", 1)[0] == ref]
-        if not tips:
-            return
-        if tips != [start]:
-            raise ValueError(f"{refusal} moved from its start commit {start}; delete or keep it by hand")
-        # Settlement's own branch rule (git.settle_worktree): a write task's branch that is the only ref to its
-        # start commit stays.
-        if record.get("mode") != "read-only" and git._git(
-                repo, "rev-list", "-n1", start, "--not", f"--exclude={ref}", "--all", isolate=True):
-            raise ValueError(f"{refusal} is the only ref to its start commit {start}; delete or keep it by hand")
-        git._git(repo, "update-ref", "-d", ref, start, isolate=True)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise ValueError(f"{refusal} could not be checked or deleted: {type(exc).__name__}") from None
+        listed = git._git(repo, "for-each-ref", "--format=%(refname)", ref, isolate=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return f"{refusal} could not be checked: {type(exc).__name__}"
+    if ref in listed.splitlines():
+        return f"{refusal} still exists; delete it by hand (git branch -D {branch}) or choose a new task id"
+    return None
 
 
 def _mark_running(record: dict, **fields: object) -> None:
@@ -3627,6 +3621,8 @@ def wait(task_id: str, nonce: str | None = None, timeout: float = 0, poll_interv
                 # Crash recovery settles a terminal task under this lock; report it only after that ends.
                 with store.task_state_lock(store.record_path(task_id)):
                     record = store.read(task_id, nonce)
+                if record["status"] in store.ACTIVE:
+                    continue  # a same-id relaunch of a never-spawned run (#2252) replaced it: wait on that run
             if _text(record.get("delivery_pr")) and not isinstance(record.get("closeout"), dict):
                 reason = None
                 if record.get("worktree_disposition") != "removed":
