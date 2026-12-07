@@ -48,6 +48,23 @@ def number(value: object) -> int | float | None:
     return value
 
 
+def isoformat_z(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def parse_iso_datetime(value: str | None) -> datetime | None:
+    """Parse a Monitor timestamp, treating legacy timestamps without an offset as UTC."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
 def timestamp(value: object) -> str | None:
     if not isinstance(value, str) or not 0 < len(value) <= 40:
         return None
@@ -57,7 +74,7 @@ def timestamp(value: object) -> str | None:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         if parsed.tzinfo is None:
             return None
-        return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
+        return isoformat_z(parsed)
     except (ValueError, OverflowError):
         return None
 

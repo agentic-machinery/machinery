@@ -15,6 +15,7 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
 from lu_machinery.api import panel_values
+from lu_machinery.api.panel_values import isoformat_z as _isoformat_z
 from lu_machinery.api.runtime_router import local_body_read_refusal_response
 from lu_machinery.api.state_helpers import cache_get_or_compute, cache_get_stored, ctx_scoped_ttl_key
 from lu_machinery.common import json_depth
@@ -56,10 +57,6 @@ _RFC3339_RE = re.compile(
     r"(?:\.([0-9]{1,9}))?(?:([Zz])|([+-])([0-9]{2}):([0-9]{2}))$"
 )
 _NO_STORE_HEADERS = {"Cache-Control": "no-store"}
-
-
-def _isoformat_z(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _is_private_repo(repo: FleetRepo) -> bool:

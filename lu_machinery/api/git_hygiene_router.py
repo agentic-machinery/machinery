@@ -53,6 +53,7 @@ from . import panel_values
 from .delegate_router import _authoritative_task_repository, active_snapshot
 from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .opsec_sanitize import sanitize_text
+from .panel_values import isoformat_z as _isoformat_z
 from .state_helpers import (
     cache_get,
     cache_get_or_compute,
@@ -167,10 +168,6 @@ def _run_git(
         # so /api/git/* can degrade to the documented git-unavailable shape
         # without a router-local _run_git monkeypatch seam (#7269 step 8).
         return 127, "", f"{type(exc).__name__}: {exc}"
-
-
-def _isoformat_z(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 # Fields of ``git for-each-ref`` per local branch, NUL-separated.
