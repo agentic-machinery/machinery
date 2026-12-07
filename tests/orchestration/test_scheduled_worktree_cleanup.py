@@ -324,6 +324,7 @@ def test_hourly_settlement_covers_terminal_trees_outside_explicit_roots(tmp_path
         assert store.read(task_id)["worktree_disposition"] == "removed", task_id
         assert not trees[task_id].exists(), task_id
     assert receipt["summary"]["retained_complete"] is True
+    assert receipt["summary"]["github_degraded"] is False
     assert {row["task_id"]: row["reason"] for row in receipt["repositories"][0]["retained"]["trees"]} == {
         "dirty": "dirty", "unpublished": "unpublished", "unverified": "salvage_unverified",
     }
@@ -764,10 +765,13 @@ def test_receipt_aggregates_both_repositories(tmp_path: Path, monkeypatch) -> No
             "archive": {"archived": [{"branch": "a"}, {"branch": "b"}]} if repo_root == private else None,
         }
 
+    def settlement_report(*, apply, github):
+        assert apply
+        github.degraded("github_rate_limited during settlement")
+        return {"complete": True, "error": None, "unreadable": [], "trees": []}
+
     monkeypatch.setattr(cleanup, "_repo_result", fake_repo_result)
-    monkeypatch.setattr(cleanup, "settle_terminal_worktrees", lambda **_: {
-        "complete": True, "error": None, "unreadable": [], "trees": [],
-    })
+    monkeypatch.setattr(cleanup, "settle_terminal_worktrees", settlement_report)
 
     receipt = cleanup.build_receipt(
         [public, private],
@@ -789,7 +793,7 @@ def test_receipt_aggregates_both_repositories(tmp_path: Path, monkeypatch) -> No
         "retained_count": 0,
         "retained_safety_stops": 0,
         "retained_complete": True,
-        "github_degraded": False,
+        "github_degraded": True,
         "branches_deferred": 0,
         "branches_archived": 2,
     }

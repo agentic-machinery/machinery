@@ -2198,6 +2198,7 @@ def build_receipt(
 ) -> dict[str, Any]:
     timestamp = observed_at or utc_now()
     retained: dict[str, Any] | None = None
+    github: GitHubReads | None = None
     if git_maintenance:
         repositories = [_maintenance_repo_result(path.resolve(), apply=apply) for path in repo_roots]
     else:
@@ -2266,7 +2267,7 @@ def build_receipt(
             "retained_safety_stops": sum(tree["safety_stop"] for tree in retained_trees),
             # False when no scan ran or one was incomplete: retention history must not be cleared from it.
             "retained_complete": bool(retained and retained["complete"]),
-            "github_degraded": any(repository.get("github_degraded") for repository in repositories),
+            "github_degraded": bool(github and github.degraded()),
             "branches_deferred": sum(
                 row["action"] == "deferred"
                 for repository in repositories
