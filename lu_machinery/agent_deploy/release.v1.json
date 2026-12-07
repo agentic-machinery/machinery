@@ -1317,6 +1317,139 @@
         ]
       }
     },
+    "skills/moonshot-code/SKILL.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "agy": [
+          ".agent/skills/moonshot-code/SKILL.md",
+          ".agents/skills/moonshot-code/SKILL.md"
+        ],
+        "claude": [
+          ".claude/skills/moonshot-code/SKILL.md"
+        ],
+        "codex": [
+          ".agents/skills/moonshot-code/SKILL.md"
+        ],
+        "cursor": [
+          ".cursor/skills/moonshot-code/SKILL.md"
+        ]
+      }
+    },
+    "skills/moonshot-code/references/code.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "agy": [
+          ".agent/skills/moonshot-code/references/code.md",
+          ".agents/skills/moonshot-code/references/code.md"
+        ],
+        "claude": [
+          ".claude/skills/moonshot-code/references/code.md"
+        ],
+        "codex": [
+          ".agents/skills/moonshot-code/references/code.md"
+        ],
+        "cursor": [
+          ".cursor/skills/moonshot-code/references/code.md"
+        ]
+      }
+    },
+    "skills/moonshot-code/references/moonshot-core.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "agy": [
+          ".agent/skills/moonshot-code/references/moonshot-core.md",
+          ".agents/skills/moonshot-code/references/moonshot-core.md"
+        ],
+        "claude": [
+          ".claude/skills/moonshot-code/references/moonshot-core.md"
+        ],
+        "codex": [
+          ".agents/skills/moonshot-code/references/moonshot-core.md"
+        ],
+        "cursor": [
+          ".cursor/skills/moonshot-code/references/moonshot-core.md"
+        ]
+      }
+    },
+    "skills/moonshot-it-lessons/SKILL.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "agy": [
+          ".agent/skills/moonshot-it-lessons/SKILL.md",
+          ".agents/skills/moonshot-it-lessons/SKILL.md"
+        ],
+        "claude": [
+          ".claude/skills/moonshot-it-lessons/SKILL.md"
+        ],
+        "codex": [
+          ".agents/skills/moonshot-it-lessons/SKILL.md"
+        ],
+        "cursor": [
+          ".cursor/skills/moonshot-it-lessons/SKILL.md"
+        ]
+      }
+    },
+    "skills/moonshot-it-lessons/references/it.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "agy": [
+          ".agent/skills/moonshot-it-lessons/references/it.md",
+          ".agents/skills/moonshot-it-lessons/references/it.md"
+        ],
+        "claude": [
+          ".claude/skills/moonshot-it-lessons/references/it.md"
+        ],
+        "codex": [
+          ".agents/skills/moonshot-it-lessons/references/it.md"
+        ],
+        "cursor": [
+          ".cursor/skills/moonshot-it-lessons/references/it.md"
+        ]
+      }
+    },
+    "skills/moonshot-uk-lessons/SKILL.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "agy": [
+          ".agent/skills/moonshot-uk-lessons/SKILL.md",
+          ".agents/skills/moonshot-uk-lessons/SKILL.md"
+        ],
+        "claude": [
+          ".claude/skills/moonshot-uk-lessons/SKILL.md"
+        ],
+        "codex": [
+          ".agents/skills/moonshot-uk-lessons/SKILL.md"
+        ],
+        "cursor": [
+          ".cursor/skills/moonshot-uk-lessons/SKILL.md"
+        ]
+      }
+    },
+    "skills/moonshot-uk-lessons/references/ukrainian.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "agy": [
+          ".agent/skills/moonshot-uk-lessons/references/ukrainian.md",
+          ".agents/skills/moonshot-uk-lessons/references/ukrainian.md"
+        ],
+        "claude": [
+          ".claude/skills/moonshot-uk-lessons/references/ukrainian.md"
+        ],
+        "codex": [
+          ".agents/skills/moonshot-uk-lessons/references/ukrainian.md"
+        ],
+        "cursor": [
+          ".cursor/skills/moonshot-uk-lessons/references/ukrainian.md"
+        ]
+      }
+    },
     "skills/pr-comments/SKILL.md": {
       "mode": 420,
       "owner": "fleet",
