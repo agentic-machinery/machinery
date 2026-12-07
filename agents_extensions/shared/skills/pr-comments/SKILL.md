@@ -40,8 +40,10 @@ PY="$LU_PYTHON"
 
 5. **Verify the result**: the command exited 0, and the comment is visible
    (`gh pr view "$PR" --comments`).
-6. **Resolve a review thread only after the reply was posted successfully.** The publisher has
-   no thread-resolution verb; resolve it in the GitHub UI or leave it for the PR owner.
+6. **Use `pr-thread-reply` to reply directly to a review thread.** Cite the fixing commit SHA
+   in the reply and wait for the command to confirm it was posted before running `pr-thread-resolve`
+   on the same thread. See `"$PY" -m lu_machinery.publish pr-thread-reply --help` and
+   `"$PY" -m lu_machinery.publish pr-thread-resolve --help`.
 
 ## Not covered here
 
