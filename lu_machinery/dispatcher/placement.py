@@ -797,7 +797,8 @@ class PlacementRun:
 
     def _start_failed(self, n: int, error: str) -> None:
         """Fenced stop, then check: a quiet server settles ``error`` (``cancelled`` when marked); no proof of
-        quiet settles ``placement_unreachable`` and quarantines the server."""
+        quiet settles a typed failure (``placement_unreachable``, ``placement_stop_refused`` or
+        ``placement_check_invalid``) and quarantines the server."""
         h = self.read()["h"]
         unproven, reason = "placement_unreachable", "placement_unreachable"
         try:
@@ -829,7 +830,8 @@ class PlacementRun:
     # -- cancel
 
     def cancel(self, client_nonce: str) -> str:
-        """Mark first (durable, no PID needed), then stop every launch by name outside the lock."""
+        """Mark first (durable, no PID needed), then stop every launch by name outside the lock; a stop that is
+        not proven settles the run ``cancelled`` at once."""
         with self._locked() as record:
             if record["committed"]:
                 return "cancel_too_late"
