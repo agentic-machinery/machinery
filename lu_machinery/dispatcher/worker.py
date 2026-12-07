@@ -3618,14 +3618,11 @@ def _reread_run(task_id: str, nonce: str | None, seen: dict) -> dict:
     from lu_machinery.orchestration.dispatch_admission import moved_aside_run
 
     try:
-        current = store.read(task_id, nonce, missing_ok=True)
-        refusal = ValueError("task not found")
-    except ValueError as exc:
-        if str(exc) != "run nonce mismatch":
+        return store.read(task_id, nonce)
+    except ValueError as exc:  # store.read's typed refusals for a missing record and for another run
+        if str(exc) not in {"task not found", "run nonce mismatch"}:
             raise
-        current, refusal = None, exc
-    if current is not None:
-        return current
+        refusal = exc
     ended = moved_aside_run(seen)
     if ended is None:
         raise refusal
