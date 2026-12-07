@@ -1612,3 +1612,451 @@ def test_publish_graphql_callers_accept_valid_extensions_object(monkeypatch, tmp
     rl = pub.read("issue-count", repo="unit/public", runner=None, cwd=tmp_path, env={}, capture_output=True, text=True, check=False)
     assert rl.returncode == 75 and rl.github_result.error == "github_rate_limited"
     monkeypatch.setattr(github_client, "GitHubClient", real_client_cls)
+
+
+_THREAD_SHA_FIX = "a14e609edb4afed89aff5d26dc6f8fcfce25e2c9"
+_THREAD_SHA_OTHER = "b25f710fec5bafe90b006e37ed709adadf36f3da"
+_THREAD_ID = "PRRT_kwDOFixtureThread1"
+
+
+def _thread_node_payload(
+    *,
+    thread_id: str = _THREAD_ID,
+    repo: str = "unit/public",
+    pr_number: int = 1939,
+    is_resolved: bool = False,
+    can_reply: bool = True,
+    can_resolve: bool = True,
+    head_oid: str = _THREAD_SHA_FIX,
+    commits: list[str] | None = None,
+    comments: list[dict[str, object]] | None = None,
+    comments_page_info: dict[str, object] | None = None,
+    commits_page_info: dict[str, object] | None = None,
+) -> dict[str, object]:
+    commit_list = [_THREAD_SHA_FIX] if commits is None else commits
+    comment_list = (
+        [
+            {
+                "id": "PRRC_root",
+                "body": "Automated review finding.",
+                "isMinimized": False,
+                "replyTo": None,
+                "author": {"login": "codex-bot"},
+            },
+            {
+                "id": "PRRC_reply1",
+                "body": f"_Posted by claude-cto via lu_machinery.publish pr-thread-reply._\n\nFixed in `{_THREAD_SHA_FIX[:12]}`.",
+                "isMinimized": False,
+                "replyTo": {"id": "PRRC_root"},
+                "author": {"login": "fleet-actor"},
+            },
+        ]
+        if comments is None
+        else comments
+    )
+    return {
+        "data": {
+            "node": {
+                "__typename": "PullRequestReviewThread",
+                "id": thread_id,
+                "isResolved": is_resolved,
+                "viewerCanReply": can_reply,
+                "viewerCanResolve": can_resolve,
+                "repository": {"nameWithOwner": repo},
+                "pullRequest": {
+                    "number": pr_number,
+                    "headRefOid": head_oid,
+                    "commits": {
+                        "pageInfo": commits_page_info or {"hasNextPage": False, "endCursor": None},
+                        "nodes": [{"commit": {"oid": oid}} for oid in commit_list],
+                    },
+                },
+                "comments": {
+                    "pageInfo": comments_page_info or {"hasNextPage": False, "endCursor": None},
+                    "nodes": comment_list,
+                },
+            }
+        }
+    }
+
+
+def _thread_runner(
+    preflight_pages: list[dict[str, object]],
+    *,
+    mutation_response: subprocess.CompletedProcess[str] | Exception | None = None,
+    reply_login: str = "fleet-actor",
+    resolve_login: str = "fleet-actor",
+):
+    """Fake GraphQL transport recording queries and mutations without touching GitHub."""
+    queries: list[dict[str, object]] = []
+    mutations: list[dict[str, object]] = []
+    remaining = list(preflight_pages)
+
+    def send(argv, **kwargs):
+        assert argv[:5] == ["gh", "api", "--method", "POST", "graphql"]
+        payload = json.loads(Path(argv[argv.index("--input") + 1]).read_text(encoding="utf-8"))
+        doc = str(payload["query"])
+        if doc.startswith("query"):
+            queries.append(payload)
+            if not remaining:
+                raise AssertionError("unexpected extra GraphQL query")
+            page = remaining.pop(0)
+            return subprocess.CompletedProcess(argv, 0, json.dumps(page), "")
+        mutations.append(payload)
+        if isinstance(mutation_response, Exception):
+            raise mutation_response
+        if mutation_response is not None:
+            return mutation_response
+        if "addPullRequestReviewThreadReply" in doc:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps({
+                    "data": {
+                        "addPullRequestReviewThreadReply": {
+                            "comment": {
+                                "id": "PRRC_posted1",
+                                "url": "https://github.com/unit/public/pull/1939#discussion_r1",
+                                "author": {"login": reply_login},
+                            }
+                        }
+                    }
+                }),
+                "",
+            )
+        if "resolveReviewThread" in doc:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps({
+                    "data": {
+                        "resolveReviewThread": {
+                            "thread": {
+                                "id": payload["variables"]["threadId"],
+                                "isResolved": True,
+                                "resolvedBy": {"login": resolve_login},
+                            }
+                        }
+                    }
+                }),
+                "",
+            )
+        raise AssertionError(f"unexpected GraphQL document: {doc}")
+
+    return send, queries, mutations
+
+
+@pytest.mark.parametrize("verb,extra", [
+    ("pr-thread-resolve", {}),
+    ("pr-thread-reply", {"body": f"Fixed in {_THREAD_SHA_FIX[:12]}."}),
+])
+@pytest.mark.parametrize("bad_repo", [
+    "outside/unlisted",
+    "git.enterprise.example/unit/public",
+])
+def test_pr_thread_verbs_refuse_repository_outside_allowlist(
+    monkeypatch, synthetic_opsec, verb, extra, bad_repo,
+):
+    """Defect class: pr-thread-resolve or pr-thread-reply accepts a repository outside the fleet allowlist."""
+    monkeypatch.setattr(gate, "catalog", lambda: CATALOG)
+    calls: list[list[str]] = []
+
+    def fail_transport(argv, **kwargs):
+        calls.append(list(argv))
+        raise AssertionError("transport must not run for non-allowlisted repo")
+
+    with pytest.raises(gate.PublishBlocked, match="REPO_REFUSED"):
+        pub.publish(verb, repo=bad_repo, thread_id=_THREAD_ID, env={}, runner=fail_transport, **extra)
+    assert calls == []
+
+
+@pytest.mark.parametrize("verb,extra", [
+    ("pr-thread-resolve", {}),
+    ("pr-thread-reply", {"body": f"Fixed in {_THREAD_SHA_FIX[:12]}."}),
+])
+def test_pr_thread_verbs_refuse_cross_repository_thread_node(
+    monkeypatch, synthetic_opsec, verb, extra,
+):
+    """Defect class: an allowlisted --repo paired with a foreign thread node ID resolves or replies outside the allowlist."""
+    monkeypatch.setattr(gate, "catalog", lambda: CATALOG)
+    runner, queries, mutations = _thread_runner([_thread_node_payload(repo="outside/foreign")])
+    with pytest.raises(gate.PublishBlocked, match="REPO_REFUSED"):
+        pub.publish(verb, repo="unit/public", thread_id=_THREAD_ID, env={}, runner=runner, **extra)
+    assert len(queries) == 1
+    assert mutations == []
+
+
+@pytest.mark.parametrize(
+    "case_id,comments,commits",
+    [
+        (
+            "root-only-even-with-sha",
+            [{
+                "id": "PRRC_root",
+                "body": f"Issue introduced in {_THREAD_SHA_FIX}.",
+                "isMinimized": False,
+                "replyTo": None,
+                "author": {"login": "codex-bot"},
+            }],
+            [_THREAD_SHA_FIX],
+        ),
+        (
+            "reply-without-sha",
+            [
+                {"id": "PRRC_root", "body": "Finding", "isMinimized": False, "replyTo": None, "author": {"login": "codex-bot"}},
+                {"id": "PRRC_r1", "body": "Fixed in PR #1939 on 20261207.", "isMinimized": False, "replyTo": {"id": "PRRC_root"}, "author": {"login": "fleet-actor"}},
+            ],
+            [_THREAD_SHA_FIX],
+        ),
+        (
+            "reply-with-non-pr-sha",
+            [
+                {"id": "PRRC_root", "body": "Finding", "isMinimized": False, "replyTo": None, "author": {"login": "codex-bot"}},
+                {"id": "PRRC_r1", "body": f"Fixed in {'f' * 40}.", "isMinimized": False, "replyTo": {"id": "PRRC_root"}, "author": {"login": "fleet-actor"}},
+            ],
+            [_THREAD_SHA_FIX],
+        ),
+        (
+            "minimized-reply-with-sha",
+            [
+                {"id": "PRRC_root", "body": "Finding", "isMinimized": False, "replyTo": None, "author": {"login": "codex-bot"}},
+                {"id": "PRRC_r1", "body": f"Fixed in {_THREAD_SHA_FIX}.", "isMinimized": True, "replyTo": {"id": "PRRC_root"}, "author": {"login": "fleet-actor"}},
+            ],
+            [_THREAD_SHA_FIX],
+        ),
+        (
+            "html-comment-hidden-sha",
+            [
+                {"id": "PRRC_root", "body": "Finding", "isMinimized": False, "replyTo": None, "author": {"login": "codex-bot"}},
+                {"id": "PRRC_r1", "body": f"Done. <!-- {_THREAD_SHA_FIX} -->", "isMinimized": False, "replyTo": {"id": "PRRC_root"}, "author": {"login": "fleet-actor"}},
+            ],
+            [_THREAD_SHA_FIX],
+        ),
+        (
+            "blockquote-only-sha",
+            [
+                {"id": "PRRC_root", "body": f"Bug in {_THREAD_SHA_FIX}", "isMinimized": False, "replyTo": None, "author": {"login": "codex-bot"}},
+                {"id": "PRRC_r1", "body": f"> Bug in {_THREAD_SHA_FIX}\n\nResolving without fix commit.", "isMinimized": False, "replyTo": {"id": "PRRC_root"}, "author": {"login": "fleet-actor"}},
+            ],
+            [_THREAD_SHA_FIX],
+        ),
+        (
+            "missing-reply-to",
+            [
+                {"id": "PRRC_root", "body": "Finding", "isMinimized": False, "replyTo": None, "author": {"login": "codex-bot"}},
+                {"id": "PRRC_r1", "body": f"Fixed in {_THREAD_SHA_FIX}.", "isMinimized": False, "replyTo": None, "author": {"login": "fleet-actor"}},
+            ],
+            [_THREAD_SHA_FIX],
+        ),
+        (
+            "ambiguous-short-sha",
+            [
+                {"id": "PRRC_root", "body": "Finding", "isMinimized": False, "replyTo": None, "author": {"login": "codex-bot"}},
+                {"id": "PRRC_r1", "body": "Fixed in a14e609.", "isMinimized": False, "replyTo": {"id": "PRRC_root"}, "author": {"login": "fleet-actor"}},
+            ],
+            ["a14e609" + "0" * 33, "a14e609" + "1" * 33],
+        ),
+    ],
+)
+def test_pr_thread_resolve_refuses_without_valid_commit_sha_reply(
+    monkeypatch, synthetic_opsec, case_id, comments, commits,
+):
+    """Defect class: pr-thread-resolve resolves a thread without a valid non-minimized reply naming a PR commit SHA."""
+    monkeypatch.setattr(gate, "catalog", lambda: CATALOG)
+    runner, queries, mutations = _thread_runner([
+        _thread_node_payload(head_oid=commits[0], commits=commits, comments=comments)
+    ])
+    with pytest.raises(gate.PublishBlocked, match="THREAD_RESOLVE_REFUSED"):
+        pub.publish("pr-thread-resolve", repo="unit/public", thread_id=_THREAD_ID, env={}, runner=runner)
+    assert len(queries) == 1
+    assert mutations == []
+
+
+def test_pr_thread_reply_posts_with_attribution_and_opsec_scan(
+    monkeypatch, synthetic_opsec, tmp_path, capsys,
+):
+    """Defect class: pr-thread-reply omits publisher attribution, accepts blank/blocked bodies, or skips receipt fields."""
+    monkeypatch.setattr(gate, "catalog", lambda: CATALOG)
+    (synthetic_opsec / "rules.json").write_text(json.dumps(synthetic_rules(pattern="forbidden-secret")))
+    env = {
+        "LEARN_UKRAINIAN_DISPATCH_AGENT": "agy",
+        "LEARN_UKRAINIAN_DISPATCH_TASK_ID": "cto-1ff0-threadverb-neon",
+    }
+
+    # Blank / zero-width body is refused before any GraphQL call.
+    for blank in ("", "   \n\t ", "\u200b"):
+        with pytest.raises(gate.PublishBlocked, match="THREAD_REPLY_REFUSED"):
+            pub.publish(
+                "pr-thread-reply", repo="unit/public", thread_id=_THREAD_ID, body=blank, env=env,
+                runner=lambda *a, **k: pytest.fail("transport must not run"),
+            )
+
+    # OPSEC-blocked body is refused before any GraphQL call.
+    with pytest.raises(gate.PublishBlocked, match="OPSEC blocked"):
+        pub.publish(
+            "pr-thread-reply", repo="unit/public", thread_id=_THREAD_ID, body="Leak forbidden-secret", env=env,
+            runner=lambda *a, **k: pytest.fail("transport must not run"),
+        )
+
+    # Valid reply via --body-file posts with publisher attribution and returns structured receipt.
+    body_path = tmp_path / "reply.md"
+    body_path.write_text(f"Fixed in `{_THREAD_SHA_FIX[:12]}`.\n", encoding="utf-8")
+    runner, queries, mutations = _thread_runner([_thread_node_payload()], reply_login="fleet-bot")
+    result = pub.publish(
+        "pr-thread-reply", repo="unit/public", thread_id=_THREAD_ID, body_file=body_path,
+        env=env, runner=runner, capture_output=True, text=True,
+    )
+    assert result.returncode == 0
+    assert len(queries) == 1 and len(mutations) == 1
+    sent_vars = mutations[0]["variables"]
+    assert sent_vars["threadId"] == _THREAD_ID
+    assert sent_vars["body"].startswith(
+        "_Posted by agy/cto-1ff0-threadverb-neon via lu_machinery.publish pr-thread-reply._\n\n"
+    )
+    assert f"Fixed in `{_THREAD_SHA_FIX[:12]}`." in sent_vars["body"]
+    receipt = json.loads(result.stdout)
+    assert receipt == {
+        "actor": "agy/cto-1ff0-threadverb-neon",
+        "actor_source": "dispatch_env",
+        "comment_id": "PRRC_posted1",
+        "comment_url": "https://github.com/unit/public/pull/1939#discussion_r1",
+        "github_actor": "fleet-bot",
+        "pull_request": 1939,
+        "repo": "unit/public",
+        "thread_id": _THREAD_ID,
+    }
+
+
+def test_pr_thread_resolve_records_actor_supports_pagination_and_refuses_already_resolved(
+    monkeypatch, synthetic_opsec, capsys,
+):
+    """Defect class: pr-thread-resolve drops actor attribution, misses paginated replies/commits, or re-resolves."""
+    monkeypatch.setattr(gate, "catalog", lambda: CATALOG)
+    env = {"CLAUDE_AGENT_NAME": "claude-cto"}
+
+    # Already-resolved thread is refused before mutation.
+    already_runner, _, already_mutations = _thread_runner([_thread_node_payload(is_resolved=True)])
+    with pytest.raises(gate.PublishBlocked, match="THREAD_ALREADY_RESOLVED"):
+        pub.publish("pr-thread-resolve", repo="unit/public", thread_id=_THREAD_ID, env=env, runner=already_runner)
+    assert already_mutations == []
+
+    # Paginated commits + paginated comments find the fixing commit SHA on page 2 and record actor + github_actor.
+    page1 = _thread_node_payload(
+        head_oid=_THREAD_SHA_OTHER,
+        commits=[_THREAD_SHA_OTHER],
+        commits_page_info={"hasNextPage": True, "endCursor": "c_cur_1"},
+        comments=[{
+            "id": "PRRC_root",
+            "body": "Security finding.",
+            "isMinimized": False,
+            "replyTo": None,
+            "author": {"login": "codex-bot"},
+        }],
+        comments_page_info={"hasNextPage": True, "endCursor": "m_cur_1"},
+    )
+    commits_page2 = {
+        "data": {
+            "node": {
+                "__typename": "PullRequestReviewThread",
+                "id": _THREAD_ID,
+                "pullRequest": {
+                    "commits": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [{"commit": {"oid": _THREAD_SHA_FIX}}],
+                    }
+                },
+            }
+        }
+    }
+    comments_page2 = {
+        "data": {
+            "node": {
+                "__typename": "PullRequestReviewThread",
+                "id": _THREAD_ID,
+                "comments": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [{
+                        "id": "PRRC_reply_p2",
+                        "body": f"Fixed in {_THREAD_SHA_FIX[:12]}.",
+                        "isMinimized": False,
+                        "replyTo": {"id": "PRRC_root"},
+                        "author": {"login": "fleet-actor"},
+                    }],
+                },
+            }
+        }
+    }
+    runner, queries, mutations = _thread_runner(
+        [page1, commits_page2, comments_page2], resolve_login="fleet-resolver",
+    )
+    result = pub.publish(
+        "pr-thread-resolve", repo="unit/public", thread_id=_THREAD_ID,
+        env=env, runner=runner, capture_output=True, text=True,
+    )
+    assert result.returncode == 0
+    assert len(queries) == 3 and len(mutations) == 1
+    assert mutations[0]["variables"] == {"threadId": _THREAD_ID}
+    receipt = json.loads(result.stdout)
+    assert receipt["actor"] == "claude-cto"
+    assert receipt["actor_source"] == "session_env"
+    assert receipt["github_actor"] == "fleet-resolver"
+    assert receipt["commit_sha"] == _THREAD_SHA_FIX
+    assert receipt["reply_comment_id"] == "PRRC_reply_p2"
+    assert receipt["is_resolved"] is True
+    assert receipt["pull_request"] == 1939
+    assert receipt["repo"] == "unit/public"
+    assert receipt["thread_id"] == _THREAD_ID
+    assert receipt["resolved_at"].endswith("Z")
+
+    # Malformed GraphQL preflight refuses with zero mutations; ambiguous mutation failure exits 3; rate limit exits 75.
+    bad_runner, _, bad_mutations = _thread_runner([{"data": None, "errors": [{"message": "boom"}]}])
+    with pytest.raises(gate.PublishBlocked, match="THREAD_RESOLVE_REFUSED"):
+        pub.publish("pr-thread-resolve", repo="unit/public", thread_id=_THREAD_ID, env=env, runner=bad_runner)
+    assert bad_mutations == []
+
+    err_proc = subprocess.CompletedProcess(["gh"], 1, "", "HTTP 403 Forbidden")
+    err_proc.github_result = github_client.Result(None, status=403, error="github_http_error")
+    refused_runner, _, _ = _thread_runner([_thread_node_payload()], mutation_response=err_proc)
+    refused = pub.publish(
+        "pr-thread-resolve", repo="unit/public", thread_id=_THREAD_ID,
+        env=env, runner=refused_runner, capture_output=True, text=True,
+    )
+    assert refused.returncode == 1
+
+    ambiguous_runner, _, _ = _thread_runner(
+        [_thread_node_payload()], mutation_response=subprocess.CompletedProcess(["gh"], 0, '{"data":{"resolveReviewThread":{"thread":{"id":"wrong","isResolved":false}}}}', ""),
+    )
+    ambiguous = pub.publish(
+        "pr-thread-resolve", repo="unit/public", thread_id=_THREAD_ID,
+        env=env, runner=ambiguous_runner, capture_output=True, text=True,
+    )
+    assert ambiguous.returncode == 3 and "UNKNOWN" in ambiguous.stderr
+
+    rl_runner, _, _ = _thread_runner(
+        [_thread_node_payload()], mutation_response=github_client.GitHubRateLimited(None, "secondary_hold"),
+    )
+    rl = pub.publish(
+        "pr-thread-resolve", repo="unit/public", thread_id=_THREAD_ID,
+        env=env, runner=rl_runner, capture_output=True, text=True,
+    )
+    assert rl.returncode == 75 and json.loads(rl.stdout)["error"] == "github_rate_limited"
+
+
+def test_pr_thread_verbs_cli_help_meets_standard(capsys):
+    """Defect class: pr-thread-reply or pr-thread-resolve missing from --help or omits CLI help standard sections."""
+    with pytest.raises(SystemExit) as top:
+        pub.main(["--help"])
+    assert top.value.code == 0
+    top_out = capsys.readouterr().out
+    assert "pr-thread-reply" in top_out and "pr-thread-resolve" in top_out
+
+    for verb, mutation in (
+        ("pr-thread-reply", "addPullRequestReviewThreadReply"),
+        ("pr-thread-resolve", "resolveReviewThread"),
+    ):
+        with pytest.raises(SystemExit) as sub:
+            pub.main([verb, "--help"])
+        assert sub.value.code == 0
+        help_text = capsys.readouterr().out
+        for required in ("--thread-id", "--repo", "Examples:", "Outputs:", "Exit codes:", "Related:", mutation):
+            assert required in help_text
