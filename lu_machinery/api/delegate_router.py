@@ -11,8 +11,10 @@ import re
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager, closing, suppress
 from datetime import UTC, datetime
+from functools import cache
 from itertools import islice
 from pathlib import Path
 from typing import Any, Literal
@@ -27,7 +29,7 @@ from lu_machinery.common.task_store_paths import read_cached_task_record
 from lu_machinery.dispatcher.host_admission import TURN_LEASE_KEY
 from lu_machinery.dispatcher.ownership import effective_scope
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection
-from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos, parse_ascii_positive_int
+from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, load_fleet_repos, parse_ascii_positive_int
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME as TASK_ARCHIVE_DIR_NAME
 from lu_machinery.orchestration.task_record_store import iter_task_records
 from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
@@ -653,7 +655,14 @@ def _sort_public_task_rows(rows: list[dict[str, Any]], limit: int | None = None)
     return [_public_task_metadata(row) for row in islice(rows, limit)]
 
 
-def _registered_repo_name(claimed: Any) -> str | None:
+def _fleet_catalog() -> dict[str, FleetRepo]:
+    try:
+        return load_fleet_repos()
+    except FleetRepoError:
+        return {}
+
+
+def _registered_repo_name(claimed: Any, catalog: Callable[[], dict[str, FleetRepo]]) -> str | None:
     """Resolve an authoritative repository claim or local_name to a registered fleet local_name, else None.
 
     Only repositories declared in the fleet registry are exposed; unregistered or absent claims stay None
@@ -661,12 +670,8 @@ def _registered_repo_name(claimed: Any) -> str | None:
     """
     if not isinstance(claimed, str) or not claimed or not claimed.isascii():
         return None
-    try:
-        catalog = load_fleet_repos()
-    except FleetRepoError:
-        return None
     needle = claimed.casefold()
-    for repo in catalog.values():
+    for repo in catalog().values():
         if repo.local_name.isascii() and repo.local_name.casefold() == needle:
             return repo.local_name
         if any(slug.isascii() and slug.casefold() == needle for slug in repo.slugs):
@@ -677,6 +682,7 @@ def _registered_repo_name(claimed: Any) -> str | None:
 def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
     """Read hot records without waiting for the history scan or writing its cache."""
     tasks_dir = _tasks_dir(ctx)
+    catalog = cache(_fleet_catalog)
     rows = []
     claims: list[tuple[str | None, list[str]]] = []
     # Keep a fingerprint for settled files until the history index sees them.
@@ -742,7 +748,7 @@ def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
             continue
         claimed = (_authoritative_task_repository(task) if task else None) or ""
         row = _task_summary_row(summary, status, alive, file_stat.st_mtime)
-        repo_name = _registered_repo_name(claimed)
+        repo_name = _registered_repo_name(claimed, catalog)
         if repo_name is not None:
             row["repo"] = repo_name
         rows.append(row)
@@ -752,7 +758,7 @@ def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
             if task and isinstance(task.get("owned_paths"), list):
                 with suppress(TypeError, ValueError):
                     paths = effective_scope(task)
-            claims.append((_authoritative_task_repository(task) if task else None, paths))
+            claims.append((claimed or None, paths))
     # Checked again after the scan: a store that stopped being searchable during it read only part.
     store_readable = store_readable and os.access(tasks_dir, os.R_OK | os.X_OK)
     prior_settled.clear()
@@ -1160,7 +1166,7 @@ async def delegate_tasks(
 
 
 
-def _panel_task(raw: object) -> dict[str, Any]:
+def _panel_task(raw: object, catalog: Callable[[], dict[str, FleetRepo]]) -> dict[str, Any]:
     """Task accounting with dispatcher-valid identifiers; no diagnostic prose."""
     row = panel_values.mapping(raw)
     out = panel_values.scalars(
@@ -1184,7 +1190,7 @@ def _panel_task(raw: object) -> dict[str, Any]:
         "research_role": panel_values.choice(row.get("research_role"), {
             "implementer", "reviewer", "quality", "researcher", "orchestrator", "author", "driver", "recon",
         }),
-        "repo": _registered_repo_name(row.get("repo")),
+        "repo": _registered_repo_name(row.get("repo"), catalog),
         "reason_code": "task_failed" if row.get("error") else None,
     })
     pr = row.get("delivery_pr")
@@ -1194,12 +1200,14 @@ def _panel_task(raw: object) -> dict[str, Any]:
 
 def _panel_tasks(raw: object) -> dict[str, Any]:
     payload = panel_values.mapping(raw)
+    # Resolve the current registry once for each response that names a repo.
+    catalog = cache(_fleet_catalog)
     result: dict[str, Any] = {"total": panel_values.number(payload.get("total")),
-              "tasks": [_panel_task(row) for row in panel_values.rows(payload.get("tasks"), 500)]}
+              "tasks": [_panel_task(row, catalog) for row in panel_values.rows(payload.get("tasks"), 500)]}
     if "needs_attention" in payload:
         attention = panel_values.mapping(payload["needs_attention"])
         result["needs_attention"] = {"total": panel_values.number(attention.get("total")),
-                                     "tasks": [_panel_task(row) for row in panel_values.rows(attention.get("tasks"), 500)]}
+                                     "tasks": [_panel_task(row, catalog) for row in panel_values.rows(attention.get("tasks"), 500)]}
     return result
 
 

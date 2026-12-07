@@ -707,7 +707,7 @@ def test_epics_graph_store_lease_and_decision_passthrough(tmp_path: Path, monkey
 
 
 def test_epic_listing_ignores_history_on_other_streams(tmp_path: Path) -> None:
-    """Latest typed entries are an index lookup per epic, not a rank of every row."""
+    """The listing observes a new epic entry immediately and excludes shared streams."""
     from lu_machinery.session_streams.db import SessionStreamDatabase
     from lu_machinery.session_streams.model import EntryType, LeaseHolder
     from lu_machinery.session_streams.store import SessionStreamStore
@@ -747,11 +747,15 @@ def test_epic_listing_ignores_history_on_other_streams(tmp_path: Path) -> None:
             idempotency_key=f"other-{index}",
         )
     store.append_entry(epic, entry_type=EntryType.STATE, body="older state", idempotency_key="epic-state-1")
-    store.append_entry(epic, entry_type=EntryType.STATE, body="newer state", idempotency_key="epic-state-2")
+    app = epics_app_for_store(store, tmp_path / "listing", live_repo_root=tmp_path)
+    with TestClient(app) as client:
+        before = client.get("/api/epics/v1")
+        assert before.status_code == 200
+        assert before.json()["streams"][0]["last_state"]["body"] == "older state"
 
-    bundle = store.load_remote_epic_listing(snapshot_sha256=None)
-    stream_ids = {str(row["stream_id"]) for row in bundle["projections"]}
-    assert stream_ids == {"epic:4707"}  # allow-hardcoded-epic: listing fixture, not a live epic
-    latest = bundle["latest_entries"]["epic:4707"][EntryType.STATE.value]  # allow-hardcoded-epic: listing fixture
-    assert latest.body == "newer state"
-    assert "shared:notes" not in bundle["latest_entries"]
+        store.append_entry(epic, entry_type=EntryType.STATE, body="newer state", idempotency_key="epic-state-2")
+        after = client.get("/api/epics/v1")
+    assert after.status_code == 200
+    (row,) = after.json()["streams"]
+    assert row["stream_id"] == "epic:4707"  # allow-hardcoded-epic: listing fixture, not a live epic
+    assert row["last_state"]["body"] == "newer state"

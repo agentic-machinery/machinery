@@ -14,7 +14,8 @@ from typing import Any
 
 import yaml
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 
 from lu_machinery.api.monitor_context import MonitorContext, get_ctx, resolve_context
 from lu_machinery.api.observer_presence import _direct_loopback_peer
@@ -58,19 +59,6 @@ FORCE_RELEASE_REFUSAL = (
     "force release is operator-only: run `session_supervisor release --force` on the Monitor host"
 )
 _EPIC_LIST_TTL_S = 5.0
-
-
-def _sqlite_generation(path: Path) -> str:
-    """Change when the database or its WAL is rewritten, without reading rows."""
-    parts: list[str] = []
-    for candidate in (path, Path(str(path) + "-wal")):
-        try:
-            st = os.stat(candidate)
-        except OSError:
-            parts.append("0")
-        else:
-            parts.append(f"{st.st_mtime_ns}:{st.st_size}")
-    return ":".join(parts)
 GRAPH_SCHEMA = "epics-graph.v1"
 DEFAULT_TTL_SECONDS = 15 * 60
 MAX_DIGEST_LIMIT = 100
@@ -627,23 +615,39 @@ def _safe_latest_entry(entry: Any) -> dict[str, Any] | None:
     return _safe_entry(entry_as_dict(entry))
 
 
+def _epic_list_cache_key(ctx: MonitorContext) -> tuple[str, str]:
+    """Use database and WAL metadata to invalidate the listing without reading rows."""
+    path = _store(ctx).database.path
+    prefix = ctx_scoped_ttl_key(ctx, "epics-v1", str(path))
+    parts = [prefix]
+    for candidate in (path, Path(str(path) + "-wal")):
+        try:
+            st = os.stat(candidate)
+        except OSError:
+            parts.append("0")
+        else:
+            parts.append(f"{st.st_mtime_ns}:{st.st_size}")
+    return prefix, ":".join(parts)
+
+
 @router.get("/v1")
-async def remote_epic_list(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+async def remote_epic_list(request: Request) -> Response:
+    ctx = get_ctx(request)
     try:
-        store = _store(ctx)
-        prefix = await asyncio.to_thread(ctx_scoped_ttl_key, ctx, "epics-v1", str(store.database.path))
-        generation = await asyncio.to_thread(_sqlite_generation, store.database.path)
-        cache_key = f"{prefix}:{generation}"
+        # A warm read only needs filesystem metadata. Keep it off the event
+        # loop and out of the default executor used by background collectors.
+        prefix, cache_key = await run_in_threadpool(_epic_list_cache_key, ctx)
         cache_retain(f"{prefix}:", cache_key)
-        payload = await cache_get_or_compute_async(
+        body = await cache_get_or_compute_async(
             cache_key,
             _EPIC_LIST_TTL_S,
-            lambda: _build_remote_epic_list(ctx),
+            lambda: JSONResponse(_build_remote_epic_list(ctx)).body,
         )
     except Exception:
         return _server_error()
-    return JSONResponse(
-        content=payload,
+    return Response(
+        content=body,
+        media_type="application/json",
         headers={"Cache-Control": "no-store"},
     )
 

@@ -21,7 +21,7 @@ from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -2900,9 +2900,18 @@ def _public_credit_pool(raw: object) -> dict[str, Any]:
     return out
 
 
-def _public_routing_budget(raw: object, *, subscription_age_s: float | None = None, _depth: int = 0) -> dict[str, Any]:
+def _public_routing_budget(
+    raw: object,
+    *,
+    subscription_age_s: float | None = None,
+    _depth: int = 0,
+    _model_name: Callable[[str], str | None] | None = None,
+) -> dict[str, Any]:
     if _depth > 8:
         return {}
+    # The same model appears in multiple lanes, account rows and rankings.
+    # Share its catalog lookup within this projection only.
+    model_name = cache(panel_values.model) if _model_name is None else _model_name
     row = panel_values.mapping(raw)
     out = panel_values.scalars(row, numbers=_ROUTING_NUMBERS, flags=_ROUTING_FLAGS, times=_ROUTING_TIMES)
     for key, allowed in _ROUTING_ENUMS.items():
@@ -2910,7 +2919,7 @@ def _public_routing_budget(raw: object, *, subscription_age_s: float | None = No
             out[key] = panel_values.choice(row[key], allowed, "unknown" if key in {"status", "freshness"} else None)
     for key in _ROUTING_CONTAINERS | panel_values.AGENTS:
         if key in row and isinstance(row[key], dict):
-            out[key] = _public_routing_budget(row[key], _depth=_depth + 1)
+            out[key] = _public_routing_budget(row[key], _depth=_depth + 1, _model_name=model_name)
         elif key in row and key in panel_values.AGENTS | {"codex:a", "codex:b"}:
             out[key] = panel_values.number(row[key])
     if _depth > 0 and "route" in row and "target_model" in row:
@@ -2919,14 +2928,15 @@ def _public_routing_budget(raw: object, *, subscription_age_s: float | None = No
         out["credit_pools"] = {key: _public_credit_pool(value) for key, value in list(row["credit_pools"].items())[:32]
                                if isinstance(key, str) and subscriptions.is_credit_pool_id(key)}
     if "ranked_by_headroom" in row:
-        out["ranked_by_headroom"] = [_public_routing_budget(item, _depth=_depth + 1)
+        out["ranked_by_headroom"] = [_public_routing_budget(item, _depth=_depth + 1, _model_name=model_name)
                                      for item in panel_values.rows(row["ranked_by_headroom"], 32)]
     for key in ("allowed_models", "models_rate_limited", "credit_models"):
         if key in row:
             values = row[key] if isinstance(row[key], list) else []
             out[key] = None if row[key] is None else [
                 model for value in values[:64]
-                if (model := panel_values.model(value)) is not None and not retired_subscription_model(model)
+                if isinstance(value, str) and (model := model_name(value)) is not None
+                and not retired_subscription_model(model)
             ]
     if subscription_age_s is not None:
         snapshot = row.get("subscriptions")

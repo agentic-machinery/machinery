@@ -1205,7 +1205,8 @@ def test_repository_authority_and_issues_router_refuse_non_ascii():
 def test_delegate_active_projects_registered_repo_name_only(tmp_path, monkeypatch):
     """Defect class: /api/delegate/active drops registered repo names or leaks unregistered private repo strings."""
     tasks_dir = tmp_path / "tasks"
-    _pin_tasks_dir(monkeypatch, tasks_dir)
+    ctx = _pin_tasks_dir(monkeypatch, tasks_dir)
+    delegate_router.active_snapshot(ctx).interval = 3600
     now = datetime.now(UTC)
     _write_task(
         tasks_dir / "pub-machinery.json",
@@ -1233,7 +1234,18 @@ def test_delegate_active_projects_registered_repo_name_only(tmp_path, monkeypatc
     )
     monkeypatch.setattr(delegate_router.os, "kill", lambda pid, sig: None)
 
-    active_resp = _active_get()
+    with _snapshot_client(ctx) as snapshot_client:
+        catalog_reads = []
+        load_catalog = delegate_router.load_fleet_repos
+
+        def load_once():
+            catalog_reads.append(True)
+            return load_catalog()
+
+        monkeypatch.setattr(delegate_router, "load_fleet_repos", load_once)
+        active_resp = snapshot_client.get("/api/delegate/active")
+        # All rows in one HTTP response use the same registry observation.
+        assert catalog_reads == [True]
     assert active_resp.status_code == 200
     body = active_resp.json()
     by_id = {row["task_id"]: row["repo"] for row in body["tasks"]}
