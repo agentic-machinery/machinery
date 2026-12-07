@@ -502,10 +502,9 @@ def _active_task_ids(tasks_dir: Path, candidates: set[str], names: list[str] | N
     return _running(_task_runs(tasks_dir, candidates, names))
 
 
-def _attributed_task(runs: dict[str, list[dict[str, Any]]], ids: set[str], *, slugs: frozenset[str],
+def _attributed_task(runs: dict[str, list[dict[str, Any]]], ids: set[str], *,
                      branch: str | None, path: str | None = None) -> dict[str, Any] | None:
-    """The task whose record names this entry: its authoritative repository is one of ``slugs`` (casefolded)
-    and its ``worktree_branch`` or ``publish_branch`` is ``branch``, or its ``worktree_path`` is ``path``.
+    """The task in the repository's ``runs`` whose branch or worktree path names this entry.
     Among the ``ids`` to look at, the hot record (``<id>.json``) wins over an archived one. None when no
     record names the entry.
 
@@ -513,8 +512,7 @@ def _attributed_task(runs: dict[str, list[dict[str, Any]]], ids: set[str], *, sl
     routing view applies); ``issue_ticket`` says whether the record names an issue, so a withheld ticket
     still counts as a link."""
     matches = [run for task_id in sorted(ids) for run in runs.get(task_id, ())
-               if run["repository"] is not None and run["repository"].casefold() in slugs
-               and ((branch is not None and branch in run["branches"]) or (path is not None and path == run["worktree_path"]))]
+               if (branch is not None and branch in run["branches"]) or (path is not None and path == run["worktree_path"])]
     if not matches:
         return None
     run = max(matches, key=lambda item: (item["stem"] == item["task_id"], item["stem"]))
@@ -542,18 +540,15 @@ def _list_worktrees_and_active_ids(project_root: Path, tasks_dir: Path) -> tuple
     return worktrees, _active_task_ids(tasks_dir, candidates)
 
 
-def _worktree_protection_reason(path: Path, active_task_ids: set[str], project_root: Path) -> str | None:
-    try:
-        if path.resolve() == project_root.resolve():
-            return "primary checkout"
-    except OSError:
-        pass
-
-    if "interactive" in path.as_posix():
-        return "interactive session (contains 'interactive' in path)"
-    if _dispatch_task_ids(path) & active_task_ids:
-        return "active dispatch (matches .worktrees/dispatch/**)"
-    return None
+def _protected_worktree_paths(worktrees: list[dict[str, Any]] | None) -> dict[str, str]:
+    # Git lists the primary checkout first, even when invoked from a linked worktree.
+    if not worktrees or not (primary := worktrees[0].get("path")):
+        return {}
+    # The legacy launcher used this exact location. Git quotes the child path iff it quotes the
+    # primary path, since the appended suffix has no characters that need quoting.
+    suffix = "/.worktrees/codex-interactive"
+    interactive = f'{primary[:-1]}{suffix}"' if primary.startswith('"') else f"{primary.rstrip('/')}{suffix}"
+    return {primary: "primary checkout", interactive: "interactive session (contains 'interactive' in path)"}
 
 
 def _display_worktree_path(path: Path, project_root: Path) -> str:
@@ -618,6 +613,7 @@ def compute_git_cleanup(project_root: Path | None = None, *, tasks_dir: Path | N
             stale_branches.append(StaleBranch(**state, fully_merged_to_main=merged[name]))
 
     protected_worktrees: list[Worktree] = []
+    protected_paths = _protected_worktree_paths(worktrees)
     # (path, display path, branch, upstream gone, fully merged) of each worktree that may be removable.
     candidates: list[tuple[Path, str, str, bool, bool]] = []
     for record in worktrees:
@@ -628,7 +624,9 @@ def compute_git_cleanup(project_root: Path | None = None, *, tasks_dir: Path | N
         checked_out = record.get("branch") or "(detached HEAD)"
         display_path = _display_worktree_path(path, project_root)
 
-        reason = _worktree_protection_reason(path, active_task_ids, project_root)
+        reason = protected_paths.get(raw_path)
+        if reason is None and _dispatch_task_ids(path) & active_task_ids:
+            reason = "active dispatch (matches .worktrees/dispatch/**)"
         if reason is not None:
             protected_worktrees.append(Worktree(path=display_path, branch=checked_out, reason=reason))
             continue
@@ -1146,9 +1144,9 @@ def compute_repo_leftovers(
 
     protected_names = {"main", "master", *([default_branch] if default_branch else [])}
     # The primary checkout's branch and every branch checked out in an interactive session stay protected.
-    for index, record in enumerate(worktrees or []):
-        if record.get("branch") and (index == 0 or "interactive" in str(record.get("path"))):
-            protected_names.add(record["branch"])
+    protected_paths = _protected_worktree_paths(worktrees)
+    protected_names.update(record["branch"] for record in worktrees or []
+                           if record.get("branch") and record.get("path") in protected_paths)
     # Task ids a branch or a worktree path can belong to, for the one read of the running tasks.
     worktree_ids = _worktree_task_ids(worktrees)
     candidates = {branch["name"].rsplit("/", 1)[-1] for branch in branches or []}
@@ -1156,6 +1154,8 @@ def compute_repo_leftovers(
     candidates.update(task_id for ids in worktree_ids.values() for task_id in ids)
     runs = _task_runs(records, candidates, record_names, registry) if tasks_failure is None else {}
     slugs = frozenset(item.casefold() for item in repo.slugs if item.isascii())
+    runs = {task_id: [run for run in found if run["repository"] is not None and run["repository"].casefold() in slugs]
+            for task_id, found in runs.items()}
     running_ids = _running(runs)
     # A branch's class needs both reads: which worktrees hold which branches, and which tasks are running.
     decidable = tasks_failure is None and worktrees is not None
@@ -1166,7 +1166,7 @@ def compute_repo_leftovers(
         return {
             **_leftover_row(name=name, tip=tip, committed_at=committed_at, protected=name in protected_names,
                             running=bool(ids & running_ids), view=view, decidable=decidable),
-            "task": _attributed_task(runs, ids, slugs=slugs, branch=name),
+            "task": _attributed_task(runs, ids, branch=name),
         }
 
     local_rows = [
@@ -1187,11 +1187,10 @@ def compute_repo_leftovers(
                 continue
             path = Path(raw)
             commit = record.get("head") or None
-            interactive = "interactive" in path.as_posix()
             path_ids = worktree_ids[raw]
             running = bool(path_ids & running_ids)
             row = _leftover_row(name=record.get("branch"), tip=commit, committed_at=times.get(commit or ""),
-                                protected=index == 0 or interactive, running=running, view=view, decidable=decidable)
+                                protected=raw in protected_paths, running=running, view=view, decidable=decidable)
             try:
                 shown = path.relative_to(checkout).as_posix() if index else "."
             except ValueError:
@@ -1200,7 +1199,7 @@ def compute_repo_leftovers(
             worktree_rows.append({"path": _json_text(shown), "branch": _json_text(record["branch"]) if record.get("branch") else None,
                                   "primary": index == 0, "locked": bool(record.get("locked")),
                                   "prunable": bool(record.get("prunable")), **row,
-                                  "task": _attributed_task(runs, ids, slugs=slugs, branch=record.get("branch"), path=raw)})
+                                  "task": _attributed_task(runs, ids, branch=record.get("branch"), path=raw)})
 
     sections = {
         "local_branches": _section(local_failure),

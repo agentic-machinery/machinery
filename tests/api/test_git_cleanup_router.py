@@ -308,6 +308,22 @@ def test_clean_merged_worktree_is_removable(tmp_path: Path, monkeypatch) -> None
     assert removable["codex/removable-merged"].fully_merged_to_main is True
 
 
+def test_default_cleanup_from_linked_worktree_protects_primary(tmp_path: Path, monkeypatch) -> None:
+    """The primary checkout remains protected when the report runs from a linked checkout."""
+    repo = _cleanup_fixture(tmp_path, monkeypatch)
+    linked = repo / ".worktrees" / "removable-merged"
+    monkeypatch.setattr(app.state, "ctx", app.state.ctx.with_roots(live_repo_root=linked))
+
+    response = TestClient(app).get("/api/git/cleanup")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert _rows(body, "protected_worktrees", "branch")["main"]["reason"] == "primary checkout"
+    removable = _rows(body, "removable_worktrees", "branch")
+    assert "main" not in removable
+    assert removable["codex/removable-merged"]["clean"] is True
+
+
 def test_dirty_worktree_not_removable(tmp_path: Path, monkeypatch) -> None:
     result = _report(tmp_path, monkeypatch)
 
@@ -323,6 +339,23 @@ def test_interactive_worktree_is_protected(tmp_path: Path, monkeypatch) -> None:
     assert _rows(body, "worktrees", "branch")["codex/interactive-merged"]["class"] == "protected"
     assert _rows(body, "worktrees", "branch")["main"]["primary"] is True
     assert "codex/interactive-merged" not in {worktree.branch for worktree in result.removable_worktrees}
+
+
+def test_interactive_path_substrings_do_not_protect_cleanup_rows(tmp_path: Path, monkeypatch) -> None:
+    """An incidental path substring must not protect ordinary worktrees or their branches."""
+    parent = tmp_path / "interactive"
+    parent.mkdir()
+    repo = _cleanup_fixture(parent, monkeypatch)
+    _git(repo, "worktree", "move", ".worktrees/removable-merged", ".worktrees/non-interactive")
+
+    plain = TestClient(app).get("/api/git/cleanup").json()
+    assert _rows(plain, "removable_worktrees", "branch")["codex/removable-merged"]["clean"] is True
+    assert _rows(plain, "protected_worktrees", "branch")["codex/interactive-merged"]["reason"].startswith("interactive session")
+    report = _leftovers(parent, monkeypatch).json()
+    for section, key in (("worktrees", "branch"), ("local_branches", "name")):
+        rows = _rows(report, section, key)
+        assert rows["codex/removable-merged"]["class"] == "no-PR"
+        assert rows["codex/interactive-merged"]["class"] == "protected"
 
 
 def test_active_dispatch_worktree_is_protected(tmp_path: Path, monkeypatch) -> None:
@@ -347,6 +380,25 @@ def test_active_dispatch_worktree_is_protected(tmp_path: Path, monkeypatch) -> N
     assert _rows(body, "local_branches")["codex/removable-merged"]["task"] == {
         "id": None, "status": "done", "ticket": None, "issue_ticket": True}
     assert "codex/active-dispatch-merged" not in {worktree.branch for worktree in result.removable_worktrees}
+
+
+def test_foreign_running_task_does_not_protect_repo_leftovers(tmp_path: Path, monkeypatch) -> None:
+    """A matching candidate ID from another repository must not give any row the running class."""
+    _cleanup_fixture(tmp_path, monkeypatch)
+    tasks = tmp_path / "state" / "batch_state" / "tasks"
+    for task_id, branch in (("upstream-gone", "upstream-gone"), ("1526-item2-anchor-parity", "active-dispatch-merged")):
+        _write(tasks / f"{task_id}.json", json.dumps({
+            "task_id": task_id, "status": "running", "repository": "other-owner/other-repo",
+            "worktree_branch": f"codex/{branch}",
+        }))
+
+    report = _leftovers(tmp_path, monkeypatch).json()
+
+    assert _rows(report, "local_branches")["codex/upstream-gone"]["class"] == "closed"
+    for section, key in (("local_branches", "name"), ("remote_branches", "name"), ("worktrees", "branch")):
+        row = _rows(report, section, key)["codex/active-dispatch-merged"]
+        assert row["class"] == "no-PR"
+        assert row["task"] is None
 
 
 def test_git_read_failure_is_unavailable_never_an_empty_list(tmp_path: Path, monkeypatch) -> None:
