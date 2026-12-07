@@ -203,14 +203,18 @@ SCHEMAS = {
 # There is no second copy of that schema. A string input is admitted only when its
 # name is a PATTERNS key (coverage-ref's sha, deploy-pages' run_id and run_attempt). Any other declared input makes
 # that workflow refuse every dispatch.
+_NO_INPUT_WORKFLOWS = frozenset({
+    "rebind-smoke-report.yml",
+    "security.yml",
+    "test-prune-evidence.yml",
+})
 WORKFLOWS = frozenset({
     "ci.yml",
     "deploy-pages.yml",
     "pytest-slow-nightly.yml",
-    "security.yml",
     "stale-branch-cleanup.yml",
     "coverage-ref.yml",
-})
+}) | _NO_INPUT_WORKFLOWS
 # The merge-queue reader trusts review-verdict markers from the shared fleet login, so
 # only scripts/review/record_cf_verdict.py may write them (#11127). Comment fields
 # refuse the prefix unless the value is a CfVerdictRecord on the recorder's verb.
@@ -330,8 +334,8 @@ def _workflow_input_schema(workflow: str, *, product_root: Path | None = None) -
         return None
     if product_root is not None and not (isinstance(product_root, Path) and product_root.is_absolute()):
         return None
-    if workflow == "security.yml":
-        # Fleet caller workflows live in the destination repositories and take no manual inputs.
+    if workflow in _NO_INPUT_WORKFLOWS:
+        # These fleet workflows live in destination repositories and take no manual inputs.
         return {}
     from lu_machinery.common.repo_root import ProductRootError
     from lu_machinery.common.repo_root import product_root as resolve_product_root
