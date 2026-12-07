@@ -497,6 +497,11 @@ def _running(runs: dict[str, list[dict[str, Any]]]) -> set[str]:
     return {task_id for task_id, found in runs.items() if any(run["status"] == "running" for run in found)}
 
 
+def _active_task_ids(tasks_dir: Path, candidates: set[str], names: list[str] | None = None) -> set[str]:
+    """The ``candidates`` that a running task record in the hot store names (see :func:`_task_runs`)."""
+    return _running(_task_runs(tasks_dir, candidates, names))
+
+
 def _attributed_task(runs: dict[str, list[dict[str, Any]]], ids: set[str], *, slugs: frozenset[str],
                      branch: str | None, path: str | None = None) -> dict[str, Any] | None:
     """The task whose record names this entry: its authoritative repository is one of ``slugs`` (casefolded)
@@ -531,15 +536,13 @@ def _worktree_task_ids(worktrees: list[dict[str, Any]] | None) -> dict[str, set[
     return {path: _dispatch_task_ids(Path(path)) for record in worktrees or [] if (path := record.get("path"))}
 
 
-def _list_worktrees_and_running_paths(project_root: Path, tasks_dir: Path) -> tuple[list[dict[str, Any]] | None, set[str]]:
+def _list_worktrees_and_active_ids(project_root: Path, tasks_dir: Path) -> tuple[list[dict[str, Any]] | None, set[str]]:
     worktrees = _list_worktrees(project_root)
-    worktree_ids = _worktree_task_ids(worktrees)
-    candidates = {task_id for ids in worktree_ids.values() for task_id in ids}
-    running = _running(_task_runs(tasks_dir, candidates))
-    return worktrees, {path for path, ids in worktree_ids.items() if ids & running}
+    candidates = {task_id for ids in _worktree_task_ids(worktrees).values() for task_id in ids}
+    return worktrees, _active_task_ids(tasks_dir, candidates)
 
 
-def _worktree_protection_reason(path: Path, running: bool, project_root: Path) -> str | None:
+def _worktree_protection_reason(path: Path, active_task_ids: set[str], project_root: Path) -> str | None:
     try:
         if path.resolve() == project_root.resolve():
             return "primary checkout"
@@ -548,7 +551,7 @@ def _worktree_protection_reason(path: Path, running: bool, project_root: Path) -
 
     if "interactive" in path.as_posix():
         return "interactive session (contains 'interactive' in path)"
-    if running:
+    if _dispatch_task_ids(path) & active_task_ids:
         return "active dispatch (matches .worktrees/dispatch/**)"
     return None
 
@@ -587,12 +590,12 @@ def compute_git_cleanup(project_root: Path | None = None, *, tasks_dir: Path | N
     computed_at = _isoformat_z(datetime.now(UTC))
     # Worktrees, their protection and the ``main`` commit read independently of the branch list.
     with ThreadPoolExecutor(max_workers=2) as pool:
-        worktree_future = pool.submit(_list_worktrees_and_running_paths, project_root, records)
+        worktree_future = pool.submit(_list_worktrees_and_active_ids, project_root, records)
         main_future = pool.submit(_resolve_main, project_root)
         branches = _list_local_branches(project_root)
         main_sha = main_future.result()
         merged = _branches_merged_to_main(branches, project_root, main_sha) if branches is not None else {}
-        worktrees, running_paths = worktree_future.result()
+        worktrees, active_task_ids = worktree_future.result()
     if branches is None or worktrees is None:
         return CleanupReport(
             stale_branches=[], removable_worktrees=[], protected_worktrees=[], total_reclaimable_bytes=0,
@@ -625,7 +628,7 @@ def compute_git_cleanup(project_root: Path | None = None, *, tasks_dir: Path | N
         checked_out = record.get("branch") or "(detached HEAD)"
         display_path = _display_worktree_path(path, project_root)
 
-        reason = _worktree_protection_reason(path, raw_path in running_paths, project_root)
+        reason = _worktree_protection_reason(path, active_task_ids, project_root)
         if reason is not None:
             protected_worktrees.append(Worktree(path=display_path, branch=checked_out, reason=reason))
             continue
