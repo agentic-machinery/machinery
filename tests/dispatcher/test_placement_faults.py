@@ -12,7 +12,7 @@ import json
 import os
 import stat
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
@@ -1583,3 +1583,88 @@ def test_s1_f9_a_refused_inventory_list_quarantines_the_server(world: World) -> 
     report = _reconcile(world, record=None)
     assert report.strays == [] and report.quarantined == [SERVER]
     assert world.index.quarantine_reason(SERVER) == "remote_refused"
+
+
+# ------------------------------------------------------------------- successor PR, review round 2 (Sol, s2)
+
+
+@pytest.mark.parametrize("stop", [_refuse, _lose_stop], ids=["refused", "lost"])
+def test_s2_f15_an_accepted_cancel_whose_stop_is_unproven_ends_the_wait_cancelled(
+        world: World, stop: Callable[..., None]) -> None:
+    """s2 F15 (defect class: a stop whose effect is unproven leaves a waiter polling a unit that keeps running):
+    a PID-less cancel whose stop is refused or unanswered must still settle the wait as cancelled."""
+    world.provider = pl.FakeProvider(outputs(), linger=True)  # check keeps reporting the unit loaded
+    child = world.run.start(1, "inputs")
+    assert child is not None
+    world.hands.stop = stop  # type: ignore[method-assign]
+    assert world.run.cancel("client-1") == "cancel_marked"
+    assert child.wait(timeout=5) == -15
+    assert (world.record()["status"], world.record()["error"]) == ("cancelled", None)
+    assert world.run.commit(world.final) == "cancelled" and not world.final.exists()
+    assert world.index.quarantine_reason(SERVER) == ("remote_refused" if stop is _refuse else "placement_unreachable")
+
+
+def test_s2_f9_a_malformed_check_in_start_cleanup_sets_the_sticky_check_invalid_quarantine(world: World) -> None:
+    """s2 F9 (defect class: invalid check evidence quarantined as a reachability reason a clean pass lifts): the
+    start cleanup must treat it as poll and reconcile do."""
+    world.hands.lose_start_reply = True
+    original = world.hands.check
+    world.hands.check = lambda h: "quiet"  # type: ignore[method-assign,assignment,return-value]
+    assert world.run.start(1, "inputs") is None
+    assert (world.record()["status"], world.record()["error"]) == ("failed", "placement_check_invalid")
+    world.hands.check = original  # type: ignore[method-assign]
+    world.index.open(pl.Charge(SERVER, TASK, NONCE, world.h, 4242, "boot"))
+    _reconcile(world, record=None, creator_alive=True)  # skips the charge; a list-only pass answers cleanly
+    assert world.index.quarantine_reason(SERVER) == "check_invalid"
+
+
+def test_s2_f17_a_failed_stray_stop_never_stops_the_scan_of_later_strays(world: World) -> None:
+    """s2 F17 (defect class: one run's refused remote call aborts a loop over independent runs): every later
+    stray is still recorded and sent its stop."""
+    other = world.hands.add_run("cto-test-other", NONCE)
+    stopped: list[str] = []
+    first = min(world.h, other)
+
+    def stop(h: str, *, linger: bool = False) -> None:
+        stopped.append(h)
+        if h == first:
+            raise pl.HandsRefused("busy")
+
+    world.hands.stop = stop  # type: ignore[method-assign]
+    report = _reconcile(world, record=None)
+    assert report.strays == [f"{SERVER}/{h}" for h in sorted((world.h, other))]
+    assert stopped == sorted((world.h, other)) and world.index.quarantine_reason(SERVER) == "stray"
+
+
+def test_s2_f3_a_cancel_during_a_correction_import_discards_every_launch_staging(
+        world: World, clock: FakeClock) -> None:
+    """s2 F3 (defect class: a run settled outside commit keeps private staging): a cancel that wins during a late
+    GET of correction launch 2 must also remove launch 1's verified files."""
+    assert finish(world) == 0
+    world.provider = pl.FakeProvider(outputs(2))
+    original = world.hands.get
+
+    def get(h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
+        if n == 2 and name == "final" and not world.run.cancel_marked():
+            world.run.cancel("client-1")
+            clock.t += world.settings.import_seconds + 1
+        return original(h, n, name, offset, limit, timeout=timeout)
+
+    world.hands.get = get  # type: ignore[method-assign]
+    assert finish(world, 2) == -15
+    assert not world.run.import_root.exists()  # gone when the wait ends, before any commit
+    assert world.run.commit(world.final) == "cancelled" and not world.final.exists()
+
+
+@pytest.mark.parametrize("path", ["supervisor_death", "commit_after_failure"])
+def test_s2_census_a_run_settled_outside_commit_keeps_no_private_staging(world: World, path: str) -> None:
+    """s2 census (F3 class): an uncommitted run settled by crash recovery or by a failure before commit can never
+    promote, so no launch's verified files stay behind."""
+    assert finish(world) == 0
+    assert world.run.import_root.joinpath("1").exists()
+    if path == "supervisor_death":
+        assert world.run.recover_after_supervisor_death() == "crashed"
+    else:
+        assert world.run.fail("placement_test_failure") == "failed"
+        assert world.run.commit(world.final) == "failed"
+    assert not world.run.import_root.exists() and not world.final.exists()

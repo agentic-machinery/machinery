@@ -710,6 +710,11 @@ class PlacementRun:
         else:
             PlacementRun._settle(record, "failed", error)
 
+    def _discard_uncommitted_staging(self, record: Mapping[str, Any]) -> None:
+        """An uncommitted run's staged launches can never be promoted: every launch's private files go."""
+        if not record["committed"]:
+            shutil.rmtree(self.import_root, ignore_errors=True)
+
     def fail(self, error: str) -> str:
         """Settle a typed failure (or ``cancelled`` when the mark is set); a committed run is left to commit."""
         with self._locked() as record:
@@ -798,8 +803,11 @@ class PlacementRun:
         try:
             self.hands.stop(h)
             reply = self.hands.check(h)
-            quiet = _check_reply_valid(reply) and reply.fence and all(
-                state.quiet for state in reply.launches.values())
+            if _check_reply_valid(reply):
+                quiet = reply.fence and all(state.quiet for state in reply.launches.values())
+            else:
+                # Invalid evidence about a launch that may have run: the same sticky reason poll and reconcile use.
+                quiet, unproven, reason = False, "placement_check_invalid", "check_invalid"
         except (HandsUnreachable, HandsReplyLost):
             quiet = False
         except HandsRefused:
@@ -831,11 +839,15 @@ class PlacementRun:
             h = record["h"]
             launched = [key for key, launch in record["launches"].items() if launch["state"] != "stopped"]
         if launched:
+            # A stop that is refused or unanswered may not have landed: the accepted cancel settles now (the mark wins
+            # in ``_end``), so no wait polls a unit that may keep running; the charge stays for reconciliation.
             try:
                 self.hands.stop(h)
             except (HandsUnreachable, HandsReplyLost):
+                self.fail("placement_stop_unproven")
                 self._quarantine()
             except HandsRefused:
+                self.fail("placement_stop_refused")
                 self._quarantine("remote_refused")
         return "cancel_marked"
 
@@ -854,6 +866,7 @@ class PlacementRun:
         delivery: dict[str, str] | None = None
         with self._locked() as record:
             if record["status"] in TERMINAL or record["committed"]:
+                self._discard_uncommitted_staging(record)  # settled elsewhere: no private staging stays
                 return str(record["status"])
             n = record.get("current_launch")
             found = record["launches"].get(str(n)) if n is not None else None
@@ -940,6 +953,7 @@ class PlacementRun:
         one is ``cancelled`` when marked, else ``crashed`` with its delivery abandoned.
         """
         with self._locked() as record:
+            self._discard_uncommitted_staging(record)  # only a committed run's staging may still be promoted
             if record["status"] in TERMINAL:
                 return str(record["status"])
             if record["committed"]:
@@ -1197,7 +1211,7 @@ class RemoteChild:
             # The durable mark decides the outcome under the lock: a cancel that landed while a reply was in flight
             # ends the wait as cancelled, with the private staging removed, never as the failure.
             if self.run.fail(exc.code) == "cancelled":
-                shutil.rmtree(self.run.import_root / f"{self.n}.partial", ignore_errors=True)
+                shutil.rmtree(self.run.import_root, ignore_errors=True)  # every launch's staging, not only this one
                 self.returncode = -15
                 return self.returncode
             raise
@@ -1207,6 +1221,9 @@ class RemoteChild:
             # A stop this child sent was refused or unanswered: no later reply can prove the unit ended on our word.
             raise PlacementError(self._stop_unproven)
         record = self.run.read()
+        if record["status"] in TERMINAL:
+            # Settled elsewhere (an accepted cancel whose stop is unproven): no later reply changes the outcome.
+            raise PlacementError("placement_settled")
         try:
             reply = self.run.hands.check(record["h"])
         except HandsRefused as exc:
@@ -1417,7 +1434,10 @@ def reconcile(
                 # The stray is established here; its record and quarantine never wait on the stop's reply.
                 report.strays.append(f"{server}/{h}")
                 index.quarantine(server, "stray")
-                hands.stop(h)
+                try:
+                    hands.stop(h)
+                except (HandsReplyLost, HandsRefused):
+                    complete = False  # recorded and quarantined already; the next pass stops it again
         except HandsUnreachable:
             index.quarantine(server, "placement_unreachable")
             report.kept.extend(pending)
@@ -1430,7 +1450,7 @@ def reconcile(
             report.quarantined.append(server)
             continue
         except (HandsReplyLost, HandsRefused) as exc:
-            complete = False  # an unanswered or refused inventory or stray stop: the next pass asks again
+            complete = False  # an unanswered or refused inventory: the next pass asks again
             if isinstance(exc, HandsRefused):
                 index.quarantine(server, "remote_refused")
             report.kept.extend(pending)
