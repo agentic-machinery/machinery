@@ -92,8 +92,11 @@ counted as kills or as covered);
     subinterpreter.
 - A start made through a primitive the hook does not wrap (a `ctypes` call into libc) is not
   recorded; a Python child it starts is still measured.
-- A worker's own record and coverage save at session end are file events a test's audit hook
-  can see, after every test has finished.
+- The pytest workers' audit hooks (tests/conftest.py installs them in every worker) see the
+  worker's recorder file events: its current-test file and spawn records. These are evidence-run
+  files outside the paths those hooks guard; run 47915492536 had no test fail that passed in the
+  first run. A worker with such a hook does not restart its fork children (they stay unknown).
+  Owner: claude-cto.
 - A test that uses a process another test started (a session-scoped server, a multiprocessing
   forkserver an earlier test started) is not seen to start a child: that process's work for it
   is attributed to neither test, as before child measurement. The starting test stays unknown

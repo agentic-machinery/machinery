@@ -35,8 +35,10 @@ start-up is not measured, and once another measurement starts (coverage pauses o
 never touches its coverage again. A child never finishes while another thread is alive, while a
 Python signal handler is set, after an audit hook was added, or at an ``os._exit`` or ``exec``
 whose arguments the native call would convert by running program code: that code could run
-after the save. Every such image is started and never finished. Once a program adds an audit
-hook, the recorder does no file I/O in that process (the hook would see it).
+after the save. Every such image is started and never finished. A child whose program adds an
+audit hook does no more recorder file I/O (the hook would see it), and no process restarts a
+fork child after an audit hook exists or before ``preexec_fn`` runs: those starts are recorded
+unanswered.
 
 Every record is ``<prefix>.process.<pid>.<random>.json``. A ``finished`` record gives the image
 instance, its pid, its test (null for a worker), its binary (``/proc/self/exe``), a digest of its
@@ -107,6 +109,8 @@ _hooked: list[int] = []
 # Set once per interpreter by _install_process_hooks; and once any audit hook is added after it.
 _installed: list[bool] = []
 _audit_hooks: list[bool] = []
+# Threads inside a fork_exec that runs preexec_fn (Python in the forked child before its exec).
+_python_exec_forks: list[int] = []
 
 
 def _write_atomic(path: str, text: str) -> None:
@@ -376,9 +380,7 @@ class _Process:
         """Worker only: the node id now running ("" between tests)."""
         self.test = test
         self.cov.switch_context(test)
-        # Once a program audit hook exists, the hook would see this write: the file was emptied
-        # before the hook was added (_add_audit_hook), so no child is placed from here on.
-        if self.directory and not _audit_hooks:
+        if self.directory:
             path = os.path.join(self.directory, "worker", str(os.getpid()))
             try:
                 _write_atomic(path, test)
@@ -420,9 +422,10 @@ class _Process:
         self.spawns.append(start)
         try:
             start[2] = program()
-            # A program audit hook would see the inspection's and the record's file events: the
-            # start stays unanswered (its test unknown) and nothing is read or written.
-            if _audit_hooks:
+            # In a child whose program added an audit hook, the hook would see the inspection's and
+            # the record's file events: the start stays unanswered and nothing is read or written.
+            # (Such a child never finishes, so its test is unknown anyway.)
+            if _audit_hooks and self.child:
                 return
             start[3], start[4] = launch()
             # After an exec the new image finds its test through the record that placed this process.
@@ -447,7 +450,10 @@ class _Process:
         self.late = False
         if not self.test:
             return
-        measuring = self._measuring()
+        import coverage
+
+        # In memory only (finish reads the worker's current test again before it saves).
+        measuring = not self.abandoned and not self.displaced and coverage.Coverage.current() is self.cov
         self.abandoned = True
         # A child image of the test from here on (a worker's fork child included), never a worker.
         self.child = True
@@ -525,7 +531,15 @@ def _install_spawn_recorder(process: _Process) -> None:
     # Every wrapper claims the start, calls the native function, and inspects its arguments only
     # inside spawned()'s guard, exact types only: recording must not change the launch.
     def fork_exec(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        import _thread
+
         token = process.launching()
+        # preexec_fn (the last of 22 arguments) runs Python in the child before its exec, outside
+        # any measurement: such a start is never answered, and the child is not restarted.
+        python_child = kwargs or len(args) != 22 or args[21] is not None
+        ident = _thread.get_ident()
+        if python_child:
+            _python_exec_forks.append(ident)
         try:
             pid = original(*args, **kwargs)
 
@@ -545,9 +559,14 @@ def _install_spawn_recorder(process: _Process) -> None:
                         return _launch(name, args[0], cwd)
                 return "", ""
 
-            process.spawned(pid, lambda: _program(args[0] if args else None), launch)
+            process.spawned(
+                pid, lambda: _program(args[0] if args else None), (lambda: ("", "")) if python_child else launch
+            )
             return pid
         finally:
+            if python_child:
+                with contextlib.suppress(ValueError):
+                    _python_exec_forks.remove(ident)
             process.launched(token)
 
     def fork(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
@@ -557,7 +576,10 @@ def _install_spawn_recorder(process: _Process) -> None:
             pid = result[0] if type(result) is tuple else result
             # The child restarted itself in the at-fork callback (_after_fork_in_child).
             if pid:
-                process.spawned(pid, lambda: "fork", lambda: (process.executable, process.argv))
+                # A child of a process with audit hooks is not restarted (_after_fork_in_child).
+                process.spawned(
+                    pid, lambda: "fork", lambda: ("", "") if _audit_hooks else (process.executable, process.argv)
+                )
             return result
         finally:
             process.launched(token)
@@ -639,10 +661,13 @@ def _after_fork_in_child() -> None:
     registers; it also runs in a ``subprocess`` child before ``preexec_fn``, whose image then
     execs without finishing (unknown). It never raises (the interpreter would print the error).
     """
+    import _thread
+
     for process in list(_process):
         with contextlib.suppress(Exception):
-            if _audit_hooks:
-                # Its file events would reach the program's audit hook (before preexec_fn, too).
+            if _audit_hooks or _thread.get_ident() in _python_exec_forks:
+                # No restart and no file event the program could see (its audit hooks, or code in
+                # preexec_fn): the parent recorded this start unanswerable, so the test is unknown.
                 process.abandoned = True
             else:
                 process.restart_in_forked_child()
@@ -651,13 +676,6 @@ def _after_fork_in_child() -> None:
 def _add_audit_hook(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     # An audit hook runs during and after a child's save (the save's own file events, os.exec):
     # code it runs then is not measured, so no child image of this process can finish.
-    if not _audit_hooks:
-        # The last recorder I/O this process does before the hook can see it: no child is placed
-        # under this worker's test from now on.
-        for process in _process:
-            if not process.child and process.directory and os.getpid() == process.worker:
-                with contextlib.suppress(OSError):
-                    _write_atomic(os.path.join(process.directory, "worker", str(process.worker)), "")
     _audit_hooks.append(True)
     return original(*args, **kwargs)
 

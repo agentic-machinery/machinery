@@ -34,8 +34,10 @@ save are registered before the program's code runs, so the program's fork callba
 not finish while another thread is alive, while a Python signal handler is set, or once an audit
 hook was added: their code could run after the save. It saves before `os._exit` only for an
 exact `int` status and before an `exec` only for exact path, argv and env types, whose native
-conversion runs no program code. Once a program adds an audit hook, the recorder reads and
-writes nothing more in that process (the hook would see it): its starts stay unanswered. Each
+conversion runs no program code. A child whose program adds an audit hook reads and writes
+nothing more for the recorder (the hook would see it). A `subprocess` start with `preexec_fn`, and
+an `os.fork` in a process with an audit hook, are recorded unanswered and their children are not
+restarted, so no recorder file event precedes `preexec_fn` or the fork child's code. Each
 pytest worker writes a `started` record when it starts and its `finished` one after its save:
 `redundancy` refuses a run in which a worker started and never finished (`worker_record_missing`),
 because that worker's starts and in-process arcs are lost while its tests' children were measured. The hook changes nothing the program can observe
