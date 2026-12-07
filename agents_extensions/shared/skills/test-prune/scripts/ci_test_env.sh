@@ -147,12 +147,31 @@ coverage_shard() {
 }
 
 collect_ids() {
-  # Node ids of the manifest's [run] files in the tests/ tree currently in place.
-  local manifest="$1" out="$2"
-  mapfile -t files < <(run_files "$manifest")
-  "${pytest_env[@]}" "${pytest_cmd[@]}" --collect-only -q "${files[@]}" > "$work/collect.txt" \
-    || die "collection failed for ${manifest}"
-  grep '::' "$work/collect.txt" | sort -u > "$out"
+  # Node ids of the manifest's [run] files in the tests/ tree currently in place, collected in the
+  # same six slices the coverage shards ran, so every collection session matches a CI session.
+  # A module that fails to collect is printed and recorded; the caller then refuses the after-score.
+  local manifest="$1" out="$2" label="$3" shard rc
+  run_files "$manifest" > "$work/collect-all"
+  : > "$out.raw"
+  for shard in 1 2 3 4 5 6; do
+    "$venv/bin/python" -I -B -m lu_machinery.ci.split_tests split --shard "$shard" --of 6 \
+      --durations lu_machinery/ci/pytest-file-durations.json --history /dev/null \
+      < "$work/collect-all" > "$work/collect-slice"
+    mapfile -t files < "$work/collect-slice"
+    [ "${#files[@]}" -gt 0 ] || continue
+    set +e
+    "${pytest_env[@]}" "${pytest_cmd[@]}" --collect-only -q --continue-on-collection-errors "${files[@]}" \
+      > "$work/collect.txt" 2>&1
+    rc=$?
+    set -e
+    grep '::' "$work/collect.txt" >> "$out.raw" || true
+    if [ "$rc" != 0 ]; then
+      echo "::warning::${label} collection slice ${shard} exited ${rc}; its tail follows"
+      tail -n 40 "$work/collect.txt"
+      { grep -E '^ERROR ' "$work/collect.txt" || echo "slice ${shard}: exit ${rc}"; } >> "$work/out/collect-errors-${label}.txt"
+    fi
+  done
+  sort -u "$out.raw" > "$out"
   [ -s "$out" ] || die "collection found no test for ${manifest}"
 }
 
@@ -204,15 +223,19 @@ PY
     "$venv/bin/python" -I "$tools/prune_evidence.py" redundancy --data "$work/combined" --repo-root . \
       --spawned "${spawned[@]}" --junit "${junit[@]}" --out "$out/redundancy.json"
   fi
-  collect_ids "$MANIFEST" "$work/base-ids.txt"
+  collect_ids "$MANIFEST" "$work/base-ids.txt" base
   : > "$out/deleted.txt"
   : > "$out/added.txt"
   if [ "$pr_head" = true ]; then
     mv tests "$work/tests.base"
     cp -a prune-head/tests tests
-    collect_ids "$MANIFEST" "$work/head-ids.txt"
+    collect_ids "$MANIFEST" "$work/head-ids.txt" head
     rm -rf tests
     mv "$work/tests.base" tests
+    if compgen -G "$out/collect-errors-*.txt" > /dev/null; then
+      # A module that did not collect hides its tests from both lists: no deletion evidence.
+      comparable="false"
+    fi
     comm -23 "$work/base-ids.txt" "$work/head-ids.txt" > "$out/deleted.txt"
     comm -13 "$work/base-ids.txt" "$work/head-ids.txt" > "$out/added.txt"
   fi
