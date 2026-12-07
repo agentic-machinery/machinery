@@ -461,6 +461,24 @@ class CoverageIndex:
                         result[ids[context_id]].add((self.files[file_id], line))
         return result
 
+    def coverer_counts(self, keys: Iterable[tuple[str, int]]) -> dict[tuple[str, int], int]:
+        """(package-relative file, line) -> how many tests' arcs touch that line."""
+        wanted: dict[str, set[int]] = defaultdict(set)
+        for relpath, line in keys:
+            wanted[relpath].add(line)
+        seen: dict[tuple[str, int], set[int]] = defaultdict(set)
+        for relpath, lines in wanted.items():
+            file_id = self.file_ids.get(relpath)
+            if file_id is None:
+                continue
+            for context_id, fromno, tono in self.connection.execute(
+                "SELECT context_id, fromno, tono FROM arc WHERE file_id = ?", (file_id,)
+            ):
+                if context_id in self.names:
+                    for line in {fromno, tono} & lines:
+                        seen[(relpath, line)].add(context_id)
+        return {key: len(ids) for key, ids in seen.items()}
+
     def coverers(self, keys: Iterable[tuple[str, int]]) -> dict[tuple[str, int], set[str]]:
         """(package-relative file, line) -> node ids of the tests whose arcs touch that line."""
         wanted: dict[str, set[int]] = defaultdict(set)
@@ -484,17 +502,32 @@ class CoverageIndex:
 def _focus_mutants(
     focus: list[str], index: CoverageIndex, package_root: Path, seed: str, per_test: int
 ) -> list[dict[str, Any]]:
+    """Up to ``per_test`` mutants per focus test, on the lines the fewest other tests cover.
+
+    A deleted test can only have a unique kill where few other tests run, and those mutants are
+    also the cheapest to run (a line run by thousands of tests would time out unattributed).
+    Ties break by the seed, so the choice is deterministic.
+    """
     lines_by_test = index.lines_of(focus)
+    counts = index.coverer_counts({key for keys in lines_by_test.values() for key in keys})
     cache: dict[str, list[dict[str, Any]]] = {}
     chosen: dict[str, dict[str, Any]] = {}
     for test in sorted(set(focus)):
-        candidates: list[dict[str, Any]] = []
-        for relpath, line in sorted(lines_by_test.get(test, ())):
+        lines = sorted(
+            lines_by_test.get(test, ()),
+            key=lambda key: (counts.get(key, 0), _seeded_order(seed, f"{test}\0{key[0]}:{key[1]}")),
+        )
+        picked: list[dict[str, Any]] = []
+        for relpath, line in lines:
+            if len(picked) >= per_test:
+                break
             if relpath not in cache:
                 cache[relpath] = enumerate_mutants(relpath, (package_root / relpath).read_text(encoding="utf-8"))
-            candidates.extend(m for m in cache[relpath] if m["line"] == line)
-        rng = random.Random(_seeded_order(seed, test))
-        for mutant in rng.sample(candidates, min(per_test, len(candidates))):
+            on_line = [m for m in cache[relpath] if m["line"] == line]
+            if on_line:
+                rng = random.Random(_seeded_order(seed, f"{test}\0{relpath}:{line}"))
+                picked.append(rng.choice(on_line))
+        for mutant in picked:
             chosen.setdefault(mutant["id"], dict(mutant, focus=[]))["focus"].append(test)
     return sorted(chosen.values(), key=lambda m: m["id"])
 

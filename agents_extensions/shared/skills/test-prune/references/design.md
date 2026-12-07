@@ -51,8 +51,8 @@ counted as kills or as covered);
 
 ## Known limits
 
-- Mutants per deleted test are sampled (three by default): a unique kill on an unsampled line is
-  possible. Dominance by a kept test bounds the risk for coverage candidates; category deletions
+- Mutants per deleted test are sampled (three by default, on its least-covered lines): a unique
+  kill on an unsampled line is possible. Dominance by a kept test bounds the risk for coverage candidates; category deletions
   without dominance carry it and say so in the PR.
 - Child-process code is not attributed to tests; those tests stay out of coverage evidence.
 - The fixed sample is 96 mutants over 12 modules: a drop is meaningful, an unchanged score is not

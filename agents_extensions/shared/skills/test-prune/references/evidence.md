@@ -46,8 +46,11 @@ Two mutant sets:
 - **Fixed sample**: 12 modules x 8 mutants chosen by the seed (`test-prune-v1`) and the package
   source only, never by tests, so a pull request that changes only tests measures the same
   mutants. Its score must not drop.
-- **Focus mutants**: up to three mutants on the lines each deleted test covers. A focus mutant
-  killed only by deleted tests is a **unique kill**: that test (or a merged replacement) stays.
+- **Focus mutants**: one mutant on each of the three lines the deleted test covers that the
+  fewest other tests cover (ties broken by the seed). A unique kill can only happen where few
+  other tests run, and those mutants are cheap to run; a line run by thousands of tests would
+  time out unattributed. A focus mutant killed only by deleted tests is a **unique kill**: that
+  test (or a merged replacement) stays.
 
 On a labelled pull request the workflow runs both sets on the base, then the same mutants
 against the merge commit's tests (`mutate --reuse`, deleted tests excluded, new tests in the
