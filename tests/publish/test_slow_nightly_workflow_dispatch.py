@@ -1,4 +1,4 @@
-"""Keep slow-nightly and security dispatch exact and reject unregistered inputs."""
+"""Keep allowlisted workflow dispatch exact and reject unregistered inputs."""
 
 import json
 import subprocess
@@ -13,6 +13,13 @@ from lu_machinery.publish import github as pub
 from tests.common.github_cache_isolation import isolate_github_client_cache
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 from tests.opsec_fixtures import CATALOG, synthetic_rules
+
+NO_INPUT_WORKFLOWS = (
+    "pytest-slow-nightly.yml",
+    "security.yml",
+    "test-prune-evidence.yml",
+    "rebind-smoke-report.yml",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -34,19 +41,20 @@ def dispatch_calls(tmp_path, synthetic_opsec, monkeypatch):
     return calls, sender
 
 
-@pytest.mark.parametrize("workflow", ["pytest-slow-nightly.yml", "security.yml"])
-def test_missing_registration_or_wrong_dispatch_request(dispatch_calls, workflow):
+def test_missing_registration_or_wrong_dispatch_request(dispatch_calls):
     """An omitted workflow or a rewritten destination/ref breaks canonical dispatch."""
     calls, sender = dispatch_calls
-    assert pub.main([
-        "workflow-run", "--repo", "unit/public",
-        "--workflow", workflow, "--ref", "reviewed/workflow",
-    ], runner=sender) == 0
+    for workflow in NO_INPUT_WORKFLOWS:
+        assert pub.main([
+            "workflow-run", "--repo", "unit/public",
+            "--workflow", workflow, "--ref", "reviewed/workflow",
+        ], runner=sender) == 0
     assert calls == [
         [
             "gh", "workflow", "run", workflow,
             "--repo", "unit/public", "--ref=reviewed/workflow",
-        ],
+        ]
+        for workflow in NO_INPUT_WORKFLOWS
     ]
 
 
@@ -89,21 +97,21 @@ def test_unknown_workflow_cannot_reach_dispatch(dispatch_calls, capsys, workflow
     assert calls == []
 
 
-@pytest.mark.parametrize("workflow", ["pytest-slow-nightly.yml", "security.yml"])
-def test_unexpected_inputs_and_fields_cannot_reach_dispatch(dispatch_calls, capsys, workflow):
+def test_unexpected_inputs_and_fields_cannot_reach_dispatch(dispatch_calls, capsys):
     """No-input workflow registration must not admit extra inputs or raw fields."""
     calls, sender = dispatch_calls
-    assert pub.main([
-        "workflow-run", "--repo", "unit/public",
-        "--workflow", workflow, "--ref", "main",
-        "--inputs", '{"force": true}',
-    ], runner=sender) == 2
-    assert capsys.readouterr().err == "OPSEC: invalid publisher field inputs.\n"
-    with pytest.raises(gate.PublishBlocked, match=r"^OPSEC: unknown publisher field\.$"):
-        pub.publish(
-            "workflow-run", repo="unit/public", workflow=workflow,
-            ref="main", raw_field="force=true", runner=sender,
-        )
+    for workflow in NO_INPUT_WORKFLOWS:
+        assert pub.main([
+            "workflow-run", "--repo", "unit/public",
+            "--workflow", workflow, "--ref", "main",
+            "--inputs", '{"force": true}',
+        ], runner=sender) == 2
+        assert capsys.readouterr().err == "OPSEC: invalid publisher field inputs.\n"
+        with pytest.raises(gate.PublishBlocked, match=r"^OPSEC: unknown publisher field\.$"):
+            pub.publish(
+                "workflow-run", repo="unit/public", workflow=workflow,
+                ref="main", raw_field="force=true", runner=sender,
+            )
     assert calls == []
 
 
