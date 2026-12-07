@@ -132,17 +132,35 @@ coverage_shard() {
   mapfile -t files < "$work/run-files"
   [ "${#files[@]}" -gt 0 ] || die "shard ${shard} has no file"
   prepare_tests
+  # Every Python process of the test venv runs this hook at start ("python -I" and "env -i" too):
+  # a process started by a test measures itself under that test's node id (prune_pytest_plugin.py).
+  local children="$work/children" hook="$site/prune_child_coverage.pth"
+  mkdir -p "$children"
+  "$venv/bin/python" -I -S -c 'import json, sys; open(sys.argv[1], "w").write(
+    "import prune_pytest_plugin; prune_pytest_plugin.child_startup(%s)\n" % json.dumps(sys.argv[2]))' "$hook" "$children"
   set +e
   "${pytest_env[@]}" PRUNE_COV_DATA="$work/out/cov/coverage" PRUNE_COV_SOURCE=lu_machinery,agents_extensions \
+    PRUNE_CHILD_DIR="$children" \
     "${pytest_cmd[@]}" -p prune_pytest_plugin -n logical --max-worker-restart=0 -q --tb=no -rN \
     --junitxml="$work/out/pytest.xml" "${files[@]}"
   local rc=$?
   set -e
+  rm -f "$hook"
   echo "$rc" > "$work/out/pytest-exit"
   # Test failures are evidence; a run without a report or coverage data is not.
   [ -f "$work/out/pytest.xml" ] || die "pytest (exit ${rc}) wrote no JUnit report"
-  compgen -G "$work/out/cov/coverage.*" > /dev/null || die "pytest (exit ${rc}) wrote no coverage data"
-  echo "shard ${shard}: pytest exit ${rc}, ${#files[@]} file(s)"
+  local data records
+  mapfile -t data < <(find "$work/out/cov" -name 'coverage.*' ! -name '*.json' | sort)
+  [ "${#data[@]}" -gt 0 ] || die "pytest (exit ${rc}) wrote no coverage data"
+  # One data file per measured process (thousands of children): combine them into one for upload.
+  printf '%s\0' "${data[@]}" | xargs -0 "$venv/bin/python" -I -m coverage combine --append \
+    --data-file="$work/out/cov/coverage.shard-${shard}"
+  # One JSON line per measuring process; a record that was cut off mid-write stays a ".partial".
+  find "$work/out/cov" -name 'coverage.process.*.json' -print0 | sort -z | xargs -0 cat > "$work/out/processes.jsonl"
+  records="$(find "$work/out/cov" -name 'coverage.process.*.json' | wc -l)"
+  find "$work/out/cov" -name 'coverage.process.*.json' -delete
+  [ "$records" -gt 0 ] || die "pytest (exit ${rc}) wrote no process record"
+  echo "shard ${shard}: pytest exit ${rc}, ${#files[@]} file(s), ${#data[@]} data file(s), ${records} process record(s)"
 }
 
 collect_ids() {
@@ -219,10 +237,10 @@ PY
   [ "${#data[@]}" -gt 0 ] || die "no coverage data downloaded"
   "$venv/bin/python" -I -m coverage combine --keep --data-file="$work/combined" "${data[@]}"
   if [ "$leg" = 1 ]; then
-    mapfile -t spawned < <(find "$work/shards" -path '*/cov/coverage.spawned.*.json' | sort)
+    mapfile -t processes < <(find "$work/shards" -name processes.jsonl | sort)
     mapfile -t junit < <(find "$work/shards" -name pytest.xml | sort)
     "$venv/bin/python" -I "$tools/prune_evidence.py" redundancy --data "$work/combined" --repo-root . \
-      --spawned "${spawned[@]}" --junit "${junit[@]}" --out "$out/redundancy.json"
+      --processes "${processes[@]}" --junit "${junit[@]}" --out "$out/redundancy.json"
   fi
   collect_ids "$MANIFEST" "$work/base-ids.txt" base
   : > "$out/deleted.txt"

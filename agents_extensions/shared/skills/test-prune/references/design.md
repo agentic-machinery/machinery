@@ -30,7 +30,7 @@ contexts and mutmut for mutants, read by hand. What was kept and what was ruled 
 
 - Evidence decides, models sort and explain: a deletion needs coverage dominance or a category
   rule, and zero unique kills, measured on CI (`evidence.md`).
-- Unknown is never green: tests that start children, cover no measured code or did not pass are
+- Unknown is never green: tests with an unmeasured child process, no measured code or no pass are
   never "redundant".
 - Measure the base and the PR's merge commit with the same mutants; refuse an after-score when
   anything outside the tests and this skill differs.
@@ -38,6 +38,19 @@ contexts and mutmut for mutants, read by hand. What was kept and what was ruled 
 - The swarm is input, not gate: on the first machinery run the Haiku batches proposed very
   little (most tests cite an issue, which the protected rule then covered). Measured candidates
   go to the frontier check directly.
+
+## Child-process coverage (card #2254)
+
+The simplest option is coverage.py's own subprocess support (`[run] patch = subprocess`, which
+passes its configuration to children in `COVERAGE_PROCESS_CONFIG` and starts them from its
+`.pth` file), with the worker updating that variable per test. It fails here: the tests and the
+code they run start children with `env -i` or an explicit `env=` (231 test files pass `env=`),
+so the variable never reaches most children, and it gives no way to tell a measured child from
+a missed one. The design keeps coverage.py's `.pth` start-up and static contexts, and replaces
+only the environment hand-off: spawn records and the worker's current node id in a directory
+named in the `.pth` line, found through the process's parent chain. One file
+(`prune_pytest_plugin.py`) holds the plugin and the child hook; the process records (one JSON
+object per measuring process) let `redundancy` check every child start against a measurement.
 
 ## Charter rules touched
 
@@ -54,6 +67,14 @@ counted as kills or as covered);
 - Mutants per deleted test are sampled (three by default, on its least-covered lines): a unique
   kill on an unsampled line is possible. Dominance by a kept test bounds the risk for coverage candidates; category deletions
   without dominance carry it and say so in the PR.
-- Child-process code is not attributed to tests; those tests stay out of coverage evidence.
+- Child processes are attributed only when every one is a measured Python process of the test
+  venv. Non-Python children (git, bash, node), other interpreters, sandboxes that hide the
+  record directory and processes killed before they save keep their tests unknown; the report
+  names the programs. A child started by a background thread at a test boundary can be
+  attributed to the next test; its own test then shows the start unanswered (unknown), so the
+  error never makes a test look covered by its own children.
+- A child placed through a pid: a pid reused within one shard could place an unrelated process,
+  which the spawner check (the record's spawner must be the process's parent) rejects in all
+  but contrived cases.
 - The fixed sample is 96 mutants over 12 modules: a drop is meaningful, an unchanged score is not
   proof that nothing was lost elsewhere.

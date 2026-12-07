@@ -44,9 +44,9 @@ def _junit(path: Path, tests: list[str]) -> Path:
 
 
 def test_empty_coverage_test_is_never_a_deletion_candidate(tmp_path):
-    """Defect class: a test with no measured arc, or whose work runs in a child process, has an empty
-    or partial covered set that is vacuously a subset of every other test's, so it would be reported
-    redundant although coverage never saw what it checks."""
+    """Defect class: a test with no measured arc, or whose work runs partly in a child process that
+    was not measured, has an empty or partial covered set that is vacuously a subset of every other
+    test's, so it would be reported redundant although coverage never saw what it checks."""
     full = "tests/test_m.py::test_full"
     no_arc = "tests/test_m.py::test_runs_only_unmeasured_code"
     child = "tests/test_m.py::test_starts_a_child"
@@ -56,14 +56,20 @@ def test_empty_coverage_test_is_never_a_deletion_candidate(tmp_path):
         child: {(-1, 1), (1, 2)},
         subset: {(-1, 1), (1, 2)},
     })
-    spawned = tmp_path / "spawned.json"
-    spawned.write_text(json.dumps([child]), encoding="utf-8")
+    # The worker saw two starts: a measured Python child (pid 11) and git (pid 12), which is not.
+    processes = tmp_path / "processes.jsonl"
+    processes.write_text(
+        json.dumps({"pid": 10, "test": None, "spawns": [[child, 11, "python"], [child, 12, "git"]]}) + "\n"
+        + json.dumps({"pid": 11, "test": child, "spawns": []}) + "\n",
+        encoding="utf-8",
+    )
     junit = _junit(tmp_path / "pytest.xml", [full, no_arc, child, subset])
 
-    tests = evidence.redundancy(data, [spawned], [junit], max_dominator_checks=50)["tests"]
+    tests = evidence.redundancy(data, [processes], [junit], max_dominator_checks=50)["tests"]
 
     assert tests[no_arc]["coverage_evidence"] == "unknown_no_measured_arc"
-    assert tests[child]["coverage_evidence"] == "unknown_spawned_child"
+    assert tests[child]["coverage_evidence"] == "unknown_unmeasured_child"
+    assert (tests[child]["measured_processes"], tests[child]["unmeasured_programs"]) == (1, ["git"])
     for unknown in (no_arc, child):
         assert tests[unknown]["coverage_candidate"] is False
         assert tests[unknown]["dominated_by"] is None
