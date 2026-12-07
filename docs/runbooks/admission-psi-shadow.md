@@ -78,13 +78,13 @@ The Infra driver owns the live one-day comparison and subsequent calibration jud
 Injected calendar-day tests verify the reporter but do not replace that measured trace.
 An enforcement change requires a separate approved delivery.
 
-## Calibrated `lu.slice` worker memory reserves (#2121)
+## Calibrated `lu.slice` worker memory reserves (#2121, #2219)
 
 The shared `lu.slice` pool check (#9975, #2107) prevents bursts of any mode (read-only,
 orchestrator, or write-capable) from over-committing `lu.slice` `memory.high` (`memory.max`
 when `high` is unset). Instead of charging one flat reserve to every live worker forever,
 `dispatch_admission` books each worker from a configurable `(provider, mode)` reserve matrix
-and decays warm, measured scopes toward a per-worker monotone non-cache high-water mark:
+and adjusts warm, measured scopes using their recent non-cache memory:
 
 - **Fallback reserve (`DISPATCH_WORKER_MEM_RESERVE_GIB`, default `2.5` GiB):** Fail-closed
   reserve used for unknown providers, unknown modes, malformed `orchestrator` metadata, and
@@ -99,35 +99,30 @@ and decays warm, measured scopes toward a per-worker monotone non-cache high-wat
 - **Warm-worker decay (`DISPATCH_WORKER_MEM_WARMUP_S` default `60`,
   `DISPATCH_WORKER_MEM_DECAY_MARGIN` default `1.25`,
   `DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB` default `0.25`):**
-  - Read-only and orchestrator classes always decay. Write-capable classes (`workspace-write`,
-    `danger`) decay only while the host test-slot pool (`lu_machinery/common/test_slots.py`)
-    is readable and reports its free slots and every holder's task id (admission-reserve-fix).
-    Their high-water mark leaves out every sample taken while the worker holds test slots, so
-    a test burst never becomes its standing reserve. A write worker never sampled outside a
-    test burst keeps its full class reserve. A disabled, unreadable or unattributed pool
-    keeps every write worker at its full class reserve and books no burst pool; its stored
-    high-water mark is kept, not pruned, for the next readable cycle.
+  - All known provider classes use the same formula once their scopes warm. Write-capable
+    classes (`workspace-write`, `danger`) also require the test-slot pool to report its size
+    and holders. Samples taken during a slot hold contribute to measured pool use but stay
+    out of the worker's steady peak. Without a readable slot pool or any recent sample
+    outside the worker's test burst, those workers keep their full class reserve.
   - Warm-up age is measured strictly from `provider_started_at` (written when the provider
     process starts), never from `started_at` (admission time, which includes worktree/setup
     delay). Missing, unparsable, or future `provider_started_at` never decays.
-  - Every admission evaluation records a monotone per-worker non-cache high-water mark
-    (`max(prior_hwm, memory.current - active_file - inactive_file)`) for live `read-only`
-    and `orchestrator` workers keyed by `task_id:run_nonce` in
-    `dispatch-admission-hwm.state` beside the admission lock (no `.json` suffix; writers
-    serialize on `dispatch-admission-hwm.lock` with a 2 s bounded timeout and write
-    atomically via temp file + `fsync` + `os.replace`, pruned to currently live workers;
-    `record_shadow=False` callers read lock-free via `O_NOFOLLOW`).
-  - Once `provider_started_at` age reaches `warmup_s`, a scoped `read-only` or
-    `orchestrator` worker of a known class decays to
-    `min(initial_class_reserve, max(ceil(hwm * margin), floor))`. Malformed JSON logs a
-    warning, self-heals to the current live samples for subsequent calls, and fails closed
-    (no decay) for the corrupted evaluation. Symlinks, non-regular files, missing run
-    identity, or lock/I/O failures log a warning and fail closed (no decay) without
-    modifying the path.
-  - Linux cgroup v2 `memory.peak` is intentionally not used because it latches reclaimable
-    file page cache (`active_file + inactive_file`) across the scope's lifetime, inflating
-    apparent peaks by 5–24× over non-reclaimable memory and reproducing flat-reserve
-    starvation.
+  - Admission keeps each live worker's peak from the current and previous 60-second
+    windows (`DISPATCH_WORKER_MEM_PEAK_WINDOW_S` in `lu_machinery/config.py`). Once
+    warm, the worker books
+    `min(initial_class_reserve, max(ceil(recent_peak * margin), floor))`. A sampled
+    peak affects checks for 60 to 120 seconds, depending on when the sample falls in
+    its window. The peak comes from non-cache scope observations
+    (`memory.current - active_file - inactive_file`). Linux cgroup v2 `memory.peak`
+    includes file cache. The margin, floor and shared burst budget continue to cover
+    expected growth. Admission samples can miss a burst between checks.
+  - The state is keyed by sample window and worker run in
+    `dispatch-admission-recent-peaks.state`. On first use the previous lifetime peaks
+    use the old state's last write time and expire on the same schedule. Writers keep the existing
+    bounded lock and atomic replacement. Report-only callers read the state without
+    writing. Corrupt state uses full class reserves for that decision and is rebuilt
+    from current samples by the next writer. An unsafe or unreadable file and a state
+    timestamp ahead of the clock also use full class reserves.
 - **Shared test-burst pool (`DISPATCH_TEST_SLOT_MEM_GIB`, default `0.5`):** The test
   bursts that decayed write workers gave up are booked once, as
   `min(max(test slots x DISPATCH_TEST_SLOT_MEM_GIB - burst already measured, 0), pending
@@ -163,7 +158,9 @@ and decays warm, measured scopes toward a per-worker monotone non-cache high-wat
   `pool_committed_gib`, `pool_pending_gib`, `pool_measured_worker_bytes`,
   `pool_unmeasured_workers`, `pool_decayed_workers`, `pool_burst_gib`,
   `pool_decayed_write_workers`, `pool_admission_limit_gib`, `write_admission_headroom_gib`
-  and `pool_feasibility_warning`. Disk, subscription meter,
+  and `pool_feasibility_warning`. A memory refusal also lists the measured
+  memory, unused reserve and any unmeasured workers for each worker class.
+  Disk, subscription meter,
   `MemAvailable`, load, test-slot queue, `memory.high`, and release-pause hard stops are
   unchanged.
 

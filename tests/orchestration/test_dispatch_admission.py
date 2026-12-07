@@ -1194,6 +1194,7 @@ def test_pool_check_reserves_memory_for_every_live_worker_of_any_mode(tmp_path, 
         assert failure.startswith("lu.slice committed memory 19.0 GiB (non-cache use 10.0 GiB plus 9.0 GiB")
         assert "5 live worker(s) of every mode" in failure
         assert "exceeds MemoryHigh 21.0 GiB" in failure
+        assert "default [5.00 GiB measured, 9.00 GiB unused reserve, 3 unmeasured]" in failure
         record = decision.to_record()
         assert record["live_workers"] == 5
         assert record["pool_committed_gib"] == 19.0
@@ -1259,8 +1260,7 @@ def test_readonly_cloud_worker_uses_mode_reserve(tmp_path, probe, monkeypatch):
     assert record["pool_pending_gib"] == pytest.approx(1.31, abs=0.02)
     assert record["pool_committed_gib"] == pytest.approx(7.31, abs=0.02)
 
-    # Monotone HWM retention for read-only workers: warm-agy spikes to 0.40 GiB then dips to 0.25 GiB;
-    # its HWM stays 0.40 GiB (effective 0.50 GiB, pending 0.25 GiB instead of 0.0625 GiB).
+    # A sampled spike keeps its reserve through the next window, then expires.
     _fake_pool(pool / "lu-dispatch.slice" / "warm-agy.scope", current=int(0.40 * _GIB), file_cache=0)
     adm.evaluate("read-only", tasks, pid_alive=lambda _pid: True, thresholds=_LIMITS, now=now, agent="agy")
     _fake_pool(pool / "lu-dispatch.slice" / "warm-agy.scope", current=int(0.25 * _GIB), file_cache=0)
@@ -1268,6 +1268,17 @@ def test_readonly_cloud_worker_uses_mode_reserve(tmp_path, probe, monkeypatch):
         "read-only", tasks, pid_alive=lambda _pid: True, thresholds=_LIMITS, now=now, agent="agy", record_shadow=False,
     )
     assert after_dip.to_record()["pool_pending_gib"] == pytest.approx(1.50, abs=0.02)
+    window = timedelta(seconds=adm.config.DISPATCH_WORKER_MEM_PEAK_WINDOW_S)
+    next_window = adm.evaluate(
+        "read-only", tasks, pid_alive=lambda _pid: True, thresholds=_LIMITS, now=now + window, agent="agy",
+    )
+    after_expiry = adm.evaluate(
+        "read-only", tasks, pid_alive=lambda _pid: True, thresholds=_LIMITS, now=now + 2 * window, agent="agy",
+        record_shadow=False,
+    )
+    # Claude is now warm too. After the peak expires, only current memory plus the margin/floor is booked.
+    assert next_window.to_record()["pool_pending_gib"] == pytest.approx(0.375, abs=0.01)
+    assert after_expiry.to_record()["pool_pending_gib"] == pytest.approx(0.1875, abs=0.01)
 
     # Reserve matrix and decay settings come from configuration/env, not hardcoded host constants.
     custom = adm.load_thresholds({
@@ -1545,7 +1556,7 @@ def test_replay_2026_12_06_warm_writers_leave_room_for_canaries_and_reviews(tmp_
 def test_write_worker_test_burst_stays_out_of_its_high_water_mark(tmp_path, probe, monkeypatch):
     """Defect class: a sampled test burst becoming a warm write worker's standing reserve (admission-reserve-fix).
 
-    A write worker sampled while it holds test slots must keep its steady high-water mark, or every writer that ran
+    A write worker sampled while it holds test slots must keep its recent steady peak, or every writer that ran
     tests books its burst again and the over-commit returns. The shared burst pool never books more than the class
     reserves the decayed writers gave up, and a writer never sampled outside a test burst keeps its class reserve.
     """
@@ -1586,8 +1597,7 @@ def test_write_worker_test_burst_stays_out_of_its_high_water_mark(tmp_path, prob
     assert entry.burst_released_bytes == int(2.5 * _GIB) - int(2.2 * _GIB)
     assert burst.burst_pool_bytes == entry.burst_released_bytes
     assert burst.pending_bytes == int(2.5 * _GIB) - int(2.2 * _GIB)  # never above the un-decayed booking
-    stored = json.loads((tasks / adm.POOL_HWM_STATE_NAME).read_text(encoding="utf-8"))
-    assert stored == {"writer:nonce-writer": int(0.4 * _GIB)}
+    assert account(_burst_slots("writer"), record=False).workers[0].measured_hwm_bytes == int(0.4 * _GIB)
 
     _fake_pool(scope, current=int(0.4 * _GIB), file_cache=0)
     after = account(_burst_slots())
@@ -1701,7 +1711,7 @@ def test_write_admission_keeps_read_only_headroom_and_fails_closed_without_slot_
     assert turn.pool_feasibility_warning is None
 
     # Unreadable or unattributed test-slot pool: warm writers keep their full class reserve and no burst pool is
-    # booked; a stored high-water mark survives the unreadable cycle.
+    # booked; a recent peak survives the unreadable cycle.
     _fake_pool(pool, current=6 * _GIB, file_cache=0, high=24 * _GIB)
     _fake_pool(pool / "lu-dispatch.slice" / "writer.scope", current=int(0.4 * _GIB), file_cache=0)
     _record(tasks, "writer", pid=11, mode="workspace-write", agent="claude", launch_mode="scope",
@@ -1719,8 +1729,11 @@ def test_write_admission_keeps_read_only_headroom_and_fails_closed_without_slot_
                                             slots=unknown)
         assert closed.decayed_write_workers == 0 and closed.burst_pool_bytes == 0
         assert closed.pending_bytes == int(2.5 * _GIB) - int(0.4 * _GIB)
-    stored = json.loads((tasks / adm.POOL_HWM_STATE_NAME).read_text(encoding="utf-8"))
-    assert stored == {"writer:nonce-writer": int(0.4 * _GIB)}
+    restored = adm.summarize_pool_pending(
+        workers, limits, pool, now=now, tasks_dir=tasks, slots=_burst_slots("writer"),
+    )
+    assert restored.decayed_write_workers == 1
+    assert restored.workers[0].measured_hwm_bytes == int(0.4 * _GIB)
 
 
 def test_replay_2026_12_04_admits_review_and_refuses_56_batch_fanout(tmp_path, probe, monkeypatch):

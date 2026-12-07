@@ -81,19 +81,22 @@ DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB: dict[str, float] = {
     "grok:danger": 2.0,
     "opencode:danger": 2.0,
 }
-# Warm-worker reserve decay (#2121, admission-reserve-fix): once a scoped worker
+# Warm-worker reserve decay (#2121, #2219): once a scoped worker
 # of a known class has run at least DISPATCH_WORKER_MEM_WARMUP_S seconds since
 # provider_started_at with readable cgroup memory.current and memory.stat, its
 # reserve decays from its initial class reserve to
-# min(initial, max(monotone_nonreclaimable_hwm * margin, floor)).
+# min(initial, max(recent_nonreclaimable_peak * margin, floor)). Track the
+# current and previous sample windows, so a peak is retained for one to two
+# windows and then stops affecting admission.
 # Read-only and orchestrator workers always decay this way. Write-capable
 # workers (workspace-write, danger) decay only while the host test-slot pool is
 # readable: their high-water mark leaves out samples taken while they hold test
 # slots, and the test bursts they gave up are booked once, in a shared burst pool
 # (below). Raw cgroup memory.peak includes reclaimable file page cache and is not
-# used. Missing cgroup data, missing provider_started_at, an unreadable HWM store
+# used. Missing cgroup data, missing provider_started_at, an unreadable peak store
 # or an unreadable test-slot pool never decays and fails closed.
 DISPATCH_WORKER_MEM_WARMUP_S = 60.0
+DISPATCH_WORKER_MEM_PEAK_WINDOW_S = 60
 DISPATCH_WORKER_MEM_DECAY_MARGIN = 1.25
 DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB = 0.25
 # Shared test-burst pool (admission-reserve-fix): non-cache memory booked per

@@ -45,13 +45,13 @@ fills the same memory pool.
   non-cache peaks with a safety margin). Write-capable classes
   (``workspace-write``, ``danger``) decay only while the host test-slot pool
   attributes their test bursts: samples taken while they hold test slots stay
-  out of their high-water mark, and the bursts they gave up are booked once, as
+  out of their recent peak, and the bursts they gave up are booked once, as
   ``min(slots * DISPATCH_TEST_SLOT_MEM_GIB - burst already measured, reserve given
   up)``. Once a
   scoped worker of a known class has run at least :data:`ENV_WORKER_MEM_WARMUP_S`
   seconds since ``provider_started_at`` with readable non-cache cgroup memory,
-  its reserve decays toward ``max(nonreclaimable_hwm * margin, floor)`` using a
-  per-worker monotone non-cache high-water mark stored atomically in
+  its reserve decays toward ``max(recent_nonreclaimable_peak * margin, floor)``
+  using the current and previous sample windows stored atomically in
   :data:`POOL_HWM_STATE_NAME` (capped at its initial class reserve; raw cgroup
   ``memory.peak`` includes reclaimable page cache and is not used). Unknown
   providers or modes, malformed orchestrator metadata, and launched workers
@@ -256,11 +256,13 @@ _MAX_RELEASE_HOLD_S = 3600.0
 # the shorter backoff. The state file sits beside the admission lock and has
 # no ``.json`` suffix, so task-record scans never read it.
 DISK_ALERT_STATE_NAME = "dispatch-admission-disk-alert.state"
-# Monotone non-cache high-water marks per live API-bound worker (#2121), beside
-# the admission lock and without a ``.json`` suffix so task-record scans never
-# read them. Writers serialize on POOL_HWM_LOCK_NAME and replace atomically.
-POOL_HWM_STATE_NAME = "dispatch-admission-hwm.state"
+# Recent non-cache peaks per live worker (#2219). Keep a separate state file
+# so in-flight older runtimes can continue using their lifetime high-water marks.
+# Neither file has a .json suffix. Both writers take the same lock.
+_LEGACY_POOL_HWM_STATE_NAME = "dispatch-admission-hwm.state"
+POOL_HWM_STATE_NAME = "dispatch-admission-recent-peaks.state"
 POOL_HWM_LOCK_NAME = "dispatch-admission-hwm.lock"
+_POOL_HWM_BUCKET = "latest_bucket"
 _POOL_HWM_MAX_BYTES = 1024 * 1024
 _POOL_HWM_LOCK_TIMEOUT_S = 2.0
 _POOL_HWM_LOCK_POLL_S = 0.01
@@ -1267,31 +1269,32 @@ def _reserve_class_write(reserve_class: str) -> bool:
     return bool(sep) and mode in _BURST_DECAYABLE_RESERVE_MODES
 
 
-def _read_hwm_state_file(state_path: Path) -> tuple[dict[str, int] | None, str | None]:
-    """Read ``state_path`` safely via ``O_NOFOLLOW`` + ``S_ISREG``; returns ``(map_or_None, error_kind)``.
+def _read_hwm_state_file(state_path: Path) -> tuple[dict[str, int] | None, str | None, float | None]:
+    """Return the samples, error kind and file modification time.
 
     ``error_kind`` is ``None`` on success or absent file (returns ``{}``), ``"malformed"`` on corrupt
     content (safe for a writer to self-heal after failing closed on this cycle), or ``"unsafe"`` on
     symlinks, non-regular files, or OS errors (never overwritten).
     """
     try:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         fd = os.open(state_path, flags)
     except FileNotFoundError:
-        return {}, None
+        return {}, None, None
     except OSError:
-        return None, "unsafe"
+        return None, "unsafe", None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None, "unsafe"
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None, "unsafe", None
         parsed = _read_hwm_map(fd)
     except OSError:
-        return None, "unsafe"
+        return None, "unsafe", None
     finally:
         os.close(fd)
     if parsed is None:
-        return None, "malformed"
-    return parsed, None
+        return None, "malformed", None
+    return parsed, None, info.st_mtime
 
 
 def _write_hwm_state_atomic(tasks_dir: Path, state_path: Path, data: Mapping[str, int]) -> bool:
@@ -1352,9 +1355,10 @@ def _load_and_update_pool_hwm(
     workers: tuple[Mapping[str, Any], ...],
     measured_by_index: Mapping[int, int],
     *,
+    now: datetime,
     write: bool,
 ) -> dict[str, int] | None:
-    """Read (and when ``write=True``, atomically update/prune) live worker non-cache HWMs (#2121).
+    """Keep live workers' non-cache peaks from the current and previous time buckets.
 
     Readers open the atomically replaced file lock-free via ``O_NOFOLLOW`` + ``S_ISREG``.
     Writers serialize on :data:`POOL_HWM_LOCK_NAME` with a bounded timeout and write via
@@ -1363,70 +1367,71 @@ def _load_and_update_pool_hwm(
     corrupted evaluation fails closed. Symlinks, non-regular files, and OS/lock errors log a
     warning and return ``None`` without touching the target.
     """
-    live_keys: dict[int, str] = {}
-    for idx, state in enumerate(workers):
-        if (key := _worker_hwm_key(state)) is not None:
-            live_keys[idx] = key
+    live_keys = {idx: key for idx, state in enumerate(workers) if (key := _worker_hwm_key(state)) is not None}
+    current_samples: dict[str, int] = {}
+    for idx, measured in measured_by_index.items():
+        if idx in live_keys:
+            key = live_keys[idx]
+            current_samples[key] = max(current_samples.get(key, 0), measured)
     if tasks_dir is None:
-        return {live_keys[i]: m for i, m in measured_by_index.items() if i in live_keys}
+        return current_samples
+    bucket = math.floor(now.timestamp() / config.DISPATCH_WORKER_MEM_PEAK_WINDOW_S)
     state_path = tasks_dir / POOL_HWM_STATE_NAME
-    if not write:
-        existing, err = _read_hwm_state_file(state_path)
-        if existing is None:
-            _logger.warning("dispatch admission: %s unreadable (%s); skipping warm decay", POOL_HWM_STATE_NAME, err)
-            return None
-        merged = dict(existing)
-        for idx, measured in measured_by_index.items():
-            if idx in live_keys:
-                key = live_keys[idx]
-                merged[key] = max(merged.get(key, 0), measured)
-        return merged
-
-    if not tasks_dir.is_dir():
-        return {live_keys[i]: m for i, m in measured_by_index.items() if i in live_keys}
-    if not live_keys:
-        try:
-            state_path.lstat()
-        except FileNotFoundError:
+    lock_fd = None
+    if write:
+        if not tasks_dir.is_dir():
+            return current_samples
+        if not live_keys and not state_path.exists():
             return {}
-        except OSError:
+        lock_fd = _acquire_hwm_lock(tasks_dir / POOL_HWM_LOCK_NAME)
+        if lock_fd is None:
+            _logger.warning("dispatch admission: %s busy or unavailable; skipping warm decay", POOL_HWM_LOCK_NAME)
             return None
-    lock_fd = _acquire_hwm_lock(tasks_dir / POOL_HWM_LOCK_NAME)
-    if lock_fd is None:
-        _logger.warning("dispatch admission: %s busy or unavailable; skipping warm decay", POOL_HWM_LOCK_NAME)
-        return None
     try:
-        existing, err = _read_hwm_state_file(state_path)
-        active_set = set(live_keys.values())
-        current_samples: dict[str, int] = {}
-        for idx, measured in measured_by_index.items():
-            if idx in live_keys:
-                key = live_keys[idx]
-                current_samples[key] = max(current_samples.get(key, 0), measured)
+        existing, err, _ = _read_hwm_state_file(state_path)
+        if existing and _POOL_HWM_BUCKET not in existing:
+            existing, err = None, "malformed"
+        elif existing == {}:
+            # The legacy file's last write bounds the age of its newest sample.
+            legacy, err, written_at = _read_hwm_state_file(tasks_dir / _LEGACY_POOL_HWM_STATE_NAME)
+            if legacy is None:
+                existing = None
+            elif written_at is not None:
+                legacy_bucket = math.floor(written_at / config.DISPATCH_WORKER_MEM_PEAK_WINDOW_S)
+                existing = {
+                    _POOL_HWM_BUCKET: legacy_bucket,
+                    **{f"{legacy_bucket}/{key}": legacy[key] for key in live_keys.values() if key in legacy},
+                }
         if existing is None:
-            if err == "malformed":
-                _logger.warning(
-                    "dispatch admission: %s malformed; resetting to current samples and skipping warm decay this cycle",
-                    POOL_HWM_STATE_NAME,
-                )
-                _write_hwm_state_atomic(tasks_dir, state_path, current_samples)
-            else:
-                _logger.warning(
-                    "dispatch admission: %s unsafe or unreadable; skipping warm decay", POOL_HWM_STATE_NAME
+            _logger.warning("dispatch admission: peak state %s; skipping warm decay", err)
+            if write and err == "malformed":
+                _write_hwm_state_atomic(
+                    tasks_dir, state_path,
+                    {_POOL_HWM_BUCKET: bucket, **{f"{bucket}/{key}": value for key, value in current_samples.items()}},
                 )
             return None
-        updated: dict[str, int] = {key: value for key, value in existing.items() if key in active_set}
-        for key, measured in current_samples.items():
-            updated[key] = max(updated.get(key, 0), measured)
-        if not _write_hwm_state_atomic(tasks_dir, state_path, updated):
+        if existing.get(_POOL_HWM_BUCKET, bucket) > bucket:
+            _logger.warning("dispatch admission: peak state is ahead of the clock; skipping warm decay")
+            return None
+        updated = {_POOL_HWM_BUCKET: bucket}
+        peaks: dict[str, int] = {}
+        for key in set(live_keys.values()):
+            previous_key = f"{bucket - 1}/{key}"
+            current_key = f"{bucket}/{key}"
+            if previous_key in existing:
+                updated[previous_key] = existing[previous_key]
+            if current_key in existing or key in current_samples:
+                updated[current_key] = max(existing.get(current_key, 0), current_samples.get(key, 0))
+            if previous_key in updated or current_key in updated:
+                peaks[key] = max(updated.get(previous_key, 0), updated.get(current_key, 0))
+        if write and not _write_hwm_state_atomic(tasks_dir, state_path, updated):
             _logger.warning("dispatch admission: could not update %s; skipping warm decay", POOL_HWM_STATE_NAME)
             return None
-        return updated
+        return peaks
     finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
-            os.close(lock_fd)
+        if lock_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(lock_fd)
 
 
 def worker_nonreclaimable_bytes(state: Mapping[str, Any], pool_dir: Path) -> int | None:
@@ -1503,11 +1508,11 @@ def account_live_worker(
     - A scoped ``read-only`` or ``orchestrator`` worker of a known class with readable ``memory.current``/``memory.stat``
       starts at its class reserve and decays to ``min(class_reserve, max(ceil(hwm * margin), floor))`` once it has run
       at least ``warmup_s`` seconds since ``provider_started_at`` (never ``started_at``, which is admission time),
-      using its monotone non-cache high-water mark from ``hwm_by_key``. Missing/future ``provider_started_at``,
+      using its recent non-cache peak from ``hwm_by_key``. Missing/future ``provider_started_at``,
       missing run identity, or an unavailable HWM store (``hwm_by_key is None``) never decays.
-    - With ``burst_accounting`` a scoped write-capable worker decays the same way (admission-reserve-fix). While it
-      holds test slots (``in_test_burst``) its current sample stays out of its high-water mark, so a test burst
-      does not become its standing reserve; with no sample outside a test burst it keeps its class reserve. The
+    - With ``burst_accounting`` a scoped write-capable worker decays the same way. While it
+      holds test slots (``in_test_burst``) its current sample stays out of its recent peak, so a test burst
+      does not become its standing reserve; with no recent sample outside a test burst it keeps its class reserve. The
       pending reserve a decayed write worker gives up, ``max(initial - measured, 0) - pending``, is reported as
       ``burst_released_bytes`` for the shared burst pool.
     """
@@ -1522,7 +1527,7 @@ def account_live_worker(
     if current_measured is None:
         effective = initial_bytes if is_prelaunch_hold else fallback_bytes
         return WorkerReserveAccounting(
-            reserve_class=reserve_class if is_prelaunch_hold else "unmeasured",
+            reserve_class=reserve_class,
             initial_reserve_bytes=initial_bytes,
             effective_reserve_bytes=effective,
             measured_nonreclaimable_bytes=None,
@@ -1576,7 +1581,7 @@ def summarize_pool_pending(
     """Summarize calibrated reserves and pending bytes across all live workers (#2121).
 
     With ``slots`` that attribute test bursts (:attr:`SlotQueueProbe.burst_accounting`), warm write workers decay
-    toward their high-water mark outside test bursts, and ONE shared burst pool books their test bursts
+    toward their recent peak outside test bursts, and one shared pool books their test bursts
     (admission-reserve-fix): ``pool_size * test_slot_mem_gib``, less the burst memory the decayed write workers
     already use above their decayed reserves (measured, so already in the pool's use), and never more than the
     pending reserve their decay gave up. Committed memory therefore never drops when slots are taken before
@@ -1597,14 +1602,13 @@ def summarize_pool_pending(
         _reserve_class_write(reserve_class) and str(state.get("task_id")) in (holders or frozenset())
         for state, reserve_class in zip(worker_list, classes, strict=True)
     ]
-    # Write workers stay in the store while burst accounting is unknown, so one unreadable slot pool does not
-    # prune their high-water marks; only their samples are left out then.
+    # Keep recent write samples while burst accounting is unknown, but do not add new samples.
     tracked_index = [
         idx for idx, reserve_class in enumerate(classes)
         if _reserve_class_decayable(reserve_class, burst_accounting=True)
     ]
     decayable_workers = tuple(worker_list[idx] for idx in tracked_index)
-    # A write worker's sample during its test burst, or with bursts unattributed, never enters its high-water mark.
+    # A write worker's sample during its test burst, or with bursts unattributed, never enters its recent peak.
     decayable_measured = {
         new_idx: measured_by_index[orig_idx]
         for new_idx, orig_idx in enumerate(tracked_index)
@@ -1612,7 +1616,9 @@ def summarize_pool_pending(
         and not in_burst[orig_idx]
         and (burst_accounting or not _reserve_class_write(classes[orig_idx]))
     }
-    hwm_by_key = _load_and_update_pool_hwm(tasks_dir, decayable_workers, decayable_measured, write=record_hwm)
+    hwm_by_key = _load_and_update_pool_hwm(
+        tasks_dir, decayable_workers, decayable_measured, now=clock, write=record_hwm,
+    )
     entries = tuple(
         account_live_worker(
             state,
@@ -3569,12 +3575,25 @@ def _pool_check(
     if headroom:
         ceiling += f" less {limits.write_admission_headroom_gib:g} GiB read-only headroom"
         settings = f"{ENV_WRITE_ADMISSION_HEADROOM_GIB}={limits.write_admission_headroom_gib:g}, {settings}"
+    by_class: dict[str, tuple[int, int, int]] = {}
+    for entry in summary.workers:
+        used, unused, unmeasured = by_class.get(entry.reserve_class, (0, 0, 0))
+        by_class[entry.reserve_class] = (
+            used + (entry.measured_nonreclaimable_bytes or 0), unused + entry.pending_bytes,
+            unmeasured + entry.unmeasured,
+        )
+    classes = ", ".join(
+        f"{worker_class} [{used / _GIB:.2f} GiB measured, {unused / _GIB:.2f} GiB unused reserve"
+        + (f", {unmeasured} unmeasured]" if unmeasured else "]")
+        for worker_class, (used, unused, unmeasured) in sorted(by_class.items())
+    )
     return replace(outcome, failure=(
         f"{pool_headroom.POOL_SLICE} committed memory {(memory.nonreclaimable + pending) / _GIB:.1f} GiB "
         f"(non-cache use {memory.nonreclaimable / _GIB:.1f} GiB plus {pending / _GIB:.1f} GiB of reserves "
         f"not yet used by {len(workers)} live worker(s) of every mode; "
         f"{summary.unmeasured_workers} unmeasured, {summary.decayed_workers} decayed{burst}) "
         f"plus a {incoming_reserve_gib:g} GiB worker reserve ({reserve_class}) exceeds {ceiling} ({settings})"
+        + (f". By worker class: {classes}" if classes else "")
     ))
 
 
