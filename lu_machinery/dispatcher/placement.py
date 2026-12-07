@@ -1,0 +1,1793 @@
+"""Placement core for "one brain, many hands" (multi-server design v10, Step 0a).
+
+Main keeps every decision: the dispatcher, the task store, admission, Fleet and GitHub. A remote server only runs
+what main starts and returns sealed files. This module is the main-side half of that protocol and an in-process
+stand-in for the remote half, so the fault cases can be proven without a second server or SSH:
+
+* ``Hands``: the narrow remote surface (prepare, put, start, check, stop, get, release, list). ``InProcessHands``
+  implements it in memory with fault switches (lost replies, missing seal, held cgroup, interrupted transfer).
+* ``place``: the balancer. With the setting off (the default) it returns main without reading any snapshot.
+* ``ChargeIndex``: one file per placement charge, written before the hold and removed only after a confirmed
+  remote release.
+* ``PlacementRun``: the main-side placement record. One durable ``starting`` row per launch before ``start``,
+  which is sent once; cancellation is a durable mark that needs no PID; ``RemoteChild`` opens the import barrier
+  only when the unit is collected, its cgroup is gone and its seal is present; ``prepare`` refuses a checkout the
+  boundary would refuse before any start; ``commit`` is the single locked decision, durably claimed before the
+  verified result becomes visible, that promotes it and opens the one Fleet publication.
+* ``reconcile``: index-first charge recovery, run with no lock held during remote calls.
+
+Nothing here is wired into ``worker.py`` or admission yet; ``PlacementSettings.enabled`` is false by default and no
+existing dispatcher module imports this one, so dispatch behaviour is unchanged.
+"""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from subprocess import TimeoutExpired
+from typing import Any, Protocol
+
+from lu_machinery.common import json_depth
+from lu_machinery.dispatcher import write_boundary
+from lu_machinery.dispatcher.store import TERMINAL
+from lu_machinery.orchestration.task_record_store import task_state_lock
+
+MAIN = "main"
+WEIGHTS = {"prefer": 1.5, "normal": 1.0, "less_often": 0.5, "manual_only": 0.0}
+_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_NONCE = re.compile(r"[a-f0-9]{8,64}")
+_BLOB = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_SHA256 = re.compile(r"[a-f0-9]{64}")
+# Files a seal may list besides declared result files; the parser reads the first three in full.
+PARSER_INPUTS = ("stdout", "stderr", "final")
+RECEIPT_BLOB = "receipt"
+DELIVERY_BLOB = "final-delivery"
+_JSON_MAX_DEPTH = 64
+# Why an uncommitted run's imported delivery was never published, by the status it settled with.
+_ABANDONED = {"cancelled": "cancelled", "timeout": "expired", "crashed": "crashed", "failed": "failed"}
+# Launch states main has proven quiet: fenced and checked, or collected and imported.
+_QUIET_LAUNCH = frozenset({"stopped", "imported"})
+
+
+class PlacementError(Exception):
+    """A typed placement refusal or failure; ``code`` is the record's error text."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+
+
+class PlacementImportRefused(PlacementError):
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(f"placement_import_refused:{reason}", detail)
+
+
+class HandsUnreachable(Exception):
+    """No connection: nothing is known about what the server did."""
+
+
+class HandsReplyLost(Exception):
+    """The request was sent; the reply never arrived (the server may have acted)."""
+
+
+class HandsRefused(Exception):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class PublishRefused(Exception):
+    """Fleet definitively refused the publication; nothing was committed."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+# --------------------------------------------------------------------------------------------------- settings
+
+
+@dataclass(frozen=True)
+class PlacementSettings:
+    """Placement settings. Every field has a documented default; ``enabled`` is false until the operator GO."""
+
+    enabled: bool = False
+    snapshot_max_age_s: float = 30.0
+    chunk_bytes: int = 8 * 1024 * 1024
+    upload_budget_bytes: int = 64 * 1024 * 1024
+    import_budget_bytes: int = 512 * 1024 * 1024
+    import_free_floor_bytes: int = 1024 * 1024 * 1024
+    parser_input_bytes: int = 64 * 1024 * 1024
+    max_result_files: int = 256
+    import_seconds: float = 600.0
+    unreachable_grace_s: float = 120.0
+    retry_interval_s: float = 1.0
+    seal_max_bytes: int = 256 * 1024
+    control_doc_bytes: int = 1024 * 1024  # each of the receipt and the deferred delivery, before any decode
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, object] | None) -> PlacementSettings:
+        """Validate a settings mapping; an unknown key or a wrong type is refused, never ignored."""
+        if raw is None:
+            return cls()
+        if not isinstance(raw, Mapping):
+            raise PlacementError("placement_settings_invalid", "settings must be a mapping")
+        known = {item.name: item for item in fields(cls)}
+        unknown = sorted(set(raw) - set(known))
+        if unknown:
+            raise PlacementError("placement_settings_invalid", f"unknown keys {unknown}")
+        values: dict[str, Any] = {}
+        for name, value in raw.items():
+            default = getattr(cls(), name)
+            if isinstance(default, bool):
+                if not isinstance(value, bool):
+                    raise PlacementError("placement_settings_invalid", f"{name} must be true or false")
+            elif isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+                raise PlacementError("placement_settings_invalid", f"{name} must be a positive number")
+            elif isinstance(default, int) and not isinstance(value, int):
+                raise PlacementError("placement_settings_invalid", f"{name} must be an integer")
+            values[name] = value
+        return cls(**values)
+
+
+# ------------------------------------------------------------------------------------------- durable files
+
+
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _mkdir_durable(directory: Path, root: Path) -> None:
+    """Make every level of ``directory`` below the durable ``root`` exist and survive a crash.
+
+    Each level's parent is synced whether this call created it or found it: another writer may have created a
+    shared directory and not yet synced its parent, and its name alone proves nothing after a power loss.
+    """
+    _check_within(directory, root)
+    cursor = root
+    levels = directory.relative_to(root).parts
+    for part in levels:
+        cursor = cursor / part
+        try:
+            cursor.mkdir(mode=0o700)
+        except FileExistsError:
+            if not cursor.is_dir():
+                raise
+        _fsync_dir(cursor.parent)
+
+
+def _write_json(path: Path, doc: Mapping[str, object], *, root: Path, exclusive: bool = False) -> None:
+    """Write beside the target, fsync the file, rename (or link when exclusive), then fsync the directory."""
+    _mkdir_durable(path.parent, root)
+    staged = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with open(staged, "x", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as stream:
+            stream.write(json.dumps(doc, sort_keys=True, allow_nan=False))
+            stream.flush()
+            os.fsync(stream.fileno())
+        if exclusive:
+            os.link(staged, path)
+        else:
+            os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+    _fsync_dir(path.parent)
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    doc = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
+    if not isinstance(doc, dict):
+        raise PlacementError("placement_record_invalid", str(path))
+    return doc
+
+
+def _unlink_durable(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+    _fsync_dir(path.parent)
+
+
+def run_hash(task_id: str, nonce: str) -> str:
+    """``<h>``: names every remote object of one run (units, run dir, fence)."""
+    return hashlib.sha256(task_id.encode() + b"\x00" + nonce.encode()).hexdigest()[:24]
+
+
+def unit_name(h: str, n: int) -> str:
+    return f"lu-hand-r{h}-{n}"
+
+
+def _check_identity(task_id: str, nonce: str) -> None:
+    if not _ID.fullmatch(task_id) or not _NONCE.fullmatch(nonce):
+        raise PlacementError("placement_identity_invalid", f"{task_id!r} {nonce!r}")
+
+
+# ---------------------------------------------------------------------------------------------- hands surface
+
+
+@dataclass(frozen=True)
+class LaunchState:
+    """One launch as ``check`` reports it."""
+
+    loaded: bool  # systemd LoadState is not ``not-found``: the unit is not yet collected
+    cgroup_present: bool  # the recorded ControlGroup directory still exists
+    gate: str | None  # "passed", "refused" or None (never ran)
+    seal_present: bool
+
+    @property
+    def quiet(self) -> bool:
+        return not self.loaded and not self.cgroup_present
+
+
+@dataclass(frozen=True)
+class CheckReply:
+    fence: bool
+    launches: Mapping[int, LaunchState]
+
+
+@dataclass(frozen=True)
+class Inventory:
+    """One ``<h>`` as ``list`` reports it: any of units, a run directory or a fence keeps it non-empty."""
+
+    task_id: str
+    nonce: str
+    units: tuple[int, ...] = ()
+    run_dir: bool = False
+    fence: bool = False
+
+    @property
+    def empty(self) -> bool:
+        return not self.units and not self.run_dir and not self.fence
+
+
+class Hands(Protocol):
+    """The only remote surface. ``start`` registers and materializes its unit as one step against ``stop`` and
+    ``release`` of the same run: a start a release overtook is refused ``released``, never half-registered. A
+    released (tombstoned) run answers ``check`` as fenced with no launches."""
+
+    server: str
+
+    def prepare(self, h: str, task_id: str, nonce: str, spec: Mapping[str, str]) -> Mapping[str, object]: ...
+
+    def put(self, h: str, name: str, sha256: str, total: int, offset: int, chunk: bytes, *,
+            timeout: float) -> int: ...
+
+    def start(self, h: str, n: int, launch_digest: str) -> str: ...
+
+    def check(self, h: str) -> CheckReply: ...
+
+    def stop(self, h: str, *, linger: bool = False) -> None: ...
+
+    def get(self, h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes: ...
+
+    def release(self, h: str) -> None: ...
+
+    def list(self) -> Mapping[str, Inventory]: ...
+
+
+# ----------------------------------------------------------------------------------------------- balancer
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """A server's ``hello`` and ``capacity`` as main last read them."""
+
+    server: str
+    taken_at: float
+    hello_ok: bool
+    free_memory: int
+    free_cpu: float
+    weight: str = "normal"
+    worker_limit: int = 0
+    classes: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class ClassReserve:
+    name: str
+    memory: int
+    cpu: float
+
+
+@dataclass(frozen=True)
+class Decision:
+    server: str
+    reason: str
+    scores: Mapping[str, float] = field(default_factory=dict)
+    refused: Mapping[str, str] = field(default_factory=dict)
+
+
+def place(
+    settings: PlacementSettings,
+    *,
+    task_class: ClassReserve,
+    snapshots: Callable[[], Mapping[str, Snapshot | None]],
+    open_charges: Callable[[str], int],
+    quarantined: Callable[[str], bool],
+    now: float,
+    canary: bool = False,
+    canary_override: bool = False,
+    server: str | None = None,
+) -> Decision:
+    """Choose where one task runs. Off by default: no snapshot (no SSH) is read and main is returned.
+
+    A missing, stale or unhealthy snapshot makes that server ineligible with its reason; unknown state is never
+    read as spare capacity. A server must fit the class's reserves before its weight ranks it: weights order
+    eligible servers and never change what a task needs. An explicit ``server`` (main included) is honoured or
+    refused, never replaced. Ties go to main.
+    """
+    if not settings.enabled:
+        if canary or server not in (None, MAIN):
+            raise PlacementError("placement_disabled", "placement is off; a canary or --server needs it on")
+        return Decision(MAIN, "placement: off")
+    if canary and not canary_override:
+        raise PlacementError("placement_canary_refused", "the canary needs the operator-local override")
+    if server == MAIN:
+        # Explicit main never depends on another server's state: no snapshot, charge or quarantine is read.
+        return Decision(MAIN, "--server")
+    taken = snapshots()
+    scores: dict[str, float] = {}
+    refused: dict[str, str] = {}
+
+    def fit(snap: Snapshot) -> float:
+        return min(snap.free_memory / task_class.memory, snap.free_cpu / task_class.cpu)
+
+    def weight(snap: Snapshot) -> float:
+        value = WEIGHTS.get(snap.weight)
+        if value is None:
+            raise PlacementError("placement_weight_invalid", f"{snap.server}: {snap.weight!r}")
+        return value
+
+    main_snap = taken.get(MAIN)
+    scores[MAIN] = weight(main_snap) * fit(main_snap) if main_snap is not None else 0.0
+    for name, snap in sorted(taken.items()):
+        if name == MAIN:
+            continue
+        if snap is None:
+            refused[name] = "snapshot_missing"
+        elif now - snap.taken_at > settings.snapshot_max_age_s or snap.taken_at > now:
+            refused[name] = "snapshot_stale"
+        elif not snap.hello_ok:
+            refused[name] = "hello_mismatch"
+        elif quarantined(name):
+            refused[name] = "quarantined"
+        elif task_class.name not in snap.classes:
+            refused[name] = "class_not_placeable"
+        elif open_charges(name) >= snap.worker_limit:
+            refused[name] = "worker_limit"
+        elif fit(snap) < 1.0:
+            refused[name] = "does_not_fit"
+        elif snap.weight == "manual_only":
+            if server == name:
+                scores[name] = fit(snap)
+            else:
+                weight(snap)
+                refused[name] = "manual_only"
+        else:
+            scores[name] = weight(snap) * fit(snap)
+    if server is not None:
+        if server not in scores:
+            raise PlacementError("placement_server_ineligible", f"{server}: {refused.get(server, 'unknown')}")
+        return Decision(server, "--server", scores, refused)
+    best = max(scores.items(), key=lambda item: (item[1], item[0] == MAIN))
+    return Decision(best[0], "highest score" if best[0] != MAIN else "main wins or ties", scores, refused)
+
+
+# ------------------------------------------------------------------------------------------------ charges
+
+# A reachability quarantine clears after a clean reconciliation; these need an operator.
+_STICKY_QUARANTINE = frozenset({"stray", "inventory_invalid", "check_invalid", "remote_refused", "stop_unconfirmed"})
+
+
+@dataclass(frozen=True)
+class Charge:
+    server: str
+    task_id: str
+    nonce: str
+    h: str
+    creator_pid: int
+    creator_start: str
+
+
+class ChargeIndex:
+    """``<root>/placement_charges/<server>/<task>.<nonce>.json``: the only record of an open placement charge."""
+
+    def __init__(self, root: Path) -> None:
+        self.durable_root = root
+        self.root = root / "placement_charges"
+
+    def _path(self, server: str, task_id: str, nonce: str) -> Path:
+        if not _ID.fullmatch(server) or server == MAIN:
+            raise PlacementError("placement_server_invalid", repr(server))
+        _check_identity(task_id, nonce)
+        return self.root / server / f"{task_id}.{nonce}.json"
+
+    def open(self, charge: Charge) -> Path:
+        path = self._path(charge.server, charge.task_id, charge.nonce)
+        _write_json(path, {
+            "h": charge.h, "task_id": charge.task_id, "nonce": charge.nonce, "opened_at": time.time(),
+            "creator": {"pid": charge.creator_pid, "start": charge.creator_start},
+        }, root=self.durable_root, exclusive=True)
+        return path
+
+    def lookup(self, server: str, task_id: str, nonce: str) -> Charge | None:
+        """A fresh read of one exact entry (never a cached scan)."""
+        path = self._path(server, task_id, nonce)
+        try:
+            doc = _read_json(path)
+        except FileNotFoundError:
+            return None
+        return self._charge(server, doc, path)
+
+    def entries(self, server: str) -> list[Charge]:
+        """Every open charge. An entry released between the listing and its read is skipped; an unreadable or
+        corrupt one raises, so it can never be counted as free capacity."""
+        directory = self.root / server
+        try:
+            names = sorted(directory.iterdir())
+        except FileNotFoundError:
+            return []
+        charges = []
+        for path in names:
+            if path.suffix != ".json" or path.name.startswith("."):
+                continue
+            try:
+                doc = _read_json(path)
+            except FileNotFoundError:
+                continue
+            charges.append(self._charge(server, doc, path))
+        return charges
+
+    def servers(self) -> list[str]:
+        try:
+            return sorted(path.name for path in self.root.iterdir() if path.is_dir())
+        except FileNotFoundError:
+            return []
+
+    def count(self, server: str) -> int:
+        return len(self.entries(server))
+
+    def remove(self, server: str, task_id: str, nonce: str) -> None:
+        _unlink_durable(self._path(server, task_id, nonce))
+
+    def _marker(self, server: str) -> Path:
+        if not _ID.fullmatch(server) or server == MAIN:
+            raise PlacementError("placement_server_invalid", repr(server))
+        return self.root / server / ".quarantine"
+
+    def quarantine(self, server: str, reason: str) -> None:
+        """Quarantine a server; nothing replaces a reason that needs an operator, so the first one stands.
+
+        The check and the write are one step under the marker's lock, so no writer acts on a stale reason.
+        """
+        marker = self._marker(server)
+        _mkdir_durable(marker.parent, self.durable_root)
+        with task_state_lock(marker):
+            if self.quarantine_reason(server) in _STICKY_QUARANTINE:
+                return
+            _write_json(marker, {"reason": reason, "at": time.time(), "id": uuid.uuid4().hex},
+                        root=self.durable_root)
+
+    def quarantine_marker(self, server: str) -> dict[str, Any] | None:
+        try:
+            return _read_json(self._marker(server))
+        except FileNotFoundError:
+            return None
+
+    def quarantine_reason(self, server: str) -> str | None:
+        doc = self.quarantine_marker(server)
+        return None if doc is None else str(doc.get("reason"))
+
+    def quarantined(self, server: str) -> bool:
+        return self.quarantine_reason(server) is not None
+
+    def clear_quarantine_if(self, server: str, observed: Mapping[str, Any]) -> bool:
+        """Remove the marker only if it is still exactly ``observed``; a newer marker stays. True when removed."""
+        marker = self._marker(server)
+        with task_state_lock(marker):
+            if self.quarantine_marker(server) != observed:
+                return False
+            _unlink_durable(marker)
+            return True
+
+    @staticmethod
+    def _charge(server: str, doc: Mapping[str, Any], path: Path) -> Charge:
+        creator = doc.get("creator")
+        if not isinstance(creator, dict) or not isinstance(creator.get("pid"), int):
+            raise PlacementError("placement_charge_invalid", str(path))
+        return Charge(server, str(doc["task_id"]), str(doc["nonce"]), str(doc["h"]), creator["pid"],
+                      str(creator.get("start")))
+
+
+def reserve_charge(index: ChargeIndex, charge: Charge, hold: Callable[[], None]) -> None:
+    """Write the charge, then the admission hold; a failed hold removes the charge again."""
+    index.open(charge)
+    try:
+        hold()
+    except Exception:
+        index.remove(charge.server, charge.task_id, charge.nonce)
+        raise
+
+
+# ------------------------------------------------------------------------------------------- run record
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def launch_digest(task_id: str, nonce: str, server: str, n: int, inputs_sha256: str) -> str:
+    """Binds one launch to its run, server, number and inputs; the gate and the seal must repeat it."""
+    text = json.dumps({"task_id": task_id, "nonce": nonce, "server": server, "n": n, "inputs": inputs_sha256},
+                      sort_keys=True)
+    return _sha256(text.encode())
+
+
+def check_prepare(report: object, expected: Mapping[str, str]) -> None:
+    """Refuse a checkout the read-only boundary would refuse (linked worktree, branch, registered origin, pins)."""
+    if not isinstance(report, Mapping):
+        raise PlacementError("placement_prepare_mismatch:report")
+    if report.get("linked_worktree") is not True:
+        raise PlacementError("placement_prepare_mismatch:linked_worktree")
+    for key in ("branch", "origin_url", "head", "base"):
+        value = report.get(key)
+        if not isinstance(value, str) or not value or value != expected.get(key):
+            raise PlacementError(f"placement_prepare_mismatch:{key}")
+
+
+@dataclass
+class Clock:
+    """Main's clock and its sleep; tests pass a fake that advances on sleep."""
+
+    now: Callable[[], float] = time.monotonic
+    wall: Callable[[], float] = time.time
+    sleep: Callable[[float], None] = time.sleep
+
+
+def upload(hands: Hands, h: str, blobs: Mapping[str, bytes], settings: PlacementSettings,
+           clock: Clock | None = None, *, cancelled: Callable[[], bool]) -> None:
+    """Send input blobs; the run's aggregate is checked before the first byte, and a cut transfer resumes.
+
+    ``cancelled`` (the run's durable mark, e.g. ``PlacementRun.cancel_marked``) is read before every request, so
+    a cancelled run stops sending.
+
+    The whole upload has the transfer budget (``import_seconds``); each request carries what is left of it, and a
+    reply that arrives after it is not accepted. The server's committed offset must lie within the blob.
+    """
+    clock = clock or Clock()
+    for name in blobs:
+        if not _BLOB.fullmatch(name):
+            raise PlacementError("placement_upload_refused:name", repr(name))
+    total = sum(len(data) for data in blobs.values())
+    if total > settings.upload_budget_bytes:
+        raise PlacementError("placement_upload_refused:budget", f"{total} > {settings.upload_budget_bytes}")
+    deadline = clock.now() + settings.import_seconds
+    for name, data in blobs.items():
+        digest = _sha256(data)
+        offset = 0
+        attempts = 0
+        while True:
+            if cancelled():
+                raise PlacementError("placement_upload_cancelled", name)
+            remaining = deadline - clock.now()
+            if remaining <= 0:
+                raise PlacementError("placement_upload_refused:deadline", name)
+            chunk = data[offset:offset + settings.chunk_bytes]
+            try:
+                committed = hands.put(h, name, digest, len(data), offset, chunk, timeout=remaining)
+            except HandsReplyLost:
+                # A resend at the same offset is idempotent: the server answers with the length it committed.
+                attempts += 1
+                if attempts > 3:
+                    raise PlacementError("placement_upload_refused:interrupted", name) from None
+                continue
+            except HandsRefused as exc:
+                raise PlacementError(f"placement_upload_refused:{exc.code}", name) from None
+            if clock.now() > deadline:
+                raise PlacementError("placement_upload_refused:deadline", name)
+            if isinstance(committed, bool) or not isinstance(committed, int) or not offset <= committed <= len(data):
+                raise PlacementError("placement_upload_refused:offset_invalid", name)
+            if chunk and committed == offset:
+                # A reply that accepts bytes must commit some; one that never advances would resend forever.
+                raise PlacementError("placement_upload_refused:no_progress", name)
+            offset = committed
+            if offset == len(data):
+                break
+
+
+class Publisher(Protocol):
+    def publish(self, key: str, channel: str, sender: str, recipient: str, body: str) -> str: ...
+
+
+_DELIVERY_FIELDS = frozenset({"key", "channel", "sender", "recipient", "body"})
+
+
+def validate_final_delivery(doc: object, *, key: str, sender: str, recipient: str | None) -> dict[str, str]:
+    """Re-check the deferred Fleet request on main with the launcher broker's own rules.
+
+    ``recipient`` is main's binding from the task record (``write_boundary._final_delivery``); the remote host
+    never chooses it. A run without a binding (``None``) matches no request, so any request is refused.
+    """
+    if not isinstance(doc, dict) or set(doc) != _DELIVERY_FIELDS or not all(
+            isinstance(value, str) for value in doc.values()):
+        raise PlacementImportRefused("delivery_invalid", "takes key, channel, sender, recipient and body strings")
+    if doc["key"] != key:
+        raise PlacementImportRefused("delivery_invalid", "another run's key")
+    if doc["sender"] != sender or doc["recipient"] != recipient:
+        raise PlacementImportRefused("delivery_invalid", "the sender must be this task and the recipient its dispatcher")
+    if not write_boundary._FLEET_CHANNEL.fullmatch(doc["channel"]):
+        raise PlacementImportRefused("delivery_invalid", "channel is malformed")
+    try:
+        encoded = doc["body"].encode("utf-8") if doc["body"].strip() else b""
+    except UnicodeEncodeError:
+        encoded = b""
+    if not 0 < len(encoded) <= write_boundary._MAX_FINAL_BODY:
+        raise PlacementImportRefused("delivery_invalid", "body must be non-empty UTF-8 text within the limit")
+    return {name: str(value) for name, value in doc.items()}
+
+
+def _load_json(data: bytes, code: str) -> object:
+    """Remote bytes to JSON; every decode failure (encoding, syntax, depth) is the typed refusal ``code``."""
+    try:
+        return json_depth.loads(data.decode("utf-8"), max_depth=_JSON_MAX_DEPTH)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise PlacementImportRefused(code) from None
+
+
+class PlacementRun:
+    """The main-side placement record of one run and every transition on it.
+
+    Every transition reads and writes the record under ``task_state_lock``; no ``Hands`` call is made with that
+    lock held. The durable cancel mark governs every transition that can end the run.
+    """
+
+    def __init__(self, path: Path, hands: Hands, settings: PlacementSettings, *, clock: Clock | None = None,
+                 publisher: Publisher | None = None) -> None:
+        self.path = path
+        self.hands = hands
+        self.settings = settings
+        self.clock = clock or Clock()
+        self.publisher = publisher
+
+    # -- record
+
+    @classmethod
+    def create(cls, state_dir: Path, *, task_record: Mapping[str, object], task_id: str, nonce: str, server: str,
+               mode: str, hard_deadline: float, hands: Hands, settings: PlacementSettings,
+               clock: Clock | None = None, publisher: Publisher | None = None) -> PlacementRun:
+        """``task_record`` is the dispatcher's record; its final-delivery recipient is bound here, once."""
+        _check_identity(task_id, nonce)
+        if not settings.enabled:
+            raise PlacementError("placement_disabled")
+        if server == MAIN or hands.server != server:
+            raise PlacementError("placement_server_invalid", repr(server))
+        target = write_boundary._final_delivery(dict(task_record), task_id, nonce)
+        path = state_dir / f"{task_id}.{nonce}.placement.json"
+        _write_json(path, {
+            "task_id": task_id, "nonce": nonce, "server": server, "h": run_hash(task_id, nonce), "mode": mode,
+            "sender": task_id, "recipient": target[0] if target else None, "status": "running", "error": None,
+            "prepared": None, "launches": {}, "client_cancel_nonce": None, "committed": False, "commit": None,
+            "final_delivery": None, "result": None, "hard_deadline": hard_deadline,
+        }, root=state_dir, exclusive=True)
+        return cls(path, hands, settings, clock=clock, publisher=publisher)
+
+    def read(self) -> dict[str, Any]:
+        return _read_json(self.path)
+
+    @contextmanager
+    def _locked(self) -> Iterator[dict[str, Any]]:
+        with task_state_lock(self.path):
+            record = self.read()
+            yield record
+            _write_json(self.path, record, root=self.path.parent)
+
+    @property
+    def import_root(self) -> Path:
+        return self.path.with_name(self.path.name.removesuffix(".placement.json") + ".import")
+
+    def _close(self, record: dict[str, Any], status: str, error: str | None, *, commit_owner: bool = False) -> str:
+        """The one terminal step of a run; every exit calls it inside ``_locked``. Returns the record's status.
+
+        1. A terminal record keeps its outcome: a settled run never reopens.
+        2. A committed run is settled only by its commit owner (``commit``, ``_publish``, and recovery after the
+           supervisor's proven death), after it recorded the promotion and publication outcome; any other exit
+           leaves it to them.
+        3. An uncommitted run with the durable cancel mark settles ``cancelled`` whatever was asked: the mark wins.
+        4. An uncommitted run never publishes: a deferred delivery its current launch imported is ``abandoned``.
+           (A run that imported none keeps ``final_delivery`` empty: there was nothing to abandon.)
+        5. The terminal record is written durably first, then every launch's private staging is removed, so a crash
+           in between finds a settled run whose staging the next exit removes. Local disk only; no remote call.
+
+        It is idempotent, so every exit that reads a terminal record or the mark calls it too and the staging goes at
+        the first exit that sees the run is over.
+        """
+        if record["status"] not in TERMINAL:
+            if record["committed"] and not commit_owner:
+                return str(record["status"])
+            if not record["committed"]:
+                if record["client_cancel_nonce"] is not None:
+                    status, error = "cancelled", None
+                launch = record["launches"].get(str(record.get("current_launch"))) or {}
+                if launch.get("state") == "imported" and DELIVERY_BLOB in launch.get("files", {}):
+                    record["final_delivery"] = {"state": "abandoned", "reason": _ABANDONED[status]}
+            record["status"] = status
+            record["error"] = error
+            _write_json(self.path, record, root=self.path.parent)
+        try:
+            shutil.rmtree(self.import_root)
+        except FileNotFoundError:
+            pass
+        else:
+            _fsync_dir(self.import_root.parent)
+        return str(record["status"])
+
+    def fail(self, error: str) -> str:
+        """Settle a typed failure through ``_close`` (``cancelled`` when the mark is set)."""
+        with self._locked() as record:
+            return self._close(record, "failed", error)
+
+    def _quarantine(self, reason: str = "placement_unreachable") -> None:
+        """No reply clears on a clean reconcile; an answer that refuses or proves nothing needs an operator."""
+        ChargeIndex(self.path.parent).quarantine(self.hands.server, reason)
+
+    # -- prepare and start
+
+    def prepare(self, spec: Mapping[str, str]) -> bool:
+        """Ask the server for the run's checkout and refuse it before any start unless the boundary would accept it.
+
+        ``spec`` names the branch, registered origin, head and base the run is pinned to.
+        """
+        with self._locked() as record:
+            if record["status"] in TERMINAL or record["client_cancel_nonce"] is not None:
+                self._close(record, "failed", "placement_settled")
+                return False
+        try:
+            report = self.hands.prepare(record["h"], record["task_id"], record["nonce"], spec)
+        except HandsRefused as exc:
+            self.fail(f"placement_prepare_refused:{exc.code}")
+            return False
+        except (HandsUnreachable, HandsReplyLost):
+            self._quarantine()
+            self.fail("placement_unreachable")
+            return False
+        try:
+            check_prepare(report, spec)
+        except PlacementError as exc:
+            self.fail(exc.code)
+            return False
+        with self._locked() as record:
+            if record["status"] in TERMINAL or record["client_cancel_nonce"] is not None:
+                self._close(record, "failed", "placement_settled")
+                return False
+            record["prepared"] = {"head": spec["head"], "base": spec["base"]}
+        return True
+
+    def start(self, n: int, inputs_sha256: str) -> RemoteChild | None:
+        """Start launch ``n`` once. ``None`` means the run settled without a provider run on this server.
+
+        Nothing returned here authorizes a run elsewhere: a refusal, a lost reply and an unreachable server all
+        settle ``failed`` (``cancelled`` when the mark is set) and the CTO re-dispatches as a new task.
+        """
+        with self._locked() as record:
+            if record["status"] in TERMINAL or record["committed"] or record["client_cancel_nonce"] is not None:
+                # Settled, deciding its publication, or cancelled: never a new launch.
+                self._close(record, "failed", "placement_settled")
+                return None
+            if not record["prepared"]:
+                raise PlacementError("placement_not_prepared")
+            if str(n) in record["launches"]:
+                # A launch number is used once; a restart that finds it never sends a second start.
+                raise PlacementError("placement_launch_exists", str(n))
+            h = record["h"]
+            digest = launch_digest(record["task_id"], record["nonce"], record["server"], n, inputs_sha256)
+            record["launches"][str(n)] = {
+                "unit": unit_name(h, n), "launch_digest": digest,
+                "launch_id": f"{record['task_id']}:{record['nonce']}:{n}", "state": "starting",
+                "invocation_id": None,
+            }
+            record["current_launch"] = n
+        try:
+            invocation = self.hands.start(h, n, digest)
+        except HandsRefused as exc:
+            self._start_failed(n, f"placement_start_refused:{exc.code}")
+            return None
+        except (HandsReplyLost, HandsUnreachable, TimeoutError, ValueError):
+            self._start_failed(n, "placement_start_unknown")
+            return None
+        if not isinstance(invocation, str) or not _ID.fullmatch(invocation):
+            self._start_failed(n, "placement_start_unknown")
+            return None
+        with self._locked() as record:
+            launch = record["launches"][str(n)]
+            launch["invocation_id"] = invocation
+            if launch["state"] == "starting":  # a cleanup that already proved it stopped is never overwritten
+                launch["state"] = "started"
+        # A run that settled while the reply was in flight (a cancel whose stop was unproven) still gets its child:
+        # the unit is recorded truthfully and the child's first poll ends the wait through its one exit.
+        return RemoteChild(self, n)
+
+    def _start_failed(self, n: int, error: str) -> None:
+        """Fenced stop, then check: a quiet server settles ``error`` (``cancelled`` when marked); no proof of
+        quiet settles a typed failure (``placement_unreachable``, ``placement_stop_refused`` or
+        ``placement_check_invalid``) and quarantines the server."""
+        h = self.read()["h"]
+        unproven, reason = "placement_unreachable", "placement_unreachable"
+        try:
+            self.hands.stop(h)
+            reply = self.hands.check(h)
+            if _check_reply_valid(reply):
+                quiet = reply.fence and all(state.quiet for state in reply.launches.values())
+            else:
+                # Invalid evidence about a launch that may have run: the same sticky reason poll and reconcile use.
+                quiet, unproven, reason = False, "placement_check_invalid", "check_invalid"
+        except (HandsUnreachable, HandsReplyLost):
+            quiet = False
+        except HandsRefused:
+            # A refusal proves nothing about the start that may have run, and it is an answer: an operator decides.
+            quiet, unproven, reason = False, "placement_stop_refused", "remote_refused"
+        if not quiet:
+            self._quarantine(reason)
+        with self._locked() as record:
+            record["launches"][str(n)]["state"] = "stopped" if quiet else "unknown"
+            self._close(record, "failed", error if quiet else unproven)
+
+    def recover_starting(self) -> None:
+        """After a supervisor restart: a launch left at ``starting`` is never re-sent; it is fenced and settled.
+
+        A run that settled meanwhile (an early cancel) still has its launch fenced and recorded, never left
+        ``starting``.
+        """
+        for key, launch in self.read()["launches"].items():
+            if launch["state"] == "starting":
+                self._start_failed(int(key), "placement_start_unknown")
+
+    # -- cancel
+
+    def cancel(self, client_nonce: str) -> str:
+        """Mark first (durable, no PID needed), then stop every launch by name outside the lock.
+
+        With nothing launched the run settles ``cancelled`` at once. A stop that is not proven settles it too (the
+        mark wins in ``_close``), so no wait polls a unit that may keep running; the charge stays for reconciliation.
+        A proven stop leaves the settlement to the wait, which confirms quiet within ``unreachable_grace_s``.
+        """
+        with self._locked() as record:
+            if record["committed"]:
+                return "cancel_too_late"
+            if record["status"] in TERMINAL:
+                self._close(record, "failed", "placement_settled")
+                return "already_terminal"
+            record["client_cancel_nonce"] = client_nonce
+            h = record["h"]
+            if all(launch["state"] in _QUIET_LAUNCH for launch in record["launches"].values()):
+                # Nothing launched, or every launch is proven quiet (fenced, or collected and imported): no stop
+                # is needed and no waiter may remain to read the mark, so the cancel settles here.
+                self._close(record, "cancelled", None)
+                return "cancel_marked"
+        try:
+            self.hands.stop(h)
+        except (HandsUnreachable, HandsReplyLost):
+            self._quarantine()
+            self.fail("placement_stop_unproven")
+        except HandsRefused:
+            self._quarantine("remote_refused")
+            self.fail("placement_stop_refused")
+        return "cancel_marked"
+
+    def cancel_marked(self) -> bool:
+        return self.read()["client_cancel_nonce"] is not None
+
+    # -- commit and publish
+
+    def commit(self, final_dest: Path | None) -> str:
+        """The single locked decision for the run's current launch.
+
+        Cancellation and the publish deadline are read here. A run that passes them records its commit claim
+        durably, then promotes the verified bytes of exactly that launch and opens its one Fleet publication.
+        Re-entry observes the claim and never promotes or publishes again. Returns the record status.
+        """
+        with self._locked() as record:
+            if record["status"] in TERMINAL:
+                return self._close(record, "failed", "placement_settled")  # keeps the outcome; drops the staging
+            if record["committed"]:
+                return str(record["status"])  # re-entry: the open publication decides this run
+            if record["client_cancel_nonce"] is not None:
+                return self._close(record, "cancelled", None)
+            n = record.get("current_launch")
+            found = record["launches"].get(str(n)) if n is not None else None
+            launch: dict[str, Any] = found if isinstance(found, dict) else {}
+            if launch.get("state") != "imported":
+                return self._close(record, "failed", "placement_not_imported")
+            staged = self.import_root / str(n)
+            promote = final_dest is not None and "final" in launch["files"]
+            try:
+                delivery = self._verified_delivery(record, launch, staged)
+                if delivery is not None and self.publisher is None:
+                    raise PlacementError("placement_publisher_missing")
+                if promote:
+                    assert final_dest is not None
+                    _check_within(final_dest.parent, self.path.parent)
+                    if final_dest.is_relative_to(self.import_root):
+                        # The one exit removes the staging root once the run settles; a result there would go too.
+                        raise PlacementError("placement_path_invalid", "the result path is inside the staging")
+                    _verify_file(staged / "final", launch["files"]["final"])
+            except PlacementError as exc:
+                return self._close(record, "failed", exc.code)
+            # The cutoff is read after verification, immediately before the claim: verifying takes time.
+            if self.clock.wall() > float(record["hard_deadline"]) + self.settings.import_seconds:
+                return self._close(record, "timeout", "placement_publish_expired")
+            record["committed"] = True
+            record["commit"] = {"launch": n}
+            record["result"] = {"state": "promoting", "launch": n, "path": str(final_dest)} if promote else None
+            record["final_delivery"] = (
+                {"state": "publishing", "key": delivery["key"], "channel": delivery["channel"],
+                 "body_sha256": _sha256(delivery["body"].encode())}
+                if delivery else {"state": "none"})
+            _write_json(self.path, record, root=self.path.parent)  # durable before anything is visible
+            if promote:
+                assert final_dest is not None
+                _install(staged / "final", final_dest, self.path.parent)
+                record["result"]["state"] = "promoted"
+            if delivery is None:
+                return self._close(record, "done", None, commit_owner=True)
+        return self._publish(delivery)
+
+    def _verified_delivery(self, record: Mapping[str, Any], launch: Mapping[str, Any],
+                           staged: Path) -> dict[str, str] | None:
+        if DELIVERY_BLOB not in launch["files"]:
+            return None
+        data = _verify_file(staged / DELIVERY_BLOB, launch["files"][DELIVERY_BLOB])
+        return validate_final_delivery(_load_json(data, "delivery_invalid"), key=self.delivery_key(record),
+                                       sender=record["sender"], recipient=record["recipient"])
+
+    def _publish(self, delivery: Mapping[str, str]) -> str:
+        """The run's one publication. Its outcome is recorded first, then ``_close`` settles the run; an error
+        that proves nothing about Fleet leaves the publication ``unknown`` and is never re-sent."""
+        assert self.publisher is not None  # commit refuses a delivery without a publisher before the claim
+        try:
+            message_id = self.publisher.publish(delivery["key"], delivery["channel"], delivery["sender"],
+                                                delivery["recipient"], delivery["body"])
+        except PublishRefused as exc:
+            with self._locked() as record:
+                record["final_delivery"] = {**record["final_delivery"], "state": "refused", "code": exc.code}
+                return self._close(record, "failed", f"placement_publish_refused:{exc.code}", commit_owner=True)
+        except Exception:
+            with self._locked() as record:
+                record["final_delivery"] = {**record["final_delivery"], "state": "unknown", "reason": "publish_error"}
+                self._close(record, "failed", "placement_publish_unknown", commit_owner=True)
+            raise
+        with self._locked() as record:
+            record["final_delivery"] = {**record["final_delivery"], "state": "published", "message_id": message_id}
+            return self._close(record, "done", None, commit_owner=True)
+
+    def recover_after_supervisor_death(self) -> str:
+        """Called only once the supervisor's death is proven. Never re-sends: an open publication is ``unknown``.
+
+        A committed run finishes promoting its verified result (the claim already made it final); an uncommitted
+        one is ``cancelled`` when marked, else ``crashed`` with its delivery abandoned. A launch the dead supervisor
+        left at ``starting`` is fenced and recorded first (``recover_starting``), outside the lock.
+        """
+        self.recover_starting()
+        with self._locked() as record:
+            if record["committed"] and record["status"] not in TERMINAL:
+                result = record["result"]
+                if isinstance(result, dict) and result.get("state") == "promoting":
+                    entry = record["launches"][str(result["launch"])]["files"]["final"]
+                    dest = Path(result["path"])
+                    try:
+                        _verify_file(dest, entry)  # the crash came after the rename: the bytes are visible
+                        _mkdir_durable(dest.parent, self.path.parent)  # its directories survive a power loss,
+                        _fsync_dir(dest.parent)  # and so does the renamed entry itself
+                    except PlacementError:
+                        _verify_file(self.import_root / str(result["launch"]) / "final", entry)
+                        _install(self.import_root / str(result["launch"]) / "final", dest, self.path.parent)
+                    result["state"] = "promoted"
+                delivery = record["final_delivery"]
+                if isinstance(delivery, dict) and delivery.get("state") == "publishing":
+                    record["final_delivery"] = {**delivery, "state": "unknown", "reason": "crashed"}
+            return self._close(record, "crashed", None, commit_owner=True)
+
+    @staticmethod
+    def delivery_key(record: Mapping[str, Any]) -> str:
+        return f"dispatch-final:{record['task_id']}:{record['nonce']}"
+
+    # -- import
+
+    def import_launch(self, n: int) -> int:
+        """Fetch, verify and stage launch ``n``'s sealed files privately; returns the sealed exit status.
+
+        The durable cancel mark is read before every chunk request and retry, and again under the lock at the end;
+        reading it raises ``placement_cancelled``, which the child's one exit settles through ``_close`` (the staging
+        goes there). A concurrent ``_close`` may remove the staging under a running transfer: that filesystem error
+        is the typed ``placement_import_io``, settled the same way.
+
+        Runs as its own phase with its own budget (``import_seconds``): a slow transfer never counts against the
+        provider's deadline. Files land in ``<n>.partial`` and become the immutable ``<n>`` only after the receipt
+        and the deferred delivery pass; the result is not installed until ``commit``.
+        """
+        verified = self.import_root / str(n)
+        staged = self.import_root / f"{n}.partial"
+        try:
+            with self._locked() as record:
+                # Staging is created under the lock ``_close`` removes it under, so it never outlives a settle.
+                if _over(record):
+                    raise _RunOver
+                launch = record["launches"][str(n)]
+                if launch["state"] == "imported":
+                    return int(launch["exit_status"])
+                shutil.rmtree(verified, ignore_errors=True)  # never marked imported, so never verified
+                _mkdir_durable(staged, self.path.parent)
+            return self._import(record, launch, n, staged, verified, self.clock.now() + self.settings.import_seconds)
+        except OSError as exc:
+            raise PlacementError("placement_import_io", type(exc).__name__) from exc
+
+    def _import(self, record: Mapping[str, Any], launch: Mapping[str, Any], n: int, staged: Path, verified: Path,
+                deadline: float) -> int:
+        h = record["h"]
+        seal_bytes = self._get_all(h, n, "seal", None, self.settings.seal_max_bytes, deadline)
+        seal = _load_json(seal_bytes, "seal_invalid")
+        if not isinstance(seal, dict):
+            raise PlacementImportRefused("seal_invalid")
+        if seal.get("launch_digest") != launch["launch_digest"]:
+            raise PlacementImportRefused("seal_launch_mismatch")
+        if seal.get("invocation_id") != launch["invocation_id"]:
+            raise PlacementImportRefused("seal_invocation_mismatch")
+        files = seal.get("files")
+        if not isinstance(files, dict) or RECEIPT_BLOB not in files:
+            raise PlacementImportRefused("seal_invalid", "no receipt listed")
+        if len(files) > self.settings.max_result_files:
+            raise PlacementImportRefused("too_many_files")
+        total = 0
+        for name, entry in files.items():
+            if (not isinstance(name, str) or not _BLOB.fullmatch(name) or name.endswith(".part")
+                    or name == "task.json" or not isinstance(entry, dict)
+                    or isinstance(entry.get("size"), bool) or not isinstance(entry.get("size"), int)
+                    or entry["size"] < 0
+                    or not isinstance(entry.get("sha256"), str) or not _SHA256.fullmatch(entry["sha256"])):
+                raise PlacementImportRefused("seal_invalid", repr(name))
+            if name in PARSER_INPUTS and entry["size"] > self.settings.parser_input_bytes:
+                raise PlacementImportRefused("parser_input_too_large", name)
+            if name in (RECEIPT_BLOB, DELIVERY_BLOB) and entry["size"] > self.settings.control_doc_bytes:
+                raise PlacementImportRefused("control_doc_too_large", name)
+            total += entry["size"]
+        # Main's own budget, checked before the first blob byte is written.
+        if total > self.settings.import_budget_bytes:
+            raise PlacementImportRefused("import_budget", f"{total} > {self.settings.import_budget_bytes}")
+        if shutil.disk_usage(staged).free - total < self.settings.import_free_floor_bytes:
+            raise PlacementImportRefused("import_disk_floor")
+        exit_status = seal.get("exit_status")
+        if isinstance(exit_status, bool) or not isinstance(exit_status, int):
+            raise PlacementImportRefused("seal_invalid", "exit_status")
+        for name, entry in sorted(files.items()):
+            self._get_all(h, n, name, entry, entry["size"], deadline, staged=staged)
+        # The fetched receipt is checked first, before anything is parsed, corrected or continued. Its identity
+        # is read here, before the broker's verifier compacts anything it lists.
+        bound = _load_json((staged / RECEIPT_BLOB).read_bytes(), "receipt")
+        if (not isinstance(bound, dict) or bound.get("schema") != write_boundary.SCHEMA
+                or bound.get("task_id") != record["task_id"] or bound.get("mode") != record["mode"]):
+            raise PlacementImportRefused("receipt", "the receipt names another run or mode")
+        if bound.get("launch_id") != launch["launch_id"]:
+            raise PlacementImportRefused("receipt", "the receipt names another launch")
+        imported = bound.get("import")
+        if record["mode"] != "workspace-write" and isinstance(imported, dict) and "paths" in imported:
+            # Only a write run drafts files; the verifier would write this list to disk before refusing it.
+            raise PlacementImportRefused("receipt", "a read-only receipt lists draft paths")
+        task_file = staged / "task.json"
+        receipt_path = write_boundary.receipt_file(task_file)
+        os.replace(staged / RECEIPT_BLOB, receipt_path)
+        # The pre-check above already bounded the receipt's depth, so the verifier never meets a deep document.
+        _, refusal = write_boundary.verify(task_file, record["task_id"], record["mode"])
+        if refusal is not None:
+            raise PlacementImportRefused("receipt", refusal)
+        os.replace(receipt_path, staged / RECEIPT_BLOB)
+        if DELIVERY_BLOB in files:
+            validate_final_delivery(_load_json((staged / DELIVERY_BLOB).read_bytes(), "delivery_invalid"),
+                                    key=self.delivery_key(record), sender=record["sender"],
+                                    recipient=record["recipient"])
+        with self._locked() as current:
+            if _over(current):
+                raise _RunOver  # never verified or marked imported; the child's exit settles and discards
+            os.replace(staged, verified)
+            _fsync_dir(self.import_root)
+            current["launches"][str(n)].update(
+                state="imported", exit_status=exit_status,
+                files={name: {"size": entry["size"], "sha256": entry["sha256"]}
+                       for name, entry in files.items() if name in (*PARSER_INPUTS, DELIVERY_BLOB)})
+        return exit_status
+
+    def _get_all(self, h: str, n: int, name: str, entry: Mapping[str, Any] | None, limit: int, deadline: float,
+                 *, staged: Path | None = None) -> bytes:
+        """Fetch one blob in chunks; ``.part`` keeps progress so a cut transfer resumes where it stopped.
+
+        Each request carries what is left of the transfer budget, and a reply that arrives after it is refused
+        rather than accepted.
+        """
+        part = staged / f"{name}.part" if staged is not None else None
+        if part is not None:
+            os.close(os.open(part, os.O_CREAT | os.O_WRONLY, 0o600))
+        data = bytearray(part.read_bytes() if part is not None else b"")
+        while True:
+            if _over(self.read()):
+                raise _RunOver
+            remaining = deadline - self.clock.now()
+            if remaining <= 0:
+                raise PlacementImportRefused("import_deadline", name)
+            try:
+                chunk = self.hands.get(h, n, name, len(data), self.settings.chunk_bytes, timeout=remaining)
+            except HandsRefused as exc:
+                if name == "seal" and exc.code == "absent":
+                    raise PlacementImportRefused("seal_missing") from None
+                raise PlacementImportRefused(f"get_{exc.code}", name) from None
+            except (HandsReplyLost, HandsUnreachable):
+                self.clock.sleep(self.settings.retry_interval_s)
+                continue
+            if self.clock.now() > deadline:
+                raise PlacementImportRefused("import_deadline", name)
+            if not isinstance(chunk, bytes) or len(chunk) > self.settings.chunk_bytes:
+                raise PlacementImportRefused("get_invalid", name)
+            if len(data) + len(chunk) > limit:
+                raise PlacementImportRefused("oversize", name)
+            data += chunk
+            if part is not None and chunk:
+                with open(part, "ab", opener=lambda p, f: os.open(p, f, 0o600)) as stream:
+                    stream.write(chunk)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            if not chunk or (entry is not None and len(data) >= entry["size"]):
+                break
+        if entry is not None:
+            if len(data) != entry["size"] or _sha256(bytes(data)) != entry["sha256"]:
+                if part is not None:
+                    part.unlink(missing_ok=True)
+                raise PlacementImportRefused("digest_mismatch", name)
+            assert part is not None and staged is not None
+            os.replace(part, staged / name)
+            _fsync_dir(staged)
+        return bytes(data)
+
+
+class _RunOver(PlacementError):
+    """The transfer read a cancel mark or a settled record: it stops, and the child's exit settles the run."""
+
+    def __init__(self) -> None:
+        super().__init__("placement_run_over")
+
+
+def _over(record: Mapping[str, Any]) -> bool:
+    """No import may start, continue or finish: the run is settled, committed or carries an accepted cancel."""
+    return record["status"] in TERMINAL or record["committed"] or record["client_cancel_nonce"] is not None
+
+
+def _verify_file(path: Path, entry: Mapping[str, Any]) -> bytes:
+    """The verified import's bytes, re-checked against the sealed digest the record holds."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        raise PlacementError("placement_import_changed", path.name) from None
+    if len(data) != entry["size"] or _sha256(data) != entry["sha256"]:
+        raise PlacementError("placement_import_changed", path.name)
+    return data
+
+
+def _check_within(directory: Path, root: Path) -> None:
+    """Main writes only below a root whose durability it owns; the test is lexical, so ``..`` is refused."""
+    if not directory.is_relative_to(root) or ".." in directory.relative_to(root).parts:
+        raise PlacementError("placement_path_invalid", f"{directory} is outside {root}")
+
+
+def _install(source: Path, dest: Path, root: Path) -> None:
+    _mkdir_durable(dest.parent, root)
+    staged = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
+    shutil.copyfile(source, staged)
+    with open(staged, "rb+") as stream:
+        os.fsync(stream.fileno())
+    os.replace(staged, dest)
+    _fsync_dir(dest.parent)
+
+
+def _check_reply_valid(reply: object) -> bool:
+    """A ``check`` reply main can act on: the right types all the way down."""
+    if not isinstance(reply, CheckReply) or not isinstance(reply.fence, bool) or not isinstance(
+            reply.launches, Mapping):
+        return False
+    return all(isinstance(n, int) and not isinstance(n, bool) and _launch_state_valid(state)
+               for n, state in reply.launches.items())
+
+
+def _launch_state_valid(state: object) -> bool:
+    return (isinstance(state, LaunchState) and isinstance(state.loaded, bool)
+            and isinstance(state.cgroup_present, bool) and state.gate in (None, "passed", "refused")
+            and isinstance(state.seal_present, bool))
+
+
+class RemoteChild:
+    """The supervisor's child handle for a placed launch (``subprocess.Popen``'s wait/poll/terminate shape).
+
+    ``wait`` raises ``TimeoutExpired`` until the unit is collected, its cgroup is gone and its seal is present,
+    then runs the import before returning, so no exit status exists before the verified files do. Every way the wait
+    ends other than an import or an unmarked fenced stop is one ``PlacementError`` handled in ``_exit``, which settles
+    the record through ``_close``: a cancelled run ends ``-15``, any other run raises the typed failure.
+    """
+
+    pid: int | None = None
+
+    def __init__(self, run: PlacementRun, n: int) -> None:
+        self.run = run
+        self.n = n
+        self.returncode: int | None = None
+        self.stopped = False
+        self._stop_unproven: str | None = None
+        self._unreachable_since: float | None = None
+        self._stop_since: float | None = None  # when this child stopped the unit or first read the cancel mark
+
+    def poll(self) -> int | None:
+        if self.returncode is not None:
+            return self.returncode
+        try:
+            return self._poll()
+        except PlacementError as exc:
+            return self._exit(exc)
+
+    def _exit(self, exc: PlacementError) -> int:
+        """The child's one terminal exit: the locked ``_close`` decides (an accepted cancel wins)."""
+        if self.run.fail(exc.code) == "cancelled":
+            self.returncode = -15
+            return self.returncode
+        raise exc
+
+    def _poll(self) -> int | None:
+        if self._stop_unproven is not None:
+            # A stop this child sent was refused or unanswered: no later reply can prove the unit ended on our word.
+            raise PlacementError(self._stop_unproven)
+        record = self.run.read()
+        if record["status"] in TERMINAL:
+            # Settled elsewhere (an accepted cancel whose stop is unproven): no later reply changes the outcome.
+            raise PlacementError("placement_settled")
+        try:
+            reply = self.run.hands.check(record["h"])
+        except HandsRefused as exc:
+            # The server answered without proving the launch's state: end typed and keep new work off it.
+            self.run._quarantine("remote_refused")
+            raise PlacementError(f"placement_check_refused:{exc.code}") from None
+        except (HandsUnreachable, HandsReplyLost):
+            now = self.run.clock.now()
+            self._unreachable_since = self._unreachable_since if self._unreachable_since is not None else now
+            if now - self._unreachable_since > self.run.settings.unreachable_grace_s or self._stop_overdue():
+                self.run._quarantine()
+                raise PlacementError("placement_unreachable") from None
+            return None
+        self._unreachable_since = None
+        if not _check_reply_valid(reply):
+            self.run._quarantine("check_invalid")  # the same evidence reconciliation treats as invalid
+            raise PlacementImportRefused("check_invalid")
+        state = reply.launches.get(self.n)
+        if state is None:
+            # The server no longer knows a started launch: no evidence can ever arrive, so end typed.
+            raise PlacementImportRefused("launch_missing")
+        marked = self.run.cancel_marked()  # read after the reply: a cancel that landed meanwhile counts
+        if not state.quiet:
+            if marked:
+                self._stopping()
+            if self._stop_overdue():
+                # A stop was answered but the unit stays loaded (a held cgroup): end the wait typed, keep the charge
+                # for reconciliation, and keep new work off a server whose unit outlived its stop.
+                self.run._quarantine("stop_unconfirmed")
+                raise PlacementError("placement_stop_unconfirmed")
+            return None
+        # A quiet launch of a cancelled or settled run ends through ``_close`` below: the fenced-stop exit and the
+        # import both read ``_over`` under the lock before they record anything.
+        if self.stopped:
+            # A fenced stop ends this launch, not the run: commit settles it (nothing was imported). The proven quiet
+            # is recorded under the lock, so a later cancel finds every launch quiet and settles at once; a cancel
+            # or settle that landed first ends this exit through ``_close`` instead.
+            with self.run._locked() as current:
+                if _over(current):
+                    raise _RunOver
+                current["launches"][str(self.n)]["state"] = "stopped"
+            self.returncode = -15
+            return self.returncode
+        if state.gate != "passed":
+            # The gate is the launch's authorization; a quiet launch without a passed gate never ran on our word.
+            raise PlacementImportRefused("gate_not_passed")
+        if not state.seal_present:
+            raise PlacementImportRefused("seal_missing")
+        self.returncode = self.run.import_launch(self.n)
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        clock = self.run.clock
+        end = None if timeout is None else clock.now() + timeout
+        while True:
+            code = self.poll()
+            if code is not None:
+                return code
+            if end is not None and clock.now() + self.run.settings.retry_interval_s > end:
+                # Only the exception is built (the watchdog's wait contract); no process is spawned.
+                unit = unit_name(self.run.read()["h"], self.n)
+                raise TimeoutExpired(unit, timeout or 0.0)  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            clock.sleep(self.run.settings.retry_interval_s)
+
+    def _stopping(self) -> None:
+        """Start the stop deadline once: at this child's own stop, or the first time it reads the cancel mark."""
+        if self._stop_since is None:
+            self._stop_since = self.run.clock.now()
+
+    def _stop_overdue(self) -> bool:
+        """Quiet must follow a stop within ``unreachable_grace_s``; the deadline spans every ``wait`` call."""
+        return (self._stop_since is not None
+                and self.run.clock.now() - self._stop_since > self.run.settings.unreachable_grace_s)
+
+    def terminate(self) -> None:
+        """Fenced stop by unit name; never a local PID. An unproven stop quarantines the server; ``wait`` decides."""
+        self.stopped = True
+        self._stopping()
+        self._stop(linger=False)
+
+    kill = terminate
+
+    def end_lingering(self) -> None:
+        """The provider delivered and lingers: stop without a fence, then import through ``wait`` as usual."""
+        self._stopping()
+        self._stop(linger=True)
+
+    def _stop(self, *, linger: bool) -> None:
+        try:
+            self.run.hands.stop(self.run.read()["h"], linger=linger)
+        except (HandsUnreachable, HandsReplyLost):
+            self.run._quarantine()
+            self._stop_unproven = "placement_stop_unproven"
+        except HandsRefused:
+            self.run._quarantine("remote_refused")
+            self._stop_unproven = "placement_stop_refused"
+
+
+# ---------------------------------------------------------------------------------------------- reconciler
+
+
+@dataclass
+class ReconcileReport:
+    released: list[str] = field(default_factory=list)
+    kept: list[str] = field(default_factory=list)
+    strays: list[str] = field(default_factory=list)
+    unknown: list[str] = field(default_factory=list)
+    quarantined: list[str] = field(default_factory=list)
+
+
+class _ReplyInvalid(Exception):
+    """A ``list`` or ``check`` reply main cannot act on: never read as absence, quiet or a clean pass."""
+
+    def __init__(self, verb: str) -> None:
+        super().__init__(verb)
+        self.verb = verb
+
+
+_H = re.compile(r"[0-9a-f]{24}")
+
+
+def _inventory(hands: Hands) -> Mapping[str, Inventory]:
+    """``hands.list()`` with every row's shape and identity checked before any lookup, absence test or cleanup
+    reads it: each row's task and nonce must hash to its key, or the whole reply is unusable."""
+    reply = hands.list()
+    if not isinstance(reply, Mapping):
+        raise _ReplyInvalid("list")
+    for h, row in reply.items():
+        if (not isinstance(h, str) or not _H.fullmatch(h) or not isinstance(row, Inventory)
+                or not isinstance(row.units, tuple)
+                or not all(isinstance(n, int) and not isinstance(n, bool) for n in row.units)
+                or not isinstance(row.run_dir, bool) or not isinstance(row.fence, bool)
+                or _inventory_identity(h, row) is None):
+            raise _ReplyInvalid("list")
+    return reply
+
+
+def _quiesce_and_release(hands: Hands, h: str) -> bool:
+    """Fenced stop (so a delayed start or prepare meets the fence), check, release. True only when confirmed."""
+    hands.stop(h)
+    reply = hands.check(h)
+    if not _check_reply_valid(reply):
+        raise _ReplyInvalid("check")
+    if not all(state.quiet for state in reply.launches.values()):
+        return False
+    hands.release(h)
+    return h not in _inventory(hands)
+
+
+def _reconcile_charge(
+    index: ChargeIndex,
+    hands: Hands,
+    charge: Charge,
+    read_record: Callable[[str, str], Mapping[str, Any] | None],
+    creator_alive: Callable[[Charge], bool],
+    supervisor_alive: Callable[[Mapping[str, Any]], bool],
+) -> str:
+    """One index entry: ``released`` once the server confirmed the run's objects gone and the entry is deleted,
+    ``kept`` on an answered pass that must keep it, ``incomplete`` when a remote call went unanswered.
+
+    A live creator (still handing a spawning hold to its supervisor) or a live supervisor keeps the charge. The
+    creator is asked first and the record read only after its death: a handoff completed before that death is
+    then visible.
+    """
+    if creator_alive(charge):
+        return "kept"
+    record = read_record(charge.task_id, charge.nonce)
+    if record is not None and record.get("status") not in TERMINAL and supervisor_alive(record):
+        return "kept"
+    try:
+        inventory = _inventory(hands).get(charge.h)
+        if inventory is None or inventory.empty:
+            hands.release(charge.h)
+            released = charge.h not in _inventory(hands)
+        else:
+            released = _quiesce_and_release(hands, charge.h)
+    except HandsReplyLost:
+        return "incomplete"  # the next cycle asks again; "gone" counts as released
+    except HandsRefused:
+        index.quarantine(charge.server, "remote_refused")  # an answer that refuses cleanup: an operator decides
+        return "incomplete"
+    if released:
+        index.remove(charge.server, charge.task_id, charge.nonce)
+    return "released" if released else "kept"
+
+
+def _inventory_identity(h: str, inventory: Inventory) -> tuple[str, str] | None:
+    """The ``(task, nonce)`` a remote inventory row proves, or None when it cannot prove one."""
+    task_id, nonce = inventory.task_id, inventory.nonce
+    if not isinstance(task_id, str) or not isinstance(nonce, str):
+        return None
+    if not _ID.fullmatch(task_id) or not _NONCE.fullmatch(nonce) or run_hash(task_id, nonce) != h:
+        return None
+    return task_id, nonce
+
+
+def reconcile(
+    index: ChargeIndex,
+    hands_by_server: Mapping[str, Hands],
+    *,
+    read_record: Callable[[str, str], Mapping[str, Any] | None],
+    creator_alive: Callable[[Charge], bool],
+    supervisor_alive: Callable[[Mapping[str, Any]], bool],
+) -> ReconcileReport:
+    """Index first, then remote inventory. Records are read without locks; no lock is held during a remote call.
+
+    A charge is deleted only after the server confirms the run's objects are gone. A remote run is a stray only
+    when its inventory proves its ``(task, nonce)`` and a fresh exact lookup still finds no charge; inventory that
+    proves no identity, or a ``list`` reply of the wrong shape, is reported and quarantines the server, and nothing
+    is stopped or released on its word. Only a pass in which the server answered every call clears a reachability
+    quarantine, and only the exact marker read before that pass began.
+    """
+    report = ReconcileReport()
+    for server in sorted(set(index.servers()) | set(hands_by_server)):
+        hands = hands_by_server.get(server)
+        scanned = index.entries(server)
+        if hands is None:
+            report.kept.extend(f"{server}/{charge.task_id}" for charge in scanned)
+            continue
+        observed = index.quarantine_marker(server)
+        complete = True
+        pending = [f"{server}/{charge.task_id}.{charge.nonce}" for charge in scanned]
+        try:
+            for charge in scanned:
+                outcome = _reconcile_charge(index, hands, charge, read_record, creator_alive, supervisor_alive)
+                label = pending.pop(0)
+                complete = complete and outcome != "incomplete"
+                (report.released if outcome == "released" else report.kept).append(label)
+            known = {charge.h for charge in scanned}
+            for h, inventory in sorted(_inventory(hands).items()):
+                if h in known:
+                    continue
+                if index.lookup(server, inventory.task_id, inventory.nonce) is not None:
+                    continue  # admitted after the scan: a live run, not a stray
+                # The stray is established here; its record and quarantine never wait on the stop's reply.
+                report.strays.append(f"{server}/{h}")
+                index.quarantine(server, "stray")
+                try:
+                    hands.stop(h)
+                except (HandsReplyLost, HandsRefused):
+                    complete = False  # recorded and quarantined already; the next pass stops it again
+        except HandsUnreachable:
+            index.quarantine(server, "placement_unreachable")
+            report.kept.extend(pending)
+            report.quarantined.append(server)
+            continue
+        except _ReplyInvalid as exc:
+            index.quarantine(server, "inventory_invalid" if exc.verb == "list" else "check_invalid")
+            report.kept.extend(pending)
+            report.unknown.append(f"{server}/{exc.verb}")
+            report.quarantined.append(server)
+            continue
+        except (HandsReplyLost, HandsRefused) as exc:
+            complete = False  # an unanswered or refused inventory: the next pass asks again
+            if isinstance(exc, HandsRefused):
+                index.quarantine(server, "remote_refused")
+            report.kept.extend(pending)
+        if complete and observed is not None and observed.get("reason") == "placement_unreachable":
+            index.clear_quarantine_if(server, observed)
+        if index.quarantined(server):
+            report.quarantined.append(server)
+    return report
+
+
+# ------------------------------------------------------------------------------------- in-process hands
+
+
+@dataclass
+class FakeProvider:
+    """What the fake provider leaves when it runs: file contents by blob name, and its exit status."""
+
+    files: dict[str, bytes] = field(default_factory=dict)
+    exit_status: int = 0
+    linger: bool = False  # delivered, then keeps running until stopped
+    hold_cgroup: bool = False  # a double-forked child keeps the cgroup until ``release_cgroup``
+
+
+@dataclass
+class _Unit:
+    digest: str
+    invocation_id: str
+    provider: FakeProvider
+    state: str = "pending"  # pending → running → collected
+    gate: str | None = None
+    cgroup: bool = True
+    seal: bytes | None = None
+
+
+@dataclass
+class _Run:
+    task_id: str
+    nonce: str
+    fence: bool = False
+    run_dir: bool = True
+    units: dict[int, _Unit] = field(default_factory=dict)
+    puts: dict[str, tuple[str, int, bytearray]] = field(default_factory=dict)
+
+
+def _default_provider(h: str, n: int) -> FakeProvider:
+    return FakeProvider()
+
+
+class InProcessHands:
+    """An in-memory remote host implementing ``Hands`` with the server-side rules of design v10 §2.
+
+    Fault switches: ``reachable``, ``lose_start_reply``, ``refuse_start``, ``fail_seal``, ``interrupt_get_after``,
+    ``interrupt_put_after``, ``lose_release_reply``, ``get_delay_s``, ``honor_timeout``, ``prepare_report``.
+    Every verb is appended to ``audit``; ``provider_execs`` counts provider runs past the gate; ``get_timeouts``
+    records the budget each ``get`` carried. ``forbidden_locks`` are lock files that must be free during every
+    call; a held one is recorded in ``lock_violations``.
+    """
+
+    def __init__(self, server: str = "server2", *, provider: Callable[[str, int], FakeProvider] | None = None,
+                 clock: Clock | None = None, put_quota_bytes: int = 64 * 1024 * 1024,
+                 forbidden_locks: Iterable[Path] = ()) -> None:
+        self.server = server
+        self.provider = provider or _default_provider
+        self.clock = clock
+        self.put_quota_bytes = put_quota_bytes
+        self.forbidden_locks = list(forbidden_locks)
+        self.runs: dict[str, _Run] = {}
+        self.tombstones: set[str] = set()
+        self.audit: list[tuple[str, str, int | None]] = []
+        self.provider_execs = 0
+        self.lock_violations: list[str] = []
+        self.get_timeouts: list[float] = []
+        self.reachable = True
+        self.lose_start_reply = False
+        self.refuse_start: str | None = None
+        self.fail_seal = False
+        self.interrupt_get_after: int | None = None
+        self.interrupt_put_after: int | None = None
+        self.lose_release_reply = False
+        self.get_delay_s = 0.0
+        self.honor_timeout = True
+        self.prepare_report: dict[str, object] = {}
+        self._lock = threading.RLock()  # start, stop, check, release and list are one step each per host
+
+    # -- helpers
+
+    def _enter(self, verb: str, h: str, n: int | None = None) -> None:
+        for lock in self.forbidden_locks:
+            if lock.exists():
+                fd = os.open(lock, os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError as exc:
+                    if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                        self.lock_violations.append(f"{verb}: {lock.name}")
+                finally:
+                    os.close(fd)
+        if not self.reachable:
+            raise HandsUnreachable(verb)
+        self.audit.append((verb, h, n))
+
+    def count(self, verb: str) -> int:
+        return sum(1 for entry in self.audit if entry[0] == verb)
+
+    def add_run(self, task_id: str, nonce: str) -> str:
+        h = run_hash(task_id, nonce)
+        self.runs.setdefault(h, _Run(task_id, nonce))
+        return h
+
+    def _seal(self, unit: _Unit, service_result: str) -> None:
+        if self.fail_seal:
+            return
+        files = {name: {"size": len(data), "sha256": _sha256(data)} for name, data in unit.provider.files.items()}
+        unit.seal = json.dumps({
+            "launch_digest": unit.digest, "invocation_id": unit.invocation_id, "service_result": service_result,
+            "exit_status": unit.provider.exit_status, "files": files}).encode()
+
+    def _finish(self, unit: _Unit, service_result: str) -> None:
+        unit.state = "collected"
+        if not unit.provider.hold_cgroup:
+            unit.cgroup = False
+        self._seal(unit, service_result)
+
+    # -- remote side events (what systemd and the provider do)
+
+    def materialize(self, h: str, n: int) -> None:
+        """The unit's ``ExecStart`` runs the gate: a fence or a digest mismatch refuses before any provider exec."""
+        run = self.runs[h]
+        unit = run.units[n]
+        if unit.state != "pending":
+            return
+        if run.fence:
+            unit.gate = "refused"
+            unit.state = "collected"
+            unit.cgroup = False
+            return
+        unit.gate = "passed"
+        self.provider_execs += 1
+        unit.state = "running"
+        if not unit.provider.linger:
+            self._finish(unit, "success" if unit.provider.exit_status == 0 else "exit-code")
+
+    def release_cgroup(self, h: str, n: int) -> None:
+        self.runs[h].units[n].cgroup = False
+
+    # -- verbs
+
+    def prepare(self, h: str, task_id: str, nonce: str, spec: Mapping[str, str]) -> Mapping[str, object]:
+        self._enter("prepare", h)
+        with self._lock:
+            if h in self.tombstones:
+                raise HandsRefused("released")
+            run = self.runs.setdefault(h, _Run(task_id, nonce))
+            if run.fence:
+                raise HandsRefused("fenced")
+            return {"linked_worktree": True, **spec, **self.prepare_report}
+
+    def put(self, h: str, name: str, sha256: str, total: int, offset: int, chunk: bytes, *,
+            timeout: float) -> int:
+        self._enter("put", h)
+        run = self.runs.get(h)
+        if run is None or h in self.tombstones:
+            raise HandsRefused("released")
+        if run.fence:
+            raise HandsRefused("fenced")
+        if name not in run.puts:
+            reserved = sum(entry[1] for entry in run.puts.values())
+            if reserved + total > self.put_quota_bytes:
+                raise HandsRefused("quota")
+            run.puts[name] = (sha256, total, bytearray())
+        _digest, _total, data = run.puts[name]
+        if offset != len(data):
+            return len(data)
+        data += chunk
+        if self.interrupt_put_after is not None and len(data) >= self.interrupt_put_after and len(data) < total:
+            self.interrupt_put_after = None
+            raise HandsReplyLost("put")
+        if len(data) > total or (len(data) == total and _sha256(bytes(data)) != sha256):
+            del run.puts[name]
+            raise HandsRefused("digest")
+        return len(data)
+
+    def start(self, h: str, n: int, launch_digest: str) -> str:
+        self._enter("start", h, n)
+        provider = self.provider(h, n)  # the request is on its way; another verb may land before it registers
+        with self._lock:
+            run = self.runs.get(h)
+            if run is None or h in self.tombstones:
+                raise HandsRefused("released")
+            if run.fence:
+                raise HandsRefused("fenced")
+            if n in run.units:
+                raise HandsRefused("launch_exists")
+            if self.refuse_start is not None:
+                raise HandsRefused(self.refuse_start)
+            unit = _Unit(launch_digest, uuid.uuid4().hex, provider)
+            run.units[n] = unit
+            if self.lose_start_reply:
+                raise HandsReplyLost("start")  # systemd accepted the unit; main never hears it
+            self.materialize(h, n)
+            return unit.invocation_id
+
+    def check(self, h: str) -> CheckReply:
+        self._enter("check", h)
+        with self._lock:
+            run = self.runs.get(h)
+            if run is None:
+                return CheckReply(h in self.tombstones, {})  # a tombstone is a permanent fence
+            return CheckReply(run.fence, {
+                n: LaunchState(unit.state != "collected", unit.cgroup, unit.gate, unit.seal is not None)
+                for n, unit in run.units.items()})
+
+    def stop(self, h: str, *, linger: bool = False) -> None:
+        self._enter("stop", h)
+        with self._lock:
+            run = self.runs.get(h)
+            if run is None:
+                return
+            if not linger:
+                run.fence = True
+            for n, unit in run.units.items():
+                if unit.state == "pending":
+                    self.materialize(h, n)  # a pending start meets the fence
+                elif unit.state == "running":
+                    if not linger:
+                        unit.provider = FakeProvider({}, -15, hold_cgroup=unit.provider.hold_cgroup)
+                    self._finish(unit, "success" if linger else "signal")
+
+    def get(self, h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
+        self._enter("get", h, n)
+        self.get_timeouts.append(timeout)
+        if self.clock is not None and self.get_delay_s:
+            if self.honor_timeout and self.get_delay_s > timeout:
+                self.clock.sleep(timeout)
+                raise HandsReplyLost("get")  # the request's own timeout ended it
+            self.clock.sleep(self.get_delay_s)
+        with self._lock:
+            run = self.runs.get(h)
+            if run is None:
+                raise HandsRefused("released")  # a release overtook this request
+            unit = run.units.get(n)
+            if unit is None:
+                raise HandsRefused("not_listed")
+            if unit.state != "collected" or unit.cgroup:
+                raise HandsRefused("not_collected")
+            if name == "seal":
+                if unit.seal is None:
+                    raise HandsRefused("absent")
+                data = unit.seal
+            elif unit.seal is not None and name in unit.provider.files:
+                data = unit.provider.files[name]
+            else:
+                raise HandsRefused("not_listed")
+        chunk = data[offset:offset + limit]
+        if self.interrupt_get_after is not None and name != "seal" and offset + len(chunk) > self.interrupt_get_after:
+            self.interrupt_get_after = None
+            raise HandsReplyLost("get")
+        return chunk
+
+    def release(self, h: str) -> None:
+        self._enter("release", h)
+        with self._lock:
+            run = self.runs.get(h)
+            if run is not None:
+                if any(unit.state != "collected" or unit.cgroup for unit in run.units.values()):
+                    raise HandsRefused("not_collected")
+                del self.runs[h]
+            self.tombstones.add(h)
+        if self.lose_release_reply:
+            self.lose_release_reply = False
+            raise HandsReplyLost("release")
+
+    def list(self) -> Mapping[str, Inventory]:
+        self._enter("list", "*")
+        with self._lock:
+            return {h: Inventory(run.task_id, run.nonce, tuple(sorted(run.units)), run.run_dir, run.fence)
+                    for h, run in self.runs.items()}
