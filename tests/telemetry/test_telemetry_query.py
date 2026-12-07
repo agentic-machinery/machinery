@@ -288,6 +288,30 @@ def test_public_caller_reads_no_private_counters_or_scopes(batch_state: Path) ->
     assert all(entry["visibility"] == "public" for entry in document["result"]["failures"])
 
 
+def test_settlement_reemitted_later_counts_in_its_finish_window(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: a settlement re-emitted after its finish time is counted in a window it did not finish in."""
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    finished = NOW - timedelta(hours=25)
+    task = {"task_id": "replayed", "run_nonce": "r1", "status": "failed", "repo": "pub",
+            "finished_at": finished.isoformat()}
+    fixtures._settle(tmp_path, finished, **task)
+    fixtures._settle(tmp_path, NOW - timedelta(hours=1), **{**task, "status": "timeout"})
+    # A later replay of an older version must lose to the later finish.
+    fixtures._settle(tmp_path, NOW, **{**task, "finished_at": (finished - timedelta(hours=1)).isoformat()})
+    fixtures._settle(tmp_path, NOW - timedelta(hours=2), task_id="legacy", run_nonce="r1",
+                     status="failed", repo="pub")
+
+    read = _public(tmp_path)
+    recent = query.errors(read, hours=24)["result"]
+    assert [entry["task_id"] for entry in recent["failures"]] == ["legacy"]
+    wider = query.errors(read, hours=48)["result"]
+    assert [entry["task_id"] for entry in wider["failures"]] == ["legacy", "replayed"]
+    replayed = wider["failures"][1]
+    assert replayed["ts"] == replayed["finished_at"] == finished.isoformat()
+    assert replayed["status"] == "timeout"
+
+
 def test_unknown_is_never_reported_as_zero(batch_state: Path) -> None:
     """Defect class: an empty window, damaged counters or an unbound CI attempt read as zero or as passing."""
     empty = query.capacity(_public(batch_state), since=(NOW - timedelta(minutes=1)).isoformat())["result"]
