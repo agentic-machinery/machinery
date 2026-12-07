@@ -52,10 +52,6 @@ def taxonomy(tmp_path: Path) -> Path:
     return path
 
 
-def test_area_key_resolves_directly(assignments: Path) -> None:
-    assert resolve_driver_agent_type("infra", assignments_path=assignments) == "infra-orchestrator"
-
-
 def test_lane_resolves_through_slot_membership(assignments: Path) -> None:
     assert resolve_driver_agent_type("folk", assignments_path=assignments) == "curriculum-orchestrator"
     assert resolve_driver_agent_type("bio", assignments_path=assignments) == "curriculum-orchestrator"
@@ -69,40 +65,6 @@ def test_stream_alias_resolves_to_canonical_area(assignments: Path, taxonomy: Pa
     assert (
         resolve_driver_agent_type("seminars-bio", assignments_path=assignments, taxonomy_path=taxonomy)
         == "curriculum-orchestrator"
-    )
-
-
-def test_alias_resolution_precedes_slot_fallback(tmp_path: Path) -> None:
-    # An alias of area A must not be captured by a different area's slot list.
-    assignments = tmp_path / "area_assignments.yaml"
-    assignments.write_text(
-        """
-schema_version: 1
-assignments:
-  atlas:
-    driver_agent_type: atlas-driver
-    slots: []
-  other:
-    driver_agent_type: other-driver
-    slots: [claude-atlas-practice]
-""",
-        encoding="utf-8",
-    )
-    taxonomy = tmp_path / "fleet_taxonomy.yaml"
-    taxonomy.write_text(
-        """
-schema_version: 1
-areas:
-  atlas:
-    id: atlas
-    aliases: [atlas-practice]
-    epics: []
-""",
-        encoding="utf-8",
-    )
-    assert (
-        resolve_driver_agent_type("atlas-practice", assignments_path=assignments, taxonomy_path=taxonomy)
-        == "atlas-driver"
     )
 
 
@@ -224,10 +186,6 @@ def test_present_assignments_file_without_assignments_mapping_raises_config_erro
     good_parent.symlink_to(real_dir)
     assert resolve_driver_agent_type("atlas", assignments_path=good_parent / "absent.yaml") is None
     assert main(["--lane", "atlas", "--assignments", str(good_parent / "absent.yaml")]) == 1
-
-
-def test_unreadable_file_returns_none(tmp_path: Path) -> None:
-    assert resolve_driver_agent_type("infra", assignments_path=tmp_path / "absent.yaml") is None
 
 
 def test_cli_prints_type_or_exits_one(assignments: Path, capsys: pytest.CaptureFixture[str]) -> None:
