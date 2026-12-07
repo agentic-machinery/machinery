@@ -532,34 +532,28 @@ def _dispatch_task_ids(path: Path) -> set[str]:
     return ids
 
 
+def _worktree_task_ids(worktrees: list[dict[str, Any]] | None) -> dict[str, set[str]]:
+    return {path: _dispatch_task_ids(Path(path)) for record in worktrees or [] if (path := record.get("path"))}
+
+
 def _list_worktrees_and_active_ids(project_root: Path, tasks_dir: Path) -> tuple[list[dict[str, Any]] | None, set[str]]:
     worktrees = _list_worktrees(project_root)
-    dispatch_ids: set[str] = set()
-    for record in worktrees or []:
-        if record.get("path"):
-            dispatch_ids |= _dispatch_task_ids(Path(record["path"]))
-    return worktrees, _active_task_ids(tasks_dir, dispatch_ids)
+    candidates = {task_id for ids in _worktree_task_ids(worktrees).values() for task_id in ids}
+    return worktrees, _active_task_ids(tasks_dir, candidates)
 
 
-def _is_protected(
-    path: Path,
-    active_task_ids: set[str],
-    project_root: Path,
-) -> tuple[bool, str | None]:
-    root = project_root
+def _worktree_protection_reason(path: Path, active_task_ids: set[str], project_root: Path) -> str | None:
     try:
-        if path.resolve() == root.resolve():
-            return True, "primary checkout"
+        if path.resolve() == project_root.resolve():
+            return "primary checkout"
     except OSError:
         pass
 
-    normalized = path.as_posix()
-    if "interactive" in normalized:
-        return True, "interactive session (contains 'interactive' in path)"
-
+    if "interactive" in path.as_posix():
+        return "interactive session (contains 'interactive' in path)"
     if _dispatch_task_ids(path) & active_task_ids:
-        return True, "active dispatch (matches .worktrees/dispatch/**)"
-    return False, None
+        return "active dispatch (matches .worktrees/dispatch/**)"
+    return None
 
 
 def _display_worktree_path(path: Path, project_root: Path) -> str:
@@ -613,19 +607,15 @@ def compute_git_cleanup(project_root: Path | None = None, *, tasks_dir: Path | N
         if record.get("branch")
     }
 
-    branch_state: dict[str, dict[str, Any]] = {}
+    branches_by_name = {branch["name"]: branch for branch in branches}
     stale_branches: list[StaleBranch] = []
     for branch in branches:
         name = branch["name"]
-        fully_merged = merged[name]
-        state = {key: value for key, value in branch.items() if key != "_full_sha"}
-        state["fully_merged_to_main"] = fully_merged
-        branch_state[name] = state
-
         if name == "main" or name.startswith("origin/") or name in checked_out_branches:
             continue
-        if branch["upstream_gone"] or fully_merged:
-            stale_branches.append(StaleBranch(**state))
+        if branch["upstream_gone"] or merged[name]:
+            state = {key: value for key, value in branch.items() if key != "_full_sha"}
+            stale_branches.append(StaleBranch(**state, fully_merged_to_main=merged[name]))
 
     protected_worktrees: list[Worktree] = []
     # (path, display path, branch, upstream gone, fully merged) of each worktree that may be removable.
@@ -638,16 +628,16 @@ def compute_git_cleanup(project_root: Path | None = None, *, tasks_dir: Path | N
         checked_out = record.get("branch") or "(detached HEAD)"
         display_path = _display_worktree_path(path, project_root)
 
-        protected, reason = _is_protected(path, active_task_ids, project_root)
-        if protected:
-            protected_worktrees.append(Worktree(path=display_path, branch=checked_out, reason=reason or "protected"))
+        reason = _worktree_protection_reason(path, active_task_ids, project_root)
+        if reason is not None:
+            protected_worktrees.append(Worktree(path=display_path, branch=checked_out, reason=reason))
             continue
 
-        worktree_state = branch_state.get(checked_out)
+        worktree_state = branches_by_name.get(checked_out)
         if worktree_state is None:
             continue
         upstream_gone = bool(worktree_state["upstream_gone"])
-        fully_merged = bool(worktree_state["fully_merged_to_main"])
+        fully_merged = merged[checked_out]
         if upstream_gone or fully_merged:
             candidates.append((path, display_path, checked_out, upstream_gone, fully_merged))
 
@@ -1160,50 +1150,34 @@ def compute_repo_leftovers(
         if record.get("branch") and (index == 0 or "interactive" in str(record.get("path"))):
             protected_names.add(record["branch"])
     # Task ids a branch or a worktree path can belong to, for the one read of the running tasks.
-    candidates: set[str] = set()
-    for branch in branches or []:
-        candidates.add(branch["name"].rsplit("/", 1)[-1])
-    for head in remote or []:
-        candidates.add(head["name"].rsplit("/", 1)[-1])
-    for record in worktrees or []:
-        if record.get("path"):
-            candidates |= _dispatch_task_ids(Path(record["path"]))
+    worktree_ids = _worktree_task_ids(worktrees)
+    candidates = {branch["name"].rsplit("/", 1)[-1] for branch in branches or []}
+    candidates.update(head["name"].rsplit("/", 1)[-1] for head in remote or [])
+    candidates.update(task_id for ids in worktree_ids.values() for task_id in ids)
     runs = _task_runs(records, candidates, record_names, registry) if tasks_failure is None else {}
     slugs = frozenset(item.casefold() for item in repo.slugs if item.isascii())
     running_ids = _running(runs)
     # A branch's class needs both reads: which worktrees hold which branches, and which tasks are running.
     decidable = tasks_failure is None and worktrees is not None
-    checked_out = {record["branch"]: record for record in worktrees or [] if record.get("branch")}
+    checked_out = {record["branch"]: record.get("path") for record in worktrees or [] if record.get("branch")}
 
-    def task_ids(name: str) -> set[str]:
-        """The task ids a branch can belong to: its last segment, and those of the dispatch worktree holding it."""
-        held = checked_out.get(name)
-        return {name.rsplit("/", 1)[-1]} | (_dispatch_task_ids(Path(held.get("path", ""))) if held is not None else set())
+    def branch_row(name: str, tip: str, committed_at: str | None) -> dict[str, Any]:
+        ids = {name.rsplit("/", 1)[-1]} | worktree_ids.get(checked_out.get(name) or "", set())
+        return {
+            **_leftover_row(name=name, tip=tip, committed_at=committed_at, protected=name in protected_names,
+                            running=bool(ids & running_ids), view=view, decidable=decidable),
+            "task": _attributed_task(runs, ids, slugs=slugs, branch=name),
+        }
 
-    def is_running(name: str) -> bool:
-        """A task is running that this branch's last segment names, or whose dispatch worktree holds it."""
-        return bool(task_ids(name) & running_ids)
-
-    local_rows: list[dict[str, Any]] | None = None
-    if branches is not None:
-        local_rows = []
-        for branch in branches:
-            name = branch["name"]
-            protected = name in protected_names
-            row = _leftover_row(name=name, tip=branch["_full_sha"], committed_at=branch["last_commit_date"] or None,
-                                protected=protected, running=is_running(name), view=view, decidable=decidable)
-            local_rows.append({"name": _json_text(name), "worktree": name in checked_out if worktrees is not None else None,
-                               **row, "task": _attributed_task(runs, task_ids(name), slugs=slugs, branch=name)})
-    remote_rows: list[dict[str, Any]] | None = None
-    if remote is not None:
-        remote_rows = [
-            {"name": _json_text(head["name"]),
-             **_leftover_row(name=head["name"], tip=head["tip"], committed_at=head["committed_at"],
-                             protected=head["name"] in protected_names, running=is_running(head["name"]),
-                             view=view, decidable=decidable),
-             "task": _attributed_task(runs, task_ids(head["name"]), slugs=slugs, branch=head["name"])}
-            for head in remote
-        ]
+    local_rows = [
+        {"name": _json_text(branch["name"]), "worktree": branch["name"] in checked_out if worktrees is not None else None,
+         **branch_row(branch["name"], branch["_full_sha"], branch["last_commit_date"] or None)}
+        for branch in branches
+    ] if branches is not None else None
+    remote_rows = [
+        {"name": _json_text(head["name"]), **branch_row(head["name"], head["tip"], head["committed_at"])}
+        for head in remote
+    ] if remote is not None else None
     worktree_rows: list[dict[str, Any]] | None = None
     if worktrees is not None and times is not None and worktree_failure is None:
         worktree_rows = []
@@ -1214,14 +1188,15 @@ def compute_repo_leftovers(
             path = Path(raw)
             commit = record.get("head") or None
             interactive = "interactive" in path.as_posix()
-            running = bool(_dispatch_task_ids(path) & running_ids)
+            path_ids = worktree_ids[raw]
+            running = bool(path_ids & running_ids)
             row = _leftover_row(name=record.get("branch"), tip=commit, committed_at=times.get(commit or ""),
                                 protected=index == 0 or interactive, running=running, view=view, decidable=decidable)
             try:
                 shown = path.relative_to(checkout).as_posix() if index else "."
             except ValueError:
                 shown = path.name
-            ids = _dispatch_task_ids(path) | ({record["branch"].rsplit("/", 1)[-1]} if record.get("branch") else set())
+            ids = path_ids | ({record["branch"].rsplit("/", 1)[-1]} if record.get("branch") else set())
             worktree_rows.append({"path": _json_text(shown), "branch": _json_text(record["branch"]) if record.get("branch") else None,
                                   "primary": index == 0, "locked": bool(record.get("locked")),
                                   "prunable": bool(record.get("prunable")), **row,
