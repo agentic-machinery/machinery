@@ -809,18 +809,16 @@ def register_worktree(registry: Path, path: Path, *, agent: str, task_id: str, i
         next_action="the dispatcher archives this record when settlement removes the worktree", pr=None))
 
 
-def confirm_worktree(registry: Path, path: Path, *, timeout: float | None = None) -> None:
+def confirm_worktree(registry: Path, path: Path) -> None:
     """Replace the intended branch and head by what Git reports for the created worktree."""
     branch, head = _git(path, "symbolic-ref", "--short", "HEAD"), _git(path, "rev-parse", "HEAD")
-    registry_update(registry, _key(path), lambda old: {**(old or {}), "branch": branch, "head": head}, timeout=timeout)
+    registry_update(registry, _key(path), lambda old: {**(old or {}), "branch": branch, "head": head})
 
 
-def archive_worktree(registry: Path, path: Path, reason: str, head: str | None = None, *,
-                     timeout: float | None = None) -> bool:
+def archive_worktree(registry: Path, path: Path, reason: str, head: str | None = None) -> bool:
     """Mark a registered worktree archived with the reason; False when it has no entry (none is invented)."""
-    wait = REFRESH_LOCK_WAIT if timeout is None else timeout
     entry = registry_update(registry, _key(path), lambda old: None if old is None else {
-        **old, "state": "archived", "next_action": reason, **({"head": head} if head else {})}, timeout=wait)
+        **old, "state": "archived", "next_action": reason, **({"head": head} if head else {})})
     return entry is not None
 
 
@@ -830,7 +828,7 @@ def _reconcile_failed_creation(repo: Path, registry: Path, path: Path, error: st
         listing = _git(repo, "worktree", "list", "--porcelain", isolate=True)
         live = any(line == f"worktree {_key(path)}" for line in listing.splitlines())
         if live:
-            confirm_worktree(registry, path, timeout=REFRESH_LOCK_WAIT)
+            confirm_worktree(registry, path)
         else:
             archive_worktree(registry, path, f"worktree was not created ({error})")
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -1945,9 +1943,7 @@ def _archive_removed(repo: Path, tree: Path, record: dict, head: str) -> str | N
     """Archive the removed worktree's entry in the repository's registry, if it declares one.
 
     A registry that cannot be written never blocks settlement: the failure is recorded and the audit
-    reports the entry that stayed active. A lock timeout records ``pending_archive`` so scheduled
-    settlement retries archival once the lock clears. A repository without a registry leaves the
-    record unchanged (None).
+    reports the entry that stayed active. A repository without a registry leaves the record unchanged (None).
     """
     try:
         registry = registry_path(repo, resolve_repo(record.get("repo"))[1])
@@ -1955,77 +1951,7 @@ def _archive_removed(repo: Path, tree: Path, record: dict, head: str) -> str | N
             return None
         reason = f"task {record['task_id']} settled; the dispatcher removed the worktree"
         return "archived" if archive_worktree(registry, tree, reason, head) else "no_entry"
-    except TimeoutError as exc:
-        return f"pending_archive: {exc}"
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-        return f"failed: {type(exc).__name__}: {exc}"
-
-
-def _registry_entry_belongs_to_task(entry: object, record: dict) -> bool:
-    """Whether an active registry row still names this task's original dispatch."""
-    if not isinstance(entry, dict) or entry.get("state") != "active":
-        return False
-    task_id, branch, owner = record.get("task_id"), record.get("worktree_branch"), entry.get("owner")
-    if not (isinstance(task_id, str) and task_id and isinstance(branch, str) and branch and isinstance(owner, str)):
-        return False
-    if entry.get("branch") != branch:
-        return False
-    agent = record.get("agent")
-    if isinstance(agent, str) and agent:
-        return owner.startswith(f"{agent} dispatch task {task_id}; ")
-    return re.fullmatch(r"[^;\s]+ dispatch task " + re.escape(task_id) + r"; .*", owner) is not None
-
-
-def retry_archive_worktree(record: dict) -> str | None:
-    """Retry registry archival for a removed worktree whose initial archive timed out on the lock.
-
-    Runs under the per-worktree lock so creation cannot race at the same path. Only archives when
-    the checkout path is still absent and the active registry row still belongs to this dispatch.
-    """
-    from lu_machinery.orchestration.worktree_claims import WorktreeLockError, WorktreeLockTimeout
-
-    if (record.get("worktree_disposition") != "removed"
-            or not isinstance(record.get("worktree_registry"), str)
-            or not record["worktree_registry"].startswith("pending_archive")):
-        return None
-    worktree, task_id = record.get("worktree_path"), record.get("task_id")
-    if not (isinstance(worktree, str) and worktree and isinstance(task_id, str) and task_id):
-        return None
-    try:
-        repo, info = resolve_repo(record.get("repo"))
-        registry = registry_path(repo, info)
-        if registry is None:
-            return None
-        tree = Path(worktree)
-        head = record.get("head_sha") or record.get("worktree_start_sha") or record.get("worktree_base_sha")
-        head_str = head if isinstance(head, str) and head else None
-        reason = f"task {task_id} settled; the dispatcher removed the worktree"
-        with worktree_path_lock(repo, tree):
-            if os.path.lexists(tree):
-                return "superseded"
-            outcome: list[str] = []
-
-            def change(old: object) -> dict | None:
-                if old is None:
-                    outcome.append("no_entry")
-                    return None
-                if not isinstance(old, dict):
-                    outcome.append("superseded")
-                    return None
-                if old.get("state") != "active":
-                    outcome.append("already_archived")
-                    return None
-                if not _registry_entry_belongs_to_task(old, record):
-                    outcome.append("superseded")
-                    return None
-                outcome.append("archived")
-                return {**old, "state": "archived", "next_action": reason, **({"head": head_str} if head_str else {})}
-
-            registry_update(registry, _key(tree), change, timeout=REFRESH_LOCK_WAIT)
-            return outcome[0] if outcome else "no_entry"
-    except (TimeoutError, WorktreeLockTimeout) as exc:
-        return f"pending_archive: {exc}"
-    except (OSError, ValueError, KeyError, WorktreeLockError, subprocess.SubprocessError) as exc:
         return f"failed: {type(exc).__name__}: {exc}"
 
 

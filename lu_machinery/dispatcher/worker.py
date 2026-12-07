@@ -2251,14 +2251,6 @@ def _tree_needs_retry(record: dict) -> bool:
     return _unsettled(record) and isinstance(worktree, str) and bool(worktree) and Path(worktree).is_dir()
 
 
-def _pending_registry_archive(record: dict) -> bool:
-    return (
-        _finished(record)
-        and record.get("worktree_disposition") == "removed"
-        and (_text(record.get("worktree_registry")) or "").startswith("pending_archive")
-    )
-
-
 def settle_left_worktrees(salvage: bool = False) -> None:
     """Retry finished tasks' worktrees and remove their caches during scheduled cleanup, including crash recovery.
 
@@ -2277,7 +2269,7 @@ def settle_left_worktrees(salvage: bool = False) -> None:
             if _tree_needs_retry(record):
                 queue = undisposed if record.get("worktree_disposition") is None else retained
                 queue.append(record)
-            elif _holds_task_caches(record) or scratch.pending(record) or _pending_registry_archive(record):
+            elif _holds_task_caches(record) or scratch.pending(record):
                 housekeeping.append(record)
 
     # Give every new terminal tree a disposition before attempting salvage on old retained trees or
@@ -2302,11 +2294,8 @@ def _settle_left(record: dict, salvage: bool, borrower_paths: _BorrowerPaths | N
             _reap_settled(current, salvage=salvage, borrower_paths=borrower_paths)
             store.replace(current, path, require_existing=True, settlement_retry=True)
         else:
-            # A task settled without a worktree, or by an earlier pass, still sheds its caches,
-            # scratch, and any registry archival deferred by a transient lock timeout.
+            # A task settled without a worktree, or by an earlier pass, still sheds its caches and scratch.
             before = current.copy()
-            if _pending_registry_archive(current) and (note := git.retry_archive_worktree(current)) is not None:
-                current["worktree_registry"] = note
             if _holds_task_caches(current):
                 _clear_task_caches(current)
             if scratch.pending(current):
