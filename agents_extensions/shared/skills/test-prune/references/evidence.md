@@ -38,14 +38,18 @@ power ([research](research.md#coverage-is-not-enough)). It nominates; mutation c
 removed `not`, arithmetic swaps, constant changes, negated conditions, `return None`) of the
 installed package, one at a time, runs only the tests whose arcs touch the mutated line, and
 records which tests fail (kill it). The original bytes are written back after each mutant and
-checked by SHA-256; bytecode for the module is removed both ways. Tests that fail before any
-mutation are excluded from attribution.
+checked by SHA-256; bytecode for the module is removed both ways. Every test that fails a
+mutant is rerun on the restored module; one that fails there too is not a killer and is listed in
+`baseline_failing` (never used as evidence afterwards). A confirmation run that does not report is
+an unattributed kill.
 
 Two mutant sets:
 
-- **Fixed sample**: 12 modules x 8 mutants chosen by the seed (`test-prune-v1`) and the package
-  source only, never by tests, so a pull request that changes only tests measures the same
-  mutants. Its score must not drop.
+- **Fixed sample**: 12 modules x 8 mutants. Modules are ranked by the seed (`test-prune-v1`);
+  within a module the seed picks among mutants on lines that at most `--max-coverers` (300) tests
+  run at the base, uncovered lines included. The head reruns exactly the base's mutants
+  (`mutate --reuse`), so a pull request is measured on one fixed set; across weekly runs the set
+  can shift when tests move a line across the threshold. Its score must not drop.
 - **Focus mutants**: one mutant on each of the three lines the deleted test covers that the
   fewest other tests cover (ties broken by the seed). A unique kill can only happen where few
   other tests run, and those mutants are cheap to run; a line run by thousands of tests would
@@ -74,7 +78,7 @@ protected or excluded, and the PR's evidence run shows it has no unique kill.
 
 "Zero unique kills" means the test's row in `compare.json` `focus_tests` has `evidence:
 measured` and an empty `unique_kills`. Any other `evidence` value is unknown, never zero:
-`unknown_baseline_failing` (it failed before any mutation), `unknown_not_run` (a focus mutant
+`unknown_baseline_failing` (it also failed on the restored module), `unknown_not_run` (a focus mutant
 was cut by the budget), `unknown_unattributed_kill` (a focus mutant timed out, left no report or
 a partial one, so the killer is not known) and `unknown_no_focus_mutant` (no mutable line under its coverage).
 `unknown_no_focus_mutant` is acceptable only for a test whose redundancy row says

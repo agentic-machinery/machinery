@@ -15,7 +15,8 @@
 #   evidence, and the analysis never counts a failed test as covered.
 # - mutate (eight legs): combines the shards, writes the redundancy report
 #   (leg 1), and runs a seeded mutant sample of the installed lu_machinery
-#   (12 modules x 8 mutants, fixed by the seed and the source only) plus one
+#   (12 modules x 8 mutants: seeded, on lines at most 300 tests run at the
+#   base, reused unchanged for the head) plus one
 #   mutant on each of the three least-covered lines each deleted test covers. Each
 #   mutant runs only the tests whose arcs touch its line, under the tests.yml
 #   environment. On a pull request whose tests differ, the same mutants run

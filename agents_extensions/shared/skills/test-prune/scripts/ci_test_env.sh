@@ -12,11 +12,10 @@ set -euo pipefail
 work="$RUNNER_TEMP/prune"
 venv="$RUNNER_TEMP/test-venv"
 MANIFEST="${MANIFEST:?the workflow sets MANIFEST}"
-# Time limits of one mutate leg. Worst case per pass: baseline + budget + one in-flight mutant
-# (300 s), twice (base and merge commit), plus about 15 minutes of setup and collection: keep the
-# sum under the workflow's mutate timeout-minutes (200): 2 x (15 + 45 + 5) + 15 = 145 minutes.
+# Time limit of one mutate leg. Worst case per pass: budget + one in-flight mutant and its kill
+# confirmation (2 x 300 s), twice (base and merge commit), plus about 15 minutes of setup and
+# collection, under the workflow's mutate timeout-minutes (200): 2 x (45 + 10) + 15 = 125 minutes.
 MUTATE_BUDGET=2700
-BASELINE_TIMEOUT=900
 tools="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 die() {
@@ -248,7 +247,7 @@ PY
   "$venv/bin/python" -I "$tools/prune_evidence.py" mutate --package-root "$site" --package lu_machinery \
     --coverage "$work/combined" --focus "$out/deleted.txt" --available "$work/base-ids.txt" \
     --seed "$PRUNE_SEED" --slice "$leg" --of "$legs" --budget "$MUTATE_BUDGET" \
-    --baseline-timeout "$BASELINE_TIMEOUT" --pytest-command "$command" \
+    --pytest-command "$command" \
     --out "$out/before.json"
   if [ "$pr_head" = true ] && [ "$comparable" = true ] && { [ -s "$out/deleted.txt" ] || [ -s "$out/added.txt" ]; }; then
     mv tests "$work/tests.base"
@@ -256,7 +255,7 @@ PY
     "$venv/bin/python" -I "$tools/prune_evidence.py" mutate --package-root "$site" --package lu_machinery \
       --reuse "$out/before.json" --exclude "$out/deleted.txt" --available "$work/head-ids.txt" \
       --added "$out/added.txt" --seed "$PRUNE_SEED" --budget "$MUTATE_BUDGET" \
-      --baseline-timeout "$BASELINE_TIMEOUT" --pytest-command "$command" \
+      --pytest-command "$command" \
       --out "$out/after.json"
     rm -rf tests
     mv "$work/tests.base" tests
