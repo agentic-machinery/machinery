@@ -553,8 +553,9 @@ def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
 
     # Capped Claude pool (with AGY down so Opus-AGY cannot stand in) and excluded Codex account a are never selected.
     capped = deepcopy(snapshot)
-    capped["agents"]["claude"]["remaining_pct"] = 5
-    capped["agents"]["claude"]["codexbar"]["weekly_remaining_pct"] = 5
+    # At the one Claude near-cap value (#2216): 1% remaining.
+    capped["agents"]["claude"]["remaining_pct"] = 1
+    capped["agents"]["claude"]["codexbar"]["weekly_remaining_pct"] = 1
     capped["agents"]["agy"]["status"] = "unhealthy"
     capped["codex_accounts"]["codex:b"]["remaining_pct"] = 0
     res_capped = resolve_reviewer(

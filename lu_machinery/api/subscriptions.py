@@ -607,7 +607,7 @@ POOL_TARGET_REASONS = ("reset", "plan", "plan_stale", "plan_invalid")
 POOL_TARGET_VERDICTS = ("behind", "on_target", "exhausted", "unknown")
 POOL_PACE_REASONS = frozenset({
     "lasts_to_reset", "on_pace", "too_early_in_window", "runs_out_before_reset",
-    "weekly_used_up", "session_used_up", "cto_reserve",
+    "weekly_used_up", "session_used_up", "cto_reserve", "conserve",
     "no_reading", "read_time_in_future", NO_MONITOR_READING, PROVIDER_ERROR, "unreadable_reading",
     "usage_cache_missing", "usage_cache_not_configured", "usage_cache_unreadable", "usage_cache_invalid",
     "no_weekly_window", "not_reported", "no_pace", "last_to_reset_unknown", "no_account_row", "stale_reading",
@@ -615,7 +615,7 @@ POOL_PACE_REASONS = frozenset({
     # credit pools (:func:`credit_pool_status`)
     "unmeasured", "credit_used_up",
 })
-_EXHAUSTED_USED_PCT = 99.0  # the routing near-cap line (``credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT``)
+_EXHAUSTED_USED_PCT = credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT  # the one routing near-cap line (#2216)
 _EARLY_RUNOUT_TOLERANCE_S = 3600
 _MIN_PROJECTED_UNSPENT_PCT = 5.0
 _LEGACY_DRAIN_KEYS = {account: POOL_IDS[account] for account in ("Codex a", "Codex b")}
@@ -1165,12 +1165,15 @@ def pool_status(
     early reset under an unmoved anchor. ``pace_deficit_pct_per_hour`` is the required burn minus
     the current burn: positive means the pool is behind its target.
 
-    Only three things withhold worker spend from a pool with a fresh reading: the
-    window is used up (``exhausted``), the plan entry says ``conserve``, or a Claude
-    pool is at or below its ``cto_reserve_pct`` (``near_cap`` with reason
-    ``cto_reserve``: the rest belongs to the CTO seat until the reset). An invalid or
-    stale plan entry also withholds it until the plan file is fixed. Burning faster
-    than the reset or plan target never does (owner order, machinery #1936).
+    Only three things withhold worker spend from a pool: the window is used up
+    (``exhausted``), the bound plan entry says ``conserve`` (``near_cap`` with reason
+    ``conserve``: the pool is closed until its window resets, #2216), or a Claude pool
+    is at or below its ``cto_reserve_pct`` (``near_cap`` with reason ``cto_reserve``:
+    the rest belongs to the CTO seat until the reset). Each is ``near_cap``, the one
+    status every automatic route refuses. An invalid or stale plan entry reads
+    ``spend_allowed`` false and the pool keeps its own target; it closes nothing.
+    Burning faster than the reset or plan target never withholds spend (owner order,
+    machinery #1936).
     """
     now = now or datetime.now(UTC)
     reading, weekly, pace = _dict(row.get("reading")), _dict(row.get("weekly")), _dict(row.get("pace"))
@@ -1213,6 +1216,11 @@ def pool_status(
         result.update(target_used_pct=pace.get("expected_used_pct"), headroom_pct=pace.get("headroom_pct"))
     if result["status"] == "near_cap":
         result["target_verdict"] = "exhausted"
+        return result
+    if conserve:
+        # The bound plan closes this pool until its window resets, whatever it has left (#2216):
+        # ``near_cap`` is the one status every automatic route already refuses.
+        result.update(status="near_cap", pace_reason="conserve", runs_out_at=None, runs_out_in_s=None)
         return result
     if result["status"] == "unknown" or reset is None or target is None or target <= now or used is None:
         return result

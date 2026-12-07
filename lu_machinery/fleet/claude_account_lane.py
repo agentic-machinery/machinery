@@ -584,7 +584,9 @@ def lane_view(
     probe. Any other row reads status ``unknown`` with the probe
     ``unavailable`` and no pace, and the reason is returned (otherwise None).
     Both carry :func:`route_facts` of the lane row and nothing of the default
-    account's own meter, credit or login state.
+    account's own meter, credit or login state. A pool its bound plan closes
+    (``pool_pace.conserve``, #2216) reads ``near_cap`` either way, unless this
+    row's own weekly reading names another window (the plan has lapsed).
     """
     from lu_machinery.api.state_router import _status_from_weekly_used
     from lu_machinery.api.subscription_usage import _normalize_provider_data, _window_from_used_pct
@@ -596,6 +598,12 @@ def lane_view(
     state = meter.get("status") if isinstance(meter.get("status"), str) else None
     session, weekly = meter.get("session5h"), meter.get("weekly")
     session_left, weekly_left = account_left_pct(session), account_left_pct(weekly)
+    own_reset = credit_lane.utc_datetime(weekly.get("resets_at")) if isinstance(weekly, Mapping) else None
+    closed = (
+        pool_pace is not None and pool_pace.get("conserve") is True
+        and (own_reset is None or own_reset == credit_lane.utc_datetime(pool_pace.get("weekly_resets_at")))
+    )
+    closure = {"pool_pace": {"pool": pool_pace.get("pool"), "conserve": True}} if closed and pool_pace else {}
     if (
         state not in {"ok", "stale"}
         or session_left is None
@@ -609,7 +617,7 @@ def lane_view(
             reason = str(meter.get("reason") or f"status {state or 'missing'}")
         else:
             reason = "weekly or session left_pct unknown"
-        return {"status": "unknown", "freshness": "unavailable", **route}, reason
+        return {"status": "near_cap" if closed else "unknown", "freshness": "unavailable", **closure, **route}, reason
     stale = state == "stale"
     usage = {
         "primary": _window_from_used_pct(100.0 - session_left, window_minutes=300, resets_at=session.get("resets_at")),
@@ -635,11 +643,14 @@ def lane_view(
             status = "near_cap"
         else:
             status = credit_lane.pool_pace_status(pace_record, status) or status
-    elif pool_pace and pool_pace.get("cto_reserve_pct") is not None:
+    elif pool_pace and (pool_pace.get("cto_reserve_pct") is not None or closed):
         # Monitor sampled another reading. Its pace verdict does not apply, but the CTO seat's
-        # reserve is a plan setting: this account's own reading is compared with it.
-        pace_record["pool_pace"] = {"pool": pool_pace.get("pool"), "cto_reserve_pct": pool_pace["cto_reserve_pct"]}
-    if credit_lane.cto_reserve_held({**pace_record, "codexbar": native}):
+        # reserve and a plan closure are plan settings: this account's own reading is compared
+        # with the reserve, and the closure holds for the window it is bound to.
+        pace_record["pool_pace"] = {
+            "pool": pool_pace.get("pool"), "cto_reserve_pct": pool_pace.get("cto_reserve_pct"), "conserve": closed,
+        }
+    if credit_lane.cto_reserve_held({**pace_record, "codexbar": native}) or credit_lane.plan_closed(pace_record):
         status = "near_cap"
     return {
         "status": status,

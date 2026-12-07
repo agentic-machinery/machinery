@@ -35,10 +35,13 @@ from lu_machinery.agent_runtime.acp_health import probe_acp_health
 from lu_machinery.agent_runtime.attempt_boundary import (
     CLAUDE_API_KEY_ACCOUNT_LABELS,
     CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS,
+    ClaudeAccountRefused,
+    resolve_dispatch_claude_account,
 )
 from lu_machinery.agent_runtime.usage import summarize_fleet_burn, summarize_lane_runtime
 from lu_machinery.common.repo_root import machinery_path, product_root, state_root
 from lu_machinery.common.task_store_paths import read_cached_task_record
+from lu_machinery.dispatcher import pool_pace as dispatch_pace
 from lu_machinery.fleet import capacity_pick, credit_lane
 from lu_machinery.fleet.prepaid_status import CODEX_API_ESTIMATE_SOURCE, codex_api_credit_estimate
 from lu_machinery.fleet.reset_reserve import (
@@ -841,13 +844,15 @@ def _pool_pace(current_time: datetime) -> dict[str, Any]:
         snapshot = subscriptions.subscriptions_snapshot(now=current_time)
     except Exception as exc:  # the page reader must never break routing
         logging.getLogger("state_router").warning("pool pace unreadable: %s", type(exc).__name__)
-        return {"source": "unreadable", "pools": subscriptions.pool_statuses({}, plans=plans, now=current_time),
+        return {"source": "unreadable",
+                "pools": subscriptions.pool_statuses({}, plans=plans, now=current_time, config=config),
                 "credit_pools": subscriptions.credit_pool_statuses({}, config, now=current_time)}
     return {"source": snapshot["sources"]["usage_cache"]["status"],
             "pools": subscriptions.pool_statuses(snapshot, plans=plans, now=current_time, config=config,
                                                  readings=readings),
             "credit_pools": subscriptions.credit_pool_statuses(snapshot, config, now=current_time, readings=readings),
-            "subscriptions": {**snapshot, "_drain_plans": plans}}
+            # Aging re-derives the pool view from these same inputs (_age_pool_view), never fewer (#2216).
+            "subscriptions": {**snapshot, "_drain_plans": plans, "_pace_config": config}}
 
 
 def _attach_pool_pace(lane: str, record: dict[str, Any], pool_pace: Mapping[str, Any]) -> None:
@@ -898,6 +903,9 @@ def _apply_pool_pace(records: Mapping[str, Any], pool_pace: Mapping[str, Any], w
         elif wanted == "near_cap" and reserve_label:
             warnings.append(f"lane {lane}: pool {pool} is down to the CTO seat reserve "
                             f"({verdict['cto_reserve_pct']:g}% kept for the CTO seat) — {new} for workers, not {current}")
+        elif wanted == "near_cap" and verdict.get("pace_reason") == "conserve":
+            warnings.append(f"lane {lane}: pool {pool} is closed by its bound plan (conserve) until its reset "
+                            f"— {new} for automatic work, not {current}")
         elif wanted == "near_cap":
             when = f" at {verdict['runs_out_at']}" if verdict.get("runs_out_at") else ""
             warnings.append(f"lane {lane}: pool {pool} is used up before its reset{when} — {new}, not {current}")
@@ -2528,13 +2536,44 @@ def _aged_routing_budget(
         diagnostics["stale"] = bool(diagnostics.get("stale")) or reported_age > threshold
         served["diagnostics"] = diagnostics
     _age_pool_view(served, age_s)
+    served["preferred_claude_account"], served["preferred_claude_account_reason"] = _preferred_claude_account(served)
     if reported_age <= threshold:
         return served
     return _withdraw_routing_authorization(served)
 
 
+# Why ``preferred_claude_account`` names an account or none (#2216): the unpinned dispatch pick's reason.
+PREFERRED_CLAUDE_REASONS = frozenset({
+    "largest_deficit", "none_behind_pace", "pace_unknown", "no_paced_route",
+    "budget_stale", "budget_malformed", "budget_unreadable", "default_account_refused",
+})
+
+
+def _preferred_claude_account(payload: Mapping[str, Any]) -> tuple[str | None, str]:
+    """The Claude account an unpinned dispatch takes now, and why (#2216).
+
+    The dispatcher's own rule (:func:`lu_machinery.dispatcher.pool_pace.choose`) on the served
+    pools: the account furthest behind its bound plan or reset target, never a used-up or closed
+    (``conserve``) pool. When no account is behind pace the dispatcher keeps its default account,
+    and this names none, with the reason. Display only: dispatch admission still decides.
+    """
+    try:
+        default, _ = resolve_dispatch_claude_account(None)
+    except ClaudeAccountRefused:
+        return None, "default_account_refused"
+    record = dispatch_pace.choose("claude", default, payload, lambda _label: None)
+    reason = str(record.get("reason") or "").split(":", 1)[0]
+    chosen = record.get("chosen") if record.get("source") == "pace" else None
+    return chosen, reason
+
+
 def _age_pool_view(served: dict[str, Any], age_s: float) -> None:
     """Re-derive the stored pool view from the stored snapshot aged by ``age_s``.
+
+    The re-derivation reads the inputs ``_pool_pace`` computed with: the drain plans, the pace
+    file (each pool's dispatch ``route`` and reset model) and the process's readings. Without
+    the pace file every served pool would lose its route, and the unpinned dispatch pick that
+    reads this view would find no paced account (#2216).
 
     A reading that crosses the stale bound while the snapshot is served becomes a stale
     pool row, as the aged ``subscriptions`` copy in the same response says; each routing
@@ -2548,7 +2587,10 @@ def _age_pool_view(served: dict[str, Any], age_s: float) -> None:
         aged = subscriptions.age_snapshot(snapshot, age_s)
         generated_at = subscriptions._moment(snapshot.get("generated_at") or served.get("generated_at"))
         now = generated_at + timedelta(seconds=age_s) if generated_at else None
-        verdicts = subscriptions.pool_statuses(aged, plans=snapshot.get("_drain_plans", {}), now=now)
+        verdicts = subscriptions.pool_statuses(
+            aged, plans=snapshot.get("_drain_plans", {}), now=now, config=snapshot.get("_pace_config"),
+            readings=subscriptions.READINGS,
+        )
     except Exception as exc:  # a malformed stored snapshot leaves no pool view, never an unaged one
         logging.getLogger("state_router").warning("pool view not aged: %s", type(exc).__name__)
         served["pools"] = _withdrawn_pools(pools)
@@ -2624,6 +2666,8 @@ def _withdraw_routing_authorization(payload: dict[str, Any]) -> dict[str, Any]:
         payload["pools"] = _withdrawn_pools(payload["pools"])
     if payload.get("preferred_claude_account") is not None:
         payload["preferred_claude_account"] = None
+    if "preferred_claude_account_reason" in payload:
+        payload["preferred_claude_account_reason"] = "budget_stale"
     return payload
 
 
@@ -2803,6 +2847,7 @@ _ROUTING_ENUMS = {
     "primary_agent_for_code": panel_values.AGENTS,
     "codex_account": {"sub", "b-sub", "api"},
     "preferred_claude_account": {"a", "b"},
+    "preferred_claude_account_reason": PREFERRED_CLAUDE_REASONS,
     "pace": {"reserve", "deficit", "on_pace", "ahead", "behind", "on_track"},
     "state": _CREDIT_STATES,
     "credit_state": _CREDIT_STATES,

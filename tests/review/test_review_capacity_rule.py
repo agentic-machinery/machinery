@@ -53,7 +53,7 @@ def test_c6b_pace_only_selects_opus_without_attesting_missing_health():
 
 @pytest.mark.parametrize("key", ["claude", "claude-opus-5-5", "anthropic"])
 @pytest.mark.parametrize("status", ["hot", " HOT ", "near_cap"])
-@pytest.mark.parametrize("remaining", [54, 10])
+@pytest.mark.parametrize("remaining", [54, 1])
 def test_capacity_uses_the_same_supported_aliases_as_health(key, status, remaining):
     data = snapshot(remaining=remaining, status=status)
     record = data["agents"].pop("claude")
@@ -61,8 +61,8 @@ def test_capacity_uses_the_same_supported_aliases_as_health(key, status, remaini
     result = resolve_reviewer(inputs(data))
     opus = next(item for item in result.trace if item.name == "claude-opus-5-5")
     assert opus.capacity.remaining_pct == remaining
-    assert opus.capacity.near_cap is (remaining == 10)
-    if remaining == 10:
+    assert opus.capacity.near_cap is (remaining == 1)
+    if remaining == 1:
         assert result.selected is None
     else:
         assert result.selected.name == "claude-opus-5-5"
@@ -71,15 +71,15 @@ def test_capacity_uses_the_same_supported_aliases_as_health(key, status, remaini
 
 
 def test_model_health_alias_cannot_hide_canonical_seat_exhaustion():
-    data = snapshot(remaining=5)
+    data = snapshot(remaining=1)
     data["agents"]["claude-opus-5-5"] = {"status": "cool", "health": {"healthy": True}}
     result = resolve_reviewer(inputs(data))
     assert result.selected is None
     opus = next(item for item in result.trace if item.name == "claude-opus-5-5")
-    assert opus.capacity.remaining_pct == 5 and opus.capacity.near_cap
+    assert opus.capacity.remaining_pct == 1 and opus.capacity.near_cap
 
 
-@pytest.mark.parametrize("weekly,short", [(10, 96), (54, 10), (0, 96), (54, 0)])
+@pytest.mark.parametrize("weekly,short", [(1, 96), (54, 1), (0, 96), (54, 0)])
 def test_tightest_allowance_at_or_below_reserve_excludes(weekly, short):
     result = resolve_reviewer(inputs(snapshot(remaining=weekly, short=short)))
     assert result.selected is None
@@ -91,10 +91,17 @@ def test_tightest_allowance_at_or_below_reserve_excludes(weekly, short):
         assert "near cap" in opus.reason
 
 
-def test_policy_threshold_is_used(monkeypatch):
+def test_credit_policy_threshold_does_not_set_the_claude_near_cap(monkeypatch):
+    """Defect class (#2216): the Codex credit-period trigger hid a Claude account with allowance left.
+
+    The claude lane's near cap is the one subscription value (1% remaining), whatever
+    ``near_cap_remaining_pct`` says; 54% remaining stays eligible under a 55% trigger.
+    """
     policy = replace(credit_lane.load_policy(), near_cap_remaining_pct=55)
     monkeypatch.setattr(credit_lane, "load_policy", lambda: policy)
-    assert resolve_reviewer(inputs(snapshot())).selected is None
+    selected = resolve_reviewer(inputs(snapshot())).selected
+    assert selected is not None and selected.concrete_model == "claude-opus-5-5"
+    assert not selected.capacity.near_cap
 
 
 def test_capacity_reads_one_fresh_policy_per_call(monkeypatch):
@@ -112,8 +119,8 @@ def test_capacity_reads_one_fresh_policy_per_call(monkeypatch):
 
     monkeypatch.setattr(credit_lane, "load_policy", load_policy)
     record = {"remaining_pct": 15, "codexbar": {"freshness": "fresh", "age_s": 45}}
-    first = review_capacity(record, {"stale": False})
-    second = review_capacity(record, {"stale": False})
+    first = review_capacity(record, {"stale": False}, lane="codex")
+    second = review_capacity(record, {"stale": False}, lane="codex")
     assert len(reads) == 2
     assert first.freshness == credit_lane.STALE and not first.near_cap
     assert second.freshness == credit_lane.FRESH and second.near_cap
@@ -124,7 +131,7 @@ def test_stale_or_missing_allowance_is_advisory_and_recorded(data):
     result = resolve_reviewer(inputs(data))
     assert result.selected.concrete_model == "claude-opus-5-5"
     assert result.selected.health is None
-    capacity = review_capacity(data["agents"]["claude"], data.get("diagnostics"))
+    capacity = review_capacity(data["agents"]["claude"], data.get("diagnostics"), lane="claude")
     assert capacity.freshness in {credit_lane.STALE, credit_lane.UNKNOWN}
     assert capacity.fallback_reason
     assert not capacity.near_cap
@@ -260,11 +267,11 @@ def test_live_fallback_receipt(tmp_path, capsys, monkeypatch, data, freshness, r
 
 def test_unreadable_policy_keeps_retained_reserve(monkeypatch):
     monkeypatch.setattr(credit_lane, "load_policy", lambda: (_ for _ in ()).throw(ValueError("unreadable")))
-    assert review_capacity({"remaining_pct": 10}, {"stale": False}).near_cap
-    assert not review_capacity({"remaining_pct": 11}, {"stale": False}).near_cap
+    assert review_capacity({"remaining_pct": 10}, {"stale": False}, lane="codex").near_cap
+    assert not review_capacity({"remaining_pct": 11}, {"stale": False}, lane="codex").near_cap
 
 
-@pytest.mark.parametrize("remaining,expected_blocked", [(10, True), (11, False)])
+@pytest.mark.parametrize("remaining,expected_blocked", [(1, True), (2, False)])
 def test_unreadable_policy_dispatch_keeps_retained_reserve(monkeypatch, remaining, expected_blocked):
     monkeypatch.setattr(credit_lane, "load_policy", lambda: (_ for _ in ()).throw(ValueError("unreadable")))
     data = snapshot(remaining=remaining)
@@ -272,7 +279,7 @@ def test_unreadable_policy_dispatch_keeps_retained_reserve(monkeypatch, remainin
         "claude", data["agents"]["claude"], data["diagnostics"], "claude-opus-5-5"
     )
     assert blocked is expected_blocked
-    assert reason == ("near_cap (10% remaining)" if expected_blocked else "")
+    assert reason == ("near_cap (1% remaining)" if expected_blocked else "")
 
 
 def test_legacy_normalization_keeps_writer_policy_but_review_ignores_hot():
@@ -527,10 +534,10 @@ def _default_account(tmp_path, monkeypatch, label: str | None, *, bound: bool = 
 def test_resolve_reviewer_reads_the_default_claude_account(
     tmp_path, capsys, monkeypatch, label, code, selected, account
 ):
-    """Account a's lane row is at 5% remaining; account b, which the default-account file names, has 89%."""
+    """Account a's lane row is at 1% remaining; account b, which the default-account file names, has 89%."""
     _default_account(tmp_path, monkeypatch, label)
     path = tmp_path / "snapshot.json"
-    path.write_text(json.dumps(snapshot(remaining=5) | {"claude_accounts": {"claude:b": _account_row(89.0)}}))
+    path.write_text(json.dumps(snapshot(remaining=1) | {"claude_accounts": {"claude:b": _account_row(89.0)}}))
 
     result_code, result = run_cli(tmp_path, capsys, "--routing-snapshot-file", str(path))
 
@@ -634,7 +641,7 @@ def test_claude_seat_capacity_uses_target_account(tmp_path, capsys, monkeypatch)
     _report_host_root(tmp_path, monkeypatch)
     _default_account(tmp_path, monkeypatch, "a")
     path = tmp_path / "snapshot.json"
-    path.write_text(json.dumps(snapshot(remaining=3) | {"claude_accounts": {"claude:b": _account_row(51.0)}}))
+    path.write_text(json.dumps(snapshot(remaining=1) | {"claude_accounts": {"claude:b": _account_row(51.0)}}))
     snapshot_args = ("--routing-snapshot-file", str(path))
 
     rejected_code, rejected = run_cli(tmp_path, capsys, *snapshot_args)
@@ -643,7 +650,7 @@ def test_claude_seat_capacity_uses_target_account(tmp_path, capsys, monkeypatch)
 
     assert rejected_code == 1 and rejected["selected"] is None
     assert "claude_account" not in rejected
-    assert opus["capacity"]["near_cap"] is True and opus["capacity"]["remaining_pct"] == 3
+    assert opus["capacity"]["near_cap"] is True and opus["capacity"]["remaining_pct"] == 1
     assert "near cap" in opus["reason"]
     assert accepted_code == 0
     assert accepted["selected"]["name"] == "claude-opus-5-5"

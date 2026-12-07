@@ -120,8 +120,8 @@ def test_reviewer_capacity_and_ranking_read_shared_allowance(monkeypatch):
     budget["agents"]["agy"] = {**budget["agents"]["cursor"]}
     candidate = REVIEW_CANDIDATES["gemini-4-neon-high"]
     record = _route_record(candidate, budget, prefer_route=True)
-    assert review_capacity(record, budget["diagnostics"]).remaining_pct == 1
-    assert review_capacity(record, budget["diagnostics"]).near_cap
+    assert review_capacity(record, budget["diagnostics"], lane=candidate.route).remaining_pct == 1
+    assert review_capacity(record, budget["diagnostics"], lane=candidate.route).near_cap
     assert metrics_for(candidate, budget).quota_remaining_pct == 1
 
 

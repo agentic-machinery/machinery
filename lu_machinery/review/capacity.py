@@ -49,8 +49,15 @@ def review_capacity(
     diagnostics: Mapping[str, object] | None = None,
     *,
     codex_subscription: bool = False,
+    lane: str,
 ) -> ReviewCapacity:
-    """Read capacity and identify freshly exhausted plan allowance."""
+    """Read capacity and identify freshly exhausted plan allowance for ``lane`` (required).
+
+    ``near_cap`` on the ``claude`` lane is the one subscription near-cap value
+    (``credit_lane.SUBSCRIPTION_NEAR_CAP_REMAINING_PCT``, #2216); every other lane keeps the
+    credit-period trigger (``near_cap_remaining_pct``). A pool its bound plan closes
+    (``conserve``) is a hard reason, as the CTO seat reserve is.
+    """
     remaining = credit_lane.plan_remaining_pct(record)
     try:
         policy = credit_lane.load_policy()
@@ -61,6 +68,8 @@ def review_capacity(
     else:
         threshold = policy.near_cap_remaining_pct
         max_age_s = credit_lane.probe_max_age_s(policy)
+    if lane == "claude":
+        threshold = credit_lane.SUBSCRIPTION_NEAR_CAP_REMAINING_PCT
     freshness, reason = credit_lane.observation_freshness(record, diagnostics, max_age_s)
     if credit_lane.active_pool_pace(record):
         delta = None  # the pool verdict has headroom: burning ahead of its target is no pressure
@@ -79,6 +88,8 @@ def review_capacity(
         hard_reason = "ineligible route"
     elif credit_lane.cto_reserve_held(record):
         hard_reason = "Claude pool at its CTO seat reserve: workers and reviewers may not spend it"
+    elif credit_lane.plan_closed(record):
+        hard_reason = "pool closed by its bound plan (conserve): no automatic work until its reset"
     elif record.get("login_state") == "NEED_LOGIN" or record.get("probe_state") == "NEED_LOGIN":
         hard_reason = "NEED_LOGIN"
     elif isinstance(runtime, Mapping) and runtime.get("headroom_blocked"):
@@ -105,7 +116,7 @@ def review_capacity_action(
     lane: str, record: Mapping[str, object], diagnostics: Mapping[str, object] | None, model: str | None
 ) -> tuple[bool, str]:
     """Apply review capacity gates and the Claude credit exception."""
-    capacity = review_capacity(record, diagnostics)
+    capacity = review_capacity(record, diagnostics, lane=lane)
     health, _ = credit_lane.health_fact(record)
     if health == credit_lane.UNHEALTHY or str(record.get("status") or "").strip().lower() == "unhealthy":
         return True, "unhealthy lane"

@@ -247,7 +247,8 @@ def test_bench_health_preserves_egress_gate(policy, monkeypatch):
     ],
 )
 def test_bench_health_preserves_capacity_gate(status, reason, route, names, capsys):
-    data = {"agents": {route: {"status": status, "remaining_pct": 5}}, "diagnostics": {"stale": False}}
+    # 1% remaining: the one Claude near-cap value (#2216); Codex reads its own credit trigger.
+    data = {"agents": {route: {"status": status, "remaining_pct": 1}}, "diagnostics": {"stale": False}}
     results = check_bench_health(routing_snapshot=data)
     blocked = status == "unhealthy" or route == "claude"
     if blocked:
@@ -286,7 +287,7 @@ def test_bench_health_preserves_critical_role_gate():
 @pytest.mark.parametrize("route,family", [("codex", "anthropic"), ("claude", "openai")])
 def test_accepted_single_seat_still_requires_available_reviewer(risk, status, route, family, capsys):
     # Unhealthy routes cannot fill the bench; non-Claude near-cap routes can.
-    data = {"agents": {lane: {"status": status, "remaining_pct": 5} for lane in (route, "grok", "cursor")},
+    data = {"agents": {lane: {"status": status, "remaining_pct": 1} for lane in (route, "grok", "cursor")},
             "diagnostics": {"stale": False}}
     if route == "claude":
         data["agents"]["agy"] = {"status": "unhealthy"}

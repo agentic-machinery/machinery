@@ -97,14 +97,20 @@ CAPACITY_UNKNOWN = "unknown"
 CAPACITY_AVOID = "avoid"
 STALE_ADVISORY_LABEL = "UNKNOWN — stale/advisory"
 
-# Plan statuses below the cap (the producer's allowance rule, see
-# ``state_router._status_from_weekly_used``): near_cap at <= 1% remaining,
-# warm at <= 50% remaining when pace is unavailable, cool otherwise.
+# The one subscription near-cap value (#2216): a plan allowance at >= 99% used
+# (<= 1% remaining) is ``near_cap``. Every Claude decision reads it from here: the
+# producer's status (``state_router._status_from_weekly_used``), the account view
+# (``claude_account_lane.lane_view``), the capacity class, reviewer capacity
+# (``review.capacity``) and the pool verdict (``api.subscriptions``). Warm is
+# <= 50% remaining when pace is unavailable, cool otherwise.
 SUBSCRIPTION_NEAR_CAP_USED_PCT = 99.0
-_NEAR_CAP_REMAINING_PCT = 100.0 - SUBSCRIPTION_NEAR_CAP_USED_PCT
-# Workspace-write admission uses a strict floor on the measured allowance.
-CODING_ADMISSION_MIN_REMAINING_PCT = 1.0
+SUBSCRIPTION_NEAR_CAP_REMAINING_PCT = 100.0 - SUBSCRIPTION_NEAR_CAP_USED_PCT
+# Workspace-write admission refuses strictly below the same value (operator
+# decision 2026-11-23: coding is refused only below 1 percent remaining).
+CODING_ADMISSION_MIN_REMAINING_PCT = SUBSCRIPTION_NEAR_CAP_REMAINING_PCT
 # Separate Codex credit-policy trigger, also used when the policy is unreadable.
+# It decides credit-period eligibility for the lanes credit_lanes.yaml configures,
+# never a Claude lane's near cap.
 _CREDIT_NEAR_CAP_REMAINING_PCT = 10.0
 _WARM_REMAINING_PCT = 50.0
 # Probe age limit when the policy file is unreadable: the routing-budget
@@ -385,7 +391,7 @@ def allowance_status(remaining: float | None) -> str:
     """Plan status from remaining allowance alone (pace unavailable): the producer's allowance rule."""
     if remaining is None:
         return UNKNOWN
-    if remaining <= _NEAR_CAP_REMAINING_PCT:
+    if remaining <= SUBSCRIPTION_NEAR_CAP_REMAINING_PCT:
         return "near_cap"
     return "warm" if remaining <= _WARM_REMAINING_PCT else "cool"
 
@@ -748,6 +754,15 @@ def cto_reserve_held(record: Mapping[str, Any]) -> bool:
     return pace.get("pace_reason") == "cto_reserve"
 
 
+def plan_closed(record: Mapping[str, Any]) -> bool:
+    """This pool's bound drain plan closes it (``conserve``): no automatic work goes to it (#2216).
+
+    Closure is a plan setting carried on the record's pool verdict (``pool_pace.conserve``,
+    :func:`lu_machinery.api.subscriptions.pool_status`); it holds whatever the allowance left.
+    """
+    return _sub_mapping(record, "pool_pace").get("conserve") is True
+
+
 def pool_pace_status(record: Mapping[str, Any], status: str | None, *, snapshot_stale: bool = False) -> str | None:
     """A pool with headroom reads ``cool`` at any pace; independent capacity blocks stay."""
     plan = active_pool_pace(record) if not snapshot_stale else {}
@@ -814,7 +829,7 @@ def pace_deficit_state(
         if not isinstance(pace, dict) or status not in {"cool", "warm"} or runtime.get("headroom_blocked"):
             return result
         expected = pace_expected_pct(pace, now=current)
-        if not pace_is_visible({"expected_pct": expected}) or remaining is None or remaining <= _NEAR_CAP_REMAINING_PCT:
+        if not pace_is_visible({"expected_pct": expected}) or remaining is None or remaining <= SUBSCRIPTION_NEAR_CAP_REMAINING_PCT:
             return result
         will_last = pace.get("will_last_to_reset", pace.get("willLastToReset"))
         if will_last is True:
@@ -827,7 +842,7 @@ def pace_deficit_state(
         raw is True
         and status in {"cool", "warm", "hot"}
         and remaining is not None
-        and remaining > _NEAR_CAP_REMAINING_PCT
+        and remaining > SUBSCRIPTION_NEAR_CAP_REMAINING_PCT
     ):
         result["status"] = "hot"
     if not lane.strip():
@@ -868,7 +883,7 @@ def pace_deficit_state(
             status in {"cool", "warm", "hot"}
             and not runtime.get("headroom_blocked")
             and remaining is not None
-            and remaining > _NEAR_CAP_REMAINING_PCT
+            and remaining > SUBSCRIPTION_NEAR_CAP_REMAINING_PCT
         ):
             result["status"] = "cool"
     return result
@@ -1806,11 +1821,14 @@ def _capacity_class(
     at_near_cap = (
         status == "near_cap"
         or window_exhausted
-        or (remaining is not None and remaining <= _NEAR_CAP_REMAINING_PCT)
+        or (remaining is not None and remaining <= SUBSCRIPTION_NEAR_CAP_REMAINING_PCT)
     )
     if cto_reserve_held(record):
         # The pool still has quota, but it is the CTO seat's: a credit balance draws the same quota first.
         return CAPACITY_AVOID, "Claude pool at its CTO seat reserve"
+    if plan_closed(record):
+        # A plan closure is not a cap: a credit balance does not reopen the pool.
+        return CAPACITY_AVOID, "pool closed by its bound plan (conserve)"
     if at_near_cap:
         if credit_relief:
             return CAPACITY_VERIFIED, f"near cap; {credit_reason}"

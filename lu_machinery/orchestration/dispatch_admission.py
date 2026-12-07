@@ -403,6 +403,7 @@ class MeterDefer(StrEnum):
     NEAR_CAP = "near_cap"
     EXHAUSTED = "exhausted"
     CTO_RESERVE = "cto_reserve"
+    CONSERVE = "conserve"
 
 
 @dataclass(frozen=True)
@@ -424,6 +425,11 @@ class MeterCheck:
             clause += f", subscription_meter_defer={self.defer}"
         if self.defer == MeterDefer.CADENCE:
             clause += f" (retry in {self.retry_in_s:.2f}s)"
+        if self.defer == MeterDefer.CONSERVE:
+            clause += (
+                f" (pool {self.meter} is closed by its bound drain plan until its window resets; to reopen it,"
+                " remove conserve from its entry in the drain plan file)"
+            )
         return clause
 
 
@@ -2305,6 +2311,27 @@ def _meter_rate_limited(record: Mapping[str, Any], meter: str, now: datetime) ->
 
 
 def _meter_defer(
+    meter: str,
+    budget: Mapping[str, Any] | None,
+    now: datetime,
+    *,
+    budget_error: str | None = None,
+) -> tuple[str, MeterDefer | None]:
+    """The meter's telemetry and why a new dispatch on it waits, or None.
+
+    A pool its bound drain plan closes (``conserve``, #2216) waits whatever its reading
+    says, readable or not: the closure is a plan setting. Running tasks are not affected.
+    """
+    from lu_machinery.fleet import credit_lane
+
+    telemetry, defer = _meter_reading(meter, budget, now, budget_error=budget_error)
+    pool = _mapping(_mapping(budget.get("pools")).get(meter)) if isinstance(budget, Mapping) else {}
+    if credit_lane.plan_closed({"pool_pace": pool}):
+        return telemetry, MeterDefer.CONSERVE
+    return telemetry, defer
+
+
+def _meter_reading(
     meter: str,
     budget: Mapping[str, Any] | None,
     now: datetime,

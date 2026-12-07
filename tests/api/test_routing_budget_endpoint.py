@@ -272,6 +272,8 @@ _ROUTING_BUDGET_TOP_LEVEL_KEYS = frozenset(
         # Per-account Claude view (#10630); additive, display only.
         "claude_accounts",
         "preferred_claude_account",
+        # The unpinned dispatch pick's reason (#2216): why the preferred account is named, or none.
+        "preferred_claude_account_reason",
         # Per-account Codex view (#12696). ``agents.codex`` stays account a.
         "codex_accounts",
         # One pool view (#1754): per-pool verdict, pace, resets and per-account in-flight.
@@ -1682,7 +1684,10 @@ def test_endpoint_publishes_one_row_per_claude_account(monkeypatch, tmp_path):
     assert row_b["weekly"]["leftover_pct"] == 57
     assert row_b["session5h"]["left_pct"] == 70.0
     assert row_b["session5h"]["leftover_pct"] == 40
-    assert data["preferred_claude_account"] == "b"
+    # The preferred account is the unpinned dispatch pick (#2216), not the larger leftover:
+    # the served pools keep their dispatch routes, but these rows carry no pace, so no account
+    # is preferred and the reason says why.
+    assert (data["preferred_claude_account"], data["preferred_claude_account_reason"]) == (None, "pace_unknown")
 
 
 def test_endpoint_stays_200_when_one_account_probe_fails(monkeypatch, tmp_path):
@@ -1790,7 +1795,7 @@ def test_warm_snapshot_serves_live_account_rows(monkeypatch, tmp_path):
 
     first = client.get("/api/state/routing-budget").json()
     assert first["claude_accounts"]["claude:b"]["status"] == "ok"
-    assert first["preferred_claude_account"] == "b"
+    assert first["preferred_claude_account"] is None
 
     claude_account_usage._record("b", None, "timeout")  # the next background probe of b fails
     warm = client.get("/api/state/routing-budget").json()
@@ -1800,7 +1805,7 @@ def test_warm_snapshot_serves_live_account_rows(monkeypatch, tmp_path):
     assert row_b["status"] == "ok"
     assert row_b["stale"] is False
     assert row_b["reason_code"] == "timeout"
-    assert warm["preferred_claude_account"] == "b"
+    assert warm["preferred_claude_account"] is None
 
 
 # Fails on e75cb7e113: a warm routing snapshot kept serving b's row ``ok`` and
