@@ -400,6 +400,8 @@ def _existing_head_review(
     risk: str = "high",
     tier: str = "high",
     author_model: str | None = None,
+    comments: Sequence[Mapping[str, object]] = (),
+    login: str | None = None,
 ) -> tuple[tuple[str, str, str | None, str | None, str | None, str | None] | None, int]:
     """Return ``(existing_recordable_active_or_done_run, prior_attempts_at_head)`` for one immutable PR head.
 
@@ -408,15 +410,18 @@ def _existing_head_review(
     """
     from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_ACCOUNT_KEY
     from lu_machinery.orchestration.task_record_store import task_archive_lock
+    from lu_machinery.review import capability_failure
     from lu_machinery.review.record_cf_verdict import (
         RecordError,
         _completion_refusal,
         _critical_review_seat,
-        _normalized_started,
+        _inherited_security_reviews,
+        _repair_receipts,
         _require_security_approval,
-        _security_signals,
         _task_verdict,
+        require_no_same_head_rejection,
     )
+    from lu_machinery.review.repair_round import receipt_at, require_repair_verified
     from lu_machinery.review.review_lineage import LineageRefused, lineage_runs, review_records
 
     head_norm = head.lower()
@@ -490,33 +495,58 @@ def _existing_head_review(
             verdict = _task_verdict(dict(run.record), run.reply)
         except (RecordError, ValueError, TypeError):
             continue
-        if verdict.sha.lower() != head_norm:
+        if verdict.sha.lower() != head_norm or verdict.branch != branch:
             continue
         run_profile = (_opt_str(run.record.get("review_profile")) or review_profile).casefold()
         effective_risk = _higher_risk(risk, _opt_str(run.record.get("review_risk")))
         seat_profile, seat_risk = ("infra", "critical") if run_profile == "security" else (run_profile, effective_risk)
         if seat_profile not in _RELEASE_REVIEW_PROFILES:
             continue
+        if login is not None:
+            try:
+                capability_failure.require_unclassified(
+                    comments, login, task=run.task_id, started=verdict.started,
+                )
+            except LineageRefused as exc:
+                raise CutError(f"RELEASE_REVIEW_LINEAGE_REFUSED: {exc}") from None
+            except RecordError:
+                continue
         if verdict.verdict == "APPROVED":
             if (
                 not verdict.ukrainian
                 and _completion_refusal(run.reply, allow_p3_only=True) is not None
             ):
                 continue
-            inherited = tuple(
-                other.task_id
-                for other in runs
-                if other.record.get("status") == "done"
-                and (other.task_id, _normalized_started(other.record)) != (run.task_id, verdict.started)
-                and (other.reply is None or _security_signals(other.reply).open)
-            )
             try:
+                if login is not None:
+                    require_no_same_head_rejection(comments, head_norm, login, "APPROVED")
+                inherited = _inherited_security_reviews(
+                    comments if login is not None else (),
+                    login or "",
+                    task_root=task_root,
+                    task_id=run.task_id,
+                    started=verdict.started,
+                    repository=repository,
+                    number=pr_number,
+                    branch=branch,
+                )
                 _require_security_approval(
                     run.reply,
                     critical=(seat_risk == "critical" or run_profile == "security"),
                     critical_seat=_critical_review_seat(run.record, verdict.model),
                     inherited=inherited,
                 )
+                repaired = receipt_at(
+                    _repair_receipts(task_root),
+                    repository=repository,
+                    number=pr_number,
+                    branch=branch,
+                    head=head_norm,
+                )
+                if repaired is not None:
+                    require_repair_verified(run.reply, repaired)
+            except LineageRefused as exc:
+                raise CutError(f"RELEASE_REVIEW_LINEAGE_REFUSED: {exc}") from None
             except RecordError:
                 continue
         run_author = author_model or _opt_str(run.record.get("review_author_model"))
@@ -1489,6 +1519,9 @@ class Cut:
     runtime_python: Path | None = None
     review_outcomes: dict[str, ReleasePrReviewOutcome | str] = field(default_factory=dict)
     _consumer_lock: Path | None = field(default=None, init=False)
+    _last_pr_verdict_context: tuple[str, int, str, Sequence[Mapping[str, object]]] | None = field(
+        default=None, init=False,
+    )
 
     # Plumbing
 
@@ -2669,6 +2702,7 @@ class Cut:
             comments = adapter.comments(repository, pr_number)
         except (SweepError, OSError, RuntimeError, ValueError) as exc:
             raise CutError(f"RELEASE_REVIEW_VERDICT_LOOKUP_FAILED: {exc}") from None
+        self._last_pr_verdict_context = (repository, pr_number, login, comments)
         verdict = lookup_verdict(
             comments, head_sha, login, low_tier=(tier == "low"), repository=repository,
         )
@@ -2779,6 +2813,7 @@ class Cut:
                 f"RELEASE_REVIEW_TIER_REFUSED: unsupported tier/risk ({tier!r}/{risk!r}) for {repository}#{pr_number}"
             )
 
+        self._last_pr_verdict_context = None
         if self._pr_head_approved(repository, pr_number, head_sha, tier=tier, repo_root=repo_root):
             return ReleasePrReviewOutcome(
                 repository=repository, fleet_repo=fleet_repo, pr=pr_number, kind=resolved_kind,
@@ -2786,6 +2821,13 @@ class Cut:
                 review_profile=review_profile, decision_owner=decision_owner,
                 custody_status=custody_status, review_status="already_approved",
             )
+        verdict_comments: Sequence[Mapping[str, object]] = ()
+        verdict_login: str | None = None
+        if (
+            self._last_pr_verdict_context is not None
+            and self._last_pr_verdict_context[:2] == (repository, pr_number)
+        ):
+            _, _, verdict_login, verdict_comments = self._last_pr_verdict_context
 
         try:
             resolved_task_root = task_root or tasks_dir()
@@ -2800,6 +2842,8 @@ class Cut:
             review_profile=review_profile,
             risk=risk,
             tier=tier,
+            comments=verdict_comments,
+            login=verdict_login,
         )
         if existing is not None:
             status, existing_task, existing_nonce, existing_agent, existing_model, existing_family = existing

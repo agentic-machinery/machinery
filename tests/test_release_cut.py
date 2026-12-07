@@ -4215,6 +4215,8 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
         ), "not a verdict"),
         # Mismatched worktree_base_sha (fails exact-head binding)
         ("wrong-worktree-sha", _base_record(stale_tid, worktree_base_sha=base_sha), approved_reply),
+        # Mismatched review_branch (recorder refuses branch mismatch)
+        ("wrong-branch", _base_record(stale_tid, review_branch="other/branch"), approved_reply),
         # In-flight cursor grok task cannot produce a recordable verdict
         ("cursor-grok-running", _base_record(
             stale_tid,
@@ -4378,5 +4380,149 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
     assert good_outcome.reviewer_model == "gemini-4-neon-high"
     assert good_outcome.reviewer_family == "google"
     assert good_dispatches == []
+
+    # Round-2 F1: published earlier-head withheld GitHub verdict (with no local task record) requires
+    # SECURITY_VERDICT: PASS on the next approval even for non-critical release PRs. Exercise the real
+    # _pr_head_approved -> _existing_head_review path via GitHubAdapter (without stubbing _pr_head_approved).
+    from lu_machinery.orchestration import integration_sweep
+
+    earlier_withheld_comment = {
+        "id": 901,
+        "user": {"login": "release-bot"},
+        "author_association": "MEMBER",
+        "created_at": "2026-12-06T12:00:00Z",
+        "updated_at": "2026-12-06T12:00:00Z",
+        "body": record_cf_verdict.build_comment(
+            sha=base_sha,
+            task_id="prior-withheld-task",
+            started="2026-12-06T11:55:00.000001+00:00",
+            verdict="CHANGES_REQUESTED",
+            model="gpt-6.2-sol",
+            family="openai",
+            reply="",
+            withheld_findings=1,
+        ),
+    }
+    same_head_rejected_comment = {
+        "id": 902,
+        "user": {"login": "release-bot"},
+        "author_association": "MEMBER",
+        "created_at": "2026-12-06T12:30:00Z",
+        "updated_at": "2026-12-06T12:30:00Z",
+        "body": record_cf_verdict.build_comment(
+            sha=head_sha,
+            task_id="prior-same-head-reject",
+            started="2026-12-06T12:25:00.000001+00:00",
+            verdict="CHANGES_REQUESTED",
+            model="gpt-6.2-sol",
+            family="openai",
+            reply="",
+            withheld_findings=1,
+        ),
+    }
+
+    plain_approval = _approved_structured_reply(security_pass=False)
+    plain_digest = hashlib.sha256(plain_approval.encode("utf-8")).hexdigest()
+    inherited_tasks = tmp_path / f"tasks-{fleet_key}-inherited-gh-security"
+    inherited_tasks.mkdir()
+    (inherited_tasks / f"{stale_tid}.json").write_text(
+        json.dumps(_base_record(stale_tid, result_sha256=plain_digest)), encoding="utf-8",
+    )
+    (inherited_tasks / f"{stale_tid}.result").write_text(plain_approval, encoding="utf-8")
+
+    # Confirm the recorder itself refuses this approval under the earlier withheld GitHub verdict.
+    inherited_list = record_cf_verdict._inherited_security_reviews(
+        [earlier_withheld_comment], "release-bot",
+        task_root=inherited_tasks, task_id=stale_tid, started="2026-12-06T13:00:00+00:00",
+        repository=slug, number=pr_num, branch=branch,
+    )
+    assert inherited_list
+    with pytest.raises(record_cf_verdict.RecordError, match="SECURITY_APPROVAL_REFUSED"):
+        record_cf_verdict._require_security_approval(
+            plain_approval, critical=(risk == "critical"), critical_seat=True, inherited=inherited_list,
+        )
+
+    for gh_label, gh_comments, use_signed_reply, expect_status in (
+        ("inherited-withheld-unsigned", [earlier_withheld_comment], False, "dispatched"),
+        ("same-head-rejection", [same_head_rejected_comment], True, "dispatched"),
+        ("inherited-withheld-signed", [earlier_withheld_comment], True, "already_completed"),
+    ):
+        gh_tasks = tmp_path / f"tasks-{fleet_key}-{gh_label}"
+        gh_tasks.mkdir()
+        reply_body = approved_reply if use_signed_reply else plain_approval
+        reply_hash = approved_digest if use_signed_reply else plain_digest
+        (gh_tasks / f"{stale_tid}.json").write_text(
+            json.dumps(_base_record(stale_tid, result_sha256=reply_hash)), encoding="utf-8",
+        )
+        (gh_tasks / f"{stale_tid}.result").write_text(reply_body, encoding="utf-8")
+
+        class _FakeAdapter:
+            def __init__(self, _root, *, _comments=gh_comments):
+                self._comments = _comments
+
+            def identity(self) -> str:
+                return "release-bot"
+
+            def comments(self, _repo: str, _num: int) -> list[dict[str, object]]:
+                return list(self._comments)
+
+        gh_dispatches: list[list[str]] = []
+        cut = Cut(
+            work=work, dry_run=False, machinery_remote="", product_remote="",
+            machinery_repo="agentic-machinery/machinery", product_repo="learn-ukrainian/learn-ukrainian.github.io",
+            host_python=Path(sys.executable), runtime_python=Path(sys.executable),
+            primary=checkout, alert=False, x_agent="claude/claude-opus-5-5",
+        )
+
+        def gh_run(argv, *, _dispatches=gh_dispatches, **kwargs):
+            cmd = [str(part) for part in argv]
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(pr_payload), "")
+            if cmd[:2] == ["git", "-C"] and "fetch" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if "-m" in cmd:
+                mod = cmd[cmd.index("-m") + 1]
+                if mod == "lu_machinery.review.tiers":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"tier": "high", "risk": risk, "review": "cf"}), "")
+                if mod == "lu_machinery.review.closeout_cli":
+                    if "target" in cmd:
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                            "mode": "pr", "base_sha": base_sha, "head_sha": head_sha,
+                            "changed_paths": ["pyproject.toml"], "non_test_loc": 2,
+                            "clean_tree": False, "description": f"PR #{pr_num}", "base_ref_name": "main",
+                        }), "")
+                    if "resolve-reviewer" in cmd:
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                            "selected": {
+                                "name": "gemini-4-neon-high",
+                                "concrete_model": "gemini-4-neon",
+                                "family": "google",
+                                "route": "agy",
+                                "transport": "agy",
+                                "invocation": ".venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model gemini-4-neon-high --effort high",
+                                "requires_silence_timeout": True,
+                            },
+                            "resolved_risk": risk,
+                            "fail_closed_reason": None,
+                        }), "")
+                if mod == "lu_machinery.review.record_cf_verdict" and "budget-check" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps({"admitted": True, "rounds_used": 0, "budget": 3, "final_round": False}), "",
+                    )
+                if mod == "lu_machinery.dispatch" and "dispatch" in cmd:
+                    _dispatches.append(cmd)
+                    tid = cmd[cmd.index("--task-id") + 1]
+                    return subprocess.CompletedProcess(cmd, 0, f"{tid}\nnonce-gh\n", "")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        cut.run = gh_run
+        with monkeypatch.context() as mp:
+            mp.setattr(integration_sweep, "GitHubAdapter", _FakeAdapter)
+            gh_outcome = cut.start_release_pr_review(
+                repo_spec=fleet_key, pr_number=pr_num, kind=kind,
+                ownership_path=ownership_path, task_root=gh_tasks,
+            )
+        assert gh_outcome.review_status == expect_status, f"{kind}/{gh_label}: got {gh_outcome}"
+        assert len(gh_dispatches) == (1 if expect_status == "dispatched" else 0)
 
 
