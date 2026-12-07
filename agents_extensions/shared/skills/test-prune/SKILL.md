@@ -69,8 +69,11 @@ each rule: [research](references/research.md).
    or after it fails, GitHub reports the PR `UNSTABLE` and the publisher's merge guard refuses
    to land it, so wait for the run to finish green on the final head. The fixed-sample mutation
    score must not drop; every deleted test must have zero unique kills, or be kept, or be merged
-   into a test that kills them. Any regression: put the test back (or strengthen the merged test)
-   on a new head and measure again.
+   into a test that kills them, and its row must say `evidence: measured`. Put back every test
+   with a unique kill or unknown evidence. A head that only restores deleted tests keeps the
+   measured evidence valid for the remaining deletions (restoring a test can only add kills):
+   remove the label before that push, so no new multi-hour run blocks landing, and say so in the
+   PR. Any other change (a merged test, an edit) needs a new run on the final head.
 7. **Land with `full-send`**: review-loop at the resolver's pick, green CI Gate, merge queue,
    `MERGED`, closeout. After merge, record the merge-group pytest wall time and test count from
    that merge-group run.

@@ -30,4 +30,6 @@ What the next weekly run picks up, with owner.
 ```
 
 Add the `test-prune-evidence` label after the first push; cite the run id of the run on the
-final head. A moved head needs a new evidence run before the numbers are quoted.
+final head. A moved head needs a new evidence run before the numbers are quoted, except a head
+that only restores deleted tests (SKILL.md step 6): cite the measured run and list the restored
+tests.
