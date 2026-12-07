@@ -397,10 +397,57 @@ def _validate_recordable_reviewer_seat(
     return canonical_model, family
 
 
+_RELEASE_REVIEW_REPLY_CONTRACT_SECTION = "\n## Reply Contract\n\n"
+_RELEASE_REVIEW_REPLY_CONTRACT_BASE = (
+    "- Output format: one JSON object matching `code-review-findings.v1.schema.json`.\n"
+    "- Approval requires `overall.correctness: \"correct\"` and `overall.review_complete: true`.\n"
+    "- Blocking findings use `overall.correctness: \"incorrect\"` with `origin` and `trigger` per policy §3.\n"
+    "- Missing required evidence uses `overall.correctness: \"uncertain\"` with an empty findings list."
+)
+_RELEASE_REVIEW_SIGNOFF_SUFFIX = (
+    ": `overall.explanation` opens with `SECURITY_VERDICT: PASS` "
+    "on its own line when approved, and carries no other `SECURITY_VERDICT` declaration."
+)
+_RELEASE_REVIEW_CRITICAL_SIGNOFF_LINE = f"- Critical risk sign-off{_RELEASE_REVIEW_SIGNOFF_SUFFIX}"
+_RELEASE_REVIEW_LEGACY_CRITICAL_SIGNOFF_LINE = (
+    "- Critical risk sign-off: `overall.explanation` opens with `SECURITY_VERDICT: PASS` "
+    "on its own line when approved."
+)
+_RELEASE_REVIEW_INHERITED_SIGNOFF_PREFIX = "- Security sign-off required (inherited from prior review: "
+_RELEASE_REVIEW_INHERITED_SIGNOFF_SUFFIX = f"){_RELEASE_REVIEW_SIGNOFF_SUFFIX}"
+
+
+def _brief_requires_security_signoff(prompt_text: str) -> bool:
+    """True only when the renderer's own final Reply Contract section carries a security sign-off directive.
+
+    PR-controlled fields (title, branch, changed paths) precede the final ``## Reply Contract``
+    section and cannot satisfy this check.
+    """
+    _, sep, contract = prompt_text.rpartition(_RELEASE_REVIEW_REPLY_CONTRACT_SECTION)
+    if not sep:
+        return False
+    prefix = f"{_RELEASE_REVIEW_REPLY_CONTRACT_BASE}\n"
+    if not contract.startswith(prefix):
+        return False
+    tail = contract[len(prefix):]
+    if not tail.endswith("\n"):
+        return False
+    line = tail[:-1]
+    if "\n" in line or "\r" in line:
+        return False
+    if line in {_RELEASE_REVIEW_CRITICAL_SIGNOFF_LINE, _RELEASE_REVIEW_LEGACY_CRITICAL_SIGNOFF_LINE}:
+        return True
+    if not (
+        line.startswith(_RELEASE_REVIEW_INHERITED_SIGNOFF_PREFIX)
+        and line.endswith(_RELEASE_REVIEW_INHERITED_SIGNOFF_SUFFIX)
+    ):
+        return False
+    label = line[len(_RELEASE_REVIEW_INHERITED_SIGNOFF_PREFIX):-len(_RELEASE_REVIEW_INHERITED_SIGNOFF_SUFFIX)]
+    return bool(label.strip())
+
+
 def _in_flight_requires_security_signoff(task_root: Path, task_id: str, record: Mapping[str, object]) -> bool:
     """True when an active review run's dispatch evidence establishes its brief requires ``SECURITY_VERDICT: PASS``."""
-    from lu_machinery.review.record_cf_verdict import SECURITY_ATTESTATION
-
     prompt_path = task_root / f"{task_id}.prompt"
     recorded_sha = _opt_str(record.get("prompt_sha256"))
     recorded_file = _opt_str(record.get("prompt_file"))
@@ -432,7 +479,7 @@ def _in_flight_requires_security_signoff(task_root: Path, task_id: str, record: 
         prompt_text = raw.decode("utf-8")
     except UnicodeDecodeError:
         return False
-    return SECURITY_ATTESTATION in prompt_text
+    return _brief_requires_security_signoff(prompt_text)
 
 
 def _existing_head_review(
@@ -692,32 +739,34 @@ def _render_release_review_brief(
         ),
     }
     criteria = criteria_by_kind.get(kind, criteria_by_kind["rehearsal-pin"])
-    paths_block = "\n".join(f"- `{path}`" for path in changed_paths) if changed_paths else "- (none listed)"
+    safe_title = re.sub(r"[\r\n]+", " ", title).strip() or f"PR #{pr_number}"
+    safe_paths = [re.sub(r"[\r\n]+", " ", path) for path in changed_paths]
+    paths_block = "\n".join(f"- `{path}`" for path in safe_paths) if safe_paths else "- (none listed)"
+    cleaned_inherited = [
+        cleaned for item in inherited_security_reviews if (cleaned := re.sub(r"[\r\n]+", " ", item).strip())
+    ]
     security_required = (
         security_signoff_required
         or risk == "critical"
         or review_profile == "security"
-        or bool(inherited_security_reviews)
+        or bool(cleaned_inherited)
     )
     if security_required:
-        if inherited_security_reviews:
-            inherited_label = ", ".join(inherited_security_reviews)
+        if cleaned_inherited:
+            inherited_label = ", ".join(cleaned_inherited)
             security_line = (
-                f"\n- Security sign-off required (inherited from prior review: {inherited_label}): "
-                "`overall.explanation` opens with `SECURITY_VERDICT: PASS` on its own line when approved, "
-                "and carries no other `SECURITY_VERDICT` declaration."
+                f"\n{_RELEASE_REVIEW_INHERITED_SIGNOFF_PREFIX}"
+                f"{inherited_label}"
+                f"{_RELEASE_REVIEW_INHERITED_SIGNOFF_SUFFIX}"
             )
         else:
-            security_line = (
-                "\n- Critical risk sign-off: `overall.explanation` opens with `SECURITY_VERDICT: PASS` "
-                "on its own line when approved, and carries no other `SECURITY_VERDICT` declaration."
-            )
+            security_line = f"\n{_RELEASE_REVIEW_CRITICAL_SIGNOFF_LINE}"
     else:
         security_line = ""
     return (
         f"# Formal Review of Record — Release PR ({kind})\n\n"
         f"- Repository: `{repository}`\n"
-        f"- PR: `#{pr_number}` — {title}\n"
+        f"- PR: `#{pr_number}` — {safe_title}\n"
         f"- Branch: `{branch}` -> `{base_branch}`\n"
         f"- Merge-base SHA: `{base_sha}`\n"
         f"- Exact head SHA: `{head_sha}`\n"
@@ -741,12 +790,9 @@ def _render_release_review_brief(
         f"`git show {base_sha}:agents_extensions/shared/skills/review-loop/references/policy.md` "
         "(falling back to the installed release when absent from this repository).\n"
         "- CI status: PR CI may still be running in parallel with this review; pending CI is not green CI, "
-        "and missing evidence needed for a material finding yields `uncertain` (`BLOCKED`).\n\n"
-        "## Reply Contract\n\n"
-        "- Output format: one JSON object matching `code-review-findings.v1.schema.json`.\n"
-        "- Approval requires `overall.correctness: \"correct\"` and `overall.review_complete: true`.\n"
-        "- Blocking findings use `overall.correctness: \"incorrect\"` with `origin` and `trigger` per policy §3.\n"
-        "- Missing required evidence uses `overall.correctness: \"uncertain\"` with an empty findings list."
+        "and missing evidence needed for a material finding yields `uncertain` (`BLOCKED`).\n"
+        f"{_RELEASE_REVIEW_REPLY_CONTRACT_SECTION}"
+        f"{_RELEASE_REVIEW_REPLY_CONTRACT_BASE}"
         f"{security_line}\n"
     )
 
