@@ -9,6 +9,19 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.100"></a>
+## [0.1.100] - 2026-12-07
+
+### Added
+
+- Keep per-repository hygiene metrics current ([#2218](https://github.com/agentic-machinery/machinery/pull/2218))
+
+### Fixed
+
+- Run the hourly worktree settlement retry on a detached state root (#2210) ([#2212](https://github.com/agentic-machinery/machinery/pull/2212))
+- Claude routing follows the bound account burn plan ([#2221](https://github.com/agentic-machinery/machinery/pull/2221))
+- Expire stale worker memory peaks ([#2220](https://github.com/agentic-machinery/machinery/pull/2220))
+
 <a id="v0.1.99"></a>
 ## [0.1.99] - 2026-12-06
 
@@ -2456,7 +2469,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.99...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.100...HEAD
+[0.1.100]: https://github.com/agentic-machinery/machinery/compare/v0.1.99...v0.1.100
 [0.1.99]: https://github.com/agentic-machinery/machinery/compare/v0.1.98...v0.1.99
 [0.1.98]: https://github.com/agentic-machinery/machinery/compare/v0.1.97...v0.1.98
 [0.1.97]: https://github.com/agentic-machinery/machinery/compare/v0.1.96...v0.1.97
