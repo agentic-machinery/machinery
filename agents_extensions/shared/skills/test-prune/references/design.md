@@ -88,6 +88,10 @@ counted as kills or as covered);
     finalizers (`readonly_sqlite`'s `__del__`) and module teardown.
   - A Python signal handler that runs between the save and the exit or exec.
   - Code in threads started with `_thread` directly, which are never traced.
+  - Code run while a program has replaced the trace function (`sys.settrace`), or in a
+    subinterpreter.
+- A start made through a primitive the hook does not wrap (a `ctypes` call into libc) is not
+  recorded; a Python child it starts is still measured.
 - A worker's own record and coverage save at session end are file events a test's audit hook
   can see, after every test has finished.
 - A test that uses a process another test started (a session-scoped server, a multiprocessing

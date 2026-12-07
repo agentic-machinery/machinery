@@ -44,8 +44,9 @@ instance, its pid, its test (null for a worker), its binary (``/proc/self/exe``)
 argv]``. ``image`` and ``argv`` name the first program image the start runs and a digest of the
 argv it receives: the executable, the absolute interpreter of a ``#!`` script (with the argv the
 kernel builds), or the absolute COMMAND of ``env [-i] [-u NAME] [NAME=VALUE]... COMMAND``; ""
-when it cannot be told. A child writes it after its data is saved; a worker writes it before, so a
-lost worker save leaves tests without arcs (unknown) rather than with arcs and no spawn record. A
+when it cannot be told. Every image writes it after its data is saved. A worker also writes a ``started`` record
+when it starts, so a worker that crashed or failed to save or record (its tests' starts and
+in-process arcs lost, its tests' children still measured) stops the analysis. A
 start in progress on another thread when a child finishes, or begun after, cannot be listed: the
 first stops the finished record, the second writes a started record that is never finished.
 
@@ -320,12 +321,13 @@ class _Process:
         self.abandoned = False
 
     def write_started(self, instance: str | None = None) -> None:
-        """Child only, before measuring: this image's started record (raises when it cannot)."""
+        """This image's started record, before it measures (raises when it cannot). A worker's
+        (test null) lets the analysis refuse a run that lost a worker's finished record."""
         record = {
             "state": "started",
             "instance": instance or self.instance,
             "pid": os.getpid(),
-            "test": self.test,
+            "test": self.test if self.child else None,
             "executable": self.executable,
             "argv": self.argv,
         }
@@ -447,12 +449,13 @@ class _Process:
             return
         measuring = self._measuring()
         self.abandoned = True
+        # A child image of the test from here on (a worker's fork child included), never a worker.
+        self.child = True
         self.instance = os.urandom(8).hex()
         self.write_started()
         if not measuring:
             return
         self.cov.stop()
-        self.child = True
         self.start_coverage()
         _install_exit_hooks(self)
         self.abandoned = False
@@ -467,9 +470,11 @@ class _Process:
             return
         self.finished_pid = pid
         if not self.child:
-            self._write_finished(pid)
+            # Saved first: a worker whose save or record fails has no finished record, and the
+            # analysis refuses the run (its tests' starts, or their in-process arcs, are lost).
             self.cov.stop()
             self.cov.save()
+            self._write_finished(pid)
             if self.directory:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(os.path.join(self.directory, "worker", str(pid)))
@@ -834,6 +839,7 @@ def pytest_configure(config: pytest.Config) -> None:
         _write_atomic(os.path.join(directory, "settings.json"), json.dumps({"data": prefix, "sources": sources}))
     _install_process_hooks()
     process = _Process(prefix, sources, directory, "", False, os.getpid())
+    process.write_started()
     process.start_coverage()
     _process.append(process)
     _install_spawn_recorder(process)

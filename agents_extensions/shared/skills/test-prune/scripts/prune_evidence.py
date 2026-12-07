@@ -152,7 +152,8 @@ def _valid_record(record: Any) -> bool:
     if not (isinstance(pid, int) and isinstance(executable, str) and isinstance(argv, str)):
         return False
     if record.get("state") == "started":
-        return set(record) == _START_FIELDS and isinstance(test, str) and bool(test)
+        # A child image names its test; a pytest worker's (null) only proves it started.
+        return set(record) == _START_FIELDS and (test is None or (isinstance(test, str) and bool(test)))
     spawns = record.get("spawns")
     return (
         record.get("state") == "finished"
@@ -200,13 +201,17 @@ def child_processes(process_files: list[Path]) -> dict[str, dict[str, Any]]:
     # Finished images by instance: an image counts once however many records it wrote.
     measured: dict[tuple[str, int, str, str], set[str]] = defaultdict(set)
     started: dict[str, set[str]] = defaultdict(set)
+    workers: set[str] = set()
     finished: set[str] = set()
     for path, record in _json_lines(process_files):
         if not _valid_record(record):
             raise EvidenceError(f"process_record_invalid: {path}")
         test, instance = record["test"], record["instance"]
         if record["state"] == "started":
-            started[test].add(instance)
+            if test is None:
+                workers.add(instance)
+            else:
+                started[test].add(instance)
             continue
         finished.add(instance)
         if test:
@@ -214,6 +219,13 @@ def child_processes(process_files: list[Path]) -> dict[str, dict[str, Any]]:
         for started_by, child, program, image, image_argv in record["spawns"]:
             starts[(started_by, child, image, image_argv)] += 1
             programs[(started_by, child, image, image_argv)].append(program)
+    if workers - finished:
+        # Its tests' starts and in-process arcs are lost while their children's arcs survive, so
+        # those tests could read as complete; which tests ran on it is not recorded.
+        raise EvidenceError(
+            f"worker_record_missing: {len(workers - finished)} pytest worker(s) started and wrote no "
+            "finished record (crashed, or failed to save or record); child attribution is incomplete"
+        )
     tests: dict[str, dict[str, Any]] = {}
 
     def row_of(test: str) -> dict[str, Any]:

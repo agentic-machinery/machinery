@@ -35,7 +35,10 @@ not finish while another thread is alive, while a Python signal handler is set, 
 hook was added: their code could run after the save. It saves before `os._exit` only for an
 exact `int` status and before an `exec` only for exact path, argv and env types, whose native
 conversion runs no program code. Once a program adds an audit hook, the recorder reads and
-writes nothing more in that process (the hook would see it): its starts stay unanswered. The hook changes nothing the program can observe
+writes nothing more in that process (the hook would see it): its starts stay unanswered. Each
+pytest worker writes a `started` record when it starts and its `finished` one after its save:
+`redundancy` refuses a run in which a worker started and never finished (`worker_record_missing`),
+because that worker's starts and in-process arcs are lost while its tests' children were measured. The hook changes nothing the program can observe
 beyond the measurement itself: it installs no signal handler (code under test checks its signal
 dispositions), never writes to the child's output, and leaves alone a process that measures
 itself with coverage.py (one already measuring at start is not measured; one that starts its own
