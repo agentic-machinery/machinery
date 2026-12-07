@@ -1704,6 +1704,7 @@ def test_w_f15_a_stopped_unit_that_never_quiesces_ends_the_wait_within_the_grace
     assert world.settings.unreachable_grace_s < clock.t - began <= world.settings.unreachable_grace_s + 2
     assert world.index.entries(SERVER) != [] and world.hands.count("get") == 0
     assert _reconcile(world, record=world.record()).kept  # still loaded: the charge stays until it quiesces
+    assert world.index.entries(SERVER) != []
     assert world.index.quarantine_reason(SERVER) == "stop_unconfirmed"  # a clean pass does not lift it
 
 
@@ -1751,7 +1752,7 @@ def test_w_f18_recovery_fences_a_starting_launch_of_a_run_that_already_settled(w
     assert (record["status"], record["error"]) == ("failed", "placement_test_failure")
 
 
-@pytest.mark.parametrize("exit_", ["get_on_time", "quiet_check", "start", "cancel_unproven"])
+@pytest.mark.parametrize("exit_", ["get_on_time", "quiet_check", "start", "cancel_unproven", "terminated"])
 def test_w_f3_every_cancelled_exit_removes_every_launch_staging_when_it_returns(
         world: World, exit_: str) -> None:
     """r3 F3 (defect class: an exit that ends a run leaves private staging until a later commit): with launch 1
@@ -1779,7 +1780,14 @@ def test_w_f3_every_cancelled_exit_removes_every_launch_staging_when_it_returns(
         assert world.run.start(2, "inputs") is not None
         assert world.run.cancel("client-1") == "cancel_marked"  # launch 2 is stopped by name; its wait settles
         assert world.record()["status"] == "running" and world.run.import_root.exists()
-        assert world.run.start(3, "inputs") is None
+        assert world.run.start(3, "inputs") is None and world.hands.count("start") == 2
+    elif exit_ == "terminated":
+        world.provider = pl.FakeProvider(outputs(2), linger=True)
+        child = world.run.start(2, "inputs")
+        assert child is not None
+        child.terminate()  # the watchdog's fenced stop, then the client's cancel
+        assert world.run.cancel("client-1") == "cancel_marked"
+        assert child.wait(timeout=3) == -15
     else:
         world.hands.stop = _lose_stop  # type: ignore[method-assign]
         assert world.run.cancel("client-1") == "cancel_marked"
@@ -1878,6 +1886,7 @@ def test_w_census_a_crash_between_the_settle_and_the_discard_leaves_a_settled_ru
     else:
         assert world.run.recover_after_supervisor_death() == "failed"
     assert not world.run.import_root.exists() and world.record()["status"] == "failed"
+    assert world.fleet.messages == [] and not world.final.exists()
 
 
 def test_w_census_only_the_commit_owner_settles_a_committed_run(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2079,3 +2088,26 @@ def test_w_census_no_launch_starts_while_the_publication_is_open(world: World) -
     finish(world)
     assert world.run.commit(world.final) == "done"
     assert started == [None] and world.hands.count("start") == 1 and "2" not in world.record()["launches"]
+
+
+def test_w_census_a_mark_the_commit_finds_wins_even_over_an_imported_launch(world: World) -> None:
+    """M22 retarget (defect class: commit decides on an imported launch without reading the durable mark): a
+    cancel mark recorded by any writer must win at the locked commit, with nothing promoted or published."""
+    assert finish(world) == 0
+    record = world.record()
+    record["client_cancel_nonce"] = "client-1"  # a mark that reached the record without this writer's settle
+    world.run.path.write_text(json.dumps(record))
+    assert world.run.commit(world.final) == "cancelled"
+    assert not world.final.exists() and world.fleet.messages == [] and not world.run.import_root.exists()
+
+
+def test_w_census_a_run_without_a_fleet_request_expires_at_publish_by(tmp_path: Path, clock: FakeClock,
+                                                                       settings: pl.PlacementSettings) -> None:
+    """M25 retarget (defect class: the publish cutoff applies only to runs with a Fleet request): a run with no
+    request past ``publish_by`` must time out at the locked commit, never promote its result."""
+    files = outputs()
+    del files[pl.DELIVERY_BLOB]
+    world = World(tmp_path, clock, settings, pl.FakeProvider(files))
+    finish(world)
+    clock.t += 3600 + world.settings.import_seconds + 1
+    assert world.run.commit(world.final) == "timeout" and not world.final.exists()
