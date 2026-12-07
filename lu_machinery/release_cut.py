@@ -411,6 +411,10 @@ def _existing_head_review(
     from lu_machinery.review.record_cf_verdict import (
         RecordError,
         _completion_refusal,
+        _critical_review_seat,
+        _normalized_started,
+        _require_security_approval,
+        _security_signals,
         _task_verdict,
     )
     from lu_machinery.review.review_lineage import LineageRefused, lineage_runs, review_records
@@ -443,17 +447,18 @@ def _existing_head_review(
             model = _opt_str(run.record.get("model"))
             if not agent or not model:
                 continue
-            run_profile = _opt_str(run.record.get("review_profile")) or review_profile
-            if run_profile not in _RELEASE_REVIEW_PROFILES:
-                continue
+            run_profile = (_opt_str(run.record.get("review_profile")) or review_profile).casefold()
             effective_risk = _higher_risk(risk, _opt_str(run.record.get("review_risk")))
+            seat_profile, seat_risk = ("infra", "critical") if run_profile == "security" else (run_profile, effective_risk)
+            if seat_profile not in _RELEASE_REVIEW_PROFILES:
+                continue
             run_author = author_model or _opt_str(run.record.get("review_author_model"))
             try:
                 _canonical_model, family = _validate_recordable_reviewer_seat(
                     agent=agent,
                     model=model,
-                    review_profile=run_profile,
-                    risk=effective_risk,
+                    review_profile=seat_profile,
+                    risk=seat_risk,
                     author_model=run_author,
                     repository=repository,
                     claude_account=_opt_str(run.record.get(CLAUDE_ACCOUNT_KEY)),
@@ -487,24 +492,41 @@ def _existing_head_review(
             continue
         if verdict.sha.lower() != head_norm:
             continue
-        if (
-            verdict.verdict == "APPROVED"
-            and not verdict.ukrainian
-            and _completion_refusal(run.reply, allow_p3_only=True) is not None
-        ):
-            continue
-        run_profile = _opt_str(run.record.get("review_profile")) or review_profile
-        if run_profile not in _RELEASE_REVIEW_PROFILES:
-            continue
+        run_profile = (_opt_str(run.record.get("review_profile")) or review_profile).casefold()
         effective_risk = _higher_risk(risk, _opt_str(run.record.get("review_risk")))
+        seat_profile, seat_risk = ("infra", "critical") if run_profile == "security" else (run_profile, effective_risk)
+        if seat_profile not in _RELEASE_REVIEW_PROFILES:
+            continue
+        if verdict.verdict == "APPROVED":
+            if (
+                not verdict.ukrainian
+                and _completion_refusal(run.reply, allow_p3_only=True) is not None
+            ):
+                continue
+            inherited = tuple(
+                other.task_id
+                for other in runs
+                if other.record.get("status") == "done"
+                and (other.task_id, _normalized_started(other.record)) != (run.task_id, verdict.started)
+                and (other.reply is None or _security_signals(other.reply).open)
+            )
+            try:
+                _require_security_approval(
+                    run.reply,
+                    critical=(seat_risk == "critical" or run_profile == "security"),
+                    critical_seat=_critical_review_seat(run.record, verdict.model),
+                    inherited=inherited,
+                )
+            except RecordError:
+                continue
         run_author = author_model or _opt_str(run.record.get("review_author_model"))
         try:
             _validate_recordable_reviewer_seat(
                 agent=agent,
                 model=verdict.model,
                 declared_family=verdict.family,
-                review_profile=run_profile,
-                risk=effective_risk,
+                review_profile=seat_profile,
+                risk=seat_risk,
                 author_model=run_author,
                 repository=repository,
                 claude_account=_opt_str(run.record.get(CLAUDE_ACCOUNT_KEY)),

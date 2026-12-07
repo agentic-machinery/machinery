@@ -3842,15 +3842,16 @@ def _healthy_review_routing_snapshot() -> dict[str, object]:
     }
 
 
-def _approved_structured_reply() -> str:
+def _approved_structured_reply(*, security_pass: bool = True) -> str:
     """Minimal schema-valid structured APPROVE reply accepted by record_cf_verdict._task_verdict."""
+    explanation = "SECURITY_VERDICT: PASS\nVerified release PR diff." if security_pass else "Verified release PR diff."
     return json.dumps({
         "schema_version": "code-review-findings.v1",
         "overall": {
             "correctness": "correct",
             "confidence": 0.9,
             "review_complete": True,
-            "explanation": "SECURITY_VERDICT: PASS\nVerified release PR diff.",
+            "explanation": explanation,
         },
         "findings": [],
     })
@@ -4229,6 +4230,27 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
             _base_record(stale_tid, agent="claude", model="claude-sonnet-5-5"),
             approved_reply,
         ))
+        no_security_reply = _approved_structured_reply(security_pass=False)
+        unrecordable_cases.append((
+            "critical-approval-missing-security-attestation",
+            _base_record(stale_tid, result_sha256=hashlib.sha256(no_security_reply.encode("utf-8")).hexdigest()),
+            no_security_reply,
+        ))
+    contradicting_security_reply = json.dumps({
+        "schema_version": "code-review-findings.v1",
+        "overall": {
+            "correctness": "correct",
+            "confidence": 0.9,
+            "review_complete": True,
+            "explanation": "SECURITY_VERDICT: FAIL\nContradicting approval.",
+        },
+        "findings": [],
+    })
+    unrecordable_cases.append((
+        "approval-with-security-fail",
+        _base_record(stale_tid, result_sha256=hashlib.sha256(contradicting_security_reply.encode("utf-8")).hexdigest()),
+        contradicting_security_reply,
+    ))
 
     pr_payload = {
         "number": pr_num, "state": "OPEN", "isDraft": False,
@@ -4250,6 +4272,12 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
         if label == "cursor-grok-done":
             with pytest.raises(record_cf_verdict.RecordError, match="not a formal reviewer on this harness"):
                 record_cf_verdict.reviewer_identity(record)
+        if label == "critical-approval-missing-security-attestation":
+            assert reply_text is not None
+            with pytest.raises(record_cf_verdict.RecordError, match="SECURITY_APPROVAL_REFUSED"):
+                record_cf_verdict._require_security_approval(
+                    reply_text, critical=True, critical_seat=True, inherited=(),
+                )
 
         dispatched: list[list[str]] = []
         cut = Cut(
@@ -4350,6 +4378,5 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
     assert good_outcome.reviewer_model == "gemini-4-neon-high"
     assert good_outcome.reviewer_family == "google"
     assert good_dispatches == []
-
 
 
