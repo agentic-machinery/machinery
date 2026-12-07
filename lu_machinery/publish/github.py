@@ -90,6 +90,14 @@ SCHEMAS = {
         {"number", "verdict"},
         {**COMMON, "number": "number", "verdict": "verdict", "body": "text", "body_file": "file"},
     ),
+    "pr-thread-reply": (
+        {"thread_id", "body"},
+        {**COMMON, "thread_id": "node", "body": "text", "body_file": "file"},
+    ),
+    "pr-thread-resolve": (
+        {"thread_id"},
+        {**COMMON, "thread_id": "node"},
+    ),
     "pr-merge": (
         {"number"},
         {
@@ -213,6 +221,7 @@ COMMENT_FIELDS = {
     "issue-comment-json": "body",
     "pr-comment": "body",
     "pr-review": "body",
+    "pr-thread-reply": "body",
     "issue-close": "comment",
     "code-scanning-dismiss": "comment",
 }
@@ -5483,6 +5492,533 @@ def _require_force_cancel_eligible(
         refuse("run has no prior cancellation evidence; run run-cancel first")
 
 
+# GitHub GraphQL review-thread queries and mutations:
+# https://docs.github.com/en/graphql/reference/objects#pullrequestreviewthread
+# https://docs.github.com/en/graphql/reference/mutations#addpullrequestreviewthreadreply
+# https://docs.github.com/en/graphql/reference/mutations#resolvereviewthread
+_PR_THREAD_REPLY_PREFLIGHT_QUERY = (
+    "query($id:ID!){node(id:$id){__typename ... on PullRequestReviewThread{"
+    "id isResolved viewerCanReply repository{nameWithOwner} pullRequest{number}}}}"
+)
+_PR_THREAD_RESOLVE_PREFLIGHT_QUERY = (
+    "query($id:ID!){viewer{login} node(id:$id){__typename ... on PullRequestReviewThread{"
+    "id isResolved viewerCanResolve repository{nameWithOwner} "
+    "pullRequest{number headRefOid commits(first:100){pageInfo{hasNextPage endCursor} nodes{commit{oid}}}} "
+    "comments(first:100){pageInfo{hasNextPage endCursor} "
+    "nodes{id body isMinimized replyTo{id} author{login}}}}}}"
+)
+_PR_THREAD_COMMENTS_PAGE_QUERY = (
+    "query($id:ID!,$cursor:String!){node(id:$id){__typename ... on PullRequestReviewThread{"
+    "id comments(first:100,after:$cursor){pageInfo{hasNextPage endCursor} "
+    "nodes{id body isMinimized replyTo{id} author{login}}}}}}"
+)
+_PR_THREAD_COMMITS_PAGE_QUERY = (
+    "query($id:ID!,$cursor:String!){node(id:$id){__typename ... on PullRequestReviewThread{"
+    "id pullRequest{commits(first:100,after:$cursor){pageInfo{hasNextPage endCursor} "
+    "nodes{commit{oid}}}}}}}"
+)
+_PR_THREAD_REPLY_MUTATION = (
+    "mutation($threadId:ID!,$body:String!){"
+    "addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$threadId,body:$body}){"
+    "comment{id url author{login}}}}"
+)
+_PR_THREAD_RESOLVE_MUTATION = (
+    "mutation($threadId:ID!){"
+    "resolveReviewThread(input:{threadId:$threadId}){"
+    "thread{id isResolved resolvedBy{login}}}}"
+)
+_THREAD_MAX_PAGES = 25
+_THREAD_ACTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,99}$")
+_THREAD_REPLY_ATTRIBUTION_RE = re.compile(
+    r"^_Posted by [A-Za-z0-9][A-Za-z0-9_.:/-]{0,99} via [A-Za-z0-9_.-]+ pr-thread-reply\._\n\n"
+)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_BLOCKQUOTE_LINE_RE = re.compile(r"(?m)^[ \t]*>.*$")
+_NON_COMMIT_PERMALINK_RE = re.compile(r"/(?:blob|tree|raw|blame)/[0-9a-fA-F]{7,40}(?![0-9A-Za-z_])", re.IGNORECASE)
+_COMMIT_SHA_TOKEN_RE = re.compile(r"(?<![0-9A-Za-z_])([0-9a-fA-F]{7,40})(?![0-9A-Za-z_])")
+_OWNER_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def _thread_actor(environment: dict[str, str]) -> tuple[str, str]:
+    """Resolve a privacy-safe actor identifier and source from invocation environment."""
+    from lu_machinery.agent_runtime.attribution import resolve_invocation_attribution
+
+    agent = str(environment.get("LEARN_UKRAINIAN_DISPATCH_AGENT") or "").strip().lower()
+    task_id = str(environment.get("LEARN_UKRAINIAN_DISPATCH_TASK_ID") or "").strip()
+    if task_id and _THREAD_ACTOR_RE.fullmatch(task_id):
+        if agent and _THREAD_ACTOR_RE.fullmatch(agent):
+            combined = f"{agent}/{task_id}"
+            if _THREAD_ACTOR_RE.fullmatch(combined):
+                return combined, "dispatch_env"
+        invocation = resolve_invocation_attribution(task_id=task_id, env=environment)
+        if invocation.initiator != "unknown":
+            combined = f"{invocation.initiator}/{task_id}"
+            if _THREAD_ACTOR_RE.fullmatch(combined):
+                return combined, "dispatch_env"
+        return task_id, "dispatch_env"
+    invocation = resolve_invocation_attribution(env=environment)
+    return invocation.initiator, invocation.source
+
+
+def _format_thread_reply_body(body: str, actor: str) -> str:
+    """Attach the publisher's attribution line to a non-blank review thread reply."""
+    if not gate.normalize_for_scan(body).strip():
+        raise gate.PublishBlocked("THREAD_REPLY_REFUSED: reply body must not be blank; nothing was sent.")
+    return f"_Posted by {actor} via {_PUBLISHER} pr-thread-reply._\n\n{body}"
+
+
+def _require_thread_allowlisted_repo(verb: str, dest: str, environment: dict[str, str]):
+    """Require *dest* to match an active repository row in fleet_repos.yaml."""
+    active = _fleet_catalog_row(dest, env=environment)
+    if active is None:
+        raise gate.PublishBlocked(
+            f"REPO_REFUSED: {verb} only targets a repository registered in {_FLEET_REPOS}; nothing was sent."
+        )
+    return active
+
+
+def _thread_graphql_read(
+    payload: dict[str, object],
+    *,
+    dest: str,
+    runner,
+    cwd: Path,
+    environment: dict[str, str],
+    temp: Path,
+    filename: str,
+) -> dict[str, object]:
+    """Run one read-only GraphQL query and validate its strict GraphQL envelope."""
+    frozen = temp / filename
+    frozen.write_bytes(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    argv = ["gh", "api", "--method", "POST", "graphql", "--input", str(frozen), *_hostname_flag(dest)]
+    result = runner(argv, cwd=cwd, env=dict(environment), capture_output=True, text=True, check=False, timeout=30)
+    observation = getattr(result, "github_result", None)
+    if result.returncode or (observation is not None and observation.error == "github_graphql_error"):
+        raise ValueError("graphql read failed")
+    document = github_client.parse_graphql_envelope(result.stdout)
+    data = document["data"]
+    if not isinstance(data, dict):
+        raise ValueError("graphql data is not an object")
+    return data
+
+
+def _extract_thread_node(data: dict[str, object], *, thread_id: str) -> dict[str, object]:
+    """Validate that a GraphQL ``node(id: ...)`` response is the exact PullRequestReviewThread."""
+    node = data.get("node")
+    if (
+        not isinstance(node, dict)
+        or node.get("__typename") != "PullRequestReviewThread"
+        or node.get("id") != thread_id
+    ):
+        raise ValueError("thread node missing or wrong type")
+    return node
+
+
+def _verify_thread_repository(thread: dict[str, object], expected_repo: str) -> int:
+    """Confirm the live thread belongs to *expected_repo* and return its PR number."""
+    repo_obj = thread.get("repository")
+    repo_name = repo_obj.get("nameWithOwner") if isinstance(repo_obj, dict) else None
+    if not isinstance(repo_name, str) or _OWNER_REPO_RE.fullmatch(repo_name) is None:
+        raise ValueError("thread repository unreadable")
+    if repo_name.casefold() != expected_repo.casefold():
+        raise gate.PublishBlocked(
+            "REPO_REFUSED: review thread belongs to a repository outside the allowlisted target; nothing was sent."
+        )
+    pull = thread.get("pullRequest")
+    pr_number = pull.get("number") if isinstance(pull, dict) else None
+    if type(pr_number) is not int or pr_number <= 0:
+        raise ValueError("thread pull request number unreadable")
+    return pr_number
+
+
+def _collect_thread_connection_nodes(
+    first_page: object,
+    *,
+    fetch_next,
+) -> list[dict[str, object]]:
+    """Collect all nodes from a paginated GraphQL connection, failing closed on truncation."""
+    items: list[dict[str, object]] = []
+    page = first_page
+    for page_index in range(1, _THREAD_MAX_PAGES + 1):
+        if not isinstance(page, dict):
+            raise ValueError("connection page malformed")
+        nodes = page.get("nodes")
+        page_info = page.get("pageInfo")
+        if not isinstance(nodes, list) or not isinstance(page_info, dict):
+            raise ValueError("connection nodes or pageInfo malformed")
+        has_next = page_info.get("hasNextPage")
+        end_cursor = page_info.get("endCursor")
+        if type(has_next) is not bool:
+            raise ValueError("connection hasNextPage malformed")
+        for node in nodes:
+            if not isinstance(node, dict):
+                raise ValueError("connection node malformed")
+            items.append(node)
+        if not has_next:
+            return items
+        if page_index == _THREAD_MAX_PAGES or not isinstance(end_cursor, str) or not end_cursor:
+            raise ValueError("connection pagination incomplete")
+        page = fetch_next(page_index + 1, end_cursor)
+    raise ValueError("connection pagination incomplete")
+
+
+def _find_reply_commit_sha(
+    comments: list[dict[str, object]],
+    commit_oids: set[str],
+    *,
+    expected_author: str,
+) -> tuple[str, str] | None:
+    """Return ``(reply_comment_id, full_commit_sha)`` for the latest own non-minimized reply naming a PR commit."""
+    if len(comments) < 2:
+        return None
+    root_id = comments[0].get("id")
+    if not isinstance(root_id, str) or not root_id:
+        raise ValueError("root comment id malformed")
+    seen_ids: set[str] = {root_id}
+    valid_replies: list[tuple[str, str]] = []
+    expected_lower = expected_author.casefold()
+    # Index 0 is the root review finding; only subsequent threaded replies by the authenticated viewer count.
+    for comment in comments[1:]:
+        comment_id = comment.get("id")
+        body = comment.get("body")
+        is_minimized = comment.get("isMinimized")
+        reply_to = comment.get("replyTo")
+        author = comment.get("author")
+        if (
+            not isinstance(comment_id, str)
+            or not comment_id
+            or not isinstance(body, str)
+            or type(is_minimized) is not bool
+        ):
+            raise ValueError("thread comment malformed")
+        if author is None:
+            author_login: str | None = None
+        elif isinstance(author, dict) and isinstance(author.get("login"), str) and author["login"].strip():
+            author_login = author["login"].strip()
+        else:
+            raise ValueError("thread comment author malformed")
+        reply_to_id = reply_to.get("id") if isinstance(reply_to, dict) else None
+        if (
+            not is_minimized
+            and isinstance(reply_to_id, str)
+            and reply_to_id in seen_ids
+            and author_login is not None
+            and author_login.casefold() == expected_lower
+        ):
+            valid_replies.append((comment_id, body))
+        seen_ids.add(comment_id)
+    for comment_id, body in reversed(valid_replies):
+        visible = _THREAD_REPLY_ATTRIBUTION_RE.sub("", body, count=1)
+        visible = _HTML_COMMENT_RE.sub(" ", visible)
+        visible = _BLOCKQUOTE_LINE_RE.sub("", visible)
+        visible = _NON_COMMIT_PERMALINK_RE.sub(" ", visible)
+        for token in _COMMIT_SHA_TOKEN_RE.findall(visible):
+            candidate = token.lower()
+            matches = [oid for oid in commit_oids if oid.startswith(candidate)]
+            if len(matches) == 1:
+                return comment_id, matches[0]
+    return None
+
+
+def _thread_mutation_definite_refusal(result) -> bool:
+    """True only when GitHub definitely refused a GraphQL mutation without executing it."""
+    observation = getattr(result, "github_result", None)
+    status = getattr(observation, "status", None)
+    if type(status) is int and 400 <= status < 500:
+        return True
+    return (
+        observation is not None
+        and observation.error == "github_graphql_error"
+        and observation.reason == "graphql_errors"
+        and isinstance(observation.value, dict)
+        and observation.value.get("data") is None
+    )
+
+
+def _thread_outcome(
+    argv: list[str],
+    code: int,
+    *,
+    stdout_text: str,
+    stderr_text: str,
+    capture_output: bool,
+    text: bool,
+    check: bool,
+):
+    """Build the publisher CompletedProcess for a review-thread mutation, honoring capture/text/check."""
+    if not capture_output:
+        if stdout_text:
+            print(stdout_text)
+        if stderr_text:
+            print(stderr_text, file=sys.stderr)
+    out = stdout_text if text else stdout_text.encode("utf-8")
+    err = stderr_text if text else stderr_text.encode("utf-8")
+    # CompletedProcess only constructs a result; no subprocess is executed here.
+    completed = subprocess.CompletedProcess(argv, code, out, err)  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+    if check and code != 0:
+        raise subprocess.CalledProcessError(code, argv, output=out, stderr=err)
+    return completed
+
+
+def _publish_pr_thread_reply(
+    fields: dict[str, object],
+    *,
+    active_repo: str,
+    actor: str,
+    actor_source: str,
+    dest: str,
+    runner,
+    cwd: Path,
+    environment: dict[str, str],
+    temp: Path,
+    capture_output: bool,
+    text: bool,
+    check: bool,
+):
+    """Reply to one PR review thread through GraphQL addPullRequestReviewThreadReply."""
+    thread_id = str(fields["thread_id"])
+    body = str(fields["body"])
+    try:
+        data = _thread_graphql_read(
+            {"query": _PR_THREAD_REPLY_PREFLIGHT_QUERY, "variables": {"id": thread_id}},
+            dest=dest, runner=runner, cwd=cwd, environment=environment, temp=temp, filename="thread-reply-preflight.json",
+        )
+        thread = _extract_thread_node(data, thread_id=thread_id)
+        pr_number = _verify_thread_repository(thread, active_repo)
+        if type(thread.get("isResolved")) is not bool:
+            raise ValueError("thread resolution state unreadable")
+        can_reply = thread.get("viewerCanReply")
+        if type(can_reply) is not bool:
+            raise ValueError("thread reply permission unreadable")
+    except (github_client.GitHubRateLimited, gate.PublishBlocked):
+        raise
+    except Exception:
+        raise gate.PublishBlocked("THREAD_REPLY_REFUSED: review thread metadata is unreadable; nothing was sent.") from None
+    if not can_reply:
+        raise gate.PublishBlocked(
+            "THREAD_REPLY_REFUSED: authenticated account cannot reply to this review thread; nothing was sent."
+        )
+    frozen = temp / "thread-reply.json"
+    frozen.write_bytes(
+        json.dumps(
+            {"query": _PR_THREAD_REPLY_MUTATION, "variables": {"threadId": thread_id, "body": body}},
+            ensure_ascii=False,
+        ).encode("utf-8")
+    )
+    argv = ["gh", "api", "--method", "POST", "graphql", "--input", str(frozen), *_hostname_flag(dest)]
+    unknown = "UNKNOWN: review thread reply may have been posted and is unverified. Do not retry."
+    try:
+        result = runner(argv, cwd=cwd, env=dict(environment), capture_output=True, text=True, check=False, timeout=30)
+    except (github_client.GitHubRateLimited, gate.PublishBlocked):
+        raise
+    except Exception:
+        result = None
+    if result is not None and result.returncode:
+        if _thread_mutation_definite_refusal(result):
+            return _thread_outcome(
+                argv, result.returncode, stdout_text="", stderr_text="GitHub refused the review thread reply.",
+                capture_output=capture_output, text=text, check=check,
+            )
+        return _thread_outcome(
+            argv, 3, stdout_text="", stderr_text=unknown, capture_output=capture_output, text=text, check=check,
+        )
+    if result is not None and not result.returncode:
+        try:
+            document = github_client.parse_graphql_envelope(result.stdout)
+            comment = document["data"]["addPullRequestReviewThreadReply"]["comment"]
+            if not isinstance(comment, dict):
+                raise ValueError("comment missing")
+            comment_id = comment.get("id")
+            comment_url = comment.get("url")
+            author = comment.get("author")
+            github_actor = author.get("login") if isinstance(author, dict) else None
+            if (
+                not isinstance(comment_id, str)
+                or not comment_id
+                or not isinstance(comment_url, str)
+                or not comment_url.startswith("https://")
+                or not isinstance(github_actor, str)
+                or not github_actor.strip()
+            ):
+                raise ValueError("comment fields invalid")
+            receipt = {
+                "actor": actor,
+                "actor_source": actor_source,
+                "comment_id": comment_id,
+                "comment_url": comment_url,
+                "github_actor": github_actor,
+                "pull_request": pr_number,
+                "repo": active_repo,
+                "thread_id": thread_id,
+            }
+            line = json.dumps(receipt, ensure_ascii=False, sort_keys=True)
+            return _thread_outcome(
+                argv, 0, stdout_text=line, stderr_text="", capture_output=capture_output, text=text, check=check,
+            )
+        except Exception:
+            pass
+    return _thread_outcome(
+        argv, 3, stdout_text="", stderr_text=unknown, capture_output=capture_output, text=text, check=check,
+    )
+
+
+def _publish_pr_thread_resolve(
+    fields: dict[str, object],
+    *,
+    active_repo: str,
+    actor: str,
+    actor_source: str,
+    dest: str,
+    runner,
+    cwd: Path,
+    environment: dict[str, str],
+    temp: Path,
+    capture_output: bool,
+    text: bool,
+    check: bool,
+):
+    """Resolve one PR review thread via GraphQL resolveReviewThread after verifying a fixing-commit reply."""
+    thread_id = str(fields["thread_id"])
+    try:
+        data = _thread_graphql_read(
+            {"query": _PR_THREAD_RESOLVE_PREFLIGHT_QUERY, "variables": {"id": thread_id}},
+            dest=dest, runner=runner, cwd=cwd, environment=environment, temp=temp, filename="thread-resolve-preflight.json",
+        )
+        viewer = data.get("viewer")
+        viewer_login = viewer.get("login") if isinstance(viewer, dict) else None
+        if (
+            not isinstance(viewer_login, str)
+            or not viewer_login
+            or not viewer_login.isascii()
+            or any(ch.isspace() for ch in viewer_login)
+        ):
+            raise ValueError("viewer login unreadable")
+        thread = _extract_thread_node(data, thread_id=thread_id)
+        pr_number = _verify_thread_repository(thread, active_repo)
+        is_resolved = thread.get("isResolved")
+        can_resolve = thread.get("viewerCanResolve")
+        if type(is_resolved) is not bool or type(can_resolve) is not bool:
+            raise ValueError("thread state unreadable")
+        if is_resolved:
+            raise gate.PublishBlocked("THREAD_ALREADY_RESOLVED: review thread is already resolved; nothing was sent.")
+        if not can_resolve:
+            raise gate.PublishBlocked(
+                "THREAD_RESOLVE_REFUSED: authenticated account cannot resolve this review thread; nothing was sent."
+            )
+        pull = thread.get("pullRequest")
+        if not isinstance(pull, dict):
+            raise ValueError("pull request missing")
+        head_oid = pull.get("headRefOid")
+        if not isinstance(head_oid, str) or re.fullmatch(PATTERNS["sha"], head_oid) is None:
+            raise ValueError("headRefOid unreadable")
+
+        def fetch_commits_page(page_num: int, cursor: str) -> object:
+            next_data = _thread_graphql_read(
+                {"query": _PR_THREAD_COMMITS_PAGE_QUERY, "variables": {"id": thread_id, "cursor": cursor}},
+                dest=dest, runner=runner, cwd=cwd, environment=environment, temp=temp,
+                filename=f"thread-commits-p{page_num}.json",
+            )
+            next_thread = _extract_thread_node(next_data, thread_id=thread_id)
+            next_pull = next_thread.get("pullRequest")
+            return next_pull.get("commits") if isinstance(next_pull, dict) else None
+
+        commit_nodes = _collect_thread_connection_nodes(pull.get("commits"), fetch_next=fetch_commits_page)
+        commit_oids = {head_oid.lower()}
+        for item in commit_nodes:
+            commit = item.get("commit")
+            oid = commit.get("oid") if isinstance(commit, dict) else None
+            if not isinstance(oid, str) or re.fullmatch(PATTERNS["sha"], oid) is None:
+                raise ValueError("commit oid unreadable")
+            commit_oids.add(oid.lower())
+
+        def fetch_comments_page(page_num: int, cursor: str) -> object:
+            next_data = _thread_graphql_read(
+                {"query": _PR_THREAD_COMMENTS_PAGE_QUERY, "variables": {"id": thread_id, "cursor": cursor}},
+                dest=dest, runner=runner, cwd=cwd, environment=environment, temp=temp,
+                filename=f"thread-comments-p{page_num}.json",
+            )
+            next_thread = _extract_thread_node(next_data, thread_id=thread_id)
+            return next_thread.get("comments")
+
+        comments = _collect_thread_connection_nodes(thread.get("comments"), fetch_next=fetch_comments_page)
+        if not comments:
+            raise ValueError("thread has no comments")
+        root = comments[0]
+        if not isinstance(root.get("id"), str) or not root["id"] or not isinstance(root.get("body"), str):
+            raise ValueError("root comment malformed")
+        matched = _find_reply_commit_sha(comments, commit_oids, expected_author=viewer_login)
+    except (github_client.GitHubRateLimited, gate.PublishBlocked):
+        raise
+    except Exception:
+        raise gate.PublishBlocked("THREAD_RESOLVE_REFUSED: review thread metadata is unreadable; nothing was sent.") from None
+    if matched is None:
+        raise gate.PublishBlocked(
+            "THREAD_RESOLVE_REFUSED: review thread requires a prior non-minimized reply by the authenticated account "
+            "naming a fixing commit SHA on this pull request; nothing was sent."
+        )
+    reply_comment_id, commit_sha = matched
+    frozen = temp / "thread-resolve.json"
+    frozen.write_bytes(
+        json.dumps(
+            {"query": _PR_THREAD_RESOLVE_MUTATION, "variables": {"threadId": thread_id}},
+            ensure_ascii=False,
+        ).encode("utf-8")
+    )
+    argv = ["gh", "api", "--method", "POST", "graphql", "--input", str(frozen), *_hostname_flag(dest)]
+    unknown = "UNKNOWN: review thread resolution may have been applied and is unverified. Do not retry."
+    try:
+        result = runner(argv, cwd=cwd, env=dict(environment), capture_output=True, text=True, check=False, timeout=30)
+    except (github_client.GitHubRateLimited, gate.PublishBlocked):
+        raise
+    except Exception:
+        result = None
+    if result is not None and result.returncode:
+        if _thread_mutation_definite_refusal(result):
+            return _thread_outcome(
+                argv, result.returncode, stdout_text="", stderr_text="GitHub refused the review thread resolution.",
+                capture_output=capture_output, text=text, check=check,
+            )
+        return _thread_outcome(
+            argv, 3, stdout_text="", stderr_text=unknown, capture_output=capture_output, text=text, check=check,
+        )
+    if result is not None and not result.returncode:
+        try:
+            document = github_client.parse_graphql_envelope(result.stdout)
+            resolved_thread = document["data"]["resolveReviewThread"]["thread"]
+            if not isinstance(resolved_thread, dict):
+                raise ValueError("thread missing")
+            resolved_by = resolved_thread.get("resolvedBy")
+            github_actor = resolved_by.get("login") if isinstance(resolved_by, dict) else None
+            if (
+                resolved_thread.get("id") != thread_id
+                or resolved_thread.get("isResolved") is not True
+                or not isinstance(github_actor, str)
+                or not github_actor.strip()
+            ):
+                raise ValueError("resolved thread fields invalid")
+            receipt = {
+                "actor": actor,
+                "actor_source": actor_source,
+                "commit_sha": commit_sha,
+                "github_actor": github_actor,
+                "is_resolved": True,
+                "pull_request": pr_number,
+                "reply_comment_id": reply_comment_id,
+                "repo": active_repo,
+                "resolved_at": _utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "thread_id": thread_id,
+            }
+            line = json.dumps(receipt, ensure_ascii=False, sort_keys=True)
+            return _thread_outcome(
+                argv, 0, stdout_text=line, stderr_text="", capture_output=capture_output, text=text, check=check,
+            )
+        except Exception:
+            pass
+    return _thread_outcome(
+        argv, 3, stdout_text="", stderr_text=unknown, capture_output=capture_output, text=text, check=check,
+    )
+
+
 # Native read-only reviews have no GitHub credential or direct route; named GETs use the host relay.
 BROKER_ENV = "LU_WRITE_BOUNDARY_BROKER"
 
@@ -5603,6 +6139,14 @@ def publish(
         if verb in {"issue-create", "issue-edit"} and "body" in fields:
             _refuse_unreadable_criteria(fields["body"])
         _refuse_verdict_markers(verb, fields)
+        thread_active_repo = None
+        thread_actor = None
+        thread_actor_source = None
+        if verb in {"pr-thread-reply", "pr-thread-resolve"}:
+            thread_active_repo = _require_thread_allowlisted_repo(verb, dest, environment).active_github
+            thread_actor, thread_actor_source = _thread_actor(environment)
+            if verb == "pr-thread-reply":
+                fields["body"] = _format_thread_reply_body(fields["body"], thread_actor)
 
         readiness_runner = merge_readiness_runner(runner)
         parent_epic = None
@@ -5861,6 +6405,38 @@ def publish(
                 temp=temp,
                 capture_output=capture_output,
                 text=text,
+            )
+        if verb == "pr-thread-reply":
+            assert thread_active_repo is not None and thread_actor is not None and thread_actor_source is not None
+            return _publish_pr_thread_reply(
+                fields,
+                active_repo=thread_active_repo,
+                actor=thread_actor,
+                actor_source=thread_actor_source,
+                dest=dest,
+                runner=readiness_runner,
+                cwd=cwd,
+                environment=environment,
+                temp=temp,
+                capture_output=capture_output,
+                text=text,
+                check=check,
+            )
+        if verb == "pr-thread-resolve":
+            assert thread_active_repo is not None and thread_actor is not None and thread_actor_source is not None
+            return _publish_pr_thread_resolve(
+                fields,
+                active_repo=thread_active_repo,
+                actor=thread_actor,
+                actor_source=thread_actor_source,
+                dest=dest,
+                runner=readiness_runner,
+                cwd=cwd,
+                environment=environment,
+                temp=temp,
+                capture_output=capture_output,
+                text=text,
+                check=check,
             )
         if verb == "comment-edit":
             try:
@@ -6339,6 +6915,48 @@ def _parse_args(argv):
                 "Exit codes: 0 success; 1 GitHub failure; 2 invalid input, publishing refusal or transport error.\n"
                 "Related: docs/dev/agent-public-text.md; read comment."
             )
+        if verb == "pr-thread-reply":
+            sub.description = (
+                "Post an attributed, OPSEC-scanned reply to one PR review thread via GitHub GraphQL.\n"
+                "Use after fixing a review finding (cite the fixing commit SHA) before calling pr-thread-resolve; "
+                "do not use for top-level PR comments (use pr-comment) or review verdicts (use record_cf_verdict)."
+            )
+            sub.formatter_class = argparse.RawDescriptionHelpFormatter
+            sub.epilog = (
+                "Examples:\n"
+                f"  .venv/bin/python -m {_PUBLISHER} pr-thread-reply --repo unit/public --thread-id PRRT_kwDOExample "
+                "--body 'Fixed in a14e609edb4a.'\n"
+                f"  .venv/bin/python -m {_PUBLISHER} pr-thread-reply --repo unit/public --thread-id PRRT_kwDOExample "
+                "--body-file reply.md\n"
+                "Outputs: verifies the repository is allowlisted in fleet_repos.yaml and matches the live thread,\n"
+                "  prepends publisher actor attribution, scans the final body, sends addPullRequestReviewThreadReply,\n"
+                "  and prints JSON {actor, actor_source, comment_id, comment_url, github_actor, pull_request, repo, thread_id}.\n"
+                "Exit codes: 0 reply posted and verified; 1 GitHub refused the mutation (nothing posted);\n"
+                "  2 invalid input, allowlist, OPSEC, verdict-marker or preflight refusal (nothing posted);\n"
+                "  3 UNKNOWN after an ambiguous mutation response (do not retry); 75 rate-limit refusal.\n"
+                "Related: pr-thread-resolve; docs/dev/agent-public-text.md; "
+                "https://docs.github.com/en/graphql/reference/mutations#addpullrequestreviewthreadreply; #2230."
+            )
+        if verb == "pr-thread-resolve":
+            sub.description = (
+                "Resolve one PR review thread via GitHub GraphQL after a prior reply names a fixing commit SHA.\n"
+                "Use only after pr-thread-reply posted the fixing commit SHA on an allowlisted repository; "
+                "refuses threads without a prior fixing-commit reply or outside the repository allowlist."
+            )
+            sub.formatter_class = argparse.RawDescriptionHelpFormatter
+            sub.epilog = (
+                "Examples:\n"
+                f"  .venv/bin/python -m {_PUBLISHER} pr-thread-resolve --repo unit/public --thread-id PRRT_kwDOExample\n"
+                "Outputs: verifies the repository is allowlisted in fleet_repos.yaml and matches the live thread,\n"
+                "  verifies the thread is unresolved and has a prior non-minimized reply by the authenticated account\n"
+                "  naming a fixing commit SHA on the PR, sends resolveReviewThread, and prints JSON\n"
+                "  {actor, actor_source, commit_sha, github_actor, is_resolved, pull_request, reply_comment_id, repo, resolved_at, thread_id}.\n"
+                "Exit codes: 0 thread resolved and verified; 1 GitHub refused the mutation (nothing resolved);\n"
+                "  2 invalid input, allowlist, already-resolved, missing-commit-reply or preflight refusal (nothing resolved);\n"
+                "  3 UNKNOWN after an ambiguous mutation response (do not retry); 75 rate-limit refusal.\n"
+                "Related: pr-thread-reply; docs/dev/agent-public-text.md; "
+                "https://docs.github.com/en/graphql/reference/mutations#resolvereviewthread; #2230."
+            )
         if verb == "workflow-run":
             sub.description = (
                 "Start one allowlisted workflow on an explicit ref.\n"
@@ -6659,6 +7277,20 @@ def _parse_args(argv):
                     "comment_id": "Required positive comment ID (e.g. 123456), not an issue or PR number; no default",
                     "body": "Exact UTF-8 body text; use exactly one of --body or --body-file; no default",
                     "body_file": "UTF-8 body file (e.g. reply.md), or - for stdin; no default",
+                }[key]
+            if verb == "pr-thread-reply":
+                kwargs["action"] = StoreOnce
+                kwargs["help"] = {
+                    "repo": "Allowlisted repository owner/name (e.g. unit/public); defaults to GH_REPO or Git origin",
+                    "thread_id": "Required GraphQL PullRequestReviewThread node ID (e.g. PRRT_kwDOExample); no default",
+                    "body": "Non-blank UTF-8 reply text (attribution line is prepended); use --body or --body-file; no default",
+                    "body_file": "UTF-8 reply body file (e.g. reply.md), or - for stdin; no default",
+                }[key]
+            if verb == "pr-thread-resolve":
+                kwargs["action"] = StoreOnce
+                kwargs["help"] = {
+                    "repo": "Allowlisted repository owner/name (e.g. unit/public); defaults to GH_REPO or Git origin",
+                    "thread_id": "Required GraphQL PullRequestReviewThread node ID (e.g. PRRT_kwDOExample); no default",
                 }[key]
             if verb == "ruleset-merge-queue":
                 kwargs["help"] = {

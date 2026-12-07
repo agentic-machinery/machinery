@@ -26,6 +26,7 @@ COMMENT_VERBS = [
     ("issue-comment-json", {"number": 1}),
     ("pr-comment", {"number": 1}),
     ("pr-review", {"number": 1, "verdict": "comment"}),
+    ("pr-thread-reply", {"thread_id": "PRRT_1"}),
     ("issue-close", {"number": 1}),
     ("code-scanning-dismiss", {"number": 1, "reason": "false positive"}),
 ]
