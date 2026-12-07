@@ -506,6 +506,10 @@ def _file_lock(
             _HELD_WORKTREE_LOCKS.reset(token)
 
 
+# Bounds creation's wait on the short shared .git metadata lock, matching worktree_claims.DEFAULT_LOCK_TIMEOUT_S.
+WORKTREE_LOCK_TIMEOUT = 30.0
+
+
 @contextmanager
 def worktree_lock(repo: Path, *, timeout: float | None = None) -> Iterator[None]:
     """Short repository metadata lock for shared ``.git`` config and worktree registration."""
@@ -591,7 +595,7 @@ def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_check
             register_worktree(path=path, branch=branch, sha=sha, **registration)
         reserved = False
         try:
-            with worktree_lock(repo):
+            with worktree_lock(repo, timeout=WORKTREE_LOCK_TIMEOUT):
                 run_git(repo, "config", "--local", "extensions.worktreeConfig", "true")
                 if on_reserved is not None:
                     if os.path.lexists(path):

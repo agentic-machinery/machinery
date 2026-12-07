@@ -310,6 +310,119 @@ def test_database_file_under_dependency_directory_stays_output(checkout):
     assert not patterns.is_regenerable_ignored_path(database, **arguments)
 
 
+def _commit_venv_lock(repo, content, *, prefix="", track=True):
+    ignore = repo / ".gitignore"
+    existing = ignore.read_text() if ignore.exists() else ""
+    line = f"{prefix}.venv/\n"
+    if line not in existing.splitlines(keepends=True):
+        ignore.write_text(existing + line)
+    lock = repo / f"{prefix}uv.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text(content)
+    to_add = [".gitignore", f"{prefix}uv.lock"] if track else [".gitignore"]
+    repo_fixtures._run(["git", "add", *to_add], cwd=repo)
+    repo_fixtures._run(
+        ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+         "commit", "-m", "venv dependency input"], cwd=repo,
+    )
+
+
+def test_venv_lock_validated_once_per_inventory(checkout, monkeypatch):
+    """Defect class: every file under .venv re-read and re-parsed the dependency lock (#2152)."""
+    repo = checkout[0]
+    _commit_venv_lock(repo, "version = 1\n")
+    _commit_venv_lock(repo, "version = 1\n", prefix="sub/")
+    fixtures.artifact(checkout, ".venv/pyvenv.cfg", b"home = /usr/bin\n")
+    fixtures.artifact(checkout, "sub/.venv/pyvenv.cfg", b"home = /usr/bin\n")
+    root_names = [f".venv/lib/python3.14/site-packages/pkg_{index}.py" for index in range(5)]
+    sub_names = [f"sub/.venv/lib/python3.14/site-packages/pkg_{index}.py" for index in range(3)]
+    all_names = root_names + sub_names
+    for name in all_names:
+        fixtures.artifact(checkout, name, b"venv module\n")
+    parse_calls = _count_lock_parses(monkeypatch)
+    rebuild_calls = []
+    original_rebuildable = patterns._venv_is_rebuildable
+    monkeypatch.setattr(
+        patterns,
+        "_venv_is_rebuildable",
+        lambda worktree, prefix, tracked: (
+            rebuild_calls.append(prefix.as_posix()),
+            original_rebuildable(worktree, prefix, tracked),
+        )[1],
+    )
+    verdicts: dict[str, bool] = {}
+    tracked = {"uv.lock", "sub/uv.lock"}
+    assert all(
+        patterns.is_regenerable_ignored_path(
+            name, worktree=repo, tracked=tracked, ignored=set(all_names), dependency_locks=verdicts
+        )
+        for name in all_names
+    )
+    assert rebuild_calls == [".venv", "sub/.venv"]
+    assert parse_calls == ["uv.lock", "uv.lock"]
+    assert verdicts == {".venv": True, "sub/.venv": True}
+
+
+@pytest.mark.parametrize("refusal", ["untracked", "invalid"])
+def test_refused_venv_lock_keeps_every_file_as_output(checkout, monkeypatch, refusal):
+    """Defect class: caching a refused .venv verdict must neither accept files nor re-parse per file (#2152)."""
+    repo = checkout[0]
+    _commit_venv_lock(repo, "not valid toml = [\n" if refusal == "invalid" else "version = 1\n", track=refusal == "invalid")
+    fixtures.artifact(checkout, ".venv/pyvenv.cfg", b"home = /usr/bin\n")
+    names = [f".venv/lib/python3.14/site-packages/pkg_{index}.py" for index in range(4)]
+    for name in names:
+        fixtures.artifact(checkout, name, b"venv module\n")
+    parse_calls = _count_lock_parses(monkeypatch)
+    rebuild_calls = []
+    original_rebuildable = patterns._venv_is_rebuildable
+    monkeypatch.setattr(
+        patterns,
+        "_venv_is_rebuildable",
+        lambda worktree, prefix, tracked: (
+            rebuild_calls.append(prefix.as_posix()),
+            original_rebuildable(worktree, prefix, tracked),
+        )[1],
+    )
+    verdicts: dict[str, bool] = {}
+    tracked = set() if refusal == "untracked" else {"uv.lock"}
+    assert not any(
+        patterns.is_regenerable_ignored_path(
+            name, worktree=repo, tracked=tracked, ignored=set(names), dependency_locks=verdicts
+        )
+        for name in names
+    )
+    assert rebuild_calls == [".venv"]
+    assert verdicts == {".venv": False}
+    assert len(parse_calls) == (0 if refusal == "untracked" else 1)
+
+
+def test_venv_per_file_checks_remain_enforced_with_cached_verdict(checkout):
+    """Defect class: cached .venv rebuildability must not bypass per-file database, symlink, or hardlink checks (#2152)."""
+    import os
+
+    repo = checkout[0]
+    _commit_venv_lock(repo, "version = 1\n")
+    fixtures.artifact(checkout, ".venv/pyvenv.cfg", b"home = /usr/bin\n")
+    regular = ".venv/lib/ok.py"
+    database = ".venv/lib/state.sqlite"
+    symlink = ".venv/bin/python"
+    hardlink_target = ".venv/lib/target.py"
+    hardlink = ".venv/lib/hardlink.py"
+    for name in (regular, database, hardlink_target):
+        fixtures.artifact(checkout, name, b"content\n")
+    (repo / symlink).parent.mkdir(parents=True, exist_ok=True)
+    (repo / symlink).symlink_to(repo / regular)
+    os.link(repo / hardlink_target, repo / hardlink)
+    ignored = {regular, database, symlink, hardlink_target, hardlink}
+    verdicts: dict[str, bool] = {}
+    arguments = {"worktree": repo, "tracked": {"uv.lock"}, "ignored": ignored, "dependency_locks": verdicts}
+    assert patterns.is_regenerable_ignored_path(regular, **arguments)
+    assert verdicts == {".venv": True}
+    assert not patterns.is_regenerable_ignored_path(database, **arguments)
+    assert not patterns.is_regenerable_ignored_path(symlink, **arguments)
+    assert not patterns.is_regenerable_ignored_path(hardlink, **arguments)
+
+
 @pytest.mark.parametrize(
     "remaining",
     [
