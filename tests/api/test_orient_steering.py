@@ -215,6 +215,13 @@ def test_steering_combined_budget_upfront_reserve_and_preview_order(tmp_path):
         assert len(rendered.encode()) <= budget
     assert orient_steering.render_steering_text(packet, profile="cto", max_bytes=100) == (
         "MONITOR SNAPSHOT: unknown(reason=over_budget)")
+    packet["sections"]["pools"] = {"state": "fresh", "pools": [
+        {"pool": pool, "left_pct": 40.0, "free_resets": {"count": None, "reason": "no_meter_inventory"}}
+        for pool in ("claude:a", "claude:b", "codex:a", "codex:b", "agy:gemini", "agy:claude_gpt", "grok")
+    ]}
+    tight = orient_steering.render_steering_text(packet, profile="driver", max_bytes=790)
+    assert len(tight.encode()) <= 790
+    assert "own/pub#1 blocks 1" in tight and "codex:a=40.0%" in tight and "free_resets=" not in tight
     assert all(len(orient_steering.fallback_line(reason).encode()) + 2 <= orient_steering.FALLBACK_RESERVE_BYTES
                for reason in ("non_loopback_monitor_url", "snapshot_command_failed", "context_over_budget"))
 

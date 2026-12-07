@@ -428,7 +428,7 @@ def _free_resets_text(row: Mapping[str, Any]) -> str:
     return f"{count}({','.join(expiries)})" if expiries else str(count)
 
 
-def _lines(packet: Mapping[str, Any], *, detail: int, profile: str) -> list[str]:
+def _lines(packet: Mapping[str, Any], *, detail: int, profile: str, include_free_resets: bool = True) -> list[str]:
     """Text lines at a detail level: 2 full, 1 short lists, 0 the compact digest (top entry of each list)."""
     sections = _map(packet.get("sections"))
 
@@ -486,15 +486,19 @@ def _lines(packet: Mapping[str, Any], *, detail: int, profile: str) -> list[str]
 
     pools = get("pools")
     rows = [row for row in pools.get("pools") or [] if isinstance(row, Mapping) and _token(row.get("pool"))]
+    if not include_free_resets:
+        rows = [row for row in rows if _pct(row.get("left_pct")) is not None]
+        if not rows:
+            pools = {"state": "unknown", "reason": "no_pool_reading"}
     if detail:
         text = "; ".join(f"{row['pool']} left={row.get('left_pct') if _pct(row.get('left_pct')) is not None else '?'}%"
                          + (f" reset={row['reset_at'][:16]}Z" if _stamp(row.get("reset_at")) else "")
                          + (f" burn={_pct(row.get('burn'))}/h" if _pct(row.get("burn")) is not None else "")
-                         + f" free_resets={_free_resets_text(row)}"
+                         + (f" free_resets={_free_resets_text(row)}" if include_free_resets else "")
                          for row in rows)
     else:
         text = " ".join(f"{row['pool']}={row.get('left_pct') if _pct(row.get('left_pct')) is not None else '?'}%"
-                        + f" free_resets={_free_resets_text(row)}"
+                        + (f" free_resets={_free_resets_text(row)}" if include_free_resets else "")
                         for row in rows)
     lines.append(f"pools [{_state(pools)}]: {text or 'none read'}")
 
@@ -518,8 +522,9 @@ def render_steering_text(packet: Mapping[str, Any], *, profile: str, max_bytes: 
         return fallback_line("invalid_seat")
     if not isinstance(packet, Mapping) or packet.get("schema") != SCHEMA:
         return fallback_line("invalid_packet")
-    for detail in (2, 1, 0):
-        text = "\n".join(_lines(packet, detail=detail, profile=profile))
+    # Keep the capacity digest within reach when the reset inventory would force a fallback.
+    for detail, include_free_resets in ((2, True), (1, True), (0, True), (0, False)):
+        text = "\n".join(_lines(packet, detail=detail, profile=profile, include_free_resets=include_free_resets))
         if len(text.encode()) <= max_bytes:
             return text
     return fallback_line("over_budget")
