@@ -1,0 +1,93 @@
+# Evidence
+
+All measurements run on CI runners through `test-prune-evidence.yml`. The tools are in
+`agents_extensions/shared/skills/test-prune/scripts/` (in a machinery checkout, and packaged
+with lu_machinery): `prune_pytest_plugin.py`, `prune_evidence.py` and `ci_test_env.sh`.
+`prune_evidence.py --help` documents every subcommand. Read a report's numbers from the
+artifact, never from memory, and cite the workflow run id beside each.
+
+## The three measurements
+
+### Coverage contexts (redundancy)
+
+The plugin starts coverage.py in every pytest process with branch measurement and the C
+tracer, and switches the dynamic context to each test's node id (coverage.py "measurement
+contexts"). The sys.monitoring core cannot be used: it disables each event after its first
+hit, so a later test that runs the same line records nothing. The plugin also records every
+test that starts a child process (`_posixsubprocess.fork_exec`, `os.fork`, `posix_spawn`,
+`os.system`, `os.exec*`): coverage cannot attribute a child's lines to the test that started
+it.
+
+`redundancy.json` gives, per node id:
+
+| Field | Meaning |
+| --- | --- |
+| `arcs` | branch arcs of measured code this test ran |
+| `unique_arcs` | arcs no other test ran |
+| `dominated_by` | one passing test whose arcs are a superset (same file preferred), or null |
+| `removable_by_coverage` | dominated, and its dominator is not itself chosen for removal (slowest first) |
+| `coverage_evidence` | `measured`, or why it is unknown: `unknown_spawned_child`, `unknown_no_measured_arc`, `unknown_not_passed` |
+| `outcome`, `seconds` | from the same run's JUnit |
+
+Coverage alone never justifies a deletion: coverage-based minimization loses fault-detection
+power ([research](research.md#coverage-is-not-enough)). It nominates; mutation confirms.
+
+### Sampled mutation (kills)
+
+`prune_evidence.py mutate` makes single-node mutants (comparison and boolean operator swaps,
+removed `not`, arithmetic swaps, constant changes, negated conditions, `return None`) of the
+installed package, one at a time, runs only the tests whose arcs touch the mutated line, and
+records which tests fail (kill it). The original bytes are written back after each mutant and
+checked by SHA-256; bytecode for the module is removed both ways. Tests that fail before any
+mutation are excluded from attribution.
+
+Two mutant sets:
+
+- **Fixed sample**: 12 modules x 8 mutants chosen by the seed (`test-prune-v1`) and the package
+  source only, never by tests, so a pull request that changes only tests measures the same
+  mutants. Its score must not drop.
+- **Focus mutants**: up to three mutants on the lines each deleted test covers. A focus mutant
+  killed only by deleted tests is a **unique kill**: that test (or a merged replacement) stays.
+
+On a labelled pull request the workflow runs both sets on the base, then the same mutants
+against the merge commit's tests (`mutate --reuse`, deleted tests excluded, new tests in the
+same files added) and writes `compare.json` (`sample_dropped`, `lost_kills`, per deleted test
+`unique_kills`). If anything outside `tests/` and the skill's own files differs between base
+and merge commit, `meta.json` says `comparable: false` and no after-score is claimed.
+
+mutmut and cosmic-ray were not used: see [design](design.md#simplest-solution-first).
+
+### Failure history (flakiness and duration)
+
+`prune_evidence.py history --root <batch_state>/telemetry/junit/<repo>` reads the JUnit the
+telemetry stages per CI run attempt (`<run_id>/<run_attempt>/*.xml`). A test that failed in one
+attempt of a run and passed in a later attempt of the same run counts as a flaky run. It also
+gives median seconds per test. An attempt without staged JUnit is unknown, not green.
+
+## Decision rules
+
+A test enters a pull request only when every line of its category's row holds, it is not
+protected or excluded, and the PR's evidence run shows it has no unique kill.
+
+| Category | Required evidence (all) |
+| --- | --- |
+| subsumed-by-coverage | `removable_by_coverage` true with `coverage_evidence: measured`; zero unique kills |
+| duplicate-parametrization | as subsumed, with the dominator in the same file or parametrization; for a merge, the merged test kills every focus mutant the inputs killed |
+| slow-duplicate-integration | as subsumed, the dominator faster; name the unit test that keeps the assertion |
+| prose-pinning, config-echo, structure-pinning | the assertion reads text or data, not behaviour (quote it); no code consumer of the pinned text (`git grep`); zero unique kills; the change history shows the test edited in lockstep with the text it pins, with no fix commit citing it |
+| mock-tautology, library-behaviour | `unique_arcs` 0 in the repository's code, or the asserted value is the fake's own configured return (quote both lines); zero unique kills |
+| lint-duplicate | name the CI check (Ruff rule, mypy, schema validation) that fails on the same defect, and show it runs in the gate |
+| timing-flaky | at least one flaky run in history or a wall-clock sleep it depends on; zero unique kills. A flaky test with unique kills is fixed (synchronize on an observable condition), not deleted |
+| dead-code | no production caller (`git grep` of the symbol); the code is removed in the same PR by its owner. Out of a tests-only scope it is a residual |
+
+Never delete on: unknown evidence alone, a model's proposal alone, a coverage dominator that is
+itself being deleted, or a focus mutant not run within the budget (`not_run_budget`): rerun
+with a larger budget or leave the test.
+
+## Numbers each PR reports
+
+- test count before/after (collected node ids, `meta.json` `base_tests` and the deletion count);
+- merge-group pytest wall time: before, the median of the last three merge-group CI Gate runs on
+  the base branch; after, the PR's own merge-group run;
+- flaky reruns: `history` flaky count over the same window before; after, the next week's run;
+- fixed-sample mutation score before/after from `compare.json`, which must not drop.

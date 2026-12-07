@@ -107,6 +107,16 @@ include agents_extensions/shared/skills/task-family-manager/references/archive-c
 include agents_extensions/shared/skills/task-family-manager/references/manifest.md
 include agents_extensions/shared/skills/task-family-manager/references/rename.md
 include agents_extensions/shared/skills/task-family-manager/references/restore-receipts.md
+include agents_extensions/shared/skills/test-prune/SKILL.md
+include agents_extensions/shared/skills/test-prune/references/categories.md
+include agents_extensions/shared/skills/test-prune/references/classifier-brief.md
+include agents_extensions/shared/skills/test-prune/references/design.md
+include agents_extensions/shared/skills/test-prune/references/evidence.md
+include agents_extensions/shared/skills/test-prune/references/pr-template.md
+include agents_extensions/shared/skills/test-prune/references/research.md
+include agents_extensions/shared/skills/test-prune/scripts/ci_test_env.sh
+include agents_extensions/shared/skills/test-prune/scripts/prune_evidence.py
+include agents_extensions/shared/skills/test-prune/scripts/prune_pytest_plugin.py
 include agents_extensions/shared/skills/thread-rollover/SKILL.md
 include agents_extensions/shared/skills/thread-rollover/agents/openai.yaml
 include agents_extensions/shared/skills/thread-rollover/references/archive.md

@@ -1564,6 +1564,154 @@
         ]
       }
     },
+    "skills/test-prune/SKILL.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "agy": [
+          ".agent/skills/test-prune/SKILL.md",
+          ".agents/skills/test-prune/SKILL.md"
+        ],
+        "claude": [
+          ".claude/skills/test-prune/SKILL.md"
+        ],
+        "codex": [
+          ".agents/skills/test-prune/SKILL.md"
+        ],
+        "cursor": [
+          ".cursor/skills/test-prune/SKILL.md"
+        ]
+      }
+    },
+    "skills/test-prune/references/categories.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "agy": [
+          ".agent/skills/test-prune/references/categories.md",
+          ".agents/skills/test-prune/references/categories.md"
+        ],
+        "claude": [
+          ".claude/skills/test-prune/references/categories.md"
+        ],
+        "codex": [
+          ".agents/skills/test-prune/references/categories.md"
+        ],
+        "cursor": [
+          ".cursor/skills/test-prune/references/categories.md"
+        ]
+      }
+    },
+    "skills/test-prune/references/classifier-brief.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "agy": [
+          ".agent/skills/test-prune/references/classifier-brief.md",
+          ".agents/skills/test-prune/references/classifier-brief.md"
+        ],
+        "claude": [
+          ".claude/skills/test-prune/references/classifier-brief.md"
+        ],
+        "codex": [
+          ".agents/skills/test-prune/references/classifier-brief.md"
+        ],
+        "cursor": [
+          ".cursor/skills/test-prune/references/classifier-brief.md"
+        ]
+      }
+    },
+    "skills/test-prune/references/design.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "agy": [
+          ".agent/skills/test-prune/references/design.md",
+          ".agents/skills/test-prune/references/design.md"
+        ],
+        "claude": [
+          ".claude/skills/test-prune/references/design.md"
+        ],
+        "codex": [
+          ".agents/skills/test-prune/references/design.md"
+        ],
+        "cursor": [
+          ".cursor/skills/test-prune/references/design.md"
+        ]
+      }
+    },
+    "skills/test-prune/references/evidence.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "agy": [
+          ".agent/skills/test-prune/references/evidence.md",
+          ".agents/skills/test-prune/references/evidence.md"
+        ],
+        "claude": [
+          ".claude/skills/test-prune/references/evidence.md"
+        ],
+        "codex": [
+          ".agents/skills/test-prune/references/evidence.md"
+        ],
+        "cursor": [
+          ".cursor/skills/test-prune/references/evidence.md"
+        ]
+      }
+    },
+    "skills/test-prune/references/pr-template.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "agy": [
+          ".agent/skills/test-prune/references/pr-template.md",
+          ".agents/skills/test-prune/references/pr-template.md"
+        ],
+        "claude": [
+          ".claude/skills/test-prune/references/pr-template.md"
+        ],
+        "codex": [
+          ".agents/skills/test-prune/references/pr-template.md"
+        ],
+        "cursor": [
+          ".cursor/skills/test-prune/references/pr-template.md"
+        ]
+      }
+    },
+    "skills/test-prune/references/research.md": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {
+        "agy": [
+          ".agent/skills/test-prune/references/research.md",
+          ".agents/skills/test-prune/references/research.md"
+        ],
+        "claude": [
+          ".claude/skills/test-prune/references/research.md"
+        ],
+        "codex": [
+          ".agents/skills/test-prune/references/research.md"
+        ],
+        "cursor": [
+          ".cursor/skills/test-prune/references/research.md"
+        ]
+      }
+    },
+    "skills/test-prune/scripts/ci_test_env.sh": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {}
+    },
+    "skills/test-prune/scripts/prune_evidence.py": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {}
+    },
+    "skills/test-prune/scripts/prune_pytest_plugin.py": {
+      "mode": 420,
+      "owner": "fleet",
+      "targets": {}
+    },
     "skills/thread-rollover/SKILL.md": {
       "mode": 420,
       "owner": "fleet",
