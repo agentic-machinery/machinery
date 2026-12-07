@@ -19,9 +19,11 @@ current node id to ``<dir>/worker/<pid>`` and, for every child it starts, the no
 ``<dir>/spawn/<child pid>``. A new process walks its own pid and then its ancestors through
 ``/proc``: the first spawn record whose spawner is that process's parent, or the first worker
 file, names its test. It then measures itself under that node id as a static context and saves
-at exit (``atexit``, ``os._exit``, before an ``exec``, or on SIGTERM when the signal is not
-otherwise handled). A process made by ``os.fork`` (a worker's or a child's) drops the inherited
-measurement and starts its own under the same node id, as coverage's ``patch = fork`` does.
+at exit (``atexit``, ``os._exit`` or before an ``exec``; no signal handler, which would change the
+code under test). A process made by ``os.fork`` (a worker's or a child's) drops the inherited
+measurement and starts its own under the same node id, as coverage's ``patch = fork`` does. A
+process that measures itself with coverage.py is left alone: one already measuring at start-up
+is not measured, and one that starts its own measurement later writes no record.
 
 Every measuring process writes ``<prefix>.process.<pid>.<random>.json``: its pid, its test (null
 for a worker) and every child it started, as ``[node id, child pid or null, program]``. A child
@@ -29,9 +31,9 @@ writes it after its data is saved; a worker writes it before, so a lost worker s
 without arcs (unknown) rather than with arcs and no spawn record. ``prune_evidence.py
 redundancy`` matches every started child against the measured processes: a test whose every
 child process was measured (by pid) has complete coverage; any other child (a non-Python program
-such as git or bash, a sandboxed or other interpreter, a process killed before it saved) leaves
-the test's evidence unknown. Spawns are seen through ``_posixsubprocess.fork_exec`` (subprocess,
-asyncio, multiprocessing), ``os.fork``/``forkpty``, ``os.posix_spawn``/``posix_spawnp``,
+such as git or bash, a sandboxed or other interpreter, a process ended by a signal or otherwise
+before it saved, one displaced by its own coverage) leaves the test's evidence unknown. Spawns
+are seen through ``_posixsubprocess.fork_exec`` (subprocess, asyncio, multiprocessing), ``os.fork``/``forkpty``, ``os.posix_spawn``/``posix_spawnp``,
 ``os.system`` (no pid: never matched) and ``os.execv``/``execve``, which every other ``os.exec*``
 calls (the same pid must then be measured again in its new image).
 
@@ -72,10 +74,6 @@ _EXEC_FUNCTIONS = ("execv", "execve")
 _MAX_ANCESTORS = 32
 
 _process: list[_Process] = []
-# The pid saving its coverage now (0: none), and whether a SIGTERM arrived meanwhile: a save cut
-# short by the signal would lose the process's data, so the signal waits until the save ends.
-_finishing = [0]
-_terminating = [False]
 
 
 def _write_atomic(path: str, text: str) -> None:
@@ -105,12 +103,17 @@ class _Process:
         self.child = child
         self.spawns: list[list[Any]] = []
         self.finished_pid = 0
-        self.cov = self._start_coverage()
+        # A child that starts its own coverage.py measurement pauses this one (coverage keeps a
+        # stack of collectors), so what this process recorded is incomplete: it writes no record.
+        self.displaced = False
+        self._start_coverage()
 
-    def _start_coverage(self) -> Any:
+    def _start_coverage(self) -> None:
         import coverage
 
-        cov = coverage.Coverage(
+        if self.child:
+            _watch_other_coverage()
+        self.cov = cov = coverage.Coverage(
             data_file=self.prefix,
             data_suffix=True,
             branch=True,
@@ -124,7 +127,6 @@ class _Process:
         cov.set_option("run:core", "ctrace")
         cov.set_option("run:disable_warnings", _QUIET_WARNINGS)
         cov.start()
-        return cov
 
     def set_test(self, test: str) -> None:
         """Worker only: the node id now running ("" between tests)."""
@@ -149,13 +151,13 @@ class _Process:
         ``patch = fork`` does. The inherited coverage holds the parent's data and its open data
         file, which a forked process must not write; the parent's spawns are the parent's to report."""
         self.spawns = []
-        _terminating[0] = False
         if not self.test:
             return
         self.cov.stop()
         self.child = True
         self.finished_pid = 0
-        self.cov = self._start_coverage()
+        self.displaced = False
+        self._start_coverage()
         _install_exit_hooks(self)
 
     def finish(self) -> None:
@@ -172,15 +174,15 @@ class _Process:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(os.path.join(self.directory, "worker", str(pid)))
             return
-        _finishing[0] = pid
+        # A child never raises or prints here (an atexit error would reach its stderr): a save that
+        # fails, or a measurement another coverage displaced, leaves no record and the test unknown.
         try:
             self.cov.stop()
-            self.cov.save()
-            self._write_record(pid)
-        finally:
-            _finishing[0] = 0
-            if _terminating[0]:
-                _end_by_sigterm()
+            if not self.displaced:
+                self.cov.save()
+                self._write_record(pid)
+        except Exception:
+            return
 
     def _write_record(self, pid: int) -> None:
         import json
@@ -264,9 +266,13 @@ def _install_spawn_recorder(process: _Process) -> None:
 
 
 def _install_exit_hooks(process: _Process) -> None:
-    """Save a measured child at every way out: normal exit, ``os._exit`` and an unhandled SIGTERM."""
+    """Save a measured child at its ways out: normal exit and ``os._exit`` (exec: the spawn recorder).
+
+    No signal handler: a program checks its signal dispositions (pytest_scratch arms its SIGTERM
+    cleanup only over SIG_DFL), so a handler here would change the code under test. A child ended
+    by a signal leaves no record, and its test stays unknown.
+    """
     import atexit
-    import signal
 
     # Registered after coverage's own handler, so it runs first, while coverage still measures.
     atexit.register(process.finish)
@@ -277,8 +283,18 @@ def _install_exit_hooks(process: _Process) -> None:
         return original(*args, **kwargs)
 
     _wrap(os, "_exit", exit_)
-    if signal.getsignal(signal.SIGTERM) is signal.SIG_DFL:
-        signal.signal(signal.SIGTERM, _on_sigterm)
+
+
+def _watch_other_coverage() -> None:
+    import coverage
+
+    def start(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        for process in _process:
+            if args and args[0] is not process.cov:
+                process.displaced = True
+        return original(*args, **kwargs)
+
+    _wrap(coverage.Coverage, "start", start)
 
 
 # --------------------------------------------------------------------------- child processes
@@ -322,24 +338,6 @@ def _test_of_this_process(directory: str) -> str:
     return ""
 
 
-def _end_by_sigterm() -> None:
-    import signal
-
-    signal.signal(signal.SIGTERM, signal.SIG_DFL)
-    os.kill(os.getpid(), signal.SIGTERM)
-
-
-def _on_sigterm(signum: int, frame: Any) -> None:
-    """Save, then end by SIGTERM as the process would have without this handler. A SIGTERM during a
-    save (the process was already exiting, or a second SIGTERM) ends the process when the save ends."""
-    _terminating[0] = True
-    if _finishing[0] == os.getpid():
-        return
-    for process in _process:
-        process.finish()
-    _end_by_sigterm()
-
-
 def child_startup(directory: str) -> None:
     """Measure this process under its test's node id, if a measured test started it.
 
@@ -355,6 +353,11 @@ def child_startup(directory: str) -> None:
             return
         import json
 
+        import coverage
+
+        # The process measures itself (coverage's own .pth started it): leave it alone.
+        if coverage.Coverage.current() is not None:
+            return
         settings = json.loads(_read(os.path.join(directory, "settings.json")) or "{}")
         process = _Process(settings["data"], settings["sources"], directory, test, child=True)
         _process.append(process)

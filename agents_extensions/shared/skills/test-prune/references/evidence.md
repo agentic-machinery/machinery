@@ -22,15 +22,19 @@ scrub their children's environment, so the test is found without one: the worker
 current node id and, per child it starts, a spawn record keyed by the child's pid; the new
 process walks its pid and ancestors through `/proc` to the first spawn record (whose spawner must
 be that process's parent) or worker file. It records under that node id as a static context and
-saves at `atexit`, `os._exit`, before an `exec` and on an unhandled SIGTERM; a process made by
-`os.fork` starts its own measurement, as coverage's `patch = fork` does.
+saves at `atexit`, `os._exit` and before an `exec`; a process made by `os.fork` starts its own
+measurement, as coverage's `patch = fork` does. The hook changes nothing the program can observe
+beyond the measurement itself: it installs no signal handler (code under test checks its signal
+dispositions), never writes to the child's output, and leaves alone a process that measures
+itself with coverage.py (one already measuring at start is not measured; one that starts its own
+measurement later writes no record).
 
 Every measuring process (worker or child) also records the children it started
 (`_posixsubprocess.fork_exec`, `os.fork`/`forkpty`, `posix_spawn`, `os.system`, `os.execv`/`execve`)
 with their pids. A test's coverage is complete only when every child it started, at any depth,
 was measured: a non-Python program (git, bash, node), another interpreter, a sandbox that hides
-the record directory, `os.system` (no pid) or a process killed before it saved leaves the test
-`unknown_unmeasured_child`. A Python process under an unmeasured program (a hook under git) is
+the record directory, `os.system` (no pid), a process ended by a signal or otherwise before it
+saved, or one displaced by its own coverage leaves the test `unknown_unmeasured_child`. A Python process under an unmeasured program (a hook under git) is
 still measured and attributed, but the program between them is not, so the test stays unknown.
 
 `redundancy.json` gives, per node id:
