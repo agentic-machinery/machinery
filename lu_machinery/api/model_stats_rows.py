@@ -1623,9 +1623,28 @@ OutcomeFindingKey = tuple[str, int | str, int, str, str, datetime]
 OutcomeVerdictKey = tuple[str, int | str, int, str, datetime]
 
 
-def verdict_outcome_key(entry: Mapping[str, Any], started_at: str) -> OutcomeVerdictKey:
+def _identity_per_read() -> Callable[[str], int | str]:
+    """``repository_identity`` resolved once per spelling for one ledger read.
+
+    Each lookup re-reads the host binding to find the registry, which costs a whole-ledger read seconds per Monitor
+    collection; within one read the registry is the same, and a spelling that fails is never stored, so it fails
+    again on its next line."""
+    known: dict[str, int | str] = {}
+
+    def identity(value: str) -> int | str:
+        if not isinstance(value, str):
+            return repository_identity(value)
+        if value not in known:
+            known[value] = repository_identity(value)
+        return known[value]
+
+    return identity
+
+
+def verdict_outcome_key(entry: Mapping[str, Any], started_at: str, *,
+                        identity: Callable[[str], int | str] = repository_identity) -> OutcomeVerdictKey:
     """Join a verified verdict or verdict-outcome row to its run."""
-    return (entry["task_id"], repository_identity(entry["repository"]), entry["pr"], entry["head"],
+    return (entry["task_id"], identity(entry["repository"]), entry["pr"], entry["head"],
             cast(datetime, timestamp(started_at)))
 
 
@@ -1634,12 +1653,13 @@ def read_verdict_outcomes(batch_state_dir: Path) -> tuple[
 ]:
     requirements: dict[OutcomeVerdictKey, tuple[str, ...]] = {}
     labels: dict[OutcomeVerdictKey, tuple[str, datetime]] = {}
+    identity = _identity_per_read()
     for entry in _outcome_lines(batch_state_dir / ROWS_DIR / OUTCOMES_FILE, Counter()):
         if entry["kind"] == "verdict_requirement":
-            key = verdict_outcome_key(entry, entry["started_at"])
+            key = verdict_outcome_key(entry, entry["started_at"], identity=identity)
             requirements.setdefault(key, tuple(entry["finding_ids"]))
         elif entry["kind"] == "verdict_label" and entry["label"] in FINDING_OUTCOME_LABELS:
-            key = verdict_outcome_key(entry, entry["started_at"])
+            key = verdict_outcome_key(entry, entry["started_at"], identity=identity)
             labels.setdefault(key, (entry["label"], cast(datetime, timestamp(entry["recorded_at"]))))
     return requirements, labels
 
@@ -1667,10 +1687,11 @@ def read_published_requirements(
     counts: Counter[str] = Counter()
     requirements: dict[OutcomeVerdictKey, tuple[str, tuple[str, ...], datetime]] = {}
     seen: set[OutcomeVerdictKey] = set()
+    identity = _identity_per_read()
     for entry in _outcome_lines(batch_state_dir / ROWS_DIR / OUTCOMES_FILE, Counter()):
         if entry["kind"] != "verdict_requirement":
             continue
-        key = verdict_outcome_key(entry, entry["started_at"])
+        key = verdict_outcome_key(entry, entry["started_at"], identity=identity)
         if key in seen:
             continue
         seen.add(key)
@@ -1682,7 +1703,7 @@ def read_published_requirements(
             if pub["pr"] == pr
             and pub["head"] == head
             and pub["verdict"] in _REJECTED_PUBLISHED_VERDICTS
-            and repository_identity(pub["repository"]) == repo_id
+            and identity(pub["repository"]) == repo_id
             and (pub_at := timestamp(pub["published_at"])) is not None
             and pub_at >= started_floor
         ]
@@ -1715,10 +1736,11 @@ def read_finding_outcomes(batch_state_dir: Path) -> tuple[
     labels: dict[OutcomeFindingKey, tuple[str, str, datetime]] = {}
     unknown: set[OutcomeFindingKey] = set()
     contests: dict[OutcomeFindingKey, datetime] = {}
+    identity = _identity_per_read()
     for entry in _outcome_lines(batch_state_dir / ROWS_DIR / OUTCOMES_FILE, counts):
         if entry["kind"] in {"verdict_requirement", "verdict_label"}:
             continue
-        repo_id = repository_identity(entry["repository"])
+        repo_id = identity(entry["repository"])
         moment = cast(datetime, timestamp(entry["recorded_at"]))
         if entry["kind"] == "label":
             reviewer = entry.get(_OUTCOME_REVIEWER_MODEL)
@@ -1763,10 +1785,11 @@ def read_finding_resolutions(batch_state_dir: Path) -> tuple[dict[OutcomeFinding
     read counts. A missing ledger gives none. FleetRepoError when the fleet registry cannot be read."""
     counts: Counter[str] = Counter()
     resolutions: dict[OutcomeFindingKey, dict[str, Any]] = {}
+    identity = _identity_per_read()
     for entry in _outcome_lines(batch_state_dir / ROWS_DIR / OUTCOMES_FILE, counts):
         if entry["kind"] != "resolution":
             continue
-        repo_id = repository_identity(entry["repository"])
+        repo_id = identity(entry["repository"])
         finding_key: OutcomeFindingKey = (
             entry["task_id"], repo_id, entry["pr"], entry["finding_id"],
             entry["head"], cast(datetime, timestamp(entry["started_at"])),
