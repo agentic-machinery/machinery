@@ -339,10 +339,14 @@ class Disk:
 
 
 def _bare_host(root: Path, monkeypatch: pytest.MonkeyPatch) -> hs.Host:
-    """A host on its own state root whose git is a fake that succeeds: git's checkout is outside these oracles."""
+    """A host on its own state root whose git and filesystem sync are fakes that succeed (git's checkout is outside
+    these oracles) and whose units are all quiet."""
     root.mkdir(mode=0o700, parents=True)
     monkeypatch.setattr(hs, "_git", lambda *_args, **_kw: subprocess.CompletedProcess([], 0, b"", b""))
-    return hs.Host(hs.ServeSettings(SERVER, root, WHEEL, {ORIGIN: root / "primary"}), root / "settings.json")
+    monkeypatch.setattr(hs, "_sync_filesystem", lambda *_args: None)
+    monkeypatch.setattr(hs.Host, "unit_active", lambda _self, _unit: False)  # no systemd: every unit is quiet
+    return hs.Host(hs.ServeSettings(SERVER, root, WHEEL, {ORIGIN: root / "primary"}, cgroup_root=root / "cgroup"),
+                   root / "settings.json")
 
 
 _BARE_SPEC = {"branch": "review/x", "origin_url": ORIGIN, "head": "0" * 40, "base": "0" * 40}
@@ -388,7 +392,8 @@ def _run_with_fault(root: Path, monkeypatch: pytest.MonkeyPatch, fail_at: int | 
         offset = committed
     answered(host.release, H)
     assert disk.durable_size(root, host.tombstone(H)) is not None, fail_at
-    assert H not in disk.names[os.stat(run.parent).st_ino], fail_at
+    for area in (run.parent, root / "trash"):
+        assert H not in disk.names.get(os.stat(area).st_ino, {}), (fail_at, area.name)
     return outcome, disk
 
 
@@ -415,62 +420,133 @@ def test_answers_only_for_synced_state(tmp_path: Path, monkeypatch: pytest.Monke
     assert outcomes == {"done", "offset_invalid"}
 
 
-@pytest.mark.parametrize("record", ["tombstone", "fence"])
-def test_fence_answers_only_for_a_synced_tombstone_or_fence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                                                            record: str) -> None:
-    """Defect class: fence answered before it is durable (after a power loss the run would come back unfenced
-    although main was told it is released or fenced).
-
-    An interrupted release or stop can leave a tombstone or fence whose content is synced but whose name is not.
-    Every verb that answers from it (a fence in ``check`` or ``list``, a stop with nothing left to do, a
-    ``released`` or ``fenced`` refusal) first syncs that name.
-    """
-    def put(host: hs.Host) -> object:
-        return host.put(H, "spec", "0" * 64, 1, 0, b"x")
-
-    verbs: dict[str, tuple[Any, object]] = {
-        "check": (lambda host: host.check(H)["fence"], True),
-        "put": (put, "released" if record == "tombstone" else "fenced"),
-        "start": (lambda host: host.start(H, 1, "0" * 64), "released" if record == "tombstone" else "fenced"),
-        "prepare": (lambda host: host.prepare(H, TASK, NONCE, _BARE_SPEC),
-                    "released" if record == "tombstone" else "fenced"),
-    }
-    if record == "tombstone":
-        verbs["stop"] = (lambda host: host.stop(H, False), {})
-        verbs["get"] = (lambda host: host.get(H, 1, "seal", 0, 1), "released")
+def _publish_unsynced(path: Path, root: Path, data: bytes | None) -> None:
+    """Leave ``path`` as an interrupted call does: its content synced (``data`` for a file, None for a directory)
+    but its name not."""
+    pl._mkdir_durable(path.parent, root)
+    staged = path.with_name(".staged")
+    if path.exists():
+        os.rename(path, staged)
+        pl._fsync_dir(path.parent)  # the durable directory forgets the name
+    elif data is None:
+        staged.mkdir()
     else:
-        verbs["list"] = (lambda host: host.list()["runs"][H]["fence"], True)
+        staged.write_bytes(data)
+        fd = os.open(staged, os.O_RDONLY)
+        os.fsync(fd)
+        os.close(fd)
+    os.replace(staged, path)  # its directory sync never ran
+
+
+_SEAL = b'{"files": {}}'
+_GATE = b'{"cgroup": "/unit", "gate": "passed", "invocation_id": "0"}'
+_RECORDS: dict[str, tuple[Any, bytes | None, dict[str, tuple[Any, object]]]] = {
+    "tombstone": (lambda host: host.tombstone(H), b"{}", {
+        "check": (lambda host: host.check(H)["fence"], True),
+        "stop": (lambda host: host.stop(H, False), {}),
+        "put": (lambda host: host.put(H, "spec", "0" * 64, 1, 0, b"x"), "released"),
+        "start": (lambda host: host.start(H, 1, "0" * 64), "released"),
+        "prepare": (lambda host: host.prepare(H, TASK, NONCE, _BARE_SPEC), "released"),
+        "get": (lambda host: host.get(H, 1, "seal", 0, 1), "released"),
+    }),
+    "fence": (lambda host: host.run_dir(H) / "fence", b"{}", {
+        "check": (lambda host: host.check(H)["fence"], True),
+        "put": (lambda host: host.put(H, "spec", "0" * 64, 1, 0, b"x"), "fenced"),
+        "start": (lambda host: host.start(H, 1, "0" * 64), "fenced"),
+        "prepare": (lambda host: host.prepare(H, TASK, NONCE, _BARE_SPEC), "fenced"),
+        "list": (lambda host: host.list()["runs"][H]["fence"], True),
+    }),
+    "seal": (lambda host: host.launch_dir(H, 1) / "seal", _SEAL, {
+        "check": (lambda host: host.check(H)["launches"]["1"]["seal_present"], True),
+        "get": (lambda host: host.get(H, 1, "seal", 0, 1 << 20)[1], _SEAL),
+    }),
+    "gate": (lambda host: host.launch_dir(H, 1) / "gate.json", _GATE, {
+        "check": (lambda host: host.check(H)["launches"]["1"]["gate"], "passed"),
+    }),
+    "launch": (lambda host: host.launch_dir(H, 1), None, {
+        "check": (lambda host: sorted(host.check(H)["launches"]), ["1"]),
+        "list": (lambda host: host.list()["runs"][H]["units"], [1]),
+        "start": (lambda host: host.start(H, 1, "0" * 64), "launch_exists"),
+    }),
+    "run": (lambda host: host.run_dir(H), None, {
+        "list": (lambda host: sorted(host.list()["runs"]), [H]),
+    }),
+}
+
+
+@pytest.mark.parametrize("record", sorted(_RECORDS))
+def test_answers_only_for_synced_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record: str) -> None:
+    """Defect class: answer derived from an unsynced name (after a power loss the peer would lack a tombstone,
+    fence, seal, gate record, launch or run that main was told about).
+
+    An interrupted call can leave a record whose content is synced but whose name is not. Every verb that answers
+    from that name (a fence, a refusal, a seal, a gate result, a launch or run listed) first syncs its directory.
+    """
+    locate, data, verbs = _RECORDS[record]
     for verb, (call, expected) in verbs.items():
         monkeypatch.undo()
         host = _bare_host(tmp_path / f"{record}-{verb}", monkeypatch)
         disk = Disk()
         monkeypatch.setattr(os, "fsync", disk.fsync)
         host.prepare(H, TASK, NONCE, _BARE_SPEC)
-        path = host.tombstone(H) if record == "tombstone" else host.run_dir(H) / "fence"
-        pl._mkdir_durable(path.parent, host.root)
-        staged = path.with_name(".staged")
-        staged.write_text("{}", encoding="utf-8")
-        fd = os.open(staged, os.O_RDONLY)
-        os.fsync(fd)
-        os.close(fd)
-        os.replace(staged, path)  # its directory sync never ran
+        if record in ("seal", "gate"):
+            pl._mkdir_durable(host.launch_dir(H, 1), host.root)
+        path = locate(host)
+        _publish_unsynced(path, host.root, data)
         assert disk.durable_size(host.root, path) is None
         try:
             answer = call(host)
         except hs.Refusal as refusal:
             answer = refusal.code
         assert answer == expected, (verb, answer)
-        assert disk.durable_size(host.root, path) == 2, verb
+        assert disk.durable_size(host.root, path) == (0 if data is None else len(data)), verb
+
+
+def test_prepare_reports_a_checkout_only_after_syncing_it(peer: PeerHost, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: checkout reported before it is durable (git writes a checkout, its registration and its branch
+    without syncing them, and main records the run prepared on the report).
+
+    Both the first prepare and a retry that finds the checkout sync the filesystems of the checkout and the
+    primary before the report; a failed sync is the typed refusal ``sync_failed``.
+    """
+    events: list[str] = []
+    synced = hs._sync_filesystem
+    report = hs._checkout_report
+
+    def sync(path: Path, timeout: float) -> None:
+        synced(path, timeout)
+        events.append(f"sync {path.name}")
+
+    def reported(*args: Any) -> dict[str, Any]:
+        events.append("report")
+        return report(*args)
+
+    monkeypatch.setattr(hs, "_sync_filesystem", sync)
+    monkeypatch.setattr(hs, "_checkout_report", reported)
+    spec = {"branch": "review/x", "origin_url": ORIGIN, "head": peer.head, "base": peer.head}
+    for _attempt in range(2):
+        events.clear()
+        prepared = peer.call("prepare", h=H, task_id=TASK, nonce=NONCE, spec=spec)[0]
+        assert prepared["ok"], prepared
+        assert events == ["sync checkout", "sync primary", "report"], events
+
+    def refused(path: Path, timeout: float) -> None:
+        raise hs.Refusal("sync_failed")
+
+    monkeypatch.setattr(hs, "_sync_filesystem", refused)
+    assert peer.call("prepare", h=H, task_id=TASK, nonce=NONCE, spec=spec)[0] == {"ok": False, "code": "sync_failed"}
+    with pytest.raises(hs.Refusal, match="sync_failed"):
+        synced(peer.root / "missing", 30.0)
 
 
 def test_release_answers_for_its_own_run_whatever_other_leftovers_do(tmp_path: Path,
-                                                                     monkeypatch: pytest.MonkeyPatch,
-                                                                     capfd: pytest.CaptureFixture[str]) -> None:
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: release held by an unrelated leftover (a stuck cleanup of another run would keep this run
     listed with its branch held, and the next prepare of its task would be refused ``worktree_refused``).
 
     Trash holds another repository's run whose ``git worktree prune`` never returns, and an entry that cannot be
-    deleted. Releasing this run still answers at once, and a new run of the same task on the same branch prepares.
+    deleted. Releasing this run answers at once and leaves both alone, and a new run of the same task on the same
+    branch prepares. The other run's own release, which main repeats until it is answered, deletes its leftover.
     """
     peer = PeerHost(tmp_path / "peer", monkeypatch)
     stuck, origin2 = tmp_path / "stuck", "https://example.invalid/org/other.git"
@@ -519,18 +595,20 @@ def test_release_answers_for_its_own_run_whatever_other_leftovers_do(tmp_path: P
         again = peer.call("prepare", h=pl.run_hash(TASK, again_nonce), task_id=TASK, nonce=again_nonce, spec=spec)[0]
         assert again["ok"], again
         pl.check_prepare(again["report"], spec)
-        assert not (peer.host.root / "trash" / other).exists()
-        if os.geteuid() != 0:  # root deletes it anyway
-            assert undeletable.exists() and f"sweep kept trash/{'e' * 24}" in capfd.readouterr().err
+        assert (peer.host.root / "trash" / other).is_dir() and undeletable.is_dir()
+        assert peer.call("release", h=other)[0] == {"ok": True}
+        assert not (peer.host.root / "trash" / other).exists() and undeletable.is_dir()
     finally:
         undeletable.chmod(0o700)
 
 
-def test_tombstones_pruned_after_retention(peer: PeerHost) -> None:
+def test_tombstones_pruned_after_retention(peer: PeerHost, capfd: pytest.CaptureFixture[str]) -> None:
     """Defect class: tombstones never pruned (every released run would leave a file on the peer for ever).
 
-    A release sweeps tombstones older than ``tombstone_retention_s``; a recent tombstone stays, and so does an old
-    one whose run directory is still there (its release never finished), so that run can never come back unfenced.
+    ``list``, which main sends on every reconcile pass, expires tombstones older than ``tombstone_retention_s``
+    with no further release. A recent tombstone stays, and so does an old one whose run directory is still there
+    (its release never finished), so that run can never come back unfenced. An expiry that fails never decides
+    the answer.
     """
     for short in (peer.host.settings.lock_timeout_s + 1, hs.TOMBSTONE_RETENTION_MIN_S - 1):
         with pytest.raises(ValueError, match="tombstone_retention_s must be at least a day"):
@@ -538,7 +616,7 @@ def test_tombstones_pruned_after_retention(peer: PeerHost) -> None:
     assert dataclasses.replace(peer.host.settings, tombstone_retention_s=hs.TOMBSTONE_RETENTION_MIN_S)
     spec = {"branch": "review/x", "origin_url": ORIGIN, "head": peer.head, "base": peer.head}
     runs = {label: (nonce, pl.run_hash(TASK, nonce)) for label, nonce in
-            (("old", "a" * 32), ("recent", "b" * 32), ("unfinished", "c" * 32), ("now", "d" * 32))}
+            (("old", "a" * 32), ("recent", "b" * 32), ("unfinished", "c" * 32))}
     for label, (nonce, h) in runs.items():
         prepared = peer.call("prepare", h=h, task_id=TASK, nonce=nonce, spec={**spec, "branch": f"review/{label}"})
         assert prepared[0]["ok"], prepared
@@ -549,9 +627,17 @@ def test_tombstones_pruned_after_retention(peer: PeerHost) -> None:
     for label in ("old", "unfinished"):
         os.utime(peer.host.tombstone(runs[label][1]), (expired, expired))
 
-    assert peer.call("release", h=runs["now"][1])[0] == {"ok": True}
-    kept = sorted(os.listdir(peer.host.root / "tombstones"))
-    assert kept == sorted(runs[label][1] for label in ("recent", "unfinished", "now"))
+    tombstones = peer.host.root / "tombstones"
+    if os.geteuid() != 0:  # root reads it anyway
+        tombstones.chmod(0o300)
+        try:
+            assert set(peer.call("list")[0]["runs"]) == {runs["unfinished"][1]}
+        finally:
+            tombstones.chmod(0o700)
+        assert "tombstone expiry stopped: PermissionError" in capfd.readouterr().err
+        assert len(os.listdir(tombstones)) == 3
+    assert set(peer.call("list")[0]["runs"]) == {runs["unfinished"][1]}
+    assert sorted(os.listdir(tombstones)) == sorted(runs[label][1] for label in ("recent", "unfinished"))
     assert peer.call("check", h=runs["unfinished"][1])[0]["fence"] is True
 
 

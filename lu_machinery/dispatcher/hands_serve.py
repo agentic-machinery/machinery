@@ -268,9 +268,10 @@ class Host:
     lock that makes prepare, put, start, check, stop, get, release and list one step each. A run directory enters
     ``runs/`` from ``staging/`` and leaves it for ``trash/``, each by one rename.
 
-    A verb answers only for state that is on disk: a retry that finds what an interrupted call left (a renamed run,
-    a published blob, an input record, a partial file) syncs it before answering for it, never trusting that the
-    interrupted call's sync happened."""
+    A verb answers only for state that is on disk. What an interrupted call may have left unsynced (a renamed run, a
+    published blob, an input record, a partial file, a moved run, any name a verb reports or refuses on) is synced
+    before the answer, never trusting that the interrupted call's sync happened; a checkout git wrote is synced
+    with its whole filesystem."""
 
     def __init__(self, settings: ServeSettings, settings_path: Path) -> None:
         self.settings = settings
@@ -289,10 +290,10 @@ class Host:
         return self.run_dir(h) / "launches" / str(n)
 
     def launches(self, h: str) -> list[int]:
-        try:
-            names = os.listdir(self.run_dir(h) / "launches")
-        except FileNotFoundError:
-            return []
+        """The run's launch numbers, their names synced first (an interrupted start may have left one unsynced)."""
+        names = _names(self.run_dir(h) / "launches")
+        if names:
+            placement._fsync_dir(self.run_dir(h) / "launches")
         return sorted(int(name) for name in names if name.isdigit() and str(int(name)) == name)
 
     @contextmanager
@@ -331,19 +332,10 @@ class Host:
         return run
 
     def _tombstoned(self, h: str) -> bool:
-        """The run has a tombstone, its name synced first: an interrupted release may have left it unsynced, and a
-        verb answers for a tombstone only once it survives a power loss."""
-        if not self.tombstone(h).exists():
-            return False
-        placement._fsync_dir(self.tombstone(h).parent)
-        return True
+        return _synced(self.tombstone(h))
 
     def _fenced(self, h: str) -> bool:
-        """The run directory holds a fence, its name synced first (an interrupted stop may have left it unsynced)."""
-        if not (self.run_dir(h) / "fence").exists():
-            return False
-        placement._fsync_dir(self.run_dir(h))
-        return True
+        return _synced(self.run_dir(h) / "fence")
 
     # -- systemd
 
@@ -456,6 +448,10 @@ class Host:
                              timeout=self.settings.git_timeout_s)
                 if added.returncode:
                     raise Refusal("worktree_refused")
+            # Git writes the checkout, its registration and its branch without syncing them, also before a crash
+            # that a retry finds: the report is answered only once both filesystems are synced.
+            for tree in (checkout, primary):
+                _sync_filesystem(tree, self.settings.git_timeout_s)
             return {"report": _checkout_report(checkout, spec["base"], self.settings.git_timeout_s)}
 
     def put(self, h: str, name: str, sha256: str, total: int, offset: int, chunk: bytes) -> dict[str, Any]:
@@ -524,7 +520,7 @@ class Host:
         with self.locked():
             run = self._open_run(h)
             launch = self.launch_dir(h, n)
-            if launch.exists():
+            if _synced(launch):
                 raise Refusal("launch_exists")
             placement._write_json(launch / "launch.json", {"launch_digest": digest}, root=self.root, exclusive=True)
             placement._mkdir_durable(launch / "out", self.root)
@@ -540,7 +536,7 @@ class Host:
                 f"--working-directory={run}", f"--property=TimeoutStopSec={self.settings.stop_timeout_s}",
                 f"--property=ExecStartPre={command('gate')}", f"--property=ExecStopPost={command('seal')}",
                 "--", python, "-I", "-m", _UNIT_SELF, "--settings", settings, "exec", h, str(n))
-            gate = _read_doc(launch / "gate.json")
+            gate = _read_doc(launch / "gate.json") if _synced(launch / "gate.json") else None
             if gate is not None and gate.get("gate") == "refused":
                 raise Refusal("gate_refused")
             if done.returncode != 0:
@@ -558,10 +554,11 @@ class Host:
                 # Active first, then the cgroup, then the seal: each later read can only find the launch quieter.
                 active = self.unit_active(placement.unit_name(h, n))
                 cgroup = self.cgroup_present(h, n)
-                gate = _read_doc(self.launch_dir(h, n) / "gate.json")
+                record = self.launch_dir(h, n) / "gate.json"
+                gate = _read_doc(record) if _synced(record) else None
                 launches[str(n)] = {
                     "loaded": active, "cgroup_present": cgroup, "gate": None if gate is None else gate.get("gate"),
-                    "seal_present": (self.launch_dir(h, n) / "seal").exists(),
+                    "seal_present": _synced(self.launch_dir(h, n) / "seal"),
                 }
             return {"fence": self._tombstoned(h) or self._fenced(h), "launches": launches}
 
@@ -594,11 +591,12 @@ class Host:
                 raise Refusal("not_collected")
             seal_path = launch / "seal"
             if name == "seal":
-                if not seal_path.exists():
+                if not _synced(seal_path):
                     raise Refusal("absent")
                 fd = _open_regular(launch, name)
             else:
-                seal = _read_doc(seal_path)
+                # Output bytes are served as written: main checks each against the seal's digest on import.
+                seal = _read_doc(seal_path) if _synced(seal_path) else None
                 files = seal.get("files") if seal is not None else None
                 if not isinstance(files, dict) or name not in files:
                     raise Refusal("not_listed")
@@ -613,9 +611,9 @@ class Host:
         """Refused while any launch's unit is active or its cgroup exists; otherwise tombstone first, then delete.
 
         The run leaves ``runs/`` in one rename (to ``trash/``) before anything in it is deleted, so ``list`` never
-        sees a half-deleted run, whatever a crash interrupts. The answer covers this run only: it is tombstoned,
-        moved and deleted first, and no git call is made (``prepare`` prunes the checkouts git still lists). Other
-        runs' leftovers and expired tombstones are swept after, and a failure there is left for the next release.
+        sees a half-deleted run, whatever a crash interrupts. The answer covers this run only: no git call (``prepare``
+        prunes the checkouts git still lists) and no other run's state. An interrupted release leaves its own
+        ``trash/<h>``, which main's next release of the same run deletes; ``list`` expires tombstones.
         """
         with self.locked():
             run = self.run_dir(h)
@@ -629,9 +627,9 @@ class Host:
             if run.is_dir():
                 self._move_durable(run, trash)
                 _remove_durable(trash)
-            elif run.parent.is_dir():
-                placement._fsync_dir(run.parent)  # an interrupted release may have moved it and not synced
-            self._sweep(keep=h)
+            for area in (run.parent, trash.parent):
+                if area.is_dir():
+                    placement._fsync_dir(area)  # an interrupted release may have moved or deleted it, not synced
             return {}
 
     def _move_durable(self, source: Path, target: Path) -> None:
@@ -647,33 +645,28 @@ class Host:
         for name in _names(self.root / "staging"):
             _remove_durable(self.root / "staging" / name)
 
-    def _sweep(self, keep: str) -> None:
-        """Best effort, after a release has answered for its own run: delete other runs' leftovers in ``trash``
-        and tombstones older than ``tombstone_retention_s`` whose run has no directory left. A failure is reported
-        on stderr and left for the next release; it never decides the release's answer."""
-        expired = time.time() - self.settings.tombstone_retention_s
-        stale = [self.root / "trash" / name for name in _names(self.root / "trash") if name != keep]
-        for name in _names(self.root / "tombstones"):
-            tombstone = self.root / "tombstones" / name
-            try:
-                if (name != keep and tombstone.lstat().st_mtime < expired and not self.run_dir(name).exists()
+    def _expire_tombstones(self) -> None:
+        """Best effort: delete tombstones older than ``tombstone_retention_s`` whose run has no directory left in
+        ``runs/`` or ``trash/``. A failure is reported on stderr and retried by the next ``list``; it never decides
+        an answer."""
+        try:
+            expired = time.time() - self.settings.tombstone_retention_s
+            for name in _names(self.root / "tombstones"):
+                tombstone = self.root / "tombstones" / name
+                if (tombstone.lstat().st_mtime < expired and not self.run_dir(name).exists()
                         and not (self.root / "trash" / name).exists()):
-                    stale.append(tombstone)
-            except OSError as exc:
-                print(f"hands_serve: sweep kept {tombstone.name}: {type(exc).__name__}", file=sys.stderr)
-        for entry in stale:
-            try:
-                _remove_durable(entry)
-            except OSError as exc:
-                print(f"hands_serve: sweep kept {entry.parent.name}/{entry.name}: {type(exc).__name__}",
-                      file=sys.stderr)
+                    _remove_durable(tombstone)
+        except OSError as exc:
+            print(f"hands_serve: tombstone expiry stopped: {type(exc).__name__}", file=sys.stderr)
 
     def list(self) -> dict[str, Any]:
+        """Every run in ``runs/``, that directory synced first. Main lists on every reconcile pass, so this is also
+        where expired tombstones go."""
         with self.locked():
-            try:
-                names = sorted(os.listdir(self.root / "runs"))
-            except FileNotFoundError:
-                names = []
+            self._expire_tombstones()
+            names = _names(self.root / "runs")
+            if names:
+                placement._fsync_dir(self.root / "runs")  # an interrupted prepare may have moved a run in, unsynced
             rows = {}
             for h in names:
                 identity = _read_doc(self.root / "runs" / h / "run.json") or {}
@@ -853,6 +846,27 @@ def _fd_digest(fd: int) -> dict[str, Any]:
         digest.update(block)
         size += len(block)
     return {"size": size, "sha256": digest.hexdigest()}
+
+
+def _synced(path: Path) -> bool:
+    """``path`` exists, its name synced first: an interrupted call may have published it and died before syncing its
+    directory, and a verb answers for a name only once it survives a power loss."""
+    if not path.exists():
+        return False
+    placement._fsync_dir(path.parent)
+    return True
+
+
+def _sync_filesystem(path: Path, timeout: float) -> None:
+    """Sync the whole filesystem that holds ``path`` (``sync -f``, syncfs(2)); a failure is a typed refusal."""
+    try:
+        # A fixed argv list; no shell.
+        done = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            ["sync", "-f", str(path)], capture_output=True, check=False, stdin=subprocess.DEVNULL, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise NoAnswer("sync_timeout") from None
+    if done.returncode != 0:
+        raise Refusal("sync_failed")
 
 
 def _names(directory: Path) -> list[str]:
