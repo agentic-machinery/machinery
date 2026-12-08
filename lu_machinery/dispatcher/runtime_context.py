@@ -355,8 +355,10 @@ def build(
         argv[argv.index("--prompt-file") + 1] = path
         stdin = None
     # An AGY write run gets one workspace folder, its worktree: AGY runs commands in a workspace folder of its own
-    # choosing, and the write boundary already exposes these roots read-only (#423).
-    if spec.agent in {"claude", "cursor", "grok"}:
+    # choosing, and the write boundary already exposes these roots read-only (#423). The native grok CLI refuses
+    # any extra folder ("additionalDirectories is not supported: a session works only in its cwd", 1.0.106); its
+    # tools read these roots by the absolute paths the prompt names, and the write boundary still shows it only them.
+    if spec.agent in {"claude", "cursor"}:
         argv += [argument for root in worker_reads(spec.task_id) for argument in ("--add-dir", str(root))]
     elif spec.agent == "agy" and spec.mode != "workspace-write":
         argv += [argument for root in read_roots() for argument in ("--add-dir", str(root))]
