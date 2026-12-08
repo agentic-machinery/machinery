@@ -2873,15 +2873,28 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
         run.abandon("no_deliverable", "provider returned no successful final response")
         return
     if schema is not None:
-        from lu_machinery.agent_runtime.adapters._output_schema import json_value, structured_result
+        from lu_machinery.agent_runtime.adapters._output_schema import (
+            has_submitted_payload,
+            json_value,
+            structured_result,
+        )
 
-        result = structured_result(json_value(text), schema, returncode=code, terminal_ok=True)
+        value = json_value(text)
+        result = structured_result(value, schema, returncode=code, terminal_ok=True)
         if not result.ok:
-            run.fail(f"{result.failure_code}: {result.stderr_excerpt}")
+            error = f"{result.failure_code}: {result.stderr_excerpt}"
+            if record.get("require_review_verdict") is True and has_submitted_payload(value):
+                # The review budget charges a submitted reply even when schema validation rejects it.
+                error = "review_structured_reply_invalid"
+                record["schema_rejection_detail"] = result.stderr_excerpt
+            run.fail(error)
             return
         text = result.response
     refusal = provider.identity_failure(spec.model, parsed.resolved_model) if spec.agent == "claude" else None
     if refusal := refusal or _receipt_failure(record, text):
+        if schema is not None and record.get("require_review_verdict") is True:
+            record["schema_rejection_detail"] = refusal
+            refusal = "review_structured_reply_invalid"
         run.fail(refusal)
         return
     run.commit(spec.final_file, response=text.encode())

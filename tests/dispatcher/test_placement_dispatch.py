@@ -14,6 +14,7 @@ import pytest
 from lu_machinery.dispatcher import cli, git, hands_serve, placement, store, worker, write_boundary
 from lu_machinery.dispatcher.types import Invocation
 from lu_machinery.orchestration import dispatch_admission
+from lu_machinery.review import review_lineage
 from tests.dispatcher.conftest import CURRENT_SOL, run_git
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
@@ -291,24 +292,49 @@ def test_success_and_recovery_cannot_publish_a_second_message(world, monkeypatch
     assert len(world.messages) == 1 and world.hands.provider_execs == 1
 
 
-@pytest.mark.parametrize("valid", [False, True])
-def test_placed_result_never_publishes_invalid_structured_output(world, tmp_path, valid):
+@pytest.mark.parametrize("case", ["invalid", "valid", "review-schema", "review-receipt"])
+def test_placed_result_never_publishes_invalid_structured_output(world, tmp_path, case):
     world.enable()
-    schema = tmp_path / "schema.json"
-    schema.write_text(json.dumps({"type": "object", "properties": {"verdict": {"type": "string"}},
-                                  "required": ["verdict"]}))
-    if valid:
-        world.hands.final_text = '{ "verdict": "accept" }'
-    code, output = world.dispatch("--server", PEER, "--output-schema", str(schema))
+    review_replies = {
+        "review-schema": ({"schema_version": "code-review-findings.v1"},
+                          "structured output does not match schema (required)"),
+        "review-receipt": ({
+            "schema_version": "code-review-findings.v1",
+            "overall": {"correctness": "correct", "confidence": 0.9, "explanation": "Approve.", "review_complete": False},
+            "findings": [],
+        }, "review_completion_not_attested"),
+    }
+    review = review_replies.get(case)
+    if review is not None:
+        reply, refusal = review
+        world.hands.final_text = json.dumps(reply)
+        args = ("--require-review-verdict", "--review-profile", "infra")
+    else:
+        schema = tmp_path / "schema.json"
+        schema.write_text(json.dumps({"type": "object", "properties": {"verdict": {"type": "string"}},
+                                      "required": ["verdict"]}))
+        if case == "valid":
+            world.hands.final_text = '{ "verdict": "accept" }'
+        args = ("--output-schema", str(schema))
+    code, output = world.dispatch("--server", PEER, *args)
     assert code == 0, output.err
     record = world.supervise()
-    if valid:
+    if case == "valid":
         assert record["status"] == "done", record.get("error")
         assert Path(record["result_file"]).read_text() == '{"verdict": "accept"}'
         assert len(world.messages) == 1
     else:
-        assert record["status"] == "failed" and record["error"].startswith("structured_output_invalid:")
+        assert record["status"] == "failed"
         assert not world.messages and not Path(record["result_file"]).exists()
+        if review is not None:
+            assert record["error"] == "review_structured_reply_invalid"
+            assert record["schema_rejection_detail"] == refusal
+            round_usage = review_lineage.dispatched_rounds(
+                runs=[review_lineage.ReviewRun(TASK, record, None)], comments=[], login="fixture",
+            )
+            assert round_usage == {record["worktree_base_sha"]: [TASK]}
+        else:
+            assert record["error"].startswith("structured_output_invalid:")
 
 
 def test_cancelled_placed_run_stops_the_unit_and_cannot_publish(world):
