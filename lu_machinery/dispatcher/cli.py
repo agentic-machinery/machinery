@@ -223,6 +223,9 @@ def build_parser() -> argparse.ArgumentParser:
              "never included.",
     )
     dispatch.add_argument("--worktree", nargs="?", const="", help="Dispatch path (default: automatic)")
+    dispatch.add_argument("--server", default=argparse.SUPPRESS, metavar="NAME",
+                          help="Place a public read-only task on a configured peer, e.g. --server review-peer. "
+                               "Use main for local execution (default: placement policy, manual-only peers require a name)")
     dispatch.add_argument("--pr", type=int, help="Reviewed PR number, e.g. 42 (read-only requires --repo; default: none)")
     for flag in ("subject-seat", "subject-family"):
         dispatch.add_argument(f"--{flag}", action="append", default=[],
@@ -674,6 +677,7 @@ def _dispatch(args) -> int:
         headroom,
         host_admission,
         ownership,
+        placement,
         pool_selector,
         providers,
         review_attempt,
@@ -685,6 +689,7 @@ def _dispatch(args) -> int:
     from lu_machinery.dispatcher.environment import probe_env
     from lu_machinery.dispatcher.types import StartRefusal, TaskSpec
     from lu_machinery.dispatcher.watchdog import deadlines
+    from lu_machinery.review.language_lane import is_ukrainian_review
     from lu_machinery.telemetry import emit
 
     trace = emit.mint_trace()
@@ -900,6 +905,19 @@ def _dispatch(args) -> int:
         host_admission.check_turn_child_cap(linkage)
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         github: str = active_slug(info)[0] if info.get("alternate_github") is not None else info.get("github", "")
+        server = getattr(args, "server", None)
+        public = (info.get("visibility") or str(info.get("role", "")).partition("-")[0]) == "public"
+        public = public and not info.get("private")
+        if server not in (None, placement.MAIN) and not public:
+            raise placement.PlacementError("placement_repo_private_unsupported")
+        placeable = (public and args.mode == "read-only" and agent in placement.PLACED_AGENTS and not binding
+                     and not args.cwd and not is_ukrainian_review(vars(args))
+                     and not str(args.data_class or "").startswith("private-")
+                     and not (agent == "opencode" and args.provider == SAVANT_PROVIDER))
+        placement_decision, peer_limit = host_admission.plan_placement(
+            server, job_class=f"{agent}:{args.mode}", eligible=placeable, dry_run=args.dry_run,
+        )
+        placed = placement_decision is not None and placement_decision.server != placement.MAIN
     # Absent unless given, so an omitted --read-path leaves every other route's advisory binding unchanged.
     read_paths = getattr(args, "read_path", [])
     if agent == "opencode" and args.provider == SAVANT_PROVIDER:
@@ -927,6 +945,8 @@ def _dispatch(args) -> int:
     if args.allow_open_dependency and not args.task_card:
         raise ValueError("--allow-open-dependency requires --task-card")
     gate_fields: dict[str, object] = {"ticket": _dispatch_ticket(args.task_card, brief, github)}
+    if placement_decision is not None:
+        gate_fields["placement"] = placement_decision.to_record()
     if args.task_card:
         with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
             gate_fields["task_card"] = checks.check_task_card(args.task_card, args.allow_open_dependency, info.get("github"))
@@ -966,7 +986,6 @@ def _dispatch(args) -> int:
         args.branch = validate_plain_branch_name(args.branch, repo_root=repo)
     review_pr = None
     if args.mode == "read-only" and args.pr is not None:
-        from lu_machinery.review.language_lane import is_ukrainian_review
         from lu_machinery.review.record_cf_verdict import GitHubAdapter, RecordError, _pr, _pr_files_and_tier
 
         with record_refusal(args, agent, StartRefusal.REVIEW_SETUP):
@@ -1035,6 +1054,15 @@ def _dispatch(args) -> int:
                 )
     if args.pinned_head and not re.fullmatch(r"[0-9a-fA-F]{40}", args.pinned_head):
         raise ValueError("pinned head must be a full commit SHA")
+    if placed:
+        with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
+            if not agy_sandbox.public_repository(github):
+                raise placement.PlacementError("placement_repo_private_unsupported")
+            origin = git.verification_origin(repo)
+            if origin not in git.canonical_origins(info):
+                raise placement.PlacementError("placement_repo_private_unsupported")
+            base_sha = git._git(repo, "rev-parse", "--verify", "--end-of-options", f"{args.base}^{{commit}}", isolate=True)
+            prepare_placement = {"branch": branch, "origin_url": origin, "head": sha, "base": base_sha}
     if review_pr is not None and args.pinned_head:
         args.pinned_head = args.pinned_head.lower()
     prompt_path = _PromptPath(path.with_suffix(".prompt"))
@@ -1096,11 +1124,11 @@ def _dispatch(args) -> int:
         )):
             raise ValueError(refusal)
     with record_refusal(args, agent, StartRefusal.BOUNDARY):
-        if args.mode == "read-only" and (refusal := providers.read_only_refusal(agent, child_env(spec))):
+        if args.mode == "read-only" and not placed and (refusal := providers.read_only_refusal(agent, child_env(spec))):
             raise ValueError(refusal)
         if args.mode == "workspace-write" and (refusal := providers.workspace_sources_refusal(spec, child_env(spec))):
             raise ValueError(refusal)
-        if (args.mode == "read-only" and not binding and agent not in {"agy", "muse"}
+        if (args.mode == "read-only" and not placed and not binding and agent not in {"agy", "muse"}
                 and (refusal := agy_sandbox.native_unavailable())):
             raise ValueError(f"read_only_unenforceable: {refusal}")
     # A bound attempt is admitted before anything exists: its prompt is the exact render of its manifest
@@ -1172,6 +1200,7 @@ def _dispatch(args) -> int:
             args.mode, dry_run=args.dry_run, disk_guard=not (args.worktree is not None and (worktree / ".git").exists()),
             force_reason=force_reason,
             spec=spec, orchestrator=orchestrator,
+            **({"placed": True} if placed else {}),
         )
     if orchestrator is not None:
         # A turn never falls back to a plain process (its run is bounded only by its scope), so a host that
@@ -1187,8 +1216,8 @@ def _dispatch(args) -> int:
                 raise host_admission.Refused(f"❌ {busy}", 3)
     if args.dry_run:
         # The real run re-checks child_env after worktree creation in worker.py.
-        invocation = runtime_context.build(spec, child_env(spec))
-        plan = dict(worktree=str(worktree), start_sha=sha, argv=invocation.argv, record_path=str(path), **gate_fields)
+        argv = None if placed else runtime_context.build(spec, child_env(spec)).argv
+        plan = dict(worktree=str(worktree), start_sha=sha, argv=argv, record_path=str(path), **gate_fields)
         if spec.options.get("output_schema_path") is not None:
             plan.update(
                 output_schema_path=spec.options["output_schema_path"],
@@ -1247,6 +1276,7 @@ def _dispatch(args) -> int:
                 spec=spec,
                 disk_guard=lambda: not (args.worktree is not None and (worktree / ".git").exists()),
                 orchestrator=orchestrator, linkage=linkage, launch=launch, **turn,
+                placement_decision=placement_decision, peer_limit=peer_limit,
             ))
         with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id, hold=hold):
             if late_pause := _dispatch_admission.release_pause_refusal(store.tasks_dir()):
@@ -1276,6 +1306,9 @@ def _dispatch(args) -> int:
                 except WorktreeLockError as exc:
                     raise ValueError(str(exc)) from exc
             record = store.new_record(spec, info, branch, sha, vars(args), binding=binding, admission_hold=hold)
+            if placed:
+                record["placement_prepare"] = prepare_placement
+                record["placement_settings_file"] = os.environ[placement.SETTINGS_ENV]
             # A task dispatched from inside another task's run names that run, whose settlement then names it while
             # it still runs (worker._running_children, #12156).
             record.update(linkage)

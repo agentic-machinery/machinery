@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -47,6 +47,7 @@ from lu_machinery.dispatcher import (
     git,
     headroom,
     ownership,
+    placement,
     providers,
     runtime_context,
     scratch,
@@ -54,7 +55,7 @@ from lu_machinery.dispatcher import (
     write_boundary,
 )
 from lu_machinery.dispatcher.environment import canonical_host_roots, child_env
-from lu_machinery.dispatcher.types import ParsedResult, StartRefusal, TaskSpec
+from lu_machinery.dispatcher.types import Invocation, ParsedResult, StartRefusal, TaskSpec
 from lu_machinery.dispatcher.watchdog import (
     TERMINAL_EXIT_GRACE_S,
     DeadlineExpired,
@@ -271,7 +272,7 @@ def _identity(pid: int | None) -> str | None:
         return None
 
 
-def _observe(record: dict) -> dict:
+def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
     if _spawn_expired(record):
         path = store.record_path(record["task_id"])
         with store.task_state_lock(path):
@@ -301,6 +302,24 @@ def _observe(record: dict) -> dict:
         and _identity(record["pid"]) != record.get("process_start")
     ):
         path = store.record_path(record["task_id"])
+        recovered = None
+        placed_run = None
+        if _placed_server(record):
+            from lu_machinery.orchestration.dead_worker_state import worker_liveness
+
+            if worker_liveness(record) is not False:
+                return record
+            try:
+                placed_run = _open_placed_run(path, record)
+            except FileNotFoundError:
+                pass  # PlacementRun.create precedes prepare and start.
+            except placement.PlacementError as exc:
+                if exc.code not in {"placement_settings_invalid", "placement_server_ineligible"}:
+                    raise
+                return record  # An observer without a peer binding cannot prove it is quiet.
+            if placed_run is not None:
+                placed_run.recover_after_supervisor_death()
+                recovered = placed_run.read()
         settled: dict | None = None
         with store.task_state_lock(path):
             current = store.read(record["task_id"], record["run_nonce"])
@@ -310,6 +329,10 @@ def _observe(record: dict) -> dict:
                 settled = current
             else:
                 current.update(status="crashed", finished_at=store.now(), error="supervisor exited without a result")
+                if recovered is not None:
+                    _project_placement(current, recovered)
+                if _placed_server(current):
+                    current["provider_pgid"] = None  # there was never a local provider process
                 _discard_read_only_scratch(current)  # a killed supervisor never reached its own cleanup
                 current["duration_s"] = (
                     datetime.fromisoformat(current["finished_at"]) - datetime.fromisoformat(current["started_at"])
@@ -322,6 +345,9 @@ def _observe(record: dict) -> dict:
                 settled = current
         record.clear()
         record.update(settled)
+        if placed_run is not None and placement_reconcile:
+            reconcile_placement(path.parent, placed_run.hands, placed_run.settings,
+                                settled_run=(record["task_id"], record["run_nonce"]))
         if "orchestrator" not in record and _finished(record):
             _release_parent_stream_if_settled(record)
     return record
@@ -2652,6 +2678,287 @@ def _provider_env(spec: TaskSpec) -> dict[str, str]:
     return env
 
 
+def _build_invocation(spec: TaskSpec, **options) -> Invocation:
+    invocation: Invocation = runtime_context.build(spec, _provider_env(spec), **options)
+    return invocation
+
+
+def _boundary_invocation(spec: TaskSpec, invocation: Invocation, task_file: Path, **options) -> Invocation:
+    return replace(invocation, argv=write_boundary.launcher(spec, invocation, task_file, **options))
+
+
+def _prepare_codex_scratch(spec: TaskSpec, record: dict, path: Path) -> None:
+    if spec.agent == "codex" and spec.mode == "read-only":
+        record["read_only_scratch"] = str(dispatch_lease(spec.task_id))
+        store.replace(record, path, require_existing=True)
+        create_dispatch_lease(spec.task_id, spec.worktree)
+
+
+def _admit_invocation(spec: TaskSpec, invocation: Invocation, record: dict) -> Invocation:
+    admitted: Invocation = admission.claude_launch(spec, invocation)
+    if spec.agent == "claude" and spec.claude_account not in (None, "a"):
+        from lu_machinery.agent_runtime.attempt_boundary import claude_account_auth_receipt
+
+        record["claude_account_auth"] = claude_account_auth_receipt(
+            spec.claude_account, source=record.get("claude_account_source")
+        )
+    return admitted
+
+
+def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, worktree: Path, run_dir: Path,
+                        peer_state: Path, blobs: Mapping[str, bytes]) -> int:
+    """Peer unit entry point. Build the ordinary read-only launch from data, with a deferred broker."""
+    from lu_machinery.dispatcher import checks, output_schema
+
+    request = placement.validate_request(blobs, task_id, run_nonce)
+    if (not run_dir.is_absolute() or run_dir.is_symlink() or not run_dir.is_dir()
+            or not run_dir.is_relative_to(peer_state) or run_dir.is_relative_to(worktree)):
+        raise placement.PlacementError("placement_run_directory_invalid")
+    os.umask(0o077)
+    os.environ[ownership.TASK_ID_ENV] = task_id
+    # The peer's host binding and task store still belong to that host. Keep launch data out of both the
+    # host's task records and the public result seal.
+    state_dir = run_dir / ".task"
+    state_dir.mkdir(mode=0o700)
+    os.environ["LU_RUNTIME_TMP_BASE_ROOT"] = str(state_dir)
+    options = request.pop("options")
+    github_networks = tuple(options.pop("placement_github_networks").split())
+    if "output-schema" in blobs:
+        schema = blobs["output-schema"]
+        if options.get("require_review_verdict") == "True":
+            binding = output_schema.bind_review_schema(None, worktree)
+            if store.digest(schema) != binding["output_schema_sha256"]:
+                raise placement.PlacementError("placement_output_schema_changed")
+            options.update(binding)
+        else:
+            schema_path = state_dir / "output-schema.json"
+            schema_path.write_bytes(schema)
+            options.update(output_schema_path=str(schema_path), output_schema_sha256=store.digest(schema))
+        output_schema.load(options)
+    prompt = blobs["prompt"]
+    checks.check_model_admission(request["agent"], request["model"], "read-only", {
+        **options, "effort": request["effort"], "provider": request["provider"],
+    }, prompt)
+    path = state_dir / "task.json"
+    record = {**request, "options": options, "schema_version": 2, "status": "running",
+              "parent_task_id": request["recipient"], "prompt_file": str(path.with_suffix(".prompt")),
+              "result_file": str(state_dir / "final"), "worktree_path": str(worktree), "started_at": store.now()}
+    spec = _spec(record, options)
+    placement._write_json(path, record, root=run_dir, exclusive=True)
+    with spec.prompt_file.open("xb") as stream:
+        stream.write(prompt)
+    try:
+        invocation = _admit_invocation(spec, _build_invocation(spec), record)
+        if refusal := providers.read_only_refusal(spec.agent, invocation.env):
+            raise placement.PlacementError("placement_provider_boundary_refused", refusal)
+        if spec.agent == "codex":
+            record["read_only_scratch"] = str(create_dispatch_lease(spec.task_id, spec.worktree))
+        invocation = _boundary_invocation(spec, invocation, path, placement_launch=launch_number,
+                                          placement_networks=github_networks, placement_state=peer_state)
+        stdout_path = run_dir / "stdout"
+        with (tempfile.TemporaryFile(dir=ensure_scratch_root()) as stdin, stdout_path.open("xb") as out,
+              (run_dir / "stderr").open("xb") as err):
+            stdin.write(invocation.stdin or b"")
+            stdin.seek(0)
+            child = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                invocation.argv, stdin=stdin, stdout=out, stderr=err, cwd=worktree, env=invocation.env,
+                start_new_session=True,
+            )
+            observer = getattr(providers.load(spec.agent), "terminal_result_observer", None)
+            hard_timeout, silence_timeout, initial_response_timeout = deadlines(record)
+            try:
+                lingered = communicate(child, invocation, stdout_path, hard_timeout, silence_timeout, initial_response_timeout,
+                                       terminal_result=observer(stdout_path) if observer else None)
+                if lingered:
+                    _end_lingering(child, spec)
+                    return 0
+                assert child.returncode is not None  # communicate returned after collecting the exit status
+                return child.returncode
+            except DeadlineExpired:
+                child.terminate()
+                return 124
+            finally:
+                if child.returncode is None:
+                    _end_lingering(child, spec)
+    finally:
+        for source, name in ((write_boundary.receipt_file(path), placement.RECEIPT_BLOB),
+                             (state_dir / placement.DELIVERY_BLOB, placement.DELIVERY_BLOB),
+                             (spec.final_file, "final")):
+            if source.is_file():
+                os.replace(source, run_dir / name)
+        if record.get("read_only_scratch"):
+            _discard_read_only_scratch(record)
+
+
+def _placed_server(record: Mapping) -> str | None:
+    value = record.get("placement")
+    server = value.get("server") if isinstance(value, dict) else None
+    return server if isinstance(server, str) and server != placement.MAIN else None
+
+
+def _open_placed_run(path: Path, record: Mapping) -> placement.PlacementRun:
+    state_path = placement.PlacementRun.record_path(placement.state_directory(path.parent),
+                                                    record["task_id"], record["run_nonce"])
+    if not state_path.exists():
+        raise FileNotFoundError(state_path)
+    config = placement.PlacementConfiguration.load(record.get("placement_settings_file"))
+    return placement.PlacementRun(state_path, config.hands(record["placement"]["server"]), config.settings,
+                                  result_root=path.parent)
+
+
+def _project_placement(record: dict, outcome: dict) -> None:
+    record.update(status=outcome["status"], error=outcome["error"])
+    record["placement"]["final_delivery"] = outcome.get("final_delivery")
+    if (result := outcome.get("result")) and result.get("state") == "promoted":
+        record["result_sha256"] = result.get("sha256")
+    if launch := outcome.get("launches", {}).get(str(outcome.get("current_launch"))):
+        record["returncode"] = launch.get("exit_status")
+        if boundary := launch.get("boundary"):
+            record["write_boundary"] = boundary
+
+
+def reconcile_placement(tasks: Path, hands: placement.Hands, settings: placement.PlacementSettings, *,
+                        settled_run: tuple[str, str] | None = None) -> None:
+    from lu_machinery.orchestration.dead_worker_state import worker_liveness
+
+    def owner_alive(record: Mapping) -> bool:
+        return bool(record.get("pid")) and worker_liveness(dict(record)) is not False
+
+    def current(task_id: str, nonce: str) -> Mapping | None:
+        record = store.read(task_id, missing_ok=True, tasks_root=tasks)
+        if not record or record.get("run_nonce") != nonce:
+            return None
+        if record["status"] in store.ACTIVE and record.get("pid") and not owner_alive(record):
+            # _observe recovers and mirrors the sidecar before ordinary terminal cleanup.
+            return _observe(record, placement_reconcile=False)
+        return record
+
+    def creator_alive(charge: placement.Charge) -> bool:
+        if (charge.task_id, charge.nonce) == settled_run:
+            return False  # this supervisor published the exact terminal record
+        return owner_alive({"schema_version": 2, "pid": charge.creator_pid, "process_start": charge.creator_start})
+
+    placement.reconcile(placement.ChargeIndex(placement.state_directory(tasks)), {hands.server: hands},
+                        read_record=current, creator_alive=creator_alive, supervisor_alive=owner_alive)
+
+
+def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record: dict,
+                            child: placement.RemoteChild, stdout: Path, stderr: Path, schema) -> None:
+    n = child.n
+    output = run.imported_output(n, "stdout") or b""
+    errors = run.imported_output(n, "stderr") or b""
+    final = run.imported_output(n, "final")
+    stdout.write_bytes(output)
+    stderr.write_bytes(errors)
+    code = child.returncode
+    assert code is not None
+    provider = providers.load(spec.agent)
+    parse_options = {"output_schema": schema} if spec.agent in {"claude", "codex"} and schema is not None else {}
+    parsed = provider.parse(output.decode(errors="replace"), errors.decode(errors="replace"), code,
+                            final.decode(errors="replace") if final is not None else None, **parse_options)
+    if source := getattr(provider, "MODEL_SOURCE", None):
+        record.update(_stream_attestation(source, parsed.resolved_model))
+    record["usage"] = parsed.usage
+    if code == 124:
+        run.abandon("timeout", "placed provider deadline exceeded")
+        return
+    if parsed.rate_limited and code >= 0:
+        run.abandon("rate_limited", parsed.error)
+        return
+    text = parsed.text
+    if code != 0 or parsed.error:
+        run.abandon("crashed" if code < 0 else "failed", parsed.error or "provider exited unsuccessfully")
+        return
+    if not text or not text.strip():
+        run.abandon("no_deliverable", "provider returned no successful final response")
+        return
+    if schema is not None:
+        from lu_machinery.agent_runtime.adapters._output_schema import (
+            has_submitted_payload,
+            json_value,
+            structured_result,
+        )
+
+        value = json_value(text)
+        result = structured_result(value, schema, returncode=code, terminal_ok=True)
+        if not result.ok:
+            error = f"{result.failure_code}: {result.stderr_excerpt}"
+            if record.get("require_review_verdict") is True and has_submitted_payload(value):
+                # The review budget charges a submitted reply even when schema validation rejects it.
+                error = "review_structured_reply_invalid"
+                record["schema_rejection_detail"] = result.stderr_excerpt
+            run.fail(error)
+            return
+        text = result.response
+    refusal = provider.identity_failure(spec.model, parsed.resolved_model) if spec.agent == "claude" else None
+    if refusal := refusal or _receipt_failure(record, text):
+        if schema is not None and record.get("require_review_verdict") is True:
+            record["schema_rejection_detail"] = refusal
+            refusal = "review_structured_reply_invalid"
+        run.fail(refusal)
+        return
+    run.commit(spec.final_file, response=text.encode())
+
+
+def _supervise_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record: dict, path: Path,
+                               stdout: Path, stderr: Path, hard_timeout: float, schema,
+                               cancelled: Callable[[], bool]) -> None:
+    remote = None
+    try:
+        if cancelled():
+            run.cancel(record["run_nonce"])
+            return
+        if not run.prepare(record["placement_prepare"]):
+            return
+        blobs = placement.launch_blobs(spec, record)
+        placement.upload(run.hands, run.read()["h"], blobs, run.settings, cancelled=lambda: cancelled() or run.cancel_marked())
+        if cancelled():
+            run.cancel(record["run_nonce"])
+            return
+        remote = run.start(1, placement.inputs_digest(blobs))
+        if remote is None:
+            return
+        _mark_running(record, provider_started_at=store.now(), provider_pgid=None,
+                      runtime_input_sha256=store.digest(blobs["prompt"]))
+        store.replace(record, path, require_existing=True)
+
+        def checkpoint():
+            if cancelled():
+                raise _Cancelled()
+
+        unit = placement.unit_name(run.read()["h"], remote.n)
+        # The peer observes its own initial response and silence. Main only sees output at the seal barrier.
+        communicate(remote, Invocation([unit], None, {}, None), stdout, hard_timeout, 0, 0, checkpoint=checkpoint)
+        if cancelled() or run.cancel_marked():
+            if not run.cancel_marked():
+                run.cancel(record["run_nonce"])
+            return
+        _settle_placed_provider(run, spec, record, remote, stdout, stderr, schema)
+    except (placement.HandsUnreachable, placement.HandsReplyLost):
+        placement.quarantine(path.parent, run.hands.server)
+        run.fail("placement_unreachable")
+    except placement.PlacementError as exc:
+        if cancelled() and not run.cancel_marked():
+            run.cancel(record["run_nonce"])
+        run.fail(exc.code)
+    except (_Cancelled, DeadlineExpired) as exc:
+        if isinstance(exc, _Cancelled):
+            run.cancel(record["run_nonce"])
+        elif remote is not None:
+            remote.terminate()
+        if remote is not None:
+            with contextlib.suppress(placement.PlacementError, subprocess.TimeoutExpired):
+                remote.wait(timeout=run.settings.unreachable_grace_s + run.settings.retry_interval_s)
+        if isinstance(exc, DeadlineExpired):
+            run.abandon("timeout", exc.diagnostic)
+    finally:
+        if run.read()["status"] in store.ACTIVE:
+            # Exceptions in parsing or in local record I/O do not leave a publishable active run behind.
+            if remote is not None and remote.returncode is None:
+                remote.terminate()
+            run.fail("placement_supervisor_failed")
+
+
 # Weekly plan meters the Monitor routing-budget publishes per pool (model_pause.weekly_used_pct_reading, #581).
 _CODEX_ALLOWANCE_POOLS = {"sub": "codex:a", "b-sub": "codex:b"}
 
@@ -2734,6 +3041,8 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
     resolved_model = sources_calls = source = transport_warning = None
     schema_rejection: str | None = None
     started = time.monotonic()
+    placed_server = _placed_server(record)
+    placed_run = None
     cancel_requested = interruptible = False
     cancel_signal: int | None = None
     scope_runtime_timeout: bool | None = None
@@ -2877,6 +3186,18 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 status, error = "failed", "output schema binding invalid"
                 start_refusal = StartRefusal.SETUP
                 return
+        if placed_server is not None:
+            config = placement.PlacementConfiguration.load(record.get("placement_settings_file"))
+            placed_run = placement.PlacementRun.create(
+                placement.state_directory(path.parent), task_record=record, task_id=spec.task_id,
+                nonce=record["run_nonce"], server=placed_server, mode=spec.mode,
+                hard_deadline=time.time() + hard_timeout if hard_timeout else None,
+                hands=config.hands(placed_server), settings=config.settings, publisher=placement.FleetPublisher(),
+                result_root=path.parent,
+            )
+            _supervise_placed_provider(placed_run, spec, record, path, stdout_path, stderr_path, hard_timeout, schema,
+                                       lambda: cancel_requested or _client_cancel_marked())
+            return
         provider = providers.load(spec.agent)
         if spec.mode == "workspace-write":
             try:
@@ -2891,7 +3212,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 start_refusal = StartRefusal.SETUP
                 return
         try:
-            invocation = runtime_context.build(spec, _provider_env(spec))
+            invocation = _build_invocation(spec)
         except CodexAccountRefused as exc:
             status, error, start_refusal = "failed", str(exc), StartRefusal.ACCOUNT
             return
@@ -2907,14 +3228,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
         continuations = 0
         parsed = None
         try:
-            invocation = admission.claude_launch(spec, invocation)
-            if spec.agent == "claude" and spec.claude_account not in (None, "a"):
-                from lu_machinery.agent_runtime.attempt_boundary import claude_account_auth_receipt
-
-                # Value-free: label, source and the verified method (``api_key_helper`` bills that key).
-                record["claude_account_auth"] = claude_account_auth_receipt(
-                    spec.claude_account, source=record.get("claude_account_source")
-                )
+            invocation = _admit_invocation(spec, invocation, record)
         except ValueError as exc:
             status, error, start_refusal = "failed", str(exc), StartRefusal.ACCOUNT
             return
@@ -2925,9 +3239,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
         if spec.agent == "codex" and spec.mode == "read-only":
             try:
                 # Persisted before the lease exists, so crash recovery under another scratch root still finds it.
-                record["read_only_scratch"] = str(dispatch_lease(spec.task_id))
-                store.replace(record, path, require_existing=True)
-                create_dispatch_lease(spec.task_id, spec.worktree)
+                _prepare_codex_scratch(spec, record, path)
             except (OSError, ValueError) as exc:
                 status, error = "failed", f"read_only_scratch_unavailable: {exc}"
                 start_refusal = StartRefusal.SETUP
@@ -2948,9 +3260,9 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             if pending_conversation or correcting:
                 try:
                     if pending_conversation:
-                        invocation = runtime_context.build(spec, _provider_env(spec), conversation=pending_conversation)
+                        invocation = _build_invocation(spec, conversation=pending_conversation)
                     else:
-                        invocation = runtime_context.build(spec, _provider_env(spec), launch_prompt=pending_correction)
+                        invocation = _build_invocation(spec, launch_prompt=pending_correction)
                         pending_correction = None
                 except CodexAccountRefused as exc:
                     status, error = "failed", str(exc)
@@ -2999,7 +3311,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                         # Only a Savant write run takes the patch descriptor; every other route keeps the
                         # launcher's three-argument call.
                         draft = {} if draft_fd is None else {"draft_fd": draft_fd}
-                        invocation = replace(invocation, argv=write_boundary.launcher(spec, invocation, path, **draft))
+                        invocation = _boundary_invocation(spec, invocation, path, **draft)
                     except ValueError as exc:
                         status, error = "failed", str(exc)
                         if child is None:
@@ -3252,6 +3564,8 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             record["last_output_at"] = exc.last_output_at
     except subprocess.TimeoutExpired:
         status, error = "timeout", "process deadline exceeded"
+    except placement.PlacementError as exc:
+        status, error = "failed", exc.code
     except store.TaskRecordError as exc:
         status, error, record_damaged = "crashed", exc.code, True
     except OSError as exc:
@@ -3263,7 +3577,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
         # The type says why; the message can carry paths or provider text, so it is not recorded.
         status, error = "crashed", f"supervisor or provider processing failed ({type(exc).__name__})"
     finally:
-        if cancel_requested:
+        if cancel_requested and placed_run is None:
             # A cancel or scope RuntimeMaxSec stop requested before settlement decides the run.
             if _check_scope_runtime_timeout():
                 status, error = "timeout", "scope RuntimeMaxSec exceeded"
@@ -3273,6 +3587,16 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                     record.pop("kill_reason", None)
                 status, error = "cancelled", "cancelled by client"
         try:
+            if placed_run is not None:
+                placed_outcome = placed_run.read()
+                if placed_outcome["committed"] and placed_outcome["status"] in store.ACTIVE:
+                    # The commit owner unwound before the public record was written. It cannot publish again.
+                    placed_run.recover_after_supervisor_death()
+                    placed_outcome = placed_run.read()
+                _project_placement(record, placed_outcome)
+                status, error, returncode, usage = record["status"], record["error"], record.get("returncode"), record.get("usage")
+                if record.get("provider_started_at") is not None:
+                    record["provider_exited_at"] = store.now()
             if child and (child.returncode is None or status in {"cancelled", "timeout", "crashed"}):
                 terminate(grace_s=min(TERMINAL_EXIT_GRACE_S, 5) if scope_runtime_timeout else TERMINAL_EXIT_GRACE_S)
                 returncode = child.returncode
@@ -3285,7 +3609,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                     status, error, record_damaged = "crashed", exc.code, True
                     start_refusal = None
             # A killed launcher leaves its scratch; residue is recorded, never raised.
-            if _in_boundary(spec) and (residue := write_boundary.discard(spec.task_id)):
+            if placed_server is None and _in_boundary(spec) and (residue := write_boundary.discard(spec.task_id)):
                 record["write_boundary_cleanup"] = residue
             if spec.agent == "agy" and spec.mode == "read-only":
                 # A bound attempt already counted its Sources bodies and replaced the stream with
@@ -3348,7 +3672,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 # thread's; the supervisor runs no other).
                 mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
                 try:
-                    if cancel_requested:
+                    if cancel_requested and placed_run is None:
                         # A cancelled or timed-out run's status is not a delivery refusal merged proof answers.
                         record.pop("merged_delivery_recheck_until", None)
                         if _check_scope_runtime_timeout():
@@ -3387,6 +3711,9 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 except store.TaskRecordError:
                     store.publish_failed_record(record, path)
                     record_lost = True
+            if placed_run is not None:
+                reconcile_placement(path.parent, placed_run.hands, placed_run.settings,
+                                    settled_run=(record["task_id"], record["run_nonce"]))
             # A child of a settled turn re-runs that turn's release. The turn's own release stays last.
             if "orchestrator" not in record:
                 _release_parent_stream_if_settled(record)
@@ -3695,6 +4022,16 @@ def cancel(task_id: str, nonce: str | None = None) -> dict:
     if record.get("schema_version") != 2:
         raise ValueError("legacy task cancellation belongs to its original supervisor")
     if record["status"] in store.ACTIVE:
+        if _placed_server(record):
+            path = store.record_path(task_id)
+            try:
+                run = _open_placed_run(path, record)
+            except FileNotFoundError:
+                _mark_client_cancel(task_id, record["run_nonce"])
+                # The supervisor checks this marker before preparing and before committing.
+            else:
+                run.cancel(record["run_nonce"])
+            return wait(task_id, nonce, timeout=10, poll_interval=0.05)[0]
         if not record.get("pid") or not record.get("process_start"):
             raise ValueError("supervisor identity is unavailable; cancellation refused")
         try:

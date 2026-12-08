@@ -16,8 +16,7 @@ stand-in for the remote half, so the fault cases can be proven without a second 
   verified result becomes visible, that promotes it and opens the one Fleet publication.
 * ``reconcile``: index-first charge recovery, run with no lock held during remote calls.
 
-Nothing here is wired into ``worker.py`` or admission yet; ``PlacementSettings.enabled`` is false by default and no
-existing dispatcher module imports this one, so dispatch behaviour is unchanged.
+``PlacementSettings.enabled`` is false by default.
 """
 
 from __future__ import annotations
@@ -25,16 +24,19 @@ from __future__ import annotations
 import errno
 import fcntl
 import hashlib
+import ipaddress
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from subprocess import TimeoutExpired
 from typing import Any, Protocol
@@ -55,13 +57,21 @@ PARSER_INPUTS = ("stdout", "stderr", "final")
 RECEIPT_BLOB = "receipt"
 DELIVERY_BLOB = "final-delivery"
 _JSON_MAX_DEPTH = 64
+SETTINGS_ENV = "LU_PLACEMENT_SETTINGS"
+_SETTINGS_MAX_BYTES = 64 * 1024
+_PRIVATE_V4_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+_PRIVATE_V6_NETWORK = ipaddress.IPv6Network("fc00::/7")
+PLACED_AGENTS = frozenset({"claude", "codex", "cursor", "grok", "opencode"})
+PLACED_OPTIONS = frozenset({"data_class", "max_budget_usd", "max_tokens", "pr", "require_review_verdict", "review_profile",
+                            "review_mode", "review_author_model", "risk", "placement_github_networks"})
 # Why an uncommitted run's imported delivery was never published, by the status it settled with.
-_ABANDONED = {"cancelled": "cancelled", "timeout": "expired", "crashed": "crashed", "failed": "failed"}
+_ABANDONED = {"cancelled": "cancelled", "timeout": "expired", "crashed": "crashed", "failed": "failed",
+              "rate_limited": "rate_limited", "no_deliverable": "no_deliverable"}
 # Launch states main has proven quiet: fenced and checked, or collected and imported.
 _QUIET_LAUNCH = frozenset({"stopped", "imported"})
 
 
-class PlacementError(Exception):
+class PlacementError(ValueError):
     """A typed placement refusal or failure; ``code`` is the record's error text."""
 
     def __init__(self, code: str, detail: str = "") -> None:
@@ -134,7 +144,8 @@ class PlacementSettings:
             if isinstance(default, bool):
                 if not isinstance(value, bool):
                     raise PlacementError("placement_settings_invalid", f"{name} must be true or false")
-            elif isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+            elif (isinstance(value, bool) or not isinstance(value, int | float) or value <= 0
+                  or (isinstance(value, float) and not math.isfinite(value))):
                 raise PlacementError("placement_settings_invalid", f"{name} must be a positive number")
             elif isinstance(default, int) and not isinstance(value, int):
                 raise PlacementError("placement_settings_invalid", f"{name} must be an integer")
@@ -306,12 +317,165 @@ class ClassReserve:
     cpu: float
 
 
+def _number(value: object, *, minimum: float = 0, integer: bool = False) -> bool:
+    if type(value) is int:
+        return minimum <= value <= 2**63 - 1
+    return not integer and type(value) is float and math.isfinite(value) and value >= minimum
+
+
+def _absolute_path(value: object) -> bool:
+    return isinstance(value, str) and Path(value).is_absolute() and ".." not in Path(value).parts and all(
+        character.isprintable() for character in value
+    )
+
+
+def _fields(document: object, expected: str) -> dict:
+    if not isinstance(document, dict) or set(document) != set(expected.split()):
+        raise PlacementError("placement_settings_invalid", f"expected fields {expected}")
+    return document
+
+
+@dataclass(frozen=True)
+class ServerEntry:
+    address: str
+    host_key_alias: str
+    identity_file: str
+    known_hosts_file: str
+    weight: str
+    worker_limit: int
+    classes: tuple[str, ...]
+    runner_reserve_bytes: int
+
+    @classmethod
+    def parse(cls, raw: object, classes: Mapping[str, ClassReserve], network) -> ServerEntry:
+        row = _fields(raw, "address host_key_alias identity_file known_hosts_file weight worker_limit classes runner_reserve_bytes")
+        if (not isinstance(row["address"], str) or ipaddress.ip_address(row["address"]) not in network
+                or not isinstance(row["host_key_alias"], str) or not _ID.fullmatch(row["host_key_alias"])
+                or not _absolute_path(row["identity_file"]) or not _absolute_path(row["known_hosts_file"])
+                or not isinstance(row["weight"], str) or row["weight"] not in WEIGHTS
+                or not _number(row["worker_limit"], integer=True)
+                or not _number(row["runner_reserve_bytes"], integer=True)
+                or not isinstance(row["classes"], list)
+                or any(not isinstance(name, str) or name not in classes for name in row["classes"])):
+            raise PlacementError("placement_settings_invalid", "invalid peer server entry")
+        return cls(**{**row, "classes": tuple(row["classes"])})
+
+
+@dataclass(frozen=True)
+class PlacementConfiguration:
+    settings: PlacementSettings
+    protocol_version: int = 0
+    wheel_sha256: str = ""
+    bind_address: str = ""
+    private_network_subnet_cidr: str = ""
+    servers: Mapping[str, ServerEntry] = field(default_factory=dict)
+    classes: Mapping[str, ClassReserve] = field(default_factory=dict)
+
+    @classmethod
+    def load(cls, location: str | None = None) -> PlacementConfiguration:
+        if location is None:
+            location = os.environ.get(SETTINGS_ENV)
+        if not location:
+            return cls(PlacementSettings())
+        if not _absolute_path(location):
+            raise PlacementError("placement_settings_invalid", f"{SETTINGS_ENV} requires an absolute path")
+        try:
+            fd = os.open(location, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid not in {os.geteuid(), 0}
+                        or info.st_mode & 0o022):
+                    raise PlacementError("placement_settings_invalid", "settings must be an owner-controlled regular file")
+                data = stream.read(_SETTINGS_MAX_BYTES + 1)
+            if len(data) > _SETTINGS_MAX_BYTES:
+                raise PlacementError("placement_settings_invalid", "settings exceed the size limit")
+            return cls.parse(json_depth.loads(data, max_depth=8))
+        except PlacementError:
+            raise
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            raise PlacementError("placement_settings_invalid", type(exc).__name__) from None
+
+    @classmethod
+    def parse(cls, raw: object) -> PlacementConfiguration:
+        row = _fields(raw, "settings protocol_version wheel_sha256 bind_address private_network_subnet_cidr servers classes")
+        settings = PlacementSettings.from_mapping(row["settings"])
+        if (not _number(row["protocol_version"], minimum=1, integer=True)
+                or not isinstance(row["wheel_sha256"], str) or not _SHA256.fullmatch(row["wheel_sha256"])
+                or not isinstance(row["bind_address"], str)
+                or not isinstance(row["private_network_subnet_cidr"], str)
+                or not isinstance(row["servers"], dict) or not isinstance(row["classes"], dict)):
+            raise PlacementError("placement_settings_invalid", "invalid settings metadata")
+        network = ipaddress.ip_network(row["private_network_subnet_cidr"])
+        address = ipaddress.ip_address(row["bind_address"])
+        private_subnet = (
+            any(network.subnet_of(space) for space in _PRIVATE_V4_NETWORKS)
+            if isinstance(network, ipaddress.IPv4Network) else network.subnet_of(_PRIVATE_V6_NETWORK)
+        )
+        if address not in network or not private_subnet:
+            raise PlacementError("placement_settings_invalid", "bind address needs a private subnet")
+        classes = {}
+        for name, values in row["classes"].items():
+            reserve = _fields(values, "memory_bytes cpu")
+            if (not re.fullmatch(r"[a-z][a-z0-9_-]*:read-only", name)
+                    or not _number(reserve["memory_bytes"], minimum=1, integer=True)
+                    or not _number(reserve["cpu"], minimum=0) or reserve["cpu"] <= 0):
+                raise PlacementError("placement_settings_invalid", "invalid worker class reserve")
+            classes[name] = ClassReserve(name, reserve["memory_bytes"], reserve["cpu"])
+        servers = {}
+        for name, entry in row["servers"].items():
+            if name == MAIN or not _ID.fullmatch(name):
+                raise PlacementError("placement_settings_invalid", "invalid peer server name")
+            servers[name] = ServerEntry.parse(entry, classes, network)
+        return cls(**{**row, "settings": settings, "servers": servers, "classes": classes})
+
+    def hands(self, server: str) -> HelloHands:
+        from lu_machinery.dispatcher.hands_ssh import SshHands
+
+        entry = self.servers.get(server)
+        if entry is None:
+            raise PlacementError("placement_server_ineligible", f"{server}: unknown")
+        return SshHands(
+            server, address=entry.address, host_key_alias=entry.host_key_alias, identity_file=entry.identity_file,
+            known_hosts_file=entry.known_hosts_file, bind_address=self.bind_address,
+            private_network_subnet_cidr=self.private_network_subnet_cidr,
+        )
+
+    def snapshot(self, hands: HelloHands) -> Snapshot:
+        taken_at = time.monotonic()
+        hello = hands.hello()
+        entry = self.servers[hands.server]
+        available = hello.get("available_memory_bytes") if isinstance(hello, Mapping) else None
+        runner_use = hello.get("runner_slice_memory_bytes") if isinstance(hello, Mapping) else None
+        cpu = hello.get("available_cpu") if isinstance(hello, Mapping) else None
+        compatible = (
+            isinstance(hello, Mapping) and type(hello.get("protocol_version")) is int
+            and hello["protocol_version"] == self.protocol_version and hello.get("wheel_sha256") == self.wheel_sha256
+            and isinstance(hello.get("boot_id"), str) and bool(hello["boot_id"])
+            and _number(available, integer=True) and _number(cpu)
+            and _number(hello.get("ops_slice_memory_bytes"), integer=True)
+            and _number(runner_use, integer=True)
+        )
+        if compatible and type(available) is int and type(runner_use) is int and isinstance(cpu, int | float):
+            memory = max(0, available - max(0, entry.runner_reserve_bytes - runner_use))
+            return Snapshot(hands.server, taken_at, True, memory, cpu, entry.weight, entry.worker_limit,
+                            frozenset(entry.classes))
+        return Snapshot(hands.server, taken_at, False, 0, 0, entry.weight, entry.worker_limit,
+                        frozenset(entry.classes))
+
+
+class HelloHands(Hands, Protocol):
+    def hello(self) -> Mapping[str, object]: ...
+
+
 @dataclass(frozen=True)
 class Decision:
     server: str
     reason: str
     scores: Mapping[str, float] = field(default_factory=dict)
     refused: Mapping[str, str] = field(default_factory=dict)
+
+    def to_record(self) -> dict:
+        return asdict(self)
 
 
 def place(
@@ -362,6 +526,8 @@ def place(
             continue
         if snap is None:
             refused[name] = "snapshot_missing"
+        elif snap.weight == "manual_only" and server != name:
+            refused[name] = "manual_only"
         elif now - snap.taken_at > settings.snapshot_max_age_s or snap.taken_at > now:
             refused[name] = "snapshot_stale"
         elif not snap.hello_ok:
@@ -375,11 +541,7 @@ def place(
         elif fit(snap) < 1.0:
             refused[name] = "does_not_fit"
         elif snap.weight == "manual_only":
-            if server == name:
-                scores[name] = fit(snap)
-            else:
-                weight(snap)
-                refused[name] = "manual_only"
+            scores[name] = fit(snap)
         else:
             scores[name] = weight(snap) * fit(snap)
     if server is not None:
@@ -526,11 +688,99 @@ def reserve_charge(index: ChargeIndex, charge: Charge, hold: Callable[[], None])
         raise
 
 
+def reserve_slot(tasks: Path, server: str, limit: int, task_id: str, nonce: str, hold: Callable[[], None]) -> None:
+    """Called under the main admission lock, with no network calls."""
+    from lu_machinery.dispatcher.worker import _identity
+
+    index = ChargeIndex(state_directory(tasks))
+    if index.quarantined(server):
+        raise PlacementError("placement_server_ineligible", f"{server}: quarantined")
+    if index.count(server) >= limit:
+        raise PlacementError("placement_server_ineligible", f"{server}: worker_limit")
+    pid = os.getpid()
+    start = _identity(pid)
+    if not start:
+        raise PlacementError("placement_creator_identity_unavailable")
+    _mkdir_durable(index.durable_root, tasks)
+    reserve_charge(index, Charge(server, task_id, nonce, run_hash(task_id, nonce), pid, start), hold)
+
+
+def quarantine(tasks: Path, server: str) -> None:
+    state = state_directory(tasks)
+    tasks.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _mkdir_durable(state, tasks)
+    ChargeIndex(state).quarantine(server, "placement_unreachable")
+
+
 # ------------------------------------------------------------------------------------------- run record
 
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def inputs_digest(blobs: Mapping[str, bytes]) -> str:
+    return input_manifest_digest({name: _sha256(data) for name, data in blobs.items()})
+
+
+def input_manifest_digest(hashes: Mapping[str, str]) -> str:
+    """The launch identity's canonical digest over blob names and SHA-256 values."""
+    return _sha256(json.dumps(dict(hashes), sort_keys=True, separators=(",", ":")).encode())
+
+
+def launch_blobs(spec, record: Mapping[str, Any]) -> dict[str, bytes]:
+    target = write_boundary._final_delivery(dict(record), spec.task_id, record["run_nonce"])
+    request = {name: getattr(spec, name) for name in (
+        "task_id", "mode", "agent", "model", "effort", "provider", "claude_account", "codex_account",
+    )}
+    request.update({name: record[name] for name in ("run_nonce", "hard_timeout", "silence_timeout", "initial_response_timeout")})
+    options = {name: value for name, value in spec.options.items() if name in PLACED_OPTIONS}
+    # The existing shared client runs on main. The peer receives the public egress policy data, not a login.
+    try:
+        options["placement_github_networks"] = " ".join(map(str, write_boundary.github_networks()))
+    except write_boundary.Refused:
+        raise PlacementError("placement_github_networks_unavailable") from None
+    request.update(version=1, recipient=target[0] if target else None, options=options)
+    blobs = {"spec": json.dumps(request, allow_nan=False).encode(), "prompt": spec.prompt_file.read_bytes()}
+    if schema := spec.options.get("output_schema_path"):
+        data = Path(schema).read_bytes()
+        if _sha256(data) != spec.options.get("output_schema_sha256"):
+            raise PlacementError("placement_output_schema_changed")
+        blobs["output-schema"] = data
+    return blobs
+
+
+def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str) -> dict:
+    _check_identity(task_id, nonce)
+    if set(blobs) not in ({"spec", "prompt"}, {"spec", "prompt", "output-schema"}):
+        raise PlacementError("placement_request_invalid", "unexpected input blobs")
+    request = _load_json(blobs["spec"], "request_invalid")
+    required = {"version", "task_id", "run_nonce", "mode", "agent", "model", "effort", "provider", "claude_account",
+                "codex_account", "recipient", "options", "hard_timeout", "silence_timeout", "initial_response_timeout"}
+    if (not isinstance(request, dict) or set(request) != required
+            or type(request["version"]) is not int or request["version"] != 1
+            or request["task_id"] != task_id or request["run_nonce"] != nonce or request["mode"] != "read-only"
+            or not isinstance(request["agent"], str) or request["agent"] not in PLACED_AGENTS
+            or not isinstance(request["model"], str) or not request["model"]
+            or any(request[name] is not None and not isinstance(request[name], str)
+                   for name in ("effort", "provider", "claude_account", "codex_account", "recipient"))
+            or not isinstance(request["options"], dict) or not set(request["options"]) <= PLACED_OPTIONS
+            or any(not isinstance(value, str) for value in request["options"].values())
+            or not request["options"].get("placement_github_networks")
+            or not all(_number(request[name]) for name in ("hard_timeout", "silence_timeout", "initial_response_timeout"))):
+        raise PlacementError("placement_request_invalid")
+    if request["recipient"] is not None and (not _ID.fullmatch(request["recipient"]) or request["recipient"] == task_id):
+        raise PlacementError("placement_request_invalid", "invalid recipient")
+    if (request["options"].get("review_profile") == "ukrainian"
+            or request["options"].get("data_class", "").startswith("private-")
+            or request["provider"] == write_boundary.SAVANT_PROVIDER):
+        raise PlacementError("placement_request_invalid", "provider input needs local handling")
+    return request
+
+
+def state_directory(tasks: Path) -> Path:
+    # Keep sidecars out of the flat active task inventory.
+    return tasks / "placement"
 
 
 def launch_digest(task_id: str, nonce: str, server: str, n: int, inputs_sha256: str) -> str:
@@ -616,6 +866,21 @@ class Publisher(Protocol):
     def publish(self, key: str, channel: str, sender: str, recipient: str, body: str) -> str: ...
 
 
+class FleetPublisher:
+    def publish(self, key: str, channel: str, sender: str, recipient: str, body: str) -> str:
+        from lu_machinery.fleet_comms.authority import AuthorityRecipientRefused, open_authority_service
+
+        try:
+            with open_authority_service() as service:
+                message = service.publish_message(
+                    sender=sender, body=body, channel=channel, recipients=[recipient], idempotency_key=key,
+                    provenance={"Source": "read-only-worker", "Agent": sender, "Via": "fleet-comms"},
+                )
+        except AuthorityRecipientRefused as exc:
+            raise PublishRefused(exc.cause) from exc
+        return message.message_id
+
+
 _DELIVERY_FIELDS = frozenset({"key", "channel", "sender", "recipient", "body"})
 
 
@@ -659,34 +924,40 @@ class PlacementRun:
     """
 
     def __init__(self, path: Path, hands: Hands, settings: PlacementSettings, *, clock: Clock | None = None,
-                 publisher: Publisher | None = None) -> None:
+                 publisher: Publisher | None = None, result_root: Path | None = None) -> None:
         self.path = path
         self.hands = hands
         self.settings = settings
         self.clock = clock or Clock()
         self.publisher = publisher
+        self.result_root = result_root if result_root is not None else path.parent
+
+    @staticmethod
+    def record_path(state_dir: Path, task_id: str, nonce: str) -> Path:
+        _check_identity(task_id, nonce)
+        return state_dir / f"{task_id}.{nonce}.placement.json"
 
     # -- record
 
     @classmethod
     def create(cls, state_dir: Path, *, task_record: Mapping[str, object], task_id: str, nonce: str, server: str,
-               mode: str, hard_deadline: float, hands: Hands, settings: PlacementSettings,
-               clock: Clock | None = None, publisher: Publisher | None = None) -> PlacementRun:
+               mode: str, hard_deadline: float | None, hands: Hands, settings: PlacementSettings,
+               clock: Clock | None = None, publisher: Publisher | None = None,
+               result_root: Path | None = None) -> PlacementRun:
         """``task_record`` is the dispatcher's record; its final-delivery recipient is bound here, once."""
-        _check_identity(task_id, nonce)
+        path = cls.record_path(state_dir, task_id, nonce)
         if not settings.enabled:
             raise PlacementError("placement_disabled")
         if server == MAIN or hands.server != server:
             raise PlacementError("placement_server_invalid", repr(server))
         target = write_boundary._final_delivery(dict(task_record), task_id, nonce)
-        path = state_dir / f"{task_id}.{nonce}.placement.json"
         _write_json(path, {
             "task_id": task_id, "nonce": nonce, "server": server, "h": run_hash(task_id, nonce), "mode": mode,
             "sender": task_id, "recipient": target[0] if target else None, "status": "running", "error": None,
             "prepared": None, "launches": {}, "client_cancel_nonce": None, "committed": False, "commit": None,
             "final_delivery": None, "result": None, "hard_deadline": hard_deadline,
         }, root=state_dir, exclusive=True)
-        return cls(path, hands, settings, clock=clock, publisher=publisher)
+        return cls(path, hands, settings, clock=clock, publisher=publisher, result_root=result_root)
 
     def read(self) -> dict[str, Any]:
         return _read_json(self.path)
@@ -740,8 +1011,13 @@ class PlacementRun:
 
     def fail(self, error: str) -> str:
         """Settle a typed failure through ``_close`` (``cancelled`` when the mark is set)."""
+        return self.abandon("failed", error)
+
+    def abandon(self, status: str, error: str | None) -> str:
+        if status not in _ABANDONED:
+            raise ValueError(f"placement cannot abandon a run as {status!r}")
         with self._locked() as record:
-            return self._close(record, "failed", error)
+            return self._close(record, status, error)
 
     def _quarantine(self, reason: str = "placement_unreachable") -> None:
         """No reply clears on a clean reconcile; an answer that refuses or proves nothing needs an operator."""
@@ -895,7 +1171,7 @@ class PlacementRun:
 
     # -- commit and publish
 
-    def commit(self, final_dest: Path | None) -> str:
+    def commit(self, final_dest: Path | None, *, response: bytes | None = None) -> str:
         """The single locked decision for the run's current launch.
 
         Cancellation and the publish deadline are read here. A run that passes them records its commit claim
@@ -915,34 +1191,47 @@ class PlacementRun:
             if launch.get("state") != "imported":
                 return self._close(record, "failed", "placement_not_imported")
             staged = self.import_root / str(n)
-            promote = final_dest is not None and "final" in launch["files"]
+            result = None
             try:
                 delivery = self._verified_delivery(record, launch, staged)
                 if delivery is not None and self.publisher is None:
                     raise PlacementError("placement_publisher_missing")
-                if promote:
-                    assert final_dest is not None
-                    _check_within(final_dest.parent, self.path.parent)
+                if final_dest is not None and (response is not None or "final" in launch["files"]):
+                    _check_within(final_dest.parent, self.result_root)
                     if final_dest.is_relative_to(self.import_root):
                         # The one exit removes the staging root once the run settles; a result there would go too.
                         raise PlacementError("placement_path_invalid", "the result path is inside the staging")
-                    _verify_file(staged / "final", launch["files"]["final"])
+                    if response is None:
+                        source = "final"
+                        entry = launch["files"][source]
+                        _verify_file(staged / source, entry)
+                    else:
+                        # The dispatcher parsed and validated the sealed provider output before committing it.
+                        # This file is main-owned and cannot collide with a name the hands can supply.
+                        source = ".response"
+                        entry = {"size": len(response), "sha256": _sha256(response)}
+                        with (staged / source).open("wb") as stream:
+                            stream.write(response)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                        _fsync_dir(staged)
+                    result = {"state": "promoting", "launch": n, "path": str(final_dest), "source": source, **entry}
             except PlacementError as exc:
                 return self._close(record, "failed", exc.code)
             # The cutoff is read after verification, immediately before the claim: verifying takes time.
-            if self.clock.wall() > float(record["hard_deadline"]) + self.settings.import_seconds:
+            if record["hard_deadline"] is not None and self.clock.wall() > record["hard_deadline"] + self.settings.import_seconds:
                 return self._close(record, "timeout", "placement_publish_expired")
             record["committed"] = True
             record["commit"] = {"launch": n}
-            record["result"] = {"state": "promoting", "launch": n, "path": str(final_dest)} if promote else None
+            record["result"] = result
             record["final_delivery"] = (
                 {"state": "publishing", "key": delivery["key"], "channel": delivery["channel"],
                  "body_sha256": _sha256(delivery["body"].encode())}
                 if delivery else {"state": "none"})
             _write_json(self.path, record, root=self.path.parent)  # durable before anything is visible
-            if promote:
+            if result is not None:
                 assert final_dest is not None
-                _install(staged / "final", final_dest, self.path.parent)
+                _install(staged / result["source"], final_dest, self.result_root)
                 record["result"]["state"] = "promoted"
             if delivery is None:
                 return self._close(record, "done", None, commit_owner=True)
@@ -988,15 +1277,16 @@ class PlacementRun:
             if record["committed"] and record["status"] not in TERMINAL:
                 result = record["result"]
                 if isinstance(result, dict) and result.get("state") == "promoting":
-                    entry = record["launches"][str(result["launch"])]["files"]["final"]
+                    entry = result if "source" in result else record["launches"][str(result["launch"])]["files"]["final"]
                     dest = Path(result["path"])
                     try:
                         _verify_file(dest, entry)  # the crash came after the rename: the bytes are visible
-                        _mkdir_durable(dest.parent, self.path.parent)  # its directories survive a power loss,
+                        _mkdir_durable(dest.parent, self.result_root)  # its directories survive a power loss,
                         _fsync_dir(dest.parent)  # and so does the renamed entry itself
                     except PlacementError:
-                        _verify_file(self.import_root / str(result["launch"]) / "final", entry)
-                        _install(self.import_root / str(result["launch"]) / "final", dest, self.path.parent)
+                        source = self.import_root / str(result["launch"]) / result.get("source", "final")
+                        _verify_file(source, entry)
+                        _install(source, dest, self.result_root)
                     result["state"] = "promoted"
                 delivery = record["final_delivery"]
                 if isinstance(delivery, dict) and delivery.get("state") == "publishing":
@@ -1036,6 +1326,15 @@ class PlacementRun:
             return self._import(record, launch, n, staged, verified, self.clock.now() + self.settings.import_seconds)
         except OSError as exc:
             raise PlacementError("placement_import_io", type(exc).__name__) from exc
+
+    def imported_output(self, n: int, name: str) -> bytes | None:
+        if name not in PARSER_INPUTS:
+            raise ValueError(f"not a provider output: {name}")
+        launch = self.read()["launches"][str(n)]
+        if launch["state"] != "imported":
+            raise PlacementError("placement_not_imported")
+        entry = launch["files"].get(name)
+        return _verify_file(self.import_root / str(n) / name, entry) if entry is not None else None
 
     def _import(self, record: Mapping[str, Any], launch: Mapping[str, Any], n: int, staged: Path, verified: Path,
                 deadline: float) -> int:
@@ -1092,7 +1391,7 @@ class PlacementRun:
         receipt_path = write_boundary.receipt_file(task_file)
         os.replace(staged / RECEIPT_BLOB, receipt_path)
         # The pre-check above already bounded the receipt's depth, so the verifier never meets a deep document.
-        _, refusal = write_boundary.verify(task_file, record["task_id"], record["mode"])
+        boundary, refusal = write_boundary.verify(task_file, record["task_id"], record["mode"])
         if refusal is not None:
             raise PlacementImportRefused("receipt", refusal)
         os.replace(receipt_path, staged / RECEIPT_BLOB)
@@ -1106,7 +1405,7 @@ class PlacementRun:
             os.replace(staged, verified)
             _fsync_dir(self.import_root)
             current["launches"][str(n)].update(
-                state="imported", exit_status=exit_status,
+                state="imported", exit_status=exit_status, boundary=boundary,
                 files={name: {"size": entry["size"], "sha256": entry["sha256"]}
                        for name, entry in files.items() if name in (*PARSER_INPUTS, DELIVERY_BLOB)})
         return exit_status
@@ -1235,6 +1534,7 @@ class RemoteChild:
         self._stop_unproven: str | None = None
         self._unreachable_since: float | None = None
         self._stop_since: float | None = None  # when this child stopped the unit or first read the cancel mark
+        self._next_wait_check = run.clock.now()
 
     def poll(self) -> int | None:
         if self.returncode is not None:
@@ -1314,14 +1614,21 @@ class RemoteChild:
         clock = self.run.clock
         end = None if timeout is None else clock.now() + timeout
         while True:
-            code = self.poll()
-            if code is not None:
-                return code
-            if end is not None and clock.now() + self.run.settings.retry_interval_s > end:
+            if self.returncode is not None:
+                return self.returncode
+            now = clock.now()
+            if end is not None and self._next_wait_check > end:
+                if end > now:
+                    clock.sleep(end - now)
                 # Only the exception is built (the watchdog's wait contract); no process is spawned.
                 unit = unit_name(self.run.read()["h"], self.n)
                 raise TimeoutExpired(unit, timeout or 0.0)  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            clock.sleep(self.run.settings.retry_interval_s)
+            if self._next_wait_check > now:
+                clock.sleep(self._next_wait_check - now)
+            code = self.poll()
+            if code is not None:
+                return code
+            self._next_wait_check = clock.now() + self.run.settings.retry_interval_s
 
     def _stopping(self) -> None:
         """Start the stop deadline once: at this child's own stop, or the first time it reads the cancel mark."""

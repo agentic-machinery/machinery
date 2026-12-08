@@ -214,6 +214,8 @@ def mark_dead_worker_terminal(
 
     ``write`` overrides the shared public-cause writer for callers with their own sink.
     """
+    from lu_machinery.orchestration.dispatch_admission import is_placed
+
     with task_state_lock(path):
         try:
             current = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=512)
@@ -225,6 +227,8 @@ def mark_dead_worker_terminal(
             return current, False
         raw_pid = current.get("pid")
         pid = int(raw_pid) if isinstance(raw_pid, int) or (isinstance(raw_pid, str) and raw_pid.isdigit()) else None
+        if pid is not None and is_placed(current):
+            return current, False  # The placement observer recovers the import and publication before settling.
         if (
             current.get("status") not in allowed_statuses
             or current.get("run_nonce") != observed.get("run_nonce")

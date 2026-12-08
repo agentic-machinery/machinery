@@ -21,6 +21,7 @@ import bisect
 import contextlib
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -483,7 +484,9 @@ def declared_outputs(spec, invocation) -> list[Path]:
     return [Path(path) for path in outputs]
 
 
-def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None) -> list[str]:
+def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
+             placement_launch: int | None = None, placement_networks: tuple[str, ...] = (),
+             placement_state: Path | None = None) -> list[str]:
     """The argv that runs ``invocation.argv`` inside the write boundary."""
     found = shutil.which(invocation.argv[0], path=invocation.env.get("PATH")) if invocation.argv else None
     if not found:
@@ -496,7 +499,12 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None) -> 
     for path in declared_outputs(spec, invocation):
         argv += ["--output", str(path)]
     savant = spec.agent == "opencode" and spec.provider == SAVANT_PROVIDER
-    if spec.mode == "read-only" and not savant:
+    if placement_launch is not None:
+        if spec.mode != "read-only" or savant or placement_state is None:
+            raise ValueError("placement_boundary_unsupported")
+        argv += ["--placement-launch", str(placement_launch), "--placement-state", str(placement_state)]
+        argv += [arg for network in placement_networks for arg in ("--placement-github-network", network)]
+    elif spec.mode == "read-only" and not savant:
         # Every native read-only route (Claude, Codex, Cursor, OpenCode) gets its own task artifacts and final
         # Fleet delivery. Savant has no host broker, which the grant needs.
         argv.append("--task-artifacts")
@@ -511,7 +519,7 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None) -> 
         # The selected account's login: the only thing the task-local CODEX_HOME takes from the real one.
         home = Path(invocation.env.get("HOME") or Path.home())
         argv += ["--codex-auth", str(Path(invocation.env.get("CODEX_HOME") or home / ".codex") / "auth.json")]
-    if spec.mode == "read-only" and not savant and spec.agent in _SOURCES_MCP_ROUTES:
+    if spec.mode == "read-only" and not savant and placement_launch is None and spec.agent in _SOURCES_MCP_ROUTES:
         argv += ["--sources-mcp", spec.agent]
     if spec.agent == "cursor":
         from lu_machinery.dispatcher.providers.cursor import formal_review
@@ -938,8 +946,6 @@ def github_networks() -> tuple:
 
     Fails closed: without them the proxy could not refuse another name that resolves to GitHub.
     """
-    import ipaddress
-
     from lu_machinery.common import github_client
 
     why = "the reply lacks complete web, api, git and packages ranges"
@@ -1313,11 +1319,13 @@ def _final_delivery(record: dict, task_id: str, nonce: str) -> tuple[str, str] |
 class _Broker:
     """Launch-bound requests, served only to descendants of this run's bubblewrap process."""
 
-    def __init__(self, boundary: _Boundary, path: Path, *, final_delivery: tuple[str, str] | None = None):
+    def __init__(self, boundary: _Boundary, path: Path, *, final_delivery: tuple[str, str] | None = None,
+                 deferred_delivery: Path | None = None):
         import socket
 
         self.boundary = boundary
         self.final_delivery = final_delivery
+        self.deferred_delivery = deferred_delivery
         self.final_publish_attempted = False
         self.records: list[dict] = []
         self.seen: set[str] = set()
@@ -1329,7 +1337,10 @@ class _Broker:
         self.slots = threading.BoundedSemaphore(_BROKER_CONNECTIONS)
         # The repository every GitHub verb acts on, and whether it is private, frozen now (#565): a later change
         # of the primary's origin or of the registry never moves this run's authority.
-        self.launch_repository: tuple[str, bool] | _BrokerRefusal = self._resolve_repository()
+        self.launch_repository: tuple[str, bool] | _BrokerRefusal = (
+            self._resolve_repository() if deferred_delivery is None
+            else _BrokerRefusal("GitHub relays are disabled for placed runs")
+        )
         # A private read without --pr can bind only the open PR of this run's branch.
         self.bound_pr: int | None = None
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1593,6 +1604,11 @@ class _Broker:
         # The broker serializes requests, so even a host failure consumes this launch's one attempt.
         # Fleet's run key also prevents another publication from a format-correction launch.
         self.final_publish_attempted = True
+        if (deferred := getattr(self, "deferred_delivery", None)) is not None:
+            _write_private(deferred, json.dumps({
+                "key": key, "channel": channel, "sender": task_id, "recipient": recipient, "body": body,
+            }, ensure_ascii=False).encode(), 0o600)
+            return {"returncode": 0, "stdout": '{"status":"deferred"}\n', "stderr": ""}
         argv = [str(project_interpreter()), "-I", "-m", "lu_machinery.fleet_comms", "channel", "publish",
                 channel, "-", "--sender", task_id, "--source", "read-only-worker", "--recipient", recipient,
                 "--idempotency-key", key]
@@ -1603,6 +1619,8 @@ class _Broker:
         return reply
 
     def _github_read(self, payload: dict) -> dict:
+        if getattr(self, "deferred_delivery", None) is not None:
+            raise _BrokerRefusal("GitHub relays are disabled for placed runs")
         """A named read of this repository through the publisher's fixed GET templates (no write is possible)."""
         if not set(payload) <= {"name", "number", "sha", "repo", "paginate"} or "name" not in payload:
             raise _BrokerRefusal("github-read takes name, number, sha, repo and paginate")
@@ -1802,7 +1820,15 @@ class _Boundary:
                 raise Refused("a declared output is not a regular file")
             outputs.append(Path(os.path.realpath(path)))
         record = {}
-        if self.args.mode == "read-only":
+        placement_launch = getattr(self.args, "placement_launch", None)
+        state_dir = Path(self.args.receipt).parent if placement_launch is not None else None
+        if state_dir is not None:
+            # The peer worker wrote this private input beside the receipt. An identical task id on this
+            # host must never supply the launch identity or delivery recipient.
+            record = json_depth.loads((state_dir / "task.json").read_bytes(), max_depth=64)
+            if not isinstance(record, dict):
+                raise Refused("placement_boundary_identity_missing")
+        elif self.args.mode == "read-only":
             from lu_machinery.dispatcher import store as task_store
 
             record = task_store.read(self.args.task_id, missing_ok=True) or {}
@@ -1812,6 +1838,15 @@ class _Boundary:
                                  or (self.args.sources_mcp == "codex" and self.args.codex_auth is None)):
             raise Refused("sources_mcp_required: Ukrainian review needs a Sources MCP projection and relay")
         final_delivery = None
+        deferred_delivery = None
+        if placement_launch is not None:
+            nonce = record.get("run_nonce")
+            if (record.get("task_id") != self.args.task_id or record.get("mode") != "read-only"
+                    or not isinstance(nonce, str) or not _REQUEST_ID.fullmatch(nonce)):
+                raise Refused("placement_boundary_identity_missing")
+            self.receipt["launch_id"] = f"{self.args.task_id}:{nonce}:{placement_launch}"
+            final_delivery = _final_delivery(record, self.args.task_id, nonce)
+            deferred_delivery = Path(self.args.receipt).with_name("final-delivery")
         if self.args.task_artifacts:
             artifacts, nonce = grant_task_artifacts(self.args.task_id, record, Path(self.args.receipt), self.receipt,
                                                     (common, self.worktree))
@@ -1867,10 +1902,25 @@ class _Boundary:
         toolchain = _toolchain(home, command[0], self.args.provider_env, package=not snapshot_only)
         data = list(dict.fromkeys(found for root in _DATA_ROOTS if (found := _resolved(root)) is not None
                                   and found.is_dir() and found != Path("/")))
-        own = task_reads(self.args.task_id)
+        if state_dir is None:
+            own = task_reads(self.args.task_id)
+        else:
+            own = [path for path in (state_dir / "final.rules-core", state_dir / "final.launch-prompt",
+                                     state_dir / "output-schema.json",
+                                     state_dir / ".codex-schemas" / f"{self.args.task_id}.json") if path.is_file()]
         base_masks, base_restores = [*_MASKED_ROOTS, *data, home], [*toolchain, *checkouts]
         context_path = Path(os.environ.get(host_context.CONTEXT_ENV, str(host_context.DEFAULT_PATH)))
         sensitive = _private_state(checkouts)
+        if state_dir is not None:
+            peer_state = Path(self.args.placement_state)
+            if (not peer_state.is_absolute() or peer_state.resolve() != peer_state or not peer_state.is_dir()
+                    or not state_dir.is_relative_to(peer_state)
+                    or not self.worktree.is_relative_to(peer_state) or _overlaps(state_dir, self.worktree)
+                    or any(_overlaps(peer_state, path) for path in checkouts)
+                    or any(path.is_relative_to(peer_state) for path in toolchain)):
+                raise Refused("placement_boundary_state_path_invalid")
+            # Mask active and released peer data together. Restore this worktree and its inputs below.
+            sensitive.append(peer_state)
         for source in (context_path, host_context.DEFAULT_PATH):
             resolved_context = _resolved(source)
             if resolved_context is not None and resolved_context.is_file() and resolved_context not in sensitive:
@@ -1921,6 +1971,8 @@ class _Boundary:
         nonce = uuid.uuid4().hex
         probes = self._probes(repository, common, sockets, outputs, tmp, nonce, snapshot_only)
         probes += self._view_probes(home, data, masks, restores, private, credentials, own, nonce)
+        if state_dir is not None:
+            probes.append({"op": "stat", "path": str(state_dir / "task.json"), "expect_any": ["ENOENT"]})
         if opencode:
             probes.extend({"op": "write_open", "path": str(path), "expect_any": ["EROFS"]} for path in credentials)
         for path in projected_reads:
@@ -2014,8 +2066,9 @@ class _Boundary:
         for path in sockets:
             argv += ["--ro-bind", "/dev/null", str(path)]
         # A Savant run gets no GitHub relay at all: its tools read only the snapshot.
-        if not self.args.no_github_relays:
-            self.broker = _Broker(self, boundary / "broker.sock", final_delivery=final_delivery)
+        if not self.args.no_github_relays or deferred_delivery is not None:
+            deferred = {"deferred_delivery": deferred_delivery} if deferred_delivery is not None else {}
+            self.broker = _Broker(self, boundary / "broker.sock", final_delivery=final_delivery, **deferred)
         argv += ["--ro-bind", str(boundary), _INSIDE]
         if self.manifest is not None:
             # A write run edits its own copy of the view; only the draft taken after it exits leaves (``_draft``).
@@ -2064,8 +2117,9 @@ class _Boundary:
                 raise Refused("sources_mcp_unavailable: the Ukrainian review's Sources relay could not start") from exc
         argv += ["--cap-drop", "ALL", "--chdir", SNAPSHOT_INSIDE if snapshot_only else str(self.worktree)]
 
+        networks = github_networks() if placement_launch is None else tuple(self.args.placement_github_network)
         self.egress = AttemptEgress(boundary / "egress.sock", refused_domains=GITHUB_DOMAINS,
-                                    refused_networks=github_networks(), upload_ceiling=self.args.upload_ceiling)
+                                    refused_networks=networks, upload_ceiling=self.args.upload_ceiling)
         report_read, report_write = os.pipe()
         go_read, go_write = os.pipe()
         _write_private(boundary / "plan.json", json.dumps(
@@ -2881,6 +2935,12 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--output", action="append", help="A declared output file the provider writes")
     parser.add_argument("--task-artifacts", action="store_true",
                         help="Grant this read-only task its own persistent artifacts and final Fleet delivery")
+    parser.add_argument("--placement-launch", type=_positive_bytes,
+                        help="Placed read-only launch number, e.g. 1. Defer Fleet delivery to main and disable "
+                             "GitHub and Sources relays (default: local launch)")
+    parser.add_argument("--placement-github-network", action="append", type=ipaddress.ip_network, default=[],
+                        help="GitHub egress range verified by main, repeatable and required for placed launches")
+    parser.add_argument("--placement-state", help="Peer state directory to mask, required for placed launches")
     parser.add_argument("--credential", action="append", help="A provider credential file, or login directory, a refresh rewrites")
     parser.add_argument("--claude-login", help="The selected Claude login directory; its guard-bound state is "
                         "projected as private copies")
@@ -2913,6 +2973,14 @@ def main(argv: list[str]) -> int:
     if len(args.read_path) > MAX_READ_PATHS or (args.read_path and args.snapshot_bytes is None):
         parser.error(f"--read-path needs --snapshot-bytes and is repeatable at most {MAX_READ_PATHS} times")
     write = args.mode == "workspace-write"
+    if args.placement_launch is not None:
+        if write or args.task_artifacts or args.sources_mcp is not None or args.snapshot_bytes is not None:
+            parser.error("--placement-launch requires a read-only launch without artifacts, Sources or a snapshot")
+        args.no_github_relays = args.no_sources_relay = True
+        if args.placement_state is None or not any(network.version == 4 for network in args.placement_github_network):
+            parser.error("--placement-launch requires peer state and a verified GitHub network list")
+    elif args.placement_github_network or args.placement_state is not None:
+        parser.error("--placement-github-network and --placement-state require --placement-launch")
     if args.task_artifacts and (write or args.no_github_relays):
         parser.error("--task-artifacts requires read-only mode and the host broker")
     if write != (args.draft_patch_fd is not None) or write != bool(args.owned_path) or (
