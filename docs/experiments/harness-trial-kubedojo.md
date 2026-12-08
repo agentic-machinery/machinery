@@ -35,20 +35,20 @@ The output of `report` (appendix A) on the inputs frozen at collection, reproduc
 | Lane dispatch records (lead/child/review/other) | 62/392/780/1603 | plus 437 other dispatches targeting a KubeDojo repository |
 | Never-started share, all KubeDojo dispatches | 10.7% | 349 of 3274 refused or failed before the provider started |
 | lead units, per day | 32, 4.6 |  |
-| lead final status | no_deliverable 72%, done 25%, running 3% | lead `handoff`/`blocked` settle no_deliverable by design |
+| lead final status | no_deliverable 75%, done 25% | lead `handoff`/`blocked` settle no_deliverable by design |
 | lead wall time when done (median, p90, h) | 1.50, 6.87 | n=8 |
 | child units, per day | 306, 43.7 |  |
-| child final status | done 89%, no_deliverable 4%, failed 2%, crashed 2%, rate_limited 1%, running 1%, cancelled 0%, timeout 0% |  |
-| child wall time when done (median, p90, h) | 1.29, 2.84 | n=273 |
-| PRs landed in KubeDojo repos, per day | 411, 58.7 | pr.landed events by merged_at |
+| child final status | done 90%, no_deliverable 4%, failed 2%, crashed 2%, rate_limited 1%, cancelled 0%, timeout 0%, running 0% |  |
+| child wall time when done (median, p90, h) | 1.29, 2.86 | n=275 |
+| PRs landed in KubeDojo repos, per day | 441, 63.0 | GitHub merged PRs by mergedAt |
 | Review rounds to approve (mean, median) | 1.43, 1 | 443 approved PRs; 12 reviewed PRs not approved in window |
 | PRs needing >=3 / >=5 rounds | 9.5% / 0.9% |  |
 | Control: rounds to approve in other repos (mean) | 1.38 | 518 approved PRs; same window, no trial change |
 | Review verdicts CHANGES_REQUESTED share | 32% | 795 rounds |
-| Tokens, all KubeDojo dispatches (M: uncached in, cache write, cache read, out) | 381.0, 113.7, 26032.6, 159.1 | usage unknown for 56 of 2925 started records |
-| Tokens per landed PR (M, all calls incl. leads, reviews, retries) | 64.9 | same repository scope as the landed PRs |
-| Token share by model | claude-opus-5-5 42%, gpt-6.2-sol 41%, gemini-4-neon-high 14%, grok-4.7-high 3%, claude-sonnet-5-5 1% |  |
-| Opus 5.5 list-price equivalent (USD total, per landed PR) | 3,934, 9.57 | Opus 5.5 records only; other models unpriced (unknown); list-price equivalent, not actual spend |
+| Tokens, all KubeDojo dispatches (M: uncached in, cache write, cache read, out) | 381.5, 114.9, 26395.7, 159.8 | usage unknown for 53 of 2925 started records |
+| Tokens per landed PR (M, all calls incl. leads, reviews, retries) | 61.3 | same repository scope as the landed PRs |
+| Token share by model | claude-opus-5-5 42%, gpt-6.2-sol 41%, gemini-4-neon-high 13%, grok-4.7-high 3%, claude-sonnet-5-5 1% |  |
+| Opus 5.5 list-price equivalent (USD total, per landed PR) | 3,991, 9.05 | Opus 5.5 records only; other models unpriced (unknown); list-price equivalent, not actual spend |
 | Children relayed through claude-cto | 183 of 302 (61%) | started child without its lead as parent_task_id (the lead's own dispatches carry it) |
 | Messages KubeDojo->CTO, CTO->KubeDojo (per started child) | 412, 425 (1.36, 1.41) | Fleet Comms metadata, no bodies; from any lane task, to lane write tasks |
 | Owner questions from KubeDojo | 7 | owner_wait items matching KubeDojo text |
@@ -67,7 +67,7 @@ and bug counts are also counted by repository.
 
 **Unknown shares (unknown, never zero).**
 
-- Token usage is missing on 56 of 2,925 started records (1.9%).
+- Token usage is missing on 53 of 2,925 started records (1.8%).
 - The 58% of tokens on models other than Opus 5.5 have no price in this table. The in-repo rate
   table (`lu_machinery/telemetry/cost_rates.yaml`) lists none of the current models.
 - Cache writes are not recorded for Gemini runs.
@@ -79,7 +79,7 @@ and bug counts are also counted by repository.
 - Messages from the CTO are counted only to lane write tasks (leads and children), not to lane
   read-only calls.
 
-**Day-to-day noise.** Daily tokens per landed PR ran from 47 M to 86 M (weekly 64.9 M). Daily child done
+**Day-to-day noise.** Daily tokens per landed PR ran from 47 M to 83 M (weekly 61.3 M). Daily child done
 share ran from 75% to 100%. A weekly change smaller than about 20% in tokens per PR is not a result.
 
 **Measurement traps found while building this.**
@@ -88,8 +88,9 @@ share ran from 75% to 100%. A weekly change smaller than about 20% in tokens per
   (`agents_extensions/shared/skills/drive-epic/references/orchestrator-turn.md:57-59`), so lead
   no_deliverable is not a failure rate.
 - A launch refused at provider setup records a positive duration with a `never_started_reason`, so
-  "started" requires no `never_started_reason`. `pr.landed` is emitted at closeout, after the merge,
-  so landings are bucketed by `merged_at`.
+  "started" requires no `never_started_reason`. Landed PRs come from GitHub by `mergedAt`. The
+  telemetry `pr.landed` event arrives at closeout, a median of 4 minutes but a p99 of about 30 hours
+  after the merge, and it missed 30 of this window's 441 merges.
 - Children relayed by the CTO often carry `initiator: turn-kd-<n>` but no `parent_task_id`. Counting
   only `initiator == claude-cto` finds 82, not 183. The rule used here, "no lead as
   `parent_task_id`", gives turn-kd-37 exactly the 12 relayed children the card reports.
@@ -130,17 +131,17 @@ share ran from 75% to 100%. A weekly change smaller than about 20% in tokens per
 - **Windows.** Each stage runs for 7 days. The window starts at the first KubeDojo lead turn launched
   after the stage's changes are installed on the host (merged is not enough). Stage B starts after
   stage A is decided. A window needs at least 150 started children and 150 landed PRs. If it falls
-  short, it is extended by a second 7-day part. Each part is collected within 24 hours of its own
-  end, because the telemetry log keeps only about 9 days. `report` merges both parts' directories.
-  `collect` refuses with `telemetry_window_incomplete` when the retained telemetry no longer reaches
-  back to the start of the part, and a refused part makes the stage inconclusive.
+  short, the stage is inconclusive and runs a fresh 7-day window, judged on its own; windows are
+  never merged. Run `collect` within 24 hours of the window's end, because each telemetry scope keeps
+  only about 9 days. `collect` refuses with `telemetry_window_incomplete` when either scope no
+  longer reaches back to the window start, and a refused window makes the stage inconclusive.
 - **Same metrics.** Run `report` on the new inputs and set the result beside section 1. Also run it on
   the frozen baseline inputs, which reproduces the table above.
 - **Stage A is kept only if** relayed children are at most 10% (baseline 61%) and KubeDojo→CTO
   messages per started child are at most 0.68 (half of 1.36).
-- **Stage B shows a measured gain if** tokens per landed PR are at most 51.9 M (20% below 64.9 M;
-  daily values ran from 47 M to 86 M, so a smaller weekly change counts as noise). Stage B is kept when no counter-metric breaks. If it also
-  misses 51.9 M, it is kept as cleanup and recorded as "no measured gain", because it only removes or
+- **Stage B shows a measured gain if** tokens per landed PR are at most 49.0 M (20% below 61.3 M;
+  daily values ran from 47 M to 83 M, so a smaller weekly change counts as noise). Stage B is kept when no counter-metric breaks. If it also
+  misses 49.0 M, it is kept as cleanup and recorded as "no measured gain", because it only removes or
   scopes text.
 - **Counter-metrics, both stages; any breach reverts that stage's PRs:**
 
@@ -148,7 +149,7 @@ share ran from 75% to 100%. A weekly change smaller than about 20% in tokens per
   |---|---|
   | Child done share | below 84% |
   | Never-started share | above 15% (baseline 10.7%) |
-  | Landed PRs per day | below 47 (80% of 58.7) |
+  | Landed PRs per day | below 50 (80% of 63.0) |
   | Reverts on kube-dojo main | more than 1, or any traced to a trial change |
   | Bug issues opened on kube-dojo | any traced to a trial change |
   | Mean rounds to approve | up more than 0.15 beyond the control repositories' change |
@@ -232,8 +233,8 @@ Each number below was read in the original post on 2026-12-08:
 ## Appendix A: report command
 
 The frozen baseline inputs are in this task's artifact archive
-`harness-trial-baseline-2026-12-08.tar.gz` (sha256 `03396409…e0fd`). The archive also holds this
-script, the vendor audit files and a `MANIFEST.sha256`; `store.json` has sha256 `2348a119…a197`.
+`harness-trial-baseline-2026-12-08.tar.gz` (sha256 `8981b8a5…3723`). The archive also holds this
+script, the vendor audit files and a `MANIFEST.sha256`; `store.json` has sha256 `54df50d5…7d6f`.
 
 Save the script below as `harness_trial_report.py` outside any checkout. Run it with the project
 interpreter, where the dispatch, Fleet Comms, `lu-driver-state` and `gh` commands work:
@@ -244,16 +245,16 @@ interpreter, where the dispatch, Fleet Comms, `lu-driver-state` and `gh` command
 ```
 
 `collect` refuses an existing output directory and stops on any failed command. It also refuses when
-telemetry no longer covers the window start. `report` takes one or more collected directories.
+either telemetry scope no longer covers the window start.
 
 ```python
 """KubeDojo harness-trial report: `collect` freezes one window's inputs, `report` prints the table."""
 import argparse, json, os, re, statistics, subprocess, sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from collections import Counter
 from pathlib import Path
 
-KD_REPOS = {"kube-dojo", "kubedojo-labs"}
+KD_REPOS = {"kube-dojo": "kube-dojo/kube-dojo.github.io", "kubedojo-labs": "kube-dojo/kubedojo-labs"}
 LEAD = re.compile(r"^turn-kd-\d+$")
 KD_TEXT = re.compile(r"kube-?dojo|\bKD\b|turn-kd-", re.I)
 PY = sys.executable
@@ -272,24 +273,29 @@ def collect(a):
     inw = lambda ts: a.since <= ts[:19].replace(" ", "T") < a.until
     # The lane (card denominator) plus every other dispatch that targets a KubeDojo repository: refusals
     # can lose their lineage, and PRs are counted by repository.
-    store = [r for r in json.loads(run(PY, "-I", "-m", "lu_machinery.dispatch", "list", "--all"))
-             if (lane(r) or r.get("repo") in KD_REPOS) and inw(when(r))]
     from lu_machinery.common.task_store_paths import tasks_dir
     from lu_machinery.telemetry import reader
-    retained = [e for scope in ("public", "private") for e in reader.events(tasks_dir().parent, scope)]
-    oldest = min((e["ts"] for e in retained), default="")
-    if not oldest or oldest[:19] > a.since:
-        sys.exit(f"telemetry_window_incomplete: oldest retained event {oldest or 'none'} is after --since {a.since}")
-    events = [e for e in retained
-              if (e.get("event_type") == "review.round" and inw(e["ts"]))
-              or (e.get("event_type") == "pr.landed" and e.get("repo") in KD_REPOS and inw(e.get("merged_at") or e["ts"]))]
+    events = []
+    for scope in ("public", "private"):  # each scope has its own retention, so each must cover the window start
+        retained = list(reader.events(tasks_dir().parent, scope))
+        oldest = min((e["ts"] for e in retained), default="")
+        if not oldest or oldest[:19] > a.since:
+            sys.exit(f"telemetry_window_incomplete: oldest retained {scope} event {oldest or 'none'} is after --since {a.since}")
+        events += [e for e in retained if e.get("event_type") == "review.round" and inw(e["ts"])]
+    listing = json.loads(run(PY, "-I", "-m", "lu_machinery.dispatch", "list", "--all"))
+    names = {name(r) for r in listing if lane(r)}  # lane identities, whenever they were dispatched
+    store = [r for r in listing if (lane(r) or r.get("repo") in KD_REPOS) and inw(when(r))]
+    landed = [dict(pr, repo=key) for key, slug in KD_REPOS.items()  # GitHub merge time: no closeout lag, no retention
+              for pr in json.loads(run("gh", "pr", "list", "-R", slug, "--state", "merged", "--limit", "1000",
+                                       "--search", f"merged:{a.since}Z..{a.until}Z", "--json", "number,mergedAt"))]
     def inbox(recipient):
         rows = json.loads(run(PY, "-I", "-m", "lu_machinery.fleet_comms", "fleet", "exchange",
                               "--recipient", recipient, "--since", a.since + "Z"))["deliveries"]
-        return [{k: x["message"][k] for k in ("sender", "recipient", "kind", "created_at")}
+        return [{"delivery_id": x["delivery_id"], **{k: x["message"][k] for k in ("sender", "recipient", "kind", "created_at")}}
                 for x in rows if x.get("message") and inw(x["message"]["created_at"])]
-    names = {name(r) for r in store if lane(r)}
-    writers = sorted({name(r) for r in store if lane(r) and r.get("mode") == "workspace-write"})
+    # A write task can receive messages for up to a day after it was requested (turn hard timeout <= 85,110 s).
+    early = (datetime.fromisoformat(a.since) - timedelta(hours=24)).isoformat()
+    writers = sorted({name(r) for r in listing if lane(r) and r.get("mode") == "workspace-write" and early <= when(r)[:19] < a.until})
     messages = [m for m in inbox("claude-cto") if m["sender"].startswith("turn-kd-") or m["sender"] in names]
     messages += [m for n in writers for m in inbox(n) if m["sender"] == "claude-cto"]
     asks = [i for i in json.loads(run(os.environ.get("LU_DRIVER_STATE_CLI", "lu-driver-state"), "list",
@@ -301,7 +307,7 @@ def collect(a):
     bugs = json.loads(run("gh", "issue", "list", "-R", "kube-dojo/kube-dojo.github.io", "--label", "bug", "--state", "all",
                           "--search", f"created:{a.since}Z..{a.until}Z", "--limit", "1000", "--json", "number"))
     out.mkdir(parents=True, exist_ok=False)
-    for f, data in {"store": store, "events": events, "messages": messages, "owner_waits": asks, "bug_issues": bugs,
+    for f, data in {"store": store, "events": events, "landed": landed, "messages": messages, "owner_waits": asks, "bug_issues": bugs,
                     "main_subjects": subjects, "window": {"since": a.since, "until": a.until}}.items():
         (out / f"{f}.json").write_text(json.dumps(data, sort_keys=True))
 
@@ -327,18 +333,10 @@ def opus_usd(r):  # Opus 5.5 API list price per M tokens: in 4, out 20, cache re
 
 
 def report(a):
-    """Merge one or more collected windows (an extended window is collected as consecutive parts)."""
-    load = lambda f: [json.loads((Path(x) / f"{f}.json").read_text()) for x in a.dir]
-    uniq = lambda rows, key: list({key(r): r for rows_ in rows for r in rows_}.values())
-    d = {"store": uniq(load("store"), lambda r: (r["task_id"], r.get("run_nonce"))),
-         "events": uniq(load("events"), lambda e: json.dumps(e, sort_keys=True)),
-         "messages": uniq(load("messages"), lambda m: json.dumps(m, sort_keys=True)),
-         "owner_waits": uniq(load("owner_waits"), lambda i: i["id"]),
-         "bug_issues": uniq(load("bug_issues"), lambda i: i["number"]),
-         "main_subjects": [s for part in load("main_subjects") for s in part]}
-    W = load("window")
+    d = {f: json.loads((Path(a.dir) / f"{f}.json").read_text())
+         for f in ("store", "events", "landed", "messages", "owner_waits", "bug_issues", "main_subjects", "window")}
     S, E = d["store"], d["events"]
-    days = sum((datetime.fromisoformat(w["until"]) - datetime.fromisoformat(w["since"])).total_seconds() for w in W) / 86400
+    days = (datetime.fromisoformat(d["window"]["until"]) - datetime.fromisoformat(d["window"]["since"])).total_seconds() / 86400
     L = [r for r in S if lane(r)]
     def cls(r):
         if LEAD.match(name(r)): return "lead"
@@ -361,8 +359,8 @@ def report(a):
         dur = sorted(r["duration_s"] for r in units.values() if r["status"] == "done" and r.get("duration_s"))
         if dur: add(f"{kind} wall time when done (median, p90, h)",
                     f"{statistics.median(dur) / 3600:.2f}, {dur[int(0.9 * (len(dur) - 1))] / 3600:.2f}", f"n={len(dur)}")
-    landed = {(e["repo"], e["pr"]) for e in E if e["event_type"] == "pr.landed"}
-    add("PRs landed in KubeDojo repos, per day", f"{len(landed)}, {len(landed) / days:.1f}", "pr.landed events by merged_at")
+    landed = {(p["repo"], p["number"]) for p in d["landed"]}
+    add("PRs landed in KubeDojo repos, per day", f"{len(landed)}, {len(landed) / days:.1f}", "GitHub merged PRs by mergedAt")
     def rounds_to_approve(kd):
         rounds = {}
         for e in E:
@@ -411,6 +409,6 @@ def report(a):
 
 p = argparse.ArgumentParser(description=__doc__); sub = p.add_subparsers(dest="cmd", required=True)
 c = sub.add_parser("collect"); c.add_argument("--since", required=True); c.add_argument("--until", required=True); c.add_argument("--out", required=True)
-sub.add_parser("report").add_argument("dir", nargs="+")
+sub.add_parser("report").add_argument("dir")
 args = p.parse_args(); collect(args) if args.cmd == "collect" else report(args)
 ```
