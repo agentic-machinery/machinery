@@ -38,8 +38,12 @@ What established practice says, and which rule of this skill each source support
 - Ivanković, Petrović, Just and Fraser, "Code Coverage at Google", ESEC/FSE 2019: per-change
   coverage is useful as a signal for reviewers, not as a target. Basis for reporting coverage
   without a coverage gate.
-- coverage.py documentation, "Measurement contexts" (dynamic contexts per test) and the `[run]
-  core` setting: the recording method of `prune_pytest_plugin.py`.
+- coverage.py documentation, "Measurement contexts" (dynamic contexts per test, static contexts
+  per process) and the `[run] core` setting: the recording method of `prune_pytest_plugin.py`.
+- coverage.py documentation, "Measuring subprocesses" (a `.pth` file starts measurement in every
+  Python process; `[run] patch = subprocess, fork, _exit, execv`): the start-up and exit points of
+  the child hook. pytest-xdist runs each worker as its own process, so the worker that started a
+  child is found through the child's parent chain.
 
 ## Test smells
 
