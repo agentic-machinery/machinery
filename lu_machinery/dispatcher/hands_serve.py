@@ -23,6 +23,7 @@ uploaded inputs. Main publishes the deferred Fleet delivery after import and set
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import ipaddress
@@ -809,9 +810,31 @@ class Host:
                                               peer_state=self.root, blobs=blobs)
         except (Refusal, placement.PlacementError) as exc:
             print(f"hands_serve: {exc.code}", file=sys.stderr)
-        except (OSError, ValueError) as exc:
+        except OSError as exc:
+            reason = errno.errorcode.get(exc.errno, "unknown") if isinstance(exc.errno, int) else "unknown"
+            print(f"hands_serve: exec_failed: {type(exc).__name__} reason={reason} "
+                  f"path={self._path_category(h, exc.filename)}", file=sys.stderr)
+        except ValueError as exc:
             print(f"hands_serve: exec_failed: {type(exc).__name__}", file=sys.stderr)
         return 2
+
+    def _path_category(self, h: str, filename: object) -> str:
+        """Which kind of path an exec ``OSError`` names, never the path itself: the journal is the peer's log.
+
+        A bare name is a command looked up on ``PATH``; an absolute path is placed under the first root that holds
+        it, most specific first.
+        """
+        if isinstance(filename, bytes):
+            filename = os.fsdecode(filename)
+        if not isinstance(filename, str) or not filename:
+            return "none"
+        if not os.path.isabs(filename):
+            return "command" if os.sep not in filename else "relative"
+        path = Path(os.path.normpath(filename))
+        roots = [("run_checkout", self.run_dir(h) / "checkout"), ("peer_state", self.root),
+                 *(("product_clone", clone) for clone in self.settings.repositories.values()),
+                 ("runtime", Path(sys.prefix)), ("home", Path(os.path.expanduser("~")))]
+        return next((name for name, root in roots if root.is_absolute() and path.is_relative_to(root)), "other")
 
 
 def _main_exit_status(env: Mapping[str, str]) -> int | None:

@@ -257,6 +257,69 @@ def test_placed_exec_names_registered_clone_as_product_root(
     assert launched_from == list(repositories.values())
 
 
+class _Spawned(Exception):
+    """The placed launch reached its provider spawn; the test stops it there."""
+
+
+def test_placed_claude_exec_opens_only_product_paths_its_registered_clone_declares(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: a placed Claude exec opens a product-owned path the peer's registered clone need not have.
+
+    The run's product root is the peer's clone of its origin (#2333). The machinery fleet row declares no Sources
+    server, so a placed Claude read-only exec must reach its provider without reading one (#2341). A declared server
+    that is absent is an OSError, logged with a stable reason and the kind of path, never the path itself.
+    """
+    binding = build_host_layout(tmp_path / "host")
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    fake_claude = tools / "claude"
+    fake_claude.write_text(f"#!{sys.executable} -I\nimport sys\nif sys.argv[1:] == ['doctor']:\n"
+                           "    print('Managed settings (remote): not fetched \\u2014 no usable credentials')\n",
+                           encoding="utf-8")
+    fake_claude.chmod(0o700)
+    request = {"version": 1, "task_id": TASK, "run_nonce": NONCE, "mode": "read-only", "agent": "claude",
+               "model": "claude-sonnet-5-5", "effort": "high", "provider": None, "claude_account": "a",
+               "codex_account": None, "recipient": None, "options": {"placement_github_networks": "192.0.2.0/24"},
+               "hard_timeout": 600, "silence_timeout": 300, "initial_response_timeout": 300}
+    inputs = {"spec": json.dumps(request).encode(), "prompt": b"Review this public checkout."}
+    real_popen = subprocess.Popen
+
+    def popen(argv: list[str], *args: Any, **kwargs: Any) -> Any:
+        if "--placement-launch" in argv:
+            raise _Spawned(argv)
+        return real_popen(argv, *args, **kwargs)
+
+    for origin in ("https://github.com/agentic-machinery/machinery.git",
+                   "https://github.com/learn-ukrainian/learn-ukrainian.github.io.git"):
+        with monkeypatch.context() as unit:
+            unit.setenv(PRODUCT_ROOT_ENV, "")
+            for name in HOST_BINDING_ENV_VARS:
+                unit.delenv(name, raising=False)
+            unit.setenv(host_context.CONTEXT_ENV, str(binding.file))
+            unit.setenv("LU_PYTHON", str(binding.python))
+            unit.setenv("HOME", str(home))
+            unit.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+            peer = PeerHost(tmp_path / origin.rsplit("/", 1)[1], unit, origin=origin)
+            started = peer.launch(1, inputs=inputs)
+            assert started["ok"], started
+            unit.setenv("INVOCATION_ID", started["invocation_id"])
+            unit.setattr(worker.subprocess, "Popen", popen)
+            if "machinery" in origin:
+                with pytest.raises(_Spawned) as spawned:
+                    peer.host.exec(H, 1)
+                argv = spawned.value.args[0]
+                assert argv[argv.index("--mcp-config") + 1] == '{"mcpServers":{}}'
+                assert not any("mcp__sources__" in arg for arg in argv)
+            else:
+                # The curriculum row declares a Sources server; this clone lacks it.
+                assert peer.host.exec(H, 1) == 2
+                assert ("hands_serve: exec_failed: FileNotFoundError reason=ENOENT path=product_clone"
+                        in capsys.readouterr().err)
+
+
 def test_prepare_fetches_only_missing_commits(peer: PeerHost, monkeypatch: pytest.MonkeyPatch) -> None:
     """Prepare refused pins absent from the peer before giving the registered origin a chance to supply them."""
     origin = peer.root / "origin"
