@@ -502,6 +502,10 @@ _DISK_CATEGORY_METRICS = frozenset({
 })
 
 
+# Year 9999: a larger census time cannot be a real run and would overflow the date conversion.
+_MAX_EPOCH_S = 253402300799.0
+
+
 class _InvalidSeries(ValueError):
     """A census series whose name, labels or value cannot be served as given."""
 
@@ -590,6 +594,8 @@ def _int(value: float | None) -> int | None:
 
 def _shape_disk_server(server: str, row: dict, previous: dict[tuple[str, str, str], float], *, now: float) -> dict:
     last_run = row["run"].get("lu_disk_census_last_run_timestamp_seconds")
+    if last_run is not None and not 0 <= last_run <= _MAX_EPOCH_S:
+        raise _InvalidSeries("last run time")
     age = None if last_run is None else max(0.0, now - last_run)
     filesystems = []
     for fs_name, fs in sorted(row["filesystems"].items()):
@@ -658,7 +664,7 @@ def _disk_reading() -> dict:
         current = _prometheus_vector(_DISK_CURRENT_QUERY)
         week_ago = _prometheus_vector(_DISK_WEEK_AGO_QUERY)
         unreported = _prometheus_vector(_DISK_UNREPORTED_QUERY)
-    except (OSError, ValueError, AttributeError, RecursionError, http.client.HTTPException) as exc:
+    except Exception as exc:  # whatever stops the loopback read (a refused socket, a harness ban), the reading is unknown
         logger.warning("prometheus disk census read failed: %s", type(exc).__name__)
         return {**base, "status": "unknown", "reason_code": "prometheus_unreachable", "servers": [],
                 "unreported_servers": None}
