@@ -56,6 +56,7 @@ _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _STAMPED_SNAPSHOTS = re.compile(r"(?P<base>.+)\.snapshots\.(?P<tag>\d{8}T\d{6}\d*Z(?:\.\d+)?)\.archived")
 _REVIEW_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _RUN_NONCE = re.compile(r"[a-f0-9]{32}")
+_ERROR_CODE = re.compile(r"[A-Z][A-Z0-9_]{2,63}(?=:)")
 _LOG_NAME = re.compile(r"(.+)\.(?:(?:stdout|stderr)\.log|[a-f0-9]{32}\.sources\.jsonl)")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -234,7 +235,10 @@ def _ledger_refs(task_root: Path, active_slugs: dict[str, str]) -> set[str]:
         raise ValueError("unsafe lifecycle root")
     ledgers: dict[str, list[tuple[int, dict]]] = defaultdict(list)
     for directory in children:
-        if not stat.S_ISDIR(directory.lstat().st_mode):
+        mode = directory.lstat().st_mode
+        if stat.S_ISREG(mode):
+            continue  # Ledgers live only at <root>/<repository>/issue-N.json; a file here is none.
+        if not stat.S_ISDIR(mode):
             raise ValueError("unsafe lifecycle repository directory")
         for path in directory.iterdir():
             match = re.fullmatch(r"issue-([1-9][0-9]*)\.json", path.name)
@@ -283,10 +287,16 @@ def _stats_runs(task_root: Path, *, apply: bool) -> set[tuple[str, str]]:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ValueError("unsafe model stats ledger")
             for line in stream:
-                row = model_stats_rows._load_line(line)
+                # A damaged row (a torn append included) proves no run, the same as the ledger's own
+                # reader. Only a proven row lets a family go, so skipping one keeps its family
+                # (model_stats_missing).
+                try:
+                    row = model_stats_rows._load_line(line)
+                except (ValueError, RecursionError):
+                    continue
                 if (not isinstance(row, dict) or row.get("schema") != model_stats_rows.ROW_SCHEMA
                         or not _task_id(row.get("task_id")) or not model_stats_rows._well_formed(row)):
-                    raise ValueError("unreadable model stats row")
+                    continue
                 nonce = row.get("run_nonce")
                 if nonce:
                     runs.add((row["task_id"], nonce))
@@ -311,7 +321,10 @@ def _review_receipts(task_root: Path) -> set[tuple[str, str]]:
             if not _REVIEW_COMPONENT.fullmatch(review):
                 continue
             with ExitStack() as review_dir:
-                if not stat.S_ISDIR(os.stat(review, dir_fd=fd, follow_symlinks=False).st_mode):
+                mode = os.stat(review, dir_fd=fd, follow_symlinks=False).st_mode
+                if stat.S_ISREG(mode):
+                    continue  # The review server's own diagnostics file: it holds no receipt.
+                if not stat.S_ISDIR(mode):
                     raise ValueError("unsafe review receipt directory")
                 child = _open_child(fd, review, review_dir)
                 if child is None:
@@ -335,6 +348,7 @@ class KeepSet:
     stats: set[tuple[str, str]] = field(default_factory=set)
     holds: list[tuple[str, ...]] = field(default_factory=list)
     withheld: str = "none"
+    withheld_error: str = "none"
 
     def record_reason(self, task_id: str, record: dict) -> str | None:
         options = model_stats_rows._options(record)
@@ -399,9 +413,18 @@ def _keep_set(task_root: Path, *, apply: bool) -> KeepSet:
         source = "model_stats"
         keep.stats = _stats_runs(task_root, apply=apply)
     except (OSError, ValueError, RuntimeError, ImportError, subprocess.SubprocessError, release_pause.ReleasePauseError,
-            task_lifecycle.LifecycleError):
-        keep.withheld = source
+            task_lifecycle.LifecycleError) as error:
+        keep.withheld, keep.withheld_error = source, _error_code(error)
     return keep
+
+
+def _error_code(error: BaseException) -> str:
+    """Why a pass was withheld, for the public journal: a leading ``CODE:`` token, else the exception class.
+
+    Never the message itself, which can carry private detail.
+    """
+    match = _ERROR_CODE.match(str(error))
+    return match[0] if match else type(error).__name__
 
 
 @dataclass
@@ -656,6 +679,7 @@ class SweepResult:
     deleted: int = 0
     unlinked: int = 0
     errors: int = 0
+    withheld_error: str = "none"
 
 
 def sweep(task_root: Path, *, cutoff: float, apply: bool, record_cutoff: float | None = None) -> SweepResult:
@@ -678,7 +702,7 @@ def sweep(task_root: Path, *, cutoff: float, apply: bool, record_cutoff: float |
             if (child := _open_child(tasks_fd, parent, roots)) is not None:
                 fds[parent] = child
         entries = _inventory(task_root, fds, mounts)
-        result = SweepResult(entries, keep.withheld)
+        result = SweepResult(entries, keep.withheld, withheld_error=keep.withheld_error)
         families: dict[str, list[Entry]] = defaultdict(list)
         for entry in entries:
             if entry.task_id is not None:
@@ -785,6 +809,7 @@ def _receipt(
         "totals": counts,
         "held_by_reason": held,
         "withheld_source": result.withheld,
+        "withheld_error": result.withheld_error,
         "largest": [_entry_sample(entry) for entry in sorted(
             result.entries, key=lambda entry: (-entry.allocated, str(entry.path)),
         )[:20]],
@@ -814,7 +839,7 @@ def _journal(result: SweepResult, *, apply: bool, started: float) -> None:
         f"held_entries={counts['held']} held_allocated_bytes={allocated['held']} "
         f"unknown_entries={counts['unknown']} errors={result.errors} duration_s={time.monotonic() - started:.3f} "
         f"held_by_reason={','.join(f'{key}:{held[key]}' for key in sorted(held)) or 'none'} "
-        f"withheld_source={result.withheld}"
+        f"withheld_source={result.withheld} withheld_error={result.withheld_error}"
     )
 
 
@@ -866,8 +891,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         result = sweep(tasks_dir(), cutoff=as_of.timestamp() - args.min_age_days * 86400,
                        record_cutoff=as_of.timestamp() - args.record_age_days * 86400, apply=apply)
-    except (OSError, ValueError, RuntimeError, OverflowError):
-        result = SweepResult(withheld="task_inventory", errors=1)
+    except (OSError, ValueError, RuntimeError, OverflowError) as error:
+        result = SweepResult(withheld="task_inventory", errors=1, withheld_error=_error_code(error))
     if args.receipt:
         try:
             fd = os.open(args.receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)

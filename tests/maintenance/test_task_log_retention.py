@@ -685,11 +685,15 @@ def test_report_only_mode_deletes_nothing(
         assert "deleted_entries=0 " in out
 
 
-@pytest.mark.parametrize("source", ["open_prs", "driver_state"])
+@pytest.mark.parametrize("source", ["open_prs", "driver_state", "issue_lifecycle"])
 def test_keep_source_failure_deletes_nothing(
     source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Control: a failed open-PR listing or tracker read withholds the whole pass."""
+    """Control: a failed open-PR listing or tracker read withholds the whole pass.
+
+    Defect class (issue_lifecycle): the skip for a stray file widened to a link, which could hide
+    open-issue ledgers and let their tasks go.
+    """
     tasks, _, logs, _, now, _ = _setup_store(tmp_path, monkeypatch)
     old = now - timedelta(days=40)
     paths = (*_family(tasks, "eligible", old), _write_log(logs, "eligible.stdout.log", 9, mtime=old))
@@ -698,13 +702,80 @@ def test_keep_source_failure_deletes_nothing(
     def unavailable(*_args: object) -> None:
         raise RuntimeError("private source detail")
 
-    monkeypatch.setattr(task_log_retention, "fetch_open_prs" if source == "open_prs" else "_tracker_refs",
-                        unavailable, raising=False)
+    if source == "issue_lifecycle":
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        lifecycle_root = tmp_path / ".agent" / "task-lifecycle"
+        lifecycle_root.mkdir(parents=True)
+        (lifecycle_root / "linked").symlink_to(elsewhere, target_is_directory=True)
+    else:
+        monkeypatch.setattr(task_log_retention, "fetch_open_prs" if source == "open_prs" else "_tracker_refs",
+                            unavailable, raising=False)
     rc = task_log_retention.main(["--apply"])
     assert all(path.exists() for path in paths)
     assert rc == 1
     summary = _summary(capsys)
     assert summary["status"] == "withheld"
     assert summary["withheld_source"] == source
+    # The journal names why with a fixed code, never the source's own message.
+    assert summary["withheld_error"] == ("ValueError" if source == "issue_lifecycle" else "RuntimeError")
     assert summary["eligible_entries"] == "unknown"
     assert summary["deleted_entries"] == "0"
+
+
+@pytest.mark.parametrize("case", ["receipts_root_file", "lifecycle_root_file", "malformed_stats_row"])
+def test_keep_source_foreign_entry_skipped(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: one entry outside a keep source's contract withholds the whole sweep.
+
+    The entry is skipped, the unrelated family goes, and the family the entry concerns stays held.
+    """
+    tasks, _, _, _, now, _ = _setup_store(tmp_path, monkeypatch)
+    old = now - timedelta(days=40)
+    unrelated = _family(tasks, "unrelated", old)
+    match case:
+        case "receipts_root_file":
+            # The review server writes this diagnostics file beside the per-review directories.
+            receipts = task_log_retention.state_paths.review_receipts_dir(tmp_path)
+            (receipts / "review").mkdir(parents=True)
+            (receipts / "review" / "attempt.jsonl").write_text("{}\n")
+            (receipts / "receipts-root-permissions.diagnostics.txt").write_text("tightened receipts root\n")
+            kept = _family(tasks, "pending-review", old, review_attempt={"review_id": "other", "attempt_id": "a"})
+            reviewed = _family(tasks, "reviewed", old, review_attempt={"review_id": "review", "attempt_id": "attempt"})
+            expected = "review_receipt_missing"
+        case "lifecycle_root_file":
+            kept = _family(tasks, "ledger-only", old)
+            reference = _behavior_receipt_reference(kept[-1])
+            ledger = _add(_ledger(behavior_proof=True), "AC-IMPL", "behavior_proof", details=reference)
+            ledger_path = task_lifecycle.issue_lifecycle_path(tmp_path, "org/repo", 42)
+            ledger_path.parent.mkdir(parents=True)
+            task_lifecycle.write_lifecycle(ledger_path, ledger)
+            (tmp_path / ".agent" / "task-lifecycle" / "stray-hydration.json").write_text("{}")
+            monkeypatch.setattr(issue_stream_audit, "fetch_open_issues", lambda **_kwargs: [{"number": 42}])
+            reviewed = ()
+            expected = "open_issue_lifecycle"
+        case "malformed_stats_row":
+            kept = _family(tasks, "damaged", old)
+            reviewed = ()
+            expected = "model_stats_missing"
+        case _:
+            raise AssertionError(case)
+    _seed_stats(tasks)
+    if case == "malformed_stats_row":
+        rows_path = model_stats_rows.rows_path(tasks.parent)
+        lines = []
+        for line in rows_path.read_text().splitlines():
+            row = json.loads(line)
+            if row["task_id"] == "damaged":
+                row["tokens"] = None  # The shape a reader refuses.
+            lines.append(json.dumps(row) + "\n")
+        # An interrupted append leaves a torn line, closed by the next writer's newline.
+        lines.append('{"schema": "model-stats-row.v1", "task_id": "dam\n')
+        rows_path.write_text("".join(lines))
+    assert task_log_retention.main(["--apply"]) == 0
+    summary = _summary(capsys)
+    assert (summary["status"], summary["withheld_source"], summary["withheld_error"]) == ("complete", "none", "none")
+    assert all(path.exists() for path in kept)
+    assert not any(path.exists() for path in (*unrelated, *reviewed))
+    assert _held(summary)[expected] == len(kept)
