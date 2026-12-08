@@ -95,15 +95,12 @@ def _directory_entries(path: Path, *, root: bool = False) -> Iterator[Path]:
             raise
 
 
-def _scan_live_activity(ctx: MonitorContext, minutes: int) -> list[dict]:
+def _scan_live_activity(track_dirs: tuple[Path, ...], now: float) -> list[dict]:
     """Scan legacy and v6 state files for live module-level activity."""
-    now = time.time()
-    cutoff = now - (minutes * 60)
+    cutoff = now - (_LIVE_ACTIVITY_MAX_MINUTES * 60)
     activities: list[dict] = []
-    curriculum_root = ctx.roots.curriculum_root
 
-    # 1. Scan all orchestration state files modified recently
-    for track_dir in _directory_entries(curriculum_root, root=True):
+    for track_dir in track_dirs:
         orch_dir = track_dir / "orchestration"
         track = track_dir.name
         for module_dir in _directory_entries(orch_dir):
@@ -190,14 +187,13 @@ def _scan_live_activity(ctx: MonitorContext, minutes: int) -> list[dict]:
     return activities
 
 
-def _scan_recent_completions(ctx: MonitorContext, minutes: int = 60) -> list[dict]:
+def _scan_recent_completions(track_dirs: tuple[Path, ...], minutes: int = 60) -> list[dict]:
     """Scan research files created recently for a completion feed."""
     now = time.time()
     cutoff = now - (minutes * 60)
     completions: list[dict] = []
-    curriculum_root = ctx.roots.curriculum_root
 
-    for track_dir in _directory_entries(curriculum_root, root=True):
+    for track_dir in track_dirs:
         research_dir = track_dir / "research"
         track = track_dir.name
         for rf in _directory_entries(research_dir):
@@ -234,7 +230,9 @@ async def live_activity(
     """Module-level live feed: in-progress modules, recent completions, recent dispatches."""
     def collect() -> tuple[datetime, list[dict], list[dict]]:
         observed_at = datetime.now(UTC)
-        return observed_at, _scan_live_activity(ctx, _LIVE_ACTIVITY_MAX_MINUTES), _scan_recent_completions(ctx)
+        now = time.time()
+        track_dirs = tuple(_directory_entries(ctx.roots.curriculum_root, root=True))
+        return observed_at, _scan_live_activity(track_dirs, now), _scan_recent_completions(track_dirs)
 
     key = ctx_scoped_ttl_key(ctx, "comms-live-activity", ctx.roots.curriculum_root)
     try:
