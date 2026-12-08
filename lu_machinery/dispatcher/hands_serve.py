@@ -75,9 +75,9 @@ class Refusal(Exception):
 
 
 class NoAnswer(Exception):
-    """A passing condition (the host lock held too long, a systemd call that timed out) about which this server
-    proves nothing: it sends no reply, so main reads a lost reply and asks again, never a refusal an operator
-    must clear."""
+    """A passing condition about which this server proves nothing: the host lock held too long, a systemd or git
+    call that timed out, a user manager out of reach, or a start or stop whose outcome is unknown. It sends no
+    reply, so main reads a lost reply and asks again, never a refusal an operator must clear."""
 
 
 # --------------------------------------------------------------------------------------------------- settings
@@ -463,10 +463,10 @@ class Host:
                     stream.flush()
                     os.fsync(stream.fileno())
                 committed += len(chunk)
-            # A whole partial file is checked and published here, also on a resend after a crash that came between
-            # its last write and its rename: "committed == total" is never answered for an unpublished blob.
+            # A whole partial file is checked, synced and published here, also on a resend after a crash that came
+            # after its last write: "committed == total" is never answered for a blob not durably published.
             if committed == total:
-                if _file_sha256(part) != sha256:
+                if _file_sha256(part, sync=True) != sha256:
                     self._drop_input(meta_path, part)
                     raise Refusal("digest")
                 placement._mkdir_durable(final.parent, self.root)
@@ -516,7 +516,11 @@ class Host:
             gate = _read_doc(launch / "gate.json")
             if gate is not None and gate.get("gate") == "refused":
                 raise Refusal("gate_refused")
-            if done.returncode != 0 or gate is None or gate.get("gate") != "passed":
+            if done.returncode != 0:
+                # systemd-run waits for the start job; a failure here (the user manager may have dropped the call)
+                # leaves whether the unit runs unknown, so it is no answer, never a definite refusal.
+                raise NoAnswer("start_unconfirmed")
+            if gate is None or gate.get("gate") != "passed":
                 raise Refusal("start_failed")
             return {"invocation_id": gate["invocation_id"]}
 
@@ -546,8 +550,11 @@ class Host:
             for n in self.launches(h):
                 unit = placement.unit_name(h, n)
                 stopped = not self.unit_active(unit) or self._systemd("systemctl", "stop", unit).returncode == 0
-                if not stopped and self.unit_active(unit):  # a stop that failed because the unit just went is fine
-                    raise Refusal("stop_failed")
+                if not stopped and self.unit_active(unit):
+                    # A failed stop that leaves the unit active proves nothing about why (the user manager may have
+                    # dropped the call): no answer, so main asks again. A stop that failed because the unit just
+                    # went is fine.
+                    raise NoAnswer("stop_unconfirmed")
             return {}
 
     def get(self, h: str, n: int, name: str, offset: int, limit: int) -> tuple[dict[str, Any], bytes]:
@@ -589,9 +596,10 @@ class Host:
                     if self._launch_busy(h, n):
                         raise Refusal("not_collected")
             placement._write_json(self.tombstone(h), {"released": True}, root=self.root)
+            self._purge("trash")  # an earlier interrupted release's leftovers first: the rename target is free
             if run.is_dir():
                 self._move_durable(run, self.root / "trash" / h)
-            self._purge("trash")
+                self._purge("trash")
             return {}
 
     def _move_durable(self, source: Path, target: Path) -> None:
@@ -773,10 +781,13 @@ def _fd_digest(fd: int) -> dict[str, Any]:
     return {"size": size, "sha256": digest.hexdigest()}
 
 
-def _file_sha256(path: Path) -> str:
+def _file_sha256(path: Path, *, sync: bool = False) -> str:
+    """The file's sha256; with ``sync``, its data is on disk first (the bytes hashed are the bytes kept)."""
     digest = hashlib.sha256()
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     with os.fdopen(fd, "rb") as stream:
+        if sync:
+            os.fsync(stream.fileno())
         for block in iter(lambda: stream.read(1 << 20), b""):
             digest.update(block)
     return digest.hexdigest()

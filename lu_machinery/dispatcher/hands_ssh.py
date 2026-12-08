@@ -52,7 +52,6 @@ _SSH_FAILED = 255  # ssh(1): "exits with 255 if an error occurred"
 # so a later failure may follow a request the server ran. Text that could carry it before authentication (an sshd
 # banner) can only make an unreachable peer read as a lost reply, the cautious direction.
 _AUTHENTICATED = b"Authenticated to "
-_STDERR_KEEP = 64 * 1024
 # The ``hello`` mapping of the C3 placement contract (card #2279): main compares protocol and wheel with its
 # configuration and deducts the runner reservation from these figures.
 HELLO_FIELDS = ("protocol_version", "wheel_sha256", "boot_id", "available_memory_bytes", "available_cpu",
@@ -270,11 +269,14 @@ def _run(argv: list[str], stdin: bytes, timeout: float, limit: int) -> tuple[int
     except OSError:
         raise HandsUnreachable("ssh could not start") from None  # nothing reached the server
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-    out, err = bytearray(), bytearray()
+    out = bytearray()
     pending = memoryview(stdin)
+    # stderr is scanned as it streams, however much comes before the marker (an sshd banner has no size limit):
+    # only the marker's length less one byte is carried from one read to the next.
+    authenticated, carry = False, b""
 
     def result(returncode: int | None) -> tuple[int | None, bytes, bool]:
-        return returncode, bytes(out), _AUTHENTICATED in err
+        return returncode, bytes(out), authenticated
 
     try:
         with selectors.DefaultSelector() as selector:
@@ -314,7 +316,9 @@ def _run(argv: list[str], stdin: bytes, timeout: float, limit: int) -> tuple[int
                             proc.stdin.close()
                         continue
                     if stream is proc.stderr:
-                        err += block[:max(0, _STDERR_KEEP - len(err))]  # read on, keep the first part only
+                        window = carry + block
+                        authenticated = authenticated or _AUTHENTICATED in window
+                        carry = window[-(len(_AUTHENTICATED) - 1):]
                         continue
                     out += block
                     if len(out) > limit:
