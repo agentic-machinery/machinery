@@ -44,7 +44,9 @@ from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import urlsplit
 
+from lu_machinery import host_context
 from lu_machinery.common import json_depth
+from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
 from lu_machinery.dispatcher import placement
 from lu_machinery.dispatcher.placement import input_manifest_digest as inputs_digest
 
@@ -760,7 +762,7 @@ class Host:
 
     def exec(self, h: str, n: int) -> int:
         """Launch the read-only provider for the run and unit invocation that passed the gate."""
-        from lu_machinery.dispatcher import worker
+        from lu_machinery.dispatcher import worker, write_boundary
 
         try:
             run = self._open_run(h)
@@ -790,7 +792,18 @@ class Host:
             expected = placement.launch_digest(task_id, nonce, self.settings.server, n, placement.inputs_digest(blobs))
             if recorded.get("launch_digest") != expected:
                 raise Refusal("exec_input_digest_mismatch")
+            origin = identity.get("origin_url")
+            primary = self.settings.repositories.get(origin) if isinstance(origin, str) else None
+            if primary is None:
+                raise Refusal("origin_unknown")
             self._open_run(h)
+            # Validate the original host binding before selecting a product for this unit.
+            # The state projection keeps the host's durable state independent of the selected clone.
+            context_source = os.environ.get(host_context.CONTEXT_ENV, str(host_context.DEFAULT_PATH))
+            if binding := host_context.project_sandbox_state(launch):
+                os.environ[host_context.CONTEXT_ENV] = str(binding.path)
+            os.environ[write_boundary.PLACEMENT_HOST_CONTEXT_ENV] = context_source
+            os.environ[PRODUCT_ROOT_ENV] = str(primary)
             return worker.run_placed_provider(task_id=task_id, run_nonce=nonce, launch_number=n,
                                               worktree=run / "checkout", run_dir=launch / "out",
                                               peer_state=self.root, blobs=blobs)

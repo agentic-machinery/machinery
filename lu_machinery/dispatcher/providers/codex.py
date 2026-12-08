@@ -18,7 +18,7 @@ from uuid import UUID
 from lu_machinery.agent_runtime.adapters.codex import _sources_read_only_flags
 from lu_machinery.agent_runtime.adapters.codex_events import classify_provider_message, codex_outcome, parse_exec_stream
 from lu_machinery.agent_runtime.attempt_safe_read import AttemptReadError, safe_read_attempt_file
-from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
+from lu_machinery.agent_runtime.sources_read_only import sources_server_path, sources_tool_sets
 from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import jsonl_lines
 from lu_machinery.dispatcher.providers import is_ukrainian_content_task, load_product_sources_server
@@ -258,8 +258,10 @@ def _workspace_sources_transport(
 
 def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     from lu_machinery.dispatcher.checks import check_model_admission
+    from lu_machinery.dispatcher.write_boundary import PLACEMENT_HOST_CONTEXT_ENV
 
-    check_model_admission(spec.agent, spec.model, spec.mode, spec.options, spec.prompt_file.read_bytes())
+    prompt = spec.prompt_file.read_bytes()
+    check_model_admission(spec.agent, spec.model, spec.mode, spec.options, prompt)
     child_env = env.copy()
     argv = ["codex", "exec", "--json", "-C", str(spec.worktree), "-m", spec.model, "-o", str(spec.final_file)]
     if spec.options.get("output_schema_path") is not None:
@@ -283,9 +285,16 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     # Hosted connectors run on the provider's side, out of the egress proxy's sight (#7181). Sources is the
     # read-only boundary's relay for reviews; only Sources readers are enabled in either mode. A
     # workspace-write run has no boundary config, so the argv also names the server's transport.
-    sources = _sources_read_only_flags(sources_tool_sets()[0])
-    if spec.mode == "workspace-write":
-        sources = [*_workspace_sources_transport(spec, child_env), *sources]
+    placed = bool(os.environ.get(PLACEMENT_HOST_CONTEXT_ENV))
+    if spec.mode == "read-only" and placed and sources_server_path() is None:
+        if is_ukrainian_content_task(spec.options) or b"mcp__sources__" in prompt:
+            raise ValueError("codex_sources_undeclared: mcp__sources__ tools are unavailable")
+        sources = ["-c", f"mcp_servers.{SOURCES_SERVER}.enabled=false",
+                   "--disable", "plugins", "--disable", "skill_mcp_dependency_install"]
+    else:
+        sources = _sources_read_only_flags(sources_tool_sets()[0])
+        if spec.mode == "workspace-write":
+            sources = [*_workspace_sources_transport(spec, child_env), *sources]
     argv += ["--disable", "apps", *sources]
     if spec.mode in {"read-only", "workspace-write"}:
         # Read-only reviews use the supervisor's worktree/Git mounts; an inner sandbox cannot
@@ -293,7 +302,7 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         argv += ["--dangerously-bypass-approvals-and-sandbox"]
     else:
         raise ValueError(f"codex: unsupported mode {spec.mode!r}")
-    return Invocation(argv, spec.prompt_file.read_bytes(), child_env, spec.final_file)
+    return Invocation(argv, prompt, child_env, spec.final_file)
 
 
 def _fresh_failed_thread(stdout: str) -> UUID | None:
