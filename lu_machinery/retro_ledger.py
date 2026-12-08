@@ -463,20 +463,11 @@ def _positive(value: str) -> int:
     return int(value)
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="python -I -m lu_machinery.retro_ledger",
-        description=(
-            "Validate the CTO retro decision ledgers (docs/cto/retros/<date>/decisions.yaml) and list open decisions.\n"
-            "Use it in the infra CI step, in eggbot's Sunday pack and at the CTO's Monday cycle; "
-            "it never writes a ledger."
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""\
+_EPILOG = """\
 Examples:
-  python -I -m lu_machinery.retro_ledger validate docs/cto/retros --require-schema v2
-  python -I -m lu_machinery.retro_ledger validate docs/cto/retros --as-of 2026-12-13
-  python -I -m lu_machinery.retro_ledger validate docs/cto/retros --as-of 2026-12-14 --max-retro-age-days 7
+  <project python> -I -m lu_machinery.retro_ledger validate docs/cto/retros --require-schema v2
+  <project python> -I -m lu_machinery.retro_ledger validate docs/cto/retros --as-of 2026-12-13
+  <project python> -I -m lu_machinery.retro_ledger validate docs/cto/retros --as-of 2026-12-14 --max-retro-age-days 7
 
 Outputs: stdout only, one line per finding: "invalid <reason> <date>/decisions.yaml <field>: ...",
   "ledger_absent <date>", "open <id> <status> review_by <date> [DUE] owner <owner>: <change>"
@@ -489,13 +480,27 @@ Exit codes:
   2  a ledger or the retros folder is unreadable or invalid (the due list is then unresolved)
 
 Related: lu_machinery/api/cto_retros_router.py (GET /api/cto/retros, same parser);
-  agents_extensions/shared/skills/cto/references/cycle.md step 8; machinery#2309.""",
+  agents_extensions/shared/skills/cto/references/cycle.md step 8; machinery#2309."""
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="lu_machinery.retro_ledger",
+        description=(
+            "Validate the CTO retro decision ledgers (docs/cto/retros/<date>/decisions.yaml) and list open decisions.\n"
+            "Use it in the infra CI step, in eggbot's Sunday pack and at the CTO's Monday cycle; "
+            "it never writes a ledger."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=_EPILOG,
     )
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser(
         "validate",
         help="check every ledger under a retros folder and list the open decisions",
         description="Check every ledger under RETROS_DIR (rules V1-V7) and list the open decisions.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=_EPILOG,
     )
     check.add_argument("retros_dir", type=Path, help="the retros folder, e.g. docs/cto/retros in an infra checkout")
     check.add_argument(
