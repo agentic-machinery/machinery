@@ -327,7 +327,9 @@ class Disk:
         self._unlink(path, dir_fd=dir_fd)
 
     def durable_size(self, root: Path, path: Path) -> int | None:
-        """The bytes of ``path`` a power loss keeps, or None when some name from ``root`` down to it is not kept."""
+        """The bytes of ``path`` a power loss keeps, or None when it or some name from ``root`` down to it is not."""
+        if not path.exists():
+            return None
         cursor = root
         for part in path.relative_to(root).parts:
             if self.names.get(os.stat(cursor).st_ino, {}).get(part) != os.stat(cursor / part).st_ino:
@@ -336,15 +338,22 @@ class Disk:
         return self.size.get(os.stat(path).st_ino, 0 if path.is_dir() else None)
 
 
+def _bare_host(root: Path, monkeypatch: pytest.MonkeyPatch) -> hs.Host:
+    """A host on its own state root whose git is a fake that succeeds: git's checkout is outside these oracles."""
+    root.mkdir(mode=0o700, parents=True)
+    monkeypatch.setattr(hs, "_git", lambda *_args, **_kw: subprocess.CompletedProcess([], 0, b"", b""))
+    return hs.Host(hs.ServeSettings(SERVER, root, WHEEL, {ORIGIN: root / "primary"}), root / "settings.json")
+
+
+_BARE_SPEC = {"branch": "review/x", "origin_url": ORIGIN, "head": "0" * 40, "base": "0" * 40}
+
+
 def _run_with_fault(root: Path, monkeypatch: pytest.MonkeyPatch, fail_at: int | None, *,
                     crash: bool = False) -> tuple[str, Disk]:
     """Prepare, upload one three-chunk blob as ``placement.upload`` does, then release; a call that fails has no
     reply, so it is sent again as main does. Every answer must be for state already on disk. The upload's outcome
-    is ``done`` or the client's refusal of an answer below its offset. Git's checkout is outside this oracle, so
-    git is a fake that succeeds."""
-    root.mkdir(mode=0o700, parents=True)
-    host = hs.Host(hs.ServeSettings(SERVER, root, WHEEL, {ORIGIN: root / "primary"}), root / "settings.json")
-    monkeypatch.setattr(hs, "_git", lambda *_args, **_kw: subprocess.CompletedProcess([], 0, b"", b""))
+    is ``done`` or the client's refusal of an answer below its offset."""
+    host = _bare_host(root, monkeypatch)
     disk = Disk(fail_at, crash=crash)
     monkeypatch.setattr(os, "fsync", disk.fsync)
     monkeypatch.setattr(os, "unlink", disk.unlink)
@@ -360,8 +369,7 @@ def _run_with_fault(root: Path, monkeypatch: pytest.MonkeyPatch, fail_at: int | 
                 assert lost[0] <= 3
 
     disk.armed = True
-    answered(host.prepare, H, TASK, NONCE, {"branch": "review/x", "origin_url": ORIGIN, "head": "0" * 40,
-                                            "base": "0" * 40})
+    answered(host.prepare, H, TASK, NONCE, _BARE_SPEC)
     assert disk.durable_size(root, run / "run.json") is not None, fail_at
     data, inputs = b"0123456789abcd", run / "inputs"
     digest, offset, outcome = hashlib.sha256(data).hexdigest(), 0, ""
@@ -405,6 +413,54 @@ def test_answers_only_for_synced_state(tmp_path: Path, monkeypatch: pytest.Monke
         assert faulted.calls >= fail_at, fail_at
         outcomes.add(outcome)
     assert outcomes == {"done", "offset_invalid"}
+
+
+@pytest.mark.parametrize("record", ["tombstone", "fence"])
+def test_fence_answers_only_for_a_synced_tombstone_or_fence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                            record: str) -> None:
+    """Defect class: fence answered before it is durable (after a power loss the run would come back unfenced
+    although main was told it is released or fenced).
+
+    An interrupted release or stop can leave a tombstone or fence whose content is synced but whose name is not.
+    Every verb that answers from it (a fence in ``check`` or ``list``, a stop with nothing left to do, a
+    ``released`` or ``fenced`` refusal) first syncs that name.
+    """
+    def put(host: hs.Host) -> object:
+        return host.put(H, "spec", "0" * 64, 1, 0, b"x")
+
+    verbs: dict[str, tuple[Any, object]] = {
+        "check": (lambda host: host.check(H)["fence"], True),
+        "put": (put, "released" if record == "tombstone" else "fenced"),
+        "start": (lambda host: host.start(H, 1, "0" * 64), "released" if record == "tombstone" else "fenced"),
+        "prepare": (lambda host: host.prepare(H, TASK, NONCE, _BARE_SPEC),
+                    "released" if record == "tombstone" else "fenced"),
+    }
+    if record == "tombstone":
+        verbs["stop"] = (lambda host: host.stop(H, False), {})
+        verbs["get"] = (lambda host: host.get(H, 1, "seal", 0, 1), "released")
+    else:
+        verbs["list"] = (lambda host: host.list()["runs"][H]["fence"], True)
+    for verb, (call, expected) in verbs.items():
+        monkeypatch.undo()
+        host = _bare_host(tmp_path / f"{record}-{verb}", monkeypatch)
+        disk = Disk()
+        monkeypatch.setattr(os, "fsync", disk.fsync)
+        host.prepare(H, TASK, NONCE, _BARE_SPEC)
+        path = host.tombstone(H) if record == "tombstone" else host.run_dir(H) / "fence"
+        pl._mkdir_durable(path.parent, host.root)
+        staged = path.with_name(".staged")
+        staged.write_text("{}", encoding="utf-8")
+        fd = os.open(staged, os.O_RDONLY)
+        os.fsync(fd)
+        os.close(fd)
+        os.replace(staged, path)  # its directory sync never ran
+        assert disk.durable_size(host.root, path) is None
+        try:
+            answer = call(host)
+        except hs.Refusal as refusal:
+            answer = refusal.code
+        assert answer == expected, (verb, answer)
+        assert disk.durable_size(host.root, path) == 2, verb
 
 
 def test_release_answers_for_its_own_run_whatever_other_leftovers_do(tmp_path: Path,
@@ -476,8 +532,10 @@ def test_tombstones_pruned_after_retention(peer: PeerHost) -> None:
     A release sweeps tombstones older than ``tombstone_retention_s``; a recent tombstone stays, and so does an old
     one whose run directory is still there (its release never finished), so that run can never come back unfenced.
     """
-    with pytest.raises(ValueError, match="tombstone_retention_s must exceed lock_timeout_s"):
-        dataclasses.replace(peer.host.settings, tombstone_retention_s=peer.host.settings.lock_timeout_s)
+    for short in (peer.host.settings.lock_timeout_s + 1, hs.TOMBSTONE_RETENTION_MIN_S - 1):
+        with pytest.raises(ValueError, match="tombstone_retention_s must be at least a day"):
+            dataclasses.replace(peer.host.settings, tombstone_retention_s=short)
+    assert dataclasses.replace(peer.host.settings, tombstone_retention_s=hs.TOMBSTONE_RETENTION_MIN_S)
     spec = {"branch": "review/x", "origin_url": ORIGIN, "head": peer.head, "base": peer.head}
     runs = {label: (nonce, pl.run_hash(TASK, nonce)) for label, nonce in
             (("old", "a" * 32), ("recent", "b" * 32), ("unfinished", "c" * 32), ("now", "d" * 32))}
