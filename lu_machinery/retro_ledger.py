@@ -29,7 +29,7 @@ import stat
 import sys
 import unicodedata
 from collections.abc import Sequence
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -194,7 +194,8 @@ def _review_terms(raw: dict[str, Any], where: str, status: str, updated: date) -
         if raw["review_by"] is None:
             raise _Invalid(f"{where}.review_by: required while the status is open")
         review_by = _day(raw["review_by"], f"{where}.review_by")
-        if not updated < review_by <= updated + timedelta(days=REVIEW_WINDOW_DAYS):
+        # A difference of dates cannot overflow, unlike updated + 28 days near date.max.
+        if not 0 < (review_by - updated).days <= REVIEW_WINDOW_DAYS:
             raise _Invalid(f"{where}.review_by: must be after updated and at most {REVIEW_WINDOW_DAYS} days later")
     elif raw["review_by"] is not None:
         raise _Invalid(f"{where}.review_by: must be null once the status is closed")
@@ -313,7 +314,7 @@ def load_ledger(folder: Path, retro: date) -> tuple[str, list[dict[str, Any]]]:
         if set(loaded) != _TOP_KEYS:
             raise _Invalid(f"top level: must have exactly {', '.join(sorted(_TOP_KEYS))}")
         schema = loaded["schema"]
-        if schema not in _KEYS:
+        if not isinstance(schema, str) or schema not in _KEYS:
             raise _Invalid(f"schema: must be {SCHEMA_V1} or {SCHEMA_V2}")
         if _day(loaded["retro_date"], "retro_date") != retro:
             raise _Invalid("retro_date: must equal the folder date")
@@ -399,6 +400,10 @@ def validate(
     present = set(ledgers) | broken
     if not present:
         failures.append("invalid no_ledgers: no dated retro folder holds a decisions.yaml")
+    # V7 cuts at the newest retro folder, with or without its ledger: a retro that lands its
+    # documents but not its ledger still has to reconcile the rows due by it.
+    cutoff = max(retro for retro, _folder in folders) if folders else None
+    # The missed-retro check counts only ledgers: a retro folder without one is a missed ledger.
     newest = max(present) if present else None
     known = {row["id"] for _schema, rows in ledgers.values() for row in rows}
     open_rows: list[tuple[date | None, str, str]] = []
@@ -422,10 +427,10 @@ def validate(
                 continue
             review_by = None if row.get("review_by") is None else date.fromisoformat(row["review_by"])
             # V7: the newest retro reconciled every row due by it (clock-free).
-            if schema == SCHEMA_V2 and newest is not None and review_by is not None and review_by <= newest:
+            if schema == SCHEMA_V2 and cutoff is not None and review_by is not None and review_by <= cutoff:
                 failures.append(
                     f"invalid unreconciled {where} decisions[{index}].review_by: "
-                    "must be after the newest retro date; disposition the row or re-date it with evidence"
+                    "must be after the newest retro folder date; disposition the row or re-date it with evidence"
                 )
             # A v1 open row has no review date, so it is always due (fail closed).
             is_due = as_of is not None and (review_by is None or review_by <= as_of)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -53,13 +53,16 @@ def test_open_row_past_review_by_is_due_without_github_reads(tmp_path: Path, mon
 
     monkeypatch.setattr("socket.socket.connect", no_network)
     monkeypatch.setattr("subprocess.run", no_network)
-    _ledger(tmp_path, "2026-12-06", [_row("R20261206-3"), _row("R20261206-4", review_by=date(2026, 12, 20))])
+    # R20261206-5 sits at the end of the calendar: its review window must not overflow.
+    last = _row("R20261206-5", updated=date.max - timedelta(days=1), review_by=date.max)
+    _ledger(tmp_path, "2026-12-06", [_row("R20261206-3"), _row("R20261206-4", review_by=date(2026, 12, 20)), last])
 
     code, lines = retro_ledger.validate(tmp_path, require_schema="v2", as_of=date(2026, 12, 13))
 
     assert code == 1
     assert any(line.startswith("open R20261206-3 in_progress review_by 2026-12-13 DUE ") for line in lines)
     assert any(line.startswith("open R20261206-4 in_progress review_by 2026-12-20 owner ") for line in lines)
+    assert any(line.startswith("open R20261206-5 in_progress review_by 9999-12-31 owner ") for line in lines)
     assert lines[-1].endswith("1 due as of 2026-12-13")
     assert retro_ledger.validate(tmp_path, require_schema="v2", as_of=date(2026, 12, 12))[0] == 0
     # A v1 open row has no review date: however recent its update, it is due (fail closed).
@@ -72,18 +75,25 @@ def test_open_row_past_review_by_is_due_without_github_reads(tmp_path: Path, mon
 
 def test_new_retro_ledger_refuses_unreconciled_due_row(tmp_path: Path) -> None:
     """Defect class: a retro closes without a disposition for a row that was due by it (rule V7, clock-free)."""
+    unreconciled = [
+        "invalid unreconciled 2026-12-06/decisions.yaml decisions[0].review_by: must be after the newest retro "
+        "folder date; disposition the row or re-date it with evidence"
+    ]
     _ledger(tmp_path, "2026-12-06", [_row("R20261206-3")])
     assert retro_ledger.validate(tmp_path, require_schema="v2")[0] == 0
+    # The next retro's documents land without its ledger: the due row is still unreconciled.
+    (tmp_path / "2026-12-13").mkdir()
+    (tmp_path / "2026-12-13" / "changes.md").write_text("changes\n", encoding="utf-8")
+    code, lines = retro_ledger.validate(tmp_path, require_schema="v2")
+    assert code == 2
+    assert _failures(lines) == unreconciled
 
     _ledger(tmp_path, "2026-12-13", [_row("R20261213-1", "not_started", evidence=[], updated=date(2026, 12, 13),
                                           review_by=date(2026, 12, 20))])
     code, lines = retro_ledger.validate(tmp_path, require_schema="v2")
 
     assert code == 2
-    assert _failures(lines) == [
-        "invalid unreconciled 2026-12-06/decisions.yaml decisions[0].review_by: must be after the newest retro "
-        "date; disposition the row or re-date it with evidence"
-    ]
+    assert _failures(lines) == unreconciled
     _ledger(tmp_path, "2026-12-06", [_row("R20261206-3", updated=date(2026, 12, 13), review_by=date(2026, 12, 20))])
     assert retro_ledger.validate(tmp_path, require_schema="v2")[0] == 0
 
@@ -146,7 +156,7 @@ def test_partial_carry_stays_open_and_due(tmp_path: Path) -> None:
         ]
 
 
-@pytest.mark.parametrize("broken", ["malformed", "symlink"])
+@pytest.mark.parametrize("broken", ["malformed", "symlink", "schema-not-string"])
 def test_unreadable_ledger_is_unresolved_never_zero_due(tmp_path: Path, broken: str) -> None:
     """Defect class: unreadable input reads as clean, so a broken ledger reports zero due rows."""
     retros = tmp_path / "retros"
@@ -157,6 +167,8 @@ def test_unreadable_ledger_is_unresolved_never_zero_due(tmp_path: Path, broken: 
         real.write_bytes(later.read_bytes())
         later.unlink()
         later.symlink_to(real)
+    elif broken == "schema-not-string":
+        later.write_text(later.read_text(encoding="utf-8").replace("schema: retro-decisions.v2", "schema: [x]"))
     else:
         later.write_text("schema: retro-decisions.v2\nretro_date: 2026-12-06\ndecisions: [\n", encoding="utf-8")
 

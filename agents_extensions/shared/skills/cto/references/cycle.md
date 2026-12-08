@@ -195,11 +195,11 @@ never fine.
    you are their only writer. Read them with
    `curl -sS "http://127.0.0.1:8765/api/cto/retros"` (one retro: `/api/cto/retros/<YYYY-MM-DD>`;
    Monitor page `/retros` for people). At each Sunday retro, land one infra PR that adds the
-   retro's `decisions.yaml` with one row per change in its `changes.md` (the PR body says
-   "N changes, N rows") and, for every row the pack listed as due, records a disposition
-   (`status`, `status_reason`, `evidence`, `updated`) or a later `review_by` with the evidence
-   that sets it. Its CI runs `retro_ledger validate`, which refuses an open row whose
-   `review_by` is not after the newest retro. At the first cycle of each Monday UTC, on an
+   retro's folder: its documents and a `decisions.yaml` with one row per change in its
+   `changes.md` (the PR body says "N changes, N rows"). The same PR records, for every row the
+   pack listed as due, a disposition (`status`, `status_reason`, `evidence`, `updated`) or a
+   later `review_by` with the evidence that sets it. Its CI runs `retro_ledger validate`, which refuses an open row whose
+   `review_by` is not after the newest retro folder. At the first cycle of each Monday UTC, on an
    infra checkout whose `git rev-parse HEAD` equals `git ls-remote origin refs/heads/main`, run
    `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.retro_ledger validate docs/cto/retros --as-of <today>`
    and record the SHA and exit code in the tracker. On exit 1 with `retro_missed`, or exit 2,
