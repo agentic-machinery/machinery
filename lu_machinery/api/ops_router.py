@@ -1,4 +1,4 @@
-"""Read-only ops surfaces: retention plans, test slots, high-load samples and firing alerts."""
+"""Read-only ops surfaces: retention plans, test slots, high-load samples, firing alerts and the disk census."""
 
 from __future__ import annotations
 
@@ -6,6 +6,9 @@ import asyncio
 import http.client
 import json
 import logging
+import math
+import time
+import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,9 +16,12 @@ from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
 
 from lu_machinery.common import json_depth, test_slots
+from lu_machinery.hygiene import disk_census
 
 from . import load_samples, panel_values
 from .monitor_context import MonitorContext, get_ctx
+from .occupancy import PRODUCTION_LINUX_HOST_ID
+from .occupancy_sanitize import opaque_host_id
 from .state_helpers import cache_get_or_compute, cache_get_or_compute_async, cache_get_stored, ctx_scoped_ttl_key
 from .subscriptions import POOL_IDS
 
@@ -167,6 +173,18 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "DiskCritical": (
         "Storage is critically full", "Free storage is nearly gone and work may start failing.",
         "The infrastructure lane clears space now.", None),
+    "DiskCensusCategoryGrowth": (
+        "Storage category growing fast", "One kind of stored data grew much faster than usual over the last day.",
+        "The infrastructure lane finds what is writing it and whether retention should catch it.", None),
+    "DiskCensusCategoryOverLimit": (
+        "Stored data past its retention limit", "One kind of stored data holds items older than its agreed limit.",
+        "The retention job or its owner removes the expired items.", None),
+    "DiskCensusIncomplete": (
+        "Disk census is incomplete", "The disk census could not account for all used space within its tolerance.",
+        "The infrastructure lane reads the census reason and fixes access or the time budget.", None),
+    "DiskCensusStale": (
+        "Disk census has not run", "The hourly disk census has not reported for several hours.",
+        "The infrastructure lane checks the census timer and its last run.", None),
     "DriverKeeperCollectErrors": (
         "Driver keeper cannot collect state", "The service that watches drivers failed to collect their state.",
         "The infrastructure lane reads its log and repairs it.", None),
@@ -454,6 +472,233 @@ def stored_alerts(ctx: MonitorContext) -> dict | None:
     """The last alerts reading, never a new one; None before the first."""
     stored = cache_get_stored(ctx_scoped_ttl_key(ctx, "ops", "alerts"))
     return stored[0] if stored is not None and isinstance(stored[0], dict) else None
+
+
+# The host Prometheus, also loopback only. It scrapes every server's node exporter,
+# whose textfile collector serves the disk census series (hygiene.disk_census).
+PROMETHEUS_HOST = "127.0.0.1"
+PROMETHEUS_PORT = 9090
+PROMETHEUS_TIMEOUT_S = 5.0
+DISK_SCHEMA = "ops-disk-census.v1"
+DISK_TTL_S = 60.0
+# Display bound of the reading: the cache, the 30 s page cycle and the HTTP budget.
+DISK_STALE_AFTER_S = 120.0
+# A server's census runs hourly; three missed runs make its figures stale.
+DISK_CENSUS_STALE_AFTER_S = 3 * 3600.0
+_DISK_CURRENT_QUERY = '{__name__=~"lu_disk_census_.+"}'
+_DISK_WEEK_AGO_QUERY = "lu_disk_census_category_bytes offset 7d"
+# Node exporters (one per server) that serve no census: servers whose census is unknown.
+_DISK_UNREPORTED_QUERY = "count(node_uname_info unless on(instance, job) lu_disk_census_last_run_timestamp_seconds)"
+_DISK_SERVER_METRICS = frozenset({"lu_disk_census_run_duration_seconds", "lu_disk_census_last_run_timestamp_seconds"})
+_DISK_FILESYSTEM_METRICS = frozenset({
+    "lu_disk_census_filesystem_size_bytes", "lu_disk_census_filesystem_used_bytes",
+    "lu_disk_census_filesystem_unmeasured_bytes", "lu_disk_census_filesystem_unreadable_dirs",
+    "lu_disk_census_filesystem_complete",
+})
+_DISK_CATEGORY_METRICS = frozenset({
+    "lu_disk_census_category_bytes", "lu_disk_census_category_items",
+    "lu_disk_census_category_oldest_item_age_seconds", "lu_disk_census_category_retention_seconds",
+    "lu_disk_census_category_over_limit_bytes", "lu_disk_census_category_complete",
+})
+
+
+class _InvalidSeries(ValueError):
+    """A census series whose name, labels or value cannot be served as given."""
+
+
+def _prometheus_vector(query: str) -> list[dict]:
+    """One instant query against the loopback Prometheus; its result vector, raising on any malformed reply."""
+    connection = http.client.HTTPConnection(PROMETHEUS_HOST, PROMETHEUS_PORT, timeout=PROMETHEUS_TIMEOUT_S)
+    try:
+        connection.request("GET", "/api/v1/query?" + urllib.parse.urlencode({"query": query}),
+                           headers={"Accept": "application/json"})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError(f"HTTP {response.status}")
+        raw = json_depth.loads(response.read(4_000_000), max_depth=16)
+    finally:
+        connection.close()
+    data = raw.get("data") if isinstance(raw, dict) and raw.get("status") == "success" else None
+    if not isinstance(data, dict) or data.get("resultType") != "vector" or not isinstance(data.get("result"), list):
+        raise ValueError("not an instant vector")
+    return list(data["result"])
+
+
+def _series(item: object) -> tuple[str, dict[str, str], float]:
+    """Name, census labels and value of one vector element; anything else about it is dropped."""
+    metric = item.get("metric") if isinstance(item, dict) else None
+    value = item.get("value") if isinstance(item, dict) else None
+    if not isinstance(metric, dict) or not isinstance(value, list) or len(value) != 2 or not isinstance(value[1], str):
+        raise _InvalidSeries("malformed element")
+    try:
+        number = float(value[1])
+    except ValueError:
+        raise _InvalidSeries("value") from None
+    if not math.isfinite(number):
+        raise _InvalidSeries("value")
+    server = metric.get("server")
+    if not isinstance(server, str) or not opaque_host_id(server):
+        raise _InvalidSeries("server")
+    labels = {"server": server}
+    for key in ("filesystem", "category"):
+        if key in metric:
+            if not isinstance(metric[key], str) or not disk_census.NAME_PATTERN.fullmatch(metric[key]):
+                raise _InvalidSeries(key)
+            labels[key] = metric[key]
+    if "reason" in metric:
+        if metric["reason"] not in disk_census.REASONS:
+            raise _InvalidSeries("reason")
+        labels["reason"] = metric["reason"]
+    return str(metric.get("__name__", "")), labels, number
+
+
+def _disk_servers(current: list[dict], week_ago: list[dict], *, now: float) -> dict[str, dict]:
+    """Fold census series into ``server -> filesystem -> category``; a duplicate or misplaced series is refused."""
+    servers: dict[str, dict] = {}
+    seen: set[tuple] = set()
+    for item in current:
+        name, labels, value = _series(item)
+        key = (name, labels["server"], labels.get("filesystem"), labels.get("category"))
+        if key in seen:
+            raise _InvalidSeries("duplicate")  # two exporters report one server
+        seen.add(key)
+        server = servers.setdefault(labels["server"], {"run": {}, "filesystems": {}})
+        if name in _DISK_SERVER_METRICS and "filesystem" not in labels:
+            server["run"][name] = value
+        elif name in _DISK_FILESYSTEM_METRICS and "filesystem" in labels and "category" not in labels:
+            fs = server["filesystems"].setdefault(labels["filesystem"], {"values": {}, "categories": {}})
+            fs["values"][name] = value
+            if name == "lu_disk_census_filesystem_complete":
+                fs["reason"] = labels.get("reason", "none")
+        elif name in _DISK_CATEGORY_METRICS and "filesystem" in labels and "category" in labels:
+            fs = server["filesystems"].setdefault(labels["filesystem"], {"values": {}, "categories": {}})
+            fs["categories"].setdefault(labels["category"], {})[name] = value
+        else:
+            raise _InvalidSeries("unexpected series")
+    previous: dict[tuple[str, str, str], float] = {}
+    for item in week_ago:
+        name, labels, value = _series(item)
+        if "filesystem" not in labels or "category" not in labels:
+            raise _InvalidSeries("week-ago series")
+        previous[(labels["server"], labels["filesystem"], labels["category"])] = value
+    return {server: _shape_disk_server(server, row, previous, now=now) for server, row in servers.items()}
+
+
+def _int(value: float | None) -> int | None:
+    return None if value is None else round(value)
+
+
+def _shape_disk_server(server: str, row: dict, previous: dict[tuple[str, str, str], float], *, now: float) -> dict:
+    last_run = row["run"].get("lu_disk_census_last_run_timestamp_seconds")
+    age = None if last_run is None else max(0.0, now - last_run)
+    filesystems = []
+    for fs_name, fs in sorted(row["filesystems"].items()):
+        values = fs["values"]
+        used = values.get("lu_disk_census_filesystem_used_bytes")
+        unmeasured = values.get("lu_disk_census_filesystem_unmeasured_bytes")
+        complete = values.get("lu_disk_census_filesystem_complete")
+        categories = []
+        for cat_name, cat in fs["categories"].items():
+            size = cat.get("lu_disk_census_category_bytes")
+            before = previous.get((server, fs_name, cat_name))
+            retention = cat.get("lu_disk_census_category_retention_seconds")
+            age_s = cat.get("lu_disk_census_category_oldest_item_age_seconds")
+            categories.append({
+                "category": cat_name,
+                "bytes": _int(size),
+                "share": None if size is None or not used else round(size / used, 4),
+                "change_7d_bytes": None if size is None or before is None else round(size - before),
+                "items": _int(cat.get("lu_disk_census_category_items")),
+                "oldest_item_age_s": _int(age_s),
+                "retention_days": None if retention is None else round(retention / 86400, 3),
+                "over_limit_bytes": _int(cat.get("lu_disk_census_category_over_limit_bytes")),
+                "complete": cat.get("lu_disk_census_category_complete") == 1,
+            })
+        # Largest first; the unclassified remainder last.
+        categories.sort(key=lambda c: (c["category"] == disk_census.UNCLASSIFIED, -(c["bytes"] or 0), c["category"]))
+        filesystems.append({
+            "filesystem": fs_name,
+            "size_bytes": _int(values.get("lu_disk_census_filesystem_size_bytes")),
+            "used_bytes": _int(used),
+            "unmeasured_bytes": _int(unmeasured),
+            "unmeasured_share": None if unmeasured is None or not used else round(unmeasured / used, 4),
+            "unreadable_dirs": _int(values.get("lu_disk_census_filesystem_unreadable_dirs")),
+            "tolerance": disk_census.TOLERANCE,
+            "complete": complete == 1,
+            "incomplete_reason": None if complete == 1 else fs.get("reason", "unknown"),
+            "categories": categories,
+        })
+    if last_run is None:
+        status, reason = "unknown", "no_last_run"
+    elif age is not None and age > DISK_CENSUS_STALE_AFTER_S:
+        status, reason = "stale", "census_overdue"
+    else:
+        status, reason = "ok", None
+    return {
+        "server": server,
+        "status": status,
+        "reason_code": reason,
+        "census_at": None if last_run is None else panel_values.isoformat_z(datetime.fromtimestamp(last_run, UTC)),
+        "census_age_s": None if age is None else round(age),
+        "run_duration_s": row["run"].get("lu_disk_census_run_duration_seconds"),
+        "filesystems": filesystems,
+    }
+
+
+def _disk_reading() -> dict:
+    """The disk census of every server, from the census series in the loopback Prometheus.
+
+    Only names validated by the census's own rules and numbers pass; ``instance``, ``job``
+    and every other scrape label stay here. A malformed or duplicate series makes the whole
+    reading unknown rather than a partial one that reads as complete.
+    """
+    observed_at = panel_values.isoformat_z(datetime.now(UTC))
+    base = {"schema": DISK_SCHEMA, "observed_at": observed_at, "census_stale_after_s": DISK_CENSUS_STALE_AFTER_S}
+    try:
+        current = _prometheus_vector(_DISK_CURRENT_QUERY)
+        week_ago = _prometheus_vector(_DISK_WEEK_AGO_QUERY)
+        unreported = _prometheus_vector(_DISK_UNREPORTED_QUERY)
+    except (OSError, ValueError, AttributeError, RecursionError, http.client.HTTPException) as exc:
+        logger.warning("prometheus disk census read failed: %s", type(exc).__name__)
+        return {**base, "status": "unknown", "reason_code": "prometheus_unreachable", "servers": [],
+                "unreported_servers": None}
+    try:
+        servers = _disk_servers(current, week_ago, now=time.time())
+    except _InvalidSeries as exc:
+        logger.warning("disk census series refused: %s", exc)
+        return {**base, "status": "unknown", "reason_code": "invalid_series", "servers": [],
+                "unreported_servers": None}
+    if PRODUCTION_LINUX_HOST_ID not in servers:
+        servers[PRODUCTION_LINUX_HOST_ID] = {
+            "server": PRODUCTION_LINUX_HOST_ID, "status": "unknown", "reason_code": "no_census_series",
+            "census_at": None, "census_age_s": None, "run_duration_s": None, "filesystems": [],
+        }
+    count = None
+    if not unreported:
+        count = 0
+    elif len(unreported) == 1 and isinstance(unreported[0], dict):
+        value = unreported[0].get("value")
+        if isinstance(value, list) and len(value) == 2 and isinstance(value[1], str) and value[1].isdecimal():
+            count = int(value[1])
+    return {**base, "status": "ok", "reason_code": None, "servers": [servers[key] for key in sorted(servers)],
+            "unreported_servers": count}
+
+
+@router.get("/v1/disk")
+async def disk_census_reading(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """Disk use per server, filesystem and category (#2302), from the hourly census series.
+
+    ``status`` is ``unknown`` with a ``reason_code`` when Prometheus cannot be read or a
+    series is refused; a server without census series is listed as ``unknown``, and
+    ``unreported_servers`` counts node exporters that serve no census. No path is served.
+    """
+    key = await asyncio.to_thread(ctx_scoped_ttl_key, ctx, "ops", "disk")
+    reading = await cache_get_or_compute_async(key, DISK_TTL_S, _disk_reading)
+    payload = {**reading, "stale_after_s": DISK_STALE_AFTER_S}
+    return JSONResponse(content=payload, headers=panel_values.snapshot_headers(
+        panel_values.observation_age_s(payload.get("observed_at")), DISK_STALE_AFTER_S,
+        unavailable=payload.get("status") != "ok",
+    ))
 
 
 @router.get("/v1/load-samples")

@@ -201,6 +201,25 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "keep as the machinery home's alerts reading",
     ),
     RouteContract(
+        "/api/ops/v1/disk",
+        "exact",
+        "http",
+        "Disk use per server, filesystem and category (#2302): bytes, share of used, 7-day change, items, oldest item "
+        "age, retention limit and bytes over it, plus each filesystem's used, unmeasured and unreadable figures and "
+        "whether its categories add up to used bytes within the census tolerance. A server without census series is "
+        "unknown; unreported_servers counts node exporters that serve no census.",
+        f"The hourly census series ({_rel('hygiene', 'disk_census.py')}) each server's node exporter serves, read "
+        "from the loopback Prometheus; the 7-day change is the same series 7 days earlier.",
+        "60-second cache over the census's hourly runs; a server whose last run is over 3 hours old is stale. An "
+        "unreachable Prometheus or a refused series is unknown, never an empty list.",
+        ("index.html", "operators", "retention enforcement"),
+        "Complements Prometheus and its alert rules; instance, job and every other scrape label stay server-side, "
+        "and only names the census's own rules admit pass, so no host path is served.",
+        "low; read-only and path-free",
+        "keep",
+        response_schema_version="ops-disk-census.v1",
+    ),
+    RouteContract(
         "/artifacts",
         "prefix",
         "http",

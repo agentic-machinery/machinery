@@ -14,7 +14,7 @@
     <div class="title">
       <h1>Machinery</h1>
       <span class="muted" id="machinery-version" data-version="__MACHINERY_VERSION__" data-repository="__MACHINERY_REPOSITORY__"></span>
-      <p class="purpose">What needs attention now: firing alerts, unspent subscription headroom, projects, agents working now, and merge queue status.</p>
+      <p class="purpose">What needs attention now: firing alerts, unspent subscription headroom, projects, disk use by category, agents working now, and merge queue status.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -31,7 +31,7 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
-  <!-- Shared section order: blocked or broken (alerts), at risk (capacity, projects), moving (working, queue). -->
+  <!-- Shared section order: blocked or broken (alerts), at risk (capacity, projects, disk), moving (working, queue). -->
   <section class="wide stacked" id="alerts">
     <h2>Alerts firing <span class="age" id="alerts-age"></span></h2>
     <p id="alerts-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
@@ -46,6 +46,11 @@
     <h2>Projects <span class="age" id="projects-age"></span> <a class="more" href="/projects">View all projects →</a></h2>
     <p id="projects-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="projects-content">Loading…</div>
+  </section>
+  <section class="wide stacked" id="disk">
+    <h2>Disk use by category <span class="age" id="disk-age"></span></h2>
+    <p id="disk-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="disk-content">Loading…</div>
   </section>
   <section class="wide stacked" id="working">
     <h2>Working now <span class="age" id="working-age"></span> <a class="more" href="/fleet">Full fleet →</a></h2>
@@ -125,6 +130,63 @@ function renderAlerts(alerts) {
     : `<p class="ok">${info.length ? "No problems firing." : "Nothing firing."}</p>`;
   const infoBlock = info.length ? `<h3>Recent information</h3>${table(INFO_HEAD, info.map(alertRow), true)}` : "";
   return problemBlock + infoBlock + beat;
+}
+
+// The disk census (#2302): names and numbers only, one table per server filesystem.
+const DISK_HEAD = ["Category", "Size", "Share of used", "7-day change", "Oldest item", "Limit", "Over limit"];
+const GIB = 1024 ** 3;
+
+function gib(bytes, signed = false) {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes)) return null;
+  const value = (bytes / GIB).toFixed(1);
+  return signed && bytes > 0 ? `+${value} GiB` : `${value} GiB`;
+}
+
+function share(value) {
+  return typeof value === "number" && Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : null;
+}
+
+function diskRow(row) {
+  const over = typeof row.over_limit_bytes === "number" && row.over_limit_bytes > 0;
+  const name = row.category === "unclassified" ? "unclassified (in no category)" : row.category;
+  return [
+    text(row.complete ? name : `${name} (walk incomplete)`, row.complete ? "" : "warn"),
+    text(gib(row.bytes), "num"),
+    text(share(row.share), "num"),
+    text(gib(row.change_7d_bytes, true), "num"),
+    text(row.oldest_item_age_s === null ? null : span(row.oldest_item_age_s), "num"),
+    text(row.retention_days === null ? "none" : `${row.retention_days} d`),
+    text(row.over_limit_bytes === null ? null : gib(row.over_limit_bytes), over ? "warn num" : "num"),
+  ];
+}
+
+function diskFilesystem(server, fs) {
+  const used = `${gib(fs.used_bytes) || "?"} used of ${gib(fs.size_bytes) || "?"}`;
+  const gap = `${gib(fs.unmeasured_bytes) || "?"} (${share(fs.unmeasured_share) || "?"}) unmeasured`;
+  const verdict = fs.complete
+    ? `<span class="ok">categories add up within ${share(fs.tolerance)}</span>`
+    : `<span class="warn">incomplete: ${escapeHtml(String(fs.incomplete_reason || "unknown").replaceAll("_", " "))}`
+      + `${fs.unreadable_dirs ? `, ${fs.unreadable_dirs} unreadable directories` : ""}</span>`;
+  return `<h3>${escapeHtml(server.server)} · ${escapeHtml(fs.filesystem)}</h3>`
+    + `<p>${escapeHtml(used)}; ${escapeHtml(gap)}; ${verdict}.</p>`
+    + table(DISK_HEAD, (fs.categories || []).map(diskRow), true);
+}
+
+function renderDisk(disk) {
+  if (disk.status !== "ok") return unknown(disk.reason_code);
+  const blocks = (Array.isArray(disk.servers) ? disk.servers : []).map(server => {
+    if (server.status === "unknown") {
+      return `<h3>${escapeHtml(server.server)}</h3>${unknown(server.reason_code)}`;
+    }
+    const age = typeof server.census_age_s === "number" ? `census ${span(server.census_age_s)} ago` : "census age unknown";
+    const head = server.status === "stale"
+      ? `<p class="bad">Stale: ${escapeHtml(age)}; the figures below are old.</p>`
+      : `<p class="muted">${escapeHtml(age)}.</p>`;
+    return head + (server.filesystems || []).map(fs => diskFilesystem(server, fs)).join("");
+  });
+  const missing = disk.unreported_servers
+    ? `<p class="warn">${disk.unreported_servers} more server(s) run no disk census: unknown.</p>` : "";
+  return blocks.join("") + missing;
 }
 
 function resetSummaryCell(weekly, now = Date.now()) {
@@ -601,6 +663,7 @@ const PANELS = [
     onError: latest => { latest.logins = null; },
     retry: (subs, logins) => !logins || logins.state === "pending",
   },
+  {id: "disk", label: "Disk use by category", urls: ["/api/ops/v1/disk"], render: renderDisk},
   {
     id: "working",
     label: "Working now",

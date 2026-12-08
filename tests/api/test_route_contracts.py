@@ -385,6 +385,7 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
     expected_apis = {
         "index.html": {
             "/api/ops/v1/alerts",
+            "/api/ops/v1/disk",
             "/api/runtime/subscriptions",
             "/api/runtime/logins",
             "/api/delegate/active",
