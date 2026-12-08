@@ -443,18 +443,23 @@ class Host:
                 timeout = self.settings.git_timeout_s
                 if _git(primary, "check-ref-format", "--branch", spec["branch"], timeout=timeout).returncode != 0:
                     raise Refusal("request_invalid")
+                fetch_record = run / "prepare-fetch.json"
                 missing = [commit for commit in dict.fromkeys((spec["head"], spec["base"]))
                            if not _has_commit(primary, commit, timeout)]
                 if missing:
+                    # The objects can survive an interrupted transfer or outcome write. A retry must
+                    # retain evidence of that attempt even when it finds both commits locally.
+                    placement._write_json(fetch_record, {"commits": missing, "result": "pending"}, root=self.root)
                     result = _fetch_commits(primary, spec["origin_url"], missing, timeout)
                     if result == "fetched" and not all(_has_commit(primary, commit, timeout) for commit in missing):
                         result = "commit_fetch_failed"
-                    placement._write_json(run / "prepare-fetch.json", {"commits": missing, "result": result},
-                                          root=self.root)
+                    placement._write_json(fetch_record, {"commits": missing, "result": result}, root=self.root)
                     if result == "git_timeout":
                         raise NoAnswer(result)
                     if result != "fetched":
                         raise Refusal(result)
+                elif (attempt := _read_doc(fetch_record)) is not None and attempt.get("result") == "pending":
+                    placement._write_json(fetch_record, {**attempt, "result": "interrupted"}, root=self.root)
                 # A released run's checkout left runs/ but git still lists it and holds its branch until a prune:
                 # forget every checkout whose directory is gone, so only a live checkout can refuse this one.
                 _git(primary, "worktree", "prune", timeout=timeout)
