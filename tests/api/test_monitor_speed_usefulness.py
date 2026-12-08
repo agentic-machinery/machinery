@@ -385,7 +385,16 @@ def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
         assert 'class="skip" href="#main"' in page, name
         assert '<main id="main" tabindex="-1">' in page, name
         assert 'aria-label="Sites"' in page, name
-    assert (dashboards / "index.html").read_text().count('aria-live="polite"') == 5
+    index_page = (dashboards / "index.html").read_text()
+    assert index_page.count('aria-live="polite"') == 6
+    panels = re.findall(r'\bid: "([a-z]+)",\s+label:', index_page)
+    assert "disk" in panels, panels
+    live = {}
+    for tag in re.findall(r"<p\b[^>]*>", index_page):
+        attributes = dict(re.findall(r'([\w-]+)="([^"]*)"', tag))
+        live[attributes.get("id")] = attributes.get("aria-live")
+    for panel in panels:
+        assert live.get(f"{panel}-status") == "polite", panel
     assert (dashboards / "projects.html").read_text().count('aria-live="polite"') == 1
     subs_page = (dashboards / "subscriptions.html").read_text()
     assert subs_page.count('aria-live="polite"') == 1
@@ -924,6 +933,7 @@ globalThis.fetch = async (url) => {
   fetches.push(String(url));
   const map = {
     '/api/ops/v1/alerts': {age: '0', bound: '60', state: 'fresh', body: {status: 'ok', heartbeat: true, alerts: []}},
+    '/api/ops/v1/disk': {age: '0', bound: '120', state: 'fresh', body: {status: 'ok', servers: [], unreported_servers: 0}},
     '/api/runtime/subscriptions': {age: '600', bound: '900', state: 'fresh', body: {stale_after_s: 900, providers: []}},
     '/api/runtime/logins': {age: '200', bound: '900', state: 'fresh', body: {state: 'ok', accounts: []}},
     '/api/delegate/active': {age: '5', bound: '60', state: 'fresh', body: {tasks: []}},

@@ -444,6 +444,7 @@ tests/hygiene/test_check_node_modules_integrity.py
 tests/hygiene/test_check_self_symlinks.py
 tests/hygiene/test_check_venv_integrity.py
 tests/hygiene/test_codex_rollout_reconcile.py
+tests/hygiene/test_disk_census.py
 tests/hygiene/test_fetch_refspecs.py
 tests/hygiene/test_home_session_retention_check.py
 tests/hygiene/test_inventory_home_sessions.py

@@ -135,6 +135,7 @@ def _offline_bin(directory: Path) -> None:
 # a port an earlier case already recorded.
 _ROUTE_PORTS = {
     "/api/ops/v1/alerts": 9093,
+    "/api/ops/v1/disk": 9090,
     "/api/orient": 8766,
 }
 
