@@ -399,7 +399,7 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
             child_env["CURSOR_CONFIG_DIR"] = config_dir
         argv += ["--approve-mcps", "--sandbox", "disabled", "--force"]
     else:
-        raise ValueError(f"cursor_mode_unsupported: {spec.mode!r}")
+        raise ValueError(f"cursor: unsupported mode {spec.mode!r}")
     if spec.options.get("dry_run") != "True":
         # Before the provider starts: an unrecognised build never runs, and only the legacy build reviews. The
         # write boundary identifies again the executable it starts and records that build in its receipt.

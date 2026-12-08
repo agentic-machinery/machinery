@@ -319,5 +319,5 @@ def load(name: str) -> ModuleType:
     elif name == "opencode":
         from lu_machinery.dispatcher.providers import opencode as module
     else:
-        raise ValueError(f"agent_unknown: {name!r}; known: {', '.join(PROVIDERS)}")
+        raise ValueError(f"unknown agent {name!r}; known: {', '.join(PROVIDERS)}")
     return module

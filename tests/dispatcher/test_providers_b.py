@@ -497,7 +497,7 @@ def test_unknown_provider_mode_never_receives_write_or_bypass_flags(tmp_path, pr
     invocation = None
     with pytest.raises(ValueError) as exc:
         invocation = load(provider).build(spec, {"PRIVATE_ENV": "must not be echoed"})
-    assert str(exc.value) == f"{provider}_mode_unsupported: {mode!r}"
+    assert str(exc.value) == f"{provider}: unsupported mode {mode!r}"
     assert invocation is None
 
 
@@ -509,7 +509,7 @@ def test_unknown_codex_mode_never_receives_sandbox_bypass(tmp_path, mode):
     invocation = None
     with pytest.raises(ValueError) as exc:
         invocation = load("codex").build(spec, {"PRIVATE_ENV": "must not be echoed"})
-    assert str(exc.value) == f"codex_mode_unsupported: {mode!r}"
+    assert str(exc.value) == f"codex: unsupported mode {mode!r}"
     assert invocation is None
 
 

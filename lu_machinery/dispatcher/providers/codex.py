@@ -73,7 +73,7 @@ def _provider_literal_type(value: object) -> str:
         return "number"
     if isinstance(value, str):
         return "string"
-    raise ValueError("codex_output_schema_unsupported: const and enum values must be JSON scalars")
+    raise ValueError("Codex structured-output const/enum values must be JSON scalars")
 
 
 def _normalize_provider_schema_types(value: object) -> None:
@@ -165,7 +165,7 @@ def openai_strict_schema(document: dict) -> dict:
     _normalize_provider_schema_types(schema)
     _normalize_codex_strict_node(schema)
     if not isinstance(schema, dict):
-        raise ValueError("codex_output_schema_unsupported: the schema is not an object")
+        raise ValueError("codex: output schema is not an object")
     return schema
 
 
@@ -190,7 +190,7 @@ def _strict_schema_path(spec: TaskSpec, document: dict) -> str:
         os.close(fd)
     verified = safe_read_attempt_file(path, trusted_root=directory)
     if hashlib.sha256(verified).hexdigest() != derived_digest:
-        raise ValueError("codex_output_schema_unverified: the strict schema file read back differs")
+        raise ValueError("codex strict output schema verification failed")
     try:
         now = time.time()
         for stale in directory.glob("*.json"):
@@ -301,7 +301,7 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         # start under --disable-userns. Write workers run directly, as the dispatching seat.
         argv += ["--dangerously-bypass-approvals-and-sandbox"]
     else:
-        raise ValueError(f"codex_mode_unsupported: {spec.mode!r}")
+        raise ValueError(f"codex: unsupported mode {spec.mode!r}")
     return Invocation(argv, prompt, child_env, spec.final_file)
 
 

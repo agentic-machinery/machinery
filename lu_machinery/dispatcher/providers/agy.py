@@ -350,7 +350,7 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
             argv += ["--add-dir", agy_sandbox.INPUT_MOUNT]
         argv = agy_sandbox.launcher(spec, argv)
     else:
-        raise ValueError(f"agy_mode_unsupported: {spec.mode!r}")
+        raise ValueError(f"agy: unsupported mode {spec.mode!r}")
     message = {"role": "user", "content": [{"type": "text", "text": spec.prompt_file.read_bytes().decode("utf-8")}]}
     stdin = (json.dumps({"event": "user", "message": message}) + "\n").encode("utf-8")
     return Invocation(argv, stdin, env, None)

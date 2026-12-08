@@ -244,7 +244,7 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     elif spec.mode == "workspace-write":
         allowed_tools, denies = _WRITE_TOOLS, _BACKGROUND_DENIES
     else:
-        raise ValueError(f"claude_mode_unsupported: {spec.mode!r}")
+        raise ValueError(f"claude: unsupported mode {spec.mode!r}")
     if spec.mode == "read-only":
         core = rules_core.source_path(rules_core.CORE_REL)
         argv += ["--restricted", "--tools", _READ_TOOLSET, "--append-system-prompt-file", str(core)]
