@@ -223,6 +223,18 @@ def test_unreachable_placed_run_never_falls_back_to_main(world, monkeypatch):
     assert world.index.count(PEER) == 1
 
 
+@pytest.mark.parametrize("advertised", [{"protocol_version": 2}, {"wheel_sha256": "b" * 64}])
+def test_incompatible_peer_never_starts_or_falls_back_to_main(world, monkeypatch, advertised):
+    world.enable()
+    hello = world.hands.hello() | advertised
+    monkeypatch.setattr(world.hands, "hello", lambda: hello)
+    monkeypatch.setattr(worker, "_build_invocation", lambda *_: pytest.fail("a local provider was built"))
+    code, output = world.dispatch("--server", PEER)
+    assert code == 2 and "hello_mismatch" in output.err
+    assert not world.hands.audit and not world.messages
+    assert store.read(TASK, missing_ok=True) is None
+
+
 def test_private_repo_placement_never_starts_or_falls_back_to_main(world):
     world.enable()
     world.metadata["role"] = "private-code"

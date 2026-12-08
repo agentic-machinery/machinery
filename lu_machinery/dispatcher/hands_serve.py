@@ -16,8 +16,8 @@ name and the committed inputs. Its ``ExecStopPost``, which systemd runs after th
 ``$SERVICE_RESULT`` (systemd.exec(5)); it seals nothing while ``$MAINPID`` is set, since systemd unsets it once the
 main process has exited. Main addresses every launch by that unit name and never needs a process ID.
 
-The unit's main process (``exec``) refuses with ``hands_launch_unwired``: building the provider launch on this
-host and deferring its Fleet delivery to main is step 0b C3 (card #2279).
+The unit's main process (``exec``) calls the read-only provider launcher after verifying the gate and the
+uploaded inputs. Main publishes the deferred Fleet delivery after import and settlement.
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ from typing import Any, BinaryIO
 
 from lu_machinery.common import json_depth
 from lu_machinery.dispatcher import placement
+from lu_machinery.dispatcher.placement import input_manifest_digest as inputs_digest
 
 PROTOCOL = 1
 REQUEST_MAX_BYTES = 4096
@@ -176,15 +177,6 @@ def authorized_key_line(public_key: str, *, python: str, settings: str, main_add
     if str(address) != main_address or not address.is_private:  # nosemgrep: python.lang.maintainability.is-function-without-parentheses
         raise ValueError("main_address must be a canonical private IP address")
     return f'restrict,from="{address}",command="{python} -I -m {_UNIT_SELF} --settings {settings}" {public_key}'
-
-
-def inputs_digest(hashes: Mapping[str, str]) -> str:
-    """The ``inputs_sha256`` of ``placement.launch_digest`` from each input blob's name and sha256 hex digest.
-
-    Byte for byte the C3 contract's ``placement.inputs_digest(blobs)``: SHA-256 of the JSON object
-    ``{name: sha256}`` with ``sort_keys=True`` and ``separators=(",", ":")``. The gate has the digests, not the bytes.
-    """
-    return hashlib.sha256(json.dumps(dict(hashes), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 # ------------------------------------------------------------------------------------------------- requests

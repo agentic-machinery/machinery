@@ -719,8 +719,12 @@ def _sha256(data: bytes) -> str:
 
 
 def inputs_digest(blobs: Mapping[str, bytes]) -> str:
-    manifest = {name: _sha256(data) for name, data in blobs.items()}
-    return _sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+    return input_manifest_digest({name: _sha256(data) for name, data in blobs.items()})
+
+
+def input_manifest_digest(hashes: Mapping[str, str]) -> str:
+    """The launch identity's canonical digest over blob names and SHA-256 values."""
+    return _sha256(json.dumps(dict(hashes), sort_keys=True, separators=(",", ":")).encode())
 
 
 def launch_blobs(spec, record: Mapping[str, Any]) -> dict[str, bytes]:
