@@ -965,17 +965,18 @@ def github_networks() -> tuple:
 
 def _placement_github_networks() -> tuple:
     """The peer reads public egress policy data without a GitHub login or a relay."""
-    from http.client import HTTPException, HTTPSConnection
+    from http.client import HTTPException
+    from urllib.request import urlopen
 
     why = "public GitHub metadata is incomplete"
-    with contextlib.closing(HTTPSConnection("api.github.com", timeout=60)) as connection:
-        try:
-            connection.request("GET", "/meta", headers={"User-Agent": "agentic-machinery"})
-            response = connection.getresponse()
+    try:
+        with urlopen("https://api.github.com/meta", timeout=60) as response:
             data = response.read(_MAX_REQUEST + 1)
-            meta = json_depth.loads(data, max_depth=16) if response.status == 200 and len(data) <= _MAX_REQUEST else None
-        except (OSError, ValueError, HTTPException) as exc:
-            meta, why = None, f"public GitHub metadata failed: {type(exc).__name__}"
+            acceptable = (response.status == 200 and response.geturl() == "https://api.github.com/meta"
+                          and len(data) <= _MAX_REQUEST)
+        meta = json_depth.loads(data, max_depth=16) if acceptable else None
+    except (OSError, ValueError, HTTPException, RecursionError) as exc:
+        meta, why = None, f"public GitHub metadata failed: {type(exc).__name__}"
     return _github_meta_networks(meta, why)
 
 

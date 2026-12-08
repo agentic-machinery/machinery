@@ -2669,7 +2669,8 @@ def _provider_env(spec: TaskSpec) -> dict[str, str]:
 
 
 def _build_invocation(spec: TaskSpec, **options) -> Invocation:
-    return runtime_context.build(spec, _provider_env(spec), **options)
+    invocation: Invocation = runtime_context.build(spec, _provider_env(spec), **options)
+    return invocation
 
 
 def _boundary_invocation(spec: TaskSpec, invocation: Invocation, task_file: Path, **options) -> Invocation:
@@ -2744,8 +2745,9 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 start_new_session=True,
             )
             observer = getattr(providers.load(spec.agent), "terminal_result_observer", None)
+            hard_timeout, silence_timeout, initial_response_timeout = deadlines(record)
             try:
-                lingered = communicate(child, invocation, stdout_path, *deadlines(record),
+                lingered = communicate(child, invocation, stdout_path, hard_timeout, silence_timeout, initial_response_timeout,
                                        terminal_result=observer(stdout_path) if observer else None)
                 if lingered:
                     _end_lingering(child, spec)
@@ -3554,12 +3556,12 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 status, error = "cancelled", "cancelled by client"
         try:
             if placed_run is not None:
-                outcome = placed_run.read()
-                if outcome["committed"] and outcome["status"] in store.ACTIVE:
+                placed_outcome = placed_run.read()
+                if placed_outcome["committed"] and placed_outcome["status"] in store.ACTIVE:
                     # The commit owner unwound before the public record was written. It cannot publish again.
                     placed_run.recover_after_supervisor_death()
-                    outcome = placed_run.read()
-                _project_placement(record, outcome)
+                    placed_outcome = placed_run.read()
+                _project_placement(record, placed_outcome)
                 status, error, returncode, usage = record["status"], record["error"], record.get("returncode"), record.get("usage")
                 if record.get("provider_started_at") is not None:
                     record["provider_exited_at"] = store.now()

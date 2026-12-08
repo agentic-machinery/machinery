@@ -59,6 +59,8 @@ DELIVERY_BLOB = "final-delivery"
 _JSON_MAX_DEPTH = 64
 SETTINGS_ENV = "LU_PLACEMENT_SETTINGS"
 _SETTINGS_MAX_BYTES = 64 * 1024
+_PRIVATE_V4_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+_PRIVATE_V6_NETWORK = ipaddress.IPv6Network("fc00::/7")
 PLACED_AGENTS = frozenset({"claude", "codex", "cursor", "grok", "opencode"})
 PLACED_OPTIONS = frozenset({"data_class", "max_budget_usd", "max_tokens", "pr", "require_review_verdict", "review_profile",
                             "review_mode", "review_author_model", "risk"})
@@ -404,7 +406,11 @@ class PlacementConfiguration:
             raise PlacementError("placement_settings_invalid", "invalid settings metadata")
         network = ipaddress.ip_network(row["private_network_subnet_cidr"])
         address = ipaddress.ip_address(row["bind_address"])
-        if not network.is_private or address not in network:
+        private_subnet = (
+            any(network.subnet_of(space) for space in _PRIVATE_V4_NETWORKS)
+            if isinstance(network, ipaddress.IPv4Network) else network.subnet_of(_PRIVATE_V6_NETWORK)
+        )
+        if address not in network or not private_subnet:
             raise PlacementError("placement_settings_invalid", "bind address needs a private subnet")
         classes = {}
         for name, values in row["classes"].items():
