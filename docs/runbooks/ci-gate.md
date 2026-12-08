@@ -622,7 +622,7 @@ merge-group associations remain refused.
 
 ## A required job GitHub never created
 
-`scripts.publish run-rerun` reruns failed jobs only (`gh run rerun --failed`) for any failed run. When a run's conclusion is failure and every job GitHub created succeeded, the publisher refuses: the recovery evidence must name exactly those failed job ids, and that set is empty (`RECOVERY_EVIDENCE_MISMATCH` in `lu_machinery/publish/github.py`). That is the case where a required job, such as `CI Gate` or `pytest / pytest shards`, was never created. There is no publisher command for a full rerun of that failed run, and none is added.
+`scripts.publish run-rerun` reruns failed jobs only (`gh run rerun --failed`) by default. The `startup_failure` batch below and the incoherent-check-row case are the documented exceptions that request a whole rerun. When a run's conclusion is failure and every job GitHub created succeeded, the publisher refuses: the recovery evidence must name exactly those failed job ids, and that set is empty (`RECOVERY_EVIDENCE_MISMATCH` in `lu_machinery/publish/github.py`). That is the case where a required job, such as `CI Gate` or `pytest / pytest shards`, was never created. There is no publisher command for a full rerun of that failed run, and none is added.
 
 Recovery still uses the one allowance for that PR head:
 
