@@ -372,8 +372,9 @@ class PlacementConfiguration:
     classes: Mapping[str, ClassReserve] = field(default_factory=dict)
 
     @classmethod
-    def load(cls) -> PlacementConfiguration:
-        location = os.environ.get(SETTINGS_ENV)
+    def load(cls, location: str | None = None) -> PlacementConfiguration:
+        if location is None:
+            location = os.environ.get(SETTINGS_ENV)
         if not location:
             return cls(PlacementSettings())
         if not _absolute_path(location):

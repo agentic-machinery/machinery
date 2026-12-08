@@ -1308,6 +1308,7 @@ def _dispatch(args) -> int:
             record = store.new_record(spec, info, branch, sha, vars(args), binding=binding, admission_hold=hold)
             if placed:
                 record["placement_prepare"] = prepare_placement
+                record["placement_settings_file"] = os.environ[placement.SETTINGS_ENV]
             # A task dispatched from inside another task's run names that run, whose settlement then names it while
             # it still runs (worker._running_children, #12156).
             record.update(linkage)

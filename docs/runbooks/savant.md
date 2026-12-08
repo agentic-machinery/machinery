@@ -28,6 +28,9 @@ Use `dispatch --server NAME --mode read-only` for a native worker on an enabled 
 registered public repository. Omit `--server` for routine dispatches. A `manual_only` peer
 requires its name explicitly. Use `--server main` to select the main dispatcher host.
 `--dry-run` reports the placement without creating a task or reserving a worker slot.
+Set `LU_PLACEMENT_SETTINGS` to the absolute path of the host's placement settings for
+admission. Placed tasks retain that settings path so other dispatcher processes can recover
+the run and its publication after the supervisor exits.
 
 Use the returned task ID and run nonce with `dispatch wait` or `dispatch cancel`. The main
 dispatcher records the result and publishes any deferred final Fleet message after verifying

@@ -303,12 +303,23 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
     ):
         path = store.record_path(record["task_id"])
         recovered = None
+        placed_run = None
         if _placed_server(record):
             from lu_machinery.orchestration.dead_worker_state import worker_liveness
 
             if worker_liveness(record) is not False:
                 return record
-            recovered = _recover_placement(path, record)
+            try:
+                placed_run = _open_placed_run(path, record)
+            except FileNotFoundError:
+                pass  # PlacementRun.create precedes prepare and start.
+            except placement.PlacementError as exc:
+                if exc.code not in {"placement_settings_invalid", "placement_server_ineligible"}:
+                    raise
+                return record  # An observer without a peer binding cannot prove it is quiet.
+            if placed_run is not None:
+                placed_run.recover_after_supervisor_death()
+                recovered = placed_run.read()
         settled: dict | None = None
         with store.task_state_lock(path):
             current = store.read(record["task_id"], record["run_nonce"])
@@ -334,9 +345,8 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
                 settled = current
         record.clear()
         record.update(settled)
-        if recovered is not None and placement_reconcile:
-            run = _open_placed_run(path, record)
-            reconcile_placement(path.parent, run.hands, run.settings,
+        if placed_run is not None and placement_reconcile:
+            reconcile_placement(path.parent, placed_run.hands, placed_run.settings,
                                 settled_run=(record["task_id"], record["run_nonce"]))
         if "orchestrator" not in record and _finished(record):
             _release_parent_stream_if_settled(record)
@@ -2786,26 +2796,14 @@ def _placed_server(record: Mapping) -> str | None:
     return server if isinstance(server, str) and server != placement.MAIN else None
 
 
-def _open_placed_run(path: Path, record: Mapping, *, hands: placement.Hands | None = None,
-                     settings: placement.PlacementSettings | None = None) -> placement.PlacementRun:
+def _open_placed_run(path: Path, record: Mapping) -> placement.PlacementRun:
     state_path = placement.PlacementRun.record_path(placement.state_directory(path.parent),
                                                     record["task_id"], record["run_nonce"])
     if not state_path.exists():
         raise FileNotFoundError(state_path)
-    if hands is None or settings is None:
-        config = placement.PlacementConfiguration.load()
-        hands, settings = config.hands(record["placement"]["server"]), config.settings
-    return placement.PlacementRun(state_path, hands, settings, result_root=path.parent)
-
-
-def _recover_placement(path: Path, record: Mapping, *, hands: placement.Hands | None = None,
-                       settings: placement.PlacementSettings | None = None) -> dict | None:
-    try:
-        run = _open_placed_run(path, record, hands=hands, settings=settings)
-    except FileNotFoundError:
-        return None  # PlacementRun.create precedes every prepare or start.
-    run.recover_after_supervisor_death()  # includes recover_starting, with no lock held during its RPCs
-    return run.read()
+    config = placement.PlacementConfiguration.load(record.get("placement_settings_file"))
+    return placement.PlacementRun(state_path, config.hands(record["placement"]["server"]), config.settings,
+                                  result_root=path.parent)
 
 
 def _project_placement(record: dict, outcome: dict) -> None:
@@ -2874,6 +2872,14 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     if not text or not text.strip():
         run.abandon("no_deliverable", "provider returned no successful final response")
         return
+    if schema is not None:
+        from lu_machinery.agent_runtime.adapters._output_schema import json_value, structured_result
+
+        result = structured_result(json_value(text), schema, returncode=code, terminal_ok=True)
+        if not result.ok:
+            run.fail(f"{result.failure_code}: {result.stderr_excerpt}")
+            return
+        text = result.response
     refusal = provider.identity_failure(spec.model, parsed.resolved_model) if spec.agent == "claude" else None
     if refusal := refusal or _receipt_failure(record, text):
         run.fail(refusal)
@@ -3168,7 +3174,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 start_refusal = StartRefusal.SETUP
                 return
         if placed_server is not None:
-            config = placement.PlacementConfiguration.load()
+            config = placement.PlacementConfiguration.load(record.get("placement_settings_file"))
             placed_run = placement.PlacementRun.create(
                 placement.state_directory(path.parent), task_record=record, task_id=spec.task_id,
                 nonce=record["run_nonce"], server=placed_server, mode=spec.mode,

@@ -35,6 +35,7 @@ class Hands(placement.InProcessHands):
         self.linger = False
         self.fail_prepare = False
         self.hello_calls = 0
+        self.final_text = "Placed review complete."
 
     def hello(self):
         self.hello_calls += 1
@@ -121,8 +122,7 @@ class Hands(placement.InProcessHands):
         assert seal["files"] == {name: {"size": len(body), "sha256": store.digest(body)} for name, body in files.items()}
         return placement.FakeProvider(files)
 
-    @staticmethod
-    def write_outputs(receipt, record, n):
+    def write_outputs(self, receipt, record, n):
         task, nonce = record["task_id"], record["run_nonce"]
         broker = write_boundary._Broker.__new__(write_boundary._Broker)
         broker.boundary = SimpleNamespace(args=SimpleNamespace(task_id=task))
@@ -132,7 +132,7 @@ class Hands(placement.InProcessHands):
         reply = broker._fleet_publish({"channel": "cto", "sender": task, "recipient": "claude-cto",
                                        "body": "Placed review complete."})
         assert json.loads(reply["stdout"]) == {"status": "deferred"}
-        Path(record["result_file"]).write_text("Placed review complete.")
+        Path(record["result_file"]).write_text(self.final_text)
         receipt.write_text(json.dumps({
             "schema": 1, "task_id": task, "mode": "read-only", "status": "ran", "canary": {"passed": True},
             "import": {"status": "unchanged"}, "launch_id": f"{task}:{nonce}:{n}",
@@ -269,6 +269,13 @@ def test_success_and_recovery_cannot_publish_a_second_message(world, monkeypatch
             store.record_path(TASK), active, source="legacy-sweep", terminal_status="crashed",
             allowed_statuses=("running",), pid_alive=lambda _: False, resolve_head=lambda _: None,
         )[1]
+        config = Path(os.environ[placement.SETTINGS_ENV])
+        backup = config.with_suffix(".offline")
+        config.rename(backup)
+        monkeypatch.delenv(placement.SETTINGS_ENV)
+        assert cli._observe_listed(active)["status"] == "running"
+        assert len(world.messages) == 1
+        backup.rename(config)
         record, code = worker.wait(TASK, timeout=1)
         assert code == 0
     else:
@@ -278,8 +285,30 @@ def test_success_and_recovery_cannot_publish_a_second_message(world, monkeypatch
     assert record["write_boundary"]["canary_passed"] is True
     assert record["placement"]["final_delivery"]["message_id"] == "message-1"
     assert world.index.count(PEER) == 0 and world.hands.count("release") == 1
-    assert worker._recover_placement(store.record_path(TASK), record)["status"] == "done"
+    run = worker._open_placed_run(store.record_path(TASK), record)
+    run.recover_after_supervisor_death()
+    assert run.read()["status"] == "done"
     assert len(world.messages) == 1 and world.hands.provider_execs == 1
+
+
+@pytest.mark.parametrize("valid", [False, True])
+def test_placed_result_never_publishes_invalid_structured_output(world, tmp_path, valid):
+    world.enable()
+    schema = tmp_path / "schema.json"
+    schema.write_text(json.dumps({"type": "object", "properties": {"verdict": {"type": "string"}},
+                                  "required": ["verdict"]}))
+    if valid:
+        world.hands.final_text = '{ "verdict": "accept" }'
+    code, output = world.dispatch("--server", PEER, "--output-schema", str(schema))
+    assert code == 0, output.err
+    record = world.supervise()
+    if valid:
+        assert record["status"] == "done", record.get("error")
+        assert Path(record["result_file"]).read_text() == '{"verdict": "accept"}'
+        assert len(world.messages) == 1
+    else:
+        assert record["status"] == "failed" and record["error"].startswith("structured_output_invalid:")
+        assert not world.messages and not Path(record["result_file"]).exists()
 
 
 def test_cancelled_placed_run_stops_the_unit_and_cannot_publish(world):
