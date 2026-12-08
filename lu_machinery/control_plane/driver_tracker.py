@@ -41,6 +41,8 @@ OWNER_WAIT_LINK = "blocks"
 OWNER_WAIT_SUMMARY_MAX = 200
 OWNER_WAIT_BLOCKS_MAX = 20
 OWNER_WAIT_DONE_WHEN = "The owner has answered or acted on the ask"
+OWNER_ANSWER_EVENT = "owner_answer"
+OWNER_ANSWER_MAX = 500
 # Quotation marks would let an owner's words be pasted verbatim into the shared feed.
 _QUOTE_MARKS = frozenset('"\u201c\u201d\u201e\u201f\u00ab\u00bb\u2039\u203a\u300c\u300d\u300e\u300f\uff02')
 JOURNAL_TYPES = (
@@ -347,7 +349,13 @@ def change_status(conn: psycopg.Connection[DictRow], ident: str, status: str, re
     if status == "dropped" and not re.search(r"\boperator\b.*\S|\bOO-\d+\b", reason, re.IGNORECASE):
         raise ValueError("dropping requires an operator reference in --reason")
     conn.execute("SELECT set_config('driver_state.reason', %s, true)", (reason,))
-    conn.execute("UPDATE driver_state.item SET status=%s WHERE id=%s", (status, ident))
+    updated = conn.execute(
+        "UPDATE driver_state.item SET status=%s WHERE id=%s AND NOT "
+        "(kind='owner_wait' AND status IN ('done','dropped') AND %s NOT IN ('done','dropped'))",
+        (status, ident, status),
+    )
+    if updated.rowcount == 0:
+        raise ValueError("item no longer exists or cannot reopen a closed owner wait")
 
 
 def list_items(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> list[dict]:
@@ -420,7 +428,9 @@ def text(value: Any) -> str:
     return " ".join(str(value or "-").splitlines())
 
 
-def render(items: list[dict], lane: str, *, all_items: bool = False) -> str:
+def render(
+    items: list[dict], lane: str, *, all_items: bool = False, owner_answers: list[dict] | None = None
+) -> str:
     if all_items:
         return render_all(items, lane)
     active = [i for i in items if i["status"] not in {"done", "dropped"}]
@@ -444,7 +454,16 @@ def render(items: list[dict], lane: str, *, all_items: bool = False) -> str:
             f"target={text(newest['target_utc'])}\n"
             f"  {statement}\n  Done when: {text(newest['done_when'])}\n"
         ).encode()
-    lines = []
+    answers = []
+    for row in owner_answers or []:
+        entry = (
+            f"- {text(row['id'])} ({text(row['lane'])}) {text(row['statement'])}\n"
+            f"  {_format_utc(row['utc'])} {text(row['answer'])}\n"
+        )
+        answers.append(entry.encode())
+    if answers:
+        answers[0] = b"\n## Owner answers (last 24 hours)\n\n" + answers[0]
+    lines = list(answers)
     for item in active:
         if item is newest:
             continue
@@ -457,8 +476,12 @@ def render(items: list[dict], lane: str, *, all_items: bool = False) -> str:
             prefix = f"- {text(item['id'])} {text(item['alias'])} [{item['status']}] {kind}: "
             excerpt = text(item["statement"]).encode()[:200].decode("utf-8", errors="ignore")
             lines.append(f"{prefix}{excerpt}\n".encode())
+    if answers and len(lines) > len(answers):
+        lines[len(answers)] = b"\n## Open items\n\n" + lines[len(answers)]
 
     def footer(count: int) -> bytes:
+        if count and answers:
+            return f"{count} more entries omitted; use render --all for open items and show <ID> for history\n".encode()
         return f"{count} more open items omitted; use render --all\n".encode() if count else b""
 
     remaining = RENDER_LIMIT - 1 - len(header)  # main() prints a final newline.
@@ -466,7 +489,8 @@ def render(items: list[dict], lane: str, *, all_items: bool = False) -> str:
         return (header + handoff + b"".join(lines)).decode()
 
     omitted = len(lines)
-    handoff_budget = remaining - len(footer(omitted))
+    # Keep space for recent answers even when the saved handoff note needs a preview.
+    handoff_budget = remaining - len(footer(omitted)) - min(sum(map(len, answers)), remaining // 2)
     if newest and len(handoff) > handoff_budget:
         pointer = f"\nRun lu-driver-state show {text(newest['id'])} for the full note.\n".encode()
         preview = f"{heading}\n  {statement}".encode()
@@ -613,23 +637,38 @@ def owner_wait_block(ref: str) -> str:
     return ref
 
 
+def owner_wait_subject(subject: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/#-]{0,159}", subject):
+        raise argparse.ArgumentTypeError("--subject must be a stable key such as machinery#12/merge-grant")
+    return subject.lower()
+
+
 def owner_wait_add(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> str:
-    """Create one owner wait with its blocked items, or return the item a repeated alias created."""
+    """Create one open ask per subject and return the existing item on an alias retry."""
     if re.fullmatch(r"C-[0-9]{4,}", args.alias):
         raise ValueError(f"alias uses reserved item ID shape: {args.alias}")
     refuse_leading_timestamp(args.summary, datetime.now(UTC))
     blocks = list(dict.fromkeys(args.blocks))
     if len(blocks) > OWNER_WAIT_BLOCKS_MAX:
         raise ValueError(f"at most {OWNER_WAIT_BLOCKS_MAX} --blocks values are allowed")
-    # Serialize retries of one alias so a concurrent repeat returns the same item.
-    conn.execute("SELECT pg_advisory_xact_lock(hashtext('driver_state.owner_wait'), hashtext(%s))", (args.alias,))
+    # This low-volume write path checks both the global retry alias and the open subject.
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('driver_state.owner_wait'), 0)")
     existing = conn.execute(
-        "SELECT id, kind FROM driver_state.item WHERE id=%s OR alias=%s", (args.alias, args.alias)
+        "SELECT id, kind, source_ref FROM driver_state.item WHERE id=%s OR alias=%s", (args.alias, args.alias)
     ).fetchone()
     if existing is not None:
         if existing["kind"] != "owner_wait":
             raise ValueError(f"alias already exists: {args.alias}")
+        if existing["source_ref"] not in {None, args.subject}:
+            raise ValueError("this owner-wait alias belongs to a different subject")
         return cast(str, existing["id"])
+    duplicate = conn.execute(
+        "SELECT id FROM driver_state.item WHERE kind='owner_wait' AND source_ref=%s "
+        "AND status NOT IN ('done','dropped') ORDER BY created_utc, id LIMIT 1",
+        (args.subject,),
+    ).fetchone()
+    if duplicate is not None:
+        raise ValueError(f"owner wait {duplicate['id']} is already open for this subject")
     for ref in blocks:
         if ref.startswith("C-") and not conn.execute("SELECT 1 FROM driver_state.item WHERE id=%s", (ref,)).fetchone():
             raise ValueError(f"--blocks item does not exist: {ref}")
@@ -639,6 +678,7 @@ def owner_wait_add(conn: psycopg.Connection[DictRow], args: argparse.Namespace) 
         lane=args.lane,
         kind="owner_wait",
         statement=args.summary,
+        source_ref=args.subject,
         owner=args.actor,
         done_when=OWNER_WAIT_DONE_WHEN,
     )
@@ -657,21 +697,51 @@ _RESOLVED_AT = (
 )
 
 
-def owner_wait_resolve(conn: psycopg.Connection[DictRow], ident: str, reason: str) -> dict:
+def owner_wait_resolve(conn: psycopg.Connection[DictRow], ident: str, reason: str, *, answer: bool = False) -> dict:
     """Mark an owner wait done once; repeating the call changes nothing and returns the same time."""
     row = conn.execute("SELECT kind, status FROM driver_state.item WHERE id=%s FOR UPDATE", (ident,)).fetchone()
     if row is None:
         raise ValueError("item no longer exists")
     if row["kind"] != "owner_wait":
-        raise ValueError("owner-wait resolve accepts only owner_wait items")
+        raise ValueError("owner-wait answer and resolve accept only owner_wait items")
+    if answer:
+        previous = conn.execute(
+            "SELECT to_value FROM driver_state.event WHERE item_id=%s AND what=%s",
+            (ident, OWNER_ANSWER_EVENT),
+        ).fetchone()
+        if previous is not None and previous["to_value"] != reason:
+            raise ValueError("an owner answer was already recorded for this ask")
+        if previous is None:
+            if row["status"] == "dropped":
+                raise ValueError("cannot record an owner answer on a dropped ask")
+            record_event(conn, ident, OWNER_ANSWER_EVENT, "", reason)
     if row["status"] not in {"done", "dropped"}:
-        record_evidence(conn, ident, "The owner resolved the ask", "owner-wait resolve", reason)
+        if answer:
+            reason = "Owner answer recorded"
+        else:
+            record_evidence(conn, ident, "The owner resolved the ask", "owner-wait resolve", reason)
         change_status(conn, ident, "done", reason)
     resolved = conn.execute(
         f"SELECT {_RESOLVED_AT} AS resolved_at FROM driver_state.item i WHERE i.id=%s", (ident,)
     ).fetchone()
     resolved_at = resolved["resolved_at"] if resolved else None
     return {"id": ident, "resolved_at": _format_utc(resolved_at) if resolved_at else None}
+
+
+def recent_owner_answers(conn: psycopg.Connection[DictRow]) -> list[dict]:
+    return conn.execute(
+        "SELECT i.id, i.lane, i.statement, e.utc, e.to_value AS answer "
+        "FROM driver_state.event e JOIN driver_state.item i ON i.id=e.item_id "
+        "WHERE i.kind='owner_wait' AND e.what=%s AND e.utc >= now() - interval '24 hours' "
+        "ORDER BY e.utc DESC, i.id",
+        (OWNER_ANSWER_EVENT,),
+    ).fetchall()
+
+
+def owner_wait_answer(answer: str) -> str:
+    if not answer.strip() or len(answer) > OWNER_ANSWER_MAX or not answer.isprintable():
+        raise argparse.ArgumentTypeError(f"--answer must be one printable line of 1 to {OWNER_ANSWER_MAX} characters")
+    return answer
 
 
 def owner_wait_list(conn: psycopg.Connection[DictRow]) -> dict:
@@ -713,21 +783,26 @@ def owner_wait_parser(subs: argparse._SubParsersAction) -> None:
             f"Example:\n  .venv/bin/python -m lu_machinery.control_plane.driver_tracker owner-wait {example}\n\n"
             f"Outputs: {outputs}\n"
             "Exit codes: 0 success, 2 invalid or refused input, 3 database operation failed.\n"
-            "Related: the Monitor reads owner-wait list --json; resolve keeps the audited status history."
+            "Related: the Monitor reads owner-wait list --json; show displays the audited item history."
         )
 
     create = commands.add_parser(
         "add",
-        description="Record one ask waiting on the owner. A repeated alias prints the existing item ID.",
+        description="Record one open ask per subject across all lanes. A repeated alias prints the existing item ID.",
         epilog=epilog(
-            "add --lane infra --alias ask-merge-grant --summary 'Approve the queue grant' --blocks machinery#12",
-            "Print the item ID to stdout.",
+            "add --lane infra --alias ask-merge-grant --subject 'machinery#12/merge-grant' "
+            "--summary 'Approve the queue grant' --blocks machinery#12",
+            "Print the item ID to stdout. Report the existing item on stderr if the subject is already open.",
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
     )
     create.add_argument("--lane", required=True, type=owner_wait_lane, help="Lane the ask blocks, e.g. infra")
     create.add_argument("--alias", required=True, help="Unique retry key for this ask, e.g. ask-merge-grant")
+    create.add_argument(
+        "--subject", required=True, type=owner_wait_subject,
+        help="Stable question key shared by every lane, e.g. machinery#12/merge-grant (case-insensitive)",
+    )
     create.add_argument(
         "--summary",
         required=True,
@@ -744,13 +819,28 @@ def owner_wait_parser(subs: argparse._SubParsersAction) -> None:
     )
     done = commands.add_parser(
         "resolve",
-        description="Mark an owner wait done with evidence. Repeating it changes nothing.",
+        description="Close an owner wait with evidence. Use answer to record an owner's reply.",
         epilog=epilog("resolve ask-merge-grant --reason 'Grant recorded'", "Print id and resolved_at as JSON."),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
     )
     done.add_argument("id", help="Item ID or alias, e.g. C-0001")
     done.add_argument("--reason", required=True, help="Why the ask is resolved; kept in history, never shown")
+    answered = commands.add_parser(
+        "answer",
+        description="Record the owner's answer in item history and close the ask in the same transaction.",
+        epilog=epilog(
+            "answer ask-merge-grant --answer 'Approved for this release'",
+            "Print id and resolved_at as JSON. The next startup render includes the answer.",
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    answered.add_argument("id", help="Item ID or alias, e.g. C-0001")
+    answered.add_argument(
+        "--answer", required=True, type=owner_wait_answer,
+        help=f"Paraphrase the answer in one line of at most {OWNER_ANSWER_MAX} characters",
+    )
     listing = commands.add_parser(
         "list",
         description="List open owner waits on every lane, oldest first.",
@@ -759,7 +849,7 @@ def owner_wait_parser(subs: argparse._SubParsersAction) -> None:
         allow_abbrev=False,
     )
     listing.add_argument("--json", action="store_true", required=True, help="Emit owner_wait.v1 JSON")
-    for command in (create, done, listing):
+    for command in (create, done, answered, listing):
         command.add_argument(
             "--actor",
             default=os.environ.get("LU_INBOX_WORKER") or os.environ.get("LU_DRIVER_STATE_ACTOR") or getpass.getuser(),
@@ -1100,7 +1190,10 @@ def execute(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> tupl
         context(conn, args.actor)
         if args.owner_wait_verb == "add":
             return owner_wait_add(conn, args), 0
-        return owner_wait_resolve(conn, resolve(conn, args.id), args.reason), 0
+        ident = resolve(conn, args.id)
+        if args.owner_wait_verb == "answer":
+            return owner_wait_resolve(conn, ident, args.answer, answer=True), 0
+        return owner_wait_resolve(conn, ident, args.reason), 0
     if args.verb == "add" and args.kind == "owner_wait":
         raise ValueError("create owner waits with owner-wait add")
     if args.verb in {"add", "note"}:
@@ -1136,7 +1229,8 @@ def execute(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> tupl
             )
         items = list_items(conn, args)
         if verb == "render":
-            return render(items, args.lane, all_items=full_view), 0
+            answers = None if full_view else recent_owner_answers(conn)
+            return render(items, args.lane, all_items=full_view, owner_answers=answers), 0
         return items if args.json else "\n".join(
             f"{text(i['id'])} {text(i['alias'])} {text(i['lane'])} {i['kind']} {i['status']} {text(i['owner'])} | {text(i['statement'])}"
             for i in items
@@ -1191,8 +1285,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.verb == "check" and args.tasks_dir is None:
             raise ValueError("DRIVER_STATE_TASKS_DIR_UNSET: set LU_TASKS_DIR or pass --tasks-dir")
         with connect() as conn:
-            if args.verb == "add" and args.kind == "handoff_note":
-                # The supersession query must see handoffs committed while the lock waited.
+            if args.verb == "render":
+                # Read open asks and answers from the same snapshot.
+                conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+            if (args.verb == "add" and args.kind == "handoff_note") or (
+                args.verb == "owner-wait" and args.owner_wait_verb != "list"
+            ):
+                # Read writes committed by the previous holder of the advisory or row lock.
                 conn.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
             output, code = execute(conn, args)
         # Commit (including deferred constraints) must succeed before printing success.
