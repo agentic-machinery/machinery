@@ -114,10 +114,11 @@ def test_budget_overrun_is_incomplete_and_withholds_partial_bytes(fs: Path, tmp_
     """Defect class: a walk cut short by the time budget is reported as a complete, smaller category."""
     monkeypatch.setattr(disk_census, "_DEADLINE_STRIDE", 1)
     ticks = iter(range(10_000))
-    settings = _settings(fs, tmp_path / "out.prom", budget=3)
+    settings = _settings(fs, tmp_path / "out.prom", budget=10)
     [result] = disk_census.run_census(settings, clock=lambda: float(next(ticks)), statvfs=_statvfs(_allocated(fs)))
     assert not result.complete and result.reason == disk_census.REASON_BUDGET
-    assert not all(category.complete for category in result.categories)
+    # The budget stops a walk midway, so a category holds bytes it must not publish.
+    assert any(category.bytes and not category.complete for category in result.categories)
     document = disk_census.summary(settings, [result], now=0.0, duration_s=1.0)
     families = {f.name: f for f in text_string_to_metric_families(disk_census.render_prometheus(document))}
     complete = {s.labels["category"]: s.value for s in families["lu_disk_census_category_complete"].samples}
@@ -125,6 +126,10 @@ def test_budget_overrun_is_incomplete_and_withholds_partial_bytes(fs: Path, tmp_
     assert reported == {name for name, value in complete.items() if value == 1}
     [fs_complete] = families["lu_disk_census_filesystem_complete"].samples
     assert fs_complete.value == 0 and fs_complete.labels["reason"] == disk_census.REASON_BUDGET
+    # The remainder is used minus the published bytes, so a partial walk is not counted as attributed.
+    [unmeasured] = families["lu_disk_census_filesystem_unmeasured_bytes"].samples
+    published = sum(s.value for s in families["lu_disk_census_category_bytes"].samples)
+    assert unmeasured.value == pytest.approx(result.used_bytes - published, abs=1)
 
 
 def _vector(prom_text: str, **scrape_labels: str) -> list[dict]:
@@ -172,9 +177,10 @@ def test_no_host_path_in_census_output_or_api_reading(census_run, tmp_path: Path
     assert rows["work_records"]["change_7d_bytes"] == 0 and rows["work_records"]["retention_days"] == 7
     assert reading["unreported_servers"] == 0
 
-    # A series whose label carries a path is refused as a whole, never echoed.
-    leaked = [*current, {"metric": {"__name__": "lu_disk_census_category_bytes", "server": "host-teacher",
-                                    "filesystem": "root", "category": secret}, "value": [1.0, "1"]}]
+    # A series whose label carries a path is refused as a whole, never echoed, even when well-formed otherwise.
+    leaked = [*current, *({"metric": {"__name__": name, "server": "host-teacher", "filesystem": "root",
+                                      "category": secret}, "value": [1.0, "1"]}
+                          for name in ("lu_disk_census_category_bytes", "lu_disk_census_category_complete"))]
     answers[ops_router._DISK_CURRENT_QUERY] = leaked
     refused = ops_router._disk_reading()
     assert refused["status"] == "unknown" and refused["reason_code"] == "invalid_series"

@@ -68,8 +68,9 @@ REASON_OVERCOUNT = "categories_exceed_used"
 REASON_STATVFS = "statvfs_failed"
 REASON_ROOT = "filesystem_root_unreadable"
 REASON_OFF_FILESYSTEM = "category_path_off_filesystem"
+REASON_WALK = "walk_failed"
 REASONS = (REASON_NONE, REASON_BUDGET, REASON_UNMEASURED, REASON_OVERCOUNT, REASON_STATVFS, REASON_ROOT,
-           REASON_OFF_FILESYSTEM)
+           REASON_OFF_FILESYSTEM, REASON_WALK)
 # How often (in entries) a walk checks its deadline.
 _DEADLINE_STRIDE = 2048
 
@@ -80,6 +81,10 @@ class SettingsError(ValueError):
 
 class _BudgetExceeded(Exception):
     """The run's deadline passed during a walk."""
+
+
+class _WalkFailed(Exception):
+    """A walk stopped on an error it cannot skip (its root became unreadable, or a listing failed midway)."""
 
 
 @dataclass(frozen=True)
@@ -114,6 +119,7 @@ class CategoryResult:
     oldest_item_mtime: float | None = None
     over_limit_bytes: float | None = None
     missing_paths: int = 0
+    unreadable_paths: int = 0
     complete: bool = False
 
 
@@ -128,7 +134,8 @@ class FilesystemResult:
     reason: str = REASON_NONE
 
     def measured_bytes(self) -> float:
-        return sum(category.bytes for category in self.categories)
+        """Bytes of the complete categories only: the same totals the textfile and the API publish."""
+        return sum(category.bytes for category in self.categories if category.complete)
 
     def unmeasured_bytes(self) -> float | None:
         return None if self.used_bytes is None else self.used_bytes - self.measured_bytes()
@@ -254,69 +261,179 @@ def load_settings(path: Path) -> Settings:
 
 # --------------------------------------------------------------------------------------------- walking
 
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+
+
+def _open_dir(path: str) -> int:
+    """A descriptor for directory ``path``, opened one component at a time without following any symlink.
+
+    A component that is (or becomes) a symbolic link fails the open instead of leading elsewhere.
+    """
+    fd = os.open("/", _DIR_FLAGS)
+    try:
+        for part in [p for p in path.split("/") if p]:
+            child = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _share(info: os.stat_result) -> float:
+    """Allocated bytes this directory entry carries: a file with N links carries 1/N at each link."""
+    allocated = info.st_blocks * 512
+    if stat.S_ISDIR(info.st_mode) or info.st_nlink <= 1:
+        return float(allocated)
+    return allocated / info.st_nlink
+
+
+@dataclass
+class _Root:
+    """One resolved category path: a directory descriptor, or a file named in its parent's descriptor."""
+
+    category: int
+    fd: int
+    name: str | None  # None: ``fd`` is the directory itself; else the file's name inside ``fd``
+    info: os.stat_result
+
 
 class _Walker:
-    """Walks one filesystem: never across a mount, never through a symbolic link, skipping ``prune``."""
+    """Walks one filesystem through directory descriptors (``os.fwalk``), never across a mount or a symlink.
 
-    def __init__(self, dev: int, prune: set[tuple[int, int]], deadline: float, clock: Callable[[], float]) -> None:
+    ``prune_dirs`` holds the (device, inode) of directory roots of other categories; ``prune_entries`` holds
+    (parent device, parent inode, name) of file roots, so another hard link to that file is still counted.
+    """
+
+    def __init__(self, dev: int, deadline: float, clock: Callable[[], float]) -> None:
         self.dev = dev
-        self.prune = prune
         self.deadline = deadline
         self.clock = clock
+        self.prune_dirs: set[tuple[int, int]] = set()
+        self.prune_entries: set[tuple[int, int, str]] = set()
         self.unreadable_dirs = 0
         self._ticks = 0
 
-    def _tick(self) -> None:
-        self._ticks += 1
-        if self._ticks % _DEADLINE_STRIDE == 0 and self.clock() > self.deadline:
+    def check_deadline(self) -> None:
+        if self.clock() > self.deadline:
             raise _BudgetExceeded
 
-    @staticmethod
-    def _share(info: os.stat_result) -> float:
-        allocated = info.st_blocks * 512
-        if stat.S_ISDIR(info.st_mode) or info.st_nlink <= 1:
-            return float(allocated)
-        return allocated / info.st_nlink
+    def _tick(self) -> None:
+        self._ticks += 1
+        if self._ticks % _DEADLINE_STRIDE == 0:
+            self.check_deadline()
 
-    def walk(self, root: str, root_info: os.stat_result, item_depth: int | None) -> tuple[float, list[list[float]]]:
-        """Bytes under ``root`` (itself included) and ``[bytes, newest_mtime]`` per item at ``item_depth``."""
-        total = self._share(root_info)
+    def _unreadable(self, _error: OSError) -> None:
+        self.unreadable_dirs += 1
+
+    def walk(self, root_fd: int, root_info: os.stat_result, item_depth: int) -> tuple[float, list[list[float]]]:
+        """Bytes under the directory ``root_fd`` (itself included) and ``[bytes, newest_mtime]`` per item.
+
+        An item is an entry ``item_depth`` levels below the root. The deadline is checked at every
+        directory, every :data:`_DEADLINE_STRIDE` entries and once more when the walk ends.
+        """
+        total = _share(root_info)
         items: list[list[float]] = []
-        if not stat.S_ISDIR(root_info.st_mode):
-            if item_depth is not None:
-                items.append([total, root_info.st_mtime])
-            return total, items
-        # Each frame: directory path, its depth below root, the index of the item it belongs to (or -1).
-        stack: list[tuple[str, int, int]] = [(root, 0, -1)]
-        while stack:
-            directory, depth, item = stack.pop()
-            try:
-                with os.scandir(directory) as entries:
-                    listing = list(entries)
-            except OSError:
-                self.unreadable_dirs += 1
-                continue
-            for entry in listing:
+        item_of_dir: dict[str, int] = {}
+        try:
+            total += self._walk_entries(root_fd, item_depth, items, item_of_dir)
+        except OSError as exc:
+            raise _WalkFailed(type(exc).__name__) from None
+        self.check_deadline()
+        return total, items
+
+    def _walk_entries(self, root_fd: int, item_depth: int, items: list[list[float]],
+                      item_of_dir: dict[str, int]) -> float:
+        total = 0.0
+        for dirpath, dirs, files, dirfd in os.fwalk(".", dir_fd=root_fd, follow_symlinks=False,
+                                                    onerror=self._unreadable):
+            self.check_deadline()
+            depth = dirpath.count("/")
+            item = item_of_dir.pop(dirpath, -1)
+            here = os.fstat(dirfd)
+            keep: list[str] = []
+            for name in (*dirs, *files):
                 self._tick()
                 try:
-                    info = entry.stat(follow_symlinks=False)
+                    info = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
                 except OSError:
                     continue  # vanished or unreadable entry: its bytes stay unmeasured
-                if info.st_dev != self.dev or (info.st_dev, info.st_ino) in self.prune:
+                is_dir = stat.S_ISDIR(info.st_mode)
+                if (info.st_dev != self.dev or (is_dir and (info.st_dev, info.st_ino) in self.prune_dirs)
+                        or (here.st_dev, here.st_ino, name) in self.prune_entries):
                     continue
-                size = self._share(info)
+                size = _share(info)
                 total += size
                 child_item = item
-                if item_depth is not None and depth + 1 == item_depth:
+                if depth + 1 == item_depth:
                     items.append([0.0, info.st_mtime])
                     child_item = len(items) - 1
                 if child_item >= 0:
                     record = items[child_item]
                     record[0] += size
                     record[1] = max(record[1], info.st_mtime)
-                if stat.S_ISDIR(info.st_mode):
-                    stack.append((entry.path, depth + 1, child_item))
-        return total, items
+                if is_dir:
+                    keep.append(name)
+                    if child_item >= 0:
+                        item_of_dir[f"{dirpath}/{name}"] = child_item
+            kept = set(keep)
+            dirs[:] = [name for name in dirs if name in kept]
+        return total
+
+
+def _resolve_roots(
+    fs: FilesystemSettings, dev: int, categories: list[CategoryResult], walker: _Walker,
+) -> tuple[list[_Root], str]:
+    """Open every category path without following a symlink below its configured (resolved) location."""
+    roots: list[_Root] = []
+    for index, category in enumerate(fs.categories):
+        for configured in category.paths:
+            path = os.path.realpath(configured)
+            parent, name = os.path.split(path)
+            try:
+                parent_fd = _open_dir(parent)
+            except FileNotFoundError:
+                categories[index].missing_paths += 1
+                continue
+            except OSError:
+                categories[index].unreadable_paths += 1
+                continue
+            try:
+                info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                os.close(parent_fd)
+                categories[index].missing_paths += 1
+                continue
+            except OSError:
+                os.close(parent_fd)
+                categories[index].unreadable_paths += 1
+                continue
+            if info.st_dev != dev:
+                os.close(parent_fd)
+                for root in roots:
+                    os.close(root.fd)
+                return [], REASON_OFF_FILESYSTEM
+            if stat.S_ISDIR(info.st_mode):
+                try:
+                    fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+                except OSError:
+                    categories[index].unreadable_paths += 1
+                    continue
+                finally:
+                    os.close(parent_fd)
+                opened = os.fstat(fd)
+                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    os.close(fd)  # replaced between the stat and the open
+                    categories[index].unreadable_paths += 1
+                    continue
+                walker.prune_dirs.add((opened.st_dev, opened.st_ino))
+                roots.append(_Root(index, fd, None, opened))
+            else:
+                here = os.fstat(parent_fd)
+                walker.prune_entries.add((here.st_dev, here.st_ino, name))
+                roots.append(_Root(index, parent_fd, name, info))
+    return roots, REASON_NONE
 
 
 def _census_filesystem(
@@ -332,41 +449,45 @@ def _census_filesystem(
     unclassified = CategoryResult(UNCLASSIFIED, None)
     result.categories = [*categories, unclassified]
     try:
-        root_info = os.lstat(fs.path)
+        root_fd = _open_dir(os.path.realpath(fs.path))
     except OSError:
         result.reason = REASON_ROOT
         return result
-    dev = root_info.st_dev
-    # Resolve each category path once; a path on another filesystem is a settings error at run time.
-    roots: list[tuple[int, str, os.stat_result]] = []
-    for index, category in enumerate(fs.categories):
-        for path in category.paths:
-            try:
-                info = os.lstat(path)
-            except FileNotFoundError:
-                categories[index].missing_paths += 1
-                continue
-            except OSError:
-                result.unreadable_dirs += 1
-                continue
-            if info.st_dev != dev:
-                result.reason = REASON_OFF_FILESYSTEM
-                return result
-            roots.append((index, path, info))
-    prune = {(info.st_dev, info.st_ino) for _, _, info in roots}
-    walker = _Walker(dev, prune, deadline, clock)
+    roots: list[_Root] = []
     try:
-        for index, category in enumerate(fs.categories):
-            for _, path, info in (row for row in roots if row[0] == index):
-                total, items = walker.walk(path, info, category.item_depth)
-                categories[index].bytes += total
-                _add_items(categories[index], items, now)
-            categories[index].complete = True
-        unclassified.bytes = walker.walk(fs.path, root_info, None)[0]
-        unclassified.complete = True
-    except _BudgetExceeded:
-        result.reason = REASON_BUDGET
-    result.unreadable_dirs += walker.unreadable_dirs
+        root_info = os.fstat(root_fd)
+        walker = _Walker(root_info.st_dev, deadline, clock)
+        roots, reason = _resolve_roots(fs, root_info.st_dev, categories, walker)
+        if reason != REASON_NONE:
+            result.reason = reason
+            return result
+        try:
+            for index, spec in enumerate(fs.categories):
+                for root in (row for row in roots if row.category == index):
+                    if root.name is None:
+                        total, items = walker.walk(root.fd, root.info, spec.item_depth)
+                    else:
+                        total, items = _share(root.info), [[_share(root.info), root.info.st_mtime]]
+                    categories[index].bytes += total
+                    _add_items(categories[index], items, now)
+                walker.check_deadline()
+                categories[index].complete = True
+            unclassified.bytes, items = walker.walk(root_fd, root_info, 1)
+            _add_items(unclassified, items, now)
+            unclassified.complete = True
+        except _BudgetExceeded:
+            result.reason = REASON_BUDGET
+        except _WalkFailed:
+            result.reason = REASON_WALK
+        result.unreadable_dirs = walker.unreadable_dirs + sum(c.unreadable_paths for c in categories)
+    finally:
+        for root in roots:
+            os.close(root.fd)
+        os.close(root_fd)
+    for category in categories:
+        if category.complete and category.retention_days is not None:
+            # A confirmed empty category has 0 bytes over its limit; an unreadable path leaves it unknown.
+            category.over_limit_bytes = None if category.unreadable_paths else (category.over_limit_bytes or 0.0)
     try:
         usage = statvfs(fs.path)
         result.size_bytes = int(usage.f_blocks * usage.f_frsize)
@@ -388,8 +509,6 @@ def _census_filesystem(
 
 def _add_items(category: CategoryResult, items: Iterable[list[float]], now: float) -> None:
     limit_s = None if category.retention_days is None else category.retention_days * 86400.0
-    if limit_s is not None and category.over_limit_bytes is None:
-        category.over_limit_bytes = 0.0
     for size, newest in items:
         category.items += 1
         category.oldest_item_mtime = newest if category.oldest_item_mtime is None else min(
@@ -415,6 +534,24 @@ def run_census(
 # --------------------------------------------------------------------------------------------- output
 
 
+def _category_summary(c: CategoryResult, used: int | None, now: float) -> dict[str, Any]:
+    """One category; a partial walk's figures are null, the same as the textfile and the API leave them out."""
+    figures = c.complete
+    return {
+        "category": c.name,
+        "bytes": round(c.bytes) if figures else None,
+        "share": round(c.bytes / used, 4) if figures and used else None,
+        "items": c.items if figures else None,
+        "oldest_item_age_s": (max(0, round(now - c.oldest_item_mtime))
+                              if figures and c.oldest_item_mtime is not None else None),
+        "retention_days": c.retention_days,
+        "over_limit_bytes": round(c.over_limit_bytes) if figures and c.over_limit_bytes is not None else None,
+        "missing_paths": c.missing_paths,
+        "unreadable_paths": c.unreadable_paths,
+        "complete": c.complete,
+    }
+
+
 def summary(settings: Settings, results: list[FilesystemResult], *, now: float, duration_s: float) -> dict[str, Any]:
     """The run as a path-free JSON document (names and numbers only)."""
     filesystems = []
@@ -430,17 +567,7 @@ def summary(settings: Settings, results: list[FilesystemResult], *, now: float, 
             "unreadable_dirs": fs.unreadable_dirs,
             "complete": fs.complete,
             "incomplete_reason": None if fs.complete else fs.reason,
-            "categories": [{
-                "category": c.name,
-                "bytes": round(c.bytes),
-                "share": None if not used else round(c.bytes / used, 4),
-                "items": c.items,
-                "oldest_item_age_s": None if c.oldest_item_mtime is None else max(0, round(now - c.oldest_item_mtime)),
-                "retention_days": c.retention_days,
-                "over_limit_bytes": None if c.over_limit_bytes is None else round(c.over_limit_bytes),
-                "missing_paths": c.missing_paths,
-                "complete": c.complete,
-            } for c in fs.categories],
+            "categories": [_category_summary(c, used, now) for c in fs.categories],
         })
     return {"schema": SUMMARY_SCHEMA, "server": settings.server, "observed_at": now,
             "duration_s": round(duration_s, 3), "tolerance": TOLERANCE, "filesystems": filesystems}

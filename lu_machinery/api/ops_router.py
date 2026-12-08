@@ -506,6 +506,11 @@ _DISK_CATEGORY_METRICS = frozenset({
 _MAX_EPOCH_S = 253402300799.0
 
 
+# Flags are 0 or 1; the unmeasured remainder may be negative (a double count); every other figure is a size.
+_DISK_BINARY_METRICS = frozenset({"lu_disk_census_category_complete", "lu_disk_census_filesystem_complete"})
+_DISK_SIGNED_METRICS = frozenset({"lu_disk_census_filesystem_unmeasured_bytes"})
+
+
 class _InvalidSeries(ValueError):
     """A census series whose name, labels or value cannot be served as given."""
 
@@ -549,11 +554,29 @@ def _series(item: object) -> tuple[str, dict[str, str], float]:
             if not isinstance(metric[key], str) or not disk_census.NAME_PATTERN.fullmatch(metric[key]):
                 raise _InvalidSeries(key)
             labels[key] = metric[key]
+    name = str(metric.get("__name__", ""))
     if "reason" in metric:
-        if metric["reason"] not in disk_census.REASONS:
+        if name != "lu_disk_census_filesystem_complete" or metric["reason"] not in disk_census.REASONS:
             raise _InvalidSeries("reason")
         labels["reason"] = metric["reason"]
-    return str(metric.get("__name__", "")), labels, number
+    elif name == "lu_disk_census_filesystem_complete":
+        raise _InvalidSeries("reason")
+    _check_value(name, labels, number)
+    return name, labels, number
+
+
+def _check_value(name: str, labels: dict[str, str], value: float) -> None:
+    """Each census metric's own value contract: binary flags, a reason that agrees with its flag, no negative size."""
+    if name in _DISK_BINARY_METRICS:
+        if value not in (0.0, 1.0):
+            raise _InvalidSeries("flag value")
+        if name == "lu_disk_census_filesystem_complete" and (value == 1.0) != (labels.get("reason") == "none"):
+            raise _InvalidSeries("flag and reason disagree")
+    elif name == "lu_disk_census_last_run_timestamp_seconds":
+        if not 0 <= value <= _MAX_EPOCH_S:
+            raise _InvalidSeries("last run time")
+    elif name not in _DISK_SIGNED_METRICS and value < 0:
+        raise _InvalidSeries("negative value")
 
 
 def _disk_servers(current: list[dict], week_ago: list[dict], *, now: float) -> dict[str, dict]:
@@ -573,7 +596,7 @@ def _disk_servers(current: list[dict], week_ago: list[dict], *, now: float) -> d
             fs = server["filesystems"].setdefault(labels["filesystem"], {"values": {}, "categories": {}})
             fs["values"][name] = value
             if name == "lu_disk_census_filesystem_complete":
-                fs["reason"] = labels.get("reason", "none")
+                fs["reason"] = labels["reason"]
         elif name in _DISK_CATEGORY_METRICS and "filesystem" in labels and "category" in labels:
             fs = server["filesystems"].setdefault(labels["filesystem"], {"values": {}, "categories": {}})
             fs["categories"].setdefault(labels["category"], {})[name] = value
@@ -582,9 +605,12 @@ def _disk_servers(current: list[dict], week_ago: list[dict], *, now: float) -> d
     previous: dict[tuple[str, str, str], float] = {}
     for item in week_ago:
         name, labels, value = _series(item)
-        if "filesystem" not in labels or "category" not in labels:
+        if name != "lu_disk_census_category_bytes" or "filesystem" not in labels or "category" not in labels:
             raise _InvalidSeries("week-ago series")
-        previous[(labels["server"], labels["filesystem"], labels["category"])] = value
+        old_key = (labels["server"], labels["filesystem"], labels["category"])
+        if old_key in previous:
+            raise _InvalidSeries("duplicate week-ago series")  # two exporters reported one server then
+        previous[old_key] = value
     return {server: _shape_disk_server(server, row, previous, now=now) for server, row in servers.items()}
 
 
@@ -594,8 +620,6 @@ def _int(value: float | None) -> int | None:
 
 def _shape_disk_server(server: str, row: dict, previous: dict[tuple[str, str, str], float], *, now: float) -> dict:
     last_run = row["run"].get("lu_disk_census_last_run_timestamp_seconds")
-    if last_run is not None and not 0 <= last_run <= _MAX_EPOCH_S:
-        raise _InvalidSeries("last run time")
     age = None if last_run is None else max(0.0, now - last_run)
     filesystems = []
     for fs_name, fs in sorted(row["filesystems"].items()):
@@ -603,9 +627,15 @@ def _shape_disk_server(server: str, row: dict, previous: dict[tuple[str, str, st
         used = values.get("lu_disk_census_filesystem_used_bytes")
         unmeasured = values.get("lu_disk_census_filesystem_unmeasured_bytes")
         complete = values.get("lu_disk_census_filesystem_complete")
+        if complete is None:
+            raise _InvalidSeries("filesystem without its complete flag")
         categories = []
         for cat_name, cat in fs["categories"].items():
             size = cat.get("lu_disk_census_category_bytes")
+            # The census publishes a category's figures only with complete 1, and its flag always.
+            flag = cat.get("lu_disk_census_category_complete")
+            if flag is None or (flag != 1 and len(cat) != 1):
+                raise _InvalidSeries("figures of an incomplete or unflagged category")
             before = previous.get((server, fs_name, cat_name))
             retention = cat.get("lu_disk_census_category_retention_seconds")
             age_s = cat.get("lu_disk_census_category_oldest_item_age_seconds")
@@ -631,7 +661,7 @@ def _shape_disk_server(server: str, row: dict, previous: dict[tuple[str, str, st
             "unreadable_dirs": _int(values.get("lu_disk_census_filesystem_unreadable_dirs")),
             "tolerance": disk_census.TOLERANCE,
             "complete": complete == 1,
-            "incomplete_reason": None if complete == 1 else fs.get("reason", "unknown"),
+            "incomplete_reason": None if complete == 1 else fs["reason"],
             "categories": categories,
         })
     if last_run is None:
@@ -651,6 +681,11 @@ def _shape_disk_server(server: str, row: dict, previous: dict[tuple[str, str, st
     }
 
 
+def _unknown_disk_server(server: str, reason: str) -> dict:
+    return {"server": server, "status": "unknown", "reason_code": reason, "census_at": None, "census_age_s": None,
+            "run_duration_s": None, "filesystems": []}
+
+
 def _disk_reading() -> dict:
     """The disk census of every server, from the census series in the loopback Prometheus.
 
@@ -660,25 +695,23 @@ def _disk_reading() -> dict:
     """
     observed_at = panel_values.isoformat_z(datetime.now(UTC))
     base = {"schema": DISK_SCHEMA, "observed_at": observed_at, "census_stale_after_s": DISK_CENSUS_STALE_AFTER_S}
+    # The production server is listed in every reading, unknown whenever its census cannot be read.
+    unread = [_unknown_disk_server(PRODUCTION_LINUX_HOST_ID, "no_census_series")]
     try:
         current = _prometheus_vector(_DISK_CURRENT_QUERY)
         week_ago = _prometheus_vector(_DISK_WEEK_AGO_QUERY)
         unreported = _prometheus_vector(_DISK_UNREPORTED_QUERY)
     except Exception as exc:  # whatever stops the loopback read (a refused socket, a harness ban), the reading is unknown
         logger.warning("prometheus disk census read failed: %s", type(exc).__name__)
-        return {**base, "status": "unknown", "reason_code": "prometheus_unreachable", "servers": [],
+        return {**base, "status": "unknown", "reason_code": "prometheus_unreachable", "servers": unread,
                 "unreported_servers": None}
     try:
         servers = _disk_servers(current, week_ago, now=time.time())
     except _InvalidSeries as exc:
         logger.warning("disk census series refused: %s", exc)
-        return {**base, "status": "unknown", "reason_code": "invalid_series", "servers": [],
+        return {**base, "status": "unknown", "reason_code": "invalid_series", "servers": unread,
                 "unreported_servers": None}
-    if PRODUCTION_LINUX_HOST_ID not in servers:
-        servers[PRODUCTION_LINUX_HOST_ID] = {
-            "server": PRODUCTION_LINUX_HOST_ID, "status": "unknown", "reason_code": "no_census_series",
-            "census_at": None, "census_age_s": None, "run_duration_s": None, "filesystems": [],
-        }
+    servers.setdefault(PRODUCTION_LINUX_HOST_ID, unread[0])
     count = None
     if not unreported:
         count = 0

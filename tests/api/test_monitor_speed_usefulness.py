@@ -385,7 +385,12 @@ def test_home_announces_panel_status_and_has_skip_purpose_and_sites_label():
         assert 'class="skip" href="#main"' in page, name
         assert '<main id="main" tabindex="-1">' in page, name
         assert 'aria-label="Sites"' in page, name
-    assert (dashboards / "index.html").read_text().count('aria-live="polite"') == 6
+    index_page = (dashboards / "index.html").read_text()
+    assert index_page.count('aria-live="polite"') == 6
+    panels = re.findall(r'\bid: "([a-z]+)",\s+label:', index_page)
+    assert "disk" in panels, panels
+    for panel in panels:
+        assert f'<p id="{panel}-status" class="visually-hidden" aria-live="polite"' in index_page, panel
     assert (dashboards / "projects.html").read_text().count('aria-live="polite"') == 1
     subs_page = (dashboards / "subscriptions.html").read_text()
     assert subs_page.count('aria-live="polite"') == 1
