@@ -23,7 +23,7 @@ from lu_machinery.agent_identity import normalize_seat, seat_read_aliases
 from lu_machinery.api.lane_health_redaction import REDACTION_PLACEHOLDER_RE, redact_lane_health_diagnostics
 from lu_machinery.common.task_store_paths import read_cached_task_record
 from lu_machinery.orchestration.dispatch_admission import subscription_meter
-from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME, iter_task_records
+from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME, iter_task_record_stats
 from lu_machinery.review.language_lane import is_ukrainian_review
 from lu_machinery.review.model_catalog import resolve_catalog_model_id
 from lu_machinery.secret_redactor import redact_text
@@ -280,11 +280,11 @@ def scan_lane_health(
             if directory == tasks_path or directory.exists():
                 with os.scandir(directory):
                     pass
-        for entry in iter_task_records(tasks_path, include_archive=True):
+        for entry, listed in iter_task_record_stats(tasks_path, include_archive=True):
 
             try:
                 # Fast mtime check to prevent loading massive directories
-                stat = entry.stat()
+                stat = listed or entry.stat()
                 if stat.st_mtime < cutoff_timestamp:
                     continue
 

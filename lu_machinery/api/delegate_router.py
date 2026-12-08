@@ -31,7 +31,7 @@ from lu_machinery.dispatcher.ownership import effective_scope
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection
 from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, load_fleet_repos, parse_ascii_positive_int
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME as TASK_ARCHIVE_DIR_NAME
-from lu_machinery.orchestration.task_record_store import iter_task_records
+from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
 from lu_machinery.work.sources_public import public_repository_id
 
@@ -644,6 +644,22 @@ def _sort_public_task_rows(rows: list[dict[str, Any]], limit: int | None = None)
     return [_public_task_metadata(row) for row in islice(rows, limit)]
 
 
+_TaskMatch = tuple[dict[str, Any], str, bool, float]
+
+
+def _newest_public_rows(matches: list[_TaskMatch], limit: int | None) -> list[dict[str, Any]]:
+    """:func:`_sort_public_task_rows` over the rows of ``matches``, building only the rows it returns.
+
+    A row's ``started_at`` is its summary's, so the order is the same; a page of
+    ``limit`` rows no longer formats every matching record in the store.
+    """
+    matches.sort(
+        key=lambda match: _parse_iso_datetime(match[0].get("started_at")) or datetime.min.replace(tzinfo=UTC),
+        reverse=True,
+    )
+    return [_public_task_metadata(_task_summary_row(*match)) for match in islice(matches, limit)]
+
+
 def _fleet_catalog() -> dict[str, FleetRepo]:
     try:
         return load_fleet_repos()
@@ -696,12 +712,12 @@ def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
         incomplete = True
 
     store_readable = os.access(tasks_dir, os.R_OK | os.X_OK)
-    for path in iter_task_records(
+    for path, listed in iter_task_record_stats(
         tasks_dir, include_archive=False, on_error=mark_incomplete,
     ):
         path_str = str(path)
         try:
-            file_stat = path.stat()
+            file_stat = listed or path.stat()
             fingerprint = _task_file_fingerprint(path.name, file_stat)
             entry = _TASK_STATE_CACHE.get(path_str)
             # The history scan's cache skips only an unchanged record it parsed (it has a summary)
@@ -803,7 +819,7 @@ def _delegate_task_rows_locked(
 
     repo_predicate = _normalize_repository_predicate(repository)
 
-    rows: list[dict[str, Any]] = []
+    rows: list[_TaskMatch] = []
     if not tasks_dir.exists():
         if directory_cache is not None:
             directory_cache.clear()
@@ -828,12 +844,12 @@ def _delegate_task_rows_locked(
     dirty_records: list[tuple] = []
     seen_paths: set[str] = set()
 
-    for path in iter_task_records(tasks_dir, include_archive=include_archive):
+    for path, listed in iter_task_record_stats(tasks_dir, include_archive=include_archive):
         path_str = str(path)
         seen_paths.add(path_str)
 
         try:
-            file_stat = os.stat(path_str)
+            file_stat = listed or os.stat(path_str)
             fingerprint = _task_file_fingerprint(path.name, file_stat)
         except OSError:
             generation = None
@@ -925,7 +941,7 @@ def _delegate_task_rows_locked(
         ):
             continue
 
-        rows.append(_task_summary_row(summary, derived_status, alive, file_stat.st_mtime))
+        rows.append((summary, derived_status, alive, file_stat.st_mtime))
 
     if task_generation is not None and generation is not None:
         task_generation.append(generation)
@@ -953,7 +969,7 @@ def _delegate_task_rows_locked(
             }
         )
 
-    return len(rows), _sort_public_task_rows(rows, row_limit)
+    return len(rows), _newest_public_rows(rows, row_limit)
 
 
 def list_delegate_tasks(

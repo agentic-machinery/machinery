@@ -30,7 +30,7 @@ import os
 import re
 import stat
 import threading
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -510,6 +510,36 @@ def iter_task_records(
     tool results) are not candidates. Closing the scan emits one summary for the foreign
     files its caller reported while this scan was open.
     """
+    scan = _scan_task_records(tasks_dir, include_archive, on_error, report_non_regular, with_stat=False)
+    try:
+        for path, _ in scan:
+            yield path
+    finally:
+        scan.close()  # a caller that stops early still closes the scan and gets its summary now
+
+
+def iter_task_record_stats(
+    tasks_dir: Path, *, include_archive: bool, on_error: Callable[[Path, OSError], None] | None = None,
+    report_non_regular: bool = False,
+) -> Iterator[tuple[Path, os.stat_result | None]]:
+    """:func:`iter_task_records`, with each candidate's ``stat()`` taken once its directory is listed.
+
+    Same candidates, order, ``on_error`` calls and foreign-file summary. Each stat
+    follows symlinks, as ``Path.stat()`` does, and precedes every read the caller
+    makes, so a fingerprint taken from it never names content older than what the
+    caller then reads. It is ``None`` when that stat failed; the caller's own
+    ``path.stat()`` then reports the current error (or the file that reappeared).
+    Stats relative to the open directory skip the per-path lookup and ``pathlib``
+    work a caller's own stat repeats for every record on each scan.
+    """
+    yield from _scan_task_records(tasks_dir, include_archive, on_error, report_non_regular, with_stat=True)
+
+
+def _scan_task_records(
+    tasks_dir: Path, include_archive: bool, on_error: Callable[[Path, OSError], None] | None,
+    report_non_regular: bool, *, with_stat: bool,
+) -> Generator[tuple[Path, os.stat_result | None]]:
+    """The scan behind :func:`iter_task_records` and :func:`iter_task_record_stats`."""
     global _SCAN_DEPTH
     with _FOREIGN_LOCK:
         _SCAN_DEPTH += 1
@@ -538,11 +568,30 @@ def iter_task_records(
                 if on_error is not None and not (directory != tasks_dir and isinstance(exc, FileNotFoundError)):
                     on_error(directory, exc)
                 continue
-            yield from (directory / name for name in names)
+            stats = _stat_names(directory, names) if with_stat else [None] * len(names)
+            yield from zip((directory / name for name in names), stats, strict=True)
     finally:
         with _FOREIGN_LOCK:
             _SCAN_DEPTH -= 1
         _flush_foreign_reports()
+
+
+def _stat_names(directory: Path, names: list[str]) -> list[os.stat_result | None]:
+    """Each name's ``stat()`` in ``directory``, ``None`` where it failed so the caller's own stat says why."""
+    try:
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return [None] * len(names)
+    try:
+        stats: list[os.stat_result | None] = []
+        for name in names:
+            try:
+                stats.append(os.stat(name, dir_fd=descriptor))
+            except OSError:
+                stats.append(None)
+        return stats
+    finally:
+        os.close(descriptor)
 
 
 def relocated_result_file(record_path: Path, result_file: str | None) -> str | None:
