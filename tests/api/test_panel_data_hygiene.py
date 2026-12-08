@@ -78,9 +78,12 @@ def _inputs(monkeypatch, ctx, dirty):
         "providers": [{"provider": "codex", "label": dirty, "accounts": [account]}], dirty: dirty})
     monkeypatch.setattr(runtime_router.account_logins, "logins_snapshot", lambda: {
         "state": "ok", "read_at": STAMP,
-        "accounts": [{"account": "Codex a", "provider": dirty, "logged_in": True,
-                      "error": dirty, "authMethod": dirty, "subscriptionType": dirty,
-                      "expires_at": dirty, "email": dirty, "path": dirty}]})
+        "accounts": [
+            {"account": "Codex a", "provider": dirty, "logged_in": True, "error": dirty,
+             "authMethod": dirty, "subscriptionType": dirty, "expires_at": dirty, "email": dirty, "path": dirty},
+            {"account": "AGY", "provider": dirty, "logged_in": None, "error": "agy_cli_not_found", "email": dirty},
+            {"account": "Grok", "provider": dirty, "logged_in": False, "account_id": dirty, "path": dirty},
+        ]})
     monkeypatch.setattr(runtime_router.account_logins, "subscription_ends", lambda: {
         "ends": {"codex_a": {"ends_on": dirty, "ended": True, "private": dirty},
                  "claude_b": {"ends_on": "2030-02-01", "ended": False}, dirty: dirty}, "reason": dirty})
@@ -165,6 +168,10 @@ def test_panel_response_never_echoes_unvetted_provider_values(panel_client, monk
     elif route.endswith("logins"):
         assert data["accounts"][0]["logged_in"] is True
         assert data["accounts"][0]["reason_code"] == "provider_error"
+        assert data["accounts"][1:] == [
+            {"account": "AGY", "provider": "agy", "logged_in": None, "reason_code": "agy_cli_not_found"},
+            {"account": "Grok", "provider": "grok", "logged_in": False, "reason_code": None},
+        ]
         assert data["subscriptions"]["ends"]["codex_a"] == {"ended": True, "ends_on": None}
         assert data["subscriptions"]["ends"]["claude_b"] == {"ended": False, "ends_on": "2030-02-01"}
     elif route.endswith("pull-requests"):

@@ -4,11 +4,13 @@ Each Claude subscription label is asked ``claude auth status --json`` with its
 own ``CLAUDE_CONFIG_DIR`` (the probe dispatcher admission runs before every
 labelled launch). Each Codex subscription label is asked ``codex login status``
 with its own ``CODEX_HOME`` (``codex_accounts._require_login``): exit 0 is
-signed in, a non-zero exit that prints ``Not logged in`` is signed out. A row
-carries the label, whether it is signed in, the login method, the plan and the
-sign-in end date. It never carries an email, organization, account id,
-directory or credential. A probe that fails, misses its deadline, exits
-non-zero without that answer, or prints more than ``_MAX_OUTPUT_BYTES`` is
+signed in, a non-zero exit that prints ``Not logged in`` is signed out.
+AGY reads the account quota response from ``agy usage --json``. Grok reads the
+login message from ``grok models``. Both use the CLI's explicit signed-out
+response. A row carries the account label, provider and sign-in state, with
+login method, plan and sign-in end date where available. The response omits
+email, organization, account id, directory and credentials. A probe that
+fails, misses its deadline, exits without a recognized answer, or prints more than ``_MAX_OUTPUT_BYTES`` is
 unknown (``None``), never signed in or out; output beyond the cap is never
 buffered, and the probe's process group is killed on every path (``_run``).
 
@@ -263,10 +265,74 @@ def _codex_row(label: str) -> dict[str, Any]:
     return {**row, "logged_in": logged_in, "expires_at": None, "expiry_reported": False}
 
 
+def _agy_login(returncode: int, output: bytes) -> bool | None:
+    if returncode == 1 and any(
+        line.startswith(b"Error: Please sign in to view account usage.")
+        or line == b"Please sign in to view account usage"
+        for line in output.splitlines()
+    ):
+        return False
+    if returncode != 0:
+        return None
+    try:
+        payload = json_depth.loads(output, max_depth=64)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(payload, dict) or payload.get("status") != "SUCCESS" or payload.get("error"):
+        return None
+    command = payload.get("command")
+    if not isinstance(command, dict) or command.get("error") or command.get("status", "SUCCESS") != "SUCCESS":
+        return None
+    data = command.get("data")
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if isinstance(groups, list) and any(
+        isinstance(group, dict) and bool(group.get("name"))
+        and isinstance(group["name"], str) and isinstance(group.get("buckets"), list)
+        for group in groups
+    ):
+        return True
+    return None
+
+
+def _grok_login(returncode: int, output: bytes) -> bool | None:
+    lines = output.splitlines()
+    signed_in = b"You are logged in with grok.com." in lines
+    signed_out = b"You are not authenticated." in lines
+    if returncode == 0 and signed_in != signed_out:
+        return signed_in
+    return None
+
+
+def _native_row(
+    name: str, command: tuple[str, ...], home_variable: str, read_login: Callable[[int, bytes], bool | None],
+) -> dict[str, Any]:
+    provider = command[0]
+    row: dict[str, Any] = {"account": name, "provider": provider, "logged_in": None}
+    cli = _cli(provider)
+    if cli is None:
+        return {**row, "error": f"{provider}_cli_not_found"}
+    try:
+        account_home = os.environ.get(home_variable)
+        settings = {home_variable: os.path.abspath(account_home)} if account_home else {}
+        env = _child_env({**settings, "LC_ALL": "C"})
+        with tempfile.TemporaryDirectory(prefix="lu-login-", dir=ensure_scratch_root()) as cwd:
+            result = _run([cli, *command[1:]], env, Path(cwd), with_stderr=True)
+    except OSError:
+        result = None
+    if result is None:
+        return {**row, "error": "probe_failed"}
+    logged_in = read_login(*result)
+    if logged_in is None:
+        return {**row, "error": "unreadable_status" if result[0] == 0 else "probe_failed"}
+    return {**row, "logged_in": logged_in}
+
+
 def _probe_all() -> list[dict[str, Any]]:
     probes: list[Callable[[], dict[str, Any]]] = [
         *(lambda label=label: _claude_row(label) for label in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS),
         *(lambda label=label: _codex_row(label) for label in CODEX_SUBSCRIPTION_ACCOUNTS),
+        lambda: _native_row("AGY", ("agy", "usage", "--json"), "AGY_APP_DATA_DIR", _agy_login),
+        lambda: _native_row("Grok", ("grok", "models"), "GROK_HOME", _grok_login),
     ]
     rows: list[dict[str, Any] | None] = [None] * len(probes)
 

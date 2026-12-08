@@ -443,18 +443,26 @@
     return freshnessCell(state, reading?.age_s);
   }
 
-  // Sign-in state joins the subscriptions row by account label ("Claude a").
+  // Both AGY quota rows share one sign-in. The Grok probe covers Grok in the shared quota row.
+  const SIGN_IN_ACCOUNTS = new Map([
+    ["AGY Gemini", "AGY"],
+    ["AGY Claude/GPT", "AGY"],
+    ["Grok+Cursor", "Grok"],
+  ]);
+
   function signInCell(account, logins) {
-    if (!logins) return text("unknown", "muted");
-    if (logins.state === "pending") return text("checking…", "muted");
-    const row = (Array.isArray(logins.accounts) ? logins.accounts : []).find(item => item.account === account);
-    if (!row) return text("no sign-in reader", "muted");
-    if (row.logged_in === false) return text("SIGNED OUT", "bad");
-    if (row.logged_in !== true) return text(`UNKNOWN${row.reason_code ? ` (${String(row.reason_code).replaceAll("_", " ")})` : ""}`, "bad");
+    const loginAccount = SIGN_IN_ACCOUNTS.get(account) ?? account;
+    const label = account === "Grok+Cursor" ? "Grok · " : "";
+    if (!logins) return text(`${label}unknown`, "muted");
+    if (logins.state === "pending") return text(`${label}checking…`, "muted");
+    const row = (Array.isArray(logins.accounts) ? logins.accounts : []).find(item => item.account === loginAccount);
+    if (!row) return text(`${label}no sign-in reader`, "muted");
+    if (row.logged_in === false) return text(`${label}SIGNED OUT`, "bad");
+    if (row.logged_in !== true) return text(`${label}UNKNOWN${row.reason_code ? ` (${String(row.reason_code).replaceAll("_", " ")})` : ""}`, "bad");
     const expires = toDate(row.expires_at);
-    if (!expires) return text("signed in", "ok");
+    if (!expires) return text(`${label}signed in`, "ok");
     const daysLeft = (expires.getTime() - Date.now()) / 86400000;
-    return text(`signed in · ends ${relative(row.expires_at)}`, daysLeft < 3 ? "bad" : daysLeft < 7 ? "warn" : "ok");
+    return text(`${label}signed in · ends ${relative(row.expires_at)}`, daysLeft < 3 ? "bad" : daysLeft < 7 ? "warn" : "ok");
   }
 
   function liveAccounts(subs) {

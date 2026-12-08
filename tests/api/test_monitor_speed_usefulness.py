@@ -199,7 +199,13 @@ for (const reading of [{...row.reading, age_s: 1800}, {...row.reading, status: '
 const noReader = renderUsage({stale_after_s: 900, providers: [{provider: 'agy', label: 'AGY', accounts: [row]}], sources: {}},
   null, {state: 'ok', accounts: [{account: 'Claude a', logged_in: true}]});
 assert.match(noReader, /no sign-in reader/);
-assert.match(noReader, /Claude a, Claude b, Codex a and Codex b only/);
+const loginRows = subscriptionRows({providers: [
+  {label: 'AGY', accounts: [{...row, account: 'AGY Gemini'}, {...row, account: 'AGY Claude/GPT'}]},
+  {label: 'Grok', accounts: [{...row, account: 'Grok+Cursor'}]},
+]}, {state: 'ok', accounts: [{account: 'AGY', logged_in: true}, {account: 'Grok', logged_in: false}]}).groups;
+assert.match(loginRows, /AGY Gemini(?:(?!<\/tr>).)*signed in/);
+assert.match(loginRows, /AGY Claude\/GPT(?:(?!<\/tr>).)*signed in/);
+assert.match(loginRows, /Grok\+Cursor(?:(?!<\/tr>).)*Grok · SIGNED OUT/);
 const configured = {...row, reading: {...row.reading, status: 'stale'},
   banked_resets: {...row.banked_resets, source: 'plan_facts'}};
 assert.match(subscriptionRows({providers: [{accounts: [configured]}]}, null).groups, /17× reset/);

@@ -2913,6 +2913,7 @@ _LOGIN_REASON_CODES = CLAUDE_ACCOUNT_REFUSAL_CODES | {
     code.replace("claude_account", "codex_account") for code in CLAUDE_ACCOUNT_REFUSAL_CODES
 } | {
     "probe_failed", "probe_timeout", "unreadable_status", "claude_cli_not_found", "codex_cli_not_found",
+    "agy_cli_not_found", "grok_cli_not_found",
     "codex_account_binding_invalid", "codex_account_unbound", "codex_account_login_unverified",
     "codex_account_not_logged_in", "codex_account_home_not_private", "codex_account_binding_shared",
     "codex_account_home_unavailable",
@@ -2997,7 +2998,8 @@ def _public_subscriptions(raw: object) -> dict[str, Any]:
 def _public_logins(raw: object, ends: object) -> dict[str, Any]:
     snapshot = panel_values.mapping(raw)
     rows = []
-    names = {"Claude a": "claude", "Claude b": "claude", "Codex a": "codex", "Codex b": "codex"}
+    names = {"Claude a": "claude", "Claude b": "claude", "Codex a": "codex", "Codex b": "codex",
+             "AGY": "agy", "Grok": "grok"}
     for row in panel_values.rows(snapshot.get("accounts"), 8):
         name = panel_values.choice(row.get("account"), names)
         if name is None:
@@ -3027,7 +3029,7 @@ def runtime_logins():
     """
     payload = _public_logins(account_logins.logins_snapshot(), account_logins.subscription_ends())
     return JSONResponse(content=payload, headers=panel_values.snapshot_headers(
-        # 600 s between probes, up to four 30 s probes, two page cycles and
+        # 600 s between refreshes, the probe window, two page cycles and
         # collection margin. This is display freshness, never login admission.
         panel_values.observation_age_s(payload.get("read_at")), account_logins.TTL_S + 300.0,
         unavailable=payload.get("state") != "ok",
