@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shlex
+import shutil
 import sys
 from pathlib import Path
 
@@ -13,13 +15,20 @@ from coverage import CoverageData
 
 from lu_machinery.common.repo_root import machinery_path
 
-spec = importlib.util.spec_from_file_location(
-    "test_prune_evidence_tool", machinery_path("agents_extensions/shared/skills/test-prune/scripts/prune_evidence.py")
-)
-assert spec and spec.loader
-evidence = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = evidence
-spec.loader.exec_module(evidence)
+
+def _load(name: str, file: str):
+    spec = importlib.util.spec_from_file_location(
+        name, machinery_path(f"agents_extensions/shared/skills/test-prune/scripts/{file}")
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+evidence = _load("test_prune_evidence_tool", "prune_evidence.py")
+plugin = _load("test_prune_pytest_plugin", "prune_pytest_plugin.py")
 
 SOURCE = "/repo/pkg/mod.py"
 
@@ -56,10 +65,10 @@ def test_empty_coverage_test_is_never_a_deletion_candidate(tmp_path):
         child: {(-1, 1), (1, 2)},
         subset: {(-1, 1), (1, 2)},
     })
-    # The worker saw two starts: a Python child, measured under the test (pid 11), and git.
+    # The worker saw two starts: a Python child, measured under the test (pid 11), and the system git.
     processes = tmp_path / "processes.jsonl"
     processes.write_text(
-        json.dumps({"pid": 10, "test": None, "spawns": [[child, "python"], [child, "git"]]})
+        json.dumps({"pid": 10, "test": None, "spawns": [[child, "python", False], [child, "git", True]]})
         + "\n"
         + json.dumps({"pid": 11, "test": child, "spawns": []})
         + "\n",
@@ -79,6 +88,85 @@ def test_empty_coverage_test_is_never_a_deletion_candidate(tmp_path):
     # The control: the same arcs measured in-process are a candidate, so the refusal above is not vacuous.
     assert tests[subset]["dominated_by"] == full
     assert tests[subset]["removable_by_coverage"] is True
+
+
+def test_only_a_child_that_runs_the_system_git_binary_counts_as_running_no_project_code(tmp_path):
+    """Defect class: a child that is not the system git binary (a stand-in script named git such as
+    the repository's git shim, a Python hook git runs, any other program) is taken to run none of the
+    project's code, so a test whose work runs in that child is judged on its in-process arcs alone
+    and reported redundant."""
+    found = shutil.which("git")
+    assert found, "the test needs the system git on PATH"
+    # The positive candidates have no symbolic link on them (PATH may reach git through a linked /bin).
+    real = os.path.realpath(found)
+    root = tmp_path.resolve()
+    system_git = plugin._system_git()
+    stand_in = tmp_path / "bin" / "git"
+    stand_in.parent.mkdir()
+    stand_in.write_text("#!/bin/sh\nexec python3 -c 'import lu_machinery'\n", encoding="utf-8")
+    stand_in.chmod(0o755)
+    linked = tmp_path / "linked"
+    linked.symlink_to(Path(real).parent)
+    # The paths a start tries, in PATH order as subprocess builds them: the first executable file runs.
+    first_found = (os.fsencode(root / "no-such-dir" / "git"), os.fsencode(real))
+    shadowed = (os.fsencode(stand_in), os.fsencode(real))
+    runs = {
+        "system": plugin._runs_system_git(first_found, system_git),
+        "stand_in": plugin._runs_system_git(shadowed, system_git),
+        "relative": plugin._runs_system_git((b"git",), system_git),
+        "no_git_known": plugin._runs_system_git(first_found, None),
+        # Git here, but a link can resolve differently in the child (/proc/self is the child itself).
+        "through_a_link": plugin._runs_system_git((os.fsencode(linked / "git"),), system_git),
+        "process_local": plugin._runs_system_git((b"/proc/self/root" + os.fsencode(real),), system_git),
+    }
+    assert runs == dict.fromkeys(runs, False) | {"system": True}
+
+    full = "tests/test_m.py::test_full"
+    git_only = "tests/test_m.py::test_starts_only_git"
+    stand_in_git = "tests/test_m.py::test_starts_a_stand_in_named_git"
+    hooked = "tests/test_m.py::test_git_runs_a_python_hook"
+    mixed = "tests/test_m.py::test_starts_git_and_python"
+    subset = {(-1, 1), (1, 2)}
+    data = _coverage(
+        tmp_path / "cov",
+        {
+            full: {(-1, 1), (1, 2), (2, 3), (3, -1)},
+            git_only: subset,
+            stand_in_git: subset,
+            hooked: subset,
+            mixed: subset,
+        },
+    )
+    processes = tmp_path / "processes.jsonl"
+    spawns = [
+        [git_only, "git", runs["system"]],
+        [stand_in_git, "git", runs["stand_in"]],
+        [hooked, "git", runs["system"]],
+        [mixed, "git", runs["system"]],
+        [mixed, "python", False],
+    ]
+    processes.write_text(
+        json.dumps({"pid": 10, "test": None, "spawns": spawns})
+        + "\n"
+        # The hook git started was measured under its test.
+        + json.dumps({"pid": 11, "test": hooked, "spawns": []})
+        + "\n",
+        encoding="utf-8",
+    )
+    junit = _junit(tmp_path / "pytest.xml", [full, git_only, stand_in_git, hooked, mixed])
+
+    report = evidence.redundancy(data, [processes], [junit], max_dominator_checks=50)
+    tests = report["tests"]
+
+    assert tests[git_only]["git_only_child"] is True
+    assert tests[git_only]["coverage_evidence"] == "measured"
+    assert tests[git_only]["dominated_by"] == full
+    for unknown in (stand_in_git, hooked, mixed):
+        assert tests[unknown]["git_only_child"] is False
+        assert tests[unknown]["coverage_evidence"] == "unknown_spawned_child"
+        assert tests[unknown]["coverage_candidate"] is False
+        assert tests[unknown]["dominated_by"] is None
+    assert (report["summary"]["child_starting"], report["summary"]["child_git_only"]) == (4, 1)
 
 
 def test_dominance_needs_superset_of_arcs_not_only_lines(tmp_path):

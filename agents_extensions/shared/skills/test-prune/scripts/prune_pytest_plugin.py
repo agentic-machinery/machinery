@@ -22,9 +22,12 @@ first worker file names its worker (or the test, when no spawn record placed it)
 measured, under that node id as a static context, and saved only while its worker still runs
 that test, so a process that outlives its test (a forkserver, a server) credits no later test.
 
-This is attribution only: a child's arcs are added to the test that started it, and every test
-that starts a child (or has a child's arcs) stays ``unknown`` evidence, because code can run
-outside any snapshot (exit-time handlers, audit hooks, children that are not Python). A child
+This is attribution only: a child's arcs are added to the test that started it, and a test that
+starts a child (or has a child's arcs) stays ``unknown`` evidence, because code can run outside
+any snapshot (exit-time handlers, audit hooks, children that are not Python). The one exception
+is decided by the analysis from a flag recorded here: a start that certainly runs the system git
+binary (the ``git`` a pytest worker finds on its PATH before its first test, matched by device and
+inode, so a stand-in script named ``git`` never counts) runs none of the project's code. A child
 saves at its ways out: ``atexit`` (registered before the program's code runs, so the program's
 handlers run first), ``os._exit`` and before an ``exec``. A process made by ``os.fork`` starts its
 own measurement under the same node id in an ``os.register_at_fork`` callback (registered before
@@ -35,13 +38,20 @@ measured, and once another measurement starts (coverage pauses ours) the hook ne
 coverage again. No signal handler is installed (code under test checks its signal dispositions).
 
 Every saving process writes ``<prefix>.process.<pid>.<random>.json``: its pid, its test (null for a
-worker) and the children it started, as ``[node id, program]``. A worker writes it before its save,
-so a lost worker save leaves its tests without arcs (unknown) rather than with arcs and no
-recorded start; a child writes it after its save. Starts are seen through
+worker) and the children it started, as ``[node id, program, system git]``. A worker writes it
+before its save, so a lost worker save leaves its tests without arcs (unknown) rather than with
+arcs and no recorded start; a child writes it after its save. Starts are seen through
 ``_posixsubprocess.fork_exec`` (subprocess, asyncio, multiprocessing), ``os.fork``/``forkpty``,
 ``os.posix_spawn``/``posix_spawnp``, ``os.system`` and ``os.execv``/``execve``, which every other
-``os.exec*`` calls. The program name is read only from exact ``str``, ``bytes`` or standard
-``pathlib`` values (a subclass could run code on conversion), inside the recorder's guard.
+``os.exec*`` calls. Inside the recorder's guard, the program name is read only from exact
+``str``, ``bytes`` or standard ``pathlib`` values (a subclass could run code on conversion), and
+the paths a start tries only from exact ``str`` or ``bytes``. Only ``fork_exec`` (its executable
+list, and only without ``preexec_fn``, which runs Python in the child before its exec, or a change
+of user or groups), ``posix_spawn`` and the exec primitives (their path) can be the system git,
+through an absolute path with no symbolic link on it; ``os.fork``, ``os.system`` and
+``posix_spawnp`` (the C library searches its own PATH) never are. The ``os``, ``json`` and
+``stat`` functions the start recorder calls are bound when this module loads, so a test that
+replaces them can neither raise through the recorder nor steer it.
 
 Nothing here may raise into the code under test or write to a child's stdout or stderr: a
 failure to record or measure only loses attribution.
@@ -53,7 +63,9 @@ no assertion to rewrite), and pytest would otherwise warn in every worker.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
+import stat
 import sys
 from typing import TYPE_CHECKING, Any
 
@@ -87,13 +99,27 @@ _hooked: list[int] = []
 _installed: list[bool] = []
 # Threads inside a fork_exec that runs preexec_fn (Python in the forked child before its exec).
 _python_exec_forks: list[int] = []
+# Bound when this module loads, before the program's code runs. The start recorder runs inside
+# the code under test, whose replacements (a test's monkeypatch) must neither raise through it nor
+# decide whether a start runs the system git: C functions and plain str or bytes operations only.
+_open = open
+_dumps = json.dumps
+_getpid = os.getpid
+_replace = os.replace
+_lstat = os.lstat
+_access = os.access
+_X_OK = os.X_OK
+_S_ISREG = stat.S_ISREG
+_S_ISLNK = stat.S_ISLNK
+_FS_ENCODING = sys.getfilesystemencoding()
+_FS_ERRORS = sys.getfilesystemencodeerrors()
 
 
 def _write_atomic(path: str, text: str) -> None:
-    temporary = f"{path}.{os.getpid()}.partial"
-    with open(temporary, "w", encoding="utf-8") as handle:
+    temporary = f"{path}.{_getpid()}.partial"
+    with _open(temporary, "w", encoding="utf-8") as handle:
         handle.write(text)
-    os.replace(temporary, path)
+    _replace(temporary, path)
 
 
 def _one_of(kind: type, *classes: type) -> bool:
@@ -111,7 +137,7 @@ def _program(value: Any) -> str:
     kind = type(value)
     pathlib = sys.modules.get("pathlib")
     if kind is bytes:
-        name = os.fsdecode(value)
+        name = value.decode(_FS_ENCODING, _FS_ERRORS)
     elif kind is str:
         name = value
     elif pathlib is not None and _one_of(
@@ -120,7 +146,67 @@ def _program(value: Any) -> str:
         name = str(value)
     else:
         return "?"
-    return os.path.basename(name) or "?"
+    return name.rpartition("/")[2] or "?"
+
+
+def _system_git() -> tuple[int, int] | None:
+    """Device and inode of the git binary on this process's PATH, or None.
+
+    Read by a pytest worker before its first test, so the PATH is the run's own, never one a test
+    put a stand-in ``git`` on (the repository's own git shim is a shell script that runs Python)."""
+    import shutil
+
+    path = shutil.which("git")
+    if path is None:
+        return None
+    status = os.stat(path)
+    return (status.st_dev, status.st_ino)
+
+
+def _runs_system_git(executables: Any, git: tuple[int, int] | None) -> bool:
+    """The executable a start runs is the system git binary (same device and inode).
+
+    ``executables`` are the paths the start tries in order, as ``_posixsubprocess`` does: the first
+    regular file the process may execute is the one that runs (an exec of an earlier one fails and
+    the next is tried). Each path is checked here, in the parent, so it must resolve the same way
+    in the child: exact ``str`` or ``bytes``, absolute, no empty, ``.`` or ``..`` component and no
+    symbolic link on it. A link can lead through ``/proc/self``, ``/proc/thread-self`` or
+    ``/dev/fd``, which name each process's own state (the child has its own working directory and
+    closes descriptors the parent holds). Anything else is False, as is an unknown git."""
+    if git is None or not _one_of(type(executables), list, tuple):
+        return False
+    for path in executables:
+        kind = type(path)
+        separator: Any
+        refused: tuple[Any, ...]
+        if kind is str:
+            separator, refused = "/", ("", ".", "..")
+        elif kind is bytes:
+            separator, refused = b"/", (b"", b".", b"..")
+        else:
+            return False
+        parts = path.split(separator)
+        if parts[0] or len(parts) < 2:
+            return False
+        prefix, status = parts[0], None
+        for part in parts[1:]:
+            if any(part == word for word in refused):
+                return False
+            prefix += separator + part
+            try:
+                status = _lstat(prefix)
+            except OSError:
+                # Missing or unreadable here and in the child alike: the exec tries the next path.
+                status = None
+                break
+            except ValueError:
+                # A NUL byte: no exec runs it.
+                return False
+            if _S_ISLNK(status.st_mode):
+                return False
+        if status is not None and _S_ISREG(status.st_mode) and _access(path, _X_OK):
+            return (status.st_dev, status.st_ino) == git
+    return False
 
 
 def _no_exit_stop(event: str = "atexit") -> None:
@@ -130,7 +216,16 @@ def _no_exit_stop(event: str = "atexit") -> None:
 class _Process:
     """This process's coverage, its current test and every child process it started."""
 
-    def __init__(self, prefix: str, sources: list[str], directory: str, test: str, child: bool, worker: int) -> None:
+    def __init__(
+        self,
+        prefix: str,
+        sources: list[str],
+        directory: str,
+        test: str,
+        child: bool,
+        worker: int,
+        git: tuple[int, int] | None,
+    ) -> None:
         self.prefix = prefix
         self.sources = sources
         self.directory = directory
@@ -138,7 +233,9 @@ class _Process:
         self.child = child
         # The pytest worker whose current test this process runs for (its own pid for a worker).
         self.worker = worker
-        self.spawns: list[list[str]] = []
+        # The system git binary (``_system_git``), as the run's first pytest worker found it.
+        self.git = git
+        self.spawns: list[list[str | bool]] = []
         self.finished_pid = 0
         # Set once another coverage.py measurement starts in this process: coverage keeps a stack of
         # collectors and pauses ours, so what we hold is incomplete, and touching ours while another
@@ -198,23 +295,25 @@ class _Process:
                 with contextlib.suppress(OSError):
                     os.unlink(path)
 
-    def spawned(self, pid: int | None, program: Any, *, exec_: bool = False) -> None:
-        """Record one start (never raises). ``program`` returns the program's name for the report;
-        it inspects the caller's arguments, so it runs only here, inside the guard."""
+    def spawned(self, pid: int | None, program: Any, executables: Any = None, *, exec_: bool = False) -> None:
+        """Record one start (never raises) as ``[node id, program, system git]``. ``program``
+        returns the program's name for the report and ``executables`` the paths the start tries;
+        both inspect the caller's arguments, so they run only here, inside the guard. The flag is
+        true only when the start certainly runs the system git binary."""
         if not self.test:
             return
-        start = [self.test, "?"]
+        start: list[str | bool] = [self.test, "?", False]
         self.spawns.append(start)
         try:
             start[1] = program()
             # After an exec the new image finds its test through the record that placed this process.
             if pid and self.directory and not exec_:
-                import json
-
-                record = json.dumps({"test": self.test, "spawner": os.getpid()})
-                _write_atomic(os.path.join(self.directory, "spawn", str(pid)), record)
+                record = _dumps({"test": self.test, "spawner": _getpid()})
+                _write_atomic(f"{self.directory}/spawn/{pid}", record)
+            if executables is not None:
+                start[2] = _runs_system_git(executables(), self.git)
         except Exception:
-            # The start is still counted; its child may go unattributed.
+            # The start is still counted (not as git); its child may go unattributed.
             return
 
     def restart_in_forked_child(self) -> None:
@@ -305,7 +404,12 @@ def _install_spawn_recorder(process: _Process) -> None:
             _python_exec_forks.append(ident)
         try:
             pid = original(*args, **kwargs)
-            process.spawned(pid, lambda: _program(args[0] if args else None))
+            # args[1] is subprocess's executable_list: the paths the child tries, in order. A child
+            # that runs preexec_fn runs Python before its exec, so it is never only git; one that
+            # changes its group, groups or user (args[17:20]) may find another path executable.
+            same_user = not python_child and args[17] is None and args[18] is None and args[19] is None
+            executables = (lambda: args[1]) if same_user else None
+            process.spawned(pid, lambda: _program(args[0] if args else None), executables)
             return pid
         finally:
             if python_child:
@@ -323,6 +427,13 @@ def _install_spawn_recorder(process: _Process) -> None:
     def posix_spawn(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         pid = original(*args, **kwargs)
         path = args[0] if args else kwargs.get("path")
+        process.spawned(pid, lambda: _program(path), lambda: (path,))
+        return pid
+
+    def posix_spawnp(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        # The C library searches its own PATH: never known to be git.
+        pid = original(*args, **kwargs)
+        path = args[0] if args else kwargs.get("path")
         process.spawned(pid, lambda: _program(path))
         return pid
 
@@ -333,7 +444,7 @@ def _install_spawn_recorder(process: _Process) -> None:
     def exec_(original: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         # The process becomes another program: save what this image measured first.
         path = args[0] if args else kwargs.get("path")
-        process.spawned(os.getpid(), lambda: _program(path), exec_=True)
+        process.spawned(os.getpid(), lambda: _program(path), lambda: (path,), exec_=True)
         if process.child:
             process.finish()
         try:
@@ -350,7 +461,7 @@ def _install_spawn_recorder(process: _Process) -> None:
     _wrap(os, "fork", fork)
     _wrap(os, "forkpty", fork)
     _wrap(os, "posix_spawn", posix_spawn)
-    _wrap(os, "posix_spawnp", posix_spawn)
+    _wrap(os, "posix_spawnp", posix_spawnp)
     _wrap(os, "system", system)
     for name in _EXEC_FUNCTIONS:
         _wrap(os, name, exec_)
@@ -485,7 +596,16 @@ def child_startup(directory: str) -> None:
         if coverage.Coverage.current() is not None:
             return
         settings = json.loads(_read(os.path.join(directory, "settings.json")) or "{}")
-        process = _Process(settings["data"], settings["sources"], directory, placed[0], True, placed[1])
+        git = settings.get("git")
+        process = _Process(
+            settings["data"],
+            settings["sources"],
+            directory,
+            placed[0],
+            True,
+            placed[1],
+            (git[0], git[1]) if git else None,
+        )
         process.start_coverage()
         _process.append(process)
         _install_spawn_recorder(process)
@@ -534,14 +654,19 @@ def pytest_configure(config: pytest.Config) -> None:
     if is_controller:
         return
     directory = os.environ.get("PRUNE_CHILD_DIR", "")
+    try:
+        git = _system_git()
+    except OSError:
+        git = None
     if directory:
         import json
 
         for part in ("worker", "spawn"):
             os.makedirs(os.path.join(directory, part), exist_ok=True)
-        _write_atomic(os.path.join(directory, "settings.json"), json.dumps({"data": prefix, "sources": sources}))
+        settings = {"data": prefix, "sources": sources, "git": git}
+        _write_atomic(os.path.join(directory, "settings.json"), json.dumps(settings))
     _install_process_hooks()
-    process = _Process(prefix, sources, directory, "", False, os.getpid())
+    process = _Process(prefix, sources, directory, "", False, os.getpid(), git)
     process.start_coverage()
     _process.append(process)
     _install_spawn_recorder(process)

@@ -30,8 +30,8 @@ contexts and mutmut for mutants, read by hand. What was kept and what was ruled 
 
 - Evidence decides, models sort and explain: a deletion needs coverage dominance or a category
   rule, and zero unique kills, measured on CI (`evidence.md`).
-- Unknown is never green: tests with an unmeasured child process, no measured code or no pass are
-  never "redundant".
+- Unknown is never green: tests with an unmeasured child process (other than the system git), no
+  measured code or no pass are never "redundant".
 - Measure the base and the PR's merge commit with the same mutants; refuse an after-score when
   anything outside the tests and this skill differs.
 - One PR per category so a reviewer checks one kind of argument at a time.
@@ -60,6 +60,20 @@ in workers and many children. The sound rule left 27 of 34,134 child-starting te
 (run 47945704510), so the completeness claim and its machinery were removed: every child-starting
 test is unknown evidence, and child arcs are attribution.
 
+Git-only children (card #2289). The owner decided that a test whose only child is git runs none
+of the project's code, so it is judged on its own measurements (21,594 of 34,135 child-starting
+tests started only programs named `git` in run 47954848169). The simplest rule, the recorded
+program name, is not enough: the repository's own git shim (`lu_machinery/agent_runtime/shims/git`)
+is a shell script that runs the project's Python, and tests put stand-in `git` scripts on PATH. So
+the recorder marks a start as git only when the executable it runs is the system git binary (same
+device and inode as the `git` a pytest worker finds on its PATH before its first test), from the
+paths the start itself tries, each absolute with no symbolic link on it so that the child resolves
+it as the parent did (review of PR #2292 found a `/proc/self/fd` path that does not); anything
+uncertain is not git. So git reached through a linked directory stays unknown: suites that run
+`shutil.which("git", path=os.defpath)` get `/bin/git`, and `/bin` links to `/usr/bin` on the
+runners. A child measured under the test (a
+Python hook git runs) keeps the test unknown.
+
 ## Charter rules touched
 
 1 settings not constants (seed, sample size, budgets are flags with documented defaults);
@@ -75,9 +89,18 @@ counted as kills or as covered);
 - Mutants per deleted test are sampled (three by default, on its least-covered lines): a unique
   kill on an unsampled line is possible. Dominance by a kept test bounds the risk for coverage candidates; category deletions
   without dominance carry it and say so in the PR.
-- Every test that starts a child process is unknown evidence: pruning cannot reach the
-  child-starting tests (34,134 of 54,667 in run 47945704510). Child arcs are attribution: they
-  count for dominance, never as complete coverage of the test that started them.
+- Every test that starts a child process other than the system git is unknown evidence: pruning
+  cannot reach those tests (34,134 child-starting tests of 54,667 in run 47945704510, before the
+  git exception). Child arcs are attribution: they count for dominance, never as complete
+  coverage of the test that started them.
+- The git exception assumes git runs none of the project's code. Git can start programs (hooks,
+  aliases, helpers, filters); a Python one from the test venv is measured and keeps its test
+  unknown, but one that runs the project's code in another interpreter, or is ended by a signal
+  or outlives its test before it saves, leaves the test judged as git-only. Owner: claude-cto
+  (owner decision, card #2289).
+- A test that starts the system git through a path with a symbolic link on it (`/bin/git` from
+  `os.defpath`) stays unknown, although it runs git: following links soundly needs a resolver
+  that refuses the proc file system's per-process links. Owner: claude-cto (follow-up to #2289).
 - Attribution misses some child code. These children are not measured:
   - non-Python children (git, bash, node), other interpreters and sandboxes that hide the record
     directory;
