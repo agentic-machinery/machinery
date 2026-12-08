@@ -8,8 +8,10 @@ manager is reachable. It does not load or modify ``lu-dispatch.slice``.
 from __future__ import annotations
 
 import ast
+import fcntl
 import json
 import os
+import resource
 import signal
 import stat
 import subprocess
@@ -904,6 +906,32 @@ def test_late_start_marker_runs_exactly_one_worker(tmp_path: Path):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
+
+
+def test_start_marker_waits_survive_a_descriptor_above_fd_setsize():
+    """Defect class: select() refuses fd >= FD_SETSIZE (1024); a dispatcher holding that many must still see markers."""
+
+    class _Running:
+        def poll(self) -> None:
+            return None
+
+    limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+    descriptors: list[int] = []
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (max(limits[0], min(limits[1], 2048)), limits[1]))
+        read_fd, write_fd = os.pipe()
+        descriptors += [read_fd, write_fd]
+        high = fcntl.fcntl(read_fd, fcntl.F_DUPFD_CLOEXEC, 1024)
+        descriptors.append(high)
+        assert not iso._consume_marker(high)  # timeout 0 with nothing written
+        os.write(write_fd, b"x")
+        assert iso._marker_seen(_Running(), high, 5)  # type: ignore[arg-type]
+        os.write(write_fd, b"x")
+        assert iso._consume_marker(high)
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
+        resource.setrlimit(resource.RLIMIT_NOFILE, limits)
 
 
 def test_scope_passes_the_environment_and_records_the_unit(tmp_path: Path):

@@ -8,6 +8,7 @@ import fcntl
 import functools
 import json
 import os
+import resource
 import signal
 import stat
 import subprocess
@@ -1043,6 +1044,24 @@ def test_namespace_refuses_fail_closed_when_host_binding_cannot_be_hidden(
     assert str(tmp_path) not in captured.err
     verdict = json.loads(next(line for line in captured.err.splitlines() if line.startswith('{"test_slots"')))
     assert verdict == {"test_slots": {"outcome": "refused", "reason": "namespace_unavailable"}}
+
+
+def test_holder_pid_wait_survives_a_descriptor_above_fd_setsize() -> None:
+    """Defect class: select() refuses fd >= FD_SETSIZE (1024); a runner holding that many must still read the pid."""
+    limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+    descriptors: list[int] = []
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (max(limits[0], min(limits[1], 2048)), limits[1]))
+        read_fd, write_fd = os.pipe()
+        descriptors += [read_fd, write_fd]
+        high = fcntl.fcntl(read_fd, fcntl.F_DUPFD_CLOEXEC, 1024)
+        descriptors.append(high)
+        os.write(write_fd, b"4242\n")
+        assert test_slots._holder_pid(high) == 4242
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
+        resource.setrlimit(resource.RLIMIT_NOFILE, limits)
 
 
 def test_killed_runner_does_not_orphan_namespaced_test_child(
