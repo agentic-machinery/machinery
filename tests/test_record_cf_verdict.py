@@ -1249,6 +1249,36 @@ def test_review_budget_ignores_malformed_comment_author(user):
     assert recorder._trusted_verdict_shas([comment], "fleet") == set()
 
 
+def test_superseding_pr_inherits_capped_chain_rounds(monkeypatch):
+    """Defect class: a superseding PR restarts the review round budget, so a capped chain gets new rounds without
+    claude-cto's authorization (review policy section 4; #2316)."""
+    from tests.review.record_support import recorded_verdict
+
+    def verdicts(count):
+        return [recorded_verdict("0" * 39 + head, "CHANGES_REQUESTED", task_id=f"review-{head}") for head in "abc"[:count]]
+
+    views = {41: {"number": 41, "body": "Supersedes #40, capped.", "labels": []},
+             40: {"number": 40, "body": "The first try.", "labels": []}}
+    rounds = {40: verdicts(3), 41: []}
+    monkeypatch.setattr(recorder, "_run_json", lambda args, **_kwargs: views[int(args[3])])
+    successor = {"number": 42, "body": "The fix.\nSupersedes #41 and #40\n", "labels": []}
+
+    def admit(pr):
+        chain = lambda: recorder.superseded_rounds(  # noqa: E731
+            pr, repository="owner/repo", login="fleet", budget=3, comments_of=rounds.__getitem__)
+        return recorder.require_review_round_within_budget([], "e" * 40, "fleet", budget=3, pr=42, superseded=chain)
+
+    with pytest.raises(recorder.RecordError, match=r"PR #42 .* supersedes used 3 round\(s\): #41 0, #40 3;"):
+        admit(successor)
+    rounds[40] = verdicts(2)
+    assert admit(successor) == {}
+    rounds[40] = verdicts(3)
+    assert admit({**successor, "labels": [{"name": recorder.CAP_CONTINUATION_LABEL}]}) == {}
+    # An authorized replacement's own budget started at #41, so the rounds before it count no more.
+    views[41]["labels"] = [{"name": recorder.CAP_CONTINUATION_LABEL}]
+    assert admit({**successor, "body": "Supersedes #41"}) == {}
+
+
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
 @pytest.mark.parametrize("user", [None, "fleet"])
 def test_record_refuses_malformed_readback_author(monkeypatch, tmp_path, user):
@@ -1310,6 +1340,14 @@ def test_published_verdict_stores_one_local_publication_marker(monkeypatch, tmp_
     }]
 
 
+# A blocking finding names its trigger and its origin (review policy section 3 rules 1 and 3; #2316).
+_ANCHORED = {
+    "trigger": {"actor": "An author", "entry_point": "The recorder CLI", "producer": "A review run",
+                "consequence": "A wrong verdict"},
+    "origin": {"kind": "new"},
+}
+
+
 def _blocking_reply(priorities, explanation="The change breaks a case."):
     """A ``code-review-findings.v1`` reply with findings F1.. of these priorities (CHANGES_REQUESTED with a P0-P2)."""
     return json.dumps({
@@ -1322,7 +1360,7 @@ def _blocking_reply(priorities, explanation="The change breaks a case."):
             "location": {"path": "scripts/example.py", "start_line": number, "end_line": number,
                          "claim_type": "present"},
             "verbatim": "value = shared_state", "why_wrong": "The state is not reset.",
-            "smallest_fix": "Rebuild the state for every call.", "sources": ["none"],
+            "smallest_fix": "Rebuild the state for every call.", "sources": ["none"], **_ANCHORED,
         } for number, priority in enumerate(priorities, start=1)],
     })
 
@@ -1970,7 +2008,7 @@ def structured_review(count):
             "location": {"path": "scripts/example.py", "start_line": number, "end_line": number,
                          "claim_type": "present"},
             "verbatim": "value = shared_state", "why_wrong": "The state is not reset.",
-            "smallest_fix": "Rebuild the state for every call.", "sources": ["none"],
+            "smallest_fix": "Rebuild the state for every call.", "sources": ["none"], **_ANCHORED,
         } for number in range(1, count + 1)],
     }
 
@@ -2070,16 +2108,19 @@ _OUTSIDE = {"kind": "pre_existing", "outside_obligation": "No frozen criterion c
 
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
-@pytest.mark.parametrize(("tags", "would_downgrade"), [
-    pytest.param([{"origin": _OUTSIDE, "trigger": _TRIGGER}], ["F1"], id="outside_obligation_recorded_still_blocks"),
-    pytest.param([{"origin": {"kind": "pre_existing"}, "trigger": _TRIGGER}], None, id="no_obligation_evidence"),
-    pytest.param([{"origin": _OUTSIDE}], None, id="missing_or_blank_trigger"),
-    pytest.param(["security", {}], None, id="security_with_untagged_publishes"),
+@pytest.mark.parametrize(("tags", "verdict", "follow_ups"), [
+    pytest.param([{"origin": _OUTSIDE, "trigger": _TRIGGER}], "APPROVED", ["F1"], id="outside_obligation_follows_up"),
+    pytest.param([{"origin": {"kind": "pre_existing"}, "trigger": _TRIGGER}], "CHANGES_REQUESTED", None,
+                 id="no_obligation_evidence_blocks"),
+    pytest.param([{"origin": _OUTSIDE, "trigger": None}], "APPROVED", ["F1"], id="missing_or_blank_trigger_follows_up"),
+    pytest.param(["security", {"origin": None, "trigger": None}], "CHANGES_REQUESTED", ["F2"],
+                 id="security_blocks_beside_a_follow_up"),
 ])
 @pytest.mark.usefixtures("agent_runtime_roots")
-def test_would_downgrade_is_recorded_without_changing_blockers(monkeypatch, tmp_path, tags, would_downgrade):
-    """Defect class: a finding review policy section 3 rule 3 would make a follow-up is not recorded for audit, or
-    a finding's origin or trigger fields (missing, blank or pre_existing) change which findings block (#1942)."""
+def test_findings_without_trigger_or_origin_are_follow_ups(monkeypatch, tmp_path, tags, verdict, follow_ups):
+    """Defect class: a P0-P2 finding with no named trigger or origin, or with a pre-existing origin outside the frozen
+    obligation, blocks the change; or a finding with both, a security finding or a test finding stops blocking
+    (review policy section 3 rules 1-3 and 6; #2316)."""
     tasks, comments, _ = setup_record(monkeypatch, tmp_path)
     payload = structured_review(len(tags))
     for number, tag in enumerate(tags):
@@ -2090,38 +2131,42 @@ def test_would_downgrade_is_recorded_without_changing_blockers(monkeypatch, tmp_
     reply = json.dumps(payload)
     write_task(tasks, reply=reply)
     result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
-    assert result["verdict"] == sweep.lookup_verdict(comments, SHA, "fleet").state == "CHANGES_REQUESTED"
-    assert result.get("would_downgrade") == would_downgrade
-    # Every P2 finding still blocks, as on main: the fields are recorded for audit only.
-    assert recorder._blocking_findings(reply) == tuple(
-        (f"F{number}", "P2", "scripts/example.py") for number in range(1, len(tags) + 1)
-    )
-    if "origin" in tags[0] and "trigger" not in tags[0]:
-        payload["findings"][0]["trigger"] = {**_TRIGGER, "actor": " \t"}
-        assert recorder._would_downgrade(json.dumps(payload)) == ()
-        payload["findings"][0]["trigger"] = None
-        assert recorder._would_downgrade(json.dumps(payload)) == ()
+    assert result["verdict"] == sweep.lookup_verdict(comments, SHA, "fleet").state == verdict
+    assert result.get("follow_ups") == follow_ups
+    if verdict == "APPROVED":
+        assert result["residuals"] == follow_ups and "Residuals: F1 (P2)\n" in comments[0]["body"]
+    # Every P0-P2 finding can still take an author label.
+    assert recorder._blocking_finding_ids(reply) == {f"F{number}" for number in range(1, len(tags) + 1)}
+    if tags[0] == {"origin": _OUTSIDE, "trigger": None}:
+        # A blank trigger field breaks the schema, so the reply is unstructured and its rejection stands.
+        payload["findings"][0].update(origin=_ANCHORED["origin"], trigger={**_TRIGGER, "actor": " \t"})
+        assert recorder._follow_up_ids(json.dumps(payload)) == ()
+        payload["findings"][0].update(origin=None, trigger=_TRIGGER)
+        assert recorder._follow_up_ids(json.dumps(payload)) == ("F1",)
         payload["findings"][0].update(origin={**_OUTSIDE, "outside_obligation": None}, trigger=_TRIGGER)
-        assert recorder._would_downgrade(json.dumps(payload)) == ()
+        assert recorder._follow_up_ids(json.dumps(payload)) == ()
         # A placeholder is not evidence (review_contract._is_placeholder).
         payload["findings"][0].update(origin={**_OUTSIDE, "outside_obligation": "unknown"}, trigger=_TRIGGER)
-        assert recorder._would_downgrade(json.dumps(payload)) == ()
-        payload["findings"][0].update(origin=_OUTSIDE, trigger={**_TRIGGER, "producer": "unknown"})
-        assert recorder._would_downgrade(json.dumps(payload)) == ()
+        assert recorder._follow_up_ids(json.dumps(payload)) == ()
+        payload["findings"][0].update(origin=_ANCHORED["origin"], trigger={**_TRIGGER, "producer": "unknown"})
+        assert recorder._follow_up_ids(json.dumps(payload)) == ("F1",)
+        # A test finding (rule 6) keeps its own rule.
+        payload["findings"][0].update(category="tests", origin=None, trigger=None)
+        assert recorder._follow_up_ids(json.dumps(payload)) == ()
 
 
 @pytest.mark.parametrize("placeholder", ["N/A", " n/a. ", "None", "NA", "Not applicable", "TBD", "—", "?"])
-def test_no_evidence_placeholders_never_qualify_would_downgrade(placeholder):
-    """Defect class: placeholder evidence (an N/A-style value in outside_obligation or a trigger field) qualifies a
-    finding as would_downgrade (#1942)."""
+def test_no_evidence_placeholders_never_anchor_a_finding(placeholder):
+    """Defect class: placeholder evidence (an N/A-style value) in a trigger field makes a finding block, or in
+    outside_obligation makes a pre-existing finding a follow-up (#1942, #2316)."""
     payload = structured_review(1)
     payload["findings"][0].update(origin=_OUTSIDE, trigger=_TRIGGER)
-    assert recorder._would_downgrade(json.dumps(payload)) == ("F1",)
-    for origin, trigger in [({**_OUTSIDE, "outside_obligation": placeholder}, _TRIGGER)] + [
-        (_OUTSIDE, {**_TRIGGER, key: placeholder}) for key in _TRIGGER
-    ]:
-        payload["findings"][0].update(origin=origin, trigger=trigger)
-        assert recorder._would_downgrade(json.dumps(payload)) == ()
+    assert recorder._follow_up_ids(json.dumps(payload)) == ("F1",)
+    payload["findings"][0].update(origin={**_OUTSIDE, "outside_obligation": placeholder}, trigger=_TRIGGER)
+    assert recorder._follow_up_ids(json.dumps(payload)) == ()
+    for key in _TRIGGER:
+        payload["findings"][0].update(origin=_ANCHORED["origin"], trigger={**_TRIGGER, key: placeholder})
+        assert recorder._follow_up_ids(json.dumps(payload)) == ("F1",)
 
 
 def test_audit_fields_do_not_change_the_security_decision():
@@ -2131,6 +2176,7 @@ def test_audit_fields_do_not_change_the_security_decision():
     payload = structured_review(1)
     payload["overall"].update(correctness="correct", explanation=f"{recorder.SECURITY_ATTESTATION}\nOne follow-up.")
     payload["findings"][0]["priority"] = "P3"
+    del payload["findings"][0]["origin"], payload["findings"][0]["trigger"]
     untagged = json.dumps(payload)
     payload["findings"][0].update(
         origin={"kind": "pre_existing", "outside_obligation": "The earlier security verdict: FAIL covered it."},
@@ -2175,7 +2221,7 @@ def test_audit_fields_do_not_change_the_security_decision():
 
 def test_codex_strict_findings_schema_accepts_null_audit_fields():
     """Defect class: the Codex strict projection makes the optional audit fields (origin, trigger,
-    outside_obligation) mandatory, so a Codex reviewer must invent them and the shadow record flags them (#1942)."""
+    outside_obligation) mandatory, so a Codex reviewer must invent them and they decide which findings block (#1942)."""
     from jsonschema import Draft202012Validator
 
     from lu_machinery.dispatcher.providers.codex import openai_strict_schema
@@ -2188,7 +2234,8 @@ def test_codex_strict_findings_schema_accepts_null_audit_fields():
     strict = openai_strict_schema(json.loads(packaged_review_schema_bytes()))
     assert [error.message for error in Draft202012Validator(strict).iter_errors(payload)] == []
     reply = json.dumps(payload)
-    assert recorder._would_downgrade(reply) == ()
+    # Null names nothing: F1 and F3 give no trigger, so only F2 (inside the obligation) blocks.
+    assert recorder._follow_up_ids(reply) == ("F1", "F3")
     assert recorder._blocking_finding_ids(reply) == {"F1", "F2", "F3"}
 
 
@@ -4812,6 +4859,7 @@ def test_record_verdict_emits_effort_resolves_prior_findings_and_reads_back(monk
                 "confidence": 0.9, "category": cat,
                 "location": {"path": path, "start_line": 1, "end_line": 1, "claim_type": "present"},
                 "verbatim": "x = 1", "why_wrong": "Bad.", "smallest_fix": "Change.", "sources": ["none"],
+                **_ANCHORED,
             }
             for fid, prio, path, cat in (
                 ("F1", "P1", "a.py", "correctness"),

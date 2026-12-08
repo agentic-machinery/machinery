@@ -62,7 +62,7 @@ One exact-head cross-family review per change (owner decision C-5345, 2026-11-12
 
 1. A finding blocks only when the reviewer shows at the reviewed head who or what reaches the trigger through a supported entry point in normal use and what material consequence follows. Normal use includes evidenced retries, interrupted writes, concurrency and recovery. Trace the supported producer to the failure. A location or a hand-built value alone cannot show reachability for malformed state written only by our own writers, values the upstream API never sends, or a hostile environment no actor can influence. Sub-millisecond display-only races, wider but successful reruns and wrong diagnostic text alone are immaterial. A supported operation that fails or reports the wrong outcome, a false CI pass and a red real job are material. Every P0-P2 finding states that trace as its `trigger`: the `actor`, the `entry_point` (an existing caller, config or data path; for learner content, the page's own instructions on its stated setup), the `producer` of the concrete input or state, and the `consequence`. Judge the trigger, not the fields: a finding with no reachable trigger is P3, a note that does not block, even with every field filled. So is a finding whose trigger is a hand-built value, a future author or caller, or an unnamed concurrent writer, unless the card is about that threat. When the card is about a feature that is off by default, that feature's own fault model is reachable. Security findings (rule 2), language blockers (rule 5) and test findings (rule 6) keep their own rules.
 2. P0, P1 and security findings meet rule 1 too. A demonstrated security defect on untrusted data, ordering or state crossing a trust boundary blocks at any priority. Cite the less-trusted actor, input, consumer, failed control and impact. Only for these security findings must an author claiming exclusion cite the contract and the exact-head control that prevents the actor from influencing the input. Scope labels and assertions cannot prove exclusion. The critical review floor and independent review of material threat-model changes still apply.
-3. Tag findings New or Pre-existing. Every P0-P2 finding states its `origin`: `new`, `exposed` or `worsened` when this diff introduces, exposes or worsens the defect, else `pre_existing`. An evidenced pre-existing defect outside the frozen obligation becomes an owned follow-up when the PR does not change its code and neither exposes nor worsens it: unless it is a security finding, rate it P3 and give the evidence as `outside_obligation`. Style advice stays out of findings. A frozen-scope breach goes to the coordinator for escalation to `claude-cto`. Name the boundary in the explanation, outside the defect list. A demonstrated regression from the same edit still qualifies.
+3. Tag findings New or Pre-existing. Every P0-P2 finding states its `origin`: `new`, `exposed` or `worsened` when this diff introduces, exposes or worsens the defect, else `pre_existing`. An evidenced pre-existing defect outside the frozen obligation becomes an owned follow-up when the PR does not change its code and neither exposes nor worsens it: unless it is a security finding, rate it P3 and give the evidence as `outside_obligation`. A pre-existing defect blocks only when a frozen acceptance criterion requires its fix: leave `outside_obligation` null and name the criterion in `why_wrong`. Style advice stays out of findings. A frozen-scope breach goes to the coordinator for escalation to `claude-cto`. Name the boundary in the explanation, outside the defect list. A demonstrated regression from the same edit still qualifies.
 4. Start the sweep from a demonstrated defect, trace its affected paths and group every evidenced occurrence under one stable ID for its root cause and violated invariant.
 5. Approve when the acceptance criteria are verified and only eligible follow-ups or [final-round carries](#4-convergence) remain. If required evidence is unavailable for a demonstrated path and potentially material consequence, name the evidence gap in a `BLOCKED` reply. A language blocker cites the Sources evidence for a learner-visible error or the applicable binding pedagogy contract and its demonstrated breach.
 6. **Low-signal tests.** A test the PR adds or changes that falls in a
@@ -89,8 +89,12 @@ One exact-head cross-family review per change (owner decision C-5345, 2026-11-12
    tests, not this rule.
 
 **Severity calibration.** Every reviewer model applies the same rules. List the findings that
-block first, then the P3 notes. The recorder does not read `trigger` or `origin` to pick
-blockers; the priority you set does, and a security finding blocks at any priority.
+block first, then the P3 notes. The recorder enforces rules 1 and 3: a P0-P2 finding blocks only
+when it gives all four `trigger` fields and an `origin`, and that origin is not `pre_existing`
+with `outside_obligation` evidence. Any other P0-P2 finding is a follow-up: it is listed in the
+verdict and blocks nothing. A complete rejection whose findings are all follow-ups or P3s is
+published as an approval with them as residuals. A security finding blocks at any priority, and
+a test finding (rule 6, category `tests`) blocks without a trigger.
 
 - P2, blocks: a supported command fails on state our own writer leaves after an interrupted
   write. P3: the same reader fails on a record built by hand with a field our writer never emits.
@@ -104,6 +108,11 @@ blockers; the priority you set does, and a security finding blocks at any priori
 - P2: a rule or skill tells the agent that loads it to run a wrong command. P3: hardening for an
   input that no existing caller, config or data path produces ("fails if a future caller passes
   `None`").
+- Two follow-ups from real reviews, each first raised as a blocker. A request reader should
+  classify a GraphQL rate-limit reply, but no caller of that reader sends GraphQL (machinery
+  #2042 F1). A release-pause reader should validate the types of every task-record field and
+  refuse an empty `run_nonce`, but only the dispatcher writes those records and it never writes
+  such values (machinery #1720 F10). Neither names a real actor, entry point and producer.
 
 ## 4. Convergence
 
@@ -136,8 +145,14 @@ also caps. Keep the earlier decisions and ledgers linked.
 
 Continuing requires explicit CTO authorization, a fresh branch and a replacement PR. The
 replacement brief carries the ledger, predecessor rounds used and cap decision forward. The
-authorized replacement starts at round 1 of its own configured PR budget. Record earlier
-rounds as history. The capped PR remains capped.
+budget belongs to the work item, not to one PR: a PR whose body has a line that starts
+`Supersedes #N` also counts the rounds of every PR it supersedes, followed back through their
+own `Supersedes` lines (each superseded PR's distinct verdict heads). A replacement of a capped
+chain therefore has no round left. `claude-cto` authorizes a replacement by adding the
+`review-cap-continuation` label to it: the authorized replacement starts at round 1 of its own
+configured PR budget, and rounds before it no longer count for its successors. The recorder,
+`budget-check` and the dispatcher apply this. Record earlier rounds as history. The capped PR
+remains capped.
 
 An authorized replacement PR (at most one successor per card, bound by the authoritative CTO
 cap-disposition decision record on the parent issue or ordered brief verified before dispatch and
@@ -184,9 +199,10 @@ keep the worktree off Python's import path and load the installed recorder.
 - **Findings** use the `code-review-findings.v1` object. Each keeps a stable id (`F1`, `F2`, …)
   across rounds; the PR body ledger lists id, New or Pre-existing, blocking or not, and state.
   Blocking thresholds follow [§3](#3-findings). The recorder preserves the sealed reply. A
-  complete code or infra rejection with only non-security P3 findings is published as an
-  approval with those IDs as residuals when the reply clears the approval gates. Otherwise the
-  rejection stands. Open P0, P1, and security findings or a blocked review prevent approval.
+  complete code or infra rejection whose findings are all non-security P3s or follow-ups
+  ([severity calibration](#3-findings)) is published as an approval with those IDs and
+  priorities as residuals when the reply clears the approval gates. Otherwise the rejection
+  stands, and its outcome requirement lists only the findings that block. Open P0, P1, and security findings or a blocked review prevent approval.
 - **Carried findings.** An APPROVE can carry eligible non-security P3s in any round and
   eligible non-security P2s in the final round ([§4](#4-convergence)), never a rule 6 test
   finding. Set each carried

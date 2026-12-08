@@ -96,7 +96,7 @@
     },
     "origin": {
       "type": "object",
-      "description": "Review policy section 3 rule 3. kind: new; exposed or worsened (a pre-existing defect this change exposes or worsens); or pre_existing (neither). outside_obligation, for pre_existing only: the evidence that the defect lies outside the frozen acceptance criteria and scope; null or omitted when there is none. Recorded for audit (#1942); it does not change which findings block.",
+      "description": "Review policy section 3 rule 3. kind: new; exposed or worsened (a pre-existing defect this change exposes or worsens); or pre_existing (neither). outside_obligation, for pre_existing only: the evidence that the defect lies outside the frozen acceptance criteria and scope; null or omitted when a frozen criterion requires the fix. A P0-P2 finding without an origin, or pre_existing with outside_obligation evidence, is a follow-up and never blocks (#2316).",
       "additionalProperties": false,
       "required": ["kind"],
       "properties": {
@@ -118,7 +118,7 @@
     },
     "trigger": {
       "type": "object",
-      "description": "Review policy section 3 rule 1: who or what reaches the defect (actor) through which supported entry point in normal use, the supported producer of the input, and the material consequence. A source-backed trace of a race or interleaving counts; a deterministic reproduction is not required. Recorded for audit (#1942); it does not change which findings block.",
+      "description": "Review policy section 3 rule 1: who or what reaches the defect (actor) through which supported entry point in normal use, the supported producer of the input, and the material consequence. A source-backed trace of a race or interleaving counts; a deterministic reproduction is not required. A P0-P2 finding without all four fields is a follow-up and never blocks; security and low-signal test findings keep their own rules (#2316).",
       "additionalProperties": false,
       "required": ["actor", "entry_point", "producer", "consequence"],
       "properties": {
