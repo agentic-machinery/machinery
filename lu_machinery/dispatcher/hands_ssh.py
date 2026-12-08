@@ -1,0 +1,310 @@
+"""Main's SSH client for the placement ``Hands`` protocol; ``hands_serve`` is the peer server's end.
+
+``SshHands`` implements ``placement.Hands`` plus ``hello``. Every call is one ``ssh`` process with a fixed argv
+(ssh_config(5)): no configuration file is read (``-F none``), the one identity is offered (``IdentitiesOnly``), the
+host key must match the pinned known-hosts file under its alias (``StrictHostKeyChecking=yes`` with
+``UpdateHostKeys=no``, so nothing is learned or rewritten), the connection leaves from main's private address
+(``BindAddress``), and no forwarding or connection sharing is set up. The peer's ``authorized_keys`` line
+(``hands_serve.authorized_key_line``) refuses forwarding again on its side.
+
+The target is a private IP address from main's placement configuration. A hostname, or an address outside
+``private_network_subnet_cidr``, is refused as ``placement_address_not_private`` when ``SshHands`` is built, so no
+``ssh`` process (and no socket) is ever started for it.
+
+Errors map onto the protocol: ``ssh``'s own failure with no reply (exit 255: connect, host key or authentication)
+is ``HandsUnreachable``; a reply that is missing, cut, late or malformed after the request may have run is
+``HandsReplyLost``; the server's typed refusal is ``HandsRefused``. Reply values pass to ``placement`` as the
+server sent them, so its own validation, not this client, decides whether a ``check`` or ``list`` reply is usable.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ipaddress
+import json
+import os
+import re
+import selectors
+import signal
+import subprocess
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, cast
+
+from lu_machinery.common import json_depth
+from lu_machinery.dispatcher import placement
+from lu_machinery.dispatcher.hands_serve import PROTOCOL, REQUEST_MAX_BYTES
+from lu_machinery.dispatcher.placement import (
+    CheckReply,
+    HandsRefused,
+    HandsReplyLost,
+    HandsUnreachable,
+    Inventory,
+    LaunchState,
+    PlacementError,
+)
+
+_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_SSH_FAILED = 255  # ssh(1): "exits with 255 if an error occurred"
+# The ``hello`` mapping of the C3 placement contract (card #2279): main compares protocol and wheel with its
+# configuration and deducts the runner reservation from these figures.
+HELLO_FIELDS = ("protocol_version", "wheel_sha256", "boot_id", "available_memory_bytes", "available_cpu",
+                "ops_slice_memory_bytes", "runner_slice_memory_bytes")
+
+
+def _network(cidr: object) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
+    try:
+        network = ipaddress.ip_network(cidr, strict=True) if isinstance(cidr, str) else None
+    except ValueError:
+        network = None
+    # ``is_private`` is an ipaddress property, not a method.
+    if network is None or not network.is_private:  # nosemgrep: python.lang.maintainability.is-function-without-parentheses
+        raise PlacementError("placement_settings_invalid", "private_network_subnet_cidr must be a private network")
+    return network
+
+
+def _private_address(value: object, network: ipaddress.IPv4Network | ipaddress.IPv6Network) -> str:
+    """An IP literal in canonical form inside the private network; a hostname is never resolved."""
+    try:
+        address = ipaddress.ip_address(value) if isinstance(value, str) else None
+    except ValueError:
+        address = None
+    if address is None or str(address) != value or address not in network:
+        raise PlacementError("placement_address_not_private", repr(value))
+    return value
+
+
+def _absolute(value: object, name: str) -> Path:
+    if not isinstance(value, str | Path) or not Path(value).is_absolute():
+        raise PlacementError("placement_settings_invalid", f"{name} must be an absolute path")
+    return Path(value)
+
+
+def _positive(value: object, name: str, *, whole: bool) -> Any:
+    if isinstance(value, bool) or not isinstance(value, int if whole else int | float) or value <= 0:
+        raise PlacementError("placement_settings_invalid", f"{name} must be a positive number")
+    return value
+
+
+class SshHands:
+    """``placement.Hands`` over one forced-command SSH key; every call is one session and one verb.
+
+    Every value is checked here, before any call: the addresses must be private (see the module docstring), and a
+    wrong value of any other kind is ``placement_settings_invalid``. The keyword defaults are this protocol's
+    documented settings; the peer's port defaults to the SSH port and the login to main's own user name.
+    """
+
+    def __init__(self, server: str, *, address: str, host_key_alias: str, identity_file: str | Path,
+                 known_hosts_file: str | Path, bind_address: str, private_network_subnet_cidr: str,
+                 port: int = 22, ssh: str | Path = "/usr/bin/ssh", connect_timeout_s: int = 10,
+                 timeout_s: float = 120.0, reply_max_bytes: int = 1024 * 1024) -> None:
+        network = _network(private_network_subnet_cidr)
+        self.address = _private_address(address, network)
+        self.bind_address = _private_address(bind_address, network)
+        if not isinstance(server, str) or not placement._ID.fullmatch(server) or server == placement.MAIN:
+            raise PlacementError("placement_settings_invalid", "server")
+        if not isinstance(host_key_alias, str) or not placement._ID.fullmatch(host_key_alias):
+            raise PlacementError("placement_settings_invalid", "host_key_alias")
+        self.server = server
+        self.host_key_alias = host_key_alias
+        self.identity_file = _absolute(identity_file, "identity_file")
+        self.known_hosts_file = _absolute(known_hosts_file, "known_hosts_file")
+        self.ssh = _absolute(ssh, "ssh")
+        self.port = _positive(port, "port", whole=True)
+        if self.port > 65535:
+            raise PlacementError("placement_settings_invalid", "port")
+        self.connect_timeout_s = _positive(connect_timeout_s, "connect_timeout_s", whole=True)
+        self.timeout_s = float(_positive(timeout_s, "timeout_s", whole=False))
+        self.reply_max_bytes = _positive(reply_max_bytes, "reply_max_bytes", whole=True)
+
+    def argv(self, request: str) -> list[str]:
+        return [
+            str(self.ssh), "-F", "none", "-T",
+            "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-i", str(self.identity_file),
+            "-o", f"UserKnownHostsFile={self.known_hosts_file}", "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", f"HostKeyAlias={self.host_key_alias}",
+            "-o", f"BindAddress={self.bind_address}",
+            "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ControlMaster=no",
+            "-o", f"ConnectTimeout={self.connect_timeout_s}", "-p", str(self.port), "--", self.address, request,
+        ]
+
+    def _call(self, verb: str, fields: Mapping[str, object] | None = None, *, stdin: bytes = b"",
+              timeout: float | None = None, data_max: int = 0) -> tuple[dict[str, Any], bytes]:
+        request = json.dumps({"v": PROTOCOL, "verb": verb, **(fields or {})}, sort_keys=True, separators=(",", ":"))
+        if len(request.encode()) > REQUEST_MAX_BYTES:
+            raise PlacementError("placement_request_too_large", verb)
+        limit = self.reply_max_bytes + data_max
+        returncode, out = _run(self.argv(request), stdin, self.timeout_s if timeout is None else timeout, limit)
+        if returncode is None:
+            raise HandsReplyLost(verb)  # late or oversize: the request may have run
+        if returncode == _SSH_FAILED and not out:
+            raise HandsUnreachable(verb)
+        line, newline, rest = out.partition(b"\n")
+        if returncode != 0 or not newline or len(line) > self.reply_max_bytes:
+            raise HandsReplyLost(verb)
+        try:
+            header = json_depth.loads(line.decode("utf-8"), max_depth=8)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            raise HandsReplyLost(verb) from None
+        if not isinstance(header, dict) or not isinstance(header.get("ok"), bool):
+            raise HandsReplyLost(verb)
+        if header["ok"] is False:
+            code = header.get("code")
+            if set(header) != {"ok", "code"} or not isinstance(code, str) or not _CODE.fullmatch(code) or rest:
+                raise HandsReplyLost(verb)
+            raise HandsRefused(code)
+        expected = header.get("len", 0) if data_max else 0
+        if isinstance(expected, bool) or not isinstance(expected, int) or len(rest) != expected or expected > data_max:
+            raise HandsReplyLost(verb)
+        return header, rest
+
+    # -- Hands
+
+    def hello(self) -> Mapping[str, object]:
+        """The peer's protocol, wheel, boot and capacity (``HELLO_FIELDS``), every value of its contract type.
+
+        The peer must name itself as this server. Main compares the protocol and wheel with its configuration and
+        refuses a mismatch; a reply of any other shape is ``placement_hello_invalid``.
+        """
+        reply, _ = self._call("hello")
+        if reply.get("server") != self.server:
+            raise PlacementError("placement_hello_mismatch", "server")
+        hello: dict[str, Any] = {name: reply.get(name) for name in HELLO_FIELDS}
+        counts = [hello[name] for name in ("protocol_version", "available_memory_bytes", "ops_slice_memory_bytes",
+                                           "runner_slice_memory_bytes")]
+        cpu = hello["available_cpu"]
+        if (set(reply) != {"ok", "server", *HELLO_FIELDS}
+                or not all(type(value) is int and value >= 0 for value in counts)
+                or not isinstance(hello["wheel_sha256"], str) or not placement._SHA256.fullmatch(hello["wheel_sha256"])
+                or not isinstance(hello["boot_id"], str) or not _BOOT_ID.fullmatch(hello["boot_id"])
+                or type(cpu) not in (int, float) or not 0 <= cpu < float("inf")):
+            raise PlacementError("placement_hello_invalid")
+        hello["available_cpu"] = float(cpu)
+        return hello
+
+    def prepare(self, h: str, task_id: str, nonce: str, spec: Mapping[str, str]) -> Mapping[str, object]:
+        reply, _ = self._call("prepare", {"h": h, "task_id": task_id, "nonce": nonce, "spec": dict(spec)})
+        report = reply.get("report")
+        return report if isinstance(report, dict) else {}
+
+    def put(self, h: str, name: str, sha256: str, total: int, offset: int, chunk: bytes, *,
+            timeout: float) -> int:
+        reply, _ = self._call("put", {"h": h, "name": name, "sha256": sha256, "total": total, "offset": offset,
+                                      "length": len(chunk)}, stdin=chunk, timeout=timeout)
+        return cast(int, reply.get("committed"))  # placement.upload checks its type
+
+    def start(self, h: str, n: int, launch_digest: str) -> str:
+        reply, _ = self._call("start", {"h": h, "n": n, "launch_digest": launch_digest})
+        return cast(str, reply.get("invocation_id"))  # PlacementRun.start checks it
+
+    def check(self, h: str) -> CheckReply:
+        reply, _ = self._call("check", {"h": h})
+        launches: Any = reply.get("launches")
+        if isinstance(launches, dict):
+            launches = {_launch_key(key): _launch_state(value) for key, value in launches.items()}
+        fence: Any = reply.get("fence")
+        return CheckReply(fence, launches)  # values as sent: placement._check_reply_valid decides
+
+    def stop(self, h: str, *, linger: bool = False) -> None:
+        self._call("stop", {"h": h, "linger": linger})
+
+    def get(self, h: str, n: int, name: str, offset: int, limit: int, *, timeout: float) -> bytes:
+        _, data = self._call("get", {"h": h, "n": n, "name": name, "offset": offset, "limit": limit},
+                             timeout=timeout, data_max=limit)
+        return data
+
+    def release(self, h: str) -> None:
+        self._call("release", {"h": h})
+
+    def list(self) -> Mapping[str, Inventory]:
+        reply, _ = self._call("list")
+        runs = reply.get("runs")
+        if not isinstance(runs, dict):
+            return cast("Mapping[str, Inventory]", runs)  # placement._inventory refuses a non-mapping
+        return {h: _inventory_row(row) for h, row in runs.items()}
+
+
+def _launch_key(key: str) -> int | str:
+    """A launch number in canonical decimal; anything else stays a string, which placement refuses."""
+    return int(key) if key.isdigit() and str(int(key)) == key else key
+
+
+def _launch_state(value: object) -> Any:
+    keys = {"loaded", "cgroup_present", "gate", "seal_present"}
+    if not isinstance(value, dict) or set(value) != keys:
+        return value
+    return LaunchState(value["loaded"], value["cgroup_present"], value["gate"], value["seal_present"])
+
+
+def _inventory_row(row: object) -> Any:
+    keys = {"task_id", "nonce", "units", "run_dir", "fence"}
+    if not isinstance(row, dict) or set(row) != keys:
+        return row
+    units = tuple(row["units"]) if isinstance(row["units"], list) else row["units"]
+    return Inventory(row["task_id"], row["nonce"], units, row["run_dir"], row["fence"])
+
+
+def _run(argv: list[str], stdin: bytes, timeout: float, limit: int) -> tuple[int | None, bytes]:
+    """Run ``ssh`` with one deadline over writing, reading and exit. ``None`` when the deadline passes or stdout
+    exceeds ``limit``; the process group is killed before it is reaped on every path."""
+    deadline = time.monotonic() + timeout
+    try:
+        # A fixed argv list built by ``SshHands.argv``; no shell. A minimal environment: no agent socket, no config.
+        proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env={"LC_ALL": "C"}, start_new_session=True, close_fds=True)
+    except OSError:
+        raise HandsUnreachable("ssh could not start") from None  # nothing reached the server
+    assert proc.stdin is not None and proc.stdout is not None
+    out = bytearray()
+    pending = memoryview(stdin)
+    try:
+        with selectors.DefaultSelector() as selector:
+            os.set_blocking(proc.stdout.fileno(), False)
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            if pending:
+                os.set_blocking(proc.stdin.fileno(), False)
+                selector.register(proc.stdin, selectors.EVENT_WRITE)
+            else:
+                proc.stdin.close()
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None, bytes(out)
+                for key, _ in selector.select(remaining):
+                    if key.fileobj is proc.stdin:
+                        try:
+                            written = os.write(proc.stdin.fileno(), pending[:65536])
+                        except BrokenPipeError:
+                            written = len(pending)
+                        pending = pending[written:]
+                        if not pending:
+                            selector.unregister(proc.stdin)
+                            proc.stdin.close()
+                    else:
+                        block = os.read(proc.stdout.fileno(), 65536)
+                        if not block:
+                            # The reply ended: whatever stdin still holds is never read.
+                            selector.unregister(proc.stdout)
+                            if pending:
+                                selector.unregister(proc.stdin)
+                                pending = pending[len(pending):]
+                                proc.stdin.close()
+                            continue
+                        out += block
+                        if len(out) > limit:
+                            return None, bytes(out)
+        try:
+            return proc.wait(max(0.0, deadline - time.monotonic())), bytes(out)
+        except subprocess.TimeoutExpired:
+            return None, bytes(out)
+    finally:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        for stream in (proc.stdin, proc.stdout):
+            if not stream.closed:
+                stream.close()
