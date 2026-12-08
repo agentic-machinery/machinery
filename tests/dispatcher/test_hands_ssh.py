@@ -303,16 +303,29 @@ class Sshd:
         line = hs.authorized_key_line(" ".join(client_key.split()[:2]), python=sys.executable,
                                       settings=str(settings), main_address=LOOPBACK)
         (root / "authorized_keys").write_text(line + "\n")
+        self.log = root / "sshd.log"
+        self.sshd = sshd
+        for _attempt in range(3):
+            if self._start():
+                break
+        else:
+            raise AssertionError("no free loopback port for sshd after three attempts")
+
+    def _start(self) -> bool:
+        """Start sshd on a port the kernel just handed out; False when another process bound it first.
+
+        Ready means sshd's own log says it listens on this port, so a stranger's listener is never mistaken for it.
+        """
         with socket.socket() as probe:
             probe.bind((LOOPBACK, 0))
             self.port = probe.getsockname()[1]
-        config = root / "sshd_config"
+        config = self.root / "sshd_config"
         config.write_text(textwrap.dedent(f"""\
             Port {self.port}
             ListenAddress {LOOPBACK}
-            HostKey {root / "host_key"}
-            AuthorizedKeysFile {root / "authorized_keys"}
-            PidFile {root / "sshd.pid"}
+            HostKey {self.root / "host_key"}
+            AuthorizedKeysFile {self.root / "authorized_keys"}
+            PidFile {self.root / "sshd.pid"}
             StrictModes no
             UsePAM no
             PasswordAuthentication no
@@ -321,17 +334,15 @@ class Sshd:
             PerSourcePenalties no
             LogLevel VERBOSE
             """))
-        self.log = root / "sshd.log"
-        self.proc = subprocess.Popen([sshd, "-D", "-f", str(config), "-E", str(self.log)])
-        wait_until(self._listening, timeout=10, message="sshd listening")
-
-    def _listening(self) -> bool:
-        assert self.proc.poll() is None, self.log_text() or "sshd exited"
-        try:
-            socket.create_connection((LOOPBACK, self.port), timeout=1).close()
-        except OSError:
-            return False
-        return True
+        self.log.unlink(missing_ok=True)
+        self.proc = subprocess.Popen([self.sshd, "-D", "-f", str(config), "-E", str(self.log)])
+        listening = f"Server listening on {LOOPBACK} port {self.port}."
+        wait_until(lambda: listening in self.log_text() or self.proc.poll() is not None, timeout=10,
+                   message="sshd listening")
+        if self.proc.poll() is None:
+            return True
+        assert "Address already in use" in self.log_text(), self.log_text() or "sshd exited"
+        return False
 
     def hands(self, pinned_key: str) -> SshHands:
         known_hosts = self.root / f"known_hosts_{hashlib.sha256(pinned_key.encode()).hexdigest()[:8]}"
@@ -427,6 +438,11 @@ def test_non_private_target_refused_without_opening_a_socket(tmp_path: Path) -> 
             with pytest.raises(pl.PlacementError) as refused:
                 SshHands(SERVER, **{**base, field: value})
             assert refused.value.code == "placement_address_not_private", (field, value)
+        # A private network can hold a globally reachable exception (192.0.0.9, RFC 7723): still refused.
+        with pytest.raises(pl.PlacementError) as reachable:
+            SshHands(SERVER, **{**base, "address": "192.0.0.9", "bind_address": "192.0.0.1",
+                                "private_network_subnet_cidr": "192.0.0.0/24"})
+        assert reachable.value.code == "placement_address_not_private"
         with pytest.raises(pl.PlacementError) as wide:
             SshHands(SERVER, **{**base, "private_network_subnet_cidr": "0.0.0.0/0"})
         assert wide.value.code == "placement_settings_invalid"

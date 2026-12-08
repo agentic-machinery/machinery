@@ -51,9 +51,10 @@ MAX_SIZE = 2**53
 _H = re.compile(r"[0-9a-f]{24}")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _INVOCATION = re.compile(r"[0-9a-f]{32}")
-# One word of a systemd unit command line and of an authorized_keys command: no specifier (%), variable ($),
-# quote, backslash, space or control character can reach systemd's or sshd's parser.
-_SAFE_WORD = re.compile(r"/[A-Za-z0-9/._+-]*")
+# One absolute path as one word of a systemd unit command line, an authorized_keys command or an ssh option: no
+# token or specifier (%), variable ($), tilde, quote, backslash, space or control character can reach the parser
+# of systemd, sshd or ssh, so the path is read as exactly this one file.
+SAFE_PATH = re.compile(r"/[A-Za-z0-9/._+-]*")
 _BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*")
 _URL = re.compile(r"[\x21-\x7e]{1,512}")
 _PUBLIC_KEY = re.compile(r"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{48,52}={0,2}")
@@ -168,11 +169,12 @@ def authorized_key_line(public_key: str, *, python: str, settings: str, main_add
     if not _PUBLIC_KEY.fullmatch(public_key):
         raise ValueError("public_key must be one ssh-ed25519 key without a comment")
     for name, value in (("python", python), ("settings", settings)):
-        if not _SAFE_WORD.fullmatch(value):
+        if not SAFE_PATH.fullmatch(value):
             raise ValueError(f"{name} must be an absolute path of safe characters")
     address = ipaddress.ip_address(main_address)
-    if str(address) != main_address:
-        raise ValueError("main_address must be a canonical IP address")
+    # ``is_private`` is an ipaddress property, not a method.
+    if str(address) != main_address or not address.is_private:  # nosemgrep: python.lang.maintainability.is-function-without-parentheses
+        raise ValueError("main_address must be a canonical private IP address")
     return f'restrict,from="{address}",command="{python} -I -m {_UNIT_SELF} --settings {settings}" {public_key}'
 
 
@@ -261,7 +263,8 @@ def _no_constant(name: str) -> object:
 
 class Host:
     """The peer server's state: ``<state_root>/runs/<h>/`` per run, ``tombstones/<h>`` per released run, and one
-    lock that makes prepare, put, start, check, stop, get, release and list one step each."""
+    lock that makes prepare, put, start, check, stop, get, release and list one step each. A run directory enters
+    ``runs/`` from ``staging/`` and leaves it for ``trash/``, each by one rename."""
 
     def __init__(self, settings: ServeSettings, settings_path: Path) -> None:
         self.settings = settings
@@ -342,12 +345,16 @@ class Host:
         soon after. A stop answered before that removal therefore reads quiet once its cgroup is gone too.
         """
         done = self._systemd("systemctl", "show", "--property=LoadState,ActiveState", unit)
+        if done.returncode != 0:
+            # The user manager can be briefly out of reach (a restart, or a peer still booting): that passes, so
+            # it is no answer, never a refusal that would keep the peer quarantined after the manager is back.
+            raise NoAnswer("systemd_unavailable")
         props: dict[str, str] = {}
         for line in done.stdout.splitlines():
             name, sep, value = line.partition("=")
             if sep:
                 props[name] = value
-        if done.returncode != 0 or set(props) != {"LoadState", "ActiveState"}:
+        if set(props) != {"LoadState", "ActiveState"}:
             raise Refusal("systemd_unavailable")
         return props["LoadState"] != "not-found" and props["ActiveState"] not in _ACTIVE_STATES_QUIET
 
@@ -408,7 +415,11 @@ class Host:
                 if _read_doc(run / "run.json") != identity:
                     raise Refusal("identity_mismatch")
             else:
-                placement._write_json(run / "run.json", identity, root=self.root, exclusive=True)
+                # The run appears in runs/ only with its identity already durable: built in staging, then renamed.
+                self._purge("staging")
+                staged = self.root / "staging" / h
+                placement._write_json(staged / "run.json", identity, root=self.root, exclusive=True)
+                self._move_durable(staged, run)
             checkout = run / "checkout"
             if not checkout.exists():
                 for commit in (spec["head"], spec["base"]):
@@ -440,17 +451,20 @@ class Host:
             if final.exists():
                 return {"committed": total}
             committed = part.stat().st_size if part.exists() else 0
-            if offset != committed:
-                return {"committed": committed}
-            if committed + len(chunk) > total:
-                self._drop_input(meta_path, part)
-                raise Refusal("digest")
-            placement._mkdir_durable(part.parent, self.root)
-            with open(part, "ab", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as stream:
-                stream.write(chunk)
-                stream.flush()
-                os.fsync(stream.fileno())
-            committed += len(chunk)
+            if committed < total or not part.exists():
+                if offset != committed:
+                    return {"committed": committed}
+                if committed + len(chunk) > total:
+                    self._drop_input(meta_path, part)
+                    raise Refusal("digest")
+                placement._mkdir_durable(part.parent, self.root)
+                with open(part, "ab", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as stream:
+                    stream.write(chunk)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                committed += len(chunk)
+            # A whole partial file is checked and published here, also on a resend after a crash that came between
+            # its last write and its rename: "committed == total" is never answered for an unpublished blob.
             if committed == total:
                 if _file_sha256(part) != sha256:
                     self._drop_input(meta_path, part)
@@ -488,7 +502,7 @@ class Host:
             placement._write_json(launch / "launch.json", {"launch_digest": digest}, root=self.root, exclusive=True)
             placement._mkdir_durable(launch / "out", self.root)
             python, settings = sys.executable, str(self.settings_path)
-            if not _SAFE_WORD.fullmatch(python):
+            if not SAFE_PATH.fullmatch(python):
                 raise Refusal("interpreter_path_unsafe")
 
             def command(verb: str) -> str:
@@ -563,7 +577,11 @@ class Host:
             return {"len": len(data)}, data
 
     def release(self, h: str) -> dict[str, Any]:
-        """Refused while any launch's unit is active or its cgroup exists; otherwise tombstone first, then delete."""
+        """Refused while any launch's unit is active or its cgroup exists; otherwise tombstone first, then delete.
+
+        The run leaves ``runs/`` in one rename (to ``trash/``) before anything in it is deleted, so ``list`` never
+        sees a half-deleted run, whatever a crash interrupts.
+        """
         with self.locked():
             run = self.run_dir(h)
             if run.is_dir():
@@ -572,21 +590,37 @@ class Host:
                         raise Refusal("not_collected")
             placement._write_json(self.tombstone(h), {"released": True}, root=self.root)
             if run.is_dir():
-                identity = _read_doc(run / "run.json") or {}
-                primary = self.settings.repositories.get(str(identity.get("origin_url")))
-                for child in sorted(run.iterdir()):
-                    if child.name == "run.json":
-                        continue
-                    if child.is_dir() and not child.is_symlink():
-                        shutil.rmtree(child)
-                    else:
-                        child.unlink()
-                if primary is not None:
-                    _git(primary, "worktree", "prune", timeout=self.settings.git_timeout_s)
-                (run / "run.json").unlink(missing_ok=True)
-                run.rmdir()
-                placement._fsync_dir(run.parent)
+                self._move_durable(run, self.root / "trash" / h)
+            self._purge("trash")
             return {}
+
+    def _move_durable(self, source: Path, target: Path) -> None:
+        """Rename a whole run directory between areas of the state root, both directories synced after."""
+        placement._mkdir_durable(target.parent, self.root)
+        os.rename(source, target)
+        placement._fsync_dir(target.parent)
+        placement._fsync_dir(source.parent)
+
+    def _purge(self, area: str) -> None:
+        """Delete every run directory in ``staging`` or ``trash``. Under the host lock nothing else uses either
+        area, so each entry is what an interrupted prepare or release left. Git forgets a checkout (``worktree
+        prune`` sees its directory gone from ``runs/``) before its files are deleted."""
+        directory = self.root / area
+        try:
+            names = sorted(os.listdir(directory))
+        except FileNotFoundError:
+            return
+        for name in names:
+            entry = directory / name
+            if entry.is_symlink() or not entry.is_dir():
+                entry.unlink()
+                continue
+            identity = _read_doc(entry / "run.json") or {}
+            primary = self.settings.repositories.get(str(identity.get("origin_url")))
+            if primary is not None:
+                _git(primary, "worktree", "prune", timeout=self.settings.git_timeout_s)
+            shutil.rmtree(entry)
+        placement._fsync_dir(directory)
 
     def list(self) -> dict[str, Any]:
         with self.locked():
@@ -824,7 +858,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("h", nargs="?")
     parser.add_argument("n", nargs="?")
     args = parser.parse_args(argv)
-    if not _SAFE_WORD.fullmatch(args.settings):
+    if not SAFE_PATH.fullmatch(args.settings):
         print("hands_serve: --settings must be an absolute path of safe characters", file=sys.stderr)
         return 2
     try:

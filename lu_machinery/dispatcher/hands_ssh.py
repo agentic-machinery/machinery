@@ -11,8 +11,8 @@ The target is a private IP address from main's placement configuration. A hostna
 ``private_network_subnet_cidr``, is refused as ``placement_address_not_private`` when ``SshHands`` is built, so no
 ``ssh`` process (and no socket) is ever started for it.
 
-Errors map onto the protocol: ``ssh``'s own failure with no reply (exit 255: connect, host key or authentication)
-is ``HandsUnreachable``; a reply that is missing, cut, late or malformed after the request may have run is
+Errors map onto the protocol: ``ssh``'s own failure with no reply before authentication succeeded (exit 255:
+connect, host key or authentication) is ``HandsUnreachable``; a reply that is missing, cut, late or malformed after the request may have run is
 ``HandsReplyLost``; the server's typed refusal is ``HandsRefused``. Reply values pass to ``placement`` as the
 server sent them, so its own validation, not this client, decides whether a ``check`` or ``list`` reply is usable.
 """
@@ -34,7 +34,7 @@ from typing import Any, cast
 
 from lu_machinery.common import json_depth
 from lu_machinery.dispatcher import placement
-from lu_machinery.dispatcher.hands_serve import PROTOCOL, REQUEST_MAX_BYTES
+from lu_machinery.dispatcher.hands_serve import PROTOCOL, REQUEST_MAX_BYTES, SAFE_PATH
 from lu_machinery.dispatcher.placement import (
     CheckReply,
     HandsRefused,
@@ -48,6 +48,11 @@ from lu_machinery.dispatcher.placement import (
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _SSH_FAILED = 255  # ssh(1): "exits with 255 if an error occurred"
+# ssh logs this at ``LogLevel=VERBOSE`` once user authentication succeeded: from then on the request is on its way,
+# so a later failure may follow a request the server ran. Text that could carry it before authentication (an sshd
+# banner) can only make an unreachable peer read as a lost reply, the cautious direction.
+_AUTHENTICATED = b"Authenticated to "
+_STDERR_KEEP = 64 * 1024
 # The ``hello`` mapping of the C3 placement contract (card #2279): main compares protocol and wheel with its
 # configuration and deducts the runner reservation from these figures.
 HELLO_FIELDS = ("protocol_version", "wheel_sha256", "boot_id", "available_memory_bytes", "available_cpu",
@@ -71,14 +76,18 @@ def _private_address(value: object, network: ipaddress.IPv4Network | ipaddress.I
         address = ipaddress.ip_address(value) if isinstance(value, str) else None
     except ValueError:
         address = None
-    if address is None or str(address) != value or address not in network:
+    # ``is_private`` is an ipaddress property: a private network can hold globally reachable exceptions.
+    if (address is None or str(address) != value or address not in network
+            or not address.is_private):  # nosemgrep: python.lang.maintainability.is-function-without-parentheses
         raise PlacementError("placement_address_not_private", repr(value))
     return value
 
 
 def _absolute(value: object, name: str) -> Path:
-    if not isinstance(value, str | Path) or not Path(value).is_absolute():
-        raise PlacementError("placement_settings_invalid", f"{name} must be an absolute path")
+    """An absolute path ssh reads as this one file: ``UserKnownHostsFile`` takes a list split at spaces, and
+    ``IdentityFile`` and ``UserKnownHostsFile`` expand ``%`` tokens, ``~`` and ``${...}``."""
+    if not isinstance(value, str | Path) or not SAFE_PATH.fullmatch(str(value)):
+        raise PlacementError("placement_settings_invalid", f"{name} must be an absolute path of plain characters")
     return Path(value)
 
 
@@ -127,7 +136,8 @@ class SshHands:
             "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", f"HostKeyAlias={self.host_key_alias}",
             "-o", f"BindAddress={self.bind_address}",
             "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ControlMaster=no",
-            "-o", f"ConnectTimeout={self.connect_timeout_s}", "-p", str(self.port), "--", self.address, request,
+            "-o", f"ConnectTimeout={self.connect_timeout_s}", "-o", "LogLevel=VERBOSE",
+            "-p", str(self.port), "--", self.address, request,
         ]
 
     def _call(self, verb: str, fields: Mapping[str, object] | None = None, *, stdin: bytes = b"",
@@ -136,11 +146,12 @@ class SshHands:
         if len(request.encode()) > REQUEST_MAX_BYTES:
             raise PlacementError("placement_request_too_large", verb)
         limit = self.reply_max_bytes + data_max
-        returncode, out = _run(self.argv(request), stdin, self.timeout_s if timeout is None else timeout, limit)
+        returncode, out, authenticated = _run(self.argv(request), stdin,
+                                              self.timeout_s if timeout is None else timeout, limit)
         if returncode is None:
             raise HandsReplyLost(verb)  # late or oversize: the request may have run
-        if returncode == _SSH_FAILED and not out:
-            raise HandsUnreachable(verb)
+        if returncode == _SSH_FAILED and not out and not authenticated:
+            raise HandsUnreachable(verb)  # connect, host key or authentication: the request never left
         line, newline, rest = out.partition(b"\n")
         if returncode != 0 or not newline or len(line) > self.reply_max_bytes:
             raise HandsReplyLost(verb)
@@ -246,24 +257,30 @@ def _inventory_row(row: object) -> Any:
     return Inventory(row["task_id"], row["nonce"], units, row["run_dir"], row["fence"])
 
 
-def _run(argv: list[str], stdin: bytes, timeout: float, limit: int) -> tuple[int | None, bytes]:
-    """Run ``ssh`` with one deadline over writing, reading and exit. ``None`` when the deadline passes or stdout
-    exceeds ``limit``; the process group is killed before it is reaped on every path."""
+def _run(argv: list[str], stdin: bytes, timeout: float, limit: int) -> tuple[int | None, bytes, bool]:
+    """Run ``ssh`` with one deadline over writing, reading and exit: its exit status (``None`` when the deadline
+    passes or stdout exceeds ``limit``), its stdout, and whether it logged a completed authentication. The process
+    group is killed before it is reaped on every path."""
     deadline = time.monotonic() + timeout
     try:
         # A fixed argv list built by ``SshHands.argv``; no shell. A minimal environment: no agent socket, no config.
         proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={"LC_ALL": "C"}, start_new_session=True, close_fds=True)
     except OSError:
         raise HandsUnreachable("ssh could not start") from None  # nothing reached the server
-    assert proc.stdin is not None and proc.stdout is not None
-    out = bytearray()
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    out, err = bytearray(), bytearray()
     pending = memoryview(stdin)
+
+    def result(returncode: int | None) -> tuple[int | None, bytes, bool]:
+        return returncode, bytes(out), _AUTHENTICATED in err
+
     try:
         with selectors.DefaultSelector() as selector:
-            os.set_blocking(proc.stdout.fileno(), False)
-            selector.register(proc.stdout, selectors.EVENT_READ)
+            for stream in (proc.stdout, proc.stderr):
+                os.set_blocking(stream.fileno(), False)
+                selector.register(stream, selectors.EVENT_READ)
             if pending:
                 os.set_blocking(proc.stdin.fileno(), False)
                 selector.register(proc.stdin, selectors.EVENT_WRITE)
@@ -272,9 +289,11 @@ def _run(argv: list[str], stdin: bytes, timeout: float, limit: int) -> tuple[int
             while selector.get_map():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return None, bytes(out)
+                    return result(None)
                 for key, _ in selector.select(remaining):
                     if key.fileobj is proc.stdin:
+                        if proc.stdin.closed:
+                            continue  # closed by the stdout end earlier in this same batch of events
                         try:
                             written = os.write(proc.stdin.fileno(), pending[:65536])
                         except BrokenPipeError:
@@ -283,28 +302,32 @@ def _run(argv: list[str], stdin: bytes, timeout: float, limit: int) -> tuple[int
                         if not pending:
                             selector.unregister(proc.stdin)
                             proc.stdin.close()
-                    else:
-                        block = os.read(proc.stdout.fileno(), 65536)
-                        if not block:
+                        continue
+                    stream = proc.stdout if key.fileobj is proc.stdout else proc.stderr
+                    block = os.read(stream.fileno(), 65536)
+                    if not block:
+                        selector.unregister(stream)
+                        if stream is proc.stdout and not proc.stdin.closed:
                             # The reply ended: whatever stdin still holds is never read.
-                            selector.unregister(proc.stdout)
-                            if pending:
-                                selector.unregister(proc.stdin)
-                                pending = pending[len(pending):]
-                                proc.stdin.close()
-                            continue
-                        out += block
-                        if len(out) > limit:
-                            return None, bytes(out)
+                            selector.unregister(proc.stdin)
+                            pending = pending[len(pending):]
+                            proc.stdin.close()
+                        continue
+                    if stream is proc.stderr:
+                        err += block[:max(0, _STDERR_KEEP - len(err))]  # read on, keep the first part only
+                        continue
+                    out += block
+                    if len(out) > limit:
+                        return result(None)
         try:
-            return proc.wait(max(0.0, deadline - time.monotonic())), bytes(out)
+            return result(proc.wait(max(0.0, deadline - time.monotonic())))
         except subprocess.TimeoutExpired:
-            return None, bytes(out)
+            return result(None)
     finally:
         if proc.returncode is None:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
-        for stream in (proc.stdin, proc.stdout):
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
             if not stream.closed:
                 stream.close()
