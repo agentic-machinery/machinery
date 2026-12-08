@@ -3018,10 +3018,6 @@ def _public_routing_budget(
             _public_subscriptions(subscriptions.age_snapshot(snapshot, subscription_age_s))
             if isinstance(snapshot, dict) else None
         )
-        cursor = panel_values.mapping(panel_values.mapping(out.get("agents")).get("cursor"))
-        cursor_age = panel_values.number(cursor.get("age_s"))
-        if cursor_age is not None and cursor_age >= 0:
-            cursor["age_s"] = cursor_age + subscription_age_s
     if "covered_by" in row:
         values = row["covered_by"] if isinstance(row["covered_by"], list) else []
         out["covered_by"] = [value for value in values[:8]

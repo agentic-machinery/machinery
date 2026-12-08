@@ -572,6 +572,8 @@ def test_used_up_agy_claude_gpt_session_window_shows_the_sub_pool_exhausted(monk
     assert response.status_code == 200
     assert response.headers["X-Snapshot-State"] == "fresh"
     served = response.json()
+    cursor = served["agents"]["cursor"]
+    assert cursor["age_s"] == cursor["codexbar"]["age_s"] == 34.7
     pools = served["pools"]
     assert {pool: row["status"] for pool, row in pools.items()} == {
         "grok": "unknown", "claude:a": "cool", "claude:b": "cool", "codex:a": "cool",
