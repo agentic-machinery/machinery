@@ -349,10 +349,13 @@ def change_status(conn: psycopg.Connection[DictRow], ident: str, status: str, re
     if status == "dropped" and not re.search(r"\boperator\b.*\S|\bOO-\d+\b", reason, re.IGNORECASE):
         raise ValueError("dropping requires an operator reference in --reason")
     conn.execute("SELECT set_config('driver_state.reason', %s, true)", (reason,))
+    if status in {"done", "dropped"}:
+        conn.execute("UPDATE driver_state.item SET status=%s WHERE id=%s", (status, ident))
+        return
     updated = conn.execute(
         "UPDATE driver_state.item SET status=%s WHERE id=%s AND NOT "
-        "(kind='owner_wait' AND status IN ('done','dropped') AND %s NOT IN ('done','dropped'))",
-        (status, ident, status),
+        "(kind='owner_wait' AND status IN ('done','dropped'))",
+        (status, ident),
     )
     if updated.rowcount == 0:
         raise ValueError("item no longer exists or cannot reopen a closed owner wait")
