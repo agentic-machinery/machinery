@@ -35,11 +35,17 @@ itself with coverage.py.
 Every measuring process (worker or child) also records the children it started
 (`_posixsubprocess.fork_exec`, `os.fork`/`forkpty`, `posix_spawn`, `os.system`, `os.execv`/`execve`)
 with the program's name, read only from exact `str`, `bytes` or standard `pathlib` values. A child's
-arcs are added to the test that started it, but the test is never complete evidence: code can run
-outside any coverage snapshot (a non-Python program such as git, exit-time handlers, audit hooks,
-signal handlers, a process ended before it saved), and review found no closed list of such cases
-(card #2254, PRs #2258 and #2268). Every test that starts a child, or has a child's arcs, is
-`unknown_spawned_child`.
+arcs are added to the test that started it, but the test is not complete evidence: code can run
+outside any coverage snapshot (a non-Python program, exit-time handlers, audit hooks, signal
+handlers, a process ended before it saved), and review found no closed list of such cases (card
+#2254, PRs #2258 and #2268). Every test that starts a child, or has a child's arcs, is
+`unknown_spawned_child`, with one exception (owner decision, card #2289): git runs none of the
+project's code. Each start also records whether the executable it runs is the system git binary:
+the `git` a pytest worker finds on the run's PATH before its first test, matched by device and
+inode, so a stand-in script named `git` (the repository's own git shim, a test's fake) never
+counts. A test whose every start is the system git, with no child process measured under it (a
+Python hook git runs would be one), is judged on its own measurements like a test that starts no
+child (`git_only_child`).
 
 `redundancy.json` gives, per node id:
 
@@ -50,13 +56,16 @@ signal handlers, a process ended before it saved), and review found no closed li
 | `dominated_by` | one passing test whose arcs are a superset (same file preferred), or null |
 | `child_processes`, `child_programs` | children the test started (any depth) and their programs |
 | `measured_processes` | child processes measured under the test (descendants of unmeasured programs included) |
+| `git_only_child` | every child the test started is the system git binary and none was measured under it: judged on its own measurements |
 | `removable_by_coverage` | dominated, and its dominator is not itself chosen for removal (slowest first) |
 | `coverage_evidence` | `measured`, or why it is unknown: `unknown_spawned_child`, `unknown_no_measured_arc`, `unknown_not_passed` |
 | `outcome`, `seconds` | from the same run's JUnit |
 
-The summary gives the child-process denominator and the attributed share: `child_starting`
-(tests that started a child, all unknown evidence), `child_attributed` (with at least one measured
-child process) and the programs children run, by start count (`child_programs`).
+The summary gives the child-process denominator, the git-only share and the attributed share:
+`child_starting` (tests that started a child), `child_git_only` (whose only children are the
+system git; every other child-starting test is unknown evidence), `child_attributed` (with at
+least one measured child process) and the programs children run, by start count
+(`child_programs`; a stand-in named `git` counts under `git` there too).
 
 Coverage alone never justifies a deletion: coverage-based minimization loses fault-detection
 power ([research](research.md#coverage-is-not-enough)). It nominates; mutation confirms.
@@ -112,9 +121,9 @@ was cut by the budget), `unknown_unattributed_kill` (a focus mutant timed out, l
 a partial one, so the killer is not known) and `unknown_no_focus_mutant` (no mutable line under its coverage).
 `unknown_no_focus_mutant` is acceptable only for a test whose redundancy row says
 `unknown_no_measured_arc` (it runs no measured code and starts no child) under the prose-pinning,
-config-echo, structure-pinning or lint-duplicate rows. A test that starts a child process
-(`unknown_spawned_child`) is never deleted on this evidence: coverage cannot see everything it
-checks. Its children's arcs still count for dominance (a test they make a superset of another
+config-echo, structure-pinning or lint-duplicate rows. A test that starts a child process other
+than the system git (`unknown_spawned_child`) is never deleted on this evidence: coverage cannot
+see everything it checks. Its children's arcs still count for dominance (a test they make a superset of another
 really runs those arcs), and the mutant run reaches the children because they import the mutated
 installed package.
 
