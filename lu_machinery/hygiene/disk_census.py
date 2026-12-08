@@ -374,12 +374,16 @@ class _Walker:
             item = item_of_dir.pop(dirpath, -1)
             here = os.fstat(dirfd)
             keep: list[str] = []
+            denied = False
             for name in (*dirs, *files):
                 self._tick()
                 try:
                     info = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue  # vanished since the listing
                 except OSError:
-                    continue  # vanished or unreadable entry: its bytes stay unmeasured
+                    denied = True  # listed but not readable (a directory without search permission)
+                    continue
                 is_dir = stat.S_ISDIR(info.st_mode)
                 if (info.st_dev != self.dev or (is_dir and (info.st_dev, info.st_ino) in self.prune_dirs)
                         or (here.st_dev, here.st_ino, name) in self.prune_entries):
@@ -398,18 +402,21 @@ class _Walker:
                     keep.append(name)
                     if child_item >= 0:
                         item_of_dir[f"{dirpath}/{name}"] = child_item
+            if denied:
+                self.unreadable_dirs += 1  # its entries' bytes stay unmeasured
             kept = set(keep)
             dirs[:] = [name for name in dirs if name in kept]
         return total
 
 
-def _prune_mount_points(fs: FilesystemSettings, root_fd: int, walker: _Walker) -> str:
+def _prune_mount_points(fs: FilesystemSettings, root_fd: int, root_mount: int, walker: _Walker) -> str:
     """Prune every mount point below the filesystem root by its entry, so no walk enters a mount.
 
     ``st_dev`` already stops a walk at another device; this also stops it at a bind mount of the same
     filesystem, which would count the aliased tree twice. The entry, not the inode, is pruned: the
-    inode is also the original directory's. A mount point this user cannot reach cannot be walked
-    either; without the mount table the census is incomplete.
+    inode is also the original directory's, so only an entry on the root's own mount is pruned (a
+    mount point inside a bind mount would name the original directory's entry). A mount point this
+    user cannot reach cannot be walked either; without the mount table the census is incomplete.
     """
     points = mount_points()
     if points is None:
@@ -425,23 +432,33 @@ def _prune_mount_points(fs: FilesystemSettings, root_fd: int, walker: _Walker) -
             continue  # unreachable from the root without a link: no walk reaches it either
         try:
             here = os.fstat(parent_fd)
+            on_root_mount = fd_mount_id(parent_fd) == root_mount
         finally:
             os.close(parent_fd)
-        walker.prune_entries.add((here.st_dev, here.st_ino, name))
+        if on_root_mount:
+            walker.prune_entries.add((here.st_dev, here.st_ino, name))
     return REASON_NONE
 
 
 def _resolve_roots(
-    fs: FilesystemSettings, root_fd: int, root_info: os.stat_result, categories: list[CategoryResult],
-    walker: _Walker,
+    fs: FilesystemSettings, root_fd: int, root_info: os.stat_result, root_mount: int,
+    categories: list[CategoryResult], walker: _Walker,
 ) -> tuple[list[_Root], str]:
     """Open every category path from the filesystem root's descriptor, following no symlink on the way.
 
-    A path that is a symlink, or whose directory is already a root (a bind mount of another path),
-    is counted as unreadable and not walked, so no directory is walked twice.
+    A path on another device is a settings error for the whole filesystem (checked first). A path
+    that is a symlink, reached through or at another mount of this filesystem (a bind mount), or
+    whose directory is already a root, is counted as unreadable and not walked, so no directory is
+    walked twice.
     """
     roots: list[_Root] = []
-    root_mount = fd_mount_id(root_fd)
+
+    def off_filesystem(parent_fd: int) -> tuple[list[_Root], str]:
+        os.close(parent_fd)
+        for root in roots:
+            os.close(root.fd)
+        return [], REASON_OFF_FILESYSTEM
+
     for index, category in enumerate(fs.categories):
         for configured in category.paths:
             *parents, name = _components(os.path.relpath(configured, fs.path))  # settings keep it below
@@ -454,9 +471,9 @@ def _resolve_roots(
                 categories[index].unreadable_paths += 1
                 continue
             here = os.fstat(parent_fd)
-            entry = (here.st_dev, here.st_ino, name)
-            # Reached through another mount of this filesystem (a bind mount), or itself a mount point.
-            if root_mount is None or fd_mount_id(parent_fd) != root_mount or entry in walker.prune_entries:
+            if here.st_dev != root_info.st_dev:
+                return off_filesystem(parent_fd)
+            if fd_mount_id(parent_fd) != root_mount:  # reached through a bind mount of this filesystem
                 os.close(parent_fd)
                 categories[index].unreadable_paths += 1
                 continue
@@ -471,10 +488,11 @@ def _resolve_roots(
                 categories[index].unreadable_paths += 1
                 continue
             if info.st_dev != root_info.st_dev:
-                os.close(parent_fd)
-                for root in roots:
-                    os.close(root.fd)
-                return [], REASON_OFF_FILESYSTEM
+                return off_filesystem(parent_fd)
+            if (here.st_dev, here.st_ino, name) in walker.prune_entries:
+                os.close(parent_fd)  # a mount point of this filesystem, or a file entry already taken as a root
+                categories[index].unreadable_paths += 1
+                continue
             if stat.S_ISLNK(info.st_mode):
                 os.close(parent_fd)  # not followed; the link itself stays with whatever holds its directory
                 categories[index].unreadable_paths += 1
@@ -498,7 +516,7 @@ def _resolve_roots(
                 walker.prune_dirs.add(key)
                 roots.append(_Root(index, fd, None, opened))
             else:
-                walker.prune_entries.add(entry)
+                walker.prune_entries.add((here.st_dev, here.st_ino, name))
                 roots.append(_Root(index, parent_fd, name, info))
     return roots, REASON_NONE
 
@@ -524,9 +542,10 @@ def _census_filesystem(
     try:
         root_info = os.fstat(root_fd)
         walker = _Walker(root_info.st_dev, deadline, clock)
-        reason = _prune_mount_points(fs, root_fd, walker)
-        if reason == REASON_NONE:
-            roots, reason = _resolve_roots(fs, root_fd, root_info, categories, walker)
+        root_mount = fd_mount_id(root_fd)
+        reason = REASON_MOUNTS if root_mount is None else _prune_mount_points(fs, root_fd, root_mount, walker)
+        if reason == REASON_NONE and root_mount is not None:
+            roots, reason = _resolve_roots(fs, root_fd, root_info, root_mount, categories, walker)
         result.reason = reason
         if reason == REASON_NONE:
             # Without verified roots nothing is walked, but the sizes and unreadable count below are still read.
@@ -575,7 +594,7 @@ def _census_filesystem(
     result.used_bytes = int((usage.f_blocks - usage.f_bfree) * usage.f_frsize)
     if result.reason != REASON_NONE:
         return result
-    unmeasured = result.used_bytes - result.measured_bytes()
+    unmeasured = round(result.used_bytes - result.measured_bytes())  # the whole bytes the summary publishes
     if unmeasured < -TOLERANCE * result.used_bytes:
         result.reason = REASON_OVERCOUNT
     elif unmeasured > TOLERANCE * result.used_bytes:
