@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lu_machinery.dispatcher import cli, git, placement, store, worker, write_boundary
+from lu_machinery.dispatcher import cli, git, hands_serve, placement, store, worker, write_boundary
 from lu_machinery.dispatcher.types import Invocation
 from lu_machinery.orchestration import dispatch_admission
 from tests.dispatcher.conftest import CURRENT_SOL, run_git
@@ -61,12 +61,18 @@ class Hands(placement.InProcessHands):
         if self.linger:
             return placement.FakeProvider({}, linger=True)
         peer_state = self.scratch / "peer-state"
-        peer_runs = peer_state / "runs"
-        worktree = peer_runs / h / "checkout"
-        out = peer_runs / h / "launches" / str(n) / "out"
+        peer = hands_serve.Host(hands_serve.ServeSettings(PEER, peer_state, WHEEL), self.scratch / "peer.json")
+        peer_run, launch = peer.run_dir(h), peer.launch_dir(h, n)
+        worktree, out = peer_run / "checkout", launch / "out"
         worktree.mkdir(parents=True)
         out.mkdir(parents=True)
         blobs = {name: bytes(item[2]) for name, item in run.puts.items()}
+        placement._write_json(peer_run / "run.json", {"task_id": task, "nonce": nonce, "origin_url": ORIGIN},
+                              root=peer_state)
+        for name, body in blobs.items():
+            assert peer.put(h, name, store.digest(body), len(body), 0, body) == {"committed": len(body)}
+        digest = placement.launch_digest(task, nonce, PEER, n, placement.inputs_digest(blobs))
+        placement._write_json(launch / "launch.json", {"launch_digest": digest}, root=peer_state)
 
         def fake_boundary(argv, *, stdin, stdout, stderr, cwd, env, start_new_session):
             assert cwd == worktree and start_new_session
@@ -91,11 +97,28 @@ class Hands(placement.InProcessHands):
             monkeypatch.setattr(worker.providers, "read_only_refusal", lambda *_: None)
             monkeypatch.setattr(worker.subprocess, "Popen", fake_boundary)
             monkeypatch.setattr(worker, "communicate", lambda *_a, **_kw: False)
-            result = worker.run_placed_provider(task_id=task, run_nonce=nonce, launch_number=n,
-                                                worktree=worktree, run_dir=out, peer_state=peer_state, blobs=blobs)
-        assert result == 0
+            monkeypatch.setattr(hands_serve, "_own_cgroup", lambda: "/fixture-unit")
+            monkeypatch.setenv("INVOCATION_ID", "a" * 32)
+            assert peer.gate(h, n) == 0
+            monkeypatch.setenv("INVOCATION_ID", "b" * 32)
+            assert peer.exec(h, n) == 2 and not list(out.iterdir())
+            monkeypatch.setenv("INVOCATION_ID", "a" * 32)
+            peer_prompt = peer_run / "inputs" / "data" / "prompt"
+            prompt = blobs["prompt"]
+            peer_prompt.write_bytes(bytes([prompt[0] ^ 1]) + prompt[1:])
+            assert peer.exec(h, n) == 2 and not list(out.iterdir())
+            peer_prompt.write_bytes(prompt)
+            assert peer.exec(h, n) == 0
+            monkeypatch.delenv("MAINPID", raising=False)
+            monkeypatch.setenv("SERVICE_RESULT", "success")
+            monkeypatch.setenv("EXIT_CODE", "exited")
+            monkeypatch.setenv("EXIT_STATUS", "0")
+            assert peer.seal(h, n) == 0
         files = {path.name: path.read_bytes() for path in out.iterdir() if path.is_file()}
         assert files.keys() == {*placement.PARSER_INPUTS, placement.RECEIPT_BLOB, placement.DELIVERY_BLOB}
+        seal = json.loads((launch / "seal").read_bytes())
+        assert (seal["launch_digest"], seal["invocation_id"], seal["exit_status"]) == (digest, "a" * 32, 0)
+        assert seal["files"] == {name: {"size": len(body), "sha256": store.digest(body)} for name, body in files.items()}
         return placement.FakeProvider(files)
 
     @staticmethod

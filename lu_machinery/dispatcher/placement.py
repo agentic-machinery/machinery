@@ -428,23 +428,16 @@ class PlacementConfiguration:
         return cls(**{**row, "settings": settings, "servers": servers, "classes": classes})
 
     def hands(self, server: str) -> HelloHands:
-        from lu_machinery.lib.readonly_sqlite import import_named_module
+        from lu_machinery.dispatcher.hands_ssh import SshHands
 
         entry = self.servers.get(server)
         if entry is None:
             raise PlacementError("placement_server_ineligible", f"{server}: unknown")
-        try:
-            adapter = import_named_module("lu_machinery.dispatcher.hands_ssh")
-        except ModuleNotFoundError as exc:
-            if exc.name != "lu_machinery.dispatcher.hands_ssh":
-                raise
-            raise PlacementError("placement_transport_unavailable") from None
-        hands: HelloHands = adapter.SshHands(
+        return SshHands(
             server, address=entry.address, host_key_alias=entry.host_key_alias, identity_file=entry.identity_file,
             known_hosts_file=entry.known_hosts_file, bind_address=self.bind_address,
             private_network_subnet_cidr=self.private_network_subnet_cidr,
         )
-        return hands
 
     def snapshot(self, hands: HelloHands) -> Snapshot:
         taken_at = time.monotonic()

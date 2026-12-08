@@ -709,9 +709,45 @@ class Host:
         return 0
 
     def exec(self, h: str, n: int) -> int:
-        """The unit's main process. The provider launch on a peer is step 0b C3; until then it refuses typed."""
-        print("hands_launch_unwired: the peer provider launch is not built yet (card #2279, step C3)",
-              file=sys.stderr)
+        """Launch the read-only provider for the run and unit invocation that passed the gate."""
+        from lu_machinery.dispatcher import worker
+
+        try:
+            run = self._open_run(h)
+            launch = self.launch_dir(h, n)
+            invocation = os.environ.get("INVOCATION_ID", "")
+            gate = _read_doc(launch / "gate.json") or {}
+            if (not _INVOCATION.fullmatch(invocation) or gate.get("gate") != "passed"
+                    or gate.get("invocation_id") != invocation or gate.get("cgroup") != _own_cgroup()):
+                raise Refusal("exec_gate_mismatch")
+            identity = _read_doc(run / "run.json") or {}
+            task_id, nonce = identity.get("task_id"), identity.get("nonce")
+            if not isinstance(task_id, str) or not isinstance(nonce, str) or placement.run_hash(task_id, nonce) != h:
+                raise Refusal("identity_mismatch")
+            blobs = {}
+            remaining = self.settings.put_quota_bytes
+            for name, meta in self._input_metas(h).items():
+                size = meta["total"]
+                if size > remaining or not placement._BLOB.fullmatch(name):
+                    raise Refusal("input_record_invalid")
+                with os.fdopen(_open_regular(run / "inputs" / "data", name), "rb") as stream:
+                    content = stream.read(size + 1)
+                if len(content) != size:
+                    raise Refusal("inputs_incomplete")
+                blobs[name] = content
+                remaining -= size
+            recorded = _read_doc(launch / "launch.json") or {}
+            expected = placement.launch_digest(task_id, nonce, self.settings.server, n, placement.inputs_digest(blobs))
+            if recorded.get("launch_digest") != expected:
+                raise Refusal("exec_input_digest_mismatch")
+            self._open_run(h)
+            return worker.run_placed_provider(task_id=task_id, run_nonce=nonce, launch_number=n,
+                                              worktree=run / "checkout", run_dir=launch / "out",
+                                              peer_state=self.root, blobs=blobs)
+        except (Refusal, placement.PlacementError) as exc:
+            print(f"hands_serve: {exc.code}", file=sys.stderr)
+        except (OSError, ValueError) as exc:
+            print(f"hands_serve: exec_failed: {type(exc).__name__}", file=sys.stderr)
         return 2
 
 
