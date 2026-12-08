@@ -28,10 +28,10 @@ with up to 10 minutes of random delay. Missed runs catch up. It starts
 3. `lu_machinery.hygiene.tmp_sweep --temp-root /var/tmp --settled-task-only --apply --summary`:
    quarantines and purges only settled-task scratch in `/var/tmp` and skips
    the pytest pass (see Dispatched task scratch below).
-4. `lu_machinery.maintenance.task_log_retention --apply --summary`: unlinks
-   dispatch stdout and stderr logs after all their runs settle, once the log
-   and every run's finish are seven days old (see Dispatch stdout and stderr
-   log expiry below).
+4. `lu_machinery.maintenance.task_log_retention --apply --summary`: expires
+   settled task families (records, sidecars and their stdout and stderr logs)
+   past their age floors, unless something still needs them (see Dispatch
+   stdout and stderr log expiry below).
 5. `lu_machinery.hygiene.tmp_sweep --batch-state --apply --summary`: explicit
    batch_state scratch expiry (see below).
 
@@ -757,6 +757,26 @@ held tasks are counted by reason. Launched tasks without a scope lack proof
 that their detached descendants exited. The command defaults to a dry run and
 shows only eligible basenames. `--summary` shows counts alone. `--apply`
 unlinks eligible files directly.
+
+Each run first reads every keep source: open pull requests, the driver-state
+tracker, open-issue lifecycle ledgers, release pauses, review receipts, the
+batch_state hold list and the model-stats ledger. If one cannot be read, the
+run deletes nothing and its journal line says `status=withheld` with
+`withheld_source=<source>` and `withheld_error=<code>`. The code is a leading
+`CODE:` token of the error (for example `DRIVER_STATE_DSN_UNSET`) or else the
+error's class name, never its message. A withheld run every hour means the
+store only grows: fix the named source. The driver-state source needs
+`LU_DRIVER_STATE_DSN` in the unit's environment (host configuration, never
+committed).
+
+An entry a keep source never reads is skipped, not refused: a regular file in
+the review receipts root or the lifecycle root, and a model-stats row that does
+not parse (a torn line included). Skipping cannot free a task. A task is
+deleted only when its model-stats row is present and, for a task that records a
+review attempt, its review receipt too, so a skipped receipt or row keeps that
+task (`review_receipt_missing`, `model_stats_missing`). Lifecycle ledgers are
+read only from repository directories. A link or another file type in either
+root still withholds the run.
 
 ## uv cache size and growth (#10827)
 

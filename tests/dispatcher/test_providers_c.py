@@ -1243,3 +1243,25 @@ def test_grok_runs_only_the_native_build_and_reviews_only_at_the_bound_effort(tm
         grok.build(spec, {"PATH": str(tmp_path / "empty")})
     with pytest.raises(ValueError, match=r"^grok: unsupported model 'grok-4\.7-high'"):
         grok.build(replace(spec, model="grok-4.7-high"), env)
+
+
+@pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
+def test_grok_launch_argv_has_no_refused_add_dir(tmp_path, monkeypatch, mode):
+    """Defect class (#2327): the launch argv carries an option the native grok CLI refuses at session creation.
+    grok 1.0.106 refuses every ``--add-dir`` ("additionalDirectories is not supported: a session works only in its
+    cwd"), so a run with staged inputs must start without one and still be told where its records are."""
+    from lu_machinery.dispatcher import runtime_context
+
+    tasks = tmp_path / "tasks"
+    (tasks / "grok-task.inputs").mkdir(parents=True)
+    (tasks / "grok-task.inputs" / "card.md").write_text("staged\n", encoding="utf-8")
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    assert len(runtime_context.worker_reads("grok-task")) == 2  # the shared skills and the staged inputs
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("work\n", encoding="utf-8")
+    spec = TaskSpec("grok-task", "grok", "grok-4.7", "high", mode, tmp_path, prompt, tmp_path / "final")
+    env = {"PATH": str(_cursor_cli(tmp_path / "native", NATIVE_GROK_BANNER, "grok"))}
+    argv = runtime_context.build(spec, env).argv
+    assert "--add-dir" not in argv and argv[argv.index("--cwd") + 1] == str(tmp_path)
+    launch = Path(argv[argv.index("--prompt-file") + 1]).read_text(encoding="utf-8")
+    assert f'"tasks_dir": "{tasks.resolve()}"' in launch  # the run reads its inputs by absolute path

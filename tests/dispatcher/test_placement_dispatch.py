@@ -63,7 +63,10 @@ class Hands(placement.InProcessHands):
         if self.linger:
             return placement.FakeProvider({}, linger=True)
         peer_state = self.scratch / "peer-state"
-        peer = hands_serve.Host(hands_serve.ServeSettings(PEER, peer_state, WHEEL), self.scratch / "peer.json")
+        peer = hands_serve.Host(
+            hands_serve.ServeSettings(PEER, peer_state, WHEEL, repositories={ORIGIN: self.scratch / "repo"}),
+            self.scratch / "peer.json",
+        )
         peer_run, launch = peer.run_dir(h), peer.launch_dir(h, n)
         worktree, out = peer_run / "checkout", launch / "out"
         worktree.mkdir(parents=True)
@@ -91,6 +94,7 @@ class Hands(placement.InProcessHands):
             return SimpleNamespace(returncode=0)
 
         with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setenv(write_boundary.PLACEMENT_HOST_CONTEXT_ENV, "")
             monkeypatch.setenv("LU_RUNTIME_TMP_BASE_ROOT", str(out))
             monkeypatch.setenv(worker.ownership.TASK_ID_ENV, task)
             monkeypatch.setattr(worker.os, "umask", lambda _: 0o077)

@@ -939,6 +939,7 @@ def test_owner_waits_projection_withholds_private_refs_and_unlisted_fields(
                 ["infra-private#7", "unknown-repo#3", "machinery#1753", "C-0002"],
                 reason="owner said ship it",
                 statement_history=["private words"],
+                source_ref="private-subject",
                 owner="claude-cto",
             ),
             _owner_wait_row("C-0009", "curriculum", "2026-11-29T08:00:00Z", []),
@@ -969,7 +970,8 @@ def test_owner_waits_projection_withholds_private_refs_and_unlisted_fields(
         "private_count": 2,
     }
     assert "infra-private" not in response.text and "owner said" not in response.text
-    assert "private words" not in response.text and "top-level extra" not in response.text
+    assert "private words" not in response.text and "private-subject" not in response.text
+    assert "top-level extra" not in response.text
 
 
 def test_owner_waits_outage_or_refusal_is_never_an_empty_feed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

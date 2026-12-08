@@ -57,7 +57,17 @@ is unknown, never empty or "nothing firing".
    and the same with `type=note` (paged the same way). A line that promises the owner something
    ("next:", "for owner review", "decisions I need from you") needs its delivery found, or an
    owner and a date.
-   Before listing owner waits, check each item live with a command, file read, or API read and close any wait already satisfied. List all candidates in the relevant source before claiming an item is missing.
+   Before asking the owner, find every tracker item on the subject and read its history with
+   `lu-driver-state show <ID>`. Read related journal entries and owner replies in Jean and Fleet
+   Comms. If the owner already answered, record that answer on the ask with
+   `lu-driver-state owner-wait answer <ID> --answer '<paraphrase>'`.
+   Check for actions you can take without the owner. Take any authorized action that resolves
+   the wait, and put the options that need no owner action first if a decision is still needed.
+   Before listing owner waits, verify each live and close any satisfied wait. List all
+   candidates in the relevant source before claiming an item is missing.
+   When filing a new ask, use `owner-wait add --subject` with the same stable key any lane
+   would use for that decision, such as `machinery#12/merge-grant`. If it reports an open ask,
+   read and use that item.
 
 Each `incident` entry kind, daily error digest (whatever its entry `type`, `incident` or `note`;
 all parts of one day are one kind), firing alert and undelivered owner promise that no open

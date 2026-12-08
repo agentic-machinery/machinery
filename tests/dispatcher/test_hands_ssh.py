@@ -25,9 +25,18 @@ from typing import Any
 
 import pytest
 
+from lu_machinery import host_context
+from lu_machinery.agent_runtime.sources_read_only import SERVER_RELATIVE_PATH
+from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root, state_root
+from lu_machinery.dispatcher import environment, worker, write_boundary
 from lu_machinery.dispatcher import hands_serve as hs
 from lu_machinery.dispatcher import placement as pl
 from lu_machinery.dispatcher.hands_ssh import HELLO_FIELDS, SshHands
+from lu_machinery.dispatcher.providers import codex
+from lu_machinery.dispatcher.types import TaskSpec
+from tests.conftest import HOST_BINDING_ENV_VARS
+from tests.dispatcher.conftest import CURRENT_SOL
+from tests.host_context.conftest import build_host_layout
 from tests.wait_helpers import wait_until
 
 TASK = "cto-test-run"
@@ -104,8 +113,9 @@ else:
 class PeerHost:
     """One peer server under ``tmp_path``: settings, state root, a primary checkout, fake systemd on PATH."""
 
-    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch, *, origin: str = ORIGIN) -> None:
         self.root = root
+        self.origin = origin
         bin_dir, self.systemd = root / "bin", root / "systemd"
         self.cgroups = root / "cgroup"
         for directory in (bin_dir, self.systemd, self.cgroups):
@@ -122,7 +132,7 @@ class PeerHost:
         self.primary.mkdir()
         subprocess.run([*git, "init", "-q", "-b", "main"], check=True, timeout=60)
         subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "base"], check=True, timeout=60)
-        subprocess.run([*git, "remote", "add", "origin", ORIGIN], check=True, timeout=60)
+        subprocess.run([*git, "remote", "add", "origin", origin], check=True, timeout=60)
         self.head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
                                    timeout=60).stdout.strip()
         state = root / "state"
@@ -130,7 +140,7 @@ class PeerHost:
         self.settings_path = root / "settings.json"
         self.settings_path.write_text(json.dumps({
             "server": SERVER, "state_root": str(state), "wheel_sha256": WHEEL,
-            "repositories": {ORIGIN: str(self.primary)}, "cgroup_root": str(self.cgroups),
+            "repositories": {origin: str(self.primary)}, "cgroup_root": str(self.cgroups),
         }), encoding="utf-8")
         self.host = hs.Host(hs.ServeSettings.load(self.settings_path), self.settings_path)
 
@@ -146,7 +156,7 @@ class PeerHost:
 
     def launch(self, n: int, *, inputs: dict[str, bytes]) -> dict[str, Any]:
         """Prepare, upload ``inputs`` and start launch ``n`` with the digest main would send."""
-        spec = {"branch": "review/x", "origin_url": ORIGIN, "head": self.head, "base": self.head}
+        spec = {"branch": "review/x", "origin_url": self.origin, "head": self.head, "base": self.head}
         prepared, _ = self.call("prepare", h=H, task_id=TASK, nonce=NONCE, spec=spec)
         assert prepared["ok"], prepared
         pl.check_prepare(prepared["report"], spec)
@@ -173,6 +183,125 @@ class PeerHost:
 @pytest.fixture
 def peer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PeerHost:
     return PeerHost(tmp_path / "peer", monkeypatch)
+
+
+def test_placed_exec_names_registered_clone_as_product_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An installed placed worker has no implicit product and must use its registered clone."""
+    launched_from: list[Path] = []
+    context_source_env = "LU_PLACEMENT_HOST_CONTEXT_SOURCE"
+    binding = build_host_layout(tmp_path / "host")
+    durable_state = Path(binding.data["state_root"])
+    prompt = tmp_path / "prompt"
+    prompt.write_bytes(b"Review this public checkout.")
+    sources_prompt = tmp_path / "sources-prompt"
+    sources_prompt.write_bytes(b"Use mcp__sources__verify_words.")
+    machinery = tmp_path / "machinery" / "primary"
+    curriculum = tmp_path / "curriculum" / "primary"
+
+    def launch_provider(*, worktree: Path, run_dir: Path, peer_state: Path, **_kwargs: Any) -> int:
+        root = product_root()
+        assert environment.canonical_host_roots(os.environ)[PRODUCT_ROOT_ENV] == str(root)
+        assert state_root() == durable_state
+        spec = TaskSpec(TASK, "codex", CURRENT_SOL, "high", "read-only", worktree, prompt, tmp_path / "final")
+        invocation = codex.build(spec, environment.child_env(spec))
+        assert context_source_env not in invocation.env
+        launcher = write_boundary.launcher(
+            spec, dataclasses.replace(invocation, argv=[sys.executable, *invocation.argv[1:]]),
+            run_dir / ".task" / "task.json", placement_launch=1,
+            placement_networks=("192.0.2.0/24",), placement_state=peer_state,
+        )
+        assert f"{context_source_env}={binding.file}" in launcher
+        if root == machinery:
+            assert "mcp_servers.sources.enabled=false" in invocation.argv
+            with pytest.raises(ValueError, match="codex_sources_undeclared"):
+                codex.build(dataclasses.replace(spec, prompt_file=sources_prompt), {})
+        else:
+            assert any(arg.startswith("mcp_servers.sources.enabled_tools=") for arg in invocation.argv)
+        launched_from.append(root)
+        return 0
+
+    monkeypatch.setattr(worker, "run_placed_provider", launch_provider)
+    repositories = {"https://github.com/agentic-machinery/machinery.git": machinery,
+                    "https://github.com/learn-ukrainian/learn-ukrainian.github.io.git": curriculum}
+    for origin, primary in repositories.items():
+        with monkeypatch.context() as unit:
+            unit.setenv(PRODUCT_ROOT_ENV, "")
+            unit.setenv(context_source_env, "")
+            for name in HOST_BINDING_ENV_VARS:
+                unit.delenv(name, raising=False)
+            unit.setenv(host_context.CONTEXT_ENV, str(binding.file))
+            unit.setenv("LU_PYTHON", str(binding.python))
+            assert isinstance(host_context.load_host_context(role="state"), host_context.HostContext)
+            peer = PeerHost(primary.parent, unit, origin=origin)
+            if primary == curriculum:
+                source = primary / SERVER_RELATIVE_PATH
+                source.parent.mkdir(parents=True)
+                shutil.copyfile(Path(__file__).parents[1] / "fixtures" / "product_tree" / SERVER_RELATIVE_PATH, source)
+            settings = json.loads(peer.settings_path.read_text(encoding="utf-8"))
+            settings["repositories"] = {url: str(path) for url, path in repositories.items()}
+            peer.settings_path.write_text(json.dumps(settings), encoding="utf-8")
+            peer.host = hs.Host(hs.ServeSettings.load(peer.settings_path), peer.settings_path)
+            started = peer.launch(1, inputs={})
+            assert started["ok"], started
+            unit.setenv("INVOCATION_ID", started["invocation_id"])
+            assert peer.host.exec(H, 1) == 0
+            assert launched_from[-1] == primary
+
+            # Dropping the registration after prepare must also prevent the existing run from launching.
+            remaining = {url: path for url, path in repositories.items() if url != origin}
+            unregistered = dataclasses.replace(peer.host.settings, repositories=remaining)
+            assert hs.Host(unregistered, peer.settings_path).exec(H, 1) == 2
+            assert "hands_serve: origin_unknown" in capsys.readouterr().err
+    assert launched_from == list(repositories.values())
+
+
+def test_prepare_fetches_only_missing_commits(peer: PeerHost, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prepare refused pins absent from the peer before giving the registered origin a chance to supply them."""
+    origin = peer.root / "origin"
+    subprocess.run(["git", "clone", "--quiet", "--no-local", str(peer.primary), str(origin)], check=True, timeout=60)
+    git = ["git", "-C", str(origin), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    commits = []
+    for label in ("pinned base", "pinned head", "unrelated tip"):
+        subprocess.run([*git, "commit", "--quiet", "--allow-empty", "-m", label], check=True, timeout=60)
+        commits.append(subprocess.check_output([*git, "rev-parse", "HEAD"], text=True, timeout=60).strip())
+    base, head, unrelated = commits
+
+    requested = []
+    real_popen = subprocess.Popen
+
+    def local_transport(args: list[str], *positional: Any, **kwargs: Any) -> subprocess.Popen:
+        if kwargs.get("start_new_session") and args[0] == "git":
+            separator = args.index("--")
+            assert args[separator + 1] == ORIGIN
+            assert kwargs["env"]["GIT_ALLOW_PROTOCOL"] == "https"
+            requested.append(args[separator + 2:])
+            # Keep the real Git negotiation and object store, with a scratch-owned origin in place of HTTPS.
+            args = [*args[:separator + 1], origin.as_uri(), *args[separator + 2:]]
+            kwargs["env"] = {**kwargs["env"], "GIT_ALLOW_PROTOCOL": "file"}
+        return real_popen(args, *positional, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", local_transport)
+    spec = {"branch": "review/fetch", "origin_url": ORIGIN, "head": head, "base": base}
+    reply, _ = peer.call("prepare", h=H, task_id=TASK, nonce=NONCE, spec=spec)
+    assert reply["ok"], reply
+    pl.check_prepare(reply["report"], spec)
+    assert json.loads((peer.host.run_dir(H) / "prepare-fetch.json").read_bytes()) == {
+        "commits": [head, base], "result": "fetched",
+    }
+    assert subprocess.run(["git", "-C", str(peer.primary), "cat-file", "-e", unrelated], check=False,
+                          capture_output=True, timeout=60).returncode != 0
+    assert not (peer.primary / ".git" / "FETCH_HEAD").exists()
+
+    missing, nonce = "1" * 40, "2" * 32
+    h = pl.run_hash(TASK, nonce)
+    reply, _ = peer.call("prepare", h=h, task_id=TASK, nonce=nonce, spec={**spec, "head": missing})
+    assert reply == {"ok": False, "code": "commit_missing"}
+    assert json.loads((peer.host.run_dir(h) / "prepare-fetch.json").read_bytes()) == {
+        "commits": [missing], "result": "commit_missing",
+    }
+    assert requested == [[head, base], [missing]]
 
 
 def test_unit_names_are_deterministic_and_stop_and_check_use_them(tmp_path: Path,
@@ -342,7 +471,11 @@ def _bare_host(root: Path, monkeypatch: pytest.MonkeyPatch) -> hs.Host:
     """A host on its own state root whose git and filesystem sync are fakes that succeed (git's checkout is outside
     these oracles) and whose units are all quiet."""
     root.mkdir(mode=0o700, parents=True)
-    monkeypatch.setattr(hs, "_git", lambda *_args, **_kw: subprocess.CompletedProcess([], 0, b"", b""))
+
+    def git(_path: Path, *args: str, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(args, 0, b"commit\n" if args[0] == "cat-file" else b"", b"")
+
+    monkeypatch.setattr(hs, "_git", git)
     monkeypatch.setattr(hs, "_sync_filesystem", lambda *_args: None)
     monkeypatch.setattr(hs.Host, "unit_active", lambda _self, _unit: False)  # no systemd: every unit is quiet
     return hs.Host(hs.ServeSettings(SERVER, root, WHEEL, {ORIGIN: root / "primary"}, cgroup_root=root / "cgroup"),

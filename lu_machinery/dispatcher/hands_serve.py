@@ -27,6 +27,7 @@ import fcntl
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
@@ -34,14 +35,18 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, BinaryIO
+from urllib.parse import urlsplit
 
+from lu_machinery import host_context
 from lu_machinery.common import json_depth
+from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
 from lu_machinery.dispatcher import placement
 from lu_machinery.dispatcher.placement import input_manifest_digest as inputs_digest
 
@@ -124,7 +129,8 @@ class ServeSettings:
         for name in ("put_quota_bytes", "chunk_bytes", "stop_timeout_s", "lock_timeout_s", "systemd_timeout_s",
                      "git_timeout_s", "tombstone_retention_s"):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+            if (isinstance(value, bool) or not isinstance(value, int | float) or value <= 0
+                    or (isinstance(value, float) and not math.isfinite(value))):
                 raise ValueError(f"{name} must be a positive number")
         if self.tombstone_retention_s < max(TOMBSTONE_RETENTION_MIN_S, self.lock_timeout_s + self.git_timeout_s
                                             + self.systemd_timeout_s):
@@ -436,16 +442,31 @@ class Host:
                 self._move_durable(staged, run)
             checkout = run / "checkout"
             if not checkout.exists():
-                for commit in (spec["head"], spec["base"]):
-                    if _git(primary, "cat-file", "-e", f"{commit}^{{commit}}", timeout=self.settings.git_timeout_s).returncode != 0:
-                        raise Refusal("commit_missing")
-                if _git(primary, "check-ref-format", "--branch", spec["branch"], timeout=self.settings.git_timeout_s).returncode != 0:
+                timeout = self.settings.git_timeout_s
+                if _git(primary, "check-ref-format", "--branch", spec["branch"], timeout=timeout).returncode != 0:
                     raise Refusal("request_invalid")
+                fetch_record = run / "prepare-fetch.json"
+                missing = [commit for commit in dict.fromkeys((spec["head"], spec["base"]))
+                           if not _has_commit(primary, commit, timeout)]
+                if missing:
+                    # The objects can survive an interrupted transfer or outcome write. A retry must
+                    # retain evidence of that attempt even when it finds both commits locally.
+                    placement._write_json(fetch_record, {"commits": missing, "result": "pending"}, root=self.root)
+                    result = _fetch_commits(primary, spec["origin_url"], missing, timeout)
+                    if result == "fetched" and not all(_has_commit(primary, commit, timeout) for commit in missing):
+                        result = "commit_fetch_failed"
+                    placement._write_json(fetch_record, {"commits": missing, "result": result}, root=self.root)
+                    if result == "git_timeout":
+                        raise NoAnswer(result)
+                    if result != "fetched":
+                        raise Refusal(result)
+                elif (attempt := _read_doc(fetch_record)) is not None and attempt.get("result") == "pending":
+                    placement._write_json(fetch_record, {**attempt, "result": "interrupted"}, root=self.root)
                 # A released run's checkout left runs/ but git still lists it and holds its branch until a prune:
                 # forget every checkout whose directory is gone, so only a live checkout can refuse this one.
-                _git(primary, "worktree", "prune", timeout=self.settings.git_timeout_s)
+                _git(primary, "worktree", "prune", timeout=timeout)
                 added = _git(primary, "worktree", "add", "-B", spec["branch"], str(checkout), spec["head"],
-                             timeout=self.settings.git_timeout_s)
+                             timeout=timeout)
                 if added.returncode:
                     raise Refusal("worktree_refused")
             # Git writes the checkout, its registration and its branch without syncing them, also before a crash
@@ -741,7 +762,7 @@ class Host:
 
     def exec(self, h: str, n: int) -> int:
         """Launch the read-only provider for the run and unit invocation that passed the gate."""
-        from lu_machinery.dispatcher import worker
+        from lu_machinery.dispatcher import worker, write_boundary
 
         try:
             run = self._open_run(h)
@@ -771,7 +792,18 @@ class Host:
             expected = placement.launch_digest(task_id, nonce, self.settings.server, n, placement.inputs_digest(blobs))
             if recorded.get("launch_digest") != expected:
                 raise Refusal("exec_input_digest_mismatch")
+            origin = identity.get("origin_url")
+            primary = self.settings.repositories.get(origin) if isinstance(origin, str) else None
+            if primary is None:
+                raise Refusal("origin_unknown")
             self._open_run(h)
+            # Validate the original host binding before selecting a product for this unit.
+            # The state projection keeps the host's durable state independent of the selected clone.
+            context_source = os.environ.get(host_context.CONTEXT_ENV, str(host_context.DEFAULT_PATH))
+            if binding := host_context.project_sandbox_state(launch):
+                os.environ[host_context.CONTEXT_ENV] = str(binding.path)
+            os.environ[write_boundary.PLACEMENT_HOST_CONTEXT_ENV] = context_source
+            os.environ[PRODUCT_ROOT_ENV] = str(primary)
             return worker.run_placed_provider(task_id=task_id, run_nonce=nonce, launch_number=n,
                                               worktree=run / "checkout", run_dir=launch / "out",
                                               peer_state=self.root, blobs=blobs)
@@ -927,10 +959,68 @@ def _git(repository: Path, *args: str, timeout: float) -> subprocess.CompletedPr
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     try:
         return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            ["git", "-C", str(repository), *args], capture_output=True, check=False, env=env,
+            ["git", "--no-lazy-fetch", "-C", str(repository), *args], capture_output=True, check=False, env=env,
             stdin=subprocess.DEVNULL, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise NoAnswer("git_timeout") from None
+
+
+def _has_commit(repository: Path, commit: str, timeout: float) -> bool:
+    done = _git(repository, "cat-file", "-t", commit, timeout=timeout)
+    return done.returncode == 0 and done.stdout == b"commit\n"
+
+
+def _fetch_commits(primary: Path, origin: str, commits: list[str], timeout: float) -> str:
+    """Fetch only the requested object IDs over anonymous HTTPS, with no ref updates."""
+    try:
+        url = urlsplit(origin)
+        if (url.scheme != "https" or not url.hostname or url.username is not None
+                or not url.path or url.query or url.fragment):
+            return "origin_fetch_unsupported"
+    except ValueError:
+        return "origin_fetch_unsupported"
+
+    objects = _git(primary, "rev-parse", "--path-format=absolute", "--git-path", "objects", timeout=timeout)
+    if objects.returncode:
+        return "commit_fetch_failed"
+    # Offer the peer's current tip so an ordinary catch-up does not download the repository again.
+    head = _git(primary, "rev-parse", "--verify", "HEAD", timeout=timeout)
+    tip = head.stdout.decode("ascii", "replace").strip()
+    negotiation = [f"--negotiation-tip={tip}"] if head.returncode == 0 and _COMMIT.fullmatch(tip) else []
+
+    # Only the object directory is shared. The temporary Git directory and home have no local config,
+    # credentials, URL rewrites, hooks or other remotes that could affect the transfer.
+    try:
+        with tempfile.TemporaryDirectory(prefix="hands-fetch-") as temp:
+            env = {"PATH": os.defpath, "HOME": temp, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+                   "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": "https", "GIT_TERMINAL_PROMPT": "0"}
+            subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                ["git", "init", "--quiet", "--bare", "--template="], cwd=temp, env=env, check=True,
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+            env["GIT_OBJECT_DIRECTORY"] = os.fsdecode(objects.stdout.removesuffix(b"\n"))
+            with subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                ["git", "--no-lazy-fetch", "-c", "http.followRedirects=false", "-c", "credential.interactive=false",
+                 "-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "--no-recurse-submodules", "--no-prune",
+                 "--no-write-fetch-head", "--no-auto-maintenance", *negotiation, "--", origin, *commits],
+                cwd=temp, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                start_new_session=True,
+            ) as child:
+                try:
+                    _, stderr = child.communicate(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        os.killpg(child.pid, signal.SIGKILL)
+                    raise
+                if child.returncode == 0:
+                    return "fetched"
+    except subprocess.TimeoutExpired:
+        return "git_timeout"
+    except (OSError, subprocess.CalledProcessError):
+        return "commit_fetch_failed"
+    if any(b"fatal: remote error: upload-pack: not our ref " + commit.encode("ascii") in stderr.splitlines()
+           for commit in commits):
+        return "commit_missing"
+    return "commit_fetch_failed"
 
 
 def _checkout_report(checkout: Path, base: str, timeout: float) -> dict[str, Any]:

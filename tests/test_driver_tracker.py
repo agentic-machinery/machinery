@@ -339,7 +339,10 @@ def test_owner_wait_summary_with_owner_words_or_host_detail_is_refused(monkeypat
     """Catch an owner quote or a host path or address being written into the shared feed's only free text."""
     monkeypatch.setattr(tracker, "connect", lambda: pytest.fail("a refused summary reached the database"))
     with pytest.raises(SystemExit) as exited:
-        tracker.main(["owner-wait", "add", "--lane", "infra", "--alias", "ask-1", "--summary", summary])
+        tracker.main([
+            "owner-wait", "add", "--lane", "infra", "--alias", "ask-1", "--subject", "queue-access",
+            "--summary", summary,
+        ])
     assert exited.value.code == 2
     assert "--summary" in capsys.readouterr().err
 
@@ -366,7 +369,10 @@ def test_owner_wait_add_is_atomic_idempotent_and_lists_every_lane(tracker_db, ca
         return capsys.readouterr()
 
     def wait(lane, alias, *blocks):
-        args = ["owner-wait", "add", "--lane", lane, "--alias", alias, "--summary", f"Decide {alias}"]
+        args = [
+            "owner-wait", "add", "--lane", lane, "--alias", alias, "--subject", alias,
+            "--summary", f"Decide {alias}",
+        ]
         for ref in blocks:
             args += ["--blocks", ref]
         return args
@@ -398,7 +404,10 @@ def test_owner_wait_repeated_resolve_keeps_the_first_resolution(tracker_db, caps
         assert tracker.main(list(args)) == 0
         return capsys.readouterr().out
 
-    run("owner-wait", "add", "--lane", "infra", "--alias", "ask-a", "--summary", "Decide the grant")
+    run(
+        "owner-wait", "add", "--lane", "infra", "--alias", "ask-a", "--subject", "grant",
+        "--summary", "Decide the grant",
+    )
     first = json.loads(run("owner-wait", "resolve", "ask-a", "--reason", "Grant recorded"))
     again = json.loads(run("owner-wait", "resolve", "C-0001", "--reason", "Second click"))
     assert first["resolved_at"] is not None
@@ -407,3 +416,60 @@ def test_owner_wait_repeated_resolve_keeps_the_first_resolution(tracker_db, caps
     history = json.loads(run("show", "ask-a"))
     assert [row["claim"] for row in history["evidence"]] == ["The owner resolved the ask"]
     assert [event["to_value"] for event in history["event"] if event["what"] == "status"] == ["done"]
+
+
+@pytest.mark.postgres
+def test_owner_answer_closes_its_ask(tracker_db, capsys):
+    """An answer closes the original ask and follows it into the next handoff."""
+
+    def run(*args, code=0):
+        assert tracker.main(list(args)) == code
+        return capsys.readouterr()
+
+    # An unkeyed ask created before this change can still be answered.
+    with tracker.connect() as conn:
+        tracker.context(conn, "fixture-seat")
+        ask = tracker.add(
+            conn, alias="ask-a", lane="curriculum-upgrade", kind="owner_wait",
+            statement="Choose the release date", owner="fixture-seat", done_when="Release date chosen",
+        )
+    assert [row["id"] for row in json.loads(run("owner-wait", "list", "--json").out)["items"]] == [ask]
+    answer = "Release on Friday"
+    args = ("owner-wait", "answer", "ask-a", "--answer", answer)
+    receipt = json.loads(run(*args).out)
+    assert receipt["id"] == ask and receipt["resolved_at"] is not None
+    assert json.loads(run(*args).out) == receipt
+    assert "already recorded" in run(*args[:-1], "Release on Monday", code=2).err
+    assert json.loads(run("owner-wait", "list", "--json").out)["items"] == []
+    history = json.loads(run("show", ask).out)
+    assert history["status"] == "done"
+    assert [event["to_value"] for event in history["event"] if event["what"] == "owner_answer"] == [answer]
+    assert [(event["what"], event["to_value"]) for event in history["event"] if event["what"] == "status"] == [
+        ("status", "done"),
+    ]
+    handoff = run("render", "--lane", "cto").out
+    assert "Owner answers" in handoff
+    assert f"{ask} (curriculum-upgrade) Choose the release date" in handoff
+    assert answer in handoff
+    assert "cannot reopen" in run("status", ask, "open", "--reason", "Asked again", code=2).err
+
+
+@pytest.mark.postgres
+def test_duplicate_owner_ask_across_lanes_is_not_listed_twice(tracker_db, capsys):
+    """Lane-specific aliases and wording cannot create two open rows for one subject."""
+
+    def add(lane, alias, subject, summary, code=0):
+        assert tracker.main([
+            "owner-wait", "add", "--lane", lane, "--alias", alias, "--subject", subject,
+            "--summary", summary, "--blocks", "machinery#12",
+        ]) == code
+        return capsys.readouterr()
+
+    first = add("cto", "cto-date", "machinery#12/release-date", "Choose the release date").out.strip()
+    refused = add("curriculum-upgrade", "curriculum-date", "Machinery#12/release-date", "When may we release?", code=2)
+    assert first in refused.err and "already open" in refused.err
+    other = add("curriculum-upgrade", "curriculum-scope", "machinery#12/release-scope", "Choose the release scope")
+    assert tracker.main(["owner-wait", "list", "--json"]) == 0
+    assert [(row["id"], row["lane"]) for row in json.loads(capsys.readouterr().out)["items"]] == [
+        (first, "cto"), (other.out.strip(), "curriculum-upgrade"),
+    ]
