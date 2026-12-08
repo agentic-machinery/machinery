@@ -101,6 +101,9 @@ class ServeSettings:
     lock_timeout_s: float = 30.0
     systemd_timeout_s: float = 60.0
     git_timeout_s: float = 300.0
+    # How long a released run's tombstone outlives its last release. Until then a late prepare, put or start for
+    # that run is refused ``released``; a request reads the tombstone within ``lock_timeout_s`` of arriving.
+    tombstone_retention_s: float = 7 * 24 * 3600.0
 
     def __post_init__(self) -> None:
         if not placement._ID.fullmatch(self.server) or self.server == placement.MAIN:
@@ -117,10 +120,13 @@ class ServeSettings:
         if not _SLICE.fullmatch(self.runner_slice):
             raise ValueError("runner_slice must name a slice unit")
         for name in ("put_quota_bytes", "chunk_bytes", "stop_timeout_s", "lock_timeout_s", "systemd_timeout_s",
-                     "git_timeout_s"):
+                     "git_timeout_s", "tombstone_retention_s"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
                 raise ValueError(f"{name} must be a positive number")
+        if self.tombstone_retention_s <= self.lock_timeout_s:
+            # A request waiting for the lock while its run is released must still find the tombstone.
+            raise ValueError("tombstone_retention_s must exceed lock_timeout_s")
         if not isinstance(self.stop_timeout_s, int) or 3 * self.stop_timeout_s > self.systemd_timeout_s:
             # A blocking stop waits for SIGTERM, then SIGKILL, then ExecStopPost, each up to TimeoutStopSec.
             raise ValueError("stop_timeout_s must be whole seconds, at most a third of systemd_timeout_s")
@@ -256,7 +262,11 @@ def _no_constant(name: str) -> object:
 class Host:
     """The peer server's state: ``<state_root>/runs/<h>/`` per run, ``tombstones/<h>`` per released run, and one
     lock that makes prepare, put, start, check, stop, get, release and list one step each. A run directory enters
-    ``runs/`` from ``staging/`` and leaves it for ``trash/``, each by one rename."""
+    ``runs/`` from ``staging/`` and leaves it for ``trash/``, each by one rename.
+
+    A verb answers only for state that is on disk: a retry that finds what an interrupted call left (a renamed run,
+    a published blob, an input record, a partial file) syncs it before answering for it, never trusting that the
+    interrupted call's sync happened."""
 
     def __init__(self, settings: ServeSettings, settings_path: Path) -> None:
         self.settings = settings
@@ -406,9 +416,10 @@ class Host:
             if run.is_dir():
                 if _read_doc(run / "run.json") != identity:
                     raise Refusal("identity_mismatch")
+                placement._fsync_dir(run.parent)  # an interrupted prepare may have renamed it and not synced
             else:
                 # The run appears in runs/ only with its identity already durable: built in staging, then renamed.
-                self._purge("staging")
+                self._purge_staging()
                 staged = self.root / "staging" / h
                 placement._write_json(staged / "run.json", identity, root=self.root, exclusive=True)
                 self._move_durable(staged, run)
@@ -419,6 +430,9 @@ class Host:
                         raise Refusal("commit_missing")
                 if _git(primary, "check-ref-format", "--branch", spec["branch"], timeout=self.settings.git_timeout_s).returncode != 0:
                     raise Refusal("request_invalid")
+                # A released run's checkout left runs/ but git still lists it and holds its branch until a prune:
+                # forget every checkout whose directory is gone, so only a live checkout can refuse this one.
+                _git(primary, "worktree", "prune", timeout=self.settings.git_timeout_s)
                 added = _git(primary, "worktree", "add", "-B", spec["branch"], str(checkout), spec["head"],
                              timeout=self.settings.git_timeout_s)
                 if added.returncode:
@@ -440,9 +454,12 @@ class Host:
                 placement._write_json(meta_path, {"sha256": sha256, "total": total}, root=self.root, exclusive=True)
             elif meta != {"sha256": sha256, "total": total}:
                 raise Refusal("digest")
+            else:
+                placement._fsync_dir(meta_path.parent)
             if final.exists():
+                placement._fsync_dir(final.parent)
                 return {"committed": total}
-            committed = part.stat().st_size if part.exists() else 0
+            committed = _synced_length(part)
             if committed < total or not part.exists():
                 if offset != committed:
                     return {"committed": committed}
@@ -452,13 +469,11 @@ class Host:
                 placement._mkdir_durable(part.parent, self.root)
                 with open(part, "ab", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as stream:
                     stream.write(chunk)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                committed += len(chunk)
-            # A whole partial file is checked, synced and published here, also on a resend after a crash that came
-            # after its last write: "committed == total" is never answered for a blob not durably published.
+                committed = _synced_length(part)
+            # A whole partial file is checked and published here, also on a resend after a crash that came after
+            # its last write: "committed == total" is never answered for a blob not durably published.
             if committed == total:
-                if _file_sha256(part, sync=True) != sha256:
+                if _file_sha256(part) != sha256:
                     self._drop_input(meta_path, part)
                     raise Refusal("digest")
                 placement._mkdir_durable(final.parent, self.root)
@@ -579,7 +594,9 @@ class Host:
         """Refused while any launch's unit is active or its cgroup exists; otherwise tombstone first, then delete.
 
         The run leaves ``runs/`` in one rename (to ``trash/``) before anything in it is deleted, so ``list`` never
-        sees a half-deleted run, whatever a crash interrupts.
+        sees a half-deleted run, whatever a crash interrupts. The answer covers this run only: it is tombstoned,
+        moved and deleted first, and no git call is made (``prepare`` prunes the checkouts git still lists). Other
+        runs' leftovers and expired tombstones are swept after, and a failure there is left for the next release.
         """
         with self.locked():
             run = self.run_dir(h)
@@ -588,10 +605,14 @@ class Host:
                     if self._launch_busy(h, n):
                         raise Refusal("not_collected")
             placement._write_json(self.tombstone(h), {"released": True}, root=self.root)
-            self._purge("trash")  # an earlier interrupted release's leftovers first: the rename target is free
+            trash = self.root / "trash" / h
+            _remove_durable(trash)  # this run's own leftover from an interrupted release: the rename target is free
             if run.is_dir():
-                self._move_durable(run, self.root / "trash" / h)
-                self._purge("trash")
+                self._move_durable(run, trash)
+                _remove_durable(trash)
+            elif run.parent.is_dir():
+                placement._fsync_dir(run.parent)  # an interrupted release may have moved it and not synced
+            self._sweep(keep=h)
             return {}
 
     def _move_durable(self, source: Path, target: Path) -> None:
@@ -601,26 +622,32 @@ class Host:
         placement._fsync_dir(target.parent)
         placement._fsync_dir(source.parent)
 
-    def _purge(self, area: str) -> None:
-        """Delete every run directory in ``staging`` or ``trash``. Under the host lock nothing else uses either
-        area, so each entry is what an interrupted prepare or release left. Git forgets a checkout (``worktree
-        prune`` sees its directory gone from ``runs/``) before its files are deleted."""
-        directory = self.root / area
-        try:
-            names = sorted(os.listdir(directory))
-        except FileNotFoundError:
-            return
-        for name in names:
-            entry = directory / name
-            if entry.is_symlink() or not entry.is_dir():
-                entry.unlink()
-                continue
-            identity = _read_doc(entry / "run.json") or {}
-            primary = self.settings.repositories.get(str(identity.get("origin_url")))
-            if primary is not None:
-                _git(primary, "worktree", "prune", timeout=self.settings.git_timeout_s)
-            shutil.rmtree(entry)
-        placement._fsync_dir(directory)
+    def _purge_staging(self) -> None:
+        """Delete every entry in ``staging``: under the host lock nothing else uses it, so each entry is what an
+        interrupted prepare left."""
+        for name in _names(self.root / "staging"):
+            _remove_durable(self.root / "staging" / name)
+
+    def _sweep(self, keep: str) -> None:
+        """Best effort, after a release has answered for its own run: delete other runs' leftovers in ``trash``
+        and tombstones older than ``tombstone_retention_s`` whose run has no directory left. A failure is reported
+        on stderr and left for the next release; it never decides the release's answer."""
+        expired = time.time() - self.settings.tombstone_retention_s
+        stale = [self.root / "trash" / name for name in _names(self.root / "trash") if name != keep]
+        for name in _names(self.root / "tombstones"):
+            tombstone = self.root / "tombstones" / name
+            try:
+                if (name != keep and tombstone.lstat().st_mtime < expired and not self.run_dir(name).exists()
+                        and not (self.root / "trash" / name).exists()):
+                    stale.append(tombstone)
+            except OSError as exc:
+                print(f"hands_serve: sweep kept {tombstone.name}: {type(exc).__name__}", file=sys.stderr)
+        for entry in stale:
+            try:
+                _remove_durable(entry)
+            except OSError as exc:
+                print(f"hands_serve: sweep kept {entry.parent.name}/{entry.name}: {type(exc).__name__}",
+                      file=sys.stderr)
 
     def list(self) -> dict[str, Any]:
         with self.locked():
@@ -809,16 +836,51 @@ def _fd_digest(fd: int) -> dict[str, Any]:
     return {"size": size, "sha256": digest.hexdigest()}
 
 
-def _file_sha256(path: Path, *, sync: bool = False) -> str:
-    """The file's sha256; with ``sync``, its data is on disk first (the bytes hashed are the bytes kept)."""
+def _names(directory: Path) -> list[str]:
+    try:
+        return sorted(os.listdir(directory))
+    except FileNotFoundError:
+        return []
+
+
+def _remove_durable(entry: Path) -> None:
+    """Delete ``entry`` (a run directory, or any other file left in its place) and sync its directory."""
+    if entry.is_symlink() or (entry.exists() and not entry.is_dir()):
+        placement._unlink_durable(entry)
+    elif entry.exists():
+        shutil.rmtree(entry)
+        placement._fsync_dir(entry.parent)
+
+
+def _file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     with os.fdopen(fd, "rb") as stream:
-        if sync:
-            os.fsync(stream.fileno())
         for block in iter(lambda: stream.read(1 << 20), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _synced_length(part: Path) -> int:
+    """The length of partial file ``part`` once its bytes and its name are on disk; 0 when there is none.
+
+    A failed sync deletes the file before the error propagates: after a failed fsync, Linux can report a later one
+    clean although the bytes never reached the disk, so bytes whose sync once failed are never credited.
+    """
+    try:
+        fd = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return 0
+    try:
+        try:
+            os.fsync(fd)
+            placement._fsync_dir(part.parent)
+        except OSError:
+            placement._unlink_durable(part)
+            raise
+        return os.fstat(fd).st_size
+    finally:
+        os.close(fd)
 
 
 def _git(repository: Path, *args: str, timeout: float) -> subprocess.CompletedProcess[bytes]:
