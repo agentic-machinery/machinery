@@ -46,9 +46,11 @@ recorded start; a child writes it after its save. Starts are seen through
 ``os.exec*`` calls. The program name and the paths a start tries are read only from exact
 ``str``, ``bytes`` or standard ``pathlib`` values (a subclass could run code on conversion), inside
 the recorder's guard. Only ``fork_exec`` (its executable list, and only without ``preexec_fn``,
-which runs Python in the child before its exec), ``posix_spawn`` and the exec primitives (their
-path) can be the system git; ``os.fork``, ``os.system`` and ``posix_spawnp`` (the C library
-searches its own PATH) never are.
+which runs Python in the child before its exec, or a change of user or groups), ``posix_spawn``
+and the exec primitives (their path) can be the system git, through an absolute path with no
+symbolic link on it; ``os.fork``, ``os.system`` and ``posix_spawnp`` (the C library searches its
+own PATH) never are. The functions the start recorder calls are bound when this module loads, so
+a test's monkeypatch can neither raise through it nor steer it.
 
 Nothing here may raise into the code under test or write to a child's stdout or stderr: a
 failure to record or measure only loses attribution.
@@ -60,7 +62,9 @@ no assertion to rewrite), and pytest would otherwise warn in every worker.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
+import stat
 import sys
 from typing import TYPE_CHECKING, Any
 
@@ -94,18 +98,27 @@ _hooked: list[int] = []
 _installed: list[bool] = []
 # Threads inside a fork_exec that runs preexec_fn (Python in the forked child before its exec).
 _python_exec_forks: list[int] = []
-# Bound when the hook loads, before the program's code: a test that replaces them later cannot
-# decide whether a start runs the system git (_runs_system_git).
-_stat = os.stat
+# Bound when this module loads, before the program's code runs. The start recorder runs inside
+# the code under test, whose replacements (a test's monkeypatch) must neither raise through it nor
+# decide whether a start runs the system git: C functions and plain str or bytes operations only.
+_open = open
+_dumps = json.dumps
+_getpid = os.getpid
+_replace = os.replace
+_lstat = os.lstat
 _access = os.access
-_isabs = os.path.isabs
+_X_OK = os.X_OK
+_S_ISREG = stat.S_ISREG
+_S_ISLNK = stat.S_ISLNK
+_FS_ENCODING = sys.getfilesystemencoding()
+_FS_ERRORS = sys.getfilesystemencodeerrors()
 
 
 def _write_atomic(path: str, text: str) -> None:
-    temporary = f"{path}.{os.getpid()}.partial"
-    with open(temporary, "w", encoding="utf-8") as handle:
+    temporary = f"{path}.{_getpid()}.partial"
+    with _open(temporary, "w", encoding="utf-8") as handle:
         handle.write(text)
-    os.replace(temporary, path)
+    _replace(temporary, path)
 
 
 def _one_of(kind: type, *classes: type) -> bool:
@@ -113,26 +126,26 @@ def _one_of(kind: type, *classes: type) -> bool:
     return any(kind is cls for cls in classes)
 
 
-def _path(value: Any) -> str | bytes | None:
-    """``value`` as a path, or None. Exact ``str``, ``bytes`` and standard ``pathlib`` types only:
-    a subclass may override what conversion calls (``encode``, ``__str__``, ``__fspath__``)."""
-    kind = type(value)
-    if kind is str or kind is bytes:
-        return value  # type: ignore[no-any-return]
-    pathlib = sys.modules.get("pathlib")
-    if pathlib is not None and _one_of(kind, pathlib.PurePath, pathlib.PurePosixPath, pathlib.Path, pathlib.PosixPath):
-        return str(value)
-    return None
-
-
 def _program(value: Any) -> str:
-    """Base name of the program a start runs (argv[0] or the path), for the report only."""
+    """Base name of the program a start runs (argv[0] or the path), for the report only.
+
+    Exact ``str``, ``bytes`` and standard ``pathlib`` types only: a subclass may override what
+    conversion calls (``encode``, ``__str__``, ``__fspath__``)."""
     if _one_of(type(value), list, tuple):
         value = value[0] if value else None
-    path = _path(value)
-    if path is None:
+    kind = type(value)
+    pathlib = sys.modules.get("pathlib")
+    if kind is bytes:
+        name = value.decode(_FS_ENCODING, _FS_ERRORS)
+    elif kind is str:
+        name = value
+    elif pathlib is not None and _one_of(
+        kind, pathlib.PurePath, pathlib.PurePosixPath, pathlib.Path, pathlib.PosixPath
+    ):
+        name = str(value)
+    else:
         return "?"
-    return os.path.basename(os.fsdecode(path)) or "?"
+    return name.rpartition("/")[2] or "?"
 
 
 def _system_git() -> tuple[int, int] | None:
@@ -153,28 +166,45 @@ def _runs_system_git(executables: Any, git: tuple[int, int] | None) -> bool:
     """The executable a start runs is the system git binary (same device and inode).
 
     ``executables`` are the paths the start tries in order, as ``_posixsubprocess`` does: the first
-    regular file this process may execute is the one that runs (an exec of any earlier one fails and
-    the next is tried). Anything not certain is False: no known git, a relative path (it depends on
-    the child's working directory), or a value that is not an exact path type. Only ``stat`` and
-    ``access`` run, which call no program code (no audit event, no conversion hook)."""
-    import stat
-
+    regular file the process may execute is the one that runs (an exec of an earlier one fails and
+    the next is tried). Each path is checked here, in the parent, so it must resolve the same way
+    in the child: exact ``str`` or ``bytes``, absolute, no empty, ``.`` or ``..`` component and no
+    symbolic link on it. A link can lead through ``/proc/self``, ``/proc/thread-self`` or
+    ``/dev/fd``, which name each process's own state (the child has its own working directory and
+    closes descriptors the parent holds). Anything else is False, as is an unknown git."""
     if git is None or not _one_of(type(executables), list, tuple):
         return False
-    try:
-        for value in executables:
-            path = _path(value)
-            if path is None or not _isabs(path):
+    for path in executables:
+        kind = type(path)
+        separator: Any
+        refused: tuple[Any, ...]
+        if kind is str:
+            separator, refused = "/", ("", ".", "..")
+        elif kind is bytes:
+            separator, refused = b"/", (b"", b".", b"..")
+        else:
+            return False
+        parts = path.split(separator)
+        if parts[0] or len(parts) < 2:
+            return False
+        prefix, status = parts[0], None
+        for part in parts[1:]:
+            if any(part == word for word in refused):
                 return False
+            prefix += separator + part
             try:
-                status = _stat(path)
+                status = _lstat(prefix)
             except OSError:
-                continue
-            if stat.S_ISREG(status.st_mode) and _access(path, os.X_OK):
-                return (status.st_dev, status.st_ino) == git
-    except ValueError:
-        # A path with a NUL byte: no exec runs it.
-        return False
+                # Missing or unreadable here and in the child alike: the exec tries the next path.
+                status = None
+                break
+            except ValueError:
+                # A NUL byte: no exec runs it.
+                return False
+            if _S_ISLNK(status.st_mode):
+                return False
+        if status is not None and _S_ISREG(status.st_mode) and _access(path, _X_OK):
+            return (status.st_dev, status.st_ino) == git
     return False
 
 
@@ -277,10 +307,8 @@ class _Process:
             start[1] = program()
             # After an exec the new image finds its test through the record that placed this process.
             if pid and self.directory and not exec_:
-                import json
-
-                record = json.dumps({"test": self.test, "spawner": os.getpid()})
-                _write_atomic(os.path.join(self.directory, "spawn", str(pid)), record)
+                record = _dumps({"test": self.test, "spawner": _getpid()})
+                _write_atomic(f"{self.directory}/spawn/{pid}", record)
             if executables is not None:
                 start[2] = _runs_system_git(executables(), self.git)
         except Exception:
@@ -376,8 +404,10 @@ def _install_spawn_recorder(process: _Process) -> None:
         try:
             pid = original(*args, **kwargs)
             # args[1] is subprocess's executable_list: the paths the child tries, in order. A child
-            # that runs preexec_fn runs Python before its exec, so it is never only git.
-            executables = None if python_child else (lambda: args[1])
+            # that runs preexec_fn runs Python before its exec, so it is never only git; one that
+            # changes its group, groups or user (args[17:20]) may find another path executable.
+            same_user = not python_child and args[17] is None and args[18] is None and args[19] is None
+            executables = (lambda: args[1]) if same_user else None
             process.spawned(pid, lambda: _program(args[0] if args else None), executables)
             return pid
         finally:

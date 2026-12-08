@@ -102,6 +102,8 @@ def test_only_a_child_that_runs_the_system_git_binary_counts_as_running_no_proje
     stand_in.parent.mkdir()
     stand_in.write_text("#!/bin/sh\nexec python3 -c 'import lu_machinery'\n", encoding="utf-8")
     stand_in.chmod(0o755)
+    linked = tmp_path / "linked"
+    linked.symlink_to(Path(real).parent)
     # The paths a start tries, in PATH order as subprocess builds them: the first executable file runs.
     first_found = (os.fsencode(tmp_path / "no-such-dir" / "git"), os.fsencode(real))
     shadowed = (os.fsencode(stand_in), os.fsencode(real))
@@ -110,8 +112,11 @@ def test_only_a_child_that_runs_the_system_git_binary_counts_as_running_no_proje
         "stand_in": plugin._runs_system_git(shadowed, system_git),
         "relative": plugin._runs_system_git((b"git",), system_git),
         "no_git_known": plugin._runs_system_git(first_found, None),
+        # Git here, but a link can resolve differently in the child (/proc/self is the child itself).
+        "through_a_link": plugin._runs_system_git((os.fsencode(linked / "git"),), system_git),
+        "process_local": plugin._runs_system_git((b"/proc/self/root" + os.fsencode(real),), system_git),
     }
-    assert runs == {"system": True, "stand_in": False, "relative": False, "no_git_known": False}
+    assert runs == dict.fromkeys(runs, False) | {"system": True}
 
     full = "tests/test_m.py::test_full"
     git_only = "tests/test_m.py::test_starts_only_git"

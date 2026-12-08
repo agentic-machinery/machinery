@@ -43,7 +43,9 @@ handlers, a process ended before it saved), and review found no closed list of s
 project's code. Each start also records whether the executable it runs is the system git binary:
 the `git` a pytest worker finds on the run's PATH before its first test, matched by device and
 inode, so a stand-in script named `git` (the repository's own git shim, a test's fake) never
-counts. A test whose every start is the system git, with no child process measured under it (a
+counts. The path must resolve the same way in the child: absolute, with no symbolic link on it (a
+link can lead through `/proc/self` or `/dev/fd`), and the start must not run `preexec_fn` or
+change its user or groups. A test whose every start is the system git, with no child process measured under it (a
 Python hook git runs would be one), is judged on its own measurements like a test that starts no
 child (`git_only_child`).
 
@@ -120,10 +122,10 @@ measured` and an empty `unique_kills`. Any other `evidence` value is unknown, ne
 was cut by the budget), `unknown_unattributed_kill` (a focus mutant timed out, left no report or
 a partial one, so the killer is not known) and `unknown_no_focus_mutant` (no mutable line under its coverage).
 `unknown_no_focus_mutant` is acceptable only for a test whose redundancy row says
-`unknown_no_measured_arc` (it runs no measured code and starts no child) under the prose-pinning,
-config-echo, structure-pinning or lint-duplicate rows. A test that starts a child process other
-than the system git (`unknown_spawned_child`) is never deleted on this evidence: coverage cannot
-see everything it checks. Its children's arcs still count for dominance (a test they make a superset of another
+`unknown_no_measured_arc` (it runs no measured code and starts no child, or only the system
+git: `git_only_child`) under the prose-pinning, config-echo, structure-pinning or lint-duplicate
+rows. A test that starts a child process other than the system git (`unknown_spawned_child`) is
+never deleted on this evidence: coverage cannot see everything it checks. Its children's arcs still count for dominance (a test they make a superset of another
 really runs those arcs), and the mutant run reaches the children because they import the mutated
 installed package.
 

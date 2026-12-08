@@ -67,7 +67,9 @@ program name, is not enough: the repository's own git shim (`lu_machinery/agent_
 is a shell script that runs the project's Python, and tests put stand-in `git` scripts on PATH. So
 the recorder marks a start as git only when the executable it runs is the system git binary (same
 device and inode as the `git` a pytest worker finds on its PATH before its first test), from the
-paths the start itself tries; anything uncertain is not git. A child measured under the test (a
+paths the start itself tries, each absolute with no symbolic link on it so that the child resolves
+it as the parent did (review of PR #2292 found a `/proc/self/fd` path that does not); anything
+uncertain is not git. A child measured under the test (a
 Python hook git runs) keeps the test unknown.
 
 ## Charter rules touched
