@@ -276,7 +276,7 @@ def _agy_login(returncode: int, output: bytes) -> bool | None:
         return None
     try:
         payload = json_depth.loads(output, max_depth=64)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(payload, dict) or payload.get("status") != "SUCCESS" or payload.get("error"):
         return None
