@@ -2685,7 +2685,7 @@ def _prepare_codex_scratch(spec: TaskSpec, record: dict, path: Path) -> None:
 
 
 def _admit_invocation(spec: TaskSpec, invocation: Invocation, record: dict) -> Invocation:
-    admitted = admission.claude_launch(spec, invocation)
+    admitted: Invocation = admission.claude_launch(spec, invocation)
     if spec.agent == "claude" and spec.claude_account not in (None, "a"):
         from lu_machinery.agent_runtime.attempt_boundary import claude_account_auth_receipt
 

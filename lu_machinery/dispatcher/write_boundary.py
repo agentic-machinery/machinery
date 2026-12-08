@@ -966,11 +966,12 @@ def github_networks() -> tuple:
 def _placement_github_networks() -> tuple:
     """The peer reads public egress policy data without a GitHub login or a relay."""
     from http.client import HTTPException
-    from urllib.request import urlopen
+    from urllib.request import ProxyHandler, build_opener
 
     why = "public GitHub metadata is incomplete"
+    opener = build_opener(ProxyHandler({}))
     try:
-        with urlopen("https://api.github.com/meta", timeout=60) as response:
+        with opener.open("https://api.github.com/meta", timeout=60) as response:
             data = response.read(_MAX_REQUEST + 1)
             acceptable = (response.status == 200 and response.geturl() == "https://api.github.com/meta"
                           and len(data) <= _MAX_REQUEST)
