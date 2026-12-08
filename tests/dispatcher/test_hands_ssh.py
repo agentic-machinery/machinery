@@ -175,6 +175,53 @@ def peer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PeerHost:
     return PeerHost(tmp_path / "peer", monkeypatch)
 
 
+def test_prepare_fetches_only_missing_commits(peer: PeerHost, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prepare refused pins absent from the peer before giving the registered origin a chance to supply them."""
+    origin = peer.root / "origin"
+    subprocess.run(["git", "clone", "--quiet", "--no-local", str(peer.primary), str(origin)], check=True, timeout=60)
+    git = ["git", "-C", str(origin), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    commits = []
+    for label in ("pinned base", "pinned head", "unrelated tip"):
+        subprocess.run([*git, "commit", "--quiet", "--allow-empty", "-m", label], check=True, timeout=60)
+        commits.append(subprocess.check_output([*git, "rev-parse", "HEAD"], text=True, timeout=60).strip())
+    base, head, unrelated = commits
+
+    requested = []
+    real_popen = subprocess.Popen
+
+    def local_transport(args: list[str], *positional: Any, **kwargs: Any) -> subprocess.Popen:
+        if kwargs.get("start_new_session") and args[0] == "git":
+            separator = args.index("--")
+            assert args[separator + 1] == ORIGIN
+            assert kwargs["env"]["GIT_ALLOW_PROTOCOL"] == "https"
+            requested.append(args[separator + 2:])
+            # Keep the real Git negotiation and object store, with a scratch-owned origin in place of HTTPS.
+            args = [*args[:separator + 1], origin.as_uri(), *args[separator + 2:]]
+            kwargs["env"] = {**kwargs["env"], "GIT_ALLOW_PROTOCOL": "file"}
+        return real_popen(args, *positional, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", local_transport)
+    spec = {"branch": "review/fetch", "origin_url": ORIGIN, "head": head, "base": base}
+    reply, _ = peer.call("prepare", h=H, task_id=TASK, nonce=NONCE, spec=spec)
+    assert reply["ok"], reply
+    pl.check_prepare(reply["report"], spec)
+    assert json.loads((peer.host.run_dir(H) / "prepare-fetch.json").read_bytes()) == {
+        "commits": [head, base], "result": "fetched",
+    }
+    assert subprocess.run(["git", "-C", str(peer.primary), "cat-file", "-e", unrelated], check=False,
+                          capture_output=True, timeout=60).returncode != 0
+    assert not (peer.primary / ".git" / "FETCH_HEAD").exists()
+
+    missing, nonce = "1" * 40, "2" * 32
+    h = pl.run_hash(TASK, nonce)
+    reply, _ = peer.call("prepare", h=h, task_id=TASK, nonce=nonce, spec={**spec, "head": missing})
+    assert reply == {"ok": False, "code": "commit_missing"}
+    assert json.loads((peer.host.run_dir(h) / "prepare-fetch.json").read_bytes()) == {
+        "commits": [missing], "result": "commit_missing",
+    }
+    assert requested == [[head, base], [missing]]
+
+
 def test_unit_names_are_deterministic_and_stop_and_check_use_them(tmp_path: Path,
                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: non-deterministic unit name (a unit main cannot address by name after a restart).
@@ -342,7 +389,11 @@ def _bare_host(root: Path, monkeypatch: pytest.MonkeyPatch) -> hs.Host:
     """A host on its own state root whose git and filesystem sync are fakes that succeed (git's checkout is outside
     these oracles) and whose units are all quiet."""
     root.mkdir(mode=0o700, parents=True)
-    monkeypatch.setattr(hs, "_git", lambda *_args, **_kw: subprocess.CompletedProcess([], 0, b"", b""))
+
+    def git(_path: Path, *args: str, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(args, 0, b"commit\n" if args[0] == "cat-file" else b"", b"")
+
+    monkeypatch.setattr(hs, "_git", git)
     monkeypatch.setattr(hs, "_sync_filesystem", lambda *_args: None)
     monkeypatch.setattr(hs.Host, "unit_active", lambda _self, _unit: False)  # no systemd: every unit is quiet
     return hs.Host(hs.ServeSettings(SERVER, root, WHEEL, {ORIGIN: root / "primary"}, cgroup_root=root / "cgroup"),
