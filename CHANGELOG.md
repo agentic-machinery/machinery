@@ -9,6 +9,45 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.101"></a>
+## [0.1.101] - 2026-12-08
+
+### Added
+
+- Add pr-thread-reply and pr-thread-resolve verbs ([#2231](https://github.com/agentic-machinery/machinery/pull/2231))
+- Add three evidence-driven moonshot workflows ([#2244](https://github.com/agentic-machinery/machinery/pull/2244))
+- Add the test-prune skill and its CI evidence workflow ([#2245](https://github.com/agentic-machinery/machinery/pull/2245))
+- Show free resets and expiries by pool ([#2266](https://github.com/agentic-machinery/machinery/pull/2266))
+
+### Changed
+
+- One locked settle-and-discard path for every placement exit (#2222) ([#2224](https://github.com/agentic-machinery/machinery/pull/2224))
+- Document review thread replies and resolution ([#2234](https://github.com/agentic-machinery/machinery/pull/2234))
+- Verify owner waits and missing items before reporting ([#2238](https://github.com/agentic-machinery/machinery/pull/2238))
+- Replace the critical-path coverage floor ([#2243](https://github.com/agentic-machinery/machinery/pull/2243))
+- Duplicate-parametrization - merge 5 tests (#2240) ([#2246](https://github.com/agentic-machinery/machinery/pull/2246))
+- Bump the npm group with 6 updates ([#2248](https://github.com/agentic-machinery/machinery/pull/2248))
+- Subsumed-by-coverage - remove 3, merge 0 tests (#2240) ([#2247](https://github.com/agentic-machinery/machinery/pull/2247))
+- Reuse Git hygiene report lookups ([#2260](https://github.com/agentic-machinery/machinery/pull/2260))
+- Reduce work on four slow API routes ([#2265](https://github.com/agentic-machinery/machinery/pull/2265))
+- Refuse new low-signal tests in review guidance ([#2271](https://github.com/agentic-machinery/machinery/pull/2271))
+- Document run-rerun recovery for startup_failure PR runs ([#2273](https://github.com/agentic-machinery/machinery/pull/2273))
+
+### Fixed
+
+- Admit external recipient host-verify-canary (Refs #2040) ([#2227](https://github.com/agentic-machinery/machinery/pull/2227))
+- Settle worktrees across fleet repos before Git hygiene (#2210) ([#2226](https://github.com/agentic-machinery/machinery/pull/2226))
+- Dispatch recordable resolver seats and carry inherited security sign-off ([#2228](https://github.com/agentic-machinery/machinery/pull/2228))
+- Cache .venv rebuildability per inventory and bound settlement lock waits ([#2229](https://github.com/agentic-machinery/machinery/pull/2229))
+- Count settlements in their finish window ([#2236](https://github.com/agentic-machinery/machinery/pull/2236))
+- Settle crashed-child turn leases and record turn timing ([#2239](https://github.com/agentic-machinery/machinery/pull/2239))
+- Confirm test-prune kills on the restored module ([#2249](https://github.com/agentic-machinery/machinery/pull/2249))
+- Admit an incoherent success for exact-head review ([#2255](https://github.com/agentic-machinery/machinery/pull/2255))
+- Allow test-prune evidence and rebind smoke workflows ([#2257](https://github.com/agentic-machinery/machinery/pull/2257))
+- Recover zero-job startup failures together ([#2262](https://github.com/agentic-machinery/machinery/pull/2262))
+- Relaunch a never-spawned task under its own task id ([#2263](https://github.com/agentic-machinery/machinery/pull/2263))
+- Classify Git cleanup rows by repository and checkout ([#2267](https://github.com/agentic-machinery/machinery/pull/2267))
+
 <a id="v0.1.100"></a>
 ## [0.1.100] - 2026-12-07
 
@@ -2469,7 +2508,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.100...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.101...HEAD
+[0.1.101]: https://github.com/agentic-machinery/machinery/compare/v0.1.100...v0.1.101
 [0.1.100]: https://github.com/agentic-machinery/machinery/compare/v0.1.99...v0.1.100
 [0.1.99]: https://github.com/agentic-machinery/machinery/compare/v0.1.98...v0.1.99
 [0.1.98]: https://github.com/agentic-machinery/machinery/compare/v0.1.97...v0.1.98
