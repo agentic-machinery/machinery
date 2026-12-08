@@ -3256,11 +3256,12 @@ def test_class_reserve_derived_from_measured_peak_percentile_admits_refusal_repl
 def test_measured_peaks_over_ceiling_still_refuse(tmp_path, probe, monkeypatch):
     """Defect class: measured reserves letting an over-committed pool through (#2311).
 
-    Measured use always counts, so a pool whose measured use already fills the ceiling refuses even a small derived
-    reserve; and a class measured to peak above its matrix entry books the measured, larger reserve.
+    Measured use always counts: a pool whose measured use is already over the write ceiling refuses even the
+    smallest derived reserve. A class measured above its matrix entry never books less than that entry, and never
+    more: raising a reserve could make a bursting writer count as decayed and shrink the shared burst pool.
     """
     now = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
-    pool = _fake_pool(tmp_path / "lu.slice", current=int(20.4 * _GIB), file_cache=0, high=24 * _GIB)
+    pool = _fake_pool(tmp_path / "lu.slice", current=int(20.6 * _GIB), file_cache=0, high=24 * _GIB)
     monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
     tasks = tmp_path / "tasks"
     limits = replace(adm.config_defaults(), max_live_write_workers=24, min_mem_available_gib=3.5)
@@ -3269,15 +3270,15 @@ def test_measured_peaks_over_ceiling_still_refuse(tmp_path, probe, monkeypatch):
 
     full = adm.evaluate("workspace-write", tasks, thresholds=limits, now=now, agent="codex")
     assert not full.admitted
-    assert ("plus a 0.25 GiB worker reserve (codex:workspace-write, measured p95 of 20 runs in 7 d) exceeds"
-            in full.failures[0])
+    assert ("committed memory 20.6 GiB (non-cache use 20.6 GiB plus 0.0 GiB of reserves" in full.failures[0])
+    assert "plus a 0.25 GiB worker reserve (codex:workspace-write, measured p95 of 20 runs in 7 d)" in full.failures[0]
 
-    _fake_pool(pool, current=int(17.8 * _GIB), file_cache=0, high=24 * _GIB)
-    assert adm.evaluate("workspace-write", tasks, thresholds=limits, now=now, agent="codex").admitted
-    # 17.8 + 2.5 GiB on the matrix would fit the 20.5 GiB ceiling; the measured 3.0 GiB claude reserve does not.
+    _fake_pool(pool, current=int(18.1 * _GIB), file_cache=0, high=24 * _GIB)
     heavy = adm.evaluate("workspace-write", tasks, thresholds=limits, now=now, agent="claude")
-    assert not heavy.admitted
-    assert heavy.to_record()["worker_mem_reserve_gib"] == 3.0
+    assert not heavy.admitted  # 18.1 + 2.5 GiB matrix reserve is over the 20.5 GiB ceiling
+    record = heavy.to_record()
+    assert record["worker_mem_reserve_gib"] == 2.5 and record["worker_mem_reserve_basis"] == "configured"
+    assert adm.evaluate("workspace-write", tasks, thresholds=limits, now=now, agent="codex").admitted
 
 
 def test_class_reserve_falls_back_to_matrix_when_history_thin_or_unreadable(tmp_path, monkeypatch):
@@ -3300,11 +3301,15 @@ def test_class_reserve_falls_back_to_matrix_when_history_thin_or_unreadable(tmp_
     assert reserve() == 0.25
     # Runs older than the window no longer count.
     assert adm.measured_class_reserves(limits, tasks, now=now + timedelta(days=7))[0] == limits
-    # A state written ahead of the clock, a malformed state and a symlinked state all keep the matrix.
-    assert adm.measured_class_reserves(limits, tasks, now=now - timedelta(days=1))[0] == limits
+    # One day ahead is clock skew around midnight; more is a state ahead of the clock and keeps the matrix.
+    assert adm.measured_class_reserves(limits, tasks, now=now - timedelta(days=1))[0] != limits
+    assert adm.measured_class_reserves(limits, tasks, now=now - timedelta(days=2))[0] == limits
+    # One malformed entry beside twenty valid ones, and a symlinked state, keep the matrix.
     text = state.read_text(encoding="utf-8")
-    state.write_text('{"bad key": 1}\n', encoding="utf-8")
-    assert reserve() == 2.5
+    entries = json.loads(text)
+    for bad_key in ("bad key", f"{next(iter(entries)).rsplit('/', 1)[0]}/not-a-digest"):
+        state.write_text(json.dumps({**entries, bad_key: 1}), encoding="utf-8")
+        assert reserve() == 2.5, bad_key
     elsewhere = tmp_path / "elsewhere.state"
     elsewhere.write_text(text, encoding="utf-8")
     state.unlink()
@@ -3313,8 +3318,9 @@ def test_class_reserve_falls_back_to_matrix_when_history_thin_or_unreadable(tmp_
     assert adm.measured_class_reserves(limits, None, now=now)[0] == limits
 
 
-def test_class_peak_history_records_settled_workers_and_prunes_window(tmp_path):
-    """Defect class: a peak recorder that loses a run's later peak, double-counts it, or never forgets (#2311)."""
+def test_class_peak_history_records_settled_workers_and_prunes_window(tmp_path, probe, monkeypatch):
+    """Defect class: a peak recorder that loses a run's later peak, double-counts it, never forgets, or records
+    from a report-only dry run (#2311)."""
     now = datetime(2026, 12, 8, 23, 59, 30, tzinfo=UTC)
     settled = (now - timedelta(seconds=600)).isoformat()
     pool = _fake_pool(tmp_path / "lu.slice", current=_GIB, file_cache=0, high=24 * _GIB)
@@ -3325,6 +3331,15 @@ def test_class_peak_history_records_settled_workers_and_prunes_window(tmp_path):
     _record(tasks, "stranger", pid=12, mode="workspace-write", agent="nobody", launch_mode="scope",
             launch_unit="stranger", started_at=settled, provider_started_at=settled)
     _fake_pool(pool / "lu-dispatch.slice" / "stranger.scope", current=_GIB, file_cache=0)
+    day = math.floor(now.timestamp() / 86400)
+    _fake_pool(scope, current=int(0.3 * _GIB), file_cache=0)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(adm, "load_thresholds", adm.config_defaults)
+    monkeypatch.setattr(adm, "process_alive", lambda _pid: True)
+    dry = host_admission.check("read-only", dry_run=True, disk_guard=False)
+    assert dry.pool_measured_worker_bytes  # the dry run measured the live scopes...
+    assert not (tasks / adm.CLASS_PEAKS_STATE_NAME).exists()  # ...and recorded none of them
 
     def sample(gib: float, clock: datetime, slots: adm.SlotQueueProbe | None = None) -> dict[str, int]:
         _fake_pool(scope, current=int(gib * _GIB), file_cache=0)
@@ -3334,16 +3349,23 @@ def test_class_peak_history_records_settled_workers_and_prunes_window(tmp_path):
         return json.loads((tasks / adm.CLASS_PEAKS_STATE_NAME).read_text(encoding="utf-8"))
 
     sample(0.3, now)
-    # A test-burst sample raises the run's peak; a lower one does not; past midnight it stays one entry.
+    # A test-burst sample raises the run's peak; a lower one does not; days later it is still one entry.
     sample(1.1, now + timedelta(seconds=10), _burst_slots("writer"))
-    peaks = sample(0.2, now + timedelta(seconds=60))
+    sample(0.2, now + timedelta(seconds=60))
+    peaks = sample(0.2, now + timedelta(days=2))
     [(key, value)] = peaks.items()  # an unknown provider ("default" class) is never recorded
-    assert key.startswith(f"{math.floor(now.timestamp() / 86400)}/codex:workspace-write/")
+    assert key.startswith(f"{day}/codex:workspace-write/")
     assert value == int(1.1 * _GIB)
-    # Once a week has passed the run's entry is dropped by the next write.
+    # A writer whose clock was read just before midnight keeps the next day's entries another writer made.
     (tasks / "writer.json").unlink()
     _record(tasks, "later", pid=13, mode="read-only", agent="codex", launch_mode="scope", launch_unit="later",
             started_at=settled, provider_started_at=settled)
     _fake_pool(pool / "lu-dispatch.slice" / "later.scope", current=_GIB // 2, file_cache=0)
+    sample(0.2, now + timedelta(days=1))
+    peaks = sample(0.2, now)
+    assert sorted(key.split("/")[:2] for key in peaks) == [
+        [str(day), "codex:workspace-write"], [str(day + 1), "codex:read-only"],
+    ]
+    # Once a week has passed the settled run's entry is dropped by the next write.
     peaks = sample(0.2, now + timedelta(days=7))
     assert [key.split("/")[1] for key in peaks] == ["codex:read-only"]

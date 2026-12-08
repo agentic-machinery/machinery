@@ -96,20 +96,23 @@ and adjusts warm, measured scopes using their recent non-cache memory:
   `<provider>:<mode>` where `<mode>` is `read-only`, `orchestrator`, `workspace-write`, or
   `danger`. Malformed JSON, duplicate keys, non-finite numbers, negative values, or invalid
   key formats raise `ValueError` (fail closed, exit 2).
-- **Measured class reserves (#2311):** every admission that records peaks also keeps each
-  worker run's highest sampled non-cache memory (`memory.current - active_file -
-  inactive_file`, test bursts included) in `dispatch-admission-class-peaks.state` beside
-  the task records, one entry per run, keyed by the day it was first sampled, its reserve
-  class and a digest of its run identity. Entries older than the window are dropped on the
-  next write. Writers hold the same `dispatch-admission-hwm.lock` and replace the file
+- **Measured class reserves (#2311):** every admission that records peaks (dry runs and
+  other report-only callers do not) also keeps each worker run's highest sampled non-cache
+  memory (`memory.current - active_file - inactive_file`, test bursts included) in
+  `dispatch-admission-class-peaks.state` beside the task records. Each run has one entry,
+  keyed by the day it was first sampled, its reserve class and a digest of its run
+  identity. Entries outside the window are dropped on the next write; the window accepts
+  entries up to one day ahead of the writer's or reader's clock, so evaluations on either
+  side of midnight neither discard nor refuse each other's samples. Writers hold the same `dispatch-admission-hwm.lock` and replace the file
   atomically. A class with at least `DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES` (20) runs in
   the last `DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS` (7) days books
   `max(ceil(p95 x DISPATCH_WORKER_MEM_DECAY_MARGIN), DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB)`
-  of those peaks (nearest-rank percentile `DISPATCH_WORKER_MEM_RESERVE_PERCENTILE`, 95), in
-  place of its matrix entry, as its initial reserve. The measured value replaces the matrix
-  entry in both directions, so a class measured above its entry books more. Fewer runs, and
-  an absent, unreadable, symlinked, malformed or future-dated state file, keep the matrix
-  entry (fail closed). The admission record names the incoming reserve's basis in
+  of those peaks (nearest-rank percentile `DISPATCH_WORKER_MEM_RESERVE_PERCENTILE`, 95) as
+  its initial reserve when that is below its matrix entry. A measured reserve only lowers a
+  booking: raising one could make a bursting writer count as decayed and shrink the shared
+  test-burst pool. Fewer runs, and an absent, unreadable, symlinked, malformed or
+  more-than-a-day-ahead state file, keep the matrix entry (fail closed). Each admission
+  decision reads the state once and uses that snapshot for every reserve it books. The admission record names the incoming reserve's basis in
   `worker_mem_reserve_basis` (`configured`, or `measured p95 of N runs in 7 d`), and a
   memory refusal names it after the reserve class. Settings live in `lu_machinery/config.py`.
   Admission samples a run only when a dispatch is checked, so a peak between checks is missed;
@@ -206,6 +209,5 @@ from that snapshot and write-mode burst budgets:
 | `agy:workspace-write`, `gemini:workspace-write`, `cursor:workspace-write`, `grok:workspace-write`, `opencode:workspace-write` (and `:danger`) | 2 (`agy`) | 0.28 / 0.47 / 0.47 (steady) | 0.46 | 2.00 | Covers local lint/test bursts |
 | `claude:workspace-write`, `codex:workspace-write` (and `:danger`) | 6 (`claude`), 5 (`codex`) | `claude` 0.20–0.50; `codex` 0.12–0.17 (steady) | 0.43 / 0.13 | 2.50 | Matches fallback reserve for pytest/build bursts |
 
-An operator override of a class through `DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB` applies
-while that class has fewer than `DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES` measured runs in the
-window; after that the measured reserve decides.
+An operator override of a class through `DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB` is the
+ceiling for that class: a measured reserve can only book less.

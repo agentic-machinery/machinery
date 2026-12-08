@@ -40,10 +40,10 @@ fills the same memory pool.
   cache from ``memory.stat``) plus, for every live worker of any mode
   (orchestrator turns and admission holds included), the part of its effective
   reserve it does not use yet, plus one shared test-burst pool. Initial reserves
-  come from each class's measured worker peaks (:func:`measured_class_reserves`:
-  the p95 of the last 7 days' runs times the decay margin, once a class has 20
-  runs; #2311), else from the configurable ``(provider, mode)`` matrix
-  (:data:`ENV_WORKER_MEM_RESERVE_MATRIX_GIB`). Write-capable classes
+  come from the configurable ``(provider, mode)`` matrix
+  (:data:`ENV_WORKER_MEM_RESERVE_MATRIX_GIB`), lowered to a class's measured
+  worker peaks (:func:`measured_class_reserves`: the p95 of the last 7 days'
+  runs times the decay margin, once a class has 20 runs; #2311). Write-capable classes
   (``workspace-write``, ``danger``) decay only while the host test-slot pool
   attributes their test bursts: samples taken while they hold test slots stay
   out of their recent peak, and the bursts they gave up are booked once, as
@@ -268,6 +268,7 @@ POOL_HWM_LOCK_NAME = "dispatch-admission-hwm.lock"
 # written by the same sampler under the same lock. No .json suffix.
 CLASS_PEAKS_STATE_NAME = "dispatch-admission-class-peaks.state"
 _CLASS_PEAKS_DAY_S = 86400
+_CLASS_PEAKS_DIGEST_RE = re.compile(r"[0-9a-f]{16}")
 _POOL_HWM_BUCKET = "latest_bucket"
 _POOL_HWM_MAX_BYTES = 1024 * 1024
 _POOL_HWM_LOCK_TIMEOUT_S = 2.0
@@ -1458,20 +1459,31 @@ def _class_peak_day(now: datetime) -> int:
     return math.floor(now.timestamp() / _CLASS_PEAKS_DAY_S)
 
 
-def _parse_class_peak_key(key: str) -> tuple[int, str] | None:
-    """``(day, reserve_class)`` of one ``<day>/<provider>:<mode>/<run digest>`` entry, or ``None``."""
+def _parse_class_peak_key(key: str) -> tuple[int, str, str] | None:
+    """``(day, reserve_class, run digest)`` of one ``<day>/<provider>:<mode>/<run digest>`` entry, or ``None``."""
     parts = key.split("/")
-    if len(parts) != 3 or not parts[0].isdigit() or not _RESERVE_KEY_RE.fullmatch(parts[1]) or not parts[2]:
+    if (len(parts) != 3 or not parts[0].isdigit() or not _RESERVE_KEY_RE.fullmatch(parts[1])
+            or not _CLASS_PEAKS_DIGEST_RE.fullmatch(parts[2])):
         return None
-    return int(parts[0]), parts[1]
+    return int(parts[0]), parts[1], parts[2]
+
+
+def _class_peak_days(now: datetime) -> tuple[int, int]:
+    """The ``(oldest, newest)`` sample days an entry may carry at ``now``.
+
+    The newest is one day ahead: an evaluation that read its clock just before midnight may reach the state after
+    another has written the next day's entries, and must neither discard nor refuse them.
+    """
+    day = _class_peak_day(now)
+    return day - config.DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS + 1, day + 1
 
 
 def _record_class_peaks(tasks_dir: Path, samples: Mapping[str, tuple[str, int]], *, now: datetime) -> None:
     """Keep each worker run's highest sampled non-cache memory per reserve class for the measured window (#2311).
 
     One entry per run, ``<day first sampled>/<reserve class>/<run digest>``, raised to every later sample (test
-    bursts included); entries older than the window are dropped. Writers hold :data:`POOL_HWM_LOCK_NAME` and
-    replace the file atomically. An unsafe file or a busy lock skips this sample; a malformed file is rebuilt.
+    bursts included) while that entry is in the window; entries outside the window (:func:`_class_peak_days`)
+    are dropped. Writers hold :data:`POOL_HWM_LOCK_NAME` and replace the file atomically. An unsafe file or a busy lock skips this sample; a malformed file is rebuilt.
     Entries are idempotent per run, so a run that settles keeps the last peak recorded for it, and a run never
     sampled is absent: the derived reserve counts measured runs only.
     """
@@ -1487,18 +1499,21 @@ def _record_class_peaks(tasks_dir: Path, samples: Mapping[str, tuple[str, int]],
         if existing is None and err != "malformed":
             _logger.warning("dispatch admission: class peak state %s; class peaks not recorded", err)
             return
+        oldest, newest = _class_peak_days(now)
+        kept = sorted(
+            (parsed, key, value) for key, value in (existing or {}).items()
+            if (parsed := _parse_class_peak_key(key)) is not None and oldest <= parsed[0] <= newest
+        )
+        # One run, one entry anywhere in the window: its earliest day and its highest peak.
+        updated: dict[str, int] = {}
+        entry_for_run: dict[tuple[str, str], str] = {}
+        for (_day, reserve_class, digest), key, value in kept:
+            first = entry_for_run.setdefault((reserve_class, digest), key)
+            updated[first] = max(updated.get(first, 0), value)
         day = _class_peak_day(now)
-        oldest = day - config.DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS + 1
-        updated = {
-            key: value for key, value in (existing or {}).items()
-            if (parsed := _parse_class_peak_key(key)) is not None and oldest <= parsed[0] <= day
-        }
         for run_key, (reserve_class, sample) in samples.items():
             digest = hashlib.sha256(run_key.encode("utf-8")).hexdigest()[:16]
-            entry = next(
-                (key for d in (day, day - 1) if (key := f"{d}/{reserve_class}/{digest}") in updated),
-                f"{day}/{reserve_class}/{digest}",
-            )
+            entry = entry_for_run.setdefault((reserve_class, digest), f"{day}/{reserve_class}/{digest}")
             updated[entry] = max(updated.get(entry, 0), sample)
         if not _write_hwm_state_atomic(tasks_dir, state_path, updated):
             _logger.warning("dispatch admission: could not update %s; class peaks not recorded", CLASS_PEAKS_STATE_NAME)
@@ -1514,8 +1529,10 @@ def measured_class_reserves(
 
     A class with at least ``DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES`` recorded runs in the window books
     ``max(ceil(pNN * worker_mem_decay_margin), worker_mem_decay_floor_gib)`` of their peaks (nearest-rank
-    percentile ``DISPATCH_WORKER_MEM_RESERVE_PERCENTILE``). Every other class, and every class when the state is
-    absent, unreadable, malformed or ahead of the clock, keeps its configured matrix reserve (fail closed).
+    percentile ``DISPATCH_WORKER_MEM_RESERVE_PERCENTILE``), never more than its configured matrix reserve: a
+    measured reserve only lowers a booking. Every other class, and every class when the state is absent,
+    unreadable, malformed or more than a day ahead of the clock, keeps its configured matrix reserve (fail closed).
+    Resolve it once per admission decision and pass the result to every reserve consumer of that decision.
     """
     matrix = limits.reserve_matrix_map()
     if tasks_dir is None:
@@ -1524,15 +1541,14 @@ def measured_class_reserves(
     if existing is None:
         _logger.warning("dispatch admission: class peak state %s; using configured class reserves", err)
         return limits, {}
-    day = _class_peak_day(now)
-    oldest = day - config.DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS + 1
+    oldest, newest = _class_peak_days(now)
     peaks: dict[str, list[int]] = {}
     for key, value in existing.items():
         parsed = _parse_class_peak_key(key)
         if parsed is None:
             _logger.warning("dispatch admission: class peak state malformed; using configured class reserves")
             return limits, {}
-        if parsed[0] > day:
+        if parsed[0] > newest:
             _logger.warning("dispatch admission: class peak state is ahead of the clock; using configured reserves")
             return limits, {}
         if parsed[0] >= oldest and parsed[1] in matrix:
@@ -1547,7 +1563,10 @@ def measured_class_reserves(
         ordered = sorted(values)
         peak = ordered[max(math.ceil(percentile / 100 * len(ordered)), 1) - 1]
         reserve = max(math.ceil(peak * limits.worker_mem_decay_margin), int(limits.worker_mem_decay_floor_gib * _GIB))
-        derived[reserve_class] = math.ceil(reserve * 100 / _GIB) / 100
+        measured = math.ceil(reserve * 100 / _GIB) / 100
+        if measured >= matrix[reserve_class]:
+            continue
+        derived[reserve_class] = measured
         basis[reserve_class] = f"measured p{percentile:g} of {len(ordered)} runs in {window} d"
     if not basis:
         return limits, {}
@@ -3491,9 +3510,11 @@ def evaluate(
             dead_task_ids=tuple(task_id for task_id, _path, _state in dead_ids),
             swept_task_ids=tuple(swept_ids), live_worker_ids=_worker_ids(scan.live_workers),
         )
+    # One reserve snapshot per decision (#2311): every pool consumer below reads the same measured reserves.
+    pool_limits, reserve_basis = measured_class_reserves(limits, tasks_dir, now=clock)
     if not writer:
         outcome = _pool_check(
-            limits,
+            pool_limits,
             scan.live_workers,
             mode=mode,
             agent=agent,
@@ -3502,6 +3523,7 @@ def evaluate(
             tasks_dir=tasks_dir,
             record_hwm=record_shadow,
             slots=probe_test_slots,
+            reserve_basis=reserve_basis,
         )
         if outcome.failure is not None:
             failures.append(outcome.failure)
@@ -3546,7 +3568,7 @@ def evaluate(
     failures.extend(host_failures(probe, limits))
     slots = probe_test_slots()
     outcome = _pool_check(
-        limits,
+        pool_limits,
         scan.live_workers,
         mode=mode,
         agent=agent,
@@ -3555,6 +3577,7 @@ def evaluate(
         tasks_dir=tasks_dir,
         record_hwm=record_shadow,
         slots=lambda: slots,
+        reserve_basis=reserve_basis,
     )
     if outcome.failure is not None:
         failures.append(outcome.failure)
@@ -3645,7 +3668,7 @@ def read_only_routes_admission(
     scan = scan_task_records(tasks_dir, now=clock)
     outcome = _pool_check(
         limits, scan.live_workers, mode="read-only", now=clock, tasks_dir=tasks_dir, record_hwm=False,
-        slots=probe_test_slots, incoming_reserve_gib=total,
+        slots=probe_test_slots, incoming_reserve_gib=total, reserve_basis=_basis,
     )
     memory = outcome.pool.memory
     if outcome.summary is None or memory is None or memory.limit is None:
@@ -3741,6 +3764,7 @@ def _pool_check(
     record_hwm: bool = False,
     slots: Callable[[], SlotQueueProbe] | None = None,
     incoming_reserve_gib: float | None = None,
+    reserve_basis: Mapping[str, str] | None = None,
 ) -> PoolOutcome:
     """The pool sample, calibrated pending reserve summary, reserve class, incoming reserve, and refusal if over limit.
 
@@ -3748,10 +3772,11 @@ def _pool_check(
     read only when the pool is measured. A write-capable dispatch (write worker or orchestrator turn) must also
     leave ``write_admission_headroom_gib`` of ``memory.high`` free for read-only work (admission-reserve-fix).
     ``incoming_reserve_gib`` replaces the incoming worker's class reserve (several routes checked together).
+    ``limits`` carries the decision's resolved class reserves (:func:`measured_class_reserves`) and
+    ``reserve_basis`` their basis per class.
     """
-    limits, basis = measured_class_reserves(limits, tasks_dir, now=now or datetime.now(UTC))
     reserve_class, class_reserve_gib = worker_reserve_for(mode, agent, limits, orchestrator=orchestrator)
-    reserve_basis = basis.get(reserve_class) if incoming_reserve_gib is None else None
+    basis = (reserve_basis or {}).get(reserve_class) if incoming_reserve_gib is None else None
     if incoming_reserve_gib is None:
         incoming_reserve_gib = class_reserve_gib
     pool = probe_pool(incoming_reserve_gib)
@@ -3762,7 +3787,7 @@ def _pool_check(
         # carries the reason through summary().
         log = _logger.debug if pool.skipped == TEST_HOST_POOL_SKIP else _logger.warning
         log("dispatch admission: shared pool check skipped: %s", pool.skipped)
-        return PoolOutcome(pool, None, reserve_class, incoming_reserve_gib, reserve_basis=reserve_basis)
+        return PoolOutcome(pool, None, reserve_class, incoming_reserve_gib, reserve_basis=basis)
     summary = summarize_pool_pending(
         workers,
         limits,
@@ -3775,7 +3800,7 @@ def _pool_check(
     )
     pending = summary.pending_bytes
     if memory.limit is None:
-        return PoolOutcome(pool, summary, reserve_class, incoming_reserve_gib, reserve_basis=reserve_basis)
+        return PoolOutcome(pool, summary, reserve_class, incoming_reserve_gib, reserve_basis=basis)
     writer = orchestrator or mode in WRITE_CAPABLE_MODES
     headroom = int(limits.write_admission_headroom_gib * _GIB) if writer else 0
     limit = memory.limit - headroom
@@ -3784,7 +3809,7 @@ def _pool_check(
         _logger.warning("dispatch admission: %s", warning)
     outcome = PoolOutcome(
         pool, summary, reserve_class, incoming_reserve_gib, admission_limit_bytes=limit, feasibility_warning=warning,
-        reserve_basis=reserve_basis,
+        reserve_basis=basis,
     )
     if memory.nonreclaimable + pending + pool.reserve_bytes <= limit:
         return outcome
@@ -3816,7 +3841,7 @@ def _pool_check(
         f"not yet used by {len(workers)} live worker(s) of every mode; "
         f"{summary.unmeasured_workers} unmeasured, {summary.decayed_workers} decayed{burst}) "
         f"plus a {incoming_reserve_gib:g} GiB worker reserve ({reserve_class}"
-        + (f", {reserve_basis}" if reserve_basis else "") + f") exceeds {ceiling} ({settings})"
+        + (f", {basis}" if basis else "") + f") exceeds {ceiling} ({settings})"
         + (f". By worker class: {classes}" if classes else "")
     ))
 

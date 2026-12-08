@@ -89,8 +89,9 @@ DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB: dict[str, float] = {
 # DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS days books
 # max(ceil(pNN * DISPATCH_WORKER_MEM_DECAY_MARGIN), DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB)
 # of those peaks (nearest-rank percentile DISPATCH_WORKER_MEM_RESERVE_PERCENTILE)
-# instead of its matrix entry above. Fewer runs, or an absent, unreadable or
-# malformed state file, keep the matrix entry.
+# when that is below its matrix entry above; a measured reserve never raises a
+# booking. Fewer runs, or an absent, unreadable or malformed state file, keep
+# the matrix entry.
 DISPATCH_WORKER_MEM_RESERVE_PERCENTILE = 95.0
 DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS = 7
 DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES = 20
