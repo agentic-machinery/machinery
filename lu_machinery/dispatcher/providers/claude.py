@@ -1,19 +1,21 @@
 """Claude print-mode flags and terminal result events."""
 
 import json
+import os
 import platform
 import subprocess
 from collections.abc import Mapping
 from functools import cache
 from pathlib import Path
 
-from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
+from lu_machinery.agent_runtime.sources_read_only import sources_server_path, sources_tool_sets
 from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import jsonl_lines
 from lu_machinery.common.repo_root import product_root
+from lu_machinery.dispatcher.providers import is_ukrainian_content_task
 from lu_machinery.dispatcher.providers.stream_json import SOURCES_SERVER, one_model
 from lu_machinery.dispatcher.types import Invocation, ParsedResult, TaskSpec
-from lu_machinery.dispatcher.write_boundary import sources_command
+from lu_machinery.dispatcher.write_boundary import PLACEMENT_HOST_CONTEXT_ENV, sources_command
 from lu_machinery.lib import rules_core
 
 # Static permission profile from adapters/claude.py; account env belongs to core.
@@ -42,6 +44,8 @@ _READ_TOOLS = "Read,Grep,Glob,LS,WebFetch,WebSearch,Bash"
 # server annotates read-only are allowed, so authors, judges and fixers can check their own words; the
 # ones that persist fetched entries (sources_read_only.sources_tool_sets) are denied by name.
 _SOURCES_SERVER = SOURCES_SERVER
+# A placed read-only run whose product declares no Sources server loads no MCP server at all.
+_NO_MCP_CONFIG = json.dumps({"mcpServers": {}}, separators=(",", ":"))
 # Deepest JSON this module reads (json_depth): free-form provider output.
 _JSON_MAX_DEPTH = 512
 _WRITE_TOOLS = "Bash,Read,Edit,Write,Grep,Glob,LS,WebFetch,WebSearch"
@@ -250,8 +254,18 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
             key: value for key, value in env.items()
             if key != "CLAUDE_CODE_SHELL_PREFIX" and not key.startswith("LU_REVIEW_SHELL_")
         }
-    argv += ["--mcp-config", _sources_mcp_config(spec.mode), "--strict-mcp-config"]
-    readers, writers = sources_tool_sets()
+    prompt = spec.prompt_file.read_bytes()
+    readers: tuple[str, ...] = ()
+    writers: tuple[str, ...] = ()
+    # A placed run's product is the peer's clone of its origin (#2333); a fleet row may declare no Sources server.
+    if spec.mode == "read-only" and os.environ.get(PLACEMENT_HOST_CONTEXT_ENV) and sources_server_path() is None:
+        if is_ukrainian_content_task(spec.options) or b"mcp__sources__" in prompt:
+            raise ValueError("claude_sources_undeclared: mcp__sources__ tools are unavailable")
+        mcp_config = _NO_MCP_CONFIG
+    else:
+        mcp_config = _sources_mcp_config(spec.mode)
+        readers, writers = sources_tool_sets()
+    argv += ["--mcp-config", mcp_config, "--strict-mcp-config"]
     allowed_tools = ",".join([allowed_tools, *(f"mcp__{_SOURCES_SERVER}__{name}" for name in readers)])
     denies = ",".join([denies, *(f"mcp__{_SOURCES_SERVER}__{name}" for name in writers)])
     argv += ["--allowedTools", allowed_tools]
@@ -274,7 +288,7 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
             env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = "1h"
     if (argument := schema_argument(spec.options)) is not None:
         argv += ["--json-schema", argument]
-    return Invocation(argv, spec.prompt_file.read_bytes(), env, None)
+    return Invocation(argv, prompt, env, None)
 
 
 def parse(

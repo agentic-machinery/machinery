@@ -160,6 +160,7 @@ WRITE_BOUNDARY_DOUBLE = """import sys
 RECEIPT_SUFFIX = ".write-boundary.json"
 BROKER_ENV = "LU_WRITE_BOUNDARY_BROKER"
 _BROKER_INSIDE = "/run/lu-write-boundary/broker.sock"
+PLACEMENT_HOST_CONTEXT_ENV = "LU_PLACEMENT_HOST_CONTEXT_SOURCE"
 
 
 def sources_command():
