@@ -1843,6 +1843,27 @@ def test_lesson_waiver_of_sol_google_exclusion_never_leaks_to_code(repository, p
         assert "code review of google-authored work" in result.reason
 
 
+@pytest.mark.usefixtures('configured_roots')
+def test_catalog_author_exclusion_binds_in_red_team_and_low_tier():
+    """Defect class (C-10093): a catalog author exclusion waived together with family independence, so the
+    red-team path or the recorder's Low-tier waiver lets Sol review Google-authored code."""
+    from lu_machinery.review import record_cf_verdict as recorder
+    from tests.review.record_support import facts_for
+
+    inputs = ResolverInputs(author_model="gemini-4-neon-high", risk="medium", review_profile="code",
+                            changed_paths=("lu_machinery/x.py",), claude_account=HOST_ACCOUNT,
+                            routing_snapshot={"codex": "healthy"})
+    for mode in ("cross_family", "red_team"):
+        result = evaluate_candidate(OPENAI_FRONTIER, inputs, review_mode=mode)
+        assert (result.status, "C-10093" in str(result.reason)) == ("excluded", True), mode
+    task = {"agent": "codex", "review_risk": "low", "claude_account": HOST_ACCOUNT}
+    with pytest.raises(recorder.RecordError, match="C-10093"):
+        recorder._require_qualified_reviewer(facts_for({"google"}, changed_paths=("tests/example.py",)), task=task,
+                                             model=CURRENT_SOL, family="openai", low_tier=True)
+    recorder._require_qualified_reviewer(facts_for({"anthropic"}, changed_paths=("tests/example.py",)), task=task,
+                                         model=CURRENT_SOL, family="openai", low_tier=True)
+
+
 _AUTHORITY_DOWN = {
     "agy": "unhealthy",
     "codex": "unhealthy",

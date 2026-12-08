@@ -488,6 +488,27 @@ def is_lesson_content_change(inputs: ResolverInputs) -> bool:
     return bool(globs and paths) and all(any(fnmatchcase(path, glob) for glob in globs) for path in paths)
 
 
+def catalog_author_exclusion(
+    candidate: ReviewerCandidate, inputs: ResolverInputs, author_families: Iterable[str]
+) -> str | None:
+    """Why the catalog bars ``candidate`` from reviewing work by ``author_families``, or None (C-10093).
+
+    ``excluded_author_families_by_profile`` is a catalog rule, not family independence, so no review mode or
+    tier waives it. Ukrainian and lesson content keep their seats whatever the requested profile (C-10094);
+    "lesson" is no catalog profile, so no route exclusion names it.
+    """
+    if not candidate.excluded_profile_author_families:
+        return None
+    if is_ukrainian_content_change(inputs):
+        profile = "ukrainian"
+    elif is_lesson_content_change(inputs):
+        profile = "lesson"
+    else:
+        profile = inputs.review_profile.strip().casefold()
+    family = next((f for f in sorted(author_families) if (profile, f) in candidate.excluded_profile_author_families), None)
+    return f"catalog excludes this seat from {profile} review of {family}-authored work (C-10093)" if family else None
+
+
 # --- family resolution -------------------------------------------------------
 
 
@@ -1313,13 +1334,8 @@ def _retired_alias_target(candidate: ReviewerCandidate) -> str | None:
     return None
 
 
-def _author_family_exclusion(
-    candidate: ReviewerCandidate, family: str, health: str | None, *, review_profile: str = ""
-) -> CandidateResult | None:
-    """Independence of ``candidate`` from one author ``family``: an exclusion, an advisory-only result, or None.
-
-    ``review_profile`` selects the candidate's catalog author-family exclusions for that profile.
-    """
+def _author_family_exclusion(candidate: ReviewerCandidate, family: str, health: str | None) -> CandidateResult | None:
+    """Independence of ``candidate`` from one author ``family``: an exclusion, an advisory-only result, or None."""
 
     def result(status: CandidateStatus, reason: str) -> CandidateResult:
         return CandidateResult(
@@ -1346,8 +1362,6 @@ def _author_family_exclusion(
         advisory_only_for_author_families=candidate.advisory_only_for_author_families,
         union_family=CURSOR_AUTO_UNION_FAMILY,
         union_families=CURSOR_AUTO_UNION_FAMILIES,
-        review_profile=review_profile,
-        excluded_profile_author_families=candidate.excluded_profile_author_families,
     )
     return result(*exclusion) if exclusion else None
 
@@ -1583,6 +1597,22 @@ def _evaluate_candidate(
             health=health,
             capacity=capacity,
         )
+    # Not family independence: no review mode waives it (C-10093).
+    if catalog_refusal := catalog_author_exclusion(candidate, inputs, authors):
+        return CandidateResult(
+            name=candidate.name,
+            concrete_model=candidate.concrete_model,
+            family=candidate.family,
+            route=candidate.route,
+            transport=candidate.transport,
+            invocation=candidate.invocation,
+            quality_tier=candidate.quality_tier,
+            requires_silence_timeout=candidate.requires_silence_timeout,
+            status="excluded",
+            reason=catalog_refusal,
+            health=health,
+            capacity=capacity,
+        )
     if review_mode == "cross_family" and mixed_family_review(inputs):
         shared = False
         try:
@@ -1606,20 +1636,12 @@ def _evaluate_candidate(
         if not shared:
             authors = authors - {candidate.family}
     advisory: CandidateResult | None = None
-    # Ukrainian and lesson content keep their seats whatever the requested profile (C-10094); "lesson" is no
-    # catalog profile, so no route exclusion names it.
-    if is_ukrainian_content_change(inputs):
-        exclusion_profile = "ukrainian"
-    elif is_lesson_content_change(inputs):
-        exclusion_profile = "lesson"
-    else:
-        exclusion_profile = inputs.review_profile.strip().casefold()
     for author in sorted(authors):
         # Only the recorder's prompt-bound red-team path opts into this.
         # Qualification, risk, subject exclusions and runtime identity still bind.
         if review_mode == "red_team" and candidate.family not in {*UNRESOLVED_AUTHOR_FAMILIES, "unknown"}:
             continue
-        result = _author_family_exclusion(candidate, author, health, review_profile=exclusion_profile)
+        result = _author_family_exclusion(candidate, author, health)
         if result is not None and result.status == "excluded":
             return replace(result, capacity=capacity)
         advisory = advisory or result

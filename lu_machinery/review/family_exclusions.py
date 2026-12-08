@@ -20,14 +20,8 @@ def family_exclusion(
     advisory_only_for_author_families: frozenset[str] = frozenset(),
     union_family: str = "",
     union_families: frozenset[str] = frozenset(),
-    review_profile: str = "",
-    excluded_profile_author_families: frozenset[tuple[str, str]] = frozenset(),
 ) -> tuple[str, str] | None:
-    """Return the unchanged role or author-family exclusion status and reason.
-
-    ``excluded_profile_author_families`` holds the candidate's catalog (review profile, author family) pairs it
-    never formally reviews (C-10093: Sol never reviews Google-authored code or infra).
-    """
+    """Return the unchanged role or author-family exclusion status and reason."""
     if author_family is None:
         if family in {"moonshot", "deepseek"}:
             return "excluded", "code-review family exclusions"
@@ -48,8 +42,6 @@ def family_exclusion(
         return ("advisory_only", f"same family as author ({family}) — advisory-only, not a formal cross-family gate")
     if reviewer_family == family:
         return ("excluded", f"same family as author ({family}) — cross-family review requires a different family")
-    if (review_profile, family) in excluded_profile_author_families:
-        return ("excluded", f"catalog excludes this seat from {review_profile} review of {family}-authored work (C-10093)")
     if family in union_families and cursor_transport:
         return (
             "excluded",
