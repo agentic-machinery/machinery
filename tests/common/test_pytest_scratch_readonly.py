@@ -1100,12 +1100,15 @@ def _runs(shared: Path) -> list[Path]:
 
 
 # A test that waits for SIGTERM, as the whole session, inside a nested in-process session, or while finishing.
+# Rename each marker into place only after its payload is written and closed.
 _WAITS = {
     "session": (
         "import tempfile, time\nfrom pathlib import Path\n\n"
         "def test_waits(tmp_path):\n"
         "    (tmp_path / 'big').write_bytes(b'x' * 4096)\n"
-        "    Path({started!r}).write_text(tempfile.gettempdir())\n"
+        "    marker_tmp = Path({started!r} + '.tmp')\n"
+        "    marker_tmp.write_text(tempfile.gettempdir())\n"
+        "    marker_tmp.replace({started!r})\n"
         "    time.sleep(120)\n"
     ),
     "nested": (
@@ -1116,19 +1119,22 @@ _WAITS = {
         "    (inner / 'test_inner.py').write_text(\n"
         "        'import time\\nfrom pathlib import Path\\n\\n'\n"
         "        'def test_inner():\\n'\n"
-        "        '    Path(' + repr({started!r}) + ').write_text(' + repr(tempfile.gettempdir()) + ')\\n'\n"
+        "        '    marker_tmp = Path(' + repr({started!r} + '.tmp') + ')\\n'\n"
+        "        '    marker_tmp.write_text(' + repr(tempfile.gettempdir()) + ')\\n'\n"
+        "        '    marker_tmp.replace(' + repr({started!r}) + ')\\n'\n"
         "        '    time.sleep(120)\\n'\n"
         "    )\n"
         "    code = pytest.main(['-q', '-p', 'no:cacheprovider', '--rootdir', str(inner), '--basetemp',\n"
         "                        str(tmp_path / 'inner-base'), str(inner)])\n"
         "    disarmed = all(signal.getsignal(s) is signal.SIG_DFL for s in (signal.SIGTERM, signal.SIGHUP))\n"
-        "    Path({started!r} + '.inner').write_text(f'{{int(code)}} {{disarmed}}')\n"
+        "    marker_tmp = Path({started!r} + '.inner.tmp')\n"
+        "    marker_tmp.write_text(f'{{int(code)}} {{disarmed}}')\n"
+        "    marker_tmp.replace({started!r} + '.inner')\n"
     ),
     "finishing": "def test_passes():\n    pass\n",
     "nested-twice": (
-        "import os, signal\nfrom pathlib import Path\nimport pytest\n\n"
+        "import os, signal\nimport pytest\n\n"
         "def test_runs_two_nested_sessions(tmp_path):\n"
-        "    Path({started!r}).write_text(str(tmp_path))\n"
         "    for name in ('one', 'two'):\n"
         "        inner = tmp_path / name\n"
         "        inner.mkdir()\n"
@@ -1142,7 +1148,9 @@ _WAITS = {
 _FINISHING_CONFTEST = (
     "import tempfile, time\nfrom pathlib import Path\n\n"
     "def pytest_sessionfinish(session):\n"
-    "    Path({started!r}).write_text(tempfile.gettempdir())\n"
+    "    marker_tmp = Path({started!r} + '.tmp')\n"
+    "    marker_tmp.write_text(tempfile.gettempdir())\n"
+    "    marker_tmp.replace({started!r})\n"
     "    time.sleep(5)\n"
 )
 # The session signals itself at one point of its lifetime; the value is the conftest code that does it.
@@ -1251,7 +1259,9 @@ def test_a_terminated_session_removes_its_run(tmp_path, when):
             if started.exists() or child.poll() is not None:
                 break
             time.sleep(0.1)
-        payload = Path(started.read_text())
+        marker_text = started.read_text()
+        assert marker_text, "child published an empty readiness marker"
+        payload = Path(marker_text)
         assert payload.is_dir() and payload.parent in _runs(shared)
         child.send_signal(signal.SIGTERM)
         output, _ = child.communicate(timeout=60)
