@@ -255,13 +255,16 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
             if key != "CLAUDE_CODE_SHELL_PREFIX" and not key.startswith("LU_REVIEW_SHELL_")
         }
     prompt = spec.prompt_file.read_bytes()
+    readers: tuple[str, ...] = ()
+    writers: tuple[str, ...] = ()
     # A placed run's product is the peer's clone of its origin (#2333); a fleet row may declare no Sources server.
     if spec.mode == "read-only" and os.environ.get(PLACEMENT_HOST_CONTEXT_ENV) and sources_server_path() is None:
         if is_ukrainian_content_task(spec.options) or b"mcp__sources__" in prompt:
             raise ValueError("claude_sources_undeclared: mcp__sources__ tools are unavailable")
-        mcp_config, (readers, writers) = _NO_MCP_CONFIG, ((), ())
+        mcp_config = _NO_MCP_CONFIG
     else:
-        mcp_config, (readers, writers) = _sources_mcp_config(spec.mode), sources_tool_sets()
+        mcp_config = _sources_mcp_config(spec.mode)
+        readers, writers = sources_tool_sets()
     argv += ["--mcp-config", mcp_config, "--strict-mcp-config"]
     allowed_tools = ",".join([allowed_tools, *(f"mcp__{_SOURCES_SERVER}__{name}" for name in readers)])
     denies = ",".join([denies, *(f"mcp__{_SOURCES_SERVER}__{name}" for name in writers)])
