@@ -77,7 +77,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from lu_machinery.api import state_router, subscriptions
+from lu_machinery.api import state_helpers, state_router, subscriptions
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.fleet import capacity_pick, claude_account_lane, credit_lane, reset_reserve
 from lu_machinery.fleet.reset_reserve import RESERVE_RELATIVE_PATH, SCHEMA_VERSION
@@ -583,6 +583,9 @@ def test_planned_pool_behind_its_target_is_not_demoted_or_skipped(monkeypatch, t
             return now.replace(tzinfo=None) if tz is None else now.astimezone(tz)
 
     monkeypatch.setattr(state_router, "datetime", FixtureClock)
+    # The endpoint ages the stored snapshot by the real monotonic clock; pin it so the
+    # pace assertions below never see wall-clock drift between compute and read.
+    monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: 1000.0)
     monkeypatch.setattr(state_router, "machinery_path", lambda _path: config)
     app = FastAPI()
     app.state.ctx = fixture_context(tmp_path)
