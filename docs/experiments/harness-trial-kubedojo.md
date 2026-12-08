@@ -9,19 +9,19 @@ or setting. Each trial change below becomes its own card once this plan is appro
   of 4 children per lead turn with a limit on children running at once, so the lead dispatches its own
   children. Stage B shrinks what every KubeDojo session loads and stops timed inbox polling. Leave
   re-review scope alone: KubeDojo review already converges, so that change has little to gain.
-- **The relay is the biggest finding.** In the baseline week, 184 of 303 started KubeDojo children
+- **The relay is the biggest finding.** In the baseline week, 183 of 302 started KubeDojo children
   (61%) were dispatched by `claude-cto` for a lead. The cause is in the code: the cap counts every
   run a turn has started over its whole life (up to about 7 hours), not the children running now
   (`lu_machinery/orchestration/dispatch_admission.py:2941`, `lu_machinery/config.py:26`).
-- **Where the tokens go.** Children use 73% of all KubeDojo tokens, about 61 M per child run, and
-  almost all of that is cache reads. Each turn resends the whole context, so the cost grows with the
+- **Where the tokens go.** Lane children use 66% of all KubeDojo tokens, about 61 M per child run,
+  and almost all of that is cache reads. Each turn resends the whole context, so the cost grows with the
   number of turns times the size of the context. Every session loads about 68 KB of rules and a
   12–18 KB brief before it does any work.
 - **Review rounds are already low.** Mean rounds to approval is 1.43 on KubeDojo and 1.38 on the
   other repositories. The vendor's figure after their diff-only re-review work was 1.32, and reviews
-  use only 6% of KubeDojo tokens.
+  use only 5% of KubeDojo tokens.
 - **How each stage is judged.** Each stage is compared with this baseline using the same command and
-  the same 7-day window length. The thresholds below are fixed now and sit outside the baseline's
+  the same 7-day window length. The thresholds below are fixed now and are set against the baseline's
   day-to-day noise. A stage that breaks a counter-metric is reverted.
 - **Vendor audit.** The vendor's prompt and harness audit procedures, applied read-only, gave 18
   findings (table in section 5).
@@ -32,37 +32,42 @@ The output of `report` (appendix A) on the inputs frozen at collection, reproduc
 
 | Metric | Value | Note |
 |---|---|---|
-| Dispatch records (lead/child/review/other) | 62/392/780/1603 | 286 of 2837 never started (refused or failed at launch) |
+| Lane dispatch records (lead/child/review/other) | 62/392/780/1603 | plus 437 other dispatches targeting a KubeDojo repository |
+| Never-started share, all KubeDojo dispatches | 10.7% | 349 of 3274 refused or failed before the provider started |
 | lead units, per day | 32, 4.6 |  |
 | lead final status | no_deliverable 72%, done 25%, running 3% | lead `handoff`/`blocked` settle no_deliverable by design |
 | lead wall time when done (median, p90, h) | 1.50, 6.87 | n=8 |
 | child units, per day | 306, 43.7 |  |
-| child final status | done 89%, no_deliverable 4%, failed 2%, crashed 2%, running 1%, rate_limited 1%, cancelled 0%, timeout 0% |  |
-| child wall time when done (median, p90, h) | 1.29, 2.84 | n=272 |
-| PRs landed in KubeDojo repos, per day | 411, 58.7 | pr.landed events |
+| child final status | done 89%, no_deliverable 4%, failed 2%, crashed 2%, rate_limited 1%, running 1%, cancelled 0%, timeout 0% |  |
+| child wall time when done (median, p90, h) | 1.29, 2.84 | n=273 |
+| PRs landed in KubeDojo repos, per day | 411, 58.7 | pr.landed events by merged_at |
 | Review rounds to approve (mean, median) | 1.43, 1 | 443 approved PRs; 12 reviewed PRs not approved in window |
 | PRs needing >=3 / >=5 rounds | 9.5% / 0.9% |  |
 | Control: rounds to approve in other repos (mean) | 1.38 | 518 approved PRs; same window, no trial change |
 | Review verdicts CHANGES_REQUESTED share | 32% | 795 rounds |
-| Tokens, all KubeDojo calls (M: uncached in, cache write, cache read, out) | 329.4, 99.3, 23286.7, 140.0 | usage unknown for 66 of 2551 started records |
-| Tokens per landed PR (M, all calls incl. leads, reviews, retries) | 58.0 |  |
-| Token share by model | gpt-6.2-sol 43%, claude-opus-5-5 42%, gemini-4-neon-high 13%, grok-4.7-high 2%, claude-opus-5-5-high 0% |  |
-| Opus 5.5 list-price equivalent (USD total, per landed PR) | 3,517, 8.56 | Opus 5.5 records only; other models unpriced (unknown); list-price equivalent, not actual spend |
-| Children relayed through claude-cto | 184 of 303 (61%) | started child without its lead as parent_task_id (the lead's own dispatches carry it) |
-| Messages KubeDojo->CTO, CTO->KubeDojo (per started child) | 412, 425 (1.36, 1.40) | Fleet Comms metadata, no bodies |
+| Tokens, all KubeDojo dispatches (M: uncached in, cache write, cache read, out) | 381.0, 113.7, 26032.6, 159.1 | usage unknown for 56 of 2925 started records |
+| Tokens per landed PR (M, all calls incl. leads, reviews, retries) | 64.9 | same repository scope as the landed PRs |
+| Token share by model | claude-opus-5-5 42%, gpt-6.2-sol 41%, gemini-4-neon-high 14%, grok-4.7-high 3%, claude-sonnet-5-5 1% |  |
+| Opus 5.5 list-price equivalent (USD total, per landed PR) | 3,934, 9.57 | Opus 5.5 records only; other models unpriced (unknown); list-price equivalent, not actual spend |
+| Children relayed through claude-cto | 183 of 302 (61%) | started child without its lead as parent_task_id (the lead's own dispatches carry it) |
+| Messages KubeDojo->CTO, CTO->KubeDojo (per started child) | 412, 425 (1.36, 1.41) | Fleet Comms metadata, no bodies; from any lane task, to lane write tasks |
 | Owner questions from KubeDojo | 7 | owner_wait items matching KubeDojo text |
 | Bug issues opened on kube-dojo | 0 | label bug, created in window |
 | Reverts on kube-dojo main | 0 of 435 commits |  |
 
-**Denominator.** The population is every task-store record whose id starts with `turn-kd-`, or whose
-`initiator` or `parent_task_id` does, requested in the window: 2,837 records. Leads are `turn-kd-<n>`.
-Children are the other write tasks. Reviews are read-only records with a review profile. "Other" is
-mostly source-verifier batches and editorial calls. PR, review and bug counts are scoped by
-repository (`kube-dojo`, `kubedojo-labs`), not by task id.
+**Denominator.** The lane (the card's denominator) is every task-store record whose id starts with
+`turn-kd-`, or whose `initiator` or `parent_task_id` does, requested in the window: 2,837 records.
+Leads are `turn-kd-<n>`. Children are the other write tasks. Reviews are read-only records with a
+review profile. "Other" is mostly source-verifier batches and editorial calls. Lead, child, relay and
+message metrics use the lane. A further 437 dispatches in the window targeted a KubeDojo repository
+outside the lane naming, mostly CTO-run fix and round work. The never-started share, the token rows
+and the Opus price use the lane plus those 437 (3,274 records), because a refusal can lose its
+lineage and because landed PRs are counted by repository (`kube-dojo`, `kubedojo-labs`). Review
+and bug counts are also counted by repository.
 
 **Unknown shares (unknown, never zero).**
 
-- Token usage is missing on 66 of 2,551 started records (2.6%).
+- Token usage is missing on 56 of 2,925 started records (1.9%).
 - The 58% of tokens on models other than Opus 5.5 have no price in this table. The in-repo rate
   table (`lu_machinery/telemetry/cost_rates.yaml`) lists none of the current models.
 - Cache writes are not recorded for Gemini runs.
@@ -71,8 +76,10 @@ repository (`kube-dojo`, `kubedojo-labs`), not by task id.
 - The telemetry log reports `log_complete: false`, with 166 events dropped across all lanes.
 - The `review_rounds` field of `/api/telemetry/v1/tasks` is 0 for every KubeDojo task, so rounds
   come from `review.round` events instead.
+- Messages from the CTO are counted only to lane write tasks (leads and children), not to lane
+  read-only calls.
 
-**Day-to-day noise.** Daily tokens per landed PR ran from 41 M to 72 M (mean 58 M). Daily child done
+**Day-to-day noise.** Daily tokens per landed PR ran from 47 M to 86 M (weekly 64.9 M). Daily child done
 share ran from 75% to 100%. A weekly change smaller than about 20% in tokens per PR is not a result.
 
 **Measurement traps found while building this.**
@@ -80,8 +87,11 @@ share ran from 75% to 100%. A weekly change smaller than about 20% in tokens per
 - A lead turn that ends with `handoff` or `blocked` settles `no_deliverable` by design
   (`agents_extensions/shared/skills/drive-epic/references/orchestrator-turn.md:57-59`), so lead
   no_deliverable is not a failure rate.
+- A launch refused at provider setup records a positive duration with a `never_started_reason`, so
+  "started" requires no `never_started_reason`. `pr.landed` is emitted at closeout, after the merge,
+  so landings are bucketed by `merged_at`.
 - Children relayed by the CTO often carry `initiator: turn-kd-<n>` but no `parent_task_id`. Counting
-  only `initiator == claude-cto` finds 82, not 184. The rule used here, "no lead as
+  only `initiator == claude-cto` finds 82, not 183. The rule used here, "no lead as
   `parent_task_id`", gives turn-kd-37 exactly the 12 relayed children the card reports.
 
 ## 2. What the evidence says
@@ -91,8 +101,9 @@ share ran from 75% to 100%. A weekly change smaller than about 20% in tokens per
    inbox in the week (12% of everything the CTO received), and each one costs a full-context model
    call. The CTO's own tokens are not counted in the table above. Host admission already limits live
    write workers, so the per-turn cap duplicates a better limit and measures the wrong thing.
-2. **The context loaded each turn is the lever for tokens, not review.** Children used 73% of tokens,
-   source-verifier and editorial calls 14%, leads 7% and reviews 6%. Each KubeDojo session loads the
+2. **The context loaded each turn is the lever for tokens, not review.** Lane children used 66% of
+   tokens, other lane read-only calls (mostly source verifiers and editorials) 12%, KubeDojo-repo
+   dispatches outside the lane 10%, leads 7% and reviews 5%. Each KubeDojo session loads the
    rules core (`agents_extensions/shared/rules/core.md`, 38.8 KB), kube-dojo `CLAUDE.md` (6.8 KB) and
    five rule files deployed with no path scope (22.0 KB), plus a 12–18 KB brief. In this task's own
    brief, 9.7 KB of 11.8 KB are standing clauses that restate rules already loaded. A vendor cost post
@@ -118,21 +129,25 @@ share ran from 75% to 100%. A weekly change smaller than about 20% in tokens per
 
 - **Windows.** Each stage runs for 7 days. The window starts at the first KubeDojo lead turn launched
   after the stage's changes are installed on the host (merged is not enough). Stage B starts after
-  stage A is decided. A window needs at least 150 started children and 150 landed PRs, or it is
-  extended to 14 days. Run `collect` within 24 hours of the window's end, because the telemetry log
-  keeps about 9 days and the API answers at most 14.
+  stage A is decided. A window needs at least 150 started children and 150 landed PRs. If it falls
+  short, it is extended by a second 7-day part. Each part is collected within 24 hours of its own
+  end, because the telemetry log keeps only about 9 days. `report` merges both parts' directories.
+  `collect` refuses with `telemetry_window_incomplete` when the retained telemetry no longer reaches
+  back to the start of the part, and a refused part makes the stage inconclusive.
 - **Same metrics.** Run `report` on the new inputs and set the result beside section 1. Also run it on
   the frozen baseline inputs, which reproduces the table above.
 - **Stage A is kept only if** relayed children are at most 10% (baseline 61%) and KubeDojo→CTO
   messages per started child are at most 0.68 (half of 1.36).
-- **Stage B is kept only if** tokens per landed PR are at most 46.4 M, 20% below 58.0 M and below the
-  baseline's daily noise.
+- **Stage B shows a measured gain if** tokens per landed PR are at most 51.9 M (20% below 64.9 M;
+  daily values ran from 47 M to 86 M, so a smaller weekly change counts as noise). Stage B is kept when no counter-metric breaks. If it also
+  misses 51.9 M, it is kept as cleanup and recorded as "no measured gain", because it only removes or
+  scopes text.
 - **Counter-metrics, both stages; any breach reverts that stage's PRs:**
 
   | Counter-metric | Breach |
   |---|---|
   | Child done share | below 84% |
-  | Never-started share | above 15% (baseline 10.1%) |
+  | Never-started share | above 15% (baseline 10.7%) |
   | Landed PRs per day | below 47 (80% of 58.7) |
   | Reverts on kube-dojo main | more than 1, or any traced to a trial change |
   | Bug issues opened on kube-dojo | any traced to a trial change |
@@ -140,9 +155,8 @@ share ran from 75% to 100%. A weekly change smaller than about 20% in tokens per
   | CHANGES_REQUESTED share | up more than 5 points |
   | Owner questions | more than 10 |
 
-- **No result.** A stage that misses its primary threshold but breaks no counter-metric is reverted
-  (stage A) or kept as cleanup with "no measured gain" recorded (stage B, which only removes or
-  scopes text).
+- **No result.** Stage A is reverted if it misses either of its thresholds, even when no counter-metric
+  breaks, because it adds code.
 - **Who decides.** `claude-cto` reads the two tables and records keep or revert on #2339's parent
   epic. A disputed result goes to the operator.
 
@@ -168,7 +182,7 @@ worth adding 1. Total: 18.
 
 | # | Location | Evidence | Pattern | Action | Confidence |
 |---|---|---|---|---|---|
-| 1 | `lu_machinery/config.py:26`; `lu_machinery/orchestration/dispatch_admission.py:2941`; `agents_extensions/shared/skills/drive-epic/references/orchestrator-turn.md:41` | lifetime cap "At most 4 child tasks per turn" on 7-hour turns; 184 of 303 children relayed | Limit too small for the task (Undersized task budgets) | rewrite as a live-children cap (card A1) | High |
+| 1 | `lu_machinery/config.py:26`; `lu_machinery/orchestration/dispatch_admission.py:2941`; `agents_extensions/shared/skills/drive-epic/references/orchestrator-turn.md:41` | lifetime cap "At most 4 child tasks per turn" on 7-hour turns; 183 of 302 children relayed | Limit too small for the task (Undersized task budgets) | rewrite as a live-children cap (card A1) | High |
 | 2 | this task's brief, line 38 (CTO template) | REVIEW-PARALLEL says tracked `core.md` and full-send still say CI-first; `core.md:78` and `full-send/SKILL.md:120,125` say review runs in parallel | Stale fact | remove | High |
 | 3 | `.../drive-epic/references/orchestrator-turn.md:38-40` | "During the canary the CTO runs one live turn fleet-wide ... the code does not enforce it"; a KubeDojo admission record on 2026-12-08 shows 2 live turns | Unenforced, time-bound instruction | remove, or enforce with the existing live-turn limit | Medium |
 | 4 | `.../orchestrator-turn.md:24` | "Use 7200"; turns 28 to 36 ran 24,409 to 26,780 s | Stale fact | state the real value and why | Medium |
@@ -218,8 +232,8 @@ Each number below was read in the original post on 2026-12-08:
 ## Appendix A: report command
 
 The frozen baseline inputs are in this task's artifact archive
-`harness-trial-baseline-2026-12-08.tar.gz` (sha256 `e6ec361e…1874`). The archive also holds this
-script, the vendor audit files and a `MANIFEST.sha256`; `store.json` has sha256 `71ad61ab…b945`.
+`harness-trial-baseline-2026-12-08.tar.gz` (sha256 `03396409…e0fd`). The archive also holds this
+script, the vendor audit files and a `MANIFEST.sha256`; `store.json` has sha256 `2348a119…a197`.
 
 Save the script below as `harness_trial_report.py` outside any checkout. Run it with the project
 interpreter, where the dispatch, Fleet Comms, `lu-driver-state` and `gh` commands work:
@@ -229,7 +243,8 @@ interpreter, where the dispatch, Fleet Comms, `lu-driver-state` and `gh` command
 .venv/bin/python -I harness_trial_report.py report <dir>
 ```
 
-`collect` refuses an existing output directory and stops on any failed command.
+`collect` refuses an existing output directory and stops on any failed command. It also refuses when
+telemetry no longer covers the window start. `report` takes one or more collected directories.
 
 ```python
 """KubeDojo harness-trial report: `collect` freezes one window's inputs, `report` prints the table."""
@@ -246,27 +261,36 @@ PY = sys.executable
 
 def name(r): return r.get("requested_task_id") or r["task_id"]
 def when(r): return r.get("requested_at") or r.get("started_at") or ""
+def lane(r): return name(r).startswith("turn-kd-") or str(r.get("initiator") or r.get("parent_task_id") or "").startswith("turn-kd-")
+def started(r): return not r.get("never_started_reason") and (bool(r.get("provider_started_at")) or (r.get("duration_s") or 0) > 0)
 def run(*cmd): return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
 
 
 def collect(a):
-    out = Path(a.out); out.mkdir(parents=True, exist_ok=False)
+    out = Path(a.out)
+    if out.exists(): sys.exit(f"output_exists: {out}")
     inw = lambda ts: a.since <= ts[:19].replace(" ", "T") < a.until
+    # The lane (card denominator) plus every other dispatch that targets a KubeDojo repository: refusals
+    # can lose their lineage, and PRs are counted by repository.
     store = [r for r in json.loads(run(PY, "-I", "-m", "lu_machinery.dispatch", "list", "--all"))
-             if (name(r).startswith("turn-kd-") or str(r.get("initiator") or r.get("parent_task_id") or "").startswith("turn-kd-"))
-             and inw(when(r))]
+             if (lane(r) or r.get("repo") in KD_REPOS) and inw(when(r))]
     from lu_machinery.common.task_store_paths import tasks_dir
     from lu_machinery.telemetry import reader
-    events = [e for scope in ("public", "private") for e in reader.events(tasks_dir().parent, scope)
-              if e.get("event_type") == "review.round" or (e.get("event_type") == "pr.landed" and e.get("repo") in KD_REPOS)
-              if inw(e["ts"])]
+    retained = [e for scope in ("public", "private") for e in reader.events(tasks_dir().parent, scope)]
+    oldest = min((e["ts"] for e in retained), default="")
+    if not oldest or oldest[:19] > a.since:
+        sys.exit(f"telemetry_window_incomplete: oldest retained event {oldest or 'none'} is after --since {a.since}")
+    events = [e for e in retained
+              if (e.get("event_type") == "review.round" and inw(e["ts"]))
+              or (e.get("event_type") == "pr.landed" and e.get("repo") in KD_REPOS and inw(e.get("merged_at") or e["ts"]))]
     def inbox(recipient):
         rows = json.loads(run(PY, "-I", "-m", "lu_machinery.fleet_comms", "fleet", "exchange",
                               "--recipient", recipient, "--since", a.since + "Z"))["deliveries"]
         return [{k: x["message"][k] for k in ("sender", "recipient", "kind", "created_at")}
                 for x in rows if x.get("message") and inw(x["message"]["created_at"])]
-    writers = sorted({name(r) for r in store if r.get("mode") == "workspace-write"})
-    messages = [m for m in inbox("claude-cto") if m["sender"].startswith("turn-kd-")]
+    names = {name(r) for r in store if lane(r)}
+    writers = sorted({name(r) for r in store if lane(r) and r.get("mode") == "workspace-write"})
+    messages = [m for m in inbox("claude-cto") if m["sender"].startswith("turn-kd-") or m["sender"] in names]
     messages += [m for n in writers for m in inbox(n) if m["sender"] == "claude-cto"]
     asks = [i for i in json.loads(run(os.environ.get("LU_DRIVER_STATE_CLI", "lu-driver-state"), "list",
                                       "--kind", "owner_wait", "--all", "--json"))
@@ -276,6 +300,7 @@ def collect(a):
                    "--jq", ".[].commit.message | split(\"\\n\")[0]").splitlines()
     bugs = json.loads(run("gh", "issue", "list", "-R", "kube-dojo/kube-dojo.github.io", "--label", "bug", "--state", "all",
                           "--search", f"created:{a.since}Z..{a.until}Z", "--limit", "1000", "--json", "number"))
+    out.mkdir(parents=True, exist_ok=False)
     for f, data in {"store": store, "events": events, "messages": messages, "owner_waits": asks, "bug_issues": bugs,
                     "main_subjects": subjects, "window": {"since": a.since, "until": a.until}}.items():
         (out / f"{f}.json").write_text(json.dumps(data, sort_keys=True))
@@ -302,23 +327,33 @@ def opus_usd(r):  # Opus 5.5 API list price per M tokens: in 4, out 20, cache re
 
 
 def report(a):
-    d = {f: json.loads((Path(a.dir) / f"{f}.json").read_text())
-         for f in ("store", "events", "messages", "owner_waits", "bug_issues", "main_subjects", "window")}
+    """Merge one or more collected windows (an extended window is collected as consecutive parts)."""
+    load = lambda f: [json.loads((Path(x) / f"{f}.json").read_text()) for x in a.dir]
+    uniq = lambda rows, key: list({key(r): r for rows_ in rows for r in rows_}.values())
+    d = {"store": uniq(load("store"), lambda r: (r["task_id"], r.get("run_nonce"))),
+         "events": uniq(load("events"), lambda e: json.dumps(e, sort_keys=True)),
+         "messages": uniq(load("messages"), lambda m: json.dumps(m, sort_keys=True)),
+         "owner_waits": uniq(load("owner_waits"), lambda i: i["id"]),
+         "bug_issues": uniq(load("bug_issues"), lambda i: i["number"]),
+         "main_subjects": [s for part in load("main_subjects") for s in part]}
+    W = load("window")
     S, E = d["store"], d["events"]
-    days = (datetime.fromisoformat(d["window"]["until"]) - datetime.fromisoformat(d["window"]["since"])).total_seconds() / 86400
-    started = lambda r: bool(r.get("provider_started_at")) or (r.get("duration_s") or 0) > 0
+    days = sum((datetime.fromisoformat(w["until"]) - datetime.fromisoformat(w["since"])).total_seconds() for w in W) / 86400
+    L = [r for r in S if lane(r)]
     def cls(r):
         if LEAD.match(name(r)): return "lead"
         if r.get("mode") == "workspace-write": return "child"
         return "review" if (r.get("review_profile") or r.get("require_review_verdict")) else "other read-only"
     rows = []
     add = lambda k, v, u="": rows.append((k, v, u))
-    by = Counter(cls(r) for r in S)
-    add("Dispatch records (lead/child/review/other)", "/".join(str(by[k]) for k in ("lead", "child", "review", "other read-only")),
-        f"{sum(not started(r) for r in S)} of {len(S)} never started (refused or failed at launch)")
+    by = Counter(cls(r) for r in L)
+    add("Lane dispatch records (lead/child/review/other)", "/".join(str(by[k]) for k in ("lead", "child", "review", "other read-only")),
+        f"plus {len(S) - len(L)} other dispatches targeting a KubeDojo repository")
+    add("Never-started share, all KubeDojo dispatches", f"{sum(not started(r) for r in S) / len(S):.1%}",
+        f"{sum(not started(r) for r in S)} of {len(S)} refused or failed before the provider started")
     for kind in ("lead", "child"):
         units = {}
-        for r in sorted((r for r in S if cls(r) == kind), key=when): units[name(r)] = r  # last attempt wins
+        for r in sorted((r for r in L if cls(r) == kind), key=when): units[name(r)] = r  # last attempt wins
         fin = Counter(r["status"] for r in units.values())
         add(f"{kind} units, per day", f"{len(units)}, {len(units) / days:.1f}", "")
         add(f"{kind} final status", ", ".join(f"{k} {v / len(units):.0%}" for k, v in fin.most_common()),
@@ -327,7 +362,7 @@ def report(a):
         if dur: add(f"{kind} wall time when done (median, p90, h)",
                     f"{statistics.median(dur) / 3600:.2f}, {dur[int(0.9 * (len(dur) - 1))] / 3600:.2f}", f"n={len(dur)}")
     landed = {(e["repo"], e["pr"]) for e in E if e["event_type"] == "pr.landed"}
-    add("PRs landed in KubeDojo repos, per day", f"{len(landed)}, {len(landed) / days:.1f}", "pr.landed events")
+    add("PRs landed in KubeDojo repos, per day", f"{len(landed)}, {len(landed) / days:.1f}", "pr.landed events by merged_at")
     def rounds_to_approve(kd):
         rounds = {}
         for e in E:
@@ -347,9 +382,10 @@ def report(a):
     tk = [(r, tokens(r)) for r in st]
     known = [(r, t) for r, t in tk if t]
     tot = [sum(t[i] for _, t in known) for i in range(4)]
-    add("Tokens, all KubeDojo calls (M: uncached in, cache write, cache read, out)", ", ".join(f"{x / 1e6:.1f}" for x in tot),
+    add("Tokens, all KubeDojo dispatches (M: uncached in, cache write, cache read, out)", ", ".join(f"{x / 1e6:.1f}" for x in tot),
         f"usage unknown for {len(tk) - len(known)} of {len(tk)} started records")
-    add("Tokens per landed PR (M, all calls incl. leads, reviews, retries)", f"{sum(tot) / max(len(landed), 1) / 1e6:.1f}", "")
+    add("Tokens per landed PR (M, all calls incl. leads, reviews, retries)", f"{sum(tot) / max(len(landed), 1) / 1e6:.1f}",
+        "same repository scope as the landed PRs")
     by_model = Counter()
     for r, t in known: by_model[r.get("model") or "unknown"] += sum(t)
     add("Token share by model", ", ".join(f"{m} {v / sum(by_model.values()):.0%}" for m, v in by_model.most_common(5)), "")
@@ -358,13 +394,13 @@ def report(a):
     add("Opus 5.5 list-price equivalent (USD total, per landed PR)", f"{usd:,.0f}, {usd / max(len(landed), 1):.2f}",
         "Opus 5.5 records only; other models unpriced (unknown); list-price equivalent, not actual spend")
     ran = {}
-    for r in sorted((r for r in S if cls(r) == "child" and started(r)), key=when): ran[name(r)] = r
+    for r in sorted((r for r in L if cls(r) == "child" and started(r)), key=when): ran[name(r)] = r
     relayed = [n for n, r in ran.items() if not LEAD.match(str(r.get("parent_task_id") or ""))]
     add("Children relayed through claude-cto", f"{len(relayed)} of {len(ran)} ({len(relayed) / len(ran):.0%})",
         "started child without its lead as parent_task_id (the lead's own dispatches carry it)")
     m = d["messages"]; up = sum(x["recipient"] == "claude-cto" for x in m)
     add("Messages KubeDojo->CTO, CTO->KubeDojo (per started child)", f"{up}, {len(m) - up} ({up / len(ran):.2f}, {(len(m) - up) / len(ran):.2f})",
-        "Fleet Comms metadata, no bodies")
+        "Fleet Comms metadata, no bodies; from any lane task, to lane write tasks")
     add("Owner questions from KubeDojo", str(len(d["owner_waits"])), "owner_wait items matching KubeDojo text")
     add("Bug issues opened on kube-dojo", str(len(d["bug_issues"])), "label bug, created in window")
     reverts = sum(s.lower().startswith("revert") for s in d["main_subjects"])
@@ -375,6 +411,6 @@ def report(a):
 
 p = argparse.ArgumentParser(description=__doc__); sub = p.add_subparsers(dest="cmd", required=True)
 c = sub.add_parser("collect"); c.add_argument("--since", required=True); c.add_argument("--until", required=True); c.add_argument("--out", required=True)
-sub.add_parser("report").add_argument("dir")
+sub.add_parser("report").add_argument("dir", nargs="+")
 args = p.parse_args(); collect(args) if args.cmd == "collect" else report(args)
 ```
