@@ -12,6 +12,7 @@ from lu_machinery.common import json_depth
 
 # Deepest JSON this module reads (json_depth): free-form provider output.
 _JSON_MAX_DEPTH = 512
+PROVIDER_RETRY_DEADLINE_TIMEOUT = "provider_retry_deadline_timeout"
 
 RUNTIME_FAILURE_CODES = frozenset(
     {
@@ -36,6 +37,7 @@ RUNTIME_FAILURE_CODES = frozenset(
         "provider_auth",
         "provider_overloaded",
         "provider_policy_refusal",
+        PROVIDER_RETRY_DEADLINE_TIMEOUT,
         "provider_stream_incomplete",
         "provider_unavailable",
         "provider_error",
@@ -64,7 +66,9 @@ _PROVIDER_STATUS_RE = re.compile(
     r"^\s*([45]\d{2})\b",
     re.IGNORECASE | re.MULTILINE,
 )
+_GROK_RETRY_DEADLINE = re.compile(r"^The model did not answer within [0-9]+s, the headless retry deadline\.?$", re.MULTILINE)
 _PROVIDER_MARKERS = (
+    (PROVIDER_RETRY_DEADLINE_TIMEOUT, _GROK_RETRY_DEADLINE),
     (
         "rate_limited",
         re.compile(
@@ -183,7 +187,7 @@ _STDERR_DIAGNOSTIC_PREFIX = re.compile(
 
 
 def provider_stderr_error(stderr: str) -> str:
-    """Select CLI terminal diagnostics, never JSON tool envelopes or log prose."""
+    """Select CLI terminal diagnostics, excluding tool envelopes and log prose."""
     diagnostics: list[str] = []
     offset = 0
     for line in stderr.splitlines(keepends=True):
@@ -192,7 +196,19 @@ def provider_stderr_error(stderr: str) -> str:
         # A generic CLI prefix cannot attribute later tool/test text. Only
         # an immediate marker (or Kimi's explicit typed wrapper) admits it.
         marker_text = diagnostic[generic_prefix.end() :] if generic_prefix else diagnostic
-        if _STDERR_DIAGNOSTIC_PREFIX.match(marker_text) or (
+        if marker_text.startswith("{") and '"retry_deadline"' in marker_text:
+            try:
+                envelope = json_depth.loads(marker_text, max_depth=_JSON_MAX_DEPTH)
+            except ValueError:
+                envelope = None
+            if (isinstance(envelope, dict) and envelope.get("type") in (None, "error")
+                    and envelope.get("error_kind") == "retry_deadline"):
+                message = envelope.get("message")
+                if isinstance(message, str) and _GROK_RETRY_DEADLINE.fullmatch(message):
+                    diagnostics.append(message)
+        elif _GROK_RETRY_DEADLINE.fullmatch(marker_text):
+            diagnostics.append(marker_text)
+        elif _STDERR_DIAGNOSTIC_PREFIX.match(marker_text) or (
             generic_prefix
             and (
                 _STDERR_TYPED_MARKER.match(marker_text)
