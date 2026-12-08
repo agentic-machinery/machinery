@@ -2633,6 +2633,9 @@ def _in_boundary(spec: TaskSpec) -> bool:
 
 # A typed setup refusal code is a single ASCII token (never a path, secret, or multiline message).
 _SETUP_REFUSAL_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+# A provider refusal raised as a plain ValueError leads its message with its code, ``<code>: <detail>`` or the bare
+# code (``providers.*.build``). Only that lowercase snake_case token is kept: the detail can carry paths or values.
+_MESSAGE_REFUSAL_CODE = re.compile(r"([a-z][a-z0-9_]{1,63})(?:: |\Z)")
 
 
 def _provider_setup_refused(exc: BaseException) -> str:
@@ -2643,6 +2646,11 @@ def _provider_setup_refused(exc: BaseException) -> str:
         token = str.__str__(code)
         if _SETUP_REFUSAL_CODE.fullmatch(token) and ".." not in token:
             return f"provider_setup_refused: {token} ({name})"
+    elif code is None and isinstance(exc, ValueError) and len(exc.args) == 1 and type(exc.args[0]) is str:
+        # The exact str argument, never a __str__ an exception or its argument could override.
+        match = _MESSAGE_REFUSAL_CODE.match(exc.args[0])
+        if match is not None and "_" in match.group(1):  # a code, never one bare word
+            return f"provider_setup_refused: {match.group(1)} ({name})"
     return f"provider_setup_refused: {name}"
 
 

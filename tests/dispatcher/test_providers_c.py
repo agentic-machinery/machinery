@@ -1241,7 +1241,7 @@ def test_grok_runs_only_the_native_build_and_reviews_only_at_the_bound_effort(tm
             grok.build(spec, other)
     with pytest.raises(grok.CliBuildError, match=r"^grok_cli_build_unknown: grok is not on PATH"):
         grok.build(spec, {"PATH": str(tmp_path / "empty")})
-    with pytest.raises(ValueError, match=r"^grok: unsupported model 'grok-4\.7-high'"):
+    with pytest.raises(ValueError, match=r"^grok_model_unsupported: 'grok-4\.7-high'"):
         grok.build(replace(spec, model="grok-4.7-high"), env)
 
 
@@ -1265,3 +1265,52 @@ def test_grok_launch_argv_has_no_refused_add_dir(tmp_path, monkeypatch, mode):
     assert "--add-dir" not in argv and argv[argv.index("--cwd") + 1] == str(tmp_path)
     launch = Path(argv[argv.index("--prompt-file") + 1]).read_text(encoding="utf-8")
     assert f'"tasks_dir": "{tasks.resolve()}"' in launch  # the run reads its inputs by absolute path
+
+
+def test_grok_read_only_review_invocation_refused_at_setup(tmp_path, monkeypatch):
+    """Defect class (#2345): a Grok read-only review the resolver assigns is refused at setup and its task record
+    names only ``ValueError``, never the check that refused. Every review profile the catalog's formal Grok seat
+    takes builds through the dispatcher's own launch path, and each Grok setup refusal records its typed code."""
+    from lu_machinery.dispatcher import worker
+    from lu_machinery.dispatcher.providers import grok
+    from lu_machinery.review.reviewer_resolver import REVIEW_CANDIDATES
+
+    profiles = sorted({profile for candidate in REVIEW_CANDIDATES.values()
+                       if candidate.route == "grok" and candidate.formal_review_eligible
+                       for profile in candidate.review_profiles})
+    assert profiles  # the shipped catalog admits Grok to formal review (C-10094)
+    monkeypatch.setenv("PATH", str(_cursor_cli(tmp_path / "native", NATIVE_GROK_BANNER, "grok")))
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("review\n", encoding="utf-8")
+    review = {"pr": "12", "branch": "claude/x", "pinned_head": "a" * 40, "require_review_verdict": "True",
+              "review_mode": "cross_family", "review_author_model": "claude-opus-5-5", "risk": "low"}
+    spec = TaskSpec("grok-review", "grok", "grok-4.7", "high", "read-only", tmp_path, prompt, tmp_path / "final",
+                    options=review)
+    for profile in profiles:
+        argv = worker._build_invocation(replace(spec, options={**review, "review_profile": profile})).argv
+        assert argv[0] == "grok" and argv[argv.index("--sandbox") + 1] == "off", profile
+        launch = Path(argv[argv.index("--prompt-file") + 1]).read_bytes()
+        assert b"Validate your reply against this exact schema" in launch, profile
+
+    def refusal(case, **changes):
+        with pytest.raises(ValueError) as exc:
+            worker._build_invocation(replace(spec, **changes))
+        return worker._provider_setup_refused(exc.value), case
+
+    refused = [
+        refusal("effort", effort="medium"),
+        refusal("model", model="grok-4.7-high"),
+        refusal("mode", mode="danger"),
+    ]
+    with monkeypatch.context() as missing:
+        missing.setenv("PATH", str(tmp_path / "empty"))
+        refused.append(refusal("binary"))
+    monkeypatch.setattr(grok, "formal_review_admitted", lambda: False)  # a release whose catalog switch is off
+    refused.append(refusal("switch"))
+    assert refused == [
+        ("provider_setup_refused: grok_review_effort_refused (ValueError)", "effort"),
+        ("provider_setup_refused: grok_model_unsupported (ValueError)", "model"),
+        ("provider_setup_refused: grok_mode_unsupported (ValueError)", "mode"),
+        ("provider_setup_refused: grok_cli_build_unknown (CliBuildError)", "binary"),
+        ("provider_setup_refused: grok_formal_review_off (ValueError)", "switch"),
+    ]

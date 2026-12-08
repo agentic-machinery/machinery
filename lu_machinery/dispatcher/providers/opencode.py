@@ -479,7 +479,7 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         child_env.update(OPENCODE_DISABLE_PROJECT_CONFIG="1", OPENCODE_PURE="1", npm_config_offline="true")
         config["share"] = "disabled"
     else:
-        raise ValueError(f"opencode: unsupported mode {spec.mode!r}")
+        raise ValueError(f"opencode_mode_unsupported: {spec.mode!r}")
     if sources_entry is not None:
         config["mcp"] = {SOURCES_SERVER: sources_entry}
     if config:
