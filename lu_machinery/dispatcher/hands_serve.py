@@ -98,6 +98,7 @@ class ServeSettings:
     stop_timeout_s: int = 20
     lock_timeout_s: float = 30.0
     systemd_timeout_s: float = 60.0
+    git_timeout_s: float = 300.0
 
     def __post_init__(self) -> None:
         if not placement._ID.fullmatch(self.server) or self.server == placement.MAIN:
@@ -113,7 +114,8 @@ class ServeSettings:
                 raise ValueError("repositories maps an origin URL to an absolute checkout path")
         if not _SLICE.fullmatch(self.runner_slice):
             raise ValueError("runner_slice must name a slice unit")
-        for name in ("put_quota_bytes", "chunk_bytes", "stop_timeout_s", "lock_timeout_s", "systemd_timeout_s"):
+        for name in ("put_quota_bytes", "chunk_bytes", "stop_timeout_s", "lock_timeout_s", "systemd_timeout_s",
+                     "git_timeout_s"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
                 raise ValueError(f"{name} must be a positive number")
@@ -410,13 +412,15 @@ class Host:
             checkout = run / "checkout"
             if not checkout.exists():
                 for commit in (spec["head"], spec["base"]):
-                    if _git(primary, "cat-file", "-e", f"{commit}^{{commit}}").returncode != 0:
+                    if _git(primary, "cat-file", "-e", f"{commit}^{{commit}}", timeout=self.settings.git_timeout_s).returncode != 0:
                         raise Refusal("commit_missing")
-                if _git(primary, "check-ref-format", "--branch", spec["branch"]).returncode != 0:
+                if _git(primary, "check-ref-format", "--branch", spec["branch"], timeout=self.settings.git_timeout_s).returncode != 0:
                     raise Refusal("request_invalid")
-                if _git(primary, "worktree", "add", "-B", spec["branch"], str(checkout), spec["head"]).returncode:
+                added = _git(primary, "worktree", "add", "-B", spec["branch"], str(checkout), spec["head"],
+                             timeout=self.settings.git_timeout_s)
+                if added.returncode:
                     raise Refusal("worktree_refused")
-            return {"report": _checkout_report(checkout, spec["base"])}
+            return {"report": _checkout_report(checkout, spec["base"], self.settings.git_timeout_s)}
 
     def put(self, h: str, name: str, sha256: str, total: int, offset: int, chunk: bytes) -> dict[str, Any]:
         """Append one chunk at the committed offset; a resend at any other offset answers the committed length."""
@@ -578,7 +582,7 @@ class Host:
                     else:
                         child.unlink()
                 if primary is not None:
-                    _git(primary, "worktree", "prune")
+                    _git(primary, "worktree", "prune", timeout=self.settings.git_timeout_s)
                 (run / "run.json").unlink(missing_ok=True)
                 run.rmdir()
                 placement._fsync_dir(run.parent)
@@ -744,17 +748,22 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _git(repository: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
-    """Git with no inherited ``GIT_*`` redirection; a fixed argv list, no shell."""
+def _git(repository: Path, *args: str, timeout: float) -> subprocess.CompletedProcess[bytes]:
+    """Git with no inherited ``GIT_*`` redirection; a fixed argv list, no shell. A call past ``timeout`` may have
+    changed the checkout, so it is ``NoAnswer``: main reads a lost reply, never a refusal."""
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-        ["git", "-C", str(repository), *args], capture_output=True, check=False, env=env, stdin=subprocess.DEVNULL)
+    try:
+        return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            ["git", "-C", str(repository), *args], capture_output=True, check=False, env=env,
+            stdin=subprocess.DEVNULL, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise NoAnswer("git_timeout") from None
 
 
-def _checkout_report(checkout: Path, base: str) -> dict[str, Any]:
+def _checkout_report(checkout: Path, base: str, timeout: float) -> dict[str, Any]:
     """What ``placement.check_prepare`` compares: is it a linked worktree, and its branch, origin, head and base."""
     def out(*args: str) -> str | None:
-        done = _git(checkout, *args)
+        done = _git(checkout, *args, timeout=timeout)
         return done.stdout.decode("utf-8", "replace").strip() if done.returncode == 0 else None
 
     git_dir, common = out("rev-parse", "--path-format=absolute", "--git-dir"), out(

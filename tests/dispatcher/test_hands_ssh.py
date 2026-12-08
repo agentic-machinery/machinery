@@ -60,7 +60,8 @@ def unit_file(name):
 def finish(name, env):
     # The main process is gone: systemd runs ExecStopPost, then the cgroup empties and --collect drops the unit.
     doc = json.loads(unit_file(name).read_text())
-    subprocess.run(doc["props"]["ExecStopPost"].split(), env={**os.environ, "INVOCATION_ID": doc["invocation"], **env})
+    subprocess.run(doc["props"]["ExecStopPost"].split(), env={**os.environ, "INVOCATION_ID": doc["invocation"], **env},
+                   timeout=60)
     if doc["active"] == "active" and not (state / "hold-cgroup").exists():
         cgroup().rmdir()
     unit_file(name).unlink()
@@ -75,7 +76,7 @@ if tool == "systemd-run":
     unit_file(unit).parent.mkdir(exist_ok=True)
     unit_file(unit).write_text(json.dumps(doc))
     env = {**os.environ, "INVOCATION_ID": doc["invocation"]}
-    if subprocess.run(props["ExecStartPre"].split(), env=env).returncode != 0:
+    if subprocess.run(props["ExecStartPre"].split(), env=env, timeout=60).returncode != 0:
         finish(unit, {"SERVICE_RESULT": "exit-code"})  # the main process never started
         sys.exit(1)
     cgroup().mkdir(parents=True, exist_ok=True)
@@ -115,11 +116,11 @@ class PeerHost:
         self.primary = root / "primary"
         git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(self.primary)]
         self.primary.mkdir()
-        subprocess.run([*git, "init", "-q", "-b", "main"], check=True)
-        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "base"], check=True)
-        subprocess.run([*git, "remote", "add", "origin", ORIGIN], check=True)
-        self.head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True,
-                                   text=True).stdout.strip()
+        subprocess.run([*git, "init", "-q", "-b", "main"], check=True, timeout=60)
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "base"], check=True, timeout=60)
+        subprocess.run([*git, "remote", "add", "origin", ORIGIN], check=True, timeout=60)
+        self.head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
+                                   timeout=60).stdout.strip()
         state = root / "state"
         state.mkdir(mode=0o700)
         self.settings_path = root / "settings.json"
@@ -156,12 +157,13 @@ class PeerHost:
 
     def main_exits(self, n: int, status: int) -> None:
         subprocess.run([str(self.root / "bin" / "systemctl"), "--user", "x-main-exit", pl.unit_name(H, n),
-                        str(status)], check=True)
+                        str(status)], check=True, timeout=60)
 
     def seal_step(self, n: int, env: dict[str, str]) -> int:
         """Run the unit's seal command as systemd would, with ``env`` as the service manager's variables."""
         return subprocess.run([sys.executable, "-I", "-m", "lu_machinery.dispatcher.hands_serve", "--settings",
-                               str(self.settings_path), "seal", H, str(n)], env={**os.environ, **env}).returncode
+                               str(self.settings_path), "seal", H, str(n)], env={**os.environ, **env},
+                              timeout=60).returncode
 
 
 @pytest.fixture
@@ -269,7 +271,7 @@ def test_release_refused_while_the_cgroup_exists(peer: PeerHost) -> None:
     assert peer.call("check", h=H)[0] == {"ok": True, "fence": True, "launches": {}}
     assert peer.call("start", h=H, n=2, launch_digest="0" * 64)[0] == {"ok": False, "code": "released"}
     worktrees = subprocess.run(["git", "-C", str(peer.primary), "worktree", "list", "--porcelain"], check=True,
-                               capture_output=True, text=True).stdout
+                               capture_output=True, text=True, timeout=60).stdout
     assert worktrees.count("worktree ") == 1
 
 
@@ -277,7 +279,7 @@ def test_release_refused_while_the_cgroup_exists(peer: PeerHost) -> None:
 
 
 def _keygen(path: Path) -> str:
-    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", str(path)], check=True)
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", str(path)], check=True, timeout=60)
     return path.with_suffix(".pub").read_text().strip()
 
 
