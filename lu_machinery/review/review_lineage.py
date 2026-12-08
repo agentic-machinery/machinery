@@ -298,8 +298,9 @@ def bound_published_run(
     sha, verdict, _, model, family, started = derived
     markers = [marker for _, marker in _trusted_markers(comments, login)
                if marker["task"] == run.task_id and marker["started"] == started]
-    if not markers or any((m["sha"], m["verdict"], m["model"], m["family"]) != (sha, verdict, model, family)
-                          for m in markers):
+    publishable = recorder.published_verdicts(verdict, run.reply or "", run.record)
+    if not markers or any((m["sha"], m["model"], m["family"]) != (sha, model, family)
+                          or m["verdict"] not in publishable for m in markers):
         raise LineageRefused(f"{run.task_id}: publication missing or conflicts with recorded run")
     for comment in comments:
         body = comment.get("body", "")
@@ -537,17 +538,19 @@ def _supersede(
         profile = _profile(run.record)
         published = [m for m in markers if m["task"] == run.task_id and m["started"] == started]
         if published:
-            # A witness's published verdict is exactly what its own record re-derives.
-            if all(
-                (m["sha"], m["verdict"], m["model"], m["family"], _profile(m)) == (sha, verdict, model, family, profile)
-                for m in published
+            # A witness's published verdict is one its own record re-derives (a follow-up-only rejection may publish
+            # as an approval, #2316); the witness carries the published one.
+            publishable = recorder.published_verdicts(verdict, run.reply or "", run.record)
+            verdicts = {m["verdict"] for m in published}
+            if len(verdicts) == 1 and verdicts <= publishable and all(
+                (m["sha"], m["model"], m["family"], _profile(m)) == (sha, model, family, profile) for m in published
             ):
                 witnesses.append(
                     {
                         "task": run.task_id,
                         "started": started,
                         "head": sha,
-                        "verdict": verdict,
+                        "verdict": verdicts.pop(),
                         "model": model,
                         "family": family,
                         "profile": profile,
@@ -932,12 +935,13 @@ def _binds_retry(
     if publications[(retry.task_id, started)] != 1:
         return False
     published = [marker for marker in markers if marker["task"] == retry.task_id and marker["started"] == started]
+    publishable = recorder.published_verdicts(verdict, retry.reply or "", retry.record)
     return (
         (retry_sha, retry_family) == (sha, family)
         and bool(published)
         and all(
-            (marker["sha"], marker["verdict"], marker["model"], marker["family"], _profile(marker))
-            == (sha, verdict, model, family, profile)
+            (marker["sha"], marker["model"], marker["family"], _profile(marker)) == (sha, model, family, profile)
+            and marker["verdict"] in publishable
             for marker in published
         )
     )
@@ -1040,7 +1044,7 @@ def check_lineage(
         for marker in published:
             if (
                 marker["sha"] != run.record.get("worktree_base_sha")
-                or marker["verdict"] != verdict
+                or marker["verdict"] not in recorder.published_verdicts(verdict, run.reply or "", run.record)
                 or marker["model"] != model
                 or marker["family"] != family
             ):

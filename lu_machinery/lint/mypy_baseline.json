@@ -6554,11 +6554,6 @@
     },
     {
       "path": "lu_machinery/review/review_lineage.py",
-      "code": "operator",
-      "message": "Unsupported operand types for > (\"str\" and \"int\")"
-    },
-    {
-      "path": "lu_machinery/review/review_lineage.py",
       "code": "union-attr",
       "message": "Item \"None\" of \"None | str\" has no attribute \"replace\""
     },

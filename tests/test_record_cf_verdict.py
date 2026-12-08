@@ -1251,7 +1251,7 @@ def test_review_budget_ignores_malformed_comment_author(user):
     assert recorder._trusted_verdict_shas([comment], "fleet") == set()
 
 
-def test_superseding_pr_inherits_capped_chain_rounds(monkeypatch):
+def test_superseding_pr_inherits_capped_chain_rounds(monkeypatch, tmp_path):
     """Defect class: a superseding PR restarts the review round budget, so a capped chain gets new rounds without
     claude-cto's authorization (review policy section 4; #2316)."""
     from tests.review.record_support import recorded_verdict
@@ -1285,6 +1285,18 @@ def test_superseding_pr_inherits_capped_chain_rounds(monkeypatch):
     # An authorized replacement's own budget started at #41, so the rounds before it count no more.
     views[41]["labels"] = [{"name": recorder.CAP_CONTINUATION_LABEL}]
     assert admit({**successor, "body": "Supersedes #41"}) == {}
+
+    # The dispatcher's fast path reads the chain even when this task store holds no review run yet.
+    from lu_machinery.api import model_stats_rows
+
+    monkeypatch.setattr(model_stats_rows, "read_verdict_outcomes", lambda _root: ({}, {}))
+    monkeypatch.setattr(recorder, "repository_identity", lambda repository: repository)
+    monkeypatch.setattr(recorder, "_budget_review_records", lambda *_args: [])
+    monkeypatch.setattr(recorder, "budget_check", lambda *_args, **_kwargs: {"full": True})
+    for inherits, expected in ((False, None), (True, {"full": True})):
+        monkeypatch.setattr(recorder, "_inherits_rounds", lambda *_args, inherits=inherits: inherits)
+        assert recorder.dispatch_budget_check(
+            "owner/repo", number=42, branch="b42", head="e" * 40, task_root=tmp_path / "tasks") == expected
 
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
@@ -2137,12 +2149,18 @@ def test_findings_without_trigger_or_origin_are_follow_ups(monkeypatch, tmp_path
         else:
             payload["findings"][number].update(tag)
     reply = json.dumps(payload)
-    write_task(tasks, reply=reply)
+    write_task(tasks, reply=reply, pr=42)
     result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert result["verdict"] == sweep.lookup_verdict(comments, SHA, "fleet").state == verdict
     assert result.get("follow_ups") == follow_ups
     if verdict == "APPROVED":
+        from lu_machinery.review.review_lineage import check_lineage, lineage_runs
+        from tests.review.record_support import BRANCH, REPOSITORY
+
         assert result["residuals"] == follow_ups and "Residuals: F1 (P2)\n" in comments[0]["body"]
+        # The lineage (repair rounds, witnesses, retries) reads the approval as the run's own publication.
+        runs = lineage_runs(tasks, repository=REPOSITORY, number=42, branch=BRANCH)
+        assert check_lineage(runs=runs, comments=comments, login="fleet", approved=SHA, second_review=False)
     # Every P0-P2 finding can still take an author label.
     assert recorder._blocking_finding_ids(reply) == {f"F{number}" for number in range(1, len(tags) + 1)}
     if tags[0] == {"origin": _OUTSIDE, "trigger": None}:

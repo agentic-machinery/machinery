@@ -626,6 +626,19 @@ def _completion_refusal(reply: str, *, allow_p3_only: bool = False) -> str | Non
         return None
     return "the canonical findings object does not approve"
 
+
+def published_verdicts(verdict: str, reply: str, task: Mapping[str, Any]) -> frozenset[str]:
+    """The verdicts :func:`record` may publish for a reply it reads as ``verdict``.
+
+    A complete code rejection whose findings are all follow-ups or P3s publishes as APPROVED once the approval gates
+    pass, and as the rejection when one refuses (#2316). A reader that re-derives the verdict from the sealed reply
+    and compares it with the published marker accepts either.
+    """
+    if verdict == "CHANGES_REQUESTED" and not is_ukrainian_review(task) and _completion_refusal(
+            reply, allow_p3_only=True) is None:
+        return frozenset({verdict, "APPROVED"})
+    return frozenset({verdict})
+
 def _label_names(labels: Any) -> set[str]:
     """Label names on a PR or issue payload the recorder already read."""
     if not isinstance(labels, list):
@@ -5338,7 +5351,8 @@ def dispatch_budget_check(
     The dispatcher's own task records name each run's PR or review branch and its head
     (``review_lineage.dispatched_rounds``). A dispatch that names only one of PR and branch has
     the other read from GitHub first, so runs recorded under either count; with no review run of
-    the repository on record, no round has been spent and nothing more is read. A head that
+    the repository on record, no round of this PR has been spent, so only a PR that supersedes
+    another is read further (its chain's rounds are not in this task store). A head that
     already charged or reserved opens no round. Defer to :func:`budget_check` when a prior
     head has an outcome requirement or charged heads reach the smallest applicable cap.
     A branch with no open PR uses the repository's standard budget.
@@ -5368,8 +5382,13 @@ def dispatch_budget_check(
                for _, repo_id, pr, reviewed, _ in requirements):
             return budget_check(repository, number, task_root=task_root, head=head)
     if not records:
-        # With no recorded or reserved review rounds, the first round fits every declared budget.
-        return None
+        # With no recorded or reserved review rounds, the first round fits every declared budget, unless the PR
+        # inherits a superseded chain's rounds (#2316).
+        if number is None and branch is not None:
+            number = _open_pr_number(_review_github(repository).active, branch)
+        if number is None or not _inherits_rounds(repository, number):
+            return None
+        return budget_check(repository, number, task_root=task_root, head=head)
     # The full check must see a recovery even when the head is unchanged or the normal budget has room.
     if number is not None and provider_crash_recovery(runs, (), "") is not None:
         return budget_check(repository, number, task_root=task_root, head=head)
