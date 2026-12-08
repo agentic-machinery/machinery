@@ -49,7 +49,7 @@ import json
 import os
 import platform
 import re
-import select
+import selectors
 import shutil
 import signal
 import socket
@@ -1324,6 +1324,17 @@ class _GhBroker:
                 self.process.kill()
 
 
+def _readable(descriptor: int, timeout: float) -> bool:
+    """Whether ``descriptor`` turns readable (data or end of file) within ``timeout`` seconds; <= 0 polls once.
+
+    poll(2) takes any descriptor number, where select(2) refuses one at or above FD_SETSIZE (1024), which a
+    process holding many descriptors reaches (#2303); unlike epoll it opens no descriptor of its own to wait.
+    """
+    with selectors.PollSelector() as selector:
+        selector.register(descriptor, selectors.EVENT_READ)
+        return bool(selector.select(timeout))
+
+
 class _Boundary:
     created_interpreter = False  # set by run() once it links the project venv into the worktree
     gh: _GhBroker | None = None
@@ -1730,8 +1741,7 @@ class _Boundary:
     def _report(self, descriptor: int) -> dict | None:
         chunks, deadline = [], time.monotonic() + _CANARY_TIMEOUT
         while (remaining := deadline - time.monotonic()) > 0:
-            ready, _, _ = select.select([descriptor], [], [], remaining)
-            if not ready:
+            if not _readable(descriptor, remaining):
                 break
             chunk = os.read(descriptor, 65536)
             if not chunk:

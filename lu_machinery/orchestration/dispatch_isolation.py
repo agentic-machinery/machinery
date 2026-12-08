@@ -46,7 +46,7 @@ import os
 import pwd
 import re
 import secrets
-import select
+import selectors
 import signal
 import stat
 import subprocess
@@ -853,7 +853,7 @@ def _try_scope(
             return None, f"systemd-run: {type(exc).__name__}: {exc}"
         if _marker_seen(proc, read_fd, timeout_s):
             return proc, None
-        # The marker can arrive after select returns. An already-exited
+        # The marker can arrive after the wait returns. An already-exited
         # process with no marker is systemd-run's own failure: the worker
         # never started. A process that is still alive is identified from
         # /proc before it is stopped.
@@ -913,14 +913,24 @@ def _popen_kwargs(*, env: dict[str, str], stdin: Any, stdout: Any, stderr: Any) 
     }
 
 
+def _readable(descriptor: int, timeout: float) -> bool:
+    """Whether ``descriptor`` turns readable (data or end of file) within ``timeout`` seconds; <= 0 polls once.
+
+    poll(2) takes any descriptor number, where select(2) refuses one at or above FD_SETSIZE (1024), which a
+    process holding many descriptors reaches (#2303); unlike epoll it opens no descriptor of its own to wait.
+    """
+    with selectors.PollSelector() as selector:
+        selector.register(descriptor, selectors.EVENT_READ)
+        return bool(selector.select(timeout))
+
+
 def _marker_seen(proc: subprocess.Popen[Any], read_fd: int, timeout_s: float) -> bool:
     deadline = time.monotonic() + timeout_s
     while True:
         remaining = deadline - time.monotonic()
         if remaining < 0:
             remaining = 0
-        readable, _w, _x = select.select([read_fd], [], [], remaining)
-        if readable:
+        if _readable(read_fd, remaining):
             try:
                 return bool(os.read(read_fd, 16))
             except OSError:
@@ -942,9 +952,8 @@ def _scope_failure_reason(
 
 
 def _consume_marker(read_fd: int) -> bool:
-    """Read a start marker that arrived after the startup ``select`` returned."""
-    readable, _w, _x = select.select([read_fd], [], [], 0)
-    if not readable:
+    """Read a start marker that arrived after the startup wait returned."""
+    if not _readable(read_fd, 0):
         return False
     try:
         return bool(os.read(read_fd, 16))
