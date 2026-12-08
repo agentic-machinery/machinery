@@ -16,7 +16,7 @@ import os
 import re
 
 
-import select
+import selectors
 
 
 import shlex
@@ -395,15 +395,17 @@ class _Terminal:
         os.close(slave)
 
     def drain(self, timeout: float = 0.05) -> None:
-        while select.select([self.master], [], [], timeout)[0]:
-            try:
-                chunk = os.read(self.master, 65536)
-            except OSError:
-                return
-            if not chunk:
-                return
-            self.output += chunk
-            timeout = 0
+        with selectors.PollSelector() as selector:
+            selector.register(self.master, selectors.EVENT_READ)
+            while selector.select(timeout):
+                try:
+                    chunk = os.read(self.master, 65536)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                self.output += chunk
+                timeout = 0
 
     def wait_for(self, predicate: Callable[[], bool], what: str) -> None:
         deadline = time.monotonic() + DEADLINE_S

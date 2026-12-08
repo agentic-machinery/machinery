@@ -1233,9 +1233,9 @@ def _spawn_execd_sleeper(
     pid can have a readable but empty ``/proc/<pid>/environ`` and ``cmdline``.
     That window is unknown identity, not the parent image. The child writes
     one byte only after the new image is running; this blocks on that byte
-    with a bounded ``select``.
+    with a bounded readiness wait.
     """
-    import select
+    import selectors
     import subprocess
     import sys
     import time
@@ -1255,19 +1255,20 @@ def _spawn_execd_sleeper(
         write_fd = -1
         deadline = time.monotonic() + timeout_s
         got = b""
-        while b"1" not in got:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or proc.poll() is not None:
-                raise AssertionError(
-                    f"child pid {proc.pid} did not signal exec within {timeout_s}s (returncode={proc.poll()})"
-                )
-            readable, _, _ = select.select([read_fd], [], [], remaining)
-            if not readable:
-                raise AssertionError(f"child pid {proc.pid} did not signal exec within {timeout_s}s")
-            chunk = os.read(read_fd, 16)
-            if not chunk:
-                raise AssertionError(f"child pid {proc.pid} closed the exec handshake (returncode={proc.poll()})")
-            got += chunk
+        with selectors.PollSelector() as selector:
+            selector.register(read_fd, selectors.EVENT_READ)
+            while b"1" not in got:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or proc.poll() is not None:
+                    raise AssertionError(
+                        f"child pid {proc.pid} did not signal exec within {timeout_s}s (returncode={proc.poll()})"
+                    )
+                if not selector.select(remaining):
+                    raise AssertionError(f"child pid {proc.pid} did not signal exec within {timeout_s}s")
+                chunk = os.read(read_fd, 16)
+                if not chunk:
+                    raise AssertionError(f"child pid {proc.pid} closed the exec handshake (returncode={proc.poll()})")
+                got += chunk
         return proc
     except BaseException:
         # KeyboardInterrupt and other BaseExceptions skip ``except Exception``
@@ -1285,7 +1286,7 @@ def _spawn_execd_sleeper(
 def test_spawn_execd_sleeper_interrupted_handshake_reaps_child(tmp_path: Path):
     """#9808: KeyboardInterrupt or any BaseException in the handshake reaps the child.
 
-    ``except Exception`` does not catch ``select`` being interrupted. The
+    ``except Exception`` does not catch the readiness wait being interrupted. The
     sleeper must be killed and waited on, then the original error propagates.
     """
     import signal
@@ -1306,7 +1307,7 @@ def test_spawn_execd_sleeper_interrupted_handshake_reaps_child(tmp_path: Path):
 
     def assert_reaped(exc_type: type[BaseException]) -> None:
         spawned.clear()
-        with patch("subprocess.Popen", tracking_popen), patch("select.select", side_effect=exc_type):
+        with patch("subprocess.Popen", tracking_popen), patch("selectors.PollSelector.select", side_effect=exc_type):
             try:
                 _spawn_execd_sleeper(env=clean_env, cwd=str(tmp_path))
             except exc_type:
@@ -1412,7 +1413,7 @@ def test_pid_matches_task_real_process_identity(tmp_path: Path):
 # only in the execve environment.
 _FORK_BEFORE_EXEC = """
 import os
-import select
+import selectors
 import sys
 import time
 
@@ -1449,23 +1450,20 @@ try:
     hold_w = -1
     deadline = time.monotonic() + 10
     got = b""
-    while b"1" not in got:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            sys.stdout.buffer.write(b"timeout\\n")
-            sys.stdout.buffer.flush()
-            raise SystemExit(3)
-        readable, _, _ = select.select([ready_r], [], [], remaining)
-        if not readable:
-            sys.stdout.buffer.write(b"timeout\\n")
-            sys.stdout.buffer.flush()
-            raise SystemExit(3)
-        chunk = os.read(ready_r, 16)
-        if not chunk:
-            sys.stdout.buffer.write(b"closed\\n")
-            sys.stdout.buffer.flush()
-            raise SystemExit(4)
-        got += chunk
+    with selectors.PollSelector() as selector:
+        selector.register(ready_r, selectors.EVENT_READ)
+        while b"1" not in got:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                sys.stdout.buffer.write(b"timeout\\n")
+                sys.stdout.buffer.flush()
+                raise SystemExit(3)
+            chunk = os.read(ready_r, 16)
+            if not chunk:
+                sys.stdout.buffer.write(b"closed\\n")
+                sys.stdout.buffer.flush()
+                raise SystemExit(4)
+            got += chunk
     sys.stdout.buffer.write(b"execed\\n")
     sys.stdout.buffer.flush()
     if sys.stdin.buffer.readline().strip() != b"stop":
@@ -1483,22 +1481,21 @@ finally:
 
 def _read_helper_line(stream_fd: int, proc, timeout_s: float) -> bytes:
     """Read one helper stdout line, bounded, without a bare sleep."""
-    import select
+    import selectors
     import time
 
     deadline = time.monotonic() + timeout_s
     buf = bytearray()
-    while b"\n" not in buf:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise AssertionError(f"exec-window helper timed out after {timeout_s}s (returncode={proc.poll()})")
-        readable, _, _ = select.select([stream_fd], [], [], remaining)
-        if not readable:
-            raise AssertionError(f"exec-window helper timed out after {timeout_s}s (returncode={proc.poll()})")
-        chunk = os.read(stream_fd, 256)
-        if not chunk:
-            raise AssertionError(f"exec-window helper exited {proc.poll()} before a full line; got {bytes(buf)!r}")
-        buf.extend(chunk)
+    with selectors.PollSelector() as selector:
+        selector.register(stream_fd, selectors.EVENT_READ)
+        while b"\n" not in buf:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                raise AssertionError(f"exec-window helper timed out after {timeout_s}s (returncode={proc.poll()})")
+            chunk = os.read(stream_fd, 256)
+            if not chunk:
+                raise AssertionError(f"exec-window helper exited {proc.poll()} before a full line; got {bytes(buf)!r}")
+            buf.extend(chunk)
     line, _, _rest = bytes(buf).partition(b"\n")
     return line
 

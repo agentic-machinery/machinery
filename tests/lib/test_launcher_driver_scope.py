@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
-import select
+import selectors
 import shlex
 import shutil
 import signal
@@ -517,7 +517,9 @@ def test_closed_stderr_preserves_exit_and_journal(tmp_path: Path, rc: int) -> No
         assert process.stdout is not None and process.stderr is not None
         # Preparation follows scope verification. The child then waits for
         # stdin, so the exit write happens only after the stderr reader closes.
-        assert select.select([process.stdout], [], [], 15)[0], "preparation timed out"
+        with selectors.PollSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            assert selector.select(15), "preparation timed out"
         assert process.stdout.readline() == "PREPARED\n"
         process.stderr.close()
         stdout, _ = process.communicate("stdin survives\n", timeout=15)
