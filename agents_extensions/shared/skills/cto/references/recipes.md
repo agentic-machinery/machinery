@@ -120,6 +120,9 @@ PR and finding ID, owner, and where it will be resolved. State which findings th
 will address and which remain open on other named work. When a predecessor PR already has a
 bound lifecycle ledger, follow [the existing scope transfer](../../full-send/references/delivery.md#hand-off-record)
 before dispatching the replacement.
+When you authorize the replacement, add the `review-cap-continuation` label to its PR once it
+opens. Without the label, a PR whose body says `Supersedes #N` inherits the chain's spent rounds
+and has none left ([policy §4](../../review-loop/references/policy.md#4-convergence)).
 
 ## Test grants
 

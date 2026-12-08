@@ -50,7 +50,7 @@ ledger (`review-finding-outcome.v1`).
 "$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict show-verdict --task-id <review-task-id> [--pr <N>]
 ```
 
-Read-only; returns JSON containing verdict metadata, `effort`, `effort_source` (`verdict_marker` or `task_record`), `second_review`, and per-finding `outcome` (`confirmed`, `refuted`, `dismissed`, `contested`, or `pending`) with provenance (`author_label`, `contested_label`, `later_approval_diff`, or `none`). On a `CHANGES_REQUESTED` verdict, a finding carries `would_downgrade: true` when it is a non-security P0–P2 finding whose `origin` is `pre_existing` with `outside_obligation` evidence and which names its `trigger`: review policy §3 rule 3 would make it a follow-up. This is a shadow record for audit (#1942); it does not change which findings block. `record` returns the same ids as `would_downgrade`.
+Read-only; returns JSON containing verdict metadata, `effort`, `effort_source` (`verdict_marker` or `task_record`), `second_review`, and per-finding `outcome` (`confirmed`, `refuted`, `dismissed`, `contested`, or `pending`) with provenance (`author_label`, `contested_label`, `later_approval_diff`, or `none`). A finding carries `follow_up: true` when review policy §3 makes it a follow-up: a P0–P2 finding outside the security and `tests` categories that lacks one of the four `trigger` fields or its `origin`, or whose `origin` is `pre_existing` with `outside_obligation` evidence (#2316). A follow-up blocks nothing: a complete rejection whose findings are all follow-ups or P3s is published as an approval with them as residuals, and the outcome requirement of a rejection lists only the findings that block. `record` returns the same ids as `follow_ups`.
 
 ## First-pass approval report
 

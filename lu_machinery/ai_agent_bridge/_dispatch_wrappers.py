@@ -390,16 +390,29 @@ Read that schema: overall requires correctness, explanation, confidence, and
 carries review_complete: JSON true when the review is finished (an approval
 without it is refused), false when it is not; each
 finding requires id, title, body, priority, confidence, category, location,
-verbatim, why_wrong, smallest_fix, sources. Where the schema bound to your
-reply defines them, give every P0-P2 finding its origin
+verbatim, why_wrong, smallest_fix, sources. Give every P0-P2 finding its origin
 (kind new, exposed, worsened or pre_existing; for pre_existing, outside_obligation
-names the evidence that the defect lies outside the frozen obligation) and its
-trigger (actor, entry_point, producer, consequence; a source-backed race trace
-counts). Give null for origin, trigger or outside_obligation when you have no
-evidence for it; never a placeholder. These fields are recorded for audit and
-do not change which findings block. Do not add fields the bound schema lacks or wrap the object in another object. Retain every material and nonblocking finding, including
+names the evidence that the defect lies outside the frozen obligation, or is null
+when a frozen acceptance criterion requires the fix) and its trigger (actor,
+entry_point, producer, consequence; a source-backed race trace counts). Give null
+for origin, trigger or outside_obligation when you have no evidence for it; never
+a placeholder. Do not add fields the bound schema lacks or wrap the object in another object. Retain every material and nonblocking finding, including
 nonblocking findings with an approving verdict; choose judgment and confidence
 independently.
+
+A finding blocks only when it names a real trigger in our system and an origin in
+this change. The recorder enforces this: a P0-P2 finding with no trigger or no
+origin, or a pre_existing one with outside_obligation evidence, is recorded as a
+follow-up and blocks nothing, and a rejection whose findings are all follow-ups
+or P3 is recorded as an approval. Security findings and low-signal test findings
+keep their own rules. Name the real actor, the existing caller, config or data
+path the input enters through, and the supported producer of that input. A case
+that cannot happen in our system is a follow-up or a P3 note, never a blocker.
+Two follow-ups from real reviews, each first raised as a blocker: a request
+reader should classify a GraphQL rate-limit reply, but no caller of that reader
+sends GraphQL; a release-pause reader should validate every task-record field
+type and refuse an empty run_nonce, but only the dispatcher writes those records
+and it never writes such values.
 
 For each finding, use a repository-relative location.path and complete literal
 source lines from the exact reviewed target in verbatim, including all leading

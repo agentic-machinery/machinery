@@ -190,8 +190,10 @@ hand off, push, open or update the draft PR, and settle per
    "$PY" -I -m lu_machinery.review.record_cf_verdict finding-outcome --task-id "$REVIEW_TASK" --pr "$PR" \
      --finding F2 --label wrong --evidence '<one line that shows it>'
    ```
-6. **Next round or stop.** The budget is three charged rounds per lineage, and nobody adds
-   one ([policy](references/policy.md#4-convergence)). A dispatch reserves its head. A recognized
+6. **Next round or stop.** The budget is three charged rounds per work item, and nobody adds
+   one ([policy](references/policy.md#4-convergence)): a PR whose body says `Supersedes #N`
+   counts the rounds of the PRs it supersedes, unless `claude-cto` labelled it
+   `review-cap-continuation`. A dispatch reserves its head. A recognized
    verdict or a completed review with a nonempty reply charges that head before publication.
    A settled attempt releases its reservation when the record shows it yielded neither.
    Start a delta round only if an open blocker, a
@@ -203,8 +205,9 @@ hand off, push, open or update the draft PR, and settle per
    "$PY" -I -m lu_machinery.review.record_cf_verdict budget-check --repository "$REPOSITORY" --pr "$PR"
    ```
 
-   Exit 0 admits the round; carry any `repair_round` receipt (its approved and candidate heads,
-   class, failed runs or conflicted paths, and `delta_sha256`) into the delta brief, and ask the
+   Exit 0 admits the round; carry its `rounds_used` and `final_round` (superseded PRs included)
+   and any `repair_round` receipt (its approved and candidate heads, class, failed runs or
+   conflicted paths, and `delta_sha256`) into the delta brief, and ask the
    reviewer to APPROVE only with the line `REPAIR_VERIFIED: <delta_sha256>` once it has verified
    that the complete delta is only that repair. If the recorder returns `REVIEW_OUTCOME_REQUIRED`,
    record the missing outcomes and check admission again. Other exit 1 results follow the stop
@@ -230,7 +233,8 @@ hand off, push, open or update the draft PR, and settle per
    run the import command in that field before recording outcomes or starting the next round.
    If an accepted P0 or P1 finding lands on a PR that already has a recorded APPROVE, add the
    `hold` label at once: `"$PY" -m lu_machinery.publish pr-edit --number "$PR" --add-labels hold`.
-   On an APPROVE carrying eligible non-security P3s or final-round non-security P2s,
+   On an APPROVE carrying eligible non-security P3s, follow-ups (policy §3 severity calibration)
+   or final-round non-security P2s,
    set each carried ID's state in the PR ledger for the approved head to
    `carried, ticket pending (claude-cto)`. Proceed when the other landing gates pass.
    The CTO files the tickets after merge ([policy](references/policy.md#recording-the-verdict)).

@@ -621,11 +621,24 @@ def _completion_refusal(reply: str, *, allow_p3_only: bool = False) -> str | Non
         and payload["overall"]["correctness"] == "incorrect"
         and attests_completion(payload)
         and "BLOCKED" not in _explanation_rejections(payload)
-        and _p3_finding_ids(reply)
+        and _follow_up_residuals(reply)
         and not _security_signals(reply).open
     ):
         return None
     return "the canonical findings object does not approve"
+
+
+def published_verdicts(verdict: str, reply: str, task: Mapping[str, Any]) -> frozenset[str]:
+    """The verdicts :func:`record` may publish for a reply it reads as ``verdict``.
+
+    A complete code rejection whose findings are all follow-ups or P3s publishes as APPROVED once the approval gates
+    pass, and as the rejection when one refuses (#2316). A reader that re-derives the verdict from the sealed reply
+    and compares it with the published marker accepts either.
+    """
+    if verdict == "CHANGES_REQUESTED" and not is_ukrainian_review(task) and _completion_refusal(
+            reply, allow_p3_only=True) is None:
+        return frozenset({verdict, "APPROVED"})
+    return frozenset({verdict})
 
 def _label_names(labels: Any) -> set[str]:
     """Label names on a PR or issue payload the recorder already read."""
@@ -671,18 +684,25 @@ def _security_sensitive(*, task: Mapping[str, Any], reply: str, pr: Mapping[str,
     )
 
 
-def _p3_finding_ids(reply: str) -> tuple[str, ...]:
-    """List the IDs of a structured review that has only P3 findings."""
-    try:
-        _, evidence = checked_findings_payload(parse_reviewer_json(reply))
-    except (ContractError, ReviewPublicationError):
+def _follow_up_residuals(reply: str) -> tuple[tuple[str, str], ...]:
+    """``(id, priority)`` of every finding of a structured review whose findings are all follow-ups, else ().
+
+    A rejecting reply qualifies when each finding is a P3 or a P0-P2 follow-up (:func:`_follow_up`), so it can be
+    published as an approval with them as residuals. An approving reply keeps its P3-only residuals, so a published
+    approval re-renders byte for byte.
+    """
+    structured = _structured_reply(reply)
+    if structured is None:
         return ()
-    if evidence is None or any(finding.priority != "P3" for finding in evidence.findings):
+    payload, _ = structured
+    findings = payload["findings"]
+    approves = _effective_verdict(payload) == "APPROVED"
+    if any(finding["priority"] != "P3" and (approves or not _follow_up(finding)) for finding in findings):
         return ()
-    ids = tuple(finding.finding_id for finding in evidence.findings)
+    ids = tuple(finding["id"] for finding in findings)
     if len(set(ids)) != len(ids) or any(_RESIDUAL_ID.fullmatch(finding_id) is None for finding_id in ids):
         return ()
-    return ids
+    return tuple((finding["id"], finding["priority"]) for finding in findings)
 
 
 def _require_sources_mcp_calls(task: dict[str, Any]) -> None:
@@ -2174,7 +2194,7 @@ def build_comment(
     denominator: Iterable[str] | None = None,
     coverage: Iterable[str] | None = None,
     void: str | None = None,
-    residuals: Iterable[str] | None = None,
+    residuals: Iterable[tuple[str, str]] | None = None,
     repair_withheld: bool = False,
     scope_commits: Iterable[str] | None = None,
     second_review: bool = False,
@@ -2279,13 +2299,15 @@ def build_comment(
         + shared_line
         + "\n"
     )
-    residual_ids = tuple(residuals or ())
-    if any(_RESIDUAL_ID.fullmatch(item) is None for item in residual_ids):
+    residual_items = tuple(residuals or ())
+    if any(_RESIDUAL_ID.fullmatch(item) is None for item, _ in residual_items):
         raise RecordError("residual finding id is not a marker token")
+    if any(priority not in {*LABELLED_PRIORITIES, "P3"} for _, priority in residual_items):
+        raise RecordError("residual finding priority is not P0-P3")
     # Listed after the reply so the record prefix stays the marker's fixed lines.
     residual_line = ""
-    if residual_ids:
-        residual_line = "Residuals: " + ", ".join(f"{item} (P3)" for item in residual_ids) + "\n\n"
+    if residual_items:
+        residual_line = "Residuals: " + ", ".join(f"{item} ({priority})" for item, priority in residual_items) + "\n\n"
     if withheld_findings is not None:
         return prefix + f"Withheld findings: {withheld_findings}\n" + "Findings are held privately.\n\n" + marker
     prefix += "<details><summary>Reviewer's reply</summary>\n\n"
@@ -2553,7 +2575,7 @@ def _pr(repository: str, branch: str, number: int | None) -> dict[str, Any]:
             "--repo",
             repository,
             "--json",
-            "number,headRefOid,headRefName,state,labels,closingIssuesReferences",
+            "number,headRefOid,headRefName,state,labels,closingIssuesReferences,body",
         ]
     )
     if not isinstance(data, dict) or data.get("state") != "OPEN":
@@ -2927,6 +2949,7 @@ def require_review_round_within_budget(
     recording_seat: tuple[str, str] | None = None,
     recording_run: tuple[str, str] | None = None,
     approval_context: Callable[[str], dict[str, Any]] | None = None,
+    superseded: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Refuse a verdict that would open a review round beyond this PR's budget.
 
@@ -2935,8 +2958,9 @@ def require_review_round_within_budget(
     a later chunk of the same review, or a retried publication) open no new round.
     A dispatch reserves a round until its record proves there was no verdict.
     A verdict counts before publication. ``dispatched_heads`` returns the charged
-    and reserved heads other than ``sha``. Earlier PRs are not read: no GitHub listing finds them
-    reliably (search index lag, the 250-commit PR listing cap). Budget end is
+    and reserved heads other than ``sha``. The PRs this one supersedes are read only through its
+    body's ``Supersedes #N`` lines (``superseded``, :func:`superseded_rounds`): no GitHub listing finds
+    earlier PRs reliably (search index lag, the 250-commit PR listing cap). Budget end is
     never approval.
 
     A head that only merges the base branch cleanly after the last fully
@@ -2972,6 +2996,7 @@ def require_review_round_within_budget(
     decide = partial(
         _round_decision, comments, sha, login, budget=budget, pr=pr, prove_merge_only=prove_merge_only,
         repair=repair, repair_heads=repair_heads, approval_context=approval_context,
+        superseded=cache(superseded) if superseded is not None else None,
     )
     receipt = decide(recorded, heads, exempt_key)
     if uncharged is None or uncharged["head"] == sha or uncharged["head"] in heads:
@@ -2993,6 +3018,99 @@ def require_review_round_within_budget(
     return receipt
 
 
+# The label claude-cto puts on the one authorized replacement of a capped chain: its own budget starts there.
+CAP_CONTINUATION_LABEL = "review-cap-continuation"
+# How many superseded PRs one chain may read; a longer chain refuses instead of reading on.
+MAX_SUPERSEDED_PRS = 16
+
+
+def superseded_numbers(body: object, repository: str) -> tuple[int, ...]:
+    """The same-repository PR numbers a PR body supersedes, ascending.
+
+    One grammar with the publisher's duplicate-PR guard (``Supersedes #N``, ``owner/name#N`` or a pull URL of this
+    repository, outside Markdown code and comments), so the budget reads the predecessors the publisher accepted.
+    """
+    if not isinstance(body, str):
+        return ()
+    # The publisher builds on the review modules, so it is imported only here.
+    from lu_machinery.publish.github import _pr_supersedes_numbers
+
+    return tuple(sorted(_pr_supersedes_numbers(body, repository)))
+
+
+def superseded_rounds(
+    pr: Mapping[str, Any], *, repository: str, login: str, budget: int,
+    comments_of: Callable[[int], Sequence[Mapping[str, Any]]],
+    charged_of: Callable[[int, str, Sequence[Mapping[str, Any]]], Iterable[str]],
+) -> dict[str, Any]:
+    """The review rounds the PRs that ``pr`` supersedes already used, followed back through their own bodies.
+
+    The budget belongs to the work item, not to one PR (review policy section 4; #2316). Each superseded PR counts
+    the same evidence as its own budget: its trusted verdict heads and the heads its review runs charged or reserved
+    (``charged_of``, read by PR number and head branch), so a verdict that never reached GitHub still counts. Clean
+    merge and repair exemptions are not proven again, so the count is never lower than the rounds the chain spent.
+    A PR with ``CAP_CONTINUATION_LABEL`` starts its own budget, so the walk counts nothing before it. The walk stops
+    once the count reaches ``budget``. An unreadable or overlong chain refuses.
+    """
+    if CAP_CONTINUATION_LABEL in _label_names(pr.get("labels")):
+        return {"rounds": 0, "prs": [], "cap_continuation": True}
+    seen = {pr.get("number")}
+    queue = list(superseded_numbers(pr.get("body"), repository))
+    rows: list[dict[str, int]] = []
+    total = 0
+    while queue and total < budget:
+        number = queue.pop(0)
+        if number in seen:
+            continue
+        seen.add(number)
+        if len(rows) >= MAX_SUPERSEDED_PRS:
+            raise RecordError(
+                f"SUPERSEDE_CHAIN_UNREADABLE: more than {MAX_SUPERSEDED_PRS} superseded PRs; claude-cto decides "
+                "the continuation"
+            )
+        view = _run_json(["gh", "pr", "view", str(number), "--repo", repository, "--json",
+                          "number,body,labels,headRefName"])
+        branch = view.get("headRefName") if isinstance(view, dict) else None
+        if not isinstance(view, dict) or view.get("number") != number or not isinstance(branch, str) or not branch:
+            raise RecordError(f"SUPERSEDE_CHAIN_UNREADABLE: superseded PR #{number} is unreadable")
+        comments = comments_of(number)
+        heads = {marker["sha"] for _, marker in _trusted_markers(comments, login)} | set(
+            charged_of(number, branch, comments))
+        rows.append({"pr": number, "rounds": len(heads)})
+        total += len(heads)
+        if CAP_CONTINUATION_LABEL not in _label_names(view.get("labels")):
+            queue.extend(superseded_numbers(view.get("body"), repository))
+    return {"rounds": total, "prs": rows}
+
+
+def _superseded_reader(
+    adapter: GitHubAdapter, pr: Mapping[str, Any], *, repository: str, github_repository: str, task_root: Path,
+    login: str, budget: int,
+) -> Callable[[], dict[str, Any]]:
+    """:func:`superseded_rounds` of ``pr``, read when the decision needs it.
+
+    GitHub is read at ``github_repository`` (the active slug); task records use ``repository`` (the registry slug).
+    """
+
+    def comments_of(number: int) -> list[dict[str, Any]]:
+        try:
+            return adapter.comments(github_repository, number)
+        except SweepError as exc:
+            raise RecordError(f"SUPERSEDE_CHAIN_UNREADABLE: comment lookup failed for #{number}: {exc}") from exc
+
+    def charged_of(number: int, branch: str, comments: Sequence[Mapping[str, Any]]) -> frozenset[str]:
+        # The lineage reader builds on this module, so it is imported only when a chain is read.
+        from lu_machinery.review.review_lineage import dispatched_rounds, lineage_runs
+
+        with task_archive_lock(task_root):
+            records = _budget_review_records(task_root, repository)
+            runs = lineage_runs(task_root, repository=repository, number=number, branch=branch, records=records)
+        return frozenset(dispatched_rounds(runs=runs, comments=comments, login=login))
+
+    return partial(superseded_rounds, pr, repository=github_repository, login=login, budget=budget,
+                   comments_of=comments_of, charged_of=charged_of)
+
+
 def _round_decision(
     comments: Sequence[Mapping[str, Any]],
     sha: str,
@@ -3007,9 +3125,15 @@ def _round_decision(
     repair: Callable[[], dict[str, Any] | None] | None,
     repair_heads: frozenset[str],
     approval_context: Callable[[str], dict[str, Any]] | None = None,
+    superseded: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """:func:`require_review_round_within_budget`'s decision for one count of the charged heads."""
-    if len(heads) < budget:
+    """:func:`require_review_round_within_budget`'s decision for one count of the charged heads.
+
+    ``superseded`` returns the rounds the PRs this one supersedes already used (:func:`superseded_rounds`).
+    """
+    chain: dict[str, Any] = superseded() if superseded is not None else {"rounds": 0, "prs": []}
+    inherited = chain["rounds"]
+    if len(heads) + inherited < budget:
         return {}
     exempt = (
         budget_exempt_heads(comments, sha, login, prove=prove_merge_only, unrecorded=heads - recorded, approval_context=approval_context)
@@ -3019,7 +3143,7 @@ def _round_decision(
     if sha in exempt:
         return {"budget_exemption": {"reason": CLEAN_BASE_MERGE, **exempt[sha]}}
     counted = heads - set(exempt) - repair_heads
-    if len(counted) < budget:
+    if len(counted) + inherited < budget:
         return {}
     unrecorded = sorted(counted - recorded)
     if unrecorded:
@@ -3031,9 +3155,16 @@ def _round_decision(
         note += f" (and {len(exempt)} clean base merge head(s), which consume no round)"
     if exempt_key is not None:
         note += f" (the capability failure of {exempt_key[0]} consumes no round; its one replacement is spent)"
+    if inherited:
+        listed = ", ".join(f"#{row['pr']} {row['rounds']}" for row in chain["prs"])
+        note += (
+            f" (and the PRs it supersedes used {inherited} round(s): {listed}; only claude-cto authorizes a "
+            f"replacement's own budget, with the {CAP_CONTINUATION_LABEL} label)"
+        )
     exhausted = (
         f"REVIEW_BUDGET_EXHAUSTED: PR #{pr} already has verdicts at {len(counted)} heads{note} and its budget "
-        f"is {budget} rounds; budget end is never approval, escalate instead of recording round {len(counted) + 1}"
+        f"is {budget} rounds; budget end is never approval, escalate instead of recording round "
+        f"{len(counted) + inherited + 1}"
     )
     # Once per lineage: only a retry of the round already admitted at this head may run it again.
     if repair is not None and not repair_heads - {sha}:
@@ -3185,12 +3316,14 @@ def budget_admission(
     charging: Callable[[], _Charging] | None = None,
     recording_run: tuple[str, str] | None = None,
     recording_seat: tuple[str, str] | None = None,
+    superseded: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """The round decision for a verdict at ``sha``, shared by the recorder and ``budget-check``.
 
     It writes nothing; ``fetch=False`` also leaves the default-branch ref as it is.
     ``charging`` is the caller's own :func:`_charging` read, when it reports it too.
     ``recording_seat`` is the recorded reviewer's family and review profile, None at dispatch.
+    ``superseded`` returns the rounds the PRs this one supersedes used (:func:`superseded_rounds`).
     """
     rounds = charging or cache(partial(
         _charging,
@@ -3243,6 +3376,7 @@ def budget_admission(
         exemption=lambda: rounds().exemption,
         recording_seat=recording_seat,
         recording_run=recording_run,
+        superseded=superseded,
     )
     if recovery is not None:
         receipt["provider_crash_recovery"] = recovery
@@ -3666,9 +3800,13 @@ def _emit_review_round(task: Mapping[str, Any], task_root: Path, *, number: int,
 # A later review contests an author's outcome label with this line in its reply's ``overall.explanation``.
 _CONTEST_LINE = re.compile(r"^[ \t]*CONTEST[ \t]+([A-Za-z0-9][A-Za-z0-9._:-]{0,63})[ \t]*:[ \t]*\S", re.MULTILINE)
 MAX_EVIDENCE_CHARS = 500
-# The findings a CHANGES_REQUESTED review blocks with, and so the ones an author labels: every reachable P0-P2
-# finding is an in-scope blocker (review policy section 3); a P3-only reply is published as an approval.
+# The priorities an author labels, and the only ones that can block besides a security finding (review policy
+# section 3). A P0-P2 finding blocks only when it names its trigger and its origin (:func:`_follow_up`).
 LABELLED_PRIORITIES = frozenset({"P0", "P1", "P2"})
+# Review policy section 3 rule 1: the trace every blocking P0-P2 finding gives as its ``trigger``.
+TRIGGER_KEYS = ("actor", "entry_point", "producer", "consequence")
+# Findings that keep their own blocking rule: security (rule 2) and low-signal tests (rule 6, cited by category).
+OWN_RULE_CATEGORIES = frozenset({"security", "tests"})
 
 
 def _structured_reply(reply: str) -> tuple[Mapping[str, Any], Any] | None:
@@ -3681,42 +3819,45 @@ def _structured_reply(reply: str) -> tuple[Mapping[str, Any], Any] | None:
     return (payload, evidence) if evidence is not None and isinstance(payload, Mapping) else None
 
 
-# Values that state no evidence, on top of the review contract's placeholders (``_is_placeholder``). This is a floor,
-# not a complete vocabulary: the C-9230 held-out audit decides completeness before any enforcement reads the record.
+# Values that state no evidence, on top of the review contract's placeholders (``_is_placeholder``).
 _NO_EVIDENCE = frozenset({
     "n/a", "na", "n.a", "none", "null", "nil", "nothing", "no", "unknown", "not known", "not applicable",
     "not given", "not provided", "not available", "tbd", "todo", "?", "-", "--", "—", "–",
 })
 
 
-def _would_downgrade(reply: str) -> tuple[str, ...]:
-    """Shadow record (#1942): the non-security P0-P2 findings review policy section 3 rule 3 would make follow-ups.
+def _evidence(value: Any) -> bool:
+    """A field value that states evidence: a string that is no placeholder and no ``_NO_EVIDENCE`` word."""
+    return (
+        isinstance(value, str) and not _is_placeholder(value)
+        and value.strip().rstrip(".").strip().casefold() not in _NO_EVIDENCE
+    )
 
-    A finding qualifies only when its origin is ``pre_existing`` with evidence that it lies outside the frozen
-    obligation, and it names its trigger. A missing, null or placeholder value (the review contract's
-    ``_is_placeholder`` or ``_NO_EVIDENCE``) never qualifies a finding; a strict-schema provider such as Codex must send every key, so null
-    means not given. Which findings block is unchanged.
+
+def _follow_up(finding: Mapping[str, Any]) -> bool:
+    """A P0-P2 finding of a schema-valid reply that cannot block, so it is a follow-up (review policy section 3).
+
+    It blocks only when it names its whole trigger (rule 1) and its origin (rule 3), and that origin is no
+    ``pre_existing`` defect with evidence that it lies outside the frozen obligation. A missing, null or placeholder
+    value names nothing; a strict-schema provider such as Codex sends every key, so null means not given. Security
+    (rule 2) and test (rule 6) findings keep their own rules and always block.
     """
+    if finding["priority"] not in LABELLED_PRIORITIES or finding["category"] in OWN_RULE_CATEGORIES:
+        return False
+    trigger, origin = finding.get("trigger"), finding.get("origin")
+    if not isinstance(trigger, Mapping) or not all(_evidence(trigger.get(key)) for key in TRIGGER_KEYS):
+        return True
+    if not isinstance(origin, Mapping):
+        return True
+    return origin.get("kind") == "pre_existing" and _evidence(origin.get("outside_obligation"))
+
+
+def _follow_up_ids(reply: str) -> tuple[str, ...]:
+    """The P0-P2 findings of a schema-valid reply that are follow-ups (:func:`_follow_up`), in reply order."""
     structured = _structured_reply(reply)
     if structured is None:
         return ()
-
-    def evidence(value: Any) -> bool:
-        return (
-            isinstance(value, str) and not _is_placeholder(value)
-            and value.strip().rstrip(".").strip().casefold() not in _NO_EVIDENCE
-        )
-
-    return tuple(
-        finding["id"] for finding in structured[0]["findings"]
-        if finding["category"] != "security"
-        and finding["priority"] in LABELLED_PRIORITIES
-        and isinstance(origin := finding.get("origin"), Mapping)
-        and origin["kind"] == "pre_existing"
-        and evidence(origin.get("outside_obligation"))
-        and isinstance(trigger := finding.get("trigger"), Mapping)
-        and all(evidence(trigger[key]) for key in ("actor", "entry_point", "producer", "consequence"))
-    )
+    return tuple(finding["id"] for finding in structured[0]["findings"] if _follow_up(finding))
 
 
 def _blocking_finding_ids(reply: str) -> frozenset[str] | None:
@@ -3818,7 +3959,8 @@ def record_finding_outcome(
         raise RecordError("review reply has no structured findings: only code-review-findings.v1 findings take a label")
     if finding_id is not None and finding_id not in (blocking or ()):
         raise RecordError(f"finding {finding_id!r} is not a blocking finding of review {task_id}")
-    if finding_id is None and blocking:
+    # A follow-up blocks nothing, so a verdict whose findings are all follow-ups takes a verdict label.
+    if finding_id is None and (blocking or frozenset()) - set(_follow_up_ids(reply)):
         raise RecordError("pass --finding for each blocking finding of the published verdict")
     repository, reviewed = task.get("repository"), task.get("worktree_base_sha")
     if not isinstance(repository, str) or not isinstance(reviewed, str) or not SHA.fullmatch(reviewed):
@@ -4331,11 +4473,10 @@ def read_verdict(
                     "label": None,
                     "contested": False,
                 })
-    if pub["verdict"] == "CHANGES_REQUESTED":
-        shadow = set(_would_downgrade(reply))
-        for entry in findings_out:
-            if entry["finding_id"] in shadow:
-                entry["would_downgrade"] = True
+    follow_ups = set(_follow_up_ids(reply))
+    for entry in findings_out:
+        if entry["finding_id"] in follow_ups:
+            entry["follow_up"] = True
     result: dict[str, Any] = {
         "task": task_id,
         "repository": pub["repository"],
@@ -4800,7 +4941,7 @@ def record(
     reply = repository_relative_reply(reply, task=task, primary_root=review_root)
     chunk = _item_chunk(task, reply, verdict, source_claims_validated=ukrainian and verdict == "APPROVED")
     scope_commits = tuple(commit.sha for commit in scope.commits) if mixed_pair else None
-    comment_fields = dict(
+    comment_fields: dict[str, Any] = dict(
         sha=sha,
         task_id=task_id,
         started=started,
@@ -4839,18 +4980,21 @@ def record(
         if review_mode == "red_team":
             require_no_outside_rejection(comments, sha)
             require_no_outside_review_in_flight(task_root, repository, sha)
+        budget = repository_review_rounds(repository, tier=tier)
         budget_receipt = budget_admission(
             repository=repository,
             number=number,
             branch=branch,
             sha=sha,
-            budget=repository_review_rounds(repository, tier=tier),
+            budget=budget,
             comments=comments,
             login=login,
             task_root=task_root,
             review_root=review_root,
             recording_run=(task_id, task["run_nonce"]) if isinstance(task.get("run_nonce"), str) else None,
             recording_seat=(family, "ukrainian" if ukrainian else "code"),
+            superseded=_superseded_reader(adapter, current, repository=repository, github_repository=github.active,
+                                          task_root=task_root, login=login, budget=budget),
         )
         from lu_machinery.review.repair_round import (
             receipt_at,
@@ -4904,6 +5048,9 @@ def record(
                         raise RecordError("existing verdict marker was edited or conflicts with task")
                     existing = item
                     break
+        if existing_verdict in REJECTED:
+            # A rejection already on the PR (an earlier recorder, or an approval gate that refused) is kept on retry.
+            publish_p3_approval = False
         if verdict == "APPROVED" or publish_p3_approval:
             # A P3-only rejection can publish as an approval only when this reply clears every approval-only gate.
             # Check inherited security under the PR lock so a finding just posted still binds.
@@ -4931,7 +5078,7 @@ def record(
             _require_prior_outcomes(
                 task_root, repository=repository, number=number, head=sha, comments=comments, login=login,
             )
-        residuals = _p3_finding_ids(reply) if verdict == "APPROVED" else ()
+        residuals = _follow_up_residuals(reply) if verdict == "APPROVED" else ()
         comment_fields.update(verdict=verdict, residuals=residuals)
         comment = build_comment(**comment_fields)
         destination = normalize_repository(github.active)
@@ -4960,10 +5107,16 @@ def record(
                 # leave a published blocker with no outcome requirement.
                 try:
                     req_model = model_stats_rows.model_id(model)
+                    # A follow-up blocks nothing, so it needs no outcome before the next round. A requirement an
+                    # earlier recorder stored for this run before its post failed is immutable: reuse it on retry.
+                    stored, _ = model_stats_rows.read_verdict_outcomes(task_root.parent)
+                    required = stored.get(model_stats_rows.verdict_outcome_key(
+                        {"task_id": task_id, "repository": repository, "pr": number, "head": sha}, started))
                     requirement = model_stats_rows.verdict_outcome(
                         task_id=task_id, repository=repository, pr=number, head=sha, started_at=started,
                         recorded_at=datetime.now(UTC).isoformat(),
-                        finding_ids=sorted(_blocking_finding_ids(reply) or ()),
+                        finding_ids=list(required) if required is not None else sorted(
+                            set(_blocking_finding_ids(reply) or ()) - set(_follow_up_ids(reply))),
                         reviewer_model=None if req_model == "unknown" else req_model,
                     )
                     model_stats_rows.record_finding_outcomes(
@@ -5061,9 +5214,9 @@ def record(
         "publication_marker": publication_marker,
     }
     if residuals:
-        result["residuals"] = list(residuals)
-    if verdict == "CHANGES_REQUESTED" and (would_downgrade := _would_downgrade(reply)):
-        result["would_downgrade"] = list(would_downgrade)
+        result["residuals"] = [finding_id for finding_id, _ in residuals]
+    if follow_ups := _follow_up_ids(reply):
+        result["follow_ups"] = list(follow_ups)
     if contests is not None:
         result["outcome_contests"] = contests
     if resolutions is not None:
@@ -5096,7 +5249,8 @@ def budget_check(
     # Local records and lineage use the registry slug; GitHub is read at the active slug.
     github = _review_github(repository)
     repository = github.stored
-    pr = _run_json(["gh", "pr", "view", str(number), "--repo", github.active, "--json", "headRefOid,headRefName,state"])
+    pr = _run_json(["gh", "pr", "view", str(number), "--repo", github.active, "--json",
+                    "number,headRefOid,headRefName,state,body,labels"])
     if not isinstance(pr, dict) or pr.get("state") != "OPEN":
         raise RecordError(f"PR #{number} is not open")
     sha, branch = pr.get("headRefOid"), pr.get("headRefName")
@@ -5128,6 +5282,8 @@ def budget_check(
             sha=sha,
         )
     )
+    superseded = cache(_superseded_reader(adapter, pr, repository=repository, github_repository=github.active,
+                                          task_root=task_root, login=login, budget=budget))
     receipt = budget_admission(
         repository=repository,
         number=number,
@@ -5140,6 +5296,7 @@ def budget_check(
         review_root=review_root,
         fetch=False,
         charging=charging,
+        superseded=superseded,
     )
     _require_prior_outcomes(
         task_root, repository=repository, number=number, head=sha, comments=comments, login=login,
@@ -5163,6 +5320,14 @@ def budget_check(
     }
     if uncharged is not None:
         result["uncharged_capability_failure"] = uncharged
+    # The round this head opens or already holds, counting the superseded PRs (release_cut and briefs read these).
+    inherited = superseded()["rounds"] if superseded_numbers(pr.get("body"), github.active) else 0
+    result["rounds_used"] = len((heads | set(unrecorded)) - {sha}) + inherited
+    result["final_round"] = (
+        result["rounds_used"] + 1 >= budget or "repair_round" in receipt or "budget_exemption" in receipt
+    )
+    if inherited or superseded_numbers(pr.get("body"), github.active):
+        result["superseded"] = superseded()
     return result
 
 
@@ -5235,7 +5400,8 @@ def dispatch_budget_check(
         return budget_check(repository, number, task_root=task_root, head=head)
     budget = repository_review_rounds(repository, tier=None if number is not None else "medium")
     heads = dispatched_rounds(runs=runs, comments=(), login="")
-    if len(heads) < budget:
+    # Only the full check reads the rounds a replacement PR's superseded chain used (#2316).
+    if len(heads) < budget and (number is None or not _inherits_rounds(repository, number)):
         return None
     # A head already counted opens no round, unless only zero-finding BLOCKEDs count there: those may be
     # the lineage's uncharged capability failure, which only the PR's comments and rulings decide (#12717).
@@ -5247,6 +5413,16 @@ def dispatch_budget_check(
             f"its budget is {budget} rounds; budget end is never approval, escalate instead"
         )
     return budget_check(repository, number, task_root=task_root, head=head)
+
+
+def _inherits_rounds(repository: str, number: int) -> bool:
+    """Whether PR ``number`` supersedes another PR without claude-cto's ``CAP_CONTINUATION_LABEL``."""
+    active = _review_github(repository).active
+    view = _run_json(["gh", "pr", "view", str(number), "--repo", active, "--json", "body,labels"])
+    if not isinstance(view, dict):
+        raise RecordError(f"PR #{number} is unreadable")
+    return (bool(superseded_numbers(view.get("body"), active))
+            and CAP_CONTINUATION_LABEL not in _label_names(view.get("labels")))
 
 
 RECORDER_COMMAND = '"$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict'
@@ -5352,9 +5528,9 @@ def republish_withheld(
         chunk = _item_chunk(
             task, reply, review.verdict, source_claims_validated=review.ukrainian and review.verdict == "APPROVED",
         )
-        residuals = _p3_finding_ids(reply) if verdict == "APPROVED" else ()
+        residuals = _follow_up_residuals(reply) if verdict == "APPROVED" else ()
         if verdict != review.verdict and not residuals:
-            raise RecordError("legacy approval has no sealed P3 findings")
+            raise RecordError("legacy approval has no sealed follow-up findings")
         comment_fields = dict(
             sha=review.sha,
             task_id=task_id,
