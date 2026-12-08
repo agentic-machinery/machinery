@@ -90,7 +90,7 @@ One exact-head cross-family review per change (owner decision C-5345, 2026-11-12
 
 **Severity calibration.** Every reviewer model applies the same rules. List the findings that
 block first, then the P3 notes. The recorder does not read `trigger` or `origin` to pick
-blockers; the priority you set does.
+blockers; the priority you set does, and a security finding blocks at any priority.
 
 - P2, blocks: a supported command fails on state our own writer leaves after an interrupted
   write. P3: the same reader fails on a record built by hand with a field our writer never emits.
