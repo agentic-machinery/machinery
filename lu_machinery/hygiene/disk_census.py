@@ -12,7 +12,11 @@ A file with several hard links (uv links its cache into every virtual environmen
 counts ``blocks / links`` at each link, so its bytes split between the categories
 that hold its links and are never counted twice. A walk stays on its filesystem
 and never follows a symbolic link. A category path inside another category's path
-belongs to the more specific category: the outer walk skips it.
+belongs to the more specific category: the outer walk skips it. Configured paths
+are opened component by component without following a link, so they must be the
+real, link-free paths: a filesystem path that is not fails the census
+(``filesystem_root_unreadable``), and a category path that is not is counted as
+unreadable and left unwalked.
 
 Category paths are host configuration, read from a host-local settings file
 (``--settings``, else ``$LU_DISK_CENSUS_SETTINGS``, else
@@ -264,14 +268,19 @@ def load_settings(path: Path) -> Settings:
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 
 
-def _open_dir(path: str) -> int:
-    """A descriptor for directory ``path``, opened one component at a time without following any symlink.
+def _components(path: str) -> list[str]:
+    return [part for part in path.split("/") if part]
 
-    A component that is (or becomes) a symbolic link fails the open instead of leading elsewhere.
+
+def _open_dir(parts: list[str], base_fd: int | None = None) -> int:
+    """A descriptor for the directory ``parts`` below ``base_fd`` (else ``/``), one component at a time.
+
+    No symbolic link is followed: a component that is (or becomes) one fails the open instead of
+    leading elsewhere, so a path inside the walked tree cannot be redirected by whoever writes there.
     """
-    fd = os.open("/", _DIR_FLAGS)
+    fd = os.open("/", _DIR_FLAGS) if base_fd is None else os.dup(base_fd)
     try:
-        for part in [p for p in path.split("/") if p]:
+        for part in parts:
             child = os.open(part, _DIR_FLAGS, dir_fd=fd)
             os.close(fd)
             fd = child
@@ -383,16 +392,20 @@ class _Walker:
 
 
 def _resolve_roots(
-    fs: FilesystemSettings, dev: int, categories: list[CategoryResult], walker: _Walker,
+    fs: FilesystemSettings, root_fd: int, root_info: os.stat_result, categories: list[CategoryResult],
+    walker: _Walker,
 ) -> tuple[list[_Root], str]:
-    """Open every category path without following a symlink below its configured (resolved) location."""
+    """Open every category path from the filesystem root's descriptor, following no symlink on the way.
+
+    A path that is a symlink, or whose directory is already a root (a bind mount of another path),
+    is counted as unreadable and not walked, so no directory is walked twice.
+    """
     roots: list[_Root] = []
     for index, category in enumerate(fs.categories):
         for configured in category.paths:
-            path = os.path.realpath(configured)
-            parent, name = os.path.split(path)
+            *parents, name = _components(os.path.relpath(configured, fs.path))  # settings keep it below
             try:
-                parent_fd = _open_dir(parent)
+                parent_fd = _open_dir(parents, root_fd)
             except FileNotFoundError:
                 categories[index].missing_paths += 1
                 continue
@@ -409,11 +422,15 @@ def _resolve_roots(
                 os.close(parent_fd)
                 categories[index].unreadable_paths += 1
                 continue
-            if info.st_dev != dev:
+            if info.st_dev != root_info.st_dev:
                 os.close(parent_fd)
                 for root in roots:
                     os.close(root.fd)
                 return [], REASON_OFF_FILESYSTEM
+            if stat.S_ISLNK(info.st_mode):
+                os.close(parent_fd)  # not followed; the link itself stays with whatever holds its directory
+                categories[index].unreadable_paths += 1
+                continue
             if stat.S_ISDIR(info.st_mode):
                 try:
                     fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
@@ -423,15 +440,23 @@ def _resolve_roots(
                 finally:
                     os.close(parent_fd)
                 opened = os.fstat(fd)
-                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
-                    os.close(fd)  # replaced between the stat and the open
+                key = (opened.st_dev, opened.st_ino)
+                # Replaced between the stat and the open, or the same directory as the filesystem root or another root.
+                if (key != (info.st_dev, info.st_ino) or key == (root_info.st_dev, root_info.st_ino)
+                        or key in walker.prune_dirs):
+                    os.close(fd)
                     categories[index].unreadable_paths += 1
                     continue
-                walker.prune_dirs.add((opened.st_dev, opened.st_ino))
+                walker.prune_dirs.add(key)
                 roots.append(_Root(index, fd, None, opened))
             else:
                 here = os.fstat(parent_fd)
-                walker.prune_entries.add((here.st_dev, here.st_ino, name))
+                entry = (here.st_dev, here.st_ino, name)
+                if entry in walker.prune_entries:
+                    os.close(parent_fd)  # the same entry reached through a second path
+                    categories[index].unreadable_paths += 1
+                    continue
+                walker.prune_entries.add(entry)
                 roots.append(_Root(index, parent_fd, name, info))
     return roots, REASON_NONE
 
@@ -442,14 +467,14 @@ def _census_filesystem(
     deadline: float,
     now: float,
     clock: Callable[[], float],
-    statvfs: Callable[[str], Any],
+    statvfs: Callable[[int], Any],
 ) -> FilesystemResult:
     result = FilesystemResult(fs.name)
     categories = [CategoryResult(c.name, c.retention_days) for c in fs.categories]
     unclassified = CategoryResult(UNCLASSIFIED, None)
     result.categories = [*categories, unclassified]
     try:
-        root_fd = _open_dir(os.path.realpath(fs.path))
+        root_fd = _open_dir(_components(fs.path))  # the configured path, symlink-free
     except OSError:
         result.reason = REASON_ROOT
         return result
@@ -457,7 +482,7 @@ def _census_filesystem(
     try:
         root_info = os.fstat(root_fd)
         walker = _Walker(root_info.st_dev, deadline, clock)
-        roots, reason = _resolve_roots(fs, root_info.st_dev, categories, walker)
+        roots, reason = _resolve_roots(fs, root_fd, root_info, categories, walker)
         if reason != REASON_NONE:
             result.reason = reason
             return result
@@ -480,6 +505,10 @@ def _census_filesystem(
         except _WalkFailed:
             result.reason = REASON_WALK
         result.unreadable_dirs = walker.unreadable_dirs + sum(c.unreadable_paths for c in categories)
+        try:
+            usage = statvfs(root_fd)  # the filesystem actually walked, not the path read again
+        except OSError:
+            usage = None
     finally:
         for root in roots:
             os.close(root.fd)
@@ -488,13 +517,11 @@ def _census_filesystem(
         if category.complete and category.retention_days is not None:
             # A confirmed empty category has 0 bytes over its limit; an unreadable path leaves it unknown.
             category.over_limit_bytes = None if category.unreadable_paths else (category.over_limit_bytes or 0.0)
-    try:
-        usage = statvfs(fs.path)
-        result.size_bytes = int(usage.f_blocks * usage.f_frsize)
-        result.used_bytes = int((usage.f_blocks - usage.f_bfree) * usage.f_frsize)
-    except OSError:
+    if usage is None:
         result.reason = result.reason if result.reason != REASON_NONE else REASON_STATVFS
         return result
+    result.size_bytes = int(usage.f_blocks * usage.f_frsize)
+    result.used_bytes = int((usage.f_blocks - usage.f_bfree) * usage.f_frsize)
     if result.reason != REASON_NONE:
         return result
     unmeasured = result.used_bytes - result.measured_bytes()
@@ -522,7 +549,7 @@ def run_census(
     *,
     now: float | None = None,
     clock: Callable[[], float] = time.monotonic,
-    statvfs: Callable[[str], Any] = os.statvfs,
+    statvfs: Callable[[int], Any] = os.statvfs,
 ) -> list[FilesystemResult]:
     """Measure every configured filesystem within the settings' time budget."""
     wall = time.time() if now is None else now

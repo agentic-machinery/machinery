@@ -590,7 +590,7 @@ def _disk_servers(current: list[dict], week_ago: list[dict], *, now: float) -> d
             raise _InvalidSeries("duplicate")  # two exporters report one server
         seen.add(key)
         server = servers.setdefault(labels["server"], {"run": {}, "filesystems": {}})
-        if name in _DISK_SERVER_METRICS and "filesystem" not in labels:
+        if name in _DISK_SERVER_METRICS and "filesystem" not in labels and "category" not in labels:
             server["run"][name] = value
         elif name in _DISK_FILESYSTEM_METRICS and "filesystem" in labels and "category" not in labels:
             fs = server["filesystems"].setdefault(labels["filesystem"], {"values": {}, "categories": {}})
