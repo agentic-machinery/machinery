@@ -5,8 +5,8 @@ import contextlib
 import hashlib
 import json
 import os
+import selectors
 import shlex
-import select
 import shutil
 import signal
 import socket
@@ -918,7 +918,10 @@ def test_settlement_keeps_a_scratch_holding_a_socket_fifo_agent_entry_or_held_pa
                   "ctypes.CDLL(None).pthread_exit(None)\n")):
         holder = subprocess.Popen([sys.executable, "-c", code, str(held)], stdout=subprocess.PIPE)
         try:
-            ready, _, _ = select.select([holder.stdout], [], [], 30)
+            assert holder.stdout is not None
+            with selectors.PollSelector() as selector:
+                selector.register(holder.stdout, selectors.EVENT_READ)
+                ready = selector.select(30)
             assert ready and holder.stdout.readline() == b"\n", "the holder never reported its open file"
             record = settle("in_use")
             assert record["task_scratch_disposition_reason"].endswith("1 live process(es) hold part of it")
@@ -938,7 +941,10 @@ def test_settlement_keeps_a_scratch_holding_a_socket_fifo_agent_entry_or_held_pa
     for opened, expected in ((tree / "linked.so", "in_use"), (cache, "removed")):
         holder = subprocess.Popen([sys.executable, "-c", code, str(opened)], stdout=subprocess.PIPE)
         try:
-            ready, _, _ = select.select([holder.stdout], [], [], 30)
+            assert holder.stdout is not None
+            with selectors.PollSelector() as selector:
+                selector.register(holder.stdout, selectors.EVENT_READ)
+                ready = selector.select(30)
             assert ready and holder.stdout.readline() == b"\n", "the holder never reported its open file"
             record = settle(expected)
         finally:

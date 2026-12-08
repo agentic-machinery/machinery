@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import os
-import select
+import selectors
 import subprocess
 import sys
 import threading
@@ -90,21 +90,23 @@ def test_pty_master_read_returns_eof_or_eio_on_child_exit(clean_env, tmp_path):
         data = b""
         deadline = time.monotonic() + 60.0
         saw_eof = False
-        while time.monotonic() < deadline:
-            if not select.select([stdout_fd], [], [], max(0, deadline - time.monotonic()))[0]:
-                break
-            try:
-                chunk = os.read(stdout_fd, 4096)
-            except OSError as exc:
-                # Linux raises EIO on slave close — that IS the EOF signal.
-                assert exc.errno == _errno.EIO, f"unexpected errno: {exc.errno}"
-                saw_eof = True
-                break
-            if not chunk:
-                # macOS path: empty bytes signal EOF.
-                saw_eof = True
-                break
-            data += chunk
+        with selectors.PollSelector() as selector:
+            selector.register(stdout_fd, selectors.EVENT_READ)
+            while time.monotonic() < deadline:
+                if not selector.select(max(0, deadline - time.monotonic())):
+                    break
+                try:
+                    chunk = os.read(stdout_fd, 4096)
+                except OSError as exc:
+                    # Linux raises EIO on slave close — that IS the EOF signal.
+                    assert exc.errno == _errno.EIO, f"unexpected errno: {exc.errno}"
+                    saw_eof = True
+                    break
+                if not chunk:
+                    # macOS path: empty bytes signal EOF.
+                    saw_eof = True
+                    break
+                data += chunk
         proc.wait(timeout=5.0)
         assert b"done" in data, f"missed 'done' marker: {data!r}"
         assert saw_eof, "expected EOF / EIO after child exit"
