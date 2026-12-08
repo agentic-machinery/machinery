@@ -1056,10 +1056,13 @@ def _dispatch(args) -> int:
         raise ValueError("pinned head must be a full commit SHA")
     if placed:
         with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
-            if not agy_sandbox.public_repository(github) or git.verification_origin(repo) not in git.canonical_origins(info):
+            if not agy_sandbox.public_repository(github):
+                raise placement.PlacementError("placement_repo_private_unsupported")
+            origin = git.verification_origin(repo)
+            if origin not in git.canonical_origins(info):
                 raise placement.PlacementError("placement_repo_private_unsupported")
             base_sha = git._git(repo, "rev-parse", "--verify", "--end-of-options", f"{args.base}^{{commit}}", isolate=True)
-            prepare_placement = {"branch": branch, "origin_url": f"https://github.com/{github}.git", "head": sha, "base": base_sha}
+            prepare_placement = {"branch": branch, "origin_url": origin, "head": sha, "base": base_sha}
     if review_pr is not None and args.pinned_head:
         args.pinned_head = args.pinned_head.lower()
     prompt_path = _PromptPath(path.with_suffix(".prompt"))

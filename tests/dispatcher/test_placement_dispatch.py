@@ -21,7 +21,7 @@ PEER = "review-peer"
 TASK = "placed-review"
 MODEL = CURRENT_SOL
 REPO = "sample-org/public-repo"
-ORIGIN = f"https://github.com/{REPO}.git"
+ORIGIN = f"git@github.com:{REPO}.git"
 WHEEL = "a" * 64
 pytestmark = pytest.mark.usefixtures("configured_roots")
 
@@ -42,6 +42,7 @@ class Hands(placement.InProcessHands):
                 "available_cpu": 4, "ops_slice_memory_bytes": 0, "runner_slice_memory_bytes": 8}
 
     def prepare(self, h, task_id, nonce, spec):
+        assert spec["origin_url"] == ORIGIN
         if self.fail_prepare:
             self.reachable = False
         return super().prepare(h, task_id, nonce, spec)
