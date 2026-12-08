@@ -312,6 +312,78 @@ def test_settlement_reemitted_later_counts_in_its_finish_window(
     assert replayed["status"] == "timeout"
 
 
+def test_settled_timeouts_are_classified_under_distinct_failure_codes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: settled timeouts are classified as generic failures."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from lu_machinery.agent_runtime.adapters.grok_build import GrokBuildAdapter
+    from lu_machinery.api import telemetry_router
+    from lu_machinery.api.monitor_context import fixture_context
+    from lu_machinery.dispatcher.providers import grok
+
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    ctx = fixture_context(tmp_path)
+    ctx.roots.batch_state_dir.mkdir()
+    deadline = {"error_kind": "retry_deadline", "message": "The model did not answer within 300s, the headless retry deadline."}
+    grok_error = grok.parse("", json.dumps(deadline), 1, None).error
+    grok_review_code = GrokBuildAdapter().parse_response(
+        stdout="", stderr=json.dumps(deadline), returncode=1, output_file=None,
+    ).failure_code
+    grok_tool_output = grok.parse("", json.dumps({"type": "tool_result", **deadline}), 1, None).error
+    cases = (
+        ("process-deadline", {"status": "timeout", "error": "process deadline exceeded"}),
+        ("deadline-with-child", {"status": "timeout", "kill_reason": "hard_timeout",
+                                 "error": "orphaned_child_tasks: child; process deadline exceeded"}),
+        ("initial-response", {"status": "timeout", "kill_reason": "initial_response_timeout"}),
+        ("stdout-silence", {"status": "timeout", "error": "stdout_silence_timeout fired after 3600s without stdout output"}),
+        ("scope-runtime", {"status": "timeout", "kill_reason": "scope_runtime_max_timeout"}),
+        ("placed-deadline", {"status": "timeout", "error": "placed provider deadline exceeded"}),
+        ("admission-lock", {"status": "failed", "never_started_reason": "admission_capacity",
+                            "error": "admission_capacity: ❌ dispatch admission lock unavailable: "
+                                     "another dispatch held /fixture/.lock for more than 60s; retry the dispatch"}),
+        ("worktree-lock", {"status": "failed", "never_started_reason": "setup_refusal",
+                           "error": "setup_refusal: worktree lock for /fixture/tree still held by another process after 30s"}),
+        ("repository-lock", {"status": "failed", "never_started_reason": "setup_refusal",
+                             "error": "setup_refusal: dispatcher worktree attachment lock busy"}),
+        ("provider-deadline", {"status": "failed", "agent": "grok", "error": grok_error}),
+        ("provider-review-deadline", {"status": "failed", "agent": "grok", "error": grok_review_code}),
+        ("provider-tool-output", {"status": "failed", "agent": "grok", "error": grok_tool_output}),
+        ("startup-gate", {"status": "no_deliverable", "timeout_code": "startup_gate_timeout"}),
+        ("untyped-startup-gate", {"status": "no_deliverable", "no_deliverable_reason": "no_commits_or_unknown",
+                                  "final_text": "The session gate timed out (rc=124)"}),
+        ("delivered", {"status": "done", "timeout_code": "startup_gate_timeout"}),
+        ("legacy-unknown", {"status": "timeout"}),
+    )
+    for task_id, record in cases:
+        fixtures._settle(ctx.roots.batch_state_dir, NOW, task_id=task_id, run_nonce="r1", repo="pub", **record)
+
+    app = FastAPI()
+    app.include_router(telemetry_router.router)
+    app.dependency_overrides[telemetry_router.get_ctx] = lambda: ctx
+    response = TestClient(app).get("/api/telemetry/v1/errors?hours=24")
+    assert response.status_code == 200
+    result = response.json()["result"]
+    assert result["failures_by_code"] == {
+        "admission:admission_lock_timeout": 1,
+        "admission:worktree_lock_timeout": 2,
+        "run:failed": 1,
+        "run:initial_response_timeout": 1,
+        "run:no_commits_or_unknown": 1,
+        "run:placed_provider_deadline_timeout": 1,
+        "run:process_deadline_timeout": 2,
+        "run:provider_retry_deadline_timeout": 2,
+        "run:scope_runtime_max_timeout": 1,
+        "run:startup_gate_timeout": 1,
+        "run:stdout_silence_timeout": 1,
+        "run:timeout": 1,
+    }
+    assert "/fixture/.lock" not in json.dumps(result)
+    assert "/fixture/tree" not in json.dumps(result)
+
+
 def test_unknown_is_never_reported_as_zero(batch_state: Path) -> None:
     """Defect class: an empty window, damaged counters or an unbound CI attempt read as zero or as passing."""
     empty = query.capacity(_public(batch_state), since=(NOW - timedelta(minutes=1)).isoformat())["result"]

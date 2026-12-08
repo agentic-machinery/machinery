@@ -285,7 +285,7 @@ def _outcome(event: Mapping[str, Any]) -> str:
             legacy_error = str(event.get("error") or "").partition(":")[0]
             if event.get("delegated_children") or "orchestrator_orphaned_children" in (cause, legacy_error):
                 return "delegated"
-            if not cause and not event.get("never_started_reason"):
+            if not cause and not event.get("never_started_reason") and not event.get("timeout_code"):
                 return "unknown"
         return "ok" if status == "done" else "failed"
     if kind == emit.REVIEW_EVENT:
@@ -305,7 +305,7 @@ def _outcome(event: Mapping[str, Any]) -> str:
 def _failure_code(event: Mapping[str, Any]) -> str:
     if _reason_unknown(event):
         return "reason_unknown"
-    code = (event.get("never_started_reason") or event.get("settle_cause")
+    code = (event.get("timeout_code") or event.get("never_started_reason") or event.get("settle_cause")
             or event.get("status") or event.get("conclusion"))
     return code if isinstance(code, str) else "failed"
 
