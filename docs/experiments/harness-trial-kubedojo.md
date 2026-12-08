@@ -233,8 +233,8 @@ Each number below was read in the original post on 2026-12-08:
 ## Appendix A: report command
 
 The frozen baseline inputs are in this task's artifact archive
-`harness-trial-baseline-2026-12-08.tar.gz` (sha256 `8981b8a5…3723`). The archive also holds this
-script, the vendor audit files and a `MANIFEST.sha256`; `store.json` has sha256 `54df50d5…7d6f`.
+`harness-trial-baseline-2026-12-08.tar.gz` (sha256 `4e4561c0…a335`). The archive also holds this
+script, the vendor audit files and a `MANIFEST.sha256`; `store.json` has sha256 `4ef29341…1be3`.
 
 Save the script below as `harness_trial_report.py` outside any checkout. Run it with the project
 interpreter, where the dispatch, Fleet Comms, `lu-driver-state` and `gh` commands work:
@@ -285,9 +285,11 @@ def collect(a):
     listing = json.loads(run(PY, "-I", "-m", "lu_machinery.dispatch", "list", "--all"))
     names = {name(r) for r in listing if lane(r)}  # lane identities, whenever they were dispatched
     store = [r for r in listing if (lane(r) or r.get("repo") in KD_REPOS) and inw(when(r))]
+    # GitHub ranges include both ends, so every GitHub row is filtered again with the half-open window.
     landed = [dict(pr, repo=key) for key, slug in KD_REPOS.items()  # GitHub merge time: no closeout lag, no retention
               for pr in json.loads(run("gh", "pr", "list", "-R", slug, "--state", "merged", "--limit", "1000",
-                                       "--search", f"merged:{a.since}Z..{a.until}Z", "--json", "number,mergedAt"))]
+                                       "--search", f"merged:{a.since}Z..{a.until}Z", "--json", "number,mergedAt"))
+              if inw(pr["mergedAt"])]
     def inbox(recipient):
         rows = json.loads(run(PY, "-I", "-m", "lu_machinery.fleet_comms", "fleet", "exchange",
                               "--recipient", recipient, "--since", a.since + "Z"))["deliveries"]
@@ -301,11 +303,13 @@ def collect(a):
     asks = [i for i in json.loads(run(os.environ.get("LU_DRIVER_STATE_CLI", "lu-driver-state"), "list",
                                       "--kind", "owner_wait", "--all", "--json"))
             if inw(i["created_utc"]) and KD_TEXT.search(f"{i['statement']} {i.get('alias') or ''}")]
-    subjects = run("gh", "api", "-X", "GET", "--paginate", "repos/kube-dojo/kube-dojo.github.io/commits",
-                   "-f", f"since={a.since}Z", "-f", f"until={a.until}Z", "-f", "sha=main",
-                   "--jq", ".[].commit.message | split(\"\\n\")[0]").splitlines()
-    bugs = json.loads(run("gh", "issue", "list", "-R", "kube-dojo/kube-dojo.github.io", "--label", "bug", "--state", "all",
-                          "--search", f"created:{a.since}Z..{a.until}Z", "--limit", "1000", "--json", "number"))
+    commits = run("gh", "api", "-X", "GET", "--paginate", "repos/kube-dojo/kube-dojo.github.io/commits",
+                  "-f", f"since={a.since}Z", "-f", f"until={a.until}Z", "-f", "sha=main",
+                  "--jq", ".[] | [.commit.committer.date, (.commit.message | split(\"\\n\")[0])] | @tsv").splitlines()
+    subjects = [line.split("\t", 1)[1] for line in commits if inw(line.split("\t", 1)[0])]
+    bugs = [i for i in json.loads(run("gh", "issue", "list", "-R", "kube-dojo/kube-dojo.github.io", "--label", "bug", "--state", "all",
+                                      "--search", f"created:{a.since}Z..{a.until}Z", "--limit", "1000", "--json", "number,createdAt"))
+            if inw(i["createdAt"])]
     out.mkdir(parents=True, exist_ok=False)
     for f, data in {"store": store, "events": events, "landed": landed, "messages": messages, "owner_waits": asks, "bug_issues": bugs,
                     "main_subjects": subjects, "window": {"since": a.since, "until": a.until}}.items():
