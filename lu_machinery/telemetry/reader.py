@@ -11,6 +11,8 @@ Two surfaces with different trust:
 Every read is bounded: only date-named regular segment files of the retained window, at most the scope cap in
 bytes, and at most ``record_bytes`` per line. Settlement events are keyed by ``(task_id, run_nonce)`` and
 deduplicated at read time (the store re-emits on every terminal write); the last line for a key wins.
+The serving readers decode each segment once per process and read only the appended bytes of a growing one
+(:class:`_SegmentCache`); re-classification still runs on every read.
 """
 
 from __future__ import annotations
@@ -18,12 +20,12 @@ from __future__ import annotations
 import logging
 import os
 import stat
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, BinaryIO
 
 from lu_machinery.common import json_depth
 from lu_machinery.telemetry import emit
@@ -53,6 +55,31 @@ def _decode(line: bytes, limits: emit.EventLogLimits) -> dict[str, Any] | None:
     return event if valid else None
 
 
+def _segment_lines(stream: BinaryIO, limits: emit.EventLogLimits, start: int = 0) -> Iterator[tuple[bytes | None, int]]:
+    """``(line, offset after it)`` per newline-terminated line from ``start``, a line boundary of the segment.
+
+    Never reads past the segment cap. A line longer than one record comes back as ``None`` once its newline is
+    read; a torn tail (no newline yet) or a cut at the cap is never yielded, so its offset is never consumed.
+    """
+    stream.seek(start)
+    offset, budget = start, limits.segment_bytes - start
+    while budget > 0:
+        line = stream.readline(min(limits.record_bytes + 1, budget))
+        if not line:
+            return
+        budget -= len(line)
+        offset += len(line)
+        if not line.endswith(b"\n"):  # longer than a record, or a torn tail: skip to the next newline
+            while line and not line.endswith(b"\n") and budget > 0:
+                line = stream.readline(min(limits.record_bytes + 1, budget))
+                budget -= len(line)
+                offset += len(line)
+            if line.endswith(b"\n"):
+                yield None, offset
+            continue
+        yield line, offset
+
+
 def _scope_lines(path: Path, limits: emit.EventLogLimits) -> Iterator[bytes]:
     """Lines of one segment, never more than the segment cap and never a line longer than one record."""
     try:
@@ -62,18 +89,85 @@ def _scope_lines(path: Path, limits: emit.EventLogLimits) -> Iterator[bytes]:
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             return
-        budget = limits.segment_bytes
-        while budget > 0:
-            line = stream.readline(min(limits.record_bytes + 1, budget))
-            if not line:
-                return
-            budget -= len(line)
-            if not line.endswith(b"\n"):  # longer than a record, or a torn tail: skip to the next newline
-                while line and not line.endswith(b"\n") and budget > 0:
-                    line = stream.readline(min(limits.record_bytes + 1, budget))
-                    budget -= len(line)
-                continue
-            yield line
+        yield from (line for line, _offset in _segment_lines(stream, limits) if line is not None)
+
+
+@dataclass(frozen=True)
+class _Decoded:
+    """One segment's valid events of its own scope, as read up to ``offset`` (a line boundary)."""
+
+    identity: tuple[int, int, int, int]  # device, inode, size and modification time when read
+    limits: emit.EventLogLimits
+    offset: int
+    tail: bytes  # the bytes just before ``offset``: an append keeps them, a replaced file almost never does
+    events: tuple[dict[str, Any], ...]
+
+
+class _SegmentCache:
+    """Decoded events per segment file, shared by every caller of this process.
+
+    A segment is decoded once. An unchanged file (same device, inode, size and modification time) is served from
+    memory; a grown one (the active segment: the writer only appends) is read from where the last read stopped.
+    Anything else (a cut or replaced file, other limits) is read again from the start. The entries hold only
+    what :func:`_decode` accepts and what the segment's own scope stored, so caller scope and re-classification
+    are applied after the cache, never inside it. Callers must not mutate the returned events.
+    """
+
+    _TAIL_BYTES = 256
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._entries: dict[tuple[Path, str], _Decoded] = {}
+
+    def events(self, path: Path, scope: str, limits: emit.EventLogLimits) -> tuple[dict[str, Any], ...]:
+        with self._lock:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except OSError:
+                self._entries.pop((path, scope), None)
+                return ()
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    self._entries.pop((path, scope), None)
+                    return ()
+                identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+                saved = self._entries.get((path, scope))
+                if saved is not None and not self._extends(saved, identity, limits, fd):
+                    saved = None
+                if saved is not None and saved.identity == identity:
+                    return saved.events
+                offset, found = (0, []) if saved is None else (saved.offset, list(saved.events))
+                for line, end in _segment_lines(stream, limits, offset):
+                    if line is not None and (event := _decode(line, limits)) is not None and \
+                            event["visibility"] == scope:
+                        found.append(event)
+                    offset = end
+                kept = min(offset, self._TAIL_BYTES)
+                decoded = _Decoded(identity, limits, offset, os.pread(fd, kept, offset - kept), tuple(found))
+                self._entries[(path, scope)] = decoded
+                return decoded.events
+
+    @staticmethod
+    def _extends(saved: _Decoded, identity: tuple[int, int, int, int], limits: emit.EventLogLimits, fd: int) -> bool:
+        """Whether the open file is the one ``saved`` was read from, with everything read still in place.
+
+        A file cut below the bytes already read returns a short tail, so it never matches.
+        """
+        if saved.limits != limits or saved.identity[:2] != identity[:2]:
+            return False
+        return os.pread(fd, len(saved.tail), saved.offset - len(saved.tail)) == saved.tail
+
+    def retain(self, scope_dir: Path, scope: str, paths: Iterable[Path]) -> None:
+        """Forget the scope directory's segments that left the retained window (aged out or over the cap)."""
+        keep = set(paths)
+        with self._lock:
+            for key in [key for key in self._entries
+                        if key[1] == scope and key[0].parent == scope_dir and key[0] not in keep]:
+                del self._entries[key]
+
+
+_SEGMENTS = _SegmentCache()
 
 
 def _window(scope_dir: Path, limits: emit.EventLogLimits, today: datetime | None) -> list[tuple[str, Path, int]]:
@@ -93,11 +187,10 @@ def _window(scope_dir: Path, limits: emit.EventLogLimits, today: datetime | None
 def _events(batch_state: Path, scope: str, limits: emit.EventLogLimits, today: datetime | None,
             repos: Mapping[str, Any] | None, *, reclassify: bool = True) -> Iterator[dict[str, Any]]:
     scope_dir = emit.checked_scope_dir(batch_state, scope)
-    for _day, path, _size in _window(scope_dir, limits, today):
-        for line in _scope_lines(path, limits):
-            event = _decode(line, limits)
-            if event is None or event["visibility"] != scope:
-                continue
+    window = _window(scope_dir, limits, today)
+    _SEGMENTS.retain(scope_dir, scope, (path for _day, path, _size in window))
+    for _day, path, _size in window:
+        for event in _SEGMENTS.events(path, scope, limits):
             if reclassify and scope == emit.PUBLIC and emit.record_visibility(event, repos) != emit.PUBLIC:
                 continue  # classified public when written, not now: fail closed
             yield event
