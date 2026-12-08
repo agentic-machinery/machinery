@@ -57,6 +57,8 @@ from lu_machinery.review.language_lane import is_ukrainian_review
 _PACKAGE = Path(__file__).absolute().parents[1].name
 SCHEMA = 1
 RECEIPT_SUFFIX = ".write-boundary.json"
+# Host-only source of the placed unit's state projection. The original file stays masked.
+PLACEMENT_HOST_CONTEXT_ENV = "LU_PLACEMENT_HOST_CONTEXT_SOURCE"
 _BOOTSTRAP = (
     "import sys; sys.path.insert(0, sys.argv[1]); "
     f"from {_PACKAGE}.dispatcher.write_boundary import main; raise SystemExit(main(sys.argv[2:]))"
@@ -117,7 +119,7 @@ _HOST_CONTEXT = frozenset({
     "LEARN_UKRAINIAN_PYTHON", "LU_PRODUCT_ROOT", "LU_SCRATCH_ROOT", "LU_RUNTIME_TMP_BASE_ROOT", "LU_TASKS_DIR",
     "FLEET_COMMS_ROOT", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
     "XDG_CACHE_HOME", "XDG_DATA_HOME", "GH_CONFIG_DIR", "DELEGATE_MONITOR_API", "LU_DISPATCH_ISOLATION",
-    "LU_OPSEC_NEEDLES_FILE",
+    "LU_OPSEC_NEEDLES_FILE", PLACEMENT_HOST_CONTEXT_ENV,
 }) | _TEST_SLOT_SETTINGS
 # A provider may point these at its own private, empty roots (the Savant route does). The launcher's host steps
 # (gh and the masks of its credential stores) always take the dispatcher's values, an empty value meaning unset;
@@ -1932,7 +1934,10 @@ class _Boundary:
                 raise Refused("placement_boundary_state_path_invalid")
             # Mask active and released peer data together. Restore this worktree and its inputs below.
             sensitive.append(peer_state)
-        for source in (context_path, host_context.DEFAULT_PATH):
+        context_paths = [context_path, host_context.DEFAULT_PATH]
+        if placement_launch is not None and (original_context := os.environ.get(PLACEMENT_HOST_CONTEXT_ENV)):
+            context_paths.append(Path(original_context))
+        for source in context_paths:
             resolved_context = _resolved(source)
             if resolved_context is not None and resolved_context.is_file() and resolved_context not in sensitive:
                 sensitive.append(resolved_context)
@@ -3014,6 +3019,7 @@ def main(argv: list[str]) -> int:
         _write_receipt(Path(args.receipt), receipt)
         return REFUSED
     args.provider_env = dict(os.environ)  # the provider's own environment, before the host context is applied
+    args.provider_env.pop(PLACEMENT_HOST_CONTEXT_ENV, None)
     for item in args.host_env:
         name, equals, value = item.partition("=")
         if name not in _HOST_CONTEXT or not equals or "\0" in value:
