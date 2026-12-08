@@ -6,7 +6,7 @@ import base64
 import io
 import json
 import os
-import select
+import selectors
 import shlex
 import signal
 import subprocess
@@ -169,20 +169,18 @@ class _CapGuardServer:
         deadline = time.monotonic() + timeout
         fd = self._proc.stdout.fileno()
         pending = self._pending
-        while "\n" not in pending:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                self._kill()
-                raise RuntimeError("cap guard server timed out")
-            ready, _, _ = select.select([fd], [], [], remaining)
-            if not ready:
-                self._kill()
-                raise RuntimeError("cap guard server timed out")
-            data = os.read(fd, 65536)
-            if not data:
-                self._kill()
-                raise RuntimeError("cap guard server closed its stdout")
-            pending += data.decode()
+        with selectors.PollSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            while "\n" not in pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    self._kill()
+                    raise RuntimeError("cap guard server timed out")
+                data = os.read(fd, 65536)
+                if not data:
+                    self._kill()
+                    raise RuntimeError("cap guard server closed its stdout")
+                pending += data.decode()
         line, self._pending = pending.split("\n", 1)
         return line + "\n"
 
