@@ -60,9 +60,9 @@ One exact-head cross-family review per change (owner decision C-5345, 2026-11-12
 
 ## 3. Findings
 
-1. A finding blocks only when the reviewer shows at the reviewed head who or what reaches the trigger through a supported entry point in normal use and what material consequence follows. Normal use includes evidenced retries, interrupted writes, concurrency and recovery. Trace the supported producer to the failure. A location or a hand-built value alone cannot show reachability for malformed state written only by our own writers, values the upstream API never sends, or a hostile environment no actor can influence. Sub-millisecond display-only races, wider but successful reruns and wrong diagnostic text alone are immaterial. A supported operation that fails or reports the wrong outcome, a false CI pass and a red real job are material.
+1. A finding blocks only when the reviewer shows at the reviewed head who or what reaches the trigger through a supported entry point in normal use and what material consequence follows. Normal use includes evidenced retries, interrupted writes, concurrency and recovery. Trace the supported producer to the failure. A location or a hand-built value alone cannot show reachability for malformed state written only by our own writers, values the upstream API never sends, or a hostile environment no actor can influence. Sub-millisecond display-only races, wider but successful reruns and wrong diagnostic text alone are immaterial. A supported operation that fails or reports the wrong outcome, a false CI pass and a red real job are material. Every P0-P2 finding states that trace as its `trigger`: the `actor`, the `entry_point` (a named live caller, config or data path), the `producer` of the concrete input or state, and the `consequence`. A finding with no reachable trigger, or whose trigger is a hand-built value outside this reachable set, is P3: a note that does not block. Security findings (rule 2), language blockers (rule 5) and test findings (rule 6) keep their own rules.
 2. P0, P1 and security findings meet rule 1 too. A demonstrated security defect on untrusted data, ordering or state crossing a trust boundary blocks at any priority. Cite the less-trusted actor, input, consumer, failed control and impact. Only for these security findings must an author claiming exclusion cite the contract and the exact-head control that prevents the actor from influencing the input. Scope labels and assertions cannot prove exclusion. The critical review floor and independent review of material threat-model changes still apply.
-3. Tag findings New or Pre-existing. An evidenced pre-existing defect outside the frozen obligation becomes an owned follow-up when the PR neither exposes nor worsens it. Style advice stays out of findings. A frozen-scope breach goes to the coordinator for escalation to `claude-cto`. Name the boundary in the explanation, outside the defect list. A demonstrated regression from the same edit still qualifies.
+3. Tag findings New or Pre-existing. Every P0-P2 finding states its `origin`: `new`, `exposed` or `worsened` when this diff introduces, exposes or worsens the defect, else `pre_existing`. An evidenced pre-existing defect outside the frozen obligation becomes an owned follow-up when the PR neither exposes nor worsens it: unless it is a security finding, rate it P3 and give the evidence as `outside_obligation`. Style advice stays out of findings. A frozen-scope breach goes to the coordinator for escalation to `claude-cto`. Name the boundary in the explanation, outside the defect list. A demonstrated regression from the same edit still qualifies.
 4. Start the sweep from a demonstrated defect, trace its affected paths and group every evidenced occurrence under one stable ID for its root cause and violated invariant.
 5. Approve when the acceptance criteria are verified and only eligible follow-ups or [final-round carries](#4-convergence) remain. If required evidence is unavailable for a demonstrated path and potentially material consequence, name the evidence gap in a `BLOCKED` reply. A language blocker cites the Sources evidence for a learner-visible error or the applicable binding pedagogy contract and its demonstrated breach.
 6. **Low-signal tests.** A test the PR adds or changes that falls in a
@@ -87,6 +87,19 @@ One exact-head cross-family review per change (owner decision C-5345, 2026-11-12
    quoted line. A category you cannot show that way is not a finding; the measured evidence in
    [evidence](../../test-prune/references/evidence.md#decision-rules) governs deleting existing
    tests, not this rule.
+
+**Severity calibration.** Every reviewer model applies the same rules. List the findings that
+block first, then the P3 notes. The recorder does not read `trigger` or `origin` to pick
+blockers; the priority you set does.
+
+- P2, blocks: a supported command fails on state our own writer leaves after an interrupted
+  write. P3: the same reader fails on a record built by hand with a field our writer never emits.
+- P2: a gate passes when GitHub reports a required check as `cancelled`. P3: the gate mishandles
+  a status value the GitHub API never sends.
+- P2: the diff adds a caller that reaches an old defect (`exposed`). P3: an old defect in a
+  touched file that the diff neither reaches nor worsens and no criterion covers (`pre_existing`).
+- P2: a rule or skill tells the agent that loads it to run a wrong command. P3: hardening for an
+  input that no named caller, config or data path produces ("fails if passed `None`").
 
 ## 4. Convergence
 
