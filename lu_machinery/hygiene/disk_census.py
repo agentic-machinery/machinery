@@ -27,7 +27,16 @@ category names, which must match :data:`NAME_PATTERN`. Nothing is deleted.
 Retention: a category with ``retention_days`` reports its items (the entries
 ``item_depth`` levels below each of its paths) whose newest modification time is
 older than the limit as ``over_limit_bytes``. Without a limit, the item age is still
-reported and ``over_limit_bytes`` is omitted, never 0.
+reported and ``over_limit_bytes`` is omitted, never 0. When part of a category could
+not be read (a configured path or a directory below it), its oldest item age and
+over-limit bytes are omitted too: a hidden newer file could change either.
+
+Mount points below the filesystem path (from ``/proc/self/mountinfo``) are pruned by
+their directory entry, so a bind mount of the same filesystem is not walked twice, and
+a category path reached through another mount is counted as unreadable.
+
+The census is not a snapshot: an entry moved from one category to another between
+their walks is counted in both or neither for that run, within the run's tolerance.
 """
 
 from __future__ import annotations
@@ -50,6 +59,7 @@ from prometheus_client import CollectorRegistry, Gauge, generate_latest
 from lu_machinery.api.occupancy_sanitize import opaque_host_id
 from lu_machinery.cli_health.check import CliHealthConfigError, write_atomic_text
 from lu_machinery.common import json_depth
+from lu_machinery.common.task_scratch import fd_mount_id, mount_points
 
 SETTINGS_SCHEMA = "disk-census.settings.v1"
 SUMMARY_SCHEMA = "disk-census.summary.v1"
@@ -73,8 +83,9 @@ REASON_STATVFS = "statvfs_failed"
 REASON_ROOT = "filesystem_root_unreadable"
 REASON_OFF_FILESYSTEM = "category_path_off_filesystem"
 REASON_WALK = "walk_failed"
+REASON_MOUNTS = "mount_table_unreadable"
 REASONS = (REASON_NONE, REASON_BUDGET, REASON_UNMEASURED, REASON_OVERCOUNT, REASON_STATVFS, REASON_ROOT,
-           REASON_OFF_FILESYSTEM, REASON_WALK)
+           REASON_OFF_FILESYSTEM, REASON_WALK, REASON_MOUNTS)
 # How often (in entries) a walk checks its deadline.
 _DEADLINE_STRIDE = 2048
 
@@ -124,6 +135,7 @@ class CategoryResult:
     over_limit_bytes: float | None = None
     missing_paths: int = 0
     unreadable_paths: int = 0
+    unreadable_dirs: int = 0  # directories below its paths the walk could not list
     complete: bool = False
 
 
@@ -391,6 +403,34 @@ class _Walker:
         return total
 
 
+def _prune_mount_points(fs: FilesystemSettings, root_fd: int, walker: _Walker) -> str:
+    """Prune every mount point below the filesystem root by its entry, so no walk enters a mount.
+
+    ``st_dev`` already stops a walk at another device; this also stops it at a bind mount of the same
+    filesystem, which would count the aliased tree twice. The entry, not the inode, is pruned: the
+    inode is also the original directory's. A mount point this user cannot reach cannot be walked
+    either; without the mount table the census is incomplete.
+    """
+    points = mount_points()
+    if points is None:
+        return REASON_MOUNTS
+    prefix = fs.path.rstrip("/") + "/"
+    for point in points:
+        if not point.startswith(prefix) or len(point) <= len(prefix):
+            continue  # outside the filesystem path, or the filesystem's own mount
+        *parents, name = _components(point[len(prefix):])
+        try:
+            parent_fd = _open_dir(parents, root_fd)
+        except OSError:
+            continue  # unreachable from the root without a link: no walk reaches it either
+        try:
+            here = os.fstat(parent_fd)
+        finally:
+            os.close(parent_fd)
+        walker.prune_entries.add((here.st_dev, here.st_ino, name))
+    return REASON_NONE
+
+
 def _resolve_roots(
     fs: FilesystemSettings, root_fd: int, root_info: os.stat_result, categories: list[CategoryResult],
     walker: _Walker,
@@ -401,6 +441,7 @@ def _resolve_roots(
     is counted as unreadable and not walked, so no directory is walked twice.
     """
     roots: list[_Root] = []
+    root_mount = fd_mount_id(root_fd)
     for index, category in enumerate(fs.categories):
         for configured in category.paths:
             *parents, name = _components(os.path.relpath(configured, fs.path))  # settings keep it below
@@ -410,6 +451,13 @@ def _resolve_roots(
                 categories[index].missing_paths += 1
                 continue
             except OSError:
+                categories[index].unreadable_paths += 1
+                continue
+            here = os.fstat(parent_fd)
+            entry = (here.st_dev, here.st_ino, name)
+            # Reached through another mount of this filesystem (a bind mount), or itself a mount point.
+            if root_mount is None or fd_mount_id(parent_fd) != root_mount or entry in walker.prune_entries:
+                os.close(parent_fd)
                 categories[index].unreadable_paths += 1
                 continue
             try:
@@ -443,19 +491,13 @@ def _resolve_roots(
                 key = (opened.st_dev, opened.st_ino)
                 # Replaced between the stat and the open, or the same directory as the filesystem root or another root.
                 if (key != (info.st_dev, info.st_ino) or key == (root_info.st_dev, root_info.st_ino)
-                        or key in walker.prune_dirs):
+                        or key in walker.prune_dirs or fd_mount_id(fd) != root_mount):
                     os.close(fd)
                     categories[index].unreadable_paths += 1
                     continue
                 walker.prune_dirs.add(key)
                 roots.append(_Root(index, fd, None, opened))
             else:
-                here = os.fstat(parent_fd)
-                entry = (here.st_dev, here.st_ino, name)
-                if entry in walker.prune_entries:
-                    os.close(parent_fd)  # the same entry reached through a second path
-                    categories[index].unreadable_paths += 1
-                    continue
                 walker.prune_entries.add(entry)
                 roots.append(_Root(index, parent_fd, name, info))
     return roots, REASON_NONE
@@ -482,28 +524,34 @@ def _census_filesystem(
     try:
         root_info = os.fstat(root_fd)
         walker = _Walker(root_info.st_dev, deadline, clock)
-        roots, reason = _resolve_roots(fs, root_fd, root_info, categories, walker)
-        if reason != REASON_NONE:
-            result.reason = reason
-            return result
-        try:
-            for index, spec in enumerate(fs.categories):
-                for root in (row for row in roots if row.category == index):
-                    if root.name is None:
-                        total, items = walker.walk(root.fd, root.info, spec.item_depth)
-                    else:
-                        total, items = _share(root.info), [[_share(root.info), root.info.st_mtime]]
-                    categories[index].bytes += total
-                    _add_items(categories[index], items, now)
-                walker.check_deadline()
-                categories[index].complete = True
-            unclassified.bytes, items = walker.walk(root_fd, root_info, 1)
-            _add_items(unclassified, items, now)
-            unclassified.complete = True
-        except _BudgetExceeded:
-            result.reason = REASON_BUDGET
-        except _WalkFailed:
-            result.reason = REASON_WALK
+        reason = _prune_mount_points(fs, root_fd, walker)
+        if reason == REASON_NONE:
+            roots, reason = _resolve_roots(fs, root_fd, root_info, categories, walker)
+        result.reason = reason
+        if reason == REASON_NONE:
+            # Without verified roots nothing is walked, but the sizes and unreadable count below are still read.
+            try:
+                for index, spec in enumerate(fs.categories):
+                    before = walker.unreadable_dirs
+                    for root in (row for row in roots if row.category == index):
+                        if root.name is None:
+                            total, items = walker.walk(root.fd, root.info, spec.item_depth)
+                        else:
+                            total, items = _share(root.info), [[_share(root.info), root.info.st_mtime]]
+                        categories[index].bytes += total
+                        _add_items(categories[index], items, now)
+                    categories[index].unreadable_dirs = walker.unreadable_dirs - before
+                    walker.check_deadline()
+                    categories[index].complete = True
+                before = walker.unreadable_dirs
+                unclassified.bytes, items = walker.walk(root_fd, root_info, 1)
+                _add_items(unclassified, items, now)
+                unclassified.unreadable_dirs = walker.unreadable_dirs - before
+                unclassified.complete = True
+            except _BudgetExceeded:
+                result.reason = REASON_BUDGET
+            except _WalkFailed:
+                result.reason = REASON_WALK
         result.unreadable_dirs = walker.unreadable_dirs + sum(c.unreadable_paths for c in categories)
         try:
             usage = statvfs(root_fd)  # the filesystem actually walked, not the path read again
@@ -513,10 +561,13 @@ def _census_filesystem(
         for root in roots:
             os.close(root.fd)
         os.close(root_fd)
-    for category in categories:
-        if category.complete and category.retention_days is not None:
-            # A confirmed empty category has 0 bytes over its limit; an unreadable path leaves it unknown.
-            category.over_limit_bytes = None if category.unreadable_paths else (category.over_limit_bytes or 0.0)
+    for category in result.categories:
+        if category.unreadable_paths or category.unreadable_dirs:
+            # Part of the category could not be read, so its oldest item and over-limit bytes are unverified.
+            category.oldest_item_mtime = None
+            category.over_limit_bytes = None
+        elif category.complete and category.retention_days is not None:
+            category.over_limit_bytes = category.over_limit_bytes or 0.0  # a confirmed empty category: 0, not unknown
     if usage is None:
         result.reason = result.reason if result.reason != REASON_NONE else REASON_STATVFS
         return result
@@ -575,6 +626,7 @@ def _category_summary(c: CategoryResult, used: int | None, now: float) -> dict[s
         "over_limit_bytes": round(c.over_limit_bytes) if figures and c.over_limit_bytes is not None else None,
         "missing_paths": c.missing_paths,
         "unreadable_paths": c.unreadable_paths,
+        "unreadable_dirs": c.unreadable_dirs,
         "complete": c.complete,
     }
 

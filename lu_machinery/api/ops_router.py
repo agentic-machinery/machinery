@@ -509,6 +509,8 @@ _MAX_EPOCH_S = 253402300799.0
 # Flags are 0 or 1; the unmeasured remainder may be negative (a double count); every other figure is a size.
 _DISK_BINARY_METRICS = frozenset({"lu_disk_census_category_complete", "lu_disk_census_filesystem_complete"})
 _DISK_SIGNED_METRICS = frozenset({"lu_disk_census_filesystem_unmeasured_bytes"})
+# No census figure exceeds 2^64 (bytes, items, seconds); byte figures are whole, so every share stays finite.
+_DISK_MAX_FIGURE = float(2**64)
 
 
 class _InvalidSeries(ValueError):
@@ -575,8 +577,11 @@ def _check_value(name: str, labels: dict[str, str], value: float) -> None:
     elif name == "lu_disk_census_last_run_timestamp_seconds":
         if not 0 <= value <= _MAX_EPOCH_S:
             raise _InvalidSeries("last run time")
-    elif name not in _DISK_SIGNED_METRICS and value < 0:
-        raise _InvalidSeries("negative value")
+    else:
+        if name not in _DISK_SIGNED_METRICS and value < 0:
+            raise _InvalidSeries("negative value")
+        if abs(value) > _DISK_MAX_FIGURE or (name.endswith("_bytes") and not value.is_integer()):
+            raise _InvalidSeries("value out of range")
 
 
 def _disk_servers(current: list[dict], week_ago: list[dict], *, now: float) -> dict[str, dict]:
@@ -618,24 +623,54 @@ def _int(value: float | None) -> int | None:
     return None if value is None else round(value)
 
 
+def _check_snapshot(row: dict) -> None:
+    """Refuse a server snapshot the census cannot write: a missing always-written series or a contradiction.
+
+    The census always writes its run time and duration, and per filesystem its flag, the unreadable
+    count and every category's flag, ``unclassified`` included; a complete category adds its bytes and
+    items. A complete filesystem was measured: its sizes are present, every category is complete and
+    the remainder is within the tolerance.
+    """
+    run = row["run"]
+    if set(run) != _DISK_SERVER_METRICS or not row["filesystems"]:
+        raise _InvalidSeries("run without its always-written series")
+    for fs in row["filesystems"].values():
+        values, categories = fs["values"], fs["categories"]
+        if {"lu_disk_census_filesystem_complete", "lu_disk_census_filesystem_unreadable_dirs"} - set(values):
+            raise _InvalidSeries("filesystem without its always-written series")
+        if disk_census.UNCLASSIFIED not in categories:
+            raise _InvalidSeries("filesystem without its unclassified category")
+        for cat in categories.values():
+            flag = cat.get("lu_disk_census_category_complete")
+            if flag is None or (flag != 1 and len(cat) != 1):
+                raise _InvalidSeries("figures of an incomplete or unflagged category")
+            if flag == 1 and {"lu_disk_census_category_bytes", "lu_disk_census_category_items"} - set(cat):
+                raise _InvalidSeries("complete category without its figures")
+        if values["lu_disk_census_filesystem_complete"] == 1:
+            size = values.get("lu_disk_census_filesystem_size_bytes")
+            used = values.get("lu_disk_census_filesystem_used_bytes")
+            unmeasured = values.get("lu_disk_census_filesystem_unmeasured_bytes")
+            if size is None or used is None or unmeasured is None or used > size:
+                raise _InvalidSeries("complete filesystem without consistent sizes")
+            if abs(unmeasured) > disk_census.TOLERANCE * used:
+                raise _InvalidSeries("complete filesystem outside the tolerance")
+            if any(cat["lu_disk_census_category_complete"] != 1 for cat in categories.values()):
+                raise _InvalidSeries("complete filesystem with an incomplete category")
+
+
 def _shape_disk_server(server: str, row: dict, previous: dict[tuple[str, str, str], float], *, now: float) -> dict:
-    last_run = row["run"].get("lu_disk_census_last_run_timestamp_seconds")
-    age = None if last_run is None else max(0.0, now - last_run)
+    _check_snapshot(row)
+    last_run = row["run"]["lu_disk_census_last_run_timestamp_seconds"]
+    age = max(0.0, now - last_run)
     filesystems = []
     for fs_name, fs in sorted(row["filesystems"].items()):
         values = fs["values"]
         used = values.get("lu_disk_census_filesystem_used_bytes")
         unmeasured = values.get("lu_disk_census_filesystem_unmeasured_bytes")
-        complete = values.get("lu_disk_census_filesystem_complete")
-        if complete is None:
-            raise _InvalidSeries("filesystem without its complete flag")
+        complete = values["lu_disk_census_filesystem_complete"]
         categories = []
         for cat_name, cat in fs["categories"].items():
             size = cat.get("lu_disk_census_category_bytes")
-            # The census publishes a category's figures only with complete 1, and its flag always.
-            flag = cat.get("lu_disk_census_category_complete")
-            if flag is None or (flag != 1 and len(cat) != 1):
-                raise _InvalidSeries("figures of an incomplete or unflagged category")
             before = previous.get((server, fs_name, cat_name))
             retention = cat.get("lu_disk_census_category_retention_seconds")
             age_s = cat.get("lu_disk_census_category_oldest_item_age_seconds")
@@ -664,9 +699,7 @@ def _shape_disk_server(server: str, row: dict, previous: dict[tuple[str, str, st
             "incomplete_reason": None if complete == 1 else fs["reason"],
             "categories": categories,
         })
-    if last_run is None:
-        status, reason = "unknown", "no_last_run"
-    elif age is not None and age > DISK_CENSUS_STALE_AFTER_S:
+    if age > DISK_CENSUS_STALE_AFTER_S:
         status, reason = "stale", "census_overdue"
     else:
         status, reason = "ok", None
@@ -674,8 +707,8 @@ def _shape_disk_server(server: str, row: dict, previous: dict[tuple[str, str, st
         "server": server,
         "status": status,
         "reason_code": reason,
-        "census_at": None if last_run is None else panel_values.isoformat_z(datetime.fromtimestamp(last_run, UTC)),
-        "census_age_s": None if age is None else round(age),
+        "census_at": panel_values.isoformat_z(datetime.fromtimestamp(last_run, UTC)),
+        "census_age_s": round(age),
         "run_duration_s": row["run"].get("lu_disk_census_run_duration_seconds"),
         "filesystems": filesystems,
     }
