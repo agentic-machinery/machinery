@@ -706,7 +706,7 @@ Do not write (all qualifiers must hold):
   linter or type checker CI already runs that fails on the same defect (imports, types,
   syntax, schema-required fields), or the behaviour of Python, pytest or a third-party
   library, whose own suite owns it. Python annotations are not runtime enforcement for
-  untrusted input; schema-rejection tests (e.g. `tests/orchestration/test_task_identity.py:76-89`) stay.
+  untrusted input; schema-rejection tests (e.g. `tests/orchestration/test_task_identity.py:73-85`) stay.
 - **D2** asserts only that a mock was called or got the arguments the test passed, or
   that a fake returned what the test told it to return, where the call is not itself the
   contract. Interaction contracts stay: dispatch destination, read-only access, no
@@ -730,7 +730,7 @@ Do not write (all qualifiers must hold):
   text no consumer reads, or a constant, default or config value equal to its own
   literal. Required CLI help sections and exit-code descriptions
   (`cli-help-standard.md:11-26`; e.g.
-  `tests/hygiene/test_retention_engine_cli_help.py:19-24`), operational messages that
+  `tests/hygiene/test_retention_engine_cli_help.py:23-28`), operational messages that
   are contracts, and output another component reads stay.
 - **D7** retired path or dead code (a symbol no production path calls), only with
   verified absence of supported callers (`git grep`), compatibility/migration/rollback
