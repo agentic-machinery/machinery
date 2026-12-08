@@ -1,0 +1,904 @@
+"""The peer server's half of the placement ``Hands`` protocol: one verb per SSH session, behind a forced command.
+
+Main reaches a peer server through one key whose ``authorized_keys`` line is ``authorized_key_line``: ``restrict``
+(no port, agent or X11 forwarding, no PTY, no ``~/.ssh/rc``), ``from=`` main's private address, and ``command=``
+this module with its settings file. sshd then runs that command whatever the client asked for and passes the
+client's text in ``SSH_ORIGINAL_COMMAND`` (sshd(8), "AUTHORIZED_KEYS FILE FORMAT").
+
+That text is one bounded JSON request checked against a strict per-verb schema. Data travels on stdin (``put``'s
+chunk) and stdout (one JSON header line, then ``get``'s bytes). No shell runs and nothing calls ``sudo``: every
+child is an argv list (``systemd-run --user``, ``systemctl --user``, ``git``).
+
+Each launch is the transient user unit ``placement.unit_name(h, n)``, started with ``systemd-run --user --collect``.
+Its ``ExecStartPre`` is the gate: no fence, and the launch digest recomputed from the run's identity, this server's
+name and the committed inputs. Its ``ExecStopPost``, which systemd runs after the service is stopped
+(systemd.service(5)), writes the seal from the main process's ``$EXIT_CODE`` and ``$EXIT_STATUS`` and the unit's
+``$SERVICE_RESULT`` (systemd.exec(5)); it seals nothing while ``$MAINPID`` is set, since systemd unsets it once the
+main process has exited. Main addresses every launch by that unit name and never needs a process ID.
+
+The unit's main process (``exec``) refuses with ``hands_launch_unwired``: building the provider launch on this
+host and deferring its Fleet delivery to main is step 0b C3 (card #2279).
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import Any, BinaryIO
+
+from lu_machinery.common import json_depth
+from lu_machinery.dispatcher import placement
+
+PROTOCOL = 1
+REQUEST_MAX_BYTES = 4096
+MAX_LAUNCH = 9999
+MAX_SIZE = 2**53
+_H = re.compile(r"[0-9a-f]{24}")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+_INVOCATION = re.compile(r"[0-9a-f]{32}")
+# One absolute path as one word of a systemd unit command line, an authorized_keys command or an ssh option: no
+# token or specifier (%), variable ($), tilde, quote, backslash, space or control character can reach the parser
+# of systemd, sshd or ssh, so the path is read as exactly this one file.
+SAFE_PATH = re.compile(r"/[A-Za-z0-9/._+-]*")
+_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*")
+_URL = re.compile(r"[\x21-\x7e]{1,512}")
+_PUBLIC_KEY = re.compile(r"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{48,52}={0,2}")
+_SLICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.slice")
+_UNIT_SELF = "lu_machinery.dispatcher.hands_serve"
+_ACTIVE_STATES_QUIET = frozenset({"inactive", "failed"})
+_LOCK_POLL_S = 0.05
+# Output names the protocol owns: ``get`` serves "seal" from the launch, and main rebuilds "task.json" itself.
+_RESERVED_OUTPUTS = frozenset({"seal", "task.json"})
+
+
+class Refusal(Exception):
+    """A typed refusal; the client sees ``{"ok": false, "code": <code>}``."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class NoAnswer(Exception):
+    """A passing condition about which this server proves nothing: the host lock held too long, a systemd or git
+    call that timed out, a user manager out of reach, or a start or stop whose outcome is unknown. It sends no
+    reply, so main reads a lost reply and asks again, never a refusal an operator must clear."""
+
+
+# --------------------------------------------------------------------------------------------------- settings
+
+
+@dataclass(frozen=True)
+class ServeSettings:
+    """The peer server's settings file. ``server`` is the name main uses for this host (it enters every launch
+    digest); ``repositories`` maps a registered origin URL to the primary checkout ``prepare`` adds worktrees to."""
+
+    server: str
+    state_root: Path
+    wheel_sha256: str
+    repositories: Mapping[str, Path] = field(default_factory=dict)
+    cgroup_root: Path = Path("/sys/fs/cgroup")
+    runner_slice: str = "actions-runners.slice"
+    put_quota_bytes: int = 64 * 1024 * 1024
+    chunk_bytes: int = 8 * 1024 * 1024
+    stop_timeout_s: int = 20
+    lock_timeout_s: float = 30.0
+    systemd_timeout_s: float = 60.0
+    git_timeout_s: float = 300.0
+
+    def __post_init__(self) -> None:
+        if not placement._ID.fullmatch(self.server) or self.server == placement.MAIN:
+            raise ValueError("server must be a server name other than main")
+        if not placement._SHA256.fullmatch(self.wheel_sha256):
+            raise ValueError("wheel_sha256 must be 64 lowercase hex digits")
+        for name in ("state_root", "cgroup_root"):
+            if not isinstance(getattr(self, name), Path) or not getattr(self, name).is_absolute():
+                raise ValueError(f"{name} must be an absolute path")
+        for url, path in self.repositories.items():
+            if (not isinstance(url, str) or not _URL.fullmatch(url) or not isinstance(path, Path)
+                    or not path.is_absolute()):
+                raise ValueError("repositories maps an origin URL to an absolute checkout path")
+        if not _SLICE.fullmatch(self.runner_slice):
+            raise ValueError("runner_slice must name a slice unit")
+        for name in ("put_quota_bytes", "chunk_bytes", "stop_timeout_s", "lock_timeout_s", "systemd_timeout_s",
+                     "git_timeout_s"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+                raise ValueError(f"{name} must be a positive number")
+        if not isinstance(self.stop_timeout_s, int) or 3 * self.stop_timeout_s > self.systemd_timeout_s:
+            # A blocking stop waits for SIGTERM, then SIGKILL, then ExecStopPost, each up to TimeoutStopSec.
+            raise ValueError("stop_timeout_s must be whole seconds, at most a third of systemd_timeout_s")
+
+    @classmethod
+    def from_mapping(cls, raw: object) -> ServeSettings:
+        """Validate a settings document; an unknown key or a wrong type is refused, never ignored."""
+        if not isinstance(raw, dict):
+            raise ValueError("settings must be an object")
+        known = {item.name for item in fields(cls)}
+        if set(raw) - known:
+            raise ValueError(f"unknown keys {sorted(set(raw) - known)}")
+        values: dict[str, Any] = dict(raw)
+        for name in ("state_root", "cgroup_root"):
+            if name in values:
+                if not isinstance(values[name], str):
+                    raise ValueError(f"{name} must be a path string")
+                values[name] = Path(values[name])
+        if "repositories" in values:
+            repositories = values["repositories"]
+            if not isinstance(repositories, dict) or not all(isinstance(p, str) for p in repositories.values()):
+                raise ValueError("repositories must map origin URLs to path strings")
+            values["repositories"] = {url: Path(path) for url, path in repositories.items()}
+        for name in ("server", "wheel_sha256", "runner_slice"):
+            if name in values and not isinstance(values[name], str):
+                raise ValueError(f"{name} must be a string")
+        try:
+            return cls(**values)
+        except TypeError as exc:
+            raise ValueError(f"missing keys: {exc}") from None
+
+    @classmethod
+    def load(cls, path: Path) -> ServeSettings:
+        return cls.from_mapping(json_depth.loads(path.read_text(encoding="utf-8"), max_depth=8,
+                                                 object_pairs_hook=_unique_keys))
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    doc = dict(pairs)
+    if len(doc) != len(pairs):
+        raise ValueError("duplicate key")
+    return doc
+
+
+def authorized_key_line(public_key: str, *, python: str, settings: str, main_address: str) -> str:
+    """The one ``authorized_keys`` line for main's key: every forwarding off, main's address only, this command."""
+    if not _PUBLIC_KEY.fullmatch(public_key):
+        raise ValueError("public_key must be one ssh-ed25519 key without a comment")
+    for name, value in (("python", python), ("settings", settings)):
+        if not SAFE_PATH.fullmatch(value):
+            raise ValueError(f"{name} must be an absolute path of safe characters")
+    address = ipaddress.ip_address(main_address)
+    # ``is_private`` is an ipaddress property, not a method.
+    if str(address) != main_address or not address.is_private:  # nosemgrep: python.lang.maintainability.is-function-without-parentheses
+        raise ValueError("main_address must be a canonical private IP address")
+    return f'restrict,from="{address}",command="{python} -I -m {_UNIT_SELF} --settings {settings}" {public_key}'
+
+
+def inputs_digest(hashes: Mapping[str, str]) -> str:
+    """The ``inputs_sha256`` of ``placement.launch_digest`` from each input blob's name and sha256 hex digest.
+
+    Byte for byte the C3 contract's ``placement.inputs_digest(blobs)``: SHA-256 of the JSON object
+    ``{name: sha256}`` with ``sort_keys=True`` and ``separators=(",", ":")``. The gate has the digests, not the bytes.
+    """
+    return hashlib.sha256(json.dumps(dict(hashes), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+# ------------------------------------------------------------------------------------------------- requests
+
+
+def _is_size(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_SIZE
+
+
+def _is_bool(value: object) -> bool:
+    return isinstance(value, bool)
+
+
+def _is_launch(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_LAUNCH
+
+
+def _is_spec(value: object) -> bool:
+    return (isinstance(value, dict) and set(value) == {"branch", "origin_url", "head", "base"}
+            and all(isinstance(item, str) for item in value.values())
+            and bool(_BRANCH.fullmatch(value["branch"])) and len(value["branch"]) <= 200
+            and ".." not in value["branch"] and not value["branch"].endswith((".lock", "."))
+            and bool(_URL.fullmatch(value["origin_url"]))
+            and bool(_COMMIT.fullmatch(value["head"])) and bool(_COMMIT.fullmatch(value["base"])))
+
+
+def _matches(pattern: re.Pattern[str]) -> Callable[[object], bool]:
+    return lambda value: isinstance(value, str) and bool(pattern.fullmatch(value))
+
+
+_FIELD: dict[str, Callable[[object], bool]] = {
+    "h": _matches(_H), "task_id": _matches(placement._ID), "nonce": _matches(placement._NONCE),
+    "name": _matches(placement._BLOB), "sha256": _matches(placement._SHA256),
+    "launch_digest": _matches(placement._SHA256), "total": _is_size, "offset": _is_size, "length": _is_size,
+    "limit": _is_size, "n": _is_launch, "linger": _is_bool, "spec": _is_spec,
+}
+SCHEMA: dict[str, frozenset[str]] = {
+    "hello": frozenset(),
+    "prepare": frozenset({"h", "task_id", "nonce", "spec"}),
+    "put": frozenset({"h", "name", "sha256", "total", "offset", "length"}),
+    "start": frozenset({"h", "n", "launch_digest"}),
+    "check": frozenset({"h"}),
+    "stop": frozenset({"h", "linger"}),
+    "get": frozenset({"h", "n", "name", "offset", "limit"}),
+    "release": frozenset({"h"}),
+    "list": frozenset(),
+}
+
+
+def parse_request(raw: str | None) -> dict[str, Any]:
+    """One request: ``{"v": 1, "verb": <verb>, ...}`` with exactly that verb's fields, each of its exact type."""
+    if raw is None:
+        raise Refusal("request_missing")
+    if len(raw.encode("utf-8", "surrogateescape")) > REQUEST_MAX_BYTES:
+        raise Refusal("request_too_large")
+    try:
+        doc = json_depth.loads(raw, max_depth=3, object_pairs_hook=_unique_keys, parse_constant=_no_constant)
+    except (ValueError, RecursionError):
+        raise Refusal("request_invalid") from None
+    if not isinstance(doc, dict) or type(doc.get("v")) is not int or doc["v"] != PROTOCOL:
+        raise Refusal("request_invalid")
+    verb = doc.get("verb")
+    if not isinstance(verb, str) or verb not in SCHEMA:
+        raise Refusal("verb_unknown")
+    if set(doc) != SCHEMA[verb] | {"v", "verb"} or not all(_FIELD[key](doc[key]) for key in SCHEMA[verb]):
+        raise Refusal("request_invalid")
+    return doc
+
+
+def _no_constant(name: str) -> object:
+    raise ValueError(name)
+
+
+# ----------------------------------------------------------------------------------------------- the host
+
+
+class Host:
+    """The peer server's state: ``<state_root>/runs/<h>/`` per run, ``tombstones/<h>`` per released run, and one
+    lock that makes prepare, put, start, check, stop, get, release and list one step each. A run directory enters
+    ``runs/`` from ``staging/`` and leaves it for ``trash/``, each by one rename."""
+
+    def __init__(self, settings: ServeSettings, settings_path: Path) -> None:
+        self.settings = settings
+        self.settings_path = settings_path
+        self.root = settings.state_root
+
+    # -- layout
+
+    def run_dir(self, h: str) -> Path:
+        return self.root / "runs" / h
+
+    def tombstone(self, h: str) -> Path:
+        return self.root / "tombstones" / h
+
+    def launch_dir(self, h: str, n: int) -> Path:
+        return self.run_dir(h) / "launches" / str(n)
+
+    def launches(self, h: str) -> list[int]:
+        try:
+            names = os.listdir(self.run_dir(h) / "launches")
+        except FileNotFoundError:
+            return []
+        return sorted(int(name) for name in names if name.isdigit() and str(int(name)) == name)
+
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        """The host lock, bounded: a holder that never lets go makes the next request ``busy``, never a hang."""
+        try:
+            info = os.lstat(self.root)
+        except FileNotFoundError:
+            raise Refusal("state_root_unsafe") from None
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            raise Refusal("state_root_unsafe")
+        fd = os.open(self.root / "lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        try:
+            deadline = time.monotonic() + self.settings.lock_timeout_s
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > deadline:
+                        raise NoAnswer("busy") from None
+                    # A bounded lock poll: flock has no timeout of its own.
+                    time.sleep(_LOCK_POLL_S)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
+            yield
+        finally:
+            os.close(fd)
+
+    def _open_run(self, h: str) -> Path:
+        """The run directory a mutating verb may act on: never a released (tombstoned) or fenced run."""
+        run = self.run_dir(h)
+        if self.tombstone(h).exists() or not run.is_dir():
+            raise Refusal("released")
+        if (run / "fence").exists():
+            raise Refusal("fenced")
+        return run
+
+    # -- systemd
+
+    def _systemd(self, *argv: str) -> subprocess.CompletedProcess[str]:
+        tool = shutil.which(argv[0])
+        if tool is None:
+            raise Refusal("systemd_unavailable")
+        try:
+            # A fixed argv list; no shell. ``--user``: this server's own manager, never the system one.
+            return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                [tool, "--user", *argv[1:]], capture_output=True, text=True, check=False,
+                timeout=self.settings.systemd_timeout_s, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            raise NoAnswer("systemd_timeout") from None
+
+    def unit_active(self, unit: str) -> bool:
+        """True while systemd holds the unit in a state that can run code: not collected, inactive or failed.
+
+        An inactive or failed unit has run its ``ExecStopPost`` and has no main process; ``--collect`` removes it
+        soon after. A stop answered before that removal therefore reads quiet once its cgroup is gone too.
+        """
+        done = self._systemd("systemctl", "show", "--property=LoadState,ActiveState", unit)
+        if done.returncode != 0:
+            # The user manager can be briefly out of reach (a restart, or a peer still booting): that passes, so
+            # it is no answer, never a refusal that would keep the peer quarantined after the manager is back.
+            raise NoAnswer("systemd_unavailable")
+        props: dict[str, str] = {}
+        for line in done.stdout.splitlines():
+            name, sep, value = line.partition("=")
+            if sep:
+                props[name] = value
+        if set(props) != {"LoadState", "ActiveState"}:
+            raise Refusal("systemd_unavailable")
+        return props["LoadState"] != "not-found" and props["ActiveState"] not in _ACTIVE_STATES_QUIET
+
+    def cgroup_present(self, h: str, n: int) -> bool:
+        """The cgroup the gate recorded from inside the unit still exists; no record means the gate never ran."""
+        gate = _read_doc(self.launch_dir(h, n) / "gate.json")
+        if gate is None:
+            return False
+        path = gate.get("cgroup")
+        if not isinstance(path, str) or not path.startswith("/") or ".." in path.split("/"):
+            raise Refusal("gate_record_invalid")
+        return (self.settings.cgroup_root / path.lstrip("/")).exists()
+
+    def _launch_busy(self, h: str, n: int) -> bool:
+        return self.unit_active(placement.unit_name(h, n)) or self.cgroup_present(h, n)
+
+    # -- verbs
+
+    def hello(self) -> dict[str, Any]:
+        """The C3 contract's ``hello`` (``hands_ssh.HELLO_FIELDS``) and this server's name.
+
+        ``available_cpu`` is the CPUs this process may run on less the one-minute load average, never below 0.
+        A missing runner slice reads 0 bytes: main then deducts the whole runner reservation, never less.
+        """
+        ops_slice = self._memory_current(f"user.slice/user-{os.getuid()}.slice")
+        if ops_slice is None:
+            raise Refusal("cgroup_unavailable")
+        return {
+            "protocol_version": PROTOCOL, "server": self.settings.server, "wheel_sha256": self.settings.wheel_sha256,
+            "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip(),
+            "available_memory_bytes": _meminfo("MemAvailable"),
+            "available_cpu": max(0.0, len(os.sched_getaffinity(0)) - os.getloadavg()[0]),
+            "ops_slice_memory_bytes": ops_slice,
+            "runner_slice_memory_bytes": self._memory_current(self.settings.runner_slice) or 0,
+        }
+
+    def _memory_current(self, cgroup: str) -> int | None:
+        """``memory.current`` of a cgroup, or ``None`` when the cgroup does not exist."""
+        try:
+            return int((self.settings.cgroup_root / cgroup / "memory.current").read_text(encoding="ascii"))
+        except FileNotFoundError:
+            return None
+
+    def prepare(self, h: str, task_id: str, nonce: str, spec: Mapping[str, str]) -> dict[str, Any]:
+        if placement.run_hash(task_id, nonce) != h:
+            raise Refusal("identity_mismatch")
+        primary = self.settings.repositories.get(spec["origin_url"])
+        if primary is None:
+            raise Refusal("origin_unknown")
+        with self.locked():
+            run = self.run_dir(h)
+            if self.tombstone(h).exists():
+                raise Refusal("released")
+            if (run / "fence").exists():
+                raise Refusal("fenced")
+            identity = {"task_id": task_id, "nonce": nonce, "origin_url": spec["origin_url"]}
+            if run.is_dir():
+                if _read_doc(run / "run.json") != identity:
+                    raise Refusal("identity_mismatch")
+            else:
+                # The run appears in runs/ only with its identity already durable: built in staging, then renamed.
+                self._purge("staging")
+                staged = self.root / "staging" / h
+                placement._write_json(staged / "run.json", identity, root=self.root, exclusive=True)
+                self._move_durable(staged, run)
+            checkout = run / "checkout"
+            if not checkout.exists():
+                for commit in (spec["head"], spec["base"]):
+                    if _git(primary, "cat-file", "-e", f"{commit}^{{commit}}", timeout=self.settings.git_timeout_s).returncode != 0:
+                        raise Refusal("commit_missing")
+                if _git(primary, "check-ref-format", "--branch", spec["branch"], timeout=self.settings.git_timeout_s).returncode != 0:
+                    raise Refusal("request_invalid")
+                added = _git(primary, "worktree", "add", "-B", spec["branch"], str(checkout), spec["head"],
+                             timeout=self.settings.git_timeout_s)
+                if added.returncode:
+                    raise Refusal("worktree_refused")
+            return {"report": _checkout_report(checkout, spec["base"], self.settings.git_timeout_s)}
+
+    def put(self, h: str, name: str, sha256: str, total: int, offset: int, chunk: bytes) -> dict[str, Any]:
+        """Append one chunk at the committed offset; a resend at any other offset answers the committed length."""
+        if total > self.settings.put_quota_bytes:
+            raise Refusal("quota")
+        with self.locked():
+            inputs = self._open_run(h) / "inputs"
+            meta_path, part, final = inputs / "meta" / f"{name}.json", inputs / "partial" / name, inputs / "data" / name
+            meta = _read_doc(meta_path)
+            if meta is None:
+                reserved = sum(doc["total"] for doc in self._input_metas(h).values())
+                if reserved + total > self.settings.put_quota_bytes:
+                    raise Refusal("quota")
+                placement._write_json(meta_path, {"sha256": sha256, "total": total}, root=self.root, exclusive=True)
+            elif meta != {"sha256": sha256, "total": total}:
+                raise Refusal("digest")
+            if final.exists():
+                return {"committed": total}
+            committed = part.stat().st_size if part.exists() else 0
+            if committed < total or not part.exists():
+                if offset != committed:
+                    return {"committed": committed}
+                if committed + len(chunk) > total:
+                    self._drop_input(meta_path, part)
+                    raise Refusal("digest")
+                placement._mkdir_durable(part.parent, self.root)
+                with open(part, "ab", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as stream:
+                    stream.write(chunk)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                committed += len(chunk)
+            # A whole partial file is checked, synced and published here, also on a resend after a crash that came
+            # after its last write: "committed == total" is never answered for a blob not durably published.
+            if committed == total:
+                if _file_sha256(part, sync=True) != sha256:
+                    self._drop_input(meta_path, part)
+                    raise Refusal("digest")
+                placement._mkdir_durable(final.parent, self.root)
+                os.replace(part, final)
+                placement._fsync_dir(final.parent)
+            return {"committed": committed}
+
+    def _drop_input(self, meta_path: Path, part: Path) -> None:
+        placement._unlink_durable(part)
+        placement._unlink_durable(meta_path)
+
+    def _input_metas(self, h: str) -> dict[str, dict[str, Any]]:
+        directory = self.run_dir(h) / "inputs" / "meta"
+        try:
+            names = sorted(os.listdir(directory))
+        except FileNotFoundError:
+            return {}
+        metas = {}
+        for item in names:
+            doc = _read_doc(directory / item)
+            if not item.endswith(".json") or doc is None or not _is_size(doc.get("total")):
+                raise Refusal("input_record_invalid")
+            metas[item.removesuffix(".json")] = doc
+        return metas
+
+    def start(self, h: str, n: int, digest: str) -> dict[str, Any]:
+        """Register and start launch ``n`` as one step under the host lock; a stop or release waits for it."""
+        with self.locked():
+            run = self._open_run(h)
+            launch = self.launch_dir(h, n)
+            if launch.exists():
+                raise Refusal("launch_exists")
+            placement._write_json(launch / "launch.json", {"launch_digest": digest}, root=self.root, exclusive=True)
+            placement._mkdir_durable(launch / "out", self.root)
+            python, settings = sys.executable, str(self.settings_path)
+            if not SAFE_PATH.fullmatch(python):
+                raise Refusal("interpreter_path_unsafe")
+
+            def command(verb: str) -> str:
+                return f"{python} -I -m {_UNIT_SELF} --settings {settings} {verb} {h} {n}"
+
+            done = self._systemd(
+                "systemd-run", "--collect", "--quiet", f"--unit={placement.unit_name(h, n)}",
+                f"--working-directory={run}", f"--property=TimeoutStopSec={self.settings.stop_timeout_s}",
+                f"--property=ExecStartPre={command('gate')}", f"--property=ExecStopPost={command('seal')}",
+                "--", python, "-I", "-m", _UNIT_SELF, "--settings", settings, "exec", h, str(n))
+            gate = _read_doc(launch / "gate.json")
+            if gate is not None and gate.get("gate") == "refused":
+                raise Refusal("gate_refused")
+            if done.returncode != 0:
+                # systemd-run waits for the start job; a failure here (the user manager may have dropped the call)
+                # leaves whether the unit runs unknown, so it is no answer, never a definite refusal.
+                raise NoAnswer("start_unconfirmed")
+            if gate is None or gate.get("gate") != "passed":
+                raise Refusal("start_failed")
+            return {"invocation_id": gate["invocation_id"]}
+
+    def check(self, h: str) -> dict[str, Any]:
+        with self.locked():
+            run = self.run_dir(h)
+            launches = {}
+            for n in self.launches(h):
+                # Active first, then the cgroup, then the seal: each later read can only find the launch quieter.
+                active = self.unit_active(placement.unit_name(h, n))
+                cgroup = self.cgroup_present(h, n)
+                gate = _read_doc(self.launch_dir(h, n) / "gate.json")
+                launches[str(n)] = {
+                    "loaded": active, "cgroup_present": cgroup, "gate": None if gate is None else gate.get("gate"),
+                    "seal_present": (self.launch_dir(h, n) / "seal").exists(),
+                }
+            return {"fence": self.tombstone(h).exists() or (run / "fence").exists(), "launches": launches}
+
+    def stop(self, h: str, linger: bool) -> dict[str, Any]:
+        """Fence (unless ``linger``), then stop every active launch by unit name and wait for each stop job."""
+        with self.locked():
+            run = self.run_dir(h)
+            if self.tombstone(h).exists() or not run.is_dir():
+                return {}
+            if not linger:
+                placement._write_json(run / "fence", {"fenced": True}, root=self.root)
+            for n in self.launches(h):
+                unit = placement.unit_name(h, n)
+                stopped = not self.unit_active(unit) or self._systemd("systemctl", "stop", unit).returncode == 0
+                if not stopped and self.unit_active(unit):
+                    # A failed stop that leaves the unit active proves nothing about why (the user manager may have
+                    # dropped the call): no answer, so main asks again. A stop that failed because the unit just
+                    # went is fine.
+                    raise NoAnswer("stop_unconfirmed")
+            return {}
+
+    def get(self, h: str, n: int, name: str, offset: int, limit: int) -> tuple[dict[str, Any], bytes]:
+        with self.locked():
+            if self.tombstone(h).exists() or not self.run_dir(h).is_dir():
+                raise Refusal("released")
+            launch = self.launch_dir(h, n)
+            if not launch.is_dir():
+                raise Refusal("not_listed")
+            if self._launch_busy(h, n):
+                raise Refusal("not_collected")
+            seal_path = launch / "seal"
+            if name == "seal":
+                if not seal_path.exists():
+                    raise Refusal("absent")
+                fd = _open_regular(launch, name)
+            else:
+                seal = _read_doc(seal_path)
+                files = seal.get("files") if seal is not None else None
+                if not isinstance(files, dict) or name not in files:
+                    raise Refusal("not_listed")
+                fd = _open_regular(launch / "out", name)
+            try:
+                data = os.pread(fd, min(limit, self.settings.chunk_bytes), offset)
+            finally:
+                os.close(fd)
+            return {"len": len(data)}, data
+
+    def release(self, h: str) -> dict[str, Any]:
+        """Refused while any launch's unit is active or its cgroup exists; otherwise tombstone first, then delete.
+
+        The run leaves ``runs/`` in one rename (to ``trash/``) before anything in it is deleted, so ``list`` never
+        sees a half-deleted run, whatever a crash interrupts.
+        """
+        with self.locked():
+            run = self.run_dir(h)
+            if run.is_dir():
+                for n in self.launches(h):
+                    if self._launch_busy(h, n):
+                        raise Refusal("not_collected")
+            placement._write_json(self.tombstone(h), {"released": True}, root=self.root)
+            self._purge("trash")  # an earlier interrupted release's leftovers first: the rename target is free
+            if run.is_dir():
+                self._move_durable(run, self.root / "trash" / h)
+                self._purge("trash")
+            return {}
+
+    def _move_durable(self, source: Path, target: Path) -> None:
+        """Rename a whole run directory between areas of the state root, both directories synced after."""
+        placement._mkdir_durable(target.parent, self.root)
+        os.rename(source, target)
+        placement._fsync_dir(target.parent)
+        placement._fsync_dir(source.parent)
+
+    def _purge(self, area: str) -> None:
+        """Delete every run directory in ``staging`` or ``trash``. Under the host lock nothing else uses either
+        area, so each entry is what an interrupted prepare or release left. Git forgets a checkout (``worktree
+        prune`` sees its directory gone from ``runs/``) before its files are deleted."""
+        directory = self.root / area
+        try:
+            names = sorted(os.listdir(directory))
+        except FileNotFoundError:
+            return
+        for name in names:
+            entry = directory / name
+            if entry.is_symlink() or not entry.is_dir():
+                entry.unlink()
+                continue
+            identity = _read_doc(entry / "run.json") or {}
+            primary = self.settings.repositories.get(str(identity.get("origin_url")))
+            if primary is not None:
+                _git(primary, "worktree", "prune", timeout=self.settings.git_timeout_s)
+            shutil.rmtree(entry)
+        placement._fsync_dir(directory)
+
+    def list(self) -> dict[str, Any]:
+        with self.locked():
+            try:
+                names = sorted(os.listdir(self.root / "runs"))
+            except FileNotFoundError:
+                names = []
+            rows = {}
+            for h in names:
+                identity = _read_doc(self.root / "runs" / h / "run.json") or {}
+                rows[h] = {
+                    "task_id": identity.get("task_id"), "nonce": identity.get("nonce"), "units": self.launches(h),
+                    "run_dir": True, "fence": (self.root / "runs" / h / "fence").exists(),
+                }
+            return {"runs": rows}
+
+    # -- inside the unit
+
+    def gate(self, h: str, n: int) -> int:
+        """``ExecStartPre``: record this invocation and its cgroup, then pass only an unfenced launch whose digest
+        this server recomputes from the run's identity, its own name and the committed input bytes."""
+        invocation = os.environ.get("INVOCATION_ID", "")
+        launch = self.launch_dir(h, n)
+        if not _INVOCATION.fullmatch(invocation) or self.tombstone(h).exists() or not launch.is_dir():
+            return 2  # a released run's directories are never made again
+        passed = False
+        try:
+            run = self._open_run(h)
+            identity = _read_doc(run / "run.json") or {}
+            recorded = _read_doc(launch / "launch.json") or {}
+            blobs = {}
+            for name, meta in self._input_metas(h).items():
+                data = run / "inputs" / "data" / name
+                if not data.exists() or _file_sha256(data) != meta.get("sha256"):
+                    raise Refusal("inputs_incomplete")
+                blobs[name] = str(meta["sha256"])
+            expected = placement.launch_digest(str(identity.get("task_id")), str(identity.get("nonce")),
+                                               self.settings.server, n, inputs_digest(blobs))
+            passed = recorded.get("launch_digest") == expected
+        except Refusal:
+            passed = False
+        placement._write_json(launch / "gate.json", {
+            "gate": "passed" if passed else "refused", "invocation_id": invocation, "cgroup": _own_cgroup(),
+        }, root=self.root, exclusive=True)
+        return 0 if passed else 1
+
+    def seal(self, h: str, n: int) -> int:
+        """``ExecStopPost``: seal a launch whose gate passed, only once its main process has exited."""
+        launch = self.launch_dir(h, n)
+        if self.tombstone(h).exists() or not launch.is_dir():
+            return 0
+        gate = _read_doc(launch / "gate.json")
+        invocation = os.environ.get("INVOCATION_ID")
+        if gate is None or gate.get("gate") != "passed" or gate.get("invocation_id") != invocation:
+            return 0  # the provider never ran on this invocation's word: there is nothing to seal
+        exit_status = _main_exit_status(os.environ)
+        if exit_status is None:
+            return 1  # the main process has not exited (or systemd said nothing proving it did): no seal
+        recorded = _read_doc(launch / "launch.json") or {}
+        files = {}
+        out = launch / "out"
+        for name in sorted(os.listdir(out)):
+            if not placement._BLOB.fullmatch(name) or name.endswith(".part") or name in _RESERVED_OUTPUTS:
+                continue
+            try:
+                fd = _open_regular(out, name)
+            except Refusal:
+                continue  # a symlink, FIFO or directory is never a result file
+            try:
+                files[name] = _fd_digest(fd)
+            finally:
+                os.close(fd)
+        placement._write_json(launch / "seal", {
+            "launch_digest": recorded.get("launch_digest"), "invocation_id": invocation,
+            "service_result": os.environ.get("SERVICE_RESULT"), "exit_code": os.environ.get("EXIT_CODE"),
+            "exit_status": exit_status, "files": files,
+        }, root=self.root, exclusive=True)
+        return 0
+
+    def exec(self, h: str, n: int) -> int:
+        """The unit's main process. The provider launch on a peer is step 0b C3; until then it refuses typed."""
+        print("hands_launch_unwired: the peer provider launch is not built yet (card #2279, step C3)",
+              file=sys.stderr)
+        return 2
+
+
+def _main_exit_status(env: Mapping[str, str]) -> int | None:
+    """The main process's exit as ``Popen.returncode`` reads it, from the variables systemd passes to stop commands
+    (systemd.exec(5)); ``None`` unless they prove that process exited: ``$MAINPID`` set means it may still run."""
+    code, status = env.get("EXIT_CODE"), env.get("EXIT_STATUS", "")
+    if not env.get("SERVICE_RESULT") or env.get("MAINPID"):
+        return None
+    if code == "exited" and status.isdigit():
+        return int(status)
+    if code in ("killed", "dumped"):
+        try:
+            return -signal.Signals[f"SIG{status}"].value
+        except KeyError:
+            return None
+    return None
+
+
+def _own_cgroup() -> str:
+    """This process's cgroup v2 path, read from inside the unit."""
+    for line in Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines():
+        if line.startswith("0::/"):
+            return line[3:]
+    raise Refusal("cgroup_unknown")
+
+
+def _meminfo(key: str) -> int:
+    for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
+        name, _, value = line.partition(":")
+        if name == key:
+            return int(value.split()[0]) * 1024
+    raise Refusal("meminfo_unavailable")
+
+
+def _read_doc(path: Path) -> dict[str, Any] | None:
+    try:
+        return placement._read_json(path)
+    except FileNotFoundError:
+        return None
+    except (ValueError, RecursionError, placement.PlacementError):
+        raise Refusal("record_invalid") from None
+
+
+def _open_regular(directory: Path, name: str) -> int:
+    """A descriptor for regular file ``name`` in ``directory``, following no symlink at either level and never
+    blocking on a FIFO; anything else is ``not_listed``."""
+    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError:
+        raise Refusal("not_listed") from None
+    finally:
+        os.close(dir_fd)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise Refusal("not_listed")
+    return fd
+
+
+def _fd_digest(fd: int) -> dict[str, Any]:
+    """Size and sha256 of one open file, both read through the same descriptor."""
+    digest, size = hashlib.sha256(), 0
+    while block := os.read(fd, 1 << 20):
+        digest.update(block)
+        size += len(block)
+    return {"size": size, "sha256": digest.hexdigest()}
+
+
+def _file_sha256(path: Path, *, sync: bool = False) -> str:
+    """The file's sha256; with ``sync``, its data is on disk first (the bytes hashed are the bytes kept)."""
+    digest = hashlib.sha256()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        if sync:
+            os.fsync(stream.fileno())
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _git(repository: Path, *args: str, timeout: float) -> subprocess.CompletedProcess[bytes]:
+    """Git with no inherited ``GIT_*`` redirection; a fixed argv list, no shell. A call past ``timeout`` may have
+    changed the checkout, so it is ``NoAnswer``: main reads a lost reply, never a refusal."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    try:
+        return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            ["git", "-C", str(repository), *args], capture_output=True, check=False, env=env,
+            stdin=subprocess.DEVNULL, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise NoAnswer("git_timeout") from None
+
+
+def _checkout_report(checkout: Path, base: str, timeout: float) -> dict[str, Any]:
+    """What ``placement.check_prepare`` compares: is it a linked worktree, and its branch, origin, head and base."""
+    def out(*args: str) -> str | None:
+        done = _git(checkout, *args, timeout=timeout)
+        return done.stdout.decode("utf-8", "replace").strip() if done.returncode == 0 else None
+
+    git_dir, common = out("rev-parse", "--path-format=absolute", "--git-dir"), out(
+        "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return {
+        "linked_worktree": git_dir is not None and common is not None and git_dir != common,
+        "branch": out("symbolic-ref", "--short", "-q", "HEAD"), "origin_url": out("remote", "get-url", "origin"),
+        "head": out("rev-parse", "HEAD"), "base": out("rev-parse", "--verify", "-q", f"{base}^{{commit}}"),
+    }
+
+
+# ------------------------------------------------------------------------------------------------- serving
+
+
+def serve(host: Host, raw: str | None, stdin: BinaryIO, stdout: BinaryIO) -> int:
+    """Answer one request: a JSON header line, then ``get``'s bytes. A typed refusal is an answer (exit 0)."""
+    data = b""
+    try:
+        request = parse_request(raw)
+        verb = request["verb"]
+        if verb == "hello":
+            header = host.hello()
+        elif verb == "prepare":
+            header = host.prepare(request["h"], request["task_id"], request["nonce"], request["spec"])
+        elif verb == "put":
+            if request["length"] > host.settings.chunk_bytes:
+                raise Refusal("chunk_too_large")
+            chunk = stdin.read(request["length"] + 1)  # one byte more proves nothing follows the chunk
+            if len(chunk) != request["length"]:
+                raise Refusal("request_invalid")
+            header = host.put(request["h"], request["name"], request["sha256"], request["total"], request["offset"],
+                              chunk)
+        elif verb == "start":
+            header = host.start(request["h"], request["n"], request["launch_digest"])
+        elif verb == "check":
+            header = host.check(request["h"])
+        elif verb == "stop":
+            header = host.stop(request["h"], request["linger"])
+        elif verb == "get":
+            header, data = host.get(request["h"], request["n"], request["name"], request["offset"], request["limit"])
+        elif verb == "release":
+            header = host.release(request["h"])
+        else:
+            header = host.list()
+        reply = {"ok": True, **header}
+    except Refusal as exc:
+        reply, data = {"ok": False, "code": exc.code}, b""
+    stdout.write(json.dumps(reply, sort_keys=True, separators=(",", ":"), allow_nan=False).encode() + b"\n")
+    stdout.write(data)
+    stdout.flush()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog=_UNIT_SELF, description=__doc__.splitlines()[0])
+    parser.add_argument("--settings", required=True)
+    parser.add_argument("unit_verb", nargs="?", choices=("gate", "seal", "exec"))
+    parser.add_argument("h", nargs="?")
+    parser.add_argument("n", nargs="?")
+    args = parser.parse_args(argv)
+    if not SAFE_PATH.fullmatch(args.settings):
+        print("hands_serve: --settings must be an absolute path of safe characters", file=sys.stderr)
+        return 2
+    try:
+        settings = ServeSettings.load(Path(args.settings))
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f"hands_serve: settings_invalid: {type(exc).__name__}", file=sys.stderr)
+        if args.unit_verb is None:  # main reads a typed refusal an operator must clear, not a lost reply
+            sys.stdout.buffer.write(b'{"code":"settings_invalid","ok":false}\n')
+            sys.stdout.buffer.flush()
+            return 0
+        return 2
+    host = Host(settings, Path(args.settings))
+    if args.unit_verb is None:
+        if args.h is not None:
+            return 2
+        try:
+            return serve(host, os.environ.get("SSH_ORIGINAL_COMMAND"), sys.stdin.buffer, sys.stdout.buffer)
+        except NoAnswer as exc:
+            print(f"hands_serve: no answer: {exc}", file=sys.stderr)
+            return 3
+        except Exception as exc:  # an error that proves nothing about what happened: no reply, exit 1
+            print(f"hands_serve: internal error {type(exc).__name__}", file=sys.stderr)
+            return 1
+    if (args.h is None or not _H.fullmatch(args.h) or args.n is None or not args.n.isdigit()
+            or str(int(args.n)) != args.n):
+        return 2
+    verb = {"gate": host.gate, "seal": host.seal, "exec": host.exec}[args.unit_verb]
+    return verb(args.h, int(args.n))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
