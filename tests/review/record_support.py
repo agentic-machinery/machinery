@@ -88,7 +88,7 @@ def facts_for(families, *, changed_paths=(), subject_seats=frozenset()):
                 family,
                 "trailer-model",
                 author_models=(
-                    {"openai": "gpt-6-luna", "google": "gemini-3.8-flash-high", "anthropic": "claude-opus-5-5"}.get(
+                    {"openai": "gpt-6-luna", "google": "gemini-3.8-flash-high", "anthropic": "claude-opus-5-5", "xai": "grok-4.7"}.get(
                         family, "gpt-6-luna"
                     ),
                 ),
@@ -152,7 +152,7 @@ def setup_record(monkeypatch, tmp_path, *, head=SHA, branch=BRANCH, families=Non
     monkeypatch.setattr(
         recorder,
         "pr_review_facts",
-        lambda repository, number, **kwargs: facts_for(families if families is not None else {"google"}),
+        lambda repository, number, **kwargs: facts_for(families if families is not None else {"xai"}),
     )
     monkeypatch.setattr(recorder.GitHubAdapter, "identity", lambda self: "fleet")
     monkeypatch.setattr(recorder.GitHubAdapter, "comments", lambda self, repository, number: list(comments))

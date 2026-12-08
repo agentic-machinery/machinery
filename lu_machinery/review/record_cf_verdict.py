@@ -147,6 +147,7 @@ from lu_machinery.review.reviewer_resolver import (
     UNRESOLVED_AUTHOR_FAMILIES,
     ResolverInputs,
     ReviewerResolution,
+    catalog_author_exclusion,
     evaluate_candidate,
     has_shared_author_commit,
     is_mixed_family_set,
@@ -2053,10 +2054,21 @@ def _require_qualified_reviewer(
         # The reviewer ran as the account its own task record names (#10630); no quota decides a finished review.
         claude_account=account_from_record(task, agent=agent),
         structural=True,
+        # Lane flags and task families make this a Ukrainian review whatever the profile field says, so Ukrainian
+        # seat rules apply and no code/infra author exclusion does (C-10094).
+        language_lane=is_ukrainian_review(task),
     )
     if low_tier:
         # Only family independence is waived. The original facts still prove
-        # non-authorship; model, risk, subject and harness qualification bind.
+        # non-authorship; model, risk, subject and harness qualification bind,
+        # and so do the catalog's author-family exclusions (C-10093).
+        refusals = {
+            candidate.name: catalog_author_exclusion(candidate, inputs, inputs.author_families) for candidate in candidates
+        }
+        candidates = [candidate for candidate in candidates if not refusals[candidate.name]]
+        if not candidates:
+            reasons = "; ".join(sorted({reason for reason in refusals.values() if reason}))
+            raise RecordError(f"reviewer not qualified for this branch: {reasons}")
         inputs = replace(inputs, author_families=frozenset(), author_commits=(), author_model="", author_family=None)
     if review_mode == "cross_family" and mixed_family_review(inputs) and (
         family in facts.excluded_families or not facts.shared_commit

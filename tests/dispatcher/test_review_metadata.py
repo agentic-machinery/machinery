@@ -522,6 +522,40 @@ def test_mixed_family_head_requires_pair_only_when_separable(dispatch, monkeypat
     assert record["pinned_head"] == head
 
 
+def test_catalog_author_exclusion_binds_at_medium_tier_dispatch(dispatch, monkeypatch, tmp_path, capsys):
+    """Defect class: dispatch admits a reviewer the catalog bars from the author family (C-10093).
+
+    Only protected and Low-tier dispatches were qualified, so a medium-risk Sol review of Google-authored
+    code launched and spent a round whose verdict the recorder refuses.
+    """
+    repo, origin = tmp_path / "repo", tmp_path / "origin.git"
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t",
+               GIT_COMMITTER_EMAIL="t@example.invalid")
+
+    def run(*args):
+        command = ["git", "-C", str(repo), *args]
+        return subprocess.run(command, check=True, capture_output=True, text=True, env=env, timeout=30).stdout.strip()
+
+    repo.mkdir()
+    run("init", "-q", "--initial-branch=main")
+    run("commit", "-q", "--allow-empty", "-m", "base")
+    run("clone", "-q", "--bare", str(repo), str(origin))
+    run("remote", "add", "origin", str(origin))
+    run("fetch", "-q", "origin")
+    run("commit", "-q", "--allow-empty", "-m", "work\n\nX-Agent: agy/gemini-4-neon-high")
+    head = run("rev-parse", "HEAD")
+    monkeypatch.setattr(git, "resolve_repo", lambda _: (repo, dict(key="public", github="example/public")))
+    monkeypatch.setattr(git, "review_branch_start", lambda *a, **k: head)
+    monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path, "claude/branch", head))
+    monkeypatch.setattr(checks, "check_branch_author_families", BRANCH_AUTHOR_FAMILIES)
+    review = ("--mode", "read-only", "--branch", "review/target", "--review-profile", "code", "--risk", "medium")
+    dispatch(*review, expected=2, refusal="review_setup_refusal")
+    assert "catalog excludes this seat from code review of google-authored work" in capsys.readouterr().err
+    # The exclusion names Sol only: an Anthropic seat outside the author family is still admitted.
+    assert dispatch(*review, agent="claude", model="claude-opus-5-5")["pinned_head"] == head
+
+
 
 def test_review_dispatch_refuses_failed_required_check_and_allows_pending(dispatch, monkeypatch, capsys):
     """Defect class: review started on a head already failing a required check (#1943)."""

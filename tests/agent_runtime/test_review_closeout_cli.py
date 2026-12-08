@@ -1276,16 +1276,18 @@ def test_pr_mode_target_keeps_the_base_name_for_authorship_exclusion(tmp_path, m
 # #1667 re-pins only the invocation strings for the four Claude/AGY routes and Cursor.
 # #2133 re-pins all three: the only change is the xAI trace row, now grok-4.7-native on the native grok route,
 # excluded while the catalog's formal-review switch for it is off.
+# #2315 re-pins all three: the only change is that trace row, now eligible with the switch on (C-10094);
+# the selected seat is unchanged.
 @pytest.mark.parametrize(
     "author,risk,path,digest",
     [
-        (CURRENT_SOL, "medium", "ordinary.py", "060aa0923da0a593bf8aeb58eb96e6fcda1f172046c7e0bc23186f28c4059d4a"),
-        ("claude-opus-5-5", "low", "ordinary.py", "d720312984e40d2a4ed172a5b77991838e97bfdb5f4d975839c60e6f24b349b6"),
+        (CURRENT_SOL, "medium", "ordinary.py", "7a35d8b2ef418ace1465c9b76a4e07838ff5cd4a17bfde5b871285b37f293f21"),
+        ("claude-opus-5-5", "low", "ordinary.py", "83cad74140a5ed73f57bf06e76a5bf24bc584feda5d9600c8fde65a0283626d2"),
         (
             CURRENT_SOL,
             "low",
             "lu_machinery/agent_runtime/target_admission.py",
-            "264c3f4c7b5e3eb2a0baf78654aeb5abadf0f2cd74cd527d98c8179ec6d0d878",
+            "c6c66aa61457a2b06c11085b14257561fe1368a63c43199c292271d5212caf81",
         ),
     ],
 )

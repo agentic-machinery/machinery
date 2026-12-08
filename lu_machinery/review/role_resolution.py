@@ -35,6 +35,7 @@ _ROUTE_FIELDS = frozenset({
     "legacy_name", "effort", "route", "transport", "invocation", "review_profiles", "capabilities",
     "suitability_roles", "transport_fallback_for", "last_resort", "health_keys", "requires_silence_timeout",
     "requires_data_egress_policy", "domain_excluded_from", "advisory_only_for_author_families",
+    "excluded_author_families_by_profile",
 })
 
 

@@ -221,13 +221,12 @@ def test_verdict_recorder_accepts_attested_native_grok_and_refuses_cursor_grok()
                 record_cf_verdict._require_formal_reviewer(cursor=cursor, reported=reported, model=model, family="xai")
 
 
+@pytest.mark.usefixtures("grok_review_off")
 def test_native_grok_verdict_is_no_review_of_record_while_the_catalog_switch_is_off():
     """Defect class (#2133): native Grok verdict recorded as review of record while
     review_scheduler.endpoints.grok.formal_review_eligible is false."""
     from lu_machinery.review import record_cf_verdict
-    from lu_machinery.review.model_catalog import load_model_catalog
 
-    assert load_model_catalog()["review_scheduler"]["endpoints"]["grok"]["formal_review_eligible"] is False
     for task in _NATIVE_GROK_TASKS:
         with pytest.raises(record_cf_verdict.RecordError, match="not a formal reviewer"):
             record_cf_verdict.reviewer_identity(task)

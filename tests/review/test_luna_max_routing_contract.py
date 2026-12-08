@@ -597,7 +597,7 @@ def test_codexbar_unavailable_status_fail_open_does_not_ban_lane():
 def test_unhealthy_route_is_unavailable_and_falls_to_the_next_quality_tier():
     resolution = resolve_reviewer(
         ResolverInputs(
-            author_model="gemini",
+            author_model="grok-4.7",
             risk="medium",
             routing_snapshot={"codex": "unhealthy", "cursor": "healthy", "muse": "unhealthy"}, claude_account=HOST_ACCOUNT,
         )
@@ -709,7 +709,7 @@ def test_pre_launch_is_healthy_and_unknown_is_fail_open():
 def test_near_cap_receives_no_new_automatic_assignment_and_uses_eligible_fallback():
     resolution = resolve_reviewer(
         ResolverInputs(
-            author_model="gemini",
+            author_model="grok-4.7",
             risk="medium",
             routing_snapshot={
                 "agents": {"codex": {"status": "near_cap", "remaining_pct": 5}, "cursor": {"status": "healthy"}, "muse": {"status": "unhealthy"}},
@@ -848,7 +848,7 @@ def test_same_tier_balancing_is_stable_and_yaml_order_independent(practical_astr
     # while fewest recent reviews takes precedence over catalog order.
     sonnet = REVIEW_CANDIDATES["claude-sonnet-5-5"]
     inputs = ResolverInputs(
-        author_model="gemini", exact_head="a" * 40, requested_role="implementation", claude_account=HOST_ACCOUNT
+        author_model="grok-4.7", exact_head="a" * 40, requested_role="implementation", claude_account=HOST_ACCOUNT
     )
     forward = resolve_reviewer(inputs, ladder=((PRACTICAL_ASTRA, sonnet),))
     reverse = resolve_reviewer(inputs, ladder=((sonnet, PRACTICAL_ASTRA),))
@@ -868,7 +868,7 @@ def test_same_tier_balancing_is_stable_and_yaml_order_independent(practical_astr
 def test_load_capacity_headroom_and_freshness_balance_only_within_best_tier(practical_astra):
     sonnet = REVIEW_CANDIDATES["claude-sonnet-5-5"]
     ladder = ((PRACTICAL_ASTRA, sonnet),)
-    inputs = ResolverInputs(author_model="gemini", exact_head="b" * 40, requested_role="implementation", claude_account=HOST_ACCOUNT)
+    inputs = ResolverInputs(author_model="grok-4.7", exact_head="b" * 40, requested_role="implementation", claude_account=HOST_ACCOUNT)
     capacity_weighted = {
         "agents": {
             "codex": {"scheduler": {"completed_input_bytes": 500, "active_reserved_input_bytes": 0}},
@@ -961,7 +961,7 @@ def test_weaker_idle_or_cheaper_route_never_beats_the_best_suitable_quality_tier
     weaker = replace(SONNET_5_5, quality_tier="economical", model_roles=PRACTICAL_ASTRA.model_roles)
     monkeypatch.setitem(REVIEW_CANDIDATES, weaker.name, weaker)
     resolution = resolve_reviewer(
-        ResolverInputs(author_model="gemini", formal_review=False, exact_head="e" * 40, claude_account=HOST_ACCOUNT),
+        ResolverInputs(author_model="grok-4.7", formal_review=False, exact_head="e" * 40, claude_account=HOST_ACCOUNT),
         ladder=((PRACTICAL_ASTRA,), (weaker,)),
         runtime_state={
             "agents": {
@@ -994,7 +994,7 @@ def test_weaker_idle_or_cheaper_route_never_beats_the_best_suitable_quality_tier
 def test_circuit_and_shared_bucket_are_hard_exclusions_before_balancing(practical_astra):
     sonnet = REVIEW_CANDIDATES["claude-sonnet-5-5"]
     ladder = ((PRACTICAL_ASTRA, sonnet),)
-    inputs = ResolverInputs(author_model="gemini", exact_head="c" * 40, claude_account=HOST_ACCOUNT)
+    inputs = ResolverInputs(author_model="grok-4.7", exact_head="c" * 40, claude_account=HOST_ACCOUNT)
     circuit = resolve_reviewer(
         inputs,
         ladder=ladder,
@@ -1815,11 +1815,53 @@ _AUTHOR_MODELS = {
 @pytest.mark.parametrize("profile", ["code", "infra"])
 def test_every_author_family_risk_profile_pick(family, author, risk, profile):
     # REVIEW-ROTATION-GROK-1127: equal peer row at every risk; tied zero counts break by catalog order.
-    expected = "claude-opus-5-5" if family == "openai" else CURRENT_SOL
+    # Sol never reviews Google-authored code or infra (C-10093).
+    expected = "claude-opus-5-5" if family in {"openai", "google"} else CURRENT_SOL
     resolution = resolve_reviewer(ResolverInputs(author_model=author, risk=risk, review_profile=profile, claude_account=HOST_ACCOUNT))
     assert resolution.fail_closed_reason is None
     assert resolution.selected.concrete_model == expected
     assert resolution.selected.family != family
+
+
+@pytest.mark.usefixtures('configured_roots')
+@pytest.mark.parametrize("repository,paths,waived", [
+    ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", "src/data/daily/day-1.json"), True),
+    ("Kube-Dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md",), True),
+    ("kube-dojo/kube-dojo.github.io", ("src/content/docs/k8s/pods.md", "src/components/Quiz.astro"), False),
+    ("kube-dojo/kube-dojo.github.io", (), False),
+    ("agentic-machinery/machinery", ("src/content/docs/k8s/pods.md",), False),
+])
+def test_lesson_waiver_of_sol_google_exclusion_never_leaks_to_code(repository, paths, waived):
+    """Defect class: the KubeDojo lesson waiver (C-10094) leaking to mixed, path-less or other-repo changes, or
+    failing to keep Sol on an all-lesson change, which reopens or wrongly closes Sol on Google-authored code."""
+    result = evaluate_candidate(OPENAI_FRONTIER, ResolverInputs(
+        author_model="gemini-4-neon-high", risk="medium", review_profile="code", changed_paths=paths,
+        repository=repository, claude_account=HOST_ACCOUNT, routing_snapshot={"codex": "healthy"},
+    ))
+    assert (result.status == "eligible") is waived
+    if not waived:
+        assert "code review of google-authored work" in result.reason
+
+
+@pytest.mark.usefixtures('configured_roots')
+def test_catalog_author_exclusion_binds_in_red_team_and_low_tier():
+    """Defect class (C-10093): a catalog author exclusion waived together with family independence, so the
+    red-team path or the recorder's Low-tier waiver lets Sol review Google-authored code."""
+    from lu_machinery.review import record_cf_verdict as recorder
+    from tests.review.record_support import facts_for
+
+    inputs = ResolverInputs(author_model="gemini-4-neon-high", risk="medium", review_profile="code",
+                            changed_paths=("lu_machinery/x.py",), claude_account=HOST_ACCOUNT,
+                            routing_snapshot={"codex": "healthy"})
+    for mode in ("cross_family", "red_team"):
+        result = evaluate_candidate(OPENAI_FRONTIER, inputs, review_mode=mode)
+        assert (result.status, "C-10093" in str(result.reason)) == ("excluded", True), mode
+    task = {"agent": "codex", "review_risk": "low", "claude_account": HOST_ACCOUNT}
+    with pytest.raises(recorder.RecordError, match="C-10093"):
+        recorder._require_qualified_reviewer(facts_for({"google"}, changed_paths=("tests/example.py",)), task=task,
+                                             model=CURRENT_SOL, family="openai", low_tier=True)
+    recorder._require_qualified_reviewer(facts_for({"anthropic"}, changed_paths=("tests/example.py",)), task=task,
+                                         model=CURRENT_SOL, family="openai", low_tier=True)
 
 
 _AUTHORITY_DOWN = {
@@ -1879,7 +1921,7 @@ def test_exact_review_seat_matrix(author, risk, profile, state, snapshot, fallba
 def test_last_resort_never_beats_eligible_sol_or_opus(profile, primary):
     fallback = replace(REVIEW_CANDIDATES["claude-sonnet-5-5-agy"], last_resort=True)
     first = REVIEW_CANDIDATES[primary]
-    inputs = ResolverInputs(author_model="gemini-3.8-flash-high", risk="medium", review_profile=profile, claude_account=HOST_ACCOUNT)
+    inputs = ResolverInputs(author_model="grok-4.7", risk="medium", review_profile=profile, claude_account=HOST_ACCOUNT)
     # Higher load and a reversed ladder must not put the last resort first.
     snapshot = {"agents": {first.route: {"status": "healthy", "scheduler": {"completed_input_bytes": 999999}}}}
     resolution = resolve_reviewer(inputs, ladder=((fallback,), (first,)), runtime_state=snapshot)
@@ -2314,7 +2356,7 @@ def test_review_ignores_credit_period_model_allowlist(monkeypatch):
 @pytest.mark.usefixtures('configured_roots')
 def test_review_ranks_by_load_regardless_of_credit_balance(practical_astra):
     sonnet = REVIEW_CANDIDATES["claude-sonnet-5-5"]
-    inputs = ResolverInputs(author_model="gemini", exact_head="d" * 40, requested_role="implementation", claude_account=HOST_ACCOUNT)
+    inputs = ResolverInputs(author_model="grok-4.7", exact_head="d" * 40, requested_role="implementation", claude_account=HOST_ACCOUNT)
     ladder = ((PRACTICAL_ASTRA, sonnet),)
     # The lighter-loaded Codex seat wins with or without credit evidence.
     light_codex = {"completed_input_bytes": 0, "active_reserved_input_bytes": 0}

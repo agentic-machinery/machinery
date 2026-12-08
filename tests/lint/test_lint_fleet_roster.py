@@ -122,7 +122,7 @@ def test_committed_projections_match_machine_authorities():
     eligible = load_formal_review_eligible()
     assert eligible["codex"] is True
     assert eligible["claude"] is True
-    assert eligible["grok"] is False
+    assert eligible["grok"] is True  # projects the catalog switch, on since C-10094 (#2315)
     # #9488: Cursor is formal only for a catalog-pinned, runtime-attested model; it pins none.
     assert eligible["cursor"] is False
     assert eligible["agy"] is False

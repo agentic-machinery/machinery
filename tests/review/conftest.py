@@ -26,22 +26,36 @@ def review_world_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return root
 
 
-@pytest.fixture
-def grok_review_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The resolver as it runs once the catalog's one Grok review switch is on.
+def _set_grok_review(monkeypatch: pytest.MonkeyPatch, *, on: bool) -> None:
+    """Set the catalog's one Grok review switch (``review_scheduler.endpoints.grok.formal_review_eligible``).
 
-    The shipped catalog keeps ``review_scheduler.endpoints.grok.formal_review_eligible`` false until designated
-    approval of the requested-effort attestation (#2133). Its review candidates are built at import, so the switch
-    is turned on in the grok candidate and in every ladder that holds it.
+    Review candidates are built at import, so the switch is set in the grok candidate and in every ladder that
+    holds it.
     """
     from dataclasses import replace
 
     from lu_machinery.review import reviewer_resolver
 
     name = "grok-4.7-native"
-    on = replace(reviewer_resolver.REVIEW_CANDIDATES[name], formal_review_eligible=True,
-                 formal_review_exclusion_reason="")
-    monkeypatch.setitem(reviewer_resolver.REVIEW_CANDIDATES, name, on)
+    reason = "" if on else "native Grok formal review is switched off"
+    seat = replace(reviewer_resolver.REVIEW_CANDIDATES[name], formal_review_eligible=on,
+                   formal_review_exclusion_reason=reason)
+    monkeypatch.setitem(reviewer_resolver.REVIEW_CANDIDATES, name, seat)
     for risk, ladder in list(reviewer_resolver.REVIEW_LADDERS.items()):
-        patched = tuple(tuple(on if candidate.name == name else candidate for candidate in rung) for rung in ladder)
+        patched = tuple(tuple(seat if candidate.name == name else candidate for candidate in rung) for rung in ladder)
         monkeypatch.setitem(reviewer_resolver.REVIEW_LADDERS, risk, patched)
+
+
+@pytest.fixture
+def grok_review_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The resolver with the Grok review switch on, as the catalog ships it since C-10094 (#2315).
+
+    Pinned, so these tests keep their meaning if the operator switches Grok review off again.
+    """
+    _set_grok_review(monkeypatch, on=True)
+
+
+@pytest.fixture
+def grok_review_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The resolver with the Grok review switch off: what every consumer must honour if it is turned off."""
+    _set_grok_review(monkeypatch, on=False)

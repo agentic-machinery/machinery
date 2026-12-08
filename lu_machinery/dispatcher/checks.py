@@ -559,6 +559,31 @@ def _bound_lesson_writer(
     return writer, writer_task_id
 
 
+def _refuse_catalog_author_exclusion(args, facts, reviewer_model: str) -> None:
+    """Refuse a reviewer the catalog bars from the branch's author families, in every mode and tier (C-10093).
+
+    The verdict recorder qualifies every recorded verdict with the same rule, so admitting the dispatch would
+    only spend a review round whose verdict cannot be recorded. Ukrainian reviews and lesson-only changes keep
+    their seats (C-10094).
+    """
+    from lu_machinery.dispatcher.cli import ALIASES
+    from lu_machinery.fleet.claude_account_lane import account_from_record
+    from lu_machinery.review.language_lane import is_ukrainian_review
+    from lu_machinery.review.record_cf_verdict import _review_candidates
+    from lu_machinery.review.reviewer_resolver import catalog_author_exclusion
+
+    task = {**vars(args), "agent": ALIASES.get(args.agent, args.agent)}
+    profile = (args.review_profile or "code").strip().casefold()
+    inputs = facts.resolver_inputs(
+        risk=args.risk or "medium", review_profile="infra" if profile == "security" else profile,
+        claude_account=account_from_record(task, agent=task["agent"]), language_lane=is_ukrainian_review(task),
+    )
+    refusals = [catalog_author_exclusion(candidate, inputs, inputs.author_families)
+                for candidate in _review_candidates(task, reviewer_model)]
+    if refusals and all(refusals):
+        raise ValueError(f"review admission: reviewer not qualified for this branch: {refusals[0]}")
+
+
 def check_branch_author_families(
     args,
     repo: Path,
@@ -675,6 +700,8 @@ def check_branch_author_families(
             )
         except RecordError as exc:
             raise ValueError(f"review admission: {exc}") from None
+    if (args.branch or args.pr) and not args.trial_role:
+        _refuse_catalog_author_exclusion(args, facts, reviewer_model)
     if red_team:
         if load_model_catalog()["models"].get(canonical_model_id(reviewer_model), {}).get("red_team_only"):
             from lu_machinery.fleet import claude_account_lane, credit_lane

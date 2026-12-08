@@ -424,10 +424,27 @@ def _validate_orchestrator_seats(raw: Any, models: dict[str, Any], catalog: dict
             _require_routable_model(models, model_id, f"orchestrator_seats.{seat_name}.model_id")
 
 
+def _iso_utc(value: str) -> bool:
+    """Whether ``value`` is an ISO-8601 timestamp with an explicit offset."""
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is not None
+    except ValueError:
+        return False
+
+
 def _validate_review_scheduler(raw: Any, models: dict[str, Any]) -> None:
     if raw is None:
         return
     scheduler = _require_mapping(raw, "review_scheduler")
+    lesson_paths = scheduler.get("lesson_content_paths", {})
+    if not isinstance(lesson_paths, dict) or not all(
+        isinstance(repository, str) and repository.count("/") == 1
+        and isinstance(globs, list) and globs and all(isinstance(glob, str) and glob.strip() for glob in globs)
+        for repository, globs in lesson_paths.items()
+    ):
+        raise ModelCatalogError(
+            "review_scheduler.lesson_content_paths must map owner/name repositories to non-empty lists of path globs"
+        )
     endpoints = _require_mapping(scheduler.get("endpoints"), "review_scheduler.endpoints")
     for name, raw_ep in endpoints.items():
         ep = _require_mapping(raw_ep, f"review_scheduler.endpoints.{name}")
@@ -442,6 +459,18 @@ def _validate_review_scheduler(raw: Any, models: dict[str, Any]) -> None:
                     f"review_scheduler.endpoints.{name}.models cannot treat {m!r} as a formal review identity"
                 )
             _require_routable_model(models, m, f"review_scheduler.endpoints.{name}.models")
+        audit = ep.get("approval_audit")
+        if audit is not None and not (
+            isinstance(audit, dict)
+            and set(audit) == {"sample_size", "since"}
+            and type(audit["sample_size"]) is int
+            and audit["sample_size"] > 0
+            and isinstance(audit["since"], str)
+            and _iso_utc(audit["since"])
+        ):
+            raise ModelCatalogError(
+                f"review_scheduler.endpoints.{name}.approval_audit needs a positive sample_size and an ISO UTC since"
+            )
         if name == "cursor" and ep.get("formal_review_eligible") is True:
             # Operator decision 2026-10-02 (#9488): the multi-model harness is a
             # formal reviewer only for the concrete models it pins.
@@ -973,6 +1002,18 @@ def validate_catalog(data: Any) -> dict[str, Any]:
             values = candidate.get(field, [])
             if not isinstance(values, list) or not all(isinstance(item, str) and item.strip() for item in values):
                 raise ModelCatalogError(f"review_candidates.{name}.{field} must be a list of strings")
+        by_profile = candidate.get("excluded_author_families_by_profile", {})
+        if not isinstance(by_profile, dict) or not all(
+            profile in REVIEW_SELECTION_PROFILES
+            and isinstance(families, list)
+            and families
+            and all(any(model.get("family") == family for model in models.values()) for family in families)
+            for profile, families in by_profile.items()
+        ):
+            raise ModelCatalogError(
+                f"review_candidates.{name}.excluded_author_families_by_profile must map review profiles to "
+                "non-empty lists of catalog model families"
+            )
 
     _validate_orchestrator_seats(catalog.get("orchestrator_seats"), models, catalog)
     _validate_review_scheduler(catalog.get("review_scheduler"), models)
