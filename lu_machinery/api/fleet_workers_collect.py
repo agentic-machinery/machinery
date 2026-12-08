@@ -51,7 +51,7 @@ from lu_machinery.orchestration.dispatch_admission import _ACTIVE_STATUS_MARKERS
 from lu_machinery.orchestration.dispatch_admission import (
     ACTIVE_STATUSES as _DELEGATE_ACTIVE_STATUSES,
 )
-from lu_machinery.orchestration.task_record_store import iter_task_records
+from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 from lu_machinery.session_streams.model import parse_timestamp
 from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
 
@@ -283,10 +283,10 @@ def collect_delegate_workers(
         tasks_root = os.path.realpath(tasks_dir)
     except OSError:
         tasks_root = None
-    for entry in iter_task_records(tasks_dir, include_archive=False, on_error=on_error):
+    for entry, listed in iter_task_record_stats(tasks_dir, include_archive=False, on_error=on_error):
         if tasks_root is not None:
             try:
-                info = entry.stat()
+                info = listed or entry.stat()
                 stamp = (info.st_mtime_ns, info.st_size, info.st_ctime_ns, info.st_dev, info.st_ino)
             except OSError:
                 stamp = None

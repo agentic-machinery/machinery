@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from lu_machinery.api import claude_account_usage, state_helpers, state_router
 from lu_machinery.api import subscription_usage as subscription_usage_mod
 from lu_machinery.api.monitor_context import fixture_context
-from lu_machinery.fleet import reset_reserve
+from lu_machinery.fleet import prepaid_status, reset_reserve
 from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.telemetry.cost_report import CostRecord
 
@@ -1634,6 +1634,37 @@ def test_codex_api_credit_withholds_remaining_for_unpriced_runs(monkeypatch, tmp
         assert incomplete["unpriced_runs"] == 3
         assert incomplete["balance_probe_state"] == "incomplete_estimate"
         assert incomplete["usage_daily_usd"] is incomplete["usage_usd"] is incomplete["estimated_remaining_usd"] is None
+
+
+def test_codex_api_credit_rereads_a_run_rewritten_in_place(monkeypatch, tmp_path):
+    """A cached per-file run projection served after its record was rewritten in place with the same size
+    and its mtime restored would keep pricing a run whose record no longer prices it."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    tasks = _codex_api_credit_fixture(monkeypatch, tmp_path, now.date())
+    _write_codex_api_run(tasks, "rewritten", now)
+    record = tasks / "rewritten.json"
+    priced = prepaid_status.codex_api_credit_estimate(tasks, now=now)
+    assert (priced["unpriced_runs"], priced["usage_usd"]) == (0, 2.62)
+    assert prepaid_status.codex_api_credit_estimate(tasks, now=now) == priced  # now served from the cache
+    seen = record.stat()
+    # The record reader sees the new bytes, which replace the file atomically. The estimate observes the
+    # file as an in-place rewrite with its mtime restored would leave it: only the ctime differs.
+    replacement = tasks / "rewritten.next"
+    replacement.write_bytes(record.read_bytes().replace(b'"gpt-6.2-sol"', b'"gpt-6.2-zzz"'))
+    os.replace(replacement, record)
+    rewritten = SimpleNamespace(
+        st_mtime=seen.st_mtime, st_mtime_ns=seen.st_mtime_ns, st_size=seen.st_size,
+        st_ctime_ns=seen.st_ctime_ns + 1, st_dev=seen.st_dev, st_ino=seen.st_ino,
+    )
+    listed = prepaid_status.iter_task_record_stats
+
+    def observed(*args, **kwargs):
+        for path, info in listed(*args, **kwargs):
+            yield path, (rewritten if path == record else info)
+
+    monkeypatch.setattr(prepaid_status, "iter_task_record_stats", observed)
+    unpriced = prepaid_status.codex_api_credit_estimate(tasks, now=now)
+    assert (unpriced["unpriced_runs"], unpriced["usage_usd"]) == (1, None)
 
 
 def test_codex_api_credit_threshold_delivers_one_cto_warning(monkeypatch, tmp_path):
