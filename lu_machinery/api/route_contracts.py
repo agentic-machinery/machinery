@@ -659,7 +659,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/cto/retros lists every retro with a count by status; GET /api/cto/retros/{YYYY-MM-DD} adds the "
         "decisions table.",
         "Read-only files in the private infra checkout (docs/cto/retros/<date>/, decisions.yaml schema "
-        "retro-decisions.v1), resolved like the Monitor's other private-infra reads (resolve_work_private_root).",
+        "retro-decisions.v1 or v2), resolved like the Monitor's other private-infra reads (resolve_work_private_root).",
         "Read per request (Cache-Control: no-store). A missing, unreadable or invalid decisions.yaml reads as "
         "unavailable with a typed reason, never as empty or done; a date that is not YYYY-MM-DD is refused with 422.",
         ("retros.html", "claude-cto", "operators"),

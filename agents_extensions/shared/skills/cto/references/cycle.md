@@ -191,10 +191,20 @@ never fine.
    Weekly, and before choosing an author model for a task family, read
    `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.review.first_pass_report --days 30` (`--by-reviewer` per seat;
    `docs/runbooks/review-verdicts.md`).
-   At each weekly retro, and when a retro decision lands, read
-   `curl -sS "http://127.0.0.1:8765/api/cto/retros"` (one retro with its decisions table:
-   `/api/cto/retros/<YYYY-MM-DD>`; Monitor page `/retros` for people) and bring that retro's
-   `decisions.yaml` status up to date.
+   Retro decisions live in the infra checkout's `docs/cto/retros/<date>/decisions.yaml`;
+   you are their only writer. Read them with
+   `curl -sS "http://127.0.0.1:8765/api/cto/retros"` (one retro: `/api/cto/retros/<YYYY-MM-DD>`;
+   Monitor page `/retros` for people). At each Sunday retro, land one infra PR that adds the
+   retro's folder: its documents and a `decisions.yaml` with one row per change in its
+   `changes.md` (the PR body says "N changes, N rows"). The same PR records, for every row the
+   pack listed as due, a disposition (`status`, `status_reason`, `evidence`, `updated`) or a
+   later `review_by` with the evidence that sets it. Its CI runs `retro_ledger validate`, which refuses an open row whose
+   `review_by` is not after the newest retro folder. At the first cycle of each Monday UTC, on an
+   infra checkout whose `git rev-parse HEAD` equals `git ls-remote origin refs/heads/main`, run
+   `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.retro_ledger validate docs/cto/retros --as-of <today>`
+   and record the SHA and exit code in the tracker. On exit 1 with `retro_missed`, or exit 2,
+   add one blocker with `lu-driver-state add --lane cto` naming the typed reason; it carries
+   until a later clean run with evidence. Exit 2 is never "nothing due".
    Before restarting a lane or ordering an item, check its latest state and linked PR or
    issue state. Honor stops; send stale-open items with merged PRs to the tracker owner.
 9. **Chase delivery.** Lanes deliver; the CTO does not take over their work. For each
