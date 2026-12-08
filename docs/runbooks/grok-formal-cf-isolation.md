@@ -2,8 +2,9 @@
 
 Grok 4.7 runs through xAI's Grok CLI (operator decision 2026-12-05, #2133).
 For coding, run `dispatch --agent grok --model grok-4.7 --effort high`. Formal Grok
-review stays off while `review_scheduler.endpoints.grok.formal_review_eligible` is false. Use the
-reviewer resolver's eligible pick for a review of record.
+review is on through `review_scheduler.endpoints.grok.formal_review_eligible` (C-10094). Use the
+reviewer resolver's eligible pick for a review of record. Grok's first 20 formal approvals each get a
+sampled second review; `closeout_cli approval-audit --endpoint grok` lists them.
 
 ## Native dispatch
 
@@ -16,9 +17,9 @@ the task ID and path to the brief.
 ```
 
 A read-only dispatch can inspect a diff and run commands within its sandbox.
-Formal Grok review is unavailable until the catalog switch is enabled.
+A formal Grok review uses the resolver-selected invocation below.
 
-## Formal review requirements after enablement
+## Formal review requirements
 
 - Use the resolver-selected invocation at the requested risk. Native Grok can
   join the rotation at every risk, including critical and security paths.
@@ -30,6 +31,6 @@ Formal Grok review is unavailable until the catalog switch is enabled.
   same-head CI gate before landing.
 
 See [model assignment](../../agents_extensions/shared/rules/model-assignment.md)
-for eligibility and the approval required to enable the switch.
+for eligibility and the approval behind the switch.
 
 Parent: #5557 · stream #4707 · product #5512.

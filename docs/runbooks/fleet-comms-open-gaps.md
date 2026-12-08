@@ -127,7 +127,7 @@ Near-cap and open-circuit buckets receive no automatic work.
 | codex | true |
 | cursor | false |
 | gemini | false |
-| grok | false |
+| grok | true |
 <!-- fleet-roster-projection:end formal_review_eligible -->
 
 Practical seats @ **high** — not Sol on routine PRs:
@@ -207,7 +207,7 @@ not erase routing evidence.
 Do **not** write `laguna-s2`, `laguna.s2`, or `laguna.m1` as IDs — hyphens and the `m.1` minor are load-bearing.
 
 - Resolve code and infra reviewers from the live catalog and the rotation in [model assignment](../../agents_extensions/shared/rules/model-assignment.md). Security paths raise the risk to `critical`.
-- Formal Grok review stays off while `review_scheduler.endpoints.grok.formal_review_eligible` is false. Kimi is retired and refused by `retired_seat_admission`. AGY's text-only ACP wrapper cannot consume the parent-owned sealed MCP. Legacy native-isolation helpers stay unsupported.
+- Formal Grok review is on through `review_scheduler.endpoints.grok.formal_review_eligible` (C-10094). Kimi is retired and refused by `retired_seat_admission`. AGY's text-only ACP wrapper cannot consume the parent-owned sealed MCP. Legacy native-isolation helpers stay unsupported.
 - Isolation runbooks: `docs/runbooks/agy-formal-cf-isolation.md` · `grok-formal-cf-isolation.md`
 
 ## Historical closeout checklist

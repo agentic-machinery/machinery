@@ -51,8 +51,9 @@ policy:
       Grok has no driver or Ukrainian review role. The 2026-11-28 operator
       decision extends REVIEW-ROTATION-GROK-1127 to all risks. The native grok
       route reviews code and infra alongside Sol, Opus and Neon, including
-      critical risk and security paths, once review_scheduler.endpoints.grok
-      is formal_review_eligible.
+      critical risk and security paths: review_scheduler.endpoints.grok is
+      formal_review_eligible since the operator's 2026-12-08 approval
+      (C-10094, #2315).
     - >-
       Kimi models are retired (OO-58, #11327, 2026-10-21; unused since
       2026-10-13, reconfirmed 2026-10-18 and 2026-10-21). Dispatch refuses
@@ -156,6 +157,11 @@ review_scheduler:
       - recon
       - bounded_investigation
   automatic_near_cap_assignments: false
+  # C-10094: Sol keeps reviewing lesson content. A review whose every changed path matches its repository's
+  # globs here is lesson content, not code or infra, for the route author-family exclusions
+  # (excluded_author_families_by_profile). Keyed by GitHub owner/name; a mixed or unknown change stays code.
+  lesson_content_paths:
+    kube-dojo/kube-dojo.github.io: ["src/content/docs/**", "src/data/daily/**"]
   # Operator decisions 2026-10-02 (#9538), 2026-10-05 (#9769): a listed risk is
   # performed only by these models, on any catalogued review route (Opus 5.5
   # natively; no Claude model through Cursor, #10464). This is an eligibility gate: ladders, explicit
@@ -212,10 +218,12 @@ review_scheduler:
     grok:
       # #2133: the native grok CLI (dispatch --agent grok). It reports the model it ran (modelUsage) but not its
       # effort, so a review receipt binds the requested --effort high with the binary's SHA-256 and banner.
-      # The one switch for formal Grok review: formal_review_eligible turns true only with designated approval
-      # of that requested-effort attestation.
-      formal_review_eligible: false
-      formal_review_exclusion_reason: "native Grok formal review awaits designated approval of its requested-effort attestation (#2133)"
+      # The one switch for formal Grok review. Designated approval of that requested-effort attestation:
+      # operator 2026-12-08 (C-10094, #2315).
+      formal_review_eligible: true
+      # C-10094: a sampled second-review audit of Grok's first `sample_size` formal approvals published at or
+      # after `since` (closeout_cli approval-audit lists them from the publication ledger).
+      approval_audit: {sample_size: 20, since: "2026-12-08T00:00:00Z"}
       models: [{role: legacy_reviewers, seat: xai_reviewer}]
       participant: grok
       adapter_transport: acp
@@ -1018,7 +1026,7 @@ models:
       2026-12-05) runs both through xAI's grok CLI (dispatch --agent grok
       --model grok-4.7 --effort high): the runtime attests grok-4.7-build and
       the receipt binds the requested effort with the binary's SHA-256.
-      Formal review waits on review_scheduler.endpoints.grok. Grok has no
+      Formal review is on (review_scheduler.endpoints.grok, C-10094). Grok has no
       driver or Ukrainian review role.
     sources:
       - https://docs.x.ai/docs/models
@@ -1556,6 +1564,9 @@ seats:
         - sealed_evidence
         advisory_only_for_author_families:
         - openai
+        # C-10093/C-10094 (operator 2026-12-08, #2315): Sol never reviews Google (Neon) code or infra.
+        # Ukrainian content stays (a change the resolver classifies as Ukrainian content is the ukrainian profile).
+        excluded_author_families_by_profile: {code: [google], infra: [google]}
       native:
         legacy_name: openai_frontier
         effort: high
@@ -1572,6 +1583,7 @@ seats:
         - sealed_evidence
         advisory_only_for_author_families:
         - openai
+        excluded_author_families_by_profile: {code: [google], infra: [google]}
   anthropic_authority:
     model_id: claude-opus-5-5
     bindings:

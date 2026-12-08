@@ -1720,6 +1720,17 @@ def _cmd_checklist(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_approval_audit(args: argparse.Namespace) -> int:
+    from lu_machinery.review.reviewer_resolver import approval_audit_sample
+
+    try:
+        report = approval_audit_sample(args.endpoint)
+    except ValueError as exc:
+        raise CloseoutStateError(str(exc)) from exc
+    print(json.dumps(report, indent=2))
+    return 0
+
+
 # The machinery package's directory name, which its files' checkout paths start with, from this module's
 # unresolved location: a symlinked package keeps its checkout name, and a short import spelling
 # (the package directory on ``sys.path``) cannot shorten it.
@@ -1750,13 +1761,14 @@ Examples:
     resolve-reviewer --author-model claude --subject-seat grok
   .venv/bin/python -P {_ENTRY} --state-file .agent/review.json \\
     checklist --base origin/main --head "$HEAD_SHA" --repo-root .
+  .venv/bin/python {_ENTRY} --state-file .agent/review.json approval-audit --endpoint grok
 
 NOTE: --state-file is a global argument and must precede the subcommand.
 
 Outputs:
   stdout JSON for the subcommand, and the same closeout state JSON file
   (--state-file). resolve-reviewer merges a resolved_reviewer receipt into
-  that file; checklist leaves it untouched. Nothing here mutates the git tree.
+  that file; checklist and approval-audit leave it untouched. Nothing here mutates the git tree.
 
 Exit codes:
   0  the subcommand completed (resolve-reviewer: a reviewer was selected, or
@@ -2184,6 +2196,24 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional fleet repository key whose active origin must match --repo-root. Example: machinery",
     )
     p_checklist.set_defaults(func=_cmd_checklist)
+
+    p_audit = sub.add_parser(
+        "approval-audit",
+        help="List a review endpoint's approvals sampled for a second-review audit",
+        allow_abbrev=False,
+        description=(
+            "Print the sampled second-review audit of one formal review endpoint (C-10094): its first "
+            "approval_audit.sample_size APPROVED reviews of record published at or after approval_audit.since "
+            f"(both in {_CATALOG_FILE} review_scheduler.endpoints), one per PR head, in publication order, read "
+            "from the model-stats publication ledger. Each listed head needs a second review by another "
+            "eligible seat; complete is true once the sample is full. Read-only: --state-file is neither read "
+            "nor written. Exit 1 when the endpoint has no approval_audit setting."
+        ),
+    )
+    p_audit.add_argument(
+        "--endpoint", default="grok", help="review_scheduler endpoint to audit. Default: grok. Example: grok"
+    )
+    p_audit.set_defaults(func=_cmd_approval_audit)
 
     return parser
 

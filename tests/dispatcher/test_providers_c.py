@@ -1215,7 +1215,7 @@ def test_grok_runs_only_the_native_build_and_reviews_only_at_the_bound_effort(tm
     its receipt does not bind."""
     from lu_machinery.dispatcher.providers import grok
 
-    assert grok.formal_review_admitted() is False  # the shipped catalog keeps the switch off
+    assert grok.formal_review_admitted() is True  # the shipped catalog turns the switch on (C-10094, #2315)
     monkeypatch.setattr(grok, "formal_review_admitted", lambda: switch)
 
     prompt = tmp_path / "prompt.txt"

@@ -28,7 +28,8 @@ CURRENT_SOL = current_sol()
 GROK = "grok-4.7-native"
 DEFAULT_COUNTS = {
     "anthropic": [GROK, "openai_frontier"],
-    "google": [GROK, "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy"],
+    # C-10093: Sol never reviews Google-authored code or infra.
+    "google": [GROK, "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy"],
     "openai": [GROK, "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy"],
     "moonshot": [GROK, "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy"],
     "zhipu": [GROK, "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", "claude-sonnet-5-5", "claude-sonnet-5-5-agy"],
@@ -114,7 +115,8 @@ def test_bench_exclusions_match_automatic_resolver(risk, profile, capsys):
         for family in set(AUTHOR_FAMILIES) - {"anthropic", "openai"}:
             grok_seat = [] if family == "xai" else [GROK]  # Moonshot shared only Cursor's harness (#2133)
             own = [] if family == "google" else neon
-            assert results[family] == [*grok_seat, "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", *own]
+            sol = [] if family == "google" else ["openai_frontier"]  # C-10093
+            assert results[family] == [*grok_seat, *sol, "claude-opus-5-5", "claude-opus-5-5-agy", *own]
     if risk == "high":
         rule = f"performed only by {CURRENT_SOL}, claude-opus-5-5, gemini-4-neon, grok-4.7"
         assert rule in exclusions["openai"]["claude-sonnet-5-5"]
@@ -257,9 +259,13 @@ def test_bench_health_preserves_capacity_gate(status, reason, route, names, caps
         assert results == DEFAULT_COUNTS
     # REVIEW-ROTATION-GROK-1127: without Codex, Grok + Neon keep Anthropic at 2 seats (pass).
     assert main([], routing_snapshot=data) == 0
+    def reviews(name, family):  # cross-family, and not a catalog author-family exclusion (C-10093)
+        candidate = REVIEW_CANDIDATES[name]
+        return candidate.family != family and ("code", family) not in candidate.excluded_profile_author_families
+
     for finding in _findings(capsys.readouterr()):
         for name in names:
-            if REVIEW_CANDIDATES[name].family != finding["author_family"]:
+            if reviews(name, finding["author_family"]):
                 assert finding["excluded_seats"][name] == reason
     assert results["anthropic"] == (
         [GROK, "gemini-4-neon-high"] if route == "codex" and blocked else DEFAULT_COUNTS["anthropic"]
@@ -270,7 +276,7 @@ def test_bench_health_preserves_capacity_gate(status, reason, route, names, caps
     )
     for family in AUTHOR_FAMILIES:
         for name in names:
-            if REVIEW_CANDIDATES[name].family != family:
+            if reviews(name, family):
                 if blocked:
                     assert excluded[family][name] == reason
                 else:
@@ -304,11 +310,13 @@ def test_accepted_single_seat_still_requires_available_reviewer(risk, status, ro
         if route == "claude":
             # Claude's cap drops Opus; non-Claude near_cap leaves native Grok eligible for every
             # non-xai family (1 seat for openai = accepted single seat; 2 seats for other
-            # families; xai keeps openai_frontier only -> 1 < 2 shortfall). Moonshot shared only
-            # Cursor's harness with the former Grok route (#2133).
-            assert {finding["author_family"] for finding in findings} == {"xai"}
+            # families; xai keeps openai_frontier only -> 1 < 2 shortfall; google keeps Grok only,
+            # since Sol never reviews Google-authored code (C-10093) -> 1 < 2 shortfall). Moonshot
+            # shared only Cursor's harness with the former Grok route (#2133).
+            counted = {"xai": ["openai_frontier"], "google": [GROK]}
+            assert {finding["author_family"] for finding in findings} == set(counted)
             for finding in findings:
-                assert (finding["minimum"], finding["counted_seats"]) == (2, ["openai_frontier"])
+                assert (finding["minimum"], finding["counted_seats"]) == (2, counted[finding["author_family"]])
                 assert finding["excluded_seats"]["claude-opus-5-5"] == (
                     "quota bucket is near cap — automatic assignments are prohibited"
                 )

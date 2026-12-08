@@ -187,58 +187,41 @@ def _open_regular_in_dir(dir_fd: int, filename: str) -> int | None:
     return fd
 
 
-def read_recent_review_counts(
-    batch_state_dir: Path | None = None,
-    *,
-    window_days: int = RECENT_REVIEW_WINDOW_DAYS,
-    now: datetime | None = None,
-) -> dict[str, int]:
-    """Count recent published code/infra reviews of record per stored model label.
+def _default_batch_state_dir() -> Path | None:
+    from lu_machinery.common.repo_root import MachineryConfigError
+    from lu_machinery.common.task_store_paths import tasks_dir
 
-    Reads ``<batch_state>/model-stats/publications.jsonl`` (the published-verdict
-    ledger written by ``record_cf_verdict``) over the trailing ``window_days``
-    ``[now - window_days, now]`` and joins each publication to the latest valid
-    ``rows.jsonl`` row of the same task id, on the row's repository (the GitHub
-    owner/name ``summary_row`` stores at record time; a row without one earns no
-    credit), its pinned head and, when the row names one, its PR. The counts depend
-    on those two files alone: no model or fleet catalog is read, so a catalog read
-    failure never changes review credit.
-    Keys are the model labels the writer stored (``summary_row`` writes the catalog
-    id at record time); ``resolve_reviewer`` maps them onto its candidates. Missing
-    or unsafe state paths fail closed to ``{}``.
+    try:
+        return tasks_dir().parent
+    except (MachineryConfigError, OSError):
+        return None
+
+
+def _published_review_rows(
+    batch_state_dir: Path, *, cutoff: datetime, reference_now: datetime
+) -> list[tuple[dict[str, Any], dict[str, object]]]:
+    """Each published code/infra review of record in ``[cutoff, reference_now]`` with the row of its review task.
+
+    Reads ``<batch_state>/model-stats/publications.jsonl`` (the published-verdict ledger written by
+    ``record_cf_verdict``) and joins each publication to the latest valid ``rows.jsonl`` row of the same task id, on
+    the row's repository (the GitHub owner/name ``summary_row`` stores at record time; a row without one joins
+    nothing), its pinned head and, when the row names one, its PR. No model or fleet catalog is read. Missing or
+    unsafe state paths fail closed to ``[]``.
     """
-    if isinstance(window_days, bool) or not isinstance(window_days, int) or window_days < 1:
-        raise ValueError("window_days must be a positive integer")
-    if batch_state_dir is None:
-        from lu_machinery.common.repo_root import MachineryConfigError
-        from lu_machinery.common.task_store_paths import tasks_dir
-
-        try:
-            batch_state_dir = tasks_dir().parent
-        except (MachineryConfigError, OSError):
-            return {}
-
     from lu_machinery.api import model_stats_rows
 
     stats_dir = batch_state_dir / model_stats_rows.ROWS_DIR
     try:
         dir_fd = os.open(stats_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
-        return {}
+        return []
 
     try:
-        reference_now = (
-            (now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC))
-            if now is not None
-            else datetime.now(UTC)
-        )
-        cutoff = reference_now - timedelta(days=window_days)
-
         pubs_fd = _open_regular_in_dir(dir_fd, model_stats_rows.PUBLICATIONS_FILE)
         if pubs_fd is None:
-            return {}
-        # Each task's in-window published targets, as (repository, PR, head).
-        published: dict[str, set[tuple[str, int, str]]] = {}
+            return []
+        # Each task's in-window publications.
+        published: dict[str, list[dict[str, Any]]] = {}
         try:
             with os.fdopen(pubs_fd, "rb") as stream:
                 for line in _bounded_ledger_lines(stream):
@@ -249,22 +232,20 @@ def read_recent_review_counts(
                     if not model_stats_rows._publication_ok(entry):
                         continue
                     published_at = model_stats_rows.timestamp(entry["published_at"])
-                    # Filter to the trailing window before target matching so a newer
+                    # Filter to the window before target matching so a newer
                     # future-dated publication can never hide an in-window publication.
                     if published_at is None or not (cutoff <= published_at <= reference_now):
                         continue
-                    published.setdefault(entry["task_id"], set()).add(
-                        (entry["repository"].lower(), entry["pr"], entry["head"])
-                    )
+                    published.setdefault(entry["task_id"], []).append(entry)
         except OSError:
-            return {}
+            return []
 
         rows_fd = _open_regular_in_dir(dir_fd, model_stats_rows.ROWS_FILE)
         if rows_fd is None:
-            return {}
+            return []
         if not published:
             os.close(rows_fd)
-            return {}
+            return []
 
         latest_rows: dict[str, dict[str, object]] = {}
         try:
@@ -290,22 +271,106 @@ def read_recent_review_counts(
                     # replaces an earlier valid one.
                     latest_rows[tid] = row
         except OSError:
-            return {}
+            return []
     finally:
         os.close(dir_fd)
 
-    counts: Counter[str] = Counter()
+    joined: list[tuple[dict[str, Any], dict[str, object]]] = []
     for tid, row in latest_rows.items():
         repository, row_pr, pinned_head = row.get("repository"), row.get("pr"), row.get("pinned_head")
         if not isinstance(repository, str):
             continue
         # Both slugs passed the ASCII owner/name grammar, so lower() is GitHub's case-insensitive match.
-        if any(
-            repo == repository.lower() and head == pinned_head and row_pr in (None, pr)
-            for repo, pr, head in published[tid]
-        ):
-            counts[str(row["model"])] += 1  # a stored model label, checked by _persisted_row_shape
-    return dict(counts)
+        joined.extend(
+            (entry, row)
+            for entry in published[tid]
+            if entry["repository"].lower() == repository.lower()
+            and entry["head"] == pinned_head
+            and row_pr in (None, entry["pr"])
+        )
+    return joined
+
+
+def _reference_now(now: datetime | None) -> datetime:
+    if now is None:
+        return datetime.now(UTC)
+    return now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC)
+
+
+def read_recent_review_counts(
+    batch_state_dir: Path | None = None,
+    *,
+    window_days: int = RECENT_REVIEW_WINDOW_DAYS,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    """Count recent published code/infra reviews of record per stored model label.
+
+    Each review task whose latest row joins a publication over the trailing ``window_days``
+    ``[now - window_days, now]`` earns one count (:func:`_published_review_rows`). The counts depend
+    on those two ledger files alone: no model or fleet catalog is read, so a catalog read
+    failure never changes review credit.
+    Keys are the model labels the writer stored (``summary_row`` writes the catalog
+    id at record time); ``resolve_reviewer`` maps them onto its candidates. Missing
+    or unsafe state paths fail closed to ``{}``.
+    """
+    if isinstance(window_days, bool) or not isinstance(window_days, int) or window_days < 1:
+        raise ValueError("window_days must be a positive integer")
+    if batch_state_dir is None:
+        batch_state_dir = _default_batch_state_dir()
+        if batch_state_dir is None:
+            return {}
+    reference_now = _reference_now(now)
+    joined = _published_review_rows(
+        batch_state_dir, cutoff=reference_now - timedelta(days=window_days), reference_now=reference_now
+    )
+    rows = {str(row["task_id"]): row for _, row in joined}
+    return dict(Counter(str(row["model"]) for row in rows.values()))  # stored labels, checked by _persisted_row_shape
+
+
+APPROVAL_AUDIT_SCHEMA = "review-approval-audit.v1"
+
+
+def approval_audit_sample(
+    endpoint: str, batch_state_dir: Path | None = None, *, now: datetime | None = None
+) -> dict[str, Any]:
+    """The sampled second-review audit of one review endpoint's first formal approvals (C-10094).
+
+    ``review_scheduler.endpoints.<endpoint>.approval_audit`` names ``sample_size`` and ``since``. The sample is the
+    first ``sample_size`` distinct (repository, PR, head) APPROVED publications at or after ``since`` whose review
+    row names a model that endpoint's catalog candidates run, in publication order. Each needs a second review of
+    the same head by another eligible seat. Raises ValueError when the endpoint has no valid audit setting.
+    """
+    from lu_machinery.api import model_stats_rows
+
+    endpoint_policy = _SCHEDULER_POLICY["endpoints"].get(endpoint)
+    audit = endpoint_policy.get("approval_audit") if isinstance(endpoint_policy, Mapping) else None
+    if not isinstance(audit, Mapping) or set(audit) != {"sample_size", "since"}:
+        raise ValueError(f"review_scheduler.endpoints.{endpoint} has no approval_audit {{sample_size, since}}")
+    size, since = audit["sample_size"], model_stats_rows.timestamp(audit["since"])
+    if isinstance(size, bool) or not isinstance(size, int) or size < 1 or since is None:
+        raise ValueError(f"review_scheduler.endpoints.{endpoint}.approval_audit needs a positive sample_size and an ISO since")
+    models = {candidate.concrete_model for candidate in REVIEW_CANDIDATES.values() if candidate.route == endpoint}
+    if batch_state_dir is None:
+        batch_state_dir = _default_batch_state_dir()
+    joined = (
+        _published_review_rows(batch_state_dir, cutoff=since, reference_now=_reference_now(now))
+        if batch_state_dir is not None
+        else []
+    )
+    approvals: dict[tuple[str, int, str], dict[str, Any]] = {}
+    for entry, row in sorted(joined, key=lambda pair: (model_stats_rows.timestamp(pair[0]["published_at"]), pair[0]["task_id"])):
+        model = resolve_catalog_model_id(str(row["model"]), _MODEL_CATALOG) or str(row["model"])
+        if entry["verdict"] != "APPROVED" or model not in models:
+            continue
+        approvals.setdefault((entry["repository"].lower(), entry["pr"], entry["head"]), {
+            "repository": entry["repository"], "pr": entry["pr"], "head": entry["head"], "task_id": entry["task_id"],
+            "published_at": entry["published_at"], "model": model,
+        })
+    sample = list(approvals.values())[:size]
+    return {
+        "schema": APPROVAL_AUDIT_SCHEMA, "endpoint": endpoint, "models": sorted(models), "sample_size": size,
+        "since": audit["since"], "sampled": len(sample), "complete": len(sample) == size, "approvals": sample,
+    }
 
 
 def _normalize_recent_review_counts(counts: Mapping[str, int]) -> dict[str, int]:
@@ -410,6 +475,19 @@ def is_ukrainian_content_change(inputs: ResolverInputs) -> bool:
     )
 
 
+def is_lesson_content_change(inputs: ResolverInputs) -> bool:
+    """Whether every changed path is lesson content of the reviewed repository (C-10094).
+
+    ``review_scheduler.lesson_content_paths`` names each repository's lesson globs. No paths, an unlisted
+    repository or any path outside the globs is not lesson content, so the code/infra exclusions still bind.
+    """
+    lesson_paths = _SCHEDULER_POLICY.get("lesson_content_paths") or {}
+    repository = (inputs.repository or "").casefold()
+    globs = next((tuple(value) for key, value in lesson_paths.items() if key.casefold() == repository), ())
+    paths = (*inputs.changed_paths, *inputs.owned_paths)
+    return bool(globs and paths) and all(any(fnmatchcase(path, glob) for glob in globs) for path in paths)
+
+
 # --- family resolution -------------------------------------------------------
 
 
@@ -494,6 +572,9 @@ class ReviewerCandidate:
     # hard-excluded on a same-family match (e.g. openai_frontier for an
     # OpenAI-family author: still consulted, never the formal gate).
     advisory_only_for_author_families: frozenset[str] = field(default_factory=frozenset)
+    # (review profile, author family) pairs this candidate never formally reviews (C-10093: Sol on Google
+    # code/infra); a frozenset of pairs keeps the frozen candidate hashable.
+    excluded_profile_author_families: frozenset[tuple[str, str]] = field(default_factory=frozenset)
     endpoint: str = ""
     formal_review_eligible: bool = False
     formal_review_exclusion_reason: str = ""
@@ -561,6 +642,11 @@ def _catalog_candidate(name: str) -> ReviewerCandidate:
         capabilities=frozenset(raw.get("capabilities", [])),
         domain_excluded_from=frozenset(raw.get("domain_excluded_from", [])),
         advisory_only_for_author_families=frozenset(raw.get("advisory_only_for_author_families", [])),
+        excluded_profile_author_families=frozenset(
+            (profile, family)
+            for profile, families in raw.get("excluded_author_families_by_profile", {}).items()
+            for family in families
+        ),
         endpoint=raw["route"],
         formal_review_eligible=endpoint_formal and model_formal,
         formal_review_exclusion_reason=exclusion_reason,
@@ -1227,8 +1313,13 @@ def _retired_alias_target(candidate: ReviewerCandidate) -> str | None:
     return None
 
 
-def _author_family_exclusion(candidate: ReviewerCandidate, family: str, health: str | None) -> CandidateResult | None:
-    """Independence of ``candidate`` from one author ``family``: an exclusion, an advisory-only result, or None."""
+def _author_family_exclusion(
+    candidate: ReviewerCandidate, family: str, health: str | None, *, review_profile: str = ""
+) -> CandidateResult | None:
+    """Independence of ``candidate`` from one author ``family``: an exclusion, an advisory-only result, or None.
+
+    ``review_profile`` selects the candidate's catalog author-family exclusions for that profile.
+    """
 
     def result(status: CandidateStatus, reason: str) -> CandidateResult:
         return CandidateResult(
@@ -1255,6 +1346,8 @@ def _author_family_exclusion(candidate: ReviewerCandidate, family: str, health: 
         advisory_only_for_author_families=candidate.advisory_only_for_author_families,
         union_family=CURSOR_AUTO_UNION_FAMILY,
         union_families=CURSOR_AUTO_UNION_FAMILIES,
+        review_profile=review_profile,
+        excluded_profile_author_families=candidate.excluded_profile_author_families,
     )
     return result(*exclusion) if exclusion else None
 
@@ -1513,12 +1606,20 @@ def _evaluate_candidate(
         if not shared:
             authors = authors - {candidate.family}
     advisory: CandidateResult | None = None
+    # Ukrainian and lesson content keep their seats whatever the requested profile (C-10094); "lesson" is no
+    # catalog profile, so no route exclusion names it.
+    if is_ukrainian_content_change(inputs):
+        exclusion_profile = "ukrainian"
+    elif is_lesson_content_change(inputs):
+        exclusion_profile = "lesson"
+    else:
+        exclusion_profile = inputs.review_profile.strip().casefold()
     for author in sorted(authors):
         # Only the recorder's prompt-bound red-team path opts into this.
         # Qualification, risk, subject exclusions and runtime identity still bind.
         if review_mode == "red_team" and candidate.family not in {*UNRESOLVED_AUTHOR_FAMILIES, "unknown"}:
             continue
-        result = _author_family_exclusion(candidate, author, health)
+        result = _author_family_exclusion(candidate, author, health, review_profile=exclusion_profile)
         if result is not None and result.status == "excluded":
             return replace(result, capacity=capacity)
         advisory = advisory or result
