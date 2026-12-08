@@ -50,7 +50,15 @@ a missed one. The design keeps coverage.py's `.pth` start-up and static contexts
 only the environment hand-off: spawn records and the worker's current node id in a directory
 named in the `.pth` line, found through the process's parent chain. One file
 (`prune_pytest_plugin.py`) holds the plugin and the child hook; the process records (one JSON
-object per measuring process) let `redundancy` check every child start against a measurement.
+object per measuring process) give the starts and the measured children per test.
+
+Attribution only (card #2282). Two review lineages (PRs #2258 and #2268, three rounds each) tried to
+let a test whose every child was measured count as complete evidence. Each round found more code
+that runs outside a coverage snapshot (exit-time and fork callbacks, audit hooks, signal handlers,
+argument conversion in native exit and exec calls). The test suite itself installs audit hooks
+in workers and many children. The sound rule left 27 of 34,134 child-starting tests complete
+(run 47945704510), so the completeness claim and its machinery were removed: every child-starting
+test is unknown evidence, and child arcs are attribution.
 
 ## Charter rules touched
 
@@ -67,36 +75,23 @@ counted as kills or as covered);
 - Mutants per deleted test are sampled (three by default, on its least-covered lines): a unique
   kill on an unsampled line is possible. Dominance by a kept test bounds the risk for coverage candidates; category deletions
   without dominance carry it and say so in the PR.
-- Child processes are attributed only when every one is a measured Python process of the test
-  venv, matched by pid, program image and argv, and every image placed under the test finished.
-  Non-Python children (git, bash, node), other interpreters, `#!/usr/bin/env` scripts, sandboxes
-  that hide the record directory, processes ended by a signal and processes that outlive their
-  test keep their tests unknown; the report names the programs.
-- An image the hook never runs in cannot leave a started record. A Python image outside the test
-  venv that shares its binary (the base interpreter the venv links to) is unmeasured, and if it
-  re-executes the venv interpreter with the very same argv under a changed `PATH` or working
-  directory (so the new image finds the venv), the new image answers the start. Telling the two
-  apart would need the kernel's exec path of each image (`AT_EXECFN`); no test in the denominator
-  is known to do this. Owner: claude-cto.
-- The records are the evidence: a started record that cannot be written (a full disk) leaves the
-  image unmeasured and unrecorded, and only a following same-identity image whose own data and
-  records were then written could answer for it.
+- Every test that starts a child process is unknown evidence: pruning cannot reach the
+  child-starting tests (34,134 of 54,667 in run 47945704510). Child arcs are attribution: they
+  count for dominance, never as complete coverage of the test that started them.
+- Attribution misses some child code. These children are not measured:
+  - non-Python children (git, bash, node), other interpreters and sandboxes that hide the record
+    directory;
+  - processes ended by a signal, and processes that outlive their test;
+  - a `subprocess` child that runs `preexec_fn`, and code after a child's exit-time save
+    (finalizers, audit hooks and signal handlers that run then).
+
+  This can only make a test's arcs smaller, never larger.
 - A thread a test leaves running in the worker (pytest_xdist worker) that starts a child during a
   later test credits that start to the later test, as in-process dynamic contexts already do.
-- As with coverage.py itself, some code is not measured. Owner: claude-cto.
-  - Code that runs after the at-exit save while the interpreter finalizes, such as object
-    finalizers (`readonly_sqlite`'s `__del__`) and module teardown.
-  - A Python signal handler that runs between the save and the exit or exec.
-  - Code in threads started with `_thread` directly, which are never traced.
-  - Code run while a program has replaced the trace function (`sys.settrace`), or in a
-    subinterpreter.
-- A start made through a primitive the hook does not wrap (a `ctypes` call into libc) is not
-  recorded; a Python child it starts is still measured.
-- The pytest workers' audit hooks (tests/conftest.py installs them in every worker) see the
-  worker's recorder file events: its current-test file and spawn records. These are evidence-run
-  files outside the paths those hooks guard; run 47915492536 had no test fail that passed in the
-  first run. A worker with such a hook does not restart its fork children (they stay unknown).
-  Owner: claude-cto.
+- The recorder's file events (the worker's current-test file, spawn records, a child's exit-time
+  save) are visible to a program's audit hooks. The suite's own hooks (tests/conftest.py, the
+  cursor exec tripwire) guard other paths; run 47945704510 had the same pytest outcomes per shard
+  as run 47915492536. Owner: claude-cto.
 - A test that uses a process another test started (a session-scoped server, a multiprocessing
   forkserver an earlier test started) is not seen to start a child: that process's work for it
   is attributed to neither test, as before child measurement. The starting test stays unknown

@@ -15,59 +15,31 @@ tracer, and switches the dynamic context to each test's node id (coverage.py "me
 contexts"). The sys.monitoring core cannot be used: it disables each event after its first
 hit, so a later test that runs the same line records nothing.
 
-Child processes are measured too. The coverage shards write a `.pth` file into the test venv
-(coverage.py's documented way to start measurement in subprocesses), so every Python process of
-that venv calls the plugin's `child_startup` at start, `python -I` and `env -i` included. Tests
-scrub their children's environment, so the test is found without one: the worker writes its
-current node id and, per child it starts, a spawn record keyed by the child's pid; the new
-process walks its pid and ancestors through `/proc` to the first spawn record (whose spawner must
-be that process's parent) or worker file. It records under that node id as a static context, only
-while its worker still runs that test (a process that outlives its test, such as a multiprocessing
-forkserver or a server, would credit it with later tests' work). Each placed image writes a
-`started` record before its program's code runs and, after saving at `atexit`, `os._exit` or
-before an `exec`, a `finished` record for the same image instance; nothing is undone or resumed
-(after a failed exec the image goes on unmeasured). A process made by `os.fork` (the child of
-`subprocess`'s `preexec_fn` included) is a new image that starts its own measurement in an
-`os.register_at_fork` callback, as coverage's `patch = fork` does. That callback and the at-exit
-save are registered before the program's code runs, so the program's fork callbacks and
-`atexit` handlers (inherited ones included) run while a measurement is current. Its finished
-record says whether it is complete: not while another thread is alive, a Python signal handler is
-set or an audit hook was added, nor at an `os._exit` without an exact `int` status or an `exec`
-without exact path, argv and env types, since that code could run after the save. An incomplete
-image's arcs are still attributed to its test, but it answers no start. The test suite installs an
-audit hook in many children (the cursor exec tripwire's `sitecustomize`), and those children are
-attributed but not complete. A child whose program adds an audit hook reads and writes
-nothing more for the recorder (the hook would see it). A `subprocess` start with `preexec_fn`, and
-an `os.fork` in a process with an audit hook, are recorded unanswered and their children are not
-restarted, so no recorder file event precedes `preexec_fn` or the fork child's code. Each
-pytest worker writes a `started` record when it starts and its `finished` one after its save:
-`redundancy` refuses a run in which a worker started and never finished (`worker_record_missing`),
-because that worker's starts and in-process arcs are lost while its tests' children were measured. The hook changes nothing the program can observe
-beyond the measurement itself: it installs no signal handler (code under test checks its signal
+Child processes are measured too, for attribution only. The coverage shards write a `.pth` file
+into the test venv (coverage.py's documented way to start measurement in subprocesses), so every
+Python process of that venv calls the plugin's `child_startup` at start, `python -I` and `env -i`
+included. Tests scrub their children's environment, so the test is found without one: the worker
+writes its current node id and, per child it starts, a spawn record keyed by the child's pid; the
+new process walks its pid and ancestors through `/proc` to the first spawn record (whose spawner
+must be that process's parent) or worker file. It records under that node id as a static context,
+and saves at `atexit` (registered before the program's code, so the program's handlers run
+first), `os._exit` and before an `exec`, only while its worker still runs that test (a process
+that outlives its test, such as a multiprocessing forkserver or a server, would credit it with
+later tests' work). A process made by `os.fork` starts its own measurement in an
+`os.register_at_fork` callback, as coverage's `patch = fork` does; a `subprocess` child that runs
+`preexec_fn` is left alone. The hook changes nothing the program can observe beyond the
+measurement itself: it installs no signal handler (code under test checks its signal
 dispositions), never writes to the child's output, and leaves alone a process that measures
-itself with coverage.py (one already measuring at start is not measured; one that starts its own
-measurement later is not saved): both stay started and never finished.
+itself with coverage.py.
 
 Every measuring process (worker or child) also records the children it started
 (`_posixsubprocess.fork_exec`, `os.fork`/`forkpty`, `posix_spawn`, `os.system`, `os.execv`/`execve`)
-with their pids, the real path of the program image each start runs first and a digest of the
-argv that image receives: the executable, the absolute interpreter of a `#!` script (with the argv
-the kernel builds), or the absolute COMMAND of `env [-i] [-u NAME] [NAME=VALUE]... COMMAND`. A
-measured image records its binary (`/proc/self/exe`) and a digest of `sys.orig_argv`. A start
-is answered only by a finished image of the same test, pid, image and argv, so a Python image
-that replaced another program (a shell that ran git, or a Python started with `-S`, then an exec
-of Python) does not answer that program's start. A start still in progress on another thread when
-a child image finishes, or begun after, keeps that image from finishing. Inspecting a start never
-changes it: arguments are read only when their type is exactly `str`, `bytes`, a standard
-`pathlib` path class or a `list`/`tuple` of them (a subclass could run code on conversion; any
-other start stays unanswered), and only regular files are read, without blocking. A test's
-coverage is complete only when every child start, at any depth, was answered and every image
-placed under the test finished: a non-Python program (git, bash, node), another interpreter, a
-sandbox that hides the record directory, `os.system` (no pid), a process ended by a signal or
-otherwise before it saved, one that outlived its test, or one displaced by its own coverage
-leaves the test `unknown_unmeasured_child`, even when a later image of the same pid answers its
-start. A Python process under an unmeasured program (a hook under git) is
-still measured and attributed, but the program between them is not, so the test stays unknown.
+with the program's name, read only from exact `str`, `bytes` or standard `pathlib` values. A child's
+arcs are added to the test that started it, but the test is never complete evidence: code can run
+outside any coverage snapshot (a non-Python program such as git, exit-time handlers, audit hooks,
+signal handlers, a process ended before it saved), and review found no closed list of such cases
+(card #2254, PRs #2258 and #2268). Every test that starts a child, or has a child's arcs, is
+`unknown_spawned_child`.
 
 `redundancy.json` gives, per node id:
 
@@ -76,18 +48,15 @@ still measured and attributed, but the program between them is not, so the test 
 | `arcs` | branch arcs of measured code this test ran |
 | `unique_arcs` | arcs no other test ran |
 | `dominated_by` | one passing test whose arcs are a superset (same file preferred), or null |
-| `child_processes`, `measured_children` | children the test started (any depth), and how many of those starts a measured process answered (by pid) |
-| `measured_processes`, `unmeasured_programs` | measured child processes recorded under the test (descendants of unmeasured programs included); programs of the unanswered starts |
-| `unfinished_images` | child images placed under the test that started and never finished (any makes the test unknown) |
+| `child_processes`, `child_programs` | children the test started (any depth) and their programs |
+| `measured_processes` | child processes measured under the test (descendants of unmeasured programs included) |
 | `removable_by_coverage` | dominated, and its dominator is not itself chosen for removal (slowest first) |
-| `coverage_evidence` | `measured`, or why it is unknown: `unknown_unmeasured_child`, `unknown_no_measured_arc`, `unknown_not_passed` |
+| `coverage_evidence` | `measured`, or why it is unknown: `unknown_spawned_child`, `unknown_no_measured_arc`, `unknown_not_passed` |
 | `outcome`, `seconds` | from the same run's JUnit |
 
 The summary gives the child-process denominator and the attributed share: `child_starting`
-(tests that started a child), `child_attributed` (with at least one measured child process),
-`child_complete` (every child measured and every image finished, so their evidence can be
-`measured`), `child_unfinished_images` and the programs that most often went unmeasured
-(`unmeasured_child_programs`).
+(tests that started a child, all unknown evidence), `child_attributed` (with at least one measured
+child process) and the programs children run, by start count (`child_programs`).
 
 Coverage alone never justifies a deletion: coverage-based minimization loses fault-detection
 power ([research](research.md#coverage-is-not-enough)). It nominates; mutation confirms.
@@ -143,11 +112,11 @@ was cut by the budget), `unknown_unattributed_kill` (a focus mutant timed out, l
 a partial one, so the killer is not known) and `unknown_no_focus_mutant` (no mutable line under its coverage).
 `unknown_no_focus_mutant` is acceptable only for a test whose redundancy row says
 `unknown_no_measured_arc` (it runs no measured code and starts no child) under the prose-pinning,
-config-echo, structure-pinning or lint-duplicate rows. A test with an unmeasured child process
-(`unknown_unmeasured_child`) is never deleted on this evidence: coverage cannot see what that
-child checks. A test whose every child was measured is evidence like any in-process test: its
-child arcs count for dominance, focus mutants land on lines its children run, and the mutant
-run reaches the children because they import the mutated installed package.
+config-echo, structure-pinning or lint-duplicate rows. A test that starts a child process
+(`unknown_spawned_child`) is never deleted on this evidence: coverage cannot see everything it
+checks. Its children's arcs still count for dominance (a test they make a superset of another
+really runs those arcs), and the mutant run reaches the children because they import the mutated
+installed package.
 
 | Category | Required evidence (all) |
 | --- | --- |
