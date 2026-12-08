@@ -25,7 +25,7 @@ import ipaddress
 import json
 import os
 import re
-import select
+import selectors
 import shlex
 import shutil
 import signal
@@ -1000,6 +1000,17 @@ def _plain_git(repository: Path, *args: str, data: bytes | None = None, env: dic
     return result.stdout
 
 
+def _readable(descriptor: int, timeout: float) -> bool:
+    """Whether ``descriptor`` turns readable (data, end of file, or a pidfd's exit) within ``timeout`` seconds.
+
+    poll(2) takes any descriptor number, where select(2) refuses one at or above FD_SETSIZE (1024), which a
+    process holding many descriptors reaches (#2300); unlike epoll it opens no descriptor of its own to wait.
+    """
+    with selectors.PollSelector() as selector:
+        selector.register(descriptor, selectors.EVENT_READ)
+        return bool(selector.select(timeout))
+
+
 def _plain_git_bounded(repository: Path, *args: str, max_bytes: int, refusal: str = "savant_snapshot_refused"
                        ) -> bytes:
     """Output of a read-only Git plumbing command, refused and the process killed once it passes ``max_bytes``
@@ -1013,7 +1024,7 @@ def _plain_git_bounded(repository: Path, *args: str, max_bytes: int, refusal: st
     try:
         while True:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+            if remaining <= 0 or not _readable(process.stdout.fileno(), remaining):
                 raise Refused(f"{refusal}: git {args[0]} timed out")
             chunk = os.read(process.stdout.fileno(), 1 << 16)
             if not chunk:
@@ -2212,7 +2223,7 @@ class _Boundary:
         if self.manifest is not None and init is not None:
             try:
                 # Nothing inside may still write to the view while the host reads it.
-                if not select.select([init], [], [], _CANARY_TIMEOUT)[0]:
+                if not _readable(init, _CANARY_TIMEOUT):
                     raise Refused("savant_draft_refused: the sandbox's processes did not stop")
                 if returncode == 0:  # a failed provider keeps its own failure; its partial edits are not drafted
                     if self.egress is not None:
@@ -2244,7 +2255,7 @@ class _Boundary:
         buffer, deadline = b"", time.monotonic() + _CANARY_TIMEOUT
         while True:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([descriptor], [], [], remaining)[0]:
+            if remaining <= 0 or not _readable(descriptor, remaining):
                 raise Refused("the sandbox's init was not reported in time")
             chunk = os.read(descriptor, 4096)
             buffer += chunk
@@ -2607,8 +2618,7 @@ class _Boundary:
         chunks: list[bytes] = []
         deadline = time.monotonic() + _CANARY_TIMEOUT
         while (remaining := deadline - time.monotonic()) > 0:
-            ready, _, _ = select.select([descriptor], [], [], remaining)
-            if not ready:
+            if not _readable(descriptor, remaining):
                 break
             chunk = os.read(descriptor, 65536)
             if not chunk:
