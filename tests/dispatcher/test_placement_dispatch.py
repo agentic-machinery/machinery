@@ -1,8 +1,10 @@
 """Read-only placement through the dispatch command and its supervisor."""
 
 import io
+import ipaddress
 import json
 import os
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,6 +47,8 @@ class Hands(placement.InProcessHands):
         return super().prepare(h, task_id, nonce, spec)
 
     def start(self, h, n, digest):
+        _, _, spec_blob = self.runs[h].puts["spec"]
+        assert json.loads(spec_blob)["options"]["placement_github_networks"] == "192.0.2.0/24"
         result = super().start(h, n, digest)
         self.last_unit = placement.unit_name(h, n)
         self.ready.set()
@@ -53,25 +57,61 @@ class Hands(placement.InProcessHands):
     def outputs(self, h, n):
         run = self.runs[h]
         task, nonce = run.task_id, run.nonce
+        if self.linger:
+            return placement.FakeProvider({}, linger=True)
+        peer_runs = self.scratch / "peer-runs"
+        worktree = peer_runs / h / "checkout"
+        out = peer_runs / h / "launches" / str(n) / "out"
+        worktree.mkdir(parents=True)
+        out.mkdir(parents=True)
+        blobs = {name: bytes(item[2]) for name, item in run.puts.items()}
+
+        def fake_boundary(argv, *, stdin, stdout, stderr, cwd, env, start_new_session):
+            assert cwd == worktree and start_new_session
+            assert argv[argv.index("--placement-runs") + 1] == str(peer_runs)
+            assert argv[argv.index("--placement-launch") + 1] == str(n)
+            assert argv[argv.index("--placement-github-network") + 1] == "192.0.2.0/24"
+            assert "--task-artifacts" not in argv and "--sources-mcp" not in argv
+            assert stdin.read() == blobs["prompt"]
+            receipt = Path(argv[argv.index("--receipt") + 1])
+            record = json.loads(receipt.with_name("task.json").read_bytes())
+            assert (record["task_id"], record["run_nonce"], record["parent_task_id"]) == (task, nonce, "claude-cto")
+            self.write_outputs(receipt, record, n)
+            stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":3}}\n')
+            return SimpleNamespace(returncode=0)
+
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setenv("LU_RUNTIME_TMP_BASE_ROOT", str(out))
+            monkeypatch.setenv(worker.ownership.TASK_ID_ENV, task)
+            monkeypatch.setattr(worker.os, "umask", lambda _: 0o077)
+            monkeypatch.setattr(worker, "_build_invocation", lambda spec: Invocation(
+                [sys.executable], spec.prompt_file.read_bytes(), {}, spec.final_file))
+            monkeypatch.setattr(worker.providers, "read_only_refusal", lambda *_: None)
+            monkeypatch.setattr(worker.subprocess, "Popen", fake_boundary)
+            monkeypatch.setattr(worker, "communicate", lambda *_a, **_kw: False)
+            result = worker.run_placed_provider(task_id=task, run_nonce=nonce, launch_number=n,
+                                                worktree=worktree, run_dir=out, peer_runs=peer_runs, blobs=blobs)
+        assert result == 0
+        files = {path.name: path.read_bytes() for path in out.iterdir() if path.is_file()}
+        assert files.keys() == {*placement.PARSER_INPUTS, placement.RECEIPT_BLOB, placement.DELIVERY_BLOB}
+        return placement.FakeProvider(files)
+
+    @staticmethod
+    def write_outputs(receipt, record, n):
+        task, nonce = record["task_id"], record["run_nonce"]
         broker = write_boundary._Broker.__new__(write_boundary._Broker)
         broker.boundary = SimpleNamespace(args=SimpleNamespace(task_id=task))
-        broker.final_delivery = ("claude-cto", f"dispatch-final:{task}:{nonce}")
+        broker.final_delivery = write_boundary._final_delivery(record, task, nonce)
         broker.final_publish_attempted = False
-        broker.deferred_delivery = self.scratch / placement.DELIVERY_BLOB
+        broker.deferred_delivery = receipt.with_name(placement.DELIVERY_BLOB)
         reply = broker._fleet_publish({"channel": "cto", "sender": task, "recipient": "claude-cto",
                                        "body": "Placed review complete."})
         assert json.loads(reply["stdout"]) == {"status": "deferred"}
-        files = {
-            "stdout": b'{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":3}}\n',
-            "stderr": b"",
-            "final": b"Placed review complete.",
-            placement.RECEIPT_BLOB: json.dumps({
-                "schema": 1, "task_id": task, "mode": "read-only", "status": "ran", "canary": {"passed": True},
-                "import": {"status": "unchanged"}, "launch_id": f"{task}:{nonce}:{n}",
-            }).encode(),
-            placement.DELIVERY_BLOB: broker.deferred_delivery.read_bytes(),
-        }
-        return placement.FakeProvider(files, linger=self.linger)
+        Path(record["result_file"]).write_text("Placed review complete.")
+        receipt.write_text(json.dumps({
+            "schema": 1, "task_id": task, "mode": "read-only", "status": "ran", "canary": {"passed": True},
+            "import": {"status": "unchanged"}, "launch_id": f"{task}:{nonce}:{n}",
+        }))
 
 
 class SupervisorInput(io.BytesIO):
@@ -96,6 +136,7 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
     monkeypatch.setattr(git, "registry_path", lambda *_: None)
     monkeypatch.setattr(worker.agy_sandbox, "public_repository", lambda slug: slug == REPO)
     monkeypatch.setattr(worker.agy_sandbox, "native_unavailable", lambda: None)
+    monkeypatch.setattr(write_boundary, "github_networks", lambda: (ipaddress.ip_network("192.0.2.0/24"),))
     monkeypatch.setattr(worker.headroom, "check_plan", lambda *a, **k: None)
     monkeypatch.setattr(worker.headroom, "check_runtime", lambda *a, **k: None)
     monkeypatch.setattr(cli.host_admission, "check_credit", lambda *a: None)

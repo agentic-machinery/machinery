@@ -2696,17 +2696,23 @@ def _admit_invocation(spec: TaskSpec, invocation: Invocation, record: dict) -> I
 
 
 def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, worktree: Path, run_dir: Path,
-                        blobs: Mapping[str, bytes]) -> int:
+                        peer_runs: Path, blobs: Mapping[str, bytes]) -> int:
     """Peer unit entry point. Build the ordinary read-only launch from data, with a deferred broker."""
     from lu_machinery.dispatcher import checks, output_schema
 
     request = placement.validate_request(blobs, task_id, run_nonce)
-    if not run_dir.is_absolute() or run_dir.is_symlink() or not run_dir.is_dir() or run_dir.is_relative_to(worktree):
+    if (not run_dir.is_absolute() or run_dir.is_symlink() or not run_dir.is_dir()
+            or not run_dir.is_relative_to(peer_runs) or run_dir.is_relative_to(worktree)):
         raise placement.PlacementError("placement_run_directory_invalid")
     os.umask(0o077)
-    os.environ["LU_TASKS_DIR"] = str(run_dir)
     os.environ[ownership.TASK_ID_ENV] = task_id
+    # The peer's host binding and task store still belong to that host. Keep launch data out of both the
+    # host's task records and the public result seal.
+    state_dir = run_dir / ".task"
+    state_dir.mkdir(mode=0o700)
+    os.environ["LU_RUNTIME_TMP_BASE_ROOT"] = str(state_dir)
     options = request.pop("options")
+    github_networks = tuple(options.pop("placement_github_networks").split())
     if "output-schema" in blobs:
         schema = blobs["output-schema"]
         if options.get("require_review_verdict") == "True":
@@ -2715,7 +2721,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 raise placement.PlacementError("placement_output_schema_changed")
             options.update(binding)
         else:
-            schema_path = run_dir / ".output-schema.json"
+            schema_path = state_dir / "output-schema.json"
             schema_path.write_bytes(schema)
             options.update(output_schema_path=str(schema_path), output_schema_sha256=store.digest(schema))
         output_schema.load(options)
@@ -2723,18 +2729,22 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
     checks.check_model_admission(request["agent"], request["model"], "read-only", {
         **options, "effort": request["effort"], "provider": request["provider"],
     }, prompt)
-    path = store.record_path(task_id)
+    path = state_dir / "task.json"
     record = {**request, "options": options, "schema_version": 2, "status": "running",
               "parent_task_id": request["recipient"], "prompt_file": str(path.with_suffix(".prompt")),
-              "result_file": str(run_dir / "final"), "worktree_path": str(worktree), "started_at": store.now()}
+              "result_file": str(state_dir / "final"), "worktree_path": str(worktree), "started_at": store.now()}
     spec = _spec(record, options)
-    store.create(record, prompt)
+    placement._write_json(path, record, root=run_dir, exclusive=True)
+    with spec.prompt_file.open("xb") as stream:
+        stream.write(prompt)
     try:
         invocation = _admit_invocation(spec, _build_invocation(spec), record)
         if refusal := providers.read_only_refusal(spec.agent, invocation.env):
             raise placement.PlacementError("placement_provider_boundary_refused", refusal)
-        _prepare_codex_scratch(spec, record, path)
-        invocation = _boundary_invocation(spec, invocation, path, placement_launch=launch_number)
+        if spec.agent == "codex":
+            record["read_only_scratch"] = str(create_dispatch_lease(spec.task_id, spec.worktree))
+        invocation = _boundary_invocation(spec, invocation, path, placement_launch=launch_number,
+                                          placement_networks=github_networks, placement_runs=peer_runs)
         stdout_path = run_dir / "stdout"
         with (tempfile.TemporaryFile(dir=ensure_scratch_root()) as stdin, stdout_path.open("xb") as out,
               (run_dir / "stderr").open("xb") as err):
@@ -2761,10 +2771,13 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 if child.returncode is None:
                     _end_lingering(child, spec)
     finally:
-        receipt = write_boundary.receipt_file(path)
-        if receipt.is_file():
-            os.replace(receipt, run_dir / placement.RECEIPT_BLOB)
-        _discard_read_only_scratch(record)
+        for source, name in ((write_boundary.receipt_file(path), placement.RECEIPT_BLOB),
+                             (state_dir / placement.DELIVERY_BLOB, placement.DELIVERY_BLOB),
+                             (spec.final_file, "final")):
+            if source.is_file():
+                os.replace(source, run_dir / name)
+        if record.get("read_only_scratch"):
+            _discard_read_only_scratch(record)
 
 
 def _placed_server(record: Mapping) -> str | None:

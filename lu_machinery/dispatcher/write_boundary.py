@@ -21,6 +21,7 @@ import bisect
 import contextlib
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -484,7 +485,8 @@ def declared_outputs(spec, invocation) -> list[Path]:
 
 
 def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
-             placement_launch: int | None = None) -> list[str]:
+             placement_launch: int | None = None, placement_networks: tuple[str, ...] = (),
+             placement_runs: Path | None = None) -> list[str]:
     """The argv that runs ``invocation.argv`` inside the write boundary."""
     found = shutil.which(invocation.argv[0], path=invocation.env.get("PATH")) if invocation.argv else None
     if not found:
@@ -498,9 +500,10 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
         argv += ["--output", str(path)]
     savant = spec.agent == "opencode" and spec.provider == SAVANT_PROVIDER
     if placement_launch is not None:
-        if spec.mode != "read-only" or savant:
+        if spec.mode != "read-only" or savant or placement_runs is None:
             raise ValueError("placement_boundary_unsupported")
-        argv += ["--placement-launch", str(placement_launch)]
+        argv += ["--placement-launch", str(placement_launch), "--placement-runs", str(placement_runs)]
+        argv += [arg for network in placement_networks for arg in ("--placement-github-network", network)]
     elif spec.mode == "read-only" and not savant:
         # Every native read-only route (Claude, Codex, Cursor, OpenCode) gets its own task artifacts and final
         # Fleet delivery. Savant has no host broker, which the grant needs.
@@ -960,30 +963,6 @@ def github_networks() -> tuple:
             why = f"gh api meta exited {proc.returncode}" + (f": {code}" if code else "")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         meta, why = None, f"gh api meta failed: {type(exc).__name__}"
-    return _github_meta_networks(meta, why)
-
-
-def _placement_github_networks() -> tuple:
-    """The peer reads public egress policy data without a GitHub login or a relay."""
-    from http.client import HTTPException
-    from urllib.request import ProxyHandler, build_opener
-
-    why = "public GitHub metadata is incomplete"
-    opener = build_opener(ProxyHandler({}))
-    try:
-        with opener.open("https://api.github.com/meta", timeout=60) as response:
-            data = response.read(_MAX_REQUEST + 1)
-            acceptable = (response.status == 200 and response.geturl() == "https://api.github.com/meta"
-                          and len(data) <= _MAX_REQUEST)
-        meta = json_depth.loads(data, max_depth=16) if acceptable else None
-    except (OSError, ValueError, HTTPException, RecursionError) as exc:
-        meta, why = None, f"public GitHub metadata failed: {type(exc).__name__}"
-    return _github_meta_networks(meta, why)
-
-
-def _github_meta_networks(meta: object, why: str) -> tuple:
-    import ipaddress
-
     networks = []
     ranges: dict = meta if isinstance(meta, dict) else {}
     complete = all(isinstance(ranges.get(key), list) and ranges[key] for key in _GITHUB_META_KEYS)
@@ -1841,7 +1820,15 @@ class _Boundary:
                 raise Refused("a declared output is not a regular file")
             outputs.append(Path(os.path.realpath(path)))
         record = {}
-        if self.args.mode == "read-only":
+        placement_launch = getattr(self.args, "placement_launch", None)
+        state_dir = Path(self.args.receipt).parent if placement_launch is not None else None
+        if state_dir is not None:
+            # The peer worker wrote this private input beside the receipt. An identical task id on this
+            # host must never supply the launch identity or delivery recipient.
+            record = json_depth.loads((state_dir / "task.json").read_bytes(), max_depth=64)
+            if not isinstance(record, dict):
+                raise Refused("placement_boundary_identity_missing")
+        elif self.args.mode == "read-only":
             from lu_machinery.dispatcher import store as task_store
 
             record = task_store.read(self.args.task_id, missing_ok=True) or {}
@@ -1852,7 +1839,6 @@ class _Boundary:
             raise Refused("sources_mcp_required: Ukrainian review needs a Sources MCP projection and relay")
         final_delivery = None
         deferred_delivery = None
-        placement_launch = getattr(self.args, "placement_launch", None)
         if placement_launch is not None:
             nonce = record.get("run_nonce")
             if (record.get("task_id") != self.args.task_id or record.get("mode") != "read-only"
@@ -1916,10 +1902,24 @@ class _Boundary:
         toolchain = _toolchain(home, command[0], self.args.provider_env, package=not snapshot_only)
         data = list(dict.fromkeys(found for root in _DATA_ROOTS if (found := _resolved(root)) is not None
                                   and found.is_dir() and found != Path("/")))
-        own = task_reads(self.args.task_id)
+        if state_dir is None:
+            own = task_reads(self.args.task_id)
+        else:
+            own = [path for path in (state_dir / "final.rules-core", state_dir / "final.launch-prompt",
+                                     state_dir / "output-schema.json",
+                                     state_dir / ".codex-schemas" / f"{self.args.task_id}.json") if path.is_file()]
         base_masks, base_restores = [*_MASKED_ROOTS, *data, home], [*toolchain, *checkouts]
         context_path = Path(os.environ.get(host_context.CONTEXT_ENV, str(host_context.DEFAULT_PATH)))
         sensitive = _private_state(checkouts)
+        if state_dir is not None:
+            peer_runs = Path(self.args.placement_runs)
+            if (not peer_runs.is_absolute() or peer_runs.resolve() != peer_runs or not peer_runs.is_dir()
+                    or not state_dir.is_relative_to(peer_runs)
+                    or not self.worktree.is_relative_to(peer_runs) or _overlaps(state_dir, self.worktree)
+                    or any(_overlaps(peer_runs, path) for path in checkouts)):
+                # The checkout itself lives under the peer runs directory; it is restored separately below.
+                raise Refused("placement_boundary_state_path_invalid")
+            sensitive.append(peer_runs)
         for source in (context_path, host_context.DEFAULT_PATH):
             resolved_context = _resolved(source)
             if resolved_context is not None and resolved_context.is_file() and resolved_context not in sensitive:
@@ -1970,6 +1970,8 @@ class _Boundary:
         nonce = uuid.uuid4().hex
         probes = self._probes(repository, common, sockets, outputs, tmp, nonce, snapshot_only)
         probes += self._view_probes(home, data, masks, restores, private, credentials, own, nonce)
+        if state_dir is not None:
+            probes.append({"op": "stat", "path": str(state_dir / "task.json"), "expect_any": ["ENOENT"]})
         if opencode:
             probes.extend({"op": "write_open", "path": str(path), "expect_any": ["EROFS"]} for path in credentials)
         for path in projected_reads:
@@ -2114,7 +2116,7 @@ class _Boundary:
                 raise Refused("sources_mcp_unavailable: the Ukrainian review's Sources relay could not start") from exc
         argv += ["--cap-drop", "ALL", "--chdir", SNAPSHOT_INSIDE if snapshot_only else str(self.worktree)]
 
-        networks = github_networks() if placement_launch is None else _placement_github_networks()
+        networks = github_networks() if placement_launch is None else tuple(self.args.placement_github_network)
         self.egress = AttemptEgress(boundary / "egress.sock", refused_domains=GITHUB_DOMAINS,
                                     refused_networks=networks, upload_ceiling=self.args.upload_ceiling)
         report_read, report_write = os.pipe()
@@ -2935,6 +2937,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--placement-launch", type=_positive_bytes,
                         help="Placed read-only launch number, e.g. 1. Defer Fleet delivery to main and disable "
                              "GitHub and Sources relays (default: local launch)")
+    parser.add_argument("--placement-github-network", action="append", type=ipaddress.ip_network, default=[],
+                        help="GitHub egress range verified by main, repeatable and required for placed launches")
+    parser.add_argument("--placement-runs", help="Peer run directory to mask, required for placed launches")
     parser.add_argument("--credential", action="append", help="A provider credential file, or login directory, a refresh rewrites")
     parser.add_argument("--claude-login", help="The selected Claude login directory; its guard-bound state is "
                         "projected as private copies")
@@ -2971,6 +2976,10 @@ def main(argv: list[str]) -> int:
         if write or args.task_artifacts or args.sources_mcp is not None or args.snapshot_bytes is not None:
             parser.error("--placement-launch requires a read-only launch without artifacts, Sources or a snapshot")
         args.no_github_relays = args.no_sources_relay = True
+        if args.placement_runs is None or not any(network.version == 4 for network in args.placement_github_network):
+            parser.error("--placement-launch requires peer runs and a verified GitHub network list")
+    elif args.placement_github_network or args.placement_runs is not None:
+        parser.error("--placement-github-network and --placement-runs require --placement-launch")
     if args.task_artifacts and (write or args.no_github_relays):
         parser.error("--task-artifacts requires read-only mode and the host broker")
     if write != (args.draft_patch_fd is not None) or write != bool(args.owned_path) or (

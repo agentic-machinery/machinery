@@ -63,7 +63,7 @@ _PRIVATE_V4_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/
 _PRIVATE_V6_NETWORK = ipaddress.IPv6Network("fc00::/7")
 PLACED_AGENTS = frozenset({"claude", "codex", "cursor", "grok", "opencode"})
 PLACED_OPTIONS = frozenset({"data_class", "max_budget_usd", "max_tokens", "pr", "require_review_verdict", "review_profile",
-                            "review_mode", "review_author_model", "risk"})
+                            "review_mode", "review_author_model", "risk", "placement_github_networks"})
 # Why an uncommitted run's imported delivery was never published, by the status it settled with.
 _ABANDONED = {"cancelled": "cancelled", "timeout": "expired", "crashed": "crashed", "failed": "failed",
               "rate_limited": "rate_limited", "no_deliverable": "no_deliverable"}
@@ -736,8 +736,13 @@ def launch_blobs(spec, record: Mapping[str, Any]) -> dict[str, bytes]:
         "task_id", "mode", "agent", "model", "effort", "provider", "claude_account", "codex_account",
     )}
     request.update({name: record[name] for name in ("run_nonce", "hard_timeout", "silence_timeout", "initial_response_timeout")})
-    request.update(version=1, recipient=target[0] if target else None,
-                   options={name: value for name, value in spec.options.items() if name in PLACED_OPTIONS})
+    options = {name: value for name, value in spec.options.items() if name in PLACED_OPTIONS}
+    # The existing shared client runs on main. The peer receives the public egress policy data, not a login.
+    try:
+        options["placement_github_networks"] = " ".join(map(str, write_boundary.github_networks()))
+    except write_boundary.Refused:
+        raise PlacementError("placement_github_networks_unavailable") from None
+    request.update(version=1, recipient=target[0] if target else None, options=options)
     blobs = {"spec": json.dumps(request, allow_nan=False).encode(), "prompt": spec.prompt_file.read_bytes()}
     if schema := spec.options.get("output_schema_path"):
         data = Path(schema).read_bytes()
@@ -763,6 +768,7 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str) -> di
                    for name in ("effort", "provider", "claude_account", "codex_account", "recipient"))
             or not isinstance(request["options"], dict) or not set(request["options"]) <= PLACED_OPTIONS
             or any(not isinstance(value, str) for value in request["options"].values())
+            or not request["options"].get("placement_github_networks")
             or not all(_number(request[name]) for name in ("hard_timeout", "silence_timeout", "initial_response_timeout"))):
         raise PlacementError("placement_request_invalid")
     if request["recipient"] is not None and (not _ID.fullmatch(request["recipient"]) or request["recipient"] == task_id):
