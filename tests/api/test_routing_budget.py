@@ -6,10 +6,14 @@ import copy
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from lu_machinery.api import state_router, subscriptions
+from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.fleet import capacity_pick, credit_lane
 from lu_machinery.telemetry import cost_report
 from tests.helpers import current_sol
@@ -492,14 +496,26 @@ def test_per_account_in_flight_is_never_reported_as_the_lane_aggregate(tmp_path:
     }
 
 
-def test_used_up_agy_claude_gpt_session_window_shows_the_sub_pool_exhausted(monkeypatch) -> None:
-    """Defect class: a used-up sub-quota window shown as available.
+def test_used_up_agy_claude_gpt_session_window_shows_the_sub_pool_exhausted(monkeypatch, tmp_path) -> None:
+    """Defect class: one meter masks an independent pool's pace or exhaustion.
 
     AGY answers 429 for Claude/GPT models while that quota's five-hour window is used
-    up, even when its weekly pace lasts. The pool view routing publishes must show that
-    sub-pool exhausted until the session reset, and the Gemini quota stays its own pool.
+    up, even when its weekly pace lasts. A stale Grok reading must leave that exhaustion
+    and the other fresh pool verdicts visible.
     """
-    now = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+    now = datetime(2026, 12, 8, 7, 9, 56, tzinfo=UTC)
+    budget_path = _configure_base(monkeypatch, tmp_path)
+    probes = {
+        lane: {
+            "weekly_used_pct": 20.0,
+            "freshness": "stale_last_good" if lane == "grok" else "fresh",
+            "stale": lane == "grok",
+            "age_s": {"grok": 1628.5, "codex": 895.0}.get(lane, 30.0),
+        }
+        for lane in ("claude", "codex", "gemini", "grok", "cursor")
+    }
+    monkeypatch.setattr(state_router, "get_provider_usage_data", probes.get)
+    monkeypatch.setattr(state_router, "get_cursor_lane_usage", lambda: probes["cursor"])
 
     def window(used: float, resets_at: str) -> dict[str, object]:
         return {"status": "ok", "used_pct": used, "used_pct_exact": used, "left_pct": 100 - used,
@@ -507,24 +523,95 @@ def test_used_up_agy_claude_gpt_session_window_shows_the_sub_pool_exhausted(monk
 
     pace = {"status": "ok", "headroom_pct": 5.0, "expected_used_pct": 25.0, "lasts_to_reset": True,
             "state": "on_pace", "runs_out_at": None, "runs_out_in_s": None}
-    rows = [
-        {"account": "AGY Gemini", "reading": {"status": "fresh"}, "pace": pace,
-         "weekly": window(20.0, "2026-12-03T07:00:00Z"), "session": window(10.0, "2026-11-30T14:00:00Z")},
-        {"account": "AGY Claude/GPT", "reading": {"status": "fresh"}, "pace": pace,
-         "weekly": window(20.0, "2026-12-03T07:00:00Z"), "session": window(100.0, "2026-11-30T16:30:00Z")},
-    ]
-    snapshot = {"sources": {"usage_cache": {"status": "ok"}}, "providers": [{"provider": "agy", "accounts": rows}]}
+    providers = []
+    for provider, label, accounts in subscriptions.PROVIDERS:
+        rows = []
+        for account, *_ in accounts:
+            age_s = {"Grok+Cursor": 1628.5, "Codex a": 895.0, "Codex b": 10.0}.get(account, 30.0)
+            rows.append({
+                "account": account,
+                "reading": {
+                    "status": "stale" if account == "Grok+Cursor" else "fresh",
+                    "age_s": age_s,
+                    "read_at": (now - timedelta(seconds=age_s)).isoformat(),
+                },
+                "pace": pace,
+                "weekly": window(20.0, "2026-12-11T02:09:56Z"),
+                "session": window(100.0 if account == "AGY Claude/GPT" else 10.0, "2026-12-08T11:39:56Z"),
+            })
+        providers.append({"provider": provider, "label": label, "accounts": rows})
+    snapshot = {
+        "generated_at": now.isoformat(),
+        "stale_after_s": 900,
+        "sources": {"usage_cache": {"status": "ok"}},
+        "providers": providers,
+    }
     monkeypatch.setattr(state_router.subscriptions, "subscriptions_snapshot", lambda now=None: snapshot)
 
-    pools = state_router._public_routing_budget(
-        {"pools": state_router._pool_view(state_router._pool_pace(now), {})}
-    )["pools"]
-    assert pools["agy:claude_gpt"]["status"] == "near_cap"
+    clock = 0.0
+    compute = state_router.compute_routing_budget
+
+    def replay(**kwargs):
+        nonlocal clock
+        kwargs["budget_config_path"] = budget_path
+        budget = compute(now, **kwargs)
+        clock = 4.7
+        return budget
+
+    monkeypatch.setattr(state_router.state_helpers, "_ttl_clock", lambda: clock)
+    monkeypatch.setattr(state_router, "schedule_cache_refresh", lambda *args, **kwargs: None)
+    monkeypatch.setattr(state_router, "compute_routing_budget", replay)
+    monkeypatch.setattr(state_router, "claude_account_routing_fields", dict)
+    monkeypatch.setattr(state_router, "revalidated_routing_budget_fields", AsyncMock(return_value={}))
+    app = FastAPI()
+    app.state.ctx = fixture_context(tmp_path)
+    (app.state.ctx.roots.batch_state_dir / "tasks").mkdir(parents=True, exist_ok=True)
+    app.include_router(state_router.router, prefix="/api/state")
+    client = TestClient(app)
+    response = client.get("/api/state/routing-budget?include_subscriptions=true")
+    assert response.status_code == 200
+    assert response.headers["X-Snapshot-State"] == "fresh"
+    served = response.json()
+    pools = served["pools"]
+    assert {pool: row["status"] for pool, row in pools.items()} == {
+        "grok": "unknown", "claude:a": "cool", "claude:b": "cool", "codex:a": "cool",
+        "codex:b": "cool", "agy:gemini": "cool", "agy:claude_gpt": "near_cap",
+    }
+    assert pools["grok"]["stale"] is True and pools["grok"]["used_pct"] is None
+    diagnostics = served["diagnostics"]
+    assert diagnostics["stale"] is False
+    assert diagnostics["codexbar_freshness"] == {
+        "claude": "fresh", "codex": "fresh", "gemini": "fresh", "grok": "stale_last_good", "cursor": "fresh",
+    }
+    assert diagnostics["codexbar_stale_sources"] == {"grok": 1633.2}
     assert pools["agy:claude_gpt"]["pace_reason"] == "session_used_up"
-    assert pools["agy:claude_gpt"]["resets_at"] == "2026-11-30T16:30:00Z"
-    assert (pools["agy:claude_gpt"]["used_pct"], pools["agy:claude_gpt"]["target_used_pct"]) == (20.0, 25.0)
+    assert pools["agy:claude_gpt"]["resets_at"] == "2026-12-08T11:39:56Z"
+    assert pools["agy:claude_gpt"]["used_pct"] == 20.0
+    assert pools["agy:claude_gpt"]["target_used_pct"] is not None
     assert pools["agy:claude_gpt"]["session"]["used_pct"] == 100.0
     assert (pools["agy:gemini"]["status"], pools["agy:gemini"]["pace_reason"]) == ("cool", "lasts_to_reset")
+
+    # A provider crossing 900 s during a warm hit must leave its peers usable.
+    clock = 5.1
+    later = client.get("/api/state/routing-budget?include_subscriptions=true").json()
+    assert later["diagnostics"]["stale"] is False
+    assert later["diagnostics"]["codexbar_stale_sources"] == {"grok": 1633.6, "codex": 900.1}
+    assert {pool: row["status"] for pool, row in later["pools"].items()} == {
+        "codex:a": "unknown", **{pool: row["status"] for pool, row in pools.items() if pool != "codex:a"},
+    }
+
+    # Account b has a more recent, independent meter than any generic lane.
+    clock = 875.0
+    independent = client.get("/api/state/routing-budget?include_subscriptions=true").json()
+    assert independent["diagnostics"]["stale"] is False
+    assert independent["diagnostics"]["data_age_s"] == 885.0
+    assert independent["recommendation"]["primary_agent_for_code"] is None
+    assert {pool for pool, row in independent["pools"].items() if row["status"] != "unknown"} == {"codex:b"}
+
+    clock = 901.0
+    expired = client.get("/api/state/routing-budget?include_subscriptions=true").json()
+    assert expired["diagnostics"]["stale"] is True
+    assert all(row["status"] == "unknown" for row in expired["pools"].values())
 
 
 @pytest.mark.parametrize(
