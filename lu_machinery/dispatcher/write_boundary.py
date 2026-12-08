@@ -486,7 +486,7 @@ def declared_outputs(spec, invocation) -> list[Path]:
 
 def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
              placement_launch: int | None = None, placement_networks: tuple[str, ...] = (),
-             placement_runs: Path | None = None) -> list[str]:
+             placement_state: Path | None = None) -> list[str]:
     """The argv that runs ``invocation.argv`` inside the write boundary."""
     found = shutil.which(invocation.argv[0], path=invocation.env.get("PATH")) if invocation.argv else None
     if not found:
@@ -500,9 +500,9 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
         argv += ["--output", str(path)]
     savant = spec.agent == "opencode" and spec.provider == SAVANT_PROVIDER
     if placement_launch is not None:
-        if spec.mode != "read-only" or savant or placement_runs is None:
+        if spec.mode != "read-only" or savant or placement_state is None:
             raise ValueError("placement_boundary_unsupported")
-        argv += ["--placement-launch", str(placement_launch), "--placement-runs", str(placement_runs)]
+        argv += ["--placement-launch", str(placement_launch), "--placement-state", str(placement_state)]
         argv += [arg for network in placement_networks for arg in ("--placement-github-network", network)]
     elif spec.mode == "read-only" and not savant:
         # Every native read-only route (Claude, Codex, Cursor, OpenCode) gets its own task artifacts and final
@@ -1912,14 +1912,15 @@ class _Boundary:
         context_path = Path(os.environ.get(host_context.CONTEXT_ENV, str(host_context.DEFAULT_PATH)))
         sensitive = _private_state(checkouts)
         if state_dir is not None:
-            peer_runs = Path(self.args.placement_runs)
-            if (not peer_runs.is_absolute() or peer_runs.resolve() != peer_runs or not peer_runs.is_dir()
-                    or not state_dir.is_relative_to(peer_runs)
-                    or not self.worktree.is_relative_to(peer_runs) or _overlaps(state_dir, self.worktree)
-                    or any(_overlaps(peer_runs, path) for path in checkouts)):
-                # The checkout itself lives under the peer runs directory; it is restored separately below.
+            peer_state = Path(self.args.placement_state)
+            if (not peer_state.is_absolute() or peer_state.resolve() != peer_state or not peer_state.is_dir()
+                    or not state_dir.is_relative_to(peer_state)
+                    or not self.worktree.is_relative_to(peer_state) or _overlaps(state_dir, self.worktree)
+                    or any(_overlaps(peer_state, path) for path in checkouts)
+                    or any(path.is_relative_to(peer_state) for path in toolchain)):
                 raise Refused("placement_boundary_state_path_invalid")
-            sensitive.append(peer_runs)
+            # Mask active and released peer data together. Restore this worktree and its inputs below.
+            sensitive.append(peer_state)
         for source in (context_path, host_context.DEFAULT_PATH):
             resolved_context = _resolved(source)
             if resolved_context is not None and resolved_context.is_file() and resolved_context not in sensitive:
@@ -2939,7 +2940,7 @@ def main(argv: list[str]) -> int:
                              "GitHub and Sources relays (default: local launch)")
     parser.add_argument("--placement-github-network", action="append", type=ipaddress.ip_network, default=[],
                         help="GitHub egress range verified by main, repeatable and required for placed launches")
-    parser.add_argument("--placement-runs", help="Peer run directory to mask, required for placed launches")
+    parser.add_argument("--placement-state", help="Peer state directory to mask, required for placed launches")
     parser.add_argument("--credential", action="append", help="A provider credential file, or login directory, a refresh rewrites")
     parser.add_argument("--claude-login", help="The selected Claude login directory; its guard-bound state is "
                         "projected as private copies")
@@ -2976,10 +2977,10 @@ def main(argv: list[str]) -> int:
         if write or args.task_artifacts or args.sources_mcp is not None or args.snapshot_bytes is not None:
             parser.error("--placement-launch requires a read-only launch without artifacts, Sources or a snapshot")
         args.no_github_relays = args.no_sources_relay = True
-        if args.placement_runs is None or not any(network.version == 4 for network in args.placement_github_network):
-            parser.error("--placement-launch requires peer runs and a verified GitHub network list")
-    elif args.placement_github_network or args.placement_runs is not None:
-        parser.error("--placement-github-network and --placement-runs require --placement-launch")
+        if args.placement_state is None or not any(network.version == 4 for network in args.placement_github_network):
+            parser.error("--placement-launch requires peer state and a verified GitHub network list")
+    elif args.placement_github_network or args.placement_state is not None:
+        parser.error("--placement-github-network and --placement-state require --placement-launch")
     if args.task_artifacts and (write or args.no_github_relays):
         parser.error("--task-artifacts requires read-only mode and the host broker")
     if write != (args.draft_patch_fd is not None) or write != bool(args.owned_path) or (

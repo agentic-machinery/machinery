@@ -60,7 +60,8 @@ class Hands(placement.InProcessHands):
         task, nonce = run.task_id, run.nonce
         if self.linger:
             return placement.FakeProvider({}, linger=True)
-        peer_runs = self.scratch / "peer-runs"
+        peer_state = self.scratch / "peer-state"
+        peer_runs = peer_state / "runs"
         worktree = peer_runs / h / "checkout"
         out = peer_runs / h / "launches" / str(n) / "out"
         worktree.mkdir(parents=True)
@@ -69,7 +70,7 @@ class Hands(placement.InProcessHands):
 
         def fake_boundary(argv, *, stdin, stdout, stderr, cwd, env, start_new_session):
             assert cwd == worktree and start_new_session
-            assert argv[argv.index("--placement-runs") + 1] == str(peer_runs)
+            assert argv[argv.index("--placement-state") + 1] == str(peer_state)
             assert argv[argv.index("--placement-launch") + 1] == str(n)
             assert argv[argv.index("--placement-github-network") + 1] == "192.0.2.0/24"
             assert "--task-artifacts" not in argv and "--sources-mcp" not in argv
@@ -91,7 +92,7 @@ class Hands(placement.InProcessHands):
             monkeypatch.setattr(worker.subprocess, "Popen", fake_boundary)
             monkeypatch.setattr(worker, "communicate", lambda *_a, **_kw: False)
             result = worker.run_placed_provider(task_id=task, run_nonce=nonce, launch_number=n,
-                                                worktree=worktree, run_dir=out, peer_runs=peer_runs, blobs=blobs)
+                                                worktree=worktree, run_dir=out, peer_state=peer_state, blobs=blobs)
         assert result == 0
         files = {path.name: path.read_bytes() for path in out.iterdir() if path.is_file()}
         assert files.keys() == {*placement.PARSER_INPUTS, placement.RECEIPT_BLOB, placement.DELIVERY_BLOB}

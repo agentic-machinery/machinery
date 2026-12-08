@@ -2696,13 +2696,13 @@ def _admit_invocation(spec: TaskSpec, invocation: Invocation, record: dict) -> I
 
 
 def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, worktree: Path, run_dir: Path,
-                        peer_runs: Path, blobs: Mapping[str, bytes]) -> int:
+                        peer_state: Path, blobs: Mapping[str, bytes]) -> int:
     """Peer unit entry point. Build the ordinary read-only launch from data, with a deferred broker."""
     from lu_machinery.dispatcher import checks, output_schema
 
     request = placement.validate_request(blobs, task_id, run_nonce)
     if (not run_dir.is_absolute() or run_dir.is_symlink() or not run_dir.is_dir()
-            or not run_dir.is_relative_to(peer_runs) or run_dir.is_relative_to(worktree)):
+            or not run_dir.is_relative_to(peer_state) or run_dir.is_relative_to(worktree)):
         raise placement.PlacementError("placement_run_directory_invalid")
     os.umask(0o077)
     os.environ[ownership.TASK_ID_ENV] = task_id
@@ -2744,7 +2744,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
         if spec.agent == "codex":
             record["read_only_scratch"] = str(create_dispatch_lease(spec.task_id, spec.worktree))
         invocation = _boundary_invocation(spec, invocation, path, placement_launch=launch_number,
-                                          placement_networks=github_networks, placement_runs=peer_runs)
+                                          placement_networks=github_networks, placement_state=peer_state)
         stdout_path = run_dir / "stdout"
         with (tempfile.TemporaryFile(dir=ensure_scratch_root()) as stdin, stdout_path.open("xb") as out,
               (run_dir / "stderr").open("xb") as err):
