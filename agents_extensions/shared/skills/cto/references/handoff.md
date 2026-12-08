@@ -19,6 +19,9 @@ only when its log shows the successor live.
    Every open thing must have an item: orders, goals, commitments, in-flight work, blockers,
    parked work and next actions. Update existing items with `link`, `note`, `evidence` and
    `status`; never replace unfinished items with a new session summary.
+   Reconcile the open owner waits against tracker history and the owner's replies as described
+   in [startup](startup.md#2a-read-the-journal-firing-alerts-and-owner-promises). Record each
+   answer on its original ask with `owner-wait answer`, then rerun the render and open list.
 5. Prepare the rollover with the `thread-rollover` skill. Add one `handoff_note` item with
    `lu-driver-state add --lane cto --kind handoff_note`, an owner and a done condition.
    Include the details below in its statement and cite the work item IDs it names.
@@ -49,6 +52,9 @@ The `handoff_note` contains:
 - Scorecard: PRs merged, median approved-to-merged time, rework rounds per PR, new mistakes
   and repeats by ledger item ID. A repeat names its source fix.
 - Parked item IDs, locations, state and condition to resume, or none.
+- Owner answers from the last 24 hours, with the original ask IDs, and the IDs of still-open
+  owner waits. Use the `Owner answers` section from `lu-driver-state render --lane cto`
+  and `lu-driver-state owner-wait list --json`. Use `show <ID>` for the item's full history.
 - The next three actions by item ID.
 - Startup: record the keeper's launcher argv, exact lineage and rollover IDs to resume
   with `thread-rollover`, and the scratch helper path. The keeper restarts the seat.
