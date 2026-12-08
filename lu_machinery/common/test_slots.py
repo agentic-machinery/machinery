@@ -69,7 +69,7 @@ import os
 import re
 import runpy
 import secrets
-import select
+import selectors
 import stat
 import subprocess
 import sys
@@ -1555,6 +1555,17 @@ def _namespace_prefix(binding_path: Path, *, pool_mounts: tuple[str, ...] = ()) 
     ]
 
 
+def _readable(descriptor: int, timeout: float) -> bool:
+    """Whether ``descriptor`` turns readable (data or end of file) within ``timeout`` seconds; <= 0 polls once.
+
+    poll(2) takes any descriptor number, where select(2) refuses one at or above FD_SETSIZE (1024), which a
+    process holding many descriptors reaches (#2303); unlike epoll it opens no descriptor of its own to wait.
+    """
+    with selectors.PollSelector() as selector:
+        selector.register(descriptor, selectors.EVENT_READ)
+        return bool(selector.select(timeout))
+
+
 def _holder_pid(stream: int) -> int:
     """The pid the holder prints, within the probe timeout.
 
@@ -1565,7 +1576,7 @@ def _holder_pid(stream: int) -> int:
     data = b""
     try:
         while not data.endswith(b"\n") and len(data) <= 16:
-            if not select.select([stream], [], [], max(0.0, deadline - time.monotonic()))[0]:
+            if not _readable(stream, deadline - time.monotonic()):
                 break
             chunk = os.read(stream, 32)
             if not chunk:
