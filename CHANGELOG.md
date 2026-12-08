@@ -9,6 +9,33 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.102"></a>
+## [0.1.102] - 2026-12-08
+
+### Added
+
+- Attribute test-prune coverage to child processes, no completeness claim ([#2285](https://github.com/agentic-machinery/machinery/pull/2285))
+- SSH hands for a peer server (multi-server step 0b C1) ([#2287](https://github.com/agentic-machinery/machinery/pull/2287))
+- Judge test-prune tests whose only child is the system git on their own measurements ([#2292](https://github.com/agentic-machinery/machinery/pull/2292))
+- Place public read-only tasks on a peer ([#2286](https://github.com/agentic-machinery/machinery/pull/2286))
+
+### Changed
+
+- Sync workflow.md Tests D-classes and ci-gate run-rerun default ([#2278](https://github.com/agentic-machinery/machinery/pull/2278))
+- Pin the ttl clock in the planned-pool routing agreement test ([#2283](https://github.com/agentic-machinery/machinery/pull/2283))
+- Block only on findings with a reachable trigger and an origin ([#2276](https://github.com/agentic-machinery/machinery/pull/2276))
+- Share timestamp parsing and formatting ([#2274](https://github.com/agentic-machinery/machinery/pull/2274))
+- Share the live activity track listing ([#2288](https://github.com/agentic-machinery/machinery/pull/2288))
+- Fix stale module name and dead test citations ([#2291](https://github.com/agentic-machinery/machinery/pull/2291))
+- Stop the model-stats collect from starving every Monitor route ([#2294](https://github.com/agentic-machinery/machinery/pull/2294))
+- Decode each event-log segment once per process ([#2296](https://github.com/agentic-machinery/machinery/pull/2296))
+- Cut per-scan task-store work in the Monitor collectors ([#2299](https://github.com/agentic-machinery/machinery/pull/2299))
+
+### Fixed
+
+- SSH hands answer only for synced state and release the requested run first ([#2295](https://github.com/agentic-machinery/machinery/pull/2295))
+- Wait on write-boundary pipes with poll, not select ([#2301](https://github.com/agentic-machinery/machinery/pull/2301))
+
 <a id="v0.1.101"></a>
 ## [0.1.101] - 2026-12-08
 
@@ -2508,7 +2535,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.101...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.102...HEAD
+[0.1.102]: https://github.com/agentic-machinery/machinery/compare/v0.1.101...v0.1.102
 [0.1.101]: https://github.com/agentic-machinery/machinery/compare/v0.1.100...v0.1.101
 [0.1.100]: https://github.com/agentic-machinery/machinery/compare/v0.1.99...v0.1.100
 [0.1.99]: https://github.com/agentic-machinery/machinery/compare/v0.1.98...v0.1.99
