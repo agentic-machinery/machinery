@@ -7,15 +7,19 @@ on ``PATH``; the fakes run the unit's real ``ExecStartPre`` (gate) and ``ExecSto
 
 from __future__ import annotations
 
+import dataclasses
+import errno
 import hashlib
 import io
 import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 from typing import Any
 
@@ -272,7 +276,369 @@ def test_release_refused_while_the_cgroup_exists(peer: PeerHost) -> None:
     assert peer.call("start", h=H, n=2, launch_digest="0" * 64)[0] == {"ok": False, "code": "released"}
     worktrees = subprocess.run(["git", "-C", str(peer.primary), "worktree", "list", "--porcelain"], check=True,
                                capture_output=True, text=True, timeout=60).stdout
-    assert worktrees.count("worktree ") == 1
+    # The checkout is gone; git lists it as prunable until the next prepare prunes it.
+    assert worktrees.count("worktree ") - worktrees.count("\nprunable ") == 1
+
+
+class Killed(BaseException):
+    """The serving process died here: no handler of the code under test runs."""
+
+
+class Disk:
+    """What survives a power loss, as fsync reports it on Linux: a file's bytes up to its last clean fsync and a
+    directory's names as of its last clean fsync. A failed fsync of a file poisons it: later fsyncs report clean
+    but never write the bytes that failed (the kernel dropped the error and marked the pages clean).
+
+    ``fail_at`` names the armed fsync call (1-based) that fails: with EIO, or with ``crash`` the process is killed
+    just before it (``Killed``) and nothing is poisoned. ``fsync`` itself writes nothing.
+    """
+
+    def __init__(self, fail_at: int | None = None, *, crash: bool = False) -> None:
+        self.fail_at, self.crash, self.armed, self.calls = fail_at, crash, False, 0
+        self.file_calls: list[int] = []
+        self.size: dict[int, int] = {}
+        self.poisoned: set[int] = set()
+        self.names: dict[int, dict[str, int]] = {}
+        self._unlink = os.unlink
+
+    def fsync(self, fd: int) -> None:
+        info = os.fstat(fd)
+        if self.armed:
+            self.calls += 1
+            if stat.S_ISREG(info.st_mode):
+                self.file_calls.append(self.calls)
+            if self.calls == self.fail_at:
+                if self.crash:
+                    raise Killed
+                if stat.S_ISREG(info.st_mode):
+                    self.poisoned.add(info.st_ino)
+                raise OSError(errno.EIO, "injected fsync failure")
+        if stat.S_ISDIR(info.st_mode):
+            with os.scandir(os.dup(fd)) as entries:
+                self.names[info.st_ino] = {entry.name: entry.inode() for entry in entries}
+        elif info.st_ino not in self.poisoned:
+            self.size[info.st_ino] = info.st_size
+
+    def unlink(self, path: Any, *, dir_fd: int | None = None) -> None:
+        info = os.lstat(path, dir_fd=dir_fd)
+        if info.st_nlink == 1:  # the inode goes; its number may be reused
+            self.size.pop(info.st_ino, None)
+            self.poisoned.discard(info.st_ino)
+        self._unlink(path, dir_fd=dir_fd)
+
+    def durable_size(self, root: Path, path: Path) -> int | None:
+        """The bytes of ``path`` a power loss keeps, or None when it or some name from ``root`` down to it is not."""
+        if not path.exists():
+            return None
+        cursor = root
+        for part in path.relative_to(root).parts:
+            if self.names.get(os.stat(cursor).st_ino, {}).get(part) != os.stat(cursor / part).st_ino:
+                return None
+            cursor = cursor / part
+        return self.size.get(os.stat(path).st_ino, 0 if path.is_dir() else None)
+
+
+def _bare_host(root: Path, monkeypatch: pytest.MonkeyPatch) -> hs.Host:
+    """A host on its own state root whose git and filesystem sync are fakes that succeed (git's checkout is outside
+    these oracles) and whose units are all quiet."""
+    root.mkdir(mode=0o700, parents=True)
+    monkeypatch.setattr(hs, "_git", lambda *_args, **_kw: subprocess.CompletedProcess([], 0, b"", b""))
+    monkeypatch.setattr(hs, "_sync_filesystem", lambda *_args: None)
+    monkeypatch.setattr(hs.Host, "unit_active", lambda _self, _unit: False)  # no systemd: every unit is quiet
+    return hs.Host(hs.ServeSettings(SERVER, root, WHEEL, {ORIGIN: root / "primary"}, cgroup_root=root / "cgroup"),
+                   root / "settings.json")
+
+
+_BARE_SPEC = {"branch": "review/x", "origin_url": ORIGIN, "head": "0" * 40, "base": "0" * 40}
+
+
+def _run_with_fault(root: Path, monkeypatch: pytest.MonkeyPatch, fail_at: int | None, *,
+                    crash: bool = False) -> tuple[str, Disk]:
+    """Prepare, upload one three-chunk blob as ``placement.upload`` does, then release; a call that fails has no
+    reply, so it is sent again as main does. Every answer must be for state already on disk. The upload's outcome
+    is ``done`` or the client's refusal of an answer below its offset."""
+    host = _bare_host(root, monkeypatch)
+    disk = Disk(fail_at, crash=crash)
+    monkeypatch.setattr(os, "fsync", disk.fsync)
+    monkeypatch.setattr(os, "unlink", disk.unlink)
+    run = host.run_dir(H)
+    lost = [0]
+
+    def answered(call: Any, *args: Any) -> Any:
+        while True:
+            try:
+                return call(*args)
+            except (OSError, Killed):
+                lost[0] += 1
+                assert lost[0] <= 3
+
+    disk.armed = True
+    answered(host.prepare, H, TASK, NONCE, _BARE_SPEC)
+    assert disk.durable_size(root, run / "run.json") is not None, fail_at
+    data, inputs = b"0123456789abcd", run / "inputs"
+    digest, offset, outcome = hashlib.sha256(data).hexdigest(), 0, ""
+    while not outcome:
+        committed = answered(host.put, H, "spec", digest, len(data), offset, data[offset:offset + 5])["committed"]
+        if committed:
+            assert disk.durable_size(root, inputs / "meta" / "spec.json") is not None, (fail_at, committed)
+        if committed == len(data):
+            assert disk.durable_size(root, inputs / "data" / "spec") == len(data), (fail_at, committed)
+            outcome = "done"
+            continue
+        assert committed == 0 or (disk.durable_size(root, inputs / "partial" / "spec") or -1) >= committed, (
+            fail_at, committed)
+        if committed < offset:
+            outcome = "offset_invalid"  # placement.upload refuses it: the upload fails, nothing is acknowledged
+        offset = committed
+    answered(host.release, H)
+    assert disk.durable_size(root, host.tombstone(H)) is not None, fail_at
+    for area in (run.parent, root / "trash"):
+        assert H not in disk.names.get(os.stat(area).st_ino, {}), (fail_at, area.name)
+    return outcome, disk
+
+
+def test_answers_only_for_synced_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: state acknowledged before it is durable (after a power loss the peer would lack a run, an input
+    byte or a release that main counts as done).
+
+    Each fsync of a prepare, an upload and a release fails in turn (EIO, with Linux's later-fsync-reports-clean
+    behaviour), and the call dies just before each file sync in turn; the failed call is sent again. Every answer is covered by synced bytes and synced names from the
+    state root down: a retry that finds what an interrupted call left (a renamed run, a published blob, an input
+    record, a partial file, a moved run) syncs it before answering, and a partial whose sync failed is dropped,
+    never credited.
+    """
+    clean, disk = _run_with_fault(tmp_path / "clean", monkeypatch, None)
+    assert clean == "done" and disk.calls > 20
+    outcomes = set()
+    faults = [(at, False) for at in range(1, disk.calls + 1)] + [(at, True) for at in disk.file_calls]
+    for fail_at, crash in faults:
+        monkeypatch.undo()
+        outcome, faulted = _run_with_fault(tmp_path / f"fault{fail_at}{'c' * crash}", monkeypatch, fail_at,
+                                           crash=crash)
+        assert faulted.calls >= fail_at, fail_at
+        outcomes.add(outcome)
+    assert outcomes == {"done", "offset_invalid"}
+
+
+def _publish_unsynced(path: Path, root: Path, data: bytes | None) -> None:
+    """Leave ``path`` as an interrupted call does: its content synced (``data`` for a file, None for a directory)
+    but its name not."""
+    pl._mkdir_durable(path.parent, root)
+    staged = path.with_name(".staged")
+    if path.exists():
+        os.rename(path, staged)
+        pl._fsync_dir(path.parent)  # the durable directory forgets the name
+    elif data is None:
+        staged.mkdir()
+    else:
+        staged.write_bytes(data)
+        fd = os.open(staged, os.O_RDONLY)
+        os.fsync(fd)
+        os.close(fd)
+    os.replace(staged, path)  # its directory sync never ran
+
+
+_SEAL = b'{"files": {}}'
+_GATE = b'{"cgroup": "/unit", "gate": "passed", "invocation_id": "0"}'
+_RECORDS: dict[str, tuple[Any, bytes | None, dict[str, tuple[Any, object]]]] = {
+    "tombstone": (lambda host: host.tombstone(H), b"{}", {
+        "check": (lambda host: host.check(H)["fence"], True),
+        "stop": (lambda host: host.stop(H, False), {}),
+        "put": (lambda host: host.put(H, "spec", "0" * 64, 1, 0, b"x"), "released"),
+        "start": (lambda host: host.start(H, 1, "0" * 64), "released"),
+        "prepare": (lambda host: host.prepare(H, TASK, NONCE, _BARE_SPEC), "released"),
+        "get": (lambda host: host.get(H, 1, "seal", 0, 1), "released"),
+    }),
+    "fence": (lambda host: host.run_dir(H) / "fence", b"{}", {
+        "check": (lambda host: host.check(H)["fence"], True),
+        "put": (lambda host: host.put(H, "spec", "0" * 64, 1, 0, b"x"), "fenced"),
+        "start": (lambda host: host.start(H, 1, "0" * 64), "fenced"),
+        "prepare": (lambda host: host.prepare(H, TASK, NONCE, _BARE_SPEC), "fenced"),
+        "list": (lambda host: host.list()["runs"][H]["fence"], True),
+    }),
+    "seal": (lambda host: host.launch_dir(H, 1) / "seal", _SEAL, {
+        "check": (lambda host: host.check(H)["launches"]["1"]["seal_present"], True),
+        "get": (lambda host: host.get(H, 1, "seal", 0, 1 << 20)[1], _SEAL),
+    }),
+    "gate": (lambda host: host.launch_dir(H, 1) / "gate.json", _GATE, {
+        "check": (lambda host: host.check(H)["launches"]["1"]["gate"], "passed"),
+    }),
+    "launch": (lambda host: host.launch_dir(H, 1), None, {
+        "check": (lambda host: sorted(host.check(H)["launches"]), ["1"]),
+        "list": (lambda host: host.list()["runs"][H]["units"], [1]),
+        "start": (lambda host: host.start(H, 1, "0" * 64), "launch_exists"),
+    }),
+    "run": (lambda host: host.run_dir(H), None, {
+        "list": (lambda host: sorted(host.list()["runs"]), [H]),
+    }),
+}
+
+
+@pytest.mark.parametrize("record", sorted(_RECORDS))
+def test_answers_only_for_synced_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record: str) -> None:
+    """Defect class: answer derived from an unsynced name (after a power loss the peer would lack a tombstone,
+    fence, seal, gate record, launch or run that main was told about).
+
+    An interrupted call can leave a record whose content is synced but whose name is not. Every verb that answers
+    from that name (a fence, a refusal, a seal, a gate result, a launch or run listed) first syncs its directory.
+    """
+    locate, data, verbs = _RECORDS[record]
+    for verb, (call, expected) in verbs.items():
+        monkeypatch.undo()
+        host = _bare_host(tmp_path / f"{record}-{verb}", monkeypatch)
+        disk = Disk()
+        monkeypatch.setattr(os, "fsync", disk.fsync)
+        host.prepare(H, TASK, NONCE, _BARE_SPEC)
+        if record in ("seal", "gate"):
+            pl._mkdir_durable(host.launch_dir(H, 1), host.root)
+        path = locate(host)
+        _publish_unsynced(path, host.root, data)
+        assert disk.durable_size(host.root, path) is None
+        try:
+            answer = call(host)
+        except hs.Refusal as refusal:
+            answer = refusal.code
+        assert answer == expected, (verb, answer)
+        assert disk.durable_size(host.root, path) == (0 if data is None else len(data)), verb
+
+
+def test_prepare_reports_a_checkout_only_after_syncing_it(peer: PeerHost, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: checkout reported before it is durable (git writes a checkout, its registration and its branch
+    without syncing them, and main records the run prepared on the report).
+
+    Both the first prepare and a retry that finds the checkout sync the filesystems of the checkout and the
+    primary before the report; a failed sync is the typed refusal ``sync_failed``.
+    """
+    events: list[str] = []
+    synced = hs._sync_filesystem
+    report = hs._checkout_report
+
+    def sync(path: Path, timeout: float) -> None:
+        synced(path, timeout)
+        events.append(f"sync {path.name}")
+
+    def reported(*args: Any) -> dict[str, Any]:
+        events.append("report")
+        return report(*args)
+
+    monkeypatch.setattr(hs, "_sync_filesystem", sync)
+    monkeypatch.setattr(hs, "_checkout_report", reported)
+    spec = {"branch": "review/x", "origin_url": ORIGIN, "head": peer.head, "base": peer.head}
+    for _attempt in range(2):
+        events.clear()
+        prepared = peer.call("prepare", h=H, task_id=TASK, nonce=NONCE, spec=spec)[0]
+        assert prepared["ok"], prepared
+        assert events == ["sync checkout", "sync primary", "report"], events
+
+    def refused(path: Path, timeout: float) -> None:
+        raise hs.Refusal("sync_failed")
+
+    monkeypatch.setattr(hs, "_sync_filesystem", refused)
+    assert peer.call("prepare", h=H, task_id=TASK, nonce=NONCE, spec=spec)[0] == {"ok": False, "code": "sync_failed"}
+    with pytest.raises(hs.Refusal, match="sync_failed"):
+        synced(peer.root / "missing", 30.0)
+
+
+def test_release_answers_for_its_own_run_whatever_other_leftovers_do(tmp_path: Path,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: release held by an unrelated leftover (a stuck cleanup of another run would keep this run
+    listed with its branch held, and the next prepare of its task would be refused ``worktree_refused``).
+
+    Trash holds another repository's run whose ``git worktree prune`` never returns, and an entry that cannot be
+    deleted. Releasing this run answers at once and leaves both alone, and a new run of the same task on the same
+    branch prepares. The other run's own release, which main repeats until it is answered, deletes its leftover.
+    """
+    peer = PeerHost(tmp_path / "peer", monkeypatch)
+    stuck, origin2 = tmp_path / "stuck", "https://example.invalid/org/other.git"
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(stuck)]
+    stuck.mkdir()
+    subprocess.run([*git, "init", "-q", "-b", "main"], check=True, timeout=60)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "base"], check=True, timeout=60)
+    stuck_head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
+                                timeout=60).stdout.strip()
+    marker, fake_bin = tmp_path / "prune-hangs", tmp_path / "fake-git"
+    fake_bin.mkdir()
+    (fake_bin / "git").write_text(textwrap.dedent(f"""\
+        #!{sys.executable} -I
+        import os, signal, sys
+        args = sys.argv[1:]
+        if os.path.exists({str(marker)!r}) and args[:4] == ["-C", {str(stuck)!r}, "worktree", "prune"]:
+            signal.pause()
+        os.execv({shutil.which("git")!r}, [{shutil.which("git")!r}, *args])
+        """), encoding="utf-8")
+    (fake_bin / "git").chmod(0o700)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    peer.host = hs.Host(dataclasses.replace(peer.host.settings, git_timeout_s=2.0,
+                                            repositories={ORIGIN: peer.primary, origin2: stuck}), peer.settings_path)
+
+    # Another run's release was interrupted after its move: its checkout of the stuck repository sits in trash.
+    other_nonce = "f" * 32
+    other = pl.run_hash(TASK, other_nonce)
+    assert peer.call("prepare", h=other, task_id=TASK, nonce=other_nonce,
+                     spec={"branch": "review/y", "origin_url": origin2, "head": stuck_head, "base": stuck_head})[0]["ok"]
+    pl._write_json(peer.host.tombstone(other), {"released": True}, root=peer.host.root)
+    (peer.host.root / "trash").mkdir()
+    os.rename(peer.host.run_dir(other), peer.host.root / "trash" / other)
+    undeletable = peer.host.root / "trash" / ("e" * 24) / "locked"
+    undeletable.mkdir(parents=True)
+    (undeletable / "file").write_bytes(b"x")
+    undeletable.chmod(0o500)
+    marker.touch()
+
+    spec = {"branch": "review/x", "origin_url": ORIGIN, "head": peer.head, "base": peer.head}
+    try:
+        assert peer.launch(1, inputs={"spec": b"{}"})["ok"]
+        peer.main_exits(1, 0)
+        assert peer.call("release", h=H)[0] == {"ok": True}
+        assert peer.call("list")[0] == {"ok": True, "runs": {}}
+        again_nonce = "1" * 32
+        again = peer.call("prepare", h=pl.run_hash(TASK, again_nonce), task_id=TASK, nonce=again_nonce, spec=spec)[0]
+        assert again["ok"], again
+        pl.check_prepare(again["report"], spec)
+        assert (peer.host.root / "trash" / other).is_dir() and undeletable.is_dir()
+        assert peer.call("release", h=other)[0] == {"ok": True}
+        assert not (peer.host.root / "trash" / other).exists() and undeletable.is_dir()
+    finally:
+        undeletable.chmod(0o700)
+
+
+def test_tombstones_pruned_after_retention(peer: PeerHost, capfd: pytest.CaptureFixture[str]) -> None:
+    """Defect class: tombstones never pruned (every released run would leave a file on the peer for ever).
+
+    ``list``, which main sends on every reconcile pass, expires tombstones older than ``tombstone_retention_s``
+    with no further release. A recent tombstone stays, and so does an old one whose run directory is still there
+    (its release never finished), so that run can never come back unfenced. An expiry that fails never decides
+    the answer.
+    """
+    for short in (peer.host.settings.lock_timeout_s + 1, hs.TOMBSTONE_RETENTION_MIN_S - 1):
+        with pytest.raises(ValueError, match="tombstone_retention_s must be at least a day"):
+            dataclasses.replace(peer.host.settings, tombstone_retention_s=short)
+    assert dataclasses.replace(peer.host.settings, tombstone_retention_s=hs.TOMBSTONE_RETENTION_MIN_S)
+    spec = {"branch": "review/x", "origin_url": ORIGIN, "head": peer.head, "base": peer.head}
+    runs = {label: (nonce, pl.run_hash(TASK, nonce)) for label, nonce in
+            (("old", "a" * 32), ("recent", "b" * 32), ("unfinished", "c" * 32))}
+    for label, (nonce, h) in runs.items():
+        prepared = peer.call("prepare", h=h, task_id=TASK, nonce=nonce, spec={**spec, "branch": f"review/{label}"})
+        assert prepared[0]["ok"], prepared
+    for label in ("old", "recent"):
+        assert peer.call("release", h=runs[label][1])[0] == {"ok": True}
+    pl._write_json(peer.host.tombstone(runs["unfinished"][1]), {"released": True}, root=peer.host.root)
+    expired = time.time() - peer.host.settings.tombstone_retention_s - 60
+    for label in ("old", "unfinished"):
+        os.utime(peer.host.tombstone(runs[label][1]), (expired, expired))
+
+    tombstones = peer.host.root / "tombstones"
+    if os.geteuid() != 0:  # root reads it anyway
+        tombstones.chmod(0o300)
+        try:
+            assert set(peer.call("list")[0]["runs"]) == {runs["unfinished"][1]}
+        finally:
+            tombstones.chmod(0o700)
+        assert "tombstone expiry stopped: PermissionError" in capfd.readouterr().err
+        assert len(os.listdir(tombstones)) == 3
+    assert set(peer.call("list")[0]["runs"]) == {runs["unfinished"][1]}
+    assert sorted(os.listdir(tombstones)) == sorted(runs[label][1] for label in ("recent", "unfinished"))
+    assert peer.call("check", h=runs["unfinished"][1])[0]["fence"] is True
 
 
 # ----------------------------------------------------------------------------------------------- real sshd
