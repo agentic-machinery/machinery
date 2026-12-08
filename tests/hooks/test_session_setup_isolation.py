@@ -577,6 +577,11 @@ def test_session_setup_exit_trap_realtime_deadline_and_gate_stop_preservation(tm
     for extra in ({"LEARN_UKRAINIAN_DISPATCH_TASK_ID": "t"}, {"SESSION_EPIC": ""}, {"CODEX_THREAD_ID": "c"}):
         quiet = _invoke_session_setup(_HOOK, cwd=tmp_path, env={**base, **extra})
         assert quiet.returncode == 1 and quiet.stdout == "", extra
+        markers = [json.loads(line) for line in quiet.stderr.splitlines() if line.startswith("{")]
+        if "CODEX_THREAD_ID" in extra:
+            assert markers == [{"event": "codex_session_start_gate_failure", "reason": "unavailable", "returncode": 1}]
+        else:
+            assert markers == []
 
     # The real-time clock parser takes either decimal separator.
     for stamp in ("1700000000.250000", "1700000000,250000"):
@@ -615,3 +620,55 @@ def test_session_setup_exit_trap_realtime_deadline_and_gate_stop_preservation(tm
     assert elapsed < 9.8, elapsed  # the budget cannot be raised past 8.5 s + the 1 s emit reserve
     context = json.loads(slow.stdout)["hookSpecificOutput"]["additionalContext"]
     assert "SESSION GATE COULD NOT RUN" in context and "lease state UNKNOWN" in context
+
+
+def test_codex_worker_startup_gate_survives_slow_advisory_probes(tmp_path: Path, host_layout: HostLayout) -> None:
+    """Defect class: slow advisory probes under load leave the required gate too little time to run."""
+    project = _scratch_project(tmp_path)
+    _bind_product(host_layout, project)
+    (project / ".python-version").write_text(platform.python_version() + "\n", encoding="utf-8")
+    home = tmp_path / "home"
+    home.mkdir()
+    runner = tmp_path / "runner.py"
+    runner.write_text(
+        """\
+import sys
+
+from lu_machinery.agent_runtime.bounded_command import run
+
+_, _, seconds, _, *command = sys.argv
+timeout = float(seconds)
+if any(module in command for module in (
+    "lu_machinery.agent_runtime.lane_probe", "lu_machinery.hygiene.root_entry_guard",
+)):
+    # Model a blocked CLI and directory read, without load on the test host.
+    command = [sys.executable, "-I", "-c", "import signal; signal.pause()"]
+elif "lu_machinery.hooks.session_start_gate" in command and timeout < 7:
+    # A slow gate completes only when it gets its share of the startup deadline.
+    sys.exit(124)
+sys.exit(run(command, timeout))
+""",
+        encoding="utf-8",
+    )
+    env = {
+        "PATH": os.defpath,
+        "HOME": str(home),
+        "TMPDIR": str(tmp_path),
+        **host_layout.env,
+        "LU_PYTHON": str(host_layout.python),
+        "SESSION_BOUNDED_RUNNER": str(runner),
+        "LEARN_UKRAINIAN_DISPATCH_AGENT": "codex",
+        "LEARN_UKRAINIAN_DISPATCH_TASK_ID": "slow-start",
+        "CODEX_THREAD_ID": "isolation-probe",
+    }
+    payload = json.dumps({"session_id": "isolation-probe", "source": "startup", "model": "gpt-6.2-sol"})
+    result = _invoke_session_setup(_HOOK, cwd=project, env=env, payload=payload)
+
+    assert result.returncode == 0, result.stderr
+    context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert "SESSION GATE COULD NOT RUN" not in context, context
+    state = Path(host_layout.data["state_root"])
+    assert (state / ".agent" / "sessions" / "isolation-probe.json").is_file()
+    assert not (home / ".local" / "state" / "learn-ukrainian" / "stack-drift" / "report.json").exists()
+    assert "DISPATCH LANE SELF-TEST FAILED for codex: probe timed out" in context
+    assert "root-hygiene canary could not run (rc=124)" in result.stderr
