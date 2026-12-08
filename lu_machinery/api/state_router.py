@@ -70,6 +70,7 @@ from .codexbar_usage import (
 from .lane_health import AGY_GEMINI_POOL, FORMAL_REVIEW_HEALTH_FIELDS, LaneHealthScan, scan_lane_health
 from .model_stats_rows import retired_subscription_model
 from .monitor_context import MonitorContext, get_ctx
+from .panel_values import isoformat_z as _isoformat_z
 from .project_state_store import REPORT_TTL_SECONDS, get_freshest_lane_usage
 from .resilience import request_timeout_s
 from .rules_router import rules_hash
@@ -158,10 +159,6 @@ ROUTING_BUDGET_WARMING_RETRY_AFTER_S = 2
 def _ctx_cache_key(ctx: MonitorContext, *parts: object) -> str:
     """Cache key scoped to one MonitorContext root (process-global TTL cache)."""
     return ctx_scoped_ttl_key(ctx, *parts)
-
-
-def _isoformat_z(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _parse_iso_date(value: Any) -> date | None:

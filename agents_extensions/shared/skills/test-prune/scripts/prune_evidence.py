@@ -5,11 +5,12 @@ Use on CI runners (the test-prune evidence workflow), never on a shared host: th
 the test suite. Every subcommand writes one JSON document; a measurement it cannot make is reported
 as unknown, never as zero.
 
-  redundancy  Read a combined coverage database recorded with per-test dynamic contexts and branch
-              arcs (prune_pytest_plugin.py), the plugin's spawned-child records and JUnit reports.
-              For each test: arcs covered, arcs no other test covers, one test whose arcs are a
-              superset (dominator), outcome and seconds. A test is a coverage candidate only when it
-              passed, covered at least one arc, started no child process and has no unique arc.
+  redundancy  Read a combined coverage database recorded with per-test contexts and branch arcs
+              (prune_pytest_plugin.py, child processes included), the plugin's process records and
+              JUnit reports. For each test: arcs covered, arcs no other test covers, one test whose
+              arcs are a superset (dominator), child processes started and measured, outcome and
+              seconds. A test is a coverage candidate only when it passed, covered at least one arc,
+              started no child process and has no unique arc (child arcs are attribution only).
   mutate      Apply seeded single-node mutants to installed modules one at a time, run the tests
               that cover the mutated line, and record which tests fail (kill) each mutant. The exact
               original bytes are restored after every mutant and checked by SHA-256.
@@ -125,21 +126,74 @@ def _node_id(classname: str, name: str, file: str | None, repo_root: Path) -> st
 # --------------------------------------------------------------------------- redundancy
 
 
+def _json_lines(paths: list[Path]) -> Iterator[tuple[str, Any]]:
+    """("<path>:<line>", parsed value) for every non-blank line of JSON-lines files."""
+    for path in paths:
+        try:
+            lines = Path(path).read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            raise EvidenceError(f"process_record_unreadable: {path}: {exc}") from exc
+        for number, line in enumerate(lines, 1):
+            if line.strip():
+                try:
+                    yield f"{path}:{number}", json.loads(line)
+                except ValueError as exc:
+                    raise EvidenceError(f"process_record_unreadable: {path}:{number}: {exc}") from exc
+
+
+def _valid_record(record: Any) -> bool:
+    """A plugin process record: its pid, its test (null for a pytest worker) and its starts."""
+    if not isinstance(record, dict) or set(record) != {"pid", "test", "spawns"}:
+        return False
+    test, spawns = record["test"], record["spawns"]
+    return (
+        isinstance(record["pid"], int)
+        and (test is None or (isinstance(test, str) and bool(test)))
+        and isinstance(spawns, list)
+        and all(isinstance(s, list) and len(s) == 2 and all(isinstance(f, str) for f in s) for s in spawns)
+    )
+
+
+def child_processes(process_files: list[Path]) -> dict[str, dict[str, Any]]:
+    """Per test: child processes started, child processes measured under its node id, and the
+    programs it started.
+
+    Every measuring process (pytest worker or measured child) records the children it started as
+    ``[node id, program]``; a measured child also records its node id after its coverage is saved.
+    Measurement is attribution only: a test that started a child, or has a child's arcs, is never
+    complete evidence, because code can run outside any snapshot (a non-Python program, exit-time
+    handlers, audit hooks, a process ended before it saved). ``processes`` counts measured
+    children, descendants of unmeasured programs (a Python hook under git) included.
+    """
+    tests: dict[str, dict[str, Any]] = {}
+
+    def row_of(test: str) -> dict[str, Any]:
+        return tests.setdefault(test, {"started": 0, "processes": 0, "programs": []})
+
+    for path, record in _json_lines(process_files):
+        if not _valid_record(record):
+            raise EvidenceError(f"process_record_invalid: {path}")
+        if record["test"]:
+            row_of(record["test"])["processes"] += 1
+        for started_by, program in record["spawns"]:
+            row = row_of(started_by)
+            row["started"] += 1
+            row["programs"].append(program)
+    for row in tests.values():
+        row["programs"].sort()
+    return tests
+
+
 def redundancy(
     data: Path,
-    spawned_files: list[Path],
+    process_files: list[Path],
     junit_files: list[Path],
     max_dominator_checks: int,
     repo_root: Path = Path("."),
 ) -> dict[str, Any]:
     if not data.is_file():
         raise EvidenceError(f"coverage_data_missing: {data}")
-    spawned: set[str] = set()
-    for path in spawned_files:
-        names = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
-            raise EvidenceError(f"spawned_record_invalid: {path} is not a list of node ids")
-        spawned.update(names)
+    children = child_processes(process_files)
     # Outcomes first: only a passing test's arcs count as coverage for anyone (a failed,
     # errored or skipped run proves nothing about the code it touched).
     outcomes: dict[str, tuple[str, float]] = {}
@@ -189,32 +243,33 @@ def redundancy(
 
     tests: dict[str, dict[str, Any]] = {}
     by_name = {name: context_id for context_id, name in contexts.items() if name}
-    for name, context_id in by_name.items():
-        arcs = by_test.get(context_id, array("I"))
+
+    def row_of(name: str, arcs: int, unique: int) -> dict[str, Any]:
         outcome, seconds = outcomes.get(name, ("unknown", 0.0))
-        tests[name] = {
-            "arcs": totals.get(context_id, 0),
-            "unique_arcs": sum(counts[arc] == 1 for arc in arcs),
-            "spawned_child": name in spawned,
+        started = children.get(name, {"started": 0, "processes": 0, "programs": []})
+        return {
+            "arcs": arcs,
+            "unique_arcs": unique,
+            # A child measured under the test without a recorded start still makes it a child test.
+            "spawned_child": started["started"] + started["processes"] > 0,
+            "child_processes": started["started"],
+            "measured_processes": started["processes"],
+            "child_programs": started["programs"],
             "outcome": outcome,
             "seconds": round(seconds, 3),
             "dominated_by": None,
         }
+
+    for name, context_id in by_name.items():
+        arcs = by_test.get(context_id, array("I"))
+        tests[name] = row_of(name, totals.get(context_id, 0), sum(counts[arc] == 1 for arc in arcs))
     # Tests that ran but recorded no arc in measured code still need a row: their evidence is unknown.
-    for name, (outcome, seconds) in outcomes.items():
-        tests.setdefault(
-            name,
-            {
-                "arcs": 0,
-                "unique_arcs": 0,
-                "spawned_child": name in spawned,
-                "outcome": outcome,
-                "seconds": round(seconds, 3),
-                "dominated_by": None,
-            },
-        )
+    for name in outcomes:
+        if name not in tests:
+            tests[name] = row_of(name, 0, 0)
 
     for row in tests.values():
+        # Attribution only: a child-starting test is never complete evidence.
         row["coverage_candidate"] = (
             row["outcome"] == "passed" and row["arcs"] > 0 and not row["spawned_child"] and row["unique_arcs"] == 0
         )
@@ -263,6 +318,11 @@ def redundancy(
     for name, row in tests.items():
         row["removable_by_coverage"] = name in removable
     measured = [row for row in tests.values() if row["coverage_evidence"] == "measured"]
+    starters = [row for row in tests.values() if row["spawned_child"]]
+    child_programs: dict[str, int] = defaultdict(int)
+    for row in starters:
+        for program in row["child_programs"]:
+            child_programs[program] += 1
     return {
         "schema": SCHEMA,
         "kind": "redundancy",
@@ -275,6 +335,15 @@ def redundancy(
             "dominated": sum(row["dominated_by"] is not None for row in tests.values()),
             "removable_by_coverage": len(removable),
             "removable_seconds": round(sum(tests[name]["seconds"] for name in removable), 1),
+            # Child-starting tests (the denominator; all unknown evidence) and those with any child
+            # measured under their node id (attributed).
+            "child_starting": len(starters),
+            "child_attributed": sum(row["measured_processes"] > 0 for row in starters),
+            "child_starting_seconds": round(sum(row["seconds"] for row in starters), 1),
+            # [program, starts] pairs, most starts first (a list: the report is written with sorted keys).
+            "child_programs": [
+                [name, count] for name, count in sorted(child_programs.items(), key=lambda i: (-i[1], i[0]))[:20]
+            ],
             "unknown_spawned_child": sum(row["coverage_evidence"] == "unknown_spawned_child" for row in tests.values()),
             "unknown_no_measured_arc": sum(
                 row["coverage_evidence"] == "unknown_no_measured_arc" for row in tests.values()
@@ -911,10 +980,22 @@ def summary(directory: Path) -> str:
         s = red["summary"]
         lines.append(
             f"- coverage: {s['tests']} tests, {s['measured']} measured, "
-            f"{s['unknown_spawned_child']} start a child (unknown), {s['unknown_no_measured_arc']} cover "
-            f"no measured arc (unknown); {s['dominated']} dominated, {s['removable_by_coverage']} removable "
-            f"by coverage ({s['removable_seconds']} s of {s['seconds']} s)"
+            f"{s['unknown_spawned_child']} start a child process (unknown), "
+            f"{s['unknown_no_measured_arc']} cover no measured arc (unknown); {s['dominated']} dominated, "
+            f"{s['removable_by_coverage']} removable by coverage ({s['removable_seconds']} s of {s['seconds']} s)"
         )
+        starting = s["child_starting"]
+
+        def share(count: int) -> str:
+            return f"{count} ({count / starting:.1%})" if starting else f"{count}"
+
+        lines.append(
+            f"- child processes: {starting} tests start one ({s['child_starting_seconds']} s); "
+            f"child coverage attributed to the test: {share(s['child_attributed'])}; "
+            "all are unknown evidence (attribution only)"
+        )
+        programs = ", ".join(f"`{name}` {count}" for name, count in s["child_programs"])
+        lines.append(f"- child programs (starts): {programs or 'none'}")
     else:
         lines.append("- coverage: no redundancy report")
     before, after, comparison = load("before.json"), load("after.json"), load("compare.json")
@@ -953,7 +1034,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     red = sub.add_parser("redundancy", help="per-test coverage redundancy")
     red.add_argument("--data", required=True, help="combined coverage database")
-    red.add_argument("--spawned", nargs="*", default=[], help="plugin spawned-child records")
+    red.add_argument("--processes", nargs="*", default=[], help="plugin process records, one JSON object per line")
     red.add_argument("--junit", nargs="*", default=[], help="JUnit reports of the same run")
     red.add_argument("--repo-root", default=".", help="checkout whose tests/ resolves JUnit class names (default .)")
     red.add_argument("--max-dominator-checks", type=int, default=50, help="tests checked per candidate (default 50)")
@@ -1003,7 +1084,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "redundancy":
             report = redundancy(
                 Path(args.data),
-                [Path(p) for p in args.spawned],
+                [Path(p) for p in args.processes],
                 [Path(p) for p in args.junit],
                 args.max_dominator_checks,
                 Path(args.repo_root),

@@ -69,6 +69,7 @@ from .model_stats_rows import current_catalog_model_ids
 from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .monitor_context import production_context as production_context  # re-export: test monkeypatches
 from .opsec_sanitize import sanitize_document, sanitize_text
+from .panel_values import isoformat_z as _isoformat_z
 from .state_helpers import cache_get_stored, cache_read_swr, ctx_cache_scope, swr_route
 
 router = APIRouter(tags=["runtime"])
@@ -281,19 +282,10 @@ def _refresh_agent_registry_if_changed() -> None:
 
 
 def _parse_iso_datetime(value: str | None) -> datetime | None:
-    if not value:
-        return None
     try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=UTC)
-        return parsed.astimezone(UTC)
+        return panel_values.parse_iso_datetime(value)
     except (ValueError, OverflowError):
         return None
-
-
-def _isoformat_z(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _usage_day_from_name(path: Path) -> date | None:

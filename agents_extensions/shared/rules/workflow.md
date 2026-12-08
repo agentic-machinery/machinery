@@ -708,23 +708,23 @@ Do not write (all qualifiers must hold):
   linter or type checker CI already runs that fails on the same defect (imports, types,
   syntax, schema-required fields), or the behaviour of Python, pytest or a third-party
   library, whose own suite owns it. Python annotations are not runtime enforcement for
-  untrusted input; schema-rejection tests (e.g. `tests/orchestration/test_task_identity.py:76-89`) stay.
+  untrusted input; schema-rejection tests (e.g. `tests/orchestration/test_task_identity.py:73-85`) stay.
 - **D2** asserts only that a mock was called or got the arguments the test passed, or
   that a fake returned what the test told it to return, where the call is not itself the
   contract. Interaction contracts stay: dispatch destination, read-only access, no
-  network/process launch, exactly-once cleanup (e.g. `tests/test_mcp_sources_server.py:823-827`).
+  network/process launch, exactly-once cleanup (e.g. `tests/api/test_context_cost.py:18-44`).
 - **D3** import/smoke test duplicated by a behaviour test AND not a clean-process
-  startup/packaging test (`tests/test_delegate_import_clean.py:11-28` and
-  `tests/test_source_clis_entrypoint.py:44-58` stay).
+  startup/packaging test (`tests/api/test_runtime_router_import.py:48-67` and
+  `tests/imports/test_installed_wheel_imports.py:103-124` stay).
 - **D4** duplicate case or test: it takes a path with no new branch, boundary or input
   partition, runs only code and assertions another passing test already covers, or is a
   slow end-to-end test whose assertions a unit test already makes. Name the covering
   test. A different partition on the same code path is not a duplicate (Unicode
-  NEL/LS/PS cases in `tests/test_cli_tail_timeouts.py:120-140` stay).
+  NEL/LS/PS cases in `tests/fleet/test_idle_settle.py:411-416` stay).
 - **D5** speed claim (wall-clock "is fast"), fixed real sleep to force ordering, or other
   dependence on wall-clock time or an ordering race. Bounded-liveness/stall guards and
   documented budgets stay until an equivalent
-  replacement passes (`tests/api/test_context_cost.py:178-198`,
+  replacement passes (`tests/api/test_context_cost.py:47-68`,
   `tests/api/test_github_graphql_budget.py:132-139`). Deterministic-clock tests are never
   "timer" tests.
 - **D6** change-detector assertions: incidental words, headings or line counts of
@@ -732,7 +732,7 @@ Do not write (all qualifiers must hold):
   text no consumer reads, or a constant, default or config value equal to its own
   literal. Required CLI help sections and exit-code descriptions
   (`cli-help-standard.md:11-26`; e.g.
-  `tests/hygiene/test_retention_engine_cli_help.py:19-24`), operational messages that
+  `tests/hygiene/test_retention_engine_cli_help.py:23-28`), operational messages that
   are contracts, and output another component reads stay.
 - **D7** retired path or dead code (a symbol no production path calls), only with
   verified absence of supported callers (`git grep`), compatibility/migration/rollback
@@ -750,12 +750,11 @@ Must test (protected):
 - **K7** any identified regression test, any age.
 - **K8** fixture mirrors for rules/prompt deploy checks.
 - **K9** application lifecycle, resource cleanup (e.g.
-  `tests/api/test_context_cost.py:149-175`), bounded liveness, resource/call-count budgets.
+  `tests/api/test_context_cost.py:18-44`), bounded liveness, resource/call-count budgets.
 - **K10** public CLI/API/output contracts, clean-process packaging/startup,
   dependency-patch guards, platform/environment isolation.
 - **K11** test manifests/registries that name test files or node ids
-  (`tests/test_repo_wide_marker_invariant.py` `KNOWN_REPO_WIDE_*`,
-  `lu_machinery/ci/history-tests.txt` + `split_tests.py:201-203`, `lu_machinery/ci/components.json`,
+  (`lu_machinery/ci/history-tests.txt` + `split_tests.py:494-496`, `lu_machinery/ci/components.json`,
   `lu_machinery/ci/pytest_shards.py` serial/perf lists and `SELECTION_DIGEST`, workflow path
   lists, `store_access_baseline.json`, `lint_tmp_paths.py`): a deletion must update the
   manifest in the same PR or is refused.

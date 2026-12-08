@@ -30,7 +30,7 @@ contexts and mutmut for mutants, read by hand. What was kept and what was ruled 
 
 - Evidence decides, models sort and explain: a deletion needs coverage dominance or a category
   rule, and zero unique kills, measured on CI (`evidence.md`).
-- Unknown is never green: tests that start children, cover no measured code or did not pass are
+- Unknown is never green: tests with an unmeasured child process, no measured code or no pass are
   never "redundant".
 - Measure the base and the PR's merge commit with the same mutants; refuse an after-score when
   anything outside the tests and this skill differs.
@@ -38,6 +38,27 @@ contexts and mutmut for mutants, read by hand. What was kept and what was ruled 
 - The swarm is input, not gate: on the first machinery run the Haiku batches proposed very
   little (most tests cite an issue, which the protected rule then covered). Measured candidates
   go to the frontier check directly.
+
+## Child-process coverage (card #2254)
+
+The simplest option is coverage.py's own subprocess support (`[run] patch = subprocess`, which
+passes its configuration to children in `COVERAGE_PROCESS_CONFIG` and starts them from its
+`.pth` file), with the worker updating that variable per test. It fails here: the tests and the
+code they run start children with `env -i` or an explicit `env=` (231 test files pass `env=`),
+so the variable never reaches most children, and it gives no way to tell a measured child from
+a missed one. The design keeps coverage.py's `.pth` start-up and static contexts, and replaces
+only the environment hand-off: spawn records and the worker's current node id in a directory
+named in the `.pth` line, found through the process's parent chain. One file
+(`prune_pytest_plugin.py`) holds the plugin and the child hook; the process records (one JSON
+object per measuring process) give the starts and the measured children per test.
+
+Attribution only (card #2282). Two review lineages (PRs #2258 and #2268, three rounds each) tried to
+let a test whose every child was measured count as complete evidence. Each round found more code
+that runs outside a coverage snapshot (exit-time and fork callbacks, audit hooks, signal handlers,
+argument conversion in native exit and exec calls). The test suite itself installs audit hooks
+in workers and many children. The sound rule left 27 of 34,134 child-starting tests complete
+(run 47945704510), so the completeness claim and its machinery were removed: every child-starting
+test is unknown evidence, and child arcs are attribution.
 
 ## Charter rules touched
 
@@ -54,6 +75,29 @@ counted as kills or as covered);
 - Mutants per deleted test are sampled (three by default, on its least-covered lines): a unique
   kill on an unsampled line is possible. Dominance by a kept test bounds the risk for coverage candidates; category deletions
   without dominance carry it and say so in the PR.
-- Child-process code is not attributed to tests; those tests stay out of coverage evidence.
+- Every test that starts a child process is unknown evidence: pruning cannot reach the
+  child-starting tests (34,134 of 54,667 in run 47945704510). Child arcs are attribution: they
+  count for dominance, never as complete coverage of the test that started them.
+- Attribution misses some child code. These children are not measured:
+  - non-Python children (git, bash, node), other interpreters and sandboxes that hide the record
+    directory;
+  - processes ended by a signal, and processes that outlive their test;
+  - a `subprocess` child that runs `preexec_fn`, and code after a child's exit-time save
+    (finalizers, audit hooks and signal handlers that run then).
+
+  This can only make a test's arcs smaller, never larger.
+- A thread a test leaves running in the worker (pytest_xdist worker) that starts a child during a
+  later test credits that start to the later test, as in-process dynamic contexts already do.
+- The recorder's file events (the worker's current-test file, spawn records, a child's exit-time
+  save) are visible to a program's audit hooks. The suite's own hooks (tests/conftest.py, the
+  cursor exec tripwire) guard other paths; run 47945704510 had the same pytest outcomes per shard
+  as run 47915492536. Owner: claude-cto.
+- A test that uses a process another test started (a session-scoped server, a multiprocessing
+  forkserver an earlier test started) is not seen to start a child: that process's work for it
+  is attributed to neither test, as before child measurement. The starting test stays unknown
+  (its process outlived it). Owner: claude-cto (follow-up to #2254).
+- A child placed through a pid: a pid reused within one shard could place an unrelated process,
+  which the spawner check (the record's spawner must be the process's parent) rejects in all
+  but contrived cases.
 - The fixed sample is 96 mutants over 12 modules: a drop is meaningful, an unchanged score is not
   proof that nothing was lost elsewhere.

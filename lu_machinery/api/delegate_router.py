@@ -39,6 +39,7 @@ from . import config, panel_values
 from .lane_health import sanitize_error_excerpt
 from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .monitor_context import production_context as production_context  # re-export: test monkeypatches
+from .panel_values import parse_iso_datetime as _parse_iso_datetime
 from .state_helpers import SWR_DORMANT_READ_WAIT_S, PeriodicSnapshot, cache_read_swr
 
 
@@ -131,18 +132,6 @@ def _tasks_dir(ctx: MonitorContext | None = None) -> Path:
     # so they do not construct a production MonitorContext (and its git
     # session-streams probe) just to resolve a directory.
     return Path(config.BATCH_STATE_DIR) / "tasks"
-
-
-def _parse_iso_datetime(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
 
 
 def _tasks_root(ctx: MonitorContext | None = None) -> str:

@@ -102,6 +102,8 @@ from .occupancy_local import resolve_launcher_host_id
 from .ops_router import router as ops_router
 from .ops_router import warm_alerts
 from .opsec_sanitize import opsec_path_sanitizer_middleware
+from .panel_values import isoformat_z as _isoformat_z
+from .panel_values import parse_iso_datetime as _parse_iso_datetime
 from .planning import warm_planning
 from .preload import preload_all
 from .product_contribution import (
@@ -534,22 +536,6 @@ _idle_pr_refresh_threads: dict[str, threading.Thread] = {}
 _idle_pr_last_good: dict[str, tuple[dict[str, Any], str]] = {}
 _idle_pr_last_error: dict[str, str] = {}
 _idle_pr_next_retry_at: dict[str, float] = {}
-
-
-def _parse_iso_datetime(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
-
-
-def _isoformat_z(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _run_command(
