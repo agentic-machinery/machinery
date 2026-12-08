@@ -10,7 +10,7 @@ import hashlib
 import itertools
 import json
 import os
-import select
+import selectors
 import shutil
 import signal
 import socket
@@ -613,7 +613,9 @@ def test_seal_refuses_writable_fd_held_by_other_process(publish_store):
     )
     try:
         assert child.stdout is not None
-        assert select.select([child.stdout], [], [], 10)[0], "child did not open candidate"
+        with selectors.PollSelector() as poller:
+            poller.register(child.stdout, selectors.EVENT_READ)
+            assert poller.select(10), "child did not open candidate"
         assert child.stdout.readline() == b"ready\n"
         with generations.writer_lock(selector) as held, pytest.raises(generations.GenerationError) as refusal:
             generations.publish_generation(candidate, held)
@@ -940,7 +942,7 @@ def test_escaped_setsid_descendant_with_writable_fd_blocks_publish(publish_store
             "os.close(fd)\n"
         )
         parent_code = (
-            "import select, sqlite3, subprocess, sys\n"
+            "import selectors, sqlite3, subprocess, sys\n"
             "from pathlib import Path\n"
             "from lu_machinery.storage import generations\n"
             "sel = Path(sys.argv[1])\n"
@@ -958,7 +960,10 @@ def test_escaped_setsid_descendant_with_writable_fd_blocks_publish(publish_store
             "        stdin=subprocess.DEVNULL,\n"
             "        close_fds=True,\n"
             "    )\n"
-            "    assert gc.stdout is not None and select.select([gc.stdout], [], [], 10)[0]\n"
+            "    assert gc.stdout is not None\n"
+            "    with selectors.PollSelector() as selector:\n"
+            "        selector.register(gc.stdout, selectors.EVENT_READ)\n"
+            "        assert selector.select(10)\n"
             "    assert gc.stdout.readline() == b'ready\\n'\n"
             "    gc.stdout.close()\n"
         )
@@ -1038,7 +1043,7 @@ def test_timeout_kills_process_group(publish_store, capsys):
             "sock.recv(1)\n"
         )
         parent_code = (
-            "import os, select, socket, sqlite3, subprocess, sys\n"
+            "import os, selectors, socket, sqlite3, subprocess, sys\n"
             "from pathlib import Path\n"
             "from lu_machinery.storage import generations\n"
             "sel = Path(sys.argv[1])\n"
@@ -1054,7 +1059,10 @@ def test_timeout_kills_process_group(publish_store, capsys):
             "        stdout=subprocess.PIPE,\n"
             "        stdin=subprocess.DEVNULL,\n"
             "    )\n"
-            "    assert gc.stdout is not None and select.select([gc.stdout], [], [], 10)[0]\n"
+            "    assert gc.stdout is not None\n"
+            "    with selectors.PollSelector() as selector:\n"
+            "        selector.register(gc.stdout, selectors.EVENT_READ)\n"
+            "        assert selector.select(10)\n"
             "    assert gc.stdout.readline() == b'gc-ready\\n'\n"
             "    sock = socket.create_connection(('127.0.0.1', int(port)), timeout=10)\n"
             "    sock.sendall(f'{os.getpid()}\\n'.encode())\n"
@@ -2257,7 +2265,9 @@ def _hold_open(path: Path) -> subprocess.Popen:
     """``_spawn_open``, returning once the child has the file open."""
     child = _spawn_open(path)
     assert child.stdout is not None
-    assert select.select([child.stdout], [], [], 10)[0], "child did not open the file"
+    with selectors.PollSelector() as selector:
+        selector.register(child.stdout, selectors.EVENT_READ)
+        assert selector.select(10), "child did not open the file"
     assert child.stdout.readline() == b"ready\n"
     return child
 
@@ -2598,7 +2608,10 @@ def test_prune_plan_gives_every_generation_and_quarantine_state_one_decision(pub
             patch.setattr(generations, "_write_receipt", open_during_tombstone)
             assert _results(generations.apply_prune(held, expect_plan=plan["plan_sha256"])) == [(g2.name, "kept_now_busy")]
         assert g2.exists() and generations.read_receipt(g2)["state"] == "published"  # type: ignore[index]
-        assert late[0].stdout is not None and select.select([late[0].stdout], [], [], 10)[0]
+        assert late[0].stdout is not None
+        with selectors.PollSelector() as poller:
+            poller.register(late[0].stdout, selectors.EVENT_READ)
+            assert poller.select(10)
         assert late[0].stdout.readline() == b"ready\n"
         assert _rows(generations.plan_prune(selector))[g2.name] == ("keep", ["open_reader"])
     finally:
