@@ -144,6 +144,7 @@ def evaluate(
     orchestrator=False,
     agent=None,
     placed=False,
+    record_shadow=True,
 ):
     """Copy-adapted from delegate._evaluate_dispatch_admission, including v2 liveness.
 
@@ -157,6 +158,7 @@ def evaluate(
         meter=meter, meter_budget=budget, meter_budget_error=budget_error, orchestrator=orchestrator,
         agent=agent,
         placed=placed,
+        record_shadow=record_shadow,
     )
 
 
@@ -247,6 +249,8 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
             orchestrator=orchestrator is not None,
             agent=spec.agent if spec is not None else None,
             placed=placed,
+            # A dry run is report-only: it records no peaks or shadow state (#2311).
+            record_shadow=not dry_run,
         )
     except ValueError as exc:
         failure = f"invalid dispatch admission threshold: {exc}"

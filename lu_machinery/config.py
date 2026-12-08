@@ -81,6 +81,20 @@ DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB: dict[str, float] = {
     "grok:danger": 2.0,
     "opencode:danger": 2.0,
 }
+# Measured class reserves (#2311): the admission sampler records each worker
+# run's highest sampled non-cache memory (memory.current minus file cache,
+# test bursts included) per reserve class, in
+# batch_state/tasks/dispatch-admission-class-peaks.state. A class with at least
+# DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES runs in the last
+# DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS days books
+# max(ceil(pNN * DISPATCH_WORKER_MEM_DECAY_MARGIN), DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB)
+# of those peaks (nearest-rank percentile DISPATCH_WORKER_MEM_RESERVE_PERCENTILE)
+# when that is below its matrix entry above; a measured reserve never raises a
+# booking. Fewer runs, or an absent, unreadable or malformed state file, keep
+# the matrix entry.
+DISPATCH_WORKER_MEM_RESERVE_PERCENTILE = 95.0
+DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS = 7
+DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES = 20
 # Warm-worker reserve decay (#2121, #2219): once a scoped worker
 # of a known class has run at least DISPATCH_WORKER_MEM_WARMUP_S seconds since
 # provider_started_at with readable cgroup memory.current and memory.stat, its
