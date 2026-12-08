@@ -701,29 +701,40 @@ test. Protection is for demonstrated behaviour, not blanket immunity for a
 directory. Canonical text: `docs/best-practices/test-quality.md`.
 
 Do not write (all qualifiers must hold):
-- **D1** asserts only what a runtime-enforced schema/validator already rejects AND
-  another kept test exercises that rejection. Python annotations are not runtime
-  enforcement; schema-rejection tests (e.g. `tests/orchestration/test_task_identity.py:76-89`) stay.
-- **D2** asserts only that a mock was called, where the call is not itself the
+- **D1** asserts only what something else already enforces, and that enforcer is kept:
+  a runtime-enforced schema/validator another kept test exercises, a schema check,
+  linter or type checker CI already runs that fails on the same defect (imports, types,
+  syntax, schema-required fields), or the behaviour of Python, pytest or a third-party
+  library, whose own suite owns it. Python annotations are not runtime enforcement for
+  untrusted input; schema-rejection tests (e.g. `tests/orchestration/test_task_identity.py:76-89`) stay.
+- **D2** asserts only that a mock was called or got the arguments the test passed, or
+  that a fake returned what the test told it to return, where the call is not itself the
   contract. Interaction contracts stay: dispatch destination, read-only access, no
   network/process launch, exactly-once cleanup (e.g. `tests/test_mcp_sources_server.py:823-827`).
 - **D3** import/smoke test duplicated by a behaviour test AND not a clean-process
   startup/packaging test (`tests/test_delegate_import_clean.py:11-28` and
   `tests/test_source_clis_entrypoint.py:44-58` stay).
-- **D4** duplicate case: same semantic input partition, not merely the same code
-  path/assert shape (Unicode NEL/LS/PS cases in `tests/test_cli_tail_timeouts.py:120-140` stay).
-- **D5** speed claim (wall-clock "is fast") or fixed real sleep to force ordering.
-  Bounded-liveness/stall guards and documented budgets stay until an equivalent
+- **D4** duplicate case or test: it takes a path with no new branch, boundary or input
+  partition, runs only code and assertions another passing test already covers, or is a
+  slow end-to-end test whose assertions a unit test already makes. Name the covering
+  test. A different partition on the same code path is not a duplicate (Unicode
+  NEL/LS/PS cases in `tests/test_cli_tail_timeouts.py:120-140` stay).
+- **D5** speed claim (wall-clock "is fast"), fixed real sleep to force ordering, or other
+  dependence on wall-clock time or an ordering race. Bounded-liveness/stall guards and
+  documented budgets stay until an equivalent
   replacement passes (`tests/api/test_context_cost.py:178-198`,
   `tests/api/test_github_graphql_budget.py:132-139`). Deterministic-clock tests are never
   "timer" tests.
-- **D6** incidental wording/format assertions. Required CLI help sections and
-  exit-code descriptions (`cli-help-standard.md:11-26`; e.g.
-  `tests/hygiene/test_retention_engine_cli_help.py:19-24`) and operational messages
-  that are contracts stay.
-- **D7** retired path, only with verified absence of supported callers,
-  compatibility/migration/rollback use and historical readers; a governing doc alone
-  is not enough.
+- **D6** change-detector assertions: incidental words, headings or line counts of
+  Markdown, rules, skills, help or messages, or DOM, HTML, JSON key order or snapshot
+  text no consumer reads, or a constant, default or config value equal to its own
+  literal. Required CLI help sections and exit-code descriptions
+  (`cli-help-standard.md:11-26`; e.g.
+  `tests/hygiene/test_retention_engine_cli_help.py:19-24`), operational messages that
+  are contracts, and output another component reads stay.
+- **D7** retired path or dead code (a symbol no production path calls), only with
+  verified absence of supported callers (`git grep`), compatibility/migration/rollback
+  use and historical readers; a governing doc alone is not enough.
 
 Must test (protected):
 - **K1** security code (hooks, launchers, credentials, admission, sandbox, opsec

@@ -43,7 +43,7 @@ rejection still blocks a Trivial head. A security-sensitive path, or anything th
 policy calls learner content, is never Trivial.
 
 **Low is one quick red-team pass.** The reviewer reports only break-it findings that meet
-[§3](#3-findings). When §3's approval conditions hold, the reviewer gives APPROVE. Landing requires a recorded
+[§3](#3-findings), plus §3 rule 6 test findings. When §3's approval conditions hold, the reviewer gives APPROVE. Landing requires a recorded
 APPROVE and the other merge gates. The Low budget remains 2 rounds.
 
 The reviewer's risk is the `--risk` passed to the resolver: `high` or `critical` for a High-tier
@@ -65,6 +65,28 @@ One exact-head cross-family review per change (owner decision C-5345, 2026-11-12
 3. Tag findings New or Pre-existing. An evidenced pre-existing defect outside the frozen obligation becomes an owned follow-up when the PR neither exposes nor worsens it. Style advice stays out of findings. A frozen-scope breach goes to the coordinator for escalation to `claude-cto`. Name the boundary in the explanation, outside the defect list. A demonstrated regression from the same edit still qualifies.
 4. Start the sweep from a demonstrated defect, trace its affected paths and group every evidenced occurrence under one stable ID for its root cause and violated invariant.
 5. Approve when the acceptance criteria are verified and only eligible follow-ups or [final-round carries](#4-convergence) remain. If required evidence is unavailable for a demonstrated path and potentially material consequence, name the evidence gap in a `BLOCKED` reply. A language blocker cites the Sources evidence for a learner-visible error or the applicable binding pedagogy contract and its demonstrated breach.
+6. **Low-signal tests.** A test the PR adds or changes that falls in a
+   [test-prune category](../../test-prune/references/categories.md) is a New P2 finding, in every
+   round and at every tier, Low included. The category is the evidence: rule 1's reachability
+   trace does not apply. Cite the slug and the test. The author drops the test or rewrites it to
+   assert behaviour; it is not carried, even on the final round. A test the PR leaves untouched is
+   out of scope (the weekly test-prune run owns it). The categories, each with an example:
+   - `subsumed-by-coverage`: a test that runs only code and assertions an existing test already covers. Cite that test.
+   - `config-echo`: `assert DEFAULT_TIMEOUT == 30`.
+   - `lint-duplicate`: asserting an import works, a type, or a field the schema already requires.
+   - `prose-pinning`: asserting the exact words, headings or line count of a Markdown file, skill, rule or message.
+   - `mock-tautology`: asserting a fake returns what the test told it to return, or that a mock got the arguments the test passed.
+   - `library-behaviour`: testing that `json.loads` or a pytest feature works.
+   - `structure-pinning`: pinning HTML, JSON key order or snapshot text that no consumer reads.
+   - `duplicate-parametrization`: extra cases that take the same path with no new branch or boundary.
+   - `dead-code`: a test of a symbol no production path calls. Cite the `git grep`.
+   - `slow-duplicate-integration`: a slow end-to-end test whose assertions a unit test already makes. Name that unit test.
+   - `timing-flaky`: a test that depends on a sleep, the wall clock or an ordering race.
+
+   PR review judges from the diff and the checkout: cite the covering test, the `git grep` or the
+   quoted line. A category you cannot show that way is not a finding; the measured evidence in
+   [evidence](../../test-prune/references/evidence.md#decision-rules) governs deleting existing
+   tests, not this rule.
 
 ## 4. Convergence
 
@@ -79,13 +101,14 @@ Scope closes after round 1. Later rounds check only open finding IDs, `not_appli
 and fix-diff regressions against the frozen contract; newly noticed pre-existing P2s that the PR
 and fix neither introduce, expose, nor worsen become owned follow-ups, while fix-exposed or
 worsened evidenced P2 regressions (subject to the final-round carry rule below) and P0, P1, and
-security findings still block. Budgets follow admission (default 3 charged rounds, 2 at Low,
+security findings still block, as does a §3 rule 6 test finding, including one on a test the fix
+adds or changes. Budgets follow admission (default 3 charged rounds, 2 at Low,
 repo overrides in `review_budget_policy.yaml`). On the final charged round, if every acceptance
-criterion is verified and no P0, P1, security finding (current or inherited), or blocking
-P0/P1/security uncertainty ([§3](#3-findings)) remains open, the sealed reviewer issues APPROVE
+criterion is verified and no P0, P1, security finding (current or inherited), §3 rule 6
+test finding, or blocking P0/P1/security uncertainty ([§3](#3-findings)) remains open, the sealed reviewer issues APPROVE
 and names each carried P2 ID; on `security_paths.py` paths, carrying any P2 also requires an
 explicit exact-head `SECURITY_VERDICT: PASS` line from the qualified critical reviewer. Escalate
-to `claude-cto` if any P0, P1, security finding, blocking uncertainty, or unmet acceptance
+to `claude-cto` if any P0, P1, security finding, rule 6 test finding, blocking uncertainty, or unmet acceptance
 criterion remains at the cap.
 When the cap prevents the next required round, stop and send the findings ledger and exact PR
 head to `claude-cto`. The CTO records one current disposition per work item on its parent
@@ -148,7 +171,8 @@ keep the worktree off Python's import path and load the installed recorder.
   approval with those IDs as residuals when the reply clears the approval gates. Otherwise the
   rejection stands. Open P0, P1, and security findings or a blocked review prevent approval.
 - **Carried findings.** An APPROVE can carry eligible non-security P3s in any round and
-  eligible non-security P2s in the final round ([§4](#4-convergence)). Set each carried
+  eligible non-security P2s in the final round ([§4](#4-convergence)), never a rule 6 test
+  finding. Set each carried
   ID's state in the PR ledger for the approved head to `carried, ticket pending (claude-cto)`.
   The PR can land as soon as it meets the other landing gates. In its cycle after merge,
   and before the next release, `claude-cto` files an owned `known-issue` ticket for each
