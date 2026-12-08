@@ -20,11 +20,9 @@ from fastapi.testclient import TestClient
 from lu_machinery.api import claude_account_usage, state_helpers, state_router
 from lu_machinery.api import subscription_usage as subscription_usage_mod
 from lu_machinery.api.monitor_context import fixture_context
-from lu_machinery.fleet import reset_reserve
-from lu_machinery.fleet.prepaid_status import codex_api_credit_estimate
+from lu_machinery.fleet import prepaid_status, reset_reserve
 from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.telemetry.cost_report import CostRecord
-from tests.wait_helpers import wait_until
 
 
 @pytest.fixture(autouse=True)
@@ -1645,29 +1643,27 @@ def test_codex_api_credit_rereads_a_run_rewritten_in_place(monkeypatch, tmp_path
     tasks = _codex_api_credit_fixture(monkeypatch, tmp_path, now.date())
     _write_codex_api_run(tasks, "rewritten", now)
     record = tasks / "rewritten.json"
-    priced = codex_api_credit_estimate(tasks, now=now)
+    priced = prepaid_status.codex_api_credit_estimate(tasks, now=now)
     assert (priced["unpriced_runs"], priced["usage_usd"]) == (0, 2.62)
-    assert codex_api_credit_estimate(tasks, now=now) == priced  # this version is now served from the cache
-    before = record.stat()
-    # Only the ctime records the edit, so it must land on a later filesystem clock tick than the record.
-    probe = tmp_path / "ctime-probe"
-    probe.touch()
+    assert prepaid_status.codex_api_credit_estimate(tasks, now=now) == priced  # now served from the cache
+    seen = record.stat()
+    # The record reader sees the new bytes, which replace the file atomically. The estimate observes the
+    # file as an in-place rewrite with its mtime restored would leave it: only the ctime differs.
+    replacement = tasks / "rewritten.next"
+    replacement.write_bytes(record.read_bytes().replace(b'"gpt-6.2-sol"', b'"gpt-6.2-zzz"'))
+    os.replace(replacement, record)
+    rewritten = SimpleNamespace(
+        st_mtime=seen.st_mtime, st_mtime_ns=seen.st_mtime_ns, st_size=seen.st_size,
+        st_ctime_ns=seen.st_ctime_ns + 1, st_dev=seen.st_dev, st_ino=seen.st_ino,
+    )
+    listed = prepaid_status.iter_task_record_stats
 
-    def _ctime_advanced() -> bool:
-        os.utime(probe)
-        return probe.stat().st_ctime_ns > before.st_ctime_ns
+    def observed(*args, **kwargs):
+        for path, info in listed(*args, **kwargs):
+            yield path, (rewritten if path == record else info)
 
-    wait_until(_ctime_advanced, timeout=2.0, message="ctime tick")
-    original = record.read_bytes()
-    edited = original.replace(b'"gpt-6.2-sol"', b'"gpt-6.2-zzz"')
-    assert len(edited) == len(original) and edited != original
-    with record.open("r+b") as handle:
-        handle.write(edited)
-    os.utime(record, ns=(before.st_atime_ns, before.st_mtime_ns))
-    after = record.stat()
-    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (before.st_ino, before.st_size, before.st_mtime_ns)
-    assert after.st_ctime_ns != before.st_ctime_ns
-    unpriced = codex_api_credit_estimate(tasks, now=now)
+    monkeypatch.setattr(prepaid_status, "iter_task_record_stats", observed)
+    unpriced = prepaid_status.codex_api_credit_estimate(tasks, now=now)
     assert (unpriced["unpriced_runs"], unpriced["usage_usd"]) == (1, None)
 
 

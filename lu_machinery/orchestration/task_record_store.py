@@ -522,15 +522,16 @@ def iter_task_record_stats(
     tasks_dir: Path, *, include_archive: bool, on_error: Callable[[Path, OSError], None] | None = None,
     report_non_regular: bool = False,
 ) -> Iterator[tuple[Path, os.stat_result | None]]:
-    """:func:`iter_task_records`, with each candidate's ``stat()`` taken once its directory is listed.
+    """:func:`iter_task_records`, with each candidate's ``stat()`` taken as the caller reaches it.
 
-    Same candidates, order, ``on_error`` calls and foreign-file summary. Each stat
-    follows symlinks, as ``Path.stat()`` does, and precedes every read the caller
-    makes, so a fingerprint taken from it never names content older than what the
-    caller then reads. It is ``None`` when that stat failed; the caller's own
-    ``path.stat()`` then reports the current error (or the file that reappeared).
-    Stats relative to the open directory skip the per-path lookup and ``pathlib``
-    work a caller's own stat repeats for every record on each scan.
+    Same candidates, order, ``on_error`` calls and foreign-file summary. A path's stat
+    is taken when the caller asks for that path, just before it processes the record,
+    exactly when the caller's own stat ran; a stat taken at listing time would let a
+    record settled or removed mid-scan be judged by a version the file no longer holds.
+    Each stat follows symlinks, as ``Path.stat()`` does. It is ``None`` when it failed;
+    the caller's own ``path.stat()`` then reports the current error (or the file that
+    reappeared). Stats relative to the listed directory skip the per-path lookup and
+    ``pathlib`` work a caller's own stat repeats for every record on each scan.
     """
     yield from _scan_task_records(tasks_dir, include_archive, on_error, report_non_regular, with_stat=True)
 
@@ -568,28 +569,30 @@ def _scan_task_records(
                 if on_error is not None and not (directory != tasks_dir and isinstance(exc, FileNotFoundError)):
                     on_error(directory, exc)
                 continue
-            stats = _stat_names(directory, names) if with_stat else [None] * len(names)
-            yield from zip((directory / name for name in names), stats, strict=True)
+            if with_stat:
+                yield from _stat_as_reached(directory, names)
+            else:
+                yield from ((directory / name, None) for name in names)
     finally:
         with _FOREIGN_LOCK:
             _SCAN_DEPTH -= 1
         _flush_foreign_reports()
 
 
-def _stat_names(directory: Path, names: list[str]) -> list[os.stat_result | None]:
-    """Each name's ``stat()`` in ``directory``, ``None`` where it failed so the caller's own stat says why."""
+def _stat_as_reached(directory: Path, names: list[str]) -> Generator[tuple[Path, os.stat_result | None]]:
+    """Each listed path with its ``stat()``, taken only when the caller asks for that path; ``None`` if it failed."""
     try:
         descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError:
-        return [None] * len(names)
+        yield from ((directory / name, None) for name in names)
+        return
     try:
-        stats: list[os.stat_result | None] = []
         for name in names:
             try:
-                stats.append(os.stat(name, dir_fd=descriptor))
+                info: os.stat_result | None = os.stat(name, dir_fd=descriptor)
             except OSError:
-                stats.append(None)
-        return stats
+                info = None
+            yield directory / name, info
     finally:
         os.close(descriptor)
 
