@@ -1248,6 +1248,20 @@ class _Cluster:
     points: float | None
 
 
+def _rises(by_time: Mapping[datetime, set[float]]) -> bool:
+    """Whether a reading is above any reading at an earlier time; each time holds exactly one reading.
+
+    One pass in time order against the lowest earlier reading, instead of comparing every pair of a cluster's
+    readings: a long overlapping run has hundreds of them."""
+    lowest = math.inf
+    for at in sorted(by_time):
+        (pct,) = by_time[at]
+        if pct > lowest:
+            return True
+        lowest = min(lowest, pct)
+    return False
+
+
 def _clusters(rows: list[_Row]) -> list[_Cluster]:
     """One cluster per overlapping run, built once per pool across every model.
 
@@ -1289,23 +1303,31 @@ def _clusters(rows: list[_Row]) -> list[_Cluster]:
             # A tie has no order: the higher reading may be the later one, which is a reset.
             unordered = any(len(pcts) > 1 for pcts in by_time.values())
             # A later reading above an earlier one is a reset, including a rise between two tasks.
-            reset = unordered or any(later_pct > earlier_pct for earlier_at, earlier_pct in events
-                                     for later_at, later_pct in events if later_at > earlier_at) or any(
-                                         meter.finish_pct > meter.start_pct for meter in meters)
+            reset = unordered or _rises(by_time) or any(meter.finish_pct > meter.start_pct for meter in meters)
             net = earliest.start_pct - latest.finish_pct
             built.append(_Cluster(pool, members, None if reset or net < 0 else net))
     return built
 
 
-def _facts_for(clusters: list[_Cluster], selected: set[int], resets: int) -> dict[str, Any]:
-    """Points for the selected tasks. A cluster that is not entirely selected, or not readable, makes them unknown."""
+def _cluster_of(clusters: list[_Cluster]) -> dict[int, int]:
+    """Each clustered row's id mapped to its cluster's position, so a selection visits only the clusters it touches."""
+    return {id(row): position for position, cluster in enumerate(clusters) for row in cluster.rows}
+
+
+def _facts_for(clusters: list[_Cluster], selected: set[int], resets: int,
+               cluster_of: Mapping[int, int] | None = None) -> dict[str, Any]:
+    """Points for the selected tasks. A cluster that is not entirely selected, or not readable, makes them unknown.
+
+    ``cluster_of`` is ``_cluster_of(clusters)``; a caller that asks for many selections over the same clusters
+    builds it once."""
+    owner = _cluster_of(clusters) if cluster_of is None else cluster_of
     points = 0.0
     known = True
     tasks = landed = overlapped = 0
-    for cluster in clusters:
+    # Visit the touched clusters in their listed order, so the points add up in the same order as a full scan.
+    for position in sorted({owner[row_id] for row_id in selected if row_id in owner}):
+        cluster = clusters[position]
         members = [row for row in cluster.rows if id(row) in selected]
-        if not members:
-            continue
         tasks += len(members)
         landed += sum(row.landed for row in members)
         if len(cluster.rows) > 1:
@@ -1341,29 +1363,34 @@ def _selected(rows: list[_Row], predicate: Callable[[_Row], bool]) -> tuple[set[
 
 def _stamp_allowance(models: list[dict[str, Any]], rows: list[_Row], *,
                      model_of: Callable[[str], str] = lambda model: model) -> None:
-    """Replace the summed per-task allowance with one net drop per overlapping cluster."""
-    clusters = _clusters(rows)
+    """Replace the summed per-task allowance with one net drop per overlapping cluster.
 
-    def pick(name: str, effort_name: str | None = None, class_name: str | None = None) -> tuple[set[int], int]:
-        def predicate(row: _Row) -> bool:
-            if model_of(row.model) != name:
-                return False
-            if (row.effort == UNKNOWN_EFFORT if effort_name is None else row.effort != effort_name):
-                return False
-            return class_name is None or row.task_class == class_name
-        return _selected(rows, predicate)
+    The write rows are grouped once by (model, effort, class), so each table entry reads only its own groups
+    instead of testing every row; a whole-window snapshot has thousands of entries and tens of thousands of rows."""
+    clusters = _clusters(rows)
+    cluster_of = _cluster_of(clusters)
+    grouped: dict[str, dict[tuple[str, str], list[_Row]]] = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        if row.role == "write" and row.allowance is not None:
+            grouped[model_of(row.model)][(row.effort, row.task_class)].append(row)
+
+    def facts(name: str, effort_name: str | None = None, class_name: str | None = None) -> dict[str, Any]:
+        members = [row for (effort, task_class), group in grouped.get(name, {}).items()
+                   if (effort != UNKNOWN_EFFORT if effort_name is None else effort == effort_name)
+                   and (class_name is None or task_class == class_name) for row in group]
+        return _facts_for(clusters, *_selected(members, lambda _row: True), cluster_of)
 
     for model in models:
         if model["role"] != "write":
             continue
         name = model["model"]
-        _apply_allowance(model, _facts_for(clusters, *pick(name)))
+        _apply_allowance(model, facts(name))
         for effort in model["by_effort"]:
-            _apply_allowance(effort, _facts_for(clusters, *pick(name, effort["effort"])))
+            _apply_allowance(effort, facts(name, effort["effort"]))
             for task_class in effort.get("by_class", []):
-                _apply_allowance(task_class, _facts_for(clusters, *pick(name, effort["effort"], task_class["class"])))
+                _apply_allowance(task_class, facts(name, effort["effort"], task_class["class"]))
         for task_class in model.get("by_class", []):
-            _apply_allowance(task_class, _facts_for(clusters, *pick(name, None, task_class["class"])))
+            _apply_allowance(task_class, facts(name, None, task_class["class"]))
 
 
 def _allowance_rows(rows: list[_Row]) -> list[dict[str, Any]]:
