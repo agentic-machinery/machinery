@@ -22,6 +22,18 @@ change existing files and add new ones. None of its tools deletes or renames a f
 needs a deletion or a rename is not a Savant task: give it to a normal write worker. The boundary's
 own draft step handles deletions (it would draft one), but a Savant run cannot make one.
 
+## Placed read-only dispatches
+
+Use `dispatch --server NAME --mode read-only` for a native worker on an enabled peer and a
+registered public repository. Omit `--server` for routine dispatches. A `manual_only` peer
+requires its name explicitly. Use `--server main` to select the main dispatcher host.
+`--dry-run` reports the placement without creating a task or reserving a worker slot.
+
+Use the returned task ID and run nonce with `dispatch wait` or `dispatch cancel`. The main
+dispatcher records the result and publishes any deferred final Fleet message after verifying
+the peer's receipt. If the peer becomes unreachable, inspect the task's placement error before
+resubmitting the work. [Dispatch placement issue](https://github.com/agentic-machinery/machinery/issues/2280)
+
 ## What a write run can touch
 
 Every Savant run starts inside the write boundary (`lu_machinery/dispatcher/write_boundary.py`),

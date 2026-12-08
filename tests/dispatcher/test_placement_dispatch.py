@@ -1,0 +1,259 @@
+"""Read-only placement through the dispatch command and its supervisor."""
+
+import io
+import json
+import os
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from lu_machinery.dispatcher import cli, git, placement, store, worker, write_boundary
+from lu_machinery.dispatcher.types import Invocation
+from lu_machinery.orchestration import dispatch_admission
+from tests.dispatcher.conftest import CURRENT_SOL, run_git
+from tests.helpers.product_tree import configured_roots  # noqa: F401
+
+PEER = "review-peer"
+TASK = "placed-review"
+MODEL = CURRENT_SOL
+REPO = "sample-org/public-repo"
+ORIGIN = f"https://github.com/{REPO}.git"
+WHEEL = "a" * 64
+pytestmark = pytest.mark.usefixtures("configured_roots")
+
+
+class Hands(placement.InProcessHands):
+    def __init__(self, scratch):
+        super().__init__(PEER, provider=self.outputs)
+        self.scratch = scratch
+        self.ready = threading.Event()
+        self.last_unit = None
+        self.linger = False
+        self.fail_prepare = False
+        self.hello_calls = 0
+
+    def hello(self):
+        self.hello_calls += 1
+        return {"protocol_version": 1, "wheel_sha256": WHEEL, "boot_id": "test-boot", "available_memory_bytes": 128,
+                "available_cpu": 4, "ops_slice_memory_bytes": 0, "runner_slice_memory_bytes": 8}
+
+    def prepare(self, h, task_id, nonce, spec):
+        if self.fail_prepare:
+            self.reachable = False
+        return super().prepare(h, task_id, nonce, spec)
+
+    def start(self, h, n, digest):
+        result = super().start(h, n, digest)
+        self.last_unit = placement.unit_name(h, n)
+        self.ready.set()
+        return result
+
+    def outputs(self, h, n):
+        run = self.runs[h]
+        task, nonce = run.task_id, run.nonce
+        broker = write_boundary._Broker.__new__(write_boundary._Broker)
+        broker.boundary = SimpleNamespace(args=SimpleNamespace(task_id=task))
+        broker.final_delivery = ("claude-cto", f"dispatch-final:{task}:{nonce}")
+        broker.final_publish_attempted = False
+        broker.deferred_delivery = self.scratch / placement.DELIVERY_BLOB
+        reply = broker._fleet_publish({"channel": "cto", "sender": task, "recipient": "claude-cto",
+                                       "body": "Placed review complete."})
+        assert json.loads(reply["stdout"]) == {"status": "deferred"}
+        files = {
+            "stdout": b'{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":3}}\n',
+            "stderr": b"",
+            "final": b"Placed review complete.",
+            placement.RECEIPT_BLOB: json.dumps({
+                "schema": 1, "task_id": task, "mode": "read-only", "status": "ran", "canary": {"passed": True},
+                "import": {"status": "unchanged"}, "launch_id": f"{task}:{nonce}:{n}",
+            }).encode(),
+            placement.DELIVERY_BLOB: broker.deferred_delivery.read_bytes(),
+        }
+        return placement.FakeProvider(files, linger=self.linger)
+
+
+class SupervisorInput(io.BytesIO):
+    def close(self):
+        pass  # The test runs the detached supervisor entry point in this process.
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run_git(repo, "init", "-b", "main")
+    run_git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "Initial")
+    run_git(repo, "remote", "add", "origin", ORIGIN)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.delenv("TRACEPARENT", raising=False)
+    monkeypatch.delenv("LU_PLACEMENT_SETTINGS", raising=False)
+    metadata = {"key": "machinery", "github": REPO, "role": "public-code"}
+    monkeypatch.setattr(git, "resolve_repo", lambda _key=None: (repo, metadata))
+    monkeypatch.setattr(git, "registry_path", lambda *_: None)
+    monkeypatch.setattr(worker.agy_sandbox, "public_repository", lambda slug: slug == REPO)
+    monkeypatch.setattr(worker.agy_sandbox, "native_unavailable", lambda: None)
+    monkeypatch.setattr(worker.headroom, "check_plan", lambda *a, **k: None)
+    monkeypatch.setattr(worker.headroom, "check_runtime", lambda *a, **k: None)
+    monkeypatch.setattr(cli.host_admission, "check_credit", lambda *a: None)
+    monkeypatch.setattr(worker, "_trace_refusal", lambda *a: None)
+    monkeypatch.setattr(worker, "_allowance", lambda *a: {})
+    monkeypatch.setattr(worker, "_reap_settled", lambda *a, **k: None)
+    monkeypatch.setattr(worker.runtime_context, "build", lambda *a, **k: Invocation(["local-provider"], b"", {}, None))
+    hands = Hands(tmp_path)
+    supervisor = SupervisorInput()
+    monkeypatch.setattr(worker.admission, "spawn_supervisor", lambda *a, **k: (SimpleNamespace(pid=os.getpid(), stdin=supervisor), {}))
+    messages = []
+
+    class Publisher:
+        def publish(self, key, channel, sender, recipient, body):
+            messages.append((key, channel, sender, recipient, body))
+            return f"message-{len(messages)}"
+
+    monkeypatch.setattr(placement, "FleetPublisher", Publisher)
+    monkeypatch.setattr(placement.PlacementConfiguration, "hands", lambda self, server: hands)
+    index = placement.ChargeIndex(placement.state_directory(tasks))
+    config = tmp_path / "placement.json"
+
+    def enable():
+        config.write_text(json.dumps({
+            "settings": {"enabled": True, "import_free_floor_bytes": 1, "retry_interval_s": 0.02},
+            "protocol_version": 1, "wheel_sha256": WHEEL,
+            "bind_address": "10.20.30.1", "private_network_subnet_cidr": "10.20.30.0/24",
+            "servers": {PEER: {"address": "10.20.30.2", "host_key_alias": "fixture", "identity_file": str(tmp_path / "key"),
+                               "known_hosts_file": str(tmp_path / "known_hosts"), "weight": "manual_only", "worker_limit": 1,
+                               "classes": ["codex:read-only"], "runner_reserve_bytes": 16}},
+            "classes": {"codex:read-only": {"memory_bytes": 64, "cpu": 1}},
+        }))
+        monkeypatch.setenv("LU_PLACEMENT_SETTINGS", str(config))
+
+    def dispatch(*args, task=TASK):
+        code = cli.main(["dispatch", "--agent", "codex", "--model", MODEL, "--mode", "read-only", "--repo", "machinery",
+                         "--base", "HEAD", "--prompt", "Review this public checkout.", "--task-id", task,
+                         "--initiator", "claude-cto", *args])
+        return code, capsys.readouterr()
+
+    def supervise(task=TASK):
+        worker.supervise(tasks / f"{task}.json", **json.loads(supervisor.getvalue()))
+        return worker.wait(task, timeout=1)[0]
+
+    return SimpleNamespace(tasks=tasks, hands=hands, enable=enable, dispatch=dispatch, supervise=supervise,
+                           index=index, messages=messages, metadata=metadata)
+
+
+def test_unreachable_placed_run_never_falls_back_to_main(world, monkeypatch):
+    world.enable()
+    world.hands.fail_prepare = True
+    code, output = world.dispatch("--server", PEER)
+    assert code == 0, output.err
+    monkeypatch.setattr(worker, "_build_invocation", lambda *_: pytest.fail("a local provider was built"))
+    record = world.supervise()
+    assert (record["status"], record["error"], record["placement"]["server"]) == ("failed", "placement_unreachable", PEER)
+    assert record["provider_pgid"] is None and world.hands.provider_execs == 0 and not world.messages
+    assert world.index.quarantine_reason(PEER) == "placement_unreachable"
+    assert world.index.count(PEER) == 1
+
+
+def test_private_repo_placement_never_starts_or_falls_back_to_main(world):
+    world.enable()
+    world.metadata["role"] = "private-code"
+    code, output = world.dispatch("--server", PEER)
+    assert code == 2 and "placement_repo_private_unsupported" in output.err
+    assert not world.hands.hello_calls and not world.hands.audit
+    assert store.read(TASK, missing_ok=True) is None
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_success_and_recovery_cannot_publish_a_second_message(world, monkeypatch, restart):
+    world.enable()
+    code, output = world.dispatch("--server", PEER)
+    assert code == 0, output.err
+    if restart:
+        from lu_machinery.orchestration import dead_worker_state
+
+        class SupervisorDied(BaseException):
+            pass
+
+        def lose_supervisor(_record):
+            raise SupervisorDied
+
+        monkeypatch.setattr(store, "begin_settlement", lose_supervisor)
+        with pytest.raises(SupervisorDied):
+            world.supervise()
+        active = store.read(TASK)
+        assert active["status"] == "running" and len(world.messages) == 1
+        monkeypatch.setattr(worker, "_identity", lambda _pid: None)
+        monkeypatch.setattr(dead_worker_state, "worker_liveness", lambda *_a, **_kw: False)
+        assert not dead_worker_state.mark_dead_worker_terminal(
+            store.record_path(TASK), active, source="legacy-sweep", terminal_status="crashed",
+            allowed_statuses=("running",), pid_alive=lambda _: False, resolve_head=lambda _: None,
+        )[1]
+        record, code = worker.wait(TASK, timeout=1)
+        assert code == 0
+    else:
+        record = world.supervise()
+    assert (record["status"], record["returncode"]) == ("done", 0), record.get("error")
+    assert Path(record["result_file"]).read_text() == "Placed review complete."
+    assert record["write_boundary"]["canary_passed"] is True
+    assert record["placement"]["final_delivery"]["message_id"] == "message-1"
+    assert world.index.count(PEER) == 0 and world.hands.count("release") == 1
+    assert worker._recover_placement(store.record_path(TASK), record)["status"] == "done"
+    assert len(world.messages) == 1 and world.hands.provider_execs == 1
+
+
+def test_cancelled_placed_run_stops_the_unit_and_cannot_publish(world):
+    world.enable()
+    world.hands.linger = True
+    code, output = world.dispatch("--server", PEER)
+    assert code == 0, output.err
+    cancelled = []
+
+    def cancel_running_unit():
+        if world.hands.ready.wait(3):
+            cancelled.append(worker.cancel(TASK)["status"])
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(worker, "_build_invocation", lambda *_: pytest.fail("a local provider was built"))
+        client = threading.Thread(target=cancel_running_unit, daemon=True)
+        client.start()
+        record = world.supervise()
+        client.join(3)
+    assert not client.is_alive() and cancelled == ["cancelled"]
+    assert record["status"] == "cancelled" and not world.messages and not Path(record["result_file"]).exists()
+    [(h, n)] = [(h, n) for verb, h, n in world.hands.audit if verb == "start"]
+    assert world.hands.last_unit == placement.unit_name(h, n)
+    assert ("stop", h, None) in world.hands.audit
+    assert world.index.count(PEER) == 0
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_implicit_dispatch_preserves_main_and_never_chooses_manual_only_peer(world, enabled):
+    if enabled:
+        world.enable()
+    code, output = world.dispatch("--dry-run")
+    assert code == 0, output.err
+    plan = json.loads(output.out)
+    assert plan["argv"] == ["local-provider"] and not world.hands.hello_calls and not world.hands.audit
+    if enabled:
+        assert plan["placement"]["server"] == "main"
+        assert plan["placement"]["refused"] == {PEER: "manual_only"}
+    else:
+        assert "placement" not in plan
+    assert store.read(TASK, missing_ok=True) is None
+
+
+def test_main_memory_refusal_does_not_replace_an_atomic_peer_worker_limit(world, monkeypatch):
+    world.enable()
+    monkeypatch.setattr(dispatch_admission, "_pool_check",
+                        lambda *a, **k: dispatch_admission.PoolOutcome(None, None, "codex:read-only", 1, failure="main pool full"))
+    code, output = world.dispatch("--dry-run")
+    assert code == 3 and "main pool full" in output.err
+    code, output = world.dispatch("--server", PEER)
+    assert code == 0, output.err
+    assert world.index.count(PEER) == 1
+    code, output = world.dispatch("--server", PEER, task="second-review")
+    assert code == 2 and "worker_limit" in output.err
+    assert world.index.count(PEER) == 1 and not world.hands.provider_execs

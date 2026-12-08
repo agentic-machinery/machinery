@@ -99,6 +99,8 @@ not justify fabricating pointers or claiming their delivery.
 
 ### Dispatch brief unit (binding — #5737)
 
+Use `dispatch --server NAME --mode read-only` only for an explicitly selected peer and a registered public repository. [Placed dispatch runbook](../../../docs/runbooks/savant.md#placed-read-only-dispatches)
+
 Every `dispatch.py dispatch` `--prompt-file` (and equivalent inline prompt) must name
 **one shippable unit** and its **acceptance criteria** — not an open-ended objective.
 

@@ -483,7 +483,8 @@ def declared_outputs(spec, invocation) -> list[Path]:
     return [Path(path) for path in outputs]
 
 
-def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None) -> list[str]:
+def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
+             placement_launch: int | None = None) -> list[str]:
     """The argv that runs ``invocation.argv`` inside the write boundary."""
     found = shutil.which(invocation.argv[0], path=invocation.env.get("PATH")) if invocation.argv else None
     if not found:
@@ -496,7 +497,11 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None) -> 
     for path in declared_outputs(spec, invocation):
         argv += ["--output", str(path)]
     savant = spec.agent == "opencode" and spec.provider == SAVANT_PROVIDER
-    if spec.mode == "read-only" and not savant:
+    if placement_launch is not None:
+        if spec.mode != "read-only" or savant:
+            raise ValueError("placement_boundary_unsupported")
+        argv += ["--placement-launch", str(placement_launch)]
+    elif spec.mode == "read-only" and not savant:
         # Every native read-only route (Claude, Codex, Cursor, OpenCode) gets its own task artifacts and final
         # Fleet delivery. Savant has no host broker, which the grant needs.
         argv.append("--task-artifacts")
@@ -511,7 +516,7 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None) -> 
         # The selected account's login: the only thing the task-local CODEX_HOME takes from the real one.
         home = Path(invocation.env.get("HOME") or Path.home())
         argv += ["--codex-auth", str(Path(invocation.env.get("CODEX_HOME") or home / ".codex") / "auth.json")]
-    if spec.mode == "read-only" and not savant and spec.agent in _SOURCES_MCP_ROUTES:
+    if spec.mode == "read-only" and not savant and placement_launch is None and spec.agent in _SOURCES_MCP_ROUTES:
         argv += ["--sources-mcp", spec.agent]
     if spec.agent == "cursor":
         from lu_machinery.dispatcher.providers.cursor import formal_review
@@ -938,8 +943,6 @@ def github_networks() -> tuple:
 
     Fails closed: without them the proxy could not refuse another name that resolves to GitHub.
     """
-    import ipaddress
-
     from lu_machinery.common import github_client
 
     why = "the reply lacks complete web, api, git and packages ranges"
@@ -957,6 +960,28 @@ def github_networks() -> tuple:
             why = f"gh api meta exited {proc.returncode}" + (f": {code}" if code else "")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         meta, why = None, f"gh api meta failed: {type(exc).__name__}"
+    return _github_meta_networks(meta, why)
+
+
+def _placement_github_networks() -> tuple:
+    """The peer reads public egress policy data without a GitHub login or a relay."""
+    from http.client import HTTPException, HTTPSConnection
+
+    why = "public GitHub metadata is incomplete"
+    with contextlib.closing(HTTPSConnection("api.github.com", timeout=60)) as connection:
+        try:
+            connection.request("GET", "/meta", headers={"User-Agent": "agentic-machinery"})
+            response = connection.getresponse()
+            data = response.read(_MAX_REQUEST + 1)
+            meta = json_depth.loads(data, max_depth=16) if response.status == 200 and len(data) <= _MAX_REQUEST else None
+        except (OSError, ValueError, HTTPException) as exc:
+            meta, why = None, f"public GitHub metadata failed: {type(exc).__name__}"
+    return _github_meta_networks(meta, why)
+
+
+def _github_meta_networks(meta: object, why: str) -> tuple:
+    import ipaddress
+
     networks = []
     ranges: dict = meta if isinstance(meta, dict) else {}
     complete = all(isinstance(ranges.get(key), list) and ranges[key] for key in _GITHUB_META_KEYS)
@@ -1313,11 +1338,13 @@ def _final_delivery(record: dict, task_id: str, nonce: str) -> tuple[str, str] |
 class _Broker:
     """Launch-bound requests, served only to descendants of this run's bubblewrap process."""
 
-    def __init__(self, boundary: _Boundary, path: Path, *, final_delivery: tuple[str, str] | None = None):
+    def __init__(self, boundary: _Boundary, path: Path, *, final_delivery: tuple[str, str] | None = None,
+                 deferred_delivery: Path | None = None):
         import socket
 
         self.boundary = boundary
         self.final_delivery = final_delivery
+        self.deferred_delivery = deferred_delivery
         self.final_publish_attempted = False
         self.records: list[dict] = []
         self.seen: set[str] = set()
@@ -1329,7 +1356,10 @@ class _Broker:
         self.slots = threading.BoundedSemaphore(_BROKER_CONNECTIONS)
         # The repository every GitHub verb acts on, and whether it is private, frozen now (#565): a later change
         # of the primary's origin or of the registry never moves this run's authority.
-        self.launch_repository: tuple[str, bool] | _BrokerRefusal = self._resolve_repository()
+        self.launch_repository: tuple[str, bool] | _BrokerRefusal = (
+            self._resolve_repository() if deferred_delivery is None
+            else _BrokerRefusal("GitHub relays are disabled for placed runs")
+        )
         # A private read without --pr can bind only the open PR of this run's branch.
         self.bound_pr: int | None = None
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1593,6 +1623,11 @@ class _Broker:
         # The broker serializes requests, so even a host failure consumes this launch's one attempt.
         # Fleet's run key also prevents another publication from a format-correction launch.
         self.final_publish_attempted = True
+        if (deferred := getattr(self, "deferred_delivery", None)) is not None:
+            _write_private(deferred, json.dumps({
+                "key": key, "channel": channel, "sender": task_id, "recipient": recipient, "body": body,
+            }, ensure_ascii=False).encode(), 0o600)
+            return {"returncode": 0, "stdout": '{"status":"deferred"}\n', "stderr": ""}
         argv = [str(project_interpreter()), "-I", "-m", "lu_machinery.fleet_comms", "channel", "publish",
                 channel, "-", "--sender", task_id, "--source", "read-only-worker", "--recipient", recipient,
                 "--idempotency-key", key]
@@ -1603,6 +1638,8 @@ class _Broker:
         return reply
 
     def _github_read(self, payload: dict) -> dict:
+        if getattr(self, "deferred_delivery", None) is not None:
+            raise _BrokerRefusal("GitHub relays are disabled for placed runs")
         """A named read of this repository through the publisher's fixed GET templates (no write is possible)."""
         if not set(payload) <= {"name", "number", "sha", "repo", "paginate"} or "name" not in payload:
             raise _BrokerRefusal("github-read takes name, number, sha, repo and paginate")
@@ -1812,6 +1849,16 @@ class _Boundary:
                                  or (self.args.sources_mcp == "codex" and self.args.codex_auth is None)):
             raise Refused("sources_mcp_required: Ukrainian review needs a Sources MCP projection and relay")
         final_delivery = None
+        deferred_delivery = None
+        placement_launch = getattr(self.args, "placement_launch", None)
+        if placement_launch is not None:
+            nonce = record.get("run_nonce")
+            if (record.get("task_id") != self.args.task_id or record.get("mode") != "read-only"
+                    or not isinstance(nonce, str) or not _REQUEST_ID.fullmatch(nonce)):
+                raise Refused("placement_boundary_identity_missing")
+            self.receipt["launch_id"] = f"{self.args.task_id}:{nonce}:{placement_launch}"
+            final_delivery = _final_delivery(record, self.args.task_id, nonce)
+            deferred_delivery = Path(self.args.receipt).with_name("final-delivery")
         if self.args.task_artifacts:
             artifacts, nonce = grant_task_artifacts(self.args.task_id, record, Path(self.args.receipt), self.receipt,
                                                     (common, self.worktree))
@@ -2014,8 +2061,9 @@ class _Boundary:
         for path in sockets:
             argv += ["--ro-bind", "/dev/null", str(path)]
         # A Savant run gets no GitHub relay at all: its tools read only the snapshot.
-        if not self.args.no_github_relays:
-            self.broker = _Broker(self, boundary / "broker.sock", final_delivery=final_delivery)
+        if not self.args.no_github_relays or deferred_delivery is not None:
+            deferred = {"deferred_delivery": deferred_delivery} if deferred_delivery is not None else {}
+            self.broker = _Broker(self, boundary / "broker.sock", final_delivery=final_delivery, **deferred)
         argv += ["--ro-bind", str(boundary), _INSIDE]
         if self.manifest is not None:
             # A write run edits its own copy of the view; only the draft taken after it exits leaves (``_draft``).
@@ -2064,8 +2112,9 @@ class _Boundary:
                 raise Refused("sources_mcp_unavailable: the Ukrainian review's Sources relay could not start") from exc
         argv += ["--cap-drop", "ALL", "--chdir", SNAPSHOT_INSIDE if snapshot_only else str(self.worktree)]
 
+        networks = github_networks() if placement_launch is None else _placement_github_networks()
         self.egress = AttemptEgress(boundary / "egress.sock", refused_domains=GITHUB_DOMAINS,
-                                    refused_networks=github_networks(), upload_ceiling=self.args.upload_ceiling)
+                                    refused_networks=networks, upload_ceiling=self.args.upload_ceiling)
         report_read, report_write = os.pipe()
         go_read, go_write = os.pipe()
         _write_private(boundary / "plan.json", json.dumps(
@@ -2881,6 +2930,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--output", action="append", help="A declared output file the provider writes")
     parser.add_argument("--task-artifacts", action="store_true",
                         help="Grant this read-only task its own persistent artifacts and final Fleet delivery")
+    parser.add_argument("--placement-launch", type=_positive_bytes,
+                        help="Placed read-only launch number, e.g. 1. Defer Fleet delivery to main and disable "
+                             "GitHub and Sources relays (default: local launch)")
     parser.add_argument("--credential", action="append", help="A provider credential file, or login directory, a refresh rewrites")
     parser.add_argument("--claude-login", help="The selected Claude login directory; its guard-bound state is "
                         "projected as private copies")
@@ -2913,6 +2965,10 @@ def main(argv: list[str]) -> int:
     if len(args.read_path) > MAX_READ_PATHS or (args.read_path and args.snapshot_bytes is None):
         parser.error(f"--read-path needs --snapshot-bytes and is repeatable at most {MAX_READ_PATHS} times")
     write = args.mode == "workspace-write"
+    if args.placement_launch is not None:
+        if write or args.task_artifacts or args.sources_mcp is not None or args.snapshot_bytes is not None:
+            parser.error("--placement-launch requires a read-only launch without artifacts, Sources or a snapshot")
+        args.no_github_relays = args.no_sources_relay = True
     if args.task_artifacts and (write or args.no_github_relays):
         parser.error("--task-artifacts requires read-only mode and the host broker")
     if write != (args.draft_patch_fd is not None) or write != bool(args.owned_path) or (

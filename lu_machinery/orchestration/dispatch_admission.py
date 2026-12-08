@@ -2866,6 +2866,11 @@ def iter_active_records(
             yield path, state
 
 
+def is_placed(state: Mapping[str, Any]) -> bool:
+    placement = state.get("placement")
+    return isinstance(placement, Mapping) and isinstance(placement.get("server"), str) and placement["server"] != "main"
+
+
 def scan_task_records(
     tasks_dir: Path,
     *,
@@ -2902,12 +2907,13 @@ def scan_task_records(
         task_id = str(state.get("task_id") or path.stem)
         mode = state.get("mode")
         launches_writer = isinstance(mode, str) and mode in WRITE_CAPABLE_MODES
+        placed = is_placed(state)
         is_orchestrator = _is_orchestrator_turn(state)
         write_capable = _holds_write_slot(state, launches_writer)
         matches_meter = meter is not None and _meter_record(state) == meter
-        on_meter = matches_meter and write_capable
+        on_meter = matches_meter and (write_capable or placed)
         # Cadence paces provider launches, so an orchestrator turn's launch counts here though it holds no slot.
-        if matches_meter and launches_writer and min_interval_s > 0 and not state.get("never_started_reason"):
+        if matches_meter and (launches_writer or placed) and min_interval_s > 0 and not state.get("never_started_reason"):
             launch_age = _age_s(state.get("started_at"), clock)
             if launch_age is not None and -PIDLESS_CLOCK_SKEW_S <= launch_age < min_interval_s:
                 launch_age = max(0.0, launch_age)
@@ -2925,19 +2931,21 @@ def scan_task_records(
                 dead.append((path, state))
                 continue
             if pidless_spawning_holds_slot(state, now=clock, task_id=task_id, pid_alive=alive):
-                live_workers.append(state)
+                if not placed:
+                    live_workers.append(state)
+                live_on_meter += on_meter
                 if write_capable:
                     live.append(task_id)
-                    live_on_meter += on_meter
                 if is_orchestrator:
                     live_orchestrators.append(task_id)
             continue
         worker_live = record_liveness(state) is not False if record_liveness is not None else alive(pid)
         if worker_live:
-            live_workers.append(state)
+            if not placed:
+                live_workers.append(state)
+            live_on_meter += on_meter
             if write_capable:
                 live.append(task_id)
-                live_on_meter += on_meter
             if is_orchestrator:
                 live_orchestrators.append(task_id)
         else:
@@ -3302,6 +3310,7 @@ def evaluate(
     now: datetime | None = None,
     orchestrator: bool = False,
     agent: str | None = None,
+    placed: bool = False,
 ) -> AdmissionDecision:
     """Decide whether a ``mode`` dispatch may start a worker on this host now.
 
@@ -3358,6 +3367,16 @@ def evaluate(
     )
     if hold_failure is not None:
         failures.append(hold_failure)
+    if placed:
+        meter_check = _worker_meter_check(meter, meter_budget, meter_budget_error, clock, limits, scan, orchestrator)
+        if meter_check is not None and meter_check.defer is not None:
+            failures.append(meter_check.clause())
+        return AdmissionDecision(
+            mode=mode, admitted=not failures, thresholds=limits, failures=tuple(failures), meter=meter_check,
+            live_task_ids=scan.live_task_ids,
+            dead_task_ids=tuple(task_id for task_id, _path, _state in dead_ids),
+            swept_task_ids=tuple(swept_ids), live_worker_ids=_worker_ids(scan.live_workers),
+        )
     if not writer:
         outcome = _pool_check(
             limits,
@@ -3407,27 +3426,9 @@ def evaluate(
                     f"live orchestrator turns {live_orch_count}/{limits.max_live_orchestrators} reached the cap "
                     f"({ENV_MAX_LIVE_ORCHESTRATORS}={limits.max_live_orchestrators})"
                 )
-    meter_check = None
-    if meter is not None:
-        telemetry, monitor_defer = _meter_defer(
-            meter, meter_budget, clock, budget_error=meter_budget_error,
-        )
-        effective_unknown_cap = min(
-            limits.max_live_write_workers_per_meter,
-            limits.max_live_write_workers_per_meter_unknown,
-        )
-        cap = limits.max_live_write_workers_per_meter if telemetry == "fresh" else effective_unknown_cap
-        defer = MeterDefer.RATE_LIMITED if scan.meter_recently_rate_limited else monitor_defer
-        interval = limits.min_meter_launch_interval_s
-        retry_in = 0.0
-        if defer is None and not orchestrator and scan.live_on_meter >= cap:
-            defer = MeterDefer.CAP
-        if defer is None and scan.last_meter_launch_age_s is not None:
-            defer = MeterDefer.CADENCE
-            retry_in = interval - scan.last_meter_launch_age_s
-        meter_check = MeterCheck(meter, scan.live_on_meter, cap, interval, defer, retry_in, telemetry)
-        if defer is not None:
-            failures.append(meter_check.clause())
+    meter_check = _worker_meter_check(meter, meter_budget, meter_budget_error, clock, limits, scan, orchestrator)
+    if meter_check is not None and meter_check.defer is not None:
+        failures.append(meter_check.clause())
     failures.extend(host_failures(probe, limits))
     slots = probe_test_slots()
     outcome = _pool_check(
@@ -3480,6 +3481,27 @@ def evaluate(
         decision,
         psi_shadow=observe_pressure(probe, limits, phase="evaluate", decision=decision, record=record_shadow),
     )
+
+
+def _worker_meter_check(
+    meter: str | None, budget: Mapping[str, Any] | None, budget_error: str | None, clock: datetime,
+    limits: Thresholds, scan: WorkerScan, orchestrator: bool,
+) -> MeterCheck | None:
+    if meter is None:
+        return None
+    telemetry, monitor_defer = _meter_defer(meter, budget, clock, budget_error=budget_error)
+    cap = limits.max_live_write_workers_per_meter
+    if telemetry != "fresh":
+        cap = min(cap, limits.max_live_write_workers_per_meter_unknown)
+    defer = MeterDefer.RATE_LIMITED if scan.meter_recently_rate_limited else monitor_defer
+    interval = limits.min_meter_launch_interval_s
+    retry_in = 0.0
+    if defer is None and not orchestrator and scan.live_on_meter >= cap:
+        defer = MeterDefer.CAP
+    if defer is None and scan.last_meter_launch_age_s is not None:
+        defer = MeterDefer.CADENCE
+        retry_in = interval - scan.last_meter_launch_age_s
+    return MeterCheck(meter, scan.live_on_meter, cap, interval, defer, retry_in, telemetry)
 
 
 def read_only_routes_admission(

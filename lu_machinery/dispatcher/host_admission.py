@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 import urllib.error
 import uuid
 from collections.abc import Mapping
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import Any, TypeGuard
 
 from lu_machinery.common.task_store_paths import tasks_dir
-from lu_machinery.dispatcher import store
+from lu_machinery.dispatcher import placement, store
 from lu_machinery.orchestration import dispatch_admission as legacy
 from lu_machinery.orchestration import worktree_prep
 from lu_machinery.orchestration.dead_worker_state import (
@@ -116,9 +117,9 @@ def _monitor_json(read) -> tuple[Mapping | None, str | None]:
     return data, None
 
 
-def _meter_budget(spec):
-    """Read the routing budget outside the admission lock for a metered write."""
-    if spec is None or spec.mode not in legacy.WRITE_CAPABLE_MODES:
+def _meter_budget(spec, *, placed=False):
+    """Read the routing budget outside the admission lock for a metered worker."""
+    if spec is None or (not placed and spec.mode not in legacy.WRITE_CAPABLE_MODES):
         return None, None, None
     meter = legacy.subscription_meter(
         spec.agent, model=spec.model, claude_account=spec.claude_account, codex_account=spec.codex_account,
@@ -142,6 +143,7 @@ def evaluate(
     budget_error=None,
     orchestrator=False,
     agent=None,
+    placed=False,
 ):
     """Copy-adapted from delegate._evaluate_dispatch_admission, including v2 liveness.
 
@@ -154,6 +156,7 @@ def evaluate(
         on_dead=_heal_dead_in_scan if sweep else None, thresholds=thresholds, disk_guard=disk_guard,
         meter=meter, meter_budget=budget, meter_budget_error=budget_error, orchestrator=orchestrator,
         agent=agent,
+        placed=placed,
     )
 
 
@@ -235,14 +238,15 @@ def precheck(mode, *, force_reason=None):
         report(decision)
 
 
-def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrator=None):
+def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrator=None, placed=False):
     try:
-        meter, budget, budget_error = _meter_budget(spec)
+        meter, budget, budget_error = _meter_budget(spec, placed=placed)
         decision = evaluate(
             mode, sweep=not dry_run, disk_guard=disk_guard,
             meter=meter, budget=budget, budget_error=budget_error,
             orchestrator=orchestrator is not None,
             agent=spec.agent if spec is not None else None,
+            placed=placed,
         )
     except ValueError as exc:
         failure = f"invalid dispatch admission threshold: {exc}"
@@ -250,6 +254,60 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
         raise Refused(f"❌ {failure} ({clause})", 2, admission_record=record) from exc
     report(decision, force_reason=force_reason)
     return decision
+
+
+def plan_placement(server: str | None, *, job_class: str, eligible: bool, dry_run: bool
+                   ) -> tuple[placement.Decision | None, int]:
+    """Resolve placement before admission. An explicit peer request cannot become a main run."""
+    config = placement.PlacementConfiguration.load()
+    if not config.settings.enabled or server == placement.MAIN:
+        decision = placement.place(
+            config.settings, task_class=placement.ClassReserve(job_class, 1, 1), snapshots=dict,
+            open_charges=lambda _: 0, quarantined=lambda _: False, now=time.monotonic(), server=server,
+        )
+        return (decision if config.settings.enabled else None), 0
+    task_class = config.classes.get(job_class)
+    if not eligible or task_class is None:
+        if server is not None:
+            raise placement.PlacementError("placement_class_unsupported", job_class)
+        return placement.Decision(placement.MAIN, "class not placeable"), 0
+    if server is not None and server not in config.servers:
+        raise placement.PlacementError("placement_server_ineligible", f"{server}: unknown")
+
+    from lu_machinery.dispatcher import worker
+
+    tasks = tasks_dir()
+    index = placement.ChargeIndex(placement.state_directory(tasks))
+    snapshots: dict[str, placement.Snapshot | None] = {}
+    for name, entry in config.servers.items():
+        if server is not None and name != server:
+            continue
+        if entry.weight == "manual_only" and server is None:
+            snapshots[name] = placement.Snapshot(name, 0, False, 0, 0, weight=entry.weight)
+            continue
+        hands = config.hands(name)
+        try:
+            snapshot = config.snapshot(hands)
+        except (placement.HandsUnreachable, placement.HandsReplyLost):
+            if not dry_run:
+                placement.quarantine(tasks, name)
+            if server == name:
+                raise placement.PlacementError("placement_unreachable") from None
+            snapshots[name] = None
+            continue
+        except placement.HandsRefused as exc:
+            if server == name:
+                raise placement.PlacementError("placement_hello_refused", exc.code) from None
+            snapshots[name] = None
+            continue
+        if snapshot.hello_ok and not dry_run:
+            worker.reconcile_placement(tasks, hands, config.settings)
+        snapshots[name] = snapshot
+    decision = placement.place(
+        config.settings, task_class=task_class, snapshots=lambda: snapshots, open_charges=index.count,
+        quarantined=index.quarantined, now=time.monotonic(), server=server,
+    )
+    return decision, config.servers[decision.server].worker_limit if decision.server != placement.MAIN else 0
 
 
 # --- An orchestrator turn's stream lease (DRIVERS-1122) -------------------------------------------------------------
@@ -838,7 +896,8 @@ def check_turn_child_cap(linkage: Mapping | None, *, thresholds=None) -> None:
 
 @contextlib.contextmanager
 def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, spec=None, orchestrator=None,
-            linkage=None, launch=None, run_nonce=None, turn_ttl_s=None):
+            linkage=None, launch=None, run_nonce=None, turn_ttl_s=None,
+            placement_decision=None, peer_limit=0):
     """Publish a creation hold for either mode; release unused setup only when its tree is absent.
 
     An orchestrator turn (``orchestrator`` is its ``{"stream": ...}`` record field) first claims its stream's
@@ -860,7 +919,8 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
     if orchestrator is not None and not (isinstance(run_nonce, str) and isinstance(turn_ttl_s, int)):
         raise ValueError("an orchestrator turn's hold needs its run nonce and lease TTL")
     hold = turn_lease = None
-    meter, budget, budget_error = _meter_budget(spec)
+    placed = placement_decision is not None and placement_decision.server != placement.MAIN
+    meter, budget, budget_error = _meter_budget(spec, placed=placed)
     try:
         if orchestrator is not None:
             turn_lease = claim_turn(orchestrator["stream"], task_id, run_nonce, agent=agent, ttl_s=turn_ttl_s)
@@ -875,6 +935,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     meter=meter, budget=budget, budget_error=budget_error,
                     orchestrator=orchestrator is not None,
                     agent=agent or (spec.agent if spec is not None else None),
+                    placed=placed,
                 )
                 locked_eval = current
                 if allows(current, force_reason):
@@ -890,11 +951,17 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                     if spec is not None and meter is not None:
                         hold.update(model=spec.model, claude_account=spec.claude_account, codex_account=spec.codex_account)
                     hold["admission"] = current.to_record(force_reason=force_reason)
+                    if placement_decision is not None:
+                        hold["placement"] = placement_decision.to_record()
                     path = store.record_path(task_id)
                     with task_state_lock(path):
                         if store.read(task_id, missing_ok=True) is not None:
                             raise RuntimeError(f"task record for {task_id!r} exists; refusing to overwrite it")
-                        store._write(path, hold, exclusive=True)
+                        if placed:
+                            placement.reserve_slot(path.parent, placement_decision.server, peer_limit, task_id, nonce,
+                                                   lambda: store._write(path, hold, exclusive=True))
+                        else:
+                            store._write(path, hold, exclusive=True)
                 else:
                     refusal = Refused(
                         f"❌ {current.refusal_line()}",
