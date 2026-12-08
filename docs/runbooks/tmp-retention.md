@@ -771,11 +771,12 @@ committed).
 
 An entry a keep source never reads is skipped, not refused: a regular file in
 the review receipts root or the lifecycle root, and a model-stats row that does
-not parse. Skipping cannot free a task. A task is deleted only when its
-model-stats row is present and, for a review task, its review receipt too, so
-a skipped receipt or row keeps that task (`review_receipt_missing`, `model_stats_missing`), and lifecycle
-ledgers are read only from repository directories. A link or another file type
-in either root still withholds the run.
+not parse (a torn line included). Skipping cannot free a task. A task is
+deleted only when its model-stats row is present and, for a task that records a
+review attempt, its review receipt too, so a skipped receipt or row keeps that
+task (`review_receipt_missing`, `model_stats_missing`). Lifecycle ledgers are
+read only from repository directories. A link or another file type in either
+root still withholds the run.
 
 ## uv cache size and growth (#10827)
 

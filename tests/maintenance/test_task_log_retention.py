@@ -770,6 +770,8 @@ def test_keep_source_foreign_entry_skipped(
             if row["task_id"] == "damaged":
                 row["tokens"] = None  # The shape a reader refuses.
             lines.append(json.dumps(row) + "\n")
+        # An interrupted append leaves a torn line, closed by the next writer's newline.
+        lines.append('{"schema": "model-stats-row.v1", "task_id": "dam\n')
         rows_path.write_text("".join(lines))
     assert task_log_retention.main(["--apply"]) == 0
     summary = _summary(capsys)

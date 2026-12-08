@@ -287,9 +287,13 @@ def _stats_runs(task_root: Path, *, apply: bool) -> set[tuple[str, str]]:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ValueError("unsafe model stats ledger")
             for line in stream:
-                row = model_stats_rows._load_line(line)
-                # A damaged row proves no run, the same as the ledger's own reader. Only a proven
-                # row lets a family go, so skipping one keeps its family (model_stats_missing).
+                # A damaged row (a torn append included) proves no run, the same as the ledger's own
+                # reader. Only a proven row lets a family go, so skipping one keeps its family
+                # (model_stats_missing).
+                try:
+                    row = model_stats_rows._load_line(line)
+                except (ValueError, RecursionError):
+                    continue
                 if (not isinstance(row, dict) or row.get("schema") != model_stats_rows.ROW_SCHEMA
                         or not _task_id(row.get("task_id")) or not model_stats_rows._well_formed(row)):
                     continue
