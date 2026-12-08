@@ -751,6 +751,8 @@ tests/bakeoff/test_review_eval.py
 tests/drill/test_clean_machine_kit.py
 # Security-alert watcher and routed fix brief (#1077).
 tests/security/test_alerts.py
+# Retro decisions ledger v2 and its validator (machinery#2309).
+tests/test_retro_ledger.py
 # [support]
 tests/host_context/__init__.py
 tests/host_context/conftest.py
