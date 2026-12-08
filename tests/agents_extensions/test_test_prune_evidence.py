@@ -95,8 +95,11 @@ def test_only_a_child_that_runs_the_system_git_binary_counts_as_running_no_proje
     the repository's git shim, a Python hook git runs, any other program) is taken to run none of the
     project's code, so a test whose work runs in that child is judged on its in-process arcs alone
     and reported redundant."""
-    real = shutil.which("git")
-    assert real, "the test needs the system git on PATH"
+    found = shutil.which("git")
+    assert found, "the test needs the system git on PATH"
+    # The positive candidates have no symbolic link on them (PATH may reach git through a linked /bin).
+    real = os.path.realpath(found)
+    root = tmp_path.resolve()
     system_git = plugin._system_git()
     stand_in = tmp_path / "bin" / "git"
     stand_in.parent.mkdir()
@@ -105,7 +108,7 @@ def test_only_a_child_that_runs_the_system_git_binary_counts_as_running_no_proje
     linked = tmp_path / "linked"
     linked.symlink_to(Path(real).parent)
     # The paths a start tries, in PATH order as subprocess builds them: the first executable file runs.
-    first_found = (os.fsencode(tmp_path / "no-such-dir" / "git"), os.fsencode(real))
+    first_found = (os.fsencode(root / "no-such-dir" / "git"), os.fsencode(real))
     shadowed = (os.fsencode(stand_in), os.fsencode(real))
     runs = {
         "system": plugin._runs_system_git(first_found, system_git),

@@ -38,19 +38,20 @@ measured, and once another measurement starts (coverage pauses ours) the hook ne
 coverage again. No signal handler is installed (code under test checks its signal dispositions).
 
 Every saving process writes ``<prefix>.process.<pid>.<random>.json``: its pid, its test (null for a
-worker) and the children it started, as ``[node id, program, system git]``. A worker writes it before its save,
-so a lost worker save leaves its tests without arcs (unknown) rather than with arcs and no
-recorded start; a child writes it after its save. Starts are seen through
+worker) and the children it started, as ``[node id, program, system git]``. A worker writes it
+before its save, so a lost worker save leaves its tests without arcs (unknown) rather than with
+arcs and no recorded start; a child writes it after its save. Starts are seen through
 ``_posixsubprocess.fork_exec`` (subprocess, asyncio, multiprocessing), ``os.fork``/``forkpty``,
 ``os.posix_spawn``/``posix_spawnp``, ``os.system`` and ``os.execv``/``execve``, which every other
-``os.exec*`` calls. The program name and the paths a start tries are read only from exact
-``str``, ``bytes`` or standard ``pathlib`` values (a subclass could run code on conversion), inside
-the recorder's guard. Only ``fork_exec`` (its executable list, and only without ``preexec_fn``,
-which runs Python in the child before its exec, or a change of user or groups), ``posix_spawn``
-and the exec primitives (their path) can be the system git, through an absolute path with no
-symbolic link on it; ``os.fork``, ``os.system`` and ``posix_spawnp`` (the C library searches its
-own PATH) never are. The functions the start recorder calls are bound when this module loads, so
-a test's monkeypatch can neither raise through it nor steer it.
+``os.exec*`` calls. Inside the recorder's guard, the program name is read only from exact
+``str``, ``bytes`` or standard ``pathlib`` values (a subclass could run code on conversion), and
+the paths a start tries only from exact ``str`` or ``bytes``. Only ``fork_exec`` (its executable
+list, and only without ``preexec_fn``, which runs Python in the child before its exec, or a change
+of user or groups), ``posix_spawn`` and the exec primitives (their path) can be the system git,
+through an absolute path with no symbolic link on it; ``os.fork``, ``os.system`` and
+``posix_spawnp`` (the C library searches its own PATH) never are. The ``os``, ``json`` and
+``stat`` functions the start recorder calls are bound when this module loads, so a test that
+replaces them can neither raise through the recorder nor steer it.
 
 Nothing here may raise into the code under test or write to a child's stdout or stderr: a
 failure to record or measure only loses attribution.

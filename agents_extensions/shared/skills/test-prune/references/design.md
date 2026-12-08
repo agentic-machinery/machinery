@@ -69,7 +69,9 @@ the recorder marks a start as git only when the executable it runs is the system
 device and inode as the `git` a pytest worker finds on its PATH before its first test), from the
 paths the start itself tries, each absolute with no symbolic link on it so that the child resolves
 it as the parent did (review of PR #2292 found a `/proc/self/fd` path that does not); anything
-uncertain is not git. A child measured under the test (a
+uncertain is not git. So git reached through a linked directory stays unknown: suites that run
+`shutil.which("git", path=os.defpath)` get `/bin/git`, and `/bin` links to `/usr/bin` on the
+runners. A child measured under the test (a
 Python hook git runs) keeps the test unknown.
 
 ## Charter rules touched
@@ -96,6 +98,9 @@ counted as kills or as covered);
   unknown, but one that runs the project's code in another interpreter, or is ended by a signal
   or outlives its test before it saves, leaves the test judged as git-only. Owner: claude-cto
   (owner decision, card #2289).
+- A test that starts the system git through a path with a symbolic link on it (`/bin/git` from
+  `os.defpath`) stays unknown, although it runs git: following links soundly needs a resolver
+  that refuses the proc file system's per-process links. Owner: claude-cto (follow-up to #2289).
 - Attribution misses some child code. These children are not measured:
   - non-Python children (git, bash, node), other interpreters and sandboxes that hide the record
     directory;
